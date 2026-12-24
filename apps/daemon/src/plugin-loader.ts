@@ -112,6 +112,7 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'bookmarks_search',
   'browser_act',
   'browser_click',
+  'browser_dialog',
   'browser_history_read',
   'browser_navigate',
   'browser_open',

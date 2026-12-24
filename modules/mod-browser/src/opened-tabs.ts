@@ -1,4 +1,5 @@
 import { unrefTimer } from '@goodvibes/contracts';
+import { describePageBox, type PageBox } from './page-box.ts';
 import type { BrowserPageSession } from './url-guard.ts';
 
 /** A tab that a page opened: the page it became, or the address that could not be opened. */
@@ -49,10 +50,16 @@ export class OpenedTabs {
   }
 }
 
-/** The same in words for the agent, or an empty text when no tab was opened. */
-export function describeOpenedTabs(report: OpenedTabsReport): string {
+/** What an action brought up besides its own effect: new tabs, and a box that waits for an answer. */
+export interface ActionReport extends OpenedTabsReport {
+  readonly box?: PageBox | undefined;
+}
+
+/** The same in words for the agent, or an empty text when there is nothing to report. */
+export function describeActionReport(report: ActionReport): string {
   return [
     ...(report.newPages ?? []).map((page) => `\nA new tab was opened. Page ID: ${page.pageId}, title: ${page.title}, URL: ${page.url}`),
     ...(report.failedTabs ?? []).map((url) => `\nA new tab was opened, but its page could not be loaded: ${url}`),
+    ...(report.box ? [`\n${describePageBox(report.box)}`] : []),
   ].join('');
 }

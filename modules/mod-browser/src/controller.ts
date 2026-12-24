@@ -18,15 +18,18 @@ import {
 } from './chromium-launcher.ts';
 import {
   actRefInternalImpl,
+  answerPageBoxImpl,
   assessPageSafetyImpl,
   clickInternalImpl,
+  openPageBoxImpl,
   remediateFailureImpl,
   snapshotControlsInternalImpl,
   typeImpl,
 } from './controller-actions.ts';
 import type { BrowserControllerHost, CdpTargetEntry, FrameAddress } from './controller-host.ts';
 import { findFrameNode, type FrameTreeNode } from './frames.ts';
-import type { OpenedTabs, OpenedTabsReport } from './opened-tabs.ts';
+import type { ActionReport, OpenedTabs, OpenedTabsReport } from './opened-tabs.ts';
+import { PageBoxOpenError, type PageBox } from './page-box.ts';
 import {
   clearPagesImpl,
   closePageImpl,
@@ -252,7 +255,7 @@ export class BrowserController {
   }> {
     let frameTreeSupported = this.cdpSupportsFrameTree.has(cdp);
     try {
-      const treeRes = await cdp.send('Page.getFrameTree', {}, cdpSessionId);
+      const treeRes = await cdp.sendToFrame('Page.getFrameTree', {}, cdpSessionId);
       const frameTree = treeRes['frameTree'] as FrameTreeNode | undefined;
       const frame = (childFrameId === undefined ? frameTree : findFrameNode(frameTree, childFrameId))?.frame;
       if (childFrameId !== undefined && frameTree && !frame) {
@@ -275,6 +278,7 @@ export class BrowserController {
         throw new Error('Failed to query authoritative frame tree: Page.getFrameTree returned no frame metadata.');
       }
     } catch (err) {
+      if (err instanceof PageBoxOpenError) throw err;
       if (frameTreeSupported || !BrowserController.isCdpMethodNotFoundError(err)) {
         throw new Error(
           `Failed to query authoritative frame tree (Page.getFrameTree): ${err instanceof Error ? err.message : String(err)}`,
@@ -301,7 +305,7 @@ export class BrowserController {
     expression: string,
     options?: FrameAddress & {
       readonly knownFrameId?: string | undefined;
-      readonly userGesture?: boolean | undefined;
+      readonly action?: boolean | undefined;
     },
   ): Promise<{
     readonly evalRes: Record<string, unknown>;
@@ -320,12 +324,13 @@ export class BrowserController {
     if (frameId) {
       let worldRes: Record<string, unknown> | undefined;
       try {
-        worldRes = await cdp.send(
+        worldRes = await cdp.sendToFrame(
           'Page.createIsolatedWorld',
           { frameId, worldName: '__gv_trusted_dom' },
           options?.cdpSessionId,
         );
       } catch (err) {
+        if (err instanceof PageBoxOpenError) throw err;
         if (requireIsolation || !BrowserController.isCdpMethodNotFoundError(err)) {
           throw new Error(
             `Failed to create isolated V8 world for trusted DOM evaluation: ${err instanceof Error ? err.message : String(err)}`,
@@ -339,16 +344,20 @@ export class BrowserController {
         throw new Error('Failed to create isolated V8 world for trusted DOM evaluation (missing executionContextId).');
       }
     }
-    const evalRes = await cdp.send(
+    const evalRes = await cdp.sendToFrame(
       'Runtime.evaluate',
       {
         expression,
         returnByValue: true,
-        ...(options?.userGesture ? { userGesture: true } : {}),
+        ...(options?.action ? { userGesture: true } : {}),
         ...(contextId !== undefined ? { contextId } : {}),
       },
       options?.cdpSessionId,
-    );
+    ).catch((err: unknown) => {
+      // The action itself opened a box: it is done, and only its answer waits for the box.
+      if (options?.action && err instanceof PageBoxOpenError && err.interrupted) return { result: { value: 'ok' } };
+      throw err;
+    });
     return {
       evalRes,
       ...(frameInfo.url !== undefined ? { frameUrl: frameInfo.url } : {}),
@@ -804,9 +813,28 @@ export class BrowserController {
   async actRef(
     pageId: string,
     input: BrowserRefActionInput,
-  ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined } & OpenedTabsReport> {
+  ): Promise<{ readonly ok: boolean; readonly ref: string; readonly action: string; readonly control?: BrowserControlSnapshot | undefined } & ActionReport> {
     const result = await this.actRefInternal(pageId, input, undefined, undefined);
-    return { ...result, ...(await this.takeOpenedTabs(pageId)) };
+    return { ...result, ...(await this.reportAction(pageId)) };
+  }
+
+  /** What an action brought up: new tabs and a box that waits for an answer. */
+  private async reportAction(pageId: string): Promise<ActionReport> {
+    const box = this.openBox(pageId);
+    return { ...(await this.takeOpenedTabs(pageId)), ...(box ? { box } : {}) };
+  }
+
+  /** The message or question box that is open on a page. Until it is answered nothing else on the page works. */
+  openBox(pageId: string, readerSessionId?: string): PageBox | undefined {
+    return openPageBoxImpl(this.getHost(), pageId, readerSessionId);
+  }
+
+  async answerBox(
+    pageId: string,
+    answer: { readonly accept: boolean; readonly text?: string | undefined; readonly confirmed?: boolean | undefined },
+  ): Promise<ActionReport> {
+    await answerPageBoxImpl(this.getHost(), pageId, answer);
+    return this.reportAction(pageId);
   }
 
   /** The tabs this page opened since the last call. Each is a page of the same session, with the same checks. */
@@ -851,9 +879,9 @@ export class BrowserController {
     pageId: string,
     selector: string,
     options?: { readonly confirmed?: boolean | undefined },
-  ): Promise<{ readonly ok: boolean; readonly selector: string } & OpenedTabsReport> {
+  ): Promise<{ readonly ok: boolean; readonly selector: string } & ActionReport> {
     const result = await this.clickInternal(pageId, selector, { confirmed: options?.confirmed });
-    return { ...result, ...(await this.takeOpenedTabs(pageId)) };
+    return { ...result, ...(await this.reportAction(pageId)) };
   }
 
   private async clickInternal(
@@ -870,8 +898,9 @@ export class BrowserController {
     return clickInternalImpl(this.getHost(), pageId, selector, options);
   }
 
-  async type(pageId: string, selector: string, text: string): Promise<{ readonly ok: boolean; readonly selector: string }> {
-    return typeImpl(this.getHost(), pageId, selector, text);
+  async type(pageId: string, selector: string, text: string): Promise<{ readonly ok: boolean; readonly selector: string } & ActionReport> {
+    const result = await typeImpl(this.getHost(), pageId, selector, text);
+    return { ...result, ...(await this.reportAction(pageId)) };
   }
 
   async fillSecretBatch(

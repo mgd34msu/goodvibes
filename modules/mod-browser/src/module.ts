@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { BrowserController } from './controller.ts';
-import { describeOpenedTabs } from './opened-tabs.ts';
+import { describeActionReport } from './opened-tabs.ts';
+import { PageBoxOpenError } from './page-box.ts';
 import {
   validateExpectedSite,
   type BrowserRefActionInput,
@@ -427,7 +428,7 @@ export function createBrowserModule(
           const readOnlyNote = page.backend === 'fetch'
             ? `\nThis page was read without a browser, so nothing on it can be clicked or typed into. ${resolved.ctrl.whyNoBrowser()}`
             : '';
-          return { output: `Page ID: ${page.pageId} (${page.backend})${readOnlyNote}\n# ${page.title}\nURL: ${page.url}\n\n${page.textExcerpt}`, detail: page.title || page.url };
+          return { output: `Page ID: ${page.pageId} (${page.backend})${readOnlyNote}\n# ${page.title}\nURL: ${page.url}\n\n${page.textExcerpt}${describeActionReport({ box: resolved.ctrl.openBox(page.pageId, resolved.sessionId) })}`, detail: page.title || page.url };
         },
       });
       ctx.registerTool?.({
@@ -445,11 +446,21 @@ export function createBrowserModule(
           if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string };
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
-          const snap = await resolved.ctrl.snapshotControls(p.pageId, resolved.sessionId);
+          const { ctrl, sessionId } = resolved;
+          const snap = await ctrl.snapshotControls(p.pageId, sessionId).catch((err: unknown) => {
+            if (err instanceof PageBoxOpenError && ctrl.openBox(p.pageId)) return null;
+            throw err;
+          });
+          if (!snap) {
+            return {
+              output: `URL: ${ctrl.getPageUrl(p.pageId) ?? ''}${describeActionReport({ ...(await ctrl.takeOpenedTabs(p.pageId)), box: ctrl.openBox(p.pageId, sessionId) })}`,
+              detail: 'A box is open',
+            };
+          }
           const lines = snap.controls.map((c) => `${c.ref} [${c.role}${c.submits ? ',submit' : ''}${c.sensitive ? ',sensitive' : ''}] ${c.name || c.selector}${c.frame ? ` (in the frame from ${c.frame})` : ''}`);
           const text = resolved.ctrl.isSecretContained(p.pageId) ? '[REDACTED_LIVE_SECRET_PAGE]' : snap.textExcerpt.trim();
           return {
-            output: `# ${snap.title}\nURL: ${snap.url}\n\nControls (${snap.controls.length}):\n${lines.join('\n') || '(none)'}\n\nText:\n${text || '(none)'}${describeOpenedTabs(await resolved.ctrl.takeOpenedTabs(p.pageId))}`,
+            output: `# ${snap.title}\nURL: ${snap.url}\n\nControls (${snap.controls.length}):\n${lines.join('\n') || '(none)'}\n\nText:\n${text || '(none)'}${describeActionReport(await ctrl.takeOpenedTabs(p.pageId))}`,
             detail: `${snap.controls.length} controls`,
           };
         },
@@ -478,7 +489,30 @@ export function createBrowserModule(
           const p = input as { pageId: string } & BrowserRefActionInput;
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
           const res = await resolved.ctrl.actRef(p.pageId, p);
-          return { output: `Performed ${res.action} on ${res.ref}${describeOpenedTabs(res)}` };
+          return { output: `Performed ${res.action} on ${res.ref}${describeActionReport(res)}` };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'browser_dialog',
+        description: 'Answer the message or question box that is open on a browser page: accept true for OK, false for Cancel, and the text for a box that asks for one.',
+        riskClass: 'write',
+        inputSchema: z.object({
+          pageId: z.string().min(1),
+          accept: z.boolean(),
+          text: z.string().max(2_000).optional(),
+        }),
+        activityLabel: (i) => ((i as { accept?: boolean }).accept ? 'Answering a box on a page with OK' : 'Cancelling a box on a page'),
+        execute: async (input, toolCtx) => {
+          const resolved = resolveToolSession(
+            'browser_dialog',
+            'Refused browser_dialog: non-owner / peer-exposed session cannot control private owner browser.',
+            toolCtx,
+          );
+          if (!resolved.ok) return { output: resolved.output, isError: true };
+          const p = input as { pageId: string; accept: boolean; text?: string | undefined };
+          resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
+          const res = await resolved.ctrl.answerBox(p.pageId, { accept: p.accept, text: p.text });
+          return { output: `${p.accept ? 'Answered with OK' : 'Cancelled'}${describeActionReport(res)}` };
         },
       });
       ctx.registerTool?.({
@@ -497,7 +531,7 @@ export function createBrowserModule(
           const p = input as { pageId: string; selector: string };
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
           const res = await resolved.ctrl.click(p.pageId, p.selector);
-          return { output: `Clicked ${p.selector} on ${p.pageId}${describeOpenedTabs(res)}` };
+          return { output: `Clicked ${p.selector} on ${p.pageId}${describeActionReport(res)}` };
         },
       });
       ctx.registerTool?.({
@@ -515,8 +549,8 @@ export function createBrowserModule(
           if (!resolved.ok) return { output: resolved.output, isError: true };
           const p = input as { pageId: string; selector: string; text: string };
           resolved.ctrl.assertPageOwnedBySession(p.pageId, resolved.sessionId);
-          await resolved.ctrl.type(p.pageId, p.selector, p.text);
-          return { output: `Typed into ${p.selector} on ${p.pageId}` };
+          const res = await resolved.ctrl.type(p.pageId, p.selector, p.text);
+          return { output: `Typed into ${p.selector} on ${p.pageId}${describeActionReport(res)}` };
         },
       });
       ctx.registerTool?.({

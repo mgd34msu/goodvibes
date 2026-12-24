@@ -1,4 +1,8 @@
 import { unrefTimer } from '@goodvibes/contracts';
+import { PageBoxOpenError, readPageBox, type PageBox } from './page-box.ts';
+
+/** Calls that only the page itself can answer, which it doesn't while a box is open on it. */
+const ANSWERED_BY_THE_PAGE = /^(?:Runtime\.evaluate|Page\.(?:getFrameTree|createIsolatedWorld|captureScreenshot)|Input\.)/;
 
 /** Lightweight Chrome DevTools Protocol (CDP) JSON-RPC client over WebSocket with single-flight connect, flattened session routing, fail-closed disconnect, and leak-free close. */
 export class CdpSessionClient {
@@ -11,7 +15,13 @@ export class CdpSessionClient {
   private closed = false;
   private defaultSessionId?: string | undefined;
   private onUnexpectedClose?: (() => void) | undefined;
-  private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  private readonly pending = new Map<number, {
+    resolve: (v: unknown) => void;
+    reject: (e: Error) => void;
+    /** Set for a call that the page has to answer. */
+    readonly onPage?: string | undefined;
+  }>();
+  private box?: PageBox | undefined;
   private readonly eventListeners = new Map<string, Set<(params: Record<string, unknown>, sessionId?: string) => void>>();
 
   constructor(
@@ -27,6 +37,29 @@ export class CdpSessionClient {
 
   getDefaultSessionId(): string | undefined {
     return this.defaultSessionId;
+  }
+
+  /** The message or question box that is open on the page, if there is one. */
+  openBox(): PageBox | undefined {
+    return this.box;
+  }
+
+  /** Answers the open box; `text` is what a prompt box gets. */
+  async answerBox(accept: boolean, text?: string): Promise<void> {
+    const answered = this.box;
+    await this.send('Page.handleJavaScriptDialog', { accept, ...(text !== undefined ? { promptText: text } : {}) });
+    if (this.box === answered) this.box = undefined;
+  }
+
+  private trackBox(method: string, params: Record<string, unknown>): void {
+    if (method === 'Page.javascriptDialogClosed') this.box = undefined;
+    if (method !== 'Page.javascriptDialogOpening') return;
+    this.box = readPageBox(params);
+    for (const [id, call] of [...this.pending]) {
+      if (call.onPage === undefined) continue;
+      this.pending.delete(id);
+      call.reject(new PageBoxOpenError(call.onPage));
+    }
   }
 
   private failClosedOnDisconnect(reason: string): void {
@@ -158,9 +191,10 @@ export class CdpSessionClient {
             }
           } else if (typeof msg.method === 'string') {
             const handlers = this.eventListeners.get(msg.method);
+            const params = msg.params && typeof msg.params === 'object' ? msg.params : {};
+            const sid = typeof msg.sessionId === 'string' ? msg.sessionId : undefined;
+            if (sid === this.defaultSessionId) this.trackBox(msg.method, params);
             if (handlers) {
-              const params = msg.params && typeof msg.params === 'object' ? msg.params : {};
-              const sid = typeof msg.sessionId === 'string' ? msg.sessionId : undefined;
               for (const h of [...handlers]) {
                 try { h(params, sid); } catch { /* ignore listener errors */ }
               }
@@ -186,15 +220,27 @@ export class CdpSessionClient {
 
   async send(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<Record<string, unknown>> {
     const effectiveSessionId = sessionId !== undefined ? sessionId : this.defaultSessionId;
-    return this.sendRaw(method, params, effectiveSessionId);
+    return this.sendRaw(method, params, effectiveSessionId, effectiveSessionId === this.defaultSessionId);
   }
 
-  private async sendRaw(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<Record<string, unknown>> {
+  /** Like `send`, for reading or using a frame that has a session of its own: a box on the page stops it as well. */
+  async sendToFrame(method: string, params: Record<string, unknown>, sessionId: string | undefined): Promise<Record<string, unknown>> {
+    return this.sendRaw(method, params, sessionId ?? this.defaultSessionId, true);
+  }
+
+  private async sendRaw(
+    method: string,
+    params: Record<string, unknown> = {},
+    sessionId?: string,
+    stopsAtBox = false,
+  ): Promise<Record<string, unknown>> {
     if (this.closed) throw new Error('CDP session closed');
     await this.connect();
     if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error('CDP session closed');
     }
+    const onPage = stopsAtBox && ANSWERED_BY_THE_PAGE.test(method) ? method : undefined;
+    if (onPage !== undefined && this.box) throw new PageBoxOpenError();
     const id = this.nextId++;
     const ws = this.ws;
     return new Promise<Record<string, unknown>>((resolve, reject) => {
@@ -206,6 +252,7 @@ export class CdpSessionClient {
       this.pending.set(id, {
         resolve: (v) => { clearTimeout(timer); resolve((v && typeof v === 'object' ? v : {}) as Record<string, unknown>); },
         reject: (e) => { clearTimeout(timer); reject(e); },
+        ...(onPage !== undefined ? { onPage } : {}),
       });
       try {
         ws.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }));

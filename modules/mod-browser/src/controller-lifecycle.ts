@@ -9,6 +9,7 @@ import {
 import { CdpSessionClient } from './cdp-client.ts';
 import type { AttachedChildTarget, BrowserControllerHost } from './controller-host.ts';
 import { OpenedTabs } from './opened-tabs.ts';
+import { PageBoxOpenError } from './page-box.ts';
 import {
   buildPageNetworkGuardScript,
   evaluateCdpInterceptedRequest,
@@ -890,6 +891,13 @@ export async function tryOpenViaCdpImpl(
         });
       };
 
+      // A box in a new tab that is not a page of its own yet has nobody to answer it: close it, with no to a question.
+      activeCdp.onEvent('Page.javascriptDialogOpening', (params, cdpSessionId) => {
+        if (!cdpSessionId || childTargetsBySessionId.get(cdpSessionId)?.type !== 'page') return;
+        const accept = params['type'] !== 'confirm' && params['type'] !== 'prompt';
+        void activeCdp.send('Page.handleJavaScriptDialog', { accept }, cdpSessionId).catch(() => {});
+      });
+
       activeCdp.onEvent('Target.attachedToTarget', (params, parentSessionId) => {
         if (activeCdp.isClosed()) return;
         const childSessionId = typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
@@ -1133,6 +1141,9 @@ export async function tryOpenViaCdpImpl(
         markNavSettled();
         markDocumentParsed();
       });
+      const offBox = activeCdp.onEvent('Page.javascriptDialogOpening', (_params, cdpSessionId) => {
+        if (cdpSessionId === primarySessionId) markDocumentParsed(); // It loads no further until the box is answered.
+      });
       const offFrame = activeCdp.onEvent('Page.frameNavigated', (params, cdpSessionId) => {
         if (cdpSessionId !== primarySessionId || !navStarted) return;
         const frame = params['frame'] as { id?: unknown; parentId?: unknown; url?: unknown } | undefined;
@@ -1162,11 +1173,22 @@ export async function tryOpenViaCdpImpl(
 
         const readPageDoc = async (): Promise<{ title?: string; text?: string; href?: string; loading?: boolean; frameUrl?: string | undefined }> => {
           documentParsed = false;
-          const { evalRes, frameUrl } = await host.evaluateInIsolatedWorld(
+          const answer = await host.evaluateInIsolatedWorld(
             activeCdp,
             'JSON.stringify({ title: document.title || "", text: (document.body ? document.body.innerText : "").slice(0, 33792), href: location.href, loading: document.readyState === "loading" })',
             { knownFrameId: targetFrameId },
-          );
+          ).catch((err: unknown) => {
+            if (err instanceof PageBoxOpenError) return null;
+            throw err;
+          });
+          if (!answer) {
+            // The page shows a box while it loads. Until that is answered only its address and title are known.
+            const { targetInfo } = await activeCdp.sendRoot('Target.getTargetInfo', targetId ? { targetId } : {}) as {
+              targetInfo?: { url?: string; title?: string };
+            };
+            return { title: targetInfo?.title ?? '', href: targetInfo?.url ?? safeUrl.toString(), frameUrl: targetInfo?.url };
+          }
+          const { evalRes, frameUrl } = answer;
           const valStr = ((evalRes['result'] as { value?: unknown } | undefined)?.value ?? '{}') as string;
           const doc = JSON.parse(valStr) as { title?: string; text?: string; href?: string; loading?: boolean };
           return { ...doc, ...(frameUrl !== undefined ? { frameUrl } : {}) };
@@ -1224,6 +1246,7 @@ export async function tryOpenViaCdpImpl(
       } finally {
         offLoad();
         offDom();
+        offBox();
         offFrame();
       }
       if (fatalSecurityError) {

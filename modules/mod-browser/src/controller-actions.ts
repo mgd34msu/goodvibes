@@ -8,6 +8,7 @@ import {
 } from './batteries.ts';
 import type { BrowserControllerHost, FrameAddress } from './controller-host.ts';
 import { readOtherFrames } from './frames.ts';
+import { PageBoxOpenError, type PageBox } from './page-box.ts';
 import {
   isPaymentCheckoutAction,
   ORDER_SUBMIT_REFUSAL_FIX,
@@ -330,6 +331,49 @@ export async function assertSafeSubmissionActionImpl(
     }
   }
 
+/** The box that is open on a page as the agent may see it: without secrets, and with no wording from a page that holds some. */
+export function openPageBoxImpl(host: BrowserControllerHost, pageId: string, readerSessionId?: string): PageBox | undefined {
+  const page = host.pages.get(pageId);
+  const box = host.cdpClients.get(pageId)?.openBox();
+  if (!page || !box) return undefined;
+  if (host.hasActiveSecretContainment(pageId)) return { type: box.type, message: '[REDACTED_LIVE_SECRET_PAGE]' };
+  const show = (text: string): string => host.scrubForPage(text, pageId, page.sessionId).slice(0, 2_000);
+  const message = show(box.message);
+  host.recordUntrustedRead(page, readerSessionId, page.url, message);
+  return { type: box.type, message, ...(box.defaultText !== undefined ? { defaultText: show(box.defaultText) } : {}) };
+}
+
+/**
+ * Answers the box that is open on a page. OK is held to the same checks as a click: a question that says it places an
+ * order belongs to the payment flow, and one that says it deletes something is checked like a button that does.
+ */
+export async function answerPageBoxImpl(
+  host: BrowserControllerHost,
+  pageId: string,
+  answer: { readonly accept: boolean; readonly text?: string | undefined; readonly confirmed?: boolean | undefined },
+  paymentActionToken?: object | undefined,
+): Promise<void> {
+  const { page, cdp } = host.requireCdp(pageId);
+  const box = cdp.openBox();
+  if (!box) throw new Error('No box is open on this page.');
+  if (answer.accept && (box.type === 'confirm' || box.type === 'prompt')) {
+    assertNotBlockedOrderOrContainedSubmitImpl(host, page, {
+      action: 'click',
+      label: box.message,
+      role: 'button',
+      submits: true,
+      paymentActionToken,
+    });
+    if (isDestructiveSubmitLabel(box.message)) {
+      await assertSafeSubmissionActionImpl(host, page, 'click', box.message, answer.confirmed);
+      if (cdp.openBox() !== box) throw new Error('The box on this page has changed; read it again with browser_snapshot.');
+    }
+  }
+  await cdp.answerBox(answer.accept, box.type === 'prompt' && answer.accept ? answer.text ?? box.defaultText ?? '' : undefined);
+  // The page goes on where it stopped, which may bring up the next box at once.
+  await cdp.send('Runtime.evaluate', { expression: '0', returnByValue: true }).catch(() => {});
+}
+
   /**
    * Execute a ref-addressed DOM action with identity re-verification and form-submission safety checks.
    */
@@ -611,7 +655,7 @@ export async function actRefInternalImpl(
           el.dispatchEvent(new Event('change', { bubbles: true }));
           return 'ok';
         })()`;
-        const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, frame);
+        const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, { ...frame, action: true });
         const status = (res['result'] as { value?: unknown } | undefined)?.value;
         if (typeof status === 'string' && status.startsWith('no_option')) {
           const choices = (JSON.parse(status.slice('no_option'.length)) as string[]).map((c) => `"${c}"`).join(', ');
@@ -648,7 +692,7 @@ export async function actRefInternalImpl(
           if (_tsig !== ${JSON.stringify(expectedActivationState.targetSignature ?? '')}) return 'toctou_targets_changed';`
           : '';
         const expr = `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(rawTargetSelector)}); if (!el) return false;${toctouPressGuard} el.focus(); if (el.getRootNode().activeElement === el) return 'focused'; el.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true })); el.dispatchEvent(new KeyboardEvent('keyup', { key: ${JSON.stringify(key)}, bubbles: true })); return true; })()`;
-        const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, frame);
+        const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, { ...frame, action: true });
         const rawPressVal = (res['result'] as { value?: unknown } | undefined)?.value;
         if (typeof rawPressVal === 'string' && rawPressVal.startsWith('toctou_')) {
           throw new Error(`Refused browser press on "${input.ref}": target control mutated between safety verification and execution (TOCTOU guard); refresh snapshot and retry.`);
@@ -659,8 +703,12 @@ export async function actRefInternalImpl(
         if (rawPressVal === 'focused') {
           // A key event made by a script is ignored by the browser itself: only a real one sends a form or moves on.
           const event = keyPressEvent(key);
-          await cdp.send('Input.dispatchKeyEvent', { type: 'text' in event ? 'keyDown' : 'rawKeyDown', ...event });
-          await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...event });
+          try {
+            await cdp.send('Input.dispatchKeyEvent', { type: 'text' in event ? 'keyDown' : 'rawKeyDown', ...event });
+            await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...event });
+          } catch (err) {
+            if (!(err instanceof PageBoxOpenError)) throw err; // The key has opened a box: it was pressed.
+          }
         }
         return { ok: true, ref: input.ref, action: 'press', control: ctrl };
       }
@@ -948,7 +996,7 @@ export async function clickInternalImpl(
       : `(() => { ${FIND_ELEMENT_DEEP_HELPER}; const el = findEl(${JSON.stringify(selector)}); if (!el) return false;${toctouClickGuard} el.click(); return 'ok'; })()`;
     const { evalRes: res, frameUrl: authoritativeClickUrl } = await host.evaluateInIsolatedWorld(cdp, expr, {
       ...options?.frame,
-      userGesture: true,
+      action: true,
     });
     if (res['exceptionDetails']) {
       throw new Error(`Refused browser click on "${publicSelector}": click evaluation failed.`);
@@ -1012,7 +1060,7 @@ export async function typeImpl(
       el.dispatchEvent(new Event('change', { bubbles: true }));
       return 'ok';
     })()`;
-    const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, frame);
+    const { evalRes: res } = await host.evaluateInIsolatedWorld(cdp, expr, { ...frame, action: true });
     const status = String((res['result'] as { value?: unknown } | undefined)?.value ?? 'missing');
     const safeSelector = host.scrubForPage(selector, pageId, page.sessionId);
     if (status === 'hidden') throw new Error(`Refused typing into hidden input "${safeSelector}"`);

@@ -93,8 +93,11 @@ export interface BrowserControllerHost {
     expression: string,
     options?: FrameAddress & {
       readonly knownFrameId?: string | undefined;
-      /** Run it as something a person did, so that Chromium lets a click open a new tab. */
-      readonly userGesture?: boolean | undefined;
+      /**
+       * This is something a person would do, such as a click: Chromium then lets it open a new tab. It answers `ok`
+       * when it opened a box, which holds back its own answer.
+       */
+      readonly action?: boolean | undefined;
     },
   ): Promise<{
     readonly evalRes: Record<string, unknown>;

@@ -9,6 +9,7 @@ import {
   readdirSync,
   readSync,
   realpathSync,
+  statSync,
   watch,
   type BigIntStats,
   type FSWatcher,
@@ -101,6 +102,7 @@ const O_NOFOLLOW_FLAG = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants
 const O_NONBLOCK_FLAG = typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0;
 const DEFAULT_DEBOUNCE_MS = 100;
 const MAX_DEBOUNCE_MS = 60_000;
+const FOLDER_LOOK_DELAY_MS = 20;
 const EXCLUDED_DIRS = new Set(['.git', 'node_modules', '.goodvibes']);
 
 function fileStamp(absPath: string): string {
@@ -110,6 +112,25 @@ function fileStamp(absPath: string): string {
   } catch {
     return 'absent';
   }
+}
+
+/** Which folder is at this path; another one in its place has another id. */
+function folderId(dir: string): string | null {
+  try {
+    const st = statSync(dir, { bigint: true, throwIfNoEntry: false });
+    return st?.isDirectory() ? `${st.dev}:${st.ino}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The folder behind a watch, and what was in it when it was last looked through. */
+interface WatchedFolder {
+  readonly id: string | null;
+  entries: ReadonlyMap<string, string> | undefined;
+  /** Names told by the watch since then. */
+  readonly named: Set<string>;
+  lookTookMs: number;
 }
 
 export type FileHashProbe =
@@ -286,6 +307,7 @@ export class WatcherRegistry {
   private readonly hashEpoch = new Map<string, number>();
   /** Active OS FSWatcher handles per watcherId (watchedPath -> FSWatcher). */
   private readonly liveHandles = new Map<string, Map<string, FSWatcher>>();
+  private readonly watchedFolders = new WeakMap<FSWatcher, WatchedFolder>();
   /** Pending debounce timers keyed by `${watcherId}::${absPath}`. */
   private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Per-watcher async evaluation chains preventing concurrent hash races on the same watcher. */
@@ -381,7 +403,9 @@ export class WatcherRegistry {
     if (!record || record.state === 'paused' || record.state === 'stopped') return false;
     if (record.state === 'degraded') return true;
     const handles = this.liveHandles.get(id);
-    return !handles || handles.size === 0;
+    if (!handles || handles.size === 0) return true;
+    // The one folder of a watched file may have been replaced together with a folder above it, which no watch tells
+    return record.kind === 'file' && [...handles.keys()].some((dir) => this.isReplaced(handles, dir));
   }
 
   private ensureSchema(db: Database): void {
@@ -975,6 +999,7 @@ export class WatcherRegistry {
         }
       });
       handles.set(watchTarget, w);
+      this.watchedFolders.set(w, { id: folderId(watchTarget), entries: undefined, named: new Set(), lookTookMs: 0 });
       w.on('error', (err) => {
         try { w.close(); } catch { /* ignore */ }
         if (
@@ -1046,110 +1071,180 @@ export class WatcherRegistry {
   private attachFileWatch(record: WatcherRecord, fullPath: string, handles: Map<string, FSWatcher>): void {
     if (this.closed || this.liveHandles.get(record.id) !== handles) return;
     const parentDir = dirname(fullPath);
-    const baseName = basename(fullPath);
-
-    if (this.isWatchableRegularFile(record.workspaceRoot, fullPath)) {
-      this.attachSingleHandle(record, fullPath, handles, (eventType) => {
-        if (this.closed || this.liveHandles.get(record.id) !== handles) return;
-        if (eventType === 'rename' || !this.isWatchableRegularFile(record.workspaceRoot, fullPath)) {
-          // Atomic rename, deletion, or symlink replacement: close old inode handle and re-attach safely
-          const existing = handles.get(fullPath);
-          if (existing) {
-            try { existing.close(); } catch { /* ignore */ }
-            handles.delete(fullPath);
-          }
-          if (this.isWatchableRegularFile(record.workspaceRoot, fullPath)) {
-            this.attachFileWatch(record, fullPath, handles);
-          } else if (this.isWatchableDirectory(record.workspaceRoot, parentDir)) {
-            this.attachParentFallbackWatch(record, parentDir, baseName, fullPath, handles);
-          } else if (handles.size === 0) {
-            this.updateRecord(record.id, {
-              state: 'degraded',
-              lastError: `Watch target and parent directory no longer exist: ${parentDir}`,
-            });
-          }
-        }
-        this.schedulePathCheck(record.id, fullPath);
-      });
-      this.scheduleDarwinStartupReconcile(record.id, `file:${fullPath}`, () => {
-        if (this.closed || this.liveHandles.get(record.id) !== handles) return;
-        if (!this.isWatchableRegularFile(record.workspaceRoot, fullPath)) {
-          const existing = handles.get(fullPath);
-          if (existing) {
-            try { existing.close(); } catch { /* ignore */ }
-            handles.delete(fullPath);
-          }
-          if (this.isWatchableDirectory(record.workspaceRoot, parentDir)) {
-            this.attachParentFallbackWatch(record, parentDir, baseName, fullPath, handles);
-          } else if (handles.size === 0) {
-            this.updateRecord(record.id, {
-              state: 'degraded',
-              lastError: `Watch target and parent directory no longer exist: ${parentDir}`,
-            });
-          }
-        }
-        this.schedulePathCheck(record.id, fullPath);
-      });
-    } else if (this.isWatchableDirectory(record.workspaceRoot, parentDir)) {
-      this.attachParentFallbackWatch(record, parentDir, baseName, fullPath, handles);
-    } else {
+    const folder = this.watchableFolder(record.workspaceRoot, parentDir);
+    if (!folder) {
       this.updateRecord(record.id, { state: 'degraded', lastError: `Watch target parent directory does not exist: ${parentDir}` });
+      return;
+    }
+    // Editors put a new file in the place of the old one, and a watch on the file itself would stay with the old one.
+    const attached = this.attachSingleHandle(record, folder, handles, (_eventType, filename) => {
+      this.scheduleFolderLook(record.id, folder, filename, handles);
+    });
+    if (!attached) return;
+    const watched = this.watchedFolders.get(handles.get(folder)!);
+    if (watched) watched.entries ??= new Map([[basename(fullPath), fileStamp(fullPath)]]);
+    this.scheduleDarwinStartupReconcile(record.id, `file:${fullPath}`, () => {
+      this.schedulePathCheck(record.id, fullPath);
+    });
+  }
+
+  /** The folder to watch for a file in it; a link to a folder of the same workspace counts as that folder. */
+  private watchableFolder(workspaceRoot: string, dirPath: string): string | null {
+    try {
+      const folder = realpathSync(assertWithinWorkspace(workspaceRoot, dirPath));
+      return this.isWatchableDirectory(workspaceRoot, folder) ? folder : null;
+    } catch {
+      return null;
     }
   }
 
-  private attachParentFallbackWatch(
-    record: WatcherRecord,
-    parentDir: string,
-    baseName: string,
-    fullPath: string,
-    handles: Map<string, FSWatcher>,
-  ): void {
-    if (this.closed || this.liveHandles.get(record.id) !== handles) return;
-    this.attachSingleHandle(record, parentDir, handles, (_eventType, filename) => {
-      if (this.closed || this.liveHandles.get(record.id) !== handles) return;
-      if (this.isWatchableRegularFile(record.workspaceRoot, fullPath)) {
-        const parentHandle = handles.get(parentDir);
-        if (parentHandle) {
-          try { parentHandle.close(); } catch { /* ignore */ }
-          handles.delete(parentDir);
-        }
-        this.attachFileWatch(record, fullPath, handles);
-        this.schedulePathCheck(record.id, fullPath);
+  /** Whether the folder is gone, or another one has taken its place. */
+  private isReplaced(handles: ReadonlyMap<string, FSWatcher>, dir: string): boolean {
+    const handle = handles.get(dir);
+    return handle !== undefined && this.watchedFolders.get(handle)?.id !== folderId(dir);
+  }
+
+  /** Close the watches on a folder and everything in it. Whether there were any. */
+  private dropFolderHandles(handles: Map<string, FSWatcher>, dir: string): boolean {
+    let dropped = false;
+    for (const [watchedDir, handle] of [...handles.entries()]) {
+      if (watchedDir !== dir && !watchedDir.startsWith(`${dir}${sep}`)) continue;
+      try { handle.close(); } catch { /* ignore */ }
+      handles.delete(watchedDir);
+      dropped = true;
+    }
+    return dropped;
+  }
+
+  /** What is in a folder now: each name with what tells that it changed. */
+  private listFolder(dir: string): Map<string, string> {
+    const entries = new Map<string, string>();
+    try {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (EXCLUDED_DIRS.has(entry.name)) continue;
+        const path = join(dir, entry.name);
+        entries.set(entry.name, entry.isDirectory() ? `folder ${folderId(path)}` : fileStamp(path));
+      }
+    } catch {
+      // Gone, or not readable
+    }
+    return entries;
+  }
+
+  /**
+   * Something happened in a watched folder. Of several changes at the same moment only the first is named (of a
+   * rename only the old name), so the folder is looked through a moment later, once for all of them.
+   */
+  private scheduleFolderLook(watcherId: string, dir: string, filename: string | null, handles: Map<string, FSWatcher>): void {
+    const handle = handles.get(dir);
+    const folder = handle && this.watchedFolders.get(handle);
+    if (!folder) return;
+    if (filename) folder.named.add(filename);
+    const key = `${watcherId}::look::${dir}`;
+    if (this.debounceTimers.has(key)) return;
+    const timer = setTimeout(() => {
+      this.debounceTimers.delete(key);
+      this.lookIntoFolder(watcherId, dir, handles);
+    }, Math.max(FOLDER_LOOK_DELAY_MS, folder.lookTookMs * 10));
+    unrefTimer(timer);
+    this.debounceTimers.set(key, timer);
+  }
+
+  private lookIntoFolder(watcherId: string, dir: string, handles: Map<string, FSWatcher>): void {
+    if (this.closed || this.liveWatchesSuspended || this.liveHandles.get(watcherId) !== handles) return;
+    const record = this.watchers.get(watcherId);
+    if (!record || record.state === 'paused' || record.state === 'stopped') return;
+    const handle = handles.get(dir);
+    const folder = handle && this.watchedFolders.get(handle);
+    if (!folder) return;
+    const file = record.kind === 'file' ? this.resolveLexicalFileTarget(record.workspaceRoot, record.path) : null;
+    if (this.isReplaced(handles, dir) || !this.isWatchableDirectory(record.workspaceRoot, dir)) {
+      this.cancelDebounceTimersForPath(watcherId, dir);
+      this.dropFolderHandles(handles, dir);
+      if (file) {
+        this.attachFileWatch(record, file, handles);
+        this.schedulePathCheck(watcherId, file);
         return;
       }
-      if (!this.isWatchableDirectory(record.workspaceRoot, parentDir)) {
-        const parentHandle = handles.get(parentDir);
-        if (parentHandle) {
-          try { parentHandle.close(); } catch { /* ignore */ }
-          handles.delete(parentDir);
+      if (this.isWatchableDirectory(record.workspaceRoot, dir)) {
+        this.attachDirectoryWatchTree(record, dir, handles);
+      } else if (handles.size === 0) {
+        this.updateRecord(watcherId, { state: 'degraded', lastError: `Watch directory no longer exists: ${dir}` });
+      }
+      this.scheduleDirectoryRescan(watcherId, dir);
+      return;
+    }
+    const startedAt = performance.now();
+    const before = folder.entries ?? new Map<string, string>();
+    const now = file ? new Map([[basename(file), fileStamp(file)]]) : this.listFolder(dir);
+    folder.entries = now;
+    const changed = new Set<string>();
+    for (const [name, stamp] of now) {
+      if (before.get(name) !== stamp) changed.add(name);
+    }
+    for (const name of before.keys()) {
+      if (!now.has(name)) changed.add(name);
+    }
+    folder.lookTookMs = performance.now() - startedAt;
+    // What happened just now may not have been told at all, so after a change comes one more look
+    if (changed.size > 0) this.scheduleFolderLook(watcherId, dir, null, handles);
+    for (const name of folder.named) changed.add(name);
+    folder.named.clear();
+    if (file) {
+      if (changed.has(basename(file))) this.schedulePathCheck(watcherId, file);
+      return;
+    }
+    for (const name of changed) this.noticeEntry(record, dir, name, handles);
+  }
+
+  private noticeEntry(record: WatcherRecord, dir: string, name: string, handles: Map<string, FSWatcher>): void {
+    const candidate = join(dir, name);
+    let lexStat;
+    try {
+      lexStat = lstatSync(candidate, { throwIfNoEntry: false });
+    } catch {
+      return;
+    }
+    if (lexStat?.isSymbolicLink()) {
+      // If a previously watched real subdirectory (or descendant) was replaced by a symlink,
+      // cancel pending per-path debounce timers under candidate, prune its handles,
+      // and rescan if any handles were pruned OR a tracked regular file was replaced by a symlink.
+      this.cancelDebounceTimersForPath(record.id, candidate);
+      const pruned = this.dropFolderHandles(handles, candidate);
+      if (pruned || this.fileHashes.get(record.id)?.has(candidate)) {
+        this.scheduleDirectoryRescan(record.id, dir);
+      }
+      return;
+    }
+    let safeCandidate: string;
+    try {
+      safeCandidate = assertWithinWorkspace(record.workspaceRoot, candidate);
+    } catch {
+      return;
+    }
+    if (record.recursive) {
+      if (lexStat?.isDirectory() && safeCandidate === candidate) {
+        // A new subdirectory, or another one in the place of a known one: watch it too
+        if (this.isReplaced(handles, candidate)) {
+          this.cancelDebounceTimersForPath(record.id, candidate);
+          this.dropFolderHandles(handles, candidate);
         }
-        if (handles.size === 0) {
-          this.updateRecord(record.id, {
-            state: 'degraded',
-            lastError: `Watch target parent directory no longer exists: ${parentDir}`,
-          });
+        if (!isExcludedRelative(toPosixRelative(record.workspaceRoot, candidate)) && !handles.has(candidate)) {
+          this.attachDirectoryWatchTree(record, candidate, handles);
+          this.scheduleDirectoryRescan(record.id, candidate);
         }
-        this.schedulePathCheck(record.id, fullPath);
         return;
       }
-      if (!filename || filename === baseName) {
-        this.schedulePathCheck(record.id, fullPath);
+      // Deleted subdirectory: prune dead subdir/descendant handles, cancel pending timers & rescan
+      if (!lexStat && this.dropFolderHandles(handles, candidate)) {
+        this.cancelDebounceTimersForPath(record.id, candidate);
+        this.scheduleDirectoryRescan(record.id, dir);
+        return;
       }
-    });
-    this.scheduleDarwinStartupReconcile(record.id, `parent:${fullPath}`, () => {
-      if (this.closed || this.liveHandles.get(record.id) !== handles) return;
-      if (this.isWatchableRegularFile(record.workspaceRoot, fullPath)) {
-        const parentHandle = handles.get(parentDir);
-        if (parentHandle) {
-          try { parentHandle.close(); } catch { /* ignore */ }
-          handles.delete(parentDir);
-        }
-        this.attachFileWatch(record, fullPath, handles);
-        this.schedulePathCheck(record.id, fullPath);
-      } else {
-        this.schedulePathCheck(record.id, fullPath);
-      }
-    });
+    }
+    if (this.matchesWatcher(record, safeCandidate)) {
+      this.schedulePathCheck(record.id, safeCandidate);
+    }
   }
 
   private attachDirectoryWatchTree(record: WatcherRecord, rootDir: string, handles: Map<string, FSWatcher>): void {
@@ -1163,139 +1258,17 @@ export class WatcherRegistry {
     while (queue.length > 0) {
       const dir = queue.shift()!;
       const attached = this.attachSingleHandle(record, dir, handles, (_eventType, filename) => {
-        if (this.closed || this.liveHandles.get(record.id) !== handles) return;
-        if (!filename) {
-          if (!this.isWatchableDirectory(record.workspaceRoot, dir)) {
-            const dead = handles.get(dir);
-            if (dead) {
-              try { dead.close(); } catch { /* ignore */ }
-              handles.delete(dir);
-            }
-            if (handles.size === 0) {
-              this.updateRecord(record.id, {
-                state: 'degraded',
-                lastError: `Watch directory no longer exists: ${dir}`,
-              });
-            }
-          }
-          this.scheduleDirectoryRescan(record.id, dir);
-          return;
-        }
-        const candidate = join(dir, filename);
-        let lexStat;
-        try {
-          lexStat = lstatSync(candidate, { throwIfNoEntry: false });
-        } catch {
-          return;
-        }
-        if (lexStat?.isSymbolicLink()) {
-          // If a previously watched real subdirectory (or descendant) was replaced by a symlink,
-          // cancel pending per-path debounce timers under candidate, prune its handles,
-          // and rescan if any handles were pruned OR a tracked regular file was replaced by a symlink.
-          this.cancelDebounceTimersForPath(record.id, candidate);
-          let pruned = false;
-          for (const [watchedDir, h] of [...handles.entries()]) {
-            if (watchedDir === candidate || watchedDir.startsWith(`${candidate}${sep}`)) {
-              try { h.close(); } catch { /* ignore */ }
-              handles.delete(watchedDir);
-              pruned = true;
-            }
-          }
-          if (handles.size === 0) {
-            this.updateRecord(record.id, {
-              state: 'degraded',
-              lastError: 'Watch root directory replaced by symlink; waiting for recovery',
-            });
-          }
-          if (pruned || this.fileHashes.get(record.id)?.has(candidate)) {
-            this.scheduleDirectoryRescan(record.id, dir);
-          }
-          return;
-        }
-        let safeCandidate: string;
-        try {
-          safeCandidate = assertWithinWorkspace(record.workspaceRoot, candidate);
-        } catch {
-          return;
-        }
-        // If a new non-symlink subdirectory appeared within baseDir and we are recursive, watch it too
-        if (record.recursive) {
-          if (lexStat) {
-            if (lexStat.isDirectory() && safeCandidate === candidate) {
-              const rel = toPosixRelative(record.workspaceRoot, safeCandidate);
-              let inWatchedBase = false;
-              try {
-                const baseDir = assertWithinWorkspace(record.workspaceRoot, record.path);
-                const relFromBase = toPosixRelative(baseDir, safeCandidate);
-                inWatchedBase = Boolean(relFromBase) && relFromBase !== '..' && !relFromBase.startsWith('../');
-              } catch {
-                inWatchedBase = false;
-              }
-              if (inWatchedBase && !isExcludedRelative(rel) && !handles.has(safeCandidate)) {
-                this.attachDirectoryWatchTree(record, safeCandidate, handles);
-                this.scheduleDirectoryRescan(record.id, safeCandidate);
-              }
-              return;
-            }
-          } else {
-            // Deleted subdirectory or file: prune dead subdir/descendant handles, cancel pending timers & rescan
-            let pruned = false;
-            for (const [watchedDir, h] of [...handles.entries()]) {
-              if (watchedDir === safeCandidate || watchedDir.startsWith(`${safeCandidate}${sep}`)) {
-                try { h.close(); } catch { /* ignore */ }
-                handles.delete(watchedDir);
-                pruned = true;
-              }
-            }
-            if (pruned) {
-              if (handles.size === 0) {
-                this.updateRecord(record.id, {
-                  state: 'degraded',
-                  lastError: `Watch root directory no longer exists: ${safeCandidate}`,
-                });
-              }
-              this.cancelDebounceTimersForPath(record.id, candidate);
-              if (safeCandidate !== candidate) {
-                this.cancelDebounceTimersForPath(record.id, safeCandidate);
-              }
-              this.scheduleDirectoryRescan(record.id, dir);
-              return;
-            }
-            if (!this.isWatchableDirectory(record.workspaceRoot, dir)) {
-              for (const [watchedDir, h] of [...handles.entries()]) {
-                if (watchedDir === dir || watchedDir.startsWith(`${dir}${sep}`)) {
-                  try { h.close(); } catch { /* ignore */ }
-                  handles.delete(watchedDir);
-                }
-              }
-              this.cancelDebounceTimersForPath(record.id, dir);
-              if (handles.size === 0) {
-                this.updateRecord(record.id, {
-                  state: 'degraded',
-                  lastError: `Watch directory no longer exists: ${dir}`,
-                });
-              }
-              this.scheduleDirectoryRescan(record.id, dirname(dir));
-              return;
-            }
-          }
-        }
-        if (this.matchesWatcher(record, safeCandidate)) {
-          this.schedulePathCheck(record.id, safeCandidate);
-        }
+        this.scheduleFolderLook(record.id, dir, filename, handles);
       });
       if (!attached) break;
 
+      const entries = this.listFolder(dir);
+      const folder = this.watchedFolders.get(handles.get(dir)!);
+      if (folder) folder.entries ??= entries;
       if (record.recursive) {
-        let entries;
-        try {
-          entries = readdirSync(dir, { withFileTypes: true });
-        } catch {
-          continue;
-        }
-        for (const entry of entries) {
-          if (EXCLUDED_DIRS.has(entry.name) || entry.isSymbolicLink() || !entry.isDirectory()) continue;
-          const childDir = join(dir, entry.name);
+        for (const [name, stamp] of entries) {
+          if (!stamp.startsWith('folder ')) continue;
+          const childDir = join(dir, name);
           try {
             const safeChild = assertWithinWorkspace(record.workspaceRoot, childDir);
             if (!visited.has(safeChild)) {
@@ -1325,7 +1298,7 @@ export class WatcherRegistry {
       }
       const prefix = `${record.id}::`;
       for (const key of [...this.debounceTimers.keys()]) {
-        if (!key.startsWith(prefix) || key === `${prefix}dir` || key.startsWith(`${prefix}dir::`)) continue;
+        if (!key.startsWith(prefix) || key === `${prefix}dir` || key.startsWith(`${prefix}dir::`) || key.startsWith(`${prefix}look::`)) continue;
         const targetPath = key.slice(prefix.length);
         try {
           const st = lstatSync(targetPath, { throwIfNoEntry: false });
@@ -1581,18 +1554,13 @@ export class WatcherRegistry {
   private tryRecoverDegradedWatch(record: WatcherRecord): void {
     if (!this.enableLiveWatch || this.closed || this.liveWatchesSuspended) return;
     const existingHandles = this.liveHandles.get(record.id);
-    const needsRecovery = record.state === 'degraded'
-      || (record.state === 'running' && (existingHandles?.size ?? 0) === 0);
-    if (!needsRecovery) return;
+    if (!this.isWatcherDegradedOrUnwatched(record.id)) return;
 
     // Prune dead deleted-directory handles BEFORE checking the global watch cap,
     // without closing live handles or touching pending debounce timers.
     if (existingHandles && existingHandles.size > 0) {
       for (const [watchedPath, h] of [...existingHandles.entries()]) {
-        const stillWatchable = record.kind === 'file'
-          ? this.isWatchableRegularFile(record.workspaceRoot, watchedPath) || this.isWatchableDirectory(record.workspaceRoot, watchedPath)
-          : this.isWatchableDirectory(record.workspaceRoot, watchedPath);
-        if (!stillWatchable) {
+        if (this.isReplaced(existingHandles, watchedPath) || !this.isWatchableDirectory(record.workspaceRoot, watchedPath)) {
           try { h.close(); } catch { /* ignore */ }
           existingHandles.delete(watchedPath);
         }
@@ -1628,7 +1596,7 @@ export class WatcherRegistry {
     }
 
     const recoverable = record.kind === 'file'
-      ? this.isWatchableRegularFile(record.workspaceRoot, targetPath) || this.isWatchableDirectory(record.workspaceRoot, dirname(targetPath))
+      ? this.watchableFolder(record.workspaceRoot, dirname(targetPath)) !== null
       : this.isWatchableDirectory(record.workspaceRoot, targetPath);
     if (!recoverable) return;
 

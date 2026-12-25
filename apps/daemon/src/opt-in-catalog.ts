@@ -1623,7 +1623,6 @@ export function createDefaultOptInCatalog(deps: {
           isEffectivelyRevoked: modCluster.isEffectivelyRevoked,
           ClusterJobLeaseManager: modCluster.ClusterJobLeaseManager,
           computeEffectiveSessionPermissionMode: modCluster.computeEffectiveSessionPermissionMode,
-          emptyTaintState: modCluster.emptyTaintState,
           getWorkerAuthToken: modCluster.getWorkerAuthToken,
           MemoryReplicationBridge: modCluster.MemoryReplicationBridge,
           sendMeshExecutionFrame: modCluster.sendMeshExecutionFrame,

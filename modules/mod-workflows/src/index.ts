@@ -279,6 +279,10 @@ export interface WorkflowStepRunContext {
   readonly continueIn?: string | undefined;
   /** A step on another machine waits for an answer there (the notice to show), or no longer does. */
   readonly onWaiting?: ((waitsOn: string | undefined) => void) | undefined;
+  /** What the machine that sent this step here says it goes on from. */
+  readonly startedFrom?: Readonly<Record<string, unknown>> | undefined;
+  /** The step has read from outside. */
+  readonly onReadOutside?: (() => void) | undefined;
 }
 
 export type WorkflowStepRunner = (
@@ -2674,6 +2678,8 @@ export function createWorkflowsModule(
           timeoutMs: z.number().int().min(MIN_WORKFLOW_STEP_TIMEOUT_MS).max(MAX_WORKFLOW_STEP_TIMEOUT_MS).optional(),
           fencingEpoch: z.number().int().positive().optional(),
           continueIn: z.string().trim().min(1).max(128).optional(),
+          /** With it the answer says whether the step has read from outside; an earlier version of GoodVibes gets the output alone. */
+          startedFrom: z.record(z.unknown()).optional(),
         }),
         handler: async (p) => {
           assertActive();
@@ -2687,6 +2693,7 @@ export function createWorkflowsModule(
             ...(p.timeoutMs !== undefined ? { timeoutMs: p.timeoutMs } : {}),
           };
           const priorOutputs = p.priorOutputs ?? {};
+          let exposed = false;
           const stepCtx: WorkflowStepRunContext = {
             runId: p.runId,
             workflowId: p.workflowId ?? p.runId,
@@ -2694,7 +2701,11 @@ export function createWorkflowsModule(
             ...(p.timeoutMs !== undefined ? { timeoutMs: p.timeoutMs } : {}),
             ...(p.continueIn && stepDef.kind === 'prompt' ? { continueIn: p.continueIn } : {}),
             priorOutputs,
+            ...(p.startedFrom ? { startedFrom: p.startedFrom } : {}),
+            onReadOutside: () => { exposed = true; },
           };
+          const answered = (output: string): string | { output: string; exposed: boolean } =>
+            p.startedFrom ? { output, exposed } : output;
           if (stepDef.kind === 'tool') {
             if (!options?.toolRunner) {
               throw new Error(`Workflow tool step "${p.stepId}" requires a configured toolRunner on this worker`);
@@ -2702,9 +2713,9 @@ export function createWorkflowsModule(
             if (!stepDef.toolName) {
               throw new Error(`Workflow tool step "${p.stepId}" is missing toolName`);
             }
-            return options.toolRunner(stepDef, stepCtx);
+            return answered(await options.toolRunner(stepDef, stepCtx));
           }
-          return defaultRunner(stepDef, priorOutputs, undefined, stepCtx);
+          return answered(await defaultRunner(stepDef, priorOutputs, undefined, stepCtx));
         },
       });
       ctx.registerTool?.({

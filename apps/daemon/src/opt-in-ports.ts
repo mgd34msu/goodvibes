@@ -114,7 +114,6 @@ export interface ClusterRuntimePort {
   readonly isEffectivelyRevoked: typeof ModCluster.isEffectivelyRevoked;
   readonly ClusterJobLeaseManager: typeof ModCluster.ClusterJobLeaseManager;
   readonly computeEffectiveSessionPermissionMode: typeof ModCluster.computeEffectiveSessionPermissionMode;
-  readonly emptyTaintState: typeof ModCluster.emptyTaintState;
   readonly getWorkerAuthToken: typeof ModCluster.getWorkerAuthToken;
   readonly MemoryReplicationBridge: typeof ModCluster.MemoryReplicationBridge;
   readonly sendMeshExecutionFrame: typeof ModCluster.sendMeshExecutionFrame;

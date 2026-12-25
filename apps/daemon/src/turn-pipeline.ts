@@ -69,6 +69,7 @@ import {
   writeSessionCeiling,
 } from './auth-principals.ts';
 import { GO_ON_AFTER_RESTART, lastReplyText, leftOff } from './after-restart.ts';
+import { holdToStartedFrom, StartedFromSchema } from './cluster-started-from.ts';
 import { isReadOnlySession } from './command-folder.ts';
 import type {
   ActiveDriverSessionEntry,
@@ -91,6 +92,7 @@ import {
   attachmentFilesDir, earlierMessages, readAttachment, removeAttachmentFiles, renewAttachedTexts, withAttachedFiles, withAttachedTexts, withLongTexts,
 } from './attachment-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
+import { noteReadOutside, workflowSources } from './workflow-sources.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
 const MAX_CONCURRENT_SUBAGENTS = 8;
@@ -2687,66 +2689,26 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
   // Durably persist sessions and exposure/taint provenance per workflow run in SQLite so
   // restarts and concurrent run volume can NEVER evict or launder exposure/taint across steps.
-  const persistWorkflowRunTaint = (runId: string, exposed: boolean): void => {
-    if (!exposed) return;
-    if (live.daemonStopped || sink.isClosed()) return;
-    try {
-      sink.db.query(
-        `INSERT INTO daemon_workflow_run_taint (run_id, exposed, updated_at)
-         VALUES (?, 1, ?)
-         ON CONFLICT(run_id) DO UPDATE SET exposed = 1, updated_at = excluded.updated_at`,
-      ).run(runId, Date.now());
-    } catch { /* ignore if sink closed */ }
+  const snapshotWorkflowRunExposure = (context: WorkflowStepRunContext | undefined, sessionId: string): void => {
+    if (live.daemonStopped || sink.isClosed() || !exposure.isExposed(sessionId)) return;
+    noteReadOutside(sink, context?.runId, context);
+    context?.onReadOutside?.();
   };
 
-  const snapshotWorkflowRunExposure = (
-    runId: string | undefined,
-    sessionId: string,
-    lineage?: {
-      readonly parentRunId?: string | undefined;
-      readonly ancestorRunIds?: readonly string[] | undefined;
-    },
-  ): void => {
-    const runIds = new Set<string>();
-    if (runId?.trim()) runIds.add(runId.trim());
-    if (lineage?.parentRunId?.trim()) runIds.add(lineage.parentRunId.trim());
-    for (const anc of lineage?.ancestorRunIds ?? []) {
-      if (anc.trim()) runIds.add(anc.trim());
-    }
-    if (runIds.size === 0) return;
-    const wasExposed = exposure.isExposed(sessionId);
-    for (const rid of runIds) {
-      persistWorkflowRunTaint(rid, wasExposed);
-    }
-  };
+  /** Whether the user answers a step. One from another machine brings that along. */
+  const isAnsweredStep = (context: WorkflowStepRunContext | undefined): boolean =>
+    !context?.startedFrom && !(context?.callerSessionId && isAutonomousSession(context.callerSessionId));
 
   const registerAndInheritWorkflowSession = (
-    runId: string | undefined,
+    lineage: WorkflowStepRunContext | undefined,
     sessionId: string,
     priorOutputs?: Readonly<Record<string, string>>,
-    lineage?: {
-      readonly callerSessionId?: string | undefined;
-      readonly parentRunId?: string | undefined;
-      readonly ancestorRunIds?: readonly string[] | undefined;
-      readonly inputs?: Readonly<Record<string, string>> | undefined;
-    },
   ): void => {
-    const lineageRunIds: string[] = [];
-    const seenRunIds = new Set<string>();
-    const addRunId = (raw: string | undefined): void => {
-      const trimmed = raw?.trim();
-      if (!trimmed || seenRunIds.has(trimmed)) return;
-      seenRunIds.add(trimmed);
-      lineageRunIds.push(trimmed);
-    };
-    for (const anc of lineage?.ancestorRunIds ?? []) {
-      addRunId(anc);
-    }
-    addRunId(lineage?.parentRunId);
-    addRunId(runId);
-
+    const runId = lineage?.runId;
+    const { runIds: lineageRunIds, stepSessionIds, hasReadOutside } = workflowSources(sink, runId, lineage);
     const callerSid = lineage?.callerSessionId?.trim();
     let inheritedExposure = false;
+    if (lineage?.startedFrom) holdToStartedFrom(daemon, sessionId, StartedFromSchema.parse(lineage.startedFrom));
 
     const inheritFromSession = (prevSid: string): void => {
       if (!prevSid || prevSid === sessionId) return;
@@ -2771,31 +2733,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       return;
     }
 
-    const seenPriorSessions = new Set<string>();
-    let anyPersistedExposed = false;
-    if (!live.daemonStopped && !sink.isClosed()) {
-      for (const rid of lineageRunIds) {
-        try {
-          const rows = sink.db.query<{ session_id: string }, [string]>(
-            'SELECT session_id FROM daemon_workflow_run_sessions WHERE run_id = ? ORDER BY created_at ASC',
-          ).all(rid);
-          for (const r of rows) {
-            seenPriorSessions.add(r.session_id);
-          }
-          const persistedTaint = sink.db.query<{ exposed: number }, [string]>(
-            'SELECT exposed FROM daemon_workflow_run_taint WHERE run_id = ?',
-          ).get(rid) ?? null;
-          if (persistedTaint?.exposed === 1) anyPersistedExposed = true;
-        } catch { /* ignore if sink closed */ }
-      }
-    }
-
-    for (const prevSid of seenPriorSessions) {
+    for (const prevSid of stepSessionIds) {
       inheritFromSession(prevSid);
     }
 
     const effectiveRunLabel = runId?.trim() || lineageRunIds[lineageRunIds.length - 1] || 'root';
-    if (anyPersistedExposed) {
+    if (hasReadOutside) {
       if (!exposure.isExposed(sessionId)) {
         exposure.record(sessionId, 'mcp', `workflow:${effectiveRunLabel}:inherited`);
       }
@@ -2823,9 +2766,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         ).run(runId.trim(), sessionId, Date.now());
       } catch { /* ignore if sink closed */ }
     }
-    if (runId?.trim()) {
-      persistWorkflowRunTaint(runId.trim(), isNowExposed);
-    }
+    if (isNowExposed) noteReadOutside(sink, runId, undefined);
   };
 
   // Real daemon session step runner for `mod-workflows`
@@ -2869,22 +2810,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     stepCallStorage.getStore()?.onSession?.(sess.id);
     // Prevent workflow-generated turns from re-triggering `mod-triggers` in a loop
     markTriggerOrigin(sess.id);
-    const stepLineage = {
-      ...(context?.callerSessionId ? { callerSessionId: context.callerSessionId } : {}),
-      ...(context?.parentRunId ? { parentRunId: context.parentRunId } : {}),
-      ...(context?.ancestorRunIds ? { ancestorRunIds: context.ancestorRunIds } : {}),
-      ...(context?.inputs ? { inputs: context.inputs } : {}),
-    };
-    registerAndInheritWorkflowSession(context?.runId, sess.id, priorOutputs, stepLineage);
-    const stepUnattendedCaller = Boolean(context?.callerSessionId && isAutonomousSession(context.callerSessionId));
-    if (!stepUnattendedCaller) {
-      engine.setSessionInteractiveOwner(sess.id, true);
-    }
+    registerAndInheritWorkflowSession(context, sess.id, priorOutputs);
+    if (isAnsweredStep(context)) engine.setSessionInteractiveOwner(sess.id, true);
     const { stillToCome, lastReply } = interrupted
       ? leftOff(engine, interrupted)
       : { stillToCome: false, lastReply: undefined };
     if (lastReply?.deliveryState === 'sent') {
-      snapshotWorkflowRunExposure(context?.runId, sess.id, stepLineage);
+      snapshotWorkflowRunExposure(context, sess.id);
       return lastReplyText(sink, sess.id);
     }
     const stepClock: PausableTimerClock<unknown> = timerClock ?? {
@@ -2899,7 +2831,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         unsub();
         effectiveCallerSignal?.removeEventListener('abort', onAbort);
         daemonShutdownAbort.signal.removeEventListener('abort', onAbort);
-        snapshotWorkflowRunExposure(context?.runId, sess.id, stepLineage);
+        snapshotWorkflowRunExposure(context, sess.id);
       };
       const safeCancelTurn = (): void => {
         if (!live.daemonStopped && !sink.isClosed()) {
@@ -3017,17 +2949,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     context.onSession?.(sess.id);
     stepCallStorage.getStore()?.onSession?.(sess.id);
     markTriggerOrigin(sess.id);
-    const toolLineage = {
-      ...(context.callerSessionId ? { callerSessionId: context.callerSessionId } : {}),
-      ...(context.parentRunId ? { parentRunId: context.parentRunId } : {}),
-      ...(context.ancestorRunIds ? { ancestorRunIds: context.ancestorRunIds } : {}),
-      ...(context.inputs ? { inputs: context.inputs } : {}),
-    };
-    registerAndInheritWorkflowSession(context.runId, sess.id, context.priorOutputs, toolLineage);
-    const toolUnattendedCaller = Boolean(context.callerSessionId && isAutonomousSession(context.callerSessionId));
-    if (!toolUnattendedCaller) {
-      engine.setSessionInteractiveOwner(sess.id, true);
-    }
+    registerAndInheritWorkflowSession(context, sess.id, context.priorOutputs);
+    if (isAnsweredStep(context)) engine.setSessionInteractiveOwner(sess.id, true);
     const desc = tool.describeActivity(parsed, { sessionId: sess.id, workspaceRoot: project.path });
     const parsedInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
@@ -3088,7 +3011,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     });
     if (!gate.allowed) {
       settleCall(combinedSignal.aborted ? 'cancelled' : 'error', { error: gate.reason ?? 'denied' });
-      snapshotWorkflowRunExposure(context.runId, sess.id, toolLineage);
+      snapshotWorkflowRunExposure(context, sess.id);
       throw new Error(`Workflow tool "${tool.name}" blocked by policy: ${gate.reason ?? 'denied'}`);
     }
     const wfToolStartedAt = Date.now();
@@ -3111,7 +3034,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         ...(gate.isolateNetwork === true ? { isolateNetwork: true } : gate.allowNetworkOnce ? { isolateNetwork: false } : {}),
       });
     } catch (execErr) {
-      snapshotWorkflowRunExposure(context.runId, sess.id, toolLineage);
+      snapshotWorkflowRunExposure(context, sess.id);
       const wfToolEndMs = Date.now();
       const errMsg = execErr instanceof Error ? execErr.message : String(execErr);
       settleCall(combinedSignal.aborted ? 'cancelled' : 'error', { error: errMsg });
@@ -3170,7 +3093,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ...(result.error ? { error: result.error } : {}),
       output: { ...(result.shown ?? { kind: 'text', text: result.output }), files: toolAttachments(callId, result.files) },
     });
-    snapshotWorkflowRunExposure(context.runId, sess.id, toolLineage);
+    snapshotWorkflowRunExposure(context, sess.id);
     const postSummary = result.summary ?? desc.detail ?? desc.label;
     await live.hooksEngine?.dispatchAsync('post-tool', tool.name, {
       cwd: project.path,

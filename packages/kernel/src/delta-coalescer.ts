@@ -146,7 +146,7 @@ export class StreamingDeltaCoalescer {
       if (first === key) callbacks.onDurableFlushDue();
     }
 
-    const offset = this.deltaOffsets.get(key) ?? 0;
+    const offset = event.offset ?? this.deltaOffsets.get(key) ?? 0;
     if (this.deltaOffsets.size >= MAX_TRACKED_DELTA_STREAMS && !this.deltaOffsets.has(key)) {
       for (const oldKey of this.deltaOffsets.keys()) {
         if (!this.pendingDurable.has(oldKey) && !this.pendingLive.has(oldKey)) {

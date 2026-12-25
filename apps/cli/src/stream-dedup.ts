@@ -39,6 +39,12 @@ export class StreamingDeltaDeduplicator {
       this.lastDurableSeq.delete(thinkKey);
       return envelope;
     }
+    if (ev.type === 'message.upserted') {
+      // What follows of a reply that came with text goes on after that text. One without a turn of its own is its own stream.
+      const { id, turnId = id, deliveryState, content } = ev.message;
+      if (deliveryState === 'streaming') this.delivered.set(`turn.delta:${turnId}:${id}`, content.length);
+      return envelope;
+    }
     if (ev.type !== 'turn.delta' && ev.type !== 'turn.thinking_delta') {
       return envelope;
     }

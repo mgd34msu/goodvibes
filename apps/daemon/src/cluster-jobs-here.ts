@@ -26,7 +26,7 @@ import { stepCallStorage } from './auth-principals.ts';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
 import { CiRepairSchema, type CiRepair } from './cluster-ci-failures.ts';
 import { BETWEEN_REPLIES, type ClusterLink } from './cluster-jobs-elsewhere.ts';
-import { holdToStartedFrom, StartedFromSchema } from './cluster-started-from.ts';
+import { holdToStartedFrom, keepReadTexts, StartedFromSchema, type ReadTexts } from './cluster-started-from.ts';
 import { goesOnAfterRestart } from './cut-off-work.ts';
 import type { ClusterRuntimePort } from './opt-in-ports.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
@@ -47,6 +47,8 @@ interface JobHere {
   agentSessionId?: string | undefined;
   /** The session a restart interrupted a workflow step in. */
   continueIn?: string | undefined;
+  /** The texts it goes on from, while it has no session yet. */
+  readTexts?: ReadTexts | undefined;
   /** What the agent has written, by message. */
   readonly written: Map<string, string>;
   sentText: string;
@@ -65,6 +67,12 @@ interface JobHere {
   isCutOff: boolean;
   /** What the other machine wanted meanwhile. */
   readonly waitingControls: JobControlFrame[];
+  /** How many messages of the other machine have come for the agent; not known after a restart. */
+  steers: number | undefined;
+  /** How many of them are still on their way to it. */
+  openSteers: number;
+  /** The other machine shows a reply while it is written; one with an earlier version stores all of it for each portion. */
+  readonly takesPortions: boolean;
   isOver: boolean;
   /** The CI failure the job repairs. */
   readonly ci: CiRepair | undefined;
@@ -141,6 +149,7 @@ export class JobsHere {
   private takeUp(frame: JobClaimFrame, sessionId: string | undefined): void {
     const job = this.add(frame);
     job.isCutOff = true;
+    job.steers = undefined;
     // The other machine gets all of it again.
     job.isBehind = true;
     this.leases.keepOwnLease(frame.jobId, frame.workerNodeId);
@@ -217,6 +226,9 @@ export class JobsHere {
       isBehind: false,
       isCutOff: false,
       waitingControls: [],
+      steers: 0,
+      openSteers: 0,
+      takesPortions: paramsOf(frame)['takesPortions'] === true,
       isOver: false,
       ci: CiRepairSchema.safeParse(paramsOf(frame)['ci']).data,
     };
@@ -237,20 +249,34 @@ export class JobsHere {
     if (frame.action === 'kill' || frame.action === 'interrupt') {
       this.stopWork(job, frame.action);
       if (!this.isReplying(job) && (job.agentSessionId || job.isCutOff)) this.finishStopped(job, 'Stopped');
-    } else if (job.isCutOff) {
-      // The agent goes on first.
+    } else if (job.isCutOff || (!job.agentSessionId && !isStep(job.frame))) {
+      // The agent begins, or goes on, first.
       job.waitingControls.push(frame);
     } else if (job.agentSessionId) {
       if (frame.action === 'pause') this.pause(job, job.agentSessionId);
       else if (frame.action === 'resume') this.resume(job, job.agentSessionId);
-      else if (frame.steerMessage) {
-        try {
-          this.daemon.engine.sendMessage(job.agentSessionId, frame.steerMessage, { explicitOwnerTurn: false });
-        } catch {
-          // The session was closed here.
-        }
-      }
+      else if (frame.steerMessage) void this.steer(job, job.agentSessionId, frame.steerMessage);
     }
+  }
+
+  /** A message from the other machine reaches the agent as one from the fleet here does. */
+  private async steer(job: JobHere, sessionId: string, message: string): Promise<void> {
+    if (job.steers !== undefined) job.steers += 1;
+    job.openSteers += 1;
+    let refusal: string | undefined;
+    try {
+      await this.daemon.fleet.steerNodeAsync(`session:${sessionId}`, message);
+    } catch (err) {
+      refusal = err instanceof Error ? err.message : String(err);
+    }
+    job.openSteers -= 1;
+    if (job.isOver || this.isClosing()) return;
+    if (refusal !== undefined && !job.isStopped) this.sendDelta(job, 'status', '', { notTaken: refusal });
+    // The reply it was meant for ended meanwhile.
+    if (job.isPaused || this.isReplying(job)) return;
+    const session = this.daemon.sink.getSession(sessionId);
+    const lastReply = session && leftOff(this.daemon.engine, session).lastReply;
+    if (lastReply?.deliveryState === 'sent') this.replied(job, sessionId, lastReply.id, lastReply.content);
   }
 
   /** A Stop for a job that does not run here, or no more, is answered, so that nobody waits for it. */
@@ -331,10 +357,13 @@ export class JobsHere {
     return Boolean(job.agentSessionId && this.daemon.sink.getSession(job.agentSessionId)?.activeTurnId);
   }
 
-  /** The session here of the agent that stands in this session of the machine that sent it. */
-  sessionOf(ownerNodeId: string, ownerSessionId: string): string | undefined {
-    return [...this.jobs.values()]
-      .find(({ frame }) => frame.ownerNodeId === ownerNodeId && frame.sessionId === ownerSessionId)?.agentSessionId;
+  /** The texts a job goes on from. `id` is the session an agent stands in on the machine that sent it, or the job of a step. */
+  takeReadTexts(ownerNodeId: string, id: string, texts: ReadTexts): void {
+    const job = [...this.jobs.values()].find(({ frame }) => frame.ownerNodeId === ownerNodeId && (frame.sessionId === id || frame.jobId === id));
+    if (!job) return;
+    const [sessionId] = job.sessionIds;
+    if (sessionId === undefined) job.readTexts = texts;
+    else keepReadTexts(this.daemon, sessionId, texts);
   }
 
   private async beginAgent(job: JobHere): Promise<void> {
@@ -360,14 +389,18 @@ export class JobsHere {
     if (ci) daemon.live.ciWatchService?.knownFailures.noteTakenBy(ci.runs, frame.ownerNodeId);
     const from = StartedFromSchema.optional().parse(params['startedFrom']);
     const project = projectOfJob(daemon, params);
-    let tellWarnings: ((sessionId: string) => void) | undefined;
-    if (isSchedule) {
-      tellWarnings = await daemon.runPreSessionHooks({ projectId: project.id, title, cwd: project.path, source: ci ? 'ci-watch' : 'schedule' });
-      if (job.isOver || this.isClosing()) return;
-      if (job.isStopped) {
-        this.finishStopped(job, 'Stopped');
-        return;
-      }
+    const tellWarnings = await daemon.runPreSessionHooks({
+      projectId: project.id,
+      title,
+      cwd: project.path,
+      ...(isSchedule
+        ? { source: ci ? 'ci-watch' : 'schedule' }
+        : { driverId, ...(model ? { model } : {}), source: 'delegate' }),
+    });
+    if (job.isOver || this.isClosing()) return;
+    if (job.isStopped) {
+      this.finishStopped(job, 'Stopped');
+      return;
     }
     const session = daemon.engine.createSession({
       projectId: project.id,
@@ -375,8 +408,14 @@ export class JobsHere {
       driverId,
       ...(model ? { model } : {}),
     });
-    tellWarnings?.(session.id);
+    tellWarnings(session.id);
     if (isSchedule) daemon.markTriggerOrigin(session.id);
+    const depth = params['depth'];
+    if (typeof depth === 'number') {
+      // How deep it is counts for the agents it starts. It takes a place among those of the machine that sent it.
+      daemon.markDelegatedChild(session.id, depth);
+      daemon.releaseDelegatedChild(session.id);
+    }
     if (ci) {
       daemon.exposure.record(session.id, 'ci', ci.repo);
       daemon.policy.taintLedger.recordRead(session.id, 'ci', ci.repo, ci.summary);
@@ -389,6 +428,7 @@ export class JobsHere {
       ...(autonomyCeiling ? { autonomyLevel: autonomyCeiling } : {}),
     });
     daemon.engine.sendMessage(session.id, prompt, { explicitOwnerTurn: false });
+    for (const control of job.waitingControls.splice(0)) this.control(control);
   }
 
   /** Follow what the agent does in this session, until its job is over. */
@@ -419,6 +459,11 @@ export class JobsHere {
           if (event.message.sessionId !== sessionId || event.message.role !== 'assistant') return;
           job.written.set(event.message.id, event.message.content);
           this.sendText(job);
+          return;
+        case 'turn.delta':
+          if (event.sessionId !== sessionId) return;
+          job.written.set(event.assistantMessageId, (job.written.get(event.assistantMessageId) ?? '') + event.delta);
+          if (job.takesPortions) this.sendText(job);
           return;
         case 'turn.started':
           if (event.sessionId !== sessionId) return;
@@ -461,6 +506,7 @@ export class JobsHere {
     const { runId, stepId, stepName, kind, prompt, toolName, timeoutMs } = params;
     const toolInput = record(params['toolInput']);
     const priorOutputs = record(params['priorOutputs']);
+    const from = record(params['startedFrom']);
     const invoked = await stepCallStorage.run(
       { onSession: (sessionId) => this.follow(job, sessionId), signal: job.abort.signal },
       () => daemon.registry.invoke('workflows.executeStep', {
@@ -476,6 +522,7 @@ export class JobsHere {
         ...(typeof timeoutMs === 'number' && Number.isInteger(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {}),
         fencingEpoch: frame.fencingEpoch,
         ...(job.continueIn ? { continueIn: job.continueIn } : {}),
+        ...(from ? { startedFrom: from } : {}),
       }),
     );
     if (invoked.ok) this.finish(job, true, invoked.result);
@@ -489,6 +536,8 @@ export class JobsHere {
     if (this.isForAnother(job.frame)) this.leases.setWorkerSession(job.frame.jobId, sessionId);
     job.sessionIds.add(sessionId);
     if (job.sessionIds.size > 1) return;
+    if (job.readTexts) keepReadTexts(this.daemon, sessionId, job.readTexts);
+    job.readTexts = undefined;
     job.detach.push(sink.subscribe(({ event }) => {
       const asked = event.type === 'approval.requested' ? event.approval
         : event.type === 'secret_prompt.requested' ? event.prompt : undefined;
@@ -558,8 +607,8 @@ export class JobsHere {
 
   private replied(job: JobHere, sessionId: string, messageId: string, content: string): void {
     job.written.set(messageId, content);
-    // A message that waits in the queue is answered as part of the job.
-    if (this.daemon.sink.listQueued(sessionId).length > 0) {
+    // A message that waits in the queue, or is on its way to the agent, is answered as part of the job.
+    if (job.openSteers > 0 || this.daemon.sink.listQueued(sessionId).length > 0) {
       job.hasSeveralTurns = true;
       return;
     }
@@ -568,14 +617,16 @@ export class JobsHere {
       ...(job.hasSeveralTurns ? replyStarts(job) : {}),
       ...restartsOf(job),
       exposed: this.daemon.exposure.isExposed(sessionId),
+      ...(job.steers !== undefined ? { steers: job.steers } : {}),
     });
   }
 
-  /** How far an agent got that did not finish; the other machine may have been away while it wrote. */
+  /** How far work got that did not finish; the other machine may have been away while an agent wrote. */
   private gotSoFar(job: JobHere): Record<string, unknown> {
     const output = writtenText(job);
-    if (!job.agentSessionId || !output) return {};
-    return { output, ...replyStarts(job), ...restartsOf(job), exposed: this.daemon.exposure.isExposed(job.agentSessionId) };
+    const exposed = [...job.sessionIds].some((id) => this.daemon.exposure.isExposed(id));
+    if (!output && !exposed) return {};
+    return { output, ...replyStarts(job), ...restartsOf(job), exposed };
   }
 
   private cutOff(job: JobHere, sessionId: string): void {
@@ -614,26 +665,29 @@ export class JobsHere {
     if (fromPlace === undefined && from === 0) {
       while (from < job.sentText.length && text[from] === job.sentText[from]) from += 1;
     }
+    if (this.sendDelta(job, 'text', text.slice(from), { from, ...replyStarts(job), ...restartsOf(job) })) {
+      job.sentText = text;
+      job.sentReplies = job.written.size;
+    } else {
+      job.isBehind = true;
+    }
+  }
+
+  private sendDelta(job: JobHere, deltaKind: 'text' | 'status', content: string, metadata: Readonly<Record<string, unknown>>): boolean {
     job.sentDeltas += 1;
     const { frame } = job;
-    const isSent = this.send(frame.ownerNodeId, {
+    return this.send(frame.ownerNodeId, {
       kind: 'job.delta',
       jobId: frame.jobId,
       sessionId: frame.sessionId,
       workerNodeId: frame.workerNodeId,
       fencingEpoch: frame.fencingEpoch,
       seq: job.sentDeltas,
-      deltaKind: 'text',
-      content: text.slice(from),
-      metadata: { from, ...replyStarts(job), ...restartsOf(job) },
+      deltaKind,
+      content,
+      metadata,
       sentAt: this.daemon.clockNow(),
     });
-    if (isSent) {
-      job.sentText = text;
-      job.sentReplies = job.written.size;
-    } else {
-      job.isBehind = true;
-    }
   }
 
   private finish(job: JobHere, ok: true, result: unknown): void;

@@ -13,8 +13,10 @@ import type {
   JobLeaseRecord,
   JobResultFrame,
 } from '@goodvibes/mod-cluster';
-import type { WorkflowEngine } from '@goodvibes/mod-workflows';
+import type { WorkflowEngine, WorkflowStepRunContext } from '@goodvibes/mod-workflows';
+import { z } from 'zod';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
+import { noteReadOutside } from './workflow-sources.ts';
 
 /** So long the other machines have to be heard of again after this one was off, asleep or frozen. */
 const AFTER_AWAY_MS = 60_000;
@@ -52,10 +54,14 @@ export interface AgentElsewhere {
   text: string;
   /** Where in it the text of that message begins; what is before it is in earlier messages. */
   startsAt: number;
+  /** How much of the text its messages here hold, while the last one is still being written. */
+  writtenTo?: number | undefined;
   /** How many replies the agent has begun, as far as is known here. */
   replies: number;
   /** The user has written to the agent, so its next reply gets a message of its own below that. */
   isWrittenTo: boolean;
+  /** How many messages the user has sent it since GoodVibes runs here. */
+  steers?: number | undefined;
   /** Set while the agent waits for an answer on its machine. */
   isWaiting: boolean;
   isPaused: boolean;
@@ -73,7 +79,7 @@ export interface AgentElsewhere {
 /** A workflow step here that waits for what another machine makes of it. */
 interface StepElsewhere {
   readonly lease: JobLeaseRecord;
-  readonly onWaiting: ((waitsOn: string | undefined) => void) | undefined;
+  readonly context: WorkflowStepRunContext;
   readonly resolve: (text: string) => void;
   readonly reject: (reason: Error) => void;
   /** When its machine last said that it works on the step, or was still away. */
@@ -136,8 +142,8 @@ export class JobsElsewhere {
       return;
     }
     for (const agent of [...this.agents.values()]) this.letGo(agent);
-    for (const { lease, onWaiting } of this.steps.values()) {
-      onWaiting?.(`The link to the other machines is off. ${this.labelOf(lease.workerNodeId)} goes on with this step.`);
+    for (const { lease, context } of this.steps.values()) {
+      context.onWaiting?.(`The link to the other machines is off. ${this.labelOf(lease.workerNodeId)} goes on with this step.`);
     }
   }
 
@@ -164,7 +170,7 @@ export class JobsElsewhere {
   restore(): void {
     const { daemon, leases } = this;
     leases.extendLeases(AFTER_AWAY_MS);
-    for (const { onWaiting } of this.steps.values()) onWaiting?.(undefined);
+    for (const { context } of this.steps.values()) context.onWaiting?.(undefined);
     for (const lease of [...leases.listLeases({ status: 'active', limit: 500 }), ...leases.listLeases({ status: 'paused', limit: 500 })]) {
       if (lease.ownerNodeId !== this.me || lease.sessionId.startsWith('workflow:') || this.agents.has(lease.jobId)) continue;
       const session = daemon.sink.getSession(lease.sessionId);
@@ -220,7 +226,7 @@ export class JobsElsewhere {
     };
     this.begin(agent, node?.label ?? session.title, node?.parentId);
     if (written && written.content !== agent.text.slice(agent.startsAt)) this.write(agent, agent.text, 'streaming');
-    if (!isBeside) daemon.markDelegatedChild(session.id, 1);
+    if (!isBeside) daemon.markDelegatedChild(session.id, daemon.delegationDepth.get(session.id) ?? 1);
     return agent;
   }
 
@@ -296,6 +302,7 @@ export class JobsElsewhere {
         reason: 'fleet.steer',
         meshSender: this.svc.group,
       });
+      agent.steers = (agent.steers ?? 0) + 1;
       if (text) this.showWritten(agent, text);
     } else {
       await this.ask(agent, verb);
@@ -319,11 +326,11 @@ export class JobsElsewhere {
   async awaitStep(
     lease: JobLeaseRecord,
     signal: AbortSignal | undefined,
-    onWaiting: ((waitsOn: string | undefined) => void) | undefined,
+    context: WorkflowStepRunContext,
     mayStop: () => boolean,
   ): Promise<string> {
     const { promise, resolve, reject } = Promise.withResolvers<string>();
-    this.steps.set(lease.jobId, { lease, onWaiting, resolve, reject, heardAt: this.daemon.clockNow() });
+    this.steps.set(lease.jobId, { lease, context, resolve, reject, heardAt: this.daemon.clockNow() });
     const onAbort = (): void => {
       if (!this.takeStep(lease)) return;
       reject(new Error('Workflow cancelled'));
@@ -343,14 +350,23 @@ export class JobsElsewhere {
     const step = this.steps.get(job.jobId);
     if (step?.lease.fencingEpoch !== job.fencingEpoch) return undefined;
     this.steps.delete(job.jobId);
-    step.onWaiting?.(undefined);
+    step.context.onWaiting?.(undefined);
     return step;
   }
 
   private applyStepResult(frame: JobResultFrame): void {
     const step = this.takeStep(frame);
-    if (frame.ok) step?.resolve(stepText(frame.result));
-    else step?.reject(new Error(frame.error ?? 'The step failed there.'));
+    if (!step) return;
+    const text = this.stepText(frame.result, step.context);
+    if (frame.ok) step.resolve(text);
+    else step.reject(new Error(frame.error ?? 'The step failed there.'));
+  }
+
+  /** What a step has written. The steps after it go on from what it has read there. */
+  stepText(result: unknown, context: WorkflowStepRunContext): string {
+    const { output, exposed } = StepResultSchema.parse(result);
+    if (exposed) noteReadOutside(this.daemon.sink, context.runId, context);
+    return output;
   }
 
   /** The step may be done there in part or in full; its machine is to leave it when it can be reached again. */
@@ -440,7 +456,7 @@ export class JobsElsewhere {
     const { jobId, workerNodeId } = step.lease;
     if (!this.svc.isPeerReachableOnMesh(workerNodeId) && !this.svc.group.isMemberRevoked(workerNodeId)) {
       step.heardAt = now;
-      step.onWaiting?.(`${this.labelOf(workerNodeId)} can't be reached. This step goes on there when it is back.`);
+      step.context.onWaiting?.(`${this.labelOf(workerNodeId)} can't be reached. This step goes on there when it is back.`);
     }
     if (now - step.heardAt < AFTER_AWAY_MS) this.leases.extendLeases(2 * SWEEP_MS, jobId);
   }
@@ -580,7 +596,7 @@ export class JobsElsewhere {
     const step = this.steps.get(beat.jobId);
     if (step) {
       step.heardAt = this.daemon.clockNow();
-      step.onWaiting?.(beat.waitingForUser ? this.waitNotice(beat.workerNodeId) : undefined);
+      step.context.onWaiting?.(beat.waitingForUser ? this.waitNotice(beat.workerNodeId) : undefined);
     }
     const agent = this.current(beat);
     if (!agent) return;
@@ -600,18 +616,31 @@ export class JobsElsewhere {
     const agent = this.current(frame);
     if (!agent) return;
     const { daemon } = this;
+    const refusal = frame.metadata?.['notTaken'];
+    if (typeof refusal === 'string') {
+      daemon.engine.addNote({
+        sessionId: agent.sessionId,
+        id: `rrefused_${agent.jobId}_${frame.seq}`,
+        text: `The agent on ${this.labelOf(agent.nodeId)} did not get your message: ${refusal}`,
+        tone: 'error',
+      });
+      return;
+    }
     if (frame.deltaKind === 'text') {
       const from = frame.metadata?.['from'];
-      agent.text = (typeof from === 'number' ? agent.text.slice(0, from) : agent.text) + frame.content;
+      const before = agent.text;
+      agent.text = (typeof from === 'number' ? before.slice(0, from) : before) + frame.content;
       this.goOnBelow(agent, frame.metadata?.['starts']);
       this.noteRestart(agent, frame.metadata?.['restarts']);
-      this.write(agent, agent.text, 'streaming');
-      // Only says that the agent begins another reply.
-      if (!frame.content) return;
+      const isMore = agent.writtenTo === before.length && agent.text.startsWith(before);
+      if (isMore) this.writeMore(agent);
+      else this.write(agent, agent.text, 'streaming');
+      // It only says that the agent begins another reply, or the line goes on.
+      if (!frame.content || (isMore && !frame.content.includes('\n'))) return;
     }
     daemon.fleet.recordActivity(`sub_${agent.sessionId}`, {
       kind: frame.deltaKind === 'status' ? 'phase' : 'output-line',
-      text: frame.content.slice(0, 160),
+      text: (frame.deltaKind === 'text' ? lastWholeLine(agent.text) : frame.content).slice(0, 160),
       at: frame.sentAt,
     });
   }
@@ -638,6 +667,15 @@ export class JobsElsewhere {
     }
     if (!frame.ok && frame.error) text = [text, `[Remote worker error: ${frame.error}]`].filter(Boolean).join('\n\n');
     this.settle(agent, frame.ok ? 'sent' : 'failed', text, `On ${this.labelOf(agent.nodeId)}: ${frame.error ?? 'It failed there.'}`, result?.['isStopped'] === true);
+    const taken = result?.['steers'];
+    if (frame.ok && typeof taken === 'number' && taken < (agent.steers ?? 0)) {
+      daemon.engine.addNote({
+        sessionId: agent.sessionId,
+        id: `rlate_${agent.jobId}`,
+        text: `The agent on ${this.labelOf(agent.nodeId)} had finished before your last message reached it. Send the message again to go on here.`,
+        tone: 'error',
+      });
+    }
   }
 
   private applyExpiry(lease: JobLeaseRecord): void {
@@ -703,6 +741,21 @@ export class JobsElsewhere {
       ? { ...written, content, deliveryState, updatedAt: now }
       : { id: agent.messageId, sessionId: agent.sessionId, role: 'assistant', content, deliveryState, createdAt: now, updatedAt: now };
     sink.commit(written ? [{ event: { type: 'message.upserted', message }, sessionId: agent.sessionId }] : sink.asNewestMessage(message));
+    agent.writtenTo = deliveryState === 'streaming' ? text.length : undefined;
+  }
+
+  /** Adds to the message what the agent has written since. */
+  private writeMore(agent: AgentElsewhere): void {
+    const at = agent.writtenTo ?? agent.startsAt;
+    agent.writtenTo = agent.text.length;
+    this.daemon.sink.emitStreamingDelta({
+      type: 'turn.delta',
+      sessionId: agent.sessionId,
+      turnId: agent.messageId,
+      assistantMessageId: agent.messageId,
+      delta: agent.text.slice(at),
+      offset: at - agent.startsAt,
+    }, agent.sessionId);
   }
 
   /** The agent is over here. Whoever stopped it settles its node in the fleet; `isStopped` is by the user on its machine. */
@@ -744,6 +797,15 @@ export class JobsElsewhere {
   }
 }
 
-export function stepText(result: unknown): string {
-  return typeof result === 'string' ? result : JSON.stringify(result ?? '');
+/** The last line that is written to its end, or what there is of the first. */
+function lastWholeLine(text: string): string {
+  const end = text.lastIndexOf('\n');
+  const whole = (end < 0 ? text : text.slice(0, end)).trimEnd();
+  return whole.slice(whole.lastIndexOf('\n') + 1).trim();
 }
+
+/** A machine with an earlier version of GoodVibes sends the output alone. */
+const StepResultSchema = z.union([
+  z.object({ output: z.string(), exposed: z.boolean() }),
+  z.unknown().transform((result) => ({ output: typeof result === 'string' ? result : JSON.stringify(result ?? ''), exposed: false })),
+]);

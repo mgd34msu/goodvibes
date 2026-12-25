@@ -6,6 +6,7 @@ import { programKey, unrefTimer, type DriverId, type ProgramActivity, type Sessi
 import type { ProgramAccount } from '@goodvibes/driver-core';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { ActiveDriverSessionEntry } from './daemon-context.ts';
+import type { FinishedTurns } from './finished-turns.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { programAsking } from './turn-driver.ts';
 
@@ -33,6 +34,7 @@ export class ProgramActivities {
     private readonly sink: EventSink,
     private readonly sessions: Map<string, ActiveDriverSessionEntry>,
     private readonly idle: IdleDriverSessions,
+    private readonly finished: FinishedTurns,
     private readonly tell: (event: SessionEvent) => void,
   ) {
     sink.subscribe(({ event }) => {
@@ -79,7 +81,10 @@ export class ProgramActivities {
       this.show(sessionId, activity);
     }
     // The next prompt still says what was lost, but nobody goes on with it by itself.
-    if (turnId === undefined) entry.isWorkStopped = true;
+    if (turnId === undefined) {
+      entry.isWorkStopped = true;
+      this.finished.drop(sessionId);
+    }
     const cancelled = this.engine.cancelTurn(sessionId);
     return { cancelled: cancelled || endsWork, ended: this.end(sessionId, entry, stop, isForced) };
   }
@@ -100,15 +105,19 @@ export class ProgramActivities {
   async refresh(sessionId: string): Promise<void> {
     const entry = this.sessions.get(sessionId);
     const known = this.bySession.get(sessionId);
-    if (!known && (!entry || entry.session.driverId === 'native')) return;
+    if (!known && (!entry || entry.session.driverId === 'native')) {
+      this.finished.look(sessionId, undefined);
+      return;
+    }
     const activity = known ?? this.begin(sessionId);
     clearTimeout(activity.askAgain);
     const asked = activity.asked = {};
     const work = entry && await this.idle.workOf(entry);
     if (activity.asked !== asked || this.bySession.get(sessionId) !== activity) return;
     const isCurrent = entry !== undefined && this.sessions.get(sessionId) === entry && !this.sink.isClosed();
-    activity.background = isCurrent && work ? { program: programAsking(entry.session.driverId), work: [...work] } : undefined;
+    activity.background = isCurrent && work ? { program: programAsking(entry.session.driverId), work: [...work.names] } : undefined;
     this.show(sessionId, activity);
+    this.finished.look(sessionId, isCurrent ? work : undefined);
     if (activity.background) {
       activity.askAgain = setTimeout(() => { void this.refresh(sessionId); }, ASK_AGAIN_MS);
       unrefTimer(activity.askAgain);

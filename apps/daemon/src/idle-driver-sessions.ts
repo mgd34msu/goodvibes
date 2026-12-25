@@ -1,5 +1,5 @@
 import { programKey, unrefTimer, type DriverId } from '@goodvibes/contracts';
-import { hasServerRunning, type DriverBackgroundWork, type DriverCommand, type DriverSession } from '@goodvibes/driver-core';
+import { bringsResult, hasServerRunning, type DriverBackgroundWork, type DriverCommand, type DriverSession } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import type { ActiveDriverSessionEntry } from './daemon-context.ts';
 import { DriverConversations, instructionsHash, type ReopenableConversation } from './driver-reopen.ts';
@@ -14,6 +14,15 @@ const LONG_IDLE_MS = 30 * 60_000;
 const LAST_MOMENT_MS = 5_000;
 /** Programs that stay longer while their conversation is open. */
 const STAYS_WHILE_OPEN: ReadonlySet<DriverId> = new Set(['claude-code', 'codex']);
+
+/** What a program goes on with after its reply. */
+export interface ProgramWork {
+  /** As far as the program gives names. */
+  readonly names: readonly string[];
+  /** The program writes a reply once some of it has ended. */
+  readonly bringsReply: boolean;
+  readonly hasMonitor: boolean;
+}
 
 function sessionKey(sessionId: string, driverId: DriverId, acpAgentId: string | undefined): string {
   return JSON.stringify([sessionId, programKey(driverId, acpAgentId)]);
@@ -158,9 +167,16 @@ export class IdleDriverSessions {
   }
 
   /** `unfinishedWork` and a server, which is never done. */
-  async workOf(entry: ActiveDriverSessionEntry): Promise<readonly string[] | undefined> {
-    const work = await this.unfinishedWork(entry);
-    return entry.hasServer ? [...work ?? [], 'a server it started'] : work;
+  async workOf(entry: ActiveDriverSessionEntry): Promise<ProgramWork | undefined> {
+    const unfinished = await this.unfinishedWork(entry);
+    if (!unfinished && !entry.hasServer) return undefined;
+    const listed = unfinished ? entry.session.backgroundWork?.() ?? [] : [];
+    return {
+      names: [...unfinished ?? [], ...(entry.hasServer ? ['a server it started'] : [])],
+      // Not every program says what it is at work on.
+      bringsReply: unfinished !== undefined && (listed.length === 0 || listed.some(bringsResult)),
+      hasMonitor: listed.some(({ kind }) => kind === 'monitor'),
+    };
   }
 
   /**

@@ -35,6 +35,7 @@ import type {
   DaemonLiveServices,
   NarrowSessionCeilingOverrides,
 } from './daemon-context.ts';
+import type { FinishedTurn } from './finished-turns.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ensureChannelSessionBindingsSchema } from './daemon-migrations.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
@@ -47,6 +48,8 @@ export interface DaemonChannelBridge {
     readonly data?: Readonly<Record<string, unknown>> | undefined;
     readonly requiredAnyScopes: readonly ('admin' | 'session:read')[];
   }) => void;
+  /** Tells the devices of the user's that a conversation is done. */
+  readonly announceFinished: (turn: FinishedTurn) => void;
   readonly screenUntrustedContent: (
     origin: string,
     rawText: string,
@@ -1236,21 +1239,6 @@ export function createDaemonChannelBridge(deps: {
             },
             requiredAnyScopes: ['admin'],
           });
-        } else if (ev.type === 'turn.completed') {
-          const exportCtx = buildDefaultExportRedactionContext({
-            profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
-          });
-          const safeContent = redactExportText(ev.content, exportCtx).trim();
-          dispatchScopedPush({
-            title: 'GoodVibes turn completed',
-            body: safeContent.slice(0, 140) || 'Completed',
-            data: {
-              kind: 'completion',
-              sessionId: ev.sessionId,
-              turnId: ev.turnId,
-            },
-            requiredAnyScopes: ['admin', 'session:read'],
-          });
         } else if (ev.type === 'turn.failed') {
           const exportCtx = buildDefaultExportRedactionContext({
             profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
@@ -1271,8 +1259,23 @@ export function createDaemonChannelBridge(deps: {
     });
   };
 
+  const announceFinished: DaemonChannelBridge['announceFinished'] = ({ sessionId, turnId, content }) => {
+    if (!live.remoteAccessService) return;
+    const exportCtx = buildDefaultExportRedactionContext({
+      profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
+    });
+    const safeContent = redactExportText(content, exportCtx).trim();
+    dispatchScopedPush({
+      title: 'GoodVibes turn completed',
+      body: safeContent.slice(0, 140) || 'Completed',
+      data: { kind: 'completion', sessionId, turnId },
+      requiredAnyScopes: ['admin', 'session:read'],
+    });
+  };
+
   return {
     dispatchScopedPush,
+    announceFinished,
     screenUntrustedContent,
     handleCiFailure,
     handleChannelInbound,

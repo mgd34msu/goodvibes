@@ -3,6 +3,8 @@ export interface DriverBackgroundWork {
   readonly id: string;
   readonly kind: 'shell' | 'monitor' | 'subagent' | 'task';
   readonly label: string;
+  /** The program waits for its end, as it does not for every command. */
+  readonly isAwaited?: boolean | undefined;
 }
 
 /** About as much as stands in one row of the wider screens. */
@@ -19,8 +21,8 @@ export function backgroundWorkLabel(name: string | undefined, fallback: string, 
 const WITH_A_RESULT: ReadonlySet<DriverBackgroundWork['kind']> = new Set(['subagent', 'task']);
 
 /** Whether the program goes on once this is done. Commands and watchers run without an end, a server for example. */
-export function bringsResult({ kind }: DriverBackgroundWork): boolean {
-  return WITH_A_RESULT.has(kind);
+export function bringsResult({ kind, isAwaited }: DriverBackgroundWork): boolean {
+  return isAwaited === true || WITH_A_RESULT.has(kind);
 }
 
 /** Tells a program what it had running when the process before this one ended. */

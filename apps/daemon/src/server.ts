@@ -124,6 +124,7 @@ import {
   createDaemonStopper,
   createEmptyCleanupRefs,
 } from './daemon-shutdown.ts';
+import { FinishedTurns } from './finished-turns.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CutOffWork } from './cut-off-work.ts';
 import { IdleDriverSessions } from './idle-driver-sessions.ts';
@@ -588,7 +589,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       (sessionId) => live.hub?.isSessionOpen(sessionId) === true,
       (sessionId) => { void programActivities.refresh(sessionId); },
     );
-    const programActivities = new ProgramActivities(engine, sink, activeDriverSessions, idleDriverSessions, (event) => {
+    const finishedTurns = new FinishedTurns(sink, (turn) => channelBridge.announceFinished(turn));
+    const programActivities = new ProgramActivities(engine, sink, activeDriverSessions, idleDriverSessions, finishedTurns, (event) => {
       cleanupRefs.auth?.broadcastCustomEvent({ ...event });
     });
     const cutOffWork = new CutOffWork(engine, sink, idleDriverSessions.conversations);

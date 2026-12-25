@@ -1848,7 +1848,8 @@ export class AcpAgentDriver implements AgentDriver {
         if (!longWork || closed || disconnected || isReplaced) return [];
         if (Date.now() - helpersReadAt > HELPERS_CURRENT_MS) void readHelpers().catch(() => {});
         return [
-          ...[...leftCommands].map(([id, { call }]) => ({ id, kind: 'shell' as const, label: backgroundWorkLabel(call.label, 'command', '') })),
+          ...[...leftCommands].map(([id, { call, isExpected }]) => (
+            { id, kind: 'shell' as const, label: backgroundWorkLabel(call.label, 'command', ''), isAwaited: isExpected })),
           ...helpersAtWork.map(({ callId, title }) => ({ id: callId, kind: 'subagent' as const, label: backgroundWorkLabel(title, 'helper', '') })),
         ];
       },

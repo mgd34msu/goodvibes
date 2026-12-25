@@ -8,11 +8,13 @@ import {
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
-import { mailApi, outlookAttachments, type AccountRequest } from './api-attachments.ts';
+import { mailApi, outlookAttachments, outlookContent, showsPictures, type AccountRequest, type OutlookPart } from './api-attachments.ts';
 import { fetchGmailMail, gmailFolder, gmailFolderLabels, type GmailMailChange, type GmailRequest } from './gmail.ts';
 import type { EmailFolder } from './headers-and-attachments.ts';
-import { cutText, MAIL_FETCH_MS, MailTextError, MAX_TEXT_BYTES, noteMissing, readLongTextJson, type MissingText } from './mail-text.ts';
-import { sanitizeMimeContentType, sanitizeMimeFilename, stripHtmlToText, type MimeAttachmentSpec } from './mime.ts';
+import type { WrittenText } from './mail-content.ts';
+import { cutText, MAIL_FETCH_MS, MailTextError, MAX_TEXT_BYTES, readLongTextJson, type MissingText } from './mail-text.ts';
+import { sanitizeMimeContentType, sanitizeMimeFilename, type MimeAttachmentSpec } from './mime.ts';
+import type { FoundMail } from './old-mails.ts';
 import { buildContainedUrl, isSafeRemotePathSegment } from './pinned-transport.ts';
 import type { MailAttachments } from './received-attachments.ts';
 
@@ -1206,12 +1208,15 @@ export class EmailAccountRegistry {
     };
   }
 
-  /** The text of one mail. `retry` tells that only a passing fault kept it from being read; the preview stands in. */
+  /**
+   * The text of one mail as Outlook has it. `retry` tells that only a passing fault kept it from being read; the
+   * preview stands in.
+   */
   private async readGraphBody(
     m: GraphInboxMessage,
     token: string,
     signal?: AbortSignal,
-  ): Promise<{ readonly body: string; readonly retry: boolean; readonly showsPictures?: boolean }> {
+  ): Promise<WrittenText & { readonly isHtml: boolean; readonly retry: boolean }> {
     let rawBody = m.body?.content ?? '';
     let contentType = m.body?.contentType?.toLowerCase() ?? '';
     let retry = false;
@@ -1245,13 +1250,20 @@ export class EmailAccountRegistry {
         missing = fault?.missing ?? 'refused';
       }
     }
-    if (!rawBody) return { body: noteMissing(m.bodyPreview ?? '', missing), retry };
-    const cut = cutText(rawBody);
-    return {
-      body: noteMissing(contentType === 'html' ? stripHtmlToText(cut.text) : cut.text, cut.missing),
-      retry: false,
-      showsPictures: contentType === 'html' && /["'(]cid:/i.test(rawBody),
-    };
+    if (!rawBody) return { text: m.bodyPreview ?? '', ...(missing ? { missing } : {}), isHtml: false, retry };
+    return { ...cutText(rawBody), isHtml: contentType === 'html', retry: false };
+  }
+
+  /** A mail in Outlook as it is there now; undefined when it is gone. */
+  async readOutlookMail(accountId: string, outlookId: string, signal: AbortSignal): Promise<FoundMail | undefined> {
+    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth', signal);
+    const files = await outlookAttachments(mailApi('Outlook', this.requestWith(token), signal), outlookId);
+    if (!files) return undefined;
+    const body = await this.readGraphBody({ id: outlookId }, token, signal);
+    if (body.retry) throw new Error('Outlook did not send the mail');
+    const { text, attachments } = await outlookContent(body, files);
+    const isUnread = body.missing !== undefined && body.missing !== 'too-long';
+    return { ...(text && !isUnread ? { text } : {}), isUnread, attachments };
   }
 
   /**
@@ -1283,18 +1295,19 @@ export class EmailAccountRegistry {
       if (!m.id || !isSafeRemotePathSegment(m.id) || taken.has(m.id) || options?.isAlreadyIngested?.(m.id)) return true;
       if (results.length > 0 && Date.now() > deadlineAt) return false;
       const within = combineAbortSignals(MAIL_FETCH_MS, this.disposeSignal, options?.signal);
-      const readAttachments = async (): Promise<MailAttachments> => {
+      const readFiles = async (): Promise<readonly OutlookPart[] | undefined> => {
         try {
-          return (await outlookAttachments(mailApi('Outlook', this.requestWith(token), within), m.id!)) ?? 'not known';
+          return await outlookAttachments(mailApi('Outlook', this.requestWith(token), within), m.id!);
         } catch {
-          return 'not known';
+          return undefined;
         }
       };
-      const listed = m.hasAttachments ? readAttachments() : undefined;
-      const { body, retry, showsPictures } = await this.readGraphBody(m, token, options?.signal);
-      if (isAborted() || (retry && results.length > 0)) return false;
-      const received = await (listed ?? (showsPictures ? readAttachments() : []));
+      const listed = m.hasAttachments ? readFiles() : undefined;
+      const body = await this.readGraphBody(m, token, options?.signal);
+      if (isAborted() || (body.retry && results.length > 0)) return false;
+      const files = await (listed ?? (showsPictures(body) ? readFiles() : []));
       if (isAborted()) return false;
+      const { text, attachments } = await outlookContent(body, files ?? []);
       taken.add(m.id);
       results.push({
         externalId: `msgraph:${accountId}:${m.id}`,
@@ -1303,9 +1316,9 @@ export class EmailAccountRegistry {
         fromAddr: m.from?.emailAddress?.address ?? 'unknown@outlook.com',
         toAddr: m.toRecipients?.[0]?.emailAddress?.address ?? 'me@outlook.com',
         subject: m.subject ?? '(no subject)',
-        body,
+        body: text,
         receivedAt: graphReceivedAt(m) || Date.now(),
-        received,
+        received: files ? attachments : 'not known',
       });
       return true;
     };

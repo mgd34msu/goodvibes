@@ -15,14 +15,13 @@ import {
   decodeMimeBody,
   decodeRfc2047,
   fetchRecentViaImap,
-  listAttachments,
   parseBodyStructure,
   parseImapIdleNotice,
   parseImapSelectMetadata,
   parseImapUidFetchLine,
   parseSpecialUseMailboxes,
+  readMailContent,
   resolveSafeTrashMailbox,
-  selectBodyParts,
   sendViaSmtp,
   stripHtmlToText,
   type EmailSecretStorePort,
@@ -40,20 +39,17 @@ function memorySecrets(): EmailSecretStorePort & { readonly map: Map<string, str
 }
 
 describe('mod-email', () => {
-  test('MIME BODYSTRUCTURE parser, RFC 2047, transfer decoding, and RFC 5322 multipart composition work cleanly', () => {
+  test('MIME BODYSTRUCTURE parser, RFC 2047, transfer decoding, and RFC 5322 multipart composition work cleanly', async () => {
     const bs =
       '((("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "QUOTED-PRINTABLE" 120 4)("TEXT" "HTML" ("CHARSET" "UTF-8") NIL NIL "BASE64" 340 8) "ALTERNATIVE")("APPLICATION" "PDF" ("NAME" "=?UTF-8?B?aW52b2ljZS5wZGY=?=") NIL NIL "BASE64" 4096 NIL ("ATTACHMENT" ("FILENAME" "=?UTF-8?B?aW52b2ljZS5wZGY=?="))) "MIXED")';
-    const parts = parseBodyStructure(bs);
-    expect(parts.length).toBe(3);
-
-    const body = selectBodyParts(parts);
-    expect(body.plain?.section).toBe('1.1');
-    expect(body.html?.section).toBe('1.2');
-
-    const atts = listAttachments(parts);
-    expect(atts.length).toBe(1);
-    expect(atts[0]?.filename).toBe('invoice.pdf');
-    expect(atts[0]?.section).toBe('2');
+    const fetched: string[] = [];
+    const content = await readMailContent(parseBodyStructure(bs)!, async (part) => {
+      fetched.push(part.section);
+      return { text: 'The invoice\r\n' };
+    });
+    expect(fetched).toEqual(['1.1']);
+    expect(content.text).toBe('The invoice');
+    expect(content.files.map(({ part, at }) => [part.section, part.filename, at])).toEqual([['2', 'invoice.pdf', 11]]);
 
     // RFC 2047 decoding (?B? and ?Q?)
     expect(decodeRfc2047('=?UTF-8?B?SGVsbG8gV29ybGQ=?=')).toBe('Hello World');

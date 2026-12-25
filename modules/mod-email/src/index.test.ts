@@ -6,8 +6,8 @@ import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import {
   createEmailModule,
   EmailService,
-  extractGmailBody,
   fetchRecentViaImap,
+  readGmailContent,
   runSingleFlight,
   type GmailMessagePart,
   type SingleFlightEntry,
@@ -274,7 +274,7 @@ describe('mod-email', () => {
     }
   });
 
-  test('runSingleFlight evicts aborted entry immediately, extractGmailBody bounds deep recursion, and email tools enforce caller/known session checks without ephemeral exposure pollution', async () => {
+  test('runSingleFlight evicts aborted entry immediately, readGmailContent bounds deep recursion, and email tools enforce caller/known session checks without ephemeral exposure pollution', async () => {
     // M-10: runSingleFlight evicts aborted entry immediately so a subsequent caller does not inherit the abort error
     const map = new Map<string, SingleFlightEntry<string>>();
     let attempts = 0;
@@ -310,7 +310,7 @@ describe('mod-email', () => {
     for (let i = 0; i < 2_000; i += 1) {
       deep = { mimeType: 'multipart/mixed', parts: [deep] };
     }
-    expect(await extractGmailBody(deep, 'fallback-snippet')).toBe('fallback-snippet');
+    expect((await readGmailContent(deep, async () => undefined)).hasText).toBe(false);
 
     // M-5: email_list and email_read enforce resolveCallerSessionId & isKnownSession and never pollute ExposureTracker
     const db = new Database(':memory:');

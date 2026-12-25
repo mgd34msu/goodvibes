@@ -1,4 +1,5 @@
 /** Mails that were fetched from an IMAP server before, looked at again wherever their account has them now. */
+import { isWrittenInAscii } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import { UNRESOLVED_MAIL_SECRET_REF_RE } from './headers-and-attachments.ts';
 import {
@@ -8,15 +9,18 @@ import {
   parseListedMailboxes,
   quoteImapString,
 } from './imap-protocol.ts';
-import { readSectionPiece, type ImapMailbox } from './imap.ts';
-import { decodeTransferEncoding, parseBodyStructure, selectBodyParts } from './mime.ts';
+import { parseHeaderBlock, readSectionPiece, shownHeaders, type ImapMailbox } from './imap.ts';
+import { isOnlyText, readMailContent } from './mail-content.ts';
+import { MAX_TEXT_BYTES } from './mail-text.ts';
+import { decodeMimeBody, decodeTransferEncoding, parseBodyStructure, type ImapPart } from './mime.ts';
+import type { FoundMail } from './old-mails.ts';
 import {
   connectPinnedMailSocket,
   createLineSocketReader,
   resolveSafeMailDestination,
   type ImapResponseChunk,
 } from './pinned-transport.ts';
-import { attachmentsInImapMail, type AttachmentList, type AttachmentPlace } from './received-attachments.ts';
+import { attachmentsInImapMail, type AttachmentPlace } from './received-attachments.ts';
 
 export interface KnownMail {
   /** The number it had in the inbox, for as long as the server numbers its mails the way `uidValidity` stands for. */
@@ -143,7 +147,11 @@ const PIECE_BYTES = 200 * 1024;
 /** So many pieces are asked for before the first of them is here; a server far away is then not waited for each time. */
 const PIECES_AHEAD = 4;
 
-async function readSection({ send, answerTo }: Connection, uid: number, section: string): Promise<Buffer | undefined> {
+/** The mail server answered that it does not send something. */
+class NotSentError extends Error {}
+
+/** A part of a mail; of one that is longer than `enough` bytes at least so many. */
+async function readSection({ send, answerTo }: Connection, uid: number, section: string, enough = Infinity): Promise<Buffer | undefined> {
   const pieces: Buffer[] = [];
   const asked: Array<{ readonly tag: string; readonly from: number }> = [];
   let next = 0;
@@ -154,7 +162,7 @@ async function readSection({ send, answerTo }: Connection, uid: number, section:
   askForNext();
   for (let piece = asked.shift(); piece; piece = asked.shift()) {
     const { isOk, status, chunks } = await answerTo(piece.tag);
-    if (!isOk) throw new Error(`The mail server did not send the file: ${status.replace(/^\S+\s+/, '')}`);
+    if (!isOk) throw new NotSentError(`The mail server did not send the file: ${status.replace(/^\S+\s+/, '')}`);
     const sent = readSectionPiece(chunks, section);
     if (!sent) return pieces.length === 0 ? undefined : Buffer.concat(pieces);
     // Some servers send all of it, whatever they were asked for
@@ -164,9 +172,9 @@ async function readSection({ send, answerTo }: Connection, uid: number, section:
     if (sent.bytes.length < PIECE_BYTES) return Buffer.concat(pieces);
     // Bun closes an encrypted connection that is written to while it still hands over what came in, so that ends first.
     await new Promise<void>((resolve) => { setImmediate(resolve); });
-    while (asked.length < PIECES_AHEAD) askForNext();
+    while (asked.length < PIECES_AHEAD && next <= enough) askForNext();
   }
-  return undefined;
+  return Buffer.concat(pieces);
 }
 
 /** A file attached to a mail; undefined when it is not in the mail account any more. */
@@ -182,18 +190,49 @@ export async function fetchImapFile(
   return found.get(mail);
 }
 
-/** What the mails have attached. Those that are gone are missing from the answer. */
-export function readImapAttachmentLists<M extends KnownMail>(mailbox: ImapMailbox, mails: readonly M[]): Promise<Map<M, AttachmentList>> {
-  return readKnownMails(mailbox, mails, async ({ send, answerTo }, uid) => {
-    const { chunks } = await answerTo(send(`UID FETCH ${uid} (UID BODYSTRUCTURE)`));
-    const lines = inlineImapListChunks(chunks);
+/** Whether a text was stored wrong for being written in letters that look like others. */
+function hasDisguisedText(part: ImapPart): boolean {
+  return part.parts?.some(hasDisguisedText) ?? (part.charset !== undefined && isWrittenInAscii(part.charset));
+}
+
+/**
+ * Stored mails as the mailbox has them now. Those that are gone are missing from the answer. A text is only fetched
+ * where the stored one can be wrong: a mail that is a single text was always read whole.
+ */
+export function readStoredImapMails<M extends KnownMail & { readonly isTextBroken: boolean }>(
+  mailbox: ImapMailbox,
+  mails: readonly M[],
+): Promise<Map<M, FoundMail>> {
+  return readKnownMails(mailbox, mails, async (connection, uid, { isTextBroken }) => {
+    const { send, answerTo } = connection;
+    const structureTag = send(`UID FETCH ${uid} (UID BODYSTRUCTURE)`);
+    const headerTag = send(`UID FETCH ${uid} (BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT CONTENT-TYPE)]<0.32768>)`);
+    const lines = inlineImapListChunks((await answerTo(structureTag)).chunks);
+    const header = (await answerTo(headerTag)).chunks.find((c) => c.literalBytes && /\bBODY\[HEADER\b/i.test(c.line))?.literalBytes;
     const at = lines.findIndex((line) => /^\*\s+\d+\s+FETCH\b.*\bBODYSTRUCTURE\b/i.test(line));
     const structure = at === -1 ? undefined : parseImapFetchItems(lines.slice(at, -1).join('')).bodyStructure;
     if (structure === undefined) return undefined;
-    const parts = parseBodyStructure(structure);
-    const { plain, html } = selectBodyParts(parts);
-    const [only] = parts;
-    const hasText = Boolean(plain ?? html) || (parts.length === 1 && only!.type === 'text' && only!.subtype !== 'calendar');
-    return { attachments: attachmentsInImapMail(parts), hasText };
+    const shown = header ? shownHeaders(parseHeaderBlock(header, structure)) : {};
+    const mail = parseBodyStructure(structure);
+    if (!mail) return { ...shown, isUnread: false, attachments: [] };
+    if (isOnlyText(mail) && !isTextBroken && !hasDisguisedText(mail)) return { ...shown, isUnread: false, attachments: [] };
+    const content = await readMailContent(mail, async (part) => {
+      try {
+        const raw = await readSection(connection, uid, part === mail ? 'TEXT' : part.section, MAX_TEXT_BYTES);
+        return raw && {
+          text: decodeMimeBody(raw.subarray(0, MAX_TEXT_BYTES), part.encoding, part.charset),
+          ...(raw.length > MAX_TEXT_BYTES ? { missing: 'too-long' as const } : {}),
+        };
+      } catch (err) {
+        if (err instanceof NotSentError) return undefined;
+        throw err;
+      }
+    });
+    return {
+      ...shown,
+      ...(content.isUnread ? {} : { text: content.text }),
+      isUnread: content.isUnread,
+      attachments: attachmentsInImapMail(content),
+    };
   });
 }

@@ -1,5 +1,5 @@
 /** The mail in the terminal: the mails of a folder, and one of them with its files and its text. */
-import { fileSizeText } from '@goodvibes/contracts';
+import { fileSizeText, mailTextWithFiles } from '@goodvibes/contracts';
 import { stripAllAnsi } from '../ansi-sanitize.ts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
@@ -33,6 +33,7 @@ export interface MailFile {
   readonly filename: string;
   readonly contentType: string;
   readonly sizeBytes: number;
+  readonly textAt?: number | undefined;
 }
 
 export interface Mail {
@@ -130,7 +131,7 @@ function openedParts(screen: MailScreen, opened: OpenedMail, { cols, rows }: Dra
   const notices = noticeRows(screen, layout.innerWidth);
   const used = head.length + fileRows + notices.length + (head.length + fileRows > 0 ? 1 : 0);
   const room = Math.max(1, body - used);
-  const text = shownFile?.text ?? (isLoading ? 'Loading…' : mail.body.trim() ? mail.body : 'This mail has no text.');
+  const text = shownFile?.text ?? (isLoading ? 'Loading…' : mail.body.trim() ? mailTextWithFiles(mail.body, files) : 'This mail has no text.');
   const lines = isLoading ? [text] : textRows(shownFile ?? mail, text, layout.innerWidth);
   return { head, files, fileRows, notices, room, lines, maxScroll: Math.max(0, lines.length - room) };
 }

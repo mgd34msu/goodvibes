@@ -1,7 +1,7 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Download, Eye, Paperclip, X } from 'lucide-react';
 import { readMailFile, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { fileSizeText, fileText, pictureType } from '@goodvibes/contracts';
+import { fileSizeText, fileText, mailPieces, pictureType } from '@goodvibes/contracts';
 import { detectDocumentKind } from '../lib/document-parsers.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -15,6 +15,7 @@ export interface MailAttachment {
   readonly filename: string;
   readonly contentType: string;
   readonly sizeBytes: number;
+  readonly textAt?: number | undefined;
 }
 
 type FileBytes = Uint8Array<ArrayBuffer>;
@@ -117,10 +118,38 @@ function OpenedFile({ client, file, onClose }: { readonly client: GoodVibesClien
   );
 }
 
-/** What a mail has attached. The files come from the mail account when they are opened or downloaded. */
-export function MailAttachments({ client, attachments, onNotify }: {
+/** The pictures of an open mail come one after the other: each is a connection to the mail server of its own. */
+let picturesOnTheWay: Promise<unknown> = Promise.resolve();
+
+/** A picture in a mail, fetched once it is scrolled to. Where that fails, its name and its buttons are still there. */
+function PictureInMail({ client, file }: { readonly client: GoodVibesClient; readonly file: MailAttachment }) {
+  const [bytes, setBytes] = useState<FileBytes>();
+  const placeRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    let closed = false;
+    const seen = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      seen.disconnect();
+      picturesOnTheWay = picturesOnTheWay.then(async () => {
+        const read = closed ? undefined : await readMailFile(client, file.id);
+        if (!closed) setBytes(read);
+      }).catch(() => {});
+    });
+    if (placeRef.current) seen.observe(placeRef.current);
+    return () => {
+      closed = true;
+      seen.disconnect();
+    };
+  }, [client, file.id]);
+  const type = bytes && pictureType(bytes);
+  return <div ref={placeRef}>{type && <Picture name={file.filename} type={type} bytes={bytes} />}</div>;
+}
+
+/** The files of a mail. They come from the mail account when they are opened or downloaded, and pictures in an open mail with it. */
+export function MailAttachments({ client, attachments, showPictures = false, onNotify }: {
   readonly client: GoodVibesClient | null;
   readonly attachments?: readonly MailAttachment[] | undefined;
+  readonly showPictures?: boolean;
   readonly onNotify: Notify;
 }) {
   const [opened, setOpened] = useState<MailAttachment>();
@@ -142,29 +171,63 @@ export function MailAttachments({ client, attachments, onNotify }: {
     <>
       <ul aria-label="Attachments" style={{ listStyle: 'none', margin: 0, padding: 0, fontSize: 12, display: 'grid', gap: 4 }}>
         {attachments.map((a) => (
-          <li key={a.id} className="gv-row-between">
-            <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-              <Paperclip size={12} aria-hidden /> {a.filename} <span className="gv-muted">({fileSizeText(a.sizeBytes)})</span>
-            </span>
-            <span className="gv-row" style={{ flexShrink: 0 }}>
-              <button type="button" className="gv-btn" aria-label={`Open ${a.filename}`} title="Open" onClick={() => setOpened(a)}>
-                <Eye size={12} />
-              </button>
-              <button
-                type="button"
-                className="gv-btn"
-                aria-label={`Download ${a.filename}`}
-                title="Download"
-                disabled={downloading.has(a.id)}
-                onClick={() => void fetchAndDownload(a)}
-              >
-                <Download size={12} />
-              </button>
-            </span>
+          <li key={a.id}>
+            {showPictures && /^image\//i.test(a.contentType) && <PictureInMail client={client} file={a} />}
+            <div className="gv-row-between">
+              <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+                <Paperclip size={12} aria-hidden /> {a.filename} <span className="gv-muted">({fileSizeText(a.sizeBytes)})</span>
+              </span>
+              <span className="gv-row" style={{ flexShrink: 0 }}>
+                <button type="button" className="gv-btn" aria-label={`Open ${a.filename}`} title="Open" onClick={() => setOpened(a)}>
+                  <Eye size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="gv-btn"
+                  aria-label={`Download ${a.filename}`}
+                  title="Download"
+                  disabled={downloading.has(a.id)}
+                  onClick={() => void fetchAndDownload(a)}
+                >
+                  <Download size={12} />
+                </button>
+              </span>
+            </div>
           </li>
         ))}
       </ul>
       {opened && <OpenedFile client={client} file={opened} onClose={() => setOpened(undefined)} />}
+    </>
+  );
+}
+
+/** What an open mail says, with its files where they stand. */
+export function MailContent({ client, body, attachments = [], onNotify }: {
+  readonly client: GoodVibesClient | null;
+  readonly body: string;
+  readonly attachments?: readonly MailAttachment[] | undefined;
+  readonly onNotify: Notify;
+}) {
+  const pieces = mailPieces(body, attachments);
+  const last = pieces.length - 1;
+  const show = (files: readonly MailAttachment[]): ReactNode => (
+    <MailAttachments client={client} attachments={files} showPictures onNotify={onNotify} />
+  );
+  return (
+    <>
+      {body.trim() ? (
+        <div className="gv-code" style={{ maxHeight: '60vh', overflowY: 'auto', display: 'grid', gap: 8 }}>
+          {pieces.map(({ text, files }, i) => (
+            <Fragment key={i}>
+              {text && <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', font: 'inherit', margin: 0 }}>{text}</pre>}
+              {i < last && show(files)}
+            </Fragment>
+          ))}
+        </div>
+      ) : (
+        <div className="gv-muted">This mail has no text.</div>
+      )}
+      {show(pieces[last]!.files)}
     </>
   );
 }

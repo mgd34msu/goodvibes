@@ -9,7 +9,7 @@ import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { CardCvvField } from './CardCvvField.tsx';
 import { CardExpiryFields, formatExpiry, isCurrentExpiry, NO_EXPIRY } from './CardExpiryFields.tsx';
 import { HaEntityList, type HaEntity } from './HaEntityList.tsx';
-import { MailAttachments, type MailAttachment } from './MailAttachments.tsx';
+import { MailAttachments, MailContent, type MailAttachment } from './MailAttachments.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 
 type MailFolder = 'inbox' | 'sent' | 'drafts' | 'archive';
@@ -1383,12 +1383,7 @@ export function PersonalView(props: {
                     <div className="gv-muted" style={{ fontSize: 12 }}>
                       From: {selectedEmail.fromAddr}{selectedEmail.toAddr ? ` · To: ${selectedEmail.toAddr}` : ''}
                     </div>
-                    <MailAttachments client={client} attachments={selectedEmail.attachments} onNotify={onNotify} />
-                    {selectedEmail.body.trim() ? (
-                      <pre className="gv-code" style={{ whiteSpace: 'pre-wrap', maxHeight: 240, overflowY: 'auto' }}>{selectedEmail.body}</pre>
-                    ) : (
-                      <div className="gv-muted">This mail has no text.</div>
-                    )}
+                    <MailContent key={selectedEmail.id} client={client} body={selectedEmail.body} attachments={selectedEmail.attachments} onNotify={onNotify} />
                   </div>
                 )}
               </div>

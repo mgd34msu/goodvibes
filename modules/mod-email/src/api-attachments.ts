@@ -2,8 +2,9 @@
 import { unrefTimer } from '@goodvibes/contracts';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import type { GmailMessagePart } from './gmail.ts';
+import { readMailContent, type MailPart, type WrittenText } from './mail-content.ts';
 import { buildContainedUrl } from './pinned-transport.ts';
-import { receivedAttachment, type AttachmentPlace, type ReceivedAttachment } from './received-attachments.ts';
+import { placedAttachments, receivedAttachment, type AttachmentPlace, type ReceivedAttachment } from './received-attachments.ts';
 
 /** Asks a mail service for one URL, with the authorization of the account it is for. */
 export type AccountRequest = (url: string, signal: AbortSignal) => Promise<Response>;
@@ -71,40 +72,6 @@ function partFields(depth = MAX_DEPTH): string {
   return depth === 0 ? PART_FIELDS : `${PART_FIELDS},parts(${partFields(depth - 1)})`;
 }
 
-function headerOf(part: GmailMessagePart, name: string): string {
-  return part.headers?.find((h) => h.name?.toLowerCase() === name)?.value ?? '';
-}
-
-/** The parts of a mail that are files, as `listAttachments` tells them for a mail from an IMAP server. */
-function gmailFiles(payload: GmailMessagePart | undefined): GmailMessagePart[] {
-  const files: GmailMessagePart[] = [];
-  const invites: GmailMessagePart[] = [];
-  const walk = (part: GmailMessagePart, depth: number): void => {
-    const type = (part.mimeType ?? '').toLowerCase();
-    // An attached mail without an id can't be fetched as a whole, only what is in it.
-    const isWrapper = type.startsWith('multipart/') || (type === 'message/rfc822' && !part.body?.attachmentId);
-    const isMarked = Boolean(part.filename) || /^\s*attachment\b/i.test(headerOf(part, 'content-disposition'));
-    if (!isWrapper && (isMarked || (type !== '' && !type.startsWith('text/')))) files.push(part);
-    else if (type === 'text/calendar') invites.push(part);
-    else if (depth < MAX_DEPTH) for (const child of part.parts ?? []) walk(child, depth + 1);
-  };
-  if (payload) walk(payload, 0);
-  const hasInvite = files.some((p) => /\bcalendar\b|\bics\b/i.test(p.mimeType ?? '') || /\.ics$/i.test(p.filename ?? ''));
-  return hasInvite ? files : [...files, ...invites];
-}
-
-export function attachmentsInGmailMail(gmailId: string, payload: GmailMessagePart | undefined): ReceivedAttachment[] {
-  return gmailFiles(payload).map((part) => {
-    const charset = /charset="?([^";\s]+)/i.exec(headerOf(part, 'content-type'))?.[1];
-    return receivedAttachment({
-      filename: part.filename,
-      contentType: `${part.mimeType || 'application/octet-stream'}${charset ? `; charset=${charset}` : ''}`,
-      sizeBytes: part.body?.size ?? 0,
-      place: { in: 'gmail', mail: gmailId, part: part.partId ?? '' },
-    });
-  });
-}
-
 export function gmailMailUrl(gmailId: string, query: string): string {
   return buildContainedUrl(`${GMAIL_MESSAGES}/`, gmailId, query, 'Gmail messageId');
 }
@@ -129,17 +96,6 @@ export async function findGmailMail(
     `${GMAIL_MESSAGES}?maxResults=100&includeSpamTrash=true${mail.label ? `&labelIds=${mail.label}` : ''}&q=before:${before}`,
   )) as { readonly messages?: ReadonlyArray<{ readonly id?: string }> } | undefined;
   return listed?.messages?.map((m) => m.id).find((found) => found !== undefined && mail.isIt(found));
-}
-
-/** What a mail that is stored already has attached; undefined when it is gone. */
-export async function lookUpGmailAttachments(
-  api: MailApi,
-  mail: { readonly receivedAt: number; readonly isIt: (gmailId: string) => boolean },
-): Promise<ReceivedAttachment[] | undefined> {
-  const id = await findGmailMail(api, { until: mail.receivedAt, isIt: mail.isIt });
-  if (id === undefined) return undefined;
-  const payload = await gmailParts(api, id, partFields());
-  return payload && attachmentsInGmailMail(id, payload);
 }
 
 function findPart(part: GmailMessagePart, partId: string): GmailMessagePart | undefined {
@@ -179,28 +135,54 @@ interface OutlookAttachment {
   readonly id?: string;
   readonly name?: string | null;
   readonly contentType?: string | null;
+  readonly contentId?: string | null;
   readonly size?: number;
 }
 
+/** The text of a mail in Outlook, or a file with what is kept about it. */
+export interface OutlookPart extends MailPart {
+  readonly file?: ReceivedAttachment;
+}
+
 /** What a mail has attached; undefined when there is no mail with this id. */
-export async function outlookAttachments(api: MailApi, outlookId: string): Promise<ReceivedAttachment[] | undefined> {
-  const url = buildContainedUrl(`${OUTLOOK_MESSAGES}/`, outlookId, '/attachments?$select=id,name,contentType,size,isInline', 'Outlook messageId');
-  const listed = (await api.json(url)) as { readonly value?: readonly OutlookAttachment[] } | undefined;
-  return listed && (listed.value ?? []).flatMap((a) => {
+export async function outlookAttachments(api: MailApi, outlookId: string): Promise<OutlookPart[] | undefined> {
+  const ask = (more: string): Promise<unknown> => api.json(
+    buildContainedUrl(`${OUTLOOK_MESSAGES}/`, outlookId, `/attachments?$select=id,name,contentType,size,isInline${more}`, 'Outlook messageId'),
+  );
+  // Only files have a contentId. Without it a picture is found in the text by its name.
+  const listed = (await ask(',microsoft.graph.fileAttachment/contentId').catch(() => ask(''))) as
+    { readonly value?: readonly OutlookAttachment[] } | undefined;
+  return listed && (listed.value ?? []).flatMap((a, index) => {
     if (!a.id) return [];
     // A mail attached to a mail comes with its subject as name and no type.
     const isMail = a['@odata.type'] === '#microsoft.graph.itemAttachment';
     const isLink = a['@odata.type'] === '#microsoft.graph.referenceAttachment';
-    return [receivedAttachment({
+    const file = receivedAttachment({
       filename: isMail ? `${a.name || 'mail'}.eml` : a.name ?? undefined,
       contentType: a.contentType || (isMail ? 'message/rfc822' : 'application/octet-stream'),
       sizeBytes: a.size ?? 0,
-      place: { in: 'outlook', mail: outlookId, attachment: a.id, ...(isLink ? { isLink } : {}) },
-    })];
+      place: { in: 'outlook', mail: outlookId, attachment: a.id, index, ...(isLink ? { isLink } : {}) },
+    });
+    return [{ type: file.contentType, filename: file.filename, ...(a.contentId ? { contentId: a.contentId } : {}), file }];
   });
 }
 
-/** The id Outlook has a mail under now: it gets another one when it is moved to another folder. */
+/** Whether there are pictures in the text. Outlook does not count them when it says whether a mail has attachments. */
+export function showsPictures(body: { readonly text: string; readonly isHtml: boolean }): boolean {
+  return body.isHtml && /["'(=]cid:/i.test(body.text);
+}
+
+/** A mail in Outlook, which gives all its texts as one, with its files where that one shows them. */
+export async function outlookContent(
+  body: WrittenText & { readonly isHtml: boolean },
+  files: readonly OutlookPart[],
+): Promise<{ readonly text: string; readonly attachments: readonly ReceivedAttachment[] }> {
+  const mail: OutlookPart = { type: 'multipart/mixed', parts: [{ type: body.isHtml ? 'text/html' : 'text/plain' }, ...files] };
+  const content = await readMailContent(mail, async () => body);
+  return { text: content.text, attachments: placedAttachments(content, (part) => part.file!) };
+}
+
+/** The mail Outlook has with this Message-ID: it gets another id when it is moved to another folder. */
 export async function findOutlookMail(api: MailApi, messageId: string): Promise<string | undefined> {
   const filter = `internetMessageId eq '${messageId.replaceAll("'", "''")}'`;
   const listed = (await api.json(`${OUTLOOK_MESSAGES}?$filter=${encodeURIComponent(filter)}&$select=id&$top=1`)) as
@@ -213,8 +195,6 @@ export async function fetchOutlookFile(
   file: {
     readonly place: Extract<AttachmentPlace, { in: 'outlook' }>;
     readonly filename: string;
-    /** Which of the attachments of its mail it is. */
-    readonly index: number;
     readonly messageId: string | null;
   },
 ): Promise<Buffer | undefined> {
@@ -226,8 +206,9 @@ export async function fetchOutlookFile(
   if (found || !file.messageId) return found;
   const mail = await findOutlookMail(api, file.messageId);
   if (mail === undefined || mail === file.place.mail) return undefined;
-  const listed = (await outlookAttachments(api, mail)) ?? [];
-  const isSame = (a: ReceivedAttachment | undefined): boolean => a?.filename === file.filename;
-  const same = isSame(listed[file.index]) ? listed[file.index] : listed.find(isSame);
-  return same?.place.in === 'outlook' ? load(mail, same.place.attachment) : undefined;
+  const alike = ((await outlookAttachments(api, mail)) ?? []).flatMap(({ file: f }) => (
+    f?.filename === file.filename && f.place.in === 'outlook' ? [f.place] : []
+  ));
+  const same = alike.find((place) => place.index === file.place.index) ?? alike[0];
+  return same && load(mail, same.attachment);
 }

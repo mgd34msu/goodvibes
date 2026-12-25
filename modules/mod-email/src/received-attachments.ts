@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { listAttachments, sanitizeMimeContentType, sanitizeMimeFilename, type MimePartDescriptor } from './mime.ts';
+import type { MailContent } from './mail-content.ts';
+import { sanitizeMimeContentType, sanitizeMimeFilename, type ImapPart } from './mime.ts';
 
 /**
  * What a fetched mail has attached. The list is kept with the mail; the files stay in the mail account until somebody
@@ -9,25 +10,20 @@ import { listAttachments, sanitizeMimeContentType, sanitizeMimeFilename, type Mi
 export type AttachmentPlace =
   | { readonly in: 'imap'; readonly section: string; readonly encoding: string }
   | { readonly in: 'gmail'; readonly mail: string; readonly part: string }
-  /** `isLink`: a file kept online that the mail only points to. */
-  | { readonly in: 'outlook'; readonly mail: string; readonly attachment: string; readonly isLink?: true };
+  /** `index`: which of the attachments of the mail it is. `isLink`: a file kept online that the mail only points to. */
+  | { readonly in: 'outlook'; readonly mail: string; readonly attachment: string; readonly index: number; readonly isLink?: true };
 
 export interface ReceivedAttachment {
   readonly filename: string;
   readonly contentType: string;
   readonly sizeBytes: number;
   readonly place: AttachmentPlace;
+  /** Before which character of the text it stands in the mail; missing for one behind the text. */
+  readonly textAt?: number | undefined;
 }
 
 /** What a mail has attached; it is looked up later where the mail service did not say at once. */
 export type MailAttachments = readonly ReceivedAttachment[] | 'not known';
-
-/** What was found attached to a mail that is stored already. */
-export interface AttachmentList {
-  readonly attachments: readonly ReceivedAttachment[];
-  /** Whether the mail has a text besides them. */
-  readonly hasText: boolean;
-}
 
 /** An attachment as it is listed with its mail. */
 export interface ListedAttachment {
@@ -37,6 +33,8 @@ export interface ListedAttachment {
   readonly contentType: string;
   readonly sizeBytes: number;
   readonly createdAt: number;
+  /** Before which character of the text it stands in the mail; missing for one behind the text. */
+  readonly textAt?: number | undefined;
 }
 
 /** A name for a file that came without one. */
@@ -68,43 +66,52 @@ export function receivedAttachment(raw: {
   };
 }
 
-/** The attachments among the parts of a mail on an IMAP server. */
-export function attachmentsInImapMail(parts: readonly MimePartDescriptor[]): ReceivedAttachment[] {
-  return listAttachments(parts).map((part) => receivedAttachment({
+/** The files of a mail with their places in its text. */
+export function placedAttachments<P>({ text, hasText, files }: MailContent<P>, listed: (part: P) => ReceivedAttachment): ReceivedAttachment[] {
+  return files.map(({ part, at }) => ({ ...listed(part), ...(hasText && at < text.length ? { textAt: at } : {}) }));
+}
+
+export function attachmentsInImapMail(content: MailContent<ImapPart>): ReceivedAttachment[] {
+  return placedAttachments(content, (part) => receivedAttachment({
     filename: part.filename,
-    contentType: `${part.type}/${part.subtype}${part.charset ? `; charset=${part.charset}` : ''}`,
+    contentType: `${part.type}${part.charset ? `; charset=${part.charset}` : ''}`,
     // The server tells the size as base64: lines of 78 characters with their ends, and four characters for three bytes.
     sizeBytes: part.encoding === 'base64' ? ((part.size - 2 * Math.floor((part.size - 1) / 78)) * 3) / 4 : part.size,
     place: { in: 'imap', section: part.section, encoding: part.encoding },
   }));
 }
 
-/** Keep the list of what a mail has attached, unless it is known already. */
+/** Keep the list of what a mail has attached. Of a list that is known already only the places in the text change. */
 export function keepReceivedAttachments(db: Database, emailId: string, attachments: readonly ReceivedAttachment[]): void {
   if (attachments.length === 0) return;
-  if (db.query<{ x: number }, [string]>('SELECT 1 AS x FROM mod_email_attachments WHERE email_id = ? LIMIT 1').get(emailId)) return;
+  if (db.query<{ x: number }, [string]>('SELECT 1 AS x FROM mod_email_attachments WHERE email_id = ? LIMIT 1').get(emailId)) {
+    const place = db.query('UPDATE mod_email_attachments SET text_at = ? WHERE email_id = ? AND remote_place = ?');
+    for (const a of attachments) place.run(a.textAt ?? null, emailId, JSON.stringify(a.place));
+    return;
+  }
   const insert = db.query(
-    `INSERT INTO mod_email_attachments (id, email_id, filename, content_type, size_bytes, content_base64, created_at, remote_place)
-     VALUES (?, ?, ?, ?, ?, '', ?, ?)`,
+    `INSERT INTO mod_email_attachments (id, email_id, filename, content_type, size_bytes, content_base64, created_at, remote_place, text_at)
+     VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)`,
   );
   const now = Date.now();
-  for (const { filename, contentType, sizeBytes, place } of attachments) {
-    insert.run(`att_${randomUUID().slice(0, 13)}`, emailId, filename, contentType, sizeBytes, now, JSON.stringify(place));
+  for (const { filename, contentType, sizeBytes, place, textAt } of attachments) {
+    insert.run(`att_${randomUUID().slice(0, 13)}`, emailId, filename, contentType, sizeBytes, now, JSON.stringify(place), textAt ?? null);
   }
 }
 
-/** What the mails with these ids have attached. */
+/** What the mails with these ids have attached, in the order in which it stands there. */
 export function attachmentsOfMails(db: Database, emailIds: readonly string[]): Map<string, ListedAttachment[]> {
   const found = new Map<string, ListedAttachment[]>();
   if (emailIds.length === 0) return found;
-  const rows = db.query<ListedAttachment, [string]>(
-    `SELECT id, email_id AS emailId, filename, content_type AS contentType, size_bytes AS sizeBytes, created_at AS createdAt
+  const rows = db.query<Omit<ListedAttachment, 'textAt'> & { readonly textAt: number | null }, [string]>(
+    `SELECT id, email_id AS emailId, filename, content_type AS contentType, size_bytes AS sizeBytes, created_at AS createdAt, text_at AS textAt
      FROM mod_email_attachments WHERE email_id IN (SELECT value FROM json_each(?)) ORDER BY created_at ASC, rowid ASC`,
   ).all(JSON.stringify(emailIds));
-  for (const row of rows) {
+  for (const { textAt, ...row } of rows) {
+    const attachment = { ...row, ...(textAt !== null ? { textAt } : {}) };
     const list = found.get(row.emailId);
-    if (list) list.push(row);
-    else found.set(row.emailId, [row]);
+    if (list) list.push(attachment);
+    else found.set(row.emailId, [attachment]);
   }
   return found;
 }

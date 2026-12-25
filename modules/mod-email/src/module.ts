@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { defineModule, fileSizeText, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, fileSizeText, mailTextWithFiles, type GoodVibesModule } from '@goodvibes/contracts';
 import type { ExposureTracker } from '@goodvibes/policy';
 import type {
   EmailAccountCredentials,
@@ -219,7 +219,7 @@ export function createEmailModule(
             ...(m.attachments ? ['Attachments:'] : []),
             ...(m.attachments ?? []).map((a) => `- [${a.id}] ${a.filename} (${a.contentType}, ${fileSizeText(a.sizeBytes)})`),
           ];
-          return { output: `${head.join('\n')}\n\n${m.body}`, detail: m.subject };
+          return { output: `${head.join('\n')}\n\n${mailTextWithFiles(m.body, m.attachments ?? [])}`, detail: m.subject };
         },
       });
       ctx.registerTool?.({

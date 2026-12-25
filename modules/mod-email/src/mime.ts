@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { readCharacters } from '@goodvibes/contracts';
+import type { MailPart } from './mail-content.ts';
 
 /**
  * Full MIME, RFC 3501 BODYSTRUCTURE, RFC 2047 header decoding, transfer-encoding decoding,
@@ -9,16 +10,12 @@ import { readCharacters } from '@goodvibes/contracts';
 const MAX_BODYSTRUCTURE_BYTES = 200 * 1024;
 const MAX_BODYSTRUCTURE_DEPTH = 24;
 
-export interface MimePartDescriptor {
+/** A part of a mail on an IMAP server. */
+export interface ImapPart extends MailPart {
+  /** The number it is fetched by. */
   readonly section: string;
-  readonly type: string;
-  readonly subtype: string;
-  readonly params: Readonly<Record<string, string>>;
   readonly encoding: string;
   readonly size: number;
-  readonly disposition?: string | undefined;
-  readonly filename?: string | undefined;
-  readonly contentId?: string | undefined;
   readonly charset?: string | undefined;
 }
 
@@ -174,18 +171,17 @@ function parseParamList(node: SExpr | undefined): Record<string, string> {
   return out;
 }
 
-function flattenBodyStructure(node: SExpr, prefix: string, depth: number, out: MimePartDescriptor[]): void {
-  if (!Array.isArray(node) || node.length === 0 || depth > MAX_BODYSTRUCTURE_DEPTH) return;
+function readBodyStructure(node: SExpr | undefined, prefix: string, depth: number): ImapPart | undefined {
+  if (!Array.isArray(node) || node.length === 0 || depth > MAX_BODYSTRUCTURE_DEPTH) return undefined;
 
   // Multipart: starts with one or more nested arrays followed by subtype string
   if (Array.isArray(node[0])) {
-    let idx = 0;
-    while (idx < node.length && Array.isArray(node[idx])) {
-      const childSection = prefix ? `${prefix}.${idx + 1}` : `${idx + 1}`;
-      flattenBodyStructure(node[idx]!, childSection, depth + 1, out);
-      idx += 1;
-    }
-    return;
+    const end = node.findIndex((item) => !Array.isArray(item));
+    const kind = node[end];
+    const parts = node.slice(0, end === -1 ? node.length : end).flatMap((child, i) => (
+      readBodyStructure(child, prefix ? `${prefix}.${i + 1}` : `${i + 1}`, depth + 1) ?? []
+    ));
+    return { type: `multipart/${typeof kind === 'string' ? kind.toLowerCase() : 'mixed'}`, section: prefix, encoding: '7bit', size: 0, parts };
   }
 
   // Single-part body: [type, subtype, params, id, desc, encoding, size, ...]
@@ -223,89 +219,30 @@ function flattenBodyStructure(node: SExpr, prefix: string, depth: number, out: M
   const rawFilename = dispParams['filename'] ?? params['name'];
   const filename = rawFilename ? sanitizeMimeFilename(rawFilename) : undefined;
 
-  // Embedded message/rfc822 carries nested body structure at index 8:
-  // - If explicitly attached (`disposition === 'attachment'` or carrying a `filename`), record it as an attachment
-  //   without hoisting its inner subparts as primary message body.
-  // - Otherwise (inline embedded message), recurse using RFC 3501 §6.4.5 section numbering:
-  //   embedded multipart children are `<prefix>.1`, `<prefix>.2`, ...; embedded single-part body is `<prefix>.1`.
-  if (isEmbeddedMessage && Array.isArray(node[8])) {
-    if (disposition === 'attachment' || Boolean(filename)) {
-      out.push({
-        section: prefix || '1',
-        type,
-        subtype,
-        params,
-        encoding,
-        size,
-        disposition: disposition ?? 'attachment',
-        ...(filename ? { filename } : {}),
-        ...(contentId ? { contentId } : {}),
-        ...(params['charset'] ? { charset: params['charset'] } : {}),
-      });
-      return;
-    }
-    const baseSection = prefix || '1';
-    const childPrefix = Array.isArray(node[8][0]) ? baseSection : `${baseSection}.1`;
-    flattenBodyStructure(node[8], childPrefix, depth + 1, out);
-    return;
+  const section = prefix || '1';
+  // A mail within the mail is one file when it was attached. Otherwise what is in it belongs to this one; RFC 3501
+  // §6.4.5 numbers its parts `<section>.1`, `<section>.2`, and its text, when that is all, `<section>.1`.
+  if (isEmbeddedMessage && Array.isArray(node[8]) && disposition !== 'attachment' && !filename) {
+    const inner = readBodyStructure(node[8], Array.isArray(node[8][0]) ? section : `${section}.1`, depth + 1);
+    return { type: 'message/rfc822', section, encoding, size, parts: inner ? [inner] : [] };
   }
 
-  out.push({
-    section: prefix || '1',
-    type,
-    subtype,
-    params,
+  return {
+    type: `${type}/${subtype}`,
+    section,
     encoding,
     size,
-    ...(disposition ? { disposition } : {}),
+    ...(disposition === 'attachment' ? { isAttached: true } : {}),
     ...(filename ? { filename } : {}),
     ...(contentId ? { contentId } : {}),
     ...(params['charset'] ? { charset: params['charset'] } : {}),
-  });
-}
-
-/**
- * Parse an IMAP RFC 3501 BODYSTRUCTURE string into a flat list of addressable MIME sections.
- * Never throws on malformed/adversarial server responses.
- */
-export function parseBodyStructure(raw: string): MimePartDescriptor[] {
-  const trimmed = raw.trim();
-  if (!trimmed) return [];
-  const start = trimmed.indexOf('(');
-  if (start === -1) return [];
-  const parsed = parseSExpr(trimmed.slice(start));
-  if (!parsed) return [];
-  const out: MimePartDescriptor[] = [];
-  flattenBodyStructure(parsed, '', 0, out);
-  return out;
-}
-
-/**
- * Select preferred readable body parts (`text/plain` first, `text/html` fallback), skipping attachments.
- */
-export function selectBodyParts(parts: readonly MimePartDescriptor[]): {
-  readonly plain?: MimePartDescriptor | undefined;
-  readonly html?: MimePartDescriptor | undefined;
-} {
-  const nonAttach = parts.filter((p) => p.disposition !== 'attachment' && !p.filename);
-  const plain = nonAttach.find((p) => p.type === 'text' && p.subtype === 'plain');
-  const html = nonAttach.find((p) => p.type === 'text' && p.subtype === 'html');
-  return {
-    ...(plain ? { plain } : {}),
-    ...(html ? { html } : {}),
   };
 }
 
-/**
- * Everything of a mail besides its text. Pictures inside the text are there too, since only its words are shown, and an
- * invitation that comes as nothing but a part of the mail.
- */
-export function listAttachments(parts: readonly MimePartDescriptor[]): MimePartDescriptor[] {
-  const files = parts.filter(
-    (p) => p.disposition === 'attachment' || Boolean(p.filename) || (p.type !== 'text' && p.type !== 'multipart'),
-  );
-  if (files.some((p) => p.subtype === 'ics' || p.subtype === 'calendar' || /\.ics$/i.test(p.filename ?? ''))) return files;
-  return parts.filter((p) => files.includes(p) || (p.type === 'text' && p.subtype === 'calendar'));
+/** The parts of a mail, from the BODYSTRUCTURE of RFC 3501. Undefined when the server answered something else. */
+export function parseBodyStructure(raw: string): ImapPart | undefined {
+  const start = raw.indexOf('(');
+  return start === -1 ? undefined : readBodyStructure(parseSExpr(raw.slice(start)), '', 0);
 }
 
 /**

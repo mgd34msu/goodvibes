@@ -18,13 +18,14 @@ import {
   parseSpecialUseMailboxes,
   quoteImapString,
 } from './imap-protocol.ts';
+import { readMailContent, type WrittenText } from './mail-content.ts';
 import { MAX_TEXT_BYTES, noteMissing, type MissingText } from './mail-text.ts';
 import {
   decodeMimeBody,
   decodeRfc2047,
   parseBodyStructure,
-  selectBodyParts,
   stripHtmlToText,
+  type ImapPart,
 } from './mime.ts';
 import {
   connectPinnedMailSocket,
@@ -79,7 +80,7 @@ function mailDate(dateHeader: string | undefined, internalDate: number | undefin
   return written > 0 && written <= latest ? written : internalDate;
 }
 
-function parseHeaderBlock(raw: Buffer | string, structure = ''): Map<string, string> {
+export function parseHeaderBlock(raw: Buffer | string, structure = ''): Map<string, string> {
   const map = new Map<string, string>();
   let rawHeaders = raw.toString();
   if (typeof raw !== 'string' && !isUtf8(raw)) {
@@ -99,6 +100,15 @@ function parseHeaderBlock(raw: Buffer | string, structure = ''): Map<string, str
     if (key && val && !map.has(key)) map.set(key, val);
   }
   return map;
+}
+
+/** Sender, receivers and subject as they are shown; empty where the mail does not say. */
+export function shownHeaders(headers: ReadonlyMap<string, string>): { readonly from: string; readonly to: string; readonly subject: string } {
+  return {
+    from: formatDecodedAddressHeader(headers.get('from') ?? ''),
+    to: formatDecodedAddressHeader(headers.get('to') ?? ''),
+    subject: sanitizeInboundHeader(decodeRfc2047(headers.get('subject') ?? '')),
+  };
 }
 
 /** Append an RFC 5322 draft message to the server's `\Drafts` mailbox via RFC 3501 `APPEND`. */
@@ -180,11 +190,6 @@ const FIRST_TEXT_BYTES = 16_384;
 const NEXT_TEXT_BYTES = 200 * 1024;
 /** Time for the texts of one sync. It lies below the limit of the connection, so what has arrived is always kept. */
 const TEXT_FETCH_BUDGET_MS = 35_000;
-
-function incompleteness(isTextRead: boolean, missing: MissingText | undefined): Pick<ImapFetchedMessage, 'incomplete'> {
-  if (!isTextRead) return { incomplete: 'raw' };
-  return missing && missing !== 'too-long' ? { incomplete: 'cut' } : {};
-}
 
 /** The bytes a server answered for one section of a mail, sent as a literal or as a quoted string. */
 export function readSectionPiece(
@@ -609,9 +614,7 @@ async function fetchViaImap(config: ImapMailbox & {
               }
               const hdrs = parseHeaderBlock(hdrRaw);
               const rawFrom = sanitizeInboundHeader(hdrs.get('from') ?? '');
-              const fromAddr = formatDecodedAddressHeader(rawFrom) || 'unknown@imap';
-              const toAddr = formatDecodedAddressHeader(hdrs.get('to') ?? config.user) || config.user;
-              const subject = sanitizeInboundHeader(decodeRfc2047(hdrs.get('subject') ?? '(no subject)')) || '(no subject)';
+              const shown = shownHeaders(hdrs);
               const messageId = hdrs.get('message-id') ? sanitizeInboundHeader(hdrs.get('message-id')!) : undefined;
               const inReplyTo = hdrs.get('in-reply-to') ? sanitizeInboundHeader(hdrs.get('in-reply-to')!) : undefined;
               const references = hdrs.get('references') ? sanitizeInboundHeader(hdrs.get('references')!) : undefined;
@@ -646,14 +649,14 @@ async function fetchViaImap(config: ImapMailbox & {
                 ...(messageId ? { messageId } : {}),
                 ...(inReplyTo ? { inReplyTo } : {}),
                 ...(references ? { references } : {}),
-                fromAddr,
+                fromAddr: shown.from || 'unknown@imap',
                 ...(rawFrom ? { rawFromAddr: rawFrom } : {}),
-                toAddr,
-                subject,
+                toAddr: shown.to || config.user,
+                subject: shown.subject || '(no subject)',
                 body: body.trim() || '[Truncated: message metadata exceeded IMAP sync buffer limit]',
                 ...(receivedAt !== undefined ? { receivedAt } : {}),
                 ...(parsedSingle.internalDate !== undefined ? { arrivedAt: parsedSingle.internalDate } : {}),
-                ...incompleteness(/^text\//i.test(ct), missing),
+                ...(!/^text\//i.test(ct) ? { incomplete: 'raw' } : missing && missing !== 'too-long' ? { incomplete: 'cut' } : {}),
               });
               notReached.delete(target.id);
               realRecoveredCount += 1;
@@ -710,7 +713,6 @@ async function fetchViaImap(config: ImapMailbox & {
       metaBuffer: string;
       prevEndedWithNonBodyLiteral: boolean;
       headerRaw: Buffer | string;
-      bodyRaw: string;
       bodyRawBytes?: Buffer | undefined;
     }
     const rawRecords: RawImapRecord[] = [];
@@ -751,7 +753,6 @@ async function fetchViaImap(config: ImapMailbox & {
           metaBuffer: '',
           prevEndedWithNonBodyLiteral: false,
           headerRaw: '',
-          bodyRaw: '',
         };
       }
       if (!current) continue;
@@ -762,7 +763,6 @@ async function fetchViaImap(config: ImapMailbox & {
           current.metaBuffer += `${joinSep}${line}`;
           current.prevEndedWithNonBodyLiteral = false;
         } else if (/BODY\[TEXT\]\s*(?:<\d+>)?\s*\{\d+\}$/i.test(line)) {
-          current.bodyRaw = chunk.literal;
           current.bodyRawBytes = chunk.literalBytes;
           current.metaBuffer += `${joinSep}${line}`;
           current.prevEndedWithNonBodyLiteral = false;
@@ -797,131 +797,72 @@ async function fetchViaImap(config: ImapMailbox & {
       }
       if (messages.length > 0 && Date.now() > textDeadlineAt) break;
       const fetchTarget = rec.uid !== undefined ? `UID FETCH ${rec.uid}` : `FETCH ${rec.seq!}`;
-      let missing: MissingText | undefined;
       const hdrs = parseHeaderBlock(rec.headerRaw, rec.bodyStructure);
       // M-15 / Cycle 7 #1: Extract canonical address from raw pre-RFC-2047 From: header before decoding display names.
       const rawFrom = sanitizeInboundHeader(hdrs.get('from') ?? '');
-      const fromAddr = formatDecodedAddressHeader(rawFrom);
-      const toAddr = formatDecodedAddressHeader(hdrs.get('to') ?? config.user);
-      const subject = sanitizeInboundHeader(decodeRfc2047(hdrs.get('subject') ?? '(no subject)')) || '(no subject)';
+      const shown = shownHeaders(hdrs);
       const messageId = hdrs.get('message-id') ? sanitizeInboundHeader(hdrs.get('message-id')!) : undefined;
       const inReplyTo = hdrs.get('in-reply-to') ? sanitizeInboundHeader(hdrs.get('in-reply-to')!) : undefined;
       const references = hdrs.get('references') ? sanitizeInboundHeader(hdrs.get('references')!) : undefined;
       const contentType = hdrs.get('content-type') ?? 'text/plain';
-      const transferEncoding = hdrs.get('content-transfer-encoding') ?? '7bit';
-      const charsetMatch = /charset=["']?([^"';\s]+)/i.exec(contentType);
-      let rawBodyInput: string | Uint8Array = rec.bodyRawBytes ?? rec.bodyRaw;
-      const loadWholeBody = async (): Promise<MissingText | undefined> => {
-        if (!rec.bodyRawBytes) return undefined;
+      const charset = /charset=["']?([^"';\s]+)/i.exec(contentType)?.[1];
+      const structure = rec.bodyStructure === undefined ? undefined : parseBodyStructure(rec.bodyStructure);
+      const encoding = hdrs.get('content-transfer-encoding') ?? '7bit';
+      const start = rec.bodyRawBytes ?? Buffer.alloc(0);
+      const isText = /^text\//i.test(contentType);
+      // Without a structure the header tells what the mail is; of one with parts only the beginning is shown, as it is.
+      const mail: ImapPart = structure
+        ?? { type: isText ? contentType.split(';', 1)[0]!.trim().toLowerCase() : 'text/plain', section: '1', encoding, size: start.length };
+      const readWhole = async (part: ImapPart, section: string, first: Buffer, asked: number): Promise<WrittenText> => {
         sectionFetchIdx += 1;
-        const whole = await fetchWholeText(io!, {
+        const { bytes, missing } = await fetchWholeText(io!, {
           tag: `A4T${sectionFetchIdx}`,
           fetch: fetchTarget,
-          section: 'TEXT',
-          start: rec.bodyRawBytes,
-          asked: FIRST_TEXT_BYTES,
+          section,
+          start: first,
+          asked,
           deadlineAt: textDeadlineAt,
           signal: config.signal,
         });
-        rawBodyInput = whole.bytes;
-        return whole.missing;
+        return { text: decodeMimeBody(bytes, part.encoding, part.charset ?? charset), ...(missing ? { missing } : {}) };
       };
-      if (!rec.bodyStructure && /^text\//i.test(contentType)) missing = await loadWholeBody();
-      let body = decodeMimeBody(rawBodyInput, transferEncoding, charsetMatch?.[1]);
-      let attachments: readonly ReceivedAttachment[] = [];
-      /** False while `body` is the raw beginning of a mail with several parts instead of its text. */
-      let isTextRead = true;
-
-      if (rec.bodyStructure) {
-        let parts: ReturnType<typeof parseBodyStructure> = [];
-        let selected: ReturnType<typeof selectBodyParts> = {};
+      const readText = async (part: ImapPart): Promise<WrittenText | undefined> => {
+        // The beginning of a mail that is only one text came with its headers.
+        if (part === mail) return structure || isText ? readWhole(part, 'TEXT', start, FIRST_TEXT_BYTES) : { text: decodeMimeBody(start, encoding, charset) };
+        if (sectionFetchDisabled || io!.isClosed()) return undefined;
+        sectionFetchIdx += 1;
+        const tag = `A4P${sectionFetchIdx}`;
+        const asked = part.size > FIRST_TEXT_BYTES ? NEXT_TEXT_BYTES : FIRST_TEXT_BYTES;
+        // A text that cannot be fetched, because the mail was removed meanwhile for example, costs only itself.
         try {
-          parts = parseBodyStructure(rec.bodyStructure);
-          selected = selectBodyParts(parts);
-          attachments = attachmentsInImapMail(parts);
-        } catch { /* ignore malformed BODYSTRUCTURE */ }
-
-        const targetPart = selected.plain ?? selected.html;
-        const isMultipart = parts.length > 1 || /^multipart\//i.test(contentType) || Boolean(targetPart && targetPart.section.includes('.'));
-        if (isMultipart && targetPart && (rec.uid !== undefined || rec.seq !== undefined)) {
-          isTextRead = false;
-          if (sectionFetchDisabled || io.isClosed()) {
-            if (!selected.plain && selected.html) {
-              body = stripHtmlToText(body);
-            }
-          } else {
-            sectionFetchIdx += 1;
-            const tag = `A4P${sectionFetchIdx}`;
-            const sec = targetPart.section;
-            const asked = targetPart.size > FIRST_TEXT_BYTES ? NEXT_TEXT_BYTES : FIRST_TEXT_BYTES;
-            const secCmd = `${tag} ${fetchTarget} (BODY.PEEK[${sec}]<0.${asked}>)`;
-            // H-15: Isolate per-message A4P section fetch failures (e.g. expunged message) so one failure
-            // never aborts the whole batch or wedges last_uid progression.
-            try {
-              io.sendLine(secCmd);
-              const secChunks = await io.readImapChunksUntilTag(tag);
-              const secStatusLine = secChunks[secChunks.length - 1]?.line ?? '';
-              if (new RegExp(`^${tag}\\s+OK\\b`, 'i').test(secStatusLine)) {
-                const secPiece = readSectionPiece(secChunks, sec);
-                if (secPiece !== undefined) {
-                  const whole = await fetchWholeText(io, {
-                    tag,
-                    fetch: fetchTarget,
-                    section: sec,
-                    start: secPiece.bytes,
-                    asked,
-                    deadlineAt: textDeadlineAt,
-                    signal: config.signal,
-                  });
-                  missing = whole.missing;
-                  isTextRead = true;
-                  const decodedPart = decodeMimeBody(whole.bytes, targetPart.encoding, targetPart.charset);
-                  body = !selected.plain && selected.html ? stripHtmlToText(decodedPart) : decodedPart;
-                } else if (!selected.plain && selected.html) {
-                  body = stripHtmlToText(body);
-                }
-              } else if (!selected.plain && selected.html) {
-                body = stripHtmlToText(body);
-              }
-            } catch (secErr) {
-              const secMsg = secErr instanceof Error ? secErr.message : String(secErr);
-              // Re-throw if the connection itself died unexpectedly, timed out, or was aborted
-              if (config.signal?.aborted || /closed unexpectedly|timed out|aborted/i.test(secMsg)) {
-                throw secErr;
-              }
-              // If the reader closed/destroyed the socket due to a buffer/size limit, stop further A4P enrichment
-              // so subsequent records preserve their already-fetched A3 payloads instead of failing on a dead socket.
-              if (
-                io.isClosed()
-                || /exceeded (?:size|max|buffer) limit|exceeds max buffer limit/i.test(secMsg)
-              ) {
-                sectionFetchDisabled = true;
-              }
-              if (!selected.plain && selected.html) {
-                body = stripHtmlToText(body);
-              }
-            }
-          }
-        } else if (targetPart) {
-          missing = await loadWholeBody();
-          const decodedPart = decodeMimeBody(rawBodyInput, targetPart.encoding || transferEncoding, targetPart.charset ?? charsetMatch?.[1]);
-          body = !selected.plain && selected.html ? stripHtmlToText(decodedPart) : decodedPart;
-        } else if (!isMultipart && /^text\/(?!calendar\b)/i.test(contentType)) {
-          missing = await loadWholeBody();
-          body = decodeMimeBody(rawBodyInput, transferEncoding, charsetMatch?.[1]);
-        } else if (attachments.length > 0) {
-          // Nothing of this mail is a text; what was fetched is the raw beginning of its files.
-          body = '';
+          io!.sendLine(`${tag} ${fetchTarget} (BODY.PEEK[${part.section}]<0.${asked}>)`);
+          const chunks = await io!.readImapChunksUntilTag(tag);
+          const isOk = new RegExp(`^${tag}\\s+OK\\b`, 'i').test(chunks[chunks.length - 1]?.line ?? '');
+          const piece = isOk ? readSectionPiece(chunks, part.section) : undefined;
+          return piece && await readWhole(part, part.section, piece.bytes, asked);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          // The connection broke off, which the next sync makes up for.
+          if (config.signal?.aborted || /closed unexpectedly|timed out|aborted/i.test(message)) throw err;
+          // An answer beyond the limits ends the connection; the other mails are kept with what came for them.
+          if (io!.isClosed() || /exceeded (?:size|max|buffer) limit|exceeds max buffer limit/i.test(message)) sectionFetchDisabled = true;
+          return undefined;
         }
-      } else if (/text\/html/i.test(contentType)) {
-        body = stripHtmlToText(body);
+      };
+      const content = await readMailContent(mail, readText);
+      const isCut = content.missing.some((why) => why !== 'too-long');
+      // The next sync starts with this mail and gets it whole. Only as the very first is it kept as it is.
+      if (isCut && messages.length > 0) break;
+      const attachments = attachmentsInImapMail(content);
+      const incomplete = content.isUnread && !content.hasText ? 'raw' : content.isUnread || isCut ? 'cut' : undefined;
+      let body = content.text;
+      if (incomplete === 'raw') {
+        // In place of a text that could not be read: the beginning of the mail as it is.
+        const raw = decodeMimeBody(start, encoding, charset);
+        body = (/"text"\s+"plain"/i.test(rec.bodyStructure ?? '') ? raw : stripHtmlToText(raw)).trim();
       }
 
-      // The next sync starts with this mail and gets it whole. Only as the very first is it kept as it is.
-      if (missing && missing !== 'too-long' && messages.length > 0) break;
-      body = noteMissing(body, missing);
-
-      if (fromAddr || body || attachments.length > 0) {
+      if (shown.from || body || attachments.length > 0) {
         const receivedAt = mailDate(hdrs.get('date'), rec.internalDate);
         messages.push({
           ...(rec.uid !== undefined ? { uid: rec.uid } : {}),
@@ -930,19 +871,19 @@ async function fetchViaImap(config: ImapMailbox & {
           ...(messageId ? { messageId } : {}),
           ...(inReplyTo ? { inReplyTo } : {}),
           ...(references ? { references } : {}),
-          fromAddr: fromAddr || 'unknown@imap',
+          fromAddr: shown.from || 'unknown@imap',
           ...(rawFrom ? { rawFromAddr: rawFrom } : {}),
-          toAddr: toAddr || config.user,
-          subject,
-          body: body.trim(),
+          toAddr: shown.to || config.user,
+          subject: shown.subject || '(no subject)',
+          body,
           ...(receivedAt !== undefined ? { receivedAt } : {}),
           ...(rec.internalDate !== undefined ? { arrivedAt: rec.internalDate } : {}),
           ...(attachments.length > 0 ? { attachments } : {}),
-          ...incompleteness(isTextRead, missing),
+          ...(incomplete ? { incomplete } : {}),
         });
       }
       if (rec.uid !== undefined) notReached.delete(rec.uid);
-      if (missing === 'refused' && io.isClosed()) break;
+      if (content.missing.includes('refused') && io.isClosed()) break;
     }
     if (!io.isClosed()) {
       try { io.sendLine('A9 LOGOUT'); } catch { /* ignore */ }

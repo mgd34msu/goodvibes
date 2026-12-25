@@ -1,8 +1,8 @@
 import { readUtf8Or } from '@goodvibes/contracts';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
-import { attachmentsInGmailMail } from './api-attachments.ts';
 import { isBoundedJsonOversizeOrParseError, type EmailFolder } from './headers-and-attachments.ts';
 import { extractCanonicalEmailAddress } from './inbound-supervisor.ts';
+import { readMailContent, type MailContent, type MailPart } from './mail-content.ts';
 import {
   cutText,
   MAIL_FETCH_MS,
@@ -12,9 +12,8 @@ import {
   readLongTextJson,
   type MissingText,
 } from './mail-text.ts';
-import { stripHtmlToText } from './mime.ts';
 import { buildContainedUrl } from './pinned-transport.ts';
-import type { ReceivedAttachment } from './received-attachments.ts';
+import { placedAttachments, receivedAttachment, type ReceivedAttachment } from './received-attachments.ts';
 
 /** Asks Gmail for one URL, with the authorization of the account it is for; it may take 15 seconds unless told otherwise. */
 export type GmailRequest = (url: string, maxMs?: number) => Promise<Response>;
@@ -85,52 +84,63 @@ export interface GmailMessagePart {
   readonly parts?: readonly GmailMessagePart[] | undefined;
 }
 
-export function partHeader(part: GmailMessagePart, name: string): string {
-  return part.headers?.find((h) => h.name?.toLowerCase() === name)?.value ?? '';
-}
-
-export function partCharset(part: GmailMessagePart): string | undefined {
-  return /charset=["']?([^"';\s]+)/i.exec(partHeader(part, 'content-type'))?.[1];
+/** A part of a mail with what Gmail says about it. */
+interface GmailPart extends MailPart {
+  readonly raw: GmailMessagePart;
 }
 
 const MAX_GMAIL_PART_DEPTH = 32;
-const MAX_GMAIL_PART_NODES = 2_000;
 /** As base64 this is a little more than the longest text that is kept, so that a cut is noticed. */
 const MAX_BASE64_BYTES = Math.ceil(MAX_TEXT_BYTES / 3) * 4 + 1024;
 
-/**
- * The text of a mail: its plain text, else what its HTML says, else the snippet. Gmail can leave a long text out of
- * the mail and give an id for it instead; `loadPart` fetches that, as base64url.
- */
-export async function extractGmailBody(
-  payload?: GmailMessagePart,
-  snippet?: string,
-  loadPart?: (attachmentId: string) => Promise<string>,
-): Promise<string> {
-  const found: { plain?: GmailMessagePart; html?: GmailMessagePart } = {};
-  let visitedNodes = 0;
-  const walk = (part?: GmailMessagePart, depth = 0): void => {
-    if (!part || depth > MAX_GMAIL_PART_DEPTH || visitedNodes >= MAX_GMAIL_PART_NODES) return;
-    visitedNodes += 1;
-    const mime = (part.mimeType ?? '').toLowerCase();
-    if ((part.body?.data || part.body?.attachmentId) && !part.filename) {
-      if (mime === 'text/plain' || !mime) found.plain ??= part;
-      else if (mime === 'text/html') found.html ??= part;
-    }
-    if (Array.isArray(part.parts)) {
-      for (const child of part.parts) walk(child, depth + 1);
-    }
+function headerOf(part: GmailMessagePart, name: string): string {
+  return part.headers?.find((h) => h.name?.toLowerCase() === name)?.value ?? '';
+}
+
+function charsetOf(part: GmailMessagePart): string | undefined {
+  return /charset=["']?([^"';\s]+)/i.exec(headerOf(part, 'content-type'))?.[1];
+}
+
+function gmailPart(raw: GmailMessagePart, depth = 0): GmailPart {
+  const type = (raw.mimeType || (raw.parts?.length ? 'multipart/mixed' : 'text/plain')).toLowerCase();
+  // An attached mail without an id can't be fetched as a whole, only what is in it.
+  const isWrapper = type.startsWith('multipart/') || (type === 'message/rfc822' && !raw.body?.attachmentId);
+  const contentId = headerOf(raw, 'content-id');
+  return {
+    type,
+    raw,
+    ...(raw.filename ? { filename: raw.filename } : {}),
+    ...(/^\s*attachment\b/i.test(headerOf(raw, 'content-disposition')) ? { isAttached: true } : {}),
+    ...(contentId ? { contentId } : {}),
+    ...(isWrapper ? { parts: depth < MAX_GMAIL_PART_DEPTH ? (raw.parts ?? []).map((child) => gmailPart(child, depth + 1)) : [] } : {}),
   };
-  walk(payload, 0);
-  for (const part of [found.plain, found.html]) {
-    if (!part?.body) continue;
-    const { data, attachmentId } = part.body;
-    const bytes = Buffer.from(data || (attachmentId ? await loadPart?.(attachmentId) : undefined) || '', 'base64url');
+}
+
+/**
+ * The texts and files of a mail. Gmail can leave a long text out of the mail and give an id for it instead; `loadPart`
+ * fetches that, as base64url, or returns undefined when it cannot be read.
+ */
+export async function readGmailContent(
+  payload: GmailMessagePart,
+  loadPart: (attachmentId: string) => Promise<string | undefined>,
+): Promise<MailContent<GmailPart>> {
+  return readMailContent(gmailPart(payload), async ({ raw }) => {
+    const data = raw.body?.data || (raw.body?.attachmentId ? await loadPart(raw.body.attachmentId) : '');
     // Gmail hands on most texts as UTF-8 and still names the character set they came in.
-    const { text, missing } = cutText(readUtf8Or(bytes, partCharset(part)));
-    if (text.trim()) return noteMissing(part === found.html ? stripHtmlToText(text) : text.trim(), missing);
-  }
-  return snippet ?? '';
+    return data === undefined ? undefined : cutText(readUtf8Or(Buffer.from(data, 'base64url'), charsetOf(raw)));
+  });
+}
+
+function attachmentsInGmailMail(gmailId: string, content: MailContent<GmailPart>): ReceivedAttachment[] {
+  return placedAttachments(content, ({ type, filename, raw }) => {
+    const charset = charsetOf(raw);
+    return receivedAttachment({
+      filename,
+      contentType: `${type}${charset ? `; charset=${charset}` : ''}`,
+      sizeBytes: raw.body?.size ?? 0,
+      place: { in: 'gmail', mail: gmailId, part: raw.partId ?? '' },
+    });
+  });
 }
 
 interface GmailMessageJson {
@@ -146,6 +156,8 @@ export interface GmailMail extends Pick<GmailMessageJson, 'threadId' | 'historyI
   /** The labels that decide where the mail lies. */
   readonly labels: readonly string[];
   readonly text: string;
+  /** False when `text` is not what the mail says but the beginning of it that Gmail lists it with. */
+  readonly isTextRead: boolean;
   /** What it has attached; undefined when only the outside of the mail could be read. */
   readonly attachments?: readonly ReceivedAttachment[] | undefined;
   readonly receivedAt?: number | undefined;
@@ -172,14 +184,19 @@ export async function fetchGmailMail(
   } catch {
     return 'gone';
   }
-  const loadPart = async (attachmentId: string): Promise<string> => {
-    const url = buildContainedUrl(`${mailUrl}/attachments/`, attachmentId, '', 'Gmail attachmentId');
-    const resp = await request(url, Math.max(1, deadlineAt - Date.now()));
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      throw new MailTextError('refused', resp.status === 429 || resp.status >= 500);
+  const loadPart = async (attachmentId: string): Promise<string | undefined> => {
+    try {
+      const url = buildContainedUrl(`${mailUrl}/attachments/`, attachmentId, '', 'Gmail attachmentId');
+      const resp = await request(url, Math.max(1, deadlineAt - Date.now()));
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        throw new MailTextError('refused', resp.status === 429 || resp.status >= 500);
+      }
+      return ((await readLongTextJson(resp, MAX_BASE64_BYTES)) as { data?: string }).data ?? '';
+    } catch (err) {
+      if (options.mayWait && !(err instanceof MailTextError && !err.mayPass)) throw err;
+      return undefined;
     }
-    return ((await readLongTextJson(resp, MAX_BASE64_BYTES)) as { data?: string }).data ?? '';
   };
 
   const resp = await request(`${mailUrl}?format=full`, MAIL_FETCH_MS);
@@ -188,13 +205,12 @@ export async function fetchGmailMail(
     return resp.status === 404 ? 'gone' : 'failed';
   }
   let mail: GmailMessageJson | undefined;
-  let text: string | undefined;
-  let attachments: ReceivedAttachment[] | undefined;
+  let content: MailContent<GmailPart> | undefined;
   let missing: MissingText | undefined;
   try {
     mail = (await readLongTextJson(resp, MAX_BASE64_BYTES)) as GmailMessageJson;
-    attachments = attachmentsInGmailMail(id, mail?.payload);
-    text =await extractGmailBody(mail?.payload, mail?.snippet, loadPart);
+    content = await readGmailContent(mail?.payload ?? {}, loadPart);
+    if (content.isUnread && !content.hasText) missing = 'refused';
   } catch (err) {
     const fault = err instanceof MailTextError ? err : undefined;
     // An answer that broke off early, or a mail that can wait for a better moment
@@ -220,8 +236,9 @@ export async function fetchGmailMail(
     ...(threadId ? { threadId } : {}),
     ...(historyId ? { historyId } : {}),
     labels: gmailFolderLabels(labelIds),
-    text: text ?? noteMissing(snippet ?? '', missing),
-    ...(attachments ? { attachments } : {}),
+    text: content?.hasText ? content.text : noteMissing(snippet ?? '', missing),
+    isTextRead: content?.isUnread === false,
+    ...(content ? { attachments: attachmentsInGmailMail(id, content) } : {}),
     ...(receivedAt > 0 ? { receivedAt } : {}),
     header: (name) => payload?.headers?.find((h) => h.name?.toLowerCase() === name)?.value?.trim() || undefined,
   };

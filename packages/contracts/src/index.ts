@@ -50,6 +50,7 @@ export * from './speech-language.ts';
 export * from './spoken-text.ts';
 export * from './character-sets.ts';
 export * from './file-text.ts';
+export * from './mail-pieces.ts';
 export * from './time-zone.ts';
 export * from './transcript.ts';
 export * from './handoff-and-rooms.ts';

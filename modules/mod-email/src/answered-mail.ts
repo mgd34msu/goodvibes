@@ -1,4 +1,5 @@
 /** What ties a reply to the mail it answers, so that both stay in one conversation everywhere. */
+import { createHash } from 'node:crypto';
 import { findGmailMail, findOutlookMail, gmailMailUrl, OUTLOOK_MAILBOX, type MailApi } from './api-attachments.ts';
 import { buildContainedUrl } from './pinned-transport.ts';
 
@@ -9,6 +10,19 @@ export interface MailThread {
   readonly references?: string | undefined;
   /** The conversation as the mail service knows it. */
   readonly threadId?: string | undefined;
+}
+
+/** How the number of a conversation begins that was made up here, where the mail service gave none. */
+export const LOCAL_THREAD = 'thr_';
+
+/** The conversation of the mails in one account that have this in common. */
+export function localThread(accountId: string, inCommon: string): string {
+  return `${LOCAL_THREAD}${createHash('sha256').update(`${accountId}:${inCommon}`).digest('base64url').slice(0, 12)}`;
+}
+
+/** The subject by which mails belong together that do not say which one they answer. */
+export function bareSubject(subject: string): string {
+  return subject.replace(/^(?:re|fwd?):\s*/i, '').trim().toLowerCase();
 }
 
 function idsIn(header: string | undefined): readonly string[] {

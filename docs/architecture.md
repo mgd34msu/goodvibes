@@ -7,7 +7,7 @@ GoodVibes v4.3.0 is a strict layered workspace built on **Bun 1.3.14**, **strict
 ## Monorepo Layout
 
 ```text
-packages/     25 core platform spine, unified driver, protocol, and shared service packages
+packages/     27 core platform spine, unified driver, protocol, and shared service packages
 modules/      37 opt-in defineModule(...) extensions (lazily loaded, ModuleContext ABI, live-toggleable)
 apps/         4 unified surfaces (cli, daemon, web/PWA, desktop) sharing one daemon & wire protocol
 scripts/      19 automated CI validation checks, isolated test runner, perf benchmarks, docs generator, installers
@@ -50,6 +50,7 @@ All engines implement the single `AgentDriver` contract in `@goodvibes/driver-co
 - `@goodvibes/pty` — Managed VT100 PTY terminal sessions with streaming output redaction.
 - `@goodvibes/preview` — Dev-server port scanning and embedded live preview tunneling.
 - `@goodvibes/fleet` — Active-only Fleet & subagent orchestration graph with aggregate usage tracking.
+- `@goodvibes/usage-history` — Token and cost history: readers for the records of Claude Code, Codex, OpenCode, Muse and Antigravity, the ledger of GoodVibes' own replies, and prices. The daemon runs it in a worker thread with a database of its own (`usage.db`).
 - `@goodvibes/import-v3` — Strictly read-only, idempotent one-way v3 migrator across 16 store categories (with explicit `--archive-v3` opt-in).
 - `@goodvibes/client-runtime` — Shared WebSocket RPC + cursor-resumable delta state store, `MultiEnvironmentConnectionPool` (6-tier route selection with power-state awareness), E2EE relay client, and wire compaction used by WebUI, Desktop, and CLI/TUI.
 

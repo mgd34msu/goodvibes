@@ -152,6 +152,14 @@ export interface McpServerSignIn {
   readonly signIn?: ProgramSignIn | undefined;
 }
 
+/** What an MCP server does when the calls that run at it have ended: apply changed settings, or only connect anew. */
+export type McpServerAfterCalls = 'change' | 'reconnect';
+
+export function mcpServerAfterCallsLine(afterCalls: McpServerAfterCalls | undefined): string | undefined {
+  if (!afterCalls) return undefined;
+  return `${afterCalls === 'change' ? 'The change applies' : 'Reconnects'} when its running calls have ended.`;
+}
+
 export function isSigningIn({ signIn }: McpServerSignIn): boolean {
   return signIn !== undefined && !isSignInOver(signIn);
 }

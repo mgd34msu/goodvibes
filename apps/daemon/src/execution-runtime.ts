@@ -674,15 +674,16 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
     const affectedServers = mcpServersOfValue(daemon, rawKey.trim());
     if (affectedServers.length === 0) return;
 
-    // Immediately revoke affected `/mcp/up/:name` gateway tokens BEFORE any async work
+    // Immediately revoke affected `/mcp/up/:name` gateway tokens BEFORE any async work. A program that runs keeps
+    // its access: it is closed below when it has nothing to do, and at work it goes on over the new connection.
     for (const serverId of affectedServers) {
-      mcpGateway.bumpSecretEpoch(serverId);
+      mcpGateway.bumpSecretEpoch(serverId, (sessionId) => daemon.activeDriverSessions.has(sessionId));
     }
 
     // Evict affected external driver sessions and reconnect affected persisted MCP clients
     void daemon.evictExternalDriverSessionsForMcpChange().catch(() => {});
     for (const serverId of affectedServers) {
-      void daemon.reconnectMcpServer(serverId).catch(() => {});
+      void daemon.reconnectMcpServer(serverId, 'change').catch(() => {});
     }
   };
 

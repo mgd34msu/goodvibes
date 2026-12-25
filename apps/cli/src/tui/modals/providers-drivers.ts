@@ -7,6 +7,7 @@ import {
   isSigningIn,
   KEEPS_CONVERSATIONS,
   keyHoldLine,
+  mcpServerAfterCallsLine,
   mcpServerSignInLine,
   offersSignIn,
   PROGRAM_NAMES,
@@ -17,6 +18,7 @@ import {
   updateForTerminal,
   type Connection,
   type KeyHold,
+  type McpServerAfterCalls,
   type McpServerSignIn,
   type ProgramAccountStatus,
   type ProgramRef,
@@ -70,6 +72,7 @@ export interface McpWorkspaceServerEntry extends McpServerSignIn {
   readonly lastAttemptAt?: number | undefined;
   readonly nextRetryAt?: number | undefined;
   readonly attemptCount?: number | undefined;
+  readonly afterCalls?: McpServerAfterCalls | undefined;
   /** New and changed tools, not used before the user says so. */
   readonly changedTools?: readonly string[] | undefined;
 }
@@ -218,6 +221,7 @@ export function buildMcpWorkspaceModal(input: {
   const focused = filtered[clamped];
   const signInLine = focused && mcpServerSignInLine(focused);
   const isForSignIn = focused !== undefined && offersSignIn(focused);
+  const afterCallsLine = mcpServerAfterCallsLine(focused?.afterCalls);
   const frame = beginModal(input.cols, input.rows, {
     title: 'MCP Workspace',
     hints: [
@@ -300,11 +304,12 @@ export function buildMcpWorkspaceModal(input: {
                   { text: isForSignIn ? 'Press Enter to sign in.' : 'Press Ctrl+X to sign out.', style: { fg: tokens.textFaint } },
                 ]
               : []),
+            ...(afterCallsLine ? [{ text: '' }, { text: afterCallsLine, style: { fg: tokens.brand } }] : []),
             { text: '' },
             { text: `Used in: ${focused.otherProject ? sanitizeModalInput(focused.otherProject) : mcpProjectText(focused)}`, style: { fg: tokens.textMuted } },
             { text: `Target: ${redactLocalText(focused.target)}`, style: { fg: tokens.textMuted } },
             { text: `Tools discovered: ${focused.toolCount}`, style: { fg: tokens.textMuted } },
-            ...(focused.status !== 'connected' && focused.lastError && !focused.needsSignIn
+            ...(focused.lastError && !focused.needsSignIn
               ? [
                   { text: '' },
                   { text: `Error: ${redactLocalText(focused.lastError)}`, style: { fg: tokens.error } },
@@ -352,19 +357,19 @@ export function buildMcpWorkspaceModal(input: {
       frame.canvas.put(frame.l, curTop, clipText(text, innerW), style);
       curTop += 1;
     }
-    if (focused && signInLine) {
+    const say = (text: string, fg: TuiThemeTokens['text']): void => {
       // Two rows stay for the list.
       const room = Math.max(1, frame.bottom - curTop - 1);
-      for (const line of wrapLines(`${focused.id}: ${sanitizeModalInput(signInLine)}`, innerW).slice(0, room)) {
+      for (const line of wrapLines(sanitizeModalInput(text), innerW).slice(0, room)) {
         if (curTop > frame.bottom) break;
-        frame.canvas.put(frame.l, curTop, clipText(line, innerW), { fg: signInFg });
+        frame.canvas.put(frame.l, curTop, clipText(line, innerW), { fg });
         curTop += 1;
       }
-    }
-    if (focused && focused.status !== 'connected' && focused.lastError && !focused.needsSignIn && curTop <= frame.bottom) {
-      const errBanner = `✕ ${focused.id} (${focused.status}): ${redactLocalText(focused.lastError)}`;
-      frame.canvas.put(frame.l, curTop, clipText(errBanner, innerW), { fg: tokens.error });
-      curTop += 1;
+    };
+    if (focused && signInLine) say(`${focused.id}: ${signInLine}`, signInFg);
+    if (focused && afterCallsLine) say(`${focused.id}: ${afterCallsLine}`, tokens.brand);
+    if (focused?.lastError && !focused.needsSignIn) {
+      say(`✕ ${focused.id} (${focused.status}): ${redactLocalText(focused.lastError)}`, tokens.error);
     }
     const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);

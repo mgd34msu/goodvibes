@@ -38,6 +38,7 @@ import type {
   McpConnectConfig,
   McpConnectResult,
   McpNotKept,
+  McpReconnectResult,
   McpServerConnectionState,
   PendingMcpOAuthFlow,
 } from './daemon-context.ts';
@@ -311,14 +312,19 @@ export async function resolveMcpRecordSecretRefs(
   return out;
 }
 
+type McpClient = McpClientEntry['client'];
+
 export interface DaemonMcpManager {
   readonly evictExternalDriverSessionsForMcpChange: () => Promise<void>;
   readonly connectAndPersistMcpServer: (cfg: McpConnectConfig) => Promise<McpConnectResult>;
-  readonly reconnectMcpServer: (
-    id: string,
-  ) => Promise<{ readonly id: string; readonly toolNames: readonly string[]; readonly digest: string }>;
+  /** Connects a saved server anew. After a change its old connection is given up also when that fails. */
+  readonly reconnectMcpServer: (id: string, why?: 'change' | 'reconnect') => Promise<McpReconnectResult>;
   /** Deletes the sign-in of a server and connects it again without one. */
-  readonly signOutOfMcpServer: (id: string) => Promise<void>;
+  readonly signOutOfMcpServer: (id: string) => Promise<{ readonly afterCalls?: true | undefined }>;
+  /** A request that a call makes: a change of the server waits for it, and unless it `waits: false` it waits for a change that is to come. */
+  readonly useMcpServer: DaemonContext['useMcpServer'];
+  /** Stops a connection that is not used any more, once its calls have ended. */
+  readonly stopMcpClient: (client: McpClient) => Promise<void>;
   readonly cancelMcpReconnect: (id: string) => void;
   /**
    * Settles once no server of these tools is still being connected, or the limit is reached; one that was
@@ -413,9 +419,12 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   };
 
   const isStopping = (): boolean => live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed();
+  /** Connections that the user's change has put out of use. */
+  const outOfUse = new WeakSet<McpClient>();
+  const isUsable = (client: McpClient): boolean => client.endedBecause === undefined && !outOfUse.has(client);
   const isRunning = (id: string): boolean => {
     const entry = mcpClients.get(id);
-    return entry !== undefined && entry.client.endedBecause === undefined;
+    return entry !== undefined && isUsable(entry.client);
   };
   const failedAt = new Map<string, number[]>();
 
@@ -426,12 +435,10 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     tellWaiting();
   };
 
-  const whenToolsReady = (toolNames: readonly string[], limit?: AbortSignal): Promise<void> => new Promise((settle) => {
+  /** Settles once it is so, or the limit is reached. */
+  const untilServersAre = (isSo: () => boolean, limit?: AbortSignal): Promise<void> => new Promise((settle) => {
     const look = (): void => {
-      const stillComing = !limit?.aborted && [...mcpServerStates.values()].some(
-        (server) => server.status === 'reconnecting' && !server.needsSignIn && toolNames.some((name) => name.startsWith(`mcp:${server.id}:`)),
-      );
-      if (stillComing) {
+      if (!limit?.aborted && !isSo()) {
         waitingForServers.add(look);
         return;
       }
@@ -443,7 +450,86 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     look();
   });
 
+  const whenToolsReady = (toolNames: readonly string[], limit?: AbortSignal): Promise<void> => untilServersAre(
+    () => ![...mcpServerStates.values()].some(
+      (server) => server.status === 'reconnecting' && !server.needsSignIn && toolNames.some((name) => name.startsWith(`mcp:${server.id}:`)),
+    ),
+    limit,
+  );
+
+  const whenStartedAgain = (id: string, signal?: AbortSignal): Promise<void> => {
+    const tooLong = AbortSignal.timeout(MCP_RESTART_WAIT_MS);
+    return whenToolsReady([`mcp:${id}:`], signal ? AbortSignal.any([signal, tooLong]) : tooLong);
+  };
+
+  const notRunningText = (id: string, client?: McpClient): string => {
+    const why = mcpServerStates.get(id)?.lastError ?? client?.endedBecause;
+    return `The MCP server "${id}" is not running${why ? `: ${why}` : ''}.`;
+  };
+
+  /** How many requests of calls run at a connection. It isn't given up for a change before they have ended. */
+  const requestsAt = new Map<McpClient, number>();
+  const stopsAfterRequests = new Set<McpClient>();
+  /** What calls set off goes on without what belongs to the call. */
+  const outsideCalls = AsyncLocalStorage.snapshot();
+
+  const stopMcpClient = async (client: McpClient): Promise<void> => {
+    if (requestsAt.has(client)) stopsAfterRequests.add(client);
+    else await client.stop().catch(() => {});
+  };
+
+  const hasRunningCalls = (id: string): boolean => {
+    const entry = mcpClients.get(id);
+    return entry !== undefined && isUsable(entry.client) && requestsAt.has(entry.client);
+  };
+
+  const waitsForCalls = (id: string): boolean => mcpServerStates.get(id)?.afterCalls !== undefined;
+
+  /** The server connects anew when its running calls have ended; calls that come in the meantime wait for that. */
+  const waitForCalls = (id: string, why: 'change' | 'reconnect', saved?: { readonly needsSignIn: boolean }): void => {
+    const state: McpServerConnectionState = mcpServerStates.get(id) ?? { id, status: 'connected', lastAttemptAt: Date.now(), attemptCount: 0 };
+    mcpServerStates.set(id, {
+      ...state,
+      ...(saved ? { needsSignIn: saved.needsSignIn, refusal: undefined } : {}),
+      afterCalls: state.afterCalls === 'change' ? 'change' : why,
+    });
+  };
+
+  /** How many reconnects of a server are underway. */
+  const reconnects = new Map<string, number>();
+  const connectsAnew = (id: string): boolean => waitsForCalls(id) || reconnects.has(id);
+  const whenConnectedAnew = async (id: string, signal?: AbortSignal): Promise<void> => {
+    while (connectsAnew(id) && !signal?.aborted) await untilServersAre(() => !connectsAnew(id), signal);
+  };
+
+  const duringRequest = async <T>(id: string, client: McpClient, work: () => Promise<T>): Promise<T> => {
+    requestsAt.set(client, (requestsAt.get(client) ?? 0) + 1);
+    try {
+      return await work();
+    } finally {
+      const left = (requestsAt.get(client) ?? 1) - 1;
+      if (left > 0) {
+        requestsAt.set(client, left);
+      } else {
+        requestsAt.delete(client);
+        if (stopsAfterRequests.delete(client)) void outsideCalls(() => client.stop()).catch(() => {});
+        else if (mcpClients.get(id)?.client === client) outsideCalls(() => connectAfterCalls(id));
+      }
+    }
+  };
+
+  const useMcpServer: DaemonContext['useMcpServer'] = async (id, work, { signal, waits } = {}) => {
+    if (waits !== false) await whenConnectedAnew(id, signal);
+    if (!isRunning(id)) await whenStartedAgain(id, signal);
+    signal?.throwIfAborted();
+    const entry = mcpClients.get(id);
+    if (!entry || !isUsable(entry.client)) throw new Error(notRunningText(id, entry?.client));
+    return duringRequest(id, entry.client, () => work(entry.client));
+  };
+
   const disposeMcpReconnectTimers = (): void => {
+    for (const client of stopsAfterRequests) void client.stop().catch(() => {});
+    stopsAfterRequests.clear();
     for (const [id, timer] of [...reconnectTimers.entries()]) {
       clearTimeout(timer);
       reconnectTimers.delete(id);
@@ -640,18 +726,18 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         if (here !== project && here !== undefined) {
           return { ok: false, output: '', error: `The MCP server "${id}" is only for the project ${project}.` };
         }
-        if (client.endedBecause !== undefined || mcpClients.get(id)?.client !== client) {
-          const tooLong = AbortSignal.timeout(MCP_RESTART_WAIT_MS);
-          await whenToolsReady([tool.name], ctx.signal ? AbortSignal.any([ctx.signal, tooLong]) : tooLong);
+        await whenConnectedAnew(id, ctx.signal);
+        if (connectsAnew(id)) {
+          return { ok: false, output: '', error: `Stopped before the MCP server "${id}" was connected anew.` };
+        }
+        if (!isUsable(client) || mcpClients.get(id)?.client !== client) {
+          await whenStartedAgain(id, ctx.signal);
           const again = isRunning(id) ? tools.get(tool.name) : undefined;
           if (again && again !== offered) return again.execute(input, ctx);
-          const why = mcpServerStates.get(id)?.lastError ?? client.endedBecause;
           return {
             ok: false,
             output: '',
-            error: isRunning(id)
-              ? `The MCP server "${id}" no longer has the tool ${tool.name}.`
-              : `The MCP server "${id}" is not running${why ? `: ${why}` : ''}.`,
+            error: isRunning(id) ? `The MCP server "${id}" no longer has the tool ${tool.name}.` : notRunningText(id, client),
           };
         }
         const argsObj =
@@ -672,7 +758,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         }
         serverCalls.push(callCtx);
         try {
-          return await activeMcpToolCallStorage.run(callCtx, () => tool.execute(input, ctx));
+          return await duringRequest(id, client, () => activeMcpToolCallStorage.run(callCtx, () => tool.execute(input, ctx)));
         } finally {
           const idx = serverCalls.indexOf(callCtx);
           if (idx !== -1) serverCalls.splice(idx, 1);
@@ -708,6 +794,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         lastAttemptAt: before?.lastAttemptAt ?? Date.now(),
         attemptCount: 0,
         ...(before?.needsSignIn ? { needsSignIn: true, refusal: before.refusal } : {}),
+        ...(before?.afterCalls ? { afterCalls: before.afterCalls } : {}),
         ...(listed.changed.length > 0 ? { changedTools: listed.changed } : {}),
       });
       if (toolNames.join('\n') !== entry.toolNames.join('\n')) await evictExternalDriverSessionsForMcpChange();
@@ -753,7 +840,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     const entry = mcpClients.get(row.id);
     if (entry) {
       mcpClients.set(row.id, { ...entry, project: project || undefined });
-      daemon.execution?.mcpGateway.revokeByServer(row.id);
+      daemon.execution?.mcpGateway.revokeByServer(row.id, (sessionId) => !project || projectFolderOf(sink, sessionId) === project);
       await evictExternalDriverSessionsForMcpChange();
     }
     return { id: row.id, toolNames: entry?.toolNames ?? [], digest: row.expected_digest ?? undefined };
@@ -783,7 +870,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
 
       // The variables of a program and the headers of an address stay when they aren't named. Headers and
       // a sign-in are only ever sent to the host they were made for.
-      const prevUrl = prevEntry ? prevEntry.client.config.url : existingRow?.url ?? undefined;
+      const prevUrl = existingRow ? existingRow.url ?? undefined : prevEntry?.client.config.url;
       const wasProgram = !prevUrl;
       const isProgram = transport === 'stdio';
       const keepsEnv = hasExistingConfig && wasProgram === isProgram;
@@ -901,19 +988,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             onToolsChanged: () => readToolsAgain(cfg.id, client),
             onEnded: (why) => serverEnded(cfg.id, client, why),
           });
-      let stoppedLivePrevEarly = false;
       const notKept: McpNotKept[] = [];
-
-      /** A server whose address changes stops before its sign-in is deleted. */
-      const stopPrevious = async (previous: McpClientEntry): Promise<void> => {
-        if (mcpClients.get(cfg.id) === previous) mcpClients.delete(cfg.id);
-        for (const oldName of previous.toolNames) tools.unregister(oldName);
-        await previous.client.stop().catch(() => {});
-        stoppedLivePrevEarly = true;
-        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-          throw new Error('Daemon shutting down');
-        }
-      };
 
       const save = (): void => {
         const prevSavedHeaders = secrets.get(`mcp.${cfg.id}.headers`);
@@ -998,17 +1073,17 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
 
       /** Saves a server that the user has yet to sign in to; one that runs is not given up for that, unless it moved. */
       const saveBeforeSignIn = async (missing: McpSignInNeededError): Promise<McpConnectResult> => {
-        const previous = mcpClients.get(cfg.id);
-        if (previous) await stopPrevious(previous);
         save();
         dropSignInsForOldAddress();
+        const saved = { id: cfg.id, toolNames: [], digest: undefined, needsSignIn: true, ...(notKept.length > 0 ? { notKept } : {}) };
+        if (hasRunningCalls(cfg.id)) {
+          waitForCalls(cfg.id, 'change', { needsSignIn: true });
+          return { ...saved, afterCalls: true };
+        }
         failedAt.delete(cfg.id);
         startAgainLater(cfg.id, missing);
-        if (previous) {
-          daemon.execution?.mcpGateway.revokeByServer(cfg.id);
-          await evictExternalDriverSessionsForMcpChange();
-        }
-        return { id: cfg.id, toolNames: [], digest: undefined, needsSignIn: true, ...(notKept.length > 0 ? { notKept } : {}) };
+        await letGo(cfg.id);
+        return saved;
       };
 
       try {
@@ -1036,14 +1111,17 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             throw new Error(`MCP server already configured: ${cfg.id}`);
           }
         }
-        // When the sign-in belongs to another address, unregister and stop `livePrevEntry` before its sign-in is
-        // deleted, so a later failure to store the change can't leave a stopped client registered in `mcpClients`/`tools`.
-        if (livePrevEntry && signInIsForAnother) await stopPrevious(livePrevEntry);
         // Persist encrypted secrets & SQLite metadata BEFORE mutating live tools / mcpClients or stopping prevEntry
         // so persistence failures or shutdown races leave any prior live server and registered tools intact.
         if (cfg.persist !== false) save();
-        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-          throw new Error('Daemon shutting down');
+        // One that isn't saved could not be connected once more.
+        if (livePrevEntry && hasRunningCalls(cfg.id) && (existingRow || cfg.persist !== false)) {
+          if (cfg.persist === false) waitForCalls(cfg.id, 'reconnect');
+          else waitForCalls(cfg.id, 'change', { needsSignIn: false });
+          dropSignInsForOldAddress();
+          const digest = client.getToolsDigest();
+          await client.stop().catch(() => {});
+          return { id: cfg.id, toolNames: livePrevEntry.toolNames, digest, afterCalls: true, ...(notKept.length > 0 ? { notKept } : {}) };
         }
         if (livePrevEntry) {
           for (const oldName of livePrevEntry.toolNames) tools.unregister(oldName);
@@ -1081,25 +1159,16 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         if (client.endedBecause !== undefined) serverEnded(cfg.id, client, client.endedBecause);
         else if (client.hasChangedTools) readToolsAgain(cfg.id, client);
         await evictExternalDriverSessionsForMcpChange();
-        if (livePrevEntry && !stoppedLivePrevEarly) {
-          await livePrevEntry.client.stop().catch(() => {});
-        }
+        if (livePrevEntry) await stopMcpClient(livePrevEntry.client);
         return { id: cfg.id, toolNames, digest: client.getToolsDigest(), ...(notKept.length > 0 ? { notKept } : {}) };
       } catch (err) {
         await client.stop().catch(() => {});
-        try {
-          if (isStopping() || !(await needsSignIn(err, client.config))) throw err;
-          const missing = new McpSignInNeededError(cfg.id, err);
-          if (cfg.persist === false) throw missing;
-          // A key of the user's own that is wrong is told at once, and not saved.
-          if (isStopping() || !cfg.savesBeforeSignIn || hasOwnKey(client.config) || (isRunning(cfg.id) && !signInIsForAnother)) throw err;
-          return await saveBeforeSignIn(missing);
-        } catch (failure) {
-          if (stoppedLivePrevEarly && !live.daemonStopped && !sink.isClosed()) {
-            await evictExternalDriverSessionsForMcpChange().catch(() => {});
-          }
-          throw failure;
-        }
+        if (isStopping() || !(await needsSignIn(err, client.config))) throw err;
+        const missing = new McpSignInNeededError(cfg.id, err);
+        if (cfg.persist === false) throw missing;
+        // A key of the user's own that is wrong is told at once, and not saved.
+        if (isStopping() || !cfg.savesBeforeSignIn || hasOwnKey(client.config) || (isRunning(cfg.id) && !signInIsForAnother)) throw err;
+        return await saveBeforeSignIn(missing);
       }
     });
 
@@ -1161,12 +1230,27 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   /** A running server refused a request for want of a sign-in, or took one again. */
   const noteSignIn = (id: string, client: McpHttpClient | McpStdioPluginClient, refused?: McpUnauthorizedError | McpSignInOverError): void => {
     const state = mcpServerStates.get(id);
-    if (!state || mcpClients.get(id)?.client !== client) return;
+    // What the old connection is told says nothing about the changed settings.
+    if (!state || state.afterCalls === 'change' || mcpClients.get(id)?.client !== client) return;
     mcpServerStates.set(id, {
       ...state,
       needsSignIn: refused !== undefined,
       refusal: refused instanceof McpUnauthorizedError ? refused.challenge : undefined,
     });
+  };
+
+  const reasonOf = (err: unknown): string => redactLocalText(err instanceof Error ? err.message : String(err), getSecretValues())
+    .replace(/^MCP (?:plugin|server) "[^"]*" (?:disconnected|is not running): /, '');
+
+  /** The server has no connection any more, and its tools go at once. */
+  const letGo = async (id: string): Promise<void> => {
+    const entry = mcpClients.get(id);
+    if (!entry) return;
+    mcpClients.delete(id);
+    for (const name of entry.toolNames) tools.unregister(name);
+    daemon.execution?.mcpGateway.revokeByServer(id);
+    await evictExternalDriverSessionsForMcpChange();
+    await stopMcpClient(entry.client);
   };
 
   /** A server ended or could not be started: start it again after a while, a program not again and again. */
@@ -1179,8 +1263,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     const recent = [...(worked ? [] : failedAt.get(id) ?? []).filter((at) => now - at < FAILURES_WITHIN_MS), now];
     failedAt.set(id, recent);
     const isSignInMissing = err instanceof McpSignInNeededError;
-    const why = isSignInMissing ? 'it needs a sign-in' : redactLocalText(err instanceof Error ? err.message : String(err), getSecretValues())
-      .replace(/^MCP (?:plugin|server) "[^"]*" (?:disconnected|is not running): /, '');
+    const why = isSignInMissing ? 'it needs a sign-in' : reasonOf(err);
     const changedTools = err instanceof McpToolsChangedError ? { changedTools: err.changedTools } : {};
     const keepsFailing = recent.length >= MAX_FAILURES;
     const entry = mcpClients.get(id);
@@ -1212,7 +1295,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       attemptCount: recent.length,
       ...(isSignInMissing ? { needsSignIn: true } : {}),
     });
-    if (isSignInMissing) tellWaiting();
+    tellWaiting();
     scheduleReconnect(id, delayMs);
   };
 
@@ -1268,56 +1351,89 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     reconnectTimers.set(id, timer);
   };
 
-  const reconnectMcpServer = async (
-    id: string,
-  ): Promise<{ readonly id: string; readonly toolNames: readonly string[]; readonly digest: string }> =>
+  const reconnectMcpServer = async (id: string, why: 'change' | 'reconnect' = 'reconnect'): Promise<McpReconnectResult> => {
+    reconnects.set(id, (reconnects.get(id) ?? 0) + 1);
+    try {
+      return await reconnectInTurn(id, why);
+    } finally {
+      const left = (reconnects.get(id) ?? 1) - 1;
+      if (left > 0) reconnects.set(id, left);
+      else reconnects.delete(id);
+      tellWaiting();
+    }
+  };
+
+  const reconnectInTurn = (id: string, why: 'change' | 'reconnect'): Promise<McpReconnectResult> =>
     runWithMcpServerLock(mcpServerLocks, id, async () => {
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
         throw new Error('Daemon shutting down');
       }
-      clearReconnectTimerOnly(id);
-      failedAt.delete(id);
-      const gen = reconnectGeneration.get(id) ?? 0;
       const row = loadSavedMcpServerRow(id);
       if (!row) {
         throw new Error(`Persisted MCP server not found: ${id}`);
       }
+      const afterCalls = (toolNames: readonly string[] = []): McpReconnectResult => {
+        waitForCalls(id, why);
+        return { id, toolNames, digest: row.expected_digest ?? '', afterCalls: true };
+      };
+      if (hasRunningCalls(id)) return afterCalls(mcpClients.get(id)?.toolNames);
+      clearReconnectTimerOnly(id);
+      failedAt.delete(id);
+      const gen = reconnectGeneration.get(id) ?? 0;
+      const isForChange = why === 'change' || mcpServerStates.get(id)?.afterCalls === 'change';
       try {
         const res = await connectAndPersistMcpServer(buildConnectConfigFromSavedRow(row));
+        if (res.afterCalls) return afterCalls(res.toolNames);
         return {
           id: res.id,
           toolNames: res.toolNames,
           digest: res.digest ?? row.expected_digest ?? '',
         };
       } catch (err) {
-        if (!isStopping() && reconnectGeneration.get(id) === gen && !isRunning(id) && loadSavedMcpServerRow(id)) {
-          startAgainLater(id, err);
+        if (!isStopping() && reconnectGeneration.get(id) === gen && loadSavedMcpServerRow(id)) {
+          const old = isForChange && isRunning(id) ? mcpClients.get(id)?.client : undefined;
+          if (old) outOfUse.add(old);
+          if (!isRunning(id)) startAgainLater(id, err);
+          if (old) await stopMcpClient(old);
         }
         throw err;
       }
     });
 
-  const signOutOfMcpServer = (id: string): Promise<void> => runWithMcpServerLock(mcpServerLocks, id, async () => {
+  /** The last running call of a server has ended. */
+  function connectAfterCalls(id: string): void {
+    if (!waitsForCalls(id)) return;
+    void runWithMcpServerLock(mcpServerLocks, id, async () => {
+      // Meanwhile it may have been connected anew, or be gone.
+      const why = mcpServerStates.get(id)?.afterCalls;
+      if (!why || isStopping()) return;
+      await reconnectMcpServer(id, why).catch((err: unknown) => {
+        const state = mcpServerStates.get(id);
+        if (isStopping() || !state?.afterCalls) return;
+        // It goes on as it is.
+        mcpServerStates.set(id, { ...state, afterCalls: undefined, lastError: `Could not reconnect: ${reasonOf(err)}` });
+        tellWaiting();
+      });
+    });
+  }
+
+  const signOutOfMcpServer: DaemonMcpManager['signOutOfMcpServer'] = (id) => runWithMcpServerLock(mcpServerLocks, id, async () => {
     if (isStopping()) throw new Error('Daemon shutting down');
     if (!loadSavedMcpServerRow(id)) throw new Error(`Persisted MCP server not found: ${id}`);
     endPendingMcpSignIns(daemon.pendingMcpOAuthFlows, id, 'You signed out of the server.');
     secrets.delete(mcpOAuthSecretKey(id));
-    const entry = mcpClients.get(id);
-    if (entry) {
-      mcpClients.delete(id);
-      for (const name of entry.toolNames) tools.unregister(name);
-      daemon.execution?.mcpGateway.revokeByServer(id);
+    // It may work without a sign-in too.
+    if (hasRunningCalls(id)) {
+      waitForCalls(id, 'change', { needsSignIn: true });
+      return { afterCalls: true };
     }
     clearReconnectTimerOnly(id);
     failedAt.delete(id);
     mcpServerStates.set(id, { id, status: 'reconnecting', lastAttemptAt: Date.now(), attemptCount: 0, needsSignIn: true });
     tellWaiting();
-    if (entry) {
-      await evictExternalDriverSessionsForMcpChange();
-      await entry.client.stop().catch(() => {});
-    }
-    // It may work without a sign-in too.
+    await letGo(id);
     scheduleReconnect(id, 0);
+    return {};
   });
 
   const restoreSavedMcpServers = async (): Promise<void> => {
@@ -1342,6 +1458,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     connectAndPersistMcpServer,
     reconnectMcpServer,
     signOutOfMcpServer,
+    useMcpServer,
+    stopMcpClient,
     cancelMcpReconnect,
     whenToolsReady,
     disposeMcpReconnectTimers,

@@ -53,14 +53,12 @@ function assertRunning({ live, daemonShutdownAbort, sink }: DaemonContext): void
   if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) throw new Error('Daemon shutting down');
 }
 
-/** Where a server is, running or saved; nothing when there is none of this name. */
+/** Where a server is; nothing when there is none of this name. A running one may still be where it was before a change. */
 function serverAt({ mcpClients, sink }: DaemonContext, id: string): { readonly transport?: string | undefined; readonly url?: string | undefined } | undefined {
-  const running = mcpClients.get(id)?.client.config;
   const saved = sink.db
     .query<{ transport: string; url: string | null }, [string]>('SELECT transport, url FROM mcp_servers WHERE id = ?')
     .get(id);
-  if (!running && !saved) return undefined;
-  return { transport: running?.transport ?? saved?.transport, url: running?.url ?? saved?.url ?? undefined };
+  return saved ? { transport: saved.transport, url: saved.url ?? undefined } : mcpClients.get(id)?.client.config;
 }
 
 /** The refusal of a server that is asked without a sign-in, in the way it is connected: it may name the place of the details for one. */
@@ -73,7 +71,8 @@ async function refusalWithoutSignIn(
   let client: McpHttpClient | undefined;
   try {
     const saved = secrets.get(`mcp.${id}.headers`);
-    const headers = mcpClients.get(id)?.client.config.headers
+    const running = mcpClients.get(id)?.client.config;
+    const headers = (running?.url === url ? running.headers : undefined)
       ?? await resolveMcpRecordSecretRefs(secrets, id, saved ? JSON.parse(saved) as Record<string, string> : undefined, 'header');
     client = new McpHttpClient({
       id,
@@ -444,8 +443,7 @@ export function registerMcpSignInRpcs(ctx: ModuleContext, daemon: DaemonContext)
     inputSchema: z.object({ id: SERVER_ID }),
     handler: async ({ id }) => {
       await daemon.harnessProviderService.signIns.drop(mcpSignInKey(id));
-      await daemon.signOutOfMcpServer(id);
-      return { signedOut: true };
+      return { signedOut: true, ...await daemon.signOutOfMcpServer(id) };
     },
   });
 }

@@ -1,6 +1,12 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, ShieldAlert, Smartphone, Trash2, Upload } from 'lucide-react';
-import { isSigningIn, splitCommandLine, type McpServerSignIn as McpServerSignInState } from '@goodvibes/contracts';
+import {
+  isSigningIn,
+  mcpServerAfterCallsLine,
+  splitCommandLine,
+  type McpServerAfterCalls,
+  type McpServerSignIn as McpServerSignInState,
+} from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient } from '@goodvibes/client-runtime';
 import { relayBase64UrlDecode, relayBase64UrlEncode } from '@goodvibes/client-runtime';
@@ -280,6 +286,7 @@ export function PlacesView(props: {
     readonly lastAttemptAt?: number | undefined;
     readonly nextRetryAt?: number | undefined;
     readonly attemptCount?: number | undefined;
+    readonly afterCalls?: McpServerAfterCalls | undefined;
     readonly changedTools?: readonly string[] | undefined;
     readonly toolCount: number;
     readonly digest?: string | undefined;
@@ -1042,9 +1049,14 @@ export function PlacesView(props: {
                           <strong>{s.id}</strong> ({s.transport}){' '}
                           <span className={signInPill ? 'gv-pill gv-pill-warn' : pillClass}>{signInPill ?? status}</span> · {s.toolCount} tools
                           {s.digest && <div className="gv-muted" style={{ fontSize: 11 }}>SHA-256: {s.digest.slice(0, 16)}…</div>}
-                          {status !== 'connected' && s.lastError && !signInPill && (
-                            <div className="gv-muted" style={{ fontSize: 11, color: 'var(--gv-danger, #f87171)' }}>
+                          {s.lastError && !signInPill && (
+                            <div className="gv-muted" style={{ fontSize: 11, color: 'var(--gv-danger, #f87171)', overflowWrap: 'anywhere' }}>
                               {s.lastError}
+                            </div>
+                          )}
+                          {s.afterCalls && (
+                            <div className="gv-muted" role="status" style={{ fontSize: 11 }}>
+                              {mcpServerAfterCallsLine(s.afterCalls)}
                             </div>
                           )}
                           {s.changedTools && (
@@ -1071,10 +1083,12 @@ export function PlacesView(props: {
                                 if (!reqClient) return;
                                 const reqHostGen = hostGenRef.current;
                                 try {
-                                  await callWithStepUp('mcp.repin', { id: s.id });
+                                  const res = await callWithStepUp<{ afterCalls?: boolean }>('mcp.repin', { id: s.id });
                                   if (!isCurrentHost(reqClient, reqHostGen)) return;
                                   await loadTab('mcp');
-                                  if (isCurrentHost(reqClient, reqHostGen)) onNotify(`All tools of "${s.id}" are used now`, 'success');
+                                  if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                  if (res.afterCalls) onNotify(`"${s.id}": ${mcpServerAfterCallsLine('change')}`, 'info');
+                                  else onNotify(`All tools of "${s.id}" are used now`, 'success');
                                 } catch (err) {
                                   if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                                 }
@@ -1093,13 +1107,16 @@ export function PlacesView(props: {
                               const reqHostGen = hostGenRef.current;
                               setReconnectingMcpId(s.id);
                               try {
-                                const res = await callWithStepUp<{ id: string; toolNames?: readonly string[] }>(
+                                const res = await callWithStepUp<{ id: string; toolNames?: readonly string[]; afterCalls?: boolean }>(
                                   'mcp.servers.reconnect',
                                   { id: s.id },
                                 );
                                 if (!isCurrentHost(reqClient, reqHostGen)) return;
                                 await loadTab('mcp');
-                                if (isCurrentHost(reqClient, reqHostGen)) {
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                if (res.afterCalls) {
+                                  onNotify(`"${s.id}": ${mcpServerAfterCallsLine('reconnect')}`, 'info');
+                                } else {
                                   const count = Array.isArray(res?.toolNames) ? res.toolNames.length : 0;
                                   onNotify(`Reconnected MCP server "${s.id}" (${count} tools)`, 'success');
                                 }

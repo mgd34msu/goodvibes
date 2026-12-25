@@ -91,6 +91,15 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function savedCommand(json: string | null): string[] | undefined {
+  try {
+    const parsed = JSON.parse(json ?? 'null') as unknown;
+    return Array.isArray(parsed) ? parsed.filter((part): part is string => typeof part === 'string') : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export interface SubscriptionOAuthHooks {
   readonly exchangeOpenAiCodexAuthCode?: typeof exchangeOpenAiCodexAuthCode | undefined;
   readonly startCopilotDeviceAuth?: typeof startCopilotDeviceAuth | undefined;
@@ -387,103 +396,65 @@ export function registerProviderRpcs(
         readonly needsSignIn?: boolean | undefined;
         readonly signedIn?: boolean | undefined;
         readonly signIn?: ProgramSignIn | undefined;
+        /** It connects anew when its running calls have ended, for a change or because the user wants that. */
+        readonly afterCalls?: 'change' | 'reconnect' | undefined;
         readonly toolCount: number;
         readonly tools: readonly string[];
         readonly digest: string;
       }> = [];
 
-      for (const [id, entry] of mcpClients.entries()) {
+      const saved = new Map(sink.db
+        .query<{
+          id: string;
+          transport: string;
+          command_json: string | null;
+          url: string | null;
+          expected_digest: string | null;
+          project: string;
+        }, []>('SELECT id, transport, command_json, url, expected_digest, project FROM mcp_servers')
+        .all()
+        .map((row) => [row.id, row]));
+      for (const id of new Set([...mcpClients.keys(), ...saved.keys()])) {
+        const entry = mcpClients.get(id);
+        const row = saved.get(id);
         const connState = daemon.mcpServerStates?.get(id);
-        entry.client.checkIsAlive(30_000);
+        entry?.client.checkIsAlive(30_000);
+        // The running connection may still have the settings from before a change.
+        const url = row ? row.url : entry?.client.config.url;
+        const command = row ? savedCommand(row.command_json) : entry?.client.config.command;
+        const project = row ? row.project : entry?.project;
+        const transport = row ? row.transport : entry?.client.config.transport ?? (url ? 'http' : 'stdio');
         servers.push({
           id,
-          transport: entry.client.config.transport ?? (entry.client.config.url ? 'http' : 'stdio'),
-          target: formatRedactedTarget(entry.client.config.url, entry.client.config.command),
-          ...(entry.project ? { project: entry.project } : {}),
-          status: connState?.status ?? 'connected',
+          transport: transport === 'http' || transport === 'sse' ? transport : 'stdio',
+          target: formatRedactedTarget(url, command),
+          ...(project ? { project } : {}),
+          status: entry ? connState?.status ?? 'connected' : connState?.status === 'reconnecting' ? 'reconnecting' : 'offline',
           ...(connState?.lastError !== undefined ? { lastError: connState.lastError } : {}),
           ...(connState?.lastAttemptAt !== undefined ? { lastAttemptAt: connState.lastAttemptAt } : {}),
           ...(connState?.nextRetryAt !== undefined ? { nextRetryAt: connState.nextRetryAt } : {}),
           ...(connState?.changedTools ? { changedTools: connState.changedTools } : {}),
-          ...(entry.client.config.url ? signInOf(id, connState) : {}),
+          ...(connState?.afterCalls ? { afterCalls: connState.afterCalls } : {}),
+          ...(url ? signInOf(id, connState) : {}),
           attemptCount: connState?.attemptCount ?? 0,
-          toolCount: entry.toolNames.length,
-          tools: entry.toolNames,
-          digest: entry.client.getToolsDigest() ?? '',
+          toolCount: entry?.toolNames.length ?? 0,
+          tools: entry?.toolNames ?? [],
+          digest: (entry ? entry.client.getToolsDigest() : row?.expected_digest) ?? '',
         });
-      }
-
-      if (sink.db && !sink.isClosed()) {
-        let persistedRows: Array<{
-          readonly id: string;
-          readonly transport: string;
-          readonly command_json: string | null;
-          readonly url: string | null;
-          readonly expected_digest: string | null;
-          readonly project: string;
-        }> = [];
-        try {
-          persistedRows = sink.db
-            .query<
-              {
-                id: string;
-                transport: string;
-                command_json: string | null;
-                url: string | null;
-                expected_digest: string | null;
-                project: string;
-              },
-              []
-            >('SELECT id, transport, command_json, url, expected_digest, project FROM mcp_servers')
-            .all();
-        } catch {
-          persistedRows = [];
-        }
-        for (const row of persistedRows) {
-          if (mcpClients.has(row.id)) continue;
-          let cmd: string[] | undefined;
-          if (row.command_json) {
-            try {
-              const parsedCmd = JSON.parse(row.command_json) as unknown;
-              if (Array.isArray(parsedCmd)) {
-                cmd = parsedCmd.filter((item): item is string => typeof item === 'string');
-              }
-            } catch {
-              // ignore malformed stored command JSON
-            }
-          }
-          const connState = daemon.mcpServerStates?.get(row.id);
-          const status: 'reconnecting' | 'offline' =
-            connState?.status === 'reconnecting' ? 'reconnecting' : 'offline';
-          const transport: 'stdio' | 'http' | 'sse' =
-            row.transport === 'sse' ? 'sse' : row.transport === 'http' ? 'http' : 'stdio';
-          servers.push({
-            id: row.id,
-            transport,
-            target: formatRedactedTarget(row.url, cmd),
-            ...(row.project ? { project: row.project } : {}),
-            status,
-            ...(connState?.lastError !== undefined ? { lastError: connState.lastError } : {}),
-            ...(connState?.lastAttemptAt !== undefined ? { lastAttemptAt: connState.lastAttemptAt } : {}),
-            ...(connState?.nextRetryAt !== undefined ? { nextRetryAt: connState.nextRetryAt } : {}),
-            ...(connState?.changedTools ? { changedTools: connState.changedTools } : {}),
-            ...(row.url ? signInOf(row.id, connState) : {}),
-            attemptCount: connState?.attemptCount ?? 0,
-            toolCount: 0,
-            tools: [],
-            digest: row.expected_digest ?? '',
-          });
-        }
       }
 
       return { servers };
     },
   });
 
-  const removeMcpServer = (id: string): Promise<{ readonly removed: boolean }> => runWithMcpServerLock(mcpServerLocks, id, async () => {
+  const removeMcpServer = (id: string, isRenamed = false): Promise<{ readonly removed: boolean }> => runWithMcpServerLock(mcpServerLocks, id, async () => {
     if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
       throw new Error('Daemon shutting down');
     }
+    // Before the calls that wait for it go on: they find it gone, and none begins at a connection that ends now.
+    const entry = mcpClients.get(id);
+    mcpClients.delete(id);
+    for (const name of entry?.toolNames ?? []) tools.unregister(name);
     daemon.cancelMcpReconnect?.(id);
     daemon.mcpServerStates?.delete(id);
     endPendingMcpSignIns(pendingMcpOAuthFlows, id, 'The server was removed.');
@@ -493,14 +464,13 @@ export function registerProviderRpcs(
     const envDeleted = secrets.delete(`mcp.${id}.env`);
     const oauthDeleted = secrets.delete(mcpOAuthSecretKey(id));
     const secretsDeleted = headersDeleted || envDeleted || oauthDeleted;
-    const entry = mcpClients.get(id);
     if (!entry) return { removed: dbDeleted || secretsDeleted };
-    mcpClients.delete(id);
-    for (const name of entry.toolNames) tools.unregister(name);
     // A removed server goes at once, also from a program whose turn is left running.
     daemon.execution?.mcpGateway.revokeByServer(id);
     await daemon.evictExternalDriverSessionsForMcpChange();
-    await entry.client.stop().catch(() => {});
+    // Calls that run under the old name of a server come to their end.
+    if (isRenamed) await daemon.stopMcpClient(entry.client);
+    else await entry.client.stop().catch(() => {});
     return { removed: true };
   });
 
@@ -534,7 +504,7 @@ export function registerProviderRpcs(
         keepsTheRest: true,
         savesBeforeSignIn: true,
       });
-      if (oldId) await removeMcpServer(oldId);
+      if (oldId) await removeMcpServer(oldId, true);
       return saved;
     },
   });
@@ -690,7 +660,8 @@ export function registerProviderRpcs(
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
         throw new Error('Daemon shutting down');
       }
-      const liveClient = mcpClients.get(p.id);
+      // While a change waits for running calls, the saved settings are the ones that count.
+      const liveClient = daemon.mcpServerStates?.get(p.id)?.afterCalls === 'change' ? undefined : mcpClients.get(p.id);
         const persisted = sink.db.query<{
           id: string;
           transport: string;
@@ -888,7 +859,13 @@ export function registerProviderRpcs(
         if (nextReconnectCfg) {
           try {
             const reconnected = await daemon.connectAndPersistMcpServer(nextReconnectCfg);
-            return { ok: true, ...pin, reconnected: true, toolNames: reconnected.toolNames };
+            return {
+              ok: true,
+              ...pin,
+              reconnected: !reconnected.afterCalls,
+              toolNames: reconnected.toolNames,
+              ...(reconnected.afterCalls ? { afterCalls: true } : {}),
+            };
           } catch (reconnectErr) {
             try {
               mcpPinStore.restoreServerPin(priorPinSnapshot);

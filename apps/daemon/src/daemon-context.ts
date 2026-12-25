@@ -287,6 +287,16 @@ export interface McpServerConnectionState {
   readonly needsSignIn?: boolean | undefined;
   /** What the running server said about its sign-in when it refused a request. */
   readonly refusal?: BearerChallenge | undefined;
+  /** It connects anew when its running calls have ended: with settings that were changed, or as it is because the user wants that. */
+  readonly afterCalls?: 'change' | 'reconnect' | undefined;
+}
+
+export interface McpReconnectResult {
+  readonly id: string;
+  readonly toolNames: readonly string[];
+  readonly digest: string;
+  /** Calls run at the server: it connects anew when they have ended. */
+  readonly afterCalls?: true | undefined;
 }
 
 export interface McpClientEntry {
@@ -336,6 +346,8 @@ export interface McpConnectResult {
   readonly notKept?: readonly McpNotKept[] | undefined;
   /** It is saved, and connects once the user has signed in to it. */
   readonly needsSignIn?: boolean | undefined;
+  /** It is saved, and applies when the calls that run at the server have ended. */
+  readonly afterCalls?: true | undefined;
 }
 
 export interface DecisionTargetInfo {
@@ -594,11 +606,18 @@ export interface DaemonContext {
     readonly sessionId?: string | undefined;
   }) => Promise<void>;
   connectAndPersistMcpServer: (cfg: McpConnectConfig) => Promise<McpConnectResult>;
-  reconnectMcpServer: (
-    id: string,
-  ) => Promise<{ readonly id: string; readonly toolNames: readonly string[]; readonly digest: string }>;
+  /** Connects a saved server anew. After a change its old connection is given up also when that fails. */
+  reconnectMcpServer: (id: string, why?: 'change' | 'reconnect') => Promise<McpReconnectResult>;
   /** Deletes the sign-in of a server and connects it again without one. */
-  signOutOfMcpServer: (id: string) => Promise<void>;
+  signOutOfMcpServer: (id: string) => Promise<{ readonly afterCalls?: true | undefined }>;
+  /** A request that a call makes: a change of the server waits for it, and unless it `waits: false` it waits for a change that is to come. */
+  useMcpServer: <T>(
+    id: string,
+    work: (client: McpClientEntry['client']) => Promise<T>,
+    options?: { readonly signal?: AbortSignal | undefined; readonly waits?: false | undefined },
+  ) => Promise<T>;
+  /** Stops a connection that is not used any more, once its calls have ended. */
+  stopMcpClient: (client: McpClientEntry['client']) => Promise<void>;
   cancelMcpReconnect: (id: string) => void;
   /** Settles once the daemon has started and no server of these tools is still being connected, or the limit is reached. */
   whenToolsReady: (toolNames: readonly string[], limit?: AbortSignal) => Promise<void>;

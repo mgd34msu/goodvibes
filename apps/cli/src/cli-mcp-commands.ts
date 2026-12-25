@@ -19,6 +19,8 @@ import { StringDecoder } from 'node:string_decoder';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
+  mcpServerAfterCallsLine,
+  type McpServerAfterCalls,
   type PermissionMode,
   type RiskClass,
 } from '@goodvibes/contracts';
@@ -660,6 +662,8 @@ export async function handleMcpRepinCommand(input: {
       });
       if (output === 'json' || output === 'stream-json') {
         out(`${JSON.stringify({ ok: true, mode: 'daemon', serverName: trimmed, ...rpcRes }, null, 2)}\n`);
+      } else if (rpcRes['afterCalls'] === true) {
+        out(`MCP server "${sanitizeDisplayText(trimmed)}": ${mcpServerAfterCallsLine('change')}\n`);
       } else {
         const pinnedCount = typeof rpcRes['pinnedCount'] === 'number' ? rpcRes['pinnedCount'] : undefined;
         out(
@@ -759,9 +763,12 @@ export async function handleMcpSubcommand(input: {
       readonly id: string;
       readonly toolNames: readonly string[];
       readonly digest: string;
+      readonly afterCalls?: boolean | undefined;
     }>('mcp.servers.reconnect', { id: serverId });
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
       out(`${JSON.stringify({ ok: true, ...res }, null, 2)}\n`);
+    } else if (res?.afterCalls) {
+      out(`MCP server "${sanitizeDisplayText(serverId)}": ${mcpServerAfterCallsLine('reconnect')}\n`);
     } else {
       const count = Array.isArray(res?.toolNames) ? res.toolNames.length : 0;
       out(`Reconnected MCP server "${sanitizeDisplayText(res?.id ?? serverId)}" (${count} tool${count === 1 ? '' : 's'}).\n`);
@@ -1048,6 +1055,7 @@ export async function handleMcpSubcommand(input: {
       readonly nextRetryAt?: number | undefined;
       readonly attemptCount?: number | undefined;
       readonly needsSignIn?: boolean | undefined;
+      readonly afterCalls?: McpServerAfterCalls | undefined;
       readonly toolCount: number;
     }>;
   }>('mcp.servers.list', {});
@@ -1063,10 +1071,11 @@ export async function handleMcpSubcommand(input: {
   const lines = servers.map((s) => {
     const status = s.needsSignIn ? 'sign-in needed' : s.status ?? 'connected';
     const base = `  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)}) [${sanitizeDisplayText(status)}] · ${s.toolCount} tool${s.toolCount === 1 ? '' : 's'} · ${sanitizeDisplayText(s.project ?? 'all projects')}`;
-    if (status !== 'connected' && s.lastError && !s.needsSignIn) {
-      return `${base}\n    error: ${sanitizeDisplayText(s.lastError)}`;
-    }
-    return base;
+    return [
+      base,
+      ...(s.afterCalls ? [`    ${mcpServerAfterCallsLine(s.afterCalls)}`] : []),
+      ...(s.lastError && !s.needsSignIn ? [`    error: ${sanitizeDisplayText(s.lastError)}`] : []),
+    ].join('\n');
   });
   out(`MCP servers (${servers.length}):\n${lines.join('\n')}\n`);
   return 0;

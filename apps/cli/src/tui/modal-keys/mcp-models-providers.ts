@@ -287,20 +287,21 @@ export function handleMcpModalKey(
     setModalInFlight(wm, opKey, true);
     wm.statusNotice = `Reconnecting MCP server "${cur.id}"…`;
     actions.renderNow();
-    void tui.client.call<{ id: string; toolNames?: readonly string[] }>('mcp.servers.reconnect', { id: cur.id })
+    void tui.client.call<{ id: string; toolNames?: readonly string[]; afterCalls?: boolean }>('mcp.servers.reconnect', { id: cur.id })
       .then(async (res) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
         const servers = await readMcpServers(tui).catch(() => []);
         if (tui.closed || tui.hostGen !== hostGen) return;
         const count = Array.isArray(res?.toolNames) ? res.toolNames.length : 0;
-        const msg = `Reconnected MCP server "${cur.id}" (${count} tool${count === 1 ? '' : 's'})`;
+        // When it waits for running calls, its row says so.
+        const msg = res?.afterCalls ? undefined : `Reconnected MCP server "${cur.id}" (${count} tool${count === 1 ? '' : 's'})`;
         if (tui.activeWorkspaceModal === wm && tui.mcpLoadSeq === ticket) {
           wm.servers = servers;
           const nextFiltered = filterMcpServers(wm.servers, wm.query);
           wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
           wm.statusNotice = msg;
         }
-        actions.setTransientStatus(msg);
+        if (msg) actions.setTransientStatus(msg);
         actions.renderNow();
       })
       .catch(async (err) => {
@@ -333,12 +334,12 @@ export function handleMcpModalKey(
     setModalInFlight(wm, opKey, true);
     wm.statusNotice = `Reading the tools of "${cur.id}"…`;
     actions.renderNow();
-    void tui.client.call('mcp.repin', { id: cur.id })
-      .then(async () => {
+    void tui.client.call<{ afterCalls?: boolean }>('mcp.repin', { id: cur.id })
+      .then(async (res) => {
         const servers = await readMcpServers(tui);
         if (tui.closed || tui.hostGen !== hostGen) return;
         wm.servers = servers;
-        wm.statusNotice = `All tools of "${cur.id}" are used now`;
+        wm.statusNotice = res?.afterCalls ? undefined : `All tools of "${cur.id}" are used now`;
       })
       .catch((err: unknown) => {
         wm.statusNotice = `The tools of "${cur.id}" could not be read: ${err instanceof Error ? err.message : String(err)}`;

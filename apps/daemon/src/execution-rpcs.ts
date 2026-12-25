@@ -36,7 +36,7 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { readBoundedMcpResource } from './mcp-gateway.ts';
+import { readBoundedMcpResource, resourcesOf } from './mcp-gateway.ts';
 
 // ---------------------------------------------------------------------------
 // Daemon Execution RPCs (Multi-Repo Workspaces, Durable Signals, Session Trees,
@@ -623,8 +623,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       }
       const pendingLock = daemon.mcpServerLocks.get(p.serverName);
       if (pendingLock) await pendingLock.catch(() => {});
-      const entry = daemon.mcpClients.get(p.serverName);
-      if (!entry) {
+      if (!daemon.mcpClients.has(p.serverName)) {
         throw new Error(`MCP server "${p.serverName}" is not connected`);
       }
       const sessionId = p.sessionId ?? 'mcp-apps';
@@ -685,7 +684,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         ? getPrincipalRedactionContext(caller, buildExportRedactionContext())
         : undefined;
       const readOut = await readBoundedMcpResource({
-        client: entry.client,
+        client: resourcesOf(daemon, p.serverName),
         uri: effectiveUri,
         ...(redactionCtx ? { cleanText: (raw: string) => redactExportText(raw, redactionCtx) } : {}),
       });

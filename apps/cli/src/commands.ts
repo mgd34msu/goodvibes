@@ -8,6 +8,7 @@ import {
   AUTONOMY_LEVEL_SPECS,
   DRIVER_IDS,
   keyHoldLine,
+  mcpServerAfterCallsLine,
   parseAutonomyLevel,
   PERMISSION_MODES,
   REASONING_EFFORTS,
@@ -1423,8 +1424,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx.write('Refused /mcp reconnect while --ssh is active: local MCP server management is disabled under remote-only SSH isolation.\n');
             return;
           }
-          const res = await ctx.client.call<{ id: string; toolNames: string[] }>('mcp.servers.reconnect', { id: args[1] });
-          ctx.write(`Reconnected MCP server "${sanitizeDisplayText(res.id)}" (${res.toolNames.length} tools).\n`);
+          const res = await ctx.client.call<{ id: string; toolNames: string[]; afterCalls?: boolean }>('mcp.servers.reconnect', { id: args[1] });
+          const name = `MCP server "${sanitizeDisplayText(res.id)}"`;
+          ctx.write(res.afterCalls ? `${name}: ${mcpServerAfterCallsLine('reconnect')}\n` : `Reconnected ${name} (${res.toolNames.length} tools).\n`);
           return;
         }
         if (args[0] === 'remove' && args[1]) {

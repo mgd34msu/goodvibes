@@ -13,10 +13,12 @@ import {
   HISTORY_AS_TEXT,
   isHistoryTokens,
   isProgramChoiceKey,
+  isPurchaseWait,
   parseAutonomyLevel,
   PermissionModeSchema,
   permissionModeToAutonomyLevel,
   PROGRAM_SWITCHES,
+  PURCHASE_WAIT,
   ReasoningEffortSchema,
   type AutonomyLevel,
   type DriverId,
@@ -1313,6 +1315,11 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           }
           valueToStore = parsed;
         }
+      }
+      if (p.key === PURCHASE_WAIT.key && p.value !== null) {
+        const minutes = typeof p.value === 'string' && p.value.trim() ? Number(p.value) : p.value;
+        if (!isPurchaseWait(minutes)) throw new Error(`${p.key} must be a number of minutes, up to ${PURCHASE_WAIT.max}`);
+        valueToStore = minutes;
       }
       if (p.key === 'decision.baseUrl' || p.key === 'decision.lowStakesBaseUrl' || p.key === 'embeddings.baseUrl') {
         if (p.value !== null && typeof p.value !== 'string') {

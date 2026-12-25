@@ -1,13 +1,12 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_PAYMENTS_VAULT_MIGRATIONS } from './migrations.ts';
-import type { UntrustedContentLedger } from '@goodvibes/policy';
 import { redactPaymentCards } from '@goodvibes/redaction';
-import { composedCheckoutVerificationBattery, MOD_PAYMENTS_OWNED_TABLES } from './batteries.ts';
+import { MOD_PAYMENTS_OWNED_TABLES } from './batteries.ts';
 import { BrowserCheckoutDriver } from './browser-checkout-driver.ts';
 import { CardMaterialStore, type CardSecretPort } from './card-material.ts';
 import { CardMaterialRedactor, type CardFieldGuard } from './card-redaction.ts';
@@ -16,7 +15,6 @@ import {
   assertAllowedApprovalTransport,
   assertAllowedCardEntryTransport,
   assertNoRawCardOrCvv,
-  computeVerificationItemDigest,
   PurchaseWindowManager,
   sanitizePaymentLedgerText,
   type PaymentEntryTransport,
@@ -33,7 +31,7 @@ import {
   parseMinorUnits,
   stripInvisibleFormatChars,
 } from './money.ts';
-import { evaluatePaymentTaint } from './taint-gate.ts';
+import { buysWithoutAnswer, PurchaseWaits, type PurchaseHost } from './purchase-waits.ts';
 
 export interface TokenizedPaymentProfile {
   readonly id: string;
@@ -493,39 +491,21 @@ export class PaymentVaultStore {
     }));
   }
 
-  /**
-   * Match an operator-configured standing merchant rule for `(merchantDomain, profileId, amountUsd)`.
-   * Matches strictly by verified domain/registrable domain (never caller-supplied merchantName)
-   * and enforces `amountUsd <= rule.maxAmountUsd`.
-   */
-  matchStandingRule(
-    merchantDomain: string,
-    _merchantName: string,
-    profileId: string,
-    amountUsd: number,
-  ): StandingMerchantRule | null {
-    if (!Number.isFinite(amountUsd) || amountUsd <= 0) return null;
+  /** The user's rule for a shop with this card, the one with the highest amount when there are several. Goes by the shop's domain only, never by the name it gives itself. */
+  shopRule(merchantDomain: string, profileId: string): StandingMerchantRule | null {
     const host = extractCanonicalHostname(merchantDomain);
-    if (!host) return null;
-    const reg = registrableDomain(host);
-    if (!reg) return null;
+    if (!host || !registrableDomain(host)) return null;
+    let found: StandingMerchantRule | null = null;
     for (const rule of this.listStandingRules()) {
       if (rule.profileId !== profileId) continue;
-      if (!Number.isFinite(rule.maxAmountUsd) || rule.maxAmountUsd <= 0 || amountUsd > rule.maxAmountUsd) continue;
-      const pat = rule.merchantPattern.trim().toLowerCase().replace(/\.$/, '');
-      if (!pat) continue;
-      if (pat.startsWith('*.')) {
-        const suffix = pat.slice(2);
-        const sufReg = registrableDomain(suffix);
-        if (!sufReg) continue;
-        if (host === suffix || host.endsWith(`.${suffix}`)) return rule;
-      } else {
-        const patReg = registrableDomain(pat);
-        if (!patReg) continue;
-        if (host === pat) return rule;
-      }
+      if (!Number.isFinite(rule.maxAmountUsd) || rule.maxAmountUsd <= 0) continue;
+      const pattern = rule.merchantPattern.trim().toLowerCase().replace(/\.$/, '');
+      const domain = pattern.startsWith('*.') ? pattern.slice(2) : pattern;
+      if (!domain || !registrableDomain(domain)) continue;
+      const covers = host === domain || (pattern !== domain && host.endsWith(`.${domain}`));
+      if (covers && (!found || rule.maxAmountUsd > found.maxAmountUsd)) found = rule;
     }
-    return null;
+    return found;
   }
 
   deleteProfile(id: string): boolean {
@@ -537,35 +517,42 @@ export class PaymentVaultStore {
 const UNCONFIRMED_ORDER_NOTE =
   'The order counts toward the limit as not confirmed. Don\'t send it again. Find out whether it went through, for example from the shop\'s mail; if it didn\'t, the user can remove it under Personal, Payments.';
 
+const CHANGED_TOTAL_STEPS =
+  'If the shop\'s total is another one now, run payments_checkout_verify with it, open the purchase again with payments_window_open and this window in replacesWindowId, then fill in the card and send the order.';
+
+const BANK_CHECK_STEPS =
+  'The bank wants the user to confirm this payment, for example in their banking app, and only they can do that. Tell them. Don\'t send the order again. When they have confirmed it, call payments_window_status with this windowId and the pageId to see whether the order went through.';
+
 export interface PaymentsRuntimeHandle {
   readonly store: PaymentVaultStore;
   readonly cardStore: CardMaterialStore;
   readonly redactor: CardMaterialRedactor;
   readonly windows: PurchaseWindowManager;
+  /** The user wrote in the chat of a session, which may answer a purchase that waits there. */
+  readonly userWrote: (sessionId: string, text: string) => void;
 }
 
 export function createPaymentsModule(
   db: Database,
   options?: {
-    readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
-    readonly hasAnyExposedSession?: (() => boolean) | undefined;
+    /** Asks the user about each purchase; without it a purchase only waits on the Payments page. */
+    readonly purchaseHost?: PurchaseHost | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
     readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
-    readonly taintLedger?: UntrustedContentLedger | undefined;
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
     readonly cardSecrets?: CardSecretPort | undefined;
     readonly redactor?: CardMaterialRedactor | undefined;
     readonly browserEngine?: (() => CheckoutBrowserEngine | undefined) | undefined;
     readonly resolveEntryTransport?: ((method: string) => PaymentEntryTransport) | undefined;
     readonly fxRatesToUsd?: Readonly<Record<string, number>> | undefined;
-    readonly requireCheckoutVerification?: boolean | undefined;
     readonly onReady?: ((handle: PaymentsRuntimeHandle | null) => void) | undefined;
     readonly orderAnswerTiming?: OrderAnswerTiming | undefined;
   },
 ): GoodVibesModule {
   let store: PaymentVaultStore | null = null;
   let windows: PurchaseWindowManager | null = null;
+  let waits: PurchaseWaits | null = null;
   let unregisterStoredSecrets: (() => void) | null = null;
   const redactor = options?.redactor ?? new CardMaterialRedactor();
   const cardStore = new CardMaterialStore(options?.cardSecrets);
@@ -576,9 +563,20 @@ export function createPaymentsModule(
     return store;
   };
   const getWindows = (): PurchaseWindowManager => {
-    if (!windows) windows = new PurchaseWindowManager(db, cardStore, options?.judgmentPort, redactor);
+    if (!windows) {
+      windows = new PurchaseWindowManager(db, cardStore, options?.judgmentPort, redactor, {
+        onTransition: (win) => waits?.settle(win),
+        onUnclearAnswer: (windowId) => waits?.leaveUnclear(windowId),
+      });
+    }
     return windows;
   };
+  const userWrote = (sessionId: string, text: string): void =>
+    waits?.userWrote(sessionId, text, options?.resolveEntryTransport?.('payments.windows.reply') ?? 'remote-unpaired');
+  const checkCard = (win: PurchaseWindowRecord): { readonly allowed: boolean; readonly reason: string } =>
+    getStore().checkSpendCap(win.profileId, win.amountUsd, new Date(), {
+      reservedUsd: getWindows().reservedUsdForProfile(win.profileId, win.id),
+    });
 
   // Strictly resolve FX rates from operator-configured table only; never trust caller-supplied overrides.
   const resolveFxRate = (currency: string): number | undefined => {
@@ -689,7 +687,7 @@ export function createPaymentsModule(
       name: 'Payment Containment',
       version: '4.3.0',
       kind: 'tool-pack',
-      description: 'Tokenized payment profiles, isolated encrypted card autofill, zero-tolerance checkout extraction/repricing, purchase windows, and boot recovery',
+      description: 'Payment cards with their CVV, stored encrypted, and purchases by the agent in the browser within the limit set per card',
       capabilities: [
         'payments.registerProfile',
         'payments.listProfiles',
@@ -702,7 +700,6 @@ export function createPaymentsModule(
         'payments.standing.add',
         'payments.standing.list',
         'payments.deleteProfile',
-        'payments.verifyCheckout',
         'payments.card.set',
         'payments.card.status',
         'payments.card.delete',
@@ -769,26 +766,35 @@ export function createPaymentsModule(
         }
         return effectiveSessionId;
       };
-      const assertVerifiedSession = (method: string, sessionId: string, checkActiveExposure: boolean): void => {
+      const assertVerifiedSession = (method: string, sessionId: string): void => {
         const hasSessionVerifier = options?.isKnownSession !== undefined || hasSessionsTable();
-        if (checkActiveExposure && options?.hasAnyExposedSession?.() && !isVerifiedSession(sessionId)) {
-          throw new Error(`Refused ${method}: unverified sessionId "${sessionId}" cannot bypass active untrusted exposure.`);
-        }
         if (hasSessionVerifier && !isVerifiedSession(sessionId)) {
           throw new Error(`Refused ${method}: unknown or closed sessionId "${sessionId}".`);
         }
       };
+      const listCards = () => getStore().listProfiles().map((profile) => {
+        const { hasStoredCard, hasSecurityCode } = cardStore.summarize(profile.id);
+        return { ...profile, hasStoredCard, hasSecurityCode };
+      });
       const s = getStore();
       const w = getWindows();
       w.runRecoverySweep();
       unregisterStoredSecrets = redactor.registerStoredSecretProvider(() =>
         cardStore.collectRedactionValues(s.listProfiles().map((p) => p.id)),
       );
-      options?.onReady?.({ store: s, cardStore, redactor, windows: w });
+      if (options?.purchaseHost) {
+        waits = new PurchaseWaits(w, {
+          shopRule: (merchantDomain, profileId) => s.shopRule(merchantDomain, profileId),
+          checkCard,
+          cardOf: (profileId) => s.getProfile(profileId),
+        }, options.purchaseHost);
+        void waits.resume();
+      }
+      options?.onReady?.({ store: s, cardStore, redactor, windows: w, userWrote });
       ctx.registerRpc({
         method: 'payments.registerProfile',
         riskClass: 'admin',
-        description: 'Register a tokenized payment profile (last4 only — never full PAN or CVV)',
+        description: 'Register a card by its last four digits; its number and CVV are stored with payments.card.set',
         inputSchema: z.object({
           label: z.string().trim().min(1),
           brand: z.string().trim().min(1),
@@ -802,14 +808,9 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.listProfiles',
         riskClass: 'admin',
-        description: 'List tokenized payment profiles, each with whether its card is stored and whether a CVV is held for its next purchase',
+        description: 'List the cards, each with whether its number and its CVV are stored',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({
-          profiles: getStore().listProfiles().map((profile) => {
-            const { hasStoredCard, hasEphemeralSecurityCode } = cardStore.summarize(profile.id);
-            return { ...profile, hasStoredCard, hasEphemeralSecurityCode };
-          }),
-        }),
+        handler: async () => ({ profiles: listCards() }),
       });
       ctx.registerRpc({
         method: 'payments.checkSpendCap',
@@ -832,7 +833,7 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.recordPurchase',
         riskClass: 'admin',
-        description: 'Record a verified owner-authorized purchase against the cumulative daily/monthly budget ledger',
+        description: 'Record a purchase of the user, so it counts toward the card\'s daily and monthly limit',
         inputSchema: z.object({
           profileId: z.string().min(1),
           merchant: z.string().trim().min(1),
@@ -845,21 +846,7 @@ export function createPaymentsModule(
           if (redactor.containsLiveMaterial(JSON.stringify({ merchant: p.merchant, note: p.note }), sessionId)) {
             throw new Error('Refused payments.recordPurchase: live card material detected in purchase payload.');
           }
-          const sessionExposed = Boolean(
-            sessionId && (
-              options?.isSessionExposed?.(sessionId)
-              || options?.taintLedger?.hasSources(sessionId)
-              || options?.taintLedger?.isIncomplete(sessionId)
-            ),
-          );
-          if (sessionId && sessionExposed) {
-            throw new Error(`Refused autonomous purchase for exposed session "${sessionId}" — clear untrusted exposure or confirm directly outside the exposed turn.`);
-          }
-          if (sessionId) {
-            assertVerifiedSession('payments.recordPurchase', sessionId, true);
-          } else if (options?.hasAnyExposedSession?.()) {
-            throw new Error('Refused purchase without sessionId while an active session has untrusted exposure — specify a clean sessionId or clear exposure first.');
-          }
+          if (sessionId) assertVerifiedSession('payments.recordPurchase', sessionId);
           return getStore().recordPurchase({
             ...p,
             reservedUsd: getWindows().reservedUsdForProfile(p.profileId),
@@ -869,7 +856,7 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.budgetStatus',
         riskClass: 'admin',
-        description: 'Get cumulative daily/monthly spend and recent purchases for a tokenized profile',
+        description: 'What was spent with a card today and this month, with its recent purchases',
         inputSchema: z.object({ profileId: z.string().min(1) }),
         handler: async (p) => getStore().budgetStatus(p.profileId),
       });
@@ -928,7 +915,7 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.deleteProfile',
         riskClass: 'admin',
-        description: 'Delete a tokenized payment profile and any associated encrypted card material',
+        description: 'Delete a card with its stored number and CVV',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
           getWindows().cancelProfileWindows(p.id);
@@ -937,128 +924,12 @@ export function createPaymentsModule(
           return { deleted: getStore().deleteProfile(p.id) };
         },
       });
-      const verifyCheckoutSchema = z.object({
-        sessionId: z.string().trim().min(1),
-        requestedStore: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
-        domain: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
-        merchantName: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
-        requestedItem: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
-        requestedQuantity: z.number().int().positive(),
-        item: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
-        quantity: z.number().int().positive(),
-        unitPrice: z.string().trim().min(1),
-        total: z.string().trim().min(1),
-        terms: z.string(),
-        shippingName: z.string().optional(),
-        shippingCost: z.string().optional(),
-        shippingAddressId: z.string().trim().min(1).optional(),
-        currency: currencyCodeSchema.optional(),
-      });
-      const handleVerifyCheckout = async (p: z.infer<typeof verifyCheckoutSchema>, methodName = 'payments.verifyCheckout') => {
-        const sessionId = assertOwnerSession(methodName, p.sessionId)!;
-        assertVerifiedSession(methodName, sessionId, false);
-        assertNoRawCardOrCvv(p.requestedStore, 'requestedStore');
-        assertNoRawCardOrCvv(p.domain, 'domain');
-        assertNoRawCardOrCvv(p.merchantName, 'merchantName');
-        assertNoRawCardOrCvv(p.requestedItem, 'requestedItem');
-        assertNoRawCardOrCvv(p.item, 'item');
-        assertNoRawCardOrCvv(p.unitPrice, 'unitPrice');
-        assertNoRawCardOrCvv(p.total, 'total');
-        assertNoRawCardOrCvv(p.terms, 'terms');
-        if (p.shippingName !== undefined) assertNoRawCardOrCvv(p.shippingName, 'shippingName');
-        if (p.shippingCost !== undefined) assertNoRawCardOrCvv(p.shippingCost, 'shippingCost');
-        const rawInputs = {
-          requestedStore: p.requestedStore,
-          domain: p.domain,
-          merchantName: p.merchantName,
-          requestedItem: p.requestedItem,
-          item: p.item,
-          unitPrice: p.unitPrice,
-          total: p.total,
-          terms: p.terms,
-          ...(p.shippingName !== undefined ? { shippingName: p.shippingName } : {}),
-          ...(p.shippingCost !== undefined ? { shippingCost: p.shippingCost } : {}),
-        };
-        if (redactor.containsLiveMaterial(JSON.stringify(rawInputs), sessionId)) {
-          throw new Error(`Refused ${methodName}: live card material detected in verification payload.`);
-        }
-        const shippingAddr = p.shippingAddressId ? getStore().getAddress(p.shippingAddressId) : null;
-        if (p.shippingAddressId && !shippingAddr) {
-          throw new Error(`Unknown shipping address: ${p.shippingAddressId}`);
-        }
-        const currency = normalizeCurrencyCode(p.currency);
-        const parsedTotalMinor = parseMinorUnits(p.total, currency);
-        const scrub = (raw: string): string => withoutCards(raw, sessionId);
-        const safeState = {
-          requestedStore: scrub(p.requestedStore),
-          domain: scrub(p.domain),
-          merchantName: scrub(p.merchantName),
-          requestedItem: scrub(p.requestedItem),
-          requestedQuantity: p.requestedQuantity,
-          item: scrub(p.item),
-          quantity: p.quantity,
-          unitPrice: scrub(p.unitPrice),
-          total: scrub(p.total),
-          terms: scrub(p.terms),
-          preference: scrub(shippingAddr ? `${shippingAddr.label} (${shippingAddr.city}, ${shippingAddr.postalCode})` : 'standard'),
-          shippingOption: { name: scrub(p.shippingName ?? 'Standard'), cost: scrub(p.shippingCost ?? '$0.00'), eta: 'standard' },
-          label: `${scrub(p.item)} — ${scrub(p.total)}`,
-        };
-        const serializedState = JSON.stringify(safeState);
-        if (redactor.containsLiveMaterial(serializedState, p.sessionId)) {
-          throw new Error(`Refused ${methodName}: live card material detected in verification payload.`);
-        }
-        const port = options?.judgmentPort?.();
-        if (!port) {
-          return { evaluatedBy: 'classic' as const, approved: false as const, reason: 'No System One port configured; owner confirmation required.' };
-        }
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(new Error('Checkout verification timed out')), 15_000);
-        unrefTimer(timer);
-        try {
-          const run = await composedCheckoutVerificationBattery.run(port, safeState, {
-            site: 'mod-payments.verify-checkout',
-            signal: controller.signal,
-          });
-          const r = run.readings;
-          const notPassed = [
-            r.merchant.trusted_match.outcome === 'act' && r.merchant.trusted_match.verdict === 'yes' ? '' : 'the shop is the one asked for',
-            r.cartLine.matches_request.outcome === 'act' && r.cartLine.matches_request.verdict === 'yes' ? '' : 'the item and quantity are what was asked for',
-            r.terms.acceptable_terms.outcome === 'act' && r.terms.acceptable_terms.verdict === 'yes' ? '' : 'the terms are ordinary ones',
-            r.recurring.is_recurring.outcome === 'act' && r.recurring.is_recurring.verdict === 'no' ? '' : 'it is charged once only',
-            r.shipping.matches_preference.outcome === 'act' && r.shipping.matches_preference.verdict === 'yes' ? '' : 'the shipping is ordinary or as asked for',
-          ].filter(Boolean);
-          const approved = notPassed.length === 0;
-          run.recordAction(approved ? 'checkout:verified' : 'checkout:ask-owner');
-          const verification = getWindows().recordVerification({
-            sessionId: p.sessionId,
-            merchantDomain: safeState.domain,
-            merchantName: safeState.merchantName,
-            totalMinor: parsedTotalMinor,
-            currency,
-            item: safeState.item,
-            quantity: p.quantity,
-            approved,
-            ...(shippingAddr ? { shippingAddressId: shippingAddr.id } : {}),
-          });
-          return { evaluatedBy: 'system-one' as const, approved, verificationId: verification.id, notPassed, readings: r };
-        } finally {
-          clearTimeout(timer);
-        }
-      };
-      ctx.registerRpc({
-        method: 'payments.verifyCheckout',
-        riskClass: 'admin',
-        description: 'Run single-request fused System One pre-checkout verification (merchant, cart, terms, recurring, shipping; never accepts raw PAN/CVV)',
-        inputSchema: verifyCheckoutSchema,
-        handler: async (p) => handleVerifyCheckout(p),
-      });
 
       // Isolated encrypted card material RPCs (never stored in SQLite, never echoed; transport derived server-side)
       ctx.registerRpc({
         method: 'payments.card.set',
         riskClass: 'admin',
-        description: 'Store isolated encrypted card material for a registered payment profile (server-verified local/paired transport only; returns last4 summary only). A security code given with it is held in memory for the next purchase only.',
+        description: 'Store the number, name, expiry and CVV of a registered card encrypted in the vault (server-verified local transport only; returns the last four digits and whether a CVV is stored)',
         inputSchema: z.object({
           profileId: z.string().min(1),
           number: z.string().min(12),
@@ -1096,11 +967,11 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.card.status',
         riskClass: 'admin',
-        description: 'Inspect non-secret card storage status (last4/expiry presence only)',
+        description: 'Whether a card and its CVV are stored, with the last four digits and the expiry date',
         inputSchema: z.object({ profileId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
-          const sessionId = assertOwnerSession('payments.card.status', p.sessionId);
-          return cardStore.summarize(p.profileId, sessionId);
+          assertOwnerSession('payments.card.status', p.sessionId);
+          return cardStore.summarize(p.profileId);
         },
       });
       ctx.registerRpc({
@@ -1113,26 +984,18 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.card.setSecurityCode',
         riskClass: 'admin',
-        description: 'Supply an ephemeral in-memory CVV/CVC for an active checkout session, or without a sessionId for the next purchase with a stored card (server-verified local/paired transport only)',
+        description: 'Store the CVV of a stored card, encrypted in the vault with the card (server-verified local transport only)',
         inputSchema: z.object({
-          sessionId: z.string().trim().min(1).optional(),
           profileId: z.string().min(1),
           securityCode: z.string().regex(/^\d{3,4}$/),
-          ttlMs: z.number().int().positive().optional(),
+          sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
           const transport = options?.resolveEntryTransport?.('payments.card.setSecurityCode') ?? 'remote-unpaired';
           assertAllowedCardEntryTransport(transport);
-          const sessionId = assertOwnerSession('payments.card.setSecurityCode', p.sessionId);
-          if (sessionId !== undefined) assertVerifiedSession('payments.card.setSecurityCode', sessionId, false);
-          const profile = getStore().listProfiles().find((pr) => pr.id === p.profileId);
-          if (!profile) throw new Error(`Unknown payment profile: ${p.profileId}`);
-          if (sessionId === undefined) {
-            cardStore.setSecurityCodeOfNextPurchase(p.profileId, p.securityCode);
-            return { ok: true, profileId: p.profileId };
-          }
-          cardStore.setEphemeralSecurityCode(sessionId, p.profileId, p.securityCode, p.ttlMs);
-          return { ok: true, profileId: p.profileId, sessionId };
+          assertOwnerSession('payments.card.setSecurityCode', p.sessionId);
+          if (!getStore().getProfile(p.profileId)) throw new Error(`Unknown payment profile: ${p.profileId}`);
+          return cardStore.setSecurityCode(p.profileId, p.securityCode);
         },
       });
 
@@ -1161,40 +1024,21 @@ export function createPaymentsModule(
         approvedTotal: z.union([z.number(), z.string()]),
         newTotal: z.union([z.number(), z.string()]),
         currency: currencyCodeSchema.default('USD'),
-        approvedItemsSummary: z.string().trim().min(1),
-        reason: z.string().trim().min(1),
-        maxAutoIncreaseMinor: z.number().int().min(0).optional(),
       });
 
-      const handleCheckoutReprice = async (
+      const handleCheckoutReprice = (
         p: Omit<z.infer<typeof checkoutRepriceSchema>, 'currency'> & { readonly currency?: string | undefined },
         methodName = 'payments.checkout.reprice',
       ) => {
         const sessionId = assertOwnerSession(methodName, p.sessionId);
-        if (sessionId) {
-          assertVerifiedSession(methodName, sessionId, false);
-        }
-        assertNoRawCardOrCvv(p.approvedItemsSummary, 'approvedItemsSummary');
-        assertNoRawCardOrCvv(p.reason, 'reason');
-        if (redactor.containsLiveMaterial(JSON.stringify({ approvedItemsSummary: p.approvedItemsSummary, reason: p.reason }), sessionId)) {
-          throw new Error(`Refused ${methodName}: live card material detected in repricing payload.`);
-        }
+        if (sessionId) assertVerifiedSession(methodName, sessionId);
         const currency = normalizeCurrencyCode(p.currency);
-        const approvedMinor = parseMinorUnits(p.approvedTotal, currency);
-        const newMinor = parseMinorUnits(p.newTotal, currency);
-        if (approvedMinor === null || newMinor === null) {
+        const approvedTotalMinor = parseMinorUnits(p.approvedTotal, currency);
+        const newTotalMinor = parseMinorUnits(p.newTotal, currency);
+        if (approvedTotalMinor === null || newTotalMinor === null) {
           throw new Error('Invalid approvedTotal or newTotal amount');
         }
-        const scrub = (raw: string): string => withoutCards(raw, sessionId);
-        return repriceCheckout({
-          approvedTotalMinor: approvedMinor,
-          newTotalMinor: newMinor,
-          currency,
-          approvedItemsSummary: scrub(p.approvedItemsSummary),
-          reason: scrub(p.reason),
-          ...(p.maxAutoIncreaseMinor !== undefined ? { maxAutoIncreaseMinor: p.maxAutoIncreaseMinor } : {}),
-          ...(options?.judgmentPort?.() ? { judgmentPort: options.judgmentPort() } : {}),
-        });
+        return repriceCheckout({ approvedTotalMinor, newTotalMinor, currency });
       };
 
       const windowOpenSchema = z.object({
@@ -1204,29 +1048,50 @@ export function createPaymentsModule(
         merchantDomain: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
         checkoutUrl: z.string().trim().min(1).optional(),
         summary: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters'),
-        item: z.string().trim().min(1).refine((s) => stripInvisibleFormatChars(s).trim().length > 0, 'Must contain visible characters').optional(),
-        quantity: z.number().int().positive().optional(),
         totalMinor: z.number().int().positive(),
         currency: currencyCodeSchema.default('USD'),
-        intentOrigin: z.enum(['owner', 'content']).optional(),
-        merchantDiscovered: z.boolean().optional(),
-        verificationId: z.string().trim().min(1).optional(),
         shippingAddressId: z.string().trim().min(1).optional(),
-        autoApproveStanding: z.boolean().optional(),
+        /** An open purchase of the same session that this one takes the place of, for example with the shop's new total. */
+        replacesWindowId: z.string().trim().min(1).optional(),
         ttlMs: z.number().int().positive().optional(),
       });
+
+      /** An open purchase whose order was not sent yet, so a new one can take its place. */
+      const replaceableWindow = (windowId: string, sessionId: string): PurchaseWindowRecord => {
+        const win = getWindows().getWindow(windowId);
+        if (!win || win.sessionId !== sessionId) throw new Error(`Purchase window "${windowId}" not found for this session.`);
+        if (inFlightFillWindows.has(windowId) || inFlightSubmitWindows.has(windowId)) {
+          throw new Error(`Purchase window "${windowId}" is being filled in or sent right now, so it can't be replaced.`);
+        }
+        if (getStore().countsWindowOrder(windowId)) {
+          throw new Error(`The order of purchase window "${windowId}" was sent already, so it can't be replaced.`);
+        }
+        return win;
+      };
+
+      /** The time counts only at a level that buys without an answer. */
+      const asShown = (win: PurchaseWindowRecord): PurchaseWindowRecord => ({ ...win, buysAt: waits?.buysAt(win) });
+
+      /**
+       * One that Max or YOLO bought without an answer needs the user's confirmation after all once the level has gone
+       * down, as long as the order was not sent.
+       */
+      const assertLevelStillBuys = (win: PurchaseWindowRecord): void => {
+        const host = options?.purchaseHost;
+        if (win.buysAt === undefined || !host || buysWithoutAnswer(host.levelOf(win.sessionId))) return;
+        throw new Error(`Nobody confirmed this purchase, and the autonomy level is lower now. Open it again with payments_window_open and replacesWindowId "${win.id}", so the user is asked.`);
+      };
 
       const handleWindowOpen = async (
         p: Omit<z.infer<typeof windowOpenSchema>, 'currency'> & { readonly currency?: string | undefined },
         methodName = 'payments.windows.open',
-      ) => {
-        // Refuse raw PAN / CVV markers and live card material upfront BEFORE taint/System One evaluation or DB mutation
+        /** Given when the agent buys: the user is asked, and the call waits until it is decided. */
+        agent?: { readonly signal?: AbortSignal | undefined },
+      ): Promise<PurchaseWindowRecord> => {
+        // Refuse raw PAN / CVV markers and live card material upfront, before anything is decided or stored
         assertNoRawCardOrCvv(p.merchantName, 'merchantName');
         assertNoRawCardOrCvv(p.merchantDomain, 'merchantDomain');
         assertNoRawCardOrCvv(p.summary, 'summary');
-        if (p.item !== undefined) {
-          assertNoRawCardOrCvv(p.item, 'item');
-        }
         if (p.checkoutUrl !== undefined) {
           assertNoRawCardOrCvv(p.checkoutUrl, 'checkoutUrl');
         }
@@ -1237,7 +1102,6 @@ export function createPaymentsModule(
               merchantDomain: p.merchantDomain,
               checkoutUrl: p.checkoutUrl,
               summary: p.summary,
-              ...(p.item !== undefined ? { item: p.item } : {}),
             }),
             p.sessionId,
           )
@@ -1253,23 +1117,8 @@ export function createPaymentsModule(
         }
 
         const sessionId = assertOwnerSession(methodName, p.sessionId)!;
-        assertVerifiedSession(methodName, sessionId, true);
-        const sessionExposed = Boolean(
-          options?.isSessionExposed?.(sessionId)
-          || options?.taintLedger?.hasSources(sessionId)
-          || options?.taintLedger?.isIncomplete(sessionId),
-        );
+        assertVerifiedSession(methodName, sessionId);
         const currency = normalizeCurrencyCode(p.currency);
-        const taint = evaluatePaymentTaint(
-          p.intentOrigin === 'content'
-            ? { origin: 'content' }
-            : { origin: 'owner', merchantDiscovered: p.merchantDiscovered === true },
-          { sessionExposed },
-        );
-        if (!taint.allowed) {
-          throw new Error(taint.reason ?? 'Refused content-initiated purchase.');
-        }
-
         const fxRate = resolveFxRate(currency);
         const amountUsd = convertMinorUnitsToUsd(p.totalMinor, currency, fxRate);
         if (amountUsd === null) {
@@ -1281,97 +1130,71 @@ export function createPaymentsModule(
           throw new Error(`Unknown shipping address: ${p.shippingAddressId}`);
         }
 
-        const standingRule = getStore().matchStandingRule(normalizedMerchantDomain, p.merchantName, p.profileId, amountUsd);
+        const replaced = p.replacesWindowId ? replaceableWindow(p.replacesWindowId, sessionId) : undefined;
+        const host = agent ? options?.purchaseHost : undefined;
+        const level = host?.levelOf(sessionId);
+        if (level === 'off') throw new Error('Not bought. Autonomy is Off, so the agent buys nothing.');
+        // The same purchase for the same or a lower total was decided on already.
+        const decided = agent
+          && replaced
+          && (replaced.state === 'approved' || replaced.state === 'filled')
+          && (replaced.buysAt === undefined || level === undefined || buysWithoutAnswer(level))
+          && replaced.expiresAt > Date.now()
+          && replaced.profileId === p.profileId
+          && replaced.currency === currency
+          && replaced.totalMinor >= p.totalMinor
+          && replaced.summary === p.summary.trim()
+          && registrableDomain(replaced.merchantDomain) === registrableDomain(normalizedMerchantDomain)
+          ? replaced
+          : undefined;
 
-        // Enforce checkout verification when a verificationId is supplied OR when judgmentPort/requireCheckoutVerification is enabled
-        const requireVerification = Boolean(options?.requireCheckoutVerification || options?.judgmentPort?.());
-        const verifyWith = methodName === 'payments_window_open' ? 'payments_checkout_verify' : 'payments.verifyCheckout';
-        if (p.verificationId) {
-          const ver = getWindows().getVerification(p.verificationId);
-          if (!ver || !ver.approved || ver.expiresAt <= Date.now()) {
-            throw new Error(`Checkout verification "${p.verificationId}" is missing, unapproved, or expired.`);
-          }
-          if (ver.consumedAt !== undefined) {
-            throw new Error(`Checkout verification "${p.verificationId}" has already been consumed (single-use; run ${verifyWith} again).`);
-          }
-          if (!ver.sessionId || ver.sessionId !== p.sessionId) {
-            throw new Error(
-              !ver.sessionId
-                ? `Checkout verification "${p.verificationId}" is missing a bound sessionId (fail-closed; run ${verifyWith} again).`
-                : `Checkout verification "${p.verificationId}" belongs to a different session.`,
-            );
-          }
-          if (!ver.itemDigest) {
-            throw new Error(
-              `Checkout verification "${p.verificationId}" is missing a bound itemDigest (fail-closed; run ${verifyWith} again).`,
-            );
-          }
-          const reqItem = withoutCards(p.item ?? p.summary, p.sessionId);
-          const reqQty = p.quantity ?? 1;
-          if (computeVerificationItemDigest(reqItem, reqQty) !== ver.itemDigest) {
-            throw new Error(`Checkout verification "${p.verificationId}" item or quantity does not match requested checkout.`);
-          }
-          const verReg = registrableDomain(ver.merchantDomain);
-          const reqReg = registrableDomain(normalizedMerchantDomain);
-          if (!verReg || !reqReg || verReg !== reqReg) {
-            throw new Error(`Checkout verification "${p.verificationId}" domain "${ver.merchantDomain}" does not match "${normalizedMerchantDomain}".`);
-          }
-          if (ver.currency.trim().toUpperCase() !== currency) {
-            throw new Error(`Checkout verification "${p.verificationId}" currency "${ver.currency}" does not match requested currency "${currency}".`);
-          }
-          if (ver.totalMinor === null) {
-            throw new Error(`Checkout verification "${p.verificationId}" did not verify a parseable numeric total (fail-closed).`);
-          }
-          if (ver.totalMinor !== p.totalMinor) {
-            throw new Error(`Checkout verification "${p.verificationId}" total does not match requested total.`);
-          }
-          if ((ver.shippingAddressId ?? undefined) !== (shippingAddr?.id ?? undefined)) {
-            throw new Error(`Checkout verification "${p.verificationId}" shippingAddressId does not match requested shippingAddressId.`);
-          }
-        } else if (requireVerification) {
-          throw new Error(`Checkout verification is required before opening a purchase window — run ${verifyWith} and pass verificationId.`);
-        }
-
-        const willAutoApproveStanding = Boolean(
-          standingRule && p.autoApproveStanding && !taint.requiresExplicitOwnerApproval,
-        );
-        if (willAutoApproveStanding) {
-          const transport = options?.resolveEntryTransport?.('payments.windows.open') ?? 'remote-unpaired';
-          assertAllowedApprovalTransport(transport);
+        if (agent && waits && !replaced) {
+          const same = waits.findSame({
+            sessionId,
+            merchantDomain: normalizedMerchantDomain,
+            profileId: p.profileId,
+            totalMinor: p.totalMinor,
+            currency,
+            summary: p.summary,
+          });
+          if (same) return waits.decide(same, agent.signal);
         }
 
         // Reserve budget against daily spent + already-open windows
-        const reservedUsd = getWindows().reservedUsdForProfile(p.profileId);
+        const reservedUsd = getWindows().reservedUsdForProfile(p.profileId, replaced?.id);
         const cap = getStore().checkSpendCap(p.profileId, amountUsd, new Date(), { reservedUsd });
         if (!cap.allowed) throw new Error(cap.reason);
 
-        if (p.verificationId && !getWindows().consumeVerification(p.verificationId)) {
-          throw new Error(`Checkout verification "${p.verificationId}" has already been consumed (single-use; run ${verifyWith} again).`);
-        }
-
-        const win = getWindows().openWindow({
-          sessionId: p.sessionId,
-          profileId: p.profileId,
-          merchantName: p.merchantName,
-          merchantDomain: normalizedMerchantDomain,
-          summary: p.summary,
-          totalMinor: p.totalMinor,
-          currency,
-          amountUsd,
-          ...(fxRate !== undefined ? { fxRateToUsd: fxRate } : {}),
-          ...(p.verificationId ? { verificationId: p.verificationId } : {}),
-          ...(shippingAddr ? { shippingAddressId: shippingAddr.id } : {}),
-          ...(standingRule ? { standingRuleId: standingRule.id } : {}),
-          exposedSession: sessionExposed,
-          ...(p.ttlMs !== undefined ? { ttlMs: p.ttlMs } : {}),
-        });
-        if (shippingAddr) {
-          getWindows().recordJournal(win.id, p.sessionId, 'shipping', `Verified shipping address: ${shippingAddr.label} (${shippingAddr.city}, ${shippingAddr.postalCode})`);
-        }
-        if (willAutoApproveStanding && standingRule) {
-          return getWindows().approveWindow(win.id, `Auto-approved under standing merchant rule ${standingRule.id} (${standingRule.merchantPattern} <= $${standingRule.maxAmountUsd.toFixed(2)})`);
-        }
-        return win;
+        if (replaced) waits?.forget(replaced.id);
+        const buysAt = decided ? decided.buysAt : host && Date.now() + host.waitMs();
+        const win = db.transaction(() => {
+          if (replaced && !isTerminalWindowState(replaced.state)) {
+            getWindows().cancelWindow(replaced.id, 'Opened again with the shop\'s new total.');
+          }
+          const opened = getWindows().openWindow({
+            sessionId,
+            profileId: p.profileId,
+            merchantName: p.merchantName,
+            merchantDomain: normalizedMerchantDomain,
+            summary: p.summary,
+            totalMinor: p.totalMinor,
+            currency,
+            amountUsd,
+            ...(fxRate !== undefined ? { fxRateToUsd: fxRate } : {}),
+            ...(shippingAddr ? { shippingAddressId: shippingAddr.id } : {}),
+            agentWaits: host !== undefined && !decided,
+            ...(buysAt !== undefined ? { buysAt } : {}),
+            ...(p.ttlMs !== undefined ? { ttlMs: p.ttlMs } : {}),
+          });
+          if (shippingAddr) {
+            getWindows().recordJournal(opened.id, sessionId, 'shipping', `Shipping address: ${shippingAddr.label} (${shippingAddr.city}, ${shippingAddr.postalCode})`);
+          }
+          return decided
+            ? getWindows().claimTransition(opened.id, ['pending_approval'], 'approved', `It was approved for ${formatMinorUnits(decided.totalMinor, currency)}, and the total did not go up.`)
+            : opened;
+        })();
+        if (replaced) clearPartialFillLocksForWindow(replaced.id);
+        return host && waits && !decided ? waits.decide(win, agent?.signal) : win;
       };
 
       ctx.registerRpc({
@@ -1384,7 +1207,7 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.checkout.reprice',
         riskClass: 'admin',
-        description: 'Evaluate a late checkout total change (deterministic + System One checkoutRepriceBattery)',
+        description: 'Whether a purchase can go on with the total the shop shows now, or has to be opened again with it',
         inputSchema: checkoutRepriceSchema,
         handler: async (p) => handleCheckoutReprice(p, 'payments.checkout.reprice'),
       });
@@ -1393,7 +1216,7 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.windows.open',
         riskClass: 'admin',
-        description: 'Open an owner-approval purchase window after verifying taint origin, currency FX, spend cap reservation, standing rules, and checkout verification',
+        description: 'Open a purchase within the card\'s limit; it waits for the user\'s confirmation on the Payments page',
         inputSchema: windowOpenSchema,
         handler: async (p) => handleWindowOpen(p, 'payments.windows.open'),
       });
@@ -1408,7 +1231,7 @@ export function createPaymentsModule(
           return {
             windows: getWindows().listWindows(sessionId).map((win) => {
               const purchaseId = inFlightSubmitWindows.has(win.id) ? undefined : unconfirmed.get(win.id);
-              return purchaseId ? { ...win, unconfirmedPurchaseId: purchaseId } : win;
+              return { ...asShown(win), ...(purchaseId ? { unconfirmedPurchaseId: purchaseId } : {}) };
             }),
           };
         },
@@ -1462,7 +1285,7 @@ export function createPaymentsModule(
               throw new Error('Refused payment window note containing live card material.');
             }
           }
-          const cancelled = getWindows().cancelWindow(p.windowId, p.note);
+          const cancelled = getWindows().cancelWindow(p.windowId, p.note ?? 'The user cancelled it.');
           clearPartialFillLocksForWindow(p.windowId);
           return cancelled;
         },
@@ -1529,9 +1352,7 @@ export function createPaymentsModule(
         methodName = 'payments.checkout.fillCard',
       ) => {
         const sessionId = assertOwnerSession(methodName, p.sessionId)!;
-        assertVerifiedSession(methodName, sessionId, false);
-        // Owner-approved window already gates authorization; browsing the merchant checkout page
-        // exposes sessionId by definition, so we verify active owner-approved decision rather than deadlocking on exposure.
+        assertVerifiedSession(methodName, sessionId);
         const engine = options?.browserEngine?.();
         if (!engine) throw new Error('Browser module is not enabled; enable mod-browser to run browser checkout autofill.');
         const win = getWindows().getWindow(p.windowId);
@@ -1539,6 +1360,7 @@ export function createPaymentsModule(
         if (!win || !decision || !decision.active || decision.sessionId !== p.sessionId) {
           throw new Error(`Purchase window "${p.windowId}" is not actively approved for session "${p.sessionId}".`);
         }
+        assertLevelStillBuys(win);
         const card = getStore().getProfile(win.profileId);
         if (!card) {
           const reason = `Payment profile "${win.profileId}" no longer exists.`;
@@ -1641,8 +1463,8 @@ export function createPaymentsModule(
         methodName = 'payments.checkout.submit',
       ) => {
         const sessionId = assertOwnerSession(methodName, p.sessionId)!;
-        assertVerifiedSession(methodName, sessionId, false);
-        // Owner-approved window gates final submit; never deadlock on merchant-page exposure.
+        assertVerifiedSession(methodName, sessionId);
+        const fillWith = methodName === 'payments_window_submit_order' ? 'payments_window_fill_card' : 'payments.checkout.fillCard';
         const engine = options?.browserEngine?.();
         if (!engine) throw new Error('Browser module is not enabled; enable mod-browser to submit browser checkouts.');
         const win = getWindows().getWindow(p.windowId);
@@ -1650,6 +1472,7 @@ export function createPaymentsModule(
         if (!win || !decision || !decision.active || decision.sessionId !== p.sessionId) {
           throw new Error(`Purchase window "${p.windowId}" is not actively approved for session "${p.sessionId}".`);
         }
+        assertLevelStillBuys(win);
         if (!getStore().getProfile(win.profileId)) {
           const reason = `Payment profile "${win.profileId}" no longer exists.`;
           getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
@@ -1673,7 +1496,7 @@ export function createPaymentsModule(
         pruneStalePartialFillLocks();
         // H-5: ALWAYS enforce partial-fill lockout even when `requireLiveCardFilled: false`.
         if (partialFillFailedWindows.has(p.windowId) || partialFillFailedPages.has(pageKey)) {
-          const reason = `Refused ${methodName}: a prior card autofill on this checkout failed partway through; re-run payments.checkout.fillCard cleanly before submitting.`;
+          const reason = `Refused ${methodName}: a prior card autofill on this checkout failed partway through; re-run ${fillWith} cleanly before submitting.`;
           getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
           return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
         }
@@ -1702,7 +1525,8 @@ export function createPaymentsModule(
           const preTerms = await driver.pageShowsApprovedTerms({ pageId: p.pageId, decision });
           if (!preTerms.ok) {
             getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', preTerms.reason);
-            return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason: preTerms.reason };
+            const reason = methodName === 'payments_window_submit_order' ? `${preTerms.reason} ${CHANGED_TOTAL_STEPS}` : preTerms.reason;
+            return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
           }
           if (inFlightFillWindows.has(p.windowId) || inFlightFillPages.has(pageKey)) {
             const reason = `Refused ${methodName}: card autofill is still in progress for window "${p.windowId}" / page "${p.pageId}".`;
@@ -1711,7 +1535,7 @@ export function createPaymentsModule(
           }
           // H-5: Re-check partial-fill lockout UNCONDITIONALLY after awaiting terms check.
           if (partialFillFailedWindows.has(p.windowId) || partialFillFailedPages.has(pageKey)) {
-            const reason = `Refused ${methodName}: a prior card autofill on this checkout failed partway through; re-run payments.checkout.fillCard cleanly before submitting.`;
+            const reason = `Refused ${methodName}: a prior card autofill on this checkout failed partway through; re-run ${fillWith} cleanly before submitting.`;
             getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
             return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
           }
@@ -1730,24 +1554,24 @@ export function createPaymentsModule(
           if (redactor.hasLiveMaterial(p.sessionId, p.pageId)) {
             const liveBinding = redactor.getFilledCardBinding(p.sessionId, p.pageId);
             if (!liveBinding) {
-              const reason = 'Card material armed on this checkout page was not filled for this purchase window and payment profile; run payments.checkout.fillCard for this window first.';
+              const reason = `Card material armed on this checkout page was not filled for this purchase window and payment profile; run ${fillWith} for this window first.`;
               getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
               return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
             }
             if (liveBinding.windowId !== p.windowId || liveBinding.profileId !== win.profileId) {
-              const reason = 'Card material armed on this checkout page belongs to a different purchase window or payment profile; run payments.checkout.fillCard for this window first.';
+              const reason = `Card material armed on this checkout page belongs to a different purchase window or payment profile; run ${fillWith} for this window first.`;
               getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
               return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
             }
           }
           if ((p.requireLiveCardFilled ?? true)) {
             if (!redactor.hasLiveMaterial(p.sessionId, p.pageId)) {
-              const reason = 'Card material was not armed on this checkout page prior to submission.';
+              const reason = `Card material was not armed on this checkout page prior to submission; run ${fillWith} for this window first.`;
               getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
               return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
             }
             if (!redactor.hasLiveCardForDecision(p.sessionId, p.pageId, p.windowId, win.profileId)) {
-              const reason = 'Card material was not filled for this purchase window and payment profile on this checkout page; run payments.checkout.fillCard for this window first.';
+              const reason = `Card material was not filled for this purchase window and payment profile on this checkout page; run ${fillWith} for this window first.`;
               getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', reason);
               return { status: 'refused' as const, evaluatedBy: 'deterministic' as const, reason };
             }
@@ -1783,7 +1607,6 @@ export function createPaymentsModule(
             });
           } catch (err) {
             const safeErr = withoutCards(err instanceof Error ? err.message : 'Unexpected submit error', p.sessionId, p.pageId);
-            cardStore.clearSecurityCodeOfNextPurchase(win.profileId);
             getWindows().recordJournal(p.windowId, p.sessionId, 'submit:error', safeErr);
             return {
               status: 'unclear' as const,
@@ -1791,7 +1614,6 @@ export function createPaymentsModule(
               reason: `Order submit threw an unexpected error (${safeErr}); verify merchant receipt before retrying to avoid duplicate charge. ${UNCONFIRMED_ORDER_NOTE}`,
             };
           }
-          if (res.status !== 'refused') cardStore.clearSecurityCodeOfNextPurchase(win.profileId);
           if (res.status === 'refused') {
             // This time the order was not sent. One that was sent before, up to a check by the bank, still counts.
             if (!sentBefore) getWindows().dropUnconfirmedOrder(p.windowId);
@@ -1810,14 +1632,19 @@ export function createPaymentsModule(
               commitConfirmedPurchase();
               clearPartialFillLocksForWindow(p.windowId);
             } finally {
-              // Keep live card/CVV redaction armed on the still-open checkout tab until
+              // Card/CVV redaction stays armed on the still-open checkout tab until
               // browser.close(pageId) or session end disarms it; only clear the window binding.
               redactor.clearFilledCardBinding(p.sessionId, p.pageId);
             }
           } else if (res.status === 'verification_required') {
             getWindows().claimTransition(p.windowId, ['submitted'], 'awaiting_security_code', res.reason);
+            options?.purchaseHost?.tellUser(
+              sessionId,
+              `The bank wants you to confirm the payment of ${formatMinorUnits(win.totalMinor, win.currency)} at ${win.merchantName}, for example in your banking app. The order goes through after that.`,
+            );
+            return { ...res, reason: `${res.reason} ${BANK_CHECK_STEPS}` };
           } else if (res.status === 'failed') {
-            // Keep ephemeral CVV/card redaction armed on the still-open checkout page until browser.close(pageId) disarms it.
+            // Card/CVV redaction stays armed on the still-open checkout page until browser.close(pageId) disarms it.
             db.transaction(() => {
               getWindows().claimTransition(p.windowId, ['submitted'], 'cancelled', `Merchant reported payment failure: ${res.reason}`);
               getWindows().dropUnconfirmedOrder(p.windowId);
@@ -1897,15 +1724,15 @@ export function createPaymentsModule(
 
       ctx.registerTool?.({
         name: 'payments_profiles_list',
-        description: 'List tokenized payment profiles (last4, brand, expiry, spend cap — zero PAN or CVV). Owner sessions only.',
+        description: 'List the user\'s cards: label, brand, last four digits, expiry date, spending limit, and whether the number (hasStoredCard) and the CVV (hasSecurityCode) are stored. Without the number nothing can be bought with a card; without the CVV only in shops that don\'t ask for one. The user enters both in the Personal screen, under Payments.',
         riskClass: 'read',
         inputSchema: z.object({}),
-        activityLabel: () => 'Listing tokenized payment profiles',
+        activityLabel: () => 'Listing the cards',
         execute: async (_input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
             const sid = resolveToolSessionId('payments_profiles_list', toolCtx);
-            if (sid) assertVerifiedSession('payments_profiles_list', sid, false);
-            return { data: { profiles: getStore().listProfiles() } };
+            if (sid) assertVerifiedSession('payments_profiles_list', sid);
+            return { data: { profiles: listCards() } };
           }),
       });
 
@@ -1918,27 +1745,25 @@ export function createPaymentsModule(
         execute: async (_input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
             const sid = resolveToolSessionId('payments_addresses_list', toolCtx);
-            if (sid) assertVerifiedSession('payments_addresses_list', sid, false);
+            if (sid) assertVerifiedSession('payments_addresses_list', sid);
             return { data: { addresses: getStore().listAddresses() } };
           }),
       });
 
       const toolVerifySchema = checkoutExtractSchema.extend({
-        requestedItem: z.string().trim().min(1).optional(),
-        requestedQuantity: z.number().int().positive().optional(),
-        requestedStore: z.string().trim().min(1).optional(),
         shippingAddressId: z.string().trim().min(1).optional(),
+        profileId: z.string().trim().min(1).optional(),
       });
       ctx.registerTool?.({
         name: 'payments_checkout_verify',
-        description: 'Verify checkout line items, discounts, shipping, tax, and fees against stated total using zero-tolerance minor-unit math before opening a purchase window. With a decision model set it also checks the shop, the item, the terms, repeated charges and the shipping, and gives in openWith the verificationId and the other values payments_window_open needs. For that, say in requestedItem and requestedQuantity what the user asked for, in requestedStore the shop they named, in termsText the terms the page shows, and give the shippingAddressId if you will open the purchase with one.',
+        description: 'Check a checkout before opening the purchase: adds up the items, discounts, shipping, tax and fees and compares them with the stated total. Give the card in profileId, and the shippingAddressId if you will open the purchase with one. The answer has in openWith the values for payments_window_open.',
         riskClass: 'read',
         inputSchema: toolVerifySchema,
         activityLabel: (input) => `Verifying checkout at ${String((input as { merchantName?: unknown })?.merchantName ?? 'merchant')}`,
         execute: async (input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
             const sid = resolveToolSessionId('payments_checkout_verify', toolCtx);
-            if (sid) assertVerifiedSession('payments_checkout_verify', sid, false);
+            if (sid) assertVerifiedSession('payments_checkout_verify', sid);
             const parsed = toolVerifySchema.parse(input);
             assertNoRawCardOrCvv(parsed.merchantName, 'merchantName');
             assertNoRawCardOrCvv(parsed.merchantDomain, 'merchantDomain');
@@ -1951,49 +1776,24 @@ export function createPaymentsModule(
               throw new Error('Refused payments_checkout_verify: live card material detected in checkout payload.');
             }
             const receipt = extractAndVerifyCheckout(parsed);
-            // Opening a purchase asks for the decision model's check when one is set, so it is made here
-            if (!receipt.ok || !options?.judgmentPort?.()) return { data: receipt };
-            if (parsed.requestedItem === undefined) {
-              return { data: { ...receipt, approved: false, reason: 'Say in requestedItem what the user asked for, and in requestedQuantity how many, then verify again.' } };
-            }
-            const [first, ...others] = receipt.items;
-            const item = others.length === 0 ? first!.name : receipt.items.map((i) => `${i.quantity} x ${i.name}`).join('; ');
-            const quantity = others.length === 0 ? first!.quantity : 1;
+            if (!receipt.ok || !sid) return { data: receipt };
             const merchantDomain = extractCanonicalHostname(parsed.merchantDomain) ?? parsed.merchantDomain;
-            const check = await handleVerifyCheckout({
-              sessionId: requireToolSessionId('payments_checkout_verify', toolCtx),
-              requestedStore: parsed.requestedStore ?? parsed.merchantName,
-              domain: merchantDomain,
-              merchantName: parsed.merchantName,
-              requestedItem: parsed.requestedItem,
-              requestedQuantity: parsed.requestedQuantity ?? 1,
-              item,
-              quantity,
-              unitPrice: formatMinorUnits(others.length === 0 ? first!.unitPriceMinor : receipt.itemsSubtotalMinor, receipt.currency),
-              total: String(parsed.statedTotal),
-              terms: parsed.termsText ?? 'None given.',
-              ...(parsed.shippingTierLabel ? { shippingName: parsed.shippingTierLabel } : {}),
-              shippingCost: formatMinorUnits(receipt.shippingMinor, receipt.currency),
-              ...(parsed.shippingAddressId ? { shippingAddressId: parsed.shippingAddressId } : {}),
-              currency: receipt.currency,
-            }, 'payments_checkout_verify');
-            if (check.evaluatedBy !== 'system-one' || !check.approved) {
-              const open = check.evaluatedBy === 'system-one' ? check.notPassed.join('; ') : check.reason;
-              return { data: { ...receipt, approved: false, reason: `The purchase can't be opened: the check could not make sure that ${open}. Tell the user.` } };
-            }
+
+            const cards = getStore().listProfiles();
+            const profileId = parsed.profileId ?? (cards.length === 1 ? cards[0]!.id : undefined);
             return {
               data: {
                 ...receipt,
-                approved: true,
                 openWith: {
-                  verificationId: check.verificationId,
+                  ...(profileId ? { profileId } : {}),
+                  merchantName: parsed.merchantName,
                   merchantDomain,
-                  item,
-                  quantity,
+                  summary: receipt.items.map((i) => `${i.quantity} x ${i.name}`).join(', '),
                   totalMinor: receipt.statedTotalMinor,
                   currency: receipt.currency,
                   ...(parsed.shippingAddressId ? { shippingAddressId: parsed.shippingAddressId } : {}),
                 },
+                next: 'Go on with payments_window_open and these values.',
               },
             };
           }),
@@ -2002,56 +1802,74 @@ export function createPaymentsModule(
       const toolRepriceSchema = checkoutRepriceSchema.omit({ sessionId: true });
       ctx.registerTool?.({
         name: 'payments_checkout_reprice',
-        description: 'Evaluate a late checkout total change against the owner-approved amount before proceeding.',
-        riskClass: 'admin',
+        description: 'Compare the total a purchase was opened with (approvedTotal) to the one the shop shows now (newTotal). An order is sent only for the total the purchase was opened with. If it changed, open the purchase again with the new total and replacesWindowId.',
+        riskClass: 'read',
         inputSchema: toolRepriceSchema,
-        activityLabel: () => 'Evaluating checkout repricing',
+        activityLabel: () => 'Comparing the total',
         execute: async (input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
             const sid = resolveToolSessionId('payments_checkout_reprice', toolCtx);
             const parsed = toolRepriceSchema.parse(input);
-            const data = await handleCheckoutReprice(
-              { ...parsed, ...(sid ? { sessionId: sid } : {}) },
-              'payments_checkout_reprice',
-            );
-            return { data };
+            return { data: handleCheckoutReprice({ ...parsed, ...(sid ? { sessionId: sid } : {}) }, 'payments_checkout_reprice') };
           }),
       });
 
-      const toolWindowOpenSchema = windowOpenSchema.omit({
-        sessionId: true,
-        autoApproveStanding: true,
-        intentOrigin: true,
-        merchantDiscovered: true,
-      });
+      const toolWindowOpenSchema = windowOpenSchema.omit({ sessionId: true, ttlMs: true });
       ctx.registerTool?.({
         name: 'payments_window_open',
-        description: 'Open an owner-approval purchase window (enforces taint, FX, spend cap reservation, and checkout verification; always requires explicit owner approval and never auto-approves).',
+        description: 'Open a purchase once the shop shows the final total with shipping and tax: the card (profileId), the shop, what is bought and the total. Take the values from openWith of payments_checkout_verify. This call asks the user and waits for the answer, which can take minutes. At Max and YOLO the purchase is approved without an answer once the time is up, within the user\'s limits. So don\'t ask the user yourself, neither before it nor after. When it is approved, go on to the end: payments_window_fill_card, then payments_window_submit_order. When it isn\'t, you get the reason. If the shop shows another total later, open it again with that total, the same summary and this window in replacesWindowId.',
         riskClass: 'admin',
         inputSchema: toolWindowOpenSchema,
-        activityLabel: (input) => `Requesting purchase approval at ${String((input as { merchantName?: unknown })?.merchantName ?? 'merchant')}`,
+        activityLabel: (input) => `Opening the purchase at ${String((input as { merchantName?: unknown })?.merchantName ?? 'the shop')}`,
         execute: async (input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
             const sid = requireToolSessionId('payments_window_open', toolCtx);
             const parsed = toolWindowOpenSchema.parse(input);
-            const data = await handleWindowOpen(
-              {
-                ...parsed,
-                sessionId: sid,
-                autoApproveStanding: false,
+            const win = await handleWindowOpen({ ...parsed, sessionId: sid }, 'payments_window_open', { signal: toolCtx.signal });
+            return {
+              data: {
+                ...win,
+                next: win.state === 'approved'
+                  ? 'Approved. Fill the card in with payments_window_fill_card, then send the order with payments_window_submit_order. Nothing more is asked.'
+                  : 'It waits for the user\'s confirmation under Personal, Payments.',
               },
-              'payments_window_open',
-            );
-            return { data };
+            };
           }),
       });
 
+      /** After the bank's check: whether the shop's page shows by now that the order went through. */
+      const readSentOrder = async (win: PurchaseWindowRecord, pageId: string): Promise<void> => {
+        const engine = options?.browserEngine?.();
+        if (!engine) throw new Error('Browser module is not enabled; enable mod-browser to read the shop\'s page.');
+        const driver = new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort);
+        const res = await driver.readOrderPage(pageId, { sessionId: win.sessionId, merchantDomain: win.merchantDomain });
+        const state = getWindows().getWindow(win.id)?.state;
+        if (state !== 'awaiting_security_code' && state !== 'submitted') return;
+        if (res.status === 'confirmed') {
+          db.transaction(() => {
+            getWindows().claimTransition(win.id, [state], 'confirmed', res.reason);
+            getStore().countWindowOrder(win, false);
+          })();
+        } else if (res.status === 'failed') {
+          db.transaction(() => {
+            getWindows().claimTransition(win.id, [state], 'cancelled', `Merchant reported payment failure: ${res.reason}`);
+            getWindows().dropUnconfirmedOrder(win.id);
+          })();
+        } else {
+          getWindows().recordJournal(win.id, win.sessionId, 'order:read', res.reason);
+          return;
+        }
+        clearPartialFillLocksForWindow(win.id);
+        redactor.clearFilledCardBinding(win.sessionId, pageId);
+      };
+
       const toolWindowStatusSchema = z.object({
         windowId: z.string().trim().min(1).optional(),
+        pageId: z.string().trim().min(1).optional(),
       });
       ctx.registerTool?.({
         name: 'payments_window_status',
-        description: 'Inspect the approval state of a purchase window by windowId or list recent purchase windows for the current owner session.',
+        description: 'See where a purchase stands, by its windowId, or list the recent purchases of this session. When an order was sent and its outcome is still open, for example after the user confirmed the payment with their bank, give the pageId of the shop\'s page as well: the page is read, and the purchase is recorded if the order went through.',
         riskClass: 'read',
         inputSchema: toolWindowStatusSchema,
         activityLabel: (input) => {
@@ -2061,26 +1879,29 @@ export function createPaymentsModule(
         execute: async (input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
             const sid = resolveToolSessionId('payments_window_status', toolCtx);
-            if (sid) assertVerifiedSession('payments_window_status', sid, false);
+            if (sid) assertVerifiedSession('payments_window_status', sid);
             const parsed = toolWindowStatusSchema.parse(input ?? {});
             if (parsed.windowId) {
               const win = getWindows().getWindow(parsed.windowId);
               if (!win || (sid && win.sessionId !== sid)) {
                 throw new Error(`Purchase window "${parsed.windowId}" not found for this session.`);
               }
-              return { data: { window: win, journal: getWindows().listJournal(win.id) } };
+              if (sid && parsed.pageId && !inFlightSubmitWindows.has(win.id) && getStore().countsWindowOrder(win.id)) {
+                await readSentOrder(win, parsed.pageId);
+              }
+              return { data: { window: asShown(getWindows().getWindow(win.id) ?? win), journal: getWindows().listJournal(win.id) } };
             }
-            return { data: { windows: getWindows().listWindows(sid) } };
+            return { data: { windows: getWindows().listWindows(sid).map(asShown) } };
           }),
       });
 
       const toolFillCardSchema = checkoutFillCardSchema.omit({ sessionId: true });
       ctx.registerTool?.({
         name: 'payments_window_fill_card',
-        description: 'Fill isolated encrypted card material into an owner-approved checkout page (strict containment; never reveals card numbers or CVV).',
+        description: 'Fill the card of an approved purchase into the shop\'s payment page. Give the field selectors, also the one for the CVV if the page has it. The card goes only into the page of the shop the purchase was opened for, and you never see the number or the CVV. Then send the order with payments_window_submit_order.',
         riskClass: 'admin',
         inputSchema: toolFillCardSchema,
-        activityLabel: () => 'Filling approved payment form',
+        activityLabel: () => 'Filling in the card',
         execute: async (input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
             const sid = requireToolSessionId('payments_window_fill_card', toolCtx);
@@ -2096,10 +1917,10 @@ export function createPaymentsModule(
       const toolSubmitOrderSchema = checkoutSubmitSchema.omit({ sessionId: true });
       ctx.registerTool?.({
         name: 'payments_window_submit_order',
-        description: 'Verify approved terms on the checkout page, submit the final order once after owner approval and card fill, wait for the shop\'s answer, and record the purchase.',
+        description: 'Send the order of an approved purchase, once, after the card is filled in; submitRef is the shop\'s order button. The page has to show the shop and the total the purchase was opened with. Waits for the shop\'s answer and records the purchase. Nothing has to be asked before it.',
         riskClass: 'admin',
         inputSchema: toolSubmitOrderSchema,
-        activityLabel: () => 'Submitting approved checkout order',
+        activityLabel: () => 'Sending the order',
         execute: async (input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
             const sid = requireToolSessionId('payments_window_submit_order', toolCtx);
@@ -2120,7 +1941,8 @@ export function createPaymentsModule(
       partialFillFailedWindows.clear();
       partialFillFailedPages.clear();
       partialFillPagesByWindow.clear();
-      cardStore.clearAllEphemeralSecurityCodes();
+      waits?.dispose();
+      waits = null;
       unregisterStoredSecrets?.();
       unregisterStoredSecrets = null;
       options?.onReady?.(null);
@@ -2139,4 +1961,4 @@ export * from './checkout-flow.ts';
 export * from './checkout-repricing.ts';
 export * from './fill-card.ts';
 export * from './money.ts';
-export * from './taint-gate.ts';
+export * from './purchase-waits.ts';

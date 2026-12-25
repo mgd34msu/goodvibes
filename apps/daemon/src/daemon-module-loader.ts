@@ -76,6 +76,7 @@ import type {
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
+import { createPurchaseHost } from './purchase-host.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
 import { registerConversationRpcs } from './rpc-conversations.ts';
@@ -504,7 +505,6 @@ export function populateOptInCatalog(deps: {
     exposure,
     requireOsContainment: () => policy.requiresOsContainment(),
     isNonOwnerSession: (sid) => engine.getSessionOverrides(sid)?.turnInputParty?.party === 'other',
-    hasAnyNonOwnerSession: () => sink.listSessions().some((s) => engine.getSessionOverrides(s.id)?.turnInputParty?.party === 'other'),
     isKnownSession: (sid) => {
       const s = sink.getSession(sid);
       return Boolean(s && s.status !== 'closed');
@@ -550,6 +550,14 @@ export function populateOptInCatalog(deps: {
     optInRuntimes: live.optInRuntimes,
     onBrowserReady: (ctrl) => { live.activeBrowserHandle = ctrl; },
     onPaymentsReady: (handle) => { live.activePaymentsHandle = handle; },
+    purchaseHost: createPurchaseHost({
+      engine,
+      sink,
+      live,
+      isTriggerOrigin: daemonCtx.isTriggerOrigin,
+      subscribeSetting,
+      started: () => daemonCtx.whenToolsReady([]),
+    }),
     onScheduleDue: channelBridge.handleScheduleDue,
     getTimeZone: () => live.ownerProfileStore?.get()?.timezone,
     onWatcherChanges: channelBridge.handleWatcherChanges,

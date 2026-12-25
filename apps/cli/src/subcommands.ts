@@ -630,7 +630,7 @@ export async function handleExtendedSubcommand(input: {
             items: [
               { id: 'jev-decides', label: 'jev-decides (recommended)', category: 'Policy', detail: 'System One decision model' },
               { id: 'ask', label: 'ask', category: 'Policy', detail: 'Prompt on writes, commands, and network' },
-              { id: 'just-vibes', label: 'just-vibes', category: 'Policy', detail: 'Run everything without asking' },
+              { id: 'just-vibes', label: 'just-vibes', category: 'Policy', detail: 'Run everything but purchases without asking' },
               { id: 'plan', label: 'plan', category: 'Policy', detail: 'Read-only planning mode' },
             ],
             out,

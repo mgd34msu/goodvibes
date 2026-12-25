@@ -1808,6 +1808,19 @@ export class ChannelManager {
     return true;
   }
 
+  /** Writes to the user's own Telegram chats that are listened to, the ones an answer about a purchase is taken from. */
+  tellOwner(text: string): void {
+    for (const { id, kind, enabled } of this.listProfiles()) {
+      if (kind !== 'telegram' || !enabled || !this.isListenerActive(id)) continue;
+      try {
+        if (!/^[1-9]\d*$/.test(parseTelegramTarget(this.getRawProfile(id)?.target ?? '').chatId)) continue;
+        void this.send(id, text).catch(() => {});
+      } catch {
+        // A chat whose target can't be read gets nothing.
+      }
+    }
+  }
+
   async send(
     channelId: string,
     text: string,

@@ -85,7 +85,7 @@ export const AUTONOMY_LEVEL_SPECS: readonly AutonomyLevelSpec[] = Object.freeze(
     shortLabel: 'Max',
     permissionMode: 'just-vibes',
     hitlProfile: 'autonomous',
-    description: 'Runs everything without asking, except what is never run, such as wiping the system, and what your own rules refuse.',
+    description: 'Runs everything but purchases without asking, except what is never run, such as wiping the system, and what your own rules refuse.',
   },
   {
     level: 'yolo',

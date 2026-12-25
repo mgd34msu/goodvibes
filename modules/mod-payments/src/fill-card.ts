@@ -372,7 +372,7 @@ export async function fillCard(params: {
   }
 
   // Hard Refusal 4: Complete encrypted card material
-  const material = cardStore.readForFill(decision.profileId, sessionId);
+  const material = cardStore.readForFill(decision.profileId);
   if (!material) {
     return {
       ok: false,
@@ -380,13 +380,13 @@ export async function fillCard(params: {
       reason: 'Refused card fill: stored card material is missing or incomplete for this profile.',
     };
   }
-  const enterCvv = `The user enters it in the Personal screen, under Payments, in the CVV field at ${params.cardName ? `the card ${params.cardName}` : 'this card'}; it is kept in memory for one purchase. Then fill the card in again.`;
+  const enterCvv = `Tell the user to enter it once in the Personal screen, under Payments, in the CVV field at ${params.cardName ? `the card ${params.cardName}` : 'this card'}; it is stored with the card. Then fill the card in again.`;
   if (selectors.securityCode && !material.securityCode) {
     return {
       ok: false,
       filled: [],
       failedField: 'securityCode',
-      reason: `Refused card fill: the shop wants the CVV (security code), and none is held for this card. ${enterCvv}`,
+      reason: `Refused card fill: the shop wants the CVV (security code), and none is stored for this card. ${enterCvv}`,
     };
   }
 
@@ -453,8 +453,10 @@ export async function fillCard(params: {
       };
     }
     pinnedUrl = snap.url;
-    if (!selectors.securityCode && !material.securityCode && snap.controls.some((c) => c.frame === undefined && isCvvField(c))) {
-      note = `This page has a field for the CVV (security code). It was left empty, because none is held for this card. ${enterCvv} Name that field in selectors.securityCode.`;
+    if (!selectors.securityCode && snap.controls.some((c) => c.frame === undefined && isCvvField(c))) {
+      note = material.securityCode
+        ? 'This page has a field for the CVV (security code), which was left empty. The CVV is stored with the card: name that field in selectors.securityCode and fill the card in again.'
+        : `This page has a field for the CVV (security code). It was left empty, because none is stored for this card. ${enterCvv} Name that field in selectors.securityCode.`;
     }
     resolvedEntries = [];
     for (const entry of entries) {
@@ -526,7 +528,7 @@ export async function fillCard(params: {
       reason: authRefusal,
     };
   }
-  const latestMaterial = cardStore.readForFill(decision.profileId, sessionId);
+  const latestMaterial = cardStore.readForFill(decision.profileId);
   if (!latestMaterial) {
     return {
       ok: false,
@@ -541,7 +543,7 @@ export async function fillCard(params: {
       filled: [],
       mayHaveTyped: false,
       failedField: 'securityCode',
-      reason: `Refused card fill: the CVV (security code) is no longer held for this card. ${enterCvv}`,
+      reason: `Refused card fill: the CVV (security code) is no longer stored for this card. ${enterCvv}`,
     };
   }
 

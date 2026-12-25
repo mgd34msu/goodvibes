@@ -9,7 +9,6 @@ import { defineModule, getEventDomain, type EventEnvelope } from '@goodvibes/con
 import type { AgentDriver, DriverMcpServerSpec, DriverSessionOptions } from '@goodvibes/driver-core';
 import { NativeAgentDriver, ProviderHttpError } from '@goodvibes/driver-native';
 import { isoTime, SqliteDecisionLog } from '@goodvibes/judgment';
-import { computeVerificationItemDigest } from '@goodvibes/mod-payments';
 import { isValidWildcardOriginPattern, ownBrowserOrigins, startDaemon } from './server.ts';
 
 /** Let a waiting Telegram message from an account that is not added through to a session. */
@@ -4801,85 +4800,6 @@ describe('origin and transport security', () => {
     }
   });
 
-  test('payments.recordPurchase without sessionId fails closed when a non-owner (turnInputParty="other") session exists even when exposure.hasAnyExposed() is false', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gv-r6-p3-4-'));
-    const daemon = await startDaemon({
-      port: 0,
-      host: '127.0.0.1',
-      dataDir: dir,
-      dbPath: join(dir, 'goodvibes.db'),
-      writeDiscoveryFile: false,
-      customDrivers: [],
-    });
-
-    try {
-      expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', {
-        moduleId: 'mod-payments',
-        enabled: true,
-      })).ok).toBe(true);
-
-      const proj = daemon.engine.upsertProject({ name: 'PaymentsProj', path: dir });
-      const cleanSess = daemon.engine.createSession({ projectId: proj.id, title: 'Clean Owner Session' });
-
-      const profRes = await callRpc<{ id: string }>(daemon.url, daemon.token, 'payments.registerProfile', {
-        label: 'Test Card',
-        brand: 'Visa',
-        last4: '4242',
-        expMonth: 12,
-        expYear: 2029,
-        spendLimitUsd: 500,
-      });
-      expect(profRes.ok).toBe(true);
-      const profileId = profRes.result!.id;
-
-      // 1. Baseline positive control: with no non-owner/peer/exposed sessions, recordPurchase without sessionId succeeds
-      const baselineOk = await callRpc<{ id: string }>(daemon.url, daemon.token, 'payments.recordPurchase', {
-        profileId,
-        merchant: 'Baseline Merchant',
-        amountUsd: 10,
-      });
-      expect(baselineOk.ok).toBe(true);
-
-      // 2. Non-owner session (turnInputParty.party === 'other', with zero untrusted exposure recorded) blocks sessionless recordPurchase
-      const nonOwnerCreate = await callRpc<{ id: string }>(daemon.url, daemon.token, 'session.create', {
-        projectId: proj.id,
-        title: 'Guest Session',
-        turnInputParty: { party: 'other', who: 'external-guest' },
-      });
-      expect(nonOwnerCreate.ok).toBe(true);
-      const nonOwnerSessId = nonOwnerCreate.result!.id;
-
-      const blockedByNonOwner = await callRpc(daemon.url, daemon.token, 'payments.recordPurchase', {
-        profileId,
-        merchant: 'Blocked Guest Purchase',
-        amountUsd: 15,
-      });
-      expect(blockedByNonOwner.ok).toBe(false);
-      expect(blockedByNonOwner.message ?? '').toMatch(/refused purchase without sessionId/i);
-
-      // Positive control: explicit clean owner sessionId still succeeds
-      const explicitCleanOk = await callRpc<{ id: string }>(daemon.url, daemon.token, 'payments.recordPurchase', {
-        profileId,
-        merchant: 'Explicit Clean Purchase',
-        amountUsd: 12,
-        sessionId: cleanSess.id,
-      });
-      expect(explicitCleanOk.ok).toBe(true);
-
-      // Removing the non-owner session restores sessionless recordPurchase
-      expect((await callRpc(daemon.url, daemon.token, 'session.delete', { sessionId: nonOwnerSessId })).ok).toBe(true);
-      const restoredOk = await callRpc<{ id: string }>(daemon.url, daemon.token, 'payments.recordPurchase', {
-        profileId,
-        merchant: 'Restored Purchase',
-        amountUsd: 5,
-      });
-      expect(restoredOk.ok).toBe(true);
-    } finally {
-      await daemon.stop();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   test('paired device without admin is rejected 403 on browser.evaluate/browser.launch, and without network is rejected 403 on System One RPCs', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r24-auth-'));
     const daemon = await startDaemon({
@@ -4960,8 +4880,6 @@ describe('origin and transport security', () => {
           approvedTotal: '10.00',
           newTotal: '12.00',
           currency: 'USD',
-          approvedItemsSummary: 'Coffee beans',
-          reason: 'Shipping adjustment',
         }],
         ['payments.checkSpendCap', { profileId: 'pay_1', amountUsd: 10 }],
         ['browser.open', { url: 'https://example.test' }],
@@ -4995,7 +4913,7 @@ describe('origin and transport security', () => {
     }
   });
 
-  test('paired read/write device gets HTTP 403 on owner PII, browser history/shutdown, payments addresses, and calendar subscriptions; session.delete clears ephemeral CVVs and disarms sharedCardRedactor', async () => {
+  test('paired read/write device gets HTTP 403 on owner PII, browser history/shutdown, payments addresses, and calendar subscriptions; session.delete disarms sharedCardRedactor and leaves the stored CVV', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r27-daemon-'));
     const daemon = await startDaemon({
       port: 0,
@@ -5079,7 +4997,7 @@ describe('origin and transport security', () => {
       expect(addrList.status).toBe(200);
       expect(addrList.body.ok).toBe(true);
 
-      // 2. P1-3: session.delete clears ephemeral CVVs and disarms sharedCardRedactor
+      // 2. session.delete disarms sharedCardRedactor and leaves the stored CVV
       const proj = daemon.engine.upsertProject({ name: 'R27PayProj', path: dir });
       const s1 = daemon.engine.createSession({ projectId: proj.id, title: 'Checkout s1' });
       const s2 = daemon.engine.createSession({ projectId: proj.id, title: 'Checkout s2' });
@@ -5095,47 +5013,30 @@ describe('origin and transport security', () => {
       expect(profileRes.ok).toBe(true);
       const profileId = profileRes.result!.id;
 
-      // Arm ephemeral CVV for both s1 and s2 + arm sharedCardRedactor
-      expect((await callRpc(daemon.url, daemon.token, 'payments.card.setSecurityCode', {
-        sessionId: s1.id,
-        profileId,
-        securityCode: '742',
-      })).ok).toBe(true);
-      expect((await callRpc(daemon.url, daemon.token, 'payments.card.setSecurityCode', {
-        sessionId: s2.id,
-        profileId,
-        securityCode: '853',
-      })).ok).toBe(true);
-
+      // Store the card, then its CVV, and arm sharedCardRedactor for both sessions
       const synthPan = ['4111', '1111', '1111', '1111'].join('');
-      daemon.cardRedactor.arm(s1.id, 'pg-r27-1', [synthPan, '742']);
-      daemon.cardRedactor.arm(s2.id, 'pg-r27-2', [synthPan, '853']);
-
-      const beforeS1 = await callRpc<{ hasEphemeralSecurityCode: boolean }>(daemon.url, daemon.token, 'payments.card.status', {
+      expect((await callRpc(daemon.url, daemon.token, 'payments.card.set', {
         profileId,
-        sessionId: s1.id,
-      });
-      expect(beforeS1.result?.hasEphemeralSecurityCode).toBe(true);
+        number: synthPan,
+        cardholderName: 'Ada Lovelace',
+        expMonth: 12,
+        expYear: 2029,
+      })).ok).toBe(true);
+      expect((await callRpc(daemon.url, daemon.token, 'payments.card.setSecurityCode', { profileId, securityCode: '742' })).ok).toBe(true);
+      daemon.cardRedactor.arm(s1.id, 'pg-r27-1', [synthPan, '742']);
+      daemon.cardRedactor.arm(s2.id, 'pg-r27-2', [synthPan, '742']);
       expect(daemon.cardRedactor.hasLiveMaterial(s1.id, 'pg-r27-1')).toBe(true);
 
       // Delete s1 via session.delete RPC
       const del1 = await callRpc(daemon.url, daemon.token, 'session.delete', { sessionId: s1.id });
       expect(del1.ok).toBe(true);
 
-      // s1 ephemeral CVV & card redactor MUST be cleared; s2 MUST remain intact
-      const afterS1 = await callRpc<{ hasEphemeralSecurityCode: boolean }>(daemon.url, daemon.token, 'payments.card.status', {
-        profileId,
-        sessionId: s1.id,
-      });
-      expect(afterS1.result?.hasEphemeralSecurityCode).toBe(false);
+      // The card redactor of s1 is cleared and s2 stays; the CVV stays with the card and no answer carries it
       expect(daemon.cardRedactor.hasLiveMaterial(s1.id, 'pg-r27-1')).toBe(false);
-
-      const stillS2 = await callRpc<{ hasEphemeralSecurityCode: boolean }>(daemon.url, daemon.token, 'payments.card.status', {
-        profileId,
-        sessionId: s2.id,
-      });
-      expect(stillS2.result?.hasEphemeralSecurityCode).toBe(true);
       expect(daemon.cardRedactor.hasLiveMaterial(s2.id, 'pg-r27-2')).toBe(true);
+      const status = await callRpc<{ hasSecurityCode: boolean }>(daemon.url, daemon.token, 'payments.card.status', { profileId });
+      expect(status.result?.hasSecurityCode).toBe(true);
+      expect(Object.values(status.result ?? {})).not.toContain('742');
 
       // Even if mod-payments is disabled while sharedCardRedactor is still armed (e.g. via mod-browser), session.delete MUST disarm sharedCardRedactor!
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', {
@@ -5331,24 +5232,6 @@ describe('origin and transport security', () => {
       expect(profRes.ok).toBe(true);
       const profileId = profRes.result!.id;
 
-      // Seed approved checkout verifications in daemon SQLite (including an unconsumed one for payS1 to prove purge on session.delete)
-      const seedDb = new Database(join(dir, 'daemon.sqlite'));
-      try {
-        const now = Date.now();
-        const exp = now + 15 * 60_000;
-        const insVer = seedDb.query(
-          `INSERT INTO mod_payment_verifications
-           (id, session_id, merchant_domain, merchant_name, total_minor, currency, item_digest, approved, shipping_address_id, created_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, 'USD', ?, 1, NULL, ?, ?)`,
-        );
-        insVer.run('pver_r28_s1', payS1.id, 'merchant1.example.test', 'Merchant One', 8000, computeVerificationItemDigest('Headphones', 1), now, exp);
-        insVer.run('pver_r28_s1_unconsumed', payS1.id, 'merchant1.example.test', 'Merchant One', 1000, computeVerificationItemDigest('Adapter', 1), now, exp);
-        insVer.run('pver_r28_s2_a', payS2.id, 'merchant2.example.test', 'Merchant Two', 1500, computeVerificationItemDigest('USB Cable', 1), now, exp);
-        insVer.run('pver_r28_s2_b', payS2.id, 'merchant3.example.test', 'Merchant Three', 3000, computeVerificationItemDigest('Keyboard', 1), now, exp);
-      } finally {
-        seedDb.close();
-      }
-
       const win1 = await callRpc<{ id: string; state: string }>(daemon.url, daemon.token, 'payments.windows.open', {
         sessionId: payS1.id,
         profileId,
@@ -5357,7 +5240,6 @@ describe('origin and transport security', () => {
         summary: 'Headphones',
         totalMinor: 8000, // $80
         currency: 'USD',
-        verificationId: 'pver_r28_s1',
       });
       expect(win1.message).toBeUndefined();
       expect(win1.ok).toBe(true);
@@ -5371,7 +5253,6 @@ describe('origin and transport security', () => {
         summary: 'USB Cable',
         totalMinor: 1500, // $15
         currency: 'USD',
-        verificationId: 'pver_r28_s2_a',
       });
       expect(win2.ok).toBe(true);
       expect(win2.result?.state).toBe('pending_approval');
@@ -5385,7 +5266,6 @@ describe('origin and transport security', () => {
         summary: 'Keyboard',
         totalMinor: 3000, // $30
         currency: 'USD',
-        verificationId: 'pver_r28_s2_b',
       });
       expect(overCap.ok).toBe(false);
       expect(overCap.message ?? '').toMatch(/spend limit|budget|cap|reserved/i);
@@ -5398,20 +5278,8 @@ describe('origin and transport security', () => {
       expect(ambigReply.result?.handled).toBe(false);
       expect(ambigReply.result?.reason ?? '').toMatch(/Ambiguous reply/i);
 
-      // Delete payS1 -> cancels win1, purges unconsumed verifications for payS1, releases its $80 budget, and removes win1 from reply disambiguation!
+      // Delete payS1 -> cancels win1, releases its $80 budget, and removes win1 from reply disambiguation!
       expect((await callRpc(daemon.url, daemon.token, 'session.delete', { sessionId: payS1.id })).ok).toBe(true);
-
-      const checkDb = new Database(join(dir, 'daemon.sqlite'), { readonly: true });
-      try {
-        expect(
-          checkDb.query<{ id: string }, [string]>('SELECT id FROM mod_payment_verifications WHERE id = ?').get('pver_r28_s1_unconsumed'),
-        ).toBeNull();
-        expect(
-          checkDb.query<{ id: string }, [string]>('SELECT id FROM mod_payment_verifications WHERE id = ?').get('pver_r28_s2_b'),
-        ).not.toBeNull();
-      } finally {
-        checkDb.close();
-      }
 
       const s1Wins = await callRpc<{ windows: Array<{ id: string; state: string }> }>(daemon.url, daemon.token, 'payments.windows.list', {
         sessionId: payS1.id,
@@ -5437,7 +5305,6 @@ describe('origin and transport security', () => {
         summary: 'Keyboard',
         totalMinor: 3000, // $30
         currency: 'USD',
-        verificationId: 'pver_r28_s2_b',
       });
       expect(underCapNow.ok).toBe(true);
       expect(underCapNow.result?.state).toBe('pending_approval');
@@ -5591,25 +5458,10 @@ describe('origin and transport security', () => {
         ['payments.card.status', { profileId: 'pay_1' }],
         ['payments.windows.list', {}],
         ['payments.windows.journal', { windowId: 'pwin_1' }],
-        ['payments.verifyCheckout', {
-          sessionId: 's1',
-          requestedStore: 'Acme',
-          domain: 'acme.test',
-          merchantName: 'Acme',
-          requestedItem: 'Widget',
-          requestedQuantity: 1,
-          item: 'Widget',
-          quantity: 1,
-          unitPrice: '$10.00',
-          total: '$10.00',
-          terms: 'standard',
-        }],
         ['payments.checkout.reprice', {
           approvedTotal: '10.00',
           newTotal: '11.00',
           currency: 'USD',
-          approvedItemsSummary: 'Widget',
-          reason: 'Tax',
         }],
         ['browser.actRef', { pageId: 'p1', ref: 'e1', action: 'click' }],
         ['browser.click', { pageId: 'p1', selector: '#go' }],

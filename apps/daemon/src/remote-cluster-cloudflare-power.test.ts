@@ -2298,7 +2298,6 @@ describe('Daemon Integration (mod-remote-access, mod-cluster, mod-cloudflare, mo
         expYear: 2030,
       };
       const cvvPayload = {
-        sessionId: 'sess-r5-cvv',
         profileId,
         securityCode: '123',
       };

@@ -14,10 +14,10 @@ Cycle autonomy live in the TUI with `Shift+Tab`, adjust it in `/autonomy` or `/s
 | `low` | `ask` | Prompts the owner before writes, shell execution, network egress, and admin actions |
 | `medium` | `jev-decides` | The decision model runs what it is sure about and asks you about the rest. The fixed rules (deletions, key files, GoodVibes' own files and the like) ask you too |
 | `high` | `jev-decides` | The decision model decides alone. You get a card only for extremely serious damage that can't be undone, such as destroying production data or overwriting the shared history of a main branch |
-| `max` | `just-vibes` | Runs everything without a card and without a decision model. Only the `never-run` list, your own deny rules and those of policy packs refuse something |
+| `max` | `just-vibes` | Runs everything without a card, except purchases, and without a decision model. Only the `never-run` list, your own deny rules and those of policy packs refuse something |
 | `yolo` | `yolo` | Like `max`, and it also skips your saved deny rules and those of policy packs (requires explicit opt-in confirmation in UI). A tool turned off for the session, as `--disallowed-tools` does, stays off |
 
-At every stop, `yolo` included, the built-in and your own `never-run` rules, OS sandboxing (unless you switch off **OS Contained Sandbox** in the settings), SSRF guards, and payment-card containment stay in force, and purchases keep their own approval step.
+At every stop, `yolo` included, the built-in and your own `never-run` rules, OS sandboxing (unless you switch off **OS Contained Sandbox** in the settings), SSRF guards, and payment-card containment stay in force. You are asked about every purchase at every stop, see [Purchases](#purchases).
 
 ### How `high` decides
 
@@ -31,7 +31,26 @@ With no decision model set, `medium` and `high` act like `max`. The same goes fo
 
 ### Runs nobody is watching
 
-A level means the same in a run started by a schedule, a trigger, a watcher or a failed CI check as in a session you work in. Only the cards are different: nobody can answer one there, so an action that would get a card is not run. The agent is told so, and the run shows it. At `max` and `yolo`, and at `medium` and `high` without a decision model, there are no cards, so nothing is held back for that reason. At `high` only extremely serious damage is.
+A level means the same in a run started by a schedule, a trigger, a watcher or a failed CI check as in a session you work in. Only the cards are different: nobody can answer one there, so an action that would get a card is not run. The agent is told so, and the run shows it. At `max` and `yolo`, and at `medium` and `high` without a decision model, there are no cards, so nothing is held back for that reason. At `high` only extremely serious damage is. The one card that waits for you there too is the one about a [purchase](#purchases).
+
+### Purchases
+
+With `mod-payments` and a stored card, the agent buys in the browser by itself, from the checkout to the order. Before each purchase you get one card with the shop, what is bought, the total and the last four digits of the payment card. That card covers filling in the payment card and sending the order. The decision model has no say in whether something is bought.
+
+| Autonomy Stop | Purchase |
+| --- | --- |
+| `off` | None |
+| `low`, `medium`, `high` | Only what you confirm is bought, every time. Without an answer nothing is bought |
+| `max`, `yolo` | Confirmed: bought at once. Declined: not bought. No answer in time: the agent buys it by itself |
+
+- `max` and `yolo` wait 10 minutes for your answer. You change that under **Personal → Payments**, or with the setting `payments.waitMinutes`. The card says at what time it is bought.
+- The spending limit of the payment card counts at every stop, per purchase and per day, together with other open purchases. Above it nothing is bought.
+- A rule for a shop, such as up to $50 at `shop.example.com`, limits what `max` and `yolo` buy there without an answer. Above the amount only what you confirm is bought. At the other stops you confirm every purchase, whatever the rules say.
+- The stop that is set when the time is up decides. After an answer that neither confirms nor declines, only a clear one counts.
+- When the shop asks for more in the end than you were asked about, you are asked again.
+- The agent goes on once you have answered or the time is up, also when GoodVibes was restarted in between. A restart starts the time anew.
+- Runs nobody is watching ask you in the same way and wait.
+- When your bank wants to check the payment, you have to confirm it there. The agent tells you in the chat.
 
 ### Deletions name the actual path
 
@@ -67,13 +86,13 @@ The table above is for GoodVibes' own agent. Another program gets its own mode f
 
 GoodVibes does not lock governance to a single vendor. You can point System One at hosted Jev or any self-hosted OpenAI-compatible decision model (`decision.baseUrl`, `decision.model`, `decision.lowStakesBaseUrl`, `decision.fallbacks`).
 
-### Decision Batteries (22 Core Security / 90 Platform Batteries)
+### Decision Batteries (22 Core Security / 84 Platform Batteries)
 
-GoodVibes ships **22 core security decision batteries** and **90 total registered System One decision batteries** (`platformDecisionRegistry`) across platform and module domains:
+GoodVibes ships **22 core security decision batteries** and **84 total registered System One decision batteries** (`platformDecisionRegistry`) across platform and module domains:
 
 - **Core security gates (`engine.gate.*`, `engine.security.*`, `engine.redaction.*`, `config.credential-key`)**: Execution purpose, risk family, side effects, policy breadth, sandbox needs/advisories, autonomous disposition, read scope, ledger arguments, link hosts, content derivation, payment-card fields/talk, credential headers, and export privacy.
 - **Daemon & runtime (`engine.daemon.*`, `engine.core.*`, `engine.compaction.*`, `engine.llm.*`, `engine.state.*`, `engine.tools.*`)**: Inbound message & approval-reply triage, surface control, response completion, context compaction fidelity/retention, routing, and tool safety.
-- **Module domains (`engine.browser.*`, `engine.payments.*`, `engine.contracts.*`, `engine.knowledge.*`, `engine.memory.*`, `engine.email.*`, `engine.hooks.*`, `engine.occasions.*`, `engine.owner-profile.*`)**: Browser action safety & credential-page detection, guarded payment checks (`engine.payments.fused-checkout`), deliverable judging (`engine.contracts.fused-deliverable-review`), memory/knowledge promotion, and personal-ops guardrails.
+- **Module domains (`engine.browser.*`, `engine.payments.*`, `engine.contracts.*`, `engine.knowledge.*`, `engine.memory.*`, `engine.email.*`, `engine.hooks.*`, `engine.occasions.*`, `engine.owner-profile.*`)**: Browser action safety & credential-page detection, what a shop's page says after an order and what you answer about a purchase, deliverable judging (`engine.contracts.fused-deliverable-review`), memory/knowledge promotion, and personal-ops guardrails.
 
 ### Unsure Answers & Backup Models
 
@@ -119,6 +138,6 @@ Ingesting untrusted external content (web fetch, browser pages, email, MCP tool 
 - Survives daemon restarts.
 - Automatically propagates (`exposure.inherit`) to forked sessions and spawned child subagents.
 - Labels what comes from outside, such as memories and skill proposals saved in that session.
-- Has no limit on the number of sources, and never locks the session, asks or refuses by itself. Each action is decided by your autonomy level as in a session that has read nothing. The one exception is a purchase (`mod-payments`), which still needs your approval after the session has read outside content.
+- Has no limit on the number of sources, and never locks the session, asks or refuses by itself. Each action is decided by your autonomy level as in a session that has read nothing.
 
 Clear it with `/exposure clear` or `/permissions` → **Exposure** (`exposure.clear`).

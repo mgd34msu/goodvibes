@@ -146,6 +146,15 @@ const MOD_PAYMENTS_CHECKOUT_V1_DDL = `
   );
 `;
 
+// `agent_waits` is 1 when the agent asked the user about the purchase and goes on once it is decided. `buys_at` is when
+// it may be bought without an answer; empty when only the user's confirmation counts. The decision model's checks of
+// checkouts no longer decide about a purchase, so the table that held them for a quarter of an hour goes.
+const MOD_PAYMENTS_CHECKOUT_V2_DDL = `
+  ALTER TABLE mod_payment_windows ADD COLUMN agent_waits INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE mod_payment_windows ADD COLUMN buys_at INTEGER;
+  DROP TABLE IF EXISTS mod_payment_verifications;
+`;
+
 const WINDOW_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
   ['amount_usd', 'REAL NOT NULL DEFAULT 0'],
   ['fx_rate_to_usd', 'REAL'],
@@ -180,6 +189,14 @@ export const MOD_PAYMENTS_CHECKOUT_MIGRATIONS: readonly SchemaMigrationSpec[] = 
       if (!verCols.has('item_digest')) {
         db.exec('ALTER TABLE mod_payment_verifications ADD COLUMN item_digest TEXT');
       }
+    },
+  },
+  {
+    version: 2,
+    name: 'mod_payments_checkout_v2_waiting_for_an_answer',
+    checksumSource: MOD_PAYMENTS_CHECKOUT_V2_DDL,
+    up(db: Database): void {
+      db.exec(MOD_PAYMENTS_CHECKOUT_V2_DDL);
     },
   },
 ];

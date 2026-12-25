@@ -1,11 +1,14 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import type { EventEnvelope, ModuleContext, ModuleToolRegistration } from '@goodvibes/contracts';
+import type { AutonomyLevel, EventEnvelope, ModuleContext, ModuleToolRegistration } from '@goodvibes/contracts';
 import {
   CardMaterialRedactor,
   createPaymentsModule,
   type CardSecretPort,
   type CheckoutBrowserEngine,
+  type PaymentsRuntimeHandle,
+  type PurchaseHost,
+  type PurchaseQuestion,
 } from './index.ts';
 
 function memorySecrets(): CardSecretPort & { readonly map: Map<string, string> } {
@@ -118,19 +121,74 @@ function createFakeCheckoutBrowser(redactor: CardMaterialRedactor): {
   };
 }
 
+function makeQueue<T>() {
+  const items: T[] = [];
+  const readers: Array<(item: T) => void> = [];
+  return {
+    put(item: T): void {
+      const reader = readers.shift();
+      if (reader) reader(item);
+      else items.push(item);
+    },
+    next: async (): Promise<T> => items.shift() ?? new Promise((resolve) => readers.push(resolve)),
+  };
+}
+
+/** Stands in for the service: keeps the questions, and the user answers them with `answer`. */
+function makeHost(levels: Record<string, AutonomyLevel>, waitMs: number) {
+  const open = new Map<string, (answer: 'confirmed' | 'declined' | undefined) => void>();
+  const questions = makeQueue<PurchaseQuestion>();
+  const goneOn = makeQueue<{ readonly sessionId: string; readonly text: string }>();
+  const listeners = new Set<(sessionId?: string) => void>();
+  const answer = (windowId: string, value: 'confirmed' | 'declined' | undefined): void => {
+    const settle = open.get(windowId);
+    open.delete(windowId);
+    settle?.(value);
+  };
+  const host: PurchaseHost = {
+    levelOf: (sessionId) => levels[sessionId] ?? 'low',
+    waitMs: () => waitMs,
+    timeOf: () => '10:10',
+    ask: (question) => new Promise((resolve) => {
+      open.set(question.windowId, resolve);
+      questions.put(question);
+    }),
+    closeQuestion: (windowId) => answer(windowId, undefined),
+    onLevelChange: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    goOn: (sessionId, text) => goneOn.put({ sessionId, text }),
+    tellUser: () => {},
+    started: async () => {},
+  };
+  return {
+    host,
+    answer,
+    nextQuestion: questions.next,
+    nextGoingOn: goneOn.next,
+    setLevel(sessionId: string, level: AutonomyLevel): void {
+      levels[sessionId] = level;
+      for (const listener of listeners) listener(sessionId);
+    },
+  };
+}
+
 // Non-Luhn fixture digits (avoids credential-literals scanner)
 const TEST_PAN = '0000111122223333';
 
 describe('mod-payments governed agent tools', () => {
-  test('owner session can invoke all 8 payment tools end-to-end without auto-approval or card leakage, while non-owner and spoofed sessions are refused', async () => {
+  test('owner session can invoke all 8 payment tools end-to-end with the user\'s confirmation and without card leakage, while non-owner and spoofed sessions are refused', async () => {
     const db = new Database(':memory:');
     const cardSecrets = memorySecrets();
     const redactor = new CardMaterialRedactor();
     const browser = createFakeCheckoutBrowser(redactor);
     const knownSessions = new Set(['sess_owner', 'sess_other', 'sess_peer']);
     const nonOwnerSessions = new Set(['sess_peer']);
+    const user = makeHost({ sess_owner: 'high' }, 1);
 
     const mod = createPaymentsModule(db, {
+      purchaseHost: user.host,
       cardSecrets,
       redactor,
       browserEngine: () => browser.engine,
@@ -157,7 +215,7 @@ describe('mod-payments governed agent tools', () => {
         expect(harness.tools.has(name)).toBe(true);
       }
 
-      // Seed a tokenized profile, encrypted card material, shipping address, and a standing rule
+      // Seed a card with its number, a shipping address, and a standing rule
       const profile = (await harness.callRpc('payments.registerProfile', {
         label: 'Primary Card',
         brand: 'Visa',
@@ -220,32 +278,25 @@ describe('mod-payments governed agent tools', () => {
         approvedTotal: '$25.00',
         newTotal: '$26.00',
         currency: 'USD',
-        approvedItemsSummary: '2x USB-C Cable',
-        reason: 'Updated local sales tax',
       }, 'sess_owner');
       expect(repriceRes.isError).toBeUndefined();
-      const repriceParsed = JSON.parse(repriceRes.output) as { action: string; deltaMinor: number };
-      expect(repriceParsed.deltaMinor).toBe(100);
-      expect(typeof repriceParsed.action).toBe('string');
+      expect(JSON.parse(repriceRes.output)).toMatchObject({ deltaMinor: 100, action: 'decide_again' });
 
-      // 5. payments_window_open — binds toolCtx.sessionId (ignores spoofed sessionId & autoApproveStanding!)
-      const openRes = await harness.callTool('payments_window_open', {
+      // 5. payments_window_open — binds toolCtx.sessionId (ignores spoofed sessionId) and waits for the user, whatever the shop rule says
+      const opening = harness.callTool('payments_window_open', {
         sessionId: 'sess_other',
-        autoApproveStanding: true,
         profileId: profile.id,
         merchantName: 'Acme Hardware',
         merchantDomain: 'checkout.acme.test',
         summary: '2x USB-C Cable',
-        item: 'USB-C Cable',
-        quantity: 2,
         totalMinor: 2500,
         currency: 'USD',
         shippingAddressId: address.id,
       }, 'sess_owner');
-      expect(openRes.isError).toBeUndefined();
-      const openedWin = JSON.parse(openRes.output) as { id: string; sessionId: string; state: string };
-      expect(openedWin.sessionId).toBe('sess_owner');
-      expect(openedWin.state).toBe('pending_approval'); // NEVER auto-approves from agent tool!
+      const question = await user.nextQuestion();
+      expect(question.sessionId).toBe('sess_owner');
+      expect(question.text).toBe('Buy at Acme Hardware (checkout.acme.test): 2x USB-C Cable. Total $25.00, card •••• 3333. It is only bought if you confirm it by 10:10.');
+      const openedWin = { id: question.windowId };
 
       // 6. payments_window_status (owner sees it; another session CANNOT peek at it)
       const statusOne = await harness.callTool('payments_window_status', { windowId: openedWin.id }, 'sess_owner');
@@ -268,8 +319,11 @@ describe('mod-payments governed agent tools', () => {
       expect(fillBeforeApprove.isError).toBe(true);
       expect(fillBeforeApprove.output).toMatch(/not actively approved/i);
 
-      // Owner approves the purchase window via governed approval RPC
-      await harness.callRpc('payments.windows.approve', { windowId: openedWin.id, note: 'Approved by owner' });
+      // The user confirms it on the Payments page, and the call that waits goes on
+      await harness.callRpc('payments.windows.approve', { windowId: openedWin.id });
+      const openRes = await opening;
+      expect(openRes.isError).toBeUndefined();
+      expect(JSON.parse(openRes.output)).toMatchObject({ id: openedWin.id, state: 'approved' });
 
       // Now payments_window_fill_card succeeds cleanly without echoing PAN
       const fillAfterApprove = await harness.callTool('payments_window_fill_card', {
@@ -310,8 +364,6 @@ describe('mod-payments governed agent tools', () => {
         ['payments_checkout_reprice', {
           approvedTotal: '$5.00',
           newTotal: '$6.00',
-          approvedItemsSummary: 'Cable',
-          reason: 'Tax',
         }],
         ['payments_window_open', {
           profileId: profile.id,
@@ -339,6 +391,81 @@ describe('mod-payments governed agent tools', () => {
       }
     } finally {
       await mod.dispose?.();
+      db.close();
+    }
+  });
+
+  test('Max and YOLO buy without an answer once the time is up and within the shop rule, the other levels only what the user confirms, and a wait outlives a restart', async () => {
+    const db = new Database(':memory:');
+    const user = makeHost({ low: 'low', max: 'max', yolo: 'yolo' }, 1);
+    const sessions = ['low', 'max', 'yolo'];
+    const start = async () => {
+      let handle: PaymentsRuntimeHandle | null = null;
+      const mod = createPaymentsModule(db, {
+        purchaseHost: user.host,
+        cardSecrets: memorySecrets(),
+        resolveEntryTransport: () => 'local-webui',
+        isKnownSession: (sid) => sessions.includes(sid),
+        onReady: (h) => { handle = h; },
+      });
+      const harness = makeHarness();
+      await mod.setup(harness.ctx);
+      return { mod, harness, handle: handle! as PaymentsRuntimeHandle };
+    };
+    let service = await start();
+    const { store } = service.handle;
+    const card = store.registerProfile({ label: 'Card', brand: 'Visa', last4: '3333', expMonth: 11, expYear: 2099, spendLimitUsd: 500 });
+    store.addStandingRule({ merchantPattern: '*.acme.test', maxAmountUsd: 50, profileId: card.id });
+    const buy = (sessionId: string, summary: string, totalMinor: number) => service.harness.callTool('payments_window_open', {
+      profileId: card.id,
+      merchantName: 'Acme',
+      merchantDomain: 'shop.acme.test',
+      summary,
+      totalMinor,
+    }, sessionId);
+    const stateOf = (windowId: string) => service.handle.windows.getWindow(windowId)?.state;
+
+    try {
+      // Asked first at Low, so its time is up before the ones at Max and YOLO
+      const atLow = buy('low', 'Lamp', 2000);
+      const low = await user.nextQuestion();
+      for (const sessionId of ['max', 'yolo']) {
+        const bought = buy(sessionId, 'Lamp', 2000);
+        expect((await user.nextQuestion()).text).toContain('If you don\'t answer by 10:10, the agent buys it by itself.');
+        expect(JSON.parse((await bought).output)).toMatchObject({ state: 'approved', resolutionNote: 'No answer came in time, so the agent buys it by itself.' });
+      }
+      // Going up to Max afterwards doesn't take the confirmation away
+      expect(stateOf(low.windowId)).toBe('pending_approval');
+      user.setLevel('low', 'max');
+      expect(service.handle.windows.getWindow(low.windowId)?.buysAt).toBeUndefined();
+      user.answer(low.windowId, 'confirmed');
+      expect(JSON.parse((await atLow).output)).toMatchObject({ state: 'approved' });
+
+      // Above the user's rule for the shop only the confirmation counts, also at YOLO
+      const above = buy('yolo', 'Desk', 9000);
+      const aboveRule = await user.nextQuestion();
+      expect(aboveRule.text).toContain('Your rule for *.acme.test goes up to $50.00. It is only bought if you confirm it by 10:10.');
+      user.answer(aboveRule.windowId, 'declined');
+      expect(await above).toEqual({ output: 'Not bought. The user declined it.', isError: true });
+
+      // The service ends while a purchase waits: it is asked again, and the agent goes on by itself
+      const cutOff = buy('yolo', 'Chair', 9000);
+      const before = await user.nextQuestion();
+      await service.mod.dispose?.();
+      expect((await cutOff).isError).toBe(true);
+      service = await start();
+      const again = await user.nextQuestion();
+      expect(again).toMatchObject({ windowId: before.windowId, inReply: false });
+      // An answer that is neither one leaves it waiting, and the clear one counts
+      service.handle.userWrote('yolo', 'which colour is it?');
+      expect(stateOf(again.windowId)).toBe('pending_approval');
+      service.handle.userWrote('yolo', 'yes');
+      const goingOn = await user.nextGoingOn();
+      expect(goingOn.sessionId).toBe('yolo');
+      expect(goingOn.text).toStartWith(`Go on with the purchase at Acme for $90.00 (Chair; windowId ${again.windowId}). The user confirmed it.`);
+      expect(stateOf(again.windowId)).toBe('approved');
+    } finally {
+      await service.mod.dispose?.();
       db.close();
     }
   });

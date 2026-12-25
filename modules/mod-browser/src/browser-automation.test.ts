@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ModuleContext } from '@goodvibes/contracts';
 import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
@@ -3346,11 +3346,11 @@ exec tail -f /dev/null
       });
       const page = await ctrl.open('https://shop.example.test/checkout', 'sess-r13-click');
 
-      await expect(ctrl.click(page.pageId, '#btn-form-attr')).rejects.toThrow(/confirm/i);
+      await expect(ctrl.click(page.pageId, '#btn-form-attr')).rejects.toThrow(/could not make sure that it can be undone/);
       expect(btnFormAttr.wasClicked()).toBe(false);
       expect(safetyBatteryCalls).toBe(1);
 
-      await expect(ctrl.click(page.pageId, '#img-submit')).rejects.toThrow(/confirm/i);
+      await expect(ctrl.click(page.pageId, '#img-submit')).rejects.toThrow(/could not make sure that it can be undone/);
       expect(inputImage.wasClicked()).toBe(false);
       expect(safetyBatteryCalls).toBe(2);
 
@@ -5219,6 +5219,10 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
 
     // Default constructor uses ~/.goodvibes/v4/browser/profiles under the test's sandboxed HOME!
     const mgr = new ManagedChromiumManager();
+    // Open pages with their forms, as an earlier version let Chromium keep them
+    const keptPages = join(homedir(), '.goodvibes/v4/browser/profiles/default/Default/Sessions');
+    mkdirSync(keptPages, { recursive: true });
+    writeFileSync(join(keptPages, 'Session_1'), 'a filled in checkout');
     try {
       const ver = await mgr.verifyBinary(stubPath);
       expect(ver.ok).toBe(true);
@@ -5232,6 +5236,8 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       expect(status.running).toBe(true);
       expect(status.cdpConnected).toBe(true);
       expect(status.profileDir).toContain('.goodvibes/v4/browser/profiles/default');
+      // A file holds the place of the folder, so Chromium can't write a filled in card there
+      expect(readFileSync(keptPages, 'utf8')).toBe('');
       expect(existsSync(captureFile)).toBe(true);
 
       const captured = JSON.parse(readFileSync(captureFile, 'utf8')) as {
@@ -7057,7 +7063,6 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
     expect(ORDER_SUBMIT_REFUSAL_FIX).toContain('payments_window_open');
     expect(ORDER_SUBMIT_REFUSAL_FIX).toContain('payments_window_fill_card');
     expect(ORDER_SUBMIT_REFUSAL_FIX).toContain('payments_window_submit_order');
-    expect(ORDER_SUBMIT_REFUSAL_FIX).toContain('payments.verifyCheckout');
     expect(ORDER_SUBMIT_REFUSAL_FIX).toContain('payments.windows.open');
     expect(ORDER_SUBMIT_REFUSAL_FIX).toContain('payments.checkout.fillCard');
     expect(ORDER_SUBMIT_REFUSAL_FIX).toContain('payments.checkout.submit');
@@ -7129,7 +7134,6 @@ process.on('SIGTERM', () => { srv.stop(true); process.exit(0); });
       expect(errMsg).toContain('payments_window_open');
       expect(errMsg).toContain('payments_window_fill_card');
       expect(errMsg).toContain('payments_window_submit_order');
-      expect(errMsg).toContain('payments.verifyCheckout');
       expect(errMsg).toContain('payments.windows.open');
       expect(errMsg).toContain('payments.checkout.fillCard');
       expect(errMsg).toContain('payments.checkout.submit');

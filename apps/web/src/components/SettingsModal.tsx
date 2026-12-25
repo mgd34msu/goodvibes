@@ -1353,7 +1353,7 @@ export function SettingsModal(props: {
                     )}
                   </div>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
-                    The web pages, email, CI logs, channels and MCP servers this session has read from. A session can read from as many as it needs, and that never locks it or makes it ask more. Only purchases check this list.
+                    The web pages, email, CI logs, channels and MCP servers this session has read from. A session can read from as many as it needs, and that never locks it or makes it ask more.
                   </div>
                   {!activeSessionId ? (
                     <div className="gv-muted" style={{ fontSize: 12 }}>No active session selected.</div>
@@ -1759,7 +1759,7 @@ export function SettingsModal(props: {
     <ConfirmDialog
       open={confirmYoloMode}
       title="Enable YOLO! Permission Mode?"
-      message="YOLO! auto-approves tool execution without asking, keeping only your hard Never-Run rails, OS sandboxing, and payment-card containment active. Continue?"
+      message="YOLO! auto-approves tool execution without asking, keeping only your hard Never-Run rails, OS sandboxing, and payment-card containment active. You're asked about purchases, and without an answer in time the agent buys within your limits. Continue?"
       confirmLabel="Enable YOLO!"
       danger
       onCancel={() => setConfirmYoloMode(false)}

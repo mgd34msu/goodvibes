@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import {
+  PURCHASE_TOOL,
   unrefTimer,
   type EventEnvelope,
   type ProjectRecord,
@@ -1150,7 +1151,6 @@ export function createDaemonChannelBridge(deps: {
         }
         nativeDriver?.compactionSnapshots.deleteSession(ev.sessionId);
         live.activePaymentsHandle?.windows.cancelSessionWindows(ev.sessionId);
-        live.activePaymentsHandle?.cardStore.clearSessionSecurityCodes(ev.sessionId);
         live.activePaymentsHandle?.redactor.disarmSession(ev.sessionId);
         sharedCardRedactor.disarmSession(ev.sessionId);
         live.activeBrowserHandle?.closePagesForSession(ev.sessionId);
@@ -1257,7 +1257,7 @@ export function createDaemonChannelBridge(deps: {
       if (live.remoteAccessService) {
         if (ev.type === 'approval.requested') {
           dispatchScopedPush({
-            title: `Approval needed: ${ev.approval.toolName}`,
+            title: ev.approval.toolName === PURCHASE_TOOL ? 'Approve a purchase?' : `Approval needed: ${ev.approval.toolName}`,
             body: ev.approval.summary,
             data: {
               kind: 'approval',

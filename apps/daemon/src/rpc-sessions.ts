@@ -143,6 +143,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
     });
 
+  /** What the user writes may answer a purchase that waits in the session. Others who write there don't answer it. */
+  const offerToPurchase = (sessionId: string, text: string): void => {
+    if (isAdminPrincipal(requestPrincipalStorage.getStore())) live.activePaymentsHandle?.userWrote(sessionId, text);
+  };
+
   const assertSessionScope = (sessionId: string): void => {
     const caller = requestPrincipalStorage.getStore();
     if (caller?.sessionId && caller.sessionId !== sessionId) {
@@ -1058,6 +1063,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           }
         }
       }
+      offerToPurchase(p.sessionId, p.content);
       if (pausedFleetSessions.has(p.sessionId)) {
         const now = Date.now();
         const existingQueue = sink.listQueued(p.sessionId);
@@ -1108,7 +1114,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
      const assertNotStopped = (): void => {
        if (engine.stopCount(p.sessionId) !== stops) throw new SteerNotSentError();
      };
-     return withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+     const steered = await withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const session = sink.getSession(p.sessionId);
       if (!session) throw new Error(`Session not found: ${p.sessionId}`);
@@ -1217,6 +1223,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, p.content, p.attachments, steerOpts));
       return { steeredInPlace: false, ...res };
      });
+     // After it, because it may have ended the reply that waited for the answer.
+     offerToPurchase(p.sessionId, p.content);
+     return steered;
     },
   });
 

@@ -1,7 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import type { ModuleContext } from '@goodvibes/contracts';
-import { UntrustedContentLedger } from '@goodvibes/policy';
 import { BrowserController } from '../../mod-browser/src/index.ts';
 import { assertNoRawCardOrCvv, sanitizePaymentLedgerText } from './checkout-flow.ts';
 import {
@@ -81,17 +80,22 @@ describe('mod-payments', () => {
     expect(JSON.stringify(summary)).not.toContain(TEST_PAN);
     expect(secrets.map.has('payments.card.pay_1')).toBe(true);
 
-    // Ephemeral CVV attached per session without mutating stored blob
-    store.setEphemeralSecurityCode('sess-1', 'pay_1', TEST_CVV);
-    const forFill = store.readForFill('pay_1', 'sess-1');
+    // A card stored without its CVV works and says so; the CVV added later stays with it
+    expect(summary.hasSecurityCode).toBe(false);
+    expect(store.readForFill('pay_1')?.securityCode).toBeUndefined();
+    const withCode = store.setSecurityCode('pay_1', TEST_CVV);
+    expect(withCode.hasSecurityCode).toBe(true);
+    expect(JSON.stringify(withCode)).not.toContain(TEST_CVV);
+    const forFill = new CardMaterialStore(secrets).readForFill('pay_1');
     expect(forFill?.number).toBe(TEST_PAN);
+    expect(forFill?.postalCode).toBe('94107');
     expect(forFill?.securityCode).toBe(TEST_CVV);
-    expect(store.readForFill('pay_1', 'sess-other')?.securityCode).toBeUndefined();
+    expect([...secrets.map.keys()]).toEqual(['payments.card.pay_1']);
 
-    store.clearEphemeralSecurityCode('sess-1', 'pay_1');
-    expect(store.readForFill('pay_1', 'sess-1')?.securityCode).toBeUndefined();
     expect(store.deleteCardMaterial('pay_1')).toBe(true);
-    expect(store.summarize('pay_1').hasStoredCard).toBe(false);
+    expect(store.summarize('pay_1')).toMatchObject({ hasStoredCard: false, hasSecurityCode: false });
+    expect(() => store.setSecurityCode('pay_1', TEST_CVV)).toThrow(/No card number is stored/);
+    expect(() => store.setSecurityCode('bad::id', TEST_CVV)).toThrow(/Invalid payment profile identifier/i);
   });
 
   test('CardMaterialRedactor strips raw, spaced, and dashed PANs + standalone CVV without corrupting prices', () => {
@@ -139,24 +143,10 @@ describe('mod-payments', () => {
     expect(offByOneCent.issues.some((i) => i.includes('math mismatch'))).toBe(true);
   });
 
-  test('repriceCheckout continues on drop/unchanged and requires reapproval on increase', async () => {
-    const drop = await repriceCheckout({
-      approvedTotalMinor: 2500,
-      newTotalMinor: 2200,
-      currency: 'USD',
-      approvedItemsSummary: 'USB-C Cable',
-      reason: 'Promo code applied',
-    });
-    expect(drop.action).toBe('continue');
-
-    const hike = await repriceCheckout({
-      approvedTotalMinor: 2500,
-      newTotalMinor: 2999,
-      currency: 'USD',
-      approvedItemsSummary: 'USB-C Cable',
-      reason: 'Surge fee added',
-    });
-    expect(hike.action).toBe('reapprove');
+  test('repriceCheckout goes on only with the total that was decided on', () => {
+    expect(repriceCheckout({ approvedTotalMinor: 2500, newTotalMinor: 2500, currency: 'USD' }).action).toBe('continue');
+    expect(repriceCheckout({ approvedTotalMinor: 2500, newTotalMinor: 2200, currency: 'USD' }).action).toBe('decide_again');
+    expect(repriceCheckout({ approvedTotalMinor: 2500, newTotalMinor: 2999, currency: 'USD' }).action).toBe('decide_again');
   });
 
   test('fillCard enforces all 4 hard refusals and arms redactor before typing', async () => {
@@ -244,8 +234,8 @@ describe('mod-payments', () => {
     expect(r4.ok).toBe(false);
     expect(r4.failedField).toBe('securityCode');
 
-    // Success once ephemeral CVV supplied
-    cardStore.setEphemeralSecurityCode('sess-1', 'pay_1', TEST_CVV);
+    // Success once the CVV is stored with the card
+    cardStore.setSecurityCode('pay_1', TEST_CVV);
     const okRes = await fillCard({
       engine: makeEngine('https://checkout.acme.test/pay'),
       redactor,
@@ -261,7 +251,7 @@ describe('mod-payments', () => {
     expect(registrableDomain('https://pay.shop.co.uk/cart')).toBe('shop.co.uk');
   });
 
-  test('BrowserCheckoutDriver verifies terms, submits order, classifies confirmation, and clears ephemeral CVV', async () => {
+  test('BrowserCheckoutDriver verifies terms, submits order, classifies confirmation, and keeps the stored CVV', async () => {
     const secrets = memorySecrets();
     const cardStore = new CardMaterialStore(secrets);
     cardStore.setCardMaterial('pay_1', {
@@ -269,8 +259,8 @@ describe('mod-payments', () => {
       cardholderName: 'Ada Lovelace',
       expMonth: 11,
       expYear: 2029,
+      securityCode: TEST_CVV,
     });
-    cardStore.setEphemeralSecurityCode('sess-1', 'pay_1', TEST_CVV);
     const redactor = new CardMaterialRedactor();
 
     let submitted = false;
@@ -331,8 +321,8 @@ describe('mod-payments', () => {
 
     const res = await driver.submitOrder({ decision, sessionId: 'sess-1', pageId: 'p1', submitRef: 'e1' });
     expect(res.status).toBe('confirmed');
-    // Ephemeral CVV must be cleared in finally
-    expect(cardStore.readForFill('pay_1', 'sess-1')?.securityCode).toBeUndefined();
+    // The next purchase needs the CVV again
+    expect(cardStore.readForFill('pay_1')?.securityCode).toBe(TEST_CVV);
   });
 
   test('PurchaseWindowManager handles owner replies, rejects untrusted transport, and recovers in-flight checkouts on boot', async () => {
@@ -371,12 +361,13 @@ describe('mod-payments', () => {
     await expect(
       mgr.offerOwnerReply({ replyText: TEST_CVV, transport: 'paired-channel' }),
     ).rejects.toThrow(/local-cli or local-webui/i);
-    expect(cardStore.readForFill('pay_1', 'sess-1')?.securityCode).toBeUndefined();
+    expect(cardStore.readForFill('pay_1')?.securityCode).toBeUndefined();
 
     const cvvReply = await mgr.offerOwnerReply({ replyText: TEST_CVV, transport: 'local-cli' });
     expect(cvvReply.handled).toBe(true);
     expect(cvvReply.action).toBe('security_code_accepted');
-    expect(cardStore.readForFill('pay_1', 'sess-1')?.securityCode).toBe(TEST_CVV);
+    expect(new CardMaterialStore(secrets).readForFill('pay_1')?.securityCode).toBe(TEST_CVV);
+    expect(mgr.listJournal(w1.id).map((j) => j.detail).join('\n')).not.toContain(TEST_CVV);
 
     // P2-2: Ambiguous reply without windowId refused when >1 active pending window is open
     const wAmb1 = mgr.openWindow({
@@ -420,37 +411,14 @@ describe('mod-payments', () => {
     db.close();
   });
 
-  test('1//CVV never persisted at rest, multi-currency FX caps, terms substring bypass blocked, and payment-input identity enforced', async () => {
+  test('a card stored again keeps its CVV, multi-currency FX caps, terms substring bypass blocked, and payment-input identity enforced', async () => {
     const secrets = memorySecrets();
     const cardStore = new CardMaterialStore(secrets);
-    // P0-1 #3: a CVV typed with the card is not in what is stored; memory holds it for one purchase in any session
-    cardStore.setCardMaterial('pay_1', {
-      number: TEST_PAN,
-      cardholderName: 'Ada Lovelace',
-      expMonth: 11,
-      expYear: 2029,
-      securityCode: TEST_CVV,
-    });
-    expect(JSON.stringify([...secrets.map])).not.toContain(TEST_CVV);
-    expect(cardStore.readForFill('pay_1', 'sess-1')?.securityCode).toBe(TEST_CVV);
-    expect(new CardMaterialStore(secrets).readForFill('pay_1', 'sess-1')?.securityCode).toBeUndefined();
-    cardStore.clearSecurityCodeOfNextPurchase('pay_1');
-    expect(cardStore.readForFill('pay_1', 'sess-1')?.securityCode).toBeUndefined();
-    // Given again for the stored card alone it is held the same way; without a stored card it isn't taken
-    cardStore.setSecurityCodeOfNextPurchase('pay_1', TEST_CVV);
-    expect(cardStore.summarize('pay_1').hasEphemeralSecurityCode).toBe(true);
-    expect(JSON.stringify([...secrets.map])).not.toContain(TEST_CVV);
-    expect(new CardMaterialStore(secrets).summarize('pay_1').hasEphemeralSecurityCode).toBe(false);
-    cardStore.clearSecurityCodeOfNextPurchase('pay_1');
-    expect(cardStore.summarize('pay_1').hasEphemeralSecurityCode).toBe(false);
-    expect(() => cardStore.setSecurityCodeOfNextPurchase('pay_2', TEST_CVV)).toThrow(/No card number is stored/);
-
-    cardStore.setCardMaterial('pay_1', {
-      number: TEST_PAN,
-      cardholderName: 'Ada Lovelace',
-      expMonth: 11,
-      expYear: 2029,
-    });
+    const card = { number: TEST_PAN, cardholderName: 'Ada Lovelace', expMonth: 11, expYear: 2029 };
+    cardStore.setCardMaterial('pay_1', { ...card, securityCode: TEST_CVV });
+    // The same card with a corrected name keeps its CVV; a renewed card has another one
+    expect(cardStore.setCardMaterial('pay_1', { ...card, cardholderName: 'Ada King' }).hasSecurityCode).toBe(true);
+    expect(cardStore.setCardMaterial('pay_1', { ...card, expYear: 2031 }).hasSecurityCode).toBe(false);
 
     // P0-3: Multi-currency conversion fails closed without FX rate and rounds up conservatively
     expect(convertMinorUnitsToUsd(9000, 'GBP')).toBeNull();
@@ -546,12 +514,11 @@ describe('mod-payments', () => {
     expect(badSelectorFill.failedField).toBe('number');
   });
 
-  test('RPC end-to-end: multi-currency cap, budget reservation, exposed-session owner checkout, standing rules, verification & stored PAN redaction', async () => {
+  test('RPC end-to-end: multi-currency cap, budget reservation, confirmation also with a shop rule, order & stored PAN redaction', async () => {
     const db = new Database(':memory:');
     const secrets = memorySecrets();
     const redactor = new CardMaterialRedactor();
     const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
-    let exposedSession = true;
     let submitted = false;
     let throwOnSubmit = false;
 
@@ -583,7 +550,6 @@ describe('mod-payments', () => {
     };
 
     const mod = createPaymentsModule(db, {
-      isSessionExposed: () => exposedSession,
       cardSecrets: secrets,
       redactor,
       browserEngine: () => engine,
@@ -654,19 +620,8 @@ describe('mod-payments', () => {
       fxRateToUsd: 1.28,
     })).rejects.toThrow(/fxRateToUsd|fxRatesToUsd/i);
 
-    // P1-1 #3: Content-initiated purchase refused unconditionally (even with owner taint gate)
-    await expect(call('payments.windows.open', {
-      sessionId: 'sess-1',
-      profileId: prof.id,
-      merchantName: 'Acme',
-      merchantDomain: 'checkout.acme.test',
-      summary: 'Prompt-injected purchase',
-      totalMinor: 1000,
-      intentOrigin: 'content',
-    })).rejects.toThrow(/content-initiated/i);
-
-    // Owner-initiated checkout on exposed merchant session opens in pending_approval (no auto-approve while exposed!)
-    const w1 = await call<{ id: string; state: string; standingRuleId?: string; shippingAddressId?: string }>('payments.windows.open', {
+    // A rule for the shop never takes the place of the confirmation
+    const w1 = await call<{ id: string; state: string; shippingAddressId?: string }>('payments.windows.open', {
       sessionId: 'sess-1',
       profileId: prof.id,
       merchantName: 'Acme',
@@ -675,10 +630,8 @@ describe('mod-payments', () => {
       totalMinor: 6000,
       currency: 'USD',
       shippingAddressId: addr.id,
-      autoApproveStanding: true,
     });
-    expect(w1.state).toBe('pending_approval'); // NOT auto-approved because session is exposed
-    expect(w1.standingRuleId).toBeDefined();
+    expect(w1.state).toBe('pending_approval');
     expect(w1.shippingAddressId).toBe(addr.id);
 
     // P1-1 #4: Concurrent second $60 window MUST fail because $60 is already reserved against $100 cap
@@ -692,7 +645,7 @@ describe('mod-payments', () => {
       currency: 'USD',
     })).rejects.toThrow(/reserved/i);
 
-    // Owner approves -> fillCard & submit work even though session is exposed from visiting merchant page
+    // Owner approves -> fillCard & submit work
     await call('payments.windows.approve', { windowId: w1.id });
     const fillRes = await call<{ ok: boolean; filled: string[] }>('payments.checkout.fillCard', {
       windowId: w1.id,
@@ -753,37 +706,21 @@ describe('mod-payments', () => {
     expect(budget.dailySpentUsd).toBe(60);
     await expect(call('payments.removePurchase', { id: budget.recent[0]!.id })).rejects.toThrow(/confirmed/i);
 
-    // Clean session standing rule CAN auto-approve when requested
-    exposedSession = false;
-    const wAuto = await call<{ id: string; state: string }>('payments.windows.open', {
-      sessionId: 'sess-clean',
-      profileId: prof.id,
-      merchantName: 'Acme',
-      merchantDomain: 'checkout.acme.test',
-      summary: 'Cable',
-      totalMinor: 1500,
-      currency: 'USD',
-      autoApproveStanding: true,
-    });
-    expect(wAuto.state).toBe('approved');
-
     await mod.dispose?.();
     db.close();
   });
 
-  test('verification currency/null-total/shipping/replay enforcement, recordPurchase against open window reservations, and currency/item-count safety in pageShowsApprovedTerms', async () => {
+  test('recordPurchase against open window reservations, and currency/item-count safety in pageShowsApprovedTerms', async () => {
     const db = new Database(':memory:');
     const secrets = memorySecrets();
     const redactor = new CardMaterialRedactor();
     const cardStore = new CardMaterialStore(secrets);
     const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
-    let windowsHandle: { recordVerification: (i: { sessionId?: string; merchantDomain: string; merchantName: string; totalMinor: number | null; currency?: string; item?: string; quantity?: number; approved: boolean; shippingAddressId?: string }) => { id: string } } | null = null;
 
     const mod = createPaymentsModule(db, {
       cardSecrets: secrets,
       redactor,
       fxRatesToUsd: { EUR: 1.1, GBP: 1.25 },
-      onReady: (h) => { windowsHandle = h?.windows ?? null; },
     });
     const mockCtx: ModuleContext = {
       registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
@@ -801,79 +738,7 @@ describe('mod-payments', () => {
       expYear: 2029,
       spendLimitUsd: 100,
     });
-    const addr1 = await call<{ id: string }>('payments.addresses.add', {
-      label: 'Home',
-      recipient: 'Ada',
-      street: '10 Main St',
-      city: 'Austin',
-      region: 'TX',
-      postalCode: '78701',
-      country: 'US',
-    });
-    const addr2 = await call<{ id: string }>('payments.addresses.add', {
-      label: 'Office',
-      recipient: 'Ada',
-      street: '20 Oak Ave',
-      city: 'Austin',
-      region: 'TX',
-      postalCode: '78702',
-      country: 'US',
-    });
-
-    // 1. Cross-currency verification mismatch rejected
-    const eurVer = windowsHandle!.recordVerification({
-      sessionId: 'sess-1',
-      merchantDomain: 'shop.acme.test',
-      merchantName: 'Acme',
-      totalMinor: 5000,
-      currency: 'EUR',
-      item: 'Item',
-      approved: true,
-    });
-    await expect(call('payments.windows.open', {
-      sessionId: 'sess-1',
-      profileId: prof.id,
-      merchantName: 'Acme',
-      merchantDomain: 'shop.acme.test',
-      summary: 'Item',
-      totalMinor: 5000,
-      currency: 'USD',
-      verificationId: eurVer.id,
-    })).rejects.toThrow(/currency/i);
-
-    // 2. Null-total verification fails closed
-    const nullTotalVer = windowsHandle!.recordVerification({
-      sessionId: 'sess-1',
-      merchantDomain: 'shop.acme.test',
-      merchantName: 'Acme',
-      totalMinor: null,
-      currency: 'USD',
-      item: 'Item',
-      approved: true,
-    });
-    await expect(call('payments.windows.open', {
-      sessionId: 'sess-1',
-      profileId: prof.id,
-      merchantName: 'Acme',
-      merchantDomain: 'shop.acme.test',
-      summary: 'Item',
-      totalMinor: 5000,
-      currency: 'USD',
-      verificationId: nullTotalVer.id,
-    })).rejects.toThrow(/parseable numeric total/i);
-
-    // 3. Shipping address mismatch rejected
-    const addrVer = windowsHandle!.recordVerification({
-      sessionId: 'sess-1',
-      merchantDomain: 'shop.acme.test',
-      merchantName: 'Acme',
-      totalMinor: 3000,
-      currency: 'USD',
-      item: 'Item',
-      approved: true,
-      shippingAddressId: addr1.id,
-    });
-    await expect(call('payments.windows.open', {
+    await call('payments.windows.open', {
       sessionId: 'sess-1',
       profileId: prof.id,
       merchantName: 'Acme',
@@ -881,37 +746,9 @@ describe('mod-payments', () => {
       summary: 'Item',
       totalMinor: 3000,
       currency: 'USD',
-      shippingAddressId: addr2.id,
-      verificationId: addrVer.id,
-    })).rejects.toThrow(/shippingAddressId/i);
-
-    // 4. Matching verification succeeds ONCE and refuses replay!
-    const winOk = await call<{ id: string }>('payments.windows.open', {
-      sessionId: 'sess-1',
-      profileId: prof.id,
-      merchantName: 'Acme',
-      merchantDomain: 'shop.acme.test',
-      summary: 'Item',
-      totalMinor: 3000,
-      currency: 'USD',
-      shippingAddressId: addr1.id,
-      verificationId: addrVer.id,
     });
-    expect(winOk.id).toBeTruthy();
 
-    await expect(call('payments.windows.open', {
-      sessionId: 'sess-1',
-      profileId: prof.id,
-      merchantName: 'Acme',
-      merchantDomain: 'shop.acme.test',
-      summary: 'Item Replay',
-      totalMinor: 3000,
-      currency: 'USD',
-      shippingAddressId: addr1.id,
-      verificationId: addrVer.id,
-    })).rejects.toThrow(/already been consumed/i);
-
-    // 5. payments.recordPurchase MUST account for open window reservations ($30 reserved + $80 direct > $100 cap)
+    // payments.recordPurchase MUST account for open window reservations ($30 reserved + $80 direct > $100 cap)
     await expect(call('payments.recordPurchase', {
       profileId: prof.id,
       merchant: 'Acme',
@@ -928,7 +765,7 @@ describe('mod-payments', () => {
     });
     expect(recorded.id).toBeTruthy();
 
-    // 6. pageShowsApprovedTerms currency mismatch & bare integer item-count protection
+    // pageShowsApprovedTerms currency mismatch & bare integer item-count protection
     const makeEngine = (textExcerpt: string): CheckoutBrowserEngine => ({
       cardFieldGuard: () => redactor,
       getPageUrl: () => 'https://shop.acme.test/checkout',
@@ -1299,7 +1136,6 @@ describe('mod-payments', () => {
         expYear: 2029,
       });
       await call('payments.card.setSecurityCode', {
-        sessionId: 'sess-live-r4',
         profileId: prof.id,
         securityCode: TEST_CVV,
       });
@@ -1341,45 +1177,17 @@ describe('mod-payments', () => {
     }
   });
 
-  test('taintLedger field derivation, stored PAN redaction, currency-safe CVV, empty-controls refusal, strict money parsing, card.set match & verifyCheckout', async () => {
+  test('stored PAN redaction, currency-safe CVV, empty-controls refusal, strict money parsing, card.set match', async () => {
     const db = new Database(':memory:');
     const secrets = memorySecrets();
     const redactor = new CardMaterialRedactor();
-    const taintLedger = new UntrustedContentLedger();
     const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
-    const verifyPrompts: string[] = [];
-
-    const verifyPort = {
-      async ask(req: { readonly state?: unknown; readonly questions: Record<string, unknown> }) {
-        const serialized = JSON.stringify(req.state ?? req);
-        if ('merchant__trusted_match' in req.questions) {
-          verifyPrompts.push(serialized);
-          return {
-            answers: {
-              merchant__trusted_match: { type: 'noul', noul: 0.99 },
-              cartLine__matches_request: { type: 'noul', noul: 0.99 },
-              terms__acceptable_terms: { type: 'noul', noul: 0.99 },
-              recurring__is_recurring: { type: 'noul', noul: 0.01 },
-              shipping__matches_preference: { type: 'noul', noul: 0.99 },
-            },
-            recordAction: () => {},
-          };
-        }
-        const answers: Record<string, { readonly type: 'noul'; readonly noul: number }> = {};
-        for (const qKey of Object.keys(req.questions)) {
-          answers[qKey] = { type: 'noul', noul: 0.01 };
-        }
-        return { answers, recordAction: () => {} };
-      },
-    };
 
     try {
       const mod = createPaymentsModule(db, {
-        taintLedger,
         cardSecrets: secrets,
         redactor,
         resolveEntryTransport: () => 'local-cli',
-        judgmentPort: () => verifyPort as never,
       });
       await mod.setup({
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
@@ -1517,42 +1325,6 @@ describe('mod-payments', () => {
       expect(emptySnapRefusal.ok).toBe(false);
       expect(emptySnapRefusal.failedField).toBe('number');
 
-      // P2 #6 + Audit R3 P1 #1: payments.verifyCheckout REFUSES raw PAN & armed CVV before calling composedCheckoutVerificationBattery
-      redactor.arm('sess-ver', 'p-ver', [TEST_CVV]);
-      await expect(
-        call('payments.verifyCheckout', {
-          sessionId: 'sess-ver',
-          requestedStore: 'Acme',
-          domain: 'checkout.acme.test',
-          merchantName: 'Acme',
-          requestedItem: 'USB-C Cable',
-          requestedQuantity: 1,
-          item: `USB-C Cable card ${TEST_PAN}`,
-          quantity: 1,
-          unitPrice: '$19.99',
-          total: '$19.99',
-          terms: `Standard return policy cvv ${TEST_CVV} and 0000 1111 2222 3333`,
-        }),
-      ).rejects.toThrow(/PAN or CVV|live card material/i);
-      expect(verifyPrompts.length).toBe(0);
-
-      const verRes = await call<{ approved: boolean; verificationId: string }>('payments.verifyCheckout', {
-        sessionId: 'sess-ver',
-        requestedStore: 'Acme',
-        domain: 'checkout.acme.test',
-        merchantName: 'Acme',
-        requestedItem: 'USB-C Cable',
-        requestedQuantity: 1,
-        item: 'USB-C Cable',
-        quantity: 1,
-        unitPrice: '$19.99',
-        total: '$19.99',
-        terms: 'Standard return policy',
-      });
-      expect(verRes.approved).toBe(true);
-      expect(verifyPrompts.length).toBe(1);
-      redactor.disarm('sess-ver', 'p-ver');
-
       // P2 #5: parseMinorUnits foreign currency conflict & strict comma grouping
       expect(parseMinorUnits('€19.99', 'USD')).toBeNull();
       expect(parseMinorUnits('£10.00', 'USD')).toBeNull();
@@ -1640,20 +1412,6 @@ describe('mod-payments', () => {
       expect(exactRule.id).toBeTruthy();
       expect(wildRule.id).toBeTruthy();
 
-      // Spoofed merchantName "amazon.com" on evil-phish.example MUST NEVER match standing rules or auto-approve!
-      const spoofedWin = await call<{ id: string; state: string; standingRuleId?: string }>('payments.windows.open', {
-        sessionId: 'sess-r5',
-        profileId: prof.id,
-        merchantName: 'amazon.com',
-        merchantDomain: 'evil-phish.example',
-        summary: 'Fake checkout',
-        totalMinor: 2500,
-        currency: 'USD',
-        autoApproveStanding: true,
-      });
-      expect(spoofedWin.standingRuleId).toBeUndefined();
-      expect(spoofedWin.state).toBe('pending_approval');
-
       // Bare public suffixes ("co.uk") are refused outright by payments.windows.open (and never match standing rules)
       await expect(
         call('payments.windows.open', {
@@ -1664,12 +1422,23 @@ describe('mod-payments', () => {
           summary: 'Public suffix test',
           totalMinor: 1000,
           currency: 'USD',
-          autoApproveStanding: true,
         }),
       ).rejects.toThrow(/public suffixes|invalid merchantDomain/i);
 
-      // Legitimate domain / subdomain matches strictly by registrable domain
-      const legitWin = await call<{ id: string; state: string; standingRuleId?: string }>('payments.windows.open', {
+      // Non-FQDN hostnames like "localhost" are refused upfront by extractCanonicalHostname!
+      await expect(
+        call('payments.windows.open', {
+          sessionId: 'sess-r5',
+          profileId: prof.id,
+          merchantName: 'Localhost',
+          merchantDomain: 'localhost',
+          summary: 'Bad domain',
+          totalMinor: 1500,
+          currency: 'USD',
+        }),
+      ).rejects.toThrow(/invalid merchantDomain/i);
+
+      const legitWin = await call<{ id: string; state: string }>('payments.windows.open', {
         sessionId: 'sess-r5',
         profileId: prof.id,
         merchantName: 'Unrelated Display Label',
@@ -1677,59 +1446,8 @@ describe('mod-payments', () => {
         summary: 'Legit UK checkout',
         totalMinor: 2000,
         currency: 'USD',
-        autoApproveStanding: true,
       });
-      expect(legitWin.standingRuleId).toBe(wildRule.id);
-      expect(legitWin.state).toBe('approved');
-
-      // Empty registrable domain pair ("co.uk" vs "org.uk") MUST fail verification domain binding,
-      // and non-FQDN hostnames like "localhost" are refused upfront by extractCanonicalHostname!
-      const mgr = new PurchaseWindowManager(db);
-      const badVer = mgr.recordVerification({
-        sessionId: 'sess-r5',
-        merchantDomain: 'co.uk',
-        merchantName: 'Bad Domain',
-        totalMinor: 1500,
-        currency: 'USD',
-        item: 'Bad domain ver',
-        approved: true,
-      });
-      await expect(
-        call('payments.windows.open', {
-          sessionId: 'sess-r5',
-          profileId: prof.id,
-          merchantName: 'Other Public Suffix',
-          merchantDomain: 'org.uk',
-          summary: 'Bad domain ver',
-          totalMinor: 1500,
-          currency: 'USD',
-          verificationId: badVer.id,
-        }),
-      ).rejects.toThrow(/public suffixes|invalid merchantDomain/i);
-      await expect(
-        call('payments.windows.open', {
-          sessionId: 'sess-r5',
-          profileId: prof.id,
-          merchantName: 'Shop Against Bare Suffix Ver',
-          merchantDomain: 'shop.co.uk',
-          summary: 'Bad domain ver',
-          totalMinor: 1500,
-          currency: 'USD',
-          verificationId: badVer.id,
-        }),
-      ).rejects.toThrow(/domain.*does not match/i);
-      await expect(
-        call('payments.windows.open', {
-          sessionId: 'sess-r5',
-          profileId: prof.id,
-          merchantName: 'Localhost',
-          merchantDomain: 'localhost',
-          summary: 'Bad domain ver',
-          totalMinor: 1500,
-          currency: 'USD',
-          verificationId: badVer.id,
-        }),
-      ).rejects.toThrow(/invalid merchantDomain/i);
+      await call('payments.windows.approve', { windowId: legitWin.id });
 
       // P2 #8: fillCard NEVER forwards raw driver `res.reason` (e.g. containing PAN/CVV/arbitrary text)
       await call('payments.card.set', {
@@ -1739,7 +1457,7 @@ describe('mod-payments', () => {
         expMonth: 12,
         expYear: 2029,
       });
-      cardStore.setEphemeralSecurityCode('sess-r5', prof.id, TEST_CVV);
+      cardStore.setSecurityCode(prof.id, TEST_CVV);
       const leakyEngine: CheckoutBrowserEngine = {
         cardFieldGuard: () => redactor,
         getPageUrl: () => 'https://pay.shop.co.uk/checkout',
@@ -2020,21 +1738,15 @@ describe('mod-payments', () => {
     }
   });
 
-  test('Audit #1, P1 #2, P2 #3: offerOwnerReply CAS/expiry, checkout.reprice card scrubbing, and subdomain-scoped standing rules', async () => {
+  test('Audit #1, P2 #3: offerOwnerReply CAS/expiry and subdomain-scoped standing rules', async () => {
     const db = new Database(':memory:');
-    const secrets = memorySecrets();
-    const redactor = new CardMaterialRedactor();
-    const cardStore = new CardMaterialStore(secrets);
-    let repriceJudgmentCalls = 0;
-    const seenJudgmentPayloads: string[] = [];
+    const cardStore = new CardMaterialStore(memorySecrets());
 
     let onSecurityReplyAsk: (() => void) | undefined;
     let securityReplyChoice: 'confirm' | 'abort' = 'confirm';
 
     const testPort = {
       ask: async (req: { readonly site?: string; readonly questions?: Readonly<Record<string, unknown>> }) => {
-        const serialized = JSON.stringify(req);
-        seenJudgmentPayloads.push(serialized);
         if (req.site === 'mod-payments.security-code-reply' || (req.questions && 'action' in req.questions)) {
           onSecurityReplyAsk?.();
           return {
@@ -2048,15 +1760,6 @@ describe('mod-payments', () => {
                     ? { confirm: 0.98, abort: 0.01, other: 0.01 }
                     : { confirm: 0.01, abort: 0.98, other: 0.01 },
               },
-            },
-            recordAction: () => {},
-          };
-        }
-        if (req.site === 'mod-payments.checkout-reprice' || (req.questions && 'within_intent' in req.questions)) {
-          repriceJudgmentCalls += 1;
-          return {
-            answers: {
-              within_intent: { type: 'noul', noul: 0.98 },
             },
             recordAction: () => {},
           };
@@ -2143,102 +1846,7 @@ describe('mod-payments', () => {
       expect(mgr.getWindow(wAbortRace.id)?.state).toBe('filling');
       onSecurityReplyAsk = undefined;
 
-      // P1 #2: Raw PAN / CVV / live card material in payments.checkout.reprice & repriceCheckout refused BEFORE judgmentPort
-      const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
-      const mod = createPaymentsModule(db, {
-        cardSecrets: secrets,
-        redactor,
-        judgmentPort: () => testPort as never,
-        resolveEntryTransport: () => 'local-cli',
-      });
-      await mod.setup({
-        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
-        registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
-      });
-      const call = <T>(m: string, p: unknown): Promise<T> => rpcs.get(m)!(p) as Promise<T>;
-
-      redactor.arm('sess-reprice', 'pg-reprice', [TEST_PAN, TEST_CVV]);
-
-      await expect(
-        call('payments.checkout.reprice', {
-          sessionId: 'sess-reprice',
-          approvedTotal: '10.00',
-          newTotal: '10.50',
-          currency: 'USD',
-          approvedItemsSummary: `Widget paid with ${REAL_PAN.join('')}`,
-          reason: 'Sales tax adjusted',
-          maxAutoIncreaseMinor: 100,
-        }),
-      ).rejects.toThrow(/PAN or CVV/i);
-
-      await expect(
-        call('payments.checkout.reprice', {
-          sessionId: 'sess-reprice',
-          approvedTotal: '10.00',
-          newTotal: '10.50',
-          currency: 'USD',
-          approvedItemsSummary: 'Widget',
-          reason: `Tax updated CVV ${TEST_CVV}`,
-          maxAutoIncreaseMinor: 100,
-        }),
-      ).rejects.toThrow(/PAN or CVV/i);
-
-      // Armed standalone live CVV (no "CVV" marker!) MUST be refused by containsLiveMaterial before reaching judgmentPort
-      await expect(
-        call('payments.checkout.reprice', {
-          sessionId: 'sess-reprice',
-          approvedTotal: '10.00',
-          newTotal: '10.50',
-          currency: 'USD',
-          approvedItemsSummary: 'Widget',
-          reason: `Sales tax code ${TEST_CVV} applied`,
-          maxAutoIncreaseMinor: 100,
-        }),
-      ).rejects.toThrow(/live card material/i);
-
-      // Direct repriceCheckout also refuses raw PAN / CVV before calling judgmentPort
-      await expect(
-        repriceCheckout({
-          approvedTotalMinor: 1000,
-          newTotalMinor: 1050,
-          currency: 'USD',
-          approvedItemsSummary: `Item ${REAL_PAN.join('')}`,
-          reason: 'Local tax',
-          maxAutoIncreaseMinor: 100,
-          judgmentPort: testPort as never,
-        }),
-      ).rejects.toThrow(/PAN or CVV/i);
-      await expect(
-        repriceCheckout({
-          approvedTotalMinor: 1000,
-          newTotalMinor: 1050,
-          currency: 'USD',
-          approvedItemsSummary: 'Item',
-          reason: `Added security code ${TEST_CVV} fee`,
-          maxAutoIncreaseMinor: 100,
-          judgmentPort: testPort as never,
-        }),
-      ).rejects.toThrow(/PAN or CVV/i);
-      expect(repriceJudgmentCalls).toBe(0);
-
-      // Clean repricing still reaches judgmentPort cleanly
-      const cleanReprice = await call<{ action: string; evaluatedBy: string }>('payments.checkout.reprice', {
-        sessionId: 'sess-reprice',
-        approvedTotal: '10.00',
-        newTotal: '10.50',
-        currency: 'USD',
-        approvedItemsSummary: 'USB-C Cable',
-        reason: 'County sales tax',
-        maxAutoIncreaseMinor: 100,
-      });
-      expect(cleanReprice.action).toBe('continue');
-      expect(cleanReprice.evaluatedBy).toBe('system-one');
-      expect(repriceJudgmentCalls).toBe(1);
-      expect(seenJudgmentPayloads.join('\n')).not.toContain(TEST_PAN);
-      expect(seenJudgmentPayloads.join('\n')).not.toContain(TEST_CVV);
-
-      // P2 #3: PaymentVaultStore.matchStandingRule subdomain-scoped rules NEVER match sibling subdomains!
+      // P2 #3: PaymentVaultStore.shopRule subdomain-scoped rules NEVER match sibling subdomains!
       const vault = new PaymentVaultStore(db);
       const profExact = vault.registerProfile({
         label: 'Shopify Exact',
@@ -2272,56 +1880,31 @@ describe('mod-payments', () => {
         profileId: profWild.id,
       });
 
-      expect(vault.matchStandingRule('trusted.myshopify.com', 'Trusted', profExact.id, 50)?.id).toBe(rExact.id);
-      expect(vault.matchStandingRule('pay.trusted.myshopify.com', 'Trusted', profExact.id, 50)).toBeNull();
-      expect(vault.matchStandingRule('attacker.myshopify.com', 'Attacker', profExact.id, 50)).toBeNull();
-      expect(vault.matchStandingRule('myshopify.com', 'Root', profExact.id, 50)).toBeNull();
-      expect(vault.matchStandingRule('amazon.com', 'Amazon', profExact.id, 50)?.id).toBe(rApex.id);
-      expect(vault.matchStandingRule('www.amazon.com', 'Amazon', profExact.id, 50)).toBeNull();
+      expect(vault.shopRule('trusted.myshopify.com', profExact.id)?.id).toBe(rExact.id);
+      expect(vault.shopRule('pay.trusted.myshopify.com', profExact.id)).toBeNull();
+      expect(vault.shopRule('attacker.myshopify.com', profExact.id)).toBeNull();
+      expect(vault.shopRule('myshopify.com', profExact.id)).toBeNull();
+      expect(vault.shopRule('amazon.com', profExact.id)?.id).toBe(rApex.id);
+      expect(vault.shopRule('www.amazon.com', profExact.id)).toBeNull();
 
-      expect(vault.matchStandingRule('trusted.myshopify.com', 'Trusted', profWild.id, 50)?.id).toBe(rWild.id);
-      expect(vault.matchStandingRule('pay.trusted.myshopify.com', 'Trusted', profWild.id, 50)?.id).toBe(rWild.id);
-      expect(vault.matchStandingRule('attacker.myshopify.com', 'Attacker', profWild.id, 50)).toBeNull();
-
-      await mod.dispose?.();
+      expect(vault.shopRule('trusted.myshopify.com', profWild.id)?.id).toBe(rWild.id);
+      expect(vault.shopRule('pay.trusted.myshopify.com', profWild.id)?.id).toBe(rWild.id);
+      expect(vault.shopRule('attacker.myshopify.com', profWild.id)).toBeNull();
     } finally {
       db.close();
     }
   });
 
-  test('Audit #1, P1 #2 & P3 #8: verifyCheckout/windows.open pre-scrub card refusal before judgmentPort/SQLite and matchStandingRule finite positive amountUsd guard', async () => {
+  test('Audit #1: windows.open refuses card data before SQLite', async () => {
     const db = new Database(':memory:');
     try {
       const secrets = memorySecrets();
       const redactor = new CardMaterialRedactor();
-      const taintLedger = new UntrustedContentLedger();
-      let judgmentCalls = 0;
-      const seenPayloads: string[] = [];
-
-      const recordingPort = {
-        ask: async (req: unknown) => {
-          judgmentCalls += 1;
-          seenPayloads.push(JSON.stringify(req));
-          return {
-            answers: {
-              trusted_match: { type: 'noul', noul: 0.99 },
-              matches_request: { type: 'noul', noul: 0.99 },
-              acceptable_terms: { type: 'noul', noul: 0.99 },
-              is_recurring: { type: 'noul', noul: 0.01 },
-              matches_preference: { type: 'noul', noul: 0.99 },
-              originated_from_content: { type: 'noul', noul: 0.05 },
-            },
-            recordAction: () => {},
-          };
-        },
-      };
 
       const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
       const mod = createPaymentsModule(db, {
         cardSecrets: secrets,
         redactor,
-        taintLedger,
-        judgmentPort: () => recordingPort as never,
         resolveEntryTransport: () => 'local-cli',
       });
       await mod.setup({
@@ -2342,86 +1925,9 @@ describe('mod-payments', () => {
         spendLimitUsd: 500,
       });
 
-      // P1 #1: payments.verifyCheckout refuses armed CVV/PAN AND un-armed "CVV 839" / non-Luhn 16-digit PAN BEFORE judgmentPort or SQLite!
-      redactor.arm('sess-r3-verify', 'pg-r3', [TEST_PAN, TEST_CVV]);
-
-      // Armed standalone CVV (no "CVV" marker) -> refused by containsLiveMaterial BEFORE scrub() & BEFORE judgmentPort
-      await expect(
-        call('payments.verifyCheckout', {
-          sessionId: 'sess-r3-verify',
-          requestedStore: 'Acme Store',
-          domain: 'checkout.acme.test',
-          merchantName: 'Acme Store',
-          requestedItem: 'Desk Lamp',
-          requestedQuantity: 1,
-          item: 'Desk Lamp',
-          quantity: 1,
-          unitPrice: '$25.00',
-          total: '$25.00',
-          terms: `Standard return policy code ${TEST_CVV}`,
-        }),
-      ).rejects.toThrow(/live card material/i);
-
-      // Armed PAN -> refused before judgmentPort
-      await expect(
-        call('payments.verifyCheckout', {
-          sessionId: 'sess-r3-verify',
-          requestedStore: 'Acme Store',
-          domain: 'checkout.acme.test',
-          merchantName: 'Acme Store',
-          requestedItem: 'Desk Lamp',
-          requestedQuantity: 1,
-          item: `Desk Lamp ${TEST_PAN}`,
-          quantity: 1,
-          unitPrice: '$25.00',
-          total: '$25.00',
-          terms: '30-day returns',
-        }),
-      ).rejects.toThrow(/PAN or CVV|live card material/i);
-
-      // Un-armed "CVV 839" in shippingName -> refused by assertNoRawCardOrCvv
-      await expect(
-        call('payments.verifyCheckout', {
-          sessionId: 'sess-r3-unarmed',
-          requestedStore: 'Acme Store',
-          domain: 'checkout.acme.test',
-          merchantName: 'Acme Store',
-          requestedItem: 'Desk Lamp',
-          requestedQuantity: 1,
-          item: 'Desk Lamp',
-          quantity: 1,
-          unitPrice: '$25.00',
-          total: '$25.00',
-          terms: '30-day returns',
-          shippingName: 'Express CVV 839',
-        }),
-      ).rejects.toThrow(/PAN or CVV/i);
-
-      // Un-armed card number in merchantName -> refused by assertNoRawCardOrCvv
-      await expect(
-        call('payments.verifyCheckout', {
-          sessionId: 'sess-r3-unarmed',
-          requestedStore: 'Acme Store',
-          domain: 'checkout.acme.test',
-          merchantName: `Acme ${REAL_PAN.join('')}`,
-          requestedItem: 'Desk Lamp',
-          requestedQuantity: 1,
-          item: 'Desk Lamp',
-          quantity: 1,
-          unitPrice: '$25.00',
-          total: '$25.00',
-          terms: '30-day returns',
-        }),
-      ).rejects.toThrow(/PAN or CVV/i);
-
-      expect(judgmentCalls).toBe(0);
-      expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_payment_verifications').get()?.c).toBe(0);
-
-      // P1 #2: payments.windows.open refuses raw PAN/CVV/live material before the decision model is asked
-      taintLedger.recordRead('sess-r3-open', 'browser', 'https://promo.example.test', 'Great deal on Acme Lamp at checkout.acme.test!');
       redactor.arm('sess-r3-open', 'pg-r3-open', [TEST_PAN, TEST_CVV]);
 
-      // Raw PAN in summary -> refused BEFORE judgmentPort
+      // Raw PAN in summary -> refused
       await expect(
         call('payments.windows.open', {
           sessionId: 'sess-r3-open',
@@ -2435,7 +1941,7 @@ describe('mod-payments', () => {
         }),
       ).rejects.toThrow(/PAN or CVV/i);
 
-      // Un-armed CVV marker in checkoutUrl -> refused BEFORE judgmentPort
+      // Un-armed CVV marker in checkoutUrl -> refused
       await expect(
         call('payments.windows.open', {
           sessionId: 'sess-r3-open',
@@ -2449,7 +1955,7 @@ describe('mod-payments', () => {
         }),
       ).rejects.toThrow(/PAN or CVV/i);
 
-      // Armed standalone CVV in summary -> refused by containsLiveMaterial BEFORE judgmentPort
+      // Armed standalone CVV in summary -> refused by containsLiveMaterial
       await expect(
         call('payments.windows.open', {
           sessionId: 'sess-r3-open',
@@ -2463,21 +1969,7 @@ describe('mod-payments', () => {
         }),
       ).rejects.toThrow(/live card material/i);
 
-      expect(judgmentCalls).toBe(0);
-      expect(seenPayloads).toEqual([]);
       expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_payment_windows').get()?.c).toBe(0);
-
-      // P3 #8: PaymentVaultStore.matchStandingRule guards non-finite and non-positive amountUsd
-      const standing = vault.addStandingRule({
-        merchantPattern: '*.acme.test',
-        maxAmountUsd: 100,
-        profileId: prof.id,
-      });
-      expect(vault.matchStandingRule('checkout.acme.test', 'Acme', prof.id, 25)?.id).toBe(standing.id);
-      expect(vault.matchStandingRule('checkout.acme.test', 'Acme', prof.id, Number.NaN)).toBeNull();
-      expect(vault.matchStandingRule('checkout.acme.test', 'Acme', prof.id, 0)).toBeNull();
-      expect(vault.matchStandingRule('checkout.acme.test', 'Acme', prof.id, -10)).toBeNull();
-      expect(vault.matchStandingRule('checkout.acme.test', 'Acme', prof.id, Number.POSITIVE_INFINITY)).toBeNull();
 
       await mod.dispose?.();
     } finally {
@@ -2485,12 +1977,11 @@ describe('mod-payments', () => {
     }
   });
 
-  test('Audit R4: window notes/merchantDomain/recordPurchase live-material guards, 12-digit PAN & armed CVV reply containment, snapshot domain-drift TOCTOU, single-state CAS in offerOwnerReply, standing rule finite check, and recordPurchase taintLedger check', async () => {
+  test('Audit R4: window notes/merchantDomain/recordPurchase live-material guards, 12-digit PAN & armed CVV reply containment, snapshot domain-drift TOCTOU, single-state CAS in offerOwnerReply, and standing rule finite check', async () => {
     const db = new Database(':memory:');
     try {
       const secrets = memorySecrets();
       const redactor = new CardMaterialRedactor();
-      const taintLedger = new UntrustedContentLedger();
       const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
       const seenPrompts: string[] = [];
       let judgmentCalls = 0;
@@ -2524,10 +2015,8 @@ describe('mod-payments', () => {
       const mod = createPaymentsModule(db, {
         cardSecrets: secrets,
         redactor,
-        taintLedger,
         judgmentPort: () => recordingPort as never,
         resolveEntryTransport: () => 'local-cli',
-        requireCheckoutVerification: false,
       });
       const mockCtx: ModuleContext = {
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
@@ -2745,7 +2234,7 @@ describe('mod-payments', () => {
         onJudgeHook = undefined;
       }
 
-      // --- P2-2a: addStandingRule rejects non-finite / non-positive maxAmountUsd & matchStandingRule skips corrupted rows ---
+      // --- P2-2a: addStandingRule rejects non-finite / non-positive maxAmountUsd & shopRule skips corrupted rows ---
       for (const badMax of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, -25]) {
         expect(() =>
           vault.addStandingRule({ merchantPattern: 'acme.test', maxAmountUsd: badMax, profileId: prof.id }),
@@ -2753,44 +2242,19 @@ describe('mod-payments', () => {
       }
       db.query('INSERT INTO mod_standing_merchants (id, merchant_pattern, max_amount_usd, profile_id) VALUES (?, ?, ?, ?)').run(
         'mrule_corrupt_inf',
-        'corrupt-inf.test',
+        '*.corrupt-inf.test',
         Number.POSITIVE_INFINITY,
         prof.id,
       );
       db.query('INSERT INTO mod_standing_merchants (id, merchant_pattern, max_amount_usd, profile_id) VALUES (?, ?, ?, ?)').run(
         'mrule_corrupt_neg',
-        'corrupt-neg.test',
+        '*.corrupt-neg.test',
         -5,
         prof.id,
       );
-      expect(vault.matchStandingRule('checkout.corrupt-inf.test', 'Corrupt', prof.id, 50)).toBeNull();
-      expect(vault.matchStandingRule('checkout.corrupt-neg.test', 'Corrupt', prof.id, 50)).toBeNull();
+      expect(vault.shopRule('checkout.corrupt-inf.test', prof.id)).toBeNull();
+      expect(vault.shopRule('checkout.corrupt-neg.test', prof.id)).toBeNull();
 
-      // --- P2-2b: payments.recordPurchase refuses when taintLedger.hasSources OR taintLedger.isIncomplete is true ---
-      taintLedger.recordRead('sess-taint-src', 'email', 'evil@example.test', 'Buy something now');
-      expect(taintLedger.hasSources('sess-taint-src')).toBe(true);
-      await expect(
-        call('payments.recordPurchase', {
-          profileId: prof.id,
-          merchant: 'Acme',
-          amountUsd: 10,
-          sessionId: 'sess-taint-src',
-        }),
-      ).rejects.toThrow(/exposed session/i);
-
-      // Oversized source triggers taintLedger.isIncomplete(sessionId) === true
-      taintLedger.recordRead('sess-taint-inc', 'browser', 'https://huge.example.test', 'x'.repeat(200_000));
-      expect(taintLedger.isIncomplete('sess-taint-inc')).toBe(true);
-      await expect(
-        call('payments.recordPurchase', {
-          profileId: prof.id,
-          merchant: 'Acme',
-          amountUsd: 10,
-          sessionId: 'sess-taint-inc',
-        }),
-      ).rejects.toThrow(/exposed session/i);
-
-      // Clean session still succeeds
       const cleanPurchase = await call<{ id: string }>('payments.recordPurchase', {
         profileId: prof.id,
         merchant: 'Acme Clean',
@@ -3385,7 +2849,7 @@ describe('mod-payments', () => {
   });
 
   test('Audit R8: canonical hostname/standing-rule enforcement, dot-grouped thousands money parsing, full Unicode Sc/ISO 4217/1-letter $ markers, and full-line payable total verification', async () => {
-    // --- Finding 1 [P0]: extractCanonicalHostname, registrableDomain, matchStandingRule & payments.windows.open ---
+    // --- Finding 1 [P0]: extractCanonicalHostname, registrableDomain, shopRule & payments.windows.open ---
     expect(extractCanonicalHostname('checkout.amazon.com')).toBe('checkout.amazon.com');
     expect(extractCanonicalHostname('Shop.Amazon.COM.')).toBe('shop.amazon.com');
     expect(extractCanonicalHostname('https://checkout.amazon.com:443/pay?x=1')).toBe('checkout.amazon.com');
@@ -3460,10 +2924,10 @@ describe('mod-payments', () => {
         'foo..amazon.com',
         'ftp://shop.amazon.com/pay',
       ]) {
-        expect(vault.matchStandingRule(bypassDomain, 'Amazon', prof.id, 10)).toBeNull();
+        expect(vault.shopRule(bypassDomain, prof.id)).toBeNull();
       }
-      expect(vault.matchStandingRule('https://shop.amazon.com/checkout', 'Amazon', prof.id, 10)?.id).toBe(rule.id);
-      expect(vault.matchStandingRule('shop.amazon.com.', 'Amazon', prof.id, 10)?.id).toBe(rule.id);
+      expect(vault.shopRule('https://shop.amazon.com/checkout', prof.id)?.id).toBe(rule.id);
+      expect(vault.shopRule('shop.amazon.com.', prof.id)?.id).toBe(rule.id);
 
       // payments.windows.open refuses invalid/IPv4/non-hostname merchantDomain
       for (const badDomain of [
@@ -3485,13 +2949,12 @@ describe('mod-payments', () => {
             summary: 'Item',
             totalMinor: 1000,
             currency: 'USD',
-            autoApproveStanding: true,
           }),
         ).rejects.toThrow(/invalid merchantDomain/i);
       }
 
-      // Valid URL with spoofed query suffix normalizes to evil.com and NEVER auto-approves under *.amazon.com
-      const spoofedUrlWin = await call<{ id: string; merchantDomain: string; state: string; standingRuleId?: string }>('payments.windows.open', {
+      // Valid URL with spoofed query suffix normalizes to evil.com
+      const spoofedUrlWin = await call<{ id: string; merchantDomain: string; state: string }>('payments.windows.open', {
         sessionId: 'sess-r8',
         profileId: prof.id,
         merchantName: 'Amazon',
@@ -3499,14 +2962,11 @@ describe('mod-payments', () => {
         summary: 'Spoofed URL',
         totalMinor: 1000,
         currency: 'USD',
-        autoApproveStanding: true,
       });
       expect(spoofedUrlWin.merchantDomain).toBe('evil.com');
-      expect(spoofedUrlWin.standingRuleId).toBeUndefined();
-      expect(spoofedUrlWin.state).toBe('pending_approval');
 
-      // Valid URL on approved merchant normalizes hostname and matches standing rule
-      const legitUrlWin = await call<{ id: string; merchantDomain: string; state: string; standingRuleId?: string }>('payments.windows.open', {
+      // Valid URL on approved merchant normalizes hostname
+      const legitUrlWin = await call<{ id: string; merchantDomain: string; state: string }>('payments.windows.open', {
         sessionId: 'sess-r8-ok',
         profileId: prof.id,
         merchantName: 'Amazon',
@@ -3514,11 +2974,8 @@ describe('mod-payments', () => {
         summary: 'Book',
         totalMinor: 1000,
         currency: 'USD',
-        autoApproveStanding: true,
       });
       expect(legitUrlWin.merchantDomain).toBe('shop.amazon.com');
-      expect(legitUrlWin.standingRuleId).toBe(rule.id);
-      expect(legitUrlWin.state).toBe('approved');
       await mod.dispose?.();
     } finally {
       db.close();
@@ -3866,7 +3323,7 @@ describe('mod-payments', () => {
       expMonth: 12,
       expYear: 2029,
     });
-    cardStore.setEphemeralSecurityCode('sess-r9', 'pay_r9', TEST_CVV);
+    cardStore.setSecurityCode('pay_r9', TEST_CVV);
     const filledSelectors: string[] = [];
     const fillEngine: CheckoutBrowserEngine = {
       cardFieldGuard: () => redactor,
@@ -4423,7 +3880,7 @@ describe('mod-payments', () => {
       cardholderName: 'Jordan Example',
       postalCode: '94105',
     });
-    cardStore.setEphemeralSecurityCode('sess-r12-fill', 'prof-r12', TEST_CVV);
+    cardStore.setSecurityCode('prof-r12', TEST_CVV);
 
     const decision: ApprovedCheckoutDecision = {
       decisionId: 'dec-r12-fill',
@@ -5433,7 +4890,6 @@ describe('mod-payments', () => {
         expYear: 2029,
       });
       await call('payments.card.setSecurityCode', {
-        sessionId: 'sess-r19-pay',
         profileId: prof.id,
         securityCode: TEST_CVV,
       });
@@ -5452,11 +4908,7 @@ describe('mod-payments', () => {
         totalMinor: 4200,
         summary: 'Widget',
       });
-      await call('payments.windows.approve', {
-        windowId: win1.id,
-        approvedItemsSummary: 'Widget',
-        reason: 'Owner approved',
-      });
+      await call('payments.windows.approve', { windowId: win1.id });
       const fillRes = await call<{ ok: boolean }>('payments.checkout.fillCard', {
         windowId: win1.id,
         sessionId: 'sess-r19-pay',
@@ -5492,11 +4944,6 @@ describe('mod-payments', () => {
       // Legitimate payments.checkout.submit on a fresh window still confirms cleanly!
       submittedCount = 0;
       nextSubmitOutcome = 'confirmed';
-      await call('payments.card.setSecurityCode', {
-        sessionId: 'sess-r19-pay',
-        profileId: prof.id,
-        securityCode: TEST_CVV,
-      });
       const page2 = await ctrl.open('https://checkout.acme.test/pay', 'sess-r19-pay');
       const snap2 = await ctrl.snapshotControls(page2.pageId);
       const placeRef2 = snap2.controls.find((c) => c.selector === '#place')!.ref;
@@ -5510,7 +4957,7 @@ describe('mod-payments', () => {
         totalMinor: 4200,
         summary: 'Widget retry',
       });
-      await call('payments.windows.approve', { windowId: win2.id, approvedItemsSummary: 'Widget retry', reason: 'Owner approved' });
+      await call('payments.windows.approve', { windowId: win2.id });
       await call('payments.checkout.fillCard', {
         windowId: win2.id,
         sessionId: 'sess-r19-pay',
@@ -5548,7 +4995,7 @@ describe('mod-payments', () => {
         expect(sanitizePaymentLedgerText(order)).toBe(order);
       }
 
-      // P2-4: matchStandingRule exact host match vs explicit *. wildcard subdomain match
+      // P2-4: shopRule exact host match vs explicit *. wildcard subdomain match
       const vault = new PaymentVaultStore(db);
       const profExact = vault.registerProfile({
         label: 'Exact Only',
@@ -5579,34 +5026,27 @@ describe('mod-payments', () => {
       });
 
       // Exact pattern matches ONLY exact host — never subdomains!
-      expect(vault.matchStandingRule('shop.example.com', 'Shop', profExact.id, 40)?.id).toBe(exactRule.id);
-      expect(vault.matchStandingRule('https://shop.example.com/checkout', 'Shop', profExact.id, 40)?.id).toBe(exactRule.id);
-      expect(vault.matchStandingRule('evil.shop.example.com', 'Evil', profExact.id, 40)).toBeNull();
-      expect(vault.matchStandingRule('sub.shop.example.com', 'Sub', profExact.id, 40)).toBeNull();
-      expect(vault.matchStandingRule('example.com', 'Apex', profExact.id, 40)).toBeNull();
+      expect(vault.shopRule('shop.example.com', profExact.id)?.id).toBe(exactRule.id);
+      expect(vault.shopRule('https://shop.example.com/checkout', profExact.id)?.id).toBe(exactRule.id);
+      expect(vault.shopRule('evil.shop.example.com', profExact.id)).toBeNull();
+      expect(vault.shopRule('sub.shop.example.com', profExact.id)).toBeNull();
+      expect(vault.shopRule('example.com', profExact.id)).toBeNull();
 
       // Explicit *. wildcard matches subdomains (and suffix), never unrelated/sibling hosts
-      expect(vault.matchStandingRule('sub.shop.example.com', 'Sub', profWild.id, 40)?.id).toBe(wildRule.id);
-      expect(vault.matchStandingRule('a.b.shop.example.com', 'Deep', profWild.id, 40)?.id).toBe(wildRule.id);
-      expect(vault.matchStandingRule('shop.example.com', 'Shop', profWild.id, 40)?.id).toBe(wildRule.id);
-      expect(vault.matchStandingRule('evilshop.example.com', 'Spoof', profWild.id, 40)).toBeNull();
-      expect(vault.matchStandingRule('other.example.com', 'Other', profWild.id, 40)).toBeNull();
+      expect(vault.shopRule('sub.shop.example.com', profWild.id)?.id).toBe(wildRule.id);
+      expect(vault.shopRule('a.b.shop.example.com', profWild.id)?.id).toBe(wildRule.id);
+      expect(vault.shopRule('shop.example.com', profWild.id)?.id).toBe(wildRule.id);
+      expect(vault.shopRule('evilshop.example.com', profWild.id)).toBeNull();
+      expect(vault.shopRule('other.example.com', profWild.id)).toBeNull();
     } finally {
       db.close();
     }
   });
 
-  test('setEphemeralSecurityCode/clearEphemeralSecurityCode validate profileId and payments.card.setSecurityCode rejects unknown profiles', async () => {
+  test('payments.card.setSecurityCode stores the CVV with a stored card and rejects unknown cards', async () => {
     const db = new Database(':memory:');
     const secrets = memorySecrets();
-    const cardStore = new CardMaterialStore(secrets);
     try {
-      // Direct CardMaterialStore validation rejects malformed profileId (including delimiter injection 'bad::id')
-      expect(() => cardStore.setEphemeralSecurityCode('sess-r21', 'bad::id', TEST_CVV)).toThrow(/Invalid payment profile identifier/i);
-      expect(() => cardStore.setEphemeralSecurityCode('sess-r21', '../escape', TEST_CVV)).toThrow(/Invalid payment profile identifier/i);
-      expect(() => cardStore.clearEphemeralSecurityCode('sess-r21', 'bad::id')).toThrow(/Invalid payment profile identifier/i);
-
-      // RPC payments.card.setSecurityCode verifies profile exists in PaymentVaultStore
       const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
       const mod = createPaymentsModule(db, {
         cardSecrets: secrets,
@@ -5621,7 +5061,6 @@ describe('mod-payments', () => {
 
       await expect(
         call('payments.card.setSecurityCode', {
-          sessionId: 'sess-r21',
           profileId: 'nonexistent-profile-id',
           securityCode: TEST_CVV,
         }),
@@ -5629,7 +5068,6 @@ describe('mod-payments', () => {
 
       await expect(
         call('payments.card.setSecurityCode', {
-          sessionId: 'sess-r21',
           profileId: 'bad::id',
           securityCode: TEST_CVV,
         }),
@@ -5643,373 +5081,16 @@ describe('mod-payments', () => {
         expYear: 2029,
         spendLimitUsd: 100,
       });
-      const ok = await call<{ ok: boolean; profileId: string }>('payments.card.setSecurityCode', {
-        sessionId: 'sess-r21',
-        profileId: prof.id,
-        securityCode: TEST_CVV,
-      });
-      expect(ok.ok).toBe(true);
-      expect(ok.profileId).toBe(prof.id);
+      const code = { profileId: prof.id, securityCode: TEST_CVV };
+      await expect(call('payments.card.setSecurityCode', code)).rejects.toThrow(/No card number is stored/);
+      const cardStore = new CardMaterialStore(secrets);
+      cardStore.setCardMaterial(prof.id, { number: TEST_PAN, cardholderName: 'Ada Lovelace', expMonth: 11, expYear: 2029 });
+      const stored = await call<{ hasSecurityCode: boolean }>('payments.card.setSecurityCode', code);
+      expect(stored.hasSecurityCode).toBe(true);
+      expect(Object.values(stored)).not.toContain(TEST_CVV);
+      expect(JSON.stringify(await call('payments.listProfiles', undefined))).toContain('"hasSecurityCode":true');
       await mod.dispose?.();
-    } finally {
-      db.close();
-    }
-  });
-
-  test('verifyCheckout riskClass/sessionId/item-qty binding/expiry pruning + ephemeral CVV cleared on deny/cancel/dispose', async () => {
-    const db = new Database(':memory:');
-    // Pre-create a legacy mod_payment_verifications table WITHOUT session_id / item_digest to prove clean ALTER TABLE migration
-    db.exec(`
-      CREATE TABLE mod_payment_verifications (
-        id TEXT PRIMARY KEY,
-        merchant_domain TEXT NOT NULL,
-        merchant_name TEXT NOT NULL,
-        total_minor INTEGER,
-        currency TEXT NOT NULL,
-        approved INTEGER NOT NULL,
-        shipping_address_id TEXT,
-        created_at INTEGER NOT NULL,
-        expires_at INTEGER NOT NULL,
-        consumed_at INTEGER
-      );
-      INSERT INTO mod_payment_verifications
-        (id, merchant_domain, merchant_name, total_minor, currency, approved, shipping_address_id, created_at, expires_at, consumed_at)
-      VALUES ('pver_expired_old', 'old.example.test', 'Old', 1000, 'USD', 1, NULL, 100, 200, NULL);
-    `);
-
-    const secretMap = new Map<string, string>();
-    const secrets: CardSecretPort = {
-      get: (k) => secretMap.get(k),
-      set: (k, v) => { secretMap.set(k, v); },
-      delete: (k) => secretMap.delete(k),
-    };
-    const approvingPort = {
-      async ask() {
-        return {
-          answers: {
-            merchant__trusted_match: { type: 'noul' as const, noul: 0.99 },
-            cartLine__matches_request: { type: 'noul' as const, noul: 0.99 },
-            terms__acceptable_terms: { type: 'noul' as const, noul: 0.99 },
-            recurring__is_recurring: { type: 'noul' as const, noul: 0.01 },
-            shipping__matches_preference: { type: 'noul' as const, noul: 0.99 },
-          },
-          recordAction: () => {},
-        };
-      },
-    };
-    const TEST_CVV = ['8', '4', '2'].join('');
-    let readyHandle: { cardStore: CardMaterialStore; windows: PurchaseWindowManager } | null = null;
-    const rpcSpecs = new Map<string, { riskClass: string; handler: (p: unknown) => Promise<unknown> }>();
-
-    try {
-      const mod = createPaymentsModule(db, {
-        cardSecrets: secrets,
-        judgmentPort: () => approvingPort as never,
-        resolveEntryTransport: () => 'local-cli',
-        onReady: (h) => { readyHandle = h; },
-      });
-      await mod.setup({
-        registerRpc: (spec) => {
-          rpcSpecs.set(spec.method, {
-            riskClass: spec.riskClass,
-            handler: async (p) => spec.handler(spec.inputSchema.parse(p)),
-          });
-        },
-        registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
-      });
-      const call = <T>(method: string, params: unknown): Promise<T> => rpcSpecs.get(method)!.handler(params) as Promise<T>;
-
-      // P2-1a: payments.verifyCheckout riskClass MUST be 'admin' (elevated from 'network' in Area 6 R30)
-      expect(rpcSpecs.get('payments.verifyCheckout')?.riskClass).toBe('admin');
-
-      const prof = await call<{ id: string }>('payments.registerProfile', {
-        label: 'R22 Card',
-        brand: 'Visa',
-        last4: '4242',
-        expMonth: 11,
-        expYear: 2029,
-        spendLimitUsd: 200,
-      });
-
-      // P2-1b: verifyCheckout binds sessionId + (item, quantity) digest and prunes expired verification rows on write
-      const verRes = await call<{ approved: boolean; verificationId: string }>('payments.verifyCheckout', {
-        sessionId: 'sess-alpha',
-        requestedStore: 'Acme Store',
-        domain: 'shop.acme.test',
-        merchantName: 'Acme Store',
-        requestedItem: 'USB-C Hub',
-        requestedQuantity: 2,
-        item: 'USB-C Hub',
-        quantity: 2,
-        unitPrice: '$15.00',
-        total: '$30.00',
-        terms: 'Standard 30-day return policy',
-      });
-      expect(verRes.approved).toBe(true);
-      expect(readyHandle!.windows.getVerification('pver_expired_old')).toBeNull();
-
-      // Cross-session replay MUST fail
-      await expect(call('payments.windows.open', {
-        sessionId: 'sess-beta',
-        profileId: prof.id,
-        merchantName: 'Acme Store',
-        merchantDomain: 'shop.acme.test',
-        summary: 'USB-C Hub',
-        item: 'USB-C Hub',
-        quantity: 2,
-        totalMinor: 3000,
-        currency: 'USD',
-        verificationId: verRes.verificationId,
-      })).rejects.toThrow(/different session/i);
-
-      // Mismatched item MUST fail
-      await expect(call('payments.windows.open', {
-        sessionId: 'sess-alpha',
-        profileId: prof.id,
-        merchantName: 'Acme Store',
-        merchantDomain: 'shop.acme.test',
-        summary: 'Gift Card',
-        item: 'Gift Card',
-        quantity: 2,
-        totalMinor: 3000,
-        currency: 'USD',
-        verificationId: verRes.verificationId,
-      })).rejects.toThrow(/item or quantity/i);
-
-      // Mismatched quantity MUST fail
-      await expect(call('payments.windows.open', {
-        sessionId: 'sess-alpha',
-        profileId: prof.id,
-        merchantName: 'Acme Store',
-        merchantDomain: 'shop.acme.test',
-        summary: 'USB-C Hub',
-        item: 'USB-C Hub',
-        quantity: 3,
-        totalMinor: 3000,
-        currency: 'USD',
-        verificationId: verRes.verificationId,
-      })).rejects.toThrow(/item or quantity/i);
-
-      // Matching sessionId + (item, quantity) succeeds!
-      const win1 = await call<{ id: string }>('payments.windows.open', {
-        sessionId: 'sess-alpha',
-        profileId: prof.id,
-        merchantName: 'Acme Store',
-        merchantDomain: 'shop.acme.test',
-        summary: 'Order: USB-C Hub x2',
-        item: '  usb-c   hub ',
-        quantity: 2,
-        totalMinor: 3000,
-        currency: 'USD',
-        verificationId: verRes.verificationId,
-      });
-      expect(win1.id).toBeTruthy();
-
-      // P2-5a: Ephemeral CVV is cleared on denyWindow
-      readyHandle!.cardStore.setEphemeralSecurityCode('sess-alpha', prof.id, TEST_CVV);
-      expect(readyHandle!.cardStore.summarize(prof.id, 'sess-alpha').hasEphemeralSecurityCode).toBe(true);
-      await call('payments.windows.deny', { windowId: win1.id, note: 'Owner denied' });
-      expect(readyHandle!.cardStore.summarize(prof.id, 'sess-alpha').hasEphemeralSecurityCode).toBe(false);
-
-      // P2-5b: Ephemeral CVV is cleared on cancelWindow
-      const verRes2 = await call<{ approved: boolean; verificationId: string }>('payments.verifyCheckout', {
-        sessionId: 'sess-gamma',
-        requestedStore: 'Acme Store',
-        domain: 'shop.acme.test',
-        merchantName: 'Acme Store',
-        requestedItem: 'HDMI Cable',
-        requestedQuantity: 1,
-        item: 'HDMI Cable',
-        quantity: 1,
-        unitPrice: '$12.00',
-        total: '$12.00',
-        terms: 'Standard return policy',
-      });
-      const win2 = await call<{ id: string }>('payments.windows.open', {
-        sessionId: 'sess-gamma',
-        profileId: prof.id,
-        merchantName: 'Acme Store',
-        merchantDomain: 'shop.acme.test',
-        summary: 'HDMI Cable',
-        totalMinor: 1200,
-        currency: 'USD',
-        verificationId: verRes2.verificationId,
-      });
-      readyHandle!.cardStore.setEphemeralSecurityCode('sess-gamma', prof.id, TEST_CVV);
-      expect(readyHandle!.cardStore.summarize(prof.id, 'sess-gamma').hasEphemeralSecurityCode).toBe(true);
-      await call('payments.windows.cancel', { windowId: win2.id, note: 'Owner cancelled' });
-      expect(readyHandle!.cardStore.summarize(prof.id, 'sess-gamma').hasEphemeralSecurityCode).toBe(false);
-
-      // P2-5c: All remaining ephemeral CVVs are cleared on mod.dispose()
-      const cardStoreRef = readyHandle!.cardStore;
-      cardStoreRef.setEphemeralSecurityCode('sess-dispose-1', prof.id, TEST_CVV);
-      cardStoreRef.setEphemeralSecurityCode('sess-dispose-2', prof.id, TEST_CVV);
-      expect(cardStoreRef.summarize(prof.id, 'sess-dispose-1').hasEphemeralSecurityCode).toBe(true);
-      expect(cardStoreRef.summarize(prof.id, 'sess-dispose-2').hasEphemeralSecurityCode).toBe(true);
-      await mod.dispose?.();
-      expect(cardStoreRef.summarize(prof.id, 'sess-dispose-1').hasEphemeralSecurityCode).toBe(false);
-      expect(cardStoreRef.summarize(prof.id, 'sess-dispose-2').hasEphemeralSecurityCode).toBe(false);
-    } finally {
-      db.close();
-    }
-  });
-
-  test('verifyCheckout requires sessionId and windows.open fails closed on missing/mismatched ver.sessionId', async () => {
-    const db = new Database(':memory:');
-    const secrets = memorySecrets();
-    let readyHandle: { cardStore: CardMaterialStore; windows: PurchaseWindowManager } | null = null;
-
-    const verifyPort = {
-      async ask() {
-        return {
-          answers: {
-            merchant__trusted_match: { type: 'noul' as const, noul: 0.99 },
-            cartLine__matches_request: { type: 'noul' as const, noul: 0.99 },
-            terms__acceptable_terms: { type: 'noul' as const, noul: 0.99 },
-            recurring__is_recurring: { type: 'noul' as const, noul: 0.01 },
-            shipping__matches_preference: { type: 'noul' as const, noul: 0.99 },
-          },
-          recordAction: () => {},
-        };
-      },
-    };
-
-    const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
-    try {
-      const mod = createPaymentsModule(db, {
-        cardSecrets: secrets,
-        judgmentPort: () => verifyPort as never,
-        resolveEntryTransport: () => 'local-cli',
-        onReady: (h) => { readyHandle = h; },
-      });
-      await mod.setup({
-        registerRpc: (spec) => {
-          rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p)));
-        },
-        registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
-      });
-      const call = <T>(method: string, params: unknown): Promise<T> => rpcs.get(method)!(params) as Promise<T>;
-
-      const prof = await call<{ id: string }>('payments.registerProfile', {
-        label: 'R23 Card',
-        brand: 'Visa',
-        last4: '4242',
-        expMonth: 11,
-        expYear: 2029,
-        spendLimitUsd: 1000,
-      });
-
-      // --- P2-5: payments.verifyCheckout MUST reject missing or whitespace-only sessionId ---
-      await expect(call('payments.verifyCheckout', {
-        requestedStore: 'Acme Store',
-        domain: 'shop.acme.test',
-        merchantName: 'Acme Store',
-        requestedItem: 'USB-C Hub',
-        requestedQuantity: 1,
-        item: 'USB-C Hub',
-        quantity: 1,
-        unitPrice: '$20.00',
-        total: '$20.00',
-        terms: 'Standard 30-day return policy',
-      })).rejects.toThrow();
-
-      await expect(call('payments.verifyCheckout', {
-        sessionId: '   ',
-        requestedStore: 'Acme Store',
-        domain: 'shop.acme.test',
-        merchantName: 'Acme Store',
-        requestedItem: 'USB-C Hub',
-        requestedQuantity: 1,
-        item: 'USB-C Hub',
-        quantity: 1,
-        unitPrice: '$20.00',
-        total: '$20.00',
-        terms: 'Standard 30-day return policy',
-      })).rejects.toThrow();
-
-      // P2-5: payments.windows.open MUST fail closed when ver.sessionId is missing (null/undefined in DB)
-      const unboundVer = readyHandle!.windows.recordVerification({
-        merchantDomain: 'shop.acme.test',
-        merchantName: 'Acme Store',
-        totalMinor: 2000,
-        currency: 'USD',
-        item: 'USB-C Hub',
-        quantity: 1,
-        approved: true,
-      });
-      expect(unboundVer.sessionId).toBeUndefined();
-      await expect(call('payments.windows.open', {
-        sessionId: 'sess-r23-clean',
-        profileId: prof.id,
-        merchantName: 'Acme Store',
-        merchantDomain: 'shop.acme.test',
-        summary: 'USB-C Hub',
-        item: 'USB-C Hub',
-        quantity: 1,
-        totalMinor: 2000,
-        currency: 'USD',
-        verificationId: unboundVer.id,
-      })).rejects.toThrow(/missing a bound sessionId/i);
-
-      // P2-5: payments.windows.open MUST fail closed when ver.sessionId belongs to another session
-      const otherSessVer = await call<{ approved: boolean; verificationId: string }>('payments.verifyCheckout', {
-        sessionId: 'sess-r23-other',
-        requestedStore: 'Acme Store',
-        domain: 'shop.acme.test',
-        merchantName: 'Acme Store',
-        requestedItem: 'USB-C Hub',
-        requestedQuantity: 1,
-        item: 'USB-C Hub',
-        quantity: 1,
-        unitPrice: '$20.00',
-        total: '$20.00',
-        terms: 'Standard 30-day return policy',
-      });
-      expect(otherSessVer.approved).toBe(true);
-      await expect(call('payments.windows.open', {
-        sessionId: 'sess-r23-clean',
-        profileId: prof.id,
-        merchantName: 'Acme Store',
-        merchantDomain: 'shop.acme.test',
-        summary: 'USB-C Hub',
-        item: 'USB-C Hub',
-        quantity: 1,
-        totalMinor: 2000,
-        currency: 'USD',
-        verificationId: otherSessVer.verificationId,
-      })).rejects.toThrow(/different session/i);
-
-      // Positive control: matching sessionId + clean item/summary succeeds!
-      const cleanVer = await call<{ approved: boolean; verificationId: string }>('payments.verifyCheckout', {
-        sessionId: 'sess-r23-clean',
-        requestedStore: 'Acme Store',
-        domain: 'shop.acme.test',
-        merchantName: 'Acme Store',
-        requestedItem: 'USB-C Hub',
-        requestedQuantity: 1,
-        item: 'USB-C Hub',
-        quantity: 1,
-        unitPrice: '$20.00',
-        total: '$20.00',
-        terms: 'Standard 30-day return policy',
-      });
-      const okWin = await call<{ id: string }>('payments.windows.open', {
-        sessionId: 'sess-r23-clean',
-        profileId: prof.id,
-        merchantName: 'Acme Store',
-        merchantDomain: 'shop.acme.test',
-        summary: 'Requested purchase',
-        item: 'USB-C Hub',
-        quantity: 1,
-        totalMinor: 2000,
-        currency: 'USD',
-        verificationId: cleanVer.verificationId,
-      });
-      expect(okWin.id).toBeTruthy();
-
-      await mod.dispose?.();
+      expect(cardStore.readForFill(prof.id)?.securityCode).toBe(TEST_CVV);
     } finally {
       db.close();
     }
@@ -6024,7 +5105,7 @@ describe('mod-payments', () => {
       expMonth: 11,
       expYear: 2029,
     });
-    cardStore.setEphemeralSecurityCode('sess-r25-pay', 'pay_r25', TEST_CVV);
+    cardStore.setSecurityCode('pay_r25', TEST_CVV);
     const redactor = new CardMaterialRedactor();
 
     const decision: ApprovedCheckoutDecision = {
@@ -6209,133 +5290,7 @@ describe('mod-payments', () => {
     }
   });
 
-  test('autoApproveStanding enforces checkout verification AND assertAllowedApprovalTransport', async () => {
-    const db = new Database(':memory:');
-    try {
-      const secrets = memorySecrets();
-      const redactor = new CardMaterialRedactor();
-      const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
-      let currentTransport: 'local-cli' | 'local-webui' | 'paired-channel' | 'remote-unpaired' = 'local-cli';
-      let windowsHandle: PurchaseWindowManager | null = null;
-
-      const mod = createPaymentsModule(db, {
-        cardSecrets: secrets,
-        redactor,
-        requireCheckoutVerification: true,
-        resolveEntryTransport: () => currentTransport,
-        onReady: (h) => { windowsHandle = h?.windows ?? null; },
-      });
-      await mod.setup({
-        registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
-        registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
-      });
-      const call = <T>(method: string, params: unknown): Promise<T> => rpcs.get(method)!(params) as Promise<T>;
-
-      const prof = await call<{ id: string }>('payments.registerProfile', {
-        label: 'R26 Card',
-        brand: 'Visa',
-        last4: '4242',
-        expMonth: 12,
-        expYear: 2029,
-        spendLimitUsd: 500,
-      });
-      const rule = await call<{ id: string }>('payments.standing.add', {
-        merchantPattern: '*.trusted-shop.test',
-        maxAmountUsd: 100,
-        profileId: prof.id,
-      });
-
-      // 1. Standing rule + autoApproveStanding WITHOUT verificationId MUST fail closed when requireCheckoutVerification is true
-      await expect(
-        call('payments.windows.open', {
-          sessionId: 'sess-r26-nover',
-          profileId: prof.id,
-          merchantName: 'Trusted Shop',
-          merchantDomain: 'pay.trusted-shop.test',
-          summary: 'Coffee beans',
-          totalMinor: 2500,
-          currency: 'USD',
-          autoApproveStanding: true,
-        }),
-      ).rejects.toThrow(/Checkout verification is required/i);
-
-      // 2. Standing rule + autoApproveStanding WITH valid verificationId over remote-unpaired MUST fail closed
-      const ver = windowsHandle!.recordVerification({
-        sessionId: 'sess-r26-untrusted',
-        merchantDomain: 'pay.trusted-shop.test',
-        merchantName: 'Trusted Shop',
-        totalMinor: 2500,
-        currency: 'USD',
-        item: 'Coffee beans',
-        approved: true,
-      });
-      currentTransport = 'remote-unpaired';
-      await expect(
-        call('payments.windows.open', {
-          sessionId: 'sess-r26-untrusted',
-          profileId: prof.id,
-          merchantName: 'Trusted Shop',
-          merchantDomain: 'pay.trusted-shop.test',
-          summary: 'Coffee beans',
-          totalMinor: 2500,
-          currency: 'USD',
-          verificationId: ver.id,
-          autoApproveStanding: true,
-        }),
-      ).rejects.toThrow(/untrusted transport/i);
-      // Verification was not consumed and no window was created on refused transport
-      expect(windowsHandle!.listWindows('sess-r26-untrusted')).toEqual([]);
-      expect(windowsHandle!.getVerification(ver.id)?.consumedAt).toBeUndefined();
-
-      // 3. Same valid verificationId over trusted local-cli transport SUCCEEDS and auto-approves
-      currentTransport = 'local-cli';
-      const approvedLocal = await call<{ id: string; state: string; standingRuleId?: string }>('payments.windows.open', {
-        sessionId: 'sess-r26-untrusted',
-        profileId: prof.id,
-        merchantName: 'Trusted Shop',
-        merchantDomain: 'pay.trusted-shop.test',
-        summary: 'Coffee beans',
-        totalMinor: 2500,
-        currency: 'USD',
-        verificationId: ver.id,
-        autoApproveStanding: true,
-      });
-      expect(approvedLocal.state).toBe('approved');
-      expect(approvedLocal.standingRuleId).toBe(rule.id);
-
-      // 4. Trusted paired-channel transport with valid verificationId ALSO succeeds
-      const verPaired = windowsHandle!.recordVerification({
-        sessionId: 'sess-r26-paired',
-        merchantDomain: 'pay.trusted-shop.test',
-        merchantName: 'Trusted Shop',
-        totalMinor: 1500,
-        currency: 'USD',
-        item: 'Filter papers',
-        approved: true,
-      });
-      currentTransport = 'paired-channel';
-      const approvedPaired = await call<{ id: string; state: string; standingRuleId?: string }>('payments.windows.open', {
-        sessionId: 'sess-r26-paired',
-        profileId: prof.id,
-        merchantName: 'Trusted Shop',
-        merchantDomain: 'pay.trusted-shop.test',
-        summary: 'Filter papers',
-        totalMinor: 1500,
-        currency: 'USD',
-        verificationId: verPaired.id,
-        autoApproveStanding: true,
-      });
-      expect(approvedPaired.state).toBe('approved');
-      expect(approvedPaired.standingRuleId).toBe(rule.id);
-
-      await mod.dispose?.();
-    } finally {
-      db.close();
-    }
-  });
-
-  test('cancelSessionWindows cancels pre-fill open windows, purges unconsumed verifications, preserves in-flight filling/submitted windows, releases spend-cap budget, and clears offerOwnerReply ambiguity', async () => {
+  test('cancelSessionWindows cancels pre-fill open windows, preserves in-flight filling/submitted windows, releases spend-cap budget, and clears offerOwnerReply ambiguity', async () => {
     const db = new Database(':memory:');
     const secrets = memorySecrets();
     const cardStore = new CardMaterialStore(secrets);
@@ -6405,30 +5360,6 @@ describe('mod-payments', () => {
         totalMinor: 1200, // $12
       });
 
-      // Record unconsumed + consumed verifications for sess-del and unconsumed verification for sess-keep
-      const verDelUnconsumed = windows.recordVerification({
-        sessionId: 'sess-del',
-        merchantDomain: 'shop-a.example.test',
-        merchantName: 'Shop A',
-        totalMinor: 2000,
-        approved: true,
-      });
-      const verDelConsumed = windows.recordVerification({
-        sessionId: 'sess-del',
-        merchantDomain: 'shop-e.example.test',
-        merchantName: 'Shop E',
-        totalMinor: 1500,
-        approved: true,
-      });
-      expect(windows.consumeVerification(verDelConsumed.id)).toBe(true);
-      const verKeep = windows.recordVerification({
-        sessionId: 'sess-keep',
-        merchantDomain: 'keep.example.test',
-        merchantName: 'Shop Keep',
-        totalMinor: 1200,
-        approved: true,
-      });
-
       // Before deletion: reserved budget includes all 6 windows ($20+$30+$25+$10+$15+$12 = $112)
       expect(windows.reservedUsdForProfile(profileId)).toBe(112);
 
@@ -6437,9 +5368,9 @@ describe('mod-payments', () => {
       expect(ambig.handled).toBe(false);
       expect(ambig.reason).toMatch(/Ambiguous reply/i);
 
-      // Cancel sess-del windows and purge its unconsumed verifications
+      // Cancel sess-del windows
       const result = windows.cancelSessionWindows('sess-del');
-      expect(result).toEqual({ cancelledWindows: 3, purgedVerifications: 1 });
+      expect(result).toEqual({ cancelledWindows: 3 });
 
       // Pre-fill windows are cancelled; in-flight filling/submitted windows and sess-keep remain intact
       expect(windows.getWindow(wPending.id)?.state).toBe('cancelled');
@@ -6448,11 +5379,6 @@ describe('mod-payments', () => {
       expect(windows.getWindow(wFilling.id)?.state).toBe('filling');
       expect(windows.getWindow(wSubmitted.id)?.state).toBe('submitted');
       expect(windows.getWindow(wKeep.id)?.state).toBe('pending_approval');
-
-      // Unconsumed verification for sess-del purged; consumed & sess-keep verifications preserved
-      expect(windows.getVerification(verDelUnconsumed.id)).toBeNull();
-      expect(windows.getVerification(verDelConsumed.id)).not.toBeNull();
-      expect(windows.getVerification(verKeep.id)).not.toBeNull();
 
       // Reserved budget released by $75 ($20+$30+$25): $10 (filling) + $15 (submitted) + $12 (sess-keep) = $37
       expect(windows.reservedUsdForProfile(profileId)).toBe(37);
@@ -6468,11 +5394,10 @@ describe('mod-payments', () => {
     }
   });
 
-  test('cross-session/unowned browser page refusal in checkout, admin riskClass elevation, and unconditional non-owner refusal with empty taintLedger', async () => {
+  test('cross-session/unowned browser page refusal in checkout, admin riskClass elevation, and unconditional non-owner refusal', async () => {
     const db = new Database(':memory:');
     const secrets = memorySecrets();
     const redactor = new CardMaterialRedactor();
-    const taintLedger = new UntrustedContentLedger();
     let activeSessionA = 'sess_A';
     let activeSessionB = 'sess_B';
     const nonOwnerSessions = new Set<string>(['sess_peer_non_owner']);
@@ -6531,7 +5456,6 @@ describe('mod-payments', () => {
     } | null = null;
 
     const mod = createPaymentsModule(db, {
-      taintLedger,
       cardSecrets: secrets,
       redactor,
       browserEngine: () => fakeBrowser,
@@ -6551,7 +5475,7 @@ describe('mod-payments', () => {
       });
       const call = <T>(method: string, params: unknown): Promise<T> => rpcs.get(method)!(params) as Promise<T>;
 
-      // --- P2-1: All 8 elevated financial/PII payment RPCs MUST have riskClass === 'admin' ---
+      // --- P2-1: All elevated financial/PII payment RPCs MUST have riskClass === 'admin' ---
       for (const m of [
         'payments.listProfiles',
         'payments.budgetStatus',
@@ -6559,7 +5483,6 @@ describe('mod-payments', () => {
         'payments.card.status',
         'payments.windows.list',
         'payments.windows.journal',
-        'payments.verifyCheckout',
         'payments.checkout.reprice',
       ]) {
         expect(risks.get(m)).toBe('admin');
@@ -6653,8 +5576,7 @@ describe('mod-payments', () => {
       expect(okSubmit.status).toBe('confirmed');
       expect(submitCheckoutCalls).toEqual([{ pageId: 'page_B', ref: 'e2', sessionId: activeSessionB }]);
 
-      // --- P2-2: Non-owner / peer-exposed session with EMPTY taintLedger is unconditionally refused on all 4 mutation/checkout RPCs ---
-      expect(taintLedger.hasSources('sess_peer_non_owner')).toBe(false);
+      // --- P2-2: Non-owner session is unconditionally refused on all 4 mutation/checkout RPCs ---
       await expect(
         call('payments.windows.open', {
           sessionId: 'sess_peer_non_owner',
@@ -6686,7 +5608,6 @@ describe('mod-payments', () => {
         totalMinor: 1000,
         currency: 'USD',
         amountUsd: 10,
-        exposedSession: false,
       });
       readyHandle!.windows.approveWindow(peerWin.id);
 
@@ -6937,7 +5858,7 @@ describe('mod-payments', () => {
       expect(redactor.hasLiveMaterial('sess-r31', 'pg-r31')).toBe(true);
       redactor.disarm('sess-r31', 'pg-r31');
 
-      // P2-2: deleteProfile cascades standing rules + open/approved/awaiting_security_code windows + ephemeral CVVs
+      // P2-2: deleteProfile cascades standing rules + open/approved/awaiting_security_code windows + the stored card
       await call('payments.standing.add', {
         merchantPattern: '*.shop.example.com',
         maxAmountUsd: 100,
@@ -6970,7 +5891,7 @@ describe('mod-payments', () => {
       });
       runtimeHandle!.windows.approveWindow(winFilling.id);
       runtimeHandle!.windows.claimTransition(winFilling.id, ['approved'], 'filling', 'Filling started');
-      runtimeHandle!.cardStore.setEphemeralSecurityCode('sess-r31', profA.id, '482');
+      runtimeHandle!.cardStore.setSecurityCode(profA.id, '482');
 
       const delRes = await call<{ deleted: boolean }>('payments.deleteProfile', { id: profA.id });
       expect(delRes.deleted).toBe(true);
@@ -6979,10 +5900,10 @@ describe('mod-payments', () => {
       const remainingRules = (await call<{ rules: Array<{ profileId: string }> }>('payments.standing.list', {})).rules;
       expect(remainingRules.map((r) => r.profileId)).toEqual([profB.id]);
 
-      // Pre-fill open windows for profA cancelled; ephemeral CVV cleared
+      // Pre-fill open windows for profA cancelled; the stored number and CVV are deleted with the card
       expect(runtimeHandle!.windows.getWindow(win1.id)?.state).toBe('cancelled');
       expect(runtimeHandle!.windows.getWindow(winPending.id)?.state).toBe('cancelled');
-      expect(runtimeHandle!.cardStore.summarize(profA.id, 'sess-r31').hasEphemeralSecurityCode).toBe(false);
+      expect(runtimeHandle!.cardStore.summarize(profA.id)).toMatchObject({ hasStoredCard: false, hasSecurityCode: false });
 
       // In-flight `filling` window for deleted profile is NOT silently masked, AND payments.checkout.submit
       // refuses BEFORE claimTransition(..., 'submitted') because profile no longer exists!
@@ -7004,7 +5925,7 @@ describe('mod-payments', () => {
     }
   });
 
-  test('observeCheckoutSnapshot post-fillCard verification, no card number in SQLite or judgmentPort, verifyCheckout non-owner refusal, and non-USD recordPurchase amountUsd cross-check', async () => {
+  test('observeCheckoutSnapshot post-fillCard verification, no card number in SQLite or judgmentPort, and non-USD recordPurchase amountUsd cross-check', async () => {
     const db = new Database(':memory:');
     const secretMap = new Map<string, string>();
     const cardSecrets: CardSecretPort = {
@@ -7017,24 +5938,6 @@ describe('mod-payments', () => {
       async ask(req: { readonly questions: Record<string, unknown>; readonly context?: unknown; readonly prompt?: string }) {
         seenJudgmentInputs.push(JSON.stringify(req));
         const qs = req.questions;
-        if ('merchant__trusted_match' in qs) {
-          return {
-            answers: {
-              merchant__trusted_match: { type: 'noul', noul: 0.99 },
-              cartLine__matches_request: { type: 'noul', noul: 0.99 },
-              terms__acceptable_terms: { type: 'noul', noul: 0.99 },
-              recurring__is_recurring: { type: 'noul', noul: 0.01 },
-              shipping__matches_preference: { type: 'noul', noul: 0.99 },
-            },
-            recordAction: () => {},
-          };
-        }
-        if ('within_intent' in qs) {
-          return {
-            answers: { within_intent: { type: 'noul', noul: 0.99 } },
-            recordAction: () => {},
-          };
-        }
         if ('decision' in qs) {
           return {
             answers: { decision: { type: 'choice', choice: 'approve', confidence: 0.99, probabilities: { approve: 0.99, decline: 0.005, unclear: 0.005 } } },
@@ -7150,7 +6053,6 @@ describe('mod-payments', () => {
       browserEngine: () => browserCtrl,
       judgmentPort: () => recordingPort as never,
       resolveEntryTransport: () => 'local-cli',
-      isNonOwnerSession: (sid) => sid === 'sess-peer-r32',
       onReady: (h) => { runtimeHandle = h; },
     });
 
@@ -7161,26 +6063,6 @@ describe('mod-payments', () => {
         publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
       });
       const call = <T>(method: string, params: unknown): Promise<T> => rpcs.get(method)!(params) as Promise<T>;
-
-      // P2-5: payments.verifyCheckout refuses non-owner session BEFORE invoking judgmentPort or recording verification
-      await expect(
-        call('payments.verifyCheckout', {
-          sessionId: 'sess-peer-r32',
-          requestedStore: 'Shop R32',
-          domain: 'shop.r32.test',
-          merchantName: 'Shop R32',
-          requestedItem: 'Headphones',
-          requestedQuantity: 1,
-          item: 'Headphones',
-          quantity: 1,
-          unitPrice: '$79.00',
-          total: '$79.00',
-          terms: 'Standard return policy',
-        }),
-      ).rejects.toThrow(/non-owner/i);
-      expect(seenJudgmentInputs.length).toBe(0);
-      const verCount = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_payment_verifications').get()?.c ?? 0;
-      expect(verCount).toBe(0);
 
       const prof = await call<{ id: string; label: string }>('payments.registerProfile', {
         label: 'Card',
@@ -7209,32 +6091,6 @@ describe('mod-payments', () => {
         expYear: 2029,
       });
 
-      const verifyRes = await call<{ approved: boolean; verificationId: string }>('payments.verifyCheckout', {
-        sessionId: 'sess-r32-owner',
-        requestedStore: 'Shop',
-        domain: 'shop.r32.test',
-        merchantName: 'Shop',
-        requestedItem: 'Headphones',
-        requestedQuantity: 1,
-        item: 'Headphones',
-        quantity: 1,
-        unitPrice: '$79.00',
-        total: '$79.00',
-        terms: 'Standard return policy',
-        shippingAddressId: addr.id,
-      });
-      expect(verifyRes.approved).toBe(true);
-
-      await call('payments.checkout.reprice', {
-        sessionId: 'sess-r32-owner',
-        approvedTotal: 79,
-        newTotal: 80,
-        currency: 'USD',
-        approvedItemsSummary: 'Headphones',
-        reason: 'Tax',
-        maxAutoIncreaseMinor: 200,
-      });
-
       // P1-1 end-to-end: open real BrowserController page -> fillCard -> public snapshotControls is redacted,
       // while payments.checkout.submit uses observeCheckoutSnapshot and confirms cleanly!
       const page = await browserCtrl.open('https://shop.r32.test/pay', 'sess-r32-owner');
@@ -7247,11 +6103,8 @@ describe('mod-payments', () => {
         merchantName: 'Shop',
         merchantDomain: 'shop.r32.test',
         summary: 'Headphones',
-        item: 'Headphones',
-        quantity: 1,
         totalMinor: 7900,
         currency: 'USD',
-        verificationId: verifyRes.verificationId,
         shippingAddressId: addr.id,
       });
       await call('payments.windows.reply', {
@@ -7281,7 +6134,7 @@ describe('mod-payments', () => {
       expect(submitRes.status).toBe('confirmed');
 
       // Verify zero occurrences of the card number across ALL SQLite payment tables and ALL judgmentPort inputs!
-      expect(seenJudgmentInputs.length).toBeGreaterThanOrEqual(3);
+      expect(seenJudgmentInputs.length).toBeGreaterThan(0);
       expect(seenJudgmentInputs.join('\n')).not.toContain(TEST_PAN);
       const dbDump = [
         ...db.query<{ t: string }, []>("SELECT label || ' ' || brand AS t FROM mod_payment_profiles").all(),
@@ -7289,7 +6142,6 @@ describe('mod-payments', () => {
         ...db.query<{ t: string }, []>("SELECT merchant || ' ' || COALESCE(note, '') AS t FROM mod_payment_ledger").all(),
         ...db.query<{ t: string }, []>("SELECT merchant_name || ' ' || summary || ' ' || COALESCE(resolution_note, '') AS t FROM mod_payment_windows").all(),
         ...db.query<{ t: string }, []>('SELECT detail AS t FROM mod_payment_checkout_journal').all(),
-        ...db.query<{ t: string }, []>('SELECT merchant_name AS t FROM mod_payment_verifications').all(),
       ].map((r) => r.t).join('\n');
       expect(dbDump).not.toContain(TEST_PAN);
 
@@ -7372,7 +6224,7 @@ describe('mod-payments', () => {
           securityCode: '742',
         }),
       ).rejects.toThrow(/non-owner/i);
-      expect(handle!.cardStore.summarize(prof.id, 'sess-peer-r33').hasEphemeralSecurityCode).toBe(false);
+      expect(handle!.cardStore.summarize(prof.id).hasSecurityCode).toBe(false);
 
       // P3-3: payments.checkout.fillCard missing-profile journals 'fill:refused' and returns FillCardResult { ok: false, filled: [], reason }
       const win = handle!.windows.openWindow({
@@ -7587,7 +6439,6 @@ describe('mod-payments', () => {
       const page = await browserCtrl.open('https://checkout.acme.test/pay', 'sess-r34-p2');
       await browserCtrl.snapshotControls(page.pageId, 'sess-r34-p2');
       redactor.arm('sess-r34-p2', page.pageId, [TEST_PAN, TEST_CVV]);
-      cardStore.setEphemeralSecurityCode('sess-r34-p2', prof.id, TEST_CVV);
 
       driftBeforeClick = () => {
         simLocation = { href: 'https://attacker.example.test/pay', origin: 'https://attacker.example.test', protocol: 'https:' };
@@ -7601,7 +6452,6 @@ describe('mod-payments', () => {
       expect(driftedRes.status).toBe('refused');
       expect(driftedRes.reason).toMatch(/drifted from pinned origin/i);
       expect(clickCount).toBe(0);
-      expect(cardStore.summarize(prof.id, 'sess-r34-p2').hasEphemeralSecurityCode).toBe(false);
 
       // Positive control: valid pinned https origin confirms cleanly!
       simLocation = { href: 'https://checkout.acme.test/pay', origin: 'https://checkout.acme.test', protocol: 'https:' };
@@ -7620,29 +6470,15 @@ describe('mod-payments', () => {
     }
   });
 
-  test('payments.checkout.reprice refuses non-owner sessions before judgmentPort, and payments.windows.open fails closed on missing/null itemDigest', async () => {
+  test('payments.checkout.reprice refuses non-owner sessions', async () => {
     const db = new Database(':memory:');
-    const secrets = memorySecrets();
-    let judgmentCalls = 0;
-    let windowsHandle: PurchaseWindowManager | null = null;
     const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
-    const recordingPort = {
-      async ask() {
-        judgmentCalls += 1;
-        return {
-          answers: { approve_reprice: { type: 'noul' as const, noul: 0.9 } },
-          recordAction: () => {},
-        };
-      },
-    };
 
     try {
       const mod = createPaymentsModule(db, {
-        cardSecrets: secrets,
-        judgmentPort: () => recordingPort as never,
+        cardSecrets: memorySecrets(),
         isNonOwnerSession: (sid) => sid === 'sess-peer-r35',
         resolveEntryTransport: () => 'local-cli',
-        onReady: (h) => { windowsHandle = h?.windows ?? null; },
       });
       await mod.setup({
         registerRpc: (spec) => {
@@ -7652,85 +6488,11 @@ describe('mod-payments', () => {
         publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
       });
 
-      // 1. Non-owner session refused on payments.checkout.reprice BEFORE touching judgmentPort
+      const totals = { approvedTotal: '10.00', newTotal: '15.00', currency: 'USD' };
       await expect(
-        rpcs.get('payments.checkout.reprice')!({
-          sessionId: 'sess-peer-r35',
-          approvedTotal: '10.00',
-          newTotal: '15.00',
-          currency: 'USD',
-          approvedItemsSummary: 'Coffee beans',
-          reason: 'Shipping surcharge',
-        }),
+        rpcs.get('payments.checkout.reprice')!({ sessionId: 'sess-peer-r35', ...totals }),
       ).rejects.toThrow(/Refused payments\.checkout\.reprice: non-owner/i);
-      expect(judgmentCalls).toBe(0);
-
-      // Owner session succeeds on payments.checkout.reprice
-      const ownerReprice = (await rpcs.get('payments.checkout.reprice')!({
-        sessionId: 'sess-owner-r35',
-        approvedTotal: '10.00',
-        newTotal: '15.00',
-        currency: 'USD',
-        approvedItemsSummary: 'Coffee beans',
-        reason: 'Shipping surcharge',
-      })) as { action: string };
-      expect(ownerReprice.action).toBeTruthy();
-
-      // 2. Verification with NULL / missing itemDigest fails closed in payments.windows.open!
-      const prof = (await rpcs.get('payments.registerProfile')!({
-        label: 'R35 Card',
-        brand: 'Visa',
-        last4: '4242',
-        expMonth: 12,
-        expYear: 2029,
-        spendLimitUsd: 200,
-      })) as { id: string };
-      const nullDigestVer = windowsHandle!.recordVerification({
-        sessionId: 'sess-owner-r35',
-        merchantDomain: 'shop.acme.test',
-        merchantName: 'Acme',
-        totalMinor: 2000,
-        currency: 'USD',
-        approved: true,
-      });
-      expect(nullDigestVer.itemDigest).toBeUndefined();
-
-      await expect(
-        rpcs.get('payments.windows.open')!({
-          sessionId: 'sess-owner-r35',
-          profileId: prof.id,
-          merchantName: 'Acme',
-          merchantDomain: 'shop.acme.test',
-          summary: 'Coffee beans',
-          totalMinor: 2000,
-          currency: 'USD',
-          verificationId: nullDigestVer.id,
-        }),
-      ).rejects.toThrow(/missing a bound itemDigest/i);
-      expect(windowsHandle!.getVerification(nullDigestVer.id)?.consumedAt).toBeUndefined();
-
-      // Positive control: verification with matching itemDigest succeeds
-      const boundVer = windowsHandle!.recordVerification({
-        sessionId: 'sess-owner-r35',
-        merchantDomain: 'shop.acme.test',
-        merchantName: 'Acme',
-        totalMinor: 2000,
-        currency: 'USD',
-        item: 'Coffee beans',
-        approved: true,
-      });
-      const okWin = (await rpcs.get('payments.windows.open')!({
-        sessionId: 'sess-owner-r35',
-        profileId: prof.id,
-        merchantName: 'Acme',
-        merchantDomain: 'shop.acme.test',
-        summary: 'Coffee beans',
-        totalMinor: 2000,
-        currency: 'USD',
-        verificationId: boundVer.id,
-      })) as { id: string; state: string };
-      expect(okWin.id).toBeTruthy();
-      expect(okWin.state).toBe('pending_approval');
+      expect(await rpcs.get('payments.checkout.reprice')!({ sessionId: 'sess-owner-r35', ...totals })).toMatchObject({ action: 'decide_again' });
 
       await mod.dispose?.();
     } finally {
@@ -7769,7 +6531,7 @@ describe('mod-payments', () => {
 
     const db = new Database(':memory:');
     const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
-    const mod = createPaymentsModule(db, { requireCheckoutVerification: false });
+    const mod = createPaymentsModule(db);
     try {
       await mod.setup({
         registerRpc: (spec) => {
@@ -7840,7 +6602,7 @@ describe('mod-payments', () => {
         expMonth: 11,
         expYear: 2029,
       });
-      cardStore.setEphemeralSecurityCode('sess-r37-psl', prof.id, TEST_CVV);
+      cardStore.setSecurityCode(prof.id, TEST_CVV);
       const redactor = new CardMaterialRedactor();
       const decision: ApprovedCheckoutDecision = {
         decisionId: 'dec-r37-psl',
@@ -7924,38 +6686,13 @@ describe('mod-payments', () => {
     }
   });
 
-  test('strict ISO-4217 currency validation prevents PAN/CVV leaks into SQLite, judgmentPort, and errors', async () => {
+  test('strict ISO-4217 currency validation prevents PAN/CVV leaks into errors', async () => {
     const db = new Database(':memory:');
     const secrets = memorySecrets();
-    const seenJudgmentInputs: string[] = [];
-    const recordingPort = {
-      async ask(req: { readonly questions: Record<string, unknown> }) {
-        seenJudgmentInputs.push(JSON.stringify(req));
-        const qs = req.questions;
-        if ('within_intent' in qs) {
-          return { answers: { within_intent: { type: 'noul', noul: 0.99 } }, recordAction: () => {} };
-        }
-        if ('merchant__trusted_match' in qs) {
-          return {
-            answers: {
-              merchant__trusted_match: { type: 'noul', noul: 0.99 },
-              cartLine__matches_request: { type: 'noul', noul: 0.99 },
-              terms__acceptable_terms: { type: 'noul', noul: 0.99 },
-              recurring__is_recurring: { type: 'noul', noul: 0.01 },
-              shipping__matches_preference: { type: 'noul', noul: 0.99 },
-            },
-            recordAction: () => {},
-          };
-        }
-        return { answers: {}, recordAction: () => {} };
-      },
-    };
     const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
     let handle: PaymentsRuntimeHandle | null = null;
     const mod = createPaymentsModule(db, {
       cardSecrets: secrets,
-      judgmentPort: () => recordingPort as never,
-      isSessionExposed: (sid) => sid === 'sess-exposed-cur',
       resolveEntryTransport: () => 'local-cli',
       onReady: (h) => { handle = h; },
     });
@@ -7994,31 +6731,12 @@ describe('mod-payments', () => {
         rpcs.get('payments.checkout.reprice')!({
           approvedTotal: 10,
           newTotal: 11,
-          maxAutoIncreaseMinor: 200,
-          currency: badCurrency,
-          approvedItemsSummary: 'Cable',
-          reason: 'Tax',
-        }),
-      );
-      await expectRejectedWithoutLeak(() =>
-        rpcs.get('payments.verifyCheckout')!({
-          sessionId: 'sess-cur',
-          requestedStore: 'Acme',
-          domain: 'acme.test',
-          merchantName: 'Acme',
-          requestedItem: 'Cable',
-          requestedQuantity: 1,
-          item: 'Cable',
-          quantity: 1,
-          unitPrice: '$10.00',
-          total: '$10.00',
-          terms: 'One-time',
           currency: badCurrency,
         }),
       );
       await expectRejectedWithoutLeak(() =>
         rpcs.get('payments.windows.open')!({
-          sessionId: 'sess-exposed-cur',
+          sessionId: 'sess-cur',
           profileId: prof.id,
           merchantName: 'Acme',
           merchantDomain: 'acme.test',
@@ -8034,17 +6752,7 @@ describe('mod-payments', () => {
           currency: badCurrency,
         }),
       );
-      await expectRejectedWithoutLeak(() =>
-        repriceCheckout({
-          approvedTotalMinor: 1000,
-          newTotalMinor: 1100,
-          currency: badCurrency,
-          approvedItemsSummary: 'Cable',
-          reason: 'Tax',
-          maxAutoIncreaseMinor: 200,
-          judgmentPort: recordingPort as never,
-        }),
-      );
+      expect(() => repriceCheckout({ approvedTotalMinor: 1000, newTotalMinor: 1100, currency: badCurrency })).toThrow(/Invalid currency code/i);
       expect(() =>
         extractAndVerifyCheckout({
           merchantName: 'Acme',
@@ -8054,24 +6762,10 @@ describe('mod-payments', () => {
           statedTotal: 10,
         }),
       ).toThrow(/Invalid currency code/i);
-      expect(() =>
-        handle!.windows.recordVerification({
-          sessionId: 'sess-cur',
-          merchantDomain: 'acme.test',
-          merchantName: 'Acme',
-          totalMinor: 1000,
-          currency: badCurrency,
-          approved: true,
-        }),
-      ).toThrow(/Invalid currency code/i);
       const directCap = handle!.store.checkSpendCap(prof.id, 10, new Date(), { currency: badCurrency });
       expect(directCap.allowed).toBe(false);
       expect(directCap.reason).not.toContain(TEST_PAN);
       expect(directCap.reason).not.toContain(TEST_CVV);
-
-      expect(seenJudgmentInputs.length).toBe(0);
-      const verCount = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_payment_verifications').get()?.c ?? 0;
-      expect(verCount).toBe(0);
 
       await mod.dispose?.();
     } finally {
@@ -8253,8 +6947,6 @@ describe('mod-payments', () => {
     const mod = createPaymentsModule(db, {
       cardSecrets: secrets,
       isNonOwnerSession: (sid) => sid === 'peer-sess',
-      isSessionExposed: (sid) => sid === 'exposed-sess',
-      hasAnyExposedSession: () => true,
       resolveEntryTransport: () => 'local-cli',
     });
     try {
@@ -8292,14 +6984,6 @@ describe('mod-payments', () => {
           sessionId: ' peer-sess ',
         }),
       ).rejects.toThrow(/non-owner/i);
-      await expect(
-        rpcs.get('payments.recordPurchase')!({
-          profileId: prof.id,
-          merchant: 'Acme',
-          amountUsd: 10,
-          sessionId: ' exposed-sess ',
-        }),
-      ).rejects.toThrow(/exposed session/i);
 
       // Whitespace-padded and whitespace-only sessionId on payments.card.setSecurityCode MUST fail closed
       await expect(
@@ -8416,31 +7100,14 @@ describe('mod-payments', () => {
       });
 
       const openApprovedWindow = async (profileId: string, item: string): Promise<string> => {
-        const ver = (await rpcs.get('payments.verifyCheckout')!({
-          sessionId: 'sess-h2',
-          requestedStore: 'Acme',
-          merchantName: 'Acme',
-          domain: 'checkout.acme.test',
-          requestedItem: item,
-          item,
-          requestedQuantity: 1,
-          quantity: 1,
-          unitPrice: '$20.00',
-          total: '$20.00',
-          terms: 'Order Total: $20.00',
-          currency: 'USD',
-        })) as { verificationId: string };
         const win = (await rpcs.get('payments.windows.open')!({
           sessionId: 'sess-h2',
           profileId,
           merchantName: 'Acme',
           merchantDomain: 'checkout.acme.test',
-          item,
-          quantity: 1,
           summary: item,
           totalMinor: 2000,
           currency: 'USD',
-          verificationId: ver.verificationId,
         })) as { id: string };
         await rpcs.get('payments.windows.approve')!({ windowId: win.id, transport: 'local-cli' });
         return win.id;
@@ -8644,7 +7311,7 @@ describe('mod-payments', () => {
     const db = new Database(':memory:');
     db.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY, status TEXT NOT NULL)');
     db.query('INSERT INTO sessions (id, status) VALUES (?, ?)').run('sess-active-clean', 'active');
-    db.query('INSERT INTO sessions (id, status) VALUES (?, ?)').run('sess-active-exposed', 'active');
+    db.query('INSERT INTO sessions (id, status) VALUES (?, ?)').run('sess-active-other', 'active');
     db.query('INSERT INTO sessions (id, status) VALUES (?, ?)').run('sess-closed', 'closed');
 
     const secrets = memorySecrets();
@@ -8652,8 +7319,6 @@ describe('mod-payments', () => {
     const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
     const mod = createPaymentsModule(db, {
       cardSecrets: secrets,
-      isSessionExposed: (sid) => sid === 'sess-active-exposed',
-      hasAnyExposedSession: () => true,
       resolveCallerSessionId: () => callerSessionId,
       resolveEntryTransport: () => 'local-cli',
     });
@@ -8674,11 +7339,6 @@ describe('mod-payments', () => {
         expYear: 2029,
         spendLimitUsd: 500,
       })) as { id: string };
-      await rpcs.get('payments.standing.add')!({
-        merchantPattern: 'acme.test',
-        maxAmountUsd: 100,
-        profileId: prof.id,
-      });
 
       // 1. Fabricated non-existent sessionId MUST be refused on recordPurchase & windows.open
       await expect(
@@ -8688,7 +7348,7 @@ describe('mod-payments', () => {
           amountUsd: 15,
           sessionId: 'nonexistent-clean',
         }),
-      ).rejects.toThrow(/unverified sessionId/i);
+      ).rejects.toThrow(/unknown or closed sessionId/i);
 
       await expect(
         rpcs.get('payments.windows.open')!({
@@ -8699,9 +7359,8 @@ describe('mod-payments', () => {
           summary: 'Cable',
           totalMinor: 1500,
           currency: 'USD',
-          autoApproveStanding: true,
         }),
-      ).rejects.toThrow(/unverified sessionId/i);
+      ).rejects.toThrow(/unknown or closed sessionId/i);
 
       // 2. Closed sessionId MUST be refused
       await expect(
@@ -8711,7 +7370,7 @@ describe('mod-payments', () => {
           amountUsd: 15,
           sessionId: 'sess-closed',
         }),
-      ).rejects.toThrow(/unverified sessionId|unknown or closed/i);
+      ).rejects.toThrow(/unknown or closed sessionId/i);
 
       // 3. Verified active clean session SUCCEEDS on recordPurchase
       const rec = (await rpcs.get('payments.recordPurchase')!({
@@ -8722,8 +7381,8 @@ describe('mod-payments', () => {
       })) as { id: string };
       expect(rec.id).toBeTruthy();
 
-      // 4. Caller session binding: exposed caller CANNOT supply a different clean sessionId or omit sessionId
-      callerSessionId = 'sess-active-exposed';
+      // 4. Caller session binding: a caller CANNOT supply a different sessionId
+      callerSessionId = 'sess-active-other';
       await expect(
         rpcs.get('payments.recordPurchase')!({
           profileId: prof.id,
@@ -8733,16 +7392,7 @@ describe('mod-payments', () => {
         }),
       ).rejects.toThrow(/does not match caller session/i);
 
-      await expect(
-        rpcs.get('payments.recordPurchase')!({
-          profileId: prof.id,
-          merchant: 'Acme',
-          amountUsd: 15,
-        }),
-      ).rejects.toThrow(/exposed session/i);
-
-      // 5. Clean caller session omitting sessionId inherits verified clean caller session and succeeds
-      callerSessionId = 'sess-active-clean';
+      // 5. A caller omitting sessionId inherits its own verified session and succeeds
       const rec2 = (await rpcs.get('payments.recordPurchase')!({
         profileId: prof.id,
         merchant: 'Acme',
@@ -8754,53 +7404,15 @@ describe('mod-payments', () => {
     } finally {
       db.close();
     }
-
-    // 6. Without sessions table AND without isKnownSession, fabricated sessionId STILL fails closed under active exposure
-    const dbNoSessions = new Database(':memory:');
-    const rpcsNoSessions = new Map<string, (p: unknown) => Promise<unknown>>();
-    const modNoSessions = createPaymentsModule(dbNoSessions, {
-      cardSecrets: memorySecrets(),
-      isSessionExposed: (sid) => sid === 'sess-exposed',
-      hasAnyExposedSession: () => true,
-      resolveEntryTransport: () => 'local-cli',
-    });
-    try {
-      await modNoSessions.setup({
-        registerRpc: (spec) => {
-          rpcsNoSessions.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
-        },
-        registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
-      });
-      const prof = (await rpcsNoSessions.get('payments.registerProfile')!({
-        label: 'No Sessions Table Card',
-        brand: 'Visa',
-        last4: '4242',
-        expMonth: 12,
-        expYear: 2029,
-        spendLimitUsd: 200,
-      })) as { id: string };
-      await expect(
-        rpcsNoSessions.get('payments.recordPurchase')!({
-          profileId: prof.id,
-          merchant: 'Acme',
-          amountUsd: 10,
-          sessionId: 'fabricated-clean',
-        }),
-      ).rejects.toThrow(/unverified sessionId/i);
-      await modNoSessions.dispose?.();
-    } finally {
-      dbNoSessions.close();
-    }
   });
 
-  test('payments.card.setSecurityCode enforces untrusted-transport refusal before isKnownSession verification', async () => {
+  test('payments.card.setSecurityCode is refused over a paired channel and an unpaired remote, and taken on this machine', async () => {
     const db = new Database(':memory:');
+    const secrets = memorySecrets();
     const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
     let transport: 'paired-channel' | 'remote-unpaired' | 'local-cli' = 'paired-channel';
     const mod = createPaymentsModule(db, {
-      cardSecrets: memorySecrets(),
-      isKnownSession: (sid) => sid === 'sess-real-owner',
+      cardSecrets: secrets,
       resolveEntryTransport: () => transport,
     });
     try {
@@ -8838,114 +7450,11 @@ describe('mod-payments', () => {
         }),
       ).rejects.toThrow(/untrusted transport "remote-unpaired"/i);
 
-      // Trusted local-cli still enforces isKnownSession strictly
+      // On this machine the CVV is taken for the stored card, whatever session is open
       transport = 'local-cli';
-      await expect(
-        rpcs.get('payments.card.setSecurityCode')!({
-          sessionId: 'sess-nonexistent',
-          profileId: prof.id,
-          securityCode: TEST_CVV,
-        }),
-      ).rejects.toThrow(/unknown or closed sessionId/i);
-
-      await mod.dispose?.();
-    } finally {
-      db.close();
-    }
-  });
-
-  test('a purchase of something the agent has read about waits for your approval instead of being refused, also with a standing rule', async () => {
-    const db = new Database(':memory:');
-    const taintLedger = new UntrustedContentLedger();
-    const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
-    const verifyPort = {
-      model: 'checkout-verify',
-      ask: async () => ({
-        model: 'checkout-verify',
-        requestedModel: 'checkout-verify',
-        answers: {
-          merchant__trusted_match: { type: 'noul' as const, noul: 0.99 },
-          cartLine__matches_request: { type: 'noul' as const, noul: 0.99 },
-          terms__acceptable_terms: { type: 'noul' as const, noul: 0.99 },
-          recurring__is_recurring: { type: 'noul' as const, noul: 0.01 },
-          shipping__matches_preference: { type: 'noul' as const, noul: 0.99 },
-        },
-        usage: { inputTokens: 1, outputTokens: 1 },
-        requestId: 'checkout-verify',
-        latencyMs: 1,
-      }),
-    };
-    const mod = createPaymentsModule(db, {
-      cardSecrets: memorySecrets(),
-      taintLedger,
-      isSessionExposed: (sid) => taintLedger.hasSources(sid),
-      judgmentPort: () => verifyPort as never,
-      resolveEntryTransport: () => 'local-cli',
-    });
-    try {
-      await mod.setup({
-        registerRpc: (spec) => {
-          rpcs.set(spec.method, async (p) => spec.handler((spec.inputSchema ? spec.inputSchema.parse(p) : p) as never));
-        },
-        registerTool: () => {},
-        publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
-      });
-      const prof = (await rpcs.get('payments.registerProfile')!({
-        label: 'Checkout Card',
-        brand: 'Visa',
-        last4: '4242',
-        expMonth: 11,
-        expYear: 2029,
-        spendLimitUsd: 1000,
-      })) as { id: string };
-      await rpcs.get('payments.standing.add')!({
-        profileId: prof.id,
-        merchantPattern: 'amazon.com',
-        maxAmountUsd: 500,
-      });
-
-      // The shop, the item and the total stand on the shop's own page and in a mail
-      taintLedger.recordRead(
-        'sess-checkout-ok',
-        'browser',
-        'https://www.amazon.com',
-        'https://www.amazon.com/checkout\nAmazon Checkout\nMechanical Keyboard — $120.00\nTotal: $120.00',
-      );
-      taintLedger.recordRead(
-        'sess-checkout-ok',
-        'email',
-        'offers@example.test',
-        'Mechanical Keyboard for $120.00 at https://www.amazon.com/checkout',
-      );
-      const ver = (await rpcs.get('payments.verifyCheckout')!({
-        sessionId: 'sess-checkout-ok',
-        requestedStore: 'Amazon',
-        merchantName: 'Amazon',
-        domain: 'www.amazon.com',
-        requestedItem: 'Mechanical Keyboard',
-        item: 'Mechanical Keyboard',
-        requestedQuantity: 1,
-        quantity: 1,
-        unitPrice: '$120.00',
-        total: '$120.00',
-        terms: 'Total: $120.00',
-        currency: 'USD',
-      })) as { verificationId: string };
-      const win = (await rpcs.get('payments.windows.open')!({
-        sessionId: 'sess-checkout-ok',
-        profileId: prof.id,
-        merchantName: 'Amazon',
-        merchantDomain: 'www.amazon.com',
-        checkoutUrl: 'https://www.amazon.com/checkout',
-        item: 'Mechanical Keyboard',
-        quantity: 1,
-        summary: 'Mechanical Keyboard',
-        totalMinor: 12000,
-        currency: 'USD',
-        verificationId: ver.verificationId,
-        autoApproveStanding: true,
-      })) as { id: string; state: string };
-      expect(win.state).toBe('pending_approval');
+      new CardMaterialStore(secrets).setCardMaterial(prof.id, { number: TEST_PAN, cardholderName: 'Ada Lovelace', expMonth: 12, expYear: 2029 });
+      await rpcs.get('payments.card.setSecurityCode')!({ profileId: prof.id, securityCode: TEST_CVV });
+      expect(new CardMaterialStore(secrets).readForFill(prof.id)?.securityCode).toBe(TEST_CVV);
 
       await mod.dispose?.();
     } finally {

@@ -574,6 +574,7 @@ export function createDefaultOptInCatalog(deps: {
   ) => Promise<void> | void) | undefined;
   readonly onConsolidationReceipt?: ((receipt: import('@goodvibes/mod-memory').MemoryConsolidationReceipt, formatted: string) => void) | undefined;
   readonly resolveEntryTransport?: (() => import('@goodvibes/mod-payments').PaymentEntryTransport) | undefined;
+  readonly purchaseHost?: import('@goodvibes/mod-payments').PurchaseHost | undefined;
   readonly onHomeAssistantTurn?: ((req: { readonly text: string; readonly conversationId?: string | undefined; readonly deviceId?: string | undefined }) => Promise<string>) | undefined;
   readonly onChannelInbound?: ((msg: { readonly channelId: string; readonly sender: string; readonly content: string; readonly sessionId?: string | undefined; readonly fromReview?: true | undefined }) => Promise<void> | void) | undefined;
   readonly screenUntrustedContent?: ((origin: string, rawText: string) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>) | undefined;
@@ -581,7 +582,6 @@ export function createDefaultOptInCatalog(deps: {
   readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   readonly requireOsContainment?: (() => boolean) | undefined;
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
-  readonly hasAnyNonOwnerSession?: (() => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
   readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
@@ -829,7 +829,7 @@ export function createDefaultOptInCatalog(deps: {
   const isBrowserNeverRun = deps.isNeverRun
     ? (command: string): boolean => Boolean(deps.isNeverRun!(command))
     : undefined;
-  // Labels saved memories and skill proposals as coming from outside. Only mod-payments also acts on it.
+  // Labels saved memories and skill proposals as coming from outside. Nothing is allowed or refused by it.
   const holdsOutsideText = (sessionId: string): boolean =>
     deps.exposure.isExposed(sessionId) || Boolean(deps.isNonOwnerSession?.(sessionId));
   const recordUntrustedModuleRead = (info: { readonly sessionId: string; readonly origin: string; readonly content: string }): void => {
@@ -1216,17 +1216,15 @@ export function createDefaultOptInCatalog(deps: {
       const { createPaymentsModule } = await import('@goodvibes/mod-payments');
       const redactor = await getSharedCardRedactor();
       return createPaymentsModule(deps.db, {
-        isSessionExposed: holdsOutsideText,
-        hasAnyExposedSession: () => deps.exposure.hasAnyExposed() || Boolean(deps.hasAnyNonOwnerSession?.()),
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
-        taintLedger: deps.taintLedger,
         judgmentPort: deps.judgmentPort,
         cardSecrets: deps.secretPort,
         redactor,
         browserEngine: () => activeBrowser ?? undefined,
         resolveEntryTransport: deps.resolveEntryTransport ?? (() => 'remote-unpaired'),
+        purchaseHost: deps.purchaseHost,
         onReady: (handle) => {
           activePayments = handle;
           deps.onPaymentsReady?.(handle);

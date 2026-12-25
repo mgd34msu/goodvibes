@@ -3,6 +3,7 @@ import { compactWireIds } from '@goodvibes/client-runtime';
 import {
   EventDomainSchema,
   getEventDomain,
+  MAX_RPC_CALL_BYTES,
   unrefTimer,
   type EventDomain,
   type EventEnvelope,
@@ -49,12 +50,14 @@ import {
   type WsData,
 } from '../auth-principals.ts';
 import type { DaemonContext } from '../daemon-context.ts';
+import { eventWithoutLargeFiles } from '../large-files.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
+import { rpcParts, type RpcBody } from './rpc-parts.ts';
 import {
   BodyTooLargeError,
   markWsDataRemoteNonLoopback,
   MAX_RPC_BODY_BYTES,
-  readBoundedRequestText,
+  readBoundedRequestBytes,
   type HttpRequestHelpers,
   type HttpRouterState,
 } from './shared.ts';
@@ -81,6 +84,7 @@ export interface RpcSseWsHandlers {
     httpCtx: HttpRequestContext,
     helpers: HttpRequestHelpers,
   ) => Response | Promise<Response>;
+  readonly handleRpcParts: (req: Request, helpers: HttpRequestHelpers) => Promise<Response>;
   readonly createBunWebsocketHandler: () => NonNullable<Parameters<typeof Bun.serve<WsData>>[0]['websocket']>;
 }
 
@@ -563,6 +567,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       const compactWire = compactWireParam === '1' || compactWireParam === 'true';
       const encodeSsePayload = (payload: unknown): string =>
         JSON.stringify(compactWire ? compactWireIds(payload) : payload);
+      const filesLater = url.searchParams.get('files') === 'later';
 
       const requestedSessionFilter = url.searchParams.get('sessionId')?.trim() || undefined;
       if (principal.sessionId && requestedSessionFilter && requestedSessionFilter !== principal.sessionId) {
@@ -702,7 +707,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             );
             if (!sanitizedEnv) return false;
             const idLine = sanitizedEnv.seq > 0 ? `id: ${sanitizedEnv.seq}\n` : '';
-            enqueueText(`event: event\n${idLine}data: ${encodeSsePayload(sanitizedEnv)}\n\n`);
+            enqueueText(`event: event\n${idLine}data: ${encodeSsePayload(filesLater ? eventWithoutLargeFiles(sanitizedEnv) : sanitizedEnv)}\n\n`);
             return !closed;
           };
 
@@ -1065,9 +1070,11 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       }
       const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
       if (badRelayCode) return withCors(badRelayCode);
-      let rawText: string;
+      // What came through the relay is whole already: it was put together before the checks there
+      const isWhole = requestRelayedStorage.getStore() === true;
+      let sent: Uint8Array;
       try {
-        rawText = await readBoundedRequestText(req, MAX_RPC_BODY_BYTES);
+        sent = await readBoundedRequestBytes(req, isWhole ? MAX_RPC_CALL_BYTES : MAX_RPC_BODY_BYTES);
       } catch (err) {
         if (err instanceof BodyTooLargeError) {
           return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413, headers: { connection: 'close' } }));
@@ -1090,12 +1097,11 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       let liveAuth = postBodyAuth;
       const postBodyBadRelay = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
       if (postBodyBadRelay) return withCors(postBodyBadRelay);
-      if (Buffer.byteLength(rawText, 'utf8') > MAX_RPC_BODY_BYTES) {
-        return withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413, headers: { connection: 'close' } }));
-      }
+      const call: RpcBody = isWhole ? { ok: true, body: sent } : rpcParts.read(sent);
+      if (!call.ok) return withCors(call.refusal);
       let parsed: unknown;
       try {
-        parsed = JSON.parse(rawText);
+        parsed = JSON.parse(new TextDecoder().decode(call.body));
       } catch {
         return withCors(Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 }));
       }
@@ -1219,12 +1225,41 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     })();
   };
 
+  /**
+   * Takes in one part of a call, gives out one part of an answer, or lets go of all of them. What a call may do is
+   * looked at once it is whole, and an answer has an id that only its caller was told.
+   */
+  const handleRpcParts: RpcSseWsHandlers['handleRpcParts'] = async (req, helpers) => {
+    const { withCors, isAllowedForRequest } = helpers;
+    const authRes = await auth.resolveRequestAuthAsync(req);
+    if (!authRes) return withCors(new Response('Unauthorized', { status: 401 }));
+    if (!isAllowedForRequest(authRes.viaCookie)) {
+      return withCors(Response.json({ ok: false, code: 'FORBIDDEN_ORIGIN', message: 'Disallowed Origin' }, { status: 403 }));
+    }
+    const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers, { recordLastSeen: false });
+    if (badRelayCode) return withCors(badRelayCode);
+    const { searchParams } = new URL(req.url);
+    const id = searchParams.get('id') ?? '';
+    const part = Number(searchParams.get('part') ?? NaN);
+    if (req.method === 'GET') return withCors(rpcParts.get(id, part));
+    if (req.method === 'DELETE') return withCors(rpcParts.forget(id));
+    if (req.method !== 'POST') return withCors(new Response('Method Not Allowed', { status: 405, headers: { allow: 'GET, POST, DELETE, OPTIONS' } }));
+    try {
+      return withCors(rpcParts.add(id, part, Number(searchParams.get('of') ?? NaN), await readBoundedRequestBytes(req, MAX_RPC_BODY_BYTES)));
+    } catch (err) {
+      return withCors(err instanceof BodyTooLargeError
+        ? Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413, headers: { connection: 'close' } })
+        : Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read request body' }, { status: 400 }));
+    }
+  };
+
   return {
     universalHttpMcp,
     handleWsUpgrade,
     handleSseEvents,
     handleMcpRequest,
     handleRpcPost,
+    handleRpcParts,
     createBunWebsocketHandler: () => createBunWebsocketHandler(daemon, sessionScopeLookup),
   };
 }

@@ -95,6 +95,7 @@ import { withAttachedFiles } from './attachment-files.ts';
 import { packTranscript, storeRestored, storeSummary, undoSummary } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-v2.ts';
+import { withoutLargeFiles } from './large-files.ts';
 import { storedConversation, withFileTexts } from './model-conversation.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './opt-in-catalog.ts';
@@ -854,6 +855,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       maxChars: z.number().int().positive().optional(),
       /** With `maxChars`: only messages before this one, without queue and checkpoints. */
       before: z.string().min(1).optional(),
+      /** Without the contents of large files, which `session.file` has. */
+      filesLater: z.boolean().optional(),
     }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
@@ -868,6 +871,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       return sanitizeSessionDetailForPrincipal(
         {
           ...detail,
+          ...(p.filesLater ? { messages: detail.messages.map(withoutLargeFiles), queued: detail.queued.map(withoutLargeFiles) } : {}),
           ...(suggestion ? { suggestion } : {}),
           ...(activity ? { activity } : {}),
           // Part of the settings, which these callers do not see.
@@ -879,6 +883,24 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         caller,
         buildExportRedactionContext(),
       );
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.file',
+    riskClass: 'read',
+    description: 'Fetch the contents of a file in a message that came without them',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      messageId: z.string().min(1),
+      fileId: z.string().min(1),
+    }),
+    handler: (p) => {
+      assertSessionScope(p.sessionId);
+      const message = sink.getMessage(p.messageId);
+      const file = message?.sessionId === p.sessionId ? message.attachments?.find((a) => a.id === p.fileId) : undefined;
+      if (file?.dataBase64 === undefined) throw new Error(`This message has no such file: ${p.fileId}`);
+      return cleanRpcOutputForPrincipal({ dataBase64: file.dataBase64 }, requestPrincipalStorage.getStore(), buildExportRedactionContext());
     },
   });
 

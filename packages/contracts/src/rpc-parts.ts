@@ -1,0 +1,47 @@
+/**
+ * A call that does not fit into one HTTP request goes to the service in parts, each a request of its own, so that a
+ * broken line costs the part that was on its way and not all of them. `POST /api/rpc` then names the parts where the
+ * call would stand, and the service puts them together. Over a relay a large answer comes back the same way: the
+ * service names its parts, and the client gets them one by one. Over a WebSocket everything goes in one piece.
+ */
+export const RPC_PARTS_PATH = '/api/rpc-parts';
+
+/** With a call over a relay: how many bytes the parts of a large answer may have. */
+export const RPC_ANSWER_PART_HEADER = 'x-goodvibes-answer-part';
+
+/** What one HTTP request may hold. */
+export const MAX_RPC_BODY_BYTES = 2 * 1024 * 1024;
+
+/** What one call may hold, whichever way it comes. */
+export const MAX_RPC_CALL_BYTES = 32 * 1024 * 1024;
+
+export const MAX_RPC_PARTS = 4096;
+
+/** How long a call that may be repeated waits for its connection to come back, and so how long its parts are kept. */
+export const RPC_RESEND_WITHIN_MS = 10 * 60_000;
+
+/**
+ * A file with more than this in base64 is left out of the messages that go over a relay or an event stream. Loaded by
+ * itself, it does not hold up what comes after it.
+ */
+export const LARGE_FILE_CHARS = 256 * 1024;
+
+export interface RpcParts {
+  readonly id: string;
+  readonly count: number;
+}
+
+export const isRpcPartsId = (id: string): boolean => /^[A-Za-z0-9_-]{20,64}$/.test(id);
+
+/** The parts that a request or an answer names in the place of its contents, or null when it holds them itself. */
+export function rpcPartsNamedIn(body: string): RpcParts | null {
+  if (body.length > 200 || !body.startsWith('{"parts":')) return null;
+  try {
+    const { parts } = JSON.parse(body) as { readonly parts?: Partial<RpcParts> | null };
+    if (typeof parts?.id !== 'string' || !isRpcPartsId(parts.id)) return null;
+    const count = Number(parts.count);
+    return Number.isSafeInteger(count) && count > 0 && count <= MAX_RPC_PARTS ? { id: parts.id, count } : null;
+  } catch {
+    return null;
+  }
+}

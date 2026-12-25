@@ -165,6 +165,8 @@ export const AttachmentRecordSchema = z.object({
   path: z.string().max(4096).optional(),
   /** A file with the text of an Office document. */
   textPath: z.string().max(4096).optional(),
+  /** `dataBase64` was too large to come along, see `LARGE_FILE_CHARS`. `session.file` has it. */
+  dataLeftOut: z.boolean().optional(),
 });
 export type AttachmentRecord= z.infer<typeof AttachmentRecordSchema>;
 

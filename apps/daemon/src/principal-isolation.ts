@@ -84,6 +84,7 @@ export const RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS = new Set<EventDomain>(['pty
 export const GUEST_VIEW_RPC_METHODS = new Set<string>([
   'shell.snapshot',
   'session.detail',
+  'session.file',
   'rooms.get',
   'rooms.list',
   'daemon.health',

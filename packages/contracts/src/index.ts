@@ -44,6 +44,7 @@ export * from './usage.ts';
 export * from './core-records.ts';
 export * from './tool-output.ts';
 export * from './paged-list.ts';
+export * from './rpc-parts.ts';
 export * from './message-parts.ts';
 export * from './own-turn.ts';
 export * from './search-text.ts';

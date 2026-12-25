@@ -137,7 +137,7 @@ function cloneRecord<V>(record: Readonly<Record<string, V>> | undefined): Record
   return next;
 }
 
-function setOwnRecordEntry<V>(
+export function setOwnRecordEntry<V>(
   record: Readonly<Record<string, V>> | undefined,
   key: string,
   value: V,

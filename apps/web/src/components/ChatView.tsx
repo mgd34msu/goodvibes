@@ -151,6 +151,10 @@ const ScreenshotAnnotatorModal = lazy(() =>
   import('./ScreenshotAnnotatorModal.tsx').then((m) => ({ default: m.ScreenshotAnnotatorModal })),
 );
 
+/** A message that is sent again needs all of its files. Over a relay the large ones come after it. */
+const withItsFiles = async (client: GoodVibesClient, message: MessageRecord): Promise<MessageRecord> =>
+  message.attachments?.some((file) => file.dataLeftOut) ? client.wholeMessage(message) : message;
+
 export async function retryFailedTurn(params: {
   readonly client: {
     readonly call: <TResult = unknown>(method: string, params?: Record<string, unknown>) => Promise<TResult>;
@@ -1159,6 +1163,8 @@ export function ChatView(props: {
       const editedId = list[msgIndex]?.id;
       const known = await history.messagesWith((loaded) => loaded[0]?.id !== editedId);
       if (!known) return;
+      const edited = known.find((m) => m.id === editedId);
+      const attachments = edited && (await withItsFiles(reqClient, edited)).attachments;
       const prevMsg = known[known.findIndex((m) => m.id === editedId) - 1];
       const rootParentId = activeSession?.parentSessionId ?? reqSessionId;
       let targetBranch: SessionRecord;
@@ -1189,7 +1195,6 @@ export function ChatView(props: {
       }
       setEditingMsgId(null);
       onSelectSession(targetBranch.id, { freshlyCreated: true });
-      const attachments = known.find((m) => m.id === editedId)?.attachments;
       await callWithStepUp('turn.send', {
         sessionId: targetBranch.id,
         content: newText.trim(),
@@ -1248,10 +1253,12 @@ export function ChatView(props: {
       // Without the message before the one to send again, the whole session would be cleared.
       const known = await history.messagesWith((loaded) => loaded.findLastIndex((m) => m.role === 'user') > 0);
       if (!known) return;
+      const prompt = known.findLast((m) => m.role === 'user');
+      const whole = prompt && await withItsFiles(reqClient, prompt);
       const retried = await retryFailedTurn({
         client: { call: callWithStepUp, loadSessionDetail: reqClient.loadSessionDetail.bind(reqClient) },
         sessionId: reqSessionId,
-        messages: known,
+        messages: known.map((m) => (whole && m === prompt ? whole : m)),
         shouldContinue: isStillActiveSession,
         shouldContinueAfterRewind: isSameHost,
       });

@@ -29,6 +29,8 @@ export const RELAY_PIPE_ID_BYTES = 16;
 export const MAX_RELAY_HANDSHAKE_FRAME_BYTES = 128;
 export const DEFAULT_MAX_RELAY_MESSAGE_BYTES = 4 * 1024 * 1024;
 export const MAX_RELAY_CONTROL_FRAME_BYTES = 64 * 1024;
+/** What a relay passes on in each direction of one connection. It closes the connection when more comes. */
+export const RELAY_PIPE_BYTES_PER_SECOND = 16 * 1024 * 1024;
 export const RELAY_PAIRING_PREFIX = 'gvrelay1.';
 
 export const RELAY_VIA_HEADER = 'x-goodvibes-via-relay';

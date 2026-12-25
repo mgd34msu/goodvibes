@@ -28,6 +28,10 @@
       "types": "./src/programs.ts",
       "default": "./src/programs.ts"
     },
+    "./rpc-parts": {
+      "types": "./src/rpc-parts.ts",
+      "default": "./src/rpc-parts.ts"
+    },
     "./search-text": {
       "types": "./src/search-text.ts",
       "default": "./src/search-text.ts"

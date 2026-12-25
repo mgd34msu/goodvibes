@@ -607,6 +607,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'session.delete': 'ui',
   'session.detail': 'ui',
   'session.export': 'ui',
+  'session.file': 'ui',
   'session.fork': 'ui',
   'session.handoff': 'ui',
   'session.handoff.chunk': 'ui',

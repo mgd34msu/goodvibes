@@ -1,11 +1,13 @@
 import type {
   DaemonProtocolInfo,
   EventEnvelope,
+  MessageRecord,
   ProtocolCompatibilityResult,
   SessionDetailSnapshot,
   WsClientFrame,
   WsServerFrame,
 } from '@goodvibes/contracts';
+import { RPC_RESEND_WITHIN_MS } from '@goodvibes/contracts/rpc-parts';
 import { isLoopbackRelayHost } from '@goodvibes/relay-protocol';
 import {
   checkProtocolCompatibility,
@@ -37,6 +39,7 @@ import {
   scheduleMultiRouteReconnect,
   scheduleReconnectAfterFailure,
 } from './client-transport.ts';
+import { LateFiles } from './late-files.ts';
 import {
   DefaultRelayTunnelDialer,
   type ClientRelayOptions,
@@ -62,6 +65,7 @@ import {
   serializeStepUpAssertion,
   type GoodVibesRpcCallOptions,
 } from './rpc-error.ts';
+import { canGoOn, postRpc, sendingTimeMs, type SendRequest } from './rpc-post.ts';
 import {
   applyEnvelope,
   applyOlderMessages,
@@ -69,6 +73,7 @@ import {
   applyShellSnapshot,
   createInitialClientState,
   getOwn,
+  setOwnRecordEntry,
   type ClientRuntimeState,
 } from './state-reducer.ts';
 import {
@@ -99,15 +104,9 @@ const MAX_BUFFERED_PTYS = 64;
 const RECENTLY_HEARD_MS = 5_000;
 /** How long a connection may take to answer before another one is tried beside it. */
 const CONNECTION_ANSWER_MS = 10_000;
-/** How long a call that may be repeated waits for the connection to come back. */
-const RESEND_WITHIN_MS = 10 * 60_000;
 /** How long a session may take to come in. A line that died is noticed long before. */
 const SESSION_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_PART_CHARS = 150_000;
-/** What a slow line carries in a millisecond. */
-const SLOW_LINE_CHARS_PER_MS = 10;
-/** How long a request may take to leave, a picture for example, before the time for its answer starts. */
-const sendingTimeMs = (chars: number): number => Math.floor(chars / SLOW_LINE_CHARS_PER_MS);
 
 /**
  * Single shared WebSocket (+ SSE fallback) cursor-resumable projection client used by
@@ -130,6 +129,15 @@ export class GoodVibesClient {
   private readonly ptyBuffers = new Map<string, { chunks: string[]; chars: number }>();
   private readonly sessionResyncInFlight = new Set<string>();
   private readonly olderLoads = new Map<string, Promise<boolean>>();
+  private readonly openedSessions = new Set<string>();
+  private readonly lateFiles = new LateFiles(
+    async ({ id, sessionId }, file, signal) => {
+      const params = { sessionId, messageId: id, fileId: file.id };
+      const { dataBase64 } = await this.callUntilAnswered<{ readonly dataBase64: string }>('session.file', params, { timeoutMs: SESSION_TIMEOUT_MS, signal });
+      return dataBase64;
+    },
+    (sessionId) => this.setState(this.withFiles(this.transport.state, sessionId)),
+  );
   /** Goes up when sessions asked for before must not be shown any more: after a logout, a disconnect, a change of computer. */
   private sourceEpoch = 0;
   private stateFlushScheduled = false;
@@ -832,11 +840,14 @@ export class GoodVibesClient {
         const prevMessages = ev.type === 'session.deleted' || ev.type === 'session.rewound'
           ? getOwn(t.state.messagesBySession, ev.sessionId)
           : undefined;
-        const nextState = applyEnvelope(
+        const eventState = applyEnvelope(
           t.state,
           frame.envelope,
           trackPtyInState ? { trackPtyOutputInState: true } : undefined,
         );
+        const nextState = ev.type === 'message.upserted'
+          ? this.withFiles(eventState, ev.message.sessionId)
+          : ev.type === 'turn.tool_result' ? this.withFiles(eventState, ev.sessionId) : eventState;
         if (nextState !== t.state) {
           this.setState(nextState);
         }
@@ -928,21 +939,26 @@ export class GoodVibesClient {
     const callOptions: GoodVibesRpcCallOptions = typeof idempotencyKeyOrOptions === 'object' && idempotencyKeyOrOptions !== null
       ? { ...idempotencyKeyOrOptions, timeoutMs: idempotencyKeyOrOptions.timeoutMs ?? timeoutMs }
       : { idempotencyKey: idempotencyKeyOrOptions, timeoutMs };
-    return callOptions.idempotencyKey === undefined
-      ? this.callOnce<TResult>(method, params, callOptions)
-      : this.callUntilAnswered<TResult>(method, params, callOptions);
+    if (this.options.showsFiles) this.lateFiles.keep(params);
+    return this.callUntilAnswered<TResult>(method, params, callOptions, callOptions.idempotencyKey !== undefined);
   }
 
-  /** For a call that may be repeated: when its connection breaks before the answer is in, it goes out again on the next one. */
-  private async callUntilAnswered<TResult>(method: string, params: unknown, callOptions: GoodVibesRpcCallOptions): Promise<TResult> {
-    const giveUpAt = Date.now() + RESEND_WITHIN_MS;
+  /** When the connection breaks before the answer is in, a call that may be repeated goes out again on the next one. */
+  private async callUntilAnswered<TResult>(
+    method: string,
+    params: unknown,
+    callOptions: GoodVibesRpcCallOptions,
+    repeatable = true,
+  ): Promise<TResult> {
+    const giveUpAt = Date.now() + RPC_RESEND_WITHIN_MS;
     for (;;) {
       const connection = this.currentConnection();
       try {
-        return await this.callOnce<TResult>(method, params, callOptions);
+        return await this.callOnce<TResult>(method, params, callOptions, repeatable);
       } catch (err) {
         if (
           err instanceof GoodVibesRpcError
+          || !(repeatable || canGoOn(params))
           || callOptions.signal?.aborted
           || this.options.reconnect === false
           || !(await this.hasOtherConnection(connection, giveUpAt, callOptions.signal))
@@ -993,7 +1009,12 @@ export class GoodVibesClient {
     });
   }
 
-  private async callOnce<TResult>(method: string, params: unknown, callOptions: GoodVibesRpcCallOptions): Promise<TResult> {
+  private async callOnce<TResult>(
+    method: string,
+    params: unknown,
+    callOptions: GoodVibesRpcCallOptions,
+    repeatable: boolean,
+  ): Promise<TResult> {
     const t = this.transport;
     if (t.disposed) {
       throw new Error('GoodVibesClient is disposed');
@@ -1016,27 +1037,10 @@ export class GoodVibesClient {
       || (t.activeTransport !== 'sse' && t.activeRoute?.kind === 'relay' && t.ws === null)
     );
     if (t.activeTransport === 'sse' || useRelayTransport) {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-      };
-      const routeToken = this.getTokenForRoute(t.activeRoute);
-      if (routeToken) headers['Authorization'] = `Bearer ${routeToken}`;
-      if (idempotencyKey) headers['X-Idempotency-Key'] = idempotencyKey;
-      if (serializedStepUpAssertion) headers['x-goodvibes-stepup-assertion'] = serializedStepUpAssertion;
-      const serializedBody = JSON.stringify({
-        method,
-        ...(params !== undefined ? { params } : {}),
-        ...(serializedStepUpAssertion !== undefined ? { stepUpAssertion: serializedStepUpAssertion } : {}),
-      });
-      const timeoutSig = effectiveTimeout > 0
-        ? AbortSignal.timeout(effectiveTimeout + sendingTimeMs(serializedBody.length))
-        : undefined;
-      const combinedSignal = callerSignal && timeoutSig
-        ? AbortSignal.any([callerSignal, timeoutSig])
-        : (callerSignal ?? timeoutSig);
-      let res: Response;
-      if (useRelayTransport) {
-        const tunnel = t.relayTunnel;
+      // All of a call goes to where it began, also when it takes several requests
+      const tunnel = t.relayTunnel;
+      const base = this.resolveCurrentHttpBaseUrl();
+      const sendOverRelay: SendRequest = async (path, init) => {
         if (!tunnel || !tunnel.isConnected) {
           throw new Error('GoodVibes relay tunnel is not connected');
         }
@@ -1047,30 +1051,32 @@ export class GoodVibesClient {
         }, wasSilent ? 0 : RECENTLY_HEARD_MS);
         unrefTimer(silenceTimer);
         try {
-          res = await tunnel.fetch('/api/rpc', {
-            method: 'POST',
-            headers,
-            ...(combinedSignal ? { signal: combinedSignal } : {}),
-            body: serializedBody,
-          });
+          return await tunnel.fetch(path, init);
         } finally {
           clearTimeout(silenceTimer);
         }
-      } else {
+      };
+      const sendOverHttp: SendRequest = async (path, init) => {
         const fetchFn = resolveFetchImpl(this.options.fetchImpl);
-        const base = this.resolveCurrentHttpBaseUrl();
         if (!base) {
           throw new Error('GoodVibes HTTP base URL is not configured');
         }
-        res = await fetchFn(`${base}/api/rpc`, {
-          method: 'POST',
-          headers,
+        return fetchFn(`${base}${path}`, {
+          ...init,
           ...(hasBrowserWindow() ? { credentials: 'include' as RequestCredentials } : {}),
-          ...(combinedSignal ? { signal: combinedSignal } : {}),
-          body: serializedBody,
         });
-      }
-      const rawText = await res.text();
+      };
+      const res = await postRpc(useRelayTransport ? sendOverRelay : sendOverHttp, {
+        method,
+        params,
+        token: this.getTokenForRoute(t.activeRoute),
+        idempotencyKey,
+        stepUpAssertion: serializedStepUpAssertion,
+        repeatable,
+        timeoutMs: effectiveTimeout,
+        signal: callerSignal,
+      }, useRelayTransport ? tunnel : null);
+      const rawText = res.text;
       let body: Record<string, unknown> | null = null;
       if (rawText.trim()) {
         try {
@@ -1173,18 +1179,39 @@ export class GoodVibesClient {
     return this.isDaemonHere() ? undefined : this.options.sessionPartChars;
   }
 
+  /** What a session is asked for with. A WebSocket brings large files along, every other connection brings them later. */
+  private filesLater(): { readonly filesLater?: true } {
+    return this.transport.activeTransport === 'ws' ? {} : { filesLater: true };
+  }
+
+  /** The state with the contents of a session's large files, as far as they are here. */
+  private withFiles(state: ClientRuntimeState, sessionId: string): ClientRuntimeState {
+    const messages = getOwn(state.messagesBySession, sessionId);
+    if (!messages) return state;
+    const whole = this.lateFiles.putIn(messages, this.options.showsFiles === true && this.openedSessions.has(sessionId));
+    return whole === messages
+      ? state
+      : { ...state, messagesBySession: setOwnRecordEntry(state.messagesBySession, sessionId, whole) };
+  }
+
+  /** A message with the contents of its files, for sending it again. */
+  wholeMessage(message: MessageRecord): Promise<MessageRecord> {
+    return this.lateFiles.wholeMessage(message);
+  }
+
   /** Loads a session: its newest messages when it is large and the daemon runs elsewhere, else all of them. */
   async loadSessionDetail(sessionId: string): Promise<SessionDetailSnapshot> {
     const t = this.transport;
     const epoch = this.sourceEpoch;
     const maxChars = this.partChars();
+    this.openedSessions.add(sessionId);
     const detail = await this.callUntilAnswered<SessionDetailSnapshot>(
       'session.detail',
-      { sessionId, ...(maxChars !== undefined ? { maxChars } : {}) },
+      { sessionId, ...(maxChars !== undefined ? { maxChars } : {}), ...this.filesLater() },
       { timeoutMs: SESSION_TIMEOUT_MS },
     );
     if (t.closed || this.sourceEpoch !== epoch) return detail;
-    const nextState = applySessionDetail(t.state, detail);
+    const nextState = this.withFiles(applySessionDetail(t.state, detail), detail.session.id);
     if (nextState === t.state) {
       return detail;
     }
@@ -1218,11 +1245,11 @@ export class GoodVibesClient {
     if (before === undefined || !getOwn(t.state.olderMessagesBySession, sessionId)) return false;
     const detail = await this.callUntilAnswered<SessionDetailSnapshot>(
       'session.detail',
-      { sessionId, maxChars: this.options.sessionPartChars ?? DEFAULT_PART_CHARS, before },
+      { sessionId, maxChars: this.options.sessionPartChars ?? DEFAULT_PART_CHARS, before, ...this.filesLater() },
       { timeoutMs: SESSION_TIMEOUT_MS },
     );
     if (t.closed || this.sourceEpoch !== epoch) return false;
-    const nextState = applyOlderMessages(t.state, detail, before);
+    const nextState = this.withFiles(applyOlderMessages(t.state, detail, before), sessionId);
     if (nextState === t.state) return false;
     this.setState(nextState, true);
     return true;
@@ -1576,6 +1603,7 @@ export class GoodVibesClient {
     t.relayOptions = undefined;
     this.boundEndpointKeys = new Set();
     this.ptyBuffers.clear();
+    this.lateFiles.clear();
     this.teardownTransport('Client logged out');
     t.reconnectAttempt = 0;
     t.hasOpenedWsOnce = false;
@@ -1619,6 +1647,7 @@ export class GoodVibesClient {
     t.routeSelector = new MultiRouteSelector();
     t.activeRoute = null;
     this.ptyBuffers.clear();
+    this.lateFiles.clear();
     this.teardownTransport('Client disposed');
     this.setState({ ...t.state, connection: 'disconnected' }, true);
     this.listeners.clear();

@@ -282,6 +282,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
           transport: 'auto',
           compact: true,
           sessionPartChars: 150_000,
+          showsFiles: true,
           fetchImpl: createStepUpAwareFetch(),
         },
       });

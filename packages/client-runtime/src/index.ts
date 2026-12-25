@@ -39,6 +39,7 @@ export {
   type GoodVibesRpcCallOptions,
   type GoodVibesRpcErrorFields,
 } from './rpc-error.ts';
+export { postRpc, type SendRequest } from './rpc-post.ts';
 
 export type {
   ActiveClientTransport,

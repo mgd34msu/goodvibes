@@ -1013,13 +1013,14 @@ export async function captureDesktopScreenshot(
 
 export async function transcribeDesktopSpeech(
   timeoutSecs?: number,
+  language?: string,
 ): Promise<DesktopSpeechResult | null> {
   if (!isTauriDesktop()) return null;
   try {
-    const raw = await invokeTauri<unknown>(
-      'transcribe_desktop_speech',
-      timeoutSecs !== undefined ? { timeoutSecs } : {},
-    );
+    const raw = await invokeTauri<unknown>('transcribe_desktop_speech', {
+      ...(timeoutSecs !== undefined ? { timeoutSecs } : {}),
+      ...(language !== undefined ? { language } : {}),
+    });
     if (!raw || typeof raw !== 'object') return null;
     const obj = raw as Record<string, unknown>;
     const available = obj['available'] === true;

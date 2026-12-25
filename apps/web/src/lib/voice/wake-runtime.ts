@@ -22,16 +22,30 @@ export {
   type WakeRuntimeState,
 };
 
+const IN_WORD = '\\p{L}\\p{M}\\p{N}';
+/** Written without spaces between the words, so a word can begin and end next to any other letter. */
+const UNSPACED = ['Han', 'Hiragana', 'Katakana', 'Thai', 'Lao', 'Khmer', 'Myanmar'].map((script) => `\\p{scx=${script}}`).join('');
+const UNSPACED_RE = new RegExp(`[${UNSPACED}]`, 'u');
+
 export function normalizeWakeText(text: string): string {
   return text
+    .normalize('NFC')
     .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function wakePhrasePattern(phrase: string): RegExp {
+  const signs = [...phrase];
+  const isUnspaced = (at: number): boolean => UNSPACED_RE.test(signs[at] ?? '');
+  const middle = signs.map((sign, at) => {
+    if (sign === ' ') return isUnspaced(at - 1) || isUnspaced(at + 1) ? `[^${IN_WORD}]*` : `[^${IN_WORD}]+`;
+    return isUnspaced(at) && isUnspaced(at + 1) ? `${sign}[^${IN_WORD}]*` : sign;
+  }).join('');
+  const before = isUnspaced(0) ? '' : `(?:^|[^${IN_WORD}]|[${UNSPACED}])`;
+  const after = isUnspaced(signs.length - 1) ? '' : `(?=$|[^${IN_WORD}]|[${UNSPACED}])`;
+  return new RegExp(`${before}${middle}${after}`, 'iu');
 }
 
 /**
@@ -42,17 +56,14 @@ export function matchWakePhrase(
   transcript: string,
   phrases: readonly string[] = DEFAULT_WAKE_PHRASES,
 ): { readonly matched: boolean; readonly phrase?: string; readonly remainder: string } {
-  const normalized = normalizeWakeText(transcript);
-  if (!normalized) return { matched: false, remainder: '' };
+  const spoken = transcript.normalize('NFC');
   for (const rawPhrase of phrases) {
     const phrase = normalizeWakeText(rawPhrase);
     if (!phrase) continue;
-    const re = new RegExp(`(?:^|\\s)(${escapeRegExp(phrase)})(?=$|\\s)`);
-    const match = re.exec(normalized);
-    if (match && match.index !== undefined) {
-      const start = match.index + (match[0].startsWith(' ') ? 1 : 0);
-      const remainder = normalized.slice(start + phrase.length).trim();
-      return { matched: true, phrase, remainder };
+    const match = wakePhrasePattern(phrase).exec(spoken);
+    if (match) {
+      const rest = spoken.slice(match.index + match[0].length).replace(/^[\s\p{Pd}\p{Pe}\p{Pf},.:;!?…،、。，．：；！？]+/u, '').trim();
+      return { matched: true, phrase, remainder: /[\p{L}\p{N}]/u.test(rest) ? rest : '' };
     }
   }
   return { matched: false, remainder: '' };
@@ -142,6 +153,8 @@ function playWakeChime(): void {
 
 export interface WakeControllerOptions {
   readonly phrases: readonly string[];
+  /** The language to listen for, such as "de-DE". English when it is left out. */
+  readonly language?: string | undefined;
   readonly onStateChange: (state: WakeRuntimeState, detail?: string) => void;
   readonly onTranscript: (text: string) => void;
   readonly transcribeAudio?: (audioBase64: string, mimeType: string) => Promise<string>;
@@ -389,7 +402,7 @@ export class WakeWordController {
       const rec = new Ctor();
       rec.continuous = true;
       rec.interimResults = true;
-      rec.lang = 'en-US';
+      rec.lang = this.options.language ?? 'en-US';
       this.recognition = rec;
       this.options.onStateChange('armed');
       const sessionStartedAt = Date.now();

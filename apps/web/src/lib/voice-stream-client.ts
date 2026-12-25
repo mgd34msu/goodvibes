@@ -268,6 +268,7 @@ export class VoiceStreamClient {
 
   async stopCaptureAndTranscribe(options?: {
     readonly provider?: 'openai' | 'deepgram' | 'google' | 'azure' | 'local-whisper' | undefined;
+    readonly language?: string | undefined;
   }): Promise<{ readonly text: string; readonly capture: VoiceCaptureStopResult | null }> {
     if (this.disposed) {
       return { text: '', capture: null };
@@ -287,6 +288,7 @@ export class VoiceStreamClient {
         audioBase64: capture.wavBase64,
         mimeType: 'audio/wav',
         ...(options?.provider ? { provider: options.provider } : {}),
+        ...(options?.language ? { language: options.language } : {}),
       });
       return { text: (res.text ?? '').trim(), capture };
     } finally {

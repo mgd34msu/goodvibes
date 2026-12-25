@@ -14,6 +14,10 @@ import {
   permissionModeToAutonomyLevel,
   PROGRAM_SWITCHES,
   REASONING_EFFORTS,
+  SPEECH_LANGUAGE_SETTING,
+  speechLanguage,
+  speechLanguageChoices,
+  speechLanguageName,
   type ApprovalRecord,
   type AttachmentRecord,
   type AutonomyLevel,
@@ -158,6 +162,8 @@ import { invalidateTreeProse } from './turn-tree.ts';
 
 export type { FullScreenTuiController, FullScreenTuiDeps, WorkspaceModalKind };
 export { readSafeSavedBookmarkFile, sanitizeTranscriptAnsi };
+
+const AUTOMATIC_LANGUAGE = 'Automatic';
 
 /** Run the full-screen double-buffered 2D Cell-grid TUI compositor on an interactive TTY. */
 export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<void> {
@@ -407,6 +413,31 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       setTransientStatus(`Reasoning effort set to "${picked.id}"`);
     } catch (err) {
       setTransientStatus(`Reasoning effort error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const pickSpeechLanguage = async (): Promise<void> => {
+    const hostGen = tui.hostGen;
+    const stored = await tui.client.call<{ value?: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING }).catch(() => null);
+    if (tui.closed || tui.hostGen !== hostGen) return;
+    const chosen = speechLanguage(stored?.value) ?? '';
+    const items: PickerItem[] = [{ tag: '', name: AUTOMATIC_LANGUAGE }, ...speechLanguageChoices()].map(({ tag, name }) => ({
+      id: tag,
+      label: tag === chosen ? `${name} ✓` : name,
+      category: 'Language',
+    }));
+    const picked = await openModalPicker({
+      title: 'Language You Speak',
+      items,
+      placeholder: 'Filter languages...',
+      selectedIndex: Math.max(0, items.findIndex(({ id }) => id === chosen)),
+    });
+    if (!picked || tui.closed || tui.hostGen !== hostGen) return;
+    try {
+      await tui.client.call('settings.set', { key: SPEECH_LANGUAGE_SETTING, value: picked.id });
+      setTransientStatus(`Language you speak: ${picked.id ? speechLanguageName(picked.id) : AUTOMATIC_LANGUAGE}`);
+    } catch (err) {
+      setTransientStatus(`Language error: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -1090,6 +1121,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         mcpRes,
         programSwitches,
         historyRes,
+        languageRes,
       ] = await Promise.all([
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'model.reasoningEffort' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'context.autoCompactThreshold' }).catch(() => null),
@@ -1117,6 +1149,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           };
         })),
         tui.client.call<{ value?: unknown }>('settings.get', { key: HISTORY_AS_TEXT.key }).catch(() => null),
+        tui.client.call<{ value?: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING }).catch(() => null),
       ]);
       if (isStaleOpen()) return;
       tui.autonomyFallbackActive = Boolean(autonomyRes?.fallbackActive);
@@ -1153,6 +1186,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const cloudflareHost = typeof cloudflareRes?.value === 'string' && cloudflareRes.value.trim()
         ? cloudflareRes.value.trim()
         : 'not configured';
+      const spokenLanguage = speechLanguage(languageRes?.value);
       const historyTokens = isHistoryTokens(historyRes?.value) ? historyRes.value : HISTORY_AS_TEXT.initial;
       const curAutonomy = getCurrentAutonomyLevel(tui);
       const themeChoices = ['auto', ...getAllTuiThemes(tui.dataDir).map((t) => t.id)];
@@ -1386,6 +1420,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           kind: 'toggle',
           settingKey: 'voice.enabled',
           value: switchValue('voice.enabled'),
+        },
+        {
+          id: 'open:speech-language',
+          category: 'Automation',
+          label: 'Language You Speak',
+          description: 'For the microphone and the wake word of the web app. Automatic takes the language of the browser you speak to.',
+          kind: 'action',
+          value: spokenLanguage ? speechLanguageName(spokenLanguage) : AUTOMATIC_LANGUAGE,
         },
         {
           id: 'toggle:devices',
@@ -1662,6 +1704,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     if (kind === 'effort') {
       await pickEffort();
+      return;
+    }
+
+    if (kind === 'speech-language') {
+      await pickSpeechLanguage();
       return;
     }
 

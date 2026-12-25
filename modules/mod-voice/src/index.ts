@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, spokenText, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, speechLanguage, spokenText, unrefTimer } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
@@ -32,6 +32,7 @@ import {
   transcribeAzureSpeech,
   transcribeDeepgram,
   transcribeGoogleCloud,
+  whisperLanguage,
 } from './providers/cloud-providers.ts';
 import {
   MAX_SPOKEN_DELTA_CHARS,
@@ -157,6 +158,8 @@ export class VoiceService {
     private readonly secretResolverAsync?: (key: string) => Promise<string | undefined>,
     private readonly vaultSecretResolverAsync?: (key: string) => Promise<string | undefined>,
     private readonly hasVaultKey?: (key: string) => boolean,
+    /** The language chosen in the voice settings. */
+    private readonly chosenLanguage?: () => unknown,
   ) {
     this.extraSecrets = extraSecrets;
     const validateSpokenProvider = (raw?: string): VoiceTtsProvider | undefined => {
@@ -554,10 +557,17 @@ export class VoiceService {
     }
   }
 
+  /** The language this computer is set to. */
+  private languageHere(): string | undefined {
+    return speechLanguage(this.env['LC_ALL'] || this.env['LC_MESSAGES'] || this.env['LANG']);
+  }
+
+  /** `language` is the one of the browser the person speaks to. The one chosen in the settings goes first. */
   async transcribe(input: {
     readonly audioBase64: string;
     readonly mimeType?: string | undefined;
     readonly provider?: 'auto' | 'openai' | 'deepgram' | 'google' | 'azure' | 'local-whisper' | undefined;
+    readonly language?: string | undefined;
   }): Promise<{ readonly text: string }> {
     this.assertNotDisposed();
     const cleanB64 = input.audioBase64.replace(/\s+/g, '');
@@ -581,6 +591,10 @@ export class VoiceService {
       else if (await this.lookupAsync('OPENAI_API_KEY')) provider = 'openai';
     }
     this.assertNotDisposed();
+    const chosen = speechLanguage(this.chosenLanguage?.());
+    const language = chosen ?? speechLanguage(input.language) ?? this.languageHere() ?? 'en-US';
+    // OpenAI and Whisper hear by themselves which language it is, so they are only told a chosen one.
+    const toWhisper = whisperLanguage(chosen);
 
     if (provider === 'google') {
       const apiKey = (await this.lookupAsync('GOOGLE_CLOUD_SPEECH_API_KEY')) ?? (await this.lookupAsync('GOOGLE_API_KEY'));
@@ -590,6 +604,7 @@ export class VoiceService {
         const res = await transcribeGoogleCloud({
           apiKey,
           audioBase64: cleanB64,
+          languageCode: language,
           ...(input.mimeType ? { mimeType: input.mimeType } : {}),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
@@ -611,6 +626,7 @@ export class VoiceService {
           apiKey,
           region,
           audioBase64: cleanB64,
+          language,
           ...(input.mimeType ? { mimeType: input.mimeType } : {}),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
@@ -630,6 +646,7 @@ export class VoiceService {
         const res = await transcribeDeepgram({
           apiKey,
           audioBase64: cleanB64,
+          language,
           ...(input.mimeType ? { mimeType: input.mimeType } : {}),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
@@ -651,7 +668,11 @@ export class VoiceService {
         const resp = await this.postServiceEndpoint(whisperDest, '', {
           headers: { 'content-type': 'application/json' },
           signal: this.requestSignal(),
-          body: JSON.stringify({ audioBase64: cleanB64, mimeType: input.mimeType ?? 'audio/wav' }),
+          body: JSON.stringify({
+            audioBase64: cleanB64,
+            mimeType: input.mimeType ?? 'audio/wav',
+            ...(toWhisper ? { language: toWhisper } : {}),
+          }),
         });
         if (!resp.ok) {
           await resp.body?.cancel().catch(() => {});
@@ -676,6 +697,7 @@ export class VoiceService {
       this.assertNotDisposed();
       const form = new FormData();
       form.append('model', 'gpt-4o-mini-transcribe');
+      if (toWhisper) form.append('language', toWhisper);
       const uploadMime = input.mimeType?.trim() || 'audio/wav';
       form.append(
         'file',
@@ -943,6 +965,7 @@ export function createVoiceModule(
           audioBase64: z.string().min(1).max(MAX_AUDIO_INPUT_B64_CHARS),
           mimeType: z.string().trim().min(1).max(128).regex(SAFE_VOICE_AUDIO_MIME_RE, 'Invalid audio MIME type').optional(),
           provider: z.enum(['auto', 'openai', 'deepgram', 'google', 'azure', 'local-whisper']).optional(),
+          language: z.string().trim().max(64).optional(),
         }),
         handler: async (p) => getService().transcribe(p),
       });

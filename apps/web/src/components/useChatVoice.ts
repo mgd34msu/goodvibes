@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import type { ConnectionState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { SPEECH_LANGUAGE_SETTING, speechLanguage } from '@goodvibes/contracts/speech-language';
 import { isDesktopShell, transcribeDesktopSpeech } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -41,6 +42,11 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   const [wakePhrase, setWakePhrase] = useState<string>(getStoredWakePhrase);
   const [wakeState, setWakeState] = useState<WakeRuntimeState>('off');
   const [wakeDetail, setWakeDetail] = useState<string | undefined>(undefined);
+  /** The language chosen in the voice settings, else the browser's. */
+  const [chosenLanguage, setChosenLanguage] = useState<unknown>(undefined);
+  const language = speechLanguage(chosenLanguage) ?? speechLanguage(navigator.language) ?? 'en-US';
+  const languageRef = useRef(language);
+  languageRef.current = language;
 
   const recognitionRef = useRef<{
     onresult: unknown;
@@ -128,6 +134,24 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   }, []);
 
   useEffect(() => {
+    if (!client || connection !== 'connected') return;
+    let isCurrent = true;
+    const read = (): void => {
+      void client.call<{ value: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING }).then(({ value }) => {
+        if (isCurrent) setChosenLanguage(value);
+      }).catch(() => {});
+    };
+    read();
+    const unsubscribe = client.subscribeEvents((env) => {
+      if (env.event.type === 'settings.updated') read();
+    });
+    return () => {
+      isCurrent = false;
+      unsubscribe();
+    };
+  }, [client, connection]);
+
+  useEffect(() => {
     if (!wakeEnabled || !client || connection !== 'connected') {
       setWakeState('off');
       setWakeDetail(undefined);
@@ -142,6 +166,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       if (disposed) return;
       const ctrl = new WakeWordController({
         phrases,
+        language,
         onStateChange: (next, detail) => {
           if (disposed) return;
           setWakeState(next);
@@ -153,7 +178,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
           onNotify(`Wake voice captured: "${text.slice(0, 60)}"`, 'info');
         },
         transcribeAudio: async (audioBase64, mimeType) => {
-          const res = await client.call<{ text?: string }>('voice.transcribe', { audioBase64, mimeType });
+          const res = await client.call<{ text?: string }>('voice.transcribe', { audioBase64, mimeType, language });
           return res.text ?? '';
         },
       });
@@ -164,7 +189,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       disposed = true;
       activeCtrl?.stop();
     };
-  }, [wakeEnabled, wakePhrase, client, connection, onNotify]);
+  }, [wakeEnabled, wakePhrase, language, client, connection, onNotify]);
 
   useEffect(() => {
     stopBrowserVoiceResources();
@@ -269,6 +294,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
               void reqClient.call<{ text: string }>('voice.transcribe', {
                 audioBase64: base64,
                 mimeType: blob.type || effectiveMime,
+                language: languageRef.current,
               }).then((res) => {
                 if (isVoiceCurrent() && res.text?.trim()) {
                   setComposer((prev) => (prev ? `${prev} ${res.text.trim()}` : res.text.trim()));
@@ -306,7 +332,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       return;
     }
     const rec = new (rawSpeechCtor as SpeechRecCtor)();
-    rec.lang = 'en-US';
+    rec.lang = languageRef.current;
     rec.interimResults = false;
     rec.onresult = (ev) => {
       if (!isVoiceCurrent()) return;
@@ -368,7 +394,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
         setRecording(false);
         setVoiceCaptureMode('idle');
         void activeStream
-          .stopCaptureAndTranscribe()
+          .stopCaptureAndTranscribe({ language: languageRef.current })
           .then(({ text, capture }) => {
             if (!isVoiceCurrent()) return;
             if (text) {
@@ -468,7 +494,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       recordingPendingRef.current = true;
       setVoiceCaptureMode('desktop');
       setRecording(true);
-      void transcribeDesktopSpeech(15)
+      void transcribeDesktopSpeech(15, languageRef.current)
         .then((res) => {
           if (!isVoiceCurrent()) return;
           recordingPendingRef.current = false;

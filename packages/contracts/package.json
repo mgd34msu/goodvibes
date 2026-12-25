@@ -28,6 +28,10 @@
       "types": "./src/search-text.ts",
       "default": "./src/search-text.ts"
     },
+    "./speech-language": {
+      "types": "./src/speech-language.ts",
+      "default": "./src/speech-language.ts"
+    },
     "./spoken-text": {
       "types": "./src/spoken-text.ts",
       "default": "./src/spoken-text.ts"

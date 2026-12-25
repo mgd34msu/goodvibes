@@ -11,6 +11,7 @@ import {
   type ReasoningEffort,
 } from '@goodvibes/contracts';
 import { PROGRAM_SWITCHES } from '@goodvibes/contracts/programs';
+import { SPEECH_LANGUAGE_SETTING, speechLanguage, speechLanguageChoices, speechLanguageName } from '@goodvibes/contracts/speech-language';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import {
   getDesktopInfo,
@@ -154,6 +155,7 @@ export function SettingsModal(props: {
   const [voiceProviders, setVoiceProviders] = useState<Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }>>([]);
   const [voicePrefProvider, setVoicePrefProvider] = useState('');
   const [voicePrefName, setVoicePrefName] = useState('alloy');
+  const [voiceLanguage, setVoiceLanguage] = useState('');
   const [savingVoice, setSavingVoice] = useState(false);
   const [wakeWordEnabled, setWakeWordEnabled] = useState<boolean>(isWakeEnabledInStorage);
   const [wakeWordPhrase, setWakeWordPhrase] = useState<string>(getStoredWakePhrase);
@@ -416,6 +418,9 @@ export function SettingsModal(props: {
     }).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsVoice' }).then((r) => {
       if (!cancelled) setVoicePrefName(typeof r.value === 'string' && r.value.trim() ? r.value : 'alloy');
+    }).catch(() => {});
+    void client.call<{ value: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING }).then((r) => {
+      if (!cancelled) setVoiceLanguage(speechLanguage(r.value) ?? '');
     }).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: 'agent.maxToolRounds' }).then((r) => {
       if (cancelled) return;
@@ -1375,6 +1380,38 @@ export function SettingsModal(props: {
 
             {section === 'voice' && (
               <div className="gv-dest-stack">
+                <div className="gv-card">
+                  <div className="gv-row-between">
+                    <strong>Language You Speak</strong>
+                    <select
+                      aria-label="Language You Speak"
+                      className="gv-select"
+                      value={voiceLanguage}
+                      disabled={!client || state.connection !== 'connected'}
+                      onChange={async (e) => {
+                        const prev = voiceLanguage;
+                        const next = e.target.value;
+                        const reqClient = client;
+                        const reqHostGen = hostGenRef.current;
+                        setVoiceLanguage(next);
+                        try {
+                          await callWithStepUp('settings.set', { key: SPEECH_LANGUAGE_SETTING, value: next });
+                        } catch (err) {
+                          if (isCurrentHost(reqClient, reqHostGen)) {
+                            setVoiceLanguage(prev);
+                            notifyRpcErr(err);
+                          }
+                        }
+                      }}
+                    >
+                      <option value="">Automatic ({speechLanguageName(speechLanguage(navigator.language) ?? 'en-US')})</option>
+                      {speechLanguageChoices().map(({ tag, name }) => <option key={tag} value={tag}>{name}</option>)}
+                    </select>
+                  </div>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>
+                    For the microphone and the wake word. Automatic takes the language of the browser you speak to.
+                  </div>
+                </div>
                 <div className="gv-card">
                   <strong>Voice Providers (TTS / STT)</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>

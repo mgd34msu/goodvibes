@@ -129,6 +129,7 @@ export type WorkspaceModalKind =
   | 'program-accounts'
   | 'permissions'
   | 'effort'
+  | 'speech-language'
   | 'setup'
   | 'settings'
   | 'autonomy'

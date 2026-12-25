@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { z } from 'zod';
 import {
   PermissionModeSchema,
+  SPEECH_LANGUAGE_SETTING,
   type GoodVibesModule,
   type ModuleContext,
   type ModuleManifest,
@@ -1209,6 +1210,7 @@ export function createDefaultOptInCatalog(deps: {
           resolveSecretAsync,
           vaultSecretResolverAsync,
           hasVaultKey,
+          () => deps.readSetting?.(SPEECH_LANGUAGE_SETTING),
         ),
       ));
     }),

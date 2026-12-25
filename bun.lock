@@ -30,6 +30,7 @@
         "@goodvibes/policy": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
+        "@goodvibes/secrets": "workspace:*",
         "@goodvibes/tools-core": "workspace:*",
         "tree-sitter-css": "0.25.0",
         "tree-sitter-javascript": "0.25.0",

@@ -91,9 +91,6 @@ export interface BackupImportResultLike {
   readonly clearedHostBoundTables: readonly string[];
 }
 
-type ExportBackupFn = (opts: BackupExportOptionsLike) => Promise<BackupExportResultLike>;
-type ImportBackupFn = (opts: BackupImportOptionsLike) => Promise<BackupImportResultLike>;
-
 export interface BackupCommandOptions {
   readonly cwd?: string | undefined;
   readonly dataDir?: string | undefined;
@@ -171,33 +168,6 @@ export function formatBackupHelpText(): string {
     '  - `clone` mode rotates cluster node_id and clears host-bound pairing/push tables; `migrate` preserves identity for hardware moves.',
     '',
   ].join('\n');
-}
-
-async function loadBackupPrimitives(): Promise<{
-  readonly exportEncryptedHomeBackup: ExportBackupFn;
-  readonly importEncryptedHomeBackup: ImportBackupFn;
-}> {
-  const candidates = [
-    '@goodvibes/secrets',
-    resolve(import.meta.dir, '../../../packages/secrets/src/index.ts'),
-  ];
-  for (const spec of candidates) {
-    try {
-      const mod: unknown = await import(spec);
-      if (!mod || typeof mod !== 'object') continue;
-      const exportFn: unknown = Reflect.get(mod, 'exportEncryptedHomeBackup');
-      const importFn: unknown = Reflect.get(mod, 'importEncryptedHomeBackup');
-      if (typeof exportFn === 'function' && typeof importFn === 'function') {
-        return {
-          exportEncryptedHomeBackup: exportFn as ExportBackupFn,
-          importEncryptedHomeBackup: importFn as ImportBackupFn,
-        };
-      }
-    } catch {
-      // Try next candidate
-    }
-  }
-  throw new Error('Encrypted backup module (@goodvibes/secrets) is unavailable in this installation.');
 }
 
 function detectRequestedOutput(
@@ -675,7 +645,7 @@ export async function runBackupCommand(
   };
 
   try {
-    const { exportEncryptedHomeBackup, importEncryptedHomeBackup } = await loadBackupPrimitives();
+    const { exportEncryptedHomeBackup, importEncryptedHomeBackup } = await import('@goodvibes/secrets');
 
     if (subcommand === 'export') {
       const outArg = positionals[0];

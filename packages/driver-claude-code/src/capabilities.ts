@@ -1,472 +1,389 @@
-import { randomUUID } from 'node:crypto';
+/** What Claude Code says about the signed-in account: its models, its commands and the limits of its plan. */
+import { homedir } from 'node:os';
+import type { EffortLevel } from '@anthropic-ai/claude-agent-sdk';
+import { unrefTimer } from '@goodvibes/contracts';
 import {
-  buildClaudeHarnessEnv,
+  createStderrRingBuffer,
   drainStream,
-  NdjsonLineBuffer,
   resolveHarnessBinary,
-  resolveHarnessSandboxBinds,
   resolveSafeProbeCwd,
+  sanitizeDriverErrorText,
+  spawnExternalProgram,
+  type DriverCommand,
   type DriverModelInfo,
   type DriverUsageLimits,
   type DriverUsageWindow,
 } from '@goodvibes/driver-core';
-import { spawnContainedProcess, stopChildGracefully, type ContainedProcessHandle, type SpawnSandboxPolicy } from '@goodvibes/sandbox';
-import { unrefTimer } from '@goodvibes/contracts';
-import { asPlainRecord } from './approval-guard.ts';
-
-/**
- * Claude Code CLI live capabilities, models & usage probe lifted from
- * `main@0793f5bee:harnesses/claude-capabilities.ts`:
- * - Normalizes `five_hour` (300m `session`), `seven_day` (10080m `weekly`), per-model windows,
- *   and extra spend windows
- * - Probes `claude` via streaming stdio control IPC without sending any user prompt turn
- *   (extracting `account`, `models` with `effortLevels` & `defaultEffort`, `slashCommands`, and `usage`).
- */
+import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
+import { asPlainRecord, plainRecords } from './approval-guard.ts';
+import { claudeSubprocess, loadClaudeSdk, openClaudeQuery, type ClaudeQuery, type ClaudeSpawnFn } from './claude-query.ts';
+import { buildClaudeCodeEnv, claudeSettingsVariables, hasManagedMcpConfig, type ClaudeEnv } from './claude-settings.ts';
+import { answeredWithin } from './launch.ts';
 
 export interface ClaudeAccountInfo {
   readonly email?: string | undefined;
   readonly subscriptionType?: string | undefined;
-  readonly planLabel?: string | undefined;
   readonly tokenSource?: string | undefined;
   readonly apiKeySource?: string | undefined;
+  readonly apiProvider?: string | undefined;
 }
 
 export interface ClaudeCapabilitiesSnapshot {
-  readonly account?: ClaudeAccountInfo | undefined;
+  readonly signedIn: boolean;
+  readonly account: ClaudeAccountInfo;
   readonly models: readonly DriverModelInfo[];
-  readonly slashCommands: readonly string[];
-  readonly usage: DriverUsageLimits;
+  readonly commands: readonly DriverCommand[];
+  /** Missing when Claude Code did not say it in time. */
+  readonly usage?: DriverUsageLimits | undefined;
+  /** The model whose weekly limit a reply reports without its name. */
+  readonly overageModel?: string | undefined;
 }
 
-export type ClaudeCapabilitiesSpawnFn = (
-  cmd: readonly string[],
-  opts: { readonly cwd: string; readonly env: Record<string, string> },
-) => Pick<ContainedProcessHandle, 'stdin' | 'stdout' | 'stderr' | 'exited' | 'kill'>;
+type Fields = Readonly<Record<string, unknown>>;
 
-function asRecord(v: unknown): Record<string, unknown> | null {
-  return asPlainRecord(v);
+/** From the least to the most thinking. */
+export const EFFORT_LEVELS: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+const ANSWER_TIMEOUT_MS = 25_000;
+const DETAILS_TIMEOUT_MS = 4_000;
+const GATEWAY_MODELS_MS = 3_000;
+const STOP_GRACE_MS = 2_000;
+const SESSION_MINUTES = 5 * 60;
+const WEEK_MINUTES = 7 * 24 * 60;
+const MODEL_FAMILIES = ['opus', 'sonnet', 'haiku', 'fable'];
+
+function text(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
-/**
- * Convert a Claude SDK `rate_limit_event` `utilization` (always `0..1+` fraction where `1.0` = 100%)
- * to an integer percentage `0..100`.
- */
-export function toClaudeFractionPct(raw: unknown): number | null {
-  if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
-  if (raw <= 0) return 0;
-  return Math.max(0, Math.min(100, Math.round(raw * 100)));
+function finite(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
-/** Normalize Claude `rateLimitType` wire labels (`five_hour` -> `session`, `seven_day` -> `weekly`, etc.). */
-export function normalizeClaudeRateLimitLabel(raw: unknown): string {
-  const s = typeof raw === 'string' ? raw.trim() : '';
-  if (!s) return 'session';
-  const lower = s.toLowerCase();
-  if (lower === 'five_hour' || lower === 'fivehour' || lower === 'session') return 'session';
-  if (lower === 'seven_day' || lower === 'sevenday' || lower === 'weekly') return 'weekly';
-  if (lower === 'seven_day_sonnet' || lower === 'sevendaysonnet') return 'sonnet-weekly';
-  if (lower === 'seven_day_opus' || lower === 'sevendayopus') return 'opus-weekly';
-  if (lower === 'seven_day_oauth_apps' || lower === 'sevendayoauthapps') return 'oauth-apps-weekly';
-  return s;
-}
+// --- Limits ------------------------------------------------------------------------------------------
 
-/** Normalize Claude `resetsAt` / `resets_at` (ISO string or numeric Unix epoch seconds/ms) to ISO string. */
+/** A time as Claude Code gives it: as text, in seconds or in milliseconds. */
 export function normalizeClaudeResetsAt(raw: unknown): string | undefined {
-  if (typeof raw === 'string' && raw.trim()) return raw.trim();
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-    const ms = raw < 1e12 ? raw * 1000 : raw;
-    if (ms <= 8.64e15) {
-      try {
-        return new Date(ms).toISOString();
-      } catch {
-        return undefined;
-      }
-    }
-  }
-  return undefined;
+  const stated = typeof raw === 'number' && raw < 1e12 ? raw * 1_000 : raw;
+  if (typeof stated !== 'string' && (typeof stated !== 'number' || stated <= 0)) return undefined;
+  const at = new Date(stated);
+  return Number.isNaN(at.getTime()) ? undefined : at.toISOString();
 }
 
-export function toClaudePct(val: unknown): number | null {
-  if (typeof val !== 'number' || !Number.isFinite(val)) return null;
-  // Claude CLI reports percentages on 0..100 scale (`1` = 1%, `42` = 42%).
-  // Only strictly fractional values in (0, 1) are treated as 0..1 ratios.
-  if (val > 0 && val < 1) return Math.round(val * 100);
-  return Math.max(0, Math.min(100, Math.round(val)));
+function limitWindow(label: string, usedPct: number | undefined, resetsAt: unknown, durationMinutes?: number): DriverUsageWindow[] {
+  if (usedPct === undefined) return [];
+  const reset = normalizeClaudeResetsAt(resetsAt);
+  return [{
+    label,
+    usedPct: Math.min(100, Math.max(0, Math.round(usedPct))),
+    ...(durationMinutes !== undefined ? { durationMinutes } : {}),
+    ...(reset !== undefined ? { resetsAt: reset } : {}),
+  }];
 }
 
-/** Normalize Claude usage payloads (`rate_limits`, `five_hour`, `seven_day`, per-model, oauth apps, extra spend) into `DriverUsageLimits`. */
-export function normalizeClaudeUsageLimits(
-  raw: unknown,
-  options?: { readonly partial?: boolean | undefined; readonly account?: ClaudeAccountInfo | undefined },
-): DriverUsageLimits {
-  const outer = asRecord(raw);
-  if (!outer) {
-    return {
-      driverId: 'claude-code',
-      available: false,
-      windows: [],
-    };
+const modelLabel = (model: string): string => `model:${model}`;
+const EXTRA_LABEL = 'extra-usage';
+
+function planWindow(label: string, limit: unknown, durationMinutes: number): DriverUsageWindow[] {
+  const fields = asPlainRecord(limit);
+  return limitWindow(label, finite(fields?.['utilization']), fields?.['resets_at'], durationMinutes);
+}
+
+/** An amount in whole units of its currency. */
+function amount(value: unknown): { readonly value: number; readonly currency: unknown } | undefined {
+  const fields = asPlainRecord(value);
+  const minor = finite(fields?.['amount_minor']);
+  return minor === undefined ? undefined : { value: minor / 10 ** (finite(fields?.['exponent']) ?? 2), currency: fields?.['currency'] };
+}
+
+/** How much of the budget beyond the plan is spent, in percent. */
+function extraSpentPct(limits: Fields): number | undefined {
+  const spend = asPlainRecord(limits['spend']);
+  const used = amount(spend?.['used']);
+  const budget = amount(spend?.['limit']);
+  if (spend?.['enabled'] === true && used && budget && budget.value > 0 && used.currency === budget.currency) {
+    return (used.value / budget.value) * 100;
   }
-  // Unwrap real SDKControlGetUsageResponse `{ rate_limits_available: true, rate_limits: { ... } }`
-  const rec = asRecord(outer['rate_limits']) ?? outer;
-  const windows: DriverUsageWindow[] = [];
-  const pushWindow = (label: string, obj: unknown, defaultDurationMinutes?: number): void => {
-    const w = asRecord(obj);
-    if (!w) return;
-    let pct = toClaudePct(
-      w['utilization_precise'] ?? w['utilization'] ?? w['usedPct'] ?? w['usedPercent'] ?? w['percentUsed'],
-    );
-    if (pct === null) {
-      const usedObj = asRecord(w['used']);
-      const limitObj = asRecord(w['limit']);
-      const used = typeof w['used_credits'] === 'number'
-        ? w['used_credits']
-        : typeof w['used'] === 'number'
-          ? w['used']
-          : typeof usedObj?.['amount_minor'] === 'number'
-            ? usedObj['amount_minor']
-            : null;
-      const limit = typeof w['monthly_limit'] === 'number'
-        ? w['monthly_limit']
-        : typeof w['limit'] === 'number'
-          ? w['limit']
-          : typeof limitObj?.['amount_minor'] === 'number'
-            ? limitObj['amount_minor']
-            : null;
-      if (used !== null && limit !== null && limit > 0) {
-        pct = Math.max(0, Math.min(100, Math.round((used / limit) * 100)));
-      }
-    }
-    if (pct === null) return;
-    const resetsAt = normalizeClaudeResetsAt(w['resets_at'] ?? w['resetsAt']);
-    const dur = typeof w['durationMinutes'] === 'number' ? w['durationMinutes'] : defaultDurationMinutes;
-    windows.push({
-      label,
-      usedPct: pct,
-      ...(dur !== undefined ? { durationMinutes: dur } : {}),
-      ...(resetsAt ? { resetsAt } : {}),
-    });
-  };
+  const extra = asPlainRecord(limits['extra_usage']);
+  if (extra?.['is_enabled'] !== true) return undefined;
+  const credits = finite(extra['used_credits']);
+  const monthly = finite(extra['monthly_limit']);
+  return finite(extra['utilization']) ?? (credits !== undefined && monthly ? (credits / monthly) * 100 : undefined);
+}
 
-  pushWindow('session', rec['five_hour'] ?? rec['fiveHour'] ?? rec['session'], 300);
-  pushWindow('weekly', rec['seven_day'] ?? rec['sevenDay'] ?? rec['weekly'], 10_080);
-  pushWindow('sonnet-weekly', rec['seven_day_sonnet'] ?? rec['sevenDaySonnet'], 10_080);
-  pushWindow('opus-weekly', rec['seven_day_opus'] ?? rec['sevenDayOpus'], 10_080);
-  pushWindow('oauth-apps-weekly', rec['seven_day_oauth_apps'] ?? rec['sevenDayOauthApps'], 10_080);
-
-  const isWindowEnabled = (w: Record<string, unknown>): boolean =>
-    w['is_enabled'] !== false && w['enabled'] !== false;
-  const extraUsageCandidates = [
-    rec['extra_usage'],
-    rec['extraUsage'],
-    outer['extra_usage'],
-    outer['extraUsage'],
-    rec['spend'],
-    outer['spend'],
+function planWindows(raw: unknown): readonly DriverUsageWindow[] {
+  const answer = asPlainRecord(raw);
+  const limits = asPlainRecord(answer?.['rate_limits']) ?? answer ?? {};
+  const perModel = plainRecords(limits['model_scoped'])
+    .flatMap((limit) => planWindow(modelLabel(text(limit['display_name']) ?? 'other'), limit, WEEK_MINUTES));
+  const windows = [
+    ...planWindow('session', limits['five_hour'], SESSION_MINUTES),
+    ...planWindow('weekly', limits['seven_day'], WEEK_MINUTES),
+    ...perModel,
+    // How an earlier Claude Code names the limits of these two.
+    ...planWindow(modelLabel('Opus'), limits['seven_day_opus'], WEEK_MINUTES),
+    ...planWindow(modelLabel('Sonnet'), limits['seven_day_sonnet'], WEEK_MINUTES),
+    ...limitWindow(EXTRA_LABEL, extraSpentPct(limits), undefined),
   ];
-  for (const cand of extraUsageCandidates) {
-    const recCand = asRecord(cand);
-    if (!recCand || !isWindowEnabled(recCand)) continue;
-    const beforeLen = windows.length;
-    pushWindow('extra-usage', recCand);
-    if (windows.length > beforeLen) break;
-  }
+  return windows.filter((window, i) => windows.findIndex(({ label }) => label === window.label) === i);
+}
 
-  const rawModelScoped = rec['model_scoped'] ?? outer['model_scoped'];
-  if (Array.isArray(rawModelScoped)) {
-    for (const item of rawModelScoped) {
-      const m = asRecord(item);
-      if (!m) continue;
-      const name = typeof m['display_name'] === 'string' && m['display_name'].trim()
-        ? m['display_name'].trim()
-        : typeof m['model'] === 'string' && m['model'].trim()
-          ? m['model'].trim()
-          : typeof m['name'] === 'string' && m['name'].trim()
-            ? m['name'].trim()
-            : 'model';
-      pushWindow(`model:${name}`, m);
-    }
-  } else {
-    const modelScoped = asRecord(rawModelScoped);
-    if (modelScoped) {
-      for (const [modelKey, val] of Object.entries(modelScoped)) {
-        pushWindow(`model:${modelKey}`, val);
-      }
-    }
-  }
-
-  // Also support array-shaped windows if present
-  const arrWindows = Array.isArray(rec['windows']) ? rec['windows'] : Array.isArray(outer['windows']) ? outer['windows'] : [];
-  for (const item of arrWindows) {
-    const w = asRecord(item);
-    if (!w) continue;
-    const label = normalizeClaudeRateLimitLabel(w['label'] ?? w['rateLimitType'] ?? 'quota');
-    pushWindow(label, w);
-  }
-
+export function claudeUsageLimits(
+  windows: readonly DriverUsageWindow[],
+  { partial, account }: { readonly partial?: boolean | undefined; readonly account?: ClaudeAccountInfo | undefined } = {},
+): DriverUsageLimits {
   return {
     driverId: 'claude-code',
     available: windows.length > 0,
-    ...(options?.partial ? { partial: true } : {}),
-    ...(options?.account?.subscriptionType ? { tier: options.account.subscriptionType } : {}),
-    ...(options?.account?.email ? { accountEmail: options.account.email } : {}),
-    summary: windows.length > 0
-      ? windows.map((w) => `${w.label}: ${w.usedPct}%`).join(' · ')
-      : 'No Claude usage windows reported',
+    ...(partial ? { partial } : {}),
+    ...(account?.subscriptionType ? { tier: account.subscriptionType } : {}),
+    ...(account?.email ? { accountEmail: account.email } : {}),
+    summary: windows.map(({ label, usedPct }) => `${label}: ${usedPct}%`).join(', ') || 'This account has no plan limits.',
     windows,
   };
 }
 
-function parseClaudeModelsList(raw: unknown): DriverModelInfo[] {
-  if (!Array.isArray(raw)) return [];
-  const out: DriverModelInfo[] = [];
-  for (const item of raw) {
-    const r = asRecord(item);
-    if (!r) continue;
-    const rawId = typeof r['value'] === 'string'
-      ? r['value']
-      : typeof r['id'] === 'string'
-        ? r['id']
-        : typeof r['model'] === 'string'
-          ? r['model']
-          : '';
-    if (!rawId.trim()) continue;
-    const id = rawId.includes('/') ? rawId.trim() : `anthropic/${rawId.trim()}`;
-    const displayName = typeof r['displayName'] === 'string' ? r['displayName'] : typeof r['label'] === 'string' ? r['label'] : id;
-    const effortLevels = Array.isArray(r['effortLevels'])
-      ? (r['effortLevels'] as unknown[]).filter((e): e is string => typeof e === 'string')
-      : Array.isArray(r['supportedEffortLevels'])
-        ? (r['supportedEffortLevels'] as unknown[]).filter((e): e is string => typeof e === 'string')
-        : undefined;
-    const defaultEffort = typeof r['defaultEffort'] === 'string' ? r['defaultEffort'] : undefined;
-    out.push({
-      id,
-      displayName,
-      providerId: 'anthropic',
-      ...(effortLevels && effortLevels.length > 0 ? { effortLevels } : {}),
-      ...(defaultEffort ? { defaultEffort } : {}),
-    });
-  }
-  return out;
+/** The answer to the question for limits, in GoodVibes' form. */
+export function normalizeClaudeUsageLimits(raw: unknown, account?: ClaudeAccountInfo): DriverUsageLimits {
+  return claudeUsageLimits(planWindows(raw), { account });
 }
 
-/**
- * Probe Claude Code capabilities, dynamic model catalog, account info, and quota windows
- * via streaming stdio control IPC without sending any user prompt turn.
- */
-export async function probeClaudeCapabilities(options?: {
+/** A limit as a reply reports it; undefined when it does not say how much is used, or of what. */
+export function claudeStreamedLimit(info: Fields, overageModel: string | undefined): DriverUsageWindow | undefined {
+  const { rateLimitType: type, utilization, status, resetsAt } = info;
+  const used = finite(utilization) ?? (status === 'rejected' ? 1 : undefined);
+  const usedPct = used === undefined ? undefined : used * 100;
+  const weekly = (label: string): DriverUsageWindow[] => limitWindow(label, usedPct, resetsAt, WEEK_MINUTES);
+  switch (type) {
+    case 'five_hour': return limitWindow('session', usedPct, resetsAt, SESSION_MINUTES)[0];
+    case 'seven_day': return weekly('weekly')[0];
+    case 'seven_day_opus': return weekly(modelLabel('Opus'))[0];
+    case 'seven_day_sonnet': return weekly(modelLabel('Sonnet'))[0];
+    case 'seven_day_overage_included': return overageModel === undefined ? undefined : weekly(modelLabel(overageModel))[0];
+    case 'overage': return limitWindow(EXTRA_LABEL, usedPct, info['overageResetsAt'] ?? resetsAt)[0];
+    default: return undefined;
+  }
+}
+
+/** Which limit it is, for a sentence: "Claude's weekly limit is reached". */
+export function claudeLimitName(type: unknown): string {
+  switch (type) {
+    case 'five_hour': return 'session';
+    case 'seven_day': return 'weekly';
+    case 'seven_day_opus': return 'weekly Opus';
+    case 'seven_day_sonnet': return 'weekly Sonnet';
+    case 'seven_day_overage_included': return 'weekly model';
+    case 'overage': return 'extra usage';
+    default: return 'usage';
+  }
+}
+
+// --- Models ------------------------------------------------------------------------------------------
+
+/** A model's name without its date and without what is added for a larger context. */
+function plainModelName(name: string): string {
+  return name.toLowerCase().replace(/\[[^\]]*\]$/u, '').replace(/-\d{8}$/u, '');
+}
+
+const modelNameOf = (model: Fields): string => plainModelName(text(model['resolvedModel']) ?? text(model['value']) ?? '');
+
+/** The id under which the account's own list has a model; the name as it is when the list lacks it. */
+export function listedClaudeModel(raw: unknown, name: string): string {
+  const models = plainRecords(raw);
+  const pointer = models.find((model) => model['value'] === 'default' && name === 'default');
+  const wanted = text(pointer?.['resolvedModel']) ?? name;
+  const others = models.filter((model) => model['value'] !== 'default');
+  const found = others.find((model) => model['value'] === wanted)
+    ?? others.find((model) => model['resolvedModel'] === wanted)
+    ?? others.find((model) => modelNameOf(model) === plainModelName(wanted));
+  return text(found?.['value']) ?? name;
+}
+
+/** The models a key of `modelSettings` is about: a whole family, or the one it names most exactly. */
+function modelsMeant(key: string, names: readonly string[]): readonly string[] {
+  const wanted = plainModelName(key);
+  if (MODEL_FAMILIES.includes(wanted)) return names.filter((name) => name.includes(wanted));
+  const [named] = names.filter((name) => name && wanted.includes(name)).sort((a, b) => b.length - a.length);
+  return named === undefined ? [] : [named];
+}
+
+/** The highest level one settings file allows a model. What it says of the model itself counts first. */
+function capOf(settings: Fields, name: string, names: readonly string[]): unknown {
+  const own = Object.entries(asPlainRecord(settings['modelSettings']) ?? {}).flatMap(([key, values]) => {
+    const cap = text(asPlainRecord(values)?.['maxEffortLevel']);
+    return cap !== undefined && modelsMeant(key, names).includes(name) ? [{ key, cap }] : [];
+  });
+  const exact = own.find(({ key }) => !MODEL_FAMILIES.includes(plainModelName(key)));
+  return (exact ?? own[0])?.cap ?? settings['maxEffortLevel'];
+}
+
+/** The highest of a model's levels that every settings file allows; undefined when nothing is held back. */
+function effortCap(levels: readonly string[], caps: readonly unknown[]): string | undefined {
+  const ranks = caps.map((cap) => EFFORT_LEVELS.findIndex((level) => level === cap)).filter((rank) => rank >= 0);
+  if (ranks.length === 0) return undefined;
+  const allowed = EFFORT_LEVELS.slice(0, Math.min(...ranks) + 1);
+  const taken = levels.filter((level) => allowed.some((known) => known === level));
+  return taken.length < levels.length ? taken.at(-1) : undefined;
+}
+
+function claudeModels(raw: unknown, settings: readonly Fields[]): readonly DriverModelInfo[] {
+  // `default` stands for one of the others.
+  const listed = plainRecords(raw).filter((model) => text(model['value']) !== undefined && model['value'] !== 'default');
+  const names = listed.map(modelNameOf);
+  return listed.map((model, i) => {
+    const id = String(model['value']);
+    const levels: readonly unknown[] = Array.isArray(model['supportedEffortLevels']) ? model['supportedEffortLevels'] : [];
+    const effortLevels = model['supportsEffort'] === false ? [] : levels.filter((level) => typeof level === 'string');
+    const cap = effortCap(effortLevels, settings.map((file) => capOf(file, names[i] ?? '', names)));
+    return {
+      id,
+      displayName: text(model['displayName']) ?? id,
+      ...(effortLevels.length > 0 ? { effortLevels } : {}),
+      ...(cap !== undefined ? { effortCap: cap } : {}),
+    };
+  });
+}
+
+// --- Commands ----------------------------------------------------------------------------------------
+
+export function claudeCommands(raw: unknown): DriverCommand[] {
+  const commands = new Map<string, DriverCommand>();
+  for (const entry of plainRecords(raw)) {
+    const name = text(entry['name'])?.replace(/^\/+/u, '');
+    if (!name || commands.has(name)) continue;
+    const description = text(entry['description']);
+    const hint: unknown = entry['argumentHint'];
+    const argumentHint = text(Array.isArray(hint) ? hint.join(' ') : hint);
+    commands.set(name, {
+      name,
+      ...(description !== undefined ? { description } : {}),
+      ...(argumentHint !== undefined ? { argumentHint } : {}),
+    });
+  }
+  return [...commands.values()];
+}
+
+// --- The question ------------------------------------------------------------------------------------
+
+function accountInfo(raw: unknown): ClaudeAccountInfo {
+  const account = asPlainRecord(raw);
+  const field = (name: keyof ClaudeAccountInfo): ClaudeAccountInfo => {
+    const value = text(account?.[name]);
+    return value === undefined ? {} : { [name]: value };
+  };
+  return { ...field('email'), ...field('subscriptionType'), ...field('tokenSource'), ...field('apiKeySource'), ...field('apiProvider') };
+}
+
+/** Claude Code says "no token" also where it needs none, such as with another provider or an own address. */
+function isSignedIn(account: ClaudeAccountInfo, env: ClaudeEnv): boolean {
+  const { email, subscriptionType, tokenSource, apiKeySource, apiProvider } = account;
+  return tokenSource !== 'none'
+    || (apiKeySource !== undefined && apiKeySource !== 'none')
+    || (apiProvider !== undefined && apiProvider !== 'firstParty')
+    || email !== undefined
+    || subscriptionType !== undefined
+    || Boolean(env['ANTHROPIC_BASE_URL']?.trim());
+}
+
+/** How long Claude Code fetches the models of the user's own gateway after its answer; it keeps them for its next start. */
+function gatewayFetchMs(env: ClaudeEnv): number {
+  const isOn = /^(?:1|true|yes|on)$/iu.test(env['CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY']?.trim() ?? '');
+  if (!isOn || !env['ANTHROPIC_BASE_URL']?.trim()) return 0;
+  const own = Number(env['CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS']);
+  return own > 0 ? own : GATEWAY_MODELS_MS;
+}
+
+async function answerWithin<T>(ms: number, answer: Promise<T>): Promise<T | undefined> {
+  let value: T | undefined;
+  await answeredWithin(ms, answer.then((given) => { value = given; }));
+  return value;
+}
+
+/** The settings files Claude Code has read. The SDK does not declare this question, and an older version refuses it. */
+function settingsFiles(claude: ClaudeQuery): Promise<readonly Fields[]> {
+  const ask: unknown = Reflect.get(claude.query, 'getSettings');
+  if (typeof ask !== 'function') return Promise.resolve([]);
+  return Promise.resolve<unknown>(Reflect.apply(ask, claude.query, []))
+    .then((answer) => plainRecords(asPlainRecord(answer)?.['sources']).map(({ settings }) => asPlainRecord(settings) ?? {}));
+}
+
+/** Starts Claude Code for a few questions and ends it again; it is not sent a message. Rejects without an answer. */
+export async function probeClaudeCapabilities(options: {
   readonly binaryPath?: string | undefined;
   readonly claudeConfigDir?: string | undefined;
-  readonly cwd?: string | undefined;
-  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
-  readonly timeoutMs?: number | undefined;
-  readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
-  readonly spawnImpl?: ClaudeCapabilitiesSpawnFn | undefined;
+  readonly env?: ClaudeEnv | undefined;
+  readonly stateDir?: string | undefined;
+  readonly spawnImpl?: ClaudeSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
-}): Promise<ClaudeCapabilitiesSnapshot> {
-  const bin = options?.binaryPath ?? resolveHarnessBinary('claude', { env: options?.env }) ?? 'claude';
-  const cwd = resolveSafeProbeCwd(options?.cwd);
-  const env = buildClaudeHarnessEnv(options?.env ?? process.env, { claudeConfigDir: options?.claudeConfigDir });
-  const timeoutMs = Math.max(500, options?.timeoutMs ?? 12_000);
-
-  const args = [
-    '--print',
-    '--input-format', 'stream-json',
-    '--output-format', 'stream-json',
-    '--verbose',
-    '--permission-prompt-tool', 'stdio',
-    '--settings', JSON.stringify({ disableAllHooks: true, permissions: { allow: [] } }),
-    '--setting-sources', 'user',
-    '--strict-mcp-config',
-    '--no-session-persistence',
-    '--allowedTools', '',
-  ];
-
-  const binds = resolveHarnessSandboxBinds('claude-code', { claudeConfigDir: options?.claudeConfigDir, env });
-  const requireOsContainment =
-    typeof options?.requireOsContainment === 'function'
-      ? options.requireOsContainment()
-      : options?.requireOsContainment === true;
-  const requestedSandboxPolicy = options?.sandboxPolicy ?? 'contain';
-  const effectiveSandboxPolicy: SpawnSandboxPolicy =
-    requireOsContainment && requestedSandboxPolicy === 'host' ? 'contain' : requestedSandboxPolicy;
-  const spawnContained = options?.spawnContainedImpl ?? spawnContainedProcess;
-  let proc: Pick<ContainedProcessHandle, 'stdin' | 'stdout' | 'stderr' | 'exited' | 'kill'>;
-  try {
-    proc = options?.spawnImpl
-      ? options.spawnImpl([bin, ...args], { cwd, env })
-      : spawnContained([bin, ...args], {
-          cwd,
-          env,
-          sandboxPolicy: effectiveSandboxPolicy,
-          boundary: requireOsContainment ? 'required' : 'host-allowed',
-          isolateNetwork: false,
-          extraRoBinds: binds.extraRoBinds,
-          extraRwBinds: binds.extraRwBinds,
-          stdin: 'pipe',
-          stdout: 'pipe',
-          stderr: 'pipe',
-        });
-  } catch {
-    return {
-      models: [],
-      slashCommands: [],
-      usage: normalizeClaudeUsageLimits(undefined),
-    };
-  }
-  const probeAbort = new AbortController();
-  void drainStream(proc.stderr, undefined, probeAbort.signal);
-
-  const initReqId = `init_${randomUUID().slice(0, 8)}`;
-  const usageReqId = `usage_${randomUUID().slice(0, 8)}`;
-
-  let account: ClaudeAccountInfo | undefined;
-  let models: DriverModelInfo[] = [];
-  let slashCommands: string[] = [];
-  let usageRaw: unknown;
-
-  let finishProbe: () => void = () => {};
-  let readOutPromise: Promise<void> = Promise.resolve();
-  const donePromise = new Promise<void>((resolveDone) => {
-    let resolved = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
-    let cancelPromise: Promise<void> | null = null;
-    const cancelReaderOnce = (): Promise<void> => {
-      if (activeReader && !cancelPromise) {
-        cancelPromise = activeReader.cancel().catch(() => {});
-      }
-      return cancelPromise ?? Promise.resolve();
-    };
-    const finish = (): void => {
-      if (resolved) return;
-      resolved = true;
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        timer = undefined;
-      }
-      void cancelReaderOnce();
-      resolveDone();
-    };
-    finishProbe = finish;
-    if (!proc.stdout || !proc.stdin) {
-      finish();
-      return;
-    }
-    timer = setTimeout(finish, timeoutMs);
-    unrefTimer(timer);
-
-    const readOut = async (): Promise<void> => {
-      if (!proc.stdout) { finish(); return; }
-      const reader = proc.stdout.getReader();
-      activeReader = reader;
-      const decoder = new TextDecoder();
-      const lineBuf = new NdjsonLineBuffer(4 * 1024 * 1024);
-      let gotInit = false;
-      let gotUsage = false;
-      const handleProbeLine = (line: string): void => {
-        let parsed: unknown;
-        try { parsed = JSON.parse(line); } catch { return; }
-        const msg = asRecord(parsed);
-        if (!msg) return;
-        const type = String(msg['type'] ?? '');
-        if (type === 'system' && msg['subtype'] === 'init') {
-          if (Array.isArray(msg['slash_commands'])) {
-            slashCommands = (msg['slash_commands'] as unknown[]).filter((s): s is string => typeof s === 'string');
-          }
-          if (Array.isArray(msg['models'])) {
-            models = parseClaudeModelsList(msg['models']);
-          }
-        } else if (type === 'control_response') {
-          const resp = asRecord(msg['response']);
-          const reqId = typeof resp?.['request_id'] === 'string' ? resp['request_id'] : '';
-          const inner = asRecord(resp?.['response']) ?? resp;
-          if (reqId === initReqId && inner) {
-            gotInit = true;
-            const acc = asRecord(inner['account']);
-            if (acc) {
-              account = {
-                ...(typeof acc['email'] === 'string' ? { email: acc['email'] } : {}),
-                ...(typeof acc['subscriptionType'] === 'string' ? { subscriptionType: acc['subscriptionType'] } : {}),
-                ...(typeof acc['planLabel'] === 'string' ? { planLabel: acc['planLabel'] } : {}),
-                ...(typeof acc['tokenSource'] === 'string' ? { tokenSource: acc['tokenSource'] } : {}),
-                ...(typeof acc['apiKeySource'] === 'string' ? { apiKeySource: acc['apiKeySource'] } : {}),
-              };
-            }
-            const parsedModels = parseClaudeModelsList(inner['models']);
-            if (parsedModels.length > 0) models = parsedModels;
-            if (Array.isArray(inner['commands'])) {
-              slashCommands = (inner['commands'] as unknown[])
-                .map((c) => (typeof c === 'string' ? c : typeof asRecord(c)?.['name'] === 'string' ? String(asRecord(c)!['name']) : ''))
-                .filter(Boolean);
-            }
-            if (inner['usage'] || inner['rate_limits'] || inner['five_hour'] || inner['seven_day']) {
-              usageRaw = inner['usage'] ?? inner;
-              gotUsage = true;
-            }
-          } else if (reqId === usageReqId && inner) {
-            gotUsage = true;
-            usageRaw = inner['usage'] ?? inner;
-          }
-          if (gotInit && gotUsage) {
-            finish();
-          }
-        }
-      };
-      try {
-        while (!resolved) {
-          const { value, done } = await reader.read();
-          if (done) {
-            const tail = decoder.decode();
-            if (tail) {
-              for (const line of lineBuf.push(tail)) handleProbeLine(line);
-            }
-            for (const line of lineBuf.flush()) handleProbeLine(line);
-            break;
-          }
-          if (!value) continue;
-          for (const line of lineBuf.push(decoder.decode(value, { stream: true }))) {
-            handleProbeLine(line);
-            if (resolved) break;
-          }
-        }
-      } catch {
-        // stream closed
-      } finally {
-        await (cancelPromise ?? reader.cancel().catch(() => {}));
-        if (activeReader === reader) activeReader = null;
-        reader.releaseLock();
-        finish();
-      }
-    };
-    readOutPromise = readOut();
-  });
-
-  try {
-    if (proc.stdout && proc.stdin) {
-      try {
-        proc.stdin.write(`${JSON.stringify({ type: 'control_request', request_id: initReqId, request: { subtype: 'initialize' } })}\n`);
-        proc.stdin.write(`${JSON.stringify({ type: 'control_request', request_id: usageReqId, request: { subtype: 'get_usage' } })}\n`);
-      } catch {
-        // Child exited or stdin errored before control requests could be written
-        finishProbe();
-      }
-    } else {
-      finishProbe();
-    }
-    await donePromise;
-  } finally {
-    probeAbort.abort();
-    finishProbe();
-    await readOutPromise.catch(() => {});
-    await stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 2_000 });
-  }
-
-  return {
-    ...(account ? { account } : {}),
-    models,
-    slashCommands,
-    usage: normalizeClaudeUsageLimits(usageRaw, { account }),
+} = {}): Promise<ClaudeCapabilitiesSnapshot> {
+  const { claudeConfigDir, requireOsContainment, stateDir, spawnContainedImpl } = options;
+  // With this one Claude Code takes itself for the terminal of an editor and looks for that editor.
+  const { FORCE_CODE_TERMINAL: _, ...own } = buildClaudeCodeEnv(options.env ?? process.env, claudeConfigDir);
+  const env: Record<string, string> = {
+    ...own,
+    MISE_OFFLINE: '1',
+    ENABLE_CLAUDEAI_MCP_SERVERS: 'false',
+    CLAUDE_CODE_AUTO_CONNECT_IDE: '0',
+    CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL: '1',
   };
+  const settingsEnv = { ...env, ...claudeSettingsVariables(env) };
+  const claude = openClaudeQuery(await loadClaudeSdk(), {
+    bin: options.binaryPath ?? resolveHarnessBinary('claude', { env: options.env }) ?? 'claude',
+    cwd: resolveSafeProbeCwd(env['HOME'] ?? homedir()),
+    env,
+    spawn: options.spawnImpl ?? ((cmd, opts) => claudeSubprocess(spawnExternalProgram([...cmd], {
+      ...opts, driverId: 'claude-code', requireOsContainment, claudeConfigDir, stateDir, spawnContainedImpl,
+    }))),
+    options: {
+      persistSession: false,
+      settingSources: ['user', 'project', 'local'],
+      settings: { disableAllHooks: true },
+      tools: [],
+      mcpServers: {},
+      strictMcpConfig: !hasManagedMcpConfig(env),
+    },
+  });
+  const reading = new AbortController();
+  const stderr = createStderrRingBuffer();
+  const complaints = drainStream(claude.child.stderr, stderr, reading.signal);
+  let keepsRunningMs = 0;
+  try {
+    let failure: unknown;
+    const answer = await answerWithin(ANSWER_TIMEOUT_MS, claude.query.initializationResult().catch((err: unknown) => { failure = err; }));
+    if (!answer) {
+      await answeredWithin(500, complaints);
+      const reason = stderr.tail() || (failure === undefined ? '' : sanitizeDriverErrorText(failure));
+      throw new Error(`${failure === undefined
+        ? `Claude Code did not answer within ${ANSWER_TIMEOUT_MS / 1_000} seconds.`
+        : 'Claude Code ended without an answer.'}${reason ? ` ${reason}` : ''}`);
+    }
+    keepsRunningMs = gatewayFetchMs(settingsEnv);
+    const account = accountInfo(answer.account);
+    const signedIn = isSignedIn(account, settingsEnv);
+    const [limits, settings = []] = signedIn
+      ? await Promise.all([
+        answerWithin(DETAILS_TIMEOUT_MS, claude.query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true })),
+        answerWithin(DETAILS_TIMEOUT_MS, settingsFiles(claude)),
+      ])
+      : [undefined, undefined];
+    const scoped = plainRecords(asPlainRecord(limits?.rate_limits)?.['model_scoped']);
+    const overageModel = scoped.length === 1 ? text(scoped[0]?.['display_name']) : undefined;
+    return {
+      signedIn,
+      account,
+      models: claudeModels(answer.models, settings),
+      commands: claudeCommands(answer.commands),
+      ...(limits ? { usage: normalizeClaudeUsageLimits(limits, account) } : {}),
+      ...(overageModel !== undefined ? { overageModel } : {}),
+    };
+  } finally {
+    const end = (): void => {
+      reading.abort();
+      claude.close();
+      void stopChildGracefully(claude.child, { graceMs: STOP_GRACE_MS }).catch(() => {});
+    };
+    if (keepsRunningMs > 0) unrefTimer(setTimeout(end, keepsRunningMs));
+    else end();
+  }
 }

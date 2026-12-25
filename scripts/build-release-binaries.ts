@@ -4,11 +4,13 @@
  * `goodvibes-agent`, `goodvibes-daemon`).
  *
  * Compiles every entrypoint with `--root .` alongside ALL runtime Worker
- * entrypoints so QuickJS-WASM plugins, QuickJS-WASM codemode, and the SQLite
- * off-thread WAL read worker all run inside real OS Worker threads in compiled
- * binaries — and verifies every compiled executable actually embeds:
+ * entrypoints so QuickJS-WASM plugins, QuickJS-WASM codemode, the SQLite
+ * off-thread WAL read worker, the reader of Claude Code's stored
+ * conversations, and the reader of attached Office files all run inside
+ * real OS Worker threads in compiled binaries — and verifies every
+ * compiled executable actually embeds:
  *   1. QuickJS WASM (`emscripten-module-*.wasm` + `\x00asm\x01\x00\x00\x00` magic header)
- *   2. All 3 Worker scripts under `/$bunfs/root/...`
+ *   2. All 5 Worker scripts under `/$bunfs/root/...`
  *   3. The target OS/arch `@ast-grep/napi` native `.node` binding
  *
  * Usage:
@@ -22,12 +24,16 @@ export const COMPILED_WORKER_ENTRYPOINTS = [
   'packages/tools-core/src/plugins/plugin-worker-entry.ts',
   'packages/tools-core/src/codemode/sandbox-worker.ts',
   'packages/kernel/src/sqlite-read-worker-entry.ts',
+  'packages/driver-claude-code/src/history-worker-entry.ts',
+  'packages/documents/src/office-text-worker-entry.ts',
 ] as const;
 
 export const EXPECTED_BUNDLED_WORKER_PATHS = [
   'packages/tools-core/src/plugins/plugin-worker-entry.js',
   'packages/tools-core/src/codemode/sandbox-worker.js',
   'packages/kernel/src/sqlite-read-worker-entry.js',
+  'packages/driver-claude-code/src/history-worker-entry.js',
+  'packages/documents/src/office-text-worker-entry.js',
 ] as const;
 
 interface BinarySpec {
@@ -165,6 +171,8 @@ function main(): void {
       process.execPath,
       'build',
       '--compile',
+      // A compiled program would otherwise read the `.env` of whatever folder it is started in.
+      '--no-compile-autoload-dotenv',
       '--root',
       '.',
       ...(target.bunTarget ? [`--target=${target.bunTarget}`] : []),
@@ -184,7 +192,7 @@ function main(): void {
     }
     chmodSync(outPath, 0o755);
     verifyCompiledBinaryAssets(outPath, target);
-    console.log(`[build-release-binaries] Verified embedded QuickJS WASM, 3 Workers, and @ast-grep/napi in ${spec.name}.`);
+    console.log(`[build-release-binaries] Verified embedded QuickJS WASM, ${EXPECTED_BUNDLED_WORKER_PATHS.length} Workers, and @ast-grep/napi in ${spec.name}.`);
   }
 }
 

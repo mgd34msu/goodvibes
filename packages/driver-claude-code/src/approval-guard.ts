@@ -1,9 +1,8 @@
+import { stripVTControlCharacters } from 'node:util';
 import type { RiskClass } from '@goodvibes/contracts';
 import {
-  evaluateReadOnlyWorkspaceRootDeny,
   extractHarnessApprovalTargets,
   hasHarnessWritePayload,
-  redactLocalText,
   resolveEffectiveHarnessRiskClass,
 } from '@goodvibes/driver-core';
 
@@ -14,6 +13,16 @@ export function asPlainRecord(v: unknown): Record<string, unknown> | null {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
   const proto = Object.getPrototypeOf(v);
   return proto === Object.prototype || proto === null ? (v as Record<string, unknown>) : null;
+}
+
+/** The plain objects of a list; anything else in it is left out. */
+export function plainRecords(list: unknown): Record<string, unknown>[] {
+  const records: Record<string, unknown>[] = [];
+  for (const entry of Array.isArray(list) ? list : []) {
+    const record = asPlainRecord(entry);
+    if (record) records.push(record);
+  }
+  return records;
 }
 
 const MAX_STRICT_PLAIN_DEPTH = 64;
@@ -152,6 +161,9 @@ export interface ClaudeInitialCanUseToolEval {
     readonly targetPaths?: readonly string[] | undefined;
     readonly rawInput: Record<string, unknown>;
     readonly unverifiableReason?: string | undefined;
+    readonly detail?: string | undefined;
+    readonly detailKind?: 'command' | 'input' | undefined;
+    readonly reason?: string | undefined;
   };
   readonly driverHardDeny: boolean;
   readonly hardDenyReason?: string | undefined;
@@ -162,9 +174,10 @@ export function evaluateClaudeCanUseToolRequest(params: {
   readonly toolName: string;
   readonly rawInputUnknown: unknown;
   readonly isNonOwnerSession: boolean;
-  readonly isPlanMode: boolean;
-  readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
-  readonly workspaceRoot: string;
+  /** What Claude says about the request. */
+  readonly title?: unknown;
+  readonly description?: unknown;
+  readonly decisionReason?: unknown;
 }): ClaudeInitialCanUseToolEval {
   const parsedInput = asPlainRecord(params.rawInputUnknown);
   const toolInput = parsedInput ?? {};
@@ -189,42 +202,40 @@ export function evaluateClaudeCanUseToolRequest(params: {
   );
   const kind = resolveClaudeApprovalKind(riskClass, targetPaths, carriesWritePayload);
   const normalizedRawInput = extracted.normalizedRawInput ?? toolInput;
+  const said = (value: unknown): string | undefined =>
+    typeof value === 'string' && value.trim() ? stripVTControlCharacters(value).trim() : undefined;
+  const about = said(params.description) ?? targetPaths[0];
+  const summary = (said(params.title) ?? (about ? `${params.toolName}: ${about}` : params.toolName)).replace(/\s*\n\s*/g, ' ');
+  const reason = said(params.decisionReason);
+  // A command is shown as it is. An MCP tool, or a tool that is not about one file, has nothing but
+  // its input to show. Claude names that file in these fields; a `to` or `cwd` of another tool is none.
+  const aboutOneFile = typeof toolInput['file_path'] === 'string' || typeof toolInput['notebook_path'] === 'string';
+  const shown = cmd
+    ? { detail: cmd, detailKind: 'command' as const }
+    : (params.toolName.startsWith('mcp__') || !aboutOneFile) && Object.keys(toolInput).length > 0
+      ? { detail: JSON.stringify(toolInput, null, 2), detailKind: 'input' as const }
+      : undefined;
   const approvalReq = {
     callId: params.requestId,
     toolName: params.toolName,
     riskClass,
     kind,
-    summary: cmd
-      ? `Claude ${redactLocalText(params.toolName).slice(0, 60)}: ${redactLocalText(cmd).slice(0, 80)}`
-      : `Claude ${redactLocalText(params.toolName).slice(0, 60)}${targetPaths[0] ? ` ${redactLocalText(targetPaths[0]).slice(0, 120)}` : ''}`,
+    summary,
+    ...shown,
+    ...(reason && reason !== summary ? { reason } : {}),
     command: cmd,
     ...(targetPaths.length > 0 ? { targetPaths } : {}),
     rawInput: normalizedRawInput,
     ...(unverifiableReason ? { unverifiableReason } : {}),
   };
 
-  const roDenyReason = evaluateReadOnlyWorkspaceRootDeny({
-    readOnlyWorkspaceRoots: params.readOnlyWorkspaceRoots,
-    workspaceRoot: params.workspaceRoot,
-    toolName: params.toolName,
-    riskClass,
-    kind,
-    targetPaths,
-    rawInput: normalizedRawInput,
-    carriesWritePayload,
-  });
+  // Claude Code decides what needs asking; only a message from a channel is refused here.
   const driverHardDeny =
-    (params.isNonOwnerSession && (riskClass !== 'read' || Boolean(unverifiableReason)))
-    || (params.isPlanMode && ((riskClass !== 'read' && riskClass !== 'exec') || Boolean(unverifiableReason)))
-    || Boolean(roDenyReason);
+    params.isNonOwnerSession && (riskClass !== 'read' || Boolean(unverifiableReason));
   const hardDenyReason = driverHardDeny
     ? (unverifiableReason
       ? `Blocked unverifiable tool input: ${unverifiableReason}`
-      : params.isNonOwnerSession
-        ? 'Non-owner session is strictly read-only'
-        : params.isPlanMode && riskClass !== 'read' && riskClass !== 'exec'
-          ? 'Plan mode is strictly read-only'
-          : (roDenyReason ?? 'Blocked by readOnlyWorkspaceRoots'))
+      : 'Non-owner session is strictly read-only')
     : undefined;
 
   return {
@@ -242,9 +253,6 @@ export function validateClaudeUpdatedToolInput(params: {
   readonly initialRiskClass: RiskClass;
   readonly updatedInput: unknown;
   readonly isNonOwnerSession: boolean;
-  readonly isPlanMode: boolean;
-  readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
-  readonly workspaceRoot: string;
 }):
   | { readonly ok: true; readonly effectiveToolInput: Record<string, unknown> }
   | { readonly ok: false; readonly denyReason: string } {
@@ -262,49 +270,24 @@ export function validateClaudeUpdatedToolInput(params: {
     riskClass: params.baseRiskClass,
     rawInput: safeUpdated,
   });
-  const updatedTargetPaths = [
-    ...new Set([...updatedExtracted.targetPaths, ...extractTargetPathsFromToolInput(safeUpdated)]),
-  ];
-  const updatedCarriesWritePayload = hasHarnessWritePayload(safeUpdated);
   const updatedRiskClass: RiskClass = resolveEffectiveHarnessRiskClass(
     params.baseRiskClass,
     updatedExtracted.commands.length > 0,
-    updatedCarriesWritePayload,
+    hasHarnessWritePayload(safeUpdated),
   );
-  const updatedApprovalKind = resolveClaudeApprovalKind(
-    updatedRiskClass,
-    updatedTargetPaths,
-    updatedCarriesWritePayload,
-  );
-  const updatedRoDenyReason = evaluateReadOnlyWorkspaceRootDeny({
-    readOnlyWorkspaceRoots: params.readOnlyWorkspaceRoots,
-    workspaceRoot: params.workspaceRoot,
-    toolName: params.toolName,
-    riskClass: updatedRiskClass,
-    kind: updatedApprovalKind,
-    targetPaths: updatedTargetPaths,
-    rawInput: updatedExtracted.normalizedRawInput ?? safeUpdated,
-    carriesWritePayload: updatedCarriesWritePayload,
-  });
   const updatedUnverifiableReason = updatedExtracted.unverifiableReason;
   const riskEscalated = isClaudeRiskEscalation(params.initialRiskClass, updatedRiskClass);
   const postUpdateHardDeny =
     Boolean(updatedUnverifiableReason)
     || riskEscalated
-    || (params.isNonOwnerSession && updatedRiskClass !== 'read')
-    || (params.isPlanMode && updatedRiskClass !== 'read' && updatedRiskClass !== 'exec')
-    || Boolean(updatedRoDenyReason);
+    || (params.isNonOwnerSession && updatedRiskClass !== 'read');
 
   if (postUpdateHardDeny) {
     const denyReason = updatedUnverifiableReason
       ? `Blocked unverifiable rewritten tool input: ${updatedUnverifiableReason}`
       : params.isNonOwnerSession && updatedRiskClass !== 'read'
         ? 'Blocked rewritten tool input: non-owner session is strictly read-only'
-        : params.isPlanMode && updatedRiskClass !== 'read' && updatedRiskClass !== 'exec'
-          ? 'Blocked rewritten tool input: plan mode is strictly read-only'
-          : riskEscalated
-            ? `Blocked rewritten tool input: escalated risk class from "${params.initialRiskClass}" to "${updatedRiskClass}"`
-            : (updatedRoDenyReason ?? 'Blocked rewritten tool input by readOnlyWorkspaceRoots');
+        : `Blocked rewritten tool input: escalated risk class from "${params.initialRiskClass}" to "${updatedRiskClass}"`;
     return { ok: false, denyReason };
   }
 

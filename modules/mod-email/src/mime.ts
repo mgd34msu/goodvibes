@@ -507,7 +507,9 @@ export function encodeHeaderText(value: string): string {
 
 /** Encode the names in front of addresses (`Zoë <zoe@example.com>`); an address itself is never encoded. */
 export function encodeAddressHeader(value: string): string {
-  if (isPlainHeaderText(value)) return value;
+  // A line of a mail holds less than 1000 characters.
+  const isLong = value.length > 900;
+  if (isPlainHeaderText(value) && !isLong) return value;
   // One entry per comma that is not inside a quoted name.
   const entries = value.match(/(?:"(?:\\.|[^"\\])*"?|[^",])+/g) ?? [value];
   return entries.map((entry) => {
@@ -519,7 +521,7 @@ export function encodeAddressHeader(value: string): string {
     const quoted = /^"(.*)"$/.exec(m[1]);
     const name = quoted ? quoted[1]!.replace(/\\(.)/g, '$1') : m[1];
     return `${encodeHeaderWords(name)}\r\n <${m[2]!}>`;
-  }).join(', ');
+  }).join(isLong ? ',\r\n ' : ', ');
 }
 
 /** A MIME parameter holding a file name: quoted when it is ASCII, else as RFC 2231 says (`filename*=UTF-8''…`). */

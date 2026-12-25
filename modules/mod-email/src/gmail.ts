@@ -165,7 +165,7 @@ export interface GmailMail extends Pick<GmailMessageJson, 'threadId' | 'historyI
 }
 
 const MESSAGES_URL = 'https://gmail.googleapis.com/gmail/v1/users/me/messages/';
-const METADATA_QUERY = `?format=metadata${['From', 'To', 'Subject', 'Message-ID', 'In-Reply-To', 'References'].map((h) => `&metadataHeaders=${h}`).join('')}`;
+const METADATA_QUERY = `?format=metadata${['From', 'To', 'Reply-To', 'Subject', 'Message-ID', 'In-Reply-To', 'References'].map((h) => `&metadataHeaders=${h}`).join('')}`;
 
 /**
  * One mail with its text. `gone` when there is nothing to fetch, now or later; `failed` when the next sync has to try

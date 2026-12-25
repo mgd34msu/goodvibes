@@ -82,6 +82,16 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
     if (!cols.some((c) => c.name === 'text_at')) db.exec('ALTER TABLE mod_email_attachments ADD COLUMN text_at INTEGER');
     db.query("UPDATE mod_emails SET attachment_tries = ? WHERE id LIKE 'ext\\_%' ESCAPE '\\'").run(LOOK_AGAIN_TRIES);
   },
+}, {
+  // Where a mail wants its answers to go. Those stored so far are asked for it with their texts.
+  version: 5,
+  name: 'mod_email_v5_reply_to',
+  checksumSource: '-- additive-v5:mod_emails.reply_to',
+  up(db: Database): void {
+    const cols = db.query<{ name: string }, []>('PRAGMA table_info(mod_emails)').all();
+    if (!cols.some((c) => c.name === 'reply_to')) db.exec('ALTER TABLE mod_emails ADD COLUMN reply_to TEXT');
+    db.query("UPDATE mod_emails SET attachment_tries = ? WHERE id LIKE 'ext\\_%' ESCAPE '\\'").run(LOOK_AGAIN_TRIES);
+  },
 }];
 import {
   askGmailForThread,
@@ -126,7 +136,8 @@ import {
   formatDecodedAddressHeader,
   isForeignMail,
   normalizeEmailSessionId,
-  parseMailbox,
+  parseRecipients,
+  replyAddresses,
   sanitizeInboundHeader,
   SINGLE_EMAIL_RE,
   UNRESOLVED_MAIL_SECRET_REF_RE,
@@ -352,6 +363,7 @@ export class EmailService {
     id: string; folder: string; from_addr: string; to_addr: string; subject: string; body: string; received_at: number;
     account_id?: string | null; thread_id?: string | null; message_id?: string | null; in_reply_to?: string | null;
     references_hdr?: string | null; uid?: number | null; flags_json?: string | null; triage_status?: string | null;
+    reply_to?: string | null;
   }): EmailMessageRecord {
     let flags: string[] | undefined;
     if (r.flags_json) {
@@ -365,6 +377,7 @@ export class EmailService {
       folder: r.folder as EmailFolder,
       fromAddr: r.from_addr,
       toAddr: r.to_addr,
+      ...(r.reply_to ? { replyTo: r.reply_to } : {}),
       subject: r.subject,
       body: r.body,
       receivedAt: r.received_at,
@@ -390,7 +403,7 @@ export class EmailService {
       const attachments = attached.get(row.id);
       const mail = { ...this.mapEmailRow(row), ...(attachments ? { attachments } : {}) };
       if (sessionId !== undefined && isVerified && isForeignMail(row)) {
-        const words = [mail.fromAddr, mail.subject, mail.body, ...(attachments ?? []).map((a) => a.filename)];
+        const words = [mail.fromAddr, ...(mail.replyTo ? [mail.replyTo] : []), mail.subject, mail.body, ...(attachments ?? []).map((a) => a.filename)];
         this.exposure?.record(sessionId, 'email', mail.fromAddr);
         this.transport?.taintLedger?.recordRead(sessionId, 'email', mail.fromAddr, words.join('\n'));
       }
@@ -569,6 +582,8 @@ export class EmailService {
     readonly rawFromAddr?: string | undefined;
     readonly alreadyDecodedRfc2047?: boolean | undefined;
     readonly toAddr: string;
+    /** As `replyAddresses` gives it. */
+    readonly replyTo?: string | undefined;
     readonly subject: string;
     readonly body: string;
     readonly receivedAt?: number | undefined;
@@ -635,8 +650,8 @@ export class EmailService {
     this.db.transaction(() => {
       this.db.query(
         `INSERT OR IGNORE INTO mod_emails
-         (id, folder, from_addr, to_addr, subject, body, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr, uid, flags_json, triage_status, attachment_tries)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, folder, from_addr, to_addr, subject, body, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr, uid, flags_json, triage_status, attachment_tries, reply_to)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         finalId,
         folder,
@@ -654,6 +669,7 @@ export class EmailService {
         input.flags ? JSON.stringify(input.flags) : null,
         isReceived ? 'new' : null,
         input.received === 'not known' ? LOOK_AGAIN_TRIES : null,
+        input.replyTo ?? null,
       );
       for (const att of input.attachments ?? []) this.storeAttachment(finalId, att);
       if (input.received !== undefined && input.received !== 'not known') keepReceivedAttachments(this.db, finalId, input.received);
@@ -1318,6 +1334,7 @@ export class EmailService {
         ...(m.rawFromAddr ? { rawFromAddr: m.rawFromAddr } : {}),
         alreadyDecodedRfc2047: true,
         toAddr: m.toAddr,
+        ...(m.replyTo ? { replyTo: m.replyTo } : {}),
         subject: m.subject,
         body: m.body,
         ...(m.receivedAt !== undefined ? { receivedAt: m.receivedAt } : {}),
@@ -1423,6 +1440,7 @@ export class EmailService {
         attachments: now.attachments ?? [],
         from: address('from'),
         to: address('to'),
+        replyTo: replyAddresses(now.header('reply-to'), now.header('from') ?? ''),
         subject: sanitizeInboundHeader(decodeRfc2047(now.header('subject') ?? '')),
       };
     });
@@ -1597,6 +1615,7 @@ export class EmailService {
           references: mail.header('references'),
           fromAddr: from || 'unknown@gmail.com',
           toAddr: to || (folder === 'sent' || folder === 'drafts' ? '' : 'me@gmail.com'),
+          replyTo: replyAddresses(mail.header('reply-to'), from),
           subject: mail.header('subject') ?? '(no subject)',
           body: mail.text,
           ...(mail.receivedAt !== undefined ? { receivedAt: mail.receivedAt } : {}),
@@ -1670,6 +1689,7 @@ export class EmailService {
           ...(m.rawFromAddr ? { rawFromAddr: m.rawFromAddr } : {}),
           alreadyDecodedRfc2047: true,
           toAddr: m.toAddr || imapUser,
+          ...(m.replyTo ? { replyTo: m.replyTo } : {}),
           subject: m.subject || '(no subject)',
           body: m.body,
           ...(m.receivedAt !== undefined ? { receivedAt: m.receivedAt } : {}),
@@ -1815,7 +1835,7 @@ export class EmailService {
         const request = await this.apiRequestOf(accountId, provider, signal);
         const api = request && mailApi('Outlook', request, signal);
         if (api && hasMadeUpId) {
-          const to = parseMailbox(mail.toAddr)?.address ?? mail.toAddr;
+          const to = parseRecipients(mail.toAddr).mailboxes[0]!.address;
           found = { messageId: await askOutlookForSentId(api, { sentAt: mail.receivedAt, to, subject: mail.subject }) };
         } else if (api) {
           found = await askOutlookForThread(api, mail.messageId);
@@ -1874,11 +1894,7 @@ export class EmailService {
     readonly references?: readonly string[] | undefined;
     readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
   }): Promise<EmailMessageRecord> {
-    const rawTo = assertNoHeaderInjection(input.to, 'to');
-    const recipient = parseMailbox(rawTo);
-    if (!recipient) {
-      throw new Error(`Invalid recipient email: "${rawTo}"`);
-    }
+    const { mailboxes, header: safeTo } = parseRecipients(assertNoHeaderInjection(input.to, 'to'));
     let targetAccount = input.accountId ? this.accounts.getAccount(input.accountId) : null;
     if (input.accountId && !targetAccount) {
       throw new Error(`Unknown email account: ${input.accountId}`);
@@ -1905,9 +1921,6 @@ export class EmailService {
     }
     const safeFrom = explicitFrom ?? targetAccount?.emailAddress ?? (await this.configuredFromAddress()) ?? 'operator@local.invalid';
 
-    // The header and the stored mail keep the name; the mail servers are given the address alone.
-    const safeTo = recipient.header;
-    const toAddress = recipient.address;
     const answered = input.repliesTo === undefined ? undefined : await this.askForThread(this.answeredMail(input.repliesTo));
     const reference = answered && referenceTo(answered);
     const inReplyTo = input.inReplyTo ?? reference?.inReplyTo;
@@ -1940,7 +1953,7 @@ export class EmailService {
     let gmailThreadId: string | undefined;
     if (this.sender) {
       result = await this.sender({
-        to: toAddress,
+        to: mailboxes.map((m) => m.address).join(', '),
         subject: safeSubject,
         body: input.body,
         ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
@@ -1956,8 +1969,7 @@ export class EmailService {
         if (sentData.id) gmailExternalId = `gmail:${targetAccount.id}:${sentData.id}`;
       } else if (targetAccount.provider === 'msgraph-oauth') {
         result = await this.accounts.sendViaMicrosoftGraph(targetAccount.id, {
-          to: toAddress,
-          ...(recipient.name ? { toName: recipient.name } : {}),
+          to: safeTo,
           subject: safeSubject,
           body: input.body,
           ...(safeInReplyTo ? { inReplyTo: safeInReplyTo } : {}),
@@ -1976,7 +1988,7 @@ export class EmailService {
           user: creds.username,
           pass: creds.password,
           from: safeFrom,
-          to: toAddress,
+          to: safeTo,
           subject: safeSubject,
           body: input.body,
           rawRfc5322: composed.raw,
@@ -1999,7 +2011,7 @@ export class EmailService {
           user: defaultSmtp.user,
           pass: defaultSmtp.pass,
           from: safeFrom,
-          to: toAddress,
+          to: safeTo,
           subject: safeSubject,
           body: input.body,
           rawRfc5322: composed.raw,

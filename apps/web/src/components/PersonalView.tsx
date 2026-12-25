@@ -68,7 +68,7 @@ export function PersonalView(props: {
   const [expFromPattern, setExpFromPattern] = useState('');
   const [expSubjectPattern, setExpSubjectPattern] = useState('');
   const [expTtlHours, setExpTtlHours] = useState('72');
-  const [selectedEmail, setSelectedEmail] = useState<{ id: string; folder: MailFolder; fromAddr: string; toAddr?: string; subject: string; body: string; accountId?: string; createdAt?: number; attachments?: readonly MailAttachment[] } | null>(null);
+  const [selectedEmail, setSelectedEmail] = useState<{ id: string; folder: MailFolder; fromAddr: string; toAddr?: string; replyTo?: string; subject: string; body: string; accountId?: string; createdAt?: number; attachments?: readonly MailAttachment[] } | null>(null);
   const [events, setEvents] = useState<Array<{
     readonly id: string;
     readonly title: string;
@@ -1361,7 +1361,7 @@ export function PersonalView(props: {
                             type="button"
                             className="gv-btn"
                             onClick={() => {
-                              setMailTo(selectedEmail.folder === 'sent' ? selectedEmail.toAddr ?? '' : selectedEmail.fromAddr);
+                              setMailTo(selectedEmail.folder === 'sent' ? selectedEmail.toAddr ?? '' : selectedEmail.replyTo ?? selectedEmail.fromAddr);
                               setMailSubject(/^re:/i.test(selectedEmail.subject) ? selectedEmail.subject : `Re: ${selectedEmail.subject}`);
                               setAnsweredMail({ id: selectedEmail.id, subject: selectedEmail.subject });
                               const cameTo = mailSenders.find((s) => s.id === (selectedEmail.accountId === 'default' ? '' : selectedEmail.accountId ?? ''));
@@ -1380,8 +1380,9 @@ export function PersonalView(props: {
                         <button type="button" className="gv-btn" onClick={() => setSelectedEmail(null)}>Close</button>
                       </div>
                     </div>
-                    <div className="gv-muted" style={{ fontSize: 12 }}>
+                    <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>
                       From: {selectedEmail.fromAddr}{selectedEmail.toAddr ? ` · To: ${selectedEmail.toAddr}` : ''}
+                      {selectedEmail.replyTo ? ` · Reply to: ${selectedEmail.replyTo}` : ''}
                     </div>
                     <MailContent key={selectedEmail.id} client={client} body={selectedEmail.body} attachments={selectedEmail.attachments} onNotify={onNotify} />
                   </div>

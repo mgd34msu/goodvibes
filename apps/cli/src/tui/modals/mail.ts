@@ -41,6 +41,7 @@ export interface Mail {
   readonly folder: MailFolder;
   readonly fromAddr: string;
   readonly toAddr?: string | undefined;
+  readonly replyTo?: string | undefined;
   readonly subject: string;
   readonly body: string;
   readonly receivedAt: number;
@@ -123,8 +124,9 @@ function openedParts(screen: MailScreen, opened: OpenedMail, { cols, rows }: Dra
   const head = shownFile ? [] : [
     `From: ${oneLine(mail.fromAddr)}`,
     ...(mail.toAddr ? [`To: ${oneLine(mail.toAddr)}`] : []),
+    ...(mail.replyTo ? [`Reply to: ${oneLine(mail.replyTo)}`] : []),
     new Date(mail.receivedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }),
-  ];
+  ].flatMap((line) => wrapAnsiLine(line, layout.innerWidth).slice(0, 4));
   const files = shownFile ? [] : mail.attachments ?? [];
   // Many files leave room for the text; the list of them scrolls.
   const fileRows = Math.min(files.length, Math.max(2, Math.floor(body / 3)));

@@ -4,8 +4,8 @@ import { pause } from './imap-reread.ts';
 import { keepReceivedAttachments, type ReceivedAttachment } from './received-attachments.ts';
 
 /**
- * 4.4.0 and before kept only one text of a fetched mail and not what it has attached, did not know every character set,
- * and from an IMAP server showed the raw files where there was no text. Each of those mails carries in
+ * 4.4.0 and before kept only one text of a fetched mail and neither what it has attached nor where its answers go, did
+ * not know every character set, and from an IMAP server showed the raw files where there was no text. Each of those mails carries in
  * `attachment_tries` how often it may still be looked at in its account; the mark goes away once that is done, so a job
  * that was interrupted goes on where it stopped.
  */
@@ -31,6 +31,7 @@ export interface FoundMail {
   readonly attachments: readonly ReceivedAttachment[];
   readonly from?: string | undefined;
   readonly to?: string | undefined;
+  readonly replyTo?: string | undefined;
   readonly subject?: string | undefined;
 }
 
@@ -79,10 +80,12 @@ function takeOver(db: Database, id: string, now: FoundMail): void {
   );
   const subject = readable(stored.subject, now.subject);
   const isThreadOfSubject = !stored.inReplyTo && (stored.thread?.startsWith(LOCAL_THREAD) ?? false);
-  db.query('UPDATE mod_emails SET body = COALESCE(?, body), from_addr = ?, to_addr = ?, subject = ?, thread_id = ? WHERE id = ?').run(
+  db.query('UPDATE mod_emails SET body = COALESCE(?, body), from_addr = ?, to_addr = ?, reply_to = ?, subject = ?, thread_id = ? WHERE id = ?').run(
     text ?? null,
     readable(stored.from, now.from),
-    readable(stored.to, now.to),
+    // Of several receivers only the first was kept, or all of them as one name.
+    now.to && !isOwnVersion && !UNREADABLE.test(now.to) ? now.to : stored.to,
+    now.replyTo ?? null,
     subject,
     subject !== stored.subject && isThreadOfSubject ? localThread(stored.account, bareSubject(subject) || id) : stored.thread,
     id,

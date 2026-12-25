@@ -206,7 +206,7 @@ export function readStoredImapMails<M extends KnownMail & { readonly isTextBroke
   return readKnownMails(mailbox, mails, async (connection, uid, { isTextBroken }) => {
     const { send, answerTo } = connection;
     const structureTag = send(`UID FETCH ${uid} (UID BODYSTRUCTURE)`);
-    const headerTag = send(`UID FETCH ${uid} (BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT CONTENT-TYPE)]<0.32768>)`);
+    const headerTag = send(`UID FETCH ${uid} (BODY.PEEK[HEADER.FIELDS (FROM TO REPLY-TO SUBJECT CONTENT-TYPE)]<0.32768>)`);
     const lines = inlineImapListChunks((await answerTo(structureTag)).chunks);
     const header = (await answerTo(headerTag)).chunks.find((c) => c.literalBytes && /\bBODY\[HEADER\b/i.test(c.line))?.literalBytes;
     const at = lines.findIndex((line) => /^\*\s+\d+\s+FETCH\b.*\bBODYSTRUCTURE\b/i.test(line));

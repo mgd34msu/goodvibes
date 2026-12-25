@@ -192,7 +192,7 @@ export function createEmailModule(
           return {
             output: msgs.map((m) => {
               const names = m.attachments?.map((a) => a.filename).join(', ');
-              return `[${m.id}] (${m.folder}) From: ${m.fromAddr} | Subject: ${m.subject}${names ? ` | Attachments: ${names}` : ''}`;
+              return `[${m.id}] (${m.folder}) From: ${m.fromAddr}${m.replyTo ? ` | Reply to: ${m.replyTo}` : ''} | Subject: ${m.subject}${names ? ` | Attachments: ${names}` : ''}`;
             }).join('\n') || '(no messages)',
             detail: `${msgs.length} emails`,
           };
@@ -214,6 +214,7 @@ export function createEmailModule(
           const head = [
             `From: ${m.fromAddr}`,
             `To: ${m.toAddr}`,
+            ...(m.replyTo ? [`Reply to: ${m.replyTo}`] : []),
             ...(account ? [`Account: ${account}`] : []),
             `Subject: ${m.subject}`,
             ...(m.attachments ? ['Attachments:'] : []),
@@ -266,7 +267,8 @@ export function createEmailModule(
         description: 'Send an outbound email message through a connected email account.',
         riskClass: 'network',
         inputSchema: z.object({
-          to: z.string().min(1),
+          to: z.string().min(1)
+            .describe('Address, or several with commas between them. An answer goes to all of what the mail has as "Reply to", and to its sender only where it has none.'),
           subject: z.string().min(1),
           body: z.string(),
           from: z.string().min(1).optional()

@@ -27,7 +27,10 @@ describe('mod-email', () => {
       svc.read(mail.id, 'sess-1');
       expect(exposure.isExposed('sess-1')).toBe(true);
       await svc.send({ to: 'friend@example.com', subject: 'Hi', body: 'Hello' });
-      expect(sent).toEqual(['friend@example.com']);
+      // What looks like an address in a name is not one, and nobody gets a mail twice.
+      await svc.send({ to: '"Sales, a@x.example" <bob@example.com>, Team: Ann (home) <ann@example.com>, BOB@example.com;', subject: 'Hi', body: 'Hello' });
+      expect(sent).toEqual(['friend@example.com', 'bob@example.com, ann@example.com']);
+      await expect(svc.send({ to: 'friend@example.com, Bob', subject: 'Hi', body: 'Hello' })).rejects.toThrow('"Bob"');
     } finally {
       db.close();
     }

@@ -7,6 +7,7 @@ import type { DnsLookupFn } from '@goodvibes/sandbox';
 import {
   formatDecodedAddressHeader,
   isImapBufferLimitError,
+  replyAddresses,
   sanitizeInboundHeader,
   UNRESOLVED_MAIL_SECRET_REF_RE,
 } from './headers-and-attachments.ts';
@@ -46,6 +47,7 @@ export interface ImapFetchedMessage {
   readonly fromAddr: string;
   readonly rawFromAddr?: string | undefined;
   readonly toAddr: string;
+  readonly replyTo?: string | undefined;
   readonly subject: string;
   readonly body: string;
   /** The date of the mail, in milliseconds; missing only when neither the mail nor the server gives one. */
@@ -102,12 +104,20 @@ export function parseHeaderBlock(raw: Buffer | string, structure = ''): Map<stri
   return map;
 }
 
-/** Sender, receivers and subject as they are shown; empty where the mail does not say. */
-export function shownHeaders(headers: ReadonlyMap<string, string>): { readonly from: string; readonly to: string; readonly subject: string } {
+/** Sender, receivers and subject as they are shown, empty where the mail does not say, and where its answers go. */
+export function shownHeaders(headers: ReadonlyMap<string, string>): {
+  readonly from: string;
+  readonly to: string;
+  readonly subject: string;
+  readonly replyTo?: string | undefined;
+} {
+  const from = headers.get('from') ?? '';
+  const replyTo = replyAddresses(headers.get('reply-to'), from);
   return {
-    from: formatDecodedAddressHeader(headers.get('from') ?? ''),
+    from: formatDecodedAddressHeader(from),
     to: formatDecodedAddressHeader(headers.get('to') ?? ''),
     subject: sanitizeInboundHeader(decodeRfc2047(headers.get('subject') ?? '')),
+    ...(replyTo ? { replyTo } : {}),
   };
 }
 
@@ -354,7 +364,7 @@ async function fetchViaImap(config: ImapMailbox & {
 
     const maxFetch = Math.max(1, Math.min(25, config.limit ?? 10));
     const useUidRange = typeof config.sinceUid === 'number' && config.sinceUid > 0 && !uidValidityChanged;
-    const boundedHeaderItem = 'BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE CONTENT-TRANSFER-ENCODING)]<0.32768>';
+    const boundedHeaderItem = 'BODY.PEEK[HEADER.FIELDS (FROM TO REPLY-TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE CONTENT-TRANSFER-ENCODING)]<0.32768>';
     const firstTextItem = `BODY.PEEK[TEXT]<0.${FIRST_TEXT_BYTES}>`;
     const fullFetchItems = `(UID FLAGS INTERNALDATE BODYSTRUCTURE ${boundedHeaderItem} ${firstTextItem})`;
     let targetUids: readonly number[] = config.uids ?? [];
@@ -652,6 +662,7 @@ async function fetchViaImap(config: ImapMailbox & {
                 fromAddr: shown.from || 'unknown@imap',
                 ...(rawFrom ? { rawFromAddr: rawFrom } : {}),
                 toAddr: shown.to || config.user,
+                ...(shown.replyTo ? { replyTo: shown.replyTo } : {}),
                 subject: shown.subject || '(no subject)',
                 body: body.trim() || '[Truncated: message metadata exceeded IMAP sync buffer limit]',
                 ...(receivedAt !== undefined ? { receivedAt } : {}),
@@ -874,6 +885,7 @@ async function fetchViaImap(config: ImapMailbox & {
           fromAddr: shown.from || 'unknown@imap',
           ...(rawFrom ? { rawFromAddr: rawFrom } : {}),
           toAddr: shown.to || config.user,
+          ...(shown.replyTo ? { replyTo: shown.replyTo } : {}),
           subject: shown.subject || '(no subject)',
           body,
           ...(receivedAt !== undefined ? { receivedAt } : {}),

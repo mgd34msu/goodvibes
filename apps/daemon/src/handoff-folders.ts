@@ -405,9 +405,10 @@ async function dropArriving(daemon: DaemonContext, { repoRoot, slug }: ArrivingW
       // Cut off while Git was making it: it is locked still, and nothing says yet whose it is.
       await execHardenedGit(repoRoot, ['worktree', 'remove', '--force', '--force', worktree], c).catch(() => {});
       rmSync(worktree, { recursive: true, force: true });
-      await execHardenedGit(repoRoot, ['branch', '-D', branchName], c).catch(() => {});
     });
   }
+  // Git that is stopped while it makes the folder takes the folder away again, but not the branch.
+  await execHardenedGit(repoRoot, ['branch', '-D', branchName], c).catch(() => {});
   const refs = await execHardenedGit(repoRoot, ['for-each-ref', '--format=%(refname)', `refs/goodvibes/handoff/${slug}/`], c).catch(() => undefined);
   for (const refName of refs?.ok ? refs.stdout.split('\n').filter(Boolean) : []) {
     await execHardenedGit(repoRoot, ['update-ref', '-d', '--', refName], c).catch(() => {});
@@ -418,7 +419,6 @@ async function dropArriving(daemon: DaemonContext, { repoRoot, slug }: ArrivingW
 export async function dropCutOffArrivals(daemon: DaemonContext): Promise<void> {
   const cutOff = daemon.sink.getSetting<readonly ArrivingWorktree[]>(ARRIVING_KEY, []);
   if (cutOff.length === 0) return;
-  setArriving(daemon, () => []);
   const used = daemon.sink.listSessions().flatMap((s) => [
     ...(s.worktreePath ? [real(s.worktreePath)] : []),
     ...daemon.sink.listSessionWorkspaces(s.id).flatMap((root) => (root.worktreePath ? [real(root.worktreePath)] : [])),
@@ -426,6 +426,7 @@ export async function dropCutOffArrivals(daemon: DaemonContext): Promise<void> {
   for (const arriving of cutOff) {
     const folder = real(worktreeFolder(daemon, arriving.slug));
     if (!used.some((path) => below(folder, path) !== undefined)) await dropArriving(daemon, arriving);
+    setArriving(daemon, (all) => all.filter(({ slug }) => slug !== arriving.slug));
   }
 }
 

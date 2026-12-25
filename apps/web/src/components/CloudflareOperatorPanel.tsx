@@ -123,6 +123,13 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
   const trimmedTunnelId = tunnelId.trim();
   const trimmedAppId = accessAppId.trim();
   const trimmedPolicyId = policyId.trim();
+  const dnsRecord = {
+    zoneId: trimmedZoneId,
+    type: dnsType,
+    name: dnsName.trim(),
+    content: dnsContent.trim(),
+    ...(dnsType !== 'TXT' && dnsProxied !== null ? { proxied: dnsProxied } : {}),
+  };
   const newAppName = (accessAppName ?? DEFAULT_APP_NAME).trim();
   const newPolicyName = (policyName ?? DEFAULT_POLICY_NAME).trim();
   const newPolicyEmail = policyEmail.trim();
@@ -531,13 +538,7 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
               disabled={!client || busy || !trimmedZoneId || !dnsName.trim() || !dnsContent.trim()}
               onClick={() => void runOp(
                 'cloudflare.dns.upsert',
-                () => callWithStepUp('cloudflare.dns.upsert', {
-                  zoneId: trimmedZoneId,
-                  type: dnsType,
-                  name: dnsName.trim(),
-                  content: dnsContent.trim(),
-                  ...(dnsType !== 'TXT' && dnsProxied !== null ? { proxied: dnsProxied } : {}),
-                }),
+                () => callWithStepUp('cloudflare.dns.upsert', dnsRecord),
                 'Upserted DNS record',
               )}
             >
@@ -548,10 +549,23 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
             <input
               className="gv-input"
               style={{ flex: 1 }}
-              placeholder="DNS Record ID to delete"
+              placeholder="DNS Record ID to change or delete"
               value={dnsRecordId}
               onChange={(e) => setDnsRecordId(e.target.value)}
             />
+            <button
+              type="button"
+              className="gv-btn"
+              title="Gives this record the type, name and content above"
+              disabled={!client || busy || !trimmedZoneId || !dnsRecordId.trim() || !dnsName.trim() || !dnsContent.trim()}
+              onClick={() => void runOp(
+                'cloudflare.dns.upsert',
+                () => callWithStepUp('cloudflare.dns.upsert', { ...dnsRecord, recordId: dnsRecordId.trim() }),
+                'Changed DNS record',
+              )}
+            >
+              Change Record
+            </button>
             <button
               type="button"
               className="gv-btn gv-btn-danger"

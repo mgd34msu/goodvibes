@@ -121,8 +121,13 @@ export class CloudflareService {
     return client.listDnsRecords(zoneId);
   }
 
+  /**
+   * Changes the record `recordId`. Without one it changes the only record of that type and name, and adds a record when
+   * there is none or when there are several with other contents: which of those was meant is not known.
+   */
   async upsertDnsRecord(input: {
     readonly zoneId: string;
+    readonly recordId?: string | undefined;
     readonly type: 'A' | 'AAAA' | 'CNAME' | 'TXT';
     readonly name: string;
     readonly content: string;
@@ -132,19 +137,20 @@ export class CloudflareService {
   }): Promise<CloudflareDnsRecord> {
     const client = await this.getApiClient();
     const normalizedName = assertValidDnsRecordName(input.name);
-    const existing = await client.listDnsRecords(input.zoneId, {
-      type: input.type,
-      name: normalizedName,
-    });
-    const matches = existing.filter(
-      (r) => r.type.toUpperCase() === input.type && normalizeHostname(r.name) === normalizedName,
-    );
-    const targetContent = input.content.trim();
-    const match =
-      matches.find((r) => r.content.trim() === targetContent)
-      ?? (input.type !== 'TXT' || matches.length === 1 ? matches[0] : undefined);
-    if (match?.id) {
-      return client.updateDnsRecord(input.zoneId, match.id, {
+    let recordId = input.recordId;
+    if (recordId === undefined) {
+      const existing = await client.listDnsRecords(input.zoneId, {
+        type: input.type,
+        name: normalizedName,
+      });
+      const matches = existing.filter(
+        (r) => r.type.toUpperCase() === input.type && normalizeHostname(r.name) === normalizedName,
+      );
+      const targetContent = input.content.trim();
+      recordId = (matches.find((r) => r.content.trim() === targetContent) ?? (matches.length === 1 ? matches[0] : undefined))?.id;
+    }
+    if (recordId) {
+      return client.updateDnsRecord(input.zoneId, recordId, {
         type: input.type,
         name: normalizedName,
         content: input.content,
@@ -550,10 +556,11 @@ export function createCloudflareModule(
       ctx.registerRpc({
         method: 'cloudflare.dns.upsert',
         riskClass: 'admin',
-        description: 'Create or update (upsert) a DNS record in a Cloudflare zone',
+        description: 'Change the DNS record recordId, or without one: change the only record of that type and name, otherwise add one (upsert)',
         inputSchema: z
           .object({
             zoneId: z.string().min(1),
+            recordId: z.string().min(1).optional(),
             type: z.enum(['A', 'AAAA', 'CNAME', 'TXT']),
             name: z.string().min(1),
             content: z.string().min(1),

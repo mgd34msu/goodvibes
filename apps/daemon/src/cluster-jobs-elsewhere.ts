@@ -2,7 +2,7 @@
  * The agents and workflow steps of this machine that another of the user's machines works on. A Stop, Pause or
  * Resume reaches that machine as soon as it can be reached, and what is still to come is shown until then.
  */
-import { unrefTimer, type SessionRecord } from '@goodvibes/contracts';
+import { unrefTimer, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import type { FleetControlVerb, FleetProcessNode } from '@goodvibes/fleet';
 import type {
   ClusterJobLeaseManager,
@@ -521,14 +521,14 @@ export class JobsElsewhere {
   }
 
   private write(agent: AgentElsewhere, content: string, deliveryState: 'streaming' | 'sent' | 'failed' | 'cancelled'): void {
+    const { sink } = this.daemon;
     const now = this.daemon.clockNow();
-    this.daemon.sink.commit([{
-      sessionId: agent.sessionId,
-      event: {
-        type: 'message.upserted',
-        message: { id: agent.messageId, sessionId: agent.sessionId, role: 'assistant', content, deliveryState, createdAt: now, updatedAt: now },
-      },
-    }]);
+    const message: MessageRecord = {
+      id: agent.messageId, sessionId: agent.sessionId, role: 'assistant', content, deliveryState, createdAt: now, updatedAt: now,
+    };
+    sink.commit(sink.getMessage(message.id)
+      ? [{ event: { type: 'message.upserted', message }, sessionId: agent.sessionId }]
+      : sink.asNewestMessage(message));
   }
 
   /** The agent is over here. Whoever stopped it settles its node in the fleet. */

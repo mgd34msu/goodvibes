@@ -600,6 +600,17 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       ...(req.model ? { model: req.model } : {}),
     });
     req.onSessionCreated?.(child.id);
+    const now = daemon.clockNow();
+    daemon.sink.commit(daemon.sink.asNewestMessage({
+      id: randomUUID(),
+      sessionId: child.id,
+      role: 'user',
+      content: req.prompt,
+      driverId: effectiveDriver,
+      deliveryState: 'sent',
+      createdAt: now,
+      updatedAt: now,
+    }));
     if (req.parentSessionId) {
       daemon.exposure.inherit(req.parentSessionId, child.id);
       daemon.policy.taintLedger.inherit(req.parentSessionId, child.id);

@@ -1,0 +1,27 @@
+/** Reads one Office file in a thread of its own, which can be ended when the file takes too long. */
+import { readFile } from 'node:fs/promises';
+import { officeText } from './office-text.ts';
+import type { OfficeKind } from './office.ts';
+
+export interface OfficeTextRequest {
+  readonly path: string;
+  readonly kind: OfficeKind;
+}
+
+/** `isRejected`: the file itself is at fault, so another try gives the same. */
+export type OfficeTextAnswer = { readonly text: string } | { readonly error: string; readonly isRejected: boolean };
+
+declare const self: {
+  onmessage: ((event: MessageEvent<OfficeTextRequest>) => void) | null;
+  postMessage(answer: OfficeTextAnswer): void;
+};
+
+self.onmessage = ({ data }) => {
+  const fail = (isRejected: boolean) => (err: unknown): void => {
+    self.postMessage({ error: err instanceof Error ? err.message : String(err), isRejected });
+  };
+  void readFile(data.path).then(
+    (bytes) => officeText(data.kind, bytes).then((text) => self.postMessage({ text }), fail(true)),
+    fail(false),
+  );
+};

@@ -1,0 +1,15 @@
+{
+  "name": "@goodvibes/documents",
+  "version": "4.3.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./text-file": {
+      "types": "./src/text-file.ts",
+      "default": "./src/text-file.ts"
+    }
+  }
+}

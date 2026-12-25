@@ -1,0 +1,79 @@
+/** The text of an Office file as Markdown, for a model that cannot open the file itself. */
+import {
+  noteMark,
+  parseDocxDocument,
+  parsePptxDocument,
+  parseXlsxDocument,
+  type DocxBlock,
+  type OfficeKind,
+  type OfficeLimits,
+} from './office.ts';
+
+const MAX_OUTPUT_CHARS = 1024 * 1024;
+
+const LIMITS: OfficeLimits = {
+  // Pictures and fonts are not read.
+  archive: { wants: (path) => /\.(?:xml|rels)$/i.test(path), maxEntries: 20_000, maxEntryBytes: 64 * 1024 * 1024, maxTotalBytes: 64 * 1024 * 1024 },
+  maxBlocks: 10_000,
+  maxRows: 10_000,
+  maxColumns: 512,
+  maxCells: 200_000,
+};
+
+export function officeKindOf(name: string): OfficeKind | undefined {
+  return (/\.(docx|xlsx|pptx)$/i.exec(name)?.[1]?.toLowerCase() as OfficeKind | undefined);
+}
+
+function table(rows: readonly (readonly string[])[]): string {
+  const width = rows.reduce((most, row) => Math.max(most, row.length), 0);
+  const line = (row: readonly string[]): string =>
+    `| ${Array.from({ length: width }, (_, i) => (row[i] ?? '').replace(/\|/g, '\\|').replace(/\n/g, '<br>')).join(' | ')} |`;
+  const [head, ...rest] = rows;
+  return head ? [line(head), `|${' --- |'.repeat(width)}`, ...rest.map(line)].join('\n') : '';
+}
+
+function docxBlock(block: DocxBlock): string {
+  if (block.kind === 'heading') return `${'#'.repeat(block.level)} ${block.text}`;
+  if (block.kind === 'table') return table(block.rows);
+  return block.listLevel === undefined ? block.text : `${'  '.repeat(block.listLevel)}- ${block.text}`;
+}
+
+async function sectionsOf(kind: OfficeKind, bytes: Uint8Array): Promise<{ readonly sections: readonly string[]; readonly isCut: boolean; readonly remarks: readonly string[] }> {
+  if (kind === 'docx') {
+    const { blocks, notes = [], isCut } = await parseDocxDocument(bytes, LIMITS);
+    const said = notes.map((note) => `${noteMark(note.kind, note.id)}: ${note.author ? `${note.author}: ` : ''}${note.text}`);
+    return { sections: [...blocks.map(docxBlock), ...said], isCut: isCut === true, remarks: [] };
+  }
+  if (kind === 'xlsx') {
+    const { sheets, hasMissingResults } = await parseXlsxDocument(bytes, LIMITS);
+    return {
+      sections: sheets.filter((sheet) => sheet.rows.length > 0).flatMap((sheet) => [`## ${sheet.name}`, table(sheet.rows)]),
+      isCut: sheets.some((sheet) => sheet.isCut),
+      remarks: hasMissingResults ? ['[An empty cell here can hold a formula: the file was saved without the results of some of its formulas.]'] : [],
+    };
+  }
+  const { slides } = await parsePptxDocument(bytes, LIMITS);
+  const hasText = slides.some((slide) => slide.paragraphs.length > 0 || slide.notes);
+  return {
+    sections: !hasText ? [] : slides.flatMap((slide) => [
+      `## Slide ${slide.index}${slide.paragraphs.length > 0 ? `: ${slide.title}` : ''}`,
+      ...slide.paragraphs.filter((paragraph) => paragraph !== slide.title || slide.paragraphs.length > 1),
+      ...(slide.notes ? [`Notes: ${slide.notes.join('\n')}`] : []),
+    ]),
+    isCut: false,
+    remarks: [],
+  };
+}
+
+/** Throws when the file is not what its name says, unpacks to more than 64 MB, or holds no text. */
+export async function officeText(kind: OfficeKind, bytes: Uint8Array): Promise<string> {
+  const { sections, isCut, remarks } = await sectionsOf(kind, bytes);
+  const text = sections.join('\n\n').trimEnd();
+  if (!text.trim()) throw new Error('There is no text in this file.');
+  const isLong = text.length > MAX_OUTPUT_CHARS;
+  return [
+    isLong ? text.slice(0, MAX_OUTPUT_CHARS) : text,
+    ...remarks,
+    ...(isCut || isLong ? ['[The file goes on. This is only the first part of its text.]'] : []),
+  ].join('\n\n');
+}

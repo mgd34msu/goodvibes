@@ -77,6 +77,7 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVi
 - Settings that had no effect in 4.3.0 take effect now. If you had switched the OS sandbox off, named a tunnel or picked a default provider for `/login`, look at them once in the settings.
 - Payment cards you stored earlier keep 12/2029 as their expiry date until you store them again.
 - Sessions you paused in 4.3.0 go on once at the first start. After that they stay paused.
+- Machines linked in a group: connect each link once more after the update, because 4.3.0 didn't store its address. A session can move with its Git state only between machines that both have the new version.
 - Key storage: if an earlier `goodvibes backup export` moved the key of your saved secrets to the keychain, start GoodVibes once from a desktop terminal so that the service gets it back.
 - Text that 4.3.0 saved as `[REDACTED]`, long mails it cut and bookmarks it shortened cannot be brought back. Calendar files imported with a wrong time zone have to be imported again.
 
@@ -254,16 +255,23 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVi
 - **Buying what the agent has read about**: A purchase is no longer refused because its shop, item or total also stands on a page or in a mail the agent has read, which was the case in most shops. It waits for your approval.
 - **Saving while a session has read something**: Bookmarks, check-ins, templates, occasions, your profile, SSH hosts, Home Assistant, issues and pull requests can be saved and created again. They were refused as soon as a session had read a web page.
 - **Steering and triggers after reading**: A message you send into a running reply reaches it directly, and your triggers start on a session's messages, also after the session has read a web page.
-- **Sending an agent that has read a lot**: An agent whose session has read many long pages can be sent to another machine. Before, that failed.
 - **Approvals from your phone**: A phone paired with `goodvibes pair` can answer approvals and change settings. Phones paired earlier get the same once. To pair one that can only chat, untick approvals in **Places**.
-- **Moving a session to another machine**: A session you hand over can go on editing files and running commands there, at that machine's level. A lower level you set on the session goes with it, and the level picked for the machine link stays the upper limit.
-- **Agents on another machine**: An agent you send to another machine of your group runs at the lower of the two machines' levels, High included, so it can edit files and run commands there. When it or a workflow step waits for your answer there, you see that here, with the name of the machine.
 - **Notes from your phone**: Memories, knowledge and room messages you write from a paired device are saved as yours. Earlier ones are corrected.
 - **Relay connections**: One that dies is noticed and made again, and your message is sent once.
 - **Large sessions on other devices**: They open with the newest messages first, and older ones load as you scroll up or search.
 - **Voice**: Replies are spoken to their end, and the microphone button records on the device you are using.
 - **Tailscale**: `goodvibes remote discover` shows its real state.
 - **Cloudflare**: The buttons no longer fail with "Expected object, received array". "Update Ingress" leaves the tunnel's other hostnames and settings alone, and "Update Policy" and "Update App" change only what you edited.
+
+#### Your other machines
+
+- **Moving a session to another machine**: It arrives in its own project, with its Git state, all its folders and every changed or new file, pictures and other binary files too. A session that is still working moves once its work is finished, and until then **Keep It Here** calls the move off. There it can go on editing files, running commands and starting agents, at that machine's level. A lower level you set on the session goes with it, and the level picked for the machine link stays the upper limit.
+- **Links between your machines**: They come back by themselves after a restart, a sleep or a lost connection. The list shows a machine that can't be reached right now.
+- **Agents on another machine**: An agent you send to another machine of your group runs at the lower of the two machines' levels, High included, so it can edit files and run commands there. When it or a workflow step waits for your answer there, you see that here, with the name of the machine. An agent whose session has read many long pages can be sent too.
+- **Stop and Pause for work on another machine**: They reach agents and workflow steps there. A machine that is away is told as soon as it is back, and the conversation says so until then.
+- **Failed steps**: A workflow step that failed or was lost on another machine isn't run a second time on this one.
+- **Schedules in a group**: Those you made on a machine that doesn't lead the group run too, once each. Before, they never ran.
+- **`never-run` rules in a group**: A machine that joins keeps its own rules and gets those of the group, and the other machines get the rules it brings.
 
 #### Slack, Discord and other channels
 

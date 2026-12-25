@@ -2586,6 +2586,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return readAgentRuns(this.db, sessionId, this.listMessages(sessionId), agentIds);
   }
 
+  listNotes(sessionId: string): SessionNote[] {
+    return listNotes(this.db, sessionId);
+  }
+
   /** Keep text that was shown after the newest message. Nothing happens when its id is there already. */
   addNote(note: Omit<SessionNote, 'afterMessageId' | 'createdAt'>): SessionNote | undefined {
     const known = this.db.query<{ id: string }, [string, string]>('SELECT id FROM session_notes WHERE session_id = ? AND id = ?')

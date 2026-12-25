@@ -37,7 +37,7 @@ import { redactKnownValues } from '@goodvibes/redaction';
 import { buildDefaultExportRedactionContext } from './auth-principals.ts';
 import { CiFailures, type CiRepair } from './cluster-ci-failures.ts';
 import { SharedMessages } from './cluster-messages.ts';
-import { JobsElsewhere, newAgentMessageId, type AgentElsewhere } from './cluster-jobs-elsewhere.ts';
+import { JobsElsewhere, newAgentMessageId, RESULT_TO_COME, tellMayStillFinish, type AgentElsewhere } from './cluster-jobs-elsewhere.ts';
 import { JobsHere } from './cluster-jobs-here.ts';
 import { FoundProjectSchema, ProjectSearch } from './cluster-project-search.ts';
 import { startedFrom, stepReadTexts, stepStartedFrom, textsWithin } from './cluster-started-from.ts';
@@ -78,6 +78,8 @@ export interface DaemonClusterBridges {
   ) => Promise<boolean>;
   /** Whether the agent of this session works on another machine. */
   readonly worksElsewhere: (sessionId: string) => boolean;
+  /** What an agent here is given of one it waited for, with what is still to come when that one's machine was lost. */
+  readonly answerFor: (parentSessionId: string, sessionId: string, content: string) => string;
   /** Stops the agent of a session on the machine it works on; false when it works on none. */
   readonly stopElsewhere: (sessionId: string) => boolean;
   /** Whether a session here works (`open`) or has worked on a job of another machine. */
@@ -1043,6 +1045,11 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     reconcileStaleWorkers: () => jobsElsewhere?.sweep() ?? [],
     handleRemoteFleetControl,
     worksElsewhere: (sessionId) => jobsElsewhere?.has(sessionId) === true,
+    answerFor: (parentSessionId, sessionId, content) => {
+      if (tellMayStillFinish(getDaemon(), parentSessionId, sessionId)) return `${content}\n\n${RESULT_TO_COME}`;
+      jobs?.elsewhere.noteAnswered(parentSessionId);
+      return content;
+    },
     stopElsewhere: (sessionId) => jobsElsewhere?.stop(sessionId) === true,
     jobStateOf: (sessionId) => (jobs?.here.has(sessionId) ? 'open' : jobLeaseManager?.isWorkerSession(sessionId) ? 'over' : undefined),
     goOnWithJobs: () => jobs?.here.goOn(),

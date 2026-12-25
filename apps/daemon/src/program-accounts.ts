@@ -135,11 +135,6 @@ export class ProgramAccounts {
     return this.refs().map((ref) => this.view(ref));
   }
 
-  find(asked: AccountRef): ProgramAccountSettings | undefined {
-    const ref = this.refs().find((known) => sameAccount(known, asked));
-    return ref && this.view(ref);
-  }
-
   private refs(): readonly AccountRef[] {
     const programs: readonly Omit<AccountRef, 'id'>[] = [
       ...this.deps.programs().map((driverId) => ({ driverId })),

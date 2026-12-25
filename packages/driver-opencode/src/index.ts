@@ -128,7 +128,7 @@ export interface OpenCodeDriverOptions {
 const MAX_SSE_BUFFER_BYTES = 4 * 1024 * 1024;
 const MAX_SSE_STREAM_BYTES = 64 * 1024 * 1024;
 const DEFAULT_OPENCODE_TURN_TIMEOUT_MS = 15 * 60_000;
-/** Every program of this computer can reach a server GoodVibes starts, so a short password does not count. */
+/** Every program of this computer can reach a server GoodVibes starts. */
 const MIN_PASSWORD_CHARS = 16;
 /** A slow disk, or the first start after an update, can take this long. */
 const OPENCODE_START_TIMEOUT_MS = 30_000;
@@ -234,8 +234,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
 
   /** For a server GoodVibes starts. One the user runs is never told the password of the machine's variable. */
   private ownPassword(): string {
-    return [this.options.password, this.env['OPENCODE_SERVER_PASSWORD']].find((password) => password && password.length >= MIN_PASSWORD_CHARS)
-      ?? randomBytes(24).toString('base64url');
+    const { password } = this.options;
+    if (password && password.length < MIN_PASSWORD_CHARS) {
+      throw new Error(`OpenCode server password must be at least ${MIN_PASSWORD_CHARS} characters`);
+    }
+    const ofMachine = this.env['OPENCODE_SERVER_PASSWORD'];
+    return password || (ofMachine && ofMachine.length >= MIN_PASSWORD_CHARS ? ofMachine : randomBytes(24).toString('base64url'));
   }
 
   async probeStatus(): Promise<DriverStatusRecord> {
@@ -390,7 +394,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       if (!baseUrl) {
         const bin = this.options.binaryPath ?? resolveHarnessBinary('opencode', { env: this.options.env }) ?? 'opencode';
         const port = await allocateLoopbackPort();
-        baseUrl =`http://127.0.0.1:${port}`;
+        baseUrl = `http://127.0.0.1:${port}`;
         const partyEnv = buildNonOwnerPartyEnv(effectiveParty, {});
         // The user's own OpenCode configuration stays; the session's rules go with the session.
         const env = buildOpenCodeHarnessEnv(this.env, password, partyEnv);

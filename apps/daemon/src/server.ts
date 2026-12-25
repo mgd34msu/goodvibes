@@ -1097,9 +1097,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       if (answering === undefined || answering === 'native') return;
       const { acpAgentId } = modelChoices.programOf(session);
       const account = { acpAgentId, profileId: sessionProfileId(sink, session, answering, acpAgentId) };
-      // What runs already goes on with the settings it began with.
+      // A running reply, and a program whose settings were not changed since, go on as they began.
       const running = activeDriverSessions.get(session.id);
-      const isRunning = running?.session.driverId === answering && running.profileId === account.profileId;
+      const isRunning = running?.session.driverId === answering && running.profileId === account.profileId
+        && (Boolean(sink.getSession(session.id)?.activeTurnId)
+          || running.accountSettings === programAccounts.startNow(account, answering)?.fingerprint);
       const refusal = programAccounts.refusal(answering, account, session.projectId)
         ?? (isRunning ? undefined : await programAccounts.problem(answering, account));
       if (refusal) throw new Error(refusal);

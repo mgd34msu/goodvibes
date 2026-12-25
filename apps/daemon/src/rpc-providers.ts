@@ -304,7 +304,12 @@ export function registerProviderRpcs(
       const found = p.saved
         ? harnessProviderService.savedModels(p.driverId, account)
         : await harnessProviderService.getModels(p.driverId, { ...account, forceRefresh: p.forceRefresh });
-      const list = { ...found, models: [...arrangeModels(found.models, programAccounts.models(p.driverId, account), p.hidden)] };
+      const name = account.profileId && programAccounts.accountName(p.driverId, account);
+      const list = {
+        ...found,
+        models: [...arrangeModels(found.models, programAccounts.models(p.driverId, account), p.hidden)],
+        ...(name && found.problem?.reason === 'not-signed-in' ? { problem: { ...found.problem, message: `${name} is not signed in.` } } : {}),
+      };
       const effort = sink.getSetting<string | null>(effortSettingKey(p.driverId, p.acpAgentId), null)
         ?? sink.getSetting<string | null>('model.reasoningEffort', null);
       return effort ? { ...list, effort } : list;

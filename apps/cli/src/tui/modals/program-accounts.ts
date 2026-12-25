@@ -16,6 +16,7 @@ import {
   type KitRow,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
+import { wrapAnsiLine } from '../width.ts';
 
 export interface AccountsLine {
   readonly text: string;
@@ -81,9 +82,11 @@ export function buildProgramAccountsModal(input: {
   const textWidth = Math.max(1, width - INSET_COLUMNS);
   const text = (value: string): string => sanitizeDisplayText(value);
   const typed = (value: string, isHidden: boolean): string => (isHidden ? '•'.repeat(value.length) : text(value));
+  // A folder that is longer than a line is shown to its end.
+  const whole = (value: string, style: InsetLine['style']): InsetLine[] => wrapAnsiLine(text(value), textWidth).map((part) => ({ text: part, style }));
   const lines: InsetLine[] = [
-    ...(notice ? [{ text: text(notice), style: { fg: tokens.warning, bold: true } }] : []),
-    ...view.lines.map((line) => ({ text: text(line.text), style: { fg: line.isWarning ? tokens.warning : tokens.textMuted } })),
+    ...(notice ? whole(notice, { fg: tokens.warning, bold: true }) : []),
+    ...view.lines.flatMap((line) => whole(line.text, { fg: line.isWarning ? tokens.warning : tokens.textMuted })),
     ...(editor
       ? [
           { text: text(editor.label), style: { fg: tokens.text, bold: true } },

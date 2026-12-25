@@ -319,10 +319,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const accounts = await sessionAccounts(tui.client, session);
     if (tui.closed || tui.hostGen !== hostGen) return;
     let list: ProgramModels | undefined;
+    const atOnce = programModelItems(program, session, undefined, true, undefined, accounts);
     const picking = openModalPicker({
       title: `${programTitle(program, accounts)}: models of your account`,
-      items: programModelItems(program, session, undefined, true, undefined, accounts),
+      items: atOnce,
       placeholder: 'Filter models...',
+      selectedIndex: Math.max(0, atOnce.findIndex((item) => !pickedAccount(item))),
     });
     const opened = tui.modalGen;
     const show = (isAsking: boolean, loadError?: string): void => {

@@ -1,6 +1,7 @@
 import { rankProviders, type ProgramAccountRef } from '@goodvibes/client-runtime';
 import {
   ACCOUNT_STATE_LABELS,
+  FIRST_ACCOUNT,
   PROGRAM_NAMES,
   programAccountLine,
   programServerNote,
@@ -498,8 +499,10 @@ export function buildProvidersModal(input: {
   const rows: KitRow[] = filtered.map((p, idx) => ({
     mark: p.configured ? '●' : '○',
     markFg: p.configured ? tokens.success : tokens.textFaint,
-    label: p.id,
-    desc: p.displayName ?? p.id,
+    // The id of a further account of a program is a number that says nothing.
+    ...((p.program?.account.profileId ?? FIRST_ACCOUNT) === FIRST_ACCOUNT
+      ? { label: p.id, desc: p.displayName ?? p.id }
+      : { label: p.displayName }),
     right: p.program
       ? ACCOUNT_STATE_LABELS[p.program.status.state]
       : p.subscriptionProvider

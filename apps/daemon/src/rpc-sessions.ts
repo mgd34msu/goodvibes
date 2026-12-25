@@ -183,9 +183,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     return validateWorkspacePath(rawWorktreePath);
   };
 
-  const assertAccountExists = (driverId: DriverId, acpAgentId: string | undefined, id: string | undefined): void => {
+  const assertAccountUsable = (driverId: DriverId, acpAgentId: string | undefined, id: string | undefined, projectId: string): void => {
     if (id === undefined || id === FIRST_ACCOUNT || driverId === 'native') return;
-    if (!programAccounts.find({ driverId, ...(driverId === 'acp' ? { acpAgentId } : {}), id })) throw new Error('This account was removed.');
+    const refusal = programAccounts.refusal(driverId, { ...(driverId === 'acp' ? { acpAgentId } : {}), profileId: id }, projectId);
+    if (refusal) throw new Error(refusal);
   };
 
   ctx.registerRpc({
@@ -229,7 +230,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const requestedDriverId = p.driverId ?? sink.getSetting<DriverId>('drivers.default', 'native');
       assertDriverAllowedByManagedPolicy(requestedDriverId);
-      assertAccountExists(requestedDriverId, p.acpAgentId ?? acpSelection(p.model).acpAgentId, p.accountId);
+      assertAccountUsable(requestedDriverId, p.acpAgentId ?? acpSelection(p.model).acpAgentId, p.accountId, p.projectId);
       const project = sink.listProjects().find((pr) => pr.id === p.projectId);
       if (!project) {
         throw new Error(`Project not found: ${p.projectId}`);
@@ -507,7 +508,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const programChanges = nextDriverId !== existing.driverId || (nextDriverId === 'acp' && p.acpAgentId !== undefined);
       const before = modelChoices.programOf(existing);
       const nextAgentId = p.acpAgentId ?? (programChanges ? undefined : before.acpAgentId);
-      assertAccountExists(nextDriverId, nextAgentId, p.accountId);
+      assertAccountUsable(nextDriverId, nextAgentId, p.accountId, existing.projectId);
       const isOtherProgram = nextDriverId !== existing.driverId || nextAgentId !== before.acpAgentId;
       const nextAccountId = p.accountId ?? (isOtherProgram ? engine.accountInUse(nextDriverId, nextAgentId) ?? null : undefined);
       const nextProfileId = nextAccountId === undefined

@@ -240,6 +240,10 @@ class LoginVisit extends SignInVisit {
     return status;
   }
 
+  select(account: ProgramAccountRef): void {
+    reconcileProviderSelection(this.login, this.tui.programAccounts.get(programAccountKey(account))?.[0]?.id);
+  }
+
   private modelsOf(account: ProgramAccountRef): readonly string[] {
     return this.tui.programAccounts.get(programAccountKey(account))?.[0]?.defaultModels ?? [];
   }
@@ -281,6 +285,7 @@ export function showProgramAccounts(tui: TuiSessionState, actions: Actions, scre
   const visit = new LoginVisit(tui, actions, screen);
   void visit.readAll((status, account) => {
     if (wanted && screen.mode === 'browse' && programAccountKey(account) === programAccountKey(wanted)) {
+      visit.select(account);
       const [method] = status.methods;
       if (method) {
         visit.begin(status.name, account, method.id);

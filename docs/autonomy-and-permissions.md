@@ -45,6 +45,7 @@ With `mod-payments` and a stored card, the agent buys in the browser by itself, 
 | `low`, `medium`, `high` | Only what you confirm is bought, every time. Without an answer nothing is bought |
 | `max`, `yolo` | Confirmed: bought at once. Declined: not bought. No answer in time: the agent buys it by itself |
 
+- With a private Telegram chat set up as a channel, the request comes there too, and you answer it with "confirm" or "decline". What you asked for in one of your chats is asked about in that chat. In a group it is not asked about, and an answer there does not count.
 - `max` and `yolo` wait 10 minutes for your answer. You change that under **Personal → Payments**, or with the setting `payments.waitMinutes`. The card says at what time it is bought.
 - The spending limit of the payment card counts at every stop, per purchase and per day, together with other open purchases. Above it nothing is bought. A day begins at midnight in the time zone of your profile, or in that of the computer when the profile has none.
 - A rule for a shop, such as up to $50 at `shop.example.com`, limits what `max` and `yolo` buy there without an answer. Above the amount only what you confirm is bought. At the other stops you confirm every purchase, whatever the rules say.

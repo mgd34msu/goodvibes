@@ -35,6 +35,7 @@ import {
   type TurnUsage,
   unrefTimer,
   answerProblem,
+  modelFailureNoteId,
   ruleNoteId,
 } from '@goodvibes/contracts';
 import {
@@ -75,7 +76,7 @@ function cutCardDetail(detail: string): string {
 
 /**
  * The answers as the program gets them: only choices the question offers, one unless it takes
- * several, and typed text where it is allowed. A required question without either fails.
+ * several, and typed text, as it was typed, where it is allowed. A required question without either fails.
  */
 function answeredQuestions(
   questions: readonly ApprovalQuestion[],
@@ -85,8 +86,8 @@ function answeredQuestions(
     const answer = answers[index];
     const chosen = [...new Set(answer?.options ?? [])].filter((option) => option < question.options.length);
     const options = question.multiSelect ? chosen : chosen.slice(0, 1);
-    const typed = question.allowText || question.options.length === 0 ? answer?.text?.trim() : undefined;
-    const taken = { options, ...(typed ? { text: typed } : {}) };
+    const text = question.allowText || question.options.length === 0 ? answer?.text : undefined;
+    const taken = { options, ...(text?.trim() ? { text } : {}) };
     const problem = answerProblem(question, taken);
     if (problem) throw new Error(problem);
     return taken;
@@ -388,7 +389,7 @@ export class SessionEngine {
     const shownIn = this.userSessionOf(sessionId);
     if (this.modelFailureShown.has(shownIn)) return;
     this.modelFailureShown.add(shownIn);
-    this.addNote({ sessionId: shownIn, id: `decision_model_${Date.now()}`, text: modelFailureText(reason), tone: 'error' });
+    this.addNote({ sessionId: shownIn, id: modelFailureNoteId(Date.now()), text: modelFailureText(reason), tone: 'error' });
   }
 
   /** Dynamically wire or clear the predicate indicating whether a session is terminated (e.g. via `fleet.kill` / `fleet.interrupt` / `fleet.stop`). */
@@ -777,7 +778,7 @@ export class SessionEngine {
   }
 
   /** The session the user writes in: for an agent the one that started it, for any other session itself. */
-  private userSessionOf(sessionId: string): string {
+  userSessionOf(sessionId: string): string {
     let id = sessionId;
     for (let depth = 0; depth < 16 && this.agentSessions.has(id); depth += 1) {
       const parent = this.sink.getSession(id)?.parentSessionId;
@@ -1873,10 +1874,7 @@ export class SessionEngine {
       this.showModelFailure(input.sessionId, decision.modelUnavailableReason);
     }
     if (decision.action === 'deny') return { allowed: false, scope: 'once', reason: decision.reason, ...hookExtras };
-    // Once for a turn, however many calls a rule is about.
-    for (const { id, text } of [...hookWarnings, ...(decision.warnings ?? [])]) {
-      this.addNote({ sessionId: this.userSessionOf(input.sessionId), id: ruleNoteId(input.turnId, id), text, tone: 'plain' });
-    }
+    for (const warning of [...hookWarnings, ...(decision.warnings ?? [])]) this.addRuleNote(input.sessionId, warning, input.turnId);
     const meta = this.activeToolMeta.get(metaKey);
     if (decision.deletes && meta) {
       this.activeToolMeta.set(metaKey, { ...meta, deletes: decision.deletes });
@@ -2323,6 +2321,11 @@ export class SessionEngine {
       tone: note.tone,
       text: left > 0 ? `${text.slice(0, MAX_SESSION_NOTE_CHARS)}\n… ${left.toLocaleString('en-US')} characters not kept …` : text,
     });
+  }
+
+  /** Tell the user what a rule or a hook has to say in a session: once for a turn, however many calls it is about. */
+  addRuleNote(sessionId: string, { id, text }: RuleWarning, turnId = this.sink.getSession(sessionId)?.activeTurnId ?? randomUUID()): void {
+    this.addNote({ sessionId: this.userSessionOf(sessionId), id: ruleNoteId(turnId, id), text, tone: 'plain' });
   }
 
   recordCheckpoint(checkpoint: CheckpointRecord): void {

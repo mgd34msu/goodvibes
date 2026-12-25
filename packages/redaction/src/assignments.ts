@@ -382,7 +382,7 @@ function readUnquoted(found: FoundName, at: number, outSpans: RedactionSpan[]): 
     if (sentence.value) outSpans.push({ ...sentence.value, replacement: '[REDACTED]', priority: 60 });
     return { end: at, resume: at, isReference: true };
   }
-  outSpans.push({ start: at, end, replacement: '[REDACTED]', priority: 60 });
+  outSpans.push({ start: at, end: site.scan.isLog ? site.scan.endInQuotes(site.nameStart, at, end) : end, replacement: '[REDACTED]', priority: 60 });
   // `password: firstpassword: second`: what ends in a name again may have its own value behind it.
   return { end, resume: /[:=]/.test(text[end - 1]!) ? at : end };
 }

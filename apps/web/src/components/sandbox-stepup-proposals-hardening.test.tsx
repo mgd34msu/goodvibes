@@ -31,7 +31,7 @@ import { McpAppFrame } from './McpAppFrame.tsx';
 import { buildOidcStartUrl } from './OidcSsoControls.tsx';
 import { PluginPanelRenderer, type RenderedPluginPanel } from './PluginPanelRenderer.tsx';
 import { PluginsManagerTab } from './PluginsManagerTab.tsx';
-import { SecretPromptModal } from './SecretPromptModal.tsx';
+import { SecretPromptCard } from './SecretPromptCard.tsx';
 import { SessionOpsPanel } from './SessionOpsPanel.tsx';
 import { XtermTerminal } from './XtermTerminal.tsx';
 
@@ -885,7 +885,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
     installFakeWebAuthn();
     const { win, rootEl } = installMiniDom();
 
-    // 1. SecretPromptModal: clears password input immediately, holds value in closure, retries after step-up
+    // 1. SecretPromptCard: clears password input immediately, holds value in closure, retries after step-up
     const secretPrompt: OneUseSecretPromptRecord = {
       id: 'sp_stepup_1',
       sessionId: 'sess_1',
@@ -908,7 +908,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
     const root = createRoot(toDomContainer(rootEl));
     await act(async () => {
       root.render(
-        <SecretPromptModal
+        <SecretPromptCard
           prompt={secretPrompt}
           client={secretClient}
           onResolved={(st) => { resolvedStatuses.push(st); }}
@@ -922,7 +922,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
       await flushMicrotasks();
     });
     await act(async () => {
-      clickBtnByText(win.document.body, 'Submit');
+      clickBtnByText(win.document.body, 'Send');
       await flushMicrotasks();
     });
     // Input cleared immediately while step-up modal is open

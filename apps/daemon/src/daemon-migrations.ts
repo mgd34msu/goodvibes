@@ -270,6 +270,9 @@ export function ensureMcpServersSchema(db: Database): void {
   if (!mcpCols.has('isolate_network')) db.exec('ALTER TABLE mcp_servers ADD COLUMN isolate_network INTEGER NOT NULL DEFAULT 0');
   if (!mcpCols.has('explicit_tools_pin')) db.exec('ALTER TABLE mcp_servers ADD COLUMN explicit_tools_pin INTEGER NOT NULL DEFAULT 0');
   if (!mcpCols.has('project')) db.transaction(() => giveMcpServersTheirProject(db))();
+  // The header the user gave the key in, and the variables that are no secret; without them the names decide, and all are secret.
+  if (!mcpCols.has('key_header')) db.exec('ALTER TABLE mcp_servers ADD COLUMN key_header TEXT');
+  if (!mcpCols.has('shown_variables_json')) db.exec('ALTER TABLE mcp_servers ADD COLUMN shown_variables_json TEXT');
 }
 
 /** The folder a server was saved with; GoodVibes 4.3.0 and older saved a temporary one when the user had named none. */

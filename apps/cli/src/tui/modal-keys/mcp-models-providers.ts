@@ -1,4 +1,4 @@
-import { offersSignIn, splitCommandLine, type DriverId } from '@goodvibes/contracts';
+import { mcpServerSignInLine, offersSignIn, splitCommandLine, type DriverId, type McpServerSignIn } from '@goodvibes/contracts';
 import { setSessionModel } from '../../program-models.ts';
 import {
   driverSetupKeys,
@@ -7,6 +7,7 @@ import {
   filterProviderModalEntries,
   keepsConversations,
   resolveModelWorkspaceView,
+  type McpWorkspaceServerEntry,
   type ModelCategoryFilter,
   type ModelGroupBy,
   type NeverRunEntry,
@@ -14,6 +15,18 @@ import {
   type ProviderFilterTab,
 } from '../modals.ts';
 import { openConnection } from '../connections.ts';
+import {
+  canRemoveMcpField,
+  changeMcpField,
+  eraseInMcpField,
+  mcpFormAccess,
+  mcpFormFields,
+  mcpFormOf,
+  NEW_MCP_FORM,
+  removeMcpField,
+  switchMcpSecret,
+} from '../mcp-form.ts';
+import { doneNotice, failedNotice, failure } from '../modals/notice.ts';
 import { changeProgram } from '../program-setups.ts';
 import { handleSignInKey, signInToMcp, signInToProgram, signOutOfMcp, signOutOfProgramAccount, useProgramServersAgain } from '../program-sign-in.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
@@ -36,7 +49,60 @@ import {
   clearModalConfirm,
   bumpMcpFormGen,
   reconcileProviderSelection,
+  tellOutcome,
 } from './loaders.ts';
+
+type McpScreen = Extract<ActiveWorkspaceModal, { kind: 'mcp' }>;
+
+/** Opens the form of a server, at the key when it wants one. */
+function editMcpServer(actions: TuiSessionActions, wm: McpScreen, server: McpWorkspaceServerEntry): void {
+  bumpMcpFormGen(wm);
+  wm.mode = 'form';
+  wm.editingId = server.id;
+  wm.form = mcpFormOf(server);
+  wm.formField = server.needsKey ? mcpFormFields(wm.form).indexOf('key') : 0;
+  wm.statusNotice = MCP_REDACTED_MARKER_RE.test(server.target)
+    ? 'Part of the target is redacted here. Type it in full if you change it'
+    : undefined;
+  actions.renderNow();
+}
+
+function reconnectMcp(tui: TuiSessionState, actions: TuiSessionActions, wm: McpScreen, id: string): void {
+  const opKey = `mcp:reconnect:${id}`;
+  if (isModalInFlight(wm, opKey)) return;
+  const hostGen = tui.hostGen;
+  const ticket = ++tui.mcpLoadSeq;
+  setModalInFlight(wm, opKey, true);
+  wm.statusNotice = `Reconnecting MCP server "${id}"…`;
+  actions.renderNow();
+  void tui.client.call<{ id: string; toolNames?: readonly string[]; afterCalls?: boolean }>('mcp.servers.reconnect', { id })
+    .then(async (res) => {
+      if (tui.closed || tui.hostGen !== hostGen) return;
+      const servers = await readMcpServers(tui).catch(() => []);
+      if (tui.closed || tui.hostGen !== hostGen) return;
+      const count = Array.isArray(res?.toolNames) ? res.toolNames.length : 0;
+      // When it waits for running calls, its row says so.
+      const msg = res?.afterCalls ? undefined : `Reconnected MCP server "${id}" (${count} tool${count === 1 ? '' : 's'})`;
+      if (tui.activeWorkspaceModal === wm && tui.mcpLoadSeq === ticket) {
+        wm.servers = servers;
+        const nextFiltered = filterMcpServers(wm.servers, wm.query);
+        wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
+        wm.statusNotice = msg && doneNotice(msg);
+      }
+      if (msg) actions.setTransientStatus(msg);
+      actions.renderNow();
+    })
+    .catch(async (err) => {
+      if (tui.closed || tui.hostGen !== hostGen) return;
+      const servers = await readMcpServers(tui).catch(() => null);
+      if (tui.closed || tui.hostGen !== hostGen) return;
+      if (tui.activeWorkspaceModal === wm && servers && tui.mcpLoadSeq === ticket) wm.servers = servers;
+      tellOutcome(tui, actions, wm, failedNotice, `MCP reconnect failed: ${err instanceof Error ? err.message : String(err)}`);
+    })
+    .finally(() => {
+      setModalInFlight(wm, opKey, false);
+    });
+}
 
 export function handleMcpModalKey(
   tui: TuiSessionState,
@@ -77,17 +143,12 @@ export function handleMcpModalKey(
               0,
               Math.min(wm.selectedIndex, nextFiltered.length - 1),
             );
-            wm.statusNotice = `Removed MCP server "${id}"`;
           }
-          actions.setTransientStatus(`Removed MCP server "${id}"`);
-          actions.renderNow();
+          tellOutcome(tui, actions, wm, doneNotice, `Removed MCP server "${id}"`);
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          const msg = `MCP remove failed: ${err instanceof Error ? err.message : String(err)}`;
-          if (tui.activeWorkspaceModal === wm) wm.statusNotice = msg;
-          actions.setTransientStatus(msg);
-          actions.renderNow();
+          tellOutcome(tui, actions, wm, failedNotice, `MCP remove failed: ${err instanceof Error ? err.message : String(err)}`);
         })
         .finally(() => {
           setModalInFlight(wm, opKey, false);
@@ -100,17 +161,21 @@ export function handleMcpModalKey(
     return;
   }
   if (wm.mode === 'form') {
-    if (ev.name === 'tab') {
-      wm.formField = ((wm.formField + (ev.shift ? 3 : 1)) % 4) as 0 | 1 | 2 | 3;
+    const fields = mcpFormFields(wm.form);
+    const field = fields[wm.formField];
+    if (ev.name === 'tab' || ev.name === 'up' || ev.name === 'down') {
+      const isBack = ev.name === 'up' || (ev.name === 'tab' && ev.shift);
+      wm.formField = (wm.formField + (isBack ? fields.length - 1 : 1)) % fields.length;
       actions.renderNow();
-    } else if (ev.name === 'up') {
-      wm.formField = ((wm.formField + 3) % 4) as 0 | 1 | 2 | 3;
+    } else if (typeof field === 'number' && (ev.name === 'left' || ev.name === 'right')) {
+      wm.form = switchMcpSecret(wm.form, field);
       actions.renderNow();
-    } else if (ev.name === 'down') {
-      wm.formField = ((wm.formField + 1) % 4) as 0 | 1 | 2 | 3;
+    } else if ((ev.name === 'delete' || (ev.ctrl && ev.name === 'd')) && canRemoveMcpField(wm.form, field)) {
+      wm.form = removeMcpField(wm.form, field);
+      if (!isModalInFlight(wm, 'mcp:save')) wm.statusNotice = undefined;
       actions.renderNow();
-    } else if ((ev.char === ' ' || ev.name === 'left' || ev.name === 'right') && (wm.formField === 1 || wm.formField === 2)) {
-      if (wm.formField === 1) {
+    } else if ((ev.char === ' ' || ev.name === 'left' || ev.name === 'right') && (field === 'scope' || field === 'transport')) {
+      if (field === 'scope') {
         const saved = wm.servers.find((srv) => srv.id === wm.editingId)?.otherProject;
         const choices = [
           ...(saved ? [{ scope: 'project' as const, otherProject: saved }] : []),
@@ -124,15 +189,12 @@ export function handleMcpModalKey(
         const transports: ReadonlyArray<'stdio' | 'http' | 'sse'> = ['stdio', 'http', 'sse'];
         const idx = transports.indexOf(wm.form.transport);
         const delta = ev.name === 'left' ? transports.length - 1 : 1;
-        wm.form.transport = transports[(idx + delta) % transports.length]!;
+        wm.form = { ...wm.form, transport: transports[(idx + delta) % transports.length]! };
       }
       actions.renderNow();
     } else if (ev.name === 'return') {
       if (tui.deps.sshActive) {
-        const msg = 'Local MCP servers cannot be added or modified while --ssh remote-only isolation is active.';
-        wm.statusNotice = msg;
-        actions.setTransientStatus(msg);
-        actions.renderNow();
+        tellOutcome(tui, actions, wm, failedNotice, 'Local MCP servers cannot be added or modified while --ssh remote-only isolation is active.');
         return;
       }
       if (isModalInFlight(wm, 'mcp:save')) return;
@@ -145,18 +207,23 @@ export function handleMcpModalKey(
         const isProgram = transport === 'stdio';
         const targetChanged = !before || before.target !== target || (before.transport === 'stdio') !== isProgram;
         const projectChanged = scope !== before?.scope || otherProject !== before.otherProject;
-        if (before && id === before.id && !projectChanged && transport === before.transport && !targetChanged) {
+        const wanted = mcpFormAccess(wm.form);
+        if ('problem' in wanted) {
+          tellOutcome(tui, actions, wm, failedNotice, wanted.problem);
+          return;
+        }
+        const { access } = wanted;
+        if (before && id === before.id && !projectChanged && transport === before.transport && !targetChanged && Object.keys(access).length === 0) {
           wm.mode = 'browse';
           wm.editingId = undefined;
           wm.statusNotice = `Nothing changed for "${id}"`;
-          actions.renderNow();
+          // It may take what it has by now.
+          if (before.needsKey) reconnectMcp(tui, actions, wm, id);
+          else actions.renderNow();
           return;
         }
         if (targetChanged && MCP_REDACTED_MARKER_RE.test(target)) {
-          const msg = 'Target contains redacted display text — enter the full command/URL before saving';
-          wm.statusNotice = msg;
-          actions.setTransientStatus(msg);
-          actions.renderNow();
+          tellOutcome(tui, actions, wm, failedNotice, 'Target contains redacted display text — enter the full command/URL before saving');
           return;
         }
         const hostGen = tui.hostGen;
@@ -170,9 +237,10 @@ export function handleMcpModalKey(
           ...(!targetChanged ? {} : isProgram ? { command: splitCommandLine(target) } : { url: target }),
           ...(projectChanged ? { project: scope === 'global' ? '' : projectFolder(tui) } : {}),
           ...(!before && isProgram && scope === 'project' ? { cwd: projectFolder(tui) } : {}),
+          ...access,
         };
         // The old connection is kept until the new one works.
-        void tui.client.call<{ notKept?: readonly string[]; needsSignIn?: boolean }>('mcp.servers.add', {
+        void tui.client.call<{ notKept?: readonly string[] } & McpServerSignIn>('mcp.servers.add', {
           ...rpcPayload,
           ...(!editingId ? {} : editingId === id ? { replace: true } : { renames: editingId }),
         })
@@ -181,10 +249,11 @@ export function handleMcpModalKey(
             if (tui.closed || tui.hostGen !== hostGen) return;
             const listed = await readMcpServers(tui).catch(() => null);
             if (tui.closed || tui.hostGen !== hostGen) return;
-            const done = editingId ? 'Updated' : saved?.needsSignIn ? 'Saved' : 'Connected & saved';
+            const need = saved && mcpServerSignInLine(saved);
+            const done = editingId ? 'Updated' : need ? 'Saved' : 'Connected & saved';
             const msg = `${done} MCP server "${id}" for ${mcpProjectText({ scope, otherProject })}${
               notKept.length > 0 ? `. Its ${notKept.join(' and ')} belonged to the old target and were removed` : ''
-            }${saved?.needsSignIn ? '. It needs a sign-in' : ''}`;
+            }${need ? `. ${need}` : ''}`;
             if (tui.activeWorkspaceModal === wm) {
               if (listed) {
                 wm.servers = listed;
@@ -196,8 +265,9 @@ export function handleMcpModalKey(
                     scope,
                     otherProject,
                     transport,
-                    status: saved?.needsSignIn ? 'reconnecting' : 'connected',
+                    status: need ? 'reconnecting' : 'connected',
                     needsSignIn: saved?.needsSignIn,
+                    needsKey: saved?.needsKey,
                     toolCount: 0,
                     target: redactMcpTargetForDisplay(transport, target),
                   },
@@ -212,35 +282,27 @@ export function handleMcpModalKey(
                 wm.mode = 'browse';
                 wm.editingId = undefined;
               }
-              wm.statusNotice = msg;
             }
-            actions.setTransientStatus(msg);
-            actions.renderNow();
+            tellOutcome(tui, actions, wm, doneNotice, msg);
           })
           .catch((err) => {
             if (tui.closed || tui.hostGen !== hostGen) return;
-            const msg = `MCP save failed: ${err instanceof Error ? err.message : String(err)}`;
-            if (tui.activeWorkspaceModal === wm) wm.statusNotice = msg;
-            actions.setTransientStatus(msg);
-            actions.renderNow();
+            tellOutcome(tui, actions, wm, failedNotice, `MCP save failed: ${err instanceof Error ? err.message : String(err)}`);
           })
           .finally(() => {
             setModalInFlight(wm, 'mcp:save', false);
           });
       } else {
-        const msg = 'MCP server requires both Name and Command/URL';
-        wm.statusNotice = msg;
-        actions.setTransientStatus(msg);
+        tellOutcome(tui, actions, wm, failedNotice, 'MCP server requires both Name and Command/URL');
       }
       actions.renderNow();
     } else if (ev.name === 'backspace') {
-      if (wm.formField === 0) wm.form.name = deleteLastCodePoint(wm.form.name);
-      else if (wm.formField === 3) wm.form.target = deleteLastCodePoint(wm.form.target);
+      wm.form = eraseInMcpField(wm.form, field);
       if (!isModalInFlight(wm, 'mcp:save')) wm.statusNotice = undefined;
       actions.renderNow();
     } else if (ev.char && !ev.ctrl && !ev.alt) {
-      if (wm.formField === 0) wm.form.name += ev.char;
-      else if (wm.formField === 3) wm.form.target += ev.char;
+      const { char } = ev;
+      wm.form = changeMcpField(wm.form, field, (typed) => typed + char);
       if (!isModalInFlight(wm, 'mcp:save')) wm.statusNotice = undefined;
       actions.renderNow();
     }
@@ -267,57 +329,14 @@ export function handleMcpModalKey(
   } else if (ev.name === 'return') {
     clearModalConfirm(wm);
     if (tui.deps.sshActive) {
-      const msg = 'Local MCP servers cannot be reconnected while --ssh remote-only isolation is active.';
-      wm.statusNotice = msg;
-      actions.setTransientStatus(msg);
-      actions.renderNow();
+      tellOutcome(tui, actions, wm, failedNotice, 'Local MCP servers cannot be reconnected while --ssh remote-only isolation is active.');
       return;
     }
     const cur = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
     if (!cur) return;
-    if (offersSignIn(cur)) {
-      signInToMcp(tui, actions, wm, cur.id);
-      return;
-    }
-    const opKey = `mcp:reconnect:${cur.id}`;
-    if (isModalInFlight(wm, opKey)) return;
-    const hostGen = tui.hostGen;
-    const ticket = ++tui.mcpLoadSeq;
-    setModalInFlight(wm, opKey, true);
-    wm.statusNotice = `Reconnecting MCP server "${cur.id}"…`;
-    actions.renderNow();
-    void tui.client.call<{ id: string; toolNames?: readonly string[]; afterCalls?: boolean }>('mcp.servers.reconnect', { id: cur.id })
-      .then(async (res) => {
-        if (tui.closed || tui.hostGen !== hostGen) return;
-        const servers = await readMcpServers(tui).catch(() => []);
-        if (tui.closed || tui.hostGen !== hostGen) return;
-        const count = Array.isArray(res?.toolNames) ? res.toolNames.length : 0;
-        // When it waits for running calls, its row says so.
-        const msg = res?.afterCalls ? undefined : `Reconnected MCP server "${cur.id}" (${count} tool${count === 1 ? '' : 's'})`;
-        if (tui.activeWorkspaceModal === wm && tui.mcpLoadSeq === ticket) {
-          wm.servers = servers;
-          const nextFiltered = filterMcpServers(wm.servers, wm.query);
-          wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
-          wm.statusNotice = msg;
-        }
-        if (msg) actions.setTransientStatus(msg);
-        actions.renderNow();
-      })
-      .catch(async (err) => {
-        if (tui.closed || tui.hostGen !== hostGen) return;
-        const servers = await readMcpServers(tui).catch(() => null);
-        if (tui.closed || tui.hostGen !== hostGen) return;
-        const msg = `MCP reconnect failed: ${err instanceof Error ? err.message : String(err)}`;
-        if (tui.activeWorkspaceModal === wm) {
-          if (servers && tui.mcpLoadSeq === ticket) wm.servers = servers;
-          wm.statusNotice = msg;
-        }
-        actions.setTransientStatus(msg);
-        actions.renderNow();
-      })
-      .finally(() => {
-        setModalInFlight(wm, opKey, false);
-      });
+    if (offersSignIn(cur)) signInToMcp(tui, actions, wm, cur.id);
+    else if (cur.needsKey) editMcpServer(actions, wm, cur);
+    else reconnectMcp(tui, actions, wm, cur.id);
   } else if (ev.ctrl && ev.name === 'x') {
     const cur = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
     if (!cur?.signedIn || offersSignIn(cur)) return;
@@ -338,10 +357,10 @@ export function handleMcpModalKey(
         const servers = await readMcpServers(tui);
         if (tui.closed || tui.hostGen !== hostGen) return;
         wm.servers = servers;
-        wm.statusNotice = res?.afterCalls ? undefined : `All tools of "${cur.id}" are used now`;
+        wm.statusNotice = res?.afterCalls ? undefined : doneNotice(`All tools of "${cur.id}" are used now`);
       })
       .catch((err: unknown) => {
-        wm.statusNotice = `The tools of "${cur.id}" could not be read: ${err instanceof Error ? err.message : String(err)}`;
+        wm.statusNotice = failure(err, `The tools of "${cur.id}" could not be read`);
       })
       .finally(() => {
         setModalInFlight(wm, opKey, false);
@@ -350,39 +369,23 @@ export function handleMcpModalKey(
   } else if (ev.ctrl && ev.name === 'n') {
     clearModalConfirm(wm);
     if (tui.deps.sshActive) {
-      const msg = 'Local MCP servers cannot be added while --ssh remote-only isolation is active.';
-      wm.statusNotice = msg;
-      actions.setTransientStatus(msg);
-      actions.renderNow();
+      tellOutcome(tui, actions, wm, failedNotice, 'Local MCP servers cannot be added while --ssh remote-only isolation is active.');
       return;
     }
     bumpMcpFormGen(wm);
     wm.mode = 'form';
     wm.editingId = undefined;
-    wm.form = { name: '', scope: 'project', transport: 'stdio', target: '' };
+    wm.form = NEW_MCP_FORM;
     wm.formField = 0;
     actions.renderNow();
   } else if (ev.ctrl && ev.name === 'e') {
     clearModalConfirm(wm);
     if (tui.deps.sshActive) {
-      const msg = 'Local MCP servers cannot be edited while --ssh remote-only isolation is active.';
-      wm.statusNotice = msg;
-      actions.setTransientStatus(msg);
-      actions.renderNow();
+      tellOutcome(tui, actions, wm, failedNotice, 'Local MCP servers cannot be edited while --ssh remote-only isolation is active.');
       return;
     }
     const cur = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
-    if (cur) {
-      bumpMcpFormGen(wm);
-      wm.mode = 'form';
-      wm.editingId = cur.id;
-      wm.form = { name: cur.id, scope: cur.scope, otherProject: cur.otherProject, transport: cur.transport, target: cur.target };
-      wm.formField = 0;
-      if (MCP_REDACTED_MARKER_RE.test(cur.target)) {
-        wm.statusNotice = 'Part of the target is redacted here. Type it in full if you change it';
-      }
-      actions.renderNow();
-    }
+    if (cur) editMcpServer(actions, wm, cur);
   } else if (ev.name === 'delete' || (ev.ctrl && ev.name === 'd')) {
     clearModalConfirm(wm);
     if (wm.query.length > 0 && ev.name === 'delete') {
@@ -398,10 +401,7 @@ export function handleMcpModalKey(
     }
   } else if (ev.ctrl && ev.name === 'o') {
     if (tui.deps.sshActive) {
-      const msg = 'Importing local .mcp.json servers is disabled while --ssh remote-only isolation is active.';
-      wm.statusNotice = msg;
-      actions.setTransientStatus(msg);
-      actions.renderNow();
+      tellOutcome(tui, actions, wm, failedNotice, 'Importing local .mcp.json servers is disabled while --ssh remote-only isolation is active.');
       return;
     }
     if (isModalInFlight(wm, 'mcp:import')) return;
@@ -430,17 +430,14 @@ export function handleMcpModalKey(
           wm.servers = servers;
           const nextFiltered = filterMcpServers(wm.servers, wm.query);
           wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
-          wm.statusNotice = msg;
+          wm.statusNotice = count > 0 ? doneNotice(msg) : warnings.length > 0 ? failedNotice(msg) : msg;
         }
         actions.setTransientStatus(msg);
         actions.renderNow();
       })
       .catch((err) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        const msg = `MCP import failed: ${err instanceof Error ? err.message : String(err)}`;
-        if (tui.activeWorkspaceModal === wm) wm.statusNotice = msg;
-        actions.setTransientStatus(msg);
-        actions.renderNow();
+        tellOutcome(tui, actions, wm, failedNotice, `MCP import failed: ${err instanceof Error ? err.message : String(err)}`);
       })
       .finally(() => {
         setModalInFlight(wm, 'mcp:import', false);
@@ -457,15 +454,13 @@ export function handleMcpModalKey(
           wm.servers = servers;
           const nextFiltered = filterMcpServers(wm.servers, wm.query);
           wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
-          wm.statusNotice = msg;
+          wm.statusNotice = doneNotice(msg);
         }
         actions.setTransientStatus(msg);
       })
       .catch((err) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        const msg = `MCP reload failed: ${err instanceof Error ? err.message : String(err)}`;
-        if (tui.activeWorkspaceModal === wm) wm.statusNotice = msg;
-        actions.setTransientStatus(msg);
+        tellOutcome(tui, actions, wm, failedNotice, `MCP reload failed: ${err instanceof Error ? err.message : String(err)}`);
       });
     actions.renderNow();
   } else if (ev.name === 'backspace') {
@@ -633,7 +628,8 @@ export function handleProvidersModalKey(
         void tui.client.call('secrets.set', { key: keyName, value: val })
           .then(async () => {
             if (tui.closed || tui.hostGen !== hostGen) return;
-            await tui.client.call('models.refresh', { force: true, providerId: targetProv.id }).catch(() => {});
+            const problem = await tui.client.call('models.refresh', { force: true, providerId: targetProv.id })
+              .then(() => undefined, (err: unknown) => failure(err, `Saved ${keyName}, but the models of ${targetProv.displayName} could not be read`));
             if (tui.closed || tui.hostGen !== hostGen) return;
             const updated = await actions.loadProvidersForModal();
             if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
@@ -641,14 +637,14 @@ export function handleProvidersModalKey(
               wm.providers = updated;
               reconcileProviderSelection(wm, currentFocusedId ?? targetProv.id);
               wm.refreshing = false;
-              wm.statusNotice = `✓ Saved ${keyName} and refreshed ${targetProv.displayName}`;
+              wm.statusNotice = problem ?? doneNotice(`Saved ${keyName} and refreshed ${targetProv.displayName}`);
               actions.renderNow();
             }
           })
           .catch((err) => {
             if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
               wm.refreshing = false;
-              wm.statusNotice = `Save failed: ${err instanceof Error ? err.message : String(err)}`;
+              wm.statusNotice = failure(err, 'Save failed');
               actions.renderNow();
             }
           });
@@ -685,7 +681,7 @@ export function handleProvidersModalKey(
         void copyToClipboard(toCopy, { writeTerminal: tui.writeStdout, cwd: tui.cwd })
           .then(() => {
             if (tui.activeWorkspaceModal === wm) {
-              wm.statusNotice = oi.kind === 'device-code' ? `✓ Copied code "${toCopy}"` : '✓ Copied sign-in URL to clipboard';
+              wm.statusNotice = doneNotice(oi.kind === 'device-code' ? `Copied code "${toCopy}"` : 'Copied sign-in URL to clipboard');
               actions.renderNow();
             }
           })
@@ -728,7 +724,7 @@ export function handleProvidersModalKey(
                 wm.mode = 'browse';
                 wm.oauthInfo = undefined;
                 wm.codeDraft = '';
-                wm.statusNotice = `Sign-in failed: ${res.message ?? `unexpected status "${res.status}"`}`;
+                wm.statusNotice = failedNotice(`Sign-in failed: ${res.message ?? `unexpected status "${res.status}"`}`);
                 actions.renderNow();
               }
               return;
@@ -748,7 +744,7 @@ export function handleProvidersModalKey(
             wm.refreshing = false;
             if (stillSameOAuthFlow || wm.mode === 'browse') {
               reconcileProviderSelection(wm, prevFocused);
-              wm.statusNotice = res.message ?? `✓ Signed in to ${oi.provider}`;
+              wm.statusNotice = doneNotice(res.message ?? `Signed in to ${oi.provider}`);
             }
             actions.renderNow();
           })
@@ -761,7 +757,7 @@ export function handleProvidersModalKey(
               && wm.oauthInfo?.flowId === flowId
             ) {
               wm.codeDraft = '';
-              wm.statusNotice = `Sign-in failed: ${err instanceof Error ? err.message : String(err)}`;
+              wm.statusNotice = failure(err, 'Sign-in failed');
               actions.renderNow();
             }
           })
@@ -834,13 +830,13 @@ export function handleProvidersModalKey(
           wm.providers = updated;
           reconcileProviderSelection(wm, currentFocusedId ?? targetId);
           wm.refreshing = false;
-          wm.statusNotice = `Signed out of ${focused.displayName}`;
+          wm.statusNotice = doneNotice(`Signed out of ${focused.displayName}`);
           actions.renderNow();
         })
         .catch((err) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
             wm.refreshing = false;
-            wm.statusNotice = `Sign-out failed: ${err instanceof Error ? err.message : String(err)}`;
+            wm.statusNotice = failure(err, 'Sign-out failed');
             actions.renderNow();
           }
         })
@@ -868,13 +864,13 @@ export function handleProvidersModalKey(
           reconcileProviderSelection(wm, currentFocusedId ?? targetId);
           wm.refreshing = false;
           const removedKeys = results.filter((r) => r.deleted).map((r) => r.key);
-          wm.statusNotice = `Removed ${(removedKeys.length > 0 ? removedKeys : keysToDelete).join(', ')}`;
+          wm.statusNotice = doneNotice(`Removed ${(removedKeys.length > 0 ? removedKeys : keysToDelete).join(', ')}`);
           actions.renderNow();
         })
         .catch((err) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
             wm.refreshing = false;
-            wm.statusNotice = `Remove failed: ${err instanceof Error ? err.message : String(err)}`;
+            wm.statusNotice = failure(err, 'Remove failed');
             actions.renderNow();
           }
         })
@@ -921,14 +917,14 @@ export function handleProvidersModalKey(
           wm.providers = updated;
           reconcileProviderSelection(wm, currentFocusedId ?? focusedId);
           wm.refreshing = false;
-          wm.statusNotice = provider ? `✓ Refreshed ${provider.displayName}` : '✓ Refreshed all configured providers';
+          wm.statusNotice = doneNotice(provider ? `Refreshed ${provider.displayName}` : 'Refreshed all configured providers');
           actions.renderNow();
         }
       })
       .catch(() => {
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
           wm.refreshing = false;
-          wm.statusNotice = 'Refresh unavailable — using cached catalog';
+          wm.statusNotice = failedNotice('Refresh unavailable — using cached catalog');
           actions.renderNow();
         }
       });
@@ -1014,12 +1010,12 @@ export function handleDriversModalKey(
     const picked = wm.drivers[wm.selectedIndex];
     if (!picked) return;
     if (picked.e2eTestingPaused) {
-      wm.statusNotice = `${picked.displayName} driver is currently paused.`;
+      wm.statusNotice = failedNotice(`${picked.displayName} driver is currently paused.`);
       actions.renderNow();
       return;
     }
     if (tui.deps.sshActive && picked.id !== 'native') {
-      wm.statusNotice = 'Only the "native" driver is allowed while --ssh is active (external harnesses run locally).';
+      wm.statusNotice = failedNotice('Only the "native" driver is allowed while --ssh is active (external harnesses run locally).');
       actions.renderNow();
       return;
     }
@@ -1075,13 +1071,13 @@ export function handlePermissionsModalKey(
             const nr = await tui.client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.list', {}).catch(() => ({ patterns: wm.neverRun }));
             if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
               wm.neverRun = nr.patterns ?? [];
-              wm.statusNotice = `Added hard-deny pattern "${pattern}"`;
+              wm.statusNotice = doneNotice(`Added hard-deny pattern "${pattern}"`);
               actions.renderNow();
             }
           })
           .catch((err) => {
             if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-              wm.statusNotice = `Add failed: ${err instanceof Error ? err.message : String(err)}`;
+              wm.statusNotice = failure(err, 'Add failed');
               actions.renderNow();
             }
           });
@@ -1148,13 +1144,13 @@ export function handlePermissionsModalKey(
             wm.exposures = [];
             if (wm.tab === reqTab) wm.selectedIndex = 0;
           }
-          wm.statusNotice = res.cleared ? 'Cleared untrusted external-content exposure.' : 'No active exposure to clear.';
+          wm.statusNotice = res.cleared ? doneNotice('Cleared untrusted external-content exposure.') : 'No active exposure to clear.';
           actions.renderNow();
         }
       })
       .catch((err) => {
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-          wm.statusNotice = `Clear failed: ${err instanceof Error ? err.message : String(err)}`;
+          wm.statusNotice = failure(err, 'Clear failed');
           actions.renderNow();
         }
       })
@@ -1181,13 +1177,13 @@ export function handlePermissionsModalKey(
             if (wm.tab === reqTab) {
               wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, wm.rules.length - 1));
             }
-            wm.statusNotice = `Revoked rule for "${target.toolName}"`;
+            wm.statusNotice = doneNotice(`Revoked rule for "${target.toolName}"`);
             actions.renderNow();
           }
         })
         .catch((err) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = `Revoke failed: ${err instanceof Error ? err.message : String(err)}`;
+            wm.statusNotice = failure(err, 'Revoke failed');
             actions.renderNow();
           }
         })
@@ -1215,13 +1211,13 @@ export function handlePermissionsModalKey(
             if (wm.tab === reqTab) {
               wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, wm.neverRun.length - 1));
             }
-            wm.statusNotice = `Removed pattern "${target.pattern}"`;
+            wm.statusNotice = doneNotice(`Removed pattern "${target.pattern}"`);
             actions.renderNow();
           }
         })
         .catch((err) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = `Remove failed: ${err instanceof Error ? err.message : String(err)}`;
+            wm.statusNotice = failure(err, 'Remove failed');
             actions.renderNow();
           }
         })

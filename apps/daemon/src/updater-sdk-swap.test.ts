@@ -73,8 +73,8 @@ describe('DaemonAutoUpdater atomic sdk/ swap alongside web-dist/', () => {
     try {
       // 1. Upgrade from 4.2.4 (no prior sdk/ folder) -> 4.2.5 (includes sdk/)
       const archive425 = buildReleaseTarGz([
-        { name: 'goodvibes-daemon', body: 'daemon-4.2.5' },
-        { name: 'goodvibes', body: 'cli-4.2.5' },
+        { name: 'goodvibes-daemon', body: '#!/bin/sh\necho goodvibes-daemon 4.2.5\n' },
+        { name: 'goodvibes', body: '#!/bin/sh\necho goodvibes 4.2.5\n' },
         { name: 'web-dist/', isDir: true },
         { name: 'web-dist/index.html', body: '<html>4.2.5</html>' },
         { name: 'sdk/', isDir: true },
@@ -115,7 +115,7 @@ describe('DaemonAutoUpdater atomic sdk/ swap alongside web-dist/', () => {
 
       // 2. Upgrade from 4.2.5 -> 4.4.0 replaces existing sdk/ atomically and preserves sdk.previous
       const archive426 = buildReleaseTarGz([
-        { name: 'goodvibes-daemon', body: 'daemon-4.4.0' },
+        { name: 'goodvibes-daemon', body: '#!/bin/sh\necho goodvibes-daemon 4.4.0\n' },
         { name: 'web-dist/', isDir: true },
         { name: 'web-dist/index.html', body: '<html>4.4.0</html>' },
         { name: 'sdk/', isDir: true },

@@ -1,7 +1,17 @@
 import { existsSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
-  approvalChoices, approvedText, commitAndWatch, commitDoneLine, commitRunLine, readWholeList, unofferedApprovalText, type GoodVibesClient,
+  approvalChoices,
+  approvedText,
+  commitAndWatch,
+  commitDoneLine,
+  commitRunLine,
+  lookForUpdate,
+  readWholeList,
+  unofferedApprovalText,
+  versionLine,
+  type GoodVibesClient,
+  type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import {
   type ApprovalRecord,
@@ -12,6 +22,8 @@ import {
   DRIVER_IDS,
   keyHoldLine,
   mcpServerAfterCallsLine,
+  mcpServerNeedLabel,
+  mcpServerSignInLine,
   parseAutonomyLevel,
   PERMISSION_MODES,
   REASONING_EFFORTS,
@@ -24,6 +36,7 @@ import {
   type FleetNodeRecord,
   type KeyHold,
   type ListedSchedule,
+  type McpServerSignIn,
   type MessageRecord,
   type PermissionMode,
   type ProgramRef,
@@ -57,6 +70,7 @@ import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { listChangedFiles } from './tui/git-changes.ts';
+import { writeUpdate } from './tui/goodvibes-update.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 import { readSignInProvider } from './tui/setting-switches.ts';
 import { getAllTuiThemes, TUI_THEME_IDS, type TuiThemePalette } from './tui/themes.ts';
@@ -1456,13 +1470,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           }
           const isHttp = /^https?:\/\//i.test(args[2]);
           const project = projectFolder(ctx);
-          const { needsSignIn } = await ctx.client.call<{ needsSignIn?: boolean }>('mcp.servers.add', {
+          const need = mcpServerSignInLine(await ctx.client.call<McpServerSignIn>('mcp.servers.add', {
             id: args[1],
             project,
             ...(isHttp ? { transport: 'http', url: args[2] } : { transport: 'stdio', command: args.slice(2), cwd: project }),
-          });
+          }));
           const name = `MCP server "${sanitizeDisplayText(args[1])}"`;
-          ctx.write(needsSignIn ? `Saved ${name} for this project. It connects when you have signed in to it: press Enter at it in /mcp.\n` : `Connected ${name} for this project.\n`);
+          ctx.write(need ? `Saved ${name} for this project. ${need} Press Enter at it in /mcp.\n` : `Connected ${name} for this project.\n`);
           return;
         }
         if (!args[0] && ctx.openWorkspaceModal) {
@@ -1474,22 +1488,21 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const res = await ctx.client.call<{
-          servers: Array<{
+          servers: Array<McpServerSignIn & {
             id: string;
             transport: string;
             project?: string;
             toolCount: number;
             status?: string;
             lastError?: string;
-            needsSignIn?: boolean;
           }>;
         }>('mcp.servers.list', {});
         if (res.servers.length === 0) { ctx.write('No MCP servers configured.\n'); return; }
         for (const s of res.servers) {
-          const status = s.needsSignIn ? 'sign-in needed' : s.status ?? 'connected';
+          const status = mcpServerNeedLabel(s) ?? s.status ?? 'connected';
           const detail = status === 'connected'
             ? `${s.toolCount} tools`
-            : `${sanitizeDisplayText(status)}${s.lastError && !s.needsSignIn ? `: ${sanitizeDisplayText(s.lastError)}` : ''}`;
+            : `${sanitizeDisplayText(status)}${s.lastError ? `: ${sanitizeDisplayText(s.lastError)}` : ''}`;
           ctx.write(`  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)},${sanitizeDisplayText(s.project ?? 'all projects')}) — ${detail}\n`);
         }
       },
@@ -2100,13 +2113,20 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'update',
       category: 'system',
-      summary: 'Check GoodVibes CLI & daemon version status',
+      summary: 'Update GoodVibes to the newest version, or show the installed and the newest one',
       usage: '/update [check|status]',
       complete: (a) => (a.length <= 1 ? ['check', 'status'] : []),
-      async run(_args, ctx) {
-        const st = ctx.client.getState();
-        const daemon = await ctx.client.call<{ version?: string }>('daemon.status', {}).catch(() => null);
-        ctx.write(`GoodVibes ${CLI_VERSION} · Daemon: ${daemon?.version ? `${sanitizeDisplayText(daemon.version)}, ` : ''}${st.connection} · Update via \`git pull && ./scripts/install-from-checkout.sh\`.\n`);
+      async run(args, ctx) {
+        const call: ProgramRpcCall = (method, params, options) => ctx.client.call(method, params, options);
+        const writeLine = (text: string): void => ctx.write(`${sanitizeDisplayText(text)}\n`);
+        if (args.length === 0) {
+          // An update can wait for a long reply, and the next message must not wait for the update.
+          void writeUpdate(call, writeLine).catch((err) => writeLine(`The update failed: ${err instanceof Error ? err.message : String(err)}`));
+          return;
+        }
+        const found = await lookForUpdate(call, true);
+        writeLine(`GoodVibes ${versionLine(found)}`);
+        if (!found.installed.startsWith(CLI_VERSION)) writeLine(`This window runs ${CLI_VERSION}. Open it again to use the installed version.`);
       },
     }),
     defineCommand({
@@ -2394,7 +2414,7 @@ async function commitBeforeQuit(ctx: WriteQuitContext, message: string): Promise
       await Promise.race([made.catch(() => {}), new Promise((go) => { stopped.addEventListener('abort', go, { once: true }); })]);
     });
     if (isOver) break;
-    const answer = await client.call<{ readonly stopped: boolean }>('git.commit.stop', { cwd, force });
+    const answer: { readonly stopped: boolean } = await client.call('git.commit.stop', { cwd, force });
     if (answer.stopped && !force) ctx.write('[wq] Stopping the hook. Ctrl+C again ends it at once.\n');
     force ||= answer.stopped;
   }

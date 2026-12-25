@@ -1377,7 +1377,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
         return undefined;
       }
       const statuses = asRecord(await readBoundedJsonStrict(resp, MAX_RESPONSE_JSON_BYTES, 'OpenCode session status').catch(() => null));
-      return statuses && Object.keys(statuses).filter((id) => {
+      if (!statuses) return undefined;
+      return Object.keys(statuses).filter((id) => {
         const type = asRecord(statuses[id])?.['type'];
         return type === 'busy' || type === 'retry';
       });

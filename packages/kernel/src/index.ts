@@ -51,13 +51,14 @@ export {
   type ModelMessage,
   type ModelMessagesPart,
 } from './model-conversation.ts';
-export { costsFromRunningTotals } from './claude-cost-migration.ts';
+export { CLAUDE_COST_MIGRATIONS, CLAUDE_COST_MIGRATIONS_NAMESPACE, costsFromRunningTotals } from './claude-cost-migration.ts';
 export {
   computeMigrationChecksum,
   CORE_MIGRATIONS,
   ensureSchemaMigrationsTable,
   getSchemaVersion,
   listAppliedMigrations,
+  onSchemaMigrated,
   rebuildTableSafely,
   runSchemaMigrations,
   SchemaMigrationChecksumError,
@@ -66,6 +67,7 @@ export {
   type AppliedSchemaMigration,
   type RebuildTableSafelyOptions,
   type RunSchemaMigrationsOptions,
+  type SchemaMigrated,
   type SchemaMigrationResult,
   type SchemaMigrationSpec,
 } from './migrations.ts';

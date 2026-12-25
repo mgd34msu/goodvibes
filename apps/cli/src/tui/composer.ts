@@ -13,6 +13,8 @@ import { expandTabs, getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, TA
  */
 export const PASTE_FLOOD_WINDOW_MS = 120;
 export const PASTE_FLOOD_THRESHOLD = 1;
+/** A marked paste of which nothing comes any more is over, also without its end mark. */
+export const PASTE_INACTIVITY_TIMEOUT_MS = 10_000;
 
 export interface PasteBurstGuardState {
   timestamps: readonly number[];
@@ -205,6 +207,46 @@ export interface ComposerDraft {
   readonly pasteBlocks: readonly PasteBlock[];
 }
 
+/** A paste as it is shown where it is written: a large one (4 lines or 400 characters) as a token for its text. */
+export function foldPaste(rawContent: string, id: number): { readonly shown: string; readonly block?: PasteBlock } {
+  const normalized = stripAllAnsi(rawContent.replace(/\r\n?/g, '\n'));
+  const lineCount = normalized.split('\n').length;
+  if (lineCount < 4 && normalized.length < 400) return { shown: normalized };
+  const token = `[Pasted ${lineCount} lines #${id}]`;
+  return { shown: token, block: { token, content: normalized.slice(0, MAX_PASTE_TOTAL_CHARS), lineCount } };
+}
+
+/** The text with everything that was pasted, in place of the tokens, in a single bounded pass. */
+export function unfoldPastes(text: string, blocks: ReadonlyMap<string, PasteBlock>): string {
+  if (blocks.size === 0) return text;
+  const escapedTokens = [...blocks.keys()]
+    .map((token) => token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .sort((a, b) => b.length - a.length);
+  const re = new RegExp(escapedTokens.join('|'), 'g');
+  let out = '';
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const prefix = text.slice(lastIndex, match.index);
+    if (out.length + prefix.length >= MAX_EXPANDED_TEXT_CHARS) {
+      return out + prefix.slice(0, MAX_EXPANDED_TEXT_CHARS - out.length);
+    }
+    out += prefix;
+    const replacement = blocks.get(match[0])?.content ?? match[0];
+    const room = MAX_EXPANDED_TEXT_CHARS - out.length;
+    if (replacement.length >= room) {
+      return out + replacement.slice(0, room);
+    }
+    out += replacement;
+    lastIndex = match.index + match[0].length;
+  }
+  const tail = text.slice(lastIndex);
+  if (out.length + tail.length > MAX_EXPANDED_TEXT_CHARS) {
+    return out + tail.slice(0, MAX_EXPANDED_TEXT_CHARS - out.length);
+  }
+  return out + tail;
+}
+
 /**
  * Stateful multiline composer buffer with cursor navigation, word-wrap cursor mapping,
  * 500ms coalesced undo/redo, collapsed bracketed-paste blocks, and prompt history.
@@ -234,40 +276,9 @@ export class ComposerBuffer {
     return this.text;
   }
 
-  /** Expand any collapsed `[Pasted N lines #id]` placeholders back to their full text in a single bounded pass. */
+  /** What is being written, with everything that was pasted. */
   getExpandedText(): string {
-    if (this.pasteBlocks.size === 0) return this.text;
-    const byToken = new Map<string, string>();
-    const escapedTokens: string[] = [];
-    for (const block of this.pasteBlocks.values()) {
-      byToken.set(block.token, block.content);
-      escapedTokens.push(block.token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    }
-    if (escapedTokens.length === 0) return this.text;
-    escapedTokens.sort((a, b) => b.length - a.length);
-    const re = new RegExp(escapedTokens.join('|'), 'g');
-    let out = '';
-    let lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = re.exec(this.text)) !== null) {
-      const prefix = this.text.slice(lastIndex, match.index);
-      if (out.length + prefix.length >= MAX_EXPANDED_TEXT_CHARS) {
-        return out + prefix.slice(0, MAX_EXPANDED_TEXT_CHARS - out.length);
-      }
-      out += prefix;
-      const replacement = byToken.get(match[0]) ?? match[0];
-      const room = MAX_EXPANDED_TEXT_CHARS - out.length;
-      if (replacement.length >= room) {
-        return out + replacement.slice(0, room);
-      }
-      out += replacement;
-      lastIndex = match.index + match[0].length;
-    }
-    const tail = this.text.slice(lastIndex);
-    if (out.length + tail.length > MAX_EXPANDED_TEXT_CHARS) {
-      return out + tail.slice(0, MAX_EXPANDED_TEXT_CHARS - out.length);
-    }
-    return out + tail;
+    return unfoldPastes(this.text, this.pasteBlocks);
   }
 
   getCursor(): number {
@@ -407,27 +418,17 @@ export class ComposerBuffer {
    * collapsed into a compact `[Pasted N lines #k]` token that expands cleanly on submit.
    */
   insertPaste(rawContent: string, now = Date.now()): void {
-    const normalized = stripAllAnsi(rawContent.replace(/\r\n?/g, '\n'));
-    if (!normalized) return;
+    const { shown, block } = foldPaste(rawContent, this.nextPasteId);
+    if (!shown) return;
     this.killRing.clearYankState();
-    const lineCount = normalized.split('\n').length;
-    if (lineCount >= 4 || normalized.length >= 400) {
-      const boundedContent = normalized.length > MAX_PASTE_TOTAL_CHARS
-        ? normalized.slice(0, MAX_PASTE_TOTAL_CHARS)
-        : normalized;
-      const id = this.nextPasteId++;
-      const token = `[Pasted ${lineCount} lines #${id}]`;
-      this.pasteBlocks.set(token, { token, content: boundedContent, lineCount });
-      this.prunePasteBlocks(token);
-      this.pushUndo(now, false);
-      this.text = this.text.slice(0, this.cursor) + token + this.text.slice(this.cursor);
-      this.cursor += token.length;
-      this.historyIdx = -1;
-      return;
+    if (block) {
+      this.nextPasteId += 1;
+      this.pasteBlocks.set(block.token, block);
+      this.prunePasteBlocks(block.token);
     }
     this.pushUndo(now, false);
-    this.text = this.text.slice(0, this.cursor) + normalized + this.text.slice(this.cursor);
-    this.cursor += normalized.length;
+    this.text = this.text.slice(0, this.cursor) + shown + this.text.slice(this.cursor);
+    this.cursor += shown.length;
     this.historyIdx = -1;
   }
 

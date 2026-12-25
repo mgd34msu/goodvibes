@@ -1,0 +1,168 @@
+/** `goodvibes mcp add` and `goodvibes mcp change`: an MCP server with its key or its variables. */
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { mcpServerAfterCallsLine, mcpServerSignInLine, type McpServerSignIn } from '@goodvibes/contracts';
+import { emitUsageError, type ParsedCliArgs } from './cli-args.ts';
+import { readHiddenSecretFromTty } from './subcommands.ts';
+import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
+
+const USAGE = 'goodvibes mcp <add|change> <id> [options] <url | command...>';
+const ADDRESS_RE = /^https?:\/\//i;
+/** Names where the value is, and is no secret itself. */
+const REFERENCE_RE = /^(?:(?:env|file):|[a-z][\w+.-]*:\/\/)/i;
+
+/** A value that is to be typed or read, and isn't in the command. */
+interface Secret {
+  readonly label: string;
+  value?: string | undefined;
+}
+
+interface Wanted {
+  readonly id: string;
+  readonly address?: string | undefined;
+  readonly command?: readonly string[] | undefined;
+  readonly isSse: boolean;
+  readonly project?: 'this' | 'all' | undefined;
+  readonly key?: Secret | null | undefined;
+  readonly header?: string | undefined;
+  readonly variables: ReadonlyMap<string, Secret | { readonly value: string; readonly isShown: true } | null>;
+  readonly secrets: readonly Secret[];
+}
+
+function readWanted(args: readonly string[]): Wanted | { readonly problem: string } {
+  const variables = new Map<string, Secret | { value: string; isShown: true } | null>();
+  const secrets: Secret[] = [];
+  let id: string | undefined;
+  let address: string | undefined;
+  let command: readonly string[] | undefined;
+  let isSse = false;
+  let project: 'this' | 'all' | undefined;
+  let key: Secret | null | undefined;
+  let header: string | undefined;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (!arg.startsWith('--')) {
+      if (id === undefined) {
+        id = arg;
+      } else if (ADDRESS_RE.test(arg) && address === undefined) {
+        address = arg;
+      } else if (address !== undefined) {
+        return { problem: `"${arg}" is not expected after the address.` };
+      } else {
+        // From its first word on, everything belongs to the program.
+        command = args.slice(i);
+        break;
+      }
+      continue;
+    }
+    const at = arg.indexOf('=');
+    const option = at === -1 ? arg : arg.slice(0, at);
+    const inline = at === -1 ? undefined : arg.slice(at + 1);
+    if (option === '--key') {
+      key = { label: 'the key', value: inline };
+      secrets.push(key);
+    } else if (option === '--no-key') {
+      key = null;
+    } else if (option === '--sse') {
+      isSse = true;
+    } else if (option === '--all-projects' || option === '--this-project') {
+      project = option === '--all-projects' ? 'all' : 'this';
+    } else {
+      const text = inline ?? args[++i];
+      if (!text) return { problem: `${option} needs ${option === '--header' ? 'the name of a header' : 'the name of a variable'}.` };
+      const [name = '', ...rest] = text.split('=');
+      const value = rest.length > 0 ? rest.join('=') : undefined;
+      if (option === '--header') {
+        header = text;
+      } else if (option === '--unset') {
+        variables.set(text, null);
+      } else if (option === '--env') {
+        if (value === undefined) return { problem: `Write it as --env ${name}=value, or --secret ${name} for a value that isn't shown.` };
+        variables.set(name, { value, isShown: true });
+      } else {
+        const secret: Secret = { label: name, value };
+        variables.set(name, secret);
+        secrets.push(secret);
+      }
+    }
+  }
+  if (id === undefined) return { problem: 'Which server?' };
+  if (header !== undefined && !key) return { problem: '--header says where the key is sent; give the key with --key.' };
+  return { id, address, command, isSse, project, key, header, variables, secrets };
+}
+
+/** The values that aren't in the command: from standard input, one a line, or typed without being seen. */
+async function readSecrets(missing: readonly Secret[], input: Parameters<typeof handleMcpAddCommand>[0]): Promise<{ readonly problem: string } | 'stopped' | undefined> {
+  const { parsed, out, stdin, stdinText, isTty } = input;
+  if (parsed.readStdin) {
+    if (missing.length === 0) return { problem: '--stdin gives the value for --key or --secret NAME; name one of them without a value.' };
+    const text = (stdinText ?? await new Response(Bun.stdin.stream()).text()).trim();
+    const lines = missing.length === 1 ? [text] : text.split(/\r?\n/);
+    for (const [at, secret] of missing.entries()) secret.value = lines[at]?.trim();
+  } else if (missing.length > 0 && isTty && parsed.output === 'text') {
+    for (const secret of missing) {
+      const typed = await readHiddenSecretFromTty(secret.label, out, stdin);
+      if (typed === null) return 'stopped';
+      secret.value = typed;
+    }
+  }
+  const empty = missing.find(({ value }) => !value);
+  return empty && { problem: `There is no value for ${empty.label}. Run this in a terminal to be asked for it, or give it with --stdin, one line for each.` };
+}
+
+export async function handleMcpAddCommand(input: {
+  readonly parsed: ParsedCliArgs;
+  readonly cwd: string;
+  readonly client: GoodVibesClient;
+  readonly isTty: boolean;
+  readonly stdin?: NodeJS.ReadableStream | undefined;
+  readonly stdinText?: string | undefined;
+  readonly out: (s: string) => void;
+  readonly errOut: (s: string) => void;
+}): Promise<number> {
+  const { parsed, cwd, client, out, errOut } = input;
+  const isChange = parsed.subArgs[0] === 'change';
+  const refuse = (problem: string): number => emitUsageError(`${problem} Usage: ${USAGE} (options: goodvibes mcp --help)`, parsed.output, out, errOut);
+  const wanted = readWanted(parsed.subArgs.slice(1));
+  if ('problem' in wanted) return refuse(wanted.problem);
+  const { id, address, command, isSse, project, key, header, variables, secrets } = wanted;
+  if (!isChange && !address && !command) return refuse('Give the address of the server, or the command that starts it.');
+  if (isChange && !address && !command && !isSse && !project && key === undefined && variables.size === 0) {
+    return refuse('Say what is to change.');
+  }
+  if (secrets.some(({ value }) => value && !REFERENCE_RE.test(value))) {
+    errOut('Warning: Passing secrets on command-line argv exposes them in process listings and shell history. Prefer --key or --secret NAME without the value: you are asked for it, or give it with --stdin.\n');
+  }
+  const problem = await readSecrets(secrets.filter(({ value }) => !value), input);
+  if (problem === 'stopped') return 130;
+  if (problem) return refuse(problem.problem);
+
+  const res = await client.call<{ toolNames?: readonly string[]; notKept?: readonly string[]; afterCalls?: boolean } & McpServerSignIn>('mcp.servers.add', {
+    id,
+    ...(isChange ? { replace: true } : {}),
+    ...(address ? { url: address } : {}),
+    ...(command ? { command, ...(isChange ? {} : { cwd }) } : {}),
+    ...(isSse ? { transport: 'sse' } : {}),
+    ...(project === 'all' ? { project: '' } : project === 'this' || !isChange ? { project: cwd } : {}),
+    ...(key === undefined ? {} : { key: key && { value: key.value, ...(header ? { header } : {}) } }),
+    ...(variables.size > 0
+      ? { variables: Object.fromEntries([...variables].map(([name, one]) => [name, one && { value: one.value, ...('isShown' in one ? { isShown: true } : {}) }])) }
+      : {}),
+  });
+  if (parsed.output !== 'text') {
+    out(`${JSON.stringify({ ok: true, ...res }, null, 2)}\n`);
+    return 0;
+  }
+  const name = sanitizeDisplayText(id);
+  const need = mcpServerSignInLine(res);
+  const count = res.toolNames?.length ?? 0;
+  const place = project === 'all' ? ' for all projects' : project === 'this' || !isChange ? ' for this project' : '';
+  const notKept = res.notKept ?? [];
+  out([
+    `${isChange ? 'Changed' : need ? 'Saved' : 'Connected'} MCP server "${name}"${place}${need || res.afterCalls ? '' : ` (${count} tool${count === 1 ? '' : 's'})`}.${need ? ` ${need}` : ''}`,
+    ...(notKept.length > 0 ? [`  Its ${notKept.join(' and ')} belonged to the old target and were removed.`] : []),
+    ...(res.afterCalls ? [`  ${mcpServerAfterCallsLine('change')}`] : []),
+    ...(res.needsKey ? [`  Give it a key: goodvibes mcp change ${name} --key`] : []),
+    ...(res.needsSignIn ? [`  Sign in:       goodvibes mcp oauth ${name}`] : []),
+  ].join('\n').concat('\n'));
+  return 0;
+}

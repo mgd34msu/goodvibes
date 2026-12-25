@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { BootRollbackCoordinator, writePreviousVersionSidecar } from './boot-rollback.ts';
 import { resolveDefaultRollbackTargets } from './daemon-boot.ts';
+import { KeptDatabases } from './kept-database.ts';
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -363,7 +364,10 @@ describe('BootRollbackCoordinator hardening', () => {
       const migDb = new Database(dbPath);
       migDb.exec(`
         INSERT INTO schema_migrations VALUES ('core', 2, 'v2_breaking', 'def', 2000);
-        INSERT INTO notes VALUES (2, 'post-upgrade-row');
+        ALTER TABLE notes ADD COLUMN color TEXT NOT NULL DEFAULT 'none';
+        CREATE TABLE pins (note_id INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE, place TEXT);
+        INSERT INTO notes VALUES (2, 'post-upgrade-row', 'none'), (3, 'colored', 'red');
+        INSERT INTO pins VALUES (1, 'top'), (2, 'left'), (3, 'right');
       `);
       migDb.close();
       // Record failed start #1
@@ -386,7 +390,9 @@ describe('BootRollbackCoordinator hardening', () => {
       }
       expect(readFileSync(binPath, 'utf8')).toBe('daemon-good-4.2.0');
 
-      // Restored DB must be back at schema v1 with pre-upgrade data and no stale v2 migration row
+      // Restored DB must be back at schema v1 with everything written since, and no stale v2 migration row
+      const keptPath = `${dbPath}.from-4.3.0`;
+      expect(rolled.rolledBack && rolled.receipt.message).toContain(keptPath);
       const restoredDb = new Database(dbPath);
       try {
         const maxVer = restoredDb
@@ -394,7 +400,22 @@ describe('BootRollbackCoordinator hardening', () => {
           .get()?.v;
         const rows = restoredDb.query<{ body: string }, []>('SELECT body FROM notes ORDER BY id ASC').all();
         expect(maxVer).toBe(1);
-        expect(rows.map((r) => r.body)).toEqual(['pre-upgrade-data']);
+        expect(rows.map((r) => r.body)).toEqual(['pre-upgrade-data', 'post-upgrade-row', 'colored']);
+
+        // What v1 has no place for waits until a version has it, and leaves out what was deleted meanwhile
+        const kept = new KeptDatabases(dbPath);
+        kept.follow(restoredDb, undefined);
+        expect(existsSync(keptPath)).toBe(true);
+        restoredDb.exec(`
+          PRAGMA foreign_keys = ON;
+          DELETE FROM notes WHERE id = 2;
+          ALTER TABLE notes ADD COLUMN color TEXT NOT NULL DEFAULT 'none';
+          CREATE TABLE pins (note_id INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE, place TEXT);
+        `);
+        kept.takeOver(restoredDb);
+        expect(restoredDb.query('SELECT id, color FROM notes ORDER BY id').values()).toEqual([[1, 'none'], [3, 'red']]);
+        expect(restoredDb.query('SELECT note_id, place FROM pins ORDER BY note_id').values()).toEqual([[1, 'top'], [3, 'right']]);
+        expect(existsSync(keptPath)).toBe(false);
       } finally {
         restoredDb.close();
       }

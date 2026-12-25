@@ -59,7 +59,7 @@ test('a conversation of Claude Code is read whole, with what was said, thought a
   ]));
 
   const driver = new ClaudeCodeAgentDriver({ spawnImpl: () => { throw new Error('Claude Code must not be started'); }, env: { CLAUDE_CONFIG_DIR: config } });
-  const conversations = await driver.openConversations({});
+  const conversations = await driver.openConversations();
   const { conversations: [listed, ...others] } = await conversations.list({ cwd, limit: 50 });
   expect(others).toEqual([]);
   expect(listed).toMatchObject({ id: SESSION, cwd });

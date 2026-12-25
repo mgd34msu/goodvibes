@@ -255,8 +255,9 @@ export class JobsHere {
     if (ci) daemon.live.ciWatchService?.knownFailures.noteTakenBy(ci.runs, frame.ownerNodeId);
     const from = StartedFromSchema.optional().parse(params['startedFrom']);
     const project = projectOfJob(daemon, params);
+    let tellWarnings: ((sessionId: string) => void) | undefined;
     if (isSchedule) {
-      await daemon.runPreSessionHooks({ projectId: project.id, title, cwd: project.path, source: ci ? 'ci-watch' : 'schedule' });
+      tellWarnings = await daemon.runPreSessionHooks({ projectId: project.id, title, cwd: project.path, source: ci ? 'ci-watch' : 'schedule' });
       if (job.isOver || this.isClosing()) return;
       if (job.isStopped) {
         this.finishStopped(job, 'Stopped');
@@ -269,6 +270,7 @@ export class JobsHere {
       driverId,
       ...(model ? { model } : {}),
     });
+    tellWarnings?.(session.id);
     if (isSchedule) daemon.markTriggerOrigin(session.id);
     if (ci) {
       daemon.exposure.record(session.id, 'ci', ci.repo);

@@ -64,11 +64,16 @@ export function withProgress(call: ToolActivitySummary, progress?: string, since
 }
 
 const RULE_NOTE = 'rule_';
+const MODEL_FAILURE_NOTE = 'decision_model_';
 
-/** The id of the note that says what a rule of a pack has to say about the calls of a turn: one for each rule and turn. */
+/** The id of the note that says what a rule of a pack or a hook has to say in a turn: one for each rule and turn. */
 export const ruleNoteId = (turnId: string, ruleId: string): string => `${RULE_NOTE}${turnId}_${ruleId}`.slice(0, 128);
 
-export const isRuleNote = (note: { readonly id: string }): boolean => note.id.startsWith(RULE_NOTE);
+/** The id of the note that says that the decision model failed, and what happens instead. */
+export const modelFailureNoteId = (at: number): string => `${MODEL_FAILURE_NOTE}${at}`;
+
+/** What GoodVibes says about a reply while it runs. It belongs to the reply, so it is shown with it. */
+export const isReplyNote = ({ id }: { readonly id: string }): boolean => id.startsWith(RULE_NOTE) || id.startsWith(MODEL_FAILURE_NOTE);
 
 /** The text of each text part, given the content they point into. */
 export function partTexts(parts: Parts, content: string): ReadonlyMap<MessagePart, string> {

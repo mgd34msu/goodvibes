@@ -1048,19 +1048,25 @@ describe('@goodvibes/redaction tiers', () => {
       ['["curl","-u","dan:', '","https://example.com"]'], ['svn co --password ', ' https://example.com/x'], ['docker login -u dan -p ', ' example.com'],
       ['<db:password type="plain">', '</db:password>'], ['<add key="ApiKey" value="', '" />'], ['- name: DB_PASSWORD\n  value: ', '\n'],
       ['login failed, password: ', ' from 10.0.0.1'],
+      ["mysql -e \"ALTER USER 'dan'@'%' IDENTIFIED BY '", "'\""], ['{"sql":"CREATE ROLE dan WITH LOGIN PASSWORD \'', '\';","ms":4}'],
+      ['machine example.com\n  login dan\n  password ', '\n'], ['{"value":"', '","type":"secret","name":"DB_PASSWORD"}'],
+      ['docker run -e "DB_PASSWORD=', '" nginx'], ['{"msg":"password: ', '","user":"dan"}'], ['curl -H "X-Api-Key: ', '" https://example.com'],
     ]) {
       expect(redactLogText(`${before}${password}${after}`)).toBe(`${before}[REDACTED]${after}`);
     }
     for (const plain of [
       'Missing token: check your settings', 'Invalid password: must be at least 8 characters', 'docker run -p 8080:80 nginx', 'mysql -u root -p shop',
       'curl -u "$USER:$PASS" https://example.com', 'Usage: login <user> <password> [options]', '--token string   the token of the account',
+      "Each row is identified by 'id'", 'The machine asks for login and password again', '{"value":"dark","name":"theme"},{"name":"DB_PASSWORD"}',
     ]) {
       expect(redactLogText(plain)).toBe(plain);
     }
     // Each on its own is a value, an ordinary word too
     expect(redactLogText('password: swordfish\ntoken: check\n')).toBe('password: [REDACTED]\ntoken: [REDACTED]\n');
     // Only logs: a command that is judged is not one that holds more secrets than before
-    for (const command of [`mysql -u root -p${password} shop`, `curl -u dan:${password} x`]) expect(redactLocalText(command)).toBe(command);
+    for (const command of [`mysql -u root -p${password} shop`, `curl -u dan:${password} x`, `psql -c "ALTER ROLE dan PASSWORD '${password}'"`]) {
+      expect(redactLocalText(command)).toBe(command);
+    }
   });
 
   test('a command that is judged holds no secret for a sentence in it, and still holds the password that stands in one', () => {

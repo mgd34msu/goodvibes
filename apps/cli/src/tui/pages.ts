@@ -4,6 +4,7 @@
  */
 import type { ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
+import { doneNotice, failure } from './modals/notice.ts';
 import type { PageEditorView, PageRow, PageView } from './modals/pages.ts';
 import type { TuiSessionState } from './tui-state.ts';
 import { deleteLastCodePoint } from './width.ts';
@@ -91,8 +92,8 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
   /** Does something the service may refuse, and says so then. */
   attempt(work: () => Promise<unknown>, said?: string): void {
     void work().then(
-      () => { if (said) this.say(said); },
-      (err: unknown) => this.say(err instanceof Error ? err.message : String(err)),
+      () => { if (said) this.say(doneNotice(said)); },
+      (err: unknown) => this.say(failure(err)),
     );
   }
 

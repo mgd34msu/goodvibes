@@ -88,6 +88,15 @@ export class ChannelReplies {
     return this.answerIn(sessionId, cutOff ? this.sayCutOff(sessionId, cutOff) : this.chatOf(sessionId, LATER), send);
   }
 
+  /** The channel of the chat this session, or the one that started it, goes on in; none when the user goes on in the app. */
+  channelOf(sessionId: string): string | undefined {
+    for (let at: string | undefined = sessionId; at; at = this.sink.getSession(at)?.parentSessionId) {
+      const chat = this.chatOf(at, LATER);
+      if (chat) return chat.channelId;
+    }
+    return undefined;
+  }
+
   /** Whether a chat waits for the reply to this message. */
   isAwaited(sessionId: string, messageId: string): boolean {
     return this.chatOf(sessionId, messageId) !== undefined;

@@ -13,7 +13,7 @@ import {
   Volume2,
 } from 'lucide-react';
 import { formatElapsed, progressText, type GoodVibesClient } from '@goodvibes/client-runtime';
-import type { MessageRecord, ToolActivitySummary } from '@goodvibes/contracts';
+import type { MessageRecord, SessionNote, ToolActivitySummary } from '@goodvibes/contracts';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { useActiveClientStore } from '../lib/client-store.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-parsers.ts';
@@ -25,6 +25,7 @@ import {
   MemoryProvenanceChip,
   type TurnInjectionProvenanceRecord,
 } from './MemoryProvenanceChip.tsx';
+import { ReplyNotes } from './ReplyNotes.tsx';
 import { Spark } from './Spark.tsx';
 
 const DocumentArtifactViewer = lazy(() =>
@@ -182,8 +183,8 @@ export interface MessageRowProps {
   readonly branchActionBusy: boolean;
   readonly showMemoryProvenance: boolean;
   readonly turnInjection?: TurnInjectionProvenanceRecord | undefined;
-  /** What rules of packs had to say about the calls of its turn. */
-  readonly ruleNotes?: readonly string[] | undefined;
+  /** What GoodVibes had to say about its turn. */
+  readonly notes?: readonly SessionNote[] | undefined;
   readonly client: GoodVibesClient | null;
   readonly trailingCompactionCard?: ReactNode | undefined;
   readonly onRegisterRef: (messageId: string, el: HTMLElement | null) => void;
@@ -219,7 +220,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     branchActionBusy,
     showMemoryProvenance,
     turnInjection,
-    ruleNotes,
+    notes,
     client,
     trailingCompactionCard,
     onRegisterRef,
@@ -481,7 +482,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
           {actionButtons}
         </div>
       )}
-      {ruleNotes?.map((text) => <p key={text} className="gv-rule-note">{text}</p>)}
+      <ReplyNotes notes={notes} />
       {trailingCompactionCard}
     </div>
   );

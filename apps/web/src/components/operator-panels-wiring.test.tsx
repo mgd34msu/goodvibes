@@ -11,7 +11,7 @@ import {
   extractUiResourceUriFromText,
   McpAppFrame,
 } from './McpAppFrame.tsx';
-import { SecretPromptModal } from './SecretPromptModal.tsx';
+import { SecretPromptCard } from './SecretPromptCard.tsx';
 import { SessionTreeAndWorkspacesPanel } from './SessionTreeAndWorkspacesPanel.tsx';
 
 const noop = (): void => {};
@@ -98,7 +98,7 @@ describe('WebUI operator panels lazy loading & RPC wiring', () => {
     }
   });
 
-  test('SecretPromptModal renders masked password input, daemon-needed vault scope, and never touches browser storage', () => {
+  test('SecretPromptCard renders masked password input, daemon-needed vault scope, and never touches browser storage', () => {
     const prompt: OneUseSecretPromptRecord = {
       id: 'sp_ui_1',
       sessionId: 'sess_1',
@@ -110,7 +110,7 @@ describe('WebUI operator panels lazy loading & RPC wiring', () => {
     };
 
     const html = renderToStaticMarkup(
-      <SecretPromptModal prompt={prompt} client={null} onNotify={noop} />,
+      <SecretPromptCard prompt={prompt} client={null} onNotify={noop} />,
     );
 
     expect(html).toContain('Staging API Credential');
@@ -118,12 +118,14 @@ describe('WebUI operator panels lazy loading & RPC wiring', () => {
     expect(html.toLowerCase()).toContain('autocomplete="off"');
     expect(html).toContain('daemon-needed');
 
-    const src = readComponentSource('components/SecretPromptModal.tsx');
+    const src = readComponentSource('components/SecretPromptCard.tsx');
     expect(src).toContain("'secretPrompt.submit'");
     expect(src).toContain("'secretPrompt.cancel'");
     expect(src).toContain("'daemon-needed'");
-    expect(src).not.toContain('localStorage.');
-    expect(src).not.toContain('sessionStorage.');
+    for (const text of [src, readComponentSource('lib/secret-drafts.ts')]) {
+      expect(text).not.toContain('localStorage.');
+      expect(text).not.toContain('sessionStorage.');
+    }
     expect(src).not.toContain('dangerouslySetInnerHTML');
   });
 
@@ -251,7 +253,7 @@ describe('WebUI operator panels lazy loading & RPC wiring', () => {
 
   test('all operator panel WebUI components are strictly lazy-loaded from their parent surfaces', () => {
     const checks: ReadonlyArray<readonly [string, string]> = [
-      ['App.tsx', "import('./components/SecretPromptModal.tsx')"],
+      ['components/ChatView.tsx', "import('./SecretPromptCard.tsx')"],
       ['components/SessionOpsPanel.tsx', "import('./SessionTreeAndWorkspacesPanel.tsx')"],
       ['components/DriversAndContextPanel.tsx', "import('./AcpAgentsPanel.tsx')"],
       ['components/InspectorPanels.tsx', "import('./McpAppFrame.tsx')"],

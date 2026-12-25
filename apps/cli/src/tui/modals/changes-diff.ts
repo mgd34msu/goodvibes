@@ -25,6 +25,7 @@ import {
 import type { TuiThemeTokens } from '../themes.ts';
 import { diffRows, maxDiffScroll } from './diff-pane.ts';
 import { sanitizeModalInput } from './layout.ts';
+import { noticeLine } from './notice.ts';
 
 // ---------------------------------------------------------------------------
 // 3. Two-Column Changes / Diff Review Modal
@@ -115,30 +116,22 @@ const changesHints = (scope: ChangesViewScope, focused: ChangedFileEntry | undef
 
 const linesMissing = (file: ChangedFileEntry): string => (file.isCut ? 'Loading…' : file.noLines ?? 'No lines to show.');
 
-/** Begins a notice about something that did not work. */
-export const FAILED = '✗ ';
-
 /** The line that says what was done, what went wrong, or what is being done. */
-function noticeOf(input: { readonly statusNotice?: string | undefined; readonly commit?: CommitView | undefined }): { text: string; kind: 'done' | 'failed' | 'busy' } | undefined {
-  if (input.commit?.run) return { text: `• ${commitRunLine(input.commit.run)}`, kind: 'busy' };
-  if (!input.statusNotice) return undefined;
-  return input.statusNotice.startsWith(FAILED) ? { text: input.statusNotice, kind: 'failed' } : { text: `✓ ${input.statusNotice}`, kind: 'done' };
-}
-
-type Notice = ReturnType<typeof noticeOf>;
+const noticeOf = (input: { readonly statusNotice?: string | undefined; readonly commit?: CommitView | undefined }): string | undefined =>
+  (input.commit?.run ? `• ${commitRunLine(input.commit.run)}` : input.statusNotice);
 
 /** The notice above the list of a narrow window: one row where there is little room, at most three. */
-function narrowNoticeRows(notice: Notice, width: number, room: number): string[] {
+function narrowNoticeRows(notice: string | undefined, width: number, room: number): string[] {
   if (!notice || room < 1) return [];
   const most = Math.max(1, Math.min(3, Math.floor(room / 5)));
-  const rows = wrapLines(sanitizeModalInput(notice.text), width);
+  const rows = wrapLines(sanitizeModalInput(notice), width);
   return rows.length > most ? [...rows.slice(0, most - 1), clipText(rows.slice(most - 1).join(' '), width)] : rows;
 }
 
 /** What stands above the changed lines of a file, as rows. */
-function headOfFile(focused: ChangedFileEntry | undefined, notice: Notice, width: number): { text: string; kind: NonNullable<Notice>['kind'] | 'path' | 'meta' }[] {
+function headOfFile(focused: ChangedFileEntry | undefined, notice: string | undefined, width: number): { text: string; kind: 'notice' | 'path' | 'meta' }[] {
   const rows = (text: string, most: number): string[] => wrapLines(sanitizeModalInput(text), width).slice(0, most);
-  const head = notice ? [...rows(notice.text, 3), ''].map((text) => ({ text, kind: notice.kind })) : [];
+  const head = notice ? [...rows(notice, 3), ''].map((text) => ({ text, kind: 'notice' as const })) : [];
   if (!focused) return head;
   const sem = focused.semanticDiff ? formatSemanticDiffChip(focused.semanticDiff) : '';
   const state = focused.staged ? 'staged' : focused.partlyStaged ? 'partly staged' : 'unstaged';
@@ -297,7 +290,7 @@ export function buildChangesModal(input: {
         hitId: `file:${idx}`,
       }));
 
-  const noticeStyles = { done: { fg: tokens.success, bold: true }, failed: { fg: tokens.error, bold: true }, busy: { fg: tokens.info, bold: true } };
+  const noticeStyle = input.commit?.run ? { fg: tokens.info, bold: true } : noticeLine(notice ?? '', tokens).style;
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   if (bodyTop <= listBottom) {
     if (twoCol) {
@@ -310,7 +303,7 @@ export function buildChangesModal(input: {
       const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(0, listBottom - bodyTop + 1));
       const detail: InsetLine[] = [];
       const width = Math.max(1, p.r - p.l + 1);
-      const styles = { ...noticeStyles, path: { fg: tokens.text, bold: true }, meta: { fg: tokens.brand } };
+      const styles = { notice: noticeStyle, path: { fg: tokens.text, bold: true }, meta: { fg: tokens.brand } };
       for (const { text, kind } of headOfFile(focused, notice, width)) detail.push({ text, style: styles[kind] });
       const lines = report ?? focused?.hunks;
       if (lines && lines.length > 0) {
@@ -332,7 +325,7 @@ export function buildChangesModal(input: {
       let curTop = bodyTop;
       const innerW = Math.max(1, frame.r - frame.l + 1);
       for (const row of narrowNoticeRows(notice, innerW, listBottom - bodyTop + 1)) {
-        frame.canvas.put(frame.l, curTop, row, noticeStyles[notice?.kind ?? 'done']);
+        frame.canvas.put(frame.l, curTop, row, noticeStyle);
         curTop += 1;
       }
       const availH = Math.max(0, listBottom - curTop + 1);

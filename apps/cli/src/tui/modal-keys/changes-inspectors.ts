@@ -25,7 +25,6 @@ import { copyToClipboard } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import {
   formatCopyReceipt,
-  getActiveSession,
   hydrateSessionTranscript,
   readSafeSavedBookmarkFile,
   sessionFolder,
@@ -52,6 +51,7 @@ import {
 } from './loaders.ts';
 import { createAccountCode, followAccountCodes } from './channel-account-code.ts';
 import { foundItems, searchMemories, showItems, shownItems } from './inspector-items.ts';
+import { forgetShownLoss, removeWorktree } from './worktree-removal.ts';
 
 type ChangesModal = Extract<ActiveWorkspaceModal, { kind: 'changes' }>;
 type Screen = Pick<TuiSessionActions, 'renderNow'>;
@@ -704,6 +704,7 @@ export function handleInspectorModalKey(
     return;
   }
   const focused = selected?.isSearch ? undefined : selected;
+  if (wm.readFrom === undefined) forgetShownLoss(wm);
   if (focused && wm.readFrom !== undefined) {
     if (handleOpenItemKey(tui, wm, focused, wm.readFrom, ev, nav)) {
       actions.renderNow();
@@ -917,7 +918,11 @@ export function handleInspectorModalKey(
       actions.renderNow();
       return;
     }
-    const deletableKinds = new Set(['memory', 'knowledge', 'hooks', 'schedules', 'templates', 'browser', 'worktrees']);
+    if (wm.resourceKind === 'worktrees') {
+      void removeWorktree(tui, actions, wm, focused);
+      return;
+    }
+    const deletableKinds = new Set(['memory', 'knowledge', 'hooks', 'schedules', 'templates', 'browser']);
     if (!deletableKinds.has(wm.resourceKind)) return;
     const opKey = `insp:del:${wm.resourceKind}:${focused.id}`;
     if (isModalInFlight(wm, opKey)) return;
@@ -937,14 +942,6 @@ export function handleInspectorModalKey(
       else if (wm.resourceKind === 'schedules') await callAutoEnableRpc(tui, 'mod-schedules', 'schedules.delete', { id: focused.id });
       else if (wm.resourceKind === 'templates') await callAutoEnableRpc(tui, 'mod-templates', 'templates.delete', { id: focused.id });
       else if (wm.resourceKind === 'browser') await callAutoEnableRpc(tui, 'mod-browser', 'browser.close', { pageId: focused.id });
-      else if (wm.resourceKind === 'worktrees') {
-        if (tui.deps.sshActive) {
-          throw new Error('Removing local Git worktrees is disabled while --ssh is active.');
-        }
-        const { projectId } = getActiveSession(tui);
-        const project = tui.client.getState().projects.find((p) => p.id === projectId);
-        await tui.client.call('git.worktree.remove', { repoRoot: project?.path ?? tui.cwd, worktreePath: focused.id });
-      }
       else return;
       if (tui.closed || tui.hostGen !== hostGen) return;
       const fresh = await loadResourceInspector(tui, wm.resourceKind);

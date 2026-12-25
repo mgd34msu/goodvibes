@@ -504,11 +504,16 @@ export async function loadResourceInspector(
           items: [],
         };
       }
-      const res = await tui.client.call<{ worktrees?: Array<{ branch: string; path: string; isMain: boolean }> }>('git.worktree.list', { cwd: sessionFolder(tui) }).catch(() => ({ worktrees: [] }));
+      let emptyMessage = 'No Git worktrees found.';
+      const res = await tui.client.call<{ worktrees?: Array<{ branch: string; path: string; isMain: boolean }> }>('git.worktree.list', { cwd: sessionFolder(tui) }).catch((err: unknown) => {
+        const reason = err instanceof Error ? err.message : String(err);
+        emptyMessage = /not a git repository/i.test(reason) ? 'This folder is not in a Git repository.' : `The worktrees can't be listed: ${reason}`;
+        return { worktrees: [] };
+      });
       const list = Array.isArray(res?.worktrees) ? res.worktrees : [];
       return {
         title: 'Git Worktrees',
-        emptyMessage: 'No Git worktrees found.',
+        emptyMessage,
         deleteHint: 'remove',
         items: list.map((w) => ({
           id: w.path,
@@ -516,7 +521,7 @@ export async function loadResourceInspector(
           desc: w.path,
           right: w.isMain ? 'main' : 'linked',
           status: w.isMain ? ('ok' as const) : ('warn' as const),
-          detailLines: [`Branch: ${w.branch}`, `Path: ${w.path}`, '', w.isMain ? 'Primary worktree.' : 'Press Ctrl+D to remove this linked worktree.'],
+          detailLines: [`Branch: ${w.branch}`, `Path: ${w.path}`, '', w.isMain ? 'Primary worktree.' : 'Press Ctrl+D to see what is only in it, and to remove it.'],
         })),
       };
     }

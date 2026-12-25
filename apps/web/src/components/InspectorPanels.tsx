@@ -50,6 +50,7 @@ import { CommitBox } from './CommitBox.tsx';
 import { DiffFileCard } from './DiffFileCard.tsx';
 import { ForgeListRows } from './ForgeListRows.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
+import { RemoveWorktreeDialog, type WorktreeToRemove } from './RemoveWorktreeDialog.tsx';
 import type {
   PluginPanelDescriptor,
   PluginPanelSlot,
@@ -226,7 +227,7 @@ export function InspectorPanels(props: {
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const [confirmRevertFilePath, setConfirmRevertFilePath] = useState<{ readonly filePath: string; readonly oldPath?: string; readonly cwd: string } | null>(null);
   const [confirmRevertHunk, setConfirmRevertHunk] = useState<{ readonly filePath: string; readonly hunk: ParsedDiffHunk; readonly cwd: string } | null>(null);
-  const [confirmRemoveWorktree, setConfirmRemoveWorktree] = useState<{ readonly path: string; readonly branch: string; readonly cwd: string } | null>(null);
+  const [confirmRemoveWorktree, setConfirmRemoveWorktree] = useState<WorktreeToRemove | null>(null);
   const [confirmRestoreCheckpoint, setConfirmRestoreCheckpoint] = useState<{
     readonly checkpoint: ClientRuntimeState['checkpointsBySession'][string][number];
     readonly cwd: string;
@@ -2239,31 +2240,17 @@ export function InspectorPanels(props: {
           }
         }}
       />
-      <ConfirmDialog
-        open={confirmRemoveWorktree !== null}
-        title="Remove Git Worktree?"
-        message={`Permanently remove worktree "${confirmRemoveWorktree?.branch ?? ''}" at "${confirmRemoveWorktree?.path ?? ''}"? Uncommitted edits inside that worktree may be lost.`}
-        confirmLabel="Remove Worktree"
-        danger
-        onCancel={() => setConfirmRemoveWorktree(null)}
-        onConfirm={async () => {
-          const target = confirmRemoveWorktree;
-          setConfirmRemoveWorktree(null);
-          if (!target || target.cwd !== activeCwdRef.current) return;
-          const reqClient = client;
-          const reqHostGen = panelHostGenRef.current;
-          try {
-            await reqClient.call('git.worktree.remove', { repoRoot: target.cwd, worktreePath: target.path });
-            if (!isCurrentHost(reqClient, reqHostGen)) return;
-            await refreshGit();
-            if (!isCurrentHost(reqClient, reqHostGen)) return;
-            onNotify(`Removed worktree ${target.branch}`, 'info');
-          } catch (err) {
-            if (!isCurrentHost(reqClient, reqHostGen)) return;
-            notifyRpcErr(err);
-          }
-        }}
-      />
+      {confirmRemoveWorktree !== null && confirmRemoveWorktree.cwd === activeCwd && (
+        <RemoveWorktreeDialog
+          target={confirmRemoveWorktree}
+          client={client}
+          onClose={(removed) => {
+            setConfirmRemoveWorktree(null);
+            void refreshGit();
+            if (removed) onNotify(removed, 'info');
+          }}
+        />
+      )}
 
       <ConfirmDialog
         open={confirmRestoreCheckpoint !== null}

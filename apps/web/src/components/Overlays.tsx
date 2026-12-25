@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AlertTriangle, Camera, KeyRound, Keyboard, Play, RefreshCw, Search, ShieldCheck, X } from 'lucide-react';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { SHORTCUT_REGISTRY } from '../lib/shortcut-registry.ts';
@@ -1270,6 +1270,8 @@ export function ConfirmDialog(props: {
   readonly open: boolean;
   readonly title: string;
   readonly message: string;
+  /** What stands below the message, for a list. */
+  readonly children?: ReactNode;
   readonly confirmLabel?: string | undefined;
   readonly confirmDisabled?: boolean | undefined;
   readonly danger?: boolean | undefined;
@@ -1298,7 +1300,8 @@ export function ConfirmDialog(props: {
           <strong>{props.title}</strong>
           <button type="button" className="gv-icon-btn" aria-label="Close confirmation dialog" onClick={() => props.onCancel()}><X size={15} /></button>
         </div>
-        <p className="gv-muted" style={{ margin: '0 0 16px' }}>{props.message}</p>
+        <p className="gv-muted" style={{ margin: '0 0 16px', overflowWrap: 'anywhere' }}>{props.message}</p>
+        {props.children}
         <div className="gv-row" style={{ justifyContent: 'flex-end' }}>
           <button
             type="button"

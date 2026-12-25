@@ -525,7 +525,7 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       const plainDir = join(dir, 'user-folder');
       mkdirSync(plainDir, { recursive: true });
       writeFileSync(join(plainDir, 'important.txt'), 'keep me\n', 'utf8');
-      await expect(removeManagedWorktree(dir, plainDir, { force: true })).rejects.toThrow(/goodvibes-created/i);
+      await expect(removeManagedWorktree(dir, plainDir, { force: true })).rejects.toThrow(/GoodVibes did not make/);
       expect(existsSync(join(plainDir, 'important.txt'))).toBe(true);
 
       // 2. User-created git worktree (without goodvibes-created marker) must be refused
@@ -537,12 +537,12 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       expect(addRes.exitCode).toBe(0);
       await expect(
         removeManagedWorktree(dir, userWtPath, { deleteBranch: true, force: true }),
-      ).rejects.toThrow(/goodvibes-created/i);
+      ).rejects.toThrow(/GoodVibes did not make/);
       expect(existsSync(userWtPath)).toBe(true);
       expect((await listGitBranches(dir)).branches).toContain('user/branch');
 
       // 3. Main repoRoot itself must be refused
-      await expect(removeManagedWorktree(dir, dir, { force: true })).rejects.toThrow(/main repository root/i);
+      await expect(removeManagedWorktree(dir, dir, { force: true })).rejects.toThrow(/open here/i);
 
       // 4. Managed worktree created by createWorktree is removed cleanly along with its branch
       const managedWtPath = join(dir, '.wt-managed');

@@ -789,9 +789,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (cleanup && cleanup.preservedWorktrees.length > 0) {
         const primary = cleanup.preservedWorktrees[0]!;
         const extraCount = cleanup.preservedWorktrees.length - 1;
-        const extraNote = extraCount > 0 ? ` (and ${extraCount} additional managed worktree(s))` : '';
-        const branchNote = primary.branchName ? ` on branch "${primary.branchName}"` : '';
-        const warning = `Preserved managed worktree "${primary.worktreePath}"${branchNote}${extraNote} because it has ${primary.reason}. Merge or remove it manually, or pass forceDeleteWorktree: true to force deletion.`;
+        const extraNote = extraCount === 0 ? '' : extraCount === 1 ? ' Another worktree of the chat stays as well.' : ` ${extraCount} other worktrees of the chat stay as well.`;
+        const branchNote = primary.branchName ? ` on the branch "${primary.branchName}"` : '';
+        const why = primary.lost.length > 0 ? `this is only there: ${primary.lost.join('; ')}` : `it has ${primary.reason}`;
+        const warning = `The chat is deleted. Its worktree ${primary.worktreePath}${branchNote} stays, because ${why}.${extraNote}`;
         return {
           ok: true,
           deleted: true,

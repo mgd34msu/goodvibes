@@ -1220,6 +1220,7 @@ export const ADMIN_ONLY_RPC_METHODS = new Set([
   'session.handoff',
   'phone.dispatch',
   'git.worktree.create',
+  'git.worktree.inspect',
   'git.worktree.remove',
   'browser.launch',
   'browser.shutdown',

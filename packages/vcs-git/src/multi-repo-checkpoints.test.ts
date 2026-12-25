@@ -260,7 +260,7 @@ describe('Multi-repo atomic checkpoints & worktree cleanup', () => {
 
     expect(result.removed).toHaveLength(2);
     expect(result.skipped).toHaveLength(1);
-    expect(result.skipped[0]?.reason).toMatch(/unmanaged/i);
+    expect(result.skipped[0]?.reason).toMatch(/GoodVibes did not make/);
     expect(existsSync(wtA)).toBe(false);
     expect(existsSync(wtB)).toBe(false);
     expect(existsSync(unmanagedWt)).toBe(true);

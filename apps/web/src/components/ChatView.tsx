@@ -1410,7 +1410,11 @@ export function ChatView(props: {
     call: callWithStepUp,
     onError: notifyRpcErr,
   });
-  const optionsView = modelOptions.view;
+  const { view: optionsView, onKey: onThinkingKey } = modelOptions;
+  useEffect(() => {
+    window.addEventListener('keydown', onThinkingKey);
+    return () => window.removeEventListener('keydown', onThinkingKey);
+  }, [onThinkingKey]);
 
   useEffect(() => {
     if (!client || activeDriverId !== 'acp') {

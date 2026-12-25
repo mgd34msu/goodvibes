@@ -20,6 +20,8 @@ export interface ModelOptionsControl {
   readonly choose: (id: string, value: string | boolean | null) => void;
   /** Has the program asked for its list when it is due. */
   readonly refresh: () => void;
+  /** Steps the thinking level when the key pressed is the one for it. */
+  readonly onKey: (e: KeyboardEvent) => void;
 }
 
 /** What can be set for the model of a conversation that an outside program answers. */
@@ -97,17 +99,13 @@ export function useModelOptions(input: {
 
   const stepsRef = useRef(view);
   stepsRef.current = view;
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      const step = evaluateThinkingKeydown(e, hasOpenModal(), document);
-      if (!step || !stepsRef.current) return;
-      e.preventDefault();
-      const next = step === 'up' ? stepsRef.current.thinkingUp : stepsRef.current.thinkingDown;
-      if (next !== undefined) choose(THINKING_OPTION, next);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+  const onKey = useCallback((e: KeyboardEvent): void => {
+    const step = evaluateThinkingKeydown(e, hasOpenModal(), document);
+    if (!step || !stepsRef.current) return;
+    e.preventDefault();
+    const next = step === 'up' ? stepsRef.current.thinkingUp : stepsRef.current.thinkingDown;
+    if (next !== undefined) choose(THINKING_OPTION, next);
   }, [choose]);
 
-  return { view, choose, refresh };
+  return { view, choose, refresh, onKey };
 }

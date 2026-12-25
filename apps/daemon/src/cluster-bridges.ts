@@ -514,7 +514,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const elsewhere = jobsElsewhere;
     if (!svc || !search || !elsewhere || nodeIds.length === 0) return null;
     const withProject = async (ids: readonly string[], onlyFirst: boolean) => {
-      const { answers, isRecognizable } = await search.ask(ids, project, signal);
+      const { answers, isRecognizable, onlyIn } = await search.ask(ids, project, signal);
       const found: { readonly nodeId: string; readonly projectId: string }[] = [];
       const silent: string[] = [];
       for (const [i, nodeId] of ids.entries()) {
@@ -523,9 +523,9 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         else if (answer !== 'missing') found.push({ nodeId, projectId: answer.projectId });
         if (onlyFirst && found.length > 0) break;
       }
-      return { found, silent, isRecognizable };
+      return { found, silent, isRecognizable, onlyIn };
     };
-    const { found, silent, isRecognizable } = await withProject(nodeIds, true);
+    const { found, silent, isRecognizable, onlyIn } = await withProject(nodeIds, true);
     if (found[0]) return found[0];
     if (signal?.aborted) throw new Error('Cancelled');
     // A named machine that says nothing can't be used now, like one that is off.
@@ -533,17 +533,18 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const labels = (ids: readonly string[]): string => ids.map((id) => elsewhere.labelOf(id)).join(', ');
     const what = `the project "${project.name}" (here in ${project.path})`;
     if (!isRecognizable) {
-      throw new Error(`Nothing was started: "${project.name}" has no Git repository with a commit or a remote, so GoodVibes can't tell which project on another machine is the same.`);
+      throw new Error(`Nothing was started: the Git repository of "${project.name}" has no commit and no remote, so GoodVibes can't tell which project on another machine is the same.`);
     }
+    const where = onlyIn ? ` Without Git it is the same project only in ${onlyIn}, and without Git there too.` : '';
     if (!job.isNamed) {
-      throw new Error(`Nothing was started: no machine that can take this says it has ${what}. Open it on one of them first: ${labels(nodeIds)}.`);
+      throw new Error(`Nothing was started: no machine that can take this says it has ${what}. Open it on one of them first: ${labels(nodeIds)}.${where}`);
     }
     if (silent.length > 0) {
       throw new Error(`Nothing was started: ${labels(nodeIds)} did not say whether it has ${what}. Check that it is awake and runs the same version of GoodVibes.`);
     }
     const others = (await withProject(nodesForJob(svc, job.canReach, undefined, nodeIds), false)).found.map(({ nodeId }) => nodeId);
     const who = others.length === 0 ? 'No other machine that can be reached has it.' : `${labels(others)} ${others.length === 1 ? 'has' : 'have'} it.`;
-    throw new Error(`Nothing was started: ${labels(nodeIds)} does not have ${what}. Open it there first. ${who}`);
+    throw new Error(`Nothing was started: ${labels(nodeIds)} does not have ${what}. Open it there first.${where} ${who}`);
   };
 
   const trySpawnRemoteDelegatedSession: DaemonClusterBridges['trySpawnRemoteDelegatedSession'] = async (req) => {

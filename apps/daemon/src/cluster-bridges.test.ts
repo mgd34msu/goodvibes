@@ -1,9 +1,9 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, spyOn, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
 import type { AgentDriver } from '@goodvibes/driver-core';
 import {
   ClusterJobLeaseManager,
@@ -545,8 +545,10 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
     const alphaDir = join(dir, 'alpha');
     const alphaThere = join(dir, 'there', 'renamed');
     const betaDir = join(dir, 'beta');
+    const betaThere = join(dir, 'there', 'beta');
     mkdirSync(alphaDir, { recursive: true });
     mkdirSync(betaDir, { recursive: true });
+    mkdirSync(betaThere, { recursive: true });
     const git = (...args: string[]): void => {
       execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', ...args], { cwd: alphaDir, stdio: 'pipe' });
     };
@@ -647,7 +649,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       const ownerProj = ownerDaemon.engine.upsertProject({ name: 'Project Alpha', path: alphaDir });
       const ownerProjBeta = ownerDaemon.engine.upsertProject({ name: 'Project Beta', path: betaDir });
       const workerProjAlpha = workerDaemon.engine.upsertProject({ name: 'Renamed', path: alphaThere });
-      const workerProjBeta = workerDaemon.engine.upsertProject({ name: 'Project Beta', path: betaDir });
+      const workerProjBeta = workerDaemon.engine.upsertProject({ name: 'Project Beta', path: betaThere });
       // Make Beta the most recently updated session on the worker so any silent fallback would pick Beta!
       workerDaemon.engine.createSession({ projectId: workerProjBeta.id, title: 'Recent Beta Session' });
 
@@ -738,7 +740,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
         }, 'worker-proj-node');
         expect(await resultOf('cjob_unmatched').promise).toMatchObject({ ok: false, error: expect.stringContaining('"Project Beta" (/unknown/beta) is not open there') });
 
-        // 3. Neither an agent nor a schedule works in a project that only has the same name and path
+        // 3. Neither an agent nor a schedule works in a project without Git that only has the same name
         const sessionsHere = ownerDaemon.sink.listSessions().length;
         await expect(ownerBridges.trySpawnRemoteDelegatedSession({
           projectId: ownerProjBeta.id, title: 'Should Not Start', prompt: 'beta', targetNodeId: 'worker-proj-node',
@@ -748,7 +750,14 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
         const leads = spyOn(ownerCluster.group.roles, 'holder').mockReturnValue('worker-proj-node');
         expect(await ownerBridges.startOnLeader({ project: ownerProjBeta, title: 'Schedule: Nightly', prompt: 'nightly', signal: undefined })).toBeNull();
         expect(answers).toEqual([{ askId: expect.any(String) }]);
-        expect(await workerDaemon.registry.invoke('project.findSame', { project: { name: ownerProjBeta.name } })).toMatchObject({ ok: true, result: { projectId: undefined } });
+        // In the same place it is the same, unless one of the two has Git
+        const there = realpathSync(betaThere);
+        const placeThere = there.startsWith(`${realpathSync(homedir())}/`) ? { inHome: relative(realpathSync(homedir()), there) } : { path: there };
+        for (const [sent, projectId] of [
+          [{}, undefined], [placeThere, workerProjBeta.id], [{ ...placeThere, inRepository: '' }, undefined],
+        ] as const) {
+          expect(await workerDaemon.registry.invoke('project.findSame', { project: { name: ownerProjBeta.name, ...sent } })).toMatchObject({ ok: true, result: { projectId } });
+        }
         expect(ownerDaemon.sink.listSessions()).toHaveLength(sessionsHere);
         expect(workerDaemon.sink.listSessions().map((s) => s.title).sort()).toEqual(['Owner Delegate Task', 'Recent Beta Session']);
         leads.mockRestore();

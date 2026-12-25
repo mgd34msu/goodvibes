@@ -1,4 +1,5 @@
 /** Asks the user's other machines whether they have a project of this one, and answers when it is asked. */
+import { join } from 'node:path';
 import { z } from 'zod';
 import type { ProjectRecord } from '@goodvibes/contracts';
 import type { ClusterService } from '@goodvibes/mod-cluster';
@@ -38,13 +39,17 @@ export class ProjectSearch {
   /** Asks all of these machines at once; the answers are in the same order. */
   async ask(nodeIds: readonly string[], project: ProjectRecord, signal: AbortSignal | undefined): Promise<{
     readonly answers: readonly Promise<ProjectAnswer>[];
-    /** False for a project without a repository, which nothing says is the same on another machine. */
+    /** False for a repository without a commit or a remote, which nothing says is the same on another machine. */
     readonly isRecognizable: boolean;
+    /** The only folder a project without Git is the same in. */
+    readonly onlyIn?: string | undefined;
   }> {
     const about = await describeProjectHere(this.daemon, project);
+    const hasGit = about.inRepository !== undefined;
     return {
       answers: nodeIds.map((nodeId) => this.askOne(nodeId, about, signal)),
-      isRecognizable: Boolean(about.remotes?.length || about.firstCommits?.length),
+      isRecognizable: !hasGit || Boolean(about.remotes?.length || about.firstCommits?.length),
+      ...(hasGit ? {} : { onlyIn: about.path ?? join('~', about.inHome ?? '') }),
     };
   }
 

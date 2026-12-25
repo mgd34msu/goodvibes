@@ -11,6 +11,7 @@ import {
   type QuickJsReadOptions,
 } from '../quickjs-values.ts';
 import { stopsScriptClock } from '../script-clock.ts';
+import { nameForModels, ownToolName } from '../tool-names.ts';
 
 /**
  * Isolated QuickJS-WASM Worker for `codemode` execution,
@@ -894,9 +895,12 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       searchToolsFn.dispose();
     }
 
+    const ownNames = new Set(params.toolDescriptors.map((d) => d.name));
+    /** The tool a script names, by its own name or the one the model has for it. */
+    const namedTool = (name: string): string => (ownNames.has(name) ? name : ownToolName(name, ownNames));
     const describeToolFn = ctx.newFunction('describeTool', (nameHandle) => {
       if (hostCallbacksLocked || checkStopped()) return ctx.undefined;
-      const name = safeCoerceToString(dumpQjs(nameHandle));
+      const name = namedTool(safeCoerceToString(dumpQjs(nameHandle)));
       const found = params.toolDescriptors.find((d) => d.name === name);
       return found ? toQuickJSValueNoThrow(found) : ctx.undefined;
     });
@@ -909,9 +913,9 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
     const describeNsFn = ctx.newFunction('describeNamespace', (prefixHandle) => {
       if (hostCallbacksLocked || checkStopped()) return ctx.undefined;
       const prefix = safeCoerceToString(dumpQjs(prefixHandle));
-      const matches = params.toolDescriptors.filter(
-        (d) => d.name.startsWith(`${prefix}.`) || d.name.startsWith(`${prefix}:`) || d.name.startsWith(`${prefix}_`),
-      );
+      const matches = params.toolDescriptors.filter((d) => [d.name, nameForModels(d.name)].some(
+        (name) => name.startsWith(`${prefix}.`) || name.startsWith(`${prefix}:`) || name.startsWith(`${prefix}_`),
+      ));
       return toQuickJSValueNoThrow(matches);
     });
     try {
@@ -945,7 +949,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       if (hostCallbacksLocked || disposed || checkStopped() || timedOut || aborted || hostOom) {
         return rejectDeferredImmediate('codemode execution stopped');
       }
-      const name = safeCoerceToString(dumpQjs(nameHandle));
+      const name = namedTool(safeCoerceToString(dumpQjs(nameHandle)));
       if (hostCallbacksLocked || disposed || checkStopped() || timedOut || aborted || hostOom) {
         return rejectDeferredImmediate('codemode execution stopped');
       }

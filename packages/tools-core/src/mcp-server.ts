@@ -6,6 +6,7 @@ import { isLongNumber, parseJsonExactly } from '@goodvibes/redaction';
 import { getToolJsonSchema, type ToolRegistry } from './index.ts';
 import { mcpFiles } from './tool-files.ts';
 import { parseToolInput } from './tool-input.ts';
+import { ownToolName, toolForModels } from './tool-names.ts';
 import {
   buildWorkspaceRejectionResponse,
   extractJsonRpcId,
@@ -508,7 +509,7 @@ export class OperatorMcpServer {
     }
 
     if (method === 'tools/list') {
-      const tools = this.options.tools.list().map((t) => ({
+      const tools = this.options.tools.list().map(toolForModels).map((t) => ({
         name: t.name,
         description: t.description,
         inputSchema: getToolJsonSchema(t),
@@ -526,7 +527,7 @@ export class OperatorMcpServer {
       const resolvedReadOnlyRoots = wsResolution.readOnlyWorkspaceRoots;
       const resolvedProjectId = wsResolution.projectId;
       const rec = (params && typeof params === 'object' ? params : {}) as { name?: unknown; arguments?: unknown };
-      const toolName = typeof rec.name === 'string' ? rec.name : '';
+      const toolName = typeof rec.name === 'string' ? ownToolName(rec.name, this.options.tools.list().map((t) => t.name)) : '';
       const tool = toolName ? this.options.tools.get(toolName) : undefined;
       if (!tool) {
         return this.fail(id, MCP_ERROR_CODES.INVALID_PARAMS, `Unknown tool: ${toolName}`);

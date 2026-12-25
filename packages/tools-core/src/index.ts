@@ -79,6 +79,7 @@ export * from './batteries.ts';
 export * from './edit-match.ts';
 export * from './auto-repair.ts';
 export * from './tool-input.ts';
+export * from './tool-names.ts';
 export * from './exec-format.ts';
 export * from './repl/index.ts';
 export * from './codemode/index.ts';

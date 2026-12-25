@@ -95,6 +95,7 @@ Manage servers interactively in `/mcp` or via the CLI (`goodvibes mcp list|impor
 - **SHA-256 Tool Schema Digest Pinning (`McpToolPinStore`)**: Pins discovered tool definitions by SHA-256 digest to detect silent rug-pull schema mutations on reconnect. Explicitly review and re-approve changed schemas with `goodvibes mcp repin <server>`.
 - **MCP Elicitation (`elicitation/create`)**: Enforces strict JSON-Schema validation over requested fields (`string`, `number`, `integer`, `boolean`, `array` with bounded formats) and resolves prompts through a 3-tier autonomous/owner/decline policy gate (`mcp-elicitation:<server>`), isolated from remote `mcp:<server>:<tool>` rules.
 - **Long Tool Calls**: A call has no time limit. It ends with the server's answer, when the server is gone or answers nothing at all for minutes, or when you stop the reply; then the server is told. What a server reports about its progress is shown at the call.
+- **Tool Names**: A tool is called `mcp:<server>:<tool>` everywhere in GoodVibes, also in rules and hooks, whatever letters the names have. Providers take fewer names, so a model gets the same tool as `mcp__<server>__<tool>`, or under a shortened name with a checksum when that is too long, has other letters or could mean two tools.
 - **PolicyGate Enforcement**: Every MCP tool call passes through the same Autonomy Slider, System One / Jev decision gate, and exposure taint tracking as built-in tools.
 
 ### Running GoodVibes as an MCP Server

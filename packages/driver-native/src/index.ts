@@ -88,6 +88,7 @@ import {
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './tool-batch.ts';
 import { ModelFiles, type FileTarget } from './model-files.ts';
 import { askLocalServer, type ModelInputs } from './model-inputs.ts';
+import { callWithModelNames } from './model-tool-names.ts';
 import { executeToolCallRound } from './tool-round-executor.ts';
 import {
   compactConversationHistory,
@@ -841,11 +842,12 @@ export class NativeAgentDriver implements AgentDriver {
         const warmProv = parseProviderModel(mdl, warmCustomIds).provider ?? ep.kind;
         const warmProvKey = normalizeHealthProviderKey(warmProv);
         try {
-          const warmRes = await callAnthropic(
+          const lastSent = await this.modelFiles.asLastSent(fileTarget(mdl, ep, warmSignal), warmMessages, warmSignal);
+          const warmRes = await callWithModelNames(lastSent, pinnedWireTools ?? listDirectWireTools(), (msgs, wireTools) => callAnthropic(
             ep,
             mdl,
-            await this.modelFiles.asLastSent(fileTarget(mdl, ep, warmSignal), warmMessages, warmSignal),
-            pinnedWireTools ?? listDirectWireTools(),
+            msgs,
+            wireTools,
             { onDelta: () => {} },
             warmSignal,
             fetchImpl,
@@ -853,7 +855,7 @@ export class NativeAgentDriver implements AgentDriver {
             { maxRetries: 0, baseDelayMs: 50 },
             { config: this.options.cacheConfig, providerId: warmProv, maxTokensOverride: 1, customProviderIds: warmCustomIds },
             this.getEffectiveSecretValues(),
-          );
+          ));
           if (warmSlotId) this.credentialPool?.recordSuccess(warmProvKey, warmSlotId);
           if (warmRes.usage) sessionSpendUsd += this.usageCost(mdl, warmRes.usage, ep) ?? 0;
           return { cacheHit: (warmRes.usage?.cacheReadTokens ?? 0) > 0 };
@@ -1248,13 +1250,13 @@ export class NativeAgentDriver implements AgentDriver {
           const epWithSession: NativeProviderEndpoint = ep.kind === 'openai-responses'
             ? { ...ep, headers: { ...(ep.headers ?? {}), session_id: sessionOpts.sessionId } }
             : ep;
-          const runWireCall = (msgs: readonly WireMessage[]): Promise<ParsedLlmResponse> => {
+          const runWireCall = (msgs: readonly WireMessage[], wireTools: readonly CoreToolDefinition[]): Promise<ParsedLlmResponse> => {
             if (epWithSession.kind === 'anthropic') {
               return callAnthropic(
                 epWithSession,
                 mdl,
                 msgs,
-                toolList,
+                wireTools,
                 cbs,
                 callSignal,
                 fetchImpl,
@@ -1276,7 +1278,7 @@ export class NativeAgentDriver implements AgentDriver {
                 epWithSession,
                 mdl,
                 msgs,
-                toolList,
+                wireTools,
                 cbs,
                 callSignal,
                 fetchImpl,
@@ -1292,7 +1294,7 @@ export class NativeAgentDriver implements AgentDriver {
                 epWithSession,
                 mdl,
                 msgs,
-                toolList,
+                wireTools,
                 cbs,
                 callSignal,
                 fetchImpl,
@@ -1306,7 +1308,7 @@ export class NativeAgentDriver implements AgentDriver {
               epWithSession,
               mdl,
               msgs,
-              toolList,
+              wireTools,
               cbs,
               callSignal,
               fetchImpl,
@@ -1329,7 +1331,7 @@ export class NativeAgentDriver implements AgentDriver {
             onPiece: callbacks.onSignOfLife,
           }, () => this.modelFiles.send(fileTarget(mdl, ep, callSignal), messages, (msgs, notes) => {
             notesOnFiles = notes;
-            return runWireCall(msgs);
+            return callWithModelNames(msgs, toolList, runWireCall);
           }, callSignal));
         };
 

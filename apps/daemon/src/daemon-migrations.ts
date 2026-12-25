@@ -3,6 +3,7 @@ import { basename } from 'node:path';
 import { acpSelection, DRIVER_IDS, modelSettingKey, type DriverId } from '@goodvibes/contracts';
 import { assertDriverModelCompatible, inferProviderFamily } from '@goodvibes/driver-core';
 import type { EventSink, SchemaMigrationResult, SchemaMigrationSpec } from '@goodvibes/kernel';
+import { takeOverNamedAccount } from './named-account.ts';
 
 export const DAEMON_MIGRATIONS_NAMESPACE = 'daemon';
 
@@ -661,6 +662,12 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       db.exec(DAEMON_CHANNEL_REPLIES_DDL);
       findChatsOfSessions(db);
     },
+  },
+  {
+    version: 11,
+    name: 'daemon_named_account_v11',
+    checksumSource: 'The account that a setting named for all conversations of Claude Code is its account.',
+    up: takeOverNamedAccount,
   },
 ];
 

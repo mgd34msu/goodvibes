@@ -198,9 +198,12 @@ export function bringProfileUpToDate(paths: AntigravityProfilePaths, userGeminiD
   privateDir(paths.profileDir);
   privateDir(paths.geminiDir);
   // Carried over from 4.3.0, which passed an absolute `--app-data-dir`: `agy` joined it beneath the
-  // Gemini folder, so that is where the stored sign-in of that release lies.
+  // Gemini folder, so that is where the stored sign-in of that release lies. When it comes back, a link leads it there.
   const before = join(paths.geminiDir, paths.profileDir, 'app-data');
-  if (!existsSync(paths.appDataDir) && existsSync(before)) renameSync(before, paths.appDataDir);
+  if (!existsSync(paths.appDataDir) && existsSync(before)) {
+    renameSync(before, paths.appDataDir);
+    symlinkSync(paths.appDataDir, before);
+  }
   privateDir(paths.appDataDir);
 
   takeUserConfig(paths.geminiDir, userGeminiDir);

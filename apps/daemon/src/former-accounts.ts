@@ -3,7 +3,6 @@
  * what they used stays in the usage history. The folders with their sign-ins belong to the programs and
  * are left as they are.
  */
-import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { DRIVER_IDS, HOME_FIELD, type DriverId } from '@goodvibes/contracts';
@@ -13,6 +12,7 @@ import { accountEnv, expandHome, resolveIsolatedHarnessProfileDir } from '@goodv
 import { MuseAgentDriver } from '@goodvibes/driver-muse';
 import { OpenCodeAgentDriver } from '@goodvibes/driver-opencode';
 import type { DaemonContext } from './daemon-context.ts';
+import { claudeFolders, digest } from './named-account.ts';
 import { accountSecretNames, type StoredAccount } from './program-accounts.ts';
 import type { ProgramRecords } from './usage-history.ts';
 
@@ -21,18 +21,6 @@ interface FormerAccount {
   readonly acpAgentId: string;
   readonly id: string;
   readonly stored: StoredAccount;
-}
-
-function digest(id: string, length: number): string {
-  return createHash('sha256').update(id).digest('hex').slice(0, length);
-}
-
-/** Where a named account of Claude Code was: below GoodVibes' own folders a sandbox could not open it, so it was elsewhere then. */
-function claudeFolders(dataDir: string, id: string): readonly string[] {
-  return [
-    resolveIsolatedHarnessProfileDir('claude', dataDir, digest(id, 32)),
-    resolve(dataDir, 'providers', 'claude', digest(id, 32)),
-  ];
 }
 
 /** The folders in which only this account had records of what it used. */
@@ -66,7 +54,7 @@ function recordsOf({ driverId, acpAgentId, id, stored }: FormerAccount, dataDir:
   }
 }
 
-/** Runs beside the first start after the update. Stopped in the middle, it does the rest at the next one. */
+/** Call when the version before can't come back any more: it needs them all. Stopped in the middle, it does the rest after the next start. */
 export async function letGoOfFormerAccounts(
   { dataDir, drivers, secrets, sink, usageHistory }: Pick<DaemonContext, 'dataDir' | 'drivers' | 'secrets' | 'sink' | 'usageHistory'>,
 ): Promise<void> {
@@ -94,21 +82,4 @@ export async function letGoOfFormerAccounts(
     sink.db.query('DELETE FROM daemon_former_accounts WHERE driver_id = ? AND acp_agent_id = ? AND account_id = ?')
       .run(driver_id, acpAgentId, id);
   }
-}
-
-/**
- * Up to 4.2 a setting could name the one account that all conversations of a program ran on. Claude Code
- * goes on in its folder. Call before the accounts are read.
- */
-export function takeOverNamedAccount({ dataDir, sink }: Pick<DaemonContext, 'dataDir' | 'sink'>): void {
-  const all = sink.getSetting<unknown>('drivers.profiles', undefined);
-  const named = sink.getSetting<unknown>('drivers.claude-code.profileId', undefined)
-    ?? (all && typeof all === 'object' ? (all as Readonly<Record<string, unknown>>)['claude-code'] : undefined);
-  const id = typeof named === 'string' ? named.trim() : '';
-  const folder = id && id !== 'default' ? claudeFolders(dataDir, id).find((known) => existsSync(known)) : undefined;
-  if (folder) {
-    sink.db.query("INSERT OR IGNORE INTO daemon_program_accounts (driver_id, acp_agent_id, account_json) VALUES ('claude-code', '', ?)")
-      .run(JSON.stringify({ fields: { [HOME_FIELD]: folder } } satisfies StoredAccount));
-  }
-  for (const key of ['drivers.claude-code.profileId', 'drivers.antigravity.profileId', 'drivers.profiles']) sink.deleteSetting(key);
 }

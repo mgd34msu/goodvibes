@@ -227,7 +227,7 @@ export const RESERVED_BUILTIN_MODEL_PREFIXES: readonly string[] = [
 export const BARE_BEDROCK_MODEL_ID_RE =
   /^(?:(?:global|us-gov|us|eu|apac|ap|jp|au|ca)\.)?(?:anthropic|meta|amazon|cohere|mistral|ai21|stability|deepseek|openai|google|qwen|writer|luma|twelvelabs)\./i;
 
-export const ALLOWED_PLUGIN_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.json']);
+export const ALLOWED_PLUGIN_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.json', '.css']);
 export const VALID_GATEWAY_ACCESS = new Set(['public', 'authenticated', 'operator', 'internal']);
 export const VALID_GATEWAY_TRANSPORTS = new Set(['internal', 'http', 'ws', 'ipc']);
 export const VALID_PANEL_ACTION_STYLES = new Set<string>(['default', 'primary', 'danger']);

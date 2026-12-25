@@ -128,6 +128,8 @@ goodvibes mcp serve [--mode <mode> | --autonomy <level>] [--cwd <dir>]
 
 By default, `goodvibes plugin build <dir> [--out <outDir>]` bundles only local relative TypeScript/JavaScript modules inside `<dir>`, keeps `@goodvibes/plugin-sdk` external (injected as an immutable virtual module by QuickJS-WASM), produces a self-contained output directory with **zero `node_modules/` and zero symlinks**, and **rejects all bare npm specifiers fail-closed**. In an output directory that already exists, only files of an earlier build are replaced; anything else stays, and the build stops with the names if one of those files is in the way.
 
+Style sheets the plugin imports (`import './panel.css'`, or `import styles from './panel.module.css'` for class names of its own) become one `index.css`, with the pictures they use written into it. It is loaded with the plugin and applies to the pages its panels draw (`uiHtml`). Such a page loads nothing from outside, so fonts and addresses on the web can't be used in a style sheet.
+
 To bundle pure-JavaScript third-party packages installed locally inside the plugin directory, opt in explicitly with `--bundle-npm`:
 
 ```sh

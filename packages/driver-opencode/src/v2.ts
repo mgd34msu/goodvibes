@@ -955,14 +955,8 @@ class OpenCodeV2Conversation implements DriverSession {
       isolated(() => { void callbacks.onToolResult(callId, 'error', shown(error), shown(error), output); });
       return;
     }
-    const parts: readonly unknown[] = Array.isArray(data['content']) ? data['content'] : [];
-    const text = parts.flatMap((part) => {
-      const said = record(part)['text'];
-      return typeof said === 'string' ? [said] : [];
-    }).join('\n');
-    const state = { input: { ...input, filePath: input['path'] }, metadata: data['metadata'] };
-    const output = openCodeToolOutput(name, state, text, this.input.sessionOpts.cwd);
-    isolated(() => { void callbacks.onToolResult(callId, 'done', text ? shown(text) : undefined, undefined, output); });
+    const { detail, output } = callResult(name, input, data['content'], data['metadata'], this.input.sessionOpts.cwd);
+    isolated(() => { void callbacks.onToolResult(callId, 'done', detail, undefined, output); });
   }
 
   // --- Requests to the user ----------------------------------------------------------------------
@@ -1035,13 +1029,26 @@ function promptFiles(attachments: readonly AttachmentRecord[] | undefined): Read
   return openCodeFiles(attachments).map(({ url, filename }) => ({ uri: url, name: filename }));
 }
 
-function errorText(error: unknown): string {
+/** What a finished call gave back, in short and as it is shown. */
+export function callResult(name: string, input: Fields, content: unknown, metadata: unknown, cwd: string): {
+  readonly detail?: string;
+  readonly output?: ToolOutput | undefined;
+} {
+  const text = (Array.isArray(content) ? content : []).flatMap((part: unknown) => {
+    const said = record(part)['text'];
+    return typeof said === 'string' ? [said] : [];
+  }).join('\n');
+  const state = { input: { ...input, filePath: input['path'] }, metadata };
+  return { ...(text ? { detail: shown(text) } : {}), output: openCodeToolOutput(name, state, text, cwd) };
+}
+
+export function errorText(error: unknown): string {
   const { message, type } = record(error);
   return (words(message) ?? words(type) ?? 'no reason given').slice(0, 300);
 }
 
 /** What a call is about, in the words of its input. */
-function callLabel(name: string, input: Fields): string {
+export function callLabel(name: string, input: Fields): string {
   if (name === 'shell') return shown(words(input['description']) ?? words(input['command']) ?? 'OpenCode shell');
   const about = ['path', 'pattern', 'url', 'query', 'description', 'name'].flatMap((field) => words(input[field]) ?? [])[0];
   return about ? shown(`${name} ${about}`) : `OpenCode ${name}`;

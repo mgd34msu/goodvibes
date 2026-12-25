@@ -49,6 +49,9 @@ const STOP_RETRY_MS = 200;
 const FORCED_STOP_GRACE_MS = 10;
 const LAST_STOP_TIMEOUT_MS = 2_000;
 const MODEL_LIST_TIMEOUT_MS = 5_000;
+/** Codex reads the whole thread before it answers. */
+const REOPEN_TIMEOUT_MS = 90_000;
+const IS_WRITTEN_IN = /active writer|thread writer/i;
 
 export interface CodexConversationInput {
   readonly program: CodexSubprocessLike;
@@ -130,11 +133,19 @@ export class CodexConversation implements DriverSession {
     let isReopened = false;
     if (resumeSessionId) {
       try {
-        opened = record(await this.server.request('thread/resume', { threadId: resumeSessionId, ...settings }, { timeoutMs: startTimeoutMs }));
+        opened = record(await this.server.request(
+          'thread/resume',
+          { threadId: resumeSessionId, ...settings, excludeTurns: true },
+          { timeoutMs: Math.max(startTimeoutMs, REOPEN_TIMEOUT_MS) },
+        ));
         isReopened = true;
       } catch (err) {
-        // Codex no longer has the thread: a new one begins below, with the history as text.
-        if (this.server.hasEnded) throw err;
+        // A new thread, begun below with the history as text, only when Codex no longer has this one:
+        // while another Codex writes in it, or when no answer came, that would part the conversation.
+        if (!(err instanceof CodexRefusalError)) throw err;
+        if (IS_WRITTEN_IN.test(err.message)) {
+          throw new Error(`This conversation is open in another Codex. Close it there, then send the message again. Codex says: ${err.message}`);
+        }
       }
     }
     if (!isReopened) {

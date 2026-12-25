@@ -9,6 +9,7 @@ import {
   codexHomeDir,
   isNonOwnerTurn,
   partitionWorkspaceBinds,
+  ProgramNotInstalledError,
   ProgramSignInNeededError,
   resolveEffectiveTurnInputParty,
   resolveHarnessBinary,
@@ -21,6 +22,7 @@ import {
   type DriverSession,
   type DriverSessionOptions,
   type DriverUsageLimits,
+  type StoredConversations,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
 import { CodexAppServer, type CodexSubprocessLike } from './app-server.ts';
@@ -28,6 +30,7 @@ import { CodexConversation } from './conversation.ts';
 import { record, type Fields } from './fields.ts';
 import { listCodexModels } from './models.ts';
 import { codexPermissionsForLevel } from './permissions.ts';
+import { CodexStoredConversations } from './stored-conversations.ts';
 import { codexUsageLimits } from './usage-limits.ts';
 
 export type { CodexSubprocessLike } from './app-server.ts';
@@ -54,6 +57,8 @@ const START_TIMEOUT_MS = 15_000;
 const QUESTION_TIMEOUT_MS = 8_000;
 const MODELS_TIMEOUT_MS = 20_000;
 const FRESH_MODELS_WAIT_MS = 3_000;
+/** Stored turns come many in one line, with the output of their commands. */
+const MAX_STORED_LINE_CHARS = 128 * 1024 * 1024;
 
 /** Runs Codex through its own `codex app-server`, which signs in, keeps threads and runs the tools itself. */
 export class CodexAgentDriver implements AgentDriver {
@@ -175,9 +180,30 @@ export class CodexAgentDriver implements AgentDriver {
     return codexUsageLimits(record(answer['rateLimits']) ?? answer);
   }
 
-  async probeStatus(): Promise<DriverStatusRecord> {
+  async openConversations(): Promise<StoredConversations> {
+    if (!this.installedBinary()) throw new ProgramNotInstalledError('Codex is not installed.');
+    const program = this.spawnAppServer(resolveSafeProbeCwd());
+    const server = new CodexAppServer(program, undefined, MAX_STORED_LINE_CHARS);
+    const end = async (): Promise<void> => {
+      await server.close();
+      await stopChildGracefully(program, { graceMs: 250, forcedExitMs: 2_000 });
+    };
+    try {
+      await server.initialize(Math.max(500, this.options.handshakeTimeoutMs ?? START_TIMEOUT_MS));
+    } catch (err) {
+      await end();
+      throw err;
+    }
+    return new CodexStoredConversations(server, end);
+  }
+
+  private installedBinary(): string | null {
     const program = this.options.binaryPath ?? 'codex';
-    const binaryPath = this.options.spawnImpl ? program : resolveHarnessBinary(program, { env: this.options.env });
+    return this.options.spawnImpl ? program : resolveHarnessBinary(program, { env: this.options.env });
+  }
+
+  async probeStatus(): Promise<DriverStatusRecord> {
+    const binaryPath = this.installedBinary();
     return {
       id: 'codex',
       displayName: this.displayName,

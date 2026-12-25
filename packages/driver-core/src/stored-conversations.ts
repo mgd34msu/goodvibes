@@ -224,6 +224,11 @@ export class StoredMessages {
     this.grow(reply, why.length);
   }
 
+  /** Messages before the first one put here that were not even read. */
+  leaveOut(count: number): void {
+    this.leftOut += count;
+  }
+
   finish(about: Partial<Pick<StoredConversation, 'title' | 'cwd' | 'model'>>): StoredConversation {
     let before = this.messages.find((m) => m.startedAt !== undefined)?.startedAt ?? Date.now();
     const messages = this.messages.map((m): StoredMessage => {

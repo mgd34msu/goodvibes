@@ -73,6 +73,7 @@ export class CodexAppServer {
   constructor(
     private readonly program: CodexSubprocessLike,
     private readonly listener?: CodexListener,
+    private readonly maxLineChars = MAX_LINE_CHARS,
   ) {
     void drainStream(program.stderr, this.errorOutput, this.closing.signal);
     this.reading = this.read();
@@ -147,7 +148,7 @@ export class CodexAppServer {
     const cancel = (): Promise<void> => reader.cancel().catch(() => {});
     signal.addEventListener('abort', cancel, { once: true });
     const decoder = new TextDecoder();
-    const lines = new NdjsonLineBuffer(MAX_LINE_CHARS);
+    const lines = new NdjsonLineBuffer(this.maxLineChars);
     try {
       for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
         for (const line of lines.push(decoder.decode(chunk.value, { stream: true }))) this.take(line);

@@ -1,8 +1,11 @@
 import type { Database } from 'bun:sqlite';
-import { basename } from 'node:path';
-import { acpSelection, DRIVER_IDS, modelSettingKey, type DriverId } from '@goodvibes/contracts';
+import { existsSync } from 'node:fs';
+import { basename, dirname } from 'node:path';
+import { acpSelection, DRIVER_IDS, HOME_FIELD, modelSettingKey, type DriverId } from '@goodvibes/contracts';
 import { assertDriverModelCompatible, inferProviderFamily } from '@goodvibes/driver-core';
 import type { EventSink, SchemaMigrationResult, SchemaMigrationSpec } from '@goodvibes/kernel';
+import { namedAccountFolders, PROGRAMS_WITH_NAMED_ACCOUNT } from './named-accounts.ts';
+import type { StoredAccount } from './program-accounts.ts';
 
 export const DAEMON_MIGRATIONS_NAMESPACE = 'daemon';
 
@@ -222,7 +225,7 @@ const ADDED_ACCOUNT_RE = /^a[0-9a-f]{10}$/;
  * it is still the one in use, and nothing was set for the other, it is the one that stays.
  */
 function keepNamedAccounts(db: Database): void {
-  for (const driverId of ['claude-code', 'antigravity']) {
+  for (const driverId of PROGRAMS_WITH_NAMED_ACCOUNT) {
     const id = settingValue(db, `drivers.${driverId}.account`);
     if (typeof id !== 'string' || id === 'default' || ADDED_ACCOUNT_RE.test(id)) continue;
     const kept = db.query(
@@ -240,6 +243,48 @@ function keepNamedAccounts(db: Database): void {
       return profileId === id ? [rest] : [];
     });
   }
+}
+
+/**
+ * That account goes on in its folder: Claude Code is given the folder itself, Antigravity the name. Its secrets are
+ * stored under the name still, so it is one of the former accounts until they have moved.
+ */
+function goOnWithNamedAccounts(db: Database): void {
+  const dataDir = db.filename === ':memory:' ? undefined : dirname(db.filename);
+  const all = settingValue(db, 'drivers.profiles');
+  for (const driverId of PROGRAMS_WITH_NAMED_ACCOUNT) {
+    const folderOf = (id: string): string | undefined =>
+      dataDir === undefined ? undefined : namedAccountFolders(driverId, dataDir, id).find((folder) => existsSync(folder));
+    const named = settingValue(db, `drivers.${driverId}.profileId`)
+      ?? (all && typeof all === 'object' ? (all as Readonly<Record<string, unknown>>)[driverId] : undefined);
+    const asked = typeof named === 'string' ? named.trim() : '';
+    if (asked && asked !== 'default' && folderOf(asked)) {
+      db.query("INSERT OR IGNORE INTO daemon_program_accounts (driver_id, acp_agent_id, account_json) VALUES (?, '', ?)")
+        .run(driverId, JSON.stringify({ profile: asked } satisfies StoredAccount));
+    }
+    db.query('DELETE FROM settings WHERE key = ?').run(`drivers.${driverId}.profileId`);
+
+    const row = db
+      .query<{ account_json: string }, [string]>("SELECT account_json FROM daemon_program_accounts WHERE driver_id = ? AND acp_agent_id = ''")
+      .get(driverId);
+    let stored: StoredAccount = {};
+    try {
+      if (row) stored = JSON.parse(row.account_json) as StoredAccount;
+    } catch {
+      // Said where the accounts are read.
+    }
+    const { profile, ...others } = stored;
+    if (!row || profile === undefined) continue;
+    if (stored.storedFields || stored.variables?.some(({ isStored }) => isStored)) {
+      db.query("INSERT INTO daemon_former_accounts (driver_id, acp_agent_id, account_id, account_json) VALUES (?, '', ?, ?)")
+        .run(driverId, profile, row.account_json);
+    }
+    if (driverId === 'antigravity') continue;
+    const folder = others.fields?.[HOME_FIELD]?.trim() ? undefined : folderOf(profile);
+    const next: StoredAccount = { ...others, ...(folder ? { fields: { ...others.fields, [HOME_FIELD]: folder } } : {}) };
+    db.query("UPDATE daemon_program_accounts SET account_json = ? WHERE driver_id = ? AND acp_agent_id = ''").run(JSON.stringify(next), driverId);
+  }
+  db.query("DELETE FROM settings WHERE key = 'drivers.profiles'").run();
 }
 
 /** The chat each reply is said in, by the message it replies to. An empty `message_id` stands for what the agent says later by itself. */
@@ -686,10 +731,7 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up(db) {
       keepNamedAccounts(db);
       db.exec(DAEMON_ONE_ACCOUNT_EACH_SQL);
-      // Their secrets are still stored under the former name.
-      db.exec(`INSERT INTO daemon_former_accounts (driver_id, acp_agent_id, account_id, account_json)
-        SELECT driver_id, acp_agent_id, CASE WHEN json_valid(account_json) THEN json_extract(account_json, '$.profile') END AS profile, account_json
-        FROM daemon_program_accounts WHERE profile IS NOT NULL`);
+      goOnWithNamedAccounts(db);
       changeServersOfAccounts(db, (server) => ('profileId' in server ? [] : [server]));
     },
   },
@@ -701,6 +743,13 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       db.exec(DAEMON_CHANNEL_REPLIES_DDL);
       findChatsOfSessions(db);
     },
+  },
+  {
+    // Was only done where the servers are read, so a version that came back could not be given back what this changes.
+    version: 11,
+    name: 'daemon_mcp_servers_v11',
+    checksumSource: 'MCP servers have their project, the header of their key and the variables that are no secret.',
+    up: ensureMcpServersSchema,
   },
 ];
 

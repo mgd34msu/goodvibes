@@ -1,6 +1,6 @@
 import { relative, resolve } from 'node:path';
 import { readWholeList } from '@goodvibes/client-runtime';
-import { parseDiffLines, unrefTimer } from '@goodvibes/contracts';
+import { parseDiffLines, unrefTimer, type McpServerSignIn } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { runContained } from '@goodvibes/sandbox';
 import type { ResourceInspectorModalKind } from '../../commands.ts';
@@ -42,14 +42,13 @@ export function projectFolder(tui: TuiSessionState): string {
   return projects.find((project) => project.id === projectId)?.path ?? tui.cwd;
 }
 
-interface RpcMcpServer {
+interface RpcMcpServer extends McpServerSignIn {
   readonly id: string;
   readonly project?: string | undefined;
   readonly transport?: string | undefined;
   readonly toolCount?: number | undefined;
   readonly status?: string | undefined;
   readonly target?: string | undefined;
-  readonly oauthConnected?: boolean | undefined;
   readonly lastError?: string | undefined;
   readonly lastAttemptAt?: number | undefined;
   readonly nextRetryAt?: number | undefined;
@@ -62,6 +61,14 @@ export async function readMcpServers(tui: TuiSessionState): Promise<McpWorkspace
   const listed = await tui.client.call<{ servers?: RpcMcpServer[] }>('mcp.servers.list', {});
   const here = projectFolder(tui);
   return (listed.servers ?? []).map((srv) => mapRpcMcpServerEntry(srv, here));
+}
+
+/** The selected server stays selected. */
+export function showMcpServers(wm: Extract<ActiveWorkspaceModal, { kind: 'mcp' }>, servers: McpWorkspaceServerEntry[]): void {
+  const selected = filterMcpServers(wm.servers, wm.query)[wm.selectedIndex]?.id;
+  wm.servers = servers;
+  const at = filterMcpServers(servers, wm.query).findIndex((srv) => srv.id === selected);
+  if (at !== -1) wm.selectedIndex = at;
 }
 
 const MCP_REFRESH_MS = 3_000;
@@ -84,10 +91,7 @@ export function keepMcpModalUpToDate(
     void readMcpServers(tui)
       .then((servers) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.mcpLoadSeq !== mcpLoadSeq || tui.activeWorkspaceModal !== wm) return;
-        const selected = filterMcpServers(wm.servers, wm.query)[wm.selectedIndex]?.id;
-        wm.servers = servers;
-        const at = filterMcpServers(servers, wm.query).findIndex((srv) => srv.id === selected);
-        if (at !== -1) wm.selectedIndex = at;
+        showMcpServers(wm, servers);
         renderNow();
       })
       .catch(() => {})
@@ -126,7 +130,9 @@ function mapRpcMcpServerEntry(
     status,
     toolCount: srv.toolCount ?? 0,
     target: redactLocalText(srv.target ?? ''),
-    ...(srv.oauthConnected ? { oauthConnected: true } : {}),
+    needsSignIn: srv.needsSignIn,
+    signedIn: srv.signedIn,
+    signIn: srv.signIn,
     ...(typeof srv.lastError === 'string' && srv.lastError.length > 0
       ? { lastError: redactLocalText(srv.lastError) }
       : {}),

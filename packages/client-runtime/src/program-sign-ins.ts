@@ -46,6 +46,15 @@ export async function chooseForProgramServer(call: ProgramRpcCall, { driverId, n
   await call('drivers.mcp.choose', { driverId, server: name, choice });
 }
 
+/** To an MCP server that GoodVibes connects itself. It goes on like the sign-in to a program. */
+export async function signInToMcpServer(call: ProgramRpcCall, id: string, remote: boolean): Promise<ProgramSignIn> {
+  return await call('mcp.servers.signIn', { id, remote }, { timeoutMs: PROGRAM_TIMEOUT_MS }) as ProgramSignIn;
+}
+
+export async function signOutOfMcpServer(call: ProgramRpcCall, id: string): Promise<void> {
+  await call('mcp.servers.signOut', { id }, { timeoutMs: PROGRAM_TIMEOUT_MS });
+}
+
 export async function answerProgramSignIn(call: ProgramRpcCall, id: string, answer: SignInAnswer): Promise<ProgramSignIn> {
   return await call('drivers.auth.answer', { id, answer }, { timeoutMs: PROGRAM_TIMEOUT_MS }) as ProgramSignIn;
 }

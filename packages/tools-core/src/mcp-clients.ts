@@ -31,6 +31,7 @@ import {
 import {
   type BearerChallenge,
   type McpOAuthTokenRecord,
+  McpSignInOverError,
   type OAuthFetchOptions,
   oauthTokenMatchesServerUrl,
   parseWwwAuthenticateBearer,
@@ -115,6 +116,8 @@ export interface McpServerConfig {
   /** Optional OAuth 2.1 Bearer token record bound to this server URL. */
   readonly oauthToken?: McpOAuthTokenRecord | undefined;
   readonly onOAuthTokenRefreshed?: ((token: McpOAuthTokenRecord) => Promise<void> | void) | undefined;
+  /** The server refused a request: there is no sign-in, or it no longer holds. */
+  readonly onUnauthorized?: ((why: McpUnauthorizedError | McpSignInOverError) => void) | undefined;
   readonly oauthOptions?: (OAuthFetchOptions & {
     readonly lockDir?: string | undefined;
     readonly loadLatestToken?: (() => Promise<McpOAuthTokenRecord | undefined> | McpOAuthTokenRecord | undefined) | undefined;
@@ -463,6 +466,19 @@ abstract class McpClientBase {
   protected reportChangedTools(): void {
     this.toolsChanged = true;
     this.config.onToolsChanged?.();
+  }
+
+  protected refused(challenge: BearerChallenge | undefined): McpUnauthorizedError {
+    const why = new McpUnauthorizedError(this.config.id, challenge);
+    this.config.onUnauthorized?.(why);
+    return why;
+  }
+
+  protected renewSignIn(...asked: Parameters<typeof refreshMcpOAuthTokens>): Promise<McpOAuthTokenRecord> {
+    return refreshMcpOAuthTokens(...asked).catch((err: unknown) => {
+      if (err instanceof McpSignInOverError) this.config.onUnauthorized?.(err);
+      throw err;
+    });
   }
 
   /** Every message of the server passes here. */
@@ -1302,7 +1318,7 @@ export class McpHttpSseClient extends McpClientBase {
       return true;
     }
     if (!this.oauthToken.refreshToken) return false;
-    const refreshed = await refreshMcpOAuthTokens(this.oauthToken, url, {
+    const refreshed = await this.renewSignIn(this.oauthToken, url, {
       ...this.config.oauthOptions,
       ...(this.config.dnsLookupFn && !this.config.oauthOptions?.dnsLookupFn ? { dnsLookupFn: this.config.dnsLookupFn } : {}),
       fetchImpl: this.config.oauthOptions?.fetchImpl ?? this.fetchImpl,
@@ -1363,7 +1379,7 @@ export class McpHttpSseClient extends McpClientBase {
         if (allowOAuthRetry && (await this.tryRefreshOAuthOn401(url, accessTokenAtSend))) {
           return openSseStream(false);
         }
-        throw new McpUnauthorizedError(this.config.id, challenge);
+        throw this.refused(challenge);
       }
       if (!r.ok || !r.body) {
         await cancelResponseBody(r);
@@ -1619,7 +1635,7 @@ export class McpHttpSseClient extends McpClientBase {
       if (allowOAuthRetry && !this.closed && this.sseAbort === abort && (await this.tryRefreshOAuthOn401(authTargetUrl, accessTokenAtSend))) {
         return this.postRaw(payload, tooLate, false);
       }
-      throw new McpUnauthorizedError(this.config.id, challenge);
+      throw this.refused(challenge);
     }
     return resp;
   }
@@ -1828,7 +1844,7 @@ export class McpHttpClient extends McpClientBase {
       return true;
     }
     if (!this.oauthToken.refreshToken) return false;
-    const refreshed = await refreshMcpOAuthTokens(this.oauthToken, url, {
+    const refreshed = await this.renewSignIn(this.oauthToken, url, {
       ...this.config.oauthOptions,
       ...(this.config.dnsLookupFn && !this.config.oauthOptions?.dnsLookupFn ? { dnsLookupFn: this.config.dnsLookupFn } : {}),
       fetchImpl: this.config.oauthOptions?.fetchImpl ?? this.fetchImpl,
@@ -2049,7 +2065,7 @@ export class McpHttpClient extends McpClientBase {
       if (internalOpts?.allowOAuthRetry !== false && (await this.tryRefreshOAuthOn401(url, accessTokenAtSend))) {
         return this.request(method, params, { ...internalOpts, allowOAuthRetry: false });
       }
-      throw new McpUnauthorizedError(this.config.id, challenge);
+      throw this.refused(challenge);
     }
 
     if (resp.status === 404 && sessionAtSend && !isInit && internalOpts?.allowSessionRenew !== false) {
@@ -2228,7 +2244,7 @@ export class McpHttpClient extends McpClientBase {
         if (this.closed || startAbort.signal.aborted) {
           throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
         }
-        if (err instanceof McpHttpRedirectError || err instanceof McpUnauthorizedError) throw err;
+        if (err instanceof McpHttpRedirectError || err instanceof McpUnauthorizedError || err instanceof McpSignInOverError) throw err;
         // Fall through to legacy Streamable HTTP handshake
       }
     }
@@ -2248,7 +2264,7 @@ export class McpHttpClient extends McpClientBase {
       if (this.closed || startAbort.signal.aborted) {
         throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
       }
-      if (err instanceof McpHttpRedirectError || err instanceof McpUnauthorizedError) throw err;
+      if (err instanceof McpHttpRedirectError || err instanceof McpUnauthorizedError || err instanceof McpSignInOverError) throw err;
       const status = (err as { status?: number }).status;
       if (status === 404 || status === 405) {
         // Step 3: Auto-fallback to legacy 2024-11-05 HTTP+SSE (preserve any refreshed OAuth token)

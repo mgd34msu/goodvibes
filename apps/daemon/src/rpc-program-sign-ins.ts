@@ -43,7 +43,7 @@ const AnswerSchema = z.discriminatedUnion('kind', [
 ]);
 
 /** Links and codes go to the device that started the sign-in and to no other. */
-function askingDevice(): string {
+export function askingDevice(): string {
   const principal = requestPrincipalStorage.getStore();
   return principal ? toPrincipalKey(principal) : 'owner';
 }

@@ -1047,6 +1047,7 @@ export async function handleMcpSubcommand(input: {
       readonly lastAttemptAt?: number | undefined;
       readonly nextRetryAt?: number | undefined;
       readonly attemptCount?: number | undefined;
+      readonly needsSignIn?: boolean | undefined;
       readonly toolCount: number;
     }>;
   }>('mcp.servers.list', {});
@@ -1060,9 +1061,9 @@ export async function handleMcpSubcommand(input: {
     return 0;
   }
   const lines = servers.map((s) => {
-    const status = s.status ?? 'connected';
+    const status = s.needsSignIn ? 'sign-in needed' : s.status ?? 'connected';
     const base = `  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)}) [${sanitizeDisplayText(status)}] · ${s.toolCount} tool${s.toolCount === 1 ? '' : 's'} · ${sanitizeDisplayText(s.project ?? 'all projects')}`;
-    if (status !== 'connected' && s.lastError) {
+    if (status !== 'connected' && s.lastError && !s.needsSignIn) {
       return `${base}\n    error: ${sanitizeDisplayText(s.lastError)}`;
     }
     return base;

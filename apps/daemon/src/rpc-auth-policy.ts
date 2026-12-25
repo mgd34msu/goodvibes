@@ -480,6 +480,8 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'mcp.servers.list': SCOPED_READ_FORBIDDEN,
   'mcp.servers.reconnect': ADMIN_FORBIDDEN_RELAY,
   'mcp.servers.remove': ADMIN_FORBIDDEN_RELAY,
+  'mcp.servers.signIn': ADMIN_FORBIDDEN_RELAY,
+  'mcp.servers.signOut': ADMIN_FORBIDDEN_RELAY,
   'memory.consolidate': SCOPED_WRITE_FORBIDDEN,
   'memory.consolidation.decide': SCOPED_WRITE_FORBIDDEN,
   'memory.consolidation.receipts': SCOPED_READ_FORBIDDEN,

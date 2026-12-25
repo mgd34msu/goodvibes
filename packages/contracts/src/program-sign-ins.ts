@@ -143,6 +143,33 @@ export function programServerNote(server: ProgramServer | undefined, program: st
   return server?.quiet ? 'You are not told about it again.' : undefined;
 }
 
+/** How an MCP server that GoodVibes connects itself stands with its sign-in, as `mcp.servers.list` answers. */
+export interface McpServerSignIn {
+  /** It has none, or one that no longer holds. */
+  readonly needsSignIn?: boolean | undefined;
+  readonly signedIn?: boolean | undefined;
+  /** The one that runs, or the last one when that failed. */
+  readonly signIn?: ProgramSignIn | undefined;
+}
+
+export function isSigningIn({ signIn }: McpServerSignIn): boolean {
+  return signIn !== undefined && !isSignInOver(signIn);
+}
+
+/** Whether there is something to sign in to; one that is signed in can be signed out of. */
+export function offersSignIn({ needsSignIn, signIn }: McpServerSignIn): boolean {
+  return needsSignIn === true || signIn !== undefined;
+}
+
+/** One line on it; nothing for a server that works without a sign-in. */
+export function mcpServerSignInLine(server: McpServerSignIn): string | undefined {
+  const { needsSignIn, signedIn, signIn } = server;
+  if (signIn?.state === 'failed') return signIn.error ?? 'The sign-in did not succeed.';
+  if (signIn && isSigningIn(server)) return signIn.isElsewhere ? 'A sign-in is running on another device.' : signIn.message ?? 'Signing in…';
+  if (needsSignIn) return 'Needs a sign-in.';
+  return signedIn ? 'Signed in.' : undefined;
+}
+
 const NEEDS_SIGN_IN = 'needs a sign-in';
 
 export function signInNeededText(name: string): string {

@@ -159,7 +159,9 @@ export type ActiveWorkspaceModal =
     }
   | {
       readonly kind: 'mcp';
-      mode: 'browse' | 'form';
+      mode: 'browse' | 'form' | 'sign-in';
+      codeDraft: string;
+      programSignIn?: ProgramSignInView | undefined;
       servers: McpWorkspaceServerEntry[];
       query: string;
       selectedIndex: number;

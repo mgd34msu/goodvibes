@@ -1503,6 +1503,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const wm: Extract<ActiveWorkspaceModal, { kind: 'mcp' }> = {
         kind: 'mcp',
         mode: 'browse',
+        codeDraft: '',
         servers,
         query: '',
         selectedIndex: 0,

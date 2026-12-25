@@ -130,7 +130,7 @@ export function handleWorkspaceModalKey(
       actions.renderNow();
       return;
     }
-    if ((wm.kind === 'providers' || wm.kind === 'program-server') && wm.mode === 'sign-in' && !(ev.ctrl && ev.name === 'c')) {
+    if ((wm.kind === 'providers' || wm.kind === 'program-server' || wm.kind === 'mcp') && wm.mode === 'sign-in' && !(ev.ctrl && ev.name === 'c')) {
       cancelShownSignIn(tui, actions, wm);
       return;
     }

@@ -390,6 +390,8 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'mcp.servers.list': 'ui',
   'mcp.servers.reconnect': 'ui',
   'mcp.servers.remove': 'ui',
+  'mcp.servers.signIn': 'ui',
+  'mcp.servers.signOut': 'ui',
   'memory.consolidate': 'ui',
   'memory.consolidation.decide': 'ui',
   'memory.consolidation.receipts': 'ui',

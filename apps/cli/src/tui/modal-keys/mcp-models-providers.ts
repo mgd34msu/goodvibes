@@ -1,4 +1,4 @@
-import { splitCommandLine, type DriverId } from '@goodvibes/contracts';
+import { offersSignIn, splitCommandLine, type DriverId } from '@goodvibes/contracts';
 import { setSessionModel } from '../../program-models.ts';
 import {
   driverSetupKeys,
@@ -15,7 +15,7 @@ import {
 } from '../modals.ts';
 import { openConnection } from '../connections.ts';
 import { changeProgram } from '../program-setups.ts';
-import { handleSignInKey, signInToProgram, signOutOfProgramAccount, useProgramServersAgain } from '../program-sign-in.ts';
+import { handleSignInKey, signInToMcp, signInToProgram, signOutOfMcp, signOutOfProgramAccount, useProgramServersAgain } from '../program-sign-in.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import type { ActiveWorkspaceModal, RpcModelCatalogResponse, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
@@ -44,6 +44,10 @@ export function handleMcpModalKey(
   ev: ModalKeyEvent,
   nav: ModalNav,
 ): void {
+  if (wm.mode === 'sign-in') {
+    handleSignInKey(tui, actions, wm, ev);
+    return;
+  }
   if (wm.confirmRemoveId) {
     const expiresAt = mcpConfirmRemoveExpiresMap.get(wm) ?? 0;
     if (expiresAt > 0 && Date.now() > expiresAt) {
@@ -167,7 +171,7 @@ export function handleMcpModalKey(
           ...(!before && isProgram && scope === 'project' ? { cwd: projectFolder(tui) } : {}),
         };
         // The old connection is kept until the new one works.
-        void tui.client.call<{ notKept?: readonly string[] }>('mcp.servers.add', {
+        void tui.client.call<{ notKept?: readonly string[]; needsSignIn?: boolean }>('mcp.servers.add', {
           ...rpcPayload,
           ...(!editingId ? {} : editingId === id ? { replace: true } : { renames: editingId }),
         })
@@ -176,9 +180,10 @@ export function handleMcpModalKey(
             if (tui.closed || tui.hostGen !== hostGen) return;
             const listed = await readMcpServers(tui).catch(() => null);
             if (tui.closed || tui.hostGen !== hostGen) return;
-            const msg = `${editingId ? 'Updated' : 'Connected & saved'} MCP server "${id}" for ${mcpProjectText({ scope, otherProject })}${
+            const done = editingId ? 'Updated' : saved?.needsSignIn ? 'Saved' : 'Connected & saved';
+            const msg = `${done} MCP server "${id}" for ${mcpProjectText({ scope, otherProject })}${
               notKept.length > 0 ? `. Its ${notKept.join(' and ')} belonged to the old target and were removed` : ''
-            }`;
+            }${saved?.needsSignIn ? '. It needs a sign-in' : ''}`;
             if (tui.activeWorkspaceModal === wm) {
               if (listed) {
                 wm.servers = listed;
@@ -190,7 +195,8 @@ export function handleMcpModalKey(
                     scope,
                     otherProject,
                     transport,
-                    status: 'connected',
+                    status: saved?.needsSignIn ? 'reconnecting' : 'connected',
+                    needsSignIn: saved?.needsSignIn,
                     toolCount: 0,
                     target: redactMcpTargetForDisplay(transport, target),
                   },
@@ -270,6 +276,10 @@ export function handleMcpModalKey(
     }
     const cur = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
     if (!cur) return;
+    if (offersSignIn(cur)) {
+      signInToMcp(tui, actions, wm, cur.id);
+      return;
+    }
     const opKey = `mcp:reconnect:${cur.id}`;
     if (isModalInFlight(wm, opKey)) return;
     const hostGen = tui.hostGen;
@@ -308,6 +318,11 @@ export function handleMcpModalKey(
       .finally(() => {
         setModalInFlight(wm, opKey, false);
       });
+  } else if (ev.ctrl && ev.name === 'x') {
+    const cur = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
+    if (!cur?.signedIn || offersSignIn(cur)) return;
+    clearModalConfirm(wm);
+    signOutOfMcp(tui, actions, wm, cur.id);
   } else if (ev.ctrl && ev.name === 't') {
     const cur = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
     if (!cur?.changedTools) return;

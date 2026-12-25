@@ -211,6 +211,8 @@ export interface PendingMcpOAuthFlow {
   readonly asMetadata: AuthorizationServerMetadata;
   readonly registration: McpOAuthClientRegistration;
   readonly createdAt: number;
+  /** Tells the screen that waits for this sign-in that it worked, or why it did not. */
+  readonly onEnd?: ((failure?: string) => void) | undefined;
 }
 
 export interface PendingPhoneCommandRecord {
@@ -280,6 +282,8 @@ export interface McpServerConnectionState {
   readonly attemptCount: number;
   /** New and changed tools of the server; they are not used before the user says so. */
   readonly changedTools?: readonly string[] | undefined;
+  /** The server refuses requests until the user signs in to it. */
+  readonly needsSignIn?: boolean | undefined;
 }
 
 export interface McpClientEntry {
@@ -315,6 +319,8 @@ export interface McpConnectConfig {
   readonly keepsTheRest?: boolean | undefined;
   /** The saved server that gets this name, with its sign-in and everything else that isn't named here. */
   readonly renames?: string | undefined;
+  /** A server that wants a sign-in first is saved all the same, for the user to sign in to it. */
+  readonly savesBeforeSignIn?: boolean | undefined;
 }
 
 export type McpNotKept = 'headers' | 'variables' | 'sign-in';
@@ -325,6 +331,8 @@ export interface McpConnectResult {
   readonly digest: string | undefined;
   /** What was saved for the address or the program the server had before, and not taken along. */
   readonly notKept?: readonly McpNotKept[] | undefined;
+  /** It is saved, and connects once the user has signed in to it. */
+  readonly needsSignIn?: boolean | undefined;
 }
 
 export interface DecisionTargetInfo {
@@ -586,6 +594,8 @@ export interface DaemonContext {
   reconnectMcpServer: (
     id: string,
   ) => Promise<{ readonly id: string; readonly toolNames: readonly string[]; readonly digest: string }>;
+  /** Deletes the sign-in of a server and connects it again without one. */
+  signOutOfMcpServer: (id: string) => Promise<void>;
   cancelMcpReconnect: (id: string) => void;
   /** Settles once the daemon has started and no server of these tools is still being connected, or the limit is reached. */
   whenToolsReady: (toolNames: readonly string[], limit?: AbortSignal) => Promise<void>;

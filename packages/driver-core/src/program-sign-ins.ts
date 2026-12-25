@@ -135,6 +135,15 @@ export class ProgramSignIns {
     return this.own(id, device).request.source.cancel(id);
   }
 
+  /** Ends the sign-in of a key, whoever started it, and forgets how it went. */
+  async drop(key: string): Promise<void> {
+    await this.starts.get(key);
+    const kept = this.byKey.get(key);
+    if (!kept) return;
+    this.byKey.delete(key);
+    await kept.request.source.cancel(kept.last.flowId);
+  }
+
   isUnderway(key: string): boolean {
     const kept = this.byKey.get(key);
     return this.starts.has(key) || (kept !== undefined && !this.isOver(kept));

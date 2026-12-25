@@ -266,6 +266,27 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
             rows,
           }),
         },
+        {
+          stateLabel: 'sign-in',
+          build: (cols, rows) => buildMcpWorkspaceModal({
+            mode: 'sign-in',
+            servers: [],
+            query: '',
+            selectedIndex: 0,
+            programSignIn: {
+              name: '"docs 日本語"',
+              filled: {},
+              signIn: {
+                id: 'one', driverId: 'native', server: 'docs 日本語', method: 'mcp-server', state: 'waiting', startedAt: 0, endsAt: 1,
+                step: { kind: 'page', url: `https://login.example.com/authorize?state=${'s'.repeat(900)}`, bringsBack: 'address' },
+              },
+            },
+            codeDraft: 'http://127.0.0.1:1/callback',
+            statusNotice: 'That is not the page this sign-in ends on.',
+            cols,
+            rows,
+          }),
+        },
       ],
     },
     {

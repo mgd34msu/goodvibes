@@ -8,32 +8,38 @@ import {
   type McpPrompt,
 } from '@goodvibes/driver-core';
 import { redactLocalText } from '@goodvibes/redaction';
-import { ensurePrivateSafeTmpCwd } from '@goodvibes/sandbox';
+import { ensurePrivateSafeTmpCwd, isRestrictedHost, resolveSafeServiceDestination } from '@goodvibes/sandbox';
 import { isUnresolvedSecretRefValue, type EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
   containsOneUseSecretRef,
   containsSecretReference,
   createMcpAutonomousElicitationHandler,
+  discoverProtectedResourceMetadata,
   mcpElicitationGateToolName,
   McpHttpClient,
   mcpOAuthSecretKey,
+  McpSignInOverError,
   McpStdioPluginClient,
   McpToolsChangedError,
+  McpUnauthorizedError,
   resolveMcpPinEndpoint,
   type CoreToolDefinition,
   type ElicitationRequest,
   type ElicitationResponse,
   type McpOAuthTokenRecord,
+  type McpServerConfig,
 } from '@goodvibes/tools-core';
 import { validateWorkspacePath, withKeyedLock } from './auth-principals.ts';
 import { programAsking } from './turn-driver.ts';
 import type {
   ActiveMcpToolCallContext,
   DaemonContext,
+  McpClientEntry,
   McpConnectConfig,
   McpConnectResult,
   McpNotKept,
   McpServerConnectionState,
+  PendingMcpOAuthFlow,
 } from './daemon-context.ts';
 import { ensureMcpServersSchema, savedMcpFolder } from './daemon-migrations.ts';
 import { projectFolderOf } from './work-project.ts';
@@ -54,10 +60,15 @@ export async function runWithMcpServerLock<T>(
   if (held?.has(serverId)) {
     return fn();
   }
-  return withKeyedLock(locks, serverId, () => {
+  return withKeyedLock(locks, serverId, async () => {
     const nextHeld = new Set<string>(held ?? []);
     nextHeld.add(serverId);
-    return heldMcpServerLocksStorage.run(nextHeld, fn);
+    try {
+      return await heldMcpServerLocksStorage.run(nextHeld, fn);
+    } finally {
+      // What was started in here and still runs has to wait for the lock like everyone else.
+      nextHeld.delete(serverId);
+    }
   });
 }
 
@@ -217,6 +228,54 @@ export function storedMcpSignIn(secrets: EncryptedSecretsStore, keyNow: () => st
   };
 }
 
+/** A server that connects once the user has signed in to it. */
+class McpSignInNeededError extends Error {
+  constructor(id: string, cause: unknown) {
+    super(`The MCP server "${id}" needs a sign-in.`, { cause });
+  }
+}
+
+/** What signing in at this address may do: at a server in the user's own network also without HTTPS, and there only at that server. */
+export async function mcpSignInReach(serverUrl: string): Promise<{ readonly allowHttp?: true; readonly allowPrivateHost?: true }> {
+  const { url, addresses } = await resolveSafeServiceDestination(serverUrl, 'MCP server URL', { allowQuery: true, preserveTrailingSlash: true });
+  return isRestrictedHost(url.hostname) || addresses.some(isRestrictedHost) ? { allowHttp: true, allowPrivateHost: true } : {};
+}
+
+/** Whether the refusal by itself says that a sign-in is missing or over. */
+function saysItNeedsSignIn(err: unknown, { oauthToken }: McpServerConfig): boolean {
+  return err instanceof McpSignInOverError
+    || (err instanceof McpUnauthorizedError && (oauthToken !== undefined || err.challenge?.resourceMetadata !== undefined));
+}
+
+/** The same for a server that only refuses: it wants a sign-in when it has a place for one, and a key otherwise. */
+async function needsSignIn(err: unknown, config: McpServerConfig): Promise<boolean> {
+  if (saysItNeedsSignIn(err, config)) return true;
+  if (!(err instanceof McpUnauthorizedError) || !config.url) return false;
+  try {
+    const { allowHttp, allowPrivateHost } = await mcpSignInReach(config.url);
+    await discoverProtectedResourceMetadata(config.url, {
+      allowHttp,
+      ...(allowPrivateHost ? { approvedPrivateHosts: new Set([new URL(config.url).hostname.toLowerCase()]) } : {}),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function hasOwnKey({ headers }: McpServerConfig): boolean {
+  return Object.keys(headers ?? {}).some((name) => name.toLowerCase() === 'authorization');
+}
+
+/** Ends the sign-ins to a server that still wait for their page. */
+export function endPendingMcpSignIns(flows: Map<string, PendingMcpOAuthFlow>, serverId: string, why: string): void {
+  for (const [state, flow] of [...flows.entries()]) {
+    if (flow.serverId !== serverId) continue;
+    flows.delete(state);
+    flow.onEnd?.(why);
+  }
+}
+
 /**
  * Resolve any `op://`, `secret://`, or `goodvibes://secrets/` references (including `Bearer op://...`)
  * asynchronously before launching an MCP client, failing closed if any secret reference cannot be resolved.
@@ -247,8 +306,13 @@ export interface DaemonMcpManager {
   readonly reconnectMcpServer: (
     id: string,
   ) => Promise<{ readonly id: string; readonly toolNames: readonly string[]; readonly digest: string }>;
+  /** Deletes the sign-in of a server and connects it again without one. */
+  readonly signOutOfMcpServer: (id: string) => Promise<void>;
   readonly cancelMcpReconnect: (id: string) => void;
-  /** Settles once no server of these tools is still being connected, or the limit is reached; one that was removed isn't waited for. */
+  /**
+   * Settles once no server of these tools is still being connected, or the limit is reached; one that was
+   * removed or needs a sign-in isn't waited for.
+   */
   readonly whenToolsReady: (toolNames: readonly string[], limit?: AbortSignal) => Promise<void>;
   readonly disposeMcpReconnectTimers: () => void;
   readonly collectDriverMcpSpecs: (driverId?: DriverId, sessionId?: string) => DriverMcpServerSpec[];
@@ -354,7 +418,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   const whenToolsReady = (toolNames: readonly string[], limit?: AbortSignal): Promise<void> => new Promise((settle) => {
     const look = (): void => {
       const stillComing = !limit?.aborted && [...mcpServerStates.values()].some(
-        (server) => server.status === 'reconnecting' && toolNames.some((name) => name.startsWith(`mcp:${server.id}:`)),
+        (server) => server.status === 'reconnecting' && !server.needsSignIn && toolNames.some((name) => name.startsWith(`mcp:${server.id}:`)),
       );
       if (stillComing) {
         waitingForServers.add(look);
@@ -626,11 +690,13 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       for (const oldName of entry.toolNames) tools.unregister(oldName);
       const toolNames = offerTools(id, client, listed.tools);
       mcpClients.set(id, { ...entry, toolNames });
+      const before = mcpServerStates.get(id);
       mcpServerStates.set(id, {
         id,
         status: 'connected',
-        lastAttemptAt: mcpServerStates.get(id)?.lastAttemptAt ?? Date.now(),
+        lastAttemptAt: before?.lastAttemptAt ?? Date.now(),
         attemptCount: 0,
+        ...(before?.needsSignIn ? { needsSignIn: true } : {}),
         ...(listed.changed.length > 0 ? { changedTools: listed.changed } : {}),
       });
       if (toolNames.join('\n') !== entry.toolNames.join('\n')) await evictExternalDriverSessionsForMcpChange();
@@ -688,7 +754,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         throw new Error('Daemon shutting down');
       }
       const existingRow = loadSavedMcpServerRow(given.id);
-      const { id: _id, replace: _replace, keepsTheRest: _keepsTheRest, project: newProject, ...others } = given;
+      const { id: _id, replace: _replace, keepsTheRest: _keepsTheRest, savesBeforeSignIn: _saves, project: newProject, ...others } = given;
       if (given.replace && given.keepsTheRest && existingRow && newProject !== undefined && Object.values(others).every((v) => v === undefined)) {
         return giveToProject(existingRow, newProject);
       }
@@ -794,8 +860,14 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             onElicitation: serverElicitationHandler,
             onToolsChanged: () => readToolsAgain(cfg.id, client),
             onEnded: (why) => serverEnded(cfg.id, client, why),
+            onUnauthorized: (why) => {
+              if (saysItNeedsSignIn(why, client.config)) noteSignIn(cfg.id, client, 'missing');
+            },
             oauthToken: signInIsForAnother ? undefined : storedSignIn.load(),
-            onOAuthTokenRefreshed: storedSignIn.keepRenewed,
+            onOAuthTokenRefreshed: (renewed) => {
+              storedSignIn.keepRenewed(renewed);
+              noteSignIn(cfg.id, client, 'renewed');
+            },
             oauthOptions: {
               // Only to this computer; everywhere else a sign-in is renewed over HTTPS.
               allowHttp: true,
@@ -820,6 +892,114 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           });
       let stoppedLivePrevEarly = false;
       const notKept: McpNotKept[] = [];
+
+      /** A server whose address changes stops before its sign-in is deleted. */
+      const stopPrevious = async (previous: McpClientEntry): Promise<void> => {
+        if (mcpClients.get(cfg.id) === previous) mcpClients.delete(cfg.id);
+        for (const oldName of previous.toolNames) tools.unregister(oldName);
+        await previous.client.stop().catch(() => {});
+        stoppedLivePrevEarly = true;
+        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+          throw new Error('Daemon shutting down');
+        }
+      };
+
+      const save = (): void => {
+        const prevSavedHeaders = secrets.get(`mcp.${cfg.id}.headers`);
+        const prevSavedEnv = secrets.get(`mcp.${cfg.id}.env`);
+        const prevSavedOAuth = signInIsForAnother ? secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`) : undefined;
+        let headersTouched = false;
+        let envTouched = false;
+        let oauthTouched = false;
+        try {
+          if (effectiveHeaders && Object.keys(effectiveHeaders).length > 0) {
+            secrets.set(`mcp.${cfg.id}.headers`, JSON.stringify(effectiveHeaders), 'daemon-needed');
+            headersTouched = true;
+          } else if (cfg.headers !== undefined || !keepsHeaders) {
+            headersTouched = secrets.delete(`mcp.${cfg.id}.headers`);
+            if (cfg.headers === undefined && prevSavedHeaders !== undefined) notKept.push('headers');
+          }
+          if (effectiveEnv && Object.keys(effectiveEnv).length > 0) {
+            secrets.set(`mcp.${cfg.id}.env`, JSON.stringify(effectiveEnv), 'daemon-needed');
+            envTouched = true;
+          } else if (cfg.env !== undefined || !keepsEnv) {
+            envTouched = secrets.delete(`mcp.${cfg.id}.env`);
+            if (cfg.env === undefined && prevSavedEnv !== undefined) notKept.push('variables');
+          }
+          if (signInIsForAnother) {
+            oauthTouched = secrets.delete(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
+            if (oauthTouched) notKept.push('sign-in');
+          }
+          if (cfg.renames) {
+            const signIn = secrets.get(mcpOAuthSecretKey(cfg.renames));
+            if (signIn && oldSignInKey) secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, signIn, 'daemon-needed');
+            if (!effectiveHeaders && secrets.get(`mcp.${cfg.renames}.headers`)) notKept.push('headers');
+            if (!effectiveEnv && secrets.get(`mcp.${cfg.renames}.env`)) notKept.push('variables');
+            if (signIn && !oldSignInKey) notKept.push('sign-in');
+          }
+          sink.db.query(`
+            INSERT OR REPLACE INTO mcp_servers (${SAVED_COLUMNS}, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            cfg.id,
+            transport,
+            cfg.command ? JSON.stringify(cfg.command) : null,
+            cfg.url ?? null,
+            cfg.cwd ? safeCwd : '',
+            cfg.useBubblewrap === false ? 0 : 1,
+            cfg.boundary ?? null,
+            cfg.isolateNetwork ? 1 : 0,
+            client.getToolsDigest() ?? cfg.expectedToolsDigest ?? null,
+            hasExplicitToolsPin ? 1 : 0,
+            project,
+            Date.now(),
+          );
+        } catch (persistErr) {
+          if (headersTouched) {
+            try {
+              if (prevSavedHeaders !== undefined) secrets.set(`mcp.${cfg.id}.headers`, prevSavedHeaders, 'daemon-needed');
+              else secrets.delete(`mcp.${cfg.id}.headers`);
+            } catch { /* ignore rollback error */ }
+          }
+          if (envTouched) {
+            try {
+              if (prevSavedEnv !== undefined) secrets.set(`mcp.${cfg.id}.env`, prevSavedEnv, 'daemon-needed');
+              else secrets.delete(`mcp.${cfg.id}.env`);
+            } catch { /* ignore rollback error */ }
+          }
+          if (oauthTouched && prevSavedOAuth !== undefined) {
+            try {
+              secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, prevSavedOAuth, 'daemon-needed');
+            } catch { /* ignore rollback error */ }
+          }
+          if (oldSignInKey) {
+            try {
+              secrets.delete(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
+            } catch { /* ignore rollback error */ }
+          }
+          throw persistErr;
+        }
+      };
+
+      const dropSignInsForOldAddress = (): void => {
+        if (signInIsForAnother) endPendingMcpSignIns(daemon.pendingMcpOAuthFlows, cfg.id, 'The address of the server was changed. Start the sign-in again.');
+      };
+
+      /** Saves a server that the user has yet to sign in to; one that runs is not given up for that, unless it moved. */
+      const saveBeforeSignIn = async (missing: McpSignInNeededError): Promise<McpConnectResult> => {
+        const previous = mcpClients.get(cfg.id);
+        if (previous) await stopPrevious(previous);
+        save();
+        dropSignInsForOldAddress();
+        failedAt.delete(cfg.id);
+        startAgainLater(cfg.id, missing);
+        if (previous) {
+          daemon.execution?.mcpGateway.revokeByServer(cfg.id);
+          await evictExternalDriverSessionsForMcpChange();
+        }
+        return { id: cfg.id, toolNames: [], digest: undefined, needsSignIn: true, ...(notKept.length > 0 ? { notKept } : {}) };
+      };
+
       try {
         await client.start();
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
@@ -847,95 +1027,10 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         }
         // When the sign-in belongs to another address, unregister and stop `livePrevEntry` before its sign-in is
         // deleted, so a later failure to store the change can't leave a stopped client registered in `mcpClients`/`tools`.
-        if (livePrevEntry && signInIsForAnother) {
-          if (mcpClients.get(cfg.id) === livePrevEntry) {
-            mcpClients.delete(cfg.id);
-          }
-          for (const oldName of livePrevEntry.toolNames) tools.unregister(oldName);
-          await livePrevEntry.client.stop().catch(() => {});
-          stoppedLivePrevEarly = true;
-          if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-            throw new Error('Daemon shutting down');
-          }
-        }
-        if (cfg.persist !== false) {
-          // Persist encrypted secrets & SQLite metadata BEFORE mutating live tools / mcpClients or stopping prevEntry
-          // so persistence failures or shutdown races leave any prior live server and registered tools intact.
-          const prevSavedHeaders = secrets.get(`mcp.${cfg.id}.headers`);
-          const prevSavedEnv = secrets.get(`mcp.${cfg.id}.env`);
-          const prevSavedOAuth = signInIsForAnother ? secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`) : undefined;
-          let headersTouched = false;
-          let envTouched = false;
-          let oauthTouched = false;
-          try {
-            if (effectiveHeaders && Object.keys(effectiveHeaders).length > 0) {
-              secrets.set(`mcp.${cfg.id}.headers`, JSON.stringify(effectiveHeaders), 'daemon-needed');
-              headersTouched = true;
-            } else if (cfg.headers !== undefined || !keepsHeaders) {
-              headersTouched = secrets.delete(`mcp.${cfg.id}.headers`);
-              if (cfg.headers === undefined && prevSavedHeaders !== undefined) notKept.push('headers');
-            }
-            if (effectiveEnv && Object.keys(effectiveEnv).length > 0) {
-              secrets.set(`mcp.${cfg.id}.env`, JSON.stringify(effectiveEnv), 'daemon-needed');
-              envTouched = true;
-            } else if (cfg.env !== undefined || !keepsEnv) {
-              envTouched = secrets.delete(`mcp.${cfg.id}.env`);
-              if (cfg.env === undefined && prevSavedEnv !== undefined) notKept.push('variables');
-            }
-            if (signInIsForAnother) {
-              oauthTouched = secrets.delete(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
-              if (oauthTouched) notKept.push('sign-in');
-            }
-            if (cfg.renames) {
-              const signIn = secrets.get(mcpOAuthSecretKey(cfg.renames));
-              if (signIn && oldSignInKey) secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, signIn, 'daemon-needed');
-              if (!effectiveHeaders && secrets.get(`mcp.${cfg.renames}.headers`)) notKept.push('headers');
-              if (!effectiveEnv && secrets.get(`mcp.${cfg.renames}.env`)) notKept.push('variables');
-              if (signIn && !oldSignInKey) notKept.push('sign-in');
-            }
-            sink.db.query(`
-              INSERT OR REPLACE INTO mcp_servers (${SAVED_COLUMNS}, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `).run(
-              cfg.id,
-              transport,
-              cfg.command ? JSON.stringify(cfg.command) : null,
-              cfg.url ?? null,
-              cfg.cwd ? safeCwd : '',
-              cfg.useBubblewrap === false ? 0 : 1,
-              cfg.boundary ?? null,
-              cfg.isolateNetwork ? 1 : 0,
-              client.getToolsDigest() ?? cfg.expectedToolsDigest ?? null,
-              hasExplicitToolsPin ? 1 : 0,
-              project,
-              Date.now(),
-            );
-          } catch (persistErr) {
-            if (headersTouched) {
-              try {
-                if (prevSavedHeaders !== undefined) secrets.set(`mcp.${cfg.id}.headers`, prevSavedHeaders, 'daemon-needed');
-                else secrets.delete(`mcp.${cfg.id}.headers`);
-              } catch { /* ignore rollback error */ }
-            }
-            if (envTouched) {
-              try {
-                if (prevSavedEnv !== undefined) secrets.set(`mcp.${cfg.id}.env`, prevSavedEnv, 'daemon-needed');
-                else secrets.delete(`mcp.${cfg.id}.env`);
-              } catch { /* ignore rollback error */ }
-            }
-            if (oauthTouched && prevSavedOAuth !== undefined) {
-              try {
-                secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, prevSavedOAuth, 'daemon-needed');
-              } catch { /* ignore rollback error */ }
-            }
-            if (oldSignInKey) {
-              try {
-                secrets.delete(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
-              } catch { /* ignore rollback error */ }
-            }
-            throw persistErr;
-          }
-        }
+        if (livePrevEntry && signInIsForAnother) await stopPrevious(livePrevEntry);
+        // Persist encrypted secrets & SQLite metadata BEFORE mutating live tools / mcpClients or stopping prevEntry
+        // so persistence failures or shutdown races leave any prior live server and registered tools intact.
+        if (cfg.persist !== false) save();
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
           throw new Error('Daemon shutting down');
         }
@@ -947,11 +1042,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           headersHadSecretRef: headersHadSecretRef || inheritedUnattributedSecretRef,
           envHadSecretRef: envHadSecretRef || inheritedUnattributedSecretRef,
         });
-        if (signInIsForAnother) {
-          for (const [st, flow] of [...daemon.pendingMcpOAuthFlows.entries()]) {
-            if (flow.serverId === cfg.id) daemon.pendingMcpOAuthFlows.delete(st);
-          }
-        }
+        dropSignInsForOldAddress();
         const referencedSecretKeys = extractReferencedVaultSecretKeys(effectiveHeaders, effectiveEnv);
         if (prevEntry?.referencedSecretKeys && (headersInheritedFromPrev || envInheritedFromPrev)) {
           for (const k of prevEntry.referencedSecretKeys) referencedSecretKeys.add(k);
@@ -985,10 +1076,19 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         return { id: cfg.id, toolNames, digest: client.getToolsDigest(), ...(notKept.length > 0 ? { notKept } : {}) };
       } catch (err) {
         await client.stop().catch(() => {});
-        if (stoppedLivePrevEarly && !live.daemonStopped && !sink.isClosed()) {
-          await evictExternalDriverSessionsForMcpChange().catch(() => {});
+        try {
+          if (isStopping() || !(await needsSignIn(err, client.config))) throw err;
+          const missing = new McpSignInNeededError(cfg.id, err);
+          if (cfg.persist === false) throw missing;
+          // A key of the user's own that is wrong is told at once, and not saved.
+          if (isStopping() || !cfg.savesBeforeSignIn || hasOwnKey(client.config) || (isRunning(cfg.id) && !signInIsForAnother)) throw err;
+          return await saveBeforeSignIn(missing);
+        } catch (failure) {
+          if (stoppedLivePrevEarly && !live.daemonStopped && !sink.isClosed()) {
+            await evictExternalDriverSessionsForMcpChange().catch(() => {});
+          }
+          throw failure;
         }
-        throw err;
       }
     });
 
@@ -1047,6 +1147,13 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     return out;
   };
 
+  /** A running server refused a request for want of a sign-in, or took one again. */
+  const noteSignIn = (id: string, client: McpHttpClient | McpStdioPluginClient, sign: 'missing' | 'renewed'): void => {
+    const state = mcpServerStates.get(id);
+    if (!state || mcpClients.get(id)?.client !== client) return;
+    mcpServerStates.set(id, { ...state, needsSignIn: sign === 'missing' });
+  };
+
   /** A server ended or could not be started: start it again after a while, a program not again and again. */
   const startAgainLater = (id: string, err: unknown, ranBefore = false): void => {
     if (isStopping()) return;
@@ -1056,7 +1163,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     const worked = !isProgram && ranBefore && now - (mcpServerStates.get(id)?.lastAttemptAt ?? now) >= WORKED_MS;
     const recent = [...(worked ? [] : failedAt.get(id) ?? []).filter((at) => now - at < FAILURES_WITHIN_MS), now];
     failedAt.set(id, recent);
-    const why = redactLocalText(err instanceof Error ? err.message : String(err), getSecretValues())
+    const isSignInMissing = err instanceof McpSignInNeededError;
+    const why = isSignInMissing ? 'it needs a sign-in' : redactLocalText(err instanceof Error ? err.message : String(err), getSecretValues())
       .replace(/^MCP (?:plugin|server) "[^"]*" (?:disconnected|is not running): /, '');
     const changedTools = err instanceof McpToolsChangedError ? { changedTools: err.changedTools } : {};
     const keepsFailing = recent.length >= MAX_FAILURES;
@@ -1087,7 +1195,9 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       lastAttemptAt: now,
       nextRetryAt: now + delayMs,
       attemptCount: recent.length,
+      ...(isSignInMissing ? { needsSignIn: true } : {}),
     });
+    if (isSignInMissing) tellWaiting();
     scheduleReconnect(id, delayMs);
   };
 
@@ -1172,6 +1282,29 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       }
     });
 
+  const signOutOfMcpServer = (id: string): Promise<void> => runWithMcpServerLock(mcpServerLocks, id, async () => {
+    if (isStopping()) throw new Error('Daemon shutting down');
+    if (!loadSavedMcpServerRow(id)) throw new Error(`Persisted MCP server not found: ${id}`);
+    endPendingMcpSignIns(daemon.pendingMcpOAuthFlows, id, 'You signed out of the server.');
+    secrets.delete(mcpOAuthSecretKey(id));
+    const entry = mcpClients.get(id);
+    if (entry) {
+      mcpClients.delete(id);
+      for (const name of entry.toolNames) tools.unregister(name);
+      daemon.execution?.mcpGateway.revokeByServer(id);
+    }
+    clearReconnectTimerOnly(id);
+    failedAt.delete(id);
+    mcpServerStates.set(id, { id, status: 'reconnecting', lastAttemptAt: Date.now(), attemptCount: 0, needsSignIn: true });
+    tellWaiting();
+    if (entry) {
+      await evictExternalDriverSessionsForMcpChange();
+      await entry.client.stop().catch(() => {});
+    }
+    // It may work without a sign-in too.
+    scheduleReconnect(id, 0);
+  });
+
   const restoreSavedMcpServers = async (): Promise<void> => {
     const savedMcpRows = sink.db.query<SavedMcpServerRow, []>(`SELECT ${SAVED_COLUMNS} FROM mcp_servers`).all();
     for (const row of savedMcpRows) {
@@ -1193,6 +1326,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     evictExternalDriverSessionsForMcpChange,
     connectAndPersistMcpServer,
     reconnectMcpServer,
+    signOutOfMcpServer,
     cancelMcpReconnect,
     whenToolsReady,
     disposeMcpReconnectTimers,

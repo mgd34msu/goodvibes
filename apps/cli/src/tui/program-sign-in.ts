@@ -1,6 +1,6 @@
 /**
- * The accounts of the outside programs on the login screen, and signing in to them and to the MCP
- * servers that are in their own settings.
+ * The accounts of the outside programs on the login screen, and signing in to them and to MCP servers:
+ * those in the programs' own settings, and those of GoodVibes.
  */
 import {
   answerProgramSignIn,
@@ -9,7 +9,9 @@ import {
   followProgramSignIn,
   loadProgramAccount,
   loadProgramAccounts,
+  signInToMcpServer,
   signInToProgramServer,
+  signOutOfMcpServer,
   signOutOfProgram,
   startProgramSignIn,
   type ProgramRpcCall,
@@ -29,7 +31,15 @@ import {
 } from '@goodvibes/contracts';
 import { isReachedOverSsh } from '../program-login.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
-import { reconcileProviderSelection, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
+import {
+  isModalInFlight,
+  readMcpServers,
+  reconcileProviderSelection,
+  setModalInFlight,
+  showMcpServers,
+  type ModalKeyEvent,
+  type ModalNav,
+} from './modal-keys/loaders.ts';
 import { fieldToFill, filterProviderModalEntries, type ProviderModalEntry } from './modals.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -37,7 +47,8 @@ import { deleteLastCodePoint } from './width.ts';
 
 type LoginScreen = Extract<ActiveWorkspaceModal, { kind: 'providers' }>;
 type ServerScreen = Extract<ActiveWorkspaceModal, { kind: 'program-server' }>;
-type SignInScreen = LoginScreen | ServerScreen;
+type McpScreen = Extract<ActiveWorkspaceModal, { kind: 'mcp' }>;
+type SignInScreen = LoginScreen | ServerScreen | McpScreen;
 type Actions = Pick<TuiSessionActions, 'renderNow' | 'openInBrowser' | 'lendTerminal'>;
 
 /** Ctrl+\ gives a terminal back that a program does not leave by itself. */
@@ -132,8 +143,12 @@ class SignInVisit {
     this.say(
       ended?.state === 'signed-in' ? `✓ Signed in to ${name}`
         : ended?.state === 'cancelled' ? 'The sign-in was cancelled.'
-          : ended?.error ?? `The sign-in to ${name} did not succeed.`,
+          : this.failure(name, ended?.error),
     );
+  }
+
+  protected failure(name: string, error: string | undefined): string {
+    return error ?? `The sign-in to ${name} did not succeed.`;
   }
 
   /** Connects the user's own terminal to the program, until the program ends. */
@@ -272,6 +287,59 @@ class LoginVisit extends SignInVisit {
       await this.read(account);
     }).catch(this.sayError);
   }
+}
+
+/** The MCP servers that GoodVibes connects itself. */
+class McpVisit extends SignInVisit {
+  constructor(tui: TuiSessionState, actions: Actions, private readonly mcp: McpScreen) {
+    super(tui, actions, mcp);
+  }
+
+  protected override failure(name: string, error: string | undefined): string {
+    return `The sign-in to ${name} failed${error ? `: ${error}` : '.'}`;
+  }
+
+  /** Shows how the servers stand now. Why a sign-in failed stands at its server. */
+  private async read(id: string): Promise<void> {
+    this.tui.mcpLoadSeq += 1;
+    const servers = await readMcpServers(this.tui);
+    if (this.isOver()) return;
+    showMcpServers(this.mcp, servers);
+    if (servers.find((server) => server.id === id)?.signIn?.state === 'failed') this.mcp.statusNotice = undefined;
+    this.actions.renderNow();
+  }
+
+  private run(id: string, what: string, work: () => Promise<void>): void {
+    const opKey = `mcp:sign-in:${id}`;
+    if (isModalInFlight(this.mcp, opKey)) return;
+    setModalInFlight(this.mcp, opKey, true);
+    void work()
+      .catch((err: unknown) => this.say(`${what} failed: ${err instanceof Error ? err.message : String(err)}`))
+      .then(() => this.read(id))
+      .catch(() => {})
+      .finally(() => setModalInFlight(this.mcp, opKey, false));
+  }
+
+  signIn(id: string): void {
+    this.say(`Starting the sign-in to "${id}"…`);
+    this.run(id, 'The sign-in', async () => this.follow(`"${id}"`, await signInToMcpServer(this.call, id, this.isRemote), true));
+  }
+
+  signOut(id: string): void {
+    this.say(`Signing out of "${id}"…`);
+    this.run(id, 'Signing out', async () => {
+      await signOutOfMcpServer(this.call, id);
+      this.say(`Signed out of "${id}"`);
+    });
+  }
+}
+
+export function signInToMcp(tui: TuiSessionState, actions: Actions, screen: McpScreen, id: string): void {
+  new McpVisit(tui, actions, screen).signIn(id);
+}
+
+export function signOutOfMcp(tui: TuiSessionState, actions: Actions, screen: McpScreen, id: string): void {
+  new McpVisit(tui, actions, screen).signOut(id);
 }
 
 /** The accounts read earlier show at once with the other providers. */

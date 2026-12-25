@@ -865,6 +865,9 @@ export function handleTerminalEvent(
             wm.form.target += singleLinePaste;
             actions.renderNow();
           }
+        } else if (wm.mode === 'sign-in') {
+          wm.codeDraft += singleLinePaste;
+          actions.renderNow();
         } else if (!wm.confirmRemoveId) {
           wm.query += singleLinePaste;
           wm.selectedIndex = 0;

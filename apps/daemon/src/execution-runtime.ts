@@ -690,15 +690,10 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
 
     // 2. Direct `GOODVIBES_MCP_OAUTH_*` key
     if (key.startsWith('GOODVIBES_MCP_OAUTH_')) {
-      let matchedAny = false;
-      for (const id of daemon.mcpClients.keys()) {
-        if (mcpOAuthSecretKey(id) === key) {
-          affectedServers.add(id);
-          matchedAny = true;
-        }
-      }
-      if (!matchedAny) {
-        for (const id of daemon.mcpClients.keys()) affectedServers.add(id);
+      // A server that waits for its sign-in is saved, but does not run.
+      const savedIds = daemon.sink.db.query<{ id: string }, []>('SELECT id FROM mcp_servers').all().map(({ id }) => id);
+      for (const id of [...daemon.mcpClients.keys(), ...savedIds]) {
+        if (mcpOAuthSecretKey(id) === key) affectedServers.add(id);
       }
     }
 

@@ -78,6 +78,7 @@ import {
   forkOpenCodeSessionHttp,
   isOpenCodePortConflict,
   listOpenCodeModels,
+  readOpenCodeCallInput,
   OPENCODE_STOP_CHECK_MS,
   OPENCODE_STOP_LIMIT_MS,
   openCodeParts,
@@ -93,6 +94,7 @@ import {
   type OpenCodeServer,
   type OpenCodeSseStreamState,
 } from './session-controls.ts';
+import { giveSessionServers } from './session-servers.ts';
 import {
   createOpenCodeV2Session,
   listOpenCodeV2Models,
@@ -415,6 +417,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
     let remoteSessionId: string;
     let encodedRemoteSessionId: string;
     let reopened = false;
+    /** The MCP servers of GoodVibes that OpenCode has. */
+    let serversTaken: readonly string[];
+    let addingServers: Promise<readonly string[]> = Promise.resolve([]);
     /** A server given to us by URL is taken to be 1.x. */
     let generation: OpenCodeGeneration = 'v1';
     try {
@@ -492,6 +497,17 @@ export class OpenCodeAgentDriver implements AgentDriver {
           });
         }
         generation = ready;
+      }
+      // A server the user runs has one list of MCP servers for all its conversations, those outside GoodVibes too.
+      if (!given && !permPolicy.isNonOwner) {
+        addingServers = giveSessionServers({ baseClean, headers, fetchImpl: startFetch }, {
+          generation,
+          directory: sessionOpts.cwd,
+          servers: sanitizeMcpServers(sessionOpts.mcpServers),
+          signal: startSignal,
+        });
+        // A start that fails before it is waited for says why itself.
+        addingServers.catch(() => {});
       }
 
       // Reopen the earlier conversation if the server still has it. It keeps the permission rules it
@@ -575,6 +591,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         remoteSessionId = rawCreatedId ?? rawDataId ?? sessionOpts.sessionId;
       }
       encodedRemoteSessionId = encodeSafePathSegment(remoteSessionId, 'sessionId');
+      serversTaken = await addingServers;
     } catch (err) {
       if (proc) {
         await stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 3_000 });
@@ -1151,10 +1168,13 @@ export class OpenCodeAgentDriver implements AgentDriver {
           const permSummary = isPropPerm
             ? (rawPermTypeField ?? permToolName)
             : (firstNonEmptyString(permRec?.['summary']) ?? permToolName);
+          // For the tool of an MCP server OpenCode only names the tool and says `*`: the card shows what the call was given.
+          const isAboutWholeTool = allPatterns.length > 0 && allPatterns.every((pattern) => pattern === '*');
           // The card shows what OpenCode asks about, one pattern per line.
-          const shown = allPatterns.length > 0
-            ? allPatterns
-            : permCommand ? [permCommand] : permPaths;
+          const shown = isAboutWholeTool ? []
+            : allPatterns.length > 0
+              ? allPatterns
+              : permCommand ? [permCommand] : permPaths;
           // Preserve monotonic risk escalation: NEVER downgrade 'write'/'network'/'admin' to 'exec'
           // when a command field is also present, and always promote write-bearing payloads to 'write'.
           const carriesWritePayload = hasHarnessWritePayload(permSourceObj);
@@ -1209,7 +1229,14 @@ export class OpenCodeAgentDriver implements AgentDriver {
               // The level allows whatever OpenCode still asks about.
               decision = 'once';
             } else if (!hardDenyReadOnly && !permAbortSignal.aborted && !closed) {
-              const card = { ...approvalReq, ...(reason ? { reason } : {}) };
+              const input = isAboutWholeTool
+                ? await readOpenCodeCallInput({ baseClean, headers, fetchImpl }, evSession ?? remoteSessionId, propsRec?.['tool'], permAbortSignal)
+                : undefined;
+              const card = {
+                ...approvalReq,
+                ...(input ? { detail: JSON.stringify(input, null, 2), detailKind: 'input' as const } : {}),
+                ...(reason ? { reason } : {}),
+              };
               try {
                 if (callbacks.onApprovalDetailed) {
                   const res = await callbacks.onApprovalDetailed(card, permAbortSignal);
@@ -1323,14 +1350,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
       return { text: full, sawTerminal, truncated: outputTruncated };
     };
 
-    const sanitizedMcpServerIds = permPolicy.isNonOwner
-      ? []
-      : sanitizeMcpServers(sessionOpts.mcpServers).map((s) => s.id);
     const appendSystem = buildConciseHarnessAppendPrompt({
       cwd: sessionOpts.cwd,
-      ...(sanitizedMcpServerIds.length > 0
-        ? { mcpServerIds: sanitizedMcpServerIds }
-        : {}),
+      ...(serversTaken.length > 0 ? { mcpServerIds: serversTaken } : {}),
       // At Off, OpenCode's plan agent says what may be done.
       extraNote: permPolicy.isNonOwner
         ?'Read-only session: inspect files only; do not modify files or run mutating commands.'

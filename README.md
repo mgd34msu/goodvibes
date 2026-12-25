@@ -134,7 +134,7 @@ Slide live between autonomy stops with `Shift+Tab`, `/autonomy`, `/settings`, or
 | `max` | `just-vibes` | Runs everything without asking, except what is on the `never-run` list, such as wiping the system, and what your own rules refuse. |
 | `yolo` | `yolo` | Like `max`, and it also skips your saved deny rules. |
 
-At every stop the `never-run` list, OS sandboxing, SSRF guards, and payment-card containment stay in force, purchases keep their own approval step, and a deletion has to name the actual path: no wildcards or variables.
+At every stop the `never-run` list, OS sandboxing (unless you switch it off in the settings), SSRF guards, and payment-card containment stay in force, purchases keep their own approval step, and a deletion has to name the actual path: no wildcards or variables.
 
 ### Runs Everywhere You Work
 

@@ -36,6 +36,7 @@ import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { listChangedFiles } from './tui/git-changes.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
+import { readSignInProvider } from './tui/setting-switches.ts';
 import { getAllTuiThemes, TUI_THEME_IDS, type TuiThemePalette } from './tui/themes.ts';
 import { copyToClipboard } from './tui-helpers.ts';
 import {
@@ -1970,7 +1971,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       secretArgIndices: [1],
       complete: (a) => (a.length <= 1 ? ['openai-codex', 'github-copilot', 'claude-code', 'antigravity', 'openai', 'anthropic', 'google', 'openrouter'] : []),
       async run(args, ctx) {
-        const rawTarget = args[0]?.trim();
+        const rawTarget = args[0]?.trim() || await readSignInProvider(ctx.client);
         if (!rawTarget && ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('providers', { initialTab: 'subscriptions' });
           return;

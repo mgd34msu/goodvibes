@@ -935,7 +935,11 @@ export async function handleDaemonManagementCommand(input: {
 
   if (parsed.command === 'pair' || parsed.command === 'remote') {
     await client.call('modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true }).catch(() => {});
-    const baseUrl = pairOriginOverride ?? wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '');
+    const tunnel = pairOriginOverride
+      ? null
+      : await client.call<{ value?: unknown }>('settings.get', { key: 'remote.cloudflareHostname' }).catch(() => null);
+    const baseUrl = pairOriginOverride
+      ?? (typeof tunnel?.value === 'string' && tunnel.value ? `https://${tunnel.value}` : wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, ''));
     const qr = await client.call<{ code: string; url: string; ascii: string; expiresAt: number }>('remote.pairingQr', {
       baseUrl,
       ttlMs: 300_000,

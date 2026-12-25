@@ -484,6 +484,8 @@ export interface DaemonContext {
   readonly getBootTiming: () => DaemonBootTiming;
   readonly rpcBudgetMonitor: DaemonRpcBudgetMonitor;
   readonly hasOsContainment: () => boolean;
+  /** Whether the user has switched the sandbox off for the commands of GoodVibes' own agent. */
+  readonly isSandboxOff: () => boolean;
   readonly secretValuesProvider: () => readonly string[];
   readonly assertDriverAllowedByManagedPolicy: (driverId: DriverId) => void;
   readonly assertModuleAllowedByManagedPolicy: (moduleId: string) => void;

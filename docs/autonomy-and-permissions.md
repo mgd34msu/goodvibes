@@ -17,7 +17,7 @@ Cycle autonomy live in the TUI with `Shift+Tab`, adjust it in `/autonomy` or `/s
 | `max` | `just-vibes` | Runs everything without a card and without a decision model. Only the `never-run` list and your own deny rules refuse something |
 | `yolo` | `yolo` | Like `max`, and it also skips your saved deny rules and those of policy packs (requires explicit opt-in confirmation in UI). A tool turned off for the session, as `--disallowed-tools` does, stays off |
 
-At every stop, `yolo` included, the built-in and your own `never-run` rules, OS sandboxing, SSRF guards, and payment-card containment stay in force, and purchases keep their own approval step.
+At every stop, `yolo` included, the built-in and your own `never-run` rules, OS sandboxing (unless you switch off **OS Contained Sandbox** in the settings), SSRF guards, and payment-card containment stay in force, and purchases keep their own approval step.
 
 ### How `high` decides
 

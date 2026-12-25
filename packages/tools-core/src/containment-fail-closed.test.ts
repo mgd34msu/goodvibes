@@ -88,7 +88,17 @@ describe('Section 10 fail-closed OS containment & isolateNetwork propagation in 
       requireBoundary: false,
       isolateNetwork: false,
       hasOsContainment: true,
+      useSandbox: true,
     });
+
+    // Switched off by the user, the sandbox still holds whatever has to run in it.
+    const off = { isSandboxOff: true, hasOsContainment: () => true };
+    expect(resolveToolContainment(off).useSandbox).toBe(false);
+    expect(resolveToolContainment(off, { requireSandbox: true }).useSandbox).toBe(true);
+    expect(resolveToolContainment({ ...off, requireOsContainment: true }).useSandbox).toBe(true);
+    expect(resolveToolContainment({ ...off, isolateNetwork: true }).useSandbox).toBe(true);
+    expect(resolveToolContainment({ ...off, isReadOnlySession: true }).useSandbox).toBe(true);
+    expect(resolveToolContainment({ ...off, readOnlyWorkspaceRoots: ['/ro'] }).useSandbox).toBe(true);
 
     // Policy-mandated `ctx.isolateNetwork: true` CANNOT be weakened by model passing `input.isolateNetwork: false`
     const policyIsolated = resolveToolContainment(

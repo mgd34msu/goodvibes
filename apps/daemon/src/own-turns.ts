@@ -34,6 +34,8 @@ export function asHistory(message: MessageRecord, reader: DriverId): MessageReco
 export class OwnTurns implements OwnTurnOwner {
   /** Those that have not started, by the id their message gets. */
   private readonly asked = new Map<string, AskedTurn>();
+  /** Those that run, by turn. */
+  private readonly running = new Map<string, DriverOwnTurn>();
   private readonly checkpoints = new Map<string, Promise<unknown>>();
 
   constructor(
@@ -45,10 +47,24 @@ export class OwnTurns implements OwnTurnOwner {
   ) {
     engine.setOwnTurnOwner(this);
     sink.subscribe(({ event }) => {
-      if (event.type === 'turn.completed' || event.type === 'turn.cancelled' || event.type === 'turn.failed') {
-        this.checkpoints.delete(event.turnId);
-      } else if (event.type === 'session.deleted') {
-        for (const [messageId, { sessionId }] of this.asked) if (sessionId === event.sessionId) this.dropped(messageId);
+      switch (event.type) {
+        case 'turn.started': {
+          const asked = this.asked.get(event.userMessageId);
+          if (!asked) return;
+          this.asked.delete(event.userMessageId);
+          this.running.set(event.turnId, asked.turn);
+          return;
+        }
+        case 'turn.completed':
+        case 'turn.cancelled':
+        case 'turn.failed':
+          this.checkpoints.delete(event.turnId);
+          // One that was stopped or failed early has not been shown what was kept for it.
+          this.running.get(event.turnId)?.onDropped();
+          this.running.delete(event.turnId);
+          return;
+        case 'session.deleted':
+          for (const [messageId, { sessionId }] of this.asked) if (sessionId === event.sessionId) this.dropped(messageId);
       }
     });
   }
@@ -87,12 +103,8 @@ export class OwnTurns implements OwnTurnOwner {
       return !reason.isHeld && this.sink.getSession(sessionId)?.driverId === driverId ? waiting : undefined;
     }
     const content = this.isAllowed(driverId) ? asked.turn.now() : undefined;
-    if (!content) {
-      this.dropped(messageId);
-      return undefined;
-    }
-    this.asked.delete(messageId);
-    return asRequest(messageId, driverId, content);
+    if (!content) this.dropped(messageId);
+    return content && asRequest(messageId, driverId, content);
   }
 
   dropped(messageId: string): void {
@@ -112,13 +124,9 @@ export class OwnTurns implements OwnTurnOwner {
     }
     try {
       const started = this.engine.startOwnTurn(sessionId, asRequest(messageId, driverId, content));
-      if (!started) {
-        this.dropped(messageId);
-      } else if (started.turnId) {
-        this.asked.delete(messageId);
-        // Its place among the running turns may have to be waited for, but the program changes files already.
-        if (content.reason.isHeld) void this.checkpoint(sessionId, started.turnId);
-      }
+      if (!started) this.dropped(messageId);
+      // Its place among the running turns may have to be waited for, but the program changes files already.
+      else if (started.turnId && content.reason.isHeld) void this.checkpoint(sessionId, started.turnId);
     } catch {
       if (isFirstTry) {
         unrefTimer(setTimeout(() => this.start(messageId, false), AGAIN_MS));

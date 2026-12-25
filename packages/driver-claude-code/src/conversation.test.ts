@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import type { DriverSessionOptions, DriverTurnCallbacks } from '@goodvibes/driver-core';
+import type { DriverOwnTurn, DriverSessionOptions, DriverTurnCallbacks } from '@goodvibes/driver-core';
 import { claudeStandIn, type ClaudeStandIn, type StandInMessage } from './claude-stand-in.ts';
 import { ClaudeCodeAgentDriver } from './index.ts';
 
@@ -313,6 +313,45 @@ describe('a conversation with Claude Code', () => {
     const kinds = starts[0]?.claude.received.map((message) => message.request?.subtype ?? message.type) ?? [];
     expect(kinds.indexOf('mcp_set_servers')).toBeGreaterThan(-1);
     expect(kinds.indexOf('mcp_set_servers')).toBeLessThan(kinds.indexOf('user'));
+    await session.stop();
+  });
+
+  test('a reply Claude begins by itself is kept for a turn of its own, and a message sent meanwhile gets only its answer', async () => {
+    const say = (said: string, more: Record<string, unknown> = {}) => ({
+      type: 'assistant', session_id: 'sid', message: { content: [{ type: 'text', text: said }] }, ...more,
+    });
+    const own = { origin: { kind: 'task-notification' } };
+    const { promise: isAsked, resolve: ask } = Promise.withResolvers<DriverOwnTurn>();
+    const { session, starts } = await conversation({ onOwnTurn: ask }, (message, claude) => {
+      if (message.type !== 'user') return;
+      const answers = { user_message_uuid: message['uuid'] };
+      if (prompts(claude).length === 1) {
+        claude.send({ type: 'system', subtype: 'task_started', task_id: 't1', tool_use_id: 'c1', task_type: 'local_bash', description: 'bun run build' });
+        claude.send(say('started', answers));
+        claude.send(result('started', { ...answers, total_cost_usd: 1, num_turns: 1 }));
+        claude.send({ type: 'system', subtype: 'task_notification', task_id: 't1', status: 'failed', summary: 'failed with exit code 2' });
+        claude.send({ type: 'system', subtype: 'init', session_id: 'sid' });
+        claude.send(say('The build failed.'));
+        return;
+      }
+      claude.send(say('I fix it.'));
+      claude.send(result('I fix it.', { ...own, total_cost_usd: 3, num_turns: 1, usage: { input_tokens: 5, output_tokens: 6 } }));
+      claude.send(result('', { ...own, total_cost_usd: 3, num_turns: 0 }));
+      claude.send(say('Hello.', answers));
+      claude.send(result('Hello.', { ...answers, total_cost_usd: 3.5, num_turns: 1 }));
+    });
+    await session.sendTurn('one', { ...quiet, userMessageId: 'm1' }, never);
+    const waiting = await isAsked;
+    expect(waiting.now()?.reason).toEqual({ isHeld: true, causes: [{ kind: 'command', result: 'failed', name: 'bun run build', exitCode: 2 }] });
+    expect(await session.sendTurn('two', { ...quiet, userMessageId: 'm2' }, never)).toMatchObject({ content: 'Hello.', usage: { costUsd: 0.5 } });
+
+    const said: string[] = [];
+    const shown = await session.showOwnTurn?.({ ...quiet, userMessageId: 'own', onDelta: (delta) => { said.push(delta); } }, never);
+    expect(said.join('')).toContain('I fix it.');
+    expect(shown).toMatchObject({ cancelled: false, usage: { inputTokens: 5, outputTokens: 6, costUsd: 2 } });
+    expect(prompts(starts[0]?.claude)).toHaveLength(2);
+    expect(waiting.now()).toBeUndefined();
+    expect(session.resumeState?.()?.turns?.map((turn) => turn.messageId)).toEqual(['m1', 'm2', 'own']);
     await session.stop();
   });
 

@@ -4,7 +4,7 @@ import type { OwnTurnReason } from '@goodvibes/contracts';
 export interface DriverOwnTurn {
   /** What the turn is for by now; `undefined` once there is no need of it any more. */
   now(): DriverOwnTurnContent | undefined;
-  /** The turn never comes. What was kept for it is no longer needed. */
+  /** The turn never comes, or is over. What was kept for it and not shown is no longer needed. */
   onDropped(): void;
 }
 

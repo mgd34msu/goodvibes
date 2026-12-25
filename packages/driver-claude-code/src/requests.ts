@@ -32,8 +32,8 @@ export interface ClaudeRequestContext {
   readonly isFullAccess: () => boolean;
   /** The questions of MCP servers the user has said yes to for the whole conversation. */
   readonly sessionAnswers: Set<string>;
-  /** Waits until everything Claude wrote before the request is shown. */
-  readonly open: (withdrawn: AbortSignal) => Promise<ClaudeAsker>;
+  /** Waits until everything Claude wrote before the request is shown. `isHelpers`: not Claude itself asks. */
+  readonly open: (withdrawn: AbortSignal, isHelpers: boolean) => Promise<ClaudeAsker>;
   /** Puts a finished plan into the conversation; false when that is not possible. */
   readonly showPlan: (id: string, plan: string, asker: ClaudeAsker) => boolean;
 }
@@ -199,7 +199,7 @@ export function claudeRequestHandlers(context: ClaudeRequestContext): ClaudeRequ
     const isPlan = toolName === 'ExitPlanMode';
     const isQuestion = toolName === 'AskUserQuestion';
     if (isNonOwnerSession && (isPlan || isQuestion)) return refuse(REFUSED.unasked);
-    const asker = await context.open(withdrawn);
+    const asker = await context.open(withdrawn, options.agentID !== undefined);
 
     if (isPlan) {
       const { plan } = toolInput;
@@ -253,7 +253,7 @@ export function claudeRequestHandlers(context: ClaudeRequestContext): ClaudeRequ
     if (isNonOwnerSession || !canShowMcpPrompt(prompt)) return { action: 'cancel' };
     const offersSession = offersSessionAnswer(prompt);
     if (offersSession && sessionAnswers.has(answerKey(prompt))) return elicitationResult(mcpPromptAnswer(prompt, 'session'));
-    const asker = await context.open(withdrawn);
+    const asker = await context.open(withdrawn, false);
     const name = request.displayName?.trim() || request.serverName;
     const outcome = await ask(asker, { ...mcpPromptRequest(prompt, requestId, `Claude Code · ${name}`), outlivesTurn });
     if (!outcome) return { action: 'cancel' };
@@ -265,7 +265,7 @@ export function claudeRequestHandlers(context: ClaudeRequestContext): ClaudeRequ
 
   const onUserDialog: OnUserDialog = async ({ dialogKind, payload }, { signal: withdrawn, requestId }) => {
     if (isNonOwnerSession || dialogKind !== 'resume_return') return { behavior: 'cancelled' };
-    const asker = await context.open(withdrawn);
+    const asker = await context.open(withdrawn, false);
     if (!asker.callbacks) return { behavior: 'cancelled' };
     const request = questionRequest({ callId: requestId, toolName: dialogKind, questions: [resumeQuestion(payload)] });
     const given = await askQuestions(asker.callbacks, { ...request, outlivesTurn }, asker.signal);

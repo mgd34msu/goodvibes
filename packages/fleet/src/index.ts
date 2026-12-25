@@ -40,8 +40,10 @@ import {
 import {
   sanitizeObservedCommandSummary,
 } from './observed-processes.ts';
+import { TerminatedSessions } from './stopped-sessions.ts';
 
 export { detectObservedExternalProcesses } from './observed-processes.ts';
+export { PausedSessions } from './stopped-sessions.ts';
 
 export {
   assertPrincipalCanControlNode,
@@ -79,6 +81,8 @@ export interface FleetControlHandlers {
   readonly onSteerNode?: ((node: FleetProcessNode, message: string) => Promise<boolean | void> | boolean | void) | undefined;
   /** Optional remote cluster control hook invoked transparently when a node has `hostNodeId` set. */
   readonly onRemoteControl?: FleetRemoteControlHandler | undefined;
+  /** The sessions that were paused when the service last ended. */
+  readonly pausedSessions?: ReadonlySet<string> | undefined;
   readonly maxArchivedNodes?: number | undefined;
 }
 
@@ -257,7 +261,7 @@ export function computeFleetAggregateUsage(nodes: readonly FleetProcessNode[]): 
 export class FleetCoordinator {
   private readonly handlers: FleetControlHandlers;
   private readonly metaById = new Map<string, NodeMeta>();
-  private readonly terminatedSessionStates = new Map<string, 'killed' | 'interrupted'>();
+  private readonly terminatedSessionStates: TerminatedSessions;
   private readonly pausingNodeIds = new Set<string>();
   private readonly resumingNodeIds = new Set<string>();
   private readonly terminatingNodeIds = new Set<string>();
@@ -275,6 +279,21 @@ export class FleetCoordinator {
       this.handlers = onStopOrHandlers ?? {};
     }
     this.maxArchivedNodes = Math.max(1, this.handlers.maxArchivedNodes ?? 100);
+    this.terminatedSessionStates = new TerminatedSessions(sink);
+    for (const node of sink.listFleetNodes()) this.restoreStoppedState(node);
+  }
+
+  /** After a restart: what the user had stopped is still stopped, and what was paused can be resumed. */
+  private restoreStoppedState(node: FleetNodeRecord): void {
+    const sessionId = this.resolveSessionNodeSessionId(node);
+    if (sessionId === undefined) return;
+    // The node of a session ends only by being killed or interrupted.
+    if (node.id.startsWith('session:') && node.status === 'done' && !this.terminatedSessionStates.has(sessionId)) {
+      this.terminatedSessionStates.set(sessionId, 'interrupted');
+    }
+    const terminated = this.terminatedSessionStates.get(sessionId);
+    if (terminated) this.ensureMeta(node).state = terminated;
+    else if (this.handlers.pausedSessions?.has(sessionId) && node.status !== 'done') this.ensureMeta(node).state = 'paused';
   }
 
   private controlFailureMessage(err: unknown): string {

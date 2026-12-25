@@ -1094,8 +1094,9 @@ describe('fleet', () => {
       const restartedFleet = new FleetCoordinator(sink);
       expect(restartedFleet.listNodes().find((n) => n.id === 'session:I1')?.status).toBe('done');
       expect(restartedFleet.listNodes().find((n) => n.id === 'sub_K1')?.status).toBe('done');
-      expect(restartedFleet.getProcessNode('session:I1')?.state).toBe('done');
-      expect(restartedFleet.getProcessNode('sub_K1')?.state).toBe('done');
+      expect(restartedFleet.getProcessNode('session:I1')?.state).toBe('interrupted');
+      expect(restartedFleet.getProcessNode('sub_K1')?.state).toBe('killed');
+      expect(restartedFleet.isSessionTerminated('K1')).toBe(true);
     } finally {
       sink.close();
     }

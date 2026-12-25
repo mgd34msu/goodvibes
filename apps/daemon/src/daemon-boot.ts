@@ -1106,6 +1106,7 @@ export function createDaemonFleetCoordinator(deps: {
 
   const fleet = new FleetCoordinator(sink, {
     ...(onRemoteControl ? { onRemoteControl } : {}),
+    pausedSessions: pausedFleetSessions,
     onStopNode: (node) => {
       if (node.sessionId) {
         pausedFleetSessions.delete(node.sessionId);

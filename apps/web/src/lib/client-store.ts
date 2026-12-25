@@ -2,6 +2,7 @@ import { createContext, useContext, useRef, useSyncExternalStore } from 'react';
 import {
   backgroundWorkLine,
   createInitialClientState,
+  elsewhereLine,
   isStopping,
   suggestedNextMessage,
   type ClientRuntimeState,
@@ -310,6 +311,10 @@ export function useIsStopping(store: ClientStore, sessionId: string | undefined)
 
 export function useBackgroundWorkLine(store: ClientStore, sessionId: string | undefined): string | undefined {
   return useClientStore(store, (s) => (sessionId ? backgroundWorkLine(s, sessionId) : undefined));
+}
+
+export function useElsewhereLine(store: ClientStore, sessionId: string | undefined): string | undefined {
+  return useClientStore(store, (s) => (sessionId ? elsewhereLine(s, sessionId) : undefined));
 }
 
 export function useThinkingByMessage(store: ClientStore): Readonly<Record<string, string>> {

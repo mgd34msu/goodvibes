@@ -66,7 +66,7 @@ import {
   readSessionCeiling,
   reclampSessionCeilingForLiveGlobal,
   requestPrincipalStorage,
-  stepSessionStorage,
+  stepCallStorage,
   writeSessionCeiling,
 } from './auth-principals.ts';
 import { GO_ON_AFTER_RESTART, leftOff } from './after-restart.ts';
@@ -1004,6 +1004,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           };
         }
         const timeoutMs = Math.max(1_000, Math.min(600_000, req.timeoutMs ?? 120_000));
+        // The reply of an agent on another machine is no turn of this one.
+        const isElsewhere = daemon.clusterBridges?.worksElsewhere(child.id) === true;
         return new Promise((resolveWait) => {
           let settled = false;
           const finish = (res: { sessionId: string; status: string; content: string }): void => {
@@ -1051,6 +1053,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 status: last.status === 'completed' ? 'completed' : 'cancelled',
                 content: last.content,
               });
+            } else if (
+              isElsewhere
+              && env.event.type === 'session.updated'
+              && env.event.session.id === child.id
+              && env.event.session.status === 'idle'
+            ) {
+              finish({ sessionId: child.id, ...readLastAssistant() });
             }
           });
           req.signal?.addEventListener('abort', onAbort, { once: true });
@@ -2721,7 +2730,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     timeoutMs?: number,
     timerClock?: PausableTimerClock,
   ): Promise<string> => {
-    const effectiveCallerSignal = signal ?? context?.signal;
+    const effectiveCallerSignal = signal ?? context?.signal ?? stepCallStorage.getStore()?.signal;
     if (effectiveCallerSignal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped || sink.isClosed()) {
       throw new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'Daemon shutting down' : 'Workflow step cancelled');
     }
@@ -2748,7 +2757,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
     const sess = interrupted ?? engine.createSession({ projectId: project.id, title: `Workflow: ${step.name}` });
     context?.onSession?.(sess.id);
-    stepSessionStorage.getStore()?.(sess.id);
+    stepCallStorage.getStore()?.onSession?.(sess.id);
     // Prevent workflow-generated turns from re-triggering `mod-triggers` in a loop
     markTriggerOrigin(sess.id);
     const stepLineage = {
@@ -2861,8 +2870,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   };
 
   const runWorkflowToolInDaemon: WorkflowToolRunner = async (step, context) => {
-    const combinedSignal = context.signal
-      ? AbortSignal.any([context.signal, daemonShutdownAbort.signal])
+    const callerSignal = context.signal ?? stepCallStorage.getStore()?.signal;
+    const combinedSignal = callerSignal
+      ? AbortSignal.any([callerSignal, daemonShutdownAbort.signal])
       : daemonShutdownAbort.signal;
     if (combinedSignal.aborted || live.daemonStopped || sink.isClosed()) {
       throw new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'Daemon shutting down' : 'Workflow tool step cancelled');
@@ -2887,7 +2897,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     });
     const sess = engine.createSession({ projectId: project.id, title: `Workflow tool: ${step.name}` });
     context.onSession?.(sess.id);
-    stepSessionStorage.getStore()?.(sess.id);
+    stepCallStorage.getStore()?.onSession?.(sess.id);
     markTriggerOrigin(sess.id);
     const toolLineage = {
       ...(context.callerSessionId ? { callerSessionId: context.callerSessionId } : {}),

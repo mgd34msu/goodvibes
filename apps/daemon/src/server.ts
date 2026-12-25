@@ -589,7 +589,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const programActivities = new ProgramActivities(engine, sink, activeDriverSessions, idleDriverSessions, (event) => {
       cleanupRefs.auth?.broadcastCustomEvent({ ...event });
     });
-    const cutOffWork = new CutOffWork(engine, sink, idleDriverSessions.conversations);
+    const cutOffWork = new CutOffWork(
+      engine,
+      sink,
+      idleDriverSessions.conversations,
+      (sessionId) => daemonCtxRef?.clusterBridges?.isJobOfAnother(sessionId) === true,
+    );
     const nextMessages = new NextMessages(sink);
     const provenance = createSessionProvenanceTracker({ sink, live });
     const codeIndexStores = new Map<string, CodeIndexStore>();

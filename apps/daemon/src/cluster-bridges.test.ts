@@ -161,6 +161,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         isTriggerOrigin: () => false,
         markTriggerOrigin: () => {},
         delegationDepth: new Map<string, number>(),
+        programActivities: { showElsewhere: () => {} },
         live: {
           daemonStopped: false,
           ownerProfileStore: null,
@@ -218,6 +219,8 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         expect(delegateResult.ok).toBe(true);
         expect(delegateResult.fencingEpoch).toBe(1);
         expect((delegateResult.result as { output?: string })?.output).toContain('worker-executed:analyze-cluster-task');
+        // The same job once more, as after a break of the link, is not done a second time.
+        sendMeshExecutionFrame(ownerCluster.group, delegateClaim, 'worker-node-1');
 
         // 2. Dispatch encrypted `job.claim` for `workflows.executeStep` from owner -> worker
         const wfClaim: JobClaimFrame = {
@@ -245,6 +248,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         expect(wfResult.ok).toBe(true);
         expect(wfResult.fencingEpoch).toBe(2);
         expect(String(wfResult.result)).toContain('worker-executed:');
+        expect(daemon.sink.listSessions().filter((s) => s.title === 'Remote Analysis')).toHaveLength(1);
       } finally {
         unsubOwner();
         bridges.dispose();
@@ -258,7 +262,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
     }
   });
 
-  test('fails fast outside a mesh group, refreshes liveness on heartbeats/mesh traffic, and cleans up delegated sessions on peer disconnect or heartbeat timeout', async () => {
+  test('fails fast outside a mesh group, refreshes liveness on heartbeats/mesh traffic, and cleans up delegated sessions whose worker is not heard of in time', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-cluster-lifecycle-'));
     const projDir = join(dir, 'repo');
     mkdirSync(projDir, { recursive: true });
@@ -332,6 +336,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       isTriggerOrigin: () => false,
       markTriggerOrigin: () => {},
       delegationDepth: new Map<string, number>(),
+      programActivities: { showElsewhere: () => {} },
       live: {
         daemonStopped: false,
         ownerProfileStore: null,
@@ -422,7 +427,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       expect(refreshed?.online).toBe(true);
       expect(refreshed?.lastHeartbeatAt).toBe(clock.now());
 
-      // 4. Spawn remote delegated child session -> mesh peer disconnect cleans up session & frees subagent slot!
+      // 4. A lost connection alone ends nothing; a worker that is not heard of in time frees the session & subagent slot
       const spawned1 = await bridges.trySpawnRemoteDelegatedSession({
         projectId: proj.id,
         title: 'Remote Task 1',
@@ -435,7 +440,12 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       expect(markedChildren).toContain(child1Id);
 
       triggerPeerDisconnect('worker-node-life');
+      expect(bridges.reconcileStaleWorkers()).toEqual([]);
+      expect(daemon.sink.getSession(child1Id)?.status).toBe('running');
+      expect(releasedChildren).not.toContain(child1Id);
 
+      clock.advance(31_000);
+      expect(bridges.reconcileStaleWorkers()).toEqual(['worker-node-life']);
       expect(daemon.sink.getSession(child1Id)?.status).toBe('idle');
       expect(daemon.sink.getSession(child1Id)?.activeTurnId).toBeNull();
       expect(releasedChildren).toContain(child1Id);
@@ -540,6 +550,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       isTriggerOrigin: () => false,
       markTriggerOrigin: () => {},
       delegationDepth: new Map<string, number>(),
+      programActivities: { showElsewhere: () => {} },
       live: {
         daemonStopped: false,
         ownerProfileStore: null,

@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { backgroundWorkLine, isStopping, suggestedNextMessage, type GoodVibesClient, type RouteKind } from '@goodvibes/client-runtime';
+import { backgroundWorkLine, elsewhereLine, isStopping, suggestedNextMessage, type GoodVibesClient, type RouteKind } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
   partsOf,
@@ -33,7 +33,7 @@ import type {
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
 import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
 import { attachedFilesNotice, readSentPrompt } from '../tui-helpers.ts';
-import { sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
+import { sanitizeDisplayText, sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
 import { probeTermCaps, type Line } from './cell-grid.ts';
 import { ComposerBuffer, createPasteBurstGuard, type ComposerDraft } from './composer.ts';
 import {
@@ -919,6 +919,12 @@ export function shownBackgroundWork(s: TuiSessionState): string | undefined {
   return isTurnRunning(s) ? undefined : backgroundWorkLine(s.client.getState(), s.activeSessionId);
 }
 
+/** What a Stop or Pause of the session's agent has come to on another machine, as one line. */
+export function shownElsewhere(s: TuiSessionState): string | undefined {
+  const line = elsewhereLine(s.client.getState(), s.activeSessionId);
+  return line && sanitizeDisplayText(line);
+}
+
 /** Stops the running reply or, between two replies, what the program goes on with. */
 export function stopActiveSession(s: TuiSessionState, setTransientStatus: (msg: string) => void): void {
   void s.client.call('turn.cancel', { sessionId: s.activeSessionId }).catch(() => {});
@@ -1324,6 +1330,8 @@ export function describeRunning(s: TuiSessionState): string {
   if (isStopping(s.client.getState(), s.activeSessionId)) {
     return `Stopping… Press ${stopKey(s) === 'esc' ? 'Esc' : 'Ctrl+C'} again to end the program at once`;
   }
+  const elsewhere = shownElsewhere(s);
+  if (elsewhere) return elsewhere;
   let calls = 0;
   let agents = 0;
   for (const tree of transcriptTrees(s)) {

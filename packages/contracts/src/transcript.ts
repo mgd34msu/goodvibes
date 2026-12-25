@@ -21,7 +21,7 @@ export const WorkflowStepViewSchema = z.object({
   answer: z.string().optional(),
   /** The session the step's work happens in. */
   sessionId: z.string().min(1).optional(),
-  /** The notice of a running step that waits for an answer on another machine. */
+  /** The notice of a step that waits for something on another machine: an answer, or its Stop. */
   waitsOn: z.string().optional(),
 });
 export type WorkflowStepView = z.infer<typeof WorkflowStepViewSchema>;

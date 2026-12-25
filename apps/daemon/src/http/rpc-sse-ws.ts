@@ -39,6 +39,7 @@ import {
   sanitizeEventEnvelopeForPrincipal,
   sanitizeSnapshotForPrincipal,
   securityHeaders,
+  stepCallStorage,
   toPrincipalIdempotencyScope,
   toPrincipalKey,
   validateWorkspacePath,
@@ -1199,15 +1200,17 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         requestTransportStorage.run(reqTransport, () =>
           requestRpcTransportStorage.run('http', () =>
             requestRelayedStorage.run(reqIsRelayed, () =>
-              requestOriginStorage.run(allowedCorsOrigin, () =>
-                registry.invoke(
+              requestOriginStorage.run(allowedCorsOrigin, () => {
+                const invoke = () => registry.invoke(
                   methodName,
                   cleanParams,
                   idempotencyKey,
                   (method, riskClass) => auth.authorizeDaemonRpc(livePrincipal, method, riskClass),
                   toPrincipalIdempotencyScope(livePrincipal),
-                ),
-              ),
+                );
+                // A step run for another machine ends when that machine drops the request.
+                return methodName === 'workflows.executeStep' ? stepCallStorage.run({ signal: req.signal }, invoke) : invoke();
+              }),
             ),
           ),
         ),

@@ -18,9 +18,9 @@ import { MOD_WORKFLOWS_MIGRATIONS } from './migrations.ts';
 import { MOD_WORKFLOWS_OWNED_TABLES, publishWorkflowRunEvent } from './events.ts';
 import {
   executePlacedWorkflowStep,
-  failoverStepsForDisconnectedWorker,
+  isRemoteStepLostError,
   WorkflowStepPlacementSchema,
-  type WorkerDisconnectFailoverSummary,
+  type WorkflowRemoteNodeAssignment,
   type WorkflowRemoteStepExecutor,
   type WorkflowStepPlacement,
 } from './placement.ts';
@@ -117,7 +117,7 @@ export interface WorkflowRunRecord {
   readonly finishedAt: number;
   readonly results: readonly WorkflowStepResult[];
   readonly inputs?: Readonly<Record<string, string>> | undefined;
-  /** Set in a list of runs while a step of this one waits for an answer on another machine. */
+  /** Set in a list of runs while a step of this one waits for something on another machine: an answer, or its Stop. */
   readonly waitsOn?: string | undefined;
   readonly pendingApprovals?: readonly WorkflowPendingApproval[] | undefined;
 }
@@ -475,7 +475,7 @@ export class WorkflowEngine {
   private disposed = false;
   /** The sessions the steps of each unfinished run work in. */
   private readonly stepSessions = new Map<string, Map<string, string>>();
-  /** The steps of a run that wait for an answer on another machine, with the notice for each. */
+  /** The steps of a run that wait for something on another machine, with the notice for each. */
   private readonly stepWaits = new Map<string, Map<string, string>>();
   private readonly unreported = new Map<string, () => WorkflowRunRecord>();
   /** Runs that went on after a restart, until the step or session that had called one calls it again. */
@@ -882,7 +882,7 @@ export class WorkflowEngine {
     const clamped = Math.max(1, Math.min(MAX_RETAINED_RUNS, Math.floor(limit)));
     const withWaits = (run: WorkflowRunRecord): WorkflowRunRecord => {
       const [waitsOn] = this.stepWaits.get(run.runId)?.values() ?? [];
-      return waitsOn && run.status === 'running' ? { ...run, waitsOn } : run;
+      return waitsOn && run.status !== 'waiting_approval' ? { ...run, waitsOn } : run;
     };
     if (this.db) {
       const rows = workflowId
@@ -1047,13 +1047,29 @@ export class WorkflowEngine {
     this.unreported.set(runId, record);
   }
 
+  private noteStepWait(runId: string, stepId: string, waitsOn: string | undefined): boolean {
+    const waits = this.stepWaits.get(runId) ?? new Map<string, string>();
+    if (waits.get(stepId) === waitsOn) return false;
+    if (waitsOn) waits.set(stepId, waitsOn);
+    else waits.delete(stepId);
+    if (waits.size > 0) this.stepWaits.set(runId, waits);
+    else this.stepWaits.delete(runId);
+    return true;
+  }
+
+  /** Says of a step of a run that is over what another machine still has to do; `undefined` once it has. */
+  setStepWait(runId: string, stepId: string, waitsOn: string | undefined): void {
+    if (this.disposed || !this.noteStepWait(runId, stepId, waitsOn)) return;
+    const run = this.getRunDetail(runId);
+    if (run) this.report(run);
+  }
+
   private report(record: WorkflowRunRecord): void {
     this.unreported.delete(record.runId);
     const sessions = this.stepSessions.get(record.runId);
     const over = isTerminalWorkflowRunStatus(record.status);
     if (over) this.stepSessions.delete(record.runId);
     const waits = this.stepWaits.get(record.runId);
-    if (over) this.stepWaits.delete(record.runId);
     if (this.disposed || !this.onRunChanged || !record.callerSessionId) return;
     const def = this.runDefinitions.get(record.runId) ?? this.resolveRunDefinitionBestEffort(record.runId, record.workflowId);
     if (!def) return;
@@ -1614,6 +1630,10 @@ export class WorkflowEngine {
         let lastNodeId = stepState.get(step.id)?.executedOnNodeId;
         let lastFencingToken = stepState.get(step.id)?.fencingToken;
         let sessionId = stepState.get(step.id)?.sessionId;
+        const begunOn: WorkflowRemoteNodeAssignment | undefined =
+          lastNodeId !== undefined && lastFencingToken !== undefined && (stepState.get(step.id)?.attempts ?? 0) > 0
+            ? { nodeId: lastNodeId, fencingToken: lastFencingToken }
+            : undefined;
         const placementFields = (): Pick<WorkflowStepResult, 'executedOnNodeId' | 'fencingToken' | 'sessionId'> => ({
           ...(lastNodeId !== undefined ? { executedOnNodeId: lastNodeId } : {}),
           ...(lastFencingToken !== undefined ? { fencingToken: lastFencingToken } : {}),
@@ -1653,12 +1673,7 @@ export class WorkflowEngine {
                 this.report(progress());
               },
               onWaiting: (waitsOn) => {
-                const waits = this.stepWaits.get(runId) ?? new Map<string, string>();
-                if (waits.get(step.id) === waitsOn) return;
-                if (waitsOn) waits.set(step.id, waitsOn);
-                else waits.delete(step.id);
-                this.stepWaits.set(runId, waits);
-                this.report(progress());
+                if (this.noteStepWait(runId, step.id, waitsOn)) this.report(progress());
               },
             };
             const localExecute = async (): Promise<string> => {
@@ -1677,6 +1692,7 @@ export class WorkflowEngine {
               localExecute,
               remoteExecutor,
               initialMinFencingToken: lastFencingToken !== undefined ? lastFencingToken + 1 : 1,
+              ...(attempt === 1 && begunOn ? { begunOn } : {}),
               onAssigned: ({ executedOnNodeId, fencingToken }) => {
                 lastNodeId = executedOnNodeId;
                 lastFencingToken = fencingToken;
@@ -1693,6 +1709,7 @@ export class WorkflowEngine {
           } catch (err) {
             lastError = err instanceof Error ? err.message : String(err);
             if (controller.signal.aborted) { skipCancelled(); return; }
+            if (isRemoteStepLostError(err)) break;
             if (attempt < maxAttempts) {
               const delay = Math.min(maxBackoff, Math.round(baseBackoff * Math.pow(mult, attempt - 1)));
               try {
@@ -2297,11 +2314,6 @@ export class WorkflowEngine {
         this.activeRunPromises.delete(existing.runId);
       }
     }
-  }
-
-  handleWorkerDisconnect(nodeId: string): WorkerDisconnectFailoverSummary {
-    if (this.disposed || !this.db) return { affectedRunIds: [], resetSteps: [] };
-    return failoverStepsForDisconnectedWorker(this.db, nodeId);
   }
 
   private markInterruptedRunFailed(runId: string, errMsg: string): void {

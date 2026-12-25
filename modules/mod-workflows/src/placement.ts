@@ -1,13 +1,12 @@
-import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
 
 /**
- * Workflow DAG Step Placement & Failover Persistence Helpers.
+ * Workflow DAG Step Placement Helpers.
  *
  * Kept out of `modules/mod-workflows/src/index.ts` to respect the file-size ratchet.
- * Handles remote node selection, fencing token persistence, worker disconnect failover
- * (alternate remote node with higher fencing token or local fallback when permitted),
- * and durable SQLite failover recovery on worker disconnect.
+ * Handles remote node selection, fencing token persistence, and failover to another node or to this
+ * machine for a step that never reached the node it was meant for. A step that has begun on a node
+ * is never run a second time by itself.
  */
 
 export type WorkflowStepAffinity = 'prefer-remote' | 'require-remote' | 'local';
@@ -54,6 +53,18 @@ export interface WorkflowRemoteStepExecutor<TStep = WorkflowPlacedStepDescriptor
     readonly signal?: AbortSignal | undefined;
     readonly context: TContext;
   }): Promise<string>;
+  /**
+   * After a restart: what has become of a step that was given to a node before it. `undefined` when the
+   * node never got it.
+   */
+  resumeRemoteStep?(input: {
+    readonly runId: string;
+    readonly stepId: string;
+    readonly nodeId: string;
+    readonly fencingToken: number;
+    readonly signal?: AbortSignal | undefined;
+    readonly context: TContext;
+  }): Promise<string> | undefined;
   releaseNode?(input: {
     readonly runId: string;
     readonly stepId: string;
@@ -63,6 +74,7 @@ export interface WorkflowRemoteStepExecutor<TStep = WorkflowPlacedStepDescriptor
   }): Promise<void> | void;
 }
 
+/** The step never reached the node, so another one, or this machine, can take it. */
 export class RemoteWorkerDisconnectedError extends Error {
   readonly code = 'WORKER_DISCONNECTED';
   readonly nodeId: string;
@@ -87,6 +99,11 @@ export function isRemoteWorkerDisconnectError(err: unknown): boolean {
   return rec.code === 'WORKER_DISCONNECTED' || rec.name === 'RemoteWorkerDisconnectedError';
 }
 
+/** The step had begun on a node that was lost, so it may be done in part or in full. It is not tried again. */
+export function isRemoteStepLostError(err: unknown): boolean {
+  return err instanceof Error && 'code' in err && err.code === 'REMOTE_STEP_LOST';
+}
+
 export interface ExecutedPlacedStepOutcome {
   readonly output: string;
   readonly executedOnNodeId?: string | undefined;
@@ -100,7 +117,7 @@ const MAX_REMOTE_FAILOVER_HOPS = 4;
  * Execute a workflow step honoring its `placement` directives (`local`, `prefer-remote`,
  * `require-remote`, `nodeId`, `requiredCapabilities`, `fallbackLocal`), persisting
  * `(executedOnNodeId, fencingToken)` before remote dispatch and failing over cleanly
- * when a remote worker disconnects mid-step.
+ * when a remote worker could not be given the step.
  */
 export async function executePlacedWorkflowStep<TStep extends WorkflowPlacedStepDescriptor, TContext>(input: {
   readonly runId: string;
@@ -115,7 +132,21 @@ export async function executePlacedWorkflowStep<TStep extends WorkflowPlacedStep
     readonly fencingToken?: number | undefined;
   }) => void) | undefined;
   readonly initialMinFencingToken?: number | undefined;
+  /** The node this step was given to before a restart, with its token. */
+  readonly begunOn?: WorkflowRemoteNodeAssignment | undefined;
 }): Promise<ExecutedPlacedStepOutcome> {
+  if (input.begunOn) {
+    const { nodeId, fencingToken } = input.begunOn;
+    const resumed = input.remoteExecutor?.resumeRemoteStep?.({
+      runId: input.runId,
+      stepId: input.step.id,
+      nodeId,
+      fencingToken,
+      signal: input.signal,
+      context: input.context,
+    });
+    if (resumed) return { output: await resumed, executedOnNodeId: nodeId, fencingToken, failedOverFromNodes: [] };
+  }
   const placement = input.step.placement;
   const affinity: WorkflowStepAffinity = placement?.affinity ?? (
     placement && (placement.nodeId !== undefined || (placement.requiredCapabilities?.length ?? 0) > 0)
@@ -225,84 +256,4 @@ export async function executePlacedWorkflowStep<TStep extends WorkflowPlacedStep
   throw new Error(
     `Workflow step "${input.step.id}" could not be placed on any eligible remote worker (affinity="${affinity}")`,
   );
-}
-
-export interface WorkerDisconnectFailoverSummary {
-  readonly affectedRunIds: readonly string[];
-  readonly resetSteps: readonly {
-    readonly runId: string;
-    readonly stepId: string;
-    readonly previousNodeId: string;
-    readonly previousFencingToken: number | null;
-  }[];
-}
-
-/**
- * Durably persist failover state in SQLite when an external cluster event notifies that
- * a remote worker disconnected: resets in-flight steps on that worker to `'pending'` with
- * an incremented failover error marker and transitions active runs to `'interrupted'` so
- * `resumeInterruptedRuns(...)` can re-place and finish them cleanly.
- */
-export function failoverStepsForDisconnectedWorker(
-  db: Database,
-  nodeId: string,
-  now = Date.now(),
-): WorkerDisconnectFailoverSummary {
-  const trimmed = nodeId.trim();
-  if (!trimmed) {
-    return { affectedRunIds: [], resetSteps: [] };
-  }
-
-  const tx = db.transaction((): WorkerDisconnectFailoverSummary => {
-    const affected = db
-      .query<
-        { run_id: string; step_id: string; fencing_token: number | null },
-        [string]
-      >(
-        "SELECT run_id, step_id, fencing_token FROM mod_workflow_step_runs WHERE node_id = ? AND status = 'running'",
-      )
-      .all(trimmed);
-
-    if (affected.length === 0) {
-      return { affectedRunIds: [], resetSteps: [] };
-    }
-
-    const runIds = [...new Set(affected.map((r) => r.run_id))];
-    const failoverReason = `Remote worker "${trimmed}" disconnected; pending failover`;
-
-    for (const row of affected) {
-      db.query(`
-        UPDATE mod_workflow_step_runs
-        SET status = 'pending',
-            error = ?,
-            finished_at = NULL
-        WHERE run_id = ? AND step_id = ? AND status = 'running'
-      `).run(failoverReason, row.run_id, row.step_id);
-
-      db.query(`
-        UPDATE mod_workflow_step_checkpoints
-        SET status = 'pending',
-            updated_at = ?
-        WHERE run_id = ? AND step_id = ? AND status = 'running'
-      `).run(now, row.run_id, row.step_id);
-    }
-
-    for (const runId of runIds) {
-      db.query(
-        "UPDATE mod_workflow_runs SET status = 'interrupted', finished_at = NULL WHERE run_id = ? AND status = 'running'",
-      ).run(runId);
-    }
-
-    return {
-      affectedRunIds: runIds,
-      resetSteps: affected.map((r) => ({
-        runId: r.run_id,
-        stepId: r.step_id,
-        previousNodeId: trimmed,
-        previousFencingToken: r.fencing_token,
-      })),
-    };
-  });
-
-  return tx();
 }

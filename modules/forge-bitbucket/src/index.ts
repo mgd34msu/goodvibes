@@ -49,6 +49,8 @@ const BITBUCKET_PR_STATES: ReadonlySet<string> = new Set(['OPEN', 'MERGED', 'DEC
 const BITBUCKET_ISSUE_STATES: ReadonlySet<string> = new Set([
   'new', 'open', 'resolved', 'on hold', 'invalid', 'duplicate', 'wontfix', 'closed', 'all',
 ]);
+/** What "open" stands for. At Bitbucket every issue starts as "new". */
+const OPEN_ISSUE_STATES = ['new', 'open', 'on hold'] as const;
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
 const MAX_BB_RESPONSE_BYTES = 2 * 1024 * 1024;
 const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -395,7 +397,8 @@ export class BitbucketForgeService {
     if (!BITBUCKET_ISSUE_STATES.has(normalizedState)) {
       throw new Error(`Invalid Bitbucket issue state: "${state}"`);
     }
-    const query = { q: normalizedState === 'all' ? [] : `state="${normalizedState}"`, pagelen: '50' };
+    const states = normalizedState === 'open' ? OPEN_ISSUE_STATES : [normalizedState];
+    const query = { q: normalizedState === 'all' ? [] : states.map((name) => `state="${name}"`).join(' OR '), pagelen: '50' };
     return this.pageOfList(`/repositories/${ws}/${repo}/issues`, query, cursor, (r) => {
       const links = isRecord(r['links']) ? r['links'] : {};
       const html = isRecord(links['html']) ? links['html'] : {};

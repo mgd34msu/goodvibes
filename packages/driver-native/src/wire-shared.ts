@@ -30,34 +30,10 @@ import {
   ProviderHttpError,
 } from './retry.ts';
 
-export interface NativePriorHistoryToolEntry {
-  readonly callId: string;
-  readonly toolName: string;
-  readonly label?: string | undefined;
-  readonly detail?: string | undefined;
-  readonly status?: 'running' | 'done' | 'error' | 'cancelled' | undefined;
-  readonly error?: string | undefined;
-  readonly arguments?: string | undefined;
-}
-
-export interface NativePriorHistoryMessage {
-  readonly id?: string | undefined;
-  readonly role: 'user' | 'assistant' | 'system' | 'tool';
-  readonly content: string;
-  readonly attachments?: readonly AttachmentRecord[] | undefined;
-  readonly tools?: readonly NativePriorHistoryToolEntry[] | undefined;
-  readonly toolCallId?: string | undefined;
-  readonly toolName?: string | undefined;
-  readonly toolCalls?: ConversationMessage['toolCalls'];
-  readonly isError?: boolean | undefined;
-}
-
 export interface NativeDriverSession extends DriverSession {
   setReasoningEffort(effort: string | undefined): void;
   addContextEdit?(edit: ContextEditInput): ContextEditEntry;
   getContextEdits?(): readonly ContextEditEntry[];
-  clearContextEdits?(): void;
-  replaceHistory?(messages: readonly NativePriorHistoryMessage[]): void;
   getHistoryMessageIds?(): readonly { readonly index: number; readonly id: string; readonly role: ConversationMessage['role']; readonly turnMessageId?: string | undefined }[];
 }
 
@@ -1190,58 +1166,6 @@ export function notePieceOfAnswer(): void {
   responseObserverStorage.getStore()?.onPiece?.();
 }
 
-/** True when a user message in native history is a synthetic harness marker rather than a user turn. */
-export function isSyntheticUserMessage(m: ConversationMessage): boolean {
-  return m.content.startsWith('[Tool Loadout Update]')
-    || m.content.startsWith('[Steer]: ')
-    || m.content.startsWith('[Completion Repair]');
-}
-
-export function isCompactionHandoffContent(content: string, compactionHandoffHeader: string): boolean {
-  return content.startsWith(compactionHandoffHeader) || content.startsWith('Earlier conversation summary');
-}
-
-/** Locate the active user turn bookmark in `history` after compaction. */
-export function resolvePostCompactionTurnBookmark(
-  history: readonly ConversationMessage[],
-  turnUserMessageId: string,
-  prompt: string,
-  compactionHandoffHeader: string,
-): { readonly index: number; readonly foldedIntoHandoff: boolean } {
-  const isCompactionHandoff = (content: string): boolean => isCompactionHandoffContent(content, compactionHandoffHeader);
-  for (let i = history.length - 1; i >= 0; i -= 1) {
-    const m = history[i]!;
-    if (m.role === 'user' && m.id === turnUserMessageId) {
-      return { index: i, foldedIntoHandoff: false };
-    }
-  }
-  for (let i = history.length - 1; i >= 0; i -= 1) {
-    const m = history[i]!;
-    if (m.role !== 'user' || m.id !== undefined || isCompactionHandoff(m.content) || isSyntheticUserMessage(m)) continue;
-    if (m.content === prompt || (prompt === '' && m.content === '[media omitted]')) {
-      return { index: i, foldedIntoHandoff: false };
-    }
-  }
-  for (let i = history.length - 1; i >= 0; i -= 1) {
-    const m = history[i]!;
-    if (m.role === 'user' && isCompactionHandoff(m.content)) {
-      return { index: i, foldedIntoHandoff: true };
-    }
-  }
-  for (let i = history.length - 1; i >= 0; i -= 1) {
-    const m = history[i]!;
-    if (m.role === 'user' && !isSyntheticUserMessage(m)) {
-      return { index: i, foldedIntoHandoff: true };
-    }
-  }
-  for (let i = history.length - 1; i >= 0; i -= 1) {
-    if (history[i]!.role === 'user') {
-      return { index: i, foldedIntoHandoff: true };
-    }
-  }
-  return { index: -1, foldedIntoHandoff: false };
-}
-
 /** Race an async lifecycle hook promise against an AbortSignal without leaving unhandled rejections. */
 export async function raceHookWithAbort<T>(
   promise: Promise<T>,
@@ -1260,75 +1184,6 @@ export async function raceHookWithAbort<T>(
     return await Promise.race([valuePromise, abortPromise]);
   } finally {
     if (onAbort) signal.removeEventListener('abort', onAbort);
-  }
-}
-
-/** Hydrate persisted `NativePriorHistoryMessage[]` into live `ConversationMessage[]`. */
-export function hydratePriorHistoryInto(
-  target: ConversationMessage[],
-  priorHistory: readonly NativePriorHistoryMessage[],
-): void {
-  for (let i = 0; i < priorHistory.length; i += 1) {
-    const msg = priorHistory[i]!;
-    const preservedId = typeof msg.id === 'string' && msg.id.trim().length > 0
-      ? msg.id.trim()
-      : `hist_${i}_${randomUUID().slice(0, 8)}`;
-    const attachmentsField = msg.attachments && msg.attachments.length > 0
-      ? { attachments: msg.attachments }
-      : {};
-    if (
-      msg.role === 'assistant'
-      && msg.tools
-      && msg.tools.length > 0
-      && (!msg.toolCalls || msg.toolCalls.length === 0)
-    ) {
-      const hasFinalText = msg.content.trim().length > 0;
-      const hasAttachments = Boolean(msg.attachments && msg.attachments.length > 0);
-      const hasFinalAssistantMessage = hasFinalText || hasAttachments;
-      target.push({
-        id: hasFinalAssistantMessage ? `${preservedId}_tools` : preservedId,
-        turnMessageId: preservedId,
-        role: 'assistant',
-        content: '',
-        toolCalls: msg.tools.map((t) => ({
-          id: t.callId,
-          name: t.toolName,
-          arguments: t.arguments ?? '{}',
-        })),
-      });
-      for (const t of msg.tools) {
-        const isErr = t.status === 'error' || t.status === 'cancelled' || Boolean(t.error);
-        target.push({
-          id: `tool_${t.callId}`,
-          turnMessageId: preservedId,
-          role: 'tool',
-          toolCallId: t.callId,
-          toolName: t.toolName,
-          content: t.error ?? t.detail ?? t.label ?? '',
-          ...(isErr ? { isError: true } : {}),
-        });
-      }
-      if (hasFinalAssistantMessage) {
-        target.push({
-          id: preservedId,
-          turnMessageId: preservedId,
-          role: 'assistant',
-          content: msg.content,
-          ...attachmentsField,
-        });
-      }
-      continue;
-    }
-    target.push({
-      id: preservedId,
-      role: msg.role,
-      content: msg.content,
-      ...attachmentsField,
-      ...(msg.toolCallId !== undefined ? { toolCallId: msg.toolCallId } : {}),
-      ...(msg.toolName !== undefined ? { toolName: msg.toolName } : {}),
-      ...(msg.toolCalls && msg.toolCalls.length > 0 ? { toolCalls: msg.toolCalls } : {}),
-      ...(msg.isError !== undefined ? { isError: msg.isError } : {}),
-    });
   }
 }
 

@@ -137,7 +137,7 @@ describe('Native driver tool output limit, SSE parsing, Anthropic content_block_
     expect(res.thinkingBlocks?.[0]?.signature).toBe('sig-init');
   });
 
-  test('folded-compaction rollback restores cleared context_edit entries so omitted/rewritten messages never resurrect', async () => {
+  test('messages left out or changed by context edits never come back through a summary and a failed turn', async () => {
     const sentPayloads: Array<Array<{ readonly role: string; readonly content: string }>> = [];
     let callIdx = 0;
 
@@ -154,7 +154,7 @@ describe('Native driver tool output limit, SSE parsing, Anthropic content_block_
         };
         sentPayloads.push(body.messages ?? []);
         if (callIdx === 1) {
-          // Force the folded turn to fail with HTTP 500 so rollbackPendingUserTurn() runs!
+          // The turn that made the summary fails
           return new Response(JSON.stringify({ error: { message: 'upstream boom' } }), {
             status: 500,
             headers: { 'content-type': 'application/json' },
@@ -187,8 +187,7 @@ describe('Native driver tool output limit, SSE parsing, Anthropic content_block_
         replacementContent: 'REDACTED_SUMMARY_ONLY',
       });
 
-      // Turn 1: oversized prompt (>12k tokens) triggers proactive compaction folding the turn into the handoff,
-      // then HTTP 500 triggers rollbackPendingUserTurn() restoring preFoldRollbackSnapshot + contextEdits!
+      // Turn 1: oversized prompt (>12k tokens) triggers proactive compaction, then HTTP 500 fails the turn
       await expect(
         session.sendTurn(
           `FOLDED_OVERSIZED_TURN ${'Q'.repeat(56_000)}`,
@@ -197,12 +196,8 @@ describe('Native driver tool output limit, SSE parsing, Anthropic content_block_
         ),
       ).rejects.toThrow();
 
-      // Verify Turn 1 actually folded the prompt into the handoff summary
+      // Verify Turn 1 actually summarised the older messages
       expect((sentPayloads[0] ?? []).some((m) => m.content.startsWith('IMPORTANT: This session is not new!'))).toBe(true);
-      expect((sentPayloads[0] ?? []).some((m) => m.content.startsWith('FOLDED_OVERSIZED_TURN'))).toBe(false);
-
-      // Context edits MUST be restored intact after folded-compaction rollback!
-      expect(session.getContextEdits?.()).toHaveLength(2);
 
       // Turn 2: verifies omitted & rewritten messages NEVER resurrected into outbound LLM payload
       const res2 = await session.sendTurn(

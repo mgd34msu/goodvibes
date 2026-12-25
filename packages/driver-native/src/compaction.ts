@@ -1821,6 +1821,8 @@ export interface CompactionSnapshot {
   readonly tokensBeforeEstimate: number;
   readonly tokensAfterEstimate: number;
   readonly before: readonly CompactableMessage[];
+  /** The messages on screen, packed, when the summary took their place there too. */
+  readonly transcript?: string | undefined;
   readonly lineage?: { readonly originalTask: string | null; readonly entries: readonly string[] } | undefined;
 }
 
@@ -1880,8 +1882,19 @@ export class CompactionSnapshotStore {
       snapshotId: generateCompactionSnapshotId(input.timestamp),
       before: structuredClone(input.before),
     };
-    this.memory.set(snapshot.snapshotId, snapshot);
+    this.keep(snapshot);
+    this.pruneOverflow();
+    return snapshot;
+  }
 
+  /** Keep the messages on screen with a summary that takes their place there. */
+  keepTranscript(snapshotId: string, transcript: string): void {
+    const snapshot = this.memory.get(snapshotId);
+    if (snapshot) this.keep({ ...snapshot, transcript });
+  }
+
+  private keep(snapshot: CompactionSnapshot): void {
+    this.memory.set(snapshot.snapshotId, snapshot);
     if (this.snapshotDir) {
       const targetPath = join(this.snapshotDir, `${snapshot.snapshotId}.json`);
       const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}`;
@@ -1893,9 +1906,6 @@ export class CompactionSnapshotStore {
         try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
       }
     }
-
-    this.pruneOverflow();
-    return snapshot;
   }
 
   private pruneOverflow(): void {

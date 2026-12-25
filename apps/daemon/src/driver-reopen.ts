@@ -203,8 +203,34 @@ export class DriverConversations {
   }
 }
 
+/** The prompt each turn began with. Another message of the user in the same turn was sent while it ran. */
+function turnPrompts(messages: readonly MessageRecord[]): MessageRecord[] {
+  const turns = new Set<string>();
+  return messages.filter((m) => {
+    if (m.role !== 'user') return false;
+    if (m.turnId === undefined) return true;
+    if (turns.has(m.turnId)) return false;
+    turns.add(m.turnId);
+    return true;
+  });
+}
+
 /** The prompt the last `turns` turns begin with, which is what an external program rewinds to. */
 export function firstPromptOfLastTurns(messages: readonly MessageRecord[], turns: number): string | undefined {
-  const prompts = messages.filter((m) => m.role === 'user');
+  const prompts = turnPrompts(messages);
   return prompts[Math.max(0, prompts.length - turns)]?.id;
+}
+
+/** What going back to a checkpoint takes out: everything from its turn on, or the last `turns` turns when its turn is not known. */
+export function turnsToTakeBack(
+  messages: readonly MessageRecord[],
+  checkpoint: { readonly turnId?: string | undefined; readonly turns: number },
+): { readonly keepUpTo: string | null; readonly turns: number } | undefined {
+  let first = checkpoint.turnId === undefined ? -1 : messages.findIndex((m) => m.turnId === checkpoint.turnId);
+  if (first < 0) {
+    const prompt = firstPromptOfLastTurns(messages, checkpoint.turns);
+    first = messages.findIndex((m) => m.id === prompt);
+  }
+  if (first < 0) return undefined;
+  return { keepUpTo: messages[first - 1]?.id ?? null, turns: Math.max(1, turnPrompts(messages.slice(first)).length) };
 }

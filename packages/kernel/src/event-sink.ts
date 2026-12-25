@@ -992,11 +992,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   /**
    * Atomically commit a batch of domain events, apply their materialized projections,
-   * and enqueue outbox side effects in a single SQLite transaction.
+   * and enqueue outbox side effects in a single SQLite transaction. `inSameStep` runs in it, after the projections.
    */
   commit(
     entries: ReadonlyArray<CommitEntry>,
     effects: ReadonlyArray<OutboxEffectInput> = [],
+    inSameStep?: () => void,
   ): EventEnvelope[] {
     if (this.closed) {
       throw new Error('EventSink is closed');
@@ -1010,7 +1011,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         this.purgeSessionDeltaTracking(entry.event.sessionId);
       }
     }
-    return this.commitRaw(entries, effects);
+    return this.commitRaw(entries, effects, undefined, inSameStep);
   }
 
   /**
@@ -1316,8 +1317,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         const m = event.message;
         this.transcript.restarted(m.id);
         this.db.query(`
-          INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, parts_json, usage_json, model, error, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, parts_json, usage_json, model, error, is_steered, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             parts_json = COALESCE(excluded.parts_json, messages.parts_json),
             usage_json = COALESCE(excluded.usage_json, messages.usage_json),
@@ -1335,7 +1336,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           m.id, m.sessionId, m.turnId ?? null, m.parentId ?? null, m.branchId ?? null, m.role, m.content,
           m.thinking ?? null, m.driverId ?? null, m.deliveryState, m.tools ? JSON.stringify(m.tools) : null,
           m.attachments ? JSON.stringify(m.attachments) : null, m.parts ? JSON.stringify(m.parts) : null,
-          m.usage ? JSON.stringify(m.usage) : null, m.model ?? null, m.error ?? null, m.createdAt, m.updatedAt,
+          m.usage ? JSON.stringify(m.usage) : null, m.model ?? null, m.error ?? null, m.isSteered ? 1 : null, m.createdAt, m.updatedAt,
         );
         break;
       }
@@ -1376,7 +1377,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, driver_id, delivery_state, tools_json, parts_json, model, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, 'assistant', '', ?, 'streaming', '[]', '[]', (SELECT model FROM sessions WHERE id = ?), ?, ?)
           ON CONFLICT(id) DO UPDATE SET
-            parts_json = excluded.parts_json, model = excluded.model, usage_json = NULL, error = NULL,
+            parts_json = excluded.parts_json, model = excluded.model, usage_json = NULL, error = NULL, is_steered = NULL,
             session_id = excluded.session_id, turn_id = excluded.turn_id,
             parent_id = COALESCE(excluded.parent_id, messages.parent_id), branch_id = COALESCE(excluded.branch_id, messages.branch_id),
             role = excluded.role, content = excluded.content, driver_id = excluded.driver_id,
@@ -1448,8 +1449,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         break;
       case 'turn.cancelled':
         this.transcript.settle(event.assistantMessageId, event.partialContent, now);
-        this.db.query('UPDATE messages SET content = ?, delivery_state = \'cancelled\', updated_at = ? WHERE id = ?')
-          .run(event.partialContent, now, event.assistantMessageId);
+        this.db.query('UPDATE messages SET content = ?, delivery_state = \'cancelled\', is_steered = ?, updated_at = ? WHERE id = ?')
+          .run(event.partialContent, event.isSteered ? 1 : null, now, event.assistantMessageId);
         this.db.query("UPDATE sessions SET status = CASE WHEN status IN ('closed', 'suspended') THEN status ELSE 'idle' END, active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?")
           .run(now, event.sessionId, event.turnId);
         break;
@@ -2200,6 +2201,25 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       'SELECT * FROM messages WHERE id = ?',
     ).get(messageId);
     return row ? treeDurable.rowToMessageWithTree(row) : undefined;
+  }
+
+  /** A message as the newest of the conversation shown, which can be one of several branches. */
+  asNewestMessage(message: MessageRecord): CommitEntry[] {
+    const session = this.getSession(message.sessionId);
+    const parentId = newestMessageId(this.db, message.sessionId);
+    const branchId = parentId ? this.getMessage(parentId)?.branchId : undefined;
+    return [
+      {
+        event: {
+          type: 'message.upserted',
+          message: { ...message, ...(parentId ? { parentId } : {}), ...(branchId ? { branchId } : {}) },
+        },
+        sessionId: message.sessionId,
+      },
+      ...(session?.activeLeafId
+        ? [{ event: { type: 'session.updated' as const, session: { ...session, activeLeafId: message.id } }, sessionId: session.id }]
+        : []),
+    ];
   }
 
   /** List all active streaming messages in a session across all branches. */

@@ -1357,6 +1357,9 @@ export async function handleAcpCommand(input: {
               })();
             } else if (env.event.type === 'turn.completed') {
               if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'completed' }); }
+            } else if (env.event.type === 'turn.cancelled' && env.event.isSteered) {
+              // Stopped for an instruction sent from elsewhere, it goes on with that in the next turn.
+              targetTurnId = queuedMessageId = undefined;
             } else if (env.event.type === 'turn.cancelled') {
               if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'cancelled' }); }
             } else if (env.event.type === 'turn.failed') {

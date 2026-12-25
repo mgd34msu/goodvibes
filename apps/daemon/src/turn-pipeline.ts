@@ -33,15 +33,10 @@ import {
   withAttachmentPaths,
   workForSession,
   type DriverSession,
+  type DriverSessionOptions,
   type DriverTurnUsage,
 } from '@goodvibes/driver-core';
-import {
-  type ContextEditEntry,
-  type DecisionRouterTier,
-  type NativeDriverSession,
-  type NativeDriverTurnCallbacks,
-  type NativePriorHistoryMessage,
-} from '@goodvibes/driver-native';
+import type { DecisionRouterTier, NativeDriverSession, NativeDriverTurnCallbacks } from '@goodvibes/driver-native';
 import type { WorkflowStepDef, WorkflowStepRunContext, WorkflowToolRunner } from '@goodvibes/mod-workflows';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import {
@@ -79,6 +74,7 @@ import type {
 } from './daemon-context.ts';
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
 import { asDriverChoice } from './model-choices.ts';
+import { keepConversation, storedConversation } from './model-conversation.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectOfFolder } from './work-project.ts';
 import { instructionsHash, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
@@ -1036,7 +1032,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             } else if (env.event.type === 'turn.failed') {
               finish({ sessionId: child.id, status: 'failed', content: env.event.error });
             } else if (env.event.type === 'turn.cancelled') {
-              finish({ sessionId: child.id, status: 'cancelled', content: env.event.partialContent });
+              // Stopped for an instruction, it goes on with that.
+              if (!env.event.isSteered) finish({ sessionId: child.id, status: 'cancelled', content: env.event.partialContent });
             } else if (env.event.type === 'session.deleted') {
               finish({ sessionId: child.id, status: 'cancelled', content: 'Delegated session deleted' });
             } else if (
@@ -1576,9 +1573,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         let liveSec = await readLiveSessionSecurity();
         let cached = activeDriverSessions.get(ctx.session.id);
         if (cached) idleDriverSessions.cancelRelease(cached);
+        /** The message this turn goes on from. */
+        const previousMessageId = sink.getMessage(ctx.userMessageId)?.parentId;
         const canGoOn = (entry: ActiveDriverSessionEntry, sec: Awaited<ReturnType<typeof readLiveSessionSecurity>>): boolean => {
           if (entry.session.isAlive?.() === false) return false;
-          if (entry.session.driverId === 'native') return entry.isNonOwner || !sec.nonOwner;
+          // GoodVibes' own agent is opened from what is stored when that is not where its conversation ends.
+          if (entry.session.driverId === 'native') return (entry.isNonOwner || !sec.nonOwner) && entry.seenThrough === previousMessageId;
           // A program is started read-only for a session a channel writes in.
           return entry.isNonOwner === sec.nonOwner;
         };
@@ -1716,12 +1716,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           if (entryAtStart && driver.id !== 'native' && entryAtStart.mcpGeneration !== live.mcpConfigGeneration) {
             daemon.execution?.mcpGateway.revokeBySession(ctx.session.id);
           }
-          // Carry prior conversation history including preserved `tools` and `attachments` (never dropping tool-only assistant turns),
-          // preserving message IDs so `session.contextEdit` matches on cold/live turns.
           const storedMessages = sink.listMessages(ctx.session.id);
           // A message no program has got goes with the next prompt, so it is not also part of the history.
           const isOutstanding = (id: string): boolean => id === ctx.userMessageId || undelivered.has(ctx.session.id, id);
-          const allPriorRecords = storedMessages
+          const priorRecords = storedMessages
             .filter(
               (m) =>
                 m.id !== ctx.assistantMessageId
@@ -1732,28 +1730,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                   || (m.attachments !== undefined && m.attachments.length > 0)
                 ),
             );
-          const slicedRecords = allPriorRecords.slice(-40);
-          const fullNonSystemRecords = allPriorRecords.filter((m) => m.role !== 'system');
-          const priorMessages: Array<
-            Omit<NativePriorHistoryMessage, 'role'> & { readonly role: 'user' | 'assistant' | 'system' }
-          > = slicedRecords.map((m) => ({
-            id: m.id,
-            role: m.role,
-            content: m.content,
-            ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments } : {}),
-            ...(m.tools && m.tools.length > 0
-              ? {
-                  tools: m.tools.map((t) => ({
-                    callId: t.callId,
-                    toolName: t.toolName,
-                    label: t.label,
-                    ...(t.detail !== undefined ? { detail: t.detail } : {}),
-                    status: t.status,
-                    ...(t.error !== undefined ? { error: t.error } : {}),
-                  })),
-                }
-              : {}),
-          }));
+          const history: NonNullable<DriverSessionOptions['history']> = driver.id === 'native'
+            ? storedConversation(sink, ctx.session.id, ctx.turnId)
+            : priorRecords.slice(-40).map((m) => ({ role: m.role, content: m.content }));
           const MAX_STARTUP_SECURITY_RETRIES = 2;
           let startedSession: DriverSession | undefined;
           let reopened: ReopenableConversation | undefined;
@@ -1846,7 +1825,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(chosen.options?.length ? { options: chosen.options } : {}),
               ...(attemptSystemPrompt ? { systemPrompt: attemptSystemPrompt } : {}),
               ...(mcpServers.length > 0 ? { mcpServers } : {}),
-              ...(priorMessages.length > 0 ? { history: priorMessages } : {}),
+              ...(history.length > 0 ? { history } : {}),
               startSignal: ctx.signal,
             });
             const started = await new Promise<DriverSession>((resolveStart, rejectStart) => {
@@ -1959,53 +1938,26 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             isNonOwner: liveSec.nonOwner,
             mcpGeneration: startedMcpGeneration,
             ...(driver.id === 'acp' ? { acpAgentId: liveSec.acpAgentId } : {}),
-            seenThrough: reopened?.lastMessageId,
+            seenThrough: driver.id === 'native' ? previousMessageId : reopened?.lastMessageId,
             isWorkStopped: reopened?.isWorkStopped,
             instructionsHash: (startedSession.hasInstructions ? undefined : reopened?.instructionsHash)
               ?? instructionsHash(liveSec.systemPrompt),
           };
           activeDriverSessions.set(ctx.session.id, cached);
-          // Replay any pending context edits recorded before this native driver session started,
-          // resolving any remaining `targetIndex` against full hydrated non-system history or mapping
-          // future indices accurately past the expanded hydrated conversation slot count.
-          const pendingEdits = pendingContextEdits.get(ctx.session.id);
-          if (pendingEdits && pendingEdits.length > 0) {
-            const nativeSess = startedSession as NativeDriverSession;
-            if (typeof nativeSess.addContextEdit === 'function') {
-              const expandedHydratedNonSystemCount =
-                nativeSess.getHistoryMessageIds?.().filter((m) => m.role !== 'system').length
-                ?? slicedRecords.reduce((acc, rec) => {
-                  if (rec.role === 'system') return acc;
-                  if (rec.role === 'assistant' && rec.tools && rec.tools.length > 0) {
-                    const hasFinal = rec.content.trim().length > 0 || (rec.attachments !== undefined && rec.attachments.length > 0);
-                    return acc + 1 + rec.tools.length + (hasFinal ? 1 : 0);
-                  }
-                  return acc + 1;
-                }, 0);
-              for (const edit of pendingEdits) {
-                if (edit.targetMessageId === undefined && edit.targetIndex !== undefined) {
-                  if (edit.targetIndex < 0) continue;
-                  const fullTarget = fullNonSystemRecords[edit.targetIndex];
-                  if (fullTarget) {
-                    const resolvedEdit: ContextEditEntry = {
-                      ...edit,
-                      targetMessageId: fullTarget.id,
-                      targetIndex: undefined,
-                    };
-                    nativeSess.addContextEdit(resolvedEdit);
-                    continue;
-                  }
-                  const futureOffset = edit.targetIndex - fullNonSystemRecords.length;
-                  if (futureOffset < 0) continue;
-                  nativeSess.addContextEdit({
-                    ...edit,
-                    targetIndex: expandedHydratedNonSystemCount + futureOffset,
-                  });
-                } else {
-                  nativeSess.addContextEdit(edit);
-                }
-              }
+          // What the user left out of the conversation, or gave the model in other words, holds for this session too.
+          // One that names its message by position counts the messages on screen, and can be about one still to come.
+          const nativeSess = startedSession as NativeDriverSession;
+          for (const edit of (nativeSess.addContextEdit && pendingContextEdits.get(ctx.session.id)) || []) {
+            if (edit.targetMessageId !== undefined || edit.targetIndex === undefined) {
+              nativeSess.addContextEdit?.(edit);
+              continue;
             }
+            const counted = priorRecords.filter((m) => m.role !== 'system');
+            const target = counted[edit.targetIndex];
+            const given = nativeSess.getHistoryMessageIds?.().filter((m) => m.role !== 'system').length ?? 0;
+            nativeSess.addContextEdit?.(target
+              ? { ...edit, targetMessageId: target.id, targetIndex: undefined }
+              : { ...edit, targetIndex: given + edit.targetIndex - counted.length });
           }
           // Commit Turn-1 skills baseline ONLY once the system prompt is actually delivered to driver.startSession
           if (live.skillsRegistry && live.optInRuntimes.skills && !liveSec.nonOwner && !skillsTurnOneRendered.has(ctx.session.id)) {
@@ -2288,6 +2240,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             undelivered.delivered(ctx.session.id, delivered);
             idleDriverSessions.remember(ctx.session.id, program);
           };
+          let isConversationKept = false;
+          /** Keeps what the model was given, so that the session can be opened with it again. */
+          const onConversation: NativeDriverTurnCallbacks['onConversation'] = (messages, summaryId) => {
+            if (sink.isClosed() || !sink.getMessage(ctx.userMessageId)) return;
+            keepConversation(sink, { sessionId: ctx.session.id, turnId: ctx.turnId }, messages, { startsTurn: !isConversationKept, summaryId });
+            isConversationKept = true;
+            program.seenThrough = ctx.assistantMessageId;
+          };
           /** The row that says the program tries a failed request again; it ends when the program goes on. */
           let retryRow: ToolActivitySummary | undefined;
           let retryRows = 0;
@@ -2319,6 +2279,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             title: conversationTitle(sink.getSession(ctx.session.id)?.title ?? ctx.session.title, transcript),
             ...(ctx.continuation?.continuesReply ? { continuesCutOff: true } : {}),
             onPromptSent,
+            ...(driver.id === 'native' ? { onConversation } : {}),
             onPromptRefused: () => {
               isPromptSent = false;
               if (program.seenThrough === ctx.assistantMessageId) program.seenThrough = seenBefore;
@@ -2834,6 +2795,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           cleanup();
           rejectStep(new Error(ev.error));
         } else if (ev.type === 'turn.cancelled') {
+          // Stopped for an instruction, it goes on with that.
+          if (ev.isSteered) return;
           settled = true;
           cleanup();
           rejectStep(new Error('Workflow step cancelled'));

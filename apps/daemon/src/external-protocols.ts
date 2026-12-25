@@ -930,9 +930,10 @@ export class ExternalProtocolsHandler {
             finish({ status: 'failed', content: accumulated, error: ev.error, turnId: ev.turnId });
           }
         } else if (ev.type === 'turn.cancelled') {
-          if (!targetTurnId || ev.turnId === targetTurnId) {
-            finish({ status: 'canceled', content: ev.partialContent || accumulated, turnId: ev.turnId });
-          }
+          if (targetTurnId && ev.turnId !== targetTurnId) return;
+          // Stopped for an instruction, it goes on with that in the next turn.
+          if (ev.isSteered) targetTurnId = undefined;
+          else finish({ status: 'canceled', content: ev.partialContent || accumulated, turnId: ev.turnId });
         }
       };
 
@@ -990,6 +991,11 @@ export class ExternalProtocolsHandler {
         this.persistRun(run);
         this.detachRunTracker(run);
       } else if (ev.type === 'turn.cancelled' && (!run.turnId || ev.turnId === run.turnId)) {
+        // Stopped for an instruction, it goes on with that in the next turn.
+        if (ev.isSteered) {
+          run.turnId = undefined;
+          return;
+        }
         run.status = 'canceled';
         run.output = ev.partialContent;
         run.updatedAt = this.daemon.clockNow();

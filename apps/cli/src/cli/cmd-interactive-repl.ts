@@ -437,7 +437,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       inlineTurnActive = false;
       mdStream.reset();
       flushPendingInlineUsage();
-      writeInline('\n[Turn cancelled]\n');
+      writeInline(env.event.isSteered ? '\n' : '\n[Turn cancelled]\n');
       repaintPromptFn?.();
     } else if (env.event.type === 'turn.failed') {
       activeTools.clear();

@@ -446,8 +446,8 @@ function buildWorkspaceModalLayerUncached(
     return { kind: 'surface', title: 'Accounts of Other Programs', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'contract-change') {
-    const layer = buildProgramAccountsModal({ heading: 'Change Contract', cols, rows, ...contractChangeOnScreen(wm), isLight, tokens });
-    return { kind: 'surface', title: 'Change Contract', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+    const layer = buildProgramAccountsModal({ heading: 'Work Contract', cols, rows, ...contractChangeOnScreen(wm), isLight, tokens });
+    return { kind: 'surface', title: 'Work Contract', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'program-server') {
     const layer = buildProgramServerModal({

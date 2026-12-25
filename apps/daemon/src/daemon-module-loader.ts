@@ -636,7 +636,10 @@ export function populateOptInCatalog(deps: {
     }),
     defaultTriggerCwd: resolvePrimaryWorkspaceRoot,
     hasDecisionId: (id) => Boolean(decisionLog.get(id)),
-    onContractsReady: (eng) => { live.contractsEngine = eng; },
+    onContractsReady: (eng) => {
+      live.contractsEngine = eng;
+      if (eng) eng.onChanged = (contractId) => { auth.broadcastCustomEvent({ type: 'contract.updated', contractId }); };
+    },
     workflowStepRunner: (step, priorOutputs, signal, context) =>
       turnPipeline.runWorkflowStepInDaemon(
         step,

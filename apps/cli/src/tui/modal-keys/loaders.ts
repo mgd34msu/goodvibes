@@ -483,7 +483,7 @@ export async function loadResourceInspector(
       return {
         title: 'Work Contracts',
         emptyMessage: 'No autonomous work contracts yet. Use /work create <title> :: <goal>.',
-        primaryHint: 'change contract',
+        primaryHint: 'open contract',
         items: list.map((c) => ({
           id: c.id,
           label: c.title,
@@ -497,7 +497,7 @@ export async function loadResourceInspector(
             c.structuredCriteria.length > 0 ? 'Criteria:' : 'No criteria.',
             ...c.structuredCriteria.map(({ text }) => `- ${text}`),
             '',
-            unchangeableReason(c) ?? 'Press Enter to change the contract. That gives it new rounds.',
+            unchangeableReason(c) ?? 'Press Enter to run or change the contract. A change gives it new rounds.',
           ],
         })),
       };

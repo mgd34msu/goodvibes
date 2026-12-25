@@ -76,6 +76,10 @@ export class ContractEngine {
 
   private readonly attemptSessions?: ContractAttemptSessions | undefined;
 
+  /** A contract, or one of its tasks or attempts, is no longer as it was. */
+  onChanged: ((contractId: string) => void) | undefined;
+  private readonly changedContracts = new Set<string>();
+
   constructor(private readonly db: Database, options?: ContractEngineOptions) {
     this.attemptSessions = options?.attemptSessions;
     this.worktreeProvisioner = options?.worktreeProvisioner;
@@ -92,6 +96,29 @@ export class ContractEngine {
       this.pendingSessionPatches,
       this.pendingPostTurns,
     );
+  }
+
+  /** Says once that a contract changed, after everything that is written along with it. */
+  private noteChange(contractId: string | undefined): void {
+    if (!this.onChanged || contractId === undefined) return;
+    this.changedContracts.add(contractId);
+    if (this.changedContracts.size > 1) return;
+    queueMicrotask(() => {
+      const changed = [...this.changedContracts];
+      this.changedContracts.clear();
+      for (const id of changed) this.onChanged?.(id);
+    });
+  }
+
+  private noteAttemptChange(attemptId: string): void {
+    if (!this.onChanged) return;
+    this.noteChange(this.db.query<{ contract_id: string }, [string]>('SELECT contract_id FROM mod_contract_attempts WHERE id = ?').get(attemptId)?.contract_id);
+  }
+
+  /** The session of an attempt was paused, resumed or bound; other sessions are no concern of a contract. */
+  noteSessionChange(sessionId: string): void {
+    if (!this.onChanged) return;
+    this.noteChange(this.db.query<{ contract_id: string }, [string]>('SELECT contract_id FROM mod_contract_attempts WHERE session_id = ?').get(sessionId)?.contract_id);
   }
 
   createContract(input: {
@@ -141,6 +168,7 @@ export class ContractEngine {
       now,
       now,
     );
+    this.noteChange(id);
     return this.getContractDetail(id)!.contract;
   }
 
@@ -214,6 +242,7 @@ export class ContractEngine {
       const updated: StructuredCriterion[] = structured.map((c) =>
         c.disposition === 'judged' ? { ...c, status } : c,
       );
+      this.noteChange(contractId);
       return this.db.query("UPDATE mod_contracts SET criteria_structured_json = ?, updated_at = ? WHERE id = ? AND status NOT IN ('cancelled', 'completed')")
         .run(JSON.stringify(updated), Date.now(), contractId).changes > 0;
     }).immediate();
@@ -237,6 +266,7 @@ export class ContractEngine {
       ) {
         return false;
       }
+      this.noteChange(contractId);
       return this.db.query("UPDATE mod_contracts SET status = ?, updated_at = ? WHERE id = ? AND status NOT IN ('cancelled', 'completed')")
         .run(status, Date.now(), contractId).changes > 0;
     }).immediate();
@@ -358,6 +388,7 @@ export class ContractEngine {
         JSON.stringify(after),
         now,
       );
+      this.noteChange(input.contractId);
 
       return {
         id: amendmentId,
@@ -433,6 +464,7 @@ export class ContractEngine {
       JSON.stringify(input.receipt),
       createdAt,
     );
+    this.noteChange(input.contractId);
     return { ...input, id, createdAt };
   }
 
@@ -539,6 +571,7 @@ export class ContractEngine {
     this.db.query(
       'INSERT INTO mod_contract_tasks (id, contract_id, title, depends_on_json, status, session_id, evidence, updated_at) VALUES (?, ?, ?, ?, \'pending\', ?, NULL, ?)',
     ).run(id, input.contractId, title, JSON.stringify(dependsOn), input.sessionId ?? null, now);
+    this.noteChange(input.contractId);
     return {
       id,
       contractId: input.contractId,
@@ -555,12 +588,13 @@ export class ContractEngine {
       'SELECT t.contract_id, c.status FROM mod_contract_tasks t JOIN mod_contracts c ON c.id = t.contract_id WHERE t.id = ?',
     ).get(input.taskId);
     if (!row || isTerminalContractStatus(row.status)) return false;
+    this.noteChange(row.contract_id);
     return this.db.query('UPDATE mod_contract_tasks SET status = ?, evidence = COALESCE(?, evidence), updated_at = ? WHERE id = ?')
       .run(input.status, input.evidence ?? null, Date.now(), input.taskId).changes > 0;
   }
 
-
   addAttempt(input: Parameters<ContractAttemptStore['addAttempt']>[0]): ContractAttemptRecord {
+    this.noteChange(input.contractId);
     return this.attempts.addAttempt(input);
   }
 
@@ -585,14 +619,17 @@ export class ContractEngine {
   }
 
   bindAttemptSession(attemptId: string, sessionId: string, summary?: string): ContractAttemptRecord | undefined {
+    this.noteAttemptChange(attemptId);
     return this.attempts.bindAttemptSession(attemptId, sessionId, summary);
   }
 
   updateAttempt(attemptId: string, patch: AttemptPatch): boolean {
+    this.noteAttemptChange(attemptId);
     return this.attempts.updateAttempt(attemptId, patch);
   }
 
   updateAttemptBySession(sessionId: string, patch: PendingSessionAttemptPatch): boolean {
+    this.noteSessionChange(sessionId);
     return this.attempts.updateAttemptBySession(sessionId, patch);
   }
 
@@ -607,6 +644,7 @@ export class ContractEngine {
   private bumpAttemptEpoch(attemptId: string): number {
     const next = (this.attemptMutationEpoch.get(attemptId) ?? 0) + 1;
     this.attemptMutationEpoch.set(attemptId, next);
+    this.noteAttemptChange(attemptId);
     return next;
   }
 
@@ -900,6 +938,7 @@ export class ContractEngine {
   }
 
   pickWinner(contractId: string, attemptId: string, decisionId?: string): boolean {
+    this.noteChange(contractId);
     return pickWinnerImpl(this.getVerificationHost(), contractId, attemptId, decisionId);
   }
 
@@ -908,12 +947,13 @@ export class ContractEngine {
     attemptId: string,
     opts?: Parameters<typeof pickWinnerWithMergeImpl>[3],
   ): Promise<PickWinnerResult> {
-    return pickWinnerWithMergeImpl(this.getVerificationHost(), contractId, attemptId, opts);
+    return pickWinnerWithMergeImpl(this.getVerificationHost(), contractId, attemptId, opts).finally(() => this.noteChange(contractId));
   }
 
   verifyExecutionProof(
     input: Parameters<typeof verifyExecutionProofImpl>[1],
   ): ReturnType<typeof verifyExecutionProofImpl> {
+    this.noteChange(input.contractId);
     return verifyExecutionProofImpl(this.getVerificationHost(), input);
   }
 

@@ -61,6 +61,7 @@ import { usagePeriodOf } from '../usage-text.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { openExternalEditor, type ComposerDraft } from './composer.ts';
 import { buildTuiShortcutsHelpLines } from './compositor.ts';
+import { refreshContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import { openImportScreen } from './import-screen.ts';
@@ -2665,6 +2666,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       hydrateSessionTranscript(tui);
       resyncActiveSession();
     }
+    if (reconnectedNow || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
     syncSpinner();
     if (!reconnectedNow && !gapSnapshotArrived && isStreamingOnlyStateDelta(prevState, st, tui.activeSessionId)) return;
     scheduleRender('frame');

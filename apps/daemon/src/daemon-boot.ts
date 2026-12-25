@@ -1231,6 +1231,7 @@ export function createDaemonFleetCoordinator(deps: {
       // Resumed and paused again, before what the first pause cut off has ended.
       if (!engine.isCutOffByPause(node.sessionId)) programActivities.stop(node.sessionId);
       fleet.showPause(node.sessionId, 'paused', { exceptNodeId: node.id });
+      live.contractsEngine?.noteSessionChange(node.sessionId);
     },
     onResumeNode: (node) => {
       if (!node.sessionId) return false;
@@ -1239,6 +1240,7 @@ export function createDaemonFleetCoordinator(deps: {
       // Resumed so soon that the paused turn has not ended yet, what it was at work on, or what waits, comes next.
       const goesOn = engine.drainSessionQueue(sid) || Boolean(sink.getSession(sid)?.activeTurnId);
       fleet.showPause(sid, goesOn ? 'running' : 'idle', { exceptNodeId: node.id });
+      live.contractsEngine?.noteSessionChange(sid);
       // Ephemeral `turn_*` nodes belong to a single cancelled turn; even if a queued turn drains
       // (creating a brand-new `turn_<next>` node), this `turn_*` node must settle cleanly to `'done'`.
       return goesOn && !node.id.startsWith('turn_');

@@ -1,13 +1,20 @@
-/** Changing a work contract in the terminal app: its criteria as rows to reword, drop and add. It opens from the list of contracts. */
+/** A work contract in the terminal app: its criteria as rows to reword, drop and add, running it, and its attempts. It opens from the list of contracts. */
 import {
+  attemptState,
+  CANDIDATE_COUNTS,
+  CANDIDATE_DRIVERS,
+  contractCandidates,
   contractChange,
   contractRounds,
   draftOfCriteria,
   unchangeableReason,
   type ChangeableContract,
+  type ContractAttemptState,
   type CriterionDraft,
 } from '@goodvibes/client-runtime';
-import { loadResourceInspector, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
+import type { DriverId } from '@goodvibes/contracts';
+import { inspectorRefreshTicketMap, loadResourceInspector, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
+import { filterInspectorItems } from './modals.ts';
 import type { AccountsEditorView, AccountsRow, AccountsView } from './modals/program-accounts.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
 import { deleteLastCodePoint } from './width.ts';
@@ -18,7 +25,14 @@ export interface ContractChangeScreen {
   readonly list: Extract<ActiveWorkspaceModal, { kind: 'inspector' }>;
   readonly contractId: string;
   contract?: ChangeableContract | undefined;
+  attempts: readonly ContractAttemptState[];
+  /** As the contract was when the draft was made: what is changed elsewhere in the meantime stays. */
+  before?: ChangeableContract | undefined;
   draft: CriterionDraft[];
+  /** What the next run is made of. */
+  candidates: number;
+  drivers: readonly DriverId[];
+  isLaunching: boolean;
   selectedIndex: number;
   editor?: { readonly at: number; readonly before: string; text: string } | undefined;
   /** Esc was pressed once with something changed. */
@@ -29,13 +43,38 @@ export interface ContractChangeScreen {
 
 type Actions = Pick<TuiSessionActions, 'renderNow'>;
 
-function hasChanges({ contract, draft }: ContractChangeScreen): boolean {
-  return contract !== undefined && !contractChange(contract, draft).isEmpty;
+function hasChanges({ before, draft }: ContractChangeScreen): boolean {
+  return before !== undefined && !contractChange(before, draft).isEmpty;
 }
 
-function rowsOf({ contract, draft, isSaving }: ContractChangeScreen): AccountsRow[] {
-  if (!contract || unchangeableReason(contract)) return [];
-  const change = contractChange(contract, draft);
+function runRows(screen: ContractChangeScreen): AccountsRow[] {
+  const { contract, candidates, isLaunching } = screen;
+  if (!contract || contract.status === 'completed' || contract.status === 'cancelled') return [];
+  return [
+    { id: 'candidates', label: 'Candidates', right: `${candidates}` },
+    ...contractCandidates(candidates, screen.drivers).map(({ driverId }, idx): AccountsRow => ({ id: `driver:${idx}`, label: `Candidate ${idx + 1}`, right: driverId })),
+    {
+      id: 'run',
+      label: isLaunching ? 'Launching…' : `Run Best-of-${candidates}`,
+      ...(hasChanges(screen) ? { detail: 'by the criteria that are saved' } : {}),
+      isMuted: isLaunching,
+    },
+  ];
+}
+
+function rowsOf(screen: ContractChangeScreen): AccountsRow[] {
+  const { contract, before, attempts, draft, isSaving } = screen;
+  const moreRows = [
+    ...runRows(screen),
+    ...attempts.map((attempt): AccountsRow => ({
+      id: `attempt:${attempt.id}`,
+      label: `${attempt.label} (${attempt.driverId})`,
+      detail: attempt.summary.replace(/\s+/g, ' ').trim(),
+      right: attemptState(attempt),
+    })),
+  ];
+  if (!contract || !before || unchangeableReason(contract)) return moreRows;
+  const change = contractChange(before, draft);
   return [
     ...draft.map((criterion, idx): AccountsRow => {
       const mark = criterion.isDropped ? 'dropped' : !criterion.id ? 'new' : change.reword[criterion.id] !== undefined ? 'reworded' : undefined;
@@ -48,6 +87,7 @@ function rowsOf({ contract, draft, isSaving }: ContractChangeScreen): AccountsRo
       detail: change.problem ?? (change.isEmpty ? 'with the same criteria' : `${change.instruction}. The contract gets new rounds.`),
       isMuted: change.problem !== undefined || isSaving,
     },
+    ...moreRows,
   ];
 }
 
@@ -67,7 +107,8 @@ export function contractChangeOnScreen(screen: ContractChangeScreen): {
       lines: contract
         ? [
             { text: contract.goal },
-            { text: reason ?? `${contractRounds(contract)}. Attempts that passed are judged again by criteria that are new or reworded.`, isWarning: !reason && contract.fixRounds >= contract.maxFixRounds },
+            { text: `Status: ${contract.status}, ${contractRounds(contract)}.`, isWarning: !reason && contract.fixRounds >= contract.maxFixRounds },
+            { text: reason ?? 'Attempts that passed are judged again by criteria that are new or reworded.' },
           ]
         : [{ text: 'Loading…' }],
       rows: rowsOf(screen),
@@ -100,15 +141,33 @@ export function openContractChange(
   contractId: string,
 ): void {
   const screen: ContractChangeScreen = {
-    kind: 'contract-change', list, contractId, draft: [], selectedIndex: 0, isLeaving: false, isSaving: false,
+    kind: 'contract-change', list, contractId, attempts: [], draft: [], candidates: 2, drivers: [], isLaunching: false,
+    selectedIndex: 0, isLeaving: false, isSaving: false,
   };
   tui.activeWorkspaceModal = screen;
   actions.renderNow();
+  load(tui, actions, screen);
+}
+
+/** The criteria as they are now, unless the user is changing them. */
+function showFreshCriteria(screen: ContractChangeScreen): void {
+  if (!screen.contract || screen.editor || screen.isSaving || hasChanges(screen)) return;
+  screen.before = screen.contract;
+  screen.draft = draftOfCriteria(screen.contract);
+}
+
+const newestLoad = new WeakMap<ContractChangeScreen, symbol>();
+
+function load(tui: TuiSessionState, actions: Actions, screen: ContractChangeScreen): void {
   const isShown = whileShown(tui, screen);
-  void tui.client.call<{ contract: ChangeableContract }>('contracts.detail', { contractId }).then(
-    ({ contract }) => {
+  const ticket = Symbol();
+  newestLoad.set(screen, ticket);
+  void tui.client.call<{ contract: ChangeableContract; attempts: readonly ContractAttemptState[] }>('contracts.detail', { contractId: screen.contractId }).then(
+    ({ contract, attempts }) => {
+      if (newestLoad.get(screen) !== ticket) return;
       screen.contract = contract;
-      screen.draft = draftOfCriteria(contract);
+      screen.attempts = attempts;
+      showFreshCriteria(screen);
       if (isShown()) actions.renderNow();
     },
     (err: unknown) => {
@@ -118,6 +177,33 @@ export function openContractChange(
   );
 }
 
+function loadList(tui: TuiSessionState, actions: Actions, list: ContractChangeScreen['list']): void {
+  const { hostGen } = tui;
+  const ticket = (inspectorRefreshTicketMap.get(list) ?? 0) + 1;
+  inspectorRefreshTicketMap.set(list, ticket);
+  void loadResourceInspector(tui, 'work').then(({ items }) => {
+    // An empty answer is a machine that did not reply.
+    if (tui.closed || tui.hostGen !== hostGen || items.length === 0 || inspectorRefreshTicketMap.get(list) !== ticket) return;
+    const selected = filterInspectorItems(list.items, list.query)[list.selectedIndex]?.id;
+    list.items = items;
+    const shown = filterInspectorItems(items, list.query);
+    const at = shown.findIndex(({ id }) => id === selected);
+    list.selectedIndex = Math.max(0, at === -1 ? Math.min(list.selectedIndex, shown.length - 1) : at);
+    if (tui.activeWorkspaceModal === list) actions.renderNow();
+  });
+}
+
+/** Contracts changed, or may have while there was no connection: what is shown of them is loaded again. */
+export function refreshContracts(tui: TuiSessionState, actions: Actions): void {
+  const modal = tui.activeWorkspaceModal;
+  if (modal?.kind === 'contract-change') {
+    load(tui, actions, modal);
+    loadList(tui, actions, modal.list);
+  } else if (modal?.kind === 'inspector' && modal.resourceKind === 'work') {
+    loadList(tui, actions, modal);
+  }
+}
+
 function backToList(tui: TuiSessionState, actions: Actions, { list }: ContractChangeScreen, notice?: string): void {
   list.statusNotice = notice;
   tui.activeWorkspaceModal = list;
@@ -125,16 +211,16 @@ function backToList(tui: TuiSessionState, actions: Actions, { list }: ContractCh
 }
 
 function save(tui: TuiSessionState, actions: Actions, screen: ContractChangeScreen): void {
-  const { contract, list } = screen;
-  if (!contract || screen.isSaving) return;
-  const { instruction, add, reword, dropIds, problem } = contractChange(contract, screen.draft);
+  const { before, contractId, list } = screen;
+  if (!before || screen.isSaving) return;
+  const { instruction, add, reword, dropIds, problem } = contractChange(before, screen.draft);
   if (problem) {
     screen.statusNotice = problem;
     return;
   }
   screen.isSaving = true;
   const isShown = whileShown(tui, screen);
-  void tui.client.call('contracts.amend', { contractId: contract.id, instruction, add, reword, dropIds }).then(async () => {
+  void tui.client.call('contracts.amend', { contractId, instruction, add, reword, dropIds }).then(async () => {
     const fresh = await loadResourceInspector(tui, 'work');
     list.items = fresh.items;
     if (isShown()) backToList(tui, actions, screen, 'Changed the contract. It has new rounds.');
@@ -144,6 +230,24 @@ function save(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
     if (isShown()) actions.renderNow();
   });
 }
+
+function run(tui: TuiSessionState, actions: Actions, screen: ContractChangeScreen): void {
+  if (screen.isLaunching) return;
+  const { contractId, candidates, drivers } = screen;
+  screen.isLaunching = true;
+  const isShown = whileShown(tui, screen);
+  const end = (notice: string): void => {
+    screen.isLaunching = false;
+    screen.statusNotice = notice;
+    if (isShown()) actions.renderNow();
+  };
+  void tui.client.call('contracts.run', { contractId, candidates: contractCandidates(candidates, drivers) }).then(
+    () => end(`Launched Best-of-${candidates} contract run`),
+    (err: unknown) => end(words(err)),
+  );
+}
+
+const after = <T>(all: readonly T[], now: T): T => all[(all.indexOf(now) + 1) % all.length] ?? now;
 
 /** Esc: out of the line that is typed in, then back to the list. */
 export function leaveContractChange(tui: TuiSessionState, actions: Actions, screen: ContractChangeScreen): void {
@@ -158,6 +262,7 @@ export function leaveContractChange(tui: TuiSessionState, actions: Actions, scre
   screen.statusNotice = undefined;
   if (editor) {
     screen.editor = undefined;
+    showFreshCriteria(screen);
     actions.renderNow();
   } else {
     backToList(tui, actions, screen);
@@ -194,6 +299,7 @@ export function handleContractChangeKey(
     if (ev.name === 'return') {
       keepTyped(screen, editor.at, editor.text);
       screen.editor = undefined;
+      showFreshCriteria(screen);
     } else if (ev.name === 'backspace') {
       editor.text = deleteLastCodePoint(editor.text);
     } else if (ev.ctrl && ev.name === 'u') {
@@ -213,7 +319,8 @@ export function handleContractChangeKey(
   const rows = rowsOf(screen);
   const last = Math.max(0, rows.length - 1);
   const selected = Math.min(last, screen.selectedIndex);
-  const criterion = screen.draft[selected];
+  const chosen = rows[selected]?.id ?? '';
+  const criterion = chosen.startsWith('criterion:') ? screen.draft[selected] : undefined;
   screen.isLeaving = false;
   screen.statusNotice = undefined;
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
@@ -223,7 +330,14 @@ export function handleContractChangeKey(
   } else if (screen.isSaving || rows.length === 0) {
     // Nothing to do until it is saved or loaded.
   } else if (nav === 'choose' || ev.name === 'return') {
-    if (rows[selected]?.id === 'save') save(tui, actions, screen);
+    if (chosen === 'save') save(tui, actions, screen);
+    else if (chosen === 'run') run(tui, actions, screen);
+    else if (chosen === 'candidates') screen.candidates = after(CANDIDATE_COUNTS, screen.candidates);
+    else if (chosen.startsWith('driver:')) {
+      const at = Number(chosen.slice('driver:'.length));
+      screen.drivers = contractCandidates(Math.max(...CANDIDATE_COUNTS), screen.drivers)
+        .map(({ driverId }, idx) => (idx === at ? after(CANDIDATE_DRIVERS, driverId) : driverId));
+    } else if (chosen.startsWith('attempt:')) screen.statusNotice = screen.attempts.find(({ id }) => chosen === `attempt:${id}`)?.summary;
     else screen.editor = { at: criterion ? selected : screen.draft.length, before: criterion?.text ?? '', text: criterion?.text ?? '' };
   } else if (((ev.ctrl && ev.name === 'd') || ev.name === 'delete') && criterion) {
     screen.draft = criterion.id

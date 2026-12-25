@@ -286,6 +286,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   }),
   /** A workflow the session started moved on. */
   z.object({ type: z.literal('workflow.updated'), sessionId: z.string(), run: WorkflowRunViewSchema }),
+  /** A work contract, or one of its tasks or attempts, changed. A screen that shows it loads it again. Not stored. */
+  z.object({ type: z.literal('contract.updated'), contractId: z.string() }),
   z.object({
     type: z.literal('turn.completed'),
     sessionId: z.string(),
@@ -419,6 +421,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
   switch (event.type) {
     case 'project.upserted':
     case 'project.deleted':
+    case 'contract.updated':
       return 'project';
     case 'session.created':
     case 'session.updated':

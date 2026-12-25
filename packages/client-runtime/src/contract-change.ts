@@ -1,4 +1,5 @@
-/** Changing a work contract in a screen: its criteria as they are typed, and what the service is sent for them. */
+/** A work contract in a screen: its attempts, running it, its criteria as they are typed, and what the service is sent for them. */
+import type { DriverId } from '@goodvibes/contracts';
 
 export interface ContractCriterion {
   readonly id: string;
@@ -14,6 +15,30 @@ export interface ChangeableContract {
   readonly fixRounds: number;
   readonly maxFixRounds: number;
   readonly structuredCriteria: readonly ContractCriterion[];
+}
+
+export interface ContractAttemptState {
+  readonly id: string;
+  readonly label: string;
+  readonly driverId: string;
+  readonly summary: string;
+  readonly verificationStatus?: 'pending' | 'passed' | 'failed' | undefined;
+  readonly isPaused?: boolean | undefined;
+  readonly winner: boolean;
+}
+
+/** How far an attempt is, in a word. */
+export function attemptState({ winner, isPaused, verificationStatus }: ContractAttemptState): string {
+  return winner ? 'winner' : isPaused ? 'paused' : verificationStatus ?? '';
+}
+
+/** How many candidates a run can have, and what each of them can work with. */
+export const CANDIDATE_COUNTS = [2, 3, 4] as const;
+export const CANDIDATE_DRIVERS: readonly DriverId[] = ['native', 'claude-code', 'codex', 'opencode', 'muse', 'acp'];
+
+/** What `contracts.run` is sent for the first `count` of the drivers chosen. */
+export function contractCandidates(count: number, drivers: readonly DriverId[]): Array<{ readonly label: string; readonly driverId: DriverId }> {
+  return Array.from({ length: count }, (_, idx) => ({ label: `Attempt ${idx + 1}`, driverId: drivers[idx] ?? 'native' }));
 }
 
 export interface CriterionDraft {

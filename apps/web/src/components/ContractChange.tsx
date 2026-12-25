@@ -18,10 +18,12 @@ export function ContractChange(props: {
 }) {
   const { contract, onSave } = props;
   const [draft, setDraft] = useState<readonly CriterionDraft[]>();
+  // As it was when the change began: what is changed elsewhere in the meantime stays.
+  const [before, setBefore] = useState(contract);
   const [isSaving, setIsSaving] = useState(false);
   const reason = unchangeableReason(contract);
   const isUsedUp = contract.fixRounds >= contract.maxFixRounds;
-  const change = draft && contractChange(contract, draft);
+  const change = draft && contractChange(before, draft);
   const edit = (at: number, patch: Partial<CriterionDraft>): void => {
     setDraft((now) => now?.map((criterion, idx) => (idx === at ? { ...criterion, ...patch } : criterion)));
   };
@@ -33,7 +35,14 @@ export function ContractChange(props: {
         <div className="gv-row-wrap">
           <span className={`gv-pill ${isUsedUp && !reason ? 'gv-pill-warn' : ''}`}>{contractRounds(contract)}</span>
           {!draft && !reason && (
-            <button type="button" className="gv-btn" onClick={() => setDraft(draftOfCriteria(contract))}>
+            <button
+              type="button"
+              className="gv-btn"
+              onClick={() => {
+                setBefore(contract);
+                setDraft(draftOfCriteria(contract));
+              }}
+            >
               <Pencil size={13} /> Change contract
             </button>
           )}

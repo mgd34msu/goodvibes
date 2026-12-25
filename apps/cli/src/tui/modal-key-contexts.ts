@@ -240,7 +240,7 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
   },
   {
     id: 'modal.contract-change',
-    title: 'Change Contract',
+    title: 'Work Contract',
     actions: [
       { id: 'contract-change.choose', label: 'Do what is selected / keep what is typed', defaultBindings: ['enter'] },
       { id: 'contract-change.drop', label: 'Drop or keep the selected criterion', defaultBindings: ['ctrl+d', 'delete'] },

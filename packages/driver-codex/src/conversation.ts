@@ -37,6 +37,7 @@ import { listCodexModels, normalizeCodexModelId } from './models.ts';
 import type { CodexPermissions } from './permissions.ts';
 import { answerCodexRequest } from './requests.ts';
 import { CodexRunningWork } from './running-work.ts';
+import { canShortenInBackground, shorteningSettings } from './shortening.ts';
 import { CodexTurn, type CodexTurnEnd } from './turn.ts';
 import { CodexTurnUsage } from './turn-usage.ts';
 import { CodexAccountLimits } from './usage-limits.ts';
@@ -49,6 +50,7 @@ const STOP_RETRY_MS = 200;
 const FORCED_STOP_GRACE_MS = 10;
 const LAST_STOP_TIMEOUT_MS = 2_000;
 const MODEL_LIST_TIMEOUT_MS = 5_000;
+const CONFIG_TIMEOUT_MS = 3_000;
 
 export interface CodexConversationInput {
   readonly program: CodexSubprocessLike;
@@ -123,8 +125,9 @@ export class CodexConversation implements DriverSession {
 
   private async start(): Promise<void> {
     const { sessionOpts, startTimeoutMs } = this.input;
-    await this.server.initialize(startTimeoutMs);
-    const settings = this.threadSettings();
+    const about = await this.server.initialize(startTimeoutMs);
+    const shortening = canShortenInBackground(about?.['userAgent']) ? shorteningSettings(await this.userConfig()) : {};
+    const settings = this.threadSettings(shortening);
     const { resumeSessionId } = sessionOpts;
     let opened: Fields | undefined;
     let isReopened = false;
@@ -152,11 +155,19 @@ export class CodexConversation implements DriverSession {
     }
   }
 
-  private threadSettings() {
+  /** The user's own settings of Codex for this folder; undefined when Codex does not say them. */
+  private async userConfig(): Promise<Fields | undefined> {
+    const answer = await this.server.request('config/read', { cwd: this.input.sessionOpts.cwd }, { timeoutMs: CONFIG_TIMEOUT_MS })
+      .catch(() => undefined);
+    return record(record(answer)?.['config']);
+  }
+
+  private threadSettings(shortening: Fields) {
     const { sessionOpts, level, isNonOwner, permissions } = this.input;
     const model = sessionOpts.model ? normalizeCodexModelId(sessionOpts.model) : undefined;
     const mcpServers = isNonOwner ? {} : serverSettings(sessionOpts.mcpServers);
     const mcpServerIds = Object.keys(mcpServers);
+    const config = { ...(mcpServerIds.length > 0 ? { mcp_servers: mcpServers } : {}), ...shortening };
     return {
       cwd: sessionOpts.cwd,
       // All sent, so that the user's own Codex settings never give a thread more than the level does.
@@ -173,7 +184,7 @@ export class CodexConversation implements DriverSession {
           : readOnlyFoldersNote(sessionOpts.readOnlyWorkspaceRoots),
       }),
       ...(model ? { model } : {}),
-      ...(mcpServerIds.length > 0 ? { config: { mcp_servers: mcpServers } } : {}),
+      ...(Object.keys(config).length > 0 ? { config } : {}),
     };
   }
 

@@ -8,7 +8,6 @@ import {
   secretPromptIn,
   unofferedApprovalText,
   type GoodVibesClient,
-  type ProgramChoice,
 } from '@goodvibes/client-runtime';
 import {
   type ApprovalQuestion,

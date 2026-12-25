@@ -41,7 +41,7 @@ import {
   type PublicAgent,
 } from '@goodvibes/contracts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
-import { doneNotice, failedNotice, failure } from './modals/notice.ts';
+import { doneNotice, failedNotice } from './modals/notice.ts';
 import type { PageLine } from './modals/pages.ts';
 import {
   escapeOnPage,

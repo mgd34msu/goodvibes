@@ -2414,7 +2414,7 @@ async function commitBeforeQuit(ctx: WriteQuitContext, message: string): Promise
       await Promise.race([made.catch(() => {}), new Promise((go) => { stopped.addEventListener('abort', go, { once: true }); })]);
     });
     if (isOver) break;
-    const answer = await client.call<{ readonly stopped: boolean }>('git.commit.stop', { cwd, force });
+    const answer: { readonly stopped: boolean } = await client.call('git.commit.stop', { cwd, force });
     if (answer.stopped && !force) ctx.write('[wq] Stopping the hook. Ctrl+C again ends it at once.\n');
     force ||= answer.stopped;
   }

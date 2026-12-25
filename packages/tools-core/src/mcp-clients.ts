@@ -2126,7 +2126,7 @@ export class McpHttpClient extends McpClientBase {
       }
       const res = await this.readPostSseForId(resp, targetId, call);
       if (res.matched) return res.matched;
-      const nextLastEventId = sanitizeLastEventIdHeader(res.lastEventId) ?? (call ? lastEventId : undefined);
+      const nextLastEventId: string | undefined = sanitizeLastEventIdHeader(res.lastEventId) ?? (call ? lastEventId : undefined);
       if (!nextLastEventId) return undefined;
       lastEventId = nextLastEventId;
       retryMs = res.retryMs ?? retryMs ?? (call ? 1_000 : undefined);

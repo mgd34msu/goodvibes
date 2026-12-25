@@ -158,7 +158,7 @@ export async function readStreamBounded(
 interface OwnGroupProcess {
   readonly pid: number;
   readonly exitCode: number | null;
-  readonly signalCode: NodeJS.Signals | null;
+  readonly signalCode: number | NodeJS.Signals | null;
   kill(signal?: number | NodeJS.Signals): void;
 }
 

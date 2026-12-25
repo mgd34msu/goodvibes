@@ -1016,7 +1016,9 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             onElicitation: serverElicitationHandler,
             onToolsChanged: () => readToolsAgain(cfg.id, client),
             onEnded: (why) => serverEnded(cfg.id, client, why),
-            onUnauthorized: (why) => noteRefusal(cfg.id, client, why, sentKeyHeader),
+            onUnauthorized: (why) => {
+              if (client instanceof McpHttpClient) noteRefusal(cfg.id, client, why, sentKeyHeader);
+            },
             oauthToken: signInIsForAnother || replacesSignIn ? undefined : storedSignIn.load(),
             onOAuthTokenRefreshed: (renewed) => {
               storedSignIn.keepRenewed(renewed);

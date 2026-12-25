@@ -19,7 +19,7 @@ import {
 } from '../cli-headless.ts';
 import { handleAcpCommand } from '../cli-management-commands.ts';
 import type { IntakeBinding } from '../intake-journal.ts';
-import { inStartFolder, projectToStartIn, type StartedIn } from '../session-folder.ts';
+import { folderOfSession, inStartFolder, projectToStartIn, type StartedIn } from '../session-folder.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import type { TypedAhead } from '../tui/typed-ahead.ts';
 import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';

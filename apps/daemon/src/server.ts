@@ -1197,7 +1197,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       activeDriverSessions,
       idleDriverSessions,
       programActivities,
-      delegatedChildSessions: provenance.delegatedChildSessions,
       sessionMutationLocks,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       resolveSessionCwd,

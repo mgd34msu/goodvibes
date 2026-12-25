@@ -438,7 +438,6 @@ describe('Cloudflare tunnel retirement, post-commit isolation, Access app/policy
       session_duration: '15m',
       custom_deny_message: 'Ask me first',
       destinations: [{ type: 'public', uri: 'daemon.example.com' }, { type: 'public', uri: 'other.example.com' }],
-      policies: [{ id: 'shared_18', precedence: 2 }],
     });
 
     // 3. D3-23: !input.appId with mismatched prefetchedApp domain throws CLOUDFLARE_ACCESS_APP_DOMAIN_MISMATCH (409)

@@ -98,6 +98,7 @@ const TUNNEL_CONFIG_FIELDS: ReadonlySet<string> = new Set(['ingress', 'warp-rout
 const ACCESS_POLICY_FIELDS: ReadonlySet<string> = new Set([
   ...READ_ONLY_FIELDS, 'name', 'decision', 'precedence', 'include', 'exclude', 'require', 'session_duration',
 ]);
+/** `policies` never goes back: as long as it is missing, Cloudflare leaves the policies of the app as they are. */
 const ACCESS_APP_FIELDS: ReadonlySet<string> = new Set([
   ...READ_ONLY_FIELDS, 'name', 'domain', 'session_duration', 'allowed_idps', 'auto_redirect_to_identity', 'policies',
 ]);
@@ -128,7 +129,6 @@ interface RawAccessApp {
   readonly session_duration?: string;
   readonly allowed_idps?: unknown;
   readonly auto_redirect_to_identity?: unknown;
-  readonly policies?: unknown;
   readonly self_hosted_domains?: unknown;
   readonly destinations?: unknown;
 }
@@ -182,15 +182,6 @@ function movedAppAddresses(app: RawAccessApp, domain: string): Record<string, un
         }
       : {}),
   };
-}
-
-/** The policies an app shares with other apps, as references. Its own policies have an address of their own and stay. */
-function sharedPolicyLinks(policies: unknown): Record<string, unknown> {
-  const links = (Array.isArray(policies) ? policies : [])
-    .filter((p: unknown): p is { id: string; precedence?: unknown } =>
-      Boolean(p) && typeof p === 'object' && (p as { reusable?: unknown }).reusable === true && typeof (p as { id?: unknown }).id === 'string')
-    .map((p) => ({ id: p.id, ...(typeof p.precedence === 'number' ? { precedence: p.precedence } : {}) }));
-  return links.length > 0 ? { policies: links } : {};
 }
 
 /**
@@ -1247,11 +1238,7 @@ export class CloudflareApiClient {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const aId = assertCloudflareSlug(appId, 'appId');
     const app = await this.readRawAccessApplication(accId, aId);
-    const { otherSettings } = otherSettingsOf(app, ACCESS_APP_FIELDS);
-    return {
-      ...this.parseAccessAppRecord(app, { id: aId }),
-      otherSettings: { ...otherSettings, ...sharedPolicyLinks(app.policies) },
-    };
+    return { ...this.parseAccessAppRecord(app, { id: aId }), ...otherSettingsOf(app, ACCESS_APP_FIELDS) };
   }
 
   /** Changes what `changes` names and sends every other setting of the app back as it came. */
@@ -1273,7 +1260,6 @@ export class CloudflareApiClient {
       body: {
         ...Object.fromEntries(Object.entries(app).filter(([key, value]) =>
           !READ_ONLY_FIELDS.has(key) && key !== 'policies' && value !== null && value !== undefined)),
-        ...sharedPolicyLinks(app.policies),
         ...(name !== undefined ? { name } : {}),
         ...(domain !== undefined ? { domain, ...movedAppAddresses(app, domain) } : {}),
         ...(changes.type ? { type: changes.type } : {}),

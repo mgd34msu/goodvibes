@@ -1,6 +1,6 @@
 # Autonomy Slider, Permissions & System One / Jev
 
-GoodVibes v4.3.0 governs every tool call, shell command, file edit, network request, browser action, MCP tool/elicitation call, payment action, and memory promotion through a unified policy evaluator backed by a 6-stop **Autonomy Slider**, a bounded **Shell AST Walker & `ProductReachProbe`**, and a model-agnostic **System One / Jev** decision engine.
+GoodVibes v4.3.0 governs every tool call, shell command, file edit, network request, browser action, MCP tool/elicitation call, payment action, and memory promotion of its own agent through a unified policy evaluator backed by a 6-stop **Autonomy Slider**, a bounded **Shell AST Walker & `ProductReachProbe`**, and a model-agnostic **System One / Jev** decision engine. Other agent programs (Claude Code, Codex, OpenCode, Muse, ACP agents, Antigravity) decide themselves what to ask, and their requests are shown to you.
 
 ---
 
@@ -16,6 +16,28 @@ Cycle autonomy live in the TUI with `Shift+Tab`, adjust it in `/autonomy` or `/s
 | `high` | `jev-decides` | Broader System One / Jev autonomy with elevated thresholds; high-risk and uncertain actions still ask |
 | `max` | `just-vibes` | High-autonomy execution; still enforces OS sandbox, SSRF guards, `ProductReachProbe`, and `never-run` hard-deny rails |
 | `yolo` | `yolo` | Skips interactive confirmations (requires explicit opt-in confirmation in UI); **built-in and owner `never-run` hard-deny rails, OS sandboxing, and payment-card containment remain strictly enforced** |
+
+### Other agent programs
+
+The table above is for GoodVibes' own agent. Another program gets its own mode for your level:
+
+| Level | Claude Code | Codex | OpenCode | Muse | Antigravity | ACP agents |
+| --- | --- | --- | --- | --- | --- | --- |
+| `off` | Plan | Plan, read-only | Plan agent | Asks | Plan, if it has it | Plan or architect mode, if it has one |
+| `low` | Default | Asks before anything untrusted, read-only | Asks for commands, edits, web and outside folders | Asks | Asks | Asks |
+| `medium` | Accept edits | Edits the project, asks for the rest | As Low, edits without asking | As Low | Edits the session's folders, asks for the rest | As Antigravity |
+| `high` | Auto | Codex reviews its own requests | As Low | Auto review | Auto, if your account has it; else as Low | Allows what it asks |
+| `max`, `yolo` | Bypass permissions | Full access | Allow all | Allow all, unrestricted | Allows what it asks | Allows what it asks |
+
+- The `never-run` list, GoodVibes' rules and System One / Jev do not stand in front of these programs. What they do without asking, they do.
+- Questions are always shown to you, and so are Codex requests for network access and whatever Claude Code still asks at `max` and `yolo`, with one exception: a delete that Claude Code itself finds dangerous is not run there and you are not asked. Claude goes on and tells you what is left to delete.
+- When a question of an MCP server offers an answer for the session, Claude Code does not ask it again in this conversation until the program is closed or you use `/clear`.
+- OpenCode 2 follows your own OpenCode rules for web access and the tools of MCP servers, except at `max` and `yolo`, which allow all; OpenCode 1 asks.
+- Antigravity and ACP agents may read and search without a card at every level.
+- At `off` these programs keep your MCP servers and may ask to use them.
+- A new level applies from the next message. A reply that is running keeps the level it started with.
+- A message from a channel stays read-only, whatever the level.
+- When Claude Code cannot have the mode for your level, the turn says so.
 
 ---
 
@@ -61,7 +83,7 @@ Catastrophic command patterns (`rm -rf /`, `rm -rf ~`, fork bombs, `mkfs`, raw b
 ### Managed Policy & Remembered Permission Rules
 
 - **Managed Policy (`packages/policy/src/managed-policy.ts`)**: Operators can layer immutable allow/deny ceilings and tool restrictions that sessions cannot weaken.
-- **Remembered Rules**: Approving a prompt (`y` once, `a` session, `w` workspace) stores durable rules in SQLite (`permission_rules`) scoped by `toolName`, `commandPrefix`, and `pathPrefix`. Inspect or revoke rules anytime in `/permissions` or `/rules`.
+- **Remembered Rules**: Approving a prompt of GoodVibes' own agent once (`y`) stores nothing. `a` (session) and `w` (workspace) store a rule where a safe one exists, in SQLite (`permission_rules`), scoped by `toolName`, `commandPrefix`, and `pathPrefix`; the card offers only what works. A card of another agent program offers the answers that program takes, and the program keeps them itself. Remembered rules apply to GoodVibes' own agent. Inspect or revoke rules anytime in `/permissions` or `/rules`.
 - **Policy Diagnostics**: Run `goodvibes doctor explain "<tool or command>"` to inspect how `PolicyGate` classifies a specific call.
 
 ---

@@ -10,8 +10,65 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 
 ## [Unreleased]
 
+Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVibes as they do in your terminal, with your own settings and sign-in. They decide themselves what to ask, and you see every request, question and plan.
+
+### Added
+
+- **Questions and plans from other programs**: Questions that Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents ask appear as cards, and your answers go back to them. A plan that Claude Code finishes is shown for your answer. Prompts of MCP servers and apps inside Claude Code and Codex are shown too, and so are requests from the helpers a program starts.
+- **OpenCode 2**: Works alongside OpenCode 1.
+- **ACP version 2**: GoodVibes also works with agents that speak version 2 of the Agent Client Protocol.
+- **Antigravity**: Sign in from the terminal app, the web app or the phone, with a Google account, Gemini Enterprise, a Gemini API key or Google Cloud, and use every model your account has, each with its own thinking levels, and your own rules, skills and MCP servers. When a sign-in does not work, it says why. Antigravity can also be added as an ACP agent.
+- **The models of your account**: In a conversation with Claude Code, Codex, OpenCode, Muse, Antigravity or an ACP agent, the model list shows what that program has for your account, with its own names and thinking levels, and nothing else. GoodVibes keeps the last list for each account, so it appears at once. `goodvibes drivers models <program>` prints it.
+- **Their own commands**: Type `/` to use the commands of the program you work with. `/compact` lets it shorten its own conversation.
+- **Going on after a restart**: A reply of another program that an update, a crash or a restart cut off goes on by itself, unless you stopped it or it was waiting for your answer. Claude Code is also told which background work it lost, and goes on with what it waits for. You can turn this off in the settings.
+- **Signing in to Claude Code**: Settings → Providers in the web app has a sign-in for it, with a Claude subscription, an Anthropic Console account or single sign-on. From a phone, or when no browser opens, you paste the code the page shows.
+- **Installing and updating Claude Code and Antigravity**: The settings, `/drivers` in the terminal and `goodvibes drivers install|update <program>` install them with the model providers' own installers, show when a newer version is out, and update them with their own updater or the package manager you installed them with. Where Google's installer does not work, GoodVibes keeps a copy of Antigravity for itself.
+- **Suggested next message**: Claude Code can suggest what to say after a reply; Tab takes the suggestion over. Turn it on in the settings under **Suggest the next message**. It costs one more request on your plan each time.
+- **Task list**: The steps a program keeps for itself are shown as the plan.
+- **Pictures and files**: Attachments reach every program, also while it works. With a Word, Excel or PowerPoint file goes its text, so that every program can read it.
+- **Retries and limits**: The reply says when a program tries a failed request again, and why. When Claude Code or Codex reaches a usage limit, you see which one and when it resets. The settings show Antigravity's limits too, once for Gemini and once for the models of other providers.
+- **Work in the background**: A line above the message box says what another program still does after its reply. Stop beside it, or Esc in the terminal, ends that work.
+
+### Changed
+
+- **Your level sets the program's own mode**: Off plans, Low asks, Medium accepts edits, High uses the program's own reviewer where it has one, Max and YOLO give full access. The `never-run` list, GoodVibes' rules, your GoodVibes hooks and the decision model no longer stand in front of these programs; they still apply to GoodVibes' own agent. The table is in the [permissions guide](docs/autonomy-and-permissions.md#other-agent-programs).
+- **Your own setup**: These programs load your settings, hooks, instructions, MCP servers, memory and environment, and run without GoodVibes' sandbox unless a managed policy requires one.
+- **Claude Code and Antigravity, with caution**: GoodVibes now works with these two in a similar way to [T3 Code](https://github.com/pingdotgg/t3code), whose approach has, as far as we know, not led to banned accounts. Other tools that do it differently have had problems. More in the [providers guide](docs/providers-and-models.md#working-with-another-agent-program).
+- **Subscriptions show only your account's models**: ChatGPT, GitHub Copilot, Qwen, Xiaomi, Z.ai, Kimi Code and OpenCode Go list the models your plan has. GoodVibes no longer adds others, and says why when a list cannot be read.
+- **A model for each program**: The model and thinking level you pick are kept for the program they belong to, and no longer replace the default of GoodVibes' own agent. The model you used with a program before is carried over.
+- **Changing level, model or program**: You can do this while another program works. It applies from the next message, and the conversation is kept. When it would end work the program still does in the background, that message is held back, and you see what would be lost.
+- **Closing idle programs**: A program closes after some minutes without work, and its conversation goes on with your next message, also after a restart of GoodVibes. One that waits for your answer, still works in the background or has started a server that still runs stays open.
+- **What a program has started**: Commands, servers and browsers another program started end with it, also when it crashes or GoodVibes ends.
+- **Rewind**: Claude Code, Codex and OpenCode go back inside their own conversation. What Claude Code wrote into its memory in the part you take back is undone too.
+- **Messages while it works**: Claude Code and OpenCode 2 read them at once, and commands they wait for go on in the background. Antigravity takes them into the running reply.
+- **How Claude Code is run**: GoodVibes runs your installed Claude Code through Anthropic's Agent SDK. Its conversations carry the name of the session, also after you rename it, PDFs reach it as documents, its task list outlives a restart and `/clear`, and an MCP server that does not start is named in the reply instead of holding it up.
+- **Signing in to another account**: Signing in to or out of Claude Code or Antigravity stops its running conversations first, so none goes on with the earlier account. They go on with your next message.
+- **Your profile and instructions**: Claude Code and Antigravity get them as instructions instead of in front of your first message.
+- **Antigravity's MCP servers**: Its first message waits until they have started, for 10 seconds at most, so that it can use them from the beginning.
+- **The OpenAI-compatible address**: It answers only with GoodVibes' own agent, never through Claude Code or another program.
+
 ### Fixed
 
+- **Costs of Claude Code**: Each reply shows what it cost. It showed the running total of the session. Stored costs are corrected once when the new version first starts.
+- **Usage of Codex and Muse**: Every model request of a reply is counted.
+- **OpenCode Go**: Its models work again; GoodVibes called an address that no longer exists.
+- **Schedules, workflows and incoming events**: Their network use follows the level you chose, as in a session you watch.
+- **Approval cards**: They show the full command, folder, files, address and reason, also after a reload or on another device, and offer only answers that take effect. Requests that come after a reply has ended, and those of scheduled runs, stay open until you answer.
+- **Approved MCP tools**: A tool you approved in Claude Code or Codex runs instead of being refused a second time.
+- **Lost conversations**: A program that crashed, was stopped by force or was replaced takes up its earlier conversation. A message it never received goes along with the next one.
+- **Messages sent while a program works**: Claude Code's answer to them is shown in the right place. A message that cannot be sent stays in the input box with the reason.
+- **OpenCode**: Steering, rewind and usage work, replies can run longer than five minutes, and a failed start says why.
+- **Stop**: The button reads **Stopping…** until the program has stopped, and pressing it again ends the program at once. A reply of Claude Code, Codex, OpenCode or Antigravity counts as stopped only when the program has ended it or is gone. Whatever it asks after you stopped it is refused. Stop and Pause are offered only for programs GoodVibes runs.
+- **ACP agents**: The chosen agent and model are kept when a session is forked or changed, finished steps stay finished, and files attached in an editor reach the model.
+- **Steps of Antigravity**: Its checklist appears as the plan, a command that failed is shown as failed, and the steps of its helpers no longer mix with its own. Notices, and that it shortens its conversation, appear in the reply.
+- **Failed replies of Antigravity**: They looked finished. Now the reply says what went wrong, such as a limit that is used up and when it resets. After a lost connection it goes on by itself once.
+- **Work after Antigravity's answer**: The reply stays open until its helpers and commands are done, and shows what they found. Token counts include what came from its cache, and the reply names the model that was used.
+- **Edits of ACP agents**: The line numbers are those of the file, also when the same text stands in it more than once. When the place is not certain, none are shown.
+- **Disk space of Antigravity**: What it unpacks at each start is removed again, also after a crash.
+- **Silence**: A reply of Antigravity that has sent nothing for 15 minutes ends with an error instead of running forever, and so does one of Claude Code whose request has had no answer for 10 minutes.
+- **Notices of Claude Code**: When it switches to another model or one of your hooks holds it back, the reply says so. After a switch the conversation shows the model it goes on with.
+- **Programs that were not found**: Agents and the tools they need start also when GoodVibes runs as a service.
+- **Restoring checkpoints**: Files are restored also when the running program cannot rewind its conversation.
 - **Your phone, sign-ins and linked machines are you**: Writing to a session from a paired phone, a share link, SSO or a linked machine no longer locks it to reading, lowers its autonomy level or counts your words as untrusted content. The level you pick for a machine link is still the upper limit for sessions started over that link. Sessions that were locked are unlocked when the new version first starts. They keep the level they were lowered to until you raise it.
 - **Sessions that read a lot**: A session that has read from more than 16 websites or other sources is no longer locked to reading.
 - **Approvals from your phone**: A phone paired with `goodvibes pair` can answer approvals and change settings. Phones paired earlier get the same once. To pair one that can only chat, untick approvals in **Places**.

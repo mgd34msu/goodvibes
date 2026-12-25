@@ -15,8 +15,9 @@ import {
   type EventSink,
   type ModelMessagesPart,
 } from '@goodvibes/kernel';
-import { imagesOfCall } from '@goodvibes/tools-core';
+import { imagesOfCall, type ReadImage } from '@goodvibes/tools-core';
 import { withAttachedTexts } from './attachment-files.ts';
+import { keepSeenFile, readSeenFile } from './seen-files.ts';
 
 /** A message for the model as it is kept: without what the store has in another place. */
 interface KeptMessage extends Omit<ConversationMessage, 'content' | 'written' | 'attachments' | 'images'> {
@@ -28,11 +29,21 @@ interface KeptMessage extends Omit<ConversationMessage, 'content' | 'written' | 
   readonly files?: readonly string[] | undefined;
   /** The pictures and PDFs of a tool's result that the reply keeps as attachments, by id. */
   readonly pictures?: readonly string[] | undefined;
-  /** It had pictures that are kept nowhere. */
+  /** The other pictures and PDFs of the result, kept with the files of the session. */
+  readonly seen?: readonly SeenFile[] | undefined;
+  /** It had others than `pictures`. Up to version 4.4.0 they were kept nowhere. */
   readonly hadImages?: boolean | undefined;
 }
 
+interface SeenFile extends Omit<ReadImage, 'dataBase64' | 'fileId'> {
+  readonly hash: string;
+  /** Its place among all pictures and PDFs of the result. */
+  readonly at: number;
+}
+
 type MessageOf = (messageId: string) => MessageRecord | undefined;
+/** The content of a file the model was given, in Base64. */
+type ContentOf = (hash: string) => string | undefined;
 
 interface Turn {
   readonly sessionId: string;
@@ -46,6 +57,7 @@ function outputOf(sink: EventSink, turn: Turn, callId: string): string | undefin
 /** Keep what the model was given in a turn; with `summaryId` the whole conversation, as a summary left it. */
 export function keepConversation(
   sink: EventSink,
+  dataDir: string,
   turn: Turn,
   messages: readonly ConversationMessage[],
   options: { readonly startsTurn: boolean; readonly summaryId?: string | undefined },
@@ -59,19 +71,29 @@ export function keepConversation(
     const { content, written, attachments, images, ...rest } = message;
     const text = storedText(message);
     const pictures = images?.flatMap((image) => image.fileId ?? []);
+    const seen = images?.flatMap((image, at): SeenFile[] => {
+      if (image.fileId !== undefined) return [];
+      const { dataBase64: _data, fileId: _none, ...about } = image;
+      return [{ ...about, hash: keepSeenFile(dataDir, turn.sessionId, image), at }];
+    });
     return {
       ...rest,
       ...(content === text ? {} : { content }),
       ...(written === undefined || written === text ? {} : { written }),
       ...(attachments?.length ? { files: attachments.map((a) => a.id) } : {}),
       ...(pictures?.length ? { pictures } : {}),
-      ...(images?.some((image) => image.fileId === undefined) ? { hadImages: true } : {}),
+      ...(seen?.length ? { seen, hadImages: true } : {}),
     };
   }), options);
 }
 
 /** What the model has of a session's conversation, without the instructions and without the turn `exceptTurnId`. */
-export function storedConversation(sink: EventSink, sessionId: string, exceptTurnId?: string): ConversationMessage[] {
+export function storedConversation(sink: EventSink, dataDir: string, sessionId: string, exceptTurnId?: string): ConversationMessage[] {
+  const contents = new Map<string, string | undefined>();
+  const contentOf: ContentOf = (hash) => {
+    if (!contents.has(hash)) contents.set(hash, readSeenFile(dataDir, sessionId, hash));
+    return contents.get(hash);
+  };
   const kept = listModelMessageParts(sink.db, sessionId);
   const all = sink.listMessages(sessionId);
   const byId = new Map(all.map((m) => [m.id, m]));
@@ -91,7 +113,7 @@ export function storedConversation(sink: EventSink, sessionId: string, exceptTur
     const parts = turnId === undefined || read.has(turnId) ? undefined : kept.get(turnId);
     if (turnId === undefined || !parts) return messages.flatMap((m) => fromStoredMessage(sink, m));
     read.add(turnId);
-    return keptTurn(sink, { sessionId, turnId }, messages, parts, messageOf);
+    return keptTurn(sink, { sessionId, turnId }, messages, parts, messageOf, contentOf);
   });
 }
 
@@ -120,13 +142,14 @@ function keptTurn(
   messages: readonly MessageRecord[],
   parts: readonly ModelMessagesPart[],
   messageOf: MessageOf,
+  contentOf: ContentOf,
 ): ConversationMessage[] {
   const user = messages.find((m) => m.role === 'user');
   const reply = messages.find((m) => m.role === 'assistant');
   const summary = lastSummary(sink, turn, messages, parts);
   const isWhole = summary !== undefined;
   const again = (entry: KeptMessage, message?: MessageRecord): ConversationMessage =>
-    givenAgain(sink, turn, entry, message, entry.pictures && entry.turnMessageId ? messageOf(entry.turnMessageId) ?? reply : undefined);
+    givenAgain(sink, turn, entry, contentOf, message, entry.pictures && entry.turnMessageId ? messageOf(entry.turnMessageId) ?? reply : undefined);
   if (!reply) {
     if (summary) return readPart(sink, turn, summary).map((entry) => again(entry));
     // Only the user's message is left of the turn.
@@ -147,21 +170,25 @@ function keptTurn(
 }
 
 /** `reply` is the message that keeps the pictures of the entry. */
-function givenAgain(sink: EventSink, turn: Turn, entry: KeptMessage, message?: MessageRecord, reply?: MessageRecord): ConversationMessage {
-  const { content, files, pictures = [], hadImages, ...rest } = entry;
+function givenAgain(sink: EventSink, turn: Turn, entry: KeptMessage, contentOf: ContentOf, message?: MessageRecord, reply?: MessageRecord): ConversationMessage {
+  const { content, files, pictures = [], seen = [], hadImages, ...rest } = entry;
   const stored = message ?? (files && entry.id ? sink.getMessage(entry.id) : undefined);
   const text = content
     ?? (entry.role === 'tool' && entry.toolCallId ? outputOf(sink, turn, entry.toolCallId) ?? '[The output was not kept.]' : stored?.content ?? '');
   const attachments = files ? stored?.attachments?.filter((a: AttachmentRecord) => files.includes(a.id)) : undefined;
   const images = imagesOfCall(entry.toolCallId ?? '', reply?.attachments).filter(({ fileId }) => fileId !== undefined && pictures.includes(fileId));
+  for (const { hash, at, ...about } of seen) {
+    const dataBase64 = contentOf(hash);
+    if (dataBase64 !== undefined) images.splice(at, 0, { ...about, dataBase64 });
+  }
   return {
     ...rest,
     ...(message ? { id: message.id } : {}),
     ...(message && content !== undefined && entry.written === undefined ? { written: message.content } : {}),
     content: [
       text,
-      ...(hadImages ? ['[The image is not here any more. Read the file again to see it.]'] : []),
-      ...(images.length < pictures.length ? ['[Not every picture or PDF of this result is here any more.]'] : []),
+      ...(hadImages && seen.length === 0 ? ['[The image is not here any more. Read the file again to see it.]'] : []),
+      ...(images.length < pictures.length + seen.length ? ['[Not every picture or PDF of this result is here any more.]'] : []),
     ].join('\n'),
     ...(attachments?.length ? { attachments } : {}),
     ...(images.length > 0 ? { images } : {}),
@@ -260,6 +287,12 @@ function resultOf(sink: EventSink, reply: MessageRecord, call: ToolActivitySumma
   };
 }
 
+/** It becomes the name of a file. */
+const SeenHashSchema = z.string().regex(/^[0-9a-f]{64}$/);
+
+/** The contents of the files a moving session's model was given, in Base64, by their hashes. */
+export const MovedFilesSchema = z.record(SeenHashSchema, z.string());
+
 const MovedMessageSchema = z.object({
   id: z.string().optional(),
   turnMessageId: z.string().optional(),
@@ -277,6 +310,13 @@ const MovedMessageSchema = z.object({
   })).optional(),
   files: z.array(z.string()).optional(),
   pictures: z.array(z.string()).optional(),
+  seen: z.array(z.object({
+    hash: SeenHashSchema,
+    at: z.number().int().min(0),
+    mimeType: z.string(),
+    path: z.string().optional(),
+    pages: z.object({ first: z.number(), last: z.number().optional() }).optional(),
+  })).optional(),
   hadImages: z.boolean().optional(),
 }) satisfies z.ZodType<KeptMessage>;
 
@@ -303,9 +343,26 @@ export function conversationToMove(sink: EventSink, sessionId: string, clean: (t
   }))));
 }
 
-export function keepMovedConversation(sink: EventSink, sessionId: string, moved: MovedConversation, messageIds: ReadonlyMap<string, string>): void {
-  for (const { turnId, summaryId, messages } of moved) {
+/** Which files the model was given in a conversation that moves, the last first. */
+export const filesToMove = (moved: MovedConversation): ReadonlySet<string> =>
+  new Set(moved.flatMap(({ messages }) => messages.flatMap((m) => (m.seen ?? []).map(({ hash }) => hash))).reverse());
+
+export function keepMovedConversation(
+  sink: EventSink,
+  dataDir: string,
+  sessionId: string,
+  { conversation, files, messageIds }: {
+    readonly conversation: MovedConversation;
+    readonly files: z.infer<typeof MovedFilesSchema>;
+    readonly messageIds: ReadonlyMap<string, string>;
+  },
+): void {
+  for (const { turnId, summaryId, messages } of conversation) {
     addModelMessages(sink.db, sessionId, turnId, withMessageIds(messages, messageIds), { startsTurn: false, summaryId });
+  }
+  for (const hash of filesToMove(conversation)) {
+    const dataBase64 = files[hash];
+    if (dataBase64 !== undefined) keepSeenFile(dataDir, sessionId, { mimeType: '', dataBase64 });
   }
 }
 

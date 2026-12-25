@@ -122,6 +122,7 @@ GoodVibes' own agent gives a model every file in the fullest form it reads, whet
 - **PDFs**: A model that reads PDFs gets the file itself. A model that reads pictures gets every page as a picture together with its text. A model that reads only text gets the text page by page, and the chat says which pages are only scans, also of earlier PDFs when a chat goes on with such a model.
 - **Long PDFs**: When not all pages fit into the model, the chat says up to which page it went. The agent can read the rest with its `read` tool, which takes a range of pages.
 - **What a model reads**: This comes from `models.dev`, from the provider's own list and, for Ollama and LM Studio, from the server. When none of them says it, a picture is tried and a PDF goes as text; once such a model has taken a picture, it also gets the pages of PDFs as pictures.
+- **What the agent opened**: Pictures and PDF pages stay with the conversation as the model saw them, also after a restart and when the file has changed or is gone. They are removed with the conversation.
 - **When a provider refuses a file**: The message goes out again with the next simpler form. If none is left, the model and you are told what is missing and why.
 
 ---

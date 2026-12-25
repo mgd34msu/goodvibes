@@ -96,6 +96,7 @@ import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-v2.ts';
 import { withoutLargeFiles } from './large-files.ts';
 import { storedConversation, withFileTexts } from './model-conversation.ts';
+import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './opt-in-catalog.ts';
 import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
@@ -607,6 +608,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(p.title !== undefined ? { title: p.title } : {}),
         ...(p.upToMessageId !== undefined ? { upToMessageId: p.upToMessageId } : {}),
       });
+      await linkSeenFiles(dataDir, p.sessionId, forked.id);
       exposure.inherit(p.sessionId, forked.id);
       policy.taintLedger.inherit(p.sessionId, forked.id);
       if (isTriggerOrigin(p.sessionId)) {
@@ -1607,7 +1609,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           `Compaction denied by plugin hook: ${pluginPreCompact.reason ?? 'blocked by pre-compact hook'}`,
         );
       }
-      const sourceMsgs = await withFileTexts(dataDir, p.sessionId, storedConversation(sink, p.sessionId));
+      const sourceMsgs = await withFileTexts(dataDir, p.sessionId, storedConversation(sink, dataDir, p.sessionId));
       const maxChars = p.maxChars ?? 16_000;
       const now = Date.now();
       // An edit that names its message by position counts the messages on screen, and can be about one still to come.
@@ -1758,7 +1760,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error(`Cannot commit compaction: session "${p.sessionId}" transcript changed concurrently`);
         }
         if (snapshotId) nativeDriver?.compactionSnapshots.keepTranscript(snapshotId, packTranscript(sink, p.sessionId));
-        storeSummary(sink, p.sessionId, stored, compacted, snapshotId ?? `cmp_${now}`);
+        storeSummary(sink, dataDir, p.sessionId, stored, compacted, snapshotId ?? `cmp_${now}`);
         await evictCachedDriver(p.sessionId);
         if (live.hooksEngine) {
           await live.hooksEngine.dispatchAsync('post-compact', 'manual', {
@@ -1810,7 +1812,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!nativeDriver || session.driverId !== 'native') return {};
       return nativeDriver.contextUse(
         { id: session.id, model: sessionOrDefaultModel(sink, session) },
-        () => withFileTexts(dataDir, session.id, storedConversation(sink, session.id)),
+        () => withFileTexts(dataDir, session.id, storedConversation(sink, dataDir, session.id)),
       );
     },
   });
@@ -2518,7 +2520,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         throw new Error(`Cannot commit compaction restore for session "${p.sessionId}": status changed to "${liveSess.status}"`);
       }
       const closing = idleDriverSessions.closeOf(p.sessionId);
-      storeRestored(sink, p.sessionId, restoredMessages, snap.before.filter((m) => m.role !== 'system'), snap.snapshotId);
+      storeRestored(sink, dataDir, p.sessionId, restoredMessages, snap.before.filter((m) => m.role !== 'system'), snap.snapshotId);
       await closing;
       await nativeDriver.evictSession(p.sessionId).catch(() => {});
       return { ok: true, snapshotId: snap.snapshotId, restoredMessages: restoredCount };

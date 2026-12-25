@@ -607,6 +607,7 @@ export async function execHardenedGit(
       stderr: 'pipe',
       sandboxPolicy: 'contain',
       boundary: requireContainment ? 'required' : 'host-allowed',
+      noOtherPrograms: !filters.active,
       ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
       ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
       ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
@@ -655,7 +656,7 @@ export async function execHardenedGit(
     useBubblewrap: false,
     allowDangerousEnvKeys: allowedGitEnvKeys,
     ...(options?.maxOutputBytes !== undefined ? { maxOutputBytes: options.maxOutputBytes } : {}),
-  });
+  }).finally(filters.finish);
   return {
     ok: res.exitCode === 0,
     stdout: res.stdout,

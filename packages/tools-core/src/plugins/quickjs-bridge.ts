@@ -6,6 +6,14 @@ import type {
   VmCallResult,
 } from 'quickjs-emscripten-core';
 import { createIsolatedQuickJsModule } from '../quickjs-module.ts';
+import {
+  assertQuickJsAllocated,
+  captureQuickJsIntrinsics,
+  FORBIDDEN_DUMP_KEYS,
+  readQuickJsValue,
+  toQuickJsValue,
+  type QuickJsIntrinsics,
+} from '../quickjs-values.ts';
 import { PluginTierRefusalError } from './trust.ts';
 import {
   LIMITED_PLUGIN_MEMORY_BYTES,
@@ -17,358 +25,20 @@ import {
   type LoadLimitedPluginOptions,
 } from './validators.ts';
 
-const MAX_MARSHAL_DEPTH = 32;
-const MAX_SAFE_DUMP_NODES = 4_096;
-const MAX_SAFE_DUMP_KEYS = 512;
-const MAX_SAFE_DUMP_PROMISE_DEPTH = 8;
-const MAX_SAFE_DUMP_STRING_CHARS = 2 * 1024 * 1024;
-const MAX_SAFE_DUMP_TOTAL_CHARS = 4 * 1024 * 1024;
-const MAX_SAFE_DUMP_KEY_CHARS = 4_096;
-
-export const FORBIDDEN_DUMP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
-export function assertQuickJsAllocated(ctx: QuickJSContext, handle: QuickJSHandle): QuickJSHandle {
-  if (ctx.typeof(handle) === 'unknown') {
-    try { handle.dispose(); } catch { /* ignore */ }
-    throw new Error('QuickJS allocation failed (out of memory)');
-  }
-  return handle;
-}
-
-export function toQuickJsValue(
-  ctx: QuickJSContext,
-  value: unknown,
-  seen = new WeakSet<object>(),
-  depth = 0,
-): QuickJSHandle {
-  if (depth > MAX_MARSHAL_DEPTH) return ctx.undefined;
-  if (value === undefined) return ctx.undefined;
-  if (value === null) return ctx.null;
-  if (typeof value === 'boolean') return value ? ctx.true : ctx.false;
-  if (typeof value === 'number') return assertQuickJsAllocated(ctx, ctx.newNumber(value));
-  if (typeof value === 'string') return assertQuickJsAllocated(ctx, ctx.newString(value));
-  if (typeof value !== 'object') return assertQuickJsAllocated(ctx, ctx.newString(String(value)));
-  if (seen.has(value)) return ctx.undefined;
-  seen.add(value);
-  try {
-    if (Array.isArray(value)) {
-      const arr = assertQuickJsAllocated(ctx, ctx.newArray());
-      try {
-        for (let i = 0; i < value.length; i += 1) {
-          const item = toQuickJsValue(ctx, value[i], seen, depth + 1);
-          try {
-            ctx.defineProp(arr, i, { value: item, enumerable: true, configurable: true });
-          } finally {
-            item.dispose();
-          }
-        }
-        return arr;
-      } catch (err) {
-        arr.dispose();
-        throw err;
-      }
-    }
-
-    const obj = assertQuickJsAllocated(ctx, ctx.newObject());
-    try {
-      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        const prop = toQuickJsValue(ctx, v, seen, depth + 1);
-        try {
-          ctx.defineProp(obj, k, { value: prop, enumerable: true, configurable: true });
-        } finally {
-          prop.dispose();
-        }
-      }
-      return obj;
-    } catch (err) {
-      obj.dispose();
-      throw err;
-    }
-  } finally {
-    seen.delete(value);
-  }
-}
-
-function ensureQuickJsUint32OutAttached(ctx: QuickJSContext): void {
-  const rawOut: unknown = Reflect.get(ctx, 'uint32Out');
-  const rawMod: unknown = Reflect.get(ctx, 'module');
-  if (!rawOut || typeof rawOut !== 'object' || !rawMod || typeof rawMod !== 'object') return;
-  if (Reflect.get(rawOut, 'alive') !== true) return;
-  const rawVal: unknown = Reflect.get(rawOut, 'value');
-  const rawHeap: unknown = Reflect.get(rawMod, 'HEAPU8');
-  if (!rawVal || typeof rawVal !== 'object' || !(rawHeap instanceof Uint8Array)) return;
-  const typedArray: unknown = Reflect.get(rawVal, 'typedArray');
-  const ptr: unknown = Reflect.get(rawVal, 'ptr');
-  if (!(typedArray instanceof Uint32Array) || typeof ptr !== 'number') return;
-  if (typedArray.byteLength === 0 || typedArray.buffer !== rawHeap.buffer) {
-    Reflect.set(rawVal, 'typedArray', new Uint32Array(rawHeap.buffer, ptr, 1));
-  }
-}
-
-function isQuickJsArray(
-  ctx: QuickJSContext,
-  handle: QuickJSHandle,
-  intrinsicIsArray?: QuickJSHandle,
-): boolean {
-  if (intrinsicIsArray && intrinsicIsArray.alive) {
-    try {
-      const call = ctx.callFunction(intrinsicIsArray, ctx.undefined, handle);
-      if (call.error) {
-        call.error.dispose();
-        return false;
-      }
-      const result = ctx.sameValue(call.value, ctx.true);
-      call.value.dispose();
-      return result;
-    } catch {
-      return false;
-    }
-  }
-  const arrCtor = ctx.getProp(ctx.global, 'Array');
-  try {
-    if (ctx.typeof(arrCtor) !== 'function') return false;
-    const isArrayFn = ctx.getProp(arrCtor, 'isArray');
-    try {
-      if (ctx.typeof(isArrayFn) !== 'function') return false;
-      const call = ctx.callFunction(isArrayFn, arrCtor, handle);
-      if (call.error) {
-        call.error.dispose();
-        return false;
-      }
-      const result = ctx.sameValue(call.value, ctx.true);
-      call.value.dispose();
-      return result;
-    } finally {
-      isArrayFn.dispose();
-    }
-  } catch {
-    return false;
-  } finally {
-    arrCtor.dispose();
-  }
-}
-
 interface SafeDumpVmOptions {
-  readonly intrinsicIsArray?: QuickJSHandle | undefined;
+  readonly intrinsics?: QuickJsIntrinsics | undefined;
   readonly checkInterrupted?: (() => boolean) | undefined;
-  readonly maxStringChars?: number | undefined;
-  readonly maxTotalChars?: number | undefined;
+  readonly onMissing?: ((what: string, tooLarge: boolean) => void) | undefined;
 }
 
-export function readVmStringLength(ctx: QuickJSContext, handle: QuickJSHandle): number {
-  const lenHandle = ctx.getProp(handle, 'length');
+function safeDumpVm(ctx: QuickJSContext, handle: QuickJSHandle, opts?: SafeDumpVmOptions): unknown {
+  const checkRunning = (): void => {
+    if (opts?.checkInterrupted?.()) throw new Error('Plugin execution timed out');
+  };
+  checkRunning();
   try {
-    if (ctx.typeof(lenHandle) === 'number') {
-      return ctx.getNumber(lenHandle);
-    }
-    return -1;
-  } finally {
-    lenHandle.dispose();
-  }
-}
-
-function readVmStringBounded(
-  ctx: QuickJSContext,
-  handle: QuickJSHandle,
-  budget: { remaining: number; remainingChars: number },
-  maxStringChars: number,
-): string {
-  const strLen = readVmStringLength(ctx, handle);
-  if (!Number.isFinite(strLen) || strLen < 0) {
-    return '[UnserializableString]';
-  }
-  if (strLen > maxStringChars) {
-    budget.remainingChars = Math.max(0, budget.remainingChars - 32);
-    return `[StringTooLarge:${strLen}]`;
-  }
-  if (strLen > budget.remainingChars) {
-    budget.remainingChars = 0;
-    return '[MaxBytes]';
-  }
-  budget.remainingChars -= strLen;
-  return ctx.getString(handle);
-}
-
-function dumpVmHandleBounded(
-  ctx: QuickJSContext,
-  handle: QuickJSHandle,
-  depth: number,
-  ancestors: QuickJSHandle[],
-  budget: { remaining: number; remainingChars: number },
-  opts?: SafeDumpVmOptions,
-): unknown {
-  if (opts?.checkInterrupted?.()) {
-    throw new Error('Plugin execution timed out');
-  }
-  if (!handle.alive) return undefined;
-  if (budget.remaining <= 0) return '[MaxNodes]';
-  budget.remaining -= 1;
-  const maxStringChars = opts?.maxStringChars ?? MAX_SAFE_DUMP_STRING_CHARS;
-
-  let current: QuickJSHandle = handle;
-  let ownsCurrent = false;
-  try {
-    for (let pDepth = 0; pDepth < MAX_SAFE_DUMP_PROMISE_DEPTH; pDepth += 1) {
-      if (opts?.checkInterrupted?.()) {
-        throw new Error('Plugin execution timed out');
-      }
-      const pState = ctx.getPromiseState(current);
-      if ('notAPromise' in pState && pState.notAPromise) break;
-      if (pState.type === 'pending') return '[Promise <pending>]';
-      if (pState.type === 'fulfilled') {
-        if (ownsCurrent && current.alive) current.dispose();
-        current = pState.value;
-        ownsCurrent = true;
-        continue;
-      }
-      if (pState.type === 'rejected') {
-        if (ownsCurrent && current.alive) current.dispose();
-        current = pState.error;
-        ownsCurrent = true;
-        continue;
-      }
-      break;
-    }
-
-    const kind = ctx.typeof(current);
-    if (kind === 'unknown' || kind === 'undefined') return undefined;
-    if (kind === 'boolean') return ctx.sameValue(current, ctx.true);
-    if (kind === 'number') return ctx.getNumber(current);
-    if (kind === 'string') return readVmStringBounded(ctx, current, budget, maxStringChars);
-    if (kind === 'bigint') {
-      const s = ctx.getBigInt(current).toString();
-      if (s.length > maxStringChars) {
-        budget.remainingChars = Math.max(0, budget.remainingChars - 32);
-        return `[StringTooLarge:${s.length}]`;
-      }
-      if (s.length > budget.remainingChars) {
-        budget.remainingChars = 0;
-        return '[MaxBytes]';
-      }
-      budget.remainingChars -= s.length;
-      return s;
-    }
-    if (kind === 'function' || kind === 'symbol') return undefined;
-    if (ctx.sameValue(current, ctx.null)) return null;
-    if (depth >= MAX_MARSHAL_DEPTH) return '[MaxDepth]';
-
-    for (const anc of ancestors) {
-      if (ctx.sameValue(anc, current)) return '[Circular]';
-    }
-
-    ancestors.push(current);
-    try {
-      if (isQuickJsArray(ctx, current, opts?.intrinsicIsArray)) {
-        ensureQuickJsUint32OutAttached(ctx);
-        const rawLen = ctx.getLength(current) ?? 0;
-        const len = Math.min(rawLen, MAX_SAFE_DUMP_KEYS);
-        const out: unknown[] = [];
-        for (let i = 0; i < len; i += 1) {
-          if (opts?.checkInterrupted?.()) {
-            throw new Error('Plugin execution timed out');
-          }
-          if (budget.remaining <= 0) {
-            out.push('[MaxNodes]');
-            break;
-          }
-          const elem = ctx.getProp(current, i);
-          try {
-            out.push(dumpVmHandleBounded(ctx, elem, depth + 1, ancestors, budget, opts));
-          } finally {
-            elem.dispose();
-          }
-        }
-        return out;
-      }
-
-      const out: Record<string, unknown> = {};
-      ensureQuickJsUint32OutAttached(ctx);
-      const namesRes = ctx.getOwnPropertyNames(current, { strings: true, numbersAsStrings: true, onlyEnumerable: true });
-      let enumeratedCount = 0;
-      if (namesRes.error) {
-        namesRes.error.dispose();
-        if (opts?.checkInterrupted?.()) {
-          throw new Error('Plugin execution timed out');
-        }
-      } else {
-        try {
-          const keys = namesRes.value;
-          const limit = Math.min(keys.length, MAX_SAFE_DUMP_KEYS);
-          for (let i = 0; i < limit; i += 1) {
-            if (opts?.checkInterrupted?.()) {
-              throw new Error('Plugin execution timed out');
-            }
-            if (budget.remaining <= 0 || budget.remainingChars <= 0) break;
-            const keyStr = readVmStringBounded(ctx, keys[i]!, budget, Math.min(maxStringChars, MAX_SAFE_DUMP_KEY_CHARS));
-            if (FORBIDDEN_DUMP_KEYS.has(keyStr) || keyStr.startsWith('[StringTooLarge:') || keyStr === '[MaxBytes]') continue;
-            enumeratedCount += 1;
-            const propVal = ctx.getProp(current, keyStr);
-            try {
-              const dumpedVal = dumpVmHandleBounded(ctx, propVal, depth + 1, ancestors, budget, opts);
-              Object.defineProperty(out, keyStr, {
-                value: dumpedVal,
-                enumerable: true,
-                writable: true,
-                configurable: true,
-              });
-            } finally {
-              propVal.dispose();
-            }
-          }
-        } finally {
-          namesRes.dispose();
-        }
-      }
-
-      if (enumeratedCount === 0) {
-        if (opts?.checkInterrupted?.()) {
-          throw new Error('Plugin execution timed out');
-        }
-        const msgH = ctx.getProp(current, 'message');
-        try {
-          const nameH = ctx.getProp(current, 'name');
-          try {
-            const hasMsg = ctx.typeof(msgH) === 'string';
-            const hasName = ctx.typeof(nameH) === 'string';
-            if (hasMsg || hasName) {
-              if (hasName) out['name'] = readVmStringBounded(ctx, nameH, budget, Math.min(maxStringChars, 256));
-              if (hasMsg) out['message'] = readVmStringBounded(ctx, msgH, budget, Math.min(maxStringChars, 16_384));
-            }
-          } finally {
-            nameH.dispose();
-          }
-        } finally {
-          msgH.dispose();
-        }
-      }
-      return out;
-    } finally {
-      ancestors.pop();
-    }
-  } finally {
-    if (ownsCurrent && current.alive) current.dispose();
-  }
-}
-
-export function safeDumpVm(ctx: QuickJSContext, handle: QuickJSHandle, opts?: SafeDumpVmOptions): unknown {
-  if (opts?.checkInterrupted?.()) {
-    throw new Error('Plugin execution timed out');
-  }
-  try {
-    const dumped = dumpVmHandleBounded(
-      ctx,
-      handle,
-      0,
-      [],
-      {
-        remaining: MAX_SAFE_DUMP_NODES,
-        remainingChars: opts?.maxTotalChars ?? MAX_SAFE_DUMP_TOTAL_CHARS,
-      },
-      opts,
-    );
-    if (opts?.checkInterrupted?.()) {
-      throw new Error('Plugin execution timed out');
-    }
+    const dumped = readQuickJsValue(ctx, handle, { intrinsics: opts?.intrinsics, checkRunning, onMissing: opts?.onMissing });
+    checkRunning();
     return dumped;
   } catch (err) {
     if (
@@ -396,7 +66,11 @@ export interface QuickJsVmSession {
   readonly hasPendingDeferred: (deferred: QuickJSDeferredPromise) => boolean;
   readonly deletePendingDeferred: (deferred: QuickJSDeferredPromise) => boolean;
   readonly markHostOom: () => void;
+  /** Copy of a value to look at. What doesn't fit is only marked. */
   readonly dumpVm: (handle: QuickJSHandle) => unknown;
+  /** Copy of a value to save or pass on. Throws when it isn't complete. */
+  readonly takeVm: (handle: QuickJSHandle) => unknown;
+  readonly toQuickJsValue: (value: unknown) => QuickJSHandle;
   readonly newSafeError: (message: string) => QuickJSHandle | null;
   readonly returnSafeError: (message: string) => QuickJSHandle | { error: QuickJSHandle };
   readonly toQuickJsValueNoThrow: (value: unknown) => QuickJSHandle;
@@ -532,7 +206,7 @@ export async function createQuickJsVmSession(
   runtime.setInterruptHandler(isInterrupted);
 
   const ctx = runtime.newContext();
-  let intrinsicIsArrayHandle: QuickJSHandle | undefined;
+  let intrinsics: QuickJsIntrinsics | undefined;
   let intrinsicPromiseThenHandle: QuickJSHandle | undefined;
   const retainedHandles = new Set<QuickJSHandle>();
   const pendingDeferreds = new Map<QuickJSDeferredPromise, (() => void) | undefined>();
@@ -541,10 +215,23 @@ export async function createQuickJsVmSession(
   let refusalSeq = 0;
 
   const dumpVm = (handle: QuickJSHandle): unknown =>
-    safeDumpVm(ctx, handle, {
-      intrinsicIsArray: intrinsicIsArrayHandle,
+    safeDumpVm(ctx, handle, { intrinsics, checkInterrupted: isInterrupted });
+
+  const takeComplete = (handle: QuickJSHandle, onlyTooLarge: boolean): unknown => {
+    let missing: string | undefined;
+    const value = safeDumpVm(ctx, handle, {
+      intrinsics,
       checkInterrupted: isInterrupted,
+      onMissing: (what, tooLarge) => {
+        if (tooLarge || !onlyTooLarge) missing ??= what;
+      },
     });
+    if (missing !== undefined) throw new Error(`The value can't be passed on whole: it contains ${missing}.`);
+    return value;
+  };
+  const takeVm = (handle: QuickJSHandle): unknown => takeComplete(handle, false);
+  /** What a function of the plugin returned. */
+  const takeResult = (handle: QuickJSHandle): unknown => takeComplete(handle, true);
 
   // Tamper-resistant bootstrap: lock Promise intrinsics and capture genuine Array.isArray / Promise.prototype.then before guest runs
   {
@@ -569,12 +256,7 @@ export async function createQuickJsVmSession(
       }
       lockRes.value.dispose();
 
-      const isArrRes = ctx.evalCode('Array.isArray', '<bootstrap-isArray>');
-      if (isArrRes.error) {
-        isArrRes.error.dispose();
-        throw new Error('Plugin sandbox bootstrap failed to capture Array.isArray');
-      }
-      intrinsicIsArrayHandle = isArrRes.value;
+      intrinsics = captureQuickJsIntrinsics(ctx);
 
       const thenRes = ctx.evalCode('Promise.prototype.then', '<bootstrap-promise-then>');
       if (thenRes.error) {
@@ -583,7 +265,7 @@ export async function createQuickJsVmSession(
       }
       intrinsicPromiseThenHandle = thenRes.value;
     } catch (err) {
-      if (intrinsicIsArrayHandle?.alive) intrinsicIsArrayHandle.dispose();
+      intrinsics?.dispose();
       if (intrinsicPromiseThenHandle?.alive) intrinsicPromiseThenHandle.dispose();
       ctx.dispose();
       runtime.dispose();
@@ -636,10 +318,15 @@ export async function createQuickJsVmSession(
     return { error: errH };
   };
 
+  const toVmValue = (value: unknown): QuickJSHandle => {
+    if (!intrinsics) throw new Error('The plugin sandbox is not ready');
+    return toQuickJsValue(ctx, value, intrinsics);
+  };
+
   const toQuickJsValueNoThrow = (value: unknown): QuickJSHandle => {
     if (hostOom || disposed) return ctx.undefined;
     try {
-      return toQuickJsValue(ctx, value);
+      return toVmValue(value);
     } catch {
       hostOom = true;
       return ctx.undefined;
@@ -757,7 +444,7 @@ export async function createQuickJsVmSession(
       }
       retainedHandles.clear();
       try { onDispose(false); } catch { /* ignore */ }
-      try { if (intrinsicIsArrayHandle?.alive) intrinsicIsArrayHandle.dispose(); } catch { /* ignore */ }
+      try { intrinsics?.dispose(); } catch { /* ignore */ }
       try { if (intrinsicPromiseThenHandle?.alive) intrinsicPromiseThenHandle.dispose(); } catch { /* ignore */ }
       try { ctx.dispose(); } catch { /* ignore */ }
       try { runtime.dispose(); } catch { /* ignore */ }
@@ -1024,7 +711,7 @@ export async function createQuickJsVmSession(
       const promiseState = ctx.getPromiseState(valHandle);
       if (promiseState.type === 'fulfilled') {
         try {
-          return dumpVm(promiseState.value);
+          return takeResult(promiseState.value);
         } finally {
           promiseState.value.dispose();
         }
@@ -1048,7 +735,7 @@ export async function createQuickJsVmSession(
         }
         pendingResolution = attachIntrinsicPromiseResolution(valHandle, () => settledOrRejected || disposed);
       } else {
-        return dumpVm(valHandle);
+        return takeResult(valHandle);
       }
     } catch (err) {
       if (isInterrupted()) syncTimedOut = true;
@@ -1148,7 +835,7 @@ export async function createQuickJsVmSession(
               throw rethrowIfStamped(new Error(errMsg));
             }
             try {
-              return settled.value ? dumpVm(settled.value) : undefined;
+              return settled.value ? takeResult(settled.value) : undefined;
             } finally {
               disposeSettledHandle();
             }
@@ -1299,7 +986,7 @@ export async function createQuickJsVmSession(
     let timedOutSync = false;
     try {
       for (const a of args) {
-        argHandles.push(toQuickJsValue(ctx, a));
+        argHandles.push(toVmValue(a));
       }
       const res = ctx.callFunction(fnHandle, ctx.undefined, ...argHandles);
       if (res.error) {
@@ -1376,7 +1063,7 @@ export async function createQuickJsVmSession(
       if (cmdCtx) {
         for (const [k, v] of Object.entries(cmdCtx)) {
           if (k === 'print' || FORBIDDEN_DUMP_KEYS.has(k)) continue;
-          const propH = toQuickJsValue(ctx, v);
+          const propH = toVmValue(v);
           try {
             ctx.defineProp(ctxArg, k, { value: propH, enumerable: true, configurable: true });
           } finally {
@@ -1651,6 +1338,8 @@ export async function createQuickJsVmSession(
       hostOom = true;
     },
     dumpVm,
+    takeVm,
+    toQuickJsValue: toVmValue,
     newSafeError,
     returnSafeError,
     toQuickJsValueNoThrow,

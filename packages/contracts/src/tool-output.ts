@@ -132,7 +132,7 @@ const MAX_COMPARED_CHANGES = 1_000;
 type Step = 'same' | 'removed' | 'added';
 
 /** The shortest way from one list of lines to the other (Myers), or undefined when they differ too much. */
-function compareLines(a: readonly string[], b: readonly string[]): Step[] | undefined {
+export function compareLines(a: readonly string[], b: readonly string[]): Step[] | undefined {
   const reach = Math.min(a.length + b.length, MAX_COMPARED_CHANGES);
   const offset = reach + 1;
   const furthest = new Int32Array(2 * reach + 3);

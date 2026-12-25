@@ -8,7 +8,7 @@ import {
 } from './backends.ts';
 import { ensurePrivateSafeTmpCwd, isPathAtOrInside } from './paths.ts';
 import { runContained } from './spawn.ts';
-import { wrapContainedCommand } from './wrap.ts';
+import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 
 /**
  * Filters are the programs Git passes files through on their way in and out of a repository: git-crypt, Git LFS and
@@ -54,6 +54,8 @@ export interface GitFilterPlan {
   readonly programs: readonly string[];
   /** Whether Git as a whole has to run without network because of the filters. */
   readonly closeNetwork: boolean;
+  /** Call it once Git has ended: it clears up after the sandboxes the filters ran in. */
+  readonly finish: () => void;
   /** What Git said, in plain words when it was a filter that failed. */
   readonly explain: (stderr: string) => string;
 }
@@ -193,7 +195,7 @@ function sandboxedCommand(
   worktree: string,
   commonDir: string,
   isolateNetwork: boolean,
-): string {
+): { readonly line: string; readonly release: WrappedCommand['release'] } {
   const temp = detectBubblewrapPath() ? '/tmp' : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
   // Git puts the quoted name of the file where %f stands. Here it goes in as the first argument of the shell.
   const command = key === 'process'
@@ -208,7 +210,7 @@ function sandboxedCommand(
     privateTmpDir: temp,
   });
   const line = `${wrapped.sandboxBackend === 'landlock' ? 'BUN_BE_BUN=1 ' : ''}${wrapped.cmd.map(quote).join(' ')}`;
-  return key === 'process' ? line : `${line.replace(/%/g, '%%')} %f`;
+  return { line: key === 'process' ? line : `${line.replace(/%/g, '%%')} %f`, release: wrapped.release };
 }
 
 function explainFailure(stderr: string, reasons: ReadonlyMap<string, string>): string {
@@ -234,7 +236,7 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
   const { gitDir } = input.layout;
   const worktree = input.worktree ?? input.layout.worktreeRoot;
   const none: GitFilterPlan = {
-    active: false, flags: input.safetyFlags, env: {}, programs: [], closeNetwork: false, explain: (stderr) => stderr,
+    active: false, flags: input.safetyFlags, env: {}, programs: [], closeNetwork: false, finish: () => {}, explain: (stderr) => stderr,
   };
   if (!use || !worktree || !gitDir || (input.exactFiles && (contained || !input.repoLfsPrograms))) return none;
   const commonDir = input.layout.commonDir ?? gitDir;
@@ -244,6 +246,7 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
 
   let flags: string[] = [...input.safetyFlags];
   const programs = new Set<string>();
+  const releases: NonNullable<WrappedCommand['release']>[] = [];
   const reasons = new Map<string, string>();
   const set = (name: string, key: FilterKey, value: string): void => {
     flags.push('-c', `filter.${name}.${key}=${value}`);
@@ -286,7 +289,9 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
             for (const shown of program.shown) programs.add(shown);
             started = detectBubblewrapPath() ? `export TMPDIR=/tmp; ${program.command}` : program.command;
           } else {
-            started = sandboxedCommand(key, program, worktree, commonDir, isolateNetwork);
+            const { line, release } = sandboxedCommand(key, program, worktree, commonDir, isolateNetwork);
+            started = line;
+            if (release) releases.push(release);
           }
         } catch (err) {
           reasons.set(def.name, err instanceof ContainmentUnavailableError
@@ -305,6 +310,9 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
     env: { LANGUAGE: 'C' },
     programs: [...programs],
     closeNetwork: contained && isolateNetwork,
+    finish: () => {
+      for (const note of releases.splice(0).flatMap((release) => release())) console.warn(`[goodvibes:sandbox] ${note}`);
+    },
     explain: (stderr) => explainFailure(stderr, reasons),
   };
 }

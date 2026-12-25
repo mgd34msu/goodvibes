@@ -203,6 +203,7 @@ async function runHardenedGit(
       stderr: 'pipe',
       sandboxPolicy: 'contain',
       boundary: 'required',
+      noOtherPrograms: !filters.active,
       ...(writableGitDirs && gitDirBinds.length > 0 ? { extraRwBinds: gitDirBinds } : {}),
       ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
       ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
@@ -257,7 +258,7 @@ async function runHardenedGit(
     env: hardenedEnv,
     replaceEnv: true,
     boundary: 'host-allowed',
-  });
+  }).finally(filters.finish);
   return {
     ok: res.exitCode === 0,
     stdout: res.stdout,

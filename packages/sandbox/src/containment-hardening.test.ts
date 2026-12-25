@@ -1496,8 +1496,9 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
           useBubblewrap: true,
           extraRoBinds: [wsNestedRo],
         });
-        const nestedOverlayIdx = wNestedRo.cmd.join(' ').indexOf(`--tmpfs ${realWsSub}`);
-        const nestedRoBindIdx = wNestedRo.cmd.join(' ').indexOf(`--ro-bind ${realWsNestedRo} ${realWsNestedRo}`);
+        wNestedRo.release?.();
+        const nestedOverlayIdx = wNestedRo.cmd.findIndex((arg, i, cmd) => arg === '--bind' && cmd[i + 2] === realWsSub);
+        const nestedRoBindIdx = wNestedRo.cmd.findIndex((arg, i, cmd) => arg === '--ro-bind' && cmd[i + 2] === realWsNestedRo);
         expect(nestedOverlayIdx).toBeGreaterThan(-1);
         expect(nestedRoBindIdx).toBeGreaterThan(nestedOverlayIdx);
 
@@ -1521,9 +1522,9 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
           readOnlyCwd: true,
           extraRwBinds: [rwAncestor],
         });
-        const wNestedRoCwdJoined = wNestedRoCwd.cmd.join(' ');
-        const subOverlayIdx = wNestedRoCwdJoined.indexOf(`--tmpfs ${realRwSub}`);
-        const cwdRoBindIdx = wNestedRoCwdJoined.indexOf(`--ro-bind ${realNestedRoCwd} ${realNestedRoCwd}`);
+        wNestedRoCwd.release?.();
+        const subOverlayIdx = wNestedRoCwd.cmd.findIndex((arg, i, cmd) => arg === '--bind' && cmd[i + 2] === realRwSub);
+        const cwdRoBindIdx = wNestedRoCwd.cmd.findIndex((arg, i, cmd) => arg === '--ro-bind' && cmd[i + 2] === realNestedRoCwd);
         expect(subOverlayIdx).toBeGreaterThan(-1);
         expect(cwdRoBindIdx).toBeGreaterThan(subOverlayIdx);
 
@@ -1643,8 +1644,9 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
         extraRoBinds: [roSubDir, deepRoFile, ghostRoTarget, topRoDir],
       });
       // None of the nested RO or sensitive-ancestor children may be RW-bound via ~/.config or ~/.cache
+      wrapped.release?.();
       for (let i = 0; i < wrapped.cmd.length - 2; i += 1) {
-        if (wrapped.cmd[i] === '--bind') {
+        if (wrapped.cmd[i] === '--bind' || wrapped.cmd[i] === '--bind-try') {
           const dst = wrapped.cmd[i + 2]!;
           expect(dst).not.toBe(join(fakeHome, '.config', 'ro-sub'));
           expect(dst).not.toBe(join(fakeHome, '.config', 'deep'));

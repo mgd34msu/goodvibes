@@ -123,11 +123,33 @@ async function loadAstGrep(): Promise<AstGrepModLike | null> {
   return cachedAstGrep;
 }
 
-interface TopLevelSymbol {
-  readonly name: string;
-  readonly kind: string;
+const SYMBOL_LANGUAGES: ReadonlySet<string> = new Set(['typescript', 'tsx', 'javascript', 'python']);
+
+/** Goes up when files are cut into other pieces than before, so that the next build cuts them again. */
+const SYMBOL_CHUNKING = ':2';
+
+/** What the index remembers of a file to see whether it has to be indexed again. */
+export function chunkedRevision(relPath: string, contentRevision: string): string {
+  return SYMBOL_LANGUAGES.has(detectCodeLanguage(relPath)) ? `${contentRevision}${SYMBOL_CHUNKING}` : contentRevision;
+}
+
+/** Whether a stored file was cut up by an earlier version, which left out the code outside functions. */
+export const OLD_CHUNKING_SQL = `kind <> 'window' AND file_revision NOT LIKE '%${SYMBOL_CHUNKING}'`;
+
+interface LineRange {
   readonly startLine: number;
   readonly endLine: number;
+}
+
+interface TopLevelSymbol extends LineRange {
+  readonly name: string;
+  readonly kind: string;
+}
+
+interface TopLevelCode {
+  readonly symbols: readonly TopLevelSymbol[];
+  /** Code between the symbols, without imports: they would come up instead of what they import. */
+  readonly rest: readonly LineRange[];
 }
 
 function extractSymbolNameFromText(text: string): { readonly kind: string; readonly name: string } | null {
@@ -136,17 +158,33 @@ function extractSymbolNameFromText(text: string): { readonly kind: string; reado
   return { kind: m[1]!, name: m[2]! };
 }
 
-async function extractJsTsTopLevelSymbols(source: string, lang: 'typescript' | 'tsx' | 'javascript'): Promise<TopLevelSymbol[]> {
+const NO_TOP_LEVEL_CODE: TopLevelCode = { symbols: [], rest: [] };
+
+async function extractJsTsTopLevelCode(source: string, lang: 'typescript' | 'tsx' | 'javascript'): Promise<TopLevelCode> {
   const astGrep = await loadAstGrep();
-  if (!astGrep) return [];
+  if (!astGrep) return NO_TOP_LEVEL_CODE;
   const key = lang === 'tsx' ? 'Tsx' : lang === 'typescript' ? 'TypeScript' : 'JavaScript';
   const langObj = astGrep.Lang[key];
-  if (langObj === undefined) return [];
+  if (langObj === undefined) return NO_TOP_LEVEL_CODE;
   try {
     const root = astGrep.parse(langObj, source).root();
-    const out: TopLevelSymbol[] = [];
+    const symbols: TopLevelSymbol[] = [];
+    const rest: LineRange[] = [];
+    // Statements that follow each other, with the comments between them, make one piece.
+    let piece: LineRange | undefined;
+    let lastSymbolLine = 0;
+    const endPiece = (nextLine: number): void => {
+      if (piece && piece.startLine < nextLine) rest.push({ startLine: piece.startLine, endLine: Math.min(piece.endLine, nextLine - 1) });
+      piece = undefined;
+    };
     for (const child of root.children()) {
       const k = child.kind();
+      if (k === 'comment' || k === ';' || k === 'empty_statement') continue;
+      const lines = { startLine: child.range().start.line + 1, endLine: child.range().end.line + 1 };
+      if (k === 'import_statement' || (k === 'export_statement' && child.field?.('source'))) {
+        endPiece(lines.startLine);
+        continue;
+      }
       if (
         k === 'function_declaration'
         || k === 'class_declaration'
@@ -158,20 +196,46 @@ async function extractJsTsTopLevelSymbols(source: string, lang: 'typescript' | '
         || k === 'export_statement'
       ) {
         const info = extractSymbolNameFromText(child.text());
-        if (!info) continue;
-        const r = child.range();
-        out.push({
-          name: info.name,
-          kind: info.kind,
-          startLine: r.start.line + 1,
-          endLine: r.end.line + 1,
-        });
+        if (info) {
+          endPiece(lines.startLine);
+          symbols.push({ ...info, ...lines });
+          lastSymbolLine = lines.endLine;
+          continue;
+        }
       }
+      // What shares its line with a symbol is in the piece of the symbol already.
+      const startLine = Math.max(lines.startLine, lastSymbolLine + 1);
+      if (startLine <= lines.endLine) piece = { startLine: piece?.startLine ?? startLine, endLine: lines.endLine };
     }
-    return out;
+    endPiece(Number.POSITIVE_INFINITY);
+    return { symbols, rest };
   } catch {
-    return [];
+    return NO_TOP_LEVEL_CODE;
   }
+}
+
+/** The lines before the first function or class, from the first one that is neither an import nor a comment. */
+function codeBeforePythonSymbols(lines: readonly string[], firstSymbolIdx: number): readonly LineRange[] {
+  let start = -1;
+  let end = -1;
+  for (let i = 0; i < firstSymbolIdx; i += 1) {
+    const line = lines[i]!;
+    if (/^(?:import|from)\s/.test(line)) {
+      // `from x import (` goes on until the bracket closes.
+      if (/\([^)]*$/.test(line)) while (i + 1 < firstSymbolIdx && !lines[i]!.includes(')')) i += 1;
+      else while (i + 1 < firstSymbolIdx && lines[i]!.trimEnd().endsWith('\\')) i += 1;
+      continue;
+    }
+    if (line.trim() === '' || line.startsWith('#')) continue;
+    if (start < 0) start = i;
+    end = i;
+  }
+  return start < 0 ? [] : [{ startLine: start + 1, endLine: end + 1 }];
+}
+
+function extractPythonTopLevelCode(lines: readonly string[]): TopLevelCode {
+  const symbols = extractPythonTopLevelSymbols(lines);
+  return { symbols, rest: symbols[0] ? codeBeforePythonSymbols(lines, symbols[0].startLine - 1) : [] };
 }
 
 function extractPythonTopLevelSymbols(lines: readonly string[]): TopLevelSymbol[] {
@@ -214,65 +278,36 @@ export async function chunkCodeFile(
   const lang = detectCodeLanguage(relPath);
   const lines = content.split('\n');
 
-  let symbols: TopLevelSymbol[] = [];
-  if (lang === 'typescript' || lang === 'tsx' || lang === 'javascript') {
-    symbols = await extractJsTsTopLevelSymbols(content, lang);
-  } else if (lang === 'python') {
-    symbols = extractPythonTopLevelSymbols(lines);
-  }
-
-  if (symbols.length > 0) {
-    const chunks: CodeChunkDraft[] = [];
-    let ordinal = 0;
-    for (const sym of symbols) {
-      const slice = lines.slice(sym.startLine - 1, sym.endLine).join('\n');
-      const header = `${lang} ${sym.kind} ${sym.name}`;
-      const pieces = splitChunkBodyBounded(header, slice);
-      for (const embedText of pieces) {
-        chunks.push({
-          chunkId: `${relPath}#${ordinal}`,
-          path: relPath,
-          lang,
-          symbol: sym.name,
-          kind: sym.kind,
-          startLine: sym.startLine,
-          endLine: sym.endLine,
-          embedText,
-        });
-        ordinal += 1;
-      }
+  const chunks: CodeChunkDraft[] = [];
+  const add = (range: LineRange, kind: string, symbol: string, header: string): void => {
+    const slice = lines.slice(range.startLine - 1, range.endLine).join('\n');
+    if (slice.trim().length === 0) return;
+    for (const embedText of splitChunkBodyBounded(header, slice)) {
+      chunks.push({ chunkId: `${relPath}#${chunks.length}`, path: relPath, lang, symbol, kind, ...range, embedText });
     }
-    return { mode: 'symbols', chunks };
-  }
+  };
 
-  // Sliding line-window fallback (guard against NaN / Infinity inputs)
+  // Sliding line windows (guard against NaN / Infinity inputs)
   const finiteWindow = Number.isFinite(windowLines) ? Math.floor(windowLines) : DEFAULT_WINDOW_LINES;
   const finiteOverlap = Number.isFinite(overlapLines) ? Math.floor(overlapLines) : DEFAULT_WINDOW_OVERLAP_LINES;
   const safeWindow = Math.max(10, finiteWindow);
   const step = Math.max(1, safeWindow - Math.max(0, Math.min(safeWindow - 1, finiteOverlap)));
-  const chunks: CodeChunkDraft[] = [];
-  let ordinal = 0;
-  for (let startIdx = 0; startIdx < lines.length; startIdx += step) {
-    const endIdx = Math.min(lines.length, startIdx + safeWindow);
-    const slice = lines.slice(startIdx, endIdx).join('\n');
-    if (slice.trim().length > 0) {
-      const header = `${lang} window ${relPath}`;
-      const pieces = splitChunkBodyBounded(header, slice);
-      for (const embedText of pieces) {
-        chunks.push({
-          chunkId: `${relPath}#${ordinal}`,
-          path: relPath,
-          lang,
-          symbol: '',
-          kind: 'window',
-          startLine: startIdx + 1,
-          endLine: endIdx,
-          embedText,
-        });
-        ordinal += 1;
-      }
+  const addWindows = ({ startLine, endLine }: LineRange): void => {
+    for (let start = startLine; start <= endLine; start += step) {
+      const end = Math.min(endLine, start + safeWindow - 1);
+      add({ startLine: start, endLine: end }, 'window', '', `${lang} window ${relPath}`);
+      if (end >= endLine) break;
     }
-    if (endIdx >= lines.length) break;
+  };
+
+  const { symbols, rest } = lang === 'typescript' || lang === 'tsx' || lang === 'javascript'
+    ? await extractJsTsTopLevelCode(content, lang)
+    : lang === 'python' ? extractPythonTopLevelCode(lines) : NO_TOP_LEVEL_CODE;
+  if (symbols.length === 0) {
+    addWindows({ startLine: 1, endLine: lines.length });
+    return { mode: 'window', chunks };
   }
-  return { mode: 'window', chunks };
+  for (const sym of symbols) add({ startLine: sym.startLine, endLine: sym.endLine }, sym.kind, sym.name, `${lang} ${sym.kind} ${sym.name}`);
+  for (const range of rest) addWindows(range);
+  return { mode: 'symbols', chunks };
 }

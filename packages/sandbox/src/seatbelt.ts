@@ -41,6 +41,12 @@ export function buildSeatbeltProfile(
     readonly extraRoBinds?: readonly string[] | undefined;
     readonly extraRwBinds?: readonly string[] | undefined;
     readonly extraRoFiles?: readonly string[] | undefined;
+    /** Folders of the programs on `PATH`: readable, and no more writable than without them. */
+    readonly programFolders?: readonly string[] | undefined;
+    /** Repositories around the shown folders (`gitAccessFor`): readable, and no more writable than without them. */
+    readonly around?: readonly string[] | undefined;
+    /** The folder of `gitIdentityFolder`: it lies in GoodVibes' own folder, which stays closed otherwise. */
+    readonly gitIdentity?: string | undefined;
     readonly readOnlyCwd?: boolean | undefined;
     readonly ownExecPathOverride?: string | undefined;
   },
@@ -228,6 +234,8 @@ export function buildSeatbeltProfile(
     ),
   ];
 
+  // What is denied in them stays denied: those rules come later.
+  const aroundVariants = (extra?.around ?? []).flatMap((p) => macPathVariants(p));
   const readAllowSubpaths = [
     ...new Set([
       '/usr',
@@ -254,6 +262,8 @@ export function buildSeatbeltProfile(
       ...tmpVariants,
       ...extraRoVariants,
       ...extraRwVariants,
+      ...(extra?.programFolders ?? []).flatMap((p) => filterExtraBind(p, true)),
+      ...aroundVariants,
     ]),
   ];
   if (homeRoots.length > 0) {
@@ -352,6 +362,7 @@ export function buildSeatbeltProfile(
     ...new Set([
       ...(isGoodVibesWorktree ? cwdVariants : []),
       ...extraRoWorktreeVariants,
+      ...aroundVariants.filter((p) => isV4GoodVibesWorktreePathImpl(p, homeDir, process.env, true)),
     ]),
   ];
   const worktreeAllowExpr = cwdVariants.map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ');
@@ -473,6 +484,9 @@ export function buildSeatbeltProfile(
     `(allow file-read* ${readAllowExpr})`,
     ...productHomeDenyReadRules,
     ...worktreeReadCarveOut,
+    ...(extra?.gitIdentity
+      ? [`(allow file-read* ${macPathVariants(extra.gitIdentity).map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`]
+      : []),
     ...otherDenyReadRules,
     `(allow file-write* ${writeAllowExpr})`,
     ...productHomeDenyWriteRules,

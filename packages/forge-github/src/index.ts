@@ -786,6 +786,7 @@ export class GitHubForgeService {
         stderr: 'pipe',
         sandboxPolicy: 'contain',
         boundary: requireContainment ? 'required' : 'host-allowed',
+        noOtherPrograms: !filters.active,
         ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
         ...(filters.programs.length > 0 ? { extraRoBinds: filters.programs } : {}),
         ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
@@ -833,7 +834,7 @@ export class GitHubForgeService {
       ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
       boundary: 'host-allowed',
       useBubblewrap: false,
-    });
+    }).finally(filters.finish);
     return res.exitCode === 0 ? res : { ...res, stderr: filters.explain(res.stderr) };
   }
 

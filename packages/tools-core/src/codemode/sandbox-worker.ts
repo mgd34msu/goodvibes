@@ -1,6 +1,14 @@
 import type { QuickJSContext, QuickJSDeferredPromise, QuickJSHandle } from 'quickjs-emscripten-core';
 import { unrefTimer } from '@goodvibes/contracts';
 import { createIsolatedQuickJsModule } from '../quickjs-module.ts';
+import {
+  captureQuickJsIntrinsics,
+  FORBIDDEN_DUMP_KEYS,
+  readQuickJsValue,
+  toQuickJsValue,
+  type QuickJsIntrinsics,
+  type QuickJsReadOptions,
+} from '../quickjs-values.ts';
 
 /**
  * Isolated QuickJS-WASM Worker for `codemode` execution,
@@ -10,7 +18,7 @@ import { createIsolatedQuickJsModule } from '../quickjs-module.ts';
  * - `SharedArrayBuffer` Atomics interrupt (`0=RUNNING`, `1=ABORTED`, `2=TIMEOUT`) + wall-clock deadline;
  * - Memory limit (16..1024 MiB) and 256 KiB stack cap;
  * - Tamper-resistant bootstrap locking `Promise.prototype.constructor` and `Promise[Symbol.species]`;
- * - Prototype-safe value marshaling (`safeDumpQuickJS`) stripping `__proto__`/`constructor`/`prototype`;
+ * - Prototype-safe copies of values (`quickjs-values.ts`) without `__proto__`/`constructor`/`prototype`;
  * - Injected `tools.*` namespace proxies, BM25 `searchTools`, `describeTool`, `describeNamespace`,
  *   `console.*`, `text`, `image`, branch-scoped KV `store`/`load`/`listStoreKeys`, and `models.*`.
  */
@@ -31,13 +39,13 @@ export const CODEMODE_MAX_STORE_VALUE_BYTES = 512 * 1024;
 export const CODEMODE_MAX_STORE_TOTAL_BYTES = 4 * 1024 * 1024;
 export const CODEMODE_MAX_STORE_WRITES = 1_000;
 export const CODEMODE_MAX_STORE_WRITTEN_BYTES = 8 * 1024 * 1024;
-export const CODEMODE_MAX_ERROR_CHARS = 16_384;
+/** Room for a failed command's output, which comes with its error. */
+export const CODEMODE_MAX_ERROR_CHARS = 48 * 1024;
 export const CODEMODE_JOBS_PER_POLL = 50;
 export const CODEMODE_MAX_CONCURRENT_TOOL_CALLS = 16;
 export const CODEMODE_MAX_TOTAL_TOOL_CALLS = 256;
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
-const FORBIDDEN_DUMP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export interface CodemodeToolDescriptor {
   readonly name: string;
@@ -63,6 +71,8 @@ export interface CodemodeExecutionResult {
   readonly textOutputs: readonly string[];
   readonly images: readonly CodemodeImageOutput[];
   readonly storeUpdates: Readonly<Record<string, unknown>>;
+  /** What of the printed or returned output isn't in it. */
+  readonly missingOutput?: readonly string[] | undefined;
   readonly error?: string | undefined;
   readonly timedOut?: boolean | undefined;
   readonly aborted?: boolean | undefined;
@@ -81,13 +91,14 @@ export interface CodemodeRunParams {
   readonly callTool: CodemodeToolCaller;
 }
 
-const MAX_SAFE_DUMP_DEPTH = 32;
-const MAX_SAFE_DUMP_NODES = 4_096;
-const MAX_SAFE_DUMP_KEYS = 512;
-const MAX_SAFE_DUMP_PROMISE_DEPTH = 8;
-const MAX_SAFE_DUMP_STRING_CHARS = 2 * 1024 * 1024;
-const MAX_SAFE_DUMP_TOTAL_CHARS = 4 * 1024 * 1024;
-const MAX_SAFE_DUMP_KEY_CHARS = 4_096;
+const MAX_PRINTED_STRING_CHARS = 2 * 1024 * 1024;
+/** What a script can store or pass to a tool in one go. */
+const WHOLE_VALUE_LIMITS = { maxStringChars: 10 * 1024 * 1024, maxTotalChars: 20 * 1024 * 1024, maxValues: 500_000 };
+
+function clipError(text: string): string {
+  if (text.length <= CODEMODE_MAX_ERROR_CHARS) return text;
+  return `${text.slice(0, CODEMODE_MAX_ERROR_CHARS - 64)}\n[${text.length - CODEMODE_MAX_ERROR_CHARS + 64} more characters]`;
+}
 
 function formatDumpedError(dumped: unknown): string {
   if (dumped && typeof dumped === 'object' && typeof (dumped as Record<string, unknown>)['message'] === 'string') {
@@ -102,415 +113,26 @@ function formatDumpedError(dumped: unknown): string {
   }
 }
 
-function readQuickJsStringBounded(
-  ctx: QuickJSContext,
-  handle: QuickJSHandle,
-  budget: { remaining: number; remainingChars: number },
-  maxStringChars: number,
-): string {
-  const lenHandle = ctx.getProp(handle, 'length');
-  let strLen = Number.NaN;
-  try {
-    if (ctx.typeof(lenHandle) === 'number') {
-      strLen = ctx.getNumber(lenHandle);
-    }
-  } finally {
-    lenHandle.dispose();
-  }
-  if (!Number.isFinite(strLen) || strLen < 0) {
-    budget.remainingChars = Math.max(0, budget.remainingChars - 32);
-    return '[UnserializableString]';
-  }
-  if (strLen > maxStringChars) {
-    budget.remainingChars = Math.max(0, budget.remainingChars - 32);
-    return `[StringTooLarge:${strLen}]`;
-  }
-  if (strLen > budget.remainingChars) {
-    budget.remainingChars = 0;
-    return '[MaxBytes]';
-  }
-  const raw = ctx.getString(handle);
-  if (raw.length > maxStringChars) {
-    budget.remainingChars = Math.max(0, budget.remainingChars - 32);
-    return `[StringTooLarge:${raw.length}]`;
-  }
-  if (raw.length > budget.remainingChars) {
-    budget.remainingChars = 0;
-    return '[MaxBytes]';
-  }
-  budget.remainingChars -= raw.length;
-  return raw;
-}
-
-function sanitizeValue(
-  val: unknown,
-  depth = 0,
-  seen = new WeakSet<object>(),
-  budget = { remaining: MAX_SAFE_DUMP_NODES, remainingChars: MAX_SAFE_DUMP_TOTAL_CHARS },
-): unknown {
-  if (budget.remaining <= 0) return '[MaxNodes]';
-  budget.remaining -= 1;
-  if (val === null || val === undefined) return val;
-  if (typeof val === 'string') {
-    if (val.length > budget.remainingChars) {
-      budget.remainingChars = 0;
-      return '[MaxBytes]';
-    }
-    budget.remainingChars -= val.length;
-    return val;
-  }
-  if (typeof val === 'number' || typeof val === 'boolean') return val;
-  if (typeof val === 'bigint') {
-    const s = val.toString();
-    if (s.length > budget.remainingChars) {
-      budget.remainingChars = 0;
-      return '[MaxBytes]';
-    }
-    budget.remainingChars -= s.length;
-    return s;
-  }
-  if (typeof val !== 'object') return String(val);
-  if (depth >= MAX_SAFE_DUMP_DEPTH) return '[MaxDepth]';
-  if (seen.has(val)) return '[Circular]';
-  seen.add(val);
-  try {
-    if (Array.isArray(val)) {
-      const out: unknown[] = [];
-      const len = Math.min(val.length, MAX_SAFE_DUMP_KEYS);
-      for (let i = 0; i < len; i += 1) {
-        if (budget.remaining <= 0) {
-          out.push('[MaxNodes]');
-          break;
-        }
-        out.push(sanitizeValue(val[i], depth + 1, seen, budget));
-      }
-      return out;
-    }
-    const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-    let count = 0;
-    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      if (FORBIDDEN_DUMP_KEYS.has(k)) continue;
-      if (count >= MAX_SAFE_DUMP_KEYS || budget.remaining <= 0) break;
-      count += 1;
-      out[k] = sanitizeValue(v, depth + 1, seen, budget);
-    }
-    return out;
-  } finally {
-    seen.delete(val);
-  }
-}
-
-function ensureQuickJsUint32OutAttached(ctx: QuickJSContext): void {
-  const rawOut: unknown = Reflect.get(ctx, 'uint32Out');
-  const rawMod: unknown = Reflect.get(ctx, 'module');
-  if (!rawOut || typeof rawOut !== 'object' || !rawMod || typeof rawMod !== 'object') return;
-  if (Reflect.get(rawOut, 'alive') !== true) return;
-  const rawVal: unknown = Reflect.get(rawOut, 'value');
-  const rawHeap: unknown = Reflect.get(rawMod, 'HEAPU8');
-  if (!rawVal || typeof rawVal !== 'object' || !(rawHeap instanceof Uint8Array)) return;
-  const typedArray: unknown = Reflect.get(rawVal, 'typedArray');
-  const ptr: unknown = Reflect.get(rawVal, 'ptr');
-  if (!(typedArray instanceof Uint32Array) || typeof ptr !== 'number') return;
-  if (typedArray.byteLength === 0 || typedArray.buffer !== rawHeap.buffer) {
-    Reflect.set(rawVal, 'typedArray', new Uint32Array(rawHeap.buffer, ptr, 1));
-  }
-}
-
-function isQuickJsArray(
-  ctx: QuickJSContext,
-  handle: QuickJSHandle,
-  intrinsicIsArray?: QuickJSHandle,
-): boolean {
-  if (intrinsicIsArray && intrinsicIsArray.alive) {
-    try {
-      const call = ctx.callFunction(intrinsicIsArray, ctx.undefined, handle);
-      if (call.error) {
-        call.error.dispose();
-        return false;
-      }
-      const result = ctx.sameValue(call.value, ctx.true);
-      call.value.dispose();
-      return result;
-    } catch {
-      return false;
-    }
-  }
-  const arrCtor = ctx.getProp(ctx.global, 'Array');
-  try {
-    if (ctx.typeof(arrCtor) !== 'function') return false;
-    const isArrayFn = ctx.getProp(arrCtor, 'isArray');
-    try {
-      if (ctx.typeof(isArrayFn) !== 'function') return false;
-      const call = ctx.callFunction(isArrayFn, arrCtor, handle);
-      if (call.error) {
-        call.error.dispose();
-        return false;
-      }
-      const result = ctx.sameValue(call.value, ctx.true);
-      call.value.dispose();
-      return result;
-    } finally {
-      isArrayFn.dispose();
-    }
-  } catch {
-    return false;
-  } finally {
-    arrCtor.dispose();
-  }
-}
-
-export interface SafeDumpQuickJSOptions {
-  readonly intrinsicIsArray?: QuickJSHandle | undefined;
+interface SafeDumpQuickJSOptions extends Omit<QuickJsReadOptions, 'checkRunning'> {
   readonly checkStopped?: (() => boolean) | undefined;
-  readonly maxStringChars?: number | undefined;
-  readonly maxTotalChars?: number | undefined;
 }
 
-function dumpHandleBounded(
-  ctx: QuickJSContext,
-  handle: QuickJSHandle,
-  depth: number,
-  ancestors: QuickJSHandle[],
-  budget: { remaining: number; remainingChars: number },
-  opts?: SafeDumpQuickJSOptions,
-): unknown {
-  if (opts?.checkStopped?.()) {
-    throw new Error('codemode execution interrupted');
-  }
-  if (!handle.alive) return undefined;
-  if (budget.remaining <= 0) return '[MaxNodes]';
-  budget.remaining -= 1;
-  const maxStringChars = opts?.maxStringChars ?? MAX_SAFE_DUMP_STRING_CHARS;
-
-  // Unwrap settled/nested promises safely without tripping quickjs-emscripten-core double-dispose
-  let current: QuickJSHandle = handle;
-  let ownsCurrent = false;
+function safeDumpQuickJS(ctx: QuickJSContext, handle: QuickJSHandle, opts: SafeDumpQuickJSOptions = {}): unknown {
+  const { checkStopped, ...read } = opts;
+  if (checkStopped?.()) return '[Interrupted]';
   try {
-    for (let pDepth = 0; pDepth < MAX_SAFE_DUMP_PROMISE_DEPTH; pDepth += 1) {
-      if (opts?.checkStopped?.()) {
-        throw new Error('codemode execution interrupted');
-      }
-      const pState = ctx.getPromiseState(current);
-      if ('notAPromise' in pState && pState.notAPromise) break;
-      if (pState.type === 'pending') return '[Promise <pending>]';
-      if (pState.type === 'fulfilled') {
-        if (ownsCurrent && current.alive) current.dispose();
-        current = pState.value;
-        ownsCurrent = true;
-        continue;
-      }
-      if (pState.type === 'rejected') {
-        if (ownsCurrent && current.alive) current.dispose();
-        current = pState.error;
-        ownsCurrent = true;
-        continue;
-      }
-      break;
-    }
-
-    const kind = ctx.typeof(current);
-    if (kind === 'unknown' || kind === 'undefined') return undefined;
-    if (kind === 'boolean') return ctx.sameValue(current, ctx.true);
-    if (kind === 'number') return ctx.getNumber(current);
-    if (kind === 'string') return readQuickJsStringBounded(ctx, current, budget, maxStringChars);
-    if (kind === 'bigint') {
-      const s = ctx.getBigInt(current).toString();
-      if (s.length > maxStringChars) return `[StringTooLarge:${s.length}]`;
-      if (s.length > budget.remainingChars) {
-        budget.remainingChars = 0;
-        return '[MaxBytes]';
-      }
-      budget.remainingChars -= s.length;
-      return s;
-    }
-    if (kind === 'function' || kind === 'symbol') return undefined;
-    if (ctx.sameValue(current, ctx.null)) return null;
-    if (depth >= MAX_MARSHAL_DEPTH_SAFE) return '[MaxDepth]';
-
-    for (const anc of ancestors) {
-      if (ctx.sameValue(anc, current)) return '[Circular]';
-    }
-
-    ancestors.push(current);
-    try {
-      if (isQuickJsArray(ctx, current, opts?.intrinsicIsArray)) {
-        ensureQuickJsUint32OutAttached(ctx);
-        const rawLen = ctx.getLength(current) ?? 0;
-        const len = Math.min(rawLen, MAX_SAFE_DUMP_KEYS);
-        const out: unknown[] = [];
-        for (let i = 0; i < len; i += 1) {
-          if (opts?.checkStopped?.()) {
-            throw new Error('codemode execution interrupted');
-          }
-          if (budget.remaining <= 0) {
-            out.push('[MaxNodes]');
-            break;
-          }
-          const elem = ctx.getProp(current, i);
-          try {
-            out.push(dumpHandleBounded(ctx, elem, depth + 1, ancestors, budget, opts));
-          } finally {
-            elem.dispose();
-          }
-        }
-        return out;
-      }
-
-      const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-      ensureQuickJsUint32OutAttached(ctx);
-      const namesRes = ctx.getOwnPropertyNames(current, { strings: true, numbersAsStrings: true, onlyEnumerable: true });
-      let enumeratedCount = 0;
-      if (namesRes.error) {
-        namesRes.error.dispose();
-        if (opts?.checkStopped?.()) {
-          throw new Error('codemode execution interrupted');
-        }
-      } else {
-        try {
-          const keys = namesRes.value;
-          const limit = Math.min(keys.length, MAX_SAFE_DUMP_KEYS);
-          for (let i = 0; i < limit; i += 1) {
-            if (opts?.checkStopped?.()) {
-              throw new Error('codemode execution interrupted');
-            }
-            if (budget.remaining <= 0 || budget.remainingChars <= 0) break;
-            const keyStr = readQuickJsStringBounded(ctx, keys[i]!, budget, Math.min(maxStringChars, MAX_SAFE_DUMP_KEY_CHARS));
-            if (
-              FORBIDDEN_DUMP_KEYS.has(keyStr)
-              || keyStr.startsWith('[StringTooLarge:')
-              || keyStr === '[MaxBytes]'
-              || keyStr === '[UnserializableString]'
-            ) continue;
-            enumeratedCount += 1;
-            const propVal = ctx.getProp(current, keyStr);
-            try {
-              out[keyStr] = dumpHandleBounded(ctx, propVal, depth + 1, ancestors, budget, opts);
-            } finally {
-              propVal.dispose();
-            }
-          }
-        } finally {
-          namesRes.dispose();
-        }
-      }
-
-      // Preserve Error.name / Error.message (non-enumerable on JS Error instances)
-      if (enumeratedCount === 0) {
-        if (opts?.checkStopped?.()) {
-          throw new Error('codemode execution interrupted');
-        }
-        const msgH = ctx.getProp(current, 'message');
-        try {
-          const nameH = ctx.getProp(current, 'name');
-          try {
-            const hasMsg = ctx.typeof(msgH) === 'string';
-            const hasName = ctx.typeof(nameH) === 'string';
-            if (hasMsg || hasName) {
-              if (hasName) out['name'] = readQuickJsStringBounded(ctx, nameH, budget, Math.min(maxStringChars, 256));
-              if (hasMsg) out['message'] = readQuickJsStringBounded(ctx, msgH, budget, Math.min(maxStringChars, CODEMODE_MAX_ERROR_CHARS));
-            }
-          } finally {
-            nameH.dispose();
-          }
-        } finally {
-          msgH.dispose();
-        }
-      }
-
-      return out;
-    } finally {
-      ancestors.pop();
-    }
-  } finally {
-    if (ownsCurrent && current.alive) current.dispose();
-  }
-}
-
-const MAX_MARSHAL_DEPTH_SAFE = MAX_SAFE_DUMP_DEPTH;
-
-export function safeDumpQuickJS(
-  ctx: QuickJSContext,
-  handle: QuickJSHandle,
-  opts?: SafeDumpQuickJSOptions,
-): unknown {
-  if (opts?.checkStopped?.()) {
-    return '[Interrupted]';
-  }
-  try {
-    return dumpHandleBounded(
-      ctx,
-      handle,
-      0,
-      [],
-      {
-        remaining: MAX_SAFE_DUMP_NODES,
-        remainingChars: opts?.maxTotalChars ?? MAX_SAFE_DUMP_TOTAL_CHARS,
+    return readQuickJsValue(ctx, handle, {
+      ...read,
+      checkRunning: () => {
+        if (checkStopped?.()) throw new Error('codemode execution interrupted');
       },
-      opts,
-    );
+    });
   } catch (err) {
     if (err instanceof WebAssembly.RuntimeError || (err instanceof Error && /out of bounds memory access/i.test(err.message))) {
       throw err;
     }
+    opts.onMissing?.('a value that could not be read', false);
     return `[Unserializable: ${err instanceof Error ? err.message : String(err)}]`;
-  }
-}
-
-function assertQuickJSAllocated(ctx: QuickJSContext, handle: QuickJSHandle): QuickJSHandle {
-  if (ctx.typeof(handle) === 'unknown') {
-    try { handle.dispose(); } catch { /* ignore */ }
-    throw new Error('QuickJS allocation failed (out of memory)');
-  }
-  return handle;
-}
-
-export function toQuickJSValue(ctx: QuickJSContext, val: unknown, depth = 0, seen = new WeakSet<object>()): QuickJSHandle {
-  if (val === undefined) return ctx.undefined;
-  if (val === null) return ctx.null;
-  if (typeof val === 'boolean') return val ? ctx.true : ctx.false;
-  if (typeof val === 'number') return assertQuickJSAllocated(ctx, ctx.newNumber(Number.isFinite(val) ? val : 0));
-  if (typeof val === 'string') return assertQuickJSAllocated(ctx, ctx.newString(val));
-  if (typeof val === 'bigint') return assertQuickJSAllocated(ctx, ctx.newString(val.toString()));
-  if (typeof val !== 'object' || depth >= 64) return assertQuickJSAllocated(ctx, ctx.newString(String(val)));
-  if (seen.has(val)) return assertQuickJSAllocated(ctx, ctx.newString('[Circular]'));
-  seen.add(val);
-  try {
-    if (Array.isArray(val)) {
-      const arr = assertQuickJSAllocated(ctx, ctx.newArray());
-      try {
-        for (let i = 0; i < val.length; i += 1) {
-          const elem = toQuickJSValue(ctx, val[i], depth + 1, seen);
-          try {
-            ctx.defineProp(arr, i, { value: elem, enumerable: true, configurable: true });
-          } finally {
-            elem.dispose();
-          }
-        }
-        return arr;
-      } catch (err) {
-        arr.dispose();
-        throw err;
-      }
-    }
-
-    const obj = assertQuickJSAllocated(ctx, ctx.newObject());
-    try {
-      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-        if (FORBIDDEN_DUMP_KEYS.has(k)) continue;
-        const h = toQuickJSValue(ctx, v, depth + 1, seen);
-        try {
-          ctx.defineProp(obj, k, { value: h, enumerable: true, configurable: true });
-        } finally {
-          h.dispose();
-        }
-      }
-      return obj;
-    } catch (err) {
-      obj.dispose();
-      throw err;
-    }
-  } finally {
-    seen.delete(val);
   }
 }
 
@@ -650,26 +272,63 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
   let storeWrittenBytes = 0;
   for (const [k, v] of Object.entries(params.initialStore)) {
     if (FORBIDDEN_DUMP_KEYS.has(k)) continue;
-    kvStore[k] = sanitizeValue(v);
+    kvStore[k] = v;
     storeTotalBytes += Buffer.byteLength(JSON.stringify(kvStore[k]) ?? '', 'utf8');
   }
 
   const pendingHostPromises = new Set<Promise<void>>();
   const pendingDeferreds = new Set<QuickJSDeferredPromise>();
-  let intrinsicIsArrayHandle: QuickJSHandle | undefined;
+  let intrinsics: QuickJsIntrinsics | undefined;
   let intrinsicPromiseThenHandle: QuickJSHandle | undefined;
 
-  const dumpQjs = (handle: QuickJSHandle): unknown =>
-    safeDumpQuickJS(ctx, handle, {
-      intrinsicIsArray: intrinsicIsArrayHandle,
+  const dumpQjs = (handle: QuickJSHandle): unknown => safeDumpQuickJS(ctx, handle, { intrinsics, checkStopped });
+
+  /** A value to save or pass on, or what makes it impossible to take all of it. */
+  const takeWhole = (handle: QuickJSHandle): { readonly value: unknown; readonly missing?: string | undefined } => {
+    let missing: string | undefined;
+    const value = safeDumpQuickJS(ctx, handle, {
+      ...WHOLE_VALUE_LIMITS,
+      intrinsics,
       checkStopped,
+      onMissing: (what) => { missing ??= what; },
     });
+    return { value, missing };
+  };
+
+  const toScript = (val: unknown): QuickJSHandle => {
+    if (!intrinsics) throw new Error('codemode sandbox is not ready');
+    return toQuickJsValue(ctx, val, intrinsics);
+  };
+
+  const missingOutput: string[] = [];
+  let unprinted = 0;
+  const noteMissingOutput = (where: string, what: string): void => {
+    if (missingOutput.length < 5) missingOutput.push(`${where} contains ${what}`);
+  };
+  const output = (): Pick<CodemodeExecutionResult, 'consoleLines' | 'textOutputs' | 'images' | 'missingOutput'> => {
+    const missing = unprinted > 0
+      ? [...missingOutput, `${unprinted} more printed ${unprinted === 1 ? 'line' : 'lines'} did not fit`]
+      : missingOutput;
+    return { consoleLines, textOutputs, images, ...(missing.length > 0 ? { missingOutput: missing } : {}) };
+  };
+
+  const readReturned = (handle: QuickJSHandle): unknown =>
+    safeDumpQuickJS(ctx, handle, {
+      intrinsics,
+      checkStopped,
+      onMissing: (what) => noteMissingOutput('The returned value', what),
+    });
+
+  const makeFailedResult = (error: string): CodemodeExecutionResult => ({
+    ok: false,
+    ...output(),
+    storeUpdates: Object.create(null) as Record<string, unknown>,
+    error: clipError(error),
+  });
 
   const makeStoppedResult = (): CodemodeExecutionResult => ({
     ok: false,
-    consoleLines,
-    textOutputs,
-    images,
+    ...output(),
     storeUpdates: Object.create(null) as Record<string, unknown>,
     error: hostOom
       ? 'codemode execution failed: out of memory'
@@ -693,7 +352,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
         hostOom = true;
         return null;
       }
-      const msgH = ctx.newString(message);
+      const msgH = ctx.newString(message.replaceAll('\0', '\ufffd'));
       if (ctx.typeof(msgH) === 'unknown') {
         try { msgH.dispose(); } catch { /* ignore */ }
         try { errH.dispose(); } catch { /* ignore */ }
@@ -725,7 +384,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
   const toQuickJSValueNoThrow = (val: unknown): QuickJSHandle => {
     if (hostOom || disposed) return ctx.undefined;
     try {
-      return toQuickJSValue(ctx, val);
+      return toScript(val);
     } catch {
       hostOom = true;
       return ctx.undefined;
@@ -828,15 +487,11 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       return makeStoppedResult();
     }
 
-    const isArrRes = ctx.evalCode('Array.isArray', '<bootstrap-isArray>');
-    if (isArrRes.error) {
-      isArrRes.error.dispose();
-      if (checkStopped() || timedOut || aborted) {
-        return makeStoppedResult();
-      }
-      throw new Error('Bootstrap failed to capture intrinsic Array.isArray');
+    try {
+      intrinsics = captureQuickJsIntrinsics(ctx);
+    } catch (err) {
+      if (!checkStopped()) throw err;
     }
-    intrinsicIsArrayHandle = isArrRes.value;
     if (checkStopped() || timedOut || aborted) {
       return makeStoppedResult();
     }
@@ -976,38 +631,36 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
     let textCalls = 0;
     const makeConsoleFn = (level: string): QuickJSHandle =>
       ctx.newFunction(level, (...args) => {
-        if (
-          hostCallbacksLocked
-          || checkStopped()
-          || consoleLines.length >= CODEMODE_MAX_CONSOLE_LINES
-          || consoleCalls >= CODEMODE_MAX_CONSOLE_LINES
-          || bufferedChars >= CODEMODE_MAX_BUFFERED_OUTPUT_CHARS
-        ) {
+        if (hostCallbacksLocked || checkStopped()) return;
+        const prefix = level === 'log' ? '' : `[${level}] `;
+        let remaining = CODEMODE_MAX_BUFFERED_OUTPUT_CHARS - bufferedChars - prefix.length;
+        if (consoleCalls >= CODEMODE_MAX_CONSOLE_LINES || remaining <= 0) {
+          unprinted += 1;
           return;
         }
         consoleCalls += 1;
-        const prefix = level === 'log' ? '' : `[${level}] `;
-        let remaining = CODEMODE_MAX_BUFFERED_OUTPUT_CHARS - bufferedChars - prefix.length;
-        if (remaining <= 0) return;
 
         const argCount = Math.min(args.length, CODEMODE_MAX_CONSOLE_ARGS);
         const parts: string[] = [];
         for (let i = 0; i < argCount; i += 1) {
           if (checkStopped()) return;
           const sepCost = i > 0 ? 1 : 0;
-          if (remaining <= sepCost) return;
-          const argBudget = remaining - sepCost;
+          const argBudget = Math.max(0, remaining - sepCost);
+          let missing: string | undefined;
           const d = safeDumpQuickJS(ctx, args[i]!, {
-            intrinsicIsArray: intrinsicIsArrayHandle,
+            intrinsics,
             checkStopped,
-            maxStringChars: Math.min(MAX_SAFE_DUMP_STRING_CHARS, argBudget),
+            maxStringChars: Math.min(MAX_PRINTED_STRING_CHARS, argBudget),
             maxTotalChars: argBudget,
+            onMissing: (what) => { missing ??= what; },
           });
           if (checkStopped()) return;
           const str = typeof d === 'string' ? d : (JSON.stringify(d) ?? 'undefined');
           if (str.length > argBudget) {
+            unprinted += 1;
             return;
           }
+          if (missing !== undefined) noteMissingOutput('A printed line', missing);
           parts.push(str);
           remaining -= sepCost + str.length;
         }
@@ -1021,6 +674,8 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         if (bufferedChars + line.length <= CODEMODE_MAX_BUFFERED_OUTPUT_CHARS) {
           consoleLines.push(line);
           bufferedChars += line.length;
+        } else {
+          unprinted += 1;
         }
       });
     const consoleObj = ctx.newObject();
@@ -1039,28 +694,29 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
     }
 
     const textFn = ctx.newFunction('text', (valHandle) => {
-      if (
-        hostCallbacksLocked
-        || checkStopped()
-        || textOutputs.length >= CODEMODE_MAX_TEXT_OUTPUTS
-        || textCalls >= CODEMODE_MAX_TEXT_OUTPUTS
-        || bufferedChars >= CODEMODE_MAX_BUFFERED_OUTPUT_CHARS
-      ) {
+      if (hostCallbacksLocked || checkStopped()) return;
+      const remaining = CODEMODE_MAX_BUFFERED_OUTPUT_CHARS - bufferedChars;
+      if (textCalls >= CODEMODE_MAX_TEXT_OUTPUTS || remaining <= 0) {
+        unprinted += 1;
         return;
       }
       textCalls += 1;
-      const remaining = CODEMODE_MAX_BUFFERED_OUTPUT_CHARS - bufferedChars;
+      let missing: string | undefined;
       const d = safeDumpQuickJS(ctx, valHandle, {
-        intrinsicIsArray: intrinsicIsArrayHandle,
+        intrinsics,
         checkStopped,
-        maxStringChars: Math.min(MAX_SAFE_DUMP_STRING_CHARS, remaining),
+        maxStringChars: Math.min(MAX_PRINTED_STRING_CHARS, remaining),
         maxTotalChars: remaining,
+        onMissing: (what) => { missing ??= what; },
       });
       if (checkStopped()) return;
       const str = typeof d === 'string' ? d : (JSON.stringify(d, null, 2) ?? 'undefined');
       if (bufferedChars + str.length <= CODEMODE_MAX_BUFFERED_OUTPUT_CHARS) {
         textOutputs.push(str);
         bufferedChars += str.length;
+        if (missing !== undefined) noteMissingOutput('A printed text', missing);
+      } else {
+        unprinted += 1;
       }
     });
     try {
@@ -1081,7 +737,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         return returnSafeError('image() requires a non-empty base64 string or data URL');
       }
       const dumpedData = safeDumpQuickJS(ctx, dataHandle, {
-        intrinsicIsArray: intrinsicIsArrayHandle,
+        intrinsics,
         checkStopped,
         maxStringChars: CODEMODE_MAX_IMAGE_DATA_CHARS + 64,
         maxTotalChars: CODEMODE_MAX_IMAGE_DATA_CHARS + 64,
@@ -1139,9 +795,12 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       if (storeWrites >= CODEMODE_MAX_STORE_WRITES) {
         return returnSafeError(`store write cap exceeded (${CODEMODE_MAX_STORE_WRITES})`);
       }
-      const val = sanitizeValue(dumpQjs(valHandle));
+      const { value: val, missing } = valHandle ? takeWhole(valHandle) : { value: undefined };
       if (hostCallbacksLocked || checkStopped() || timedOut || aborted || hostOom) {
         return returnSafeError('codemode execution interrupted');
+      }
+      if (missing !== undefined) {
+        return returnSafeError(`store("${key.slice(0, 40)}") saved nothing: the value contains ${missing}`);
       }
       const encoded = JSON.stringify(val) ?? 'null';
       const bytes = Buffer.byteLength(encoded, 'utf8');
@@ -1212,7 +871,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
     const searchToolsFn = ctx.newFunction('searchTools', (qHandle, limitHandle) => {
       if (hostCallbacksLocked || checkStopped()) return ctx.undefined;
       const dumpedQ = safeDumpQuickJS(ctx, qHandle, {
-        intrinsicIsArray: intrinsicIsArrayHandle,
+        intrinsics,
         checkStopped,
         maxStringChars: 32_768,
         maxTotalChars: 32_768,
@@ -1294,9 +953,12 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       if (totalToolCalls >= CODEMODE_MAX_TOTAL_TOOL_CALLS) {
         return rejectDeferredImmediate(`codemode total tool call limit (${CODEMODE_MAX_TOTAL_TOOL_CALLS}) exceeded.`);
       }
-      const rawArgs = argsHandle ? dumpQjs(argsHandle) : {};
+      const { value: rawArgs, missing } = argsHandle ? takeWhole(argsHandle) : { value: {} };
       if (hostCallbacksLocked || disposed || checkStopped() || timedOut || aborted || hostOom) {
         return rejectDeferredImmediate('codemode execution stopped');
+      }
+      if (missing !== undefined) {
+        return rejectDeferredImmediate(`${name.slice(0, 80)} was not called: its arguments contain ${missing}`);
       }
       const argsObj: Record<string, unknown> =
         typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs)
@@ -1312,7 +974,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       pendingDeferreds.add(deferred);
       const settleReject = (err: unknown): void => {
         const msg = err instanceof Error ? err.message : String(err);
-        const eh = newSafeError(msg.slice(0, CODEMODE_MAX_ERROR_CHARS));
+        const eh = newSafeError(clipError(msg));
         if (eh) {
           try {
             deferred.reject(eh);
@@ -1341,7 +1003,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
             }
           }
           try {
-            const h = toQuickJSValue(ctx, unwrapped);
+            const h = toScript(unwrapped);
             try {
               deferred.resolve(h);
             } finally {
@@ -1439,15 +1101,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       if (stoppedBeforeDump || checkStopped() || timedOut || aborted) {
         return makeStoppedResult();
       }
-      const errMsg = formatDumpedError(dumped);
-      return {
-        ok: false,
-        consoleLines,
-        textOutputs,
-        images,
-        storeUpdates: Object.create(null) as Record<string, unknown>,
-        error: errMsg.slice(0, CODEMODE_MAX_ERROR_CHARS),
-      };
+      return makeFailedResult(formatDumpedError(dumped));
     }
 
     const resultHandle = evalRes.value;
@@ -1483,14 +1137,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
               if (stoppedBeforeDump || checkStopped() || timedOut || aborted) {
                 return makeStoppedResult();
               }
-              return {
-                ok: false,
-                consoleLines,
-                textOutputs,
-                images,
-                storeUpdates: Object.create(null) as Record<string, unknown>,
-                error: formatDumpedError(dumped).slice(0, CODEMODE_MAX_ERROR_CHARS),
-              };
+              return makeFailedResult(formatDumpedError(dumped));
             }
             if (job.value === 0) break;
             jobsInBatch += 1;
@@ -1536,14 +1183,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
 
       const promiseState = ctx.getPromiseState(resultHandle);
       if (promiseState.type === 'pending') {
-        return {
-          ok: false,
-          consoleLines,
-          textOutputs,
-          images,
-          storeUpdates: Object.create(null) as Record<string, unknown>,
-          error: 'codemode execution ended with an unresolved pending Promise',
-        };
+        return makeFailedResult('codemode execution ended with an unresolved pending Promise');
       }
       if (promiseState.type === 'rejected') {
         hostCallbacksLocked = true;
@@ -1559,15 +1199,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         if (stoppedBeforeDump || checkStopped() || timedOut || aborted) {
           return makeStoppedResult();
         }
-        const errMsg = formatDumpedError(dumped);
-        return {
-          ok: false,
-          consoleLines,
-          textOutputs,
-          images,
-          storeUpdates: Object.create(null) as Record<string, unknown>,
-          error: errMsg.slice(0, CODEMODE_MAX_ERROR_CHARS),
-        };
+        return makeFailedResult(formatDumpedError(dumped));
       }
       if (promiseState.type === 'fulfilled') {
         hostCallbacksLocked = true;
@@ -1575,7 +1207,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         let val: unknown;
         try {
           if (!stoppedBeforeDump) {
-            val = dumpQjs(promiseState.value);
+            val = readReturned(promiseState.value);
           }
         } finally {
           promiseState.value.dispose();
@@ -1583,28 +1215,14 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         if (stoppedBeforeDump || checkStopped() || timedOut || aborted) {
           return makeStoppedResult();
         }
-        return {
-          ok: true,
-          returnValue: val,
-          consoleLines,
-          textOutputs,
-          images,
-          storeUpdates,
-        };
+        return { ok: true, returnValue: val, ...output(), storeUpdates };
       }
       hostCallbacksLocked = true;
-      const val = dumpQjs(resultHandle);
+      const val = readReturned(resultHandle);
       if (checkStopped() || timedOut || aborted) {
         return makeStoppedResult();
       }
-      return {
-        ok: true,
-        returnValue: val,
-        consoleLines,
-        textOutputs,
-        images,
-        storeUpdates,
-      };
+      return { ok: true, returnValue: val, ...output(), storeUpdates };
     } finally {
       if (!wasmFault) {
         try { resultHandle.dispose(); } catch { /* ignore */ }
@@ -1613,16 +1231,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
   } catch (err) {
     wasmFault = true;
     const msg = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      consoleLines,
-      textOutputs,
-      images,
-      storeUpdates: Object.create(null) as Record<string, unknown>,
-      error: hostOom || /out of bounds|memory/i.test(msg)
-        ? 'codemode execution failed: out of memory'
-        : msg.slice(0, CODEMODE_MAX_ERROR_CHARS),
-    };
+    return makeFailedResult(hostOom || /out of bounds|memory/i.test(msg) ? 'codemode execution failed: out of memory' : msg);
   } finally {
     disposed = true;
     if (!wasmFault) {
@@ -1630,7 +1239,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         try { def.dispose(); } catch { /* ignore */ }
       }
       pendingDeferreds.clear();
-      try { if (intrinsicIsArrayHandle?.alive) intrinsicIsArrayHandle.dispose(); } catch { /* ignore */ }
+      try { intrinsics?.dispose(); } catch { /* ignore */ }
       try { if (intrinsicPromiseThenHandle?.alive) intrinsicPromiseThenHandle.dispose(); } catch { /* ignore */ }
       try { ctx.dispose(); } catch { /* ignore */ }
       try { runtime.dispose(); } catch { /* ignore */ }

@@ -55,6 +55,8 @@ export interface ContainedRunOptions {
   readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
   readonly readOnlyCwd?: boolean | undefined;
+  /** For programs of others, such as plugins: nothing of the repository around their folder is shown to them. */
+  readonly ownFolderOnly?: boolean | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
   /** When true, use `options.env` as the complete environment (after dynamic-linker stripping) instead of merging over `process.env`. */
   readonly replaceEnv?: boolean | undefined;
@@ -86,6 +88,8 @@ export interface ContainedRunResult {
   readonly sandboxBackend?: SandboxBackend | undefined;
   readonly containmentStatus?: 'active' | 'unavailable' | 'host' | undefined;
   readonly containmentWarning?: string | undefined;
+  /** What to know about files the command newly made in the home folder, such as a name that was already taken. */
+  readonly newFileNotes?: readonly string[] | undefined;
 }
 
 export async function readStreamBounded(
@@ -165,6 +169,7 @@ export async function runContained(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
+  let release: (() => readonly string[]) | undefined;
 
   try {
     const privateTmpOverrides = privateTmpDir
@@ -182,7 +187,7 @@ export async function runContained(
           options.allowDangerousEnvKeys,
         );
 
-    const { cmd, sandboxedWithBwrap, sandboxBackend, containmentStatus, containmentWarning } = wrapContainedCommand(argv, {
+    const wrapped = wrapContainedCommand(argv, {
       cwd,
       useBubblewrap: options.useBubblewrap,
       boundary: options.boundary,
@@ -191,8 +196,11 @@ export async function runContained(
       extraRoBinds: options.extraRoBinds,
       extraRwBinds: options.extraRwBinds,
       readOnlyCwd: options.readOnlyCwd,
+      ownFolderOnly: options.ownFolderOnly,
       resourceLimits: options.resourceLimits,
     });
+    const { cmd, sandboxedWithBwrap, sandboxBackend, containmentStatus, containmentWarning } = wrapped;
+    release = wrapped.release;
     if (sandboxBackend === 'landlock') {
       // Ensure compiled standalone Bun binaries act as `bun -e` for the Landlock FFI launcher
       // (unset inside the launcher immediately before `execvp` so the target command never sees it).
@@ -256,6 +264,7 @@ export async function runContained(
       readStreamBounded(proc.stderr, maxBytes, readerKillController.signal),
       procExitedPromise,
     ]);
+    const newFileNotes = release?.() ?? [];
     return {
       exitCode,
       stdout: stdoutRes.text,
@@ -268,8 +277,10 @@ export async function runContained(
       sandboxBackend,
       containmentStatus,
       ...(containmentWarning !== undefined ? { containmentWarning } : {}),
+      ...(newFileNotes.length > 0 ? { newFileNotes } : {}),
     };
   } finally {
+    release?.();
     if (timer) clearTimeout(timer);
     if (killTimer) clearTimeout(killTimer);
     if (onAbort) options.signal?.removeEventListener('abort', onAbort);
@@ -342,6 +353,8 @@ export interface ContainedProcessOptions {
   readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
   readonly readOnlyCwd?: boolean | undefined;
+  /** For a command that starts no other program by its name, such as Git runs of GoodVibes itself. */
+  readonly noOtherPrograms?: boolean | undefined;
   readonly resourceLimits?: ContainmentResourceLimits | undefined;
   /** Optional observer invoked when `sandboxPolicy: 'contain'` cannot activate OS containment and falls back under `boundary: 'host-allowed'`. */
   readonly onContainmentFallback?: ((warning: string) => void) | undefined;
@@ -394,6 +407,7 @@ export function spawnContainedProcess(
       || (process.platform === 'linux' && detectBubblewrapPath() === null && detectLandlockBackend() !== null)
     );
   const privateTmpDir = needsPrivateTmp ? mkdtempSync(join(tmpdir(), 'gv-sb-proc-')) : undefined;
+  let release: (() => readonly string[]) | undefined;
 
   try {
     let explicitDangerousOverrides: Record<string, string | undefined> | undefined;
@@ -431,6 +445,7 @@ export function spawnContainedProcess(
           extraRoBinds: options.extraRoBinds,
           extraRwBinds: options.extraRwBinds,
           readOnlyCwd: options.readOnlyCwd,
+          noOtherPrograms: options.noOtherPrograms,
           resourceLimits: options.resourceLimits,
         })
       : wrapContainedCommand(argv, {
@@ -441,6 +456,7 @@ export function spawnContainedProcess(
           readOnlyCwd: options.readOnlyCwd,
           resourceLimits: options.resourceLimits,
         });
+    release = wrapped.release;
     if (wrapped.containmentStatus === 'unavailable' && wrapped.containmentWarning) {
       if (options.onContainmentFallback) {
         options.onContainmentFallback(wrapped.containmentWarning);
@@ -468,6 +484,7 @@ export function spawnContainedProcess(
     const exited = proc.exited.finally(() => {
       procExited = true;
       exitedContainedProcesses.add(handle);
+      for (const note of release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
       if (privateTmpDir) {
         try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
       }
@@ -504,6 +521,7 @@ export function spawnContainedProcess(
     liveContainedProcessCheck.set(handle, isProcExited);
     return handle;
   } catch (err) {
+    release?.();
     if (privateTmpDir) {
       try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
     }

@@ -3,7 +3,33 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ToolRegistry } from '../index.ts';
-import { createCodemodeTools, transpileCodemodeTypeScript } from './index.ts';
+import { createCodemodeTools, runCodemodeSandbox, transpileCodemodeTypeScript } from './index.ts';
+
+describe('values between a script and its tools', () => {
+  test('are saved whole or not at all', async () => {
+    const saved: unknown[] = [];
+    const result = await runCodemodeSandbox({
+      code: `
+        const list = Array.from({ length: 5000 }, (_, i) => ({ i }));
+        const text = 'a\\0b'.repeat(800_000);
+        await tools.save({ list, text });
+        store('list', list);
+        const refused = [];
+        for (const content of ['x'.repeat(11_000_000), tools.save({})]) {
+          try { await tools.save({ content }); } catch (err) { refused.push(err.message); }
+        }
+        return refused;
+      `,
+      toolDescriptors: [{ name: 'save', description: '', schema: {} }],
+      useWorker: false,
+      callTool: async (_name, args) => { saved.push(args); return 'ok'; },
+    });
+    const list = Array.from({ length: 5000 }, (_, i) => ({ i }));
+    expect(result.storeUpdates['list']).toEqual(list);
+    expect(saved).toEqual([{ list, text: 'a\0b'.repeat(800_000) }, {}]);
+    expect(result.returnValue).toEqual([expect.stringContaining('was not called'), expect.stringContaining('await')]);
+  });
+});
 
 describe('createCodemodeTools tool surface', () => {
   test('omits codemode_generate_images when host.generateImages is absent and includes it when provided', () => {

@@ -622,11 +622,11 @@ function buildSqlReplScript(sql: string, bindings: Record<string, unknown>): str
   const bindingsJson = JSON.stringify(bindings);
   return [
     `import { Database } from 'bun:sqlite';`,
-    `const db = new Database(':memory:', { strict: true });`,
+    `const db = new Database(':memory:', { strict: true, safeIntegers: true });`,
     `db.run('PRAGMA trusted_schema = OFF');`,
     `const stmts = JSON.parse(${JSON.stringify(stmtsJson)});`,
     `const rawBindings = Object.assign(Object.create(null), JSON.parse(${JSON.stringify(bindingsJson)}));`,
-    `const replacer = (_k, v) => (typeof v === 'bigint' ? v.toString() : v);`,
+    `const replacer = (_k, v) => (typeof v === 'bigint' ? JSON.rawJSON(v.toString()) : v);`,
     `let lastOutput = { rows: [] };`,
     `for (const sql of stmts) {`,
     `  const stmt = db.query(sql);`,

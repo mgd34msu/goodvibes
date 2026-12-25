@@ -1,0 +1,75 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { detectBubblewrapPath, runContained, StandInFolders, wrapContainedCommand } from './index.ts';
+import { listStandInRoots } from './paths.ts';
+
+const hasBubblewrap = detectBubblewrapPath() !== null;
+const own = (root: string): string[] => readdirSync(root).filter((id) => id.startsWith(`${process.pid}-`));
+
+describe('new files of a command whose folder is the home folder', () => {
+  const before = process.env['HOME'];
+  let home = '';
+  beforeEach(() => {
+    home = realpathSync(mkdtempSync(join(tmpdir(), 'gv-new-files-')));
+    process.env['HOME'] = home;
+    mkdirSync(join(home, '.ssh'));
+    writeFileSync(join(home, '.ssh', 'id'), 'key');
+    mkdirSync(join(home, '.config', 'gh'), { recursive: true });
+    mkdirSync(join(home, 'project'));
+    writeFileSync(join(home, 'project', 'report.txt'), 'report');
+    writeFileSync(join(home, 'taken.txt'), 'mine');
+  });
+  afterEach(() => {
+    if (before === undefined) delete process.env['HOME'];
+    else process.env['HOME'] = before;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const run = (command: string) => runContained(['sh', '-c', command], { cwd: home, useBubblewrap: true });
+  const text = (path: string): string => readFileSync(join(home, path), 'utf8');
+
+  test('they are there afterwards, protected files stay out, and nothing of the person is replaced', async () => {
+    if (!hasBubblewrap) return;
+    const res = await run('mkdir -p new/deep .config/app && echo -n a > new/deep/a && echo -n b > .config/app/b && mv project/report.txt . && echo -n c > .hidden');
+    expect(res.exitCode).toBe(0);
+    expect([text('new/deep/a'), text('.config/app/b'), text('report.txt'), text('.hidden')]).toEqual(['a', 'b', 'report', 'c']);
+    expect(existsSync(join(home, 'project', 'report.txt'))).toBe(false);
+
+    await run('echo evil > .bash_profile; echo evil > .bash_history; echo evil > .ssh/authorized_keys; mkdir -p .config/autostart; echo evil > .config/autostart/x');
+    expect(['.bash_profile', '.bash_history', '.ssh/authorized_keys', '.config/autostart'].filter((p) => existsSync(join(home, p)))).toEqual([]);
+
+    // A link of the person's into a protected folder is not shown to the command, and must not lead its files there.
+    symlinkSync(join(home, '.ssh'), join(home, 'keys'));
+    const twice = await run('mkdir keys && echo evil > keys/authorized_keys');
+    expect(twice.newFileNotes?.length).toBe(1);
+    expect(readdirSync(join(home, '.ssh'))).toEqual(['id']);
+    expect(text('keys.from-command/authorized_keys')).toBe('evil\n');
+    expect(own(listStandInRoots(home)[0] ?? '')).toEqual([]);
+  });
+
+  test('files left behind by a crash are put in their place at the next start', () => {
+    if (!hasBubblewrap) return;
+    const wrapped = wrapContainedCommand(['true'], { cwd: home, useBubblewrap: true });
+    const root = listStandInRoots(home)[0] ?? '';
+    const id = own(root)[0] ?? '';
+    const standIn = wrapped.cmd[wrapped.cmd.findIndex((arg, i) => arg === '--bind' && wrapped.cmd[i + 2] === home && wrapped.cmd[i + 1] !== home) + 1] ?? '';
+    mkdirSync(join(standIn, 'made'));
+    writeFileSync(join(standIn, 'made', 'f'), 'late');
+    writeFileSync(join(standIn, 'taken.txt'), 'late');
+
+    // Still running: nothing may be moved away from under the command.
+    StandInFolders.finishAbandoned(home);
+    expect(existsSync(join(standIn, 'made', 'f'))).toBe(true);
+
+    const list = JSON.parse(readFileSync(join(root, id, 'folders.json'), 'utf8')) as { path: string }[];
+    const old = join(root, '1-1-1');
+    renameSync(join(root, id), old);
+    writeFileSync(join(old, 'folders.json'), JSON.stringify(list.map((f) => ({ ...f, path: f.path.replace(join(root, id), old) }))));
+    StandInFolders.finishAbandoned(home);
+    expect(lstatSync(join(home, 'made')).isDirectory()).toBe(true);
+    expect([text('made/f'), text('taken.txt'), text('taken.txt.from-command')]).toEqual(['late', 'mine', 'late']);
+    expect(existsSync(old)).toBe(false);
+    wrapped.release?.();
+  });
+});

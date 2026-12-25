@@ -544,6 +544,7 @@ export async function runPluginHooks(
             useBubblewrap: true,
             boundary: requireContainment ? 'required' : 'host-allowed',
             isolateNetwork: true,
+            ownFolderOnly: true,
             ...(params.readOnlyCwd ? { readOnlyCwd: true } : {}),
             env: {
               GOODVIBES_HOOK_STAGE: stage,

@@ -41,6 +41,7 @@ import {
   createContainedKeychainRunner,
   ensurePrivateDir,
   hasOsContainmentBackend,
+  StandInFolders,
   verifyHomeCustody,
   writeFileAtomic,
 } from '@goodvibes/sandbox';
@@ -193,6 +194,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');
   sweepStaleWebSocketOutboxes();
+  StandInFolders.finishAbandoned();
 
   const cleanupRefs = createEmptyCleanupRefs();
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {

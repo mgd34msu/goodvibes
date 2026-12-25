@@ -17,8 +17,8 @@ describe('Structured non-shell exec tools & CLAUDE_CODE_* prefix env sanitizatio
     expect(detectUnverifiableCommand({ toolName: 'repl', riskClass: 'exec', rawInput: { mode: 'history' } })).toBeUndefined();
     expect(detectUnverifiableCommand({ toolName: 'delegate', riskClass: 'exec', rawInput: { title: 't', prompt: 'analyze' } })).toBeUndefined();
     expect(detectUnverifiableCommand({ toolName: 'bg_exec', riskClass: 'exec', rawInput: { action: 'list' } })).toBeUndefined();
-    expect(detectUnverifiableCommand({ toolName: 'bg_exec', riskClass: 'exec', rawInput: { action: 'read', jobId: 'j1' } })).toBeUndefined();
-    expect(detectUnverifiableCommand({ toolName: 'bg_exec', riskClass: 'exec', rawInput: { action: 'stop', jobId: 'j1' } })).toBeUndefined();
+    expect(detectUnverifiableCommand({ toolName: 'bg_exec', riskClass: 'exec', rawInput: { action: 'output', id: 'j1' } })).toBeUndefined();
+    expect(detectUnverifiableCommand({ toolName: 'bg_exec', riskClass: 'exec', rawInput: { action: 'stop', id: 'j1' } })).toBeUndefined();
     expect(detectUnverifiableCommand({ toolName: 'workflows_run', riskClass: 'exec', rawInput: { workflowId: 'wf-1' } })).toBeUndefined();
 
     // Missing/empty required payloads still fail closed

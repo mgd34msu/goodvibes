@@ -17,6 +17,7 @@ export {
   readBoundedTextStrict,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
+  wasNeverSent,
   type DnsLookupFn,
   type PinnedHttpsFetchImpl,
   type PinnedHttpsFetchOptions,

@@ -781,8 +781,21 @@ export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: 
   });
 }
 
+const UNSENT_CODES: ReadonlySet<string> = new Set([
+  'ECONNREFUSED', 'ConnectionRefused', 'FailedToOpenSocket', 'EHOSTUNREACH', 'ENETUNREACH', 'EHOSTDOWN', 'EADDRNOTAVAIL',
+]);
+/** The other side showed a certificate that doesn't count, which is before the request goes out. */
+const CERTIFICATE_CODE = /^(?:CERT_|CRL_|DEPTH_ZERO_|ERR_TLS_|HOSTNAME_MISMATCH|INVALID_CA|INVALID_PURPOSE|PATH_LENGTH_|SELF_SIGNED_|UNABLE_TO_)/;
+
+/** The request ended with this error before anything of it can have arrived. */
+export function wasNeverSent(err: unknown): boolean {
+  const code = err instanceof Error && 'code' in err ? err.code : undefined;
+  return typeof code === 'string' && (UNSENT_CODES.has(code) || CERTIFICATE_CODE.test(code));
+}
+
 /**
- * Try each validated resolved IP in order on pre-response connection failure (dual-stack fallback).
+ * Tries the addresses of a host in order. What could do something twice only goes on to the next one while
+ * nothing of it can have arrived; reading does so after any failure.
  */
 export async function pinnedHttpRequestAnyAddress(
   targetUrl: URL,
@@ -792,6 +805,7 @@ export async function pinnedHttpRequestAnyAddress(
   if (addresses.length === 0) {
     throw new Error(`No validated IP addresses available for "${targetUrl.hostname}"`);
   }
+  const onlyReads = ['GET', 'HEAD'].includes((init?.method ?? 'GET').toUpperCase());
   let lastErr: unknown;
   for (const addr of addresses) {
     if (init?.signal?.aborted) {
@@ -801,7 +815,7 @@ export async function pinnedHttpRequestAnyAddress(
       return await pinnedHttpRequest(targetUrl, addr, init);
     } catch (err) {
       lastErr = err;
-      if (init?.signal?.aborted) throw err;
+      if (init?.signal?.aborted || !(onlyReads || wasNeverSent(err))) throw err;
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error(`All resolved addresses failed for "${targetUrl.hostname}"`);

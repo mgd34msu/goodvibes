@@ -35,9 +35,10 @@ import { redactKnownValues } from '@goodvibes/redaction';
 import {
   isCloudMetadataHost,
   isRestrictedHost,
-  pinnedHttpRequest,
+  pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
+  wasNeverSent,
 } from '@goodvibes/sandbox';
 import { buildDefaultExportRedactionContext } from './auth-principals.ts';
 import { JobsElsewhere, stepText, type AgentElsewhere } from './cluster-jobs-elsewhere.ts';
@@ -121,10 +122,6 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 /** A machine that is heard of all the time is told what it has missed only so often. */
 const TELL_AGAIN_MS = 3_000;
 const LEASE_RENEWAL_MS = 10_000;
-/** The errors of a request that never got through. */
-const UNSENT_CODES: ReadonlySet<unknown> = new Set([
-  'ECONNREFUSED', 'ConnectionRefused', 'FailedToOpenSocket', 'EHOSTUNREACH', 'ENETUNREACH', 'EHOSTDOWN', 'EADDRNOTAVAIL',
-]);
 
 function isValidJobClaimFrame(value: unknown): value is JobClaimFrame {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -758,24 +755,16 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       leases.renewHeartbeat({ jobId: lease.jobId, workerNodeId: lease.workerNodeId, fencingEpoch: lease.fencingEpoch });
     }, LEASE_RENEWAL_MS);
     try {
-      let resp: Response | undefined;
-      let unsent: unknown = new Error(`No address is known for "${node.label}"`);
-      for (const address of addresses) {
-        try {
-          resp = await pinnedHttpRequest(url, address, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-            body: JSON.stringify({ method: 'workflows.executeStep', params: { ...input.params, fencingEpoch: lease.fencingEpoch } }),
-            signal,
-          });
-          break;
-        } catch (err) {
-          // Only a request that never got through may go to the next address, or the step would run twice.
-          if (!UNSENT_CODES.has((err as { readonly code?: unknown } | undefined)?.code)) throw lost();
-          unsent = err;
-        }
-      }
-      if (!resp) throw unreached(unsent);
+      if (addresses.length === 0) throw unreached(new Error(`No address is known for "${node.label}"`));
+      const resp = await pinnedHttpRequestAnyAddress(url, addresses, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ method: 'workflows.executeStep', params: { ...input.params, fencingEpoch: lease.fencingEpoch } }),
+        signal,
+      }).catch((err: unknown) => {
+        // Another machine may only take the step over when this one never got it, or it would run twice.
+        throw wasNeverSent(err) ? unreached(err) : lost();
+      });
       if (resp.status === 401) throw unreached(new Error(`Cluster worker "${node.id}" returned HTTP 401`));
       if (!resp.ok) throw new Error(`Cluster worker "${node.id}" returned HTTP ${resp.status}`);
       let answer: unknown;

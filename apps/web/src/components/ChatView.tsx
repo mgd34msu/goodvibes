@@ -86,7 +86,7 @@ import {
   useProgramSlashSuggestions,
 } from '../lib/plugin-slash-commands.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
-import { safeGetLocalStorage } from '../lib/safe-browser.ts';
+import { isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import {
   loadPersistedTurnFailures,
@@ -1401,7 +1401,7 @@ export function ChatView(props: {
                 value={searchQuery}
                 onChange={(e) => { setSearchQuery(e.target.value); setSearchCursor(0); setSearchCount((n) => n + 1); }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') findNext();
+                  if (e.key === 'Enter' && !isInputMethodKey(e)) findNext();
                 }}
               />
               <span className="gv-muted" style={{ fontSize: 12 }}>
@@ -1794,6 +1794,7 @@ export function ChatView(props: {
                       value={editingQueueText}
                       onChange={(e) => setEditingQueueText(e.target.value)}
                       onKeyDown={(e) => {
+                        if (isInputMethodKey(e)) return;
                         if (e.key === 'Enter') {
                           e.preventDefault();
                           void saveQueuedEdit();
@@ -1947,7 +1948,8 @@ export function ChatView(props: {
             onPaste={handlePaste}
             onChange={(e) => setComposer(e.target.value)}
             onKeyDown={(e) => {
-              if (offeredText !== undefined && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && !e.nativeEvent.isComposing) {
+              if (isInputMethodKey(e)) return;
+              if (offeredText !== undefined && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
                 if (e.key === 'Tab' || e.key === 'ArrowRight') {
                   e.preventDefault();
                   setComposer(offeredText);

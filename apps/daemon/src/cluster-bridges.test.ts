@@ -166,6 +166,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         programActivities: { showElsewhere: () => {} },
         live: {
           daemonStopped: false,
+          ciWatchService: null,
           ownerProfileStore: null,
           optInRuntimes: {
             remoteAccess: null,
@@ -344,6 +345,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       programActivities: { showElsewhere: () => {} },
       live: {
         daemonStopped: false,
+        ciWatchService: null,
         ownerProfileStore: null,
         optInRuntimes: {
           remoteAccess: null,
@@ -615,6 +617,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       programActivities: { showElsewhere: () => {} },
       live: {
         daemonStopped: false,
+        ciWatchService: null,
         ownerProfileStore: null,
         optInRuntimes: {
           remoteAccess: null,

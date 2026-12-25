@@ -63,7 +63,7 @@ const EXPECTED_GROUP_B_TABLES: Readonly<Record<string, readonly string[]>> = {
     'mod_workflow_step_runs',
     'mod_workflow_step_checkpoints',
   ],
-  'mod-ci-watch': ['mod_ci_watch_targets', 'mod_ci_continuations'],
+  'mod-ci-watch': ['mod_ci_watch_targets', 'mod_ci_continuations', 'mod_ci_known_failures'],
   'mod-channels': [
     'mod_channel_profiles',
     'mod_channel_messages',

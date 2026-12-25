@@ -11,7 +11,7 @@ import type { NativeAgentDriver } from '@goodvibes/driver-native';
 import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { GitHubCheckRun } from '@goodvibes/forge-github';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
-import type { CiWatchTarget } from '@goodvibes/mod-ci-watch';
+import type { CiFailure, CiWatchService, CiWatchTarget } from '@goodvibes/mod-ci-watch';
 import type { TurnInjectionHistory } from '@goodvibes/mod-knowledge';
 import type { CardMaterialRedactor } from '@goodvibes/redaction';
 import type { ScheduleRecord, ScheduleRunContext } from '@goodvibes/mod-schedules';
@@ -31,7 +31,7 @@ import {
   requestPrincipalStorage,
   withKeyedLock,
 } from './auth-principals.ts';
-import type { DaemonClusterBridges } from './cluster-bridges.ts';
+import type { DaemonClusterBridges, RunOnLeader } from './cluster-bridges.ts';
 import type {
   ActiveDriverSessionEntry,
   DaemonLiveServices,
@@ -118,7 +118,7 @@ export function createDaemonChannelBridge(deps: {
   readonly getPersistentTurnInjectionHistory: () => TurnInjectionHistory | null;
   readonly secretValuesProvider: () => readonly string[];
   readonly isSurfaceLeader: (surface: string) => boolean;
-  readonly startOnLeader: DaemonClusterBridges['startOnLeader'];
+  readonly getClusterBridges: () => Pick<DaemonClusterBridges, 'startOnLeader' | 'takeCiFailure' | 'worksElsewhere'> | undefined;
   readonly resolveTargetProject: (
     explicitProjectId: string | undefined,
     contextLabel: string,
@@ -175,7 +175,7 @@ export function createDaemonChannelBridge(deps: {
     getPersistentTurnInjectionHistory,
     secretValuesProvider,
     isSurfaceLeader,
-    startOnLeader,
+    getClusterBridges,
     resolveTargetProject,
     resolveSessionCwd,
     runPreSessionHooks,
@@ -355,96 +355,133 @@ export function createDaemonChannelBridge(deps: {
     ).catch(() => {});
   };
 
-  const handleCiFailure: DaemonChannelBridge['handleCiFailure'] = (target, checks) => {
+  /** The names of the failed checks, cleaned; undefined when one of them is held back. */
+  const screenCheckNames = async (target: CiWatchTarget): Promise<string[] | undefined> => {
+    const names: string[] = [];
+    for (const rawCheckName of target.failingChecks) {
+      const screenedName = await screenUntrustedContent(`ci-check-name:${target.owner}/${target.repo}`, rawCheckName);
+      if (screenedName.held) return undefined;
+      const cleanName = screenedName.text.replace(/[\r\n]+/g, ' ').trim();
+      if (cleanName) names.push(cleanName);
+    }
+    return names;
+  };
+
+  /** Follows a repair on the machine that leads the group, and looks whether the branch passes after it. */
+  const followRepairThere = async (ciWatch: CiWatchService, watchId: string, continuationId: string, run: RunOnLeader): Promise<void> => {
+    markTriggerOrigin(run.sessionId);
+    if (!ciWatch.completeContinuation(continuationId, 'running', run.sessionId)) {
+      // It was called off while the machine was asked.
+      run.stop();
+      return;
+    }
+    const end = await run.ended.then(() => 'completed' as const, () => 'failed' as const);
+    if (live.daemonStopped || sink.isClosed() || live.ciWatchService !== ciWatch) return;
+    ciWatch.completeContinuation(continuationId, end);
+    // The watch here hears nothing of what was pushed there, so another failure looks like the old one to it.
+    const { target, checks, newlyFailing } = await ciWatch.check(watchId);
+    if (target.retiredAt !== undefined || target.lastStatus !== 'failing') return;
+    const { runs } = ciWatch.failureOf(target, checks);
+    const { isTakenHere, takenBy } = ciWatch.knownFailures.find(runs);
+    if (newlyFailing || (runs.length > 0 && !isTakenHere && takenBy.length === 0)) handleCiFailure(target, checks);
+  };
+
+  const handleCiFailure: DaemonChannelBridge['handleCiFailure'] = (target, checks = []) => {
     if (live.daemonStopped || sink.isClosed()) return;
-    if (!isSurfaceLeader('ci-watch')) return;
     const capturedCiWatch = live.ciWatchService;
+    const repo = `${target.owner}/${target.repo}`;
+    const title = `CI failure: ${repo}@${target.ref}`;
     let project: ProjectRecord | undefined;
     try {
-      project = resolveTargetProject(target.projectId, `handle CI failure for ${target.owner}/${target.repo}`);
+      project = resolveTargetProject(target.projectId, `handle CI failure for ${repo}`);
     } catch {
       project = undefined;
     }
-    const checkDetails = checks && checks.length > 0
-      ? (live.optInRuntimes.ciWatch?.formatFailingCheckSummary(checks) ?? '')
-      : '';
+    const checkDetails = checks.length > 0 ? (live.optInRuntimes.ciWatch?.formatFailingCheckSummary(checks) ?? '') : '';
     const rawSummary = checkDetails || (target.failingChecks.length > 0 ? target.failingChecks.join(', ') : 'CI check failed');
     void (async () => {
-      if (live.daemonStopped || sink.isClosed()) return;
-      const screenedSummary = await screenUntrustedContent(`ci-failure:${target.owner}/${target.repo}`, rawSummary);
+      const screenedSummary = await screenUntrustedContent(`ci-failure:${repo}`, rawSummary);
       if (live.daemonStopped || sink.isClosed()) return;
       const summary = screenedSummary.held
         ? `[CI failure summary quarantined by security screening: ${screenedSummary.holdReason ?? 'protected-input'}]`
         : screenedSummary.text;
+      const contract = target.contractId ? live.contractsEngine?.getContractDetail(target.contractId)?.contract : undefined;
+      // Screen every failing check name before handing it to `beginContinuation` so raw untrusted check names
+      // are never interpolated outside the untrusted CI log fence.
+      const failingChecks = project && !screenedSummary.held && contract?.status !== 'cancelled' ? await screenCheckNames(target) : undefined;
+      if (live.daemonStopped || sink.isClosed()) return;
+      const machines = getClusterBridges();
+      const ciWatch = capturedCiWatch && live.ciWatchService === capturedCiWatch ? capturedCiWatch : undefined;
+      const mayRepair = Boolean(
+        ciWatch && failingChecks && !ciWatch.whyNoRepair(target.id, target.policyRevision)
+        // An earlier repair goes on there, although GoodVibes was restarted here.
+        && !ciWatch.listContinuations(target.id).some(({ sessionId }) => sessionId !== undefined && machines?.worksElsewhere(sessionId)),
+      );
+      const failure = ciWatch?.failureOf(target, checks);
+      if (ciWatch && failure && machines) {
+        const lookUp = async (): Promise<CiFailure> => ciWatch.failureOf(target, (await ciWatch.check(target.id)).checks);
+        const isMine = await machines.takeCiFailure(failure, mayRepair, lookUp);
+        if (live.daemonStopped || sink.isClosed()) return;
+        if (!isMine) {
+          if (mayRepair) ciWatch.countRepairElsewhere(target.id);
+          return;
+        }
+      }
       dispatchScopedPush({
-        title: `CI failed: ${target.owner}/${target.repo}@${target.ref}`,
+        title: `CI failed: ${repo}@${target.ref}`,
         body: summary.slice(0, 180),
         requiredAnyScopes: ['admin', 'session:read'],
       });
-      if (screenedSummary.held) {
+      if (!mayRepair || !project || !ciWatch || !failure || live.ciWatchService !== ciWatch) return;
+      // Fail closed: never launch an un-fenced/unbudgeted autonomous CI repair turn without an allowed continuation.
+      const contRes = ciWatch.beginContinuation({
+        watchId: target.id,
+        failingChecks: failingChecks ?? [],
+        logs: summary,
+        expectedPolicyRevision: target.policyRevision,
+        ...(contract?.goal ? { contractGoal: contract.goal } : {}),
+        ...(contract?.criteria?.length ? { acceptanceCriteria: contract.criteria } : {}),
+      });
+      if (!contRes.allowed || !contRes.continuation || !contRes.repairPrompt) {
         return;
       }
-      if (project) {
-        if (!capturedCiWatch || live.ciWatchService !== capturedCiWatch) {
+      const { repairPrompt, continuation } = contRes;
+      const run = isSurfaceLeader('ci-watch') ? null : await machines?.startOnLeader({
+        project,
+        title,
+        prompt: repairPrompt,
+        signal: daemonShutdownAbort.signal,
+        ci: { ...failure, summary },
+      }).catch(() => null);
+      if (run) {
+        await followRepairThere(ciWatch, target.id, continuation.id, run).catch(() => {});
+        return;
+      }
+      let createdSessionId: string | undefined;
+      try {
+        if (!live.daemonStopped && !sink.isClosed() && live.ciWatchService === ciWatch) {
+          await runPreSessionHooks({ projectId: project.id, title, cwd: project.path, source: 'ci-watch' });
+        }
+        if (live.daemonStopped || sink.isClosed() || live.ciWatchService !== ciWatch) {
+          ciWatch.completeContinuation(continuation.id, 'failed');
           return;
         }
-        const contractDetail = target.contractId ? live.contractsEngine?.getContractDetail(target.contractId) : undefined;
-        if (contractDetail?.contract.status === 'cancelled') {
+        const s = engine.createSession({ projectId: project.id, title });
+        createdSessionId = s.id;
+        markTriggerOrigin(s.id);
+        const bound = ciWatch.completeContinuation(continuation.id, 'running', s.id);
+        if (!bound) {
+          try { engine.deleteSession(s.id); } catch { /* ignore */ }
           return;
         }
-        // Screen every failing check name before handing it to `beginContinuation` so raw untrusted check names
-        // are never interpolated outside the untrusted CI log fence.
-        const projectedChecks: string[] = [];
-        for (const rawCheckName of target.failingChecks) {
-          const screenedName = await screenUntrustedContent(`ci-check-name:${target.owner}/${target.repo}`, rawCheckName);
-          if (live.daemonStopped || sink.isClosed() || live.ciWatchService !== capturedCiWatch) return;
-          if (screenedName.held) {
-            return;
-          }
-          const cleanName = screenedName.text.replace(/[\r\n]+/g, ' ').trim();
-          if (cleanName) projectedChecks.push(cleanName);
+        exposure.record(s.id, 'ci', repo);
+        policy.taintLedger.recordRead(s.id, 'ci', repo, summary);
+        engine.sendMessage(s.id, repairPrompt, { explicitOwnerTurn: false });
+      } catch {
+        if (createdSessionId && !sink.isClosed() && sink.getSession(createdSessionId)) {
+          try { engine.deleteSession(createdSessionId); } catch { /* ignore */ }
         }
-        // Fail closed: never launch an un-fenced/unbudgeted autonomous CI repair turn without an allowed continuation.
-        const contRes = capturedCiWatch.beginContinuation({
-          watchId: target.id,
-          failingChecks: projectedChecks,
-          logs: summary,
-          expectedPolicyRevision: target.policyRevision,
-          ...(contractDetail?.contract.goal ? { contractGoal: contractDetail.contract.goal } : {}),
-          ...(contractDetail?.contract.criteria?.length ? { acceptanceCriteria: contractDetail.contract.criteria } : {}),
-        });
-        if (!contRes.allowed || !contRes.continuation || !contRes.repairPrompt) {
-          return;
-        }
-        let createdSessionId: string | undefined;
-        try {
-          await runPreSessionHooks({
-            projectId: project.id,
-            title: `CI failure: ${target.owner}/${target.repo}@${target.ref}`,
-            cwd: project.path,
-            source: 'ci-watch',
-          });
-          if (live.daemonStopped || sink.isClosed() || live.ciWatchService !== capturedCiWatch) {
-            capturedCiWatch.completeContinuation(contRes.continuation.id, 'failed');
-            return;
-          }
-          const s = engine.createSession({ projectId: project.id, title: `CI failure: ${target.owner}/${target.repo}@${target.ref}` });
-          createdSessionId = s.id;
-          markTriggerOrigin(s.id);
-          const bound = capturedCiWatch.completeContinuation(contRes.continuation.id, 'running', s.id);
-          if (!bound) {
-            try { engine.deleteSession(s.id); } catch { /* ignore */ }
-            return;
-          }
-          exposure.record(s.id, 'ci', `${target.owner}/${target.repo}`);
-          policy.taintLedger.recordRead(s.id, 'ci', `${target.owner}/${target.repo}`, summary);
-          engine.sendMessage(s.id, contRes.repairPrompt, { explicitOwnerTurn: false });
-        } catch {
-          if (createdSessionId && !sink.isClosed() && sink.getSession(createdSessionId)) {
-            try { engine.deleteSession(createdSessionId); } catch { /* ignore */ }
-          }
-          capturedCiWatch.completeContinuation(contRes.continuation.id, 'failed');
-        }
+        ciWatch.completeContinuation(continuation.id, 'failed');
       }
     })();
   };
@@ -705,7 +742,7 @@ export function createDaemonChannelBridge(deps: {
     project: ProjectRecord,
     runCtx: ScheduleRunContext | undefined,
   ): Promise<boolean> => {
-    const run = await startOnLeader({ project, title: `Schedule: ${sched.name}`, prompt: sched.prompt, signal: runCtx?.signal });
+    const run = await getClusterBridges()?.startOnLeader({ project, title: `Schedule: ${sched.name}`, prompt: sched.prompt, signal: runCtx?.signal });
     if (!run) return false;
     markTriggerOrigin(run.sessionId);
     runCtx?.addNote(`On ${run.label}`);
@@ -868,8 +905,8 @@ export function createDaemonChannelBridge(deps: {
   };
 
   const handleWatcherChanges: DaemonChannelBridge['handleWatcherChanges'] = (changes) => {
-    if (live.daemonStopped || sink.isClosed()) return;
-    if (!live.triggersEngine || !isSurfaceLeader('watchers')) return;
+    // A watcher belongs to the machine it was made on, and what changed there is dealt with there.
+    if (live.daemonStopped || sink.isClosed() || !live.triggersEngine) return;
     const projects = sink.listProjects();
     for (const ch of changes) {
       const watcher = live.watchersRegistry?.get(ch.watcherId);

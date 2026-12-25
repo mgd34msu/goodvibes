@@ -11,6 +11,7 @@ import {
   type DriverId,
   type ProjectRecord,
 } from '@goodvibes/contracts';
+import type { CiBranch } from '@goodvibes/mod-ci-watch';
 import type {
   ClusterJobLeaseManager,
   ClusterService,
@@ -22,6 +23,7 @@ import type {
 import { GO_ON_AFTER_PAUSE } from './after-restart.ts';
 import { stepCallStorage } from './auth-principals.ts';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
+import { CiRepairSchema, type CiRepair } from './cluster-ci-failures.ts';
 import type { ClusterLink } from './cluster-jobs-elsewhere.ts';
 import type { ClusterRuntimePort } from './opt-in-ports.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
@@ -52,6 +54,8 @@ interface JobHere {
   /** The other machine was away and has missed something. */
   isBehind: boolean;
   isOver: boolean;
+  /** The CI failure the job repairs. */
+  ci?: CiRepair | undefined;
 }
 
 export class JobsHere {
@@ -163,6 +167,17 @@ export class JobsHere {
     });
   }
 
+  /** Whether a job here repairs this branch. */
+  isRepairing({ forge, repo, ref }: CiBranch): boolean {
+    return [...this.jobs.values()].some(({ ci }) => ci?.forge === forge && ci.repo === repo && ci.ref === ref);
+  }
+
+  /** The branch that this session, or the one that started it, repairs for another machine. */
+  branchOf(sessionId: string): CiBranch | undefined {
+    if (this.jobs.size === 0) return undefined;
+    return [...this.jobs.values()].find((job) => job.ci && this.isOfJob(job, sessionId))?.ci;
+  }
+
   /** What was sent to this machine from now on may not have arrived. */
   lost(nodeId: string): void {
     for (const job of this.jobs.values()) {
@@ -228,9 +243,13 @@ export class JobsHere {
     const model = textOf(params['model']);
     const title = textOf(params['title']) ?? `Cluster job ${frame.jobId}`;
     const isSchedule = params['origin'] === 'schedule';
+    const ci = CiRepairSchema.safeParse(params['ci']).data;
+    job.ci = ci;
+    // Another machine that watches the branch may ask this one when the one that sent the job is away.
+    if (ci) daemon.live.ciWatchService?.knownFailures.noteTakenBy(ci.runs, frame.ownerNodeId);
     const project = projectOfJob(daemon, params);
     if (isSchedule) {
-      await daemon.runPreSessionHooks({ projectId: project.id, title, cwd: project.path, source: 'schedule' });
+      await daemon.runPreSessionHooks({ projectId: project.id, title, cwd: project.path, source: ci ? 'ci-watch' : 'schedule' });
       if (job.isOver || this.isClosing()) return;
       if (job.isStopped) {
         this.finish(job, false, undefined, 'Stopped');
@@ -244,6 +263,10 @@ export class JobsHere {
       ...(model ? { model } : {}),
     });
     if (isSchedule) daemon.markTriggerOrigin(session.id);
+    if (ci) {
+      daemon.exposure.record(session.id, 'ci', ci.repo);
+      daemon.policy.taintLedger.recordRead(session.id, 'ci', ci.repo, ci.summary);
+    }
     job.agentSessionId = session.id;
     this.follow(job, session.id);
     // The job runs at the level it has on the machine that sent it, or at this machine's when that is lower
@@ -334,23 +357,25 @@ export class JobsHere {
     if (this.isForAnother(job.frame)) this.leases.setWorkerSession(job.frame.jobId, sessionId);
     job.sessionIds.add(sessionId);
     if (job.sessionIds.size > 1) return;
-    const isOfJob = (id: string): boolean => {
-      for (let at: string | undefined = id; at; at = sink.getSession(at)?.parentSessionId) {
-        if (job.sessionIds.has(at)) return true;
-      }
-      return false;
-    };
     job.detach.push(sink.subscribe(({ event }) => {
       const asked = event.type === 'approval.requested' ? event.approval
         : event.type === 'secret_prompt.requested' ? event.prompt : undefined;
       const answered = event.type === 'approval.resolved' ? event.approval.id
         : event.type === 'secret_prompt.resolved' ? event.promptId : undefined;
       const wasWaiting = job.openQuestions.size > 0;
-      if (asked && isOfJob(asked.sessionId)) job.openQuestions.add(asked.id);
+      if (asked && this.isOfJob(job, asked.sessionId)) job.openQuestions.add(asked.id);
       else if (answered) job.openQuestions.delete(answered);
       // The machine that sent the job hears at once; the next heartbeat repeats it.
       if (wasWaiting !== job.openQuestions.size > 0) this.beat(job);
     }));
+  }
+
+  /** Whether the job works in this session, or in one that started it. */
+  private isOfJob(job: JobHere, sessionId: string): boolean {
+    for (let at: string | undefined = sessionId; at; at = this.daemon.sink.getSession(at)?.parentSessionId) {
+      if (job.sessionIds.has(at)) return true;
+    }
+    return false;
   }
 
   private stopWork(job: JobHere, action: 'kill' | 'interrupt'): void {

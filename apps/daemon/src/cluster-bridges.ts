@@ -11,6 +11,7 @@ import type {
   FleetProcessNode,
   FleetRemoteControlPayload,
 } from '@goodvibes/fleet';
+import type { CiBranch, CiFailure } from '@goodvibes/mod-ci-watch';
 import type {
   ClusterJobLeaseManager,
   ClusterManagedPolicy,
@@ -33,6 +34,7 @@ import type {
 } from '@goodvibes/mod-workflows';
 import { redactKnownValues } from '@goodvibes/redaction';
 import { buildDefaultExportRedactionContext } from './auth-principals.ts';
+import { CiFailures, type CiRepair } from './cluster-ci-failures.ts';
 import { JobsElsewhere, stepText, type AgentElsewhere } from './cluster-jobs-elsewhere.ts';
 import { JobsHere } from './cluster-jobs-here.ts';
 import { FoundProjectSchema, ProjectSearch } from './cluster-project-search.ts';
@@ -80,15 +82,23 @@ export interface DaemonClusterBridges {
     req: SpawnDelegatedSessionRequest & { readonly onSessionCreated?: ((sessionId: string) => void) | undefined },
   ) => Promise<SpawnDelegatedSessionResult | null>;
   /**
-   * Hands a run of a schedule to the machine that leads the group. Null when that one can't be reached or does not
-   * have the project: nothing has begun there then, so the run belongs here.
+   * Hands a run of a schedule or the repair of a CI failure to the machine that leads the group. Null when that one
+   * can't be reached or does not have the project: nothing has begun there then, so the run belongs here.
    */
   readonly startOnLeader: (run: {
     readonly project: ProjectRecord;
     readonly title: string;
     readonly prompt: string;
     readonly signal: AbortSignal | undefined;
+    readonly ci?: CiRepair | undefined;
   }) => Promise<RunOnLeader | null>;
+  /**
+   * Whether a CI failure falls to this machine: false when another one that watches the branch has taken it.
+   * `lookUp` gets the runs that failed from the forge, for when a webhook did not name them.
+   */
+  readonly takeCiFailure: (failure: CiFailure, mayRepair: boolean, lookUp: () => Promise<CiFailure>) => Promise<boolean>;
+  /** The branch that a session here repairs for another machine, which goes on watching it. */
+  readonly branchWatchedElsewhere: (sessionId: string) => CiBranch | undefined;
   readonly createWorkflowRemoteStepExecutor: () => WorkflowRemoteStepExecutor<WorkflowStepDef, WorkflowStepRunContext>;
   readonly publishMemoryDelta: () => {
     readonly sent: boolean;
@@ -153,7 +163,7 @@ export type ClusterBridgeDaemonPort = Pick<
   | 'runPreSessionHooks'
   | 'delegationDepth'
 > & {
-  readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore'>;
+  readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore' | 'ciWatchService'>;
   readonly programActivities: Pick<DaemonContext['programActivities'], 'showElsewhere'>;
 };
 
@@ -185,6 +195,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
   /** Null while the link is off. */
   let jobsElsewhere: JobsElsewhere | null = null;
   let projectSearch: ProjectSearch | null = null;
+  let ciFailures: CiFailures | null = null;
   let memoryBridge: MemoryReplicationBridge | null = null;
   let sessionReplication: SessionReplicationManager | null = null;
 
@@ -199,6 +210,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     jobsElsewhere = null;
     projectSearch?.dispose();
     projectSearch = null;
+    ciFailures?.dispose();
+    ciFailures = null;
     pendingClaimChunks.clear();
     while (detachFns.length > 0) {
       const fn = detachFns.pop();
@@ -359,6 +372,9 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     jobLeaseManager = leases;
     jobsElsewhere = elsewhere;
     projectSearch = projects;
+    const failures = new CiFailures(daemon.live, svc, (branch) =>
+      here.isRepairing(branch) || daemon.live.ciWatchService?.isRepairing(branch, (id) => elsewhere.has(id)) === true);
+    ciFailures = failures;
     sessionReplication = new clusterRt.SessionReplicationManager({
       localNodeId: svc.group.nodeId,
       localManagedPolicy: toClusterManagedPolicy(daemon),
@@ -380,10 +396,12 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       toldAt.delete(peerId);
       here.lost(peerId);
       projects.lost(peerId);
+      failures.lost(peerId);
       elsewhere.show();
     }));
     detachFns.push(svc.group.onEnvelope((env) => {
       projects.receive(env);
+      failures.receive(env);
       if (env.senderId) {
         try {
           svc.coordinator.heartbeat(env.senderId);
@@ -574,13 +592,13 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     return at && placeAgent(at.nodeId, project, req, at.projectId);
   };
 
-  /** Starts a session here whose agent works on another machine; `onEnd` is for the run of a schedule. */
+  /** Starts a session here whose agent works on another machine; `run` is what GoodVibes starts by itself there. */
   const placeAgent = (
     nodeId: string,
     project: ProjectRecord,
     req: Parameters<DaemonClusterBridges['trySpawnRemoteDelegatedSession']>[0],
     projectIdThere: string,
-    onEnd?: AgentElsewhere['onEnd'],
+    run?: { readonly onEnd: NonNullable<AgentElsewhere['onEnd']>; readonly ci?: CiRepair | undefined },
   ): SpawnDelegatedSessionResult | null => {
     const daemon = getDaemon();
     if (!clusterService || !jobLeaseManager || !jobsElsewhere) return null;
@@ -624,6 +642,10 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         daemon.markTriggerOrigin(child.id, req.parentSessionId);
       }
     }
+    if (run?.ci) {
+      daemon.exposure.record(child.id, 'ci', run.ci.repo);
+      daemon.policy.taintLedger.recordRead(child.id, 'ci', run.ci.repo, run.ci.summary);
+    }
     daemon.narrowSessionCeiling(child.id, req.parentSessionId);
     // Send the level the agent would have here, High and Medium apart
     const level = daemon.engine.getSessionOverrides(child.id);
@@ -659,7 +681,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       isWaiting: false,
       isPaused: false,
       askedAt: 0,
-      ...(onEnd ? { onEnd } : {}),
+      ...(run ? { onEnd: run.onEnd } : {}),
     };
     jobsElsewhere.begin(agent, req.title, req.parentSessionId ? `session:${req.parentSessionId}` : undefined);
 
@@ -675,8 +697,9 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       params: {
         remoteSessionId: agent.remoteSessionId,
         projectId: projectIdThere,
-        // The run of a schedule uses the program and model of that machine.
-        ...(onEnd ? { origin: 'schedule' } : { driverId: effectiveDriver }),
+        // What GoodVibes starts by itself uses the program and model of that machine.
+        ...(run ? { origin: 'schedule' } : { driverId: effectiveDriver }),
+        ...(run?.ci ? { ci: run.ci } : {}),
         title: req.title,
         prompt: req.prompt,
         ...(req.model ? { model: req.model } : {}),
@@ -737,7 +760,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     };
   };
 
-  const startOnLeader: DaemonClusterBridges['startOnLeader'] = async ({ project, title, prompt, signal }) => {
+  const startOnLeader: DaemonClusterBridges['startOnLeader'] = async ({ project, title, prompt, signal, ci }) => {
     const svc = clusterService;
     const elsewhere = jobsElsewhere;
     const nodeId = svc?.group.roles.holder('automation');
@@ -751,9 +774,12 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     ended.catch(() => {});
     let sessionId: string | undefined;
     try {
-      placeAgent(nodeId, project, { title, prompt, onSessionCreated: (id) => { sessionId = id; } }, projectIdThere, (failure) => {
-        if (failure === undefined) resolve();
-        else reject(new Error(failure));
+      placeAgent(nodeId, project, { title, prompt, onSessionCreated: (id) => { sessionId = id; } }, projectIdThere, {
+        ci,
+        onEnd: (failure) => {
+          if (failure === undefined) resolve();
+          else reject(new Error(failure));
+        },
       });
     } catch {
       // It did not leave this machine, so it can run here.
@@ -985,6 +1011,15 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     isJobOfAnother: (sessionId) => jobLeaseManager?.isWorkerSession(sessionId) === true,
     trySpawnRemoteDelegatedSession,
     startOnLeader,
+    takeCiFailure: async (failure, mayRepair, lookUp) => {
+      if (ciFailures) return ciFailures.take(failure, mayRepair, lookUp);
+      // The other machines may ask about it once the link is on.
+      const known = getDaemon().live.ciWatchService?.knownFailures;
+      if (mayRepair) known?.noteTakenHere(failure.runs);
+      else known?.noteTold(failure.runs);
+      return true;
+    },
+    branchWatchedElsewhere: (sessionId) => jobs?.here.branchOf(sessionId),
     createWorkflowRemoteStepExecutor,
     publishMemoryDelta,
     dispose,

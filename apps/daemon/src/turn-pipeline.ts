@@ -650,9 +650,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
   };
 
-  /** A pushed folder belongs to its own project; outside every project it counts for the session that pushed it. */
-  const projectOfPush = (sessionId: string) => (pushedFolder: string): string | undefined =>
-    projectOfFolder(pushedFolder, sink.listProjects(), sink.listSessions())?.id ?? sink.getSession(sessionId)?.projectId;
+  const watchOfPush = (sessionId: string) => ({
+    /** A pushed folder belongs to its own project; outside every project it counts for the session that pushed it. */
+    projectOf: (pushedFolder: string): string | undefined =>
+      projectOfFolder(pushedFolder, sink.listProjects(), sink.listSessions())?.id ?? sink.getSession(sessionId)?.projectId,
+    watchedElsewhere: daemon.clusterBridges?.branchWatchedElsewhere(sessionId),
+  });
 
   const wireLifecycleHooks = (): void => {
     // Wire SessionEngine lifecycle hooks to live `mod-hooks` (async pattern, command, HTTP, and prompt runners)
@@ -900,7 +903,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         const ciCmd = hctx.rawCommand ?? hctx.callDetail;
         if (hctx.status === 'done' && cwd && hctx.toolName === 'exec' && ciCmd && live.ciWatchService) {
           const ciCwd = hctx.toolCwd ? resolve(cwd, hctx.toolCwd) : cwd;
-          void live.ciWatchService.autoMintFromCommand(ciCmd, ciCwd, { projectOf: projectOfPush(hctx.sessionId) }).catch(() => {});
+          void live.ciWatchService.autoMintFromCommand(ciCmd, ciCwd, watchOfPush(hctx.sessionId)).catch(() => {});
         }
         if (live.observeService) {
           live.observeService.recordSpan({
@@ -1324,7 +1327,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               void live.ciWatchService.autoMintFromCommand(
                 rawCmd,
                 rawCwd ? resolve(ctx.workspaceRoot, rawCwd) : ctx.workspaceRoot,
-                { projectOf: projectOfPush(ctx.sessionId) },
+                watchOfPush(ctx.sessionId),
               ).catch(() => {});
             }
           }

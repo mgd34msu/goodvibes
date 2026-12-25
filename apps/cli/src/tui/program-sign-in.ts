@@ -109,12 +109,17 @@ class SignInVisit {
     if (!isReachedOverSsh()) this.actions.openInBrowser(url);
   }
 
-  /** Shows a sign-in until it is over. */
+  /** Shows a sign-in until it is over. One that was asked for just now opens its pages. */
   async follow(name: string, begun: ProgramSignIn, opensPages: boolean): Promise<void> {
     if (this.isOver()) return;
     const { screen } = this;
     if (begun.isElsewhere) {
-      this.say(`A sign-in to ${name} is running on another device.`);
+      const said = sanitizeDisplayText(`A sign-in to ${name} is running on another device.`);
+      if (opensPages) this.say(said);
+      await followProgramSignIn(this.call, begun, () => {}, this.isOver);
+      if (this.isOver() || screen.statusNotice !== said) return;
+      screen.statusNotice = undefined;
+      this.actions.renderNow();
       return;
     }
     screen.mode = 'sign-in';
@@ -265,14 +270,24 @@ class LoginVisit extends SignInVisit {
   }
 
   async show(name: string, account: ProgramRef, begun: ProgramSignIn, opensPages: boolean): Promise<void> {
-    await this.follow(name, begun, opensPages);
-    if (!this.isOver()) await this.read(account);
+    const opKey = `sign-in:${begun.id}`;
+    if (!opensPages && isModalInFlight(this.login, opKey)) return;
+    setModalInFlight(this.login, opKey, true);
+    try {
+      await this.follow(name, begun, opensPages);
+      if (!this.isOver()) await this.read(account);
+    } finally {
+      setModalInFlight(this.login, opKey, false);
+    }
   }
 
   begin(name: string, account: ProgramRef, method: string | undefined): void {
     this.say(`Starting the sign-in to ${name}…`);
     void startProgramSignIn(this.call, account, { method, remote: this.isRemote })
-      .then((begun) => this.show(name, account, begun, true))
+      .then(async (begun) => {
+        if (begun.isElsewhere) await this.read(account);
+        await this.show(name, account, begun, true);
+      })
       .catch(this.sayError);
   }
 
@@ -323,13 +338,15 @@ class McpVisit extends SignInVisit {
   }
 
   signIn(id: string): void {
-    this.say(`Starting the sign-in to "${id}"…`);
-    this.run(id, 'The sign-in', async () => this.follow(`"${id}"`, await signInToMcpServer(this.call, id, this.isRemote), true));
+    this.run(id, 'The sign-in', async () => {
+      this.say(`Starting the sign-in to "${id}"…`);
+      await this.follow(`"${id}"`, await signInToMcpServer(this.call, id, this.isRemote), true);
+    });
   }
 
   signOut(id: string): void {
-    this.say(`Signing out of "${id}"…`);
     this.run(id, 'Signing out', async () => {
+      this.say(`Signing out of "${id}"…`);
       await signOutOfMcpServer(this.call, id);
       this.say(doneNotice(`Signed out of "${id}"`));
     });
@@ -361,8 +378,8 @@ export function showProgramAccounts(tui: TuiSessionState, actions: Actions, scre
         return;
       }
     }
-    // One that was started here earlier goes on.
-    if (status.signIn && !status.signIn.isElsewhere && !isSignInOver(status.signIn) && screen.mode === 'browse') {
+    // One that was started here earlier goes on. When another device does it, the row changes at its end.
+    if (status.signIn && !isSignInOver(status.signIn) && screen.mode === 'browse') {
       void visit.show(status.name, account, status.signIn, false).catch(visit.sayError);
     }
     // A host of an older version has nothing to say here.

@@ -13,24 +13,28 @@ import { builtinModules } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import {
+  addressInStyleSheet,
   ALLOWED_PLUGIN_EXTENSIONS,
   assertNoPluginImportMacros,
   bundleErrorText,
   bundleLimitedPluginSource,
   capturePluginDirectorySnapshot,
   createBundleCapabilityGuard,
+  isStyleSheetImport,
   MAX_LIMITED_PLUGIN_FILE_BYTES,
   parseHookPackBundleFromDir,
   parsePolicyPackBundleFromDir,
   parseSkillBundleFromDir,
-  pathInStyleSheet,
   pickStricterMinRuntimeVersion,
   planBundleActivation,
   readRegularFileNoFollow,
+  STYLE_SHEET_FILE_TYPES,
+  StyleSheetAddresses,
   validateBundleManifest,
   validatePluginManifest,
   type BundleManifestV1,
   type CapturedPluginDirectorySnapshot,
+  type LeftOutAddress,
   type PluginPanelForm,
   type PluginPanelMetric,
   type PluginPanelProgress,
@@ -109,16 +113,6 @@ const PROBE_EXTENSION_ORDER = [
 ] as const;
 /** All style sheets the plugin imports, as one file next to the built script. */
 const BUILT_STYLE_SHEET = 'index.css';
-/** Pictures a style sheet can use. A panel's page loads nothing else, so they are written into the sheet. */
-const PICTURE_TYPES: ReadonlyMap<string, string> = new Map([
-  ['.png', 'image/png'],
-  ['.jpg', 'image/jpeg'],
-  ['.jpeg', 'image/jpeg'],
-  ['.gif', 'image/gif'],
-  ['.webp', 'image/webp'],
-  ['.avif', 'image/avif'],
-  ['.svg', 'image/svg+xml'],
-]);
 const VIRTUAL_PLUGIN_SDK_SPECIFIER = '@goodvibes/plugin-sdk';
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
@@ -138,6 +132,8 @@ export interface PluginBuildResult {
   readonly bundledBytes: number;
   readonly totalCapturedBytes: number;
   readonly bundleNpm: boolean;
+  /** What the style sheets name and a panel can't use. */
+  readonly leftOut: readonly LeftOutAddress[];
   /** What else lies in `outDir`: not from a build, and left as it is. */
   readonly otherFiles: readonly string[];
 }
@@ -351,8 +347,7 @@ function resolveCanonicalOutputDir(outDir: string): string {
   }
 }
 
-function buildLoaderForExt(ext: string): 'ts' | 'tsx' | 'js' | 'jsx' | 'json' | 'css' | 'text' | 'file' {
-  if (PICTURE_TYPES.has(ext)) return 'file';
+function buildLoaderForExt(ext: string): 'ts' | 'tsx' | 'js' | 'jsx' | 'json' | 'css' | 'text' {
   switch (ext) {
     case '.ts':
     case '.mts':
@@ -986,6 +981,7 @@ async function buildPluginInto(
       bundledBytes: totalCopiedBytes,
       totalCapturedBytes,
       bundleNpm: false,
+      leftOut: [],
     };
   }
 
@@ -1019,8 +1015,13 @@ async function buildPluginInto(
   };
 
   const loadedVirtualPaths = new Set<string>();
-  /** The files of the pictures the style sheets use, by the name Bun gets for them. */
-  const pictures = new Map<string, string>();
+  const countBundledFile = (vPath: string): void => {
+    if (bundleNpm && !loadedVirtualPaths.has(vPath) && loadedVirtualPaths.size >= maxBundledFiles) {
+      rejectBuild(`Plugin build refused: exceeded maximum bundled file count (${maxBundledFiles} files).`);
+    }
+    loadedVirtualPaths.add(vPath);
+  };
+  const styleSheetAddresses = new StyleSheetAddresses();
   let cachedNodeModulesReal: string | undefined;
   const getNodeModulesReal = (specifier: string): string => {
     if (!cachedNodeModulesReal) {
@@ -1058,30 +1059,33 @@ async function buildPluginInto(
                   const safeEntry = assertConfinedPluginBuildPath(srcReal, args.path, false);
                   return { path: toVirtualPath(safeEntry), namespace: CONFINED_PLUGIN_BUILD_NS };
                 }
-                const fromStyleSheet = /\.css$/i.test(args.importer ?? '');
-                const isStyleImport = args.kind === 'import-rule';
-                const wanted = fromStyleSheet ? pathInStyleSheet(args.path, isStyleImport) : args.path;
-                if (wanted === undefined) return { path: args.path, external: true };
-                if (args.path.includes('\0') || args.path.includes('?') || args.path.includes('#')) {
-                  rejectBuild(`Plugin build refused import with illegal characters: "${args.path}"`);
-                }
-                assertNotNativeAddonSpecifier(args.path);
-                if (wanted === 'bun' || URL_SCHEME_RE.test(wanted) || isDisallowedBuiltinSpecifier(wanted)) {
-                  rejectBuild(`Plugin build refused disallowed import scheme or builtin: "${args.path}"`);
-                }
-                if (isAbsolute(args.path) || args.path.startsWith('/') || args.path.startsWith('\\')) {
-                  rejectBuild(`Plugin build refused absolute import path: "${args.path}"`);
-                }
                 const importer = args.importer?.startsWith(`${virtualRoot}/`)
                   ? fromVirtualPath(args.importer)
                   : args.importer && isPathInsideOrSame(srcReal, args.importer)
                     ? args.importer
                     : entryReal;
-                const isPicture = fromStyleSheet && !isStyleImport;
-                if (isPicture && !PICTURE_TYPES.has(extname(wanted).toLowerCase())) {
-                  rejectBuild(
-                    `Plugin build refused "${args.path}" in the style sheet "${relative(srcReal, importer).split(sep).join('/')}": a panel can use pictures there (${[...PICTURE_TYPES.keys()].join(', ')}), but no fonts or other files.`,
-                  );
+                const isInStyleSheet = /\.css$/i.test(args.importer ?? '');
+                const isStyleImport = isInStyleSheet && isStyleSheetImport(args.kind, args.path);
+                const place = isInStyleSheet ? addressInStyleSheet(args.path, isStyleImport) : undefined;
+                if (place === 'own') return { path: args.path, external: true };
+                const leaveOut = (isOutside: boolean): Bun.OnResolveResult => styleSheetAddresses.leaveOut(
+                  { address: args.path, styleSheet: relative(srcReal, importer).split(sep).join('/'), isOutside },
+                  isStyleImport,
+                );
+                if (place === 'outside') return leaveOut(true);
+                /** A picture or a font. */
+                const usedFile = isStyleImport ? undefined : place;
+                if (usedFile && !STYLE_SHEET_FILE_TYPES.has(extname(usedFile.path).toLowerCase())) return leaveOut(false);
+                const wanted = place?.path ?? args.path;
+                if (wanted.includes('\0') || (!place && (wanted.includes('?') || wanted.includes('#')))) {
+                  rejectBuild(`Plugin build refused import with illegal characters: "${args.path}"`);
+                }
+                assertNotNativeAddonSpecifier(wanted);
+                if (wanted === 'bun' || URL_SCHEME_RE.test(wanted) || isDisallowedBuiltinSpecifier(wanted)) {
+                  rejectBuild(`Plugin build refused disallowed import scheme or builtin: "${args.path}"`);
+                }
+                if (isAbsolute(wanted) || wanted.startsWith('/') || wanted.startsWith('\\')) {
+                  rejectBuild(`Plugin build refused absolute import path: "${args.path}"`);
                 }
                 const isRelative =
                   wanted.startsWith('./')
@@ -1102,9 +1106,9 @@ async function buildPluginInto(
                       `Plugin build refused relative import "${args.path}" escaping node_modules confinement.`,
                     );
                   }
-                  const found = probeConfinedCandidate(srcReal, base, importerInNodeModules, isPicture ? PICTURE_TYPES : undefined);
+                  const found = probeConfinedCandidate(srcReal, base, importerInNodeModules, usedFile ? STYLE_SHEET_FILE_TYPES : undefined);
                   // `@import "package/sheet.css"` is a file next to the sheet first, then one of a package.
-                  const mayBePackage = isStyleImport && wanted !== args.path && bundleNpm;
+                  const mayBePackage = isStyleImport && !/^\.\.?\//.test(args.path) && bundleNpm;
                   if (!found && !mayBePackage) {
                     return rejectBuild(`Plugin build could not resolve relative import "${args.path}" inside "${srcReal}"`);
                   }
@@ -1115,11 +1119,10 @@ async function buildPluginInto(
                       );
                     }
                     assertNotNativeAddonSpecifier(found);
-                    const ext = extname(found);
-                    // Bun reads the type of a picture from its name, and only in small letters.
-                    const path = isPicture && ext !== ext.toLowerCase() ? `${toVirtualPath(found)}${ext.toLowerCase()}` : toVirtualPath(found);
-                    if (isPicture) pictures.set(path, found);
-                    return { path, namespace: CONFINED_PLUGIN_BUILD_NS };
+                    const path = toVirtualPath(found);
+                    if (!usedFile) return { path, namespace: CONFINED_PLUGIN_BUILD_NS };
+                    countBundledFile(path);
+                    return styleSheetAddresses.take(found, usedFile.fragment, () => readRegularFileNoFollow(found, MAX_PLUGIN_SNAPSHOT_FILE_BYTES));
                   }
                 }
                 if (!bundleNpm) {
@@ -1127,8 +1130,9 @@ async function buildPluginInto(
                     `Plugin build refused bare npm import "${args.path}": bundling node_modules is disabled by default. Re-run with --bundle-npm to opt in (strictly confined to <pluginDir>/node_modules/).`,
                   );
                 }
-                const nmReal = getNodeModulesReal(args.path);
-                const resolvedBare = resolveConfinedBareImport(srcReal, nmReal, importer, args.path);
+                const packagePath = place ? wanted.slice('./'.length) : wanted;
+                const nmReal = getNodeModulesReal(packagePath);
+                const resolvedBare = resolveConfinedBareImport(srcReal, nmReal, importer, packagePath);
                 return { path: toVirtualPath(resolvedBare), namespace: CONFINED_PLUGIN_BUILD_NS };
               } catch (err) {
                 if (!pluginRejection) {
@@ -1138,15 +1142,11 @@ async function buildPluginInto(
               }
             });
 
+            styleSheetAddresses.register(build);
             build.onLoad({ filter: /.*/, namespace: CONFINED_PLUGIN_BUILD_NS }, (args) => {
               try {
-                if (bundleNpm && !loadedVirtualPaths.has(args.path) && loadedVirtualPaths.size >= maxBundledFiles) {
-                  rejectBuild(
-                    `Plugin build refused: exceeded maximum bundled file count (${maxBundledFiles} files).`,
-                  );
-                }
-                loadedVirtualPaths.add(args.path);
-                const candidateAbs = pictures.get(args.path) ?? fromVirtualPath(args.path);
+                countBundledFile(args.path);
+                const candidateAbs = fromVirtualPath(args.path);
                 const relFromRoot = relative(srcReal, candidateAbs);
                 const inNodeModules = relFromRoot.split(sep).includes('node_modules');
                 if (inNodeModules && !bundleNpm) {
@@ -1163,7 +1163,6 @@ async function buildPluginInto(
                 const ext = extname(safeReal).toLowerCase();
                 const loader = buildLoaderForExt(ext);
                 const bytes = readRegularFileNoFollow(safeReal, MAX_PLUGIN_SNAPSHOT_FILE_BYTES);
-                if (loader === 'file') return { contents: bytes, loader };
                 const source = bytes.toString('utf8');
                 if (AST_CHECK_EXTENSIONS.has(ext)) {
                   const relPosix = relative(srcReal, safeReal).split(sep).join('/');
@@ -1208,12 +1207,7 @@ async function buildPluginInto(
   let code = await script.text();
   let css = await built.outputs.find((output) => output.path.endsWith('.css'))?.text();
   if (css !== undefined) {
-    for (const output of built.outputs) {
-      const type = PICTURE_TYPES.get(extname(output.path).toLowerCase());
-      if (type === undefined) continue;
-      const picture = Buffer.from(await output.arrayBuffer()).toString('base64');
-      css = css.replaceAll(`"${output.path}"`, `"data:${type};base64,${picture}"`);
-    }
+    css = styleSheetAddresses.writeInto(css);
     // The service takes the sheet along with the script, for the pages of the plugin's panels.
     code = `${code}import "./${BUILT_STYLE_SHEET}";\n`;
     writeFileSync(join(stagedDir, BUILT_STYLE_SHEET), css, 'utf8');
@@ -1253,6 +1247,7 @@ async function buildPluginInto(
     bundledBytes: validated.bundledBytes,
     totalCapturedBytes: validated.totalCapturedBytes,
     bundleNpm,
+    leftOut: styleSheetAddresses.leftOut,
   };
 }
 

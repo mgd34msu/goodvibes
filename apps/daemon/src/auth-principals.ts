@@ -336,8 +336,9 @@ export function securityHeaders(): Record<string, string> {
     'x-frame-options': 'SAMEORIGIN',
     'referrer-policy': 'no-referrer',
     // W3C CSP3 host-source grammar forbids IPv6 bracket literals (`[::1]`); `'self'` already covers same-origin HTTP/WS on IPv6 loopback.
+    // The page of a plugin's panel is bound by these rules too, and its fonts are written into it.
     'content-security-policy':
-      "default-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*; media-src 'self' data: blob:; connect-src 'self' https: wss: ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; frame-src 'self' http://127.0.0.1:* http://localhost:*;",
+      "default-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*; media-src 'self' data: blob:; connect-src 'self' https: wss: ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; frame-src 'self' http://127.0.0.1:* http://localhost:*;",
   };
 }
 

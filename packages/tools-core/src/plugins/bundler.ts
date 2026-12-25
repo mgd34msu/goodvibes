@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { builtinModules } from 'node:module';
 import { dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
@@ -11,7 +12,13 @@ import {
   PLUGIN_PANEL_SLOTS,
   SAFE_PLUGIN_CAPABILITIES,
 } from '@goodvibes/plugin-sdk';
-import { pathInStyleSheet } from './style-sheets.ts';
+import {
+  addressInStyleSheet,
+  isStyleSheetImport,
+  STYLE_SHEET_FILE_TYPES,
+  StyleSheetAddresses,
+  type LeftOutAddress,
+} from './style-sheets.ts';
 import {
   type CapturedPluginDirectorySnapshot,
   readRegularFileNoFollow,
@@ -1119,6 +1126,45 @@ export function bundleErrorText(err: unknown): string {
     .join('; ');
 }
 
+/** The picture or font that a style sheet names, by its path in the plugin's folder. */
+function fileOfStyleSheet(styleSheet: string, path: string, bundleNpm: boolean): string {
+  const file = posix.join(posix.dirname(styleSheet), path);
+  const segments = file.split('/');
+  const isInPackage = segments.includes('node_modules');
+  if (
+    segments[0] === '..'
+    || path.includes('\0')
+    || segments.some((segment) => segment.toLowerCase() === '.git')
+    || (isInPackage && !(bundleNpm && styleSheet.split('/').includes('node_modules')))
+  ) {
+    throw new Error(`The style sheet "${styleSheet}" uses "${path}", which is not in the plugin's own folder.`);
+  }
+  return file;
+}
+
+function readFileOfStyleSheet(
+  rootReal: string,
+  snapshot: CapturedPluginDirectorySnapshot | undefined,
+  styleSheet: string,
+  file: string,
+): Buffer {
+  const missing = `The style sheet "${styleSheet}" uses "${file}", but the plugin has no such file.`;
+  const digest = snapshot && (Object.hasOwn(snapshot.files, file) ? snapshot.files[file] : undefined);
+  if (snapshot && digest === undefined) throw new Error(missing);
+  let bytes: Buffer;
+  try {
+    bytes = readRegularFileNoFollow(assertNoSymlinksAlongPath(rootReal, join(rootReal, file)), MAX_LIMITED_PLUGIN_FILE_BYTES);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    throw code === 'ENOENT' || code === 'ENOTDIR' ? new Error(missing) : err;
+  }
+  // The snapshot holds the scripts and sheets only. What it says about this file has to be true of what was read now.
+  if (digest !== undefined && digest !== `sha256:${createHash('sha256').update(bytes).digest('hex')}`) {
+    throw new Error(`The plugin's file "${file}" was changed while the plugin was being loaded.`);
+  }
+  return bytes;
+}
+
 /**
  * Pre-validate entry and all transitive imports inside `pluginDir`, then bundle in-memory
  * to CommonJS (`target: 'browser'`, `env: 'disable'`) exclusively from the validated source cache
@@ -1128,13 +1174,19 @@ export function bundleErrorText(err: unknown): string {
  * `@goodvibes/plugin-sdk` specifier are allowed. When `bundleNpm: true` is explicitly opted in,
  * bare npm specifiers are resolved strictly inside canonical `<pluginDir>/node_modules/`.
  *
- * The style sheets the plugin imports come back as one, in `css`.
+ * The style sheets the plugin imports come back as one, in `css`, with the pictures and fonts they use written into
+ * it. What they name elsewhere is in `leftOut`.
  */
 export async function bundleLimitedPluginSource(
   pluginDir: string,
   entryRelativePath = 'index.js',
   options?: BundleLimitedPluginOptions,
-): Promise<{ readonly code: string; readonly css?: string | undefined; readonly files: readonly string[] }> {
+): Promise<{
+  readonly code: string;
+  readonly css?: string | undefined;
+  readonly files: readonly string[];
+  readonly leftOut: readonly LeftOutAddress[];
+}> {
   const rootReal = realpathSync(resolve(pluginDir));
   const snapshot = options?.snapshot;
   const bundleNpm = options?.bundleNpm === true;
@@ -1338,6 +1390,7 @@ export async function bundleLimitedPluginSource(
     relPosixList.push(relPosix);
   };
 
+  const styleSheetAddresses = new StyleSheetAddresses();
   let pluginRejection: Error | undefined;
   const captureReject = (err: unknown): never => {
     const error = err instanceof Error ? err : new Error(String(err));
@@ -1368,23 +1421,29 @@ export async function bundleLimitedPluginSource(
                 if (args.path === virtualEntry) {
                   return { path: virtualEntry, namespace: 'confined' };
                 }
-                const fromStyleSheet = /\.css$/i.test(args.importer);
-                const wanted = fromStyleSheet ? pathInStyleSheet(args.path, args.kind === 'import-rule') : args.path;
-                if (wanted === undefined) return { path: args.path, external: true };
-                assertNotNativeAddonPath(wanted);
-                if (wanted === 'bun' || URL_SCHEME_RE.test(wanted) || isDisallowedBuiltinSpecifier(wanted)) {
-                  throw new Error(`Sandboxed plugin import refused: disallowed scheme or builtin "${args.path}".`);
-                }
                 const importer = args.importer || virtualEntry;
-                if (fromStyleSheet) {
-                  if (args.kind !== 'import-rule') {
-                    throw new Error(
-                      `The style sheet "${fromVirtualPath(importer)}" uses "${args.path}". Build the plugin with "goodvibes plugin build", which puts pictures into the sheet.`,
-                    );
+                if (/\.css$/i.test(importer)) {
+                  const isImport = isStyleSheetImport(args.kind, args.path);
+                  const place = addressInStyleSheet(args.path, isImport);
+                  if (place === 'own') return { path: args.path, external: true };
+                  const styleSheet = fromVirtualPath(importer);
+                  if (place === 'outside') {
+                    return styleSheetAddresses.leaveOut({ address: args.path, styleSheet, isOutside: true }, isImport);
                   }
-                  const sheet = resolveVirtualImport(importer, wanted);
-                  takeImportedStyleSheet(sheet);
-                  return { path: sheet, namespace: 'confined' };
+                  if (isImport) {
+                    const sheet = resolveVirtualImport(importer, place.path);
+                    takeImportedStyleSheet(sheet);
+                    return { path: sheet, namespace: 'confined' };
+                  }
+                  if (!STYLE_SHEET_FILE_TYPES.has(posix.extname(place.path).toLowerCase())) {
+                    return styleSheetAddresses.leaveOut({ address: args.path, styleSheet, isOutside: false }, isImport);
+                  }
+                  const file = fileOfStyleSheet(styleSheet, place.path, bundleNpm);
+                  return styleSheetAddresses.take(file, place.fragment, () => readFileOfStyleSheet(rootReal, snapshot, styleSheet, file));
+                }
+                assertNotNativeAddonPath(args.path);
+                if (args.path === 'bun' || URL_SCHEME_RE.test(args.path) || isDisallowedBuiltinSpecifier(args.path)) {
+                  throw new Error(`Sandboxed plugin import refused: disallowed scheme or builtin "${args.path}".`);
                 }
                 const resolved = resolveVirtualImport(importer, args.path);
                 return { path: resolved, namespace: 'confined' };
@@ -1392,6 +1451,7 @@ export async function bundleLimitedPluginSource(
                 return captureReject(err);
               }
             });
+            styleSheetAddresses.register(build);
             build.onLoad({ filter: /.*/, namespace: VIRTUAL_PLUGIN_SDK_NAMESPACE }, (args) => {
               if (args.path !== VIRTUAL_PLUGIN_SDK_SPECIFIER) {
                 return captureReject(new Error(`Refused unexpected virtual plugin SDK path: "${args.path}"`));
@@ -1430,7 +1490,8 @@ export async function bundleLimitedPluginSource(
     throw new Error(`Failed to bundle sandboxed plugin: ${msgs || 'unknown build error'}`);
   }
   const code = await built.outputs[0]!.text();
-  const css = await built.outputs.find((output) => output.path.endsWith('.css'))?.text();
+  const sheet = await built.outputs.find((output) => output.path.endsWith('.css'))?.text();
+  const css = sheet === undefined ? undefined : styleSheetAddresses.writeInto(sheet);
   if (bundleNpm) {
     const codeBytes = Buffer.byteLength(code, 'utf8') + Buffer.byteLength(css ?? '', 'utf8');
     if (codeBytes > maxBundledBytes) {
@@ -1439,5 +1500,5 @@ export async function bundleLimitedPluginSource(
       );
     }
   }
-  return { code, ...(css !== undefined ? { css } : {}), files: relPosixList };
+  return { code, ...(css !== undefined ? { css } : {}), files: relPosixList, leftOut: styleSheetAddresses.leftOut };
 }

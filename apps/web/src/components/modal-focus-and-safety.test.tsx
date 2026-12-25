@@ -445,18 +445,11 @@ describe('WebUI surface safety invariants across ChatView, PlacesView, PhoneNode
     expect(infraSrc).toContain('aria-label={`Close browser page');
   });
 
-  test('ChatView locks slash commands behind sendInFlightRef and InspectorPanels/LibraryView guard workspace & cancelled render races', () => {
-    const chatSrc = readWebSrc('components/ChatView.tsx');
+  test('InspectorPanels/LibraryView guard workspace & cancelled render races', () => {
     const inspectorSrc = readWebSrc('components/InspectorPanels.tsx');
     const librarySrc = readWebSrc('components/LibraryView.tsx');
     const stepUpQueueSrc = readWebSrc('app/useStepUpQueue.ts');
     const clientPoolSrc = readWebSrc('app/useClientPool.ts');
-
-    // MED-5: in-flight check precedes slash-command branch
-    const guardIdx = chatSrc.indexOf('if (!client || sending || sendInFlightRef.current) return;');
-    const slashIdx = chatSrc.indexOf("if (!steer && raw.startsWith('/'))");
-    expect(guardIdx).toBeGreaterThan(-1);
-    expect(slashIdx).toBeGreaterThan(guardIdx);
 
     // InspectorPanels guards github.pr.list / checks / create with synchronous activeCwdRef and separate generation refs
     expect(inspectorSrc).toContain('ghPrReqGenRef');

@@ -1629,6 +1629,7 @@ export function App() {
                 key={hostMountKey}
                 client={clientRef.current}
                 clientStore={clientStore}
+                hostId={activeEnvId}
                 activeSession={activeSession}
                 activeProjectName={activeProject?.name}
                 activeCwd={activeCwd}

@@ -41,6 +41,7 @@ import {
   type DesktopHostProfile,
   type ResolvedDaemonConnection,
 } from '../lib/desktop-bridge.ts';
+import { forgetDraft } from '../lib/drafts.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
 import {
   applyPluginStatusUpdate,
@@ -592,6 +593,8 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       const evType = typeof rawEv?.['type'] === 'string' ? rawEv['type'] : '';
       if (evType.startsWith('cluster.')) {
         refreshClusterMembership();
+      } else if (evType === 'session.deleted' && typeof rawEv?.['sessionId'] === 'string') {
+        forgetDraft(rawEv['sessionId']);
       } else if (evType === 'plugin.notify' && rawEv) {
         const parsed = parsePluginNotifyEvent(rawEv);
         if (parsed?.kind === 'status') {

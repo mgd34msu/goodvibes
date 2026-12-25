@@ -76,6 +76,7 @@ import {
   isDesktopShell,
   type DesktopScreenshotResult,
 } from '../lib/desktop-bridge.ts';
+import { endSending, useDraft, type DraftFile } from '../lib/drafts.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
 import {
@@ -123,15 +124,6 @@ const ProgramModelPicker = lazy(() =>
 const ScreenshotAnnotatorModal = lazy(() =>
   import('./ScreenshotAnnotatorModal.tsx').then((m) => ({ default: m.ScreenshotAnnotatorModal })),
 );
-
-export interface ComposerAttachment {
-  readonly id: string;
-  readonly name: string;
-  readonly mimeType: string;
-  readonly sizeBytes: number;
-  readonly dataBase64?: string | undefined;
-  readonly textPreview: string;
-}
 
 export async function retryFailedTurn(params: {
   readonly client: {
@@ -215,6 +207,8 @@ export function ChatView(props: {
   readonly client: GoodVibesClient | null;
   readonly state?: ClientRuntimeState | undefined;
   readonly clientStore?: ClientStore | undefined;
+  /** The computer whose sessions these are. */
+  readonly hostId?: string | undefined;
   readonly activeSession?: SessionRecord | undefined;
   readonly activeProjectName?: string | undefined;
   readonly activeCwd: string;
@@ -232,6 +226,7 @@ export function ChatView(props: {
     client,
     state: stateProp,
     clientStore: storeProp,
+    hostId = 'default',
     activeSession,
     activeCwd,
     reasoningEffort,
@@ -301,8 +296,9 @@ export function ChatView(props: {
   /** The reply whose suggestion the user has put aside. */
   const [dismissedSuggestion, setDismissedSuggestion] = useState<string>();
 
-  const [composer, setComposer] = useState('');
-  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const draft = useDraft(activeSessionId, hostId);
+  const { text: composer, setText: setComposer, files: attachments, setFiles: setAttachments } = draft;
+  const isSending = draft.sending !== undefined && draft.sending.client === client;
   const [capturingScreenshot, setCapturingScreenshot] = useState(false);
   const [pendingScreenshot, setPendingScreenshot] = useState<DesktopScreenshotResult | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -336,7 +332,6 @@ export function ChatView(props: {
     readonly sessionId: string | undefined;
     readonly records: readonly TurnInjectionProvenanceRecord[];
   }>({ sessionId: undefined, records: [] });
-  const [sending, setSending] = useState(false);
   const {
     recording,
     speakingActive,
@@ -371,7 +366,6 @@ export function ChatView(props: {
   const [searchCount, setSearchCount] = useState(0);
   const shownSearchRef = useRef(0);
 
-  const sendInFlightRef = useRef(false);
   const retryingTurnRef = useRef(false);
   const retryGenRef = useRef(0);
   const [retryingTurn, setRetryingTurn] = useState(false);
@@ -392,8 +386,6 @@ export function ChatView(props: {
 
   useEffect(() => {
     hostGenRef.current += 1;
-    sendInFlightRef.current = false;
-    setSending(false);
     retryGenRef.current += 1;
     retryingTurnRef.current = false;
     setRetryingTurn(false);
@@ -416,7 +408,6 @@ export function ChatView(props: {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
-      sendInFlightRef.current = false;
       branchActionGenRef.current += 1;
       branchActionInFlightRef.current = false;
     };
@@ -910,7 +901,7 @@ export function ChatView(props: {
   };
 
   const ingestFiles = async (fileList: FileList | File[]): Promise<void> => {
-    const next: ComposerAttachment[] = [];
+    const next: DraftFile[] = [];
     const maxBytes = 8 * 1024 * 1024;
     const maxTotalBytes = 10 * 1024 * 1024;
     let totalBytes = attachments.reduce((sum, a) => sum + a.sizeBytes, 0);
@@ -955,11 +946,10 @@ export function ChatView(props: {
     if (next.length > 0) setAttachments((prev) => [...prev, ...next]);
   };
 
-  const buildOutboundPayload = (): {
+  const buildOutboundPayload = (text: string, attachments: readonly DraftFile[]): {
     readonly prompt: string;
     readonly wireAttachments: Array<{ readonly id: string; readonly name: string; readonly mimeType: string; readonly sizeBytes: number; readonly dataBase64?: string | undefined }>;
   } => {
-    const base = composer.trim();
     const wireAttachments = attachments.map((a) => ({
       id: a.id,
       name: a.name,
@@ -970,113 +960,62 @@ export function ChatView(props: {
     const textBlocks = attachments
       .filter((a) => !a.dataBase64)
       .map((a) => `<attachment name="${a.name}">\n${a.textPreview}\n</attachment>`);
-    const prompt = [base, ...textBlocks].filter(Boolean).join('\n\n')
+    const prompt = [text.trim(), ...textBlocks].filter(Boolean).join('\n\n')
       || (wireAttachments.length > 0 ? `Attached ${wireAttachments.map((a) => a.name).join(', ')}` : '');
     return { prompt, wireAttachments };
   };
 
   const handleSend = async (steer = false): Promise<void> => {
     const raw = composer.trim();
-    if (!client || sending || sendInFlightRef.current) return;
-    if (!steer && raw.startsWith('/')) {
-      if (raw === '/model') {
-        setComposer('');
-        setModelPickerOpen(true);
-        return;
-      }
-      const reqClient = client;
-      const reqHostGen = hostGenRef.current;
-      sendInFlightRef.current = true;
-      setSending(true);
-      try {
+    if (!client || (!raw && attachments.length === 0)) return;
+    // Taken before the session is made, so that a second Enter makes no second one.
+    const sending = draft.startSending(client);
+    if (!sending) return;
+    const reqClient = client;
+    const reqHostGen = hostGenRef.current;
+    const isCurrent = (): boolean =>
+      !unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
+    let isOut = false;
+    try {
+      if (!steer && raw.startsWith('/')) {
+        if (raw === '/model') {
+          isOut = true;
+          setModelPickerOpen(true);
+          return;
+        }
         if (raw === '/export' || raw.startsWith('/export ')) {
-          const fmt = raw.includes('json') ? 'json' : 'markdown';
-          setComposer('');
-          await handleExportSession(fmt);
+          isOut = true;
+          await handleExportSession(raw.includes('json') ? 'json' : 'markdown');
           return;
         }
-        const handled = await onSlashCommand(raw);
-        if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
-        if (handled) {
-          setComposer('');
-          return;
-        }
+        isOut = await onSlashCommand(raw);
+        if (isOut || !isCurrent()) return;
         // An outside program has commands of its own, and answers itself when it does not know one.
         const own = activeSessionId
           ? await reqClient.call<ProgramCommands>('session.commands', { sessionId: activeSessionId }).catch(() => undefined)
           : undefined;
-        if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
-        if (activeSessionIdRef.current !== activeSessionId) return;
+        if (!isCurrent() || activeSessionIdRef.current !== activeSessionId) return;
         if (!own?.program) {
           onNotify(`Unknown command "${raw.split(/\s+/)[0]}". Press Ctrl+K for the Command Palette.`, 'info');
           return;
         }
-      } catch (err) {
-        if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
-          notifyRpcErr(err);
-        }
-        return;
-      } finally {
-        if (activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
-          sendInFlightRef.current = false;
-        }
-        if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
-          setSending(false);
-        }
       }
-    }
-    const { prompt, wireAttachments } = buildOutboundPayload();
-    if (!prompt) return;
-    const reqClient = client;
-    const reqHostGen = hostGenRef.current;
-    const reqSessionId = activeSessionId;
-    // Acquire synchronous in-flight lock BEFORE `onEnsureSession()` to prevent double-Enter
-    // from creating two sessions and dispatching duplicate turns.
-    sendInFlightRef.current = true;
-    setSending(true);
-    // Without a connection a message waits for it, and more may have been typed or attached by then.
-    const clearSent = (): void => {
-      setComposer((now) => (now.startsWith(composer) ? now.slice(composer.length).trimStart() : now));
-      setAttachments((now) => now.filter((a) => !attachments.includes(a)));
-    };
-    if (connection !== 'connected') onNotify('No connection. Your message goes out once it is back.', 'info');
-    try {
+      const { prompt, wireAttachments } = buildOutboundPayload(sending.text, sending.files);
+      if (connection !== 'connected') onNotify('No connection. Your message goes out once it is back.', 'info');
       const sid = await onEnsureSession();
-      if (!sid || unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
-      const isSameTargetSession = (): boolean =>
-        reqSessionId !== undefined
-          ? activeSessionIdRef.current === reqSessionId
-          : (activeSessionIdRef.current === undefined || activeSessionIdRef.current === sid);
-      if (steer && isTurnActive) {
-        await callWithStepUp('turn.steer', {
-          sessionId: sid,
-          content: prompt,
-          ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
-        }, { idempotencyKey: newIdempotencyKey() });
-        if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
-        if (isSameTargetSession()) clearSent();
-        onNotify('Steered active turn', 'info');
-      } else {
-        await callWithStepUp('turn.send', {
-          sessionId: sid,
-          content: prompt,
-          ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
-        }, { idempotencyKey: newIdempotencyKey() });
-        if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
-        if (isSameTargetSession()) clearSent();
-      }
+      if (!sid || !isCurrent()) return;
+      const isSteer = steer && isTurnActive;
+      await callWithStepUp(isSteer ? 'turn.steer' : 'turn.send', {
+        sessionId: sid,
+        content: prompt,
+        ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
+      }, { idempotencyKey: newIdempotencyKey() });
+      isOut = true;
+      if (isSteer && isCurrent()) onNotify('Steered active turn', 'info');
     } catch (err) {
-      // Preserve composer text and attachments when send/steer fails
-      if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
-        notifyRpcErr(err);
-      }
+      if (isCurrent()) notifyRpcErr(err);
     } finally {
-      if (activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
-        sendInFlightRef.current = false;
-      }
-      if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
-        setSending(false);
-      }
+      endSending(sending, isOut);
     }
   };
 
@@ -2262,7 +2201,7 @@ export function ChatView(props: {
                     type="button"
                     className="gv-btn"
                     style={{ padding: '4px 9px', fontSize: 12 }}
-                    disabled={sending || (!composer.trim() && attachments.length === 0)}
+                    disabled={isSending || (!composer.trim() && attachments.length === 0)}
                     title="Interrupt active turn and steer immediately (Ctrl+Enter)"
                     onClick={() => void handleSend(true)}
                   >
@@ -2276,7 +2215,7 @@ export function ChatView(props: {
                 className="gv-send-circle"
                 aria-label={isTurnActive ? 'Queue message' : 'Send message'}
                 title={isTurnActive ? 'Queue follow-up (Enter)' : 'Send message (Enter)'}
-                disabled={sending || (!composer.trim() && attachments.length === 0)}
+                disabled={isSending || (!composer.trim() && attachments.length === 0)}
                 onClick={() => void handleSend(false)}
               >
                 <ArrowUp size={16} />

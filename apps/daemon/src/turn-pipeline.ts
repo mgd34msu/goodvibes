@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, realpathSync } from 'node:fs';
+import { mkdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import {
   acpSelection,
@@ -536,10 +536,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             });
             provisionedRepoRoot = resolvedRepoRoot;
             provisionedWorktreeRoot = wt.path;
-            const candidateSubdirPath = hasSubdir ? join(wt.path, relSubdir) : wt.path;
-            effectiveWorktreePath = hasSubdir && existsSync(candidateSubdirPath)
-              ? candidateSubdirPath
-              : wt.path;
+            effectiveWorktreePath = hasSubdir ? join(wt.path, relSubdir) : wt.path;
+            // A project's folder that is not in the last commit yet is missing in the worktree.
+            if (hasSubdir) mkdirSync(effectiveWorktreePath, { recursive: true });
             effectiveBranchName = wt.branch;
             provisionedWorktree = true;
           } catch (err) {

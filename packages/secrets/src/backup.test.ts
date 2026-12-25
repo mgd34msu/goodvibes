@@ -9,6 +9,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -580,6 +581,27 @@ describe('Encrypted Home Backup & Import', () => {
       keyStorage: 'file',
     });
     expect(forcedRes.secretsImported).toBe(3);
+
+    // An import that cannot go through leaves the old data as it was
+    const before = { db: readFileSync(join(nonEmptyTarget, 'goodvibes.db')), key: readFileSync(join(nonEmptyTarget, 'secrets.key'), 'utf8') };
+    rmSync(join(nonEmptyTarget, 'providers.json'), { force: true });
+    symlinkSync(join(nonEmptyTarget, 'existing.txt'), join(nonEmptyTarget, 'providers.json'));
+    const importAgain = (checkDatabase?: () => void): Promise<unknown> => importEncryptedHomeBackup({
+      inFile: outFile,
+      targetDir: nonEmptyTarget,
+      passphrase,
+      mode: 'migrate',
+      force: true,
+      keyStorage: 'file',
+      checkDatabase,
+    });
+    await expect(importAgain()).rejects.toThrow(/providers\.json" is a link and in the way/);
+    await expect(importAgain(() => { throw new Error('made by a newer version'); })).rejects.toThrow(/newer version/);
+    expect(readFileSync(join(nonEmptyTarget, 'goodvibes.db')).equals(before.db)).toBe(true);
+    expect(readFileSync(join(nonEmptyTarget, 'secrets.key'), 'utf8')).toBe(before.key);
+    const kept = new EncryptedSecretsStore(nonEmptyTarget, { keyStorage: 'file' });
+    expect(kept.list().length).toBe(3);
+    kept.dispose();
   });
 
   test('offline export fails closed when owner.writer.sqlite is locked, while online export succeeds with dbSnapshots + allowWithoutLock', async () => {

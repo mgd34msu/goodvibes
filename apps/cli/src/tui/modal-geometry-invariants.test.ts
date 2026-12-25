@@ -18,6 +18,7 @@ import {
   buildCompactionModal,
   buildContextInspectorModal,
   buildDriversModal,
+  buildProgramServerModal,
   buildHostsModal,
   buildMcpWorkspaceModal,
   buildModelWorkspaceModal,
@@ -40,6 +41,7 @@ import {
   type ProviderModalEntry,
   type SettingsModalEntry,
 } from './modals.ts';
+import { buildImportModal } from './modals/import-conversations.ts';
 import { runFullScreenTuiSession, type FullScreenTuiController } from './session-loop.ts';
 import type { SurfaceHitTarget } from './surface-kit.ts';
 import { getAllTuiThemes, resolveTuiTheme } from './themes.ts';
@@ -457,6 +459,31 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
       ],
     },
     {
+      name: 'import',
+      states: [
+        {
+          stateLabel: 'populated+problem+delete',
+          build: (cols, rows) => buildImportModal({
+            screen: {
+              project: { name: 'Shop 日本語 🚀', path: '/work/shop' },
+              view: {
+                rows: Array.from({ length: 40 }, (_, i) => ({
+                  key: `codex\n${i}`, id: String(i), title: `Conversation 日本語 🚀 ${i}`, cwd: `/work/日本語/${'folder/'.repeat(12)}${i}`, lastUsedAt: i * 86_400_000,
+                  source: { driverId: 'codex', name: 'Codex' }, canDelete: true, isWithoutHistory: i % 2 === 0,
+                })),
+                programs: [{ key: 'codex', name: 'Codex', isAsking: false, isNotInstalled: false, problem: 'Codex 日本語 does not list its conversations, a newer version does.' }],
+                isAsking: true, isAnswered: true, hasMore: true,
+              },
+              isAllFolders: true, program: 'codex', query: '日本語', selectedKey: 'codex\n2', picked: new Map(), importing: new Set(), failures: new Map(),
+              deletingKey: 'codex\n2', notice: undefined, revision: 0,
+            },
+            cols,
+            rows,
+          }),
+        },
+      ],
+    },
+    {
       name: 'modules',
       states: [
         { stateLabel: 'empty', build: (cols, rows) => buildModulesModal({ modules: [], query: '', selectedIndex: 0, cols, rows }) },
@@ -486,6 +513,44 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
             ],
             selectedIndex: 0,
             statusNotice: 'Switched driver ✓',
+            cols,
+            rows,
+          }),
+        },
+      ],
+    },
+    {
+      name: 'program-server',
+      states: [
+        {
+          stateLabel: 'choices',
+          build: (cols, rows) => buildProgramServerModal({
+            server: { driverId: 'codex', name: 'docs 日本語' },
+            known: undefined,
+            choices: [{ id: 'sign-in', label: 'Sign in' }, { id: 'quiet', label: 'Do not tell me again' }],
+            selectedIndex: 1,
+            codeDraft: '',
+            cols,
+            rows,
+          }),
+        },
+        {
+          stateLabel: 'page+notice',
+          build: (cols, rows) => buildProgramServerModal({
+            server: { driverId: 'codex', name: 'docs 日本語' },
+            known: undefined,
+            choices: [],
+            selectedIndex: 0,
+            programSignIn: {
+              name: 'docs 日本語',
+              filled: {},
+              signIn: {
+                id: 'one', driverId: 'codex', server: 'docs 日本語', method: 'mcp-server', state: 'waiting', startedAt: 0, endsAt: 1,
+                step: { kind: 'page', url: `https://login.example.com/authorize?state=${'s'.repeat(900)}`, bringsBack: 'address' },
+              },
+            },
+            codeDraft: 'http://127.0.0.1:1/callback',
+            statusNotice: 'That is not the page this sign-in ends on.',
             cols,
             rows,
           }),
@@ -774,7 +839,7 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
     },
   ];
 
-  test('all 22 modal views across 6 terminal sizes maintain 0 height/y jitter, strict bounds, and wide-char safety', () => {
+  test('all modal views across 6 terminal sizes maintain 0 height/y jitter, strict bounds, and wide-char safety', () => {
     for (const [cols, rows] of TERMINAL_SIZES) {
       for (const scenario of scenarios) {
         let baselineH: number | undefined;
@@ -867,7 +932,7 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
 });
 
 describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
-  test('all 19 modal contexts are registered with zero default conflicts', () => {
+  test('all modal contexts are registered with zero default conflicts', () => {
     const kb = new KeybindingsManager();
     const ids = kb.getRegisteredContextIds();
     expect(ids).toContain('global');
@@ -875,12 +940,14 @@ describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
       'modal.picker',
       'modal.model',
       'modal.providers',
+      'modal.program-server',
       'modal.changes',
       'modal.mcp',
       'modal.settings',
       'modal.permissions',
       'modal.approval',
       'modal.sessions',
+      'modal.import',
       'modal.modules',
       'modal.plugins',
       'modal.panels',
@@ -892,6 +959,7 @@ describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
       'modal.resource',
       'modal.onboarding',
       'modal.hosts',
+      'modal.usage',
     ];
     expect(MODAL_KEY_CONTEXTS.length).toBe(expectedModalContexts.length);
     for (const ctxId of expectedModalContexts) {

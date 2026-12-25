@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import {
@@ -168,10 +169,24 @@ export async function runCli(options: CliRunOptions): Promise<number> {
 
   try {
     const cwd = resolve(parsed.cwd ?? options.cwd ?? process.cwd());
+    if (parsed.cwd !== undefined && !statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
+      return emitUsageError(`Folder not found: ${cwd}`, parsed.output, out, errOut);
+    }
 
     const earlyResult = await handleEarlyCliCommandsLazy({ parsed, options, cwd, dataDir, out, errOut });
     if (earlyResult.kind === 'exit') return earlyResult.exitCode;
     parsed = earlyResult.parsed;
+
+    const { isHomeReplacementReady } = await import('@goodvibes/sandbox');
+    if (isHomeReplacementReady(dataDir)) {
+      // A backup import was cut off: claiming the home folder finishes it. When someone else has claimed it, they do.
+      const { acquireHomeSingleWriterLock, HomeLockBusyError } = await import('@goodvibes/kernel');
+      try {
+        acquireHomeSingleWriterLock(dataDir).release();
+      } catch (err) {
+        if (!(err instanceof HomeLockBusyError)) throw err;
+      }
+    }
 
     if (parsed.command === 'plugin' || parsed.command === 'mcp') {
       const { handlePreDaemonMcpAndPluginCommand } = await import('./cmd-mcp.ts');

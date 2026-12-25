@@ -303,6 +303,12 @@
   min-height: 0;
 }
 
+.gv-attached-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* Model Picker modal */
 .gv-model-picker-modal {
   width: min(880px, 94vw);

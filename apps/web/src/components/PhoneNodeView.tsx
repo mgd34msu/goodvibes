@@ -585,7 +585,7 @@ export function PhoneNodeView(props: {
                   setCheckingPwaUpdate(true);
                   try {
                     const hasUpdate = await checkForPwaUpdate();
-                    onNotify(hasUpdate ? 'PWA update ready — click Reload to Update' : 'PWA is up to date', 'info');
+                    onNotify(hasUpdate ? 'A new version is ready. Load it with "Reload to Update PWA".' : 'This is the newest version', 'info');
                   } catch (err) {
                     onNotify(errMsg(err), 'error');
                   } finally {

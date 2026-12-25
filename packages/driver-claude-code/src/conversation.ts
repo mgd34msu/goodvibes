@@ -2,7 +2,7 @@
 import { randomUUID, type UUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { EffortLevel, HookCallback, McpServerStatus, Options } from '@anthropic-ai/claude-agent-sdk';
-import { CONTEXT_OPTION, LARGE_CONTEXT, SPEED_OPTION, unrefTimer, type AttachmentRecord } from '@goodvibes/contracts';
+import { canLeaveOutServer, CONTEXT_OPTION, LARGE_CONTEXT, SPEED_OPTION, unrefTimer, type AttachmentRecord } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
   buildConciseHarnessAppendPrompt,
@@ -40,6 +40,7 @@ import {
   type DriverTurnResult,
   type DriverTurnUsage,
   type DriverUsageLimits,
+  type SignInRun,
   type StderrRingBuffer,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully } from '@goodvibes/sandbox';
@@ -55,7 +56,7 @@ import {
   THINKS_OPTION,
   ULTRACODE_OPTION,
 } from './capabilities.ts';
-import { openClaudeQuery, type ClaudeQuery, type ClaudeSdk, type ClaudeSpawnFn } from './claude-query.ts';
+import { askClaude, openClaudeQuery, type ClaudeQuery, type ClaudeSdk, type ClaudeSpawnFn } from './claude-query.ts';
 import { claudeResumePoint, hasUnseenMessages, readClaudeHistory, type ClaudeResumePoint } from './history.ts';
 import {
   adoptClaudeTaskList,
@@ -73,6 +74,7 @@ import { claudeProjectsDir, findClaudeTranscript, undoRemovedNotes } from './mem
 import { claudeModeForLevel, forbiddenClaudeModes, type ClaudePermissionMode } from './mode-limits.ts';
 import { ClaudeAttachmentBudget, claudePromptContent, type ClaudePrompt } from './prompt-content.ts';
 import { claudeRequestHandlers, type ClaudeAsker } from './requests.ts';
+import { claudeServerSignIn } from './server-sign-in.ts';
 import { claudeSettingsVariables } from './claude-settings.ts';
 import { SteerMoves } from './steer-moves.ts';
 import { isClaudeTaskTool, noteTaskCall, storedClaudeTasks, type ClaudeTasks } from './task-list.ts';
@@ -584,6 +586,8 @@ export class ClaudeConversation implements DriverSession {
   private queryOptions(running: Running, mode: ClaudePermissionMode, serverIds: readonly string[]): Options {
     const { session, extraRoots, isNonOwnerSession } = this.setup;
     const { model, effort, thinks, fastMode, ultracode } = running.setting;
+    // With a name it does not take, Claude Code would leave the whole list aside.
+    const denied = (session.leftOutServers ?? []).filter((name) => canLeaveOutServer({ driverId: 'claude-code', name }));
     const append = [
       session.systemPrompt?.trim(),
       buildConciseHarnessAppendPrompt({
@@ -619,6 +623,7 @@ export class ClaudeConversation implements DriverSession {
         ...(thinks !== undefined ? { alwaysThinkingEnabled: thinks } : {}),
         fastMode,
         ...(ultracode !== undefined ? { ultracode } : {}),
+        ...(denied.length > 0 ? { deniedMcpServers: denied.map((serverName) => ({ serverName })) } : {}),
       },
       systemPrompt: { type: 'preset', preset: 'claude_code', append },
       ...claudeRequestHandlers({
@@ -811,6 +816,11 @@ export class ClaudeConversation implements DriverSession {
       if (status.status === 'connected') toldAboutServers.delete(about);
       if ((status.status !== 'needs-auth' && status.status !== 'failed') || toldAboutServers.has(about)) continue;
       toldAboutServers.add(about);
+      // One of GoodVibes' servers is signed in to in GoodVibes.
+      if (status.status === 'needs-auth' && !config && callbacks.onServerNeedsSignIn) {
+        isolated(() => callbacks.onServerNeedsSignIn?.(name));
+        continue;
+      }
       this.sayNotice(callbacks, status.status === 'needs-auth'
         ? `The MCP server "${name}" needs a sign-in, so Claude Code works without it.`
         : `The MCP server "${name}" did not start, so Claude Code works without it.`);
@@ -884,14 +894,10 @@ export class ClaudeConversation implements DriverSession {
     const { claude } = running;
     if (title === undefined || title === this.appliedTitle || !claude) return;
     this.appliedTitle = title;
-    // The SDK has no method for this request.
-    const request: unknown = Reflect.get(claude.query, 'request');
-    if (typeof request !== 'function') return;
-    const renamed: unknown = Reflect.apply(request, claude.query, [{ subtype: 'rename_session', title, source: 'host' }]);
     const failed = (): void => {
       if (this.appliedTitle === title) this.appliedTitle = undefined;
     };
-    const answer = Promise.resolve(renamed);
+    const answer = askClaude(claude.query, { subtype: 'rename_session', title, source: 'host' });
     answer.catch(failed);
     void answeredWithin(RENAME_TIMEOUT_MS, answer).then((isAnswered) => { if (!isAnswered) failed(); });
   }
@@ -1680,6 +1686,17 @@ export class ClaudeConversation implements DriverSession {
     this.title = title;
     // One that is still starting gets it with the prompt it starts for.
     if (this.running?.isReady) this.applyTitle(this.running);
+  }
+
+  signInToServer(name: string, remote: boolean): SignInRun | undefined {
+    const { running } = this;
+    return running?.isReady && running.claude
+      ? claudeServerSignIn({ query: running.claude.query, name, remote, over: running.abort.signal })
+      : undefined;
+  }
+
+  async reconnectServer(name: string): Promise<void> {
+    if (this.running?.isReady) await this.running.claude?.query.reconnectMcpServer(name);
   }
 
   async interrupt({ isForced = false }: { readonly isForced?: boolean | undefined } = {}): Promise<void> {

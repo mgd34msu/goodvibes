@@ -216,11 +216,11 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
       expect(output).toContain('plugins reload refused while --ssh is active');
 
       // Inline completer MUST NOT return local @file candidates when sshActive is true
-      const sshCompleter = createInlineLineCompleter({ cwd: dir, commands, slashMap, sshActive: true });
+      const sshCompleter = createInlineLineCompleter({ getCwd: () => dir, commands, slashMap, sshActive: true });
       const [sshHits] = sshCompleter('@secret');
       expect(sshHits).toEqual([]);
 
-      const localCompleter = createInlineLineCompleter({ cwd: dir, commands, slashMap, sshActive: false });
+      const localCompleter = createInlineLineCompleter({ getCwd: () => dir, commands, slashMap, sshActive: false });
       const [localHits] = localCompleter('@secret');
       expect(localHits.some((h) => h.includes('secret-local.txt'))).toBe(true);
     } finally {

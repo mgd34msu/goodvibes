@@ -11,6 +11,7 @@ import {
   MessageRecordSchema,
   PermissionModeSchema,
   PreviewTargetRecordSchema,
+  ProgramServerSchema,
   ProjectRecordSchema,
   QueuedMessageRecordSchema,
   SessionRecordSchema,
@@ -36,10 +37,13 @@ import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
 export * from './command-line.ts';
 export * from './programs.ts';
+export * from './program-conversations.ts';
+export * from './usage.ts';
 export * from './core-records.ts';
 export * from './tool-output.ts';
 export * from './message-parts.ts';
 export * from './search-text.ts';
+export * from './file-text.ts';
 export * from './transcript.ts';
 export * from './handoff-and-rooms.ts';
 export * from './execution-schemas.ts';
@@ -287,6 +291,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     turnId: z.string(),
     assistantMessageId: z.string(),
     partialContent: z.string(),
+    /** Stopped for an instruction the user sent; the session goes on with that. */
+    isSteered: z.boolean().optional(),
   }),
   z.object({
     type: z.literal('turn.failed'),
@@ -310,6 +316,7 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     defaultDriver: DriverIdSchema,
     providerDrivers: z.record(z.string(), DriverIdSchema),
   }),
+  z.object({ type: z.literal('settings.program_servers'), programServers: z.array(ProgramServerSchema) }),
   RoomCreatedEventSchema,
   RoomMessageEventSchema,
   RoomParticipantUpdatedEventSchema,
@@ -364,6 +371,8 @@ export const SessionDetailSnapshotSchema = z.object({
   suggestion: NextMessageSuggestionSchema.optional(),
   /** Absent when its program does nothing beside its reply. */
   activity: ProgramActivitySchema.optional(),
+  /** What came of the sign-ins that MCP servers of the programs needed, in any session. */
+  programServers: z.array(ProgramServerSchema).optional(),
 });
 export type SessionDetailSnapshot = z.infer<typeof SessionDetailSnapshotSchema>;
 
@@ -444,6 +453,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'pty.exited':
       return 'pty';
     case 'settings.updated':
+    case 'settings.program_servers':
       return 'settings';
     case 'room.created':
     case 'room.message':

@@ -105,14 +105,22 @@
     border: 0;
   }
 
-  .gv-settings-body { grid-template-columns: 1fr; }
+  .gv-settings-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
   .gv-settings-nav {
     border-right: 0;
     border-bottom: 1px solid var(--line);
     flex-direction: row;
     overflow-x: auto;
-    flex: none;
   }
+  .gv-settings-nav .gv-nav-item { width: auto; flex: none; }
+  .gv-settings-pane-head { padding: 16px 16px 14px; }
+  .gv-settings-pane { padding: 16px 16px 24px; }
+  .gv-settings-pane .gv-row-between > :first-child { min-width: 0; overflow-wrap: anywhere; }
+  .gv-settings-pane .gv-row:has(> .gv-btn, > .gv-input) { flex-wrap: wrap; }
+  .gv-settings-pane .gv-row-between > .gv-row:last-child { justify-content: flex-end; }
   .gv-settings-search { display: none; }
   .gv-settings-nav-footer {
     margin-top: 0;

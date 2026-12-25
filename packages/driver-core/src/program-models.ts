@@ -1,4 +1,4 @@
-import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import {
   DriverIdSchema,
   findOption,
@@ -9,6 +9,7 @@ import {
   type ModelOption,
   type ProgramModel,
 } from '@goodvibes/contracts';
+import { saveJsonFile } from './json-file.ts';
 
 /** What a program answers when it is asked for its models. */
 export interface DriverModelList {
@@ -110,6 +111,7 @@ export function readStoredModels(raw: unknown): readonly ProgramModel[] {
     return [{
       id: r['id'],
       displayName: text('displayName') ?? r['id'],
+      answersAs: text('answersAs'),
       providerId: text('providerId'),
       providerName: text('providerName'),
       options: readStoredOptions(r['options']) ?? optionsFromLevels(r),
@@ -161,13 +163,6 @@ export class SavedModelLists {
   }
 
   private write(): void {
-    if (!this.file) return;
-    const next = `${this.file}.next`;
-    try {
-      writeFileSync(next, `${JSON.stringify(Object.fromEntries(this.lists))}\n`, { mode: 0o600 });
-      renameSync(next, this.file);
-    } catch (err) {
-      console.warn(`[goodvibes] Could not save the programs' model lists: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    if (this.file) saveJsonFile(this.file, Object.fromEntries(this.lists), "the programs' model lists");
   }
 }

@@ -2,7 +2,8 @@
  * The user's Stop, and what an outside program goes on with after its reply. Both are shown in the
  * session, and a Stop between two replies ends that work.
  */
-import { unrefTimer, type DriverId, type ProgramActivity, type SessionEvent } from '@goodvibes/contracts';
+import { programKey, unrefTimer, type DriverId, type ProgramActivity, type SessionEvent } from '@goodvibes/contracts';
+import type { ProgramAccount } from '@goodvibes/driver-core';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { ActiveDriverSessionEntry } from './daemon-context.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
@@ -84,10 +85,12 @@ export class ProgramActivities {
   }
 
   /** Stops and closes every conversation that runs on one account of a program. */
-  async closeAccount(driverId: DriverId, profileId: string | undefined): Promise<void> {
-    const account = profileId?.trim() || 'default';
+  async closeAccount(driverId: DriverId, account: ProgramAccount): Promise<void> {
+    const program = programKey(driverId, account.acpAgentId);
+    const profile = account.profileId?.trim() || 'default';
     await Promise.all([...this.sessions].map(async ([sessionId, entry]) => {
-      if (entry.session.driverId !== driverId || (entry.profileId?.trim() || 'default') !== account) return;
+      if (programKey(entry.session.driverId, entry.acpAgentId) !== program) return;
+      if ((entry.profileId?.trim() || 'default') !== profile) return;
       await this.stop(sessionId).ended;
       if (this.sessions.get(sessionId) === entry) await this.idle.close(sessionId, entry);
     }));

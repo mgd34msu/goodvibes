@@ -3841,7 +3841,6 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
       expect(writesRunByItself(['~/.bashrc'], ws, [], fakeHome)).toBe('~/.bashrc');
 
       const rbiGate = new PolicyGate();
-      rbiGate.remember({ scope: 'workspace', workspaceRoot: ws, toolName: 'write_file', action: 'allow' });
       // Mutating ~/.bashrc or .husky/pre-commit escalates as hardBoundary ask in just-vibes, jev-decides, ask (and deny in plan)
       for (const mode of ['just-vibes', 'jev-decides', 'ask'] as const) {
         const res = await rbiGate.evaluate({
@@ -3976,7 +3975,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
       });
       expect(nonOwnerSafeRead.action).toBe('allow');
 
-      // 2. [P1 — D-R7 #2] Hoisted hard-boundary rails block destructive/admin/uninspectable actions in jev-decides (even with allowing Jev) and ask (even with remembered workspace allow rules)
+      // 2. [P1 — D-R7 #2] Hoisted hard-boundary rails block destructive/admin/uninspectable actions in jev-decides (even with allowing Jev) and ask
       let jevCalled = 0;
       const allowingJevGate = new PolicyGate({
         jev: {
@@ -3986,8 +3985,6 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
           },
         },
       });
-      allowingJevGate.remember({ scope: 'workspace', workspaceRoot: ws, toolName: 'exec', action: 'allow' });
-      allowingJevGate.remember({ scope: 'workspace', workspaceRoot: ws, toolName: 'edit', action: 'allow' });
 
       const hoistedCases: Array<{
         readonly label: string;
@@ -4032,7 +4029,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         'mcp.servers.importProjectConfig',
         'mcp.servers.remove',
         'drivers.auth.start',
-        'drivers.auth.submitCode',
+        'drivers.auth.answer',
         'drivers.auth.logout',
         'auth.deviceFlow.start',
         'auth.deviceFlow.poll',
@@ -5520,22 +5517,24 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         expect(planDec.action, `expected plan allow for: ${realReadOnly}`).toBe('allow');
       }
 
-      // --- Finding 4 [P1] defense-in-depth: PolicyGate.matchMemory rejects wildcard allow on exec/write and unverifiable/malformed rawInput ---
+      // --- A tool the user allowed as a whole is not asked for; what is always blocked and unverifiable/malformed rawInput still win ---
       const memWildcardGate = new PolicyGate();
       memWildcardGate.remember({ scope: 'session', sessionId: 's-r8-wild', toolName: 'exec', action: 'allow' });
       memWildcardGate.remember({ scope: 'session', sessionId: 's-r8-wild', toolName: 'write_file', action: 'allow' });
       memWildcardGate.remember({ scope: 'session', sessionId: 's-r8-wild', toolName: 'custom_tool', action: 'allow' });
-      expect(
+      const runsFor = async (sessionId: string, command: string): Promise<string> =>
         (await memWildcardGate.evaluate({
-          sessionId: 's-r8-wild',
+          sessionId,
           workspaceRoot: ws,
           toolName: 'exec',
           riskClass: 'exec',
           summary: 'run command in rawInput',
-          rawInput: { command: 'rm -rf ./src' },
+          rawInput: { command },
           mode: 'ask',
-        })).action,
-      ).toBe('ask');
+        })).action;
+      expect(await runsFor('s-r8-wild', 'rm -rf ./src')).toBe('allow');
+      expect(await runsFor('s-r8-wild', 'rm -rf /')).toBe('deny');
+      expect(await runsFor('s-r8-other', 'rm -rf ./src')).toBe('ask');
       expect(
         (await memWildcardGate.evaluate({
           sessionId: 's-r8-wild',
@@ -5546,7 +5545,23 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
           rawInput: { path: 'src/a.ts' },
           mode: 'ask',
         })).action,
-      ).toBe('ask');
+      ).toBe('allow');
+      // A tool turned off for the session stays off at YOLO, also for the helpers of that session.
+      memWildcardGate.remember({ scope: 'session', sessionId: 's-r8-off', toolName: 'exec', action: 'deny' });
+      for (const session of [{ sessionId: 's-r8-off' }, { sessionId: 's-r8-helper', userSessionId: 's-r8-off' }]) {
+        expect(
+          (await memWildcardGate.evaluate({
+            ...session,
+            workspaceRoot: ws,
+            toolName: 'exec',
+            riskClass: 'exec',
+            summary: 'echo hi',
+            command: 'echo hi',
+            turnInputParty: { party: 'owner' },
+            mode: 'yolo',
+          })).action,
+        ).toBe('deny');
+      }
       const unverifDec = await memWildcardGate.evaluate({
         sessionId: 's-r8-wild',
         workspaceRoot: ws,

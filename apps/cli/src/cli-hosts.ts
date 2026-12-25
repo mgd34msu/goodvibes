@@ -3,6 +3,7 @@ import {
   GoodVibesClient,
   inferRouteKindFromUrl,
   MultiEnvironmentConnectionPool,
+  type ClientAccess,
   type ClientRoute,
   type ClientRuntimeState,
   type EnvironmentMembershipNode,
@@ -533,6 +534,7 @@ export type CliHostClientFactory = (opts: {
   readonly environmentId: string;
   readonly routes: readonly ClientRoute[];
   readonly token?: string | undefined;
+  readonly renewAccess?: (() => Promise<ClientAccess | null>) | undefined;
 }) => GoodVibesClient;
 
 type HostProvenance =
@@ -556,7 +558,8 @@ export class CliMultiHostController {
   private readonly onClientSwapped?: ((nextClient: GoodVibesClient, prevClient: GoodVibesClient) => void) | undefined;
   private readonly savedProfiles = new Map<string, SavedHostProfile>();
   private initialHostId: string;
-  private readonly initialHostWsUrl: string;
+  private initialHostWsUrl: string;
+  private readonly renewAccess: (() => Promise<ClientAccess | null>) | undefined;
   private activeHostId: string;
   private activeHostLabel: string;
   private activeHostWsUrl: string;
@@ -590,6 +593,8 @@ export class CliMultiHostController {
     readonly initialWsUrl: string;
     readonly dataDir?: string | undefined;
     readonly token?: string | undefined;
+    /** Address and key of the initial host as it runs now. */
+    readonly renewAccess?: (() => Promise<ClientAccess | null>) | undefined;
     readonly peerTokens?: Readonly<Record<string, string | undefined>> | undefined;
     readonly initialHostId?: string | undefined;
     readonly initialLabel?: string | undefined;
@@ -601,10 +606,12 @@ export class CliMultiHostController {
     this.dataDir = options.dataDir;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 10_000;
     this.onClientSwapped = options.onClientSwapped;
+    this.renewAccess = options.renewAccess;
     this.createClient = options.clientFactory ?? ((opts) => new GoodVibesClient({
       environmentId: opts.environmentId,
       routes: opts.routes,
       ...(opts.token ? { token: opts.token } : {}),
+      ...(opts.renewAccess ? { renewAccess: opts.renewAccess } : {}),
       reconnect: true,
       compact: true,
     }));
@@ -793,6 +800,28 @@ export class CliMultiHostController {
   /** Returns true iff the active client is still targeting the original bootstrap daemon host. */
   isOnInitialHost(): boolean {
     return this.activeHostId === this.initialHostId && sameEndpointUrl(this.activeHostWsUrl, this.initialHostWsUrl);
+  }
+
+  /** The local service may have restarted while another host was open: it has another key then, and maybe another port. */
+  private async renewInitialHost(): Promise<void> {
+    const access = await this.renewAccess?.().catch(() => null);
+    const known = this.tokenByEnv.get(this.initialHostId);
+    if (!access || (known?.token === access.token && sameEndpointUrl(access.wsUrl, this.initialHostWsUrl))) return;
+    if (!sameEndpointUrl(access.wsUrl, this.initialHostWsUrl)) {
+      if (this.isOnInitialHost()) this.activeHostWsUrl = access.wsUrl;
+      this.initialHostWsUrl = access.wsUrl;
+      const httpBaseUrl = normalizeDaemonWsUrl(access.wsUrl)?.httpBaseUrl;
+      this.pool.setRoutes(this.initialHostId, [{
+        id: this.initialHostId,
+        kind: inferRouteKindFromUrl(access.wsUrl),
+        url: access.wsUrl,
+        ...(httpBaseUrl ? { httpBaseUrl } : {}),
+        primary: true,
+      }]);
+      this.tokenByEnv.set(this.initialHostId, { token: access.token, wsUrls: [access.wsUrl] });
+      return;
+    }
+    this.tokenByEnv.set(this.initialHostId, { token: access.token, wsUrls: known?.wsUrls ?? [access.wsUrl] });
   }
 
   private async ingestClusterEntries(
@@ -1091,6 +1120,115 @@ export class CliMultiHostController {
     return out;
   }
 
+  /** The hosts the user added or has worked on from here; the cluster may know more. */
+  listOwnHosts(): readonly CliHostSummary[] {
+    return this.listHosts().filter(({ id, active, saved }) => active || saved === true || id === this.initialHostId || this.tokenByEnv.has(id));
+  }
+
+  /** A connection of its own to a host other than the active one, which stays as it is. The caller disposes of it. */
+  async connectBeside(hostId: string): Promise<GoodVibesClient> {
+    const routes = this.pool.listEnvironments().find(({ environmentId }) => environmentId === hostId)
+      ?.routes.filter((route) => normalizeDaemonWsUrl(route.url) !== null) ?? [];
+    if (routes.length === 0) throw new Error('it has no TLS or loopback address');
+    const client = this.createBoundClient(hostId, routes, this.knownToken(hostId, routes)?.token);
+    try {
+      await this.connectWithFailFast(client);
+      return client;
+    } catch (err) {
+      client.dispose();
+      throw err;
+    }
+  }
+
+  /** The token given for a host, as long as it was given for every one of these routes. */
+  private knownToken(environmentId: string, routes: readonly ClientRoute[]): { readonly token: string | undefined } | undefined {
+    const cachedTokenEntry = this.tokenByEnv.get(environmentId);
+    if (cachedTokenEntry !== undefined) {
+      if (cachedTokenEntry.wsUrls.length > 0 && routes.every((r) => cachedTokenEntry.wsUrls.some((u) => sameEndpointUrl(r.url, u)))) {
+        return { token: cachedTokenEntry.token };
+      }
+      this.tokenByEnv.delete(environmentId);
+    }
+    if (routes.length > 0 && this.tokenByWsUrl.size > 0) {
+      // Allow URL-bound peerTokens only if EVERY target route matches an explicitly bound URL with the same token.
+      let commonToken: string | undefined;
+      let allMatched = true;
+      for (const route of routes) {
+        let routeMatched = false;
+        for (const [boundUrl, boundTok] of this.tokenByWsUrl.entries()) {
+          if (sameEndpointUrl(route.url, boundUrl)) {
+            if (!routeMatched) {
+              routeMatched = true;
+              if (commonToken === undefined) {
+                commonToken = boundTok;
+              } else if (commonToken !== boundTok) {
+                allMatched = false;
+              }
+            }
+          }
+        }
+        if (!routeMatched) {
+          allMatched = false;
+          break;
+        }
+      }
+      if (allMatched && commonToken !== undefined) return { token: commonToken };
+    }
+    return undefined;
+  }
+
+  private createBoundClient(environmentId: string, routes: readonly ClientRoute[], token: string | undefined): GoodVibesClient {
+    const client = this.createClient({
+      environmentId,
+      routes,
+      ...(token !== undefined ? { token } : {}),
+      ...(environmentId === this.initialHostId && this.renewAccess ? { renewAccess: this.renewAccess } : {}),
+    });
+    const effectiveToken = client.getAuthToken()?.trim() || undefined;
+    if (effectiveToken !== token) {
+      try { client.dispose(); } catch { /* ignore */ }
+      throw new Error(
+        `Refusing to switch to host "${sanitizeDisplayText(environmentId)}": dedicated client did not ${token === undefined ? 'clear' : 'apply'} target bearer token before dialing.`,
+      );
+    }
+    return client;
+  }
+
+  private async connectWithFailFast(targetClient: GoodVibesClient): Promise<void> {
+    let unsubDial: (() => void) | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await new Promise<void>((resolveDial, rejectDial) => {
+        let settled = false;
+        const settleOk = (): void => {
+          if (settled) return;
+          settled = true;
+          resolveDial();
+        };
+        const settleErr = (err: Error): void => {
+          if (settled) return;
+          settled = true;
+          rejectDial(err);
+        };
+        unsubDial = targetClient.subscribeState((st) => {
+          if (st.connection === 'reconnecting' || (st.connection === 'disconnected' && st.lastError)) {
+            settleErr(new Error(st.lastError || 'Host connection failed'));
+          }
+        });
+        timer = setTimeout(() => {
+          settleErr(new Error(`Timed out connecting to host after ${this.connectTimeoutMs}ms`));
+        }, this.connectTimeoutMs);
+        unrefTimer(timer);
+        void targetClient.connect().then(settleOk, (e: unknown) => {
+          settleErr(e instanceof Error ? e : new Error(String(e)));
+        });
+      });
+    } finally {
+      unsubDial?.();
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
   async switchHost(
     rawTarget: string,
     opts?: { readonly token?: string | undefined },
@@ -1099,6 +1237,7 @@ export class CliMultiHostController {
     if (!target) {
       throw new Error('Usage: /hosts <nodeId|url>');
     }
+    await this.renewInitialHost();
     await this.refreshFromClusterRoutes().catch(() => undefined);
 
     const envs = this.pool.listEnvironments();
@@ -1165,111 +1304,18 @@ export class CliMultiHostController {
     // Use an explicitly configured peer token (if any) or omit the token before dialing.
     const isSameHost = targetEnvId === prevHostId
       && targetRoutes.some((r) => sameEndpointUrl(r.url, prevHostWsUrl));
-    const cachedTokenEntry = this.tokenByEnv.get(targetEnvId);
-    let cachedTokenUsable = false;
-    let resolvedCachedToken: string | undefined;
-    if (cachedTokenEntry !== undefined) {
-      if (cachedTokenEntry.wsUrls.length > 0) {
-        cachedTokenUsable = targetRoutes.every((r) =>
-          cachedTokenEntry.wsUrls.some((u) => sameEndpointUrl(r.url, u)),
-        );
-        if (cachedTokenUsable) {
-          resolvedCachedToken = cachedTokenEntry.token;
-        } else {
-          this.tokenByEnv.delete(targetEnvId);
-        }
-      } else {
-        this.tokenByEnv.delete(targetEnvId);
-      }
-    }
-    if (!cachedTokenUsable && targetRoutes.length > 0 && this.tokenByWsUrl.size > 0) {
-      // Allow URL-bound peerTokens only if EVERY target route matches an explicitly bound URL with the same token.
-      let commonToken: string | undefined;
-      let allMatched = true;
-      for (const route of targetRoutes) {
-        let routeMatched = false;
-        for (const [boundUrl, boundTok] of this.tokenByWsUrl.entries()) {
-          if (sameEndpointUrl(route.url, boundUrl)) {
-            if (!routeMatched) {
-              routeMatched = true;
-              if (commonToken === undefined) {
-                commonToken = boundTok;
-              } else if (commonToken !== boundTok) {
-                allMatched = false;
-              }
-            }
-          }
-        }
-        if (!routeMatched) {
-          allMatched = false;
-          break;
-        }
-      }
-      if (allMatched && commonToken !== undefined) {
-        cachedTokenUsable = true;
-        resolvedCachedToken = commonToken;
-      }
-    }
+    const known = this.knownToken(targetEnvId, targetRoutes);
     const targetToken: string | undefined = opts?.token !== undefined
       ? (opts.token.trim() || undefined)
-      : cachedTokenUsable
-        ? resolvedCachedToken
+      : known
+        ? known.token
         : (isSameHost ? prevToken : undefined);
 
     const needsNewClient = !isSameHost || (opts?.token !== undefined && targetToken !== prevToken);
-    let nextClient: GoodVibesClient = this.client;
-    if (needsNewClient) {
-      nextClient = this.createClient({
-        environmentId: targetEnvId,
-        routes: targetRoutes,
-        ...(targetToken !== undefined ? { token: targetToken } : {}),
-      });
-      const effectiveToken = nextClient.getAuthToken()?.trim() || undefined;
-      if (effectiveToken !== targetToken) {
-        try { nextClient.dispose(); } catch { /* ignore */ }
-        throw new Error(
-          `Refusing to switch to host "${sanitizeDisplayText(targetEnvId)}": dedicated client did not ${targetToken === undefined ? 'clear' : 'apply'} target bearer token before dialing.`,
-        );
-      }
-    }
-
-    const connectWithFailFast = async (targetClient: GoodVibesClient): Promise<void> => {
-      let unsubDial: (() => void) | undefined;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await new Promise<void>((resolveDial, rejectDial) => {
-          let settled = false;
-          const settleOk = (): void => {
-            if (settled) return;
-            settled = true;
-            resolveDial();
-          };
-          const settleErr = (err: Error): void => {
-            if (settled) return;
-            settled = true;
-            rejectDial(err);
-          };
-          unsubDial = targetClient.subscribeState((st) => {
-            if (st.connection === 'reconnecting' || (st.connection === 'disconnected' && st.lastError)) {
-              settleErr(new Error(st.lastError || 'Host connection failed'));
-            }
-          });
-          timer = setTimeout(() => {
-            settleErr(new Error(`Timed out connecting to host after ${this.connectTimeoutMs}ms`));
-          }, this.connectTimeoutMs);
-          unrefTimer(timer);
-          void targetClient.connect().then(settleOk, (e: unknown) => {
-            settleErr(e instanceof Error ? e : new Error(String(e)));
-          });
-        });
-      } finally {
-        unsubDial?.();
-        if (timer !== undefined) clearTimeout(timer);
-      }
-    };
+    const nextClient = needsNewClient ? this.createBoundClient(targetEnvId, targetRoutes, targetToken) : this.client;
 
     try {
-      await connectWithFailFast(nextClient);
+      await this.connectWithFailFast(nextClient);
       const snapshot = await nextClient.call<ShellSnapshot>('shell.snapshot', {});
       const primary = nextClient.getActiveRoute() ?? targetRoutes[0]!;
       const nextDisplayUrl = primary.httpBaseUrl ?? primary.url;
@@ -1278,7 +1324,7 @@ export class CliMultiHostController {
           token: targetToken,
           wsUrls: targetRoutes.map((r) => r.url),
         });
-      } else if (!this.tokenByEnv.has(targetEnvId) || !cachedTokenEntry?.wsUrls) {
+      } else if (!this.tokenByEnv.has(targetEnvId)) {
         this.tokenByEnv.set(targetEnvId, {
           token: targetToken,
           wsUrls: targetRoutes.map((r) => r.url),

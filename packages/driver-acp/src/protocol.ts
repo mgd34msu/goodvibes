@@ -1,4 +1,5 @@
 import type { ApprovalScope, RiskClass } from '@goodvibes/contracts';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { DriverTurnUsage } from '@goodvibes/driver-core';
 
 /**
@@ -50,6 +51,20 @@ export function acpInitializeParams(input: {
     },
   };
 }
+
+/** The opening message to an agent that is only to be signed in or out. */
+export function acpSignInInitializeParams(): Record<string, unknown> {
+  const info = { name: 'goodvibes', title: 'GoodVibes', version: GOODVIBES_VERSION };
+  const capabilities = { auth: { terminal: true }, elicitation: { url: {} } };
+  return {
+    protocolVersion: OFFERED_PROTOCOL_VERSION,
+    info,
+    capabilities,
+    clientInfo: info,
+    clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, ...capabilities },
+  };
+}
+
 export const MAX_ACP_NDJSON_LINE_CHARS = 16 * 1024 * 1024;
 export const ACP_CHILD_GRACE_MS = 250;
 export const ACP_CHILD_FORCED_EXIT_MS = 5_000;
@@ -275,19 +290,23 @@ export function mapAcpUsage(raw: unknown, countsCachedApart = false): DriverTurn
     nonNegFinite(u['cachedReadTokens'])
     ?? nonNegFinite(u['cacheReadTokens'])
     ?? nonNegFinite(u['cache_read_input_tokens']);
+  const cacheWriteTokens = nonNegFinite(u['cachedWriteTokens']);
+  const thinkingTokens = nonNegFinite(u['thoughtTokens']);
   const costUsd = nonNegFinite(u['costUsd']);
   if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === undefined && costUsd === undefined) {
     return undefined;
   }
   return {
-    inputTokens: inputTokens + (countsCachedApart ? cacheReadTokens ?? 0 : 0),
+    inputTokens: inputTokens + (countsCachedApart ? (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0) : 0),
     outputTokens,
     ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
     ...(costUsd !== undefined ? { costUsd } : {}),
   };
 }
 
-const COUNTS = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'costUsd'] as const;
+const COUNTS = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'thinkingTokens', 'costUsd'] as const;
 
 /** What a turn has used with one more of its prompts. A number no prompt has named stays unnamed. */
 export function usageWithPrompt(turn: DriverTurnUsage | undefined, prompt: DriverTurnUsage): DriverTurnUsage {

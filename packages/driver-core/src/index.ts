@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, DriverId,DriverStatusRecord, OptionValue, PermissionMode,ProgramModel, RiskClass, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
+import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, DriverId, DriverStatusRecord, OptionValue, PermissionMode, ProgramModel, RiskClass, SignInAnswer, SignInMethod, SignInState, SignInStep, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
 import type { DriverBackgroundWork } from './background-work.ts';
 import type { DriverCommand } from './commands.ts';
@@ -8,6 +8,8 @@ import type { DriverChoice } from './model-choice.ts';
 import { isListedModel, type DriverModelList } from './program-models.ts';
 import type { ProgramInstaller } from './program-setup.ts';
 import type { ProgramAccount } from './provider-service.ts';
+import type { SignInRun } from './sign-in-flow.ts';
+import type { StoredConversations } from './stored-conversations.ts';
 export { ProgramChecks, programIdentity, versionIn, type ProgramCheck } from './program-check.ts';
 export {
   ProgramSetups,
@@ -18,6 +20,7 @@ export {
   type UpdateWay,
 } from './program-setup.ts';
 export { runCommand, type CommandResult, type CommandRunner } from './run-command.ts';
+export { saveJsonFile } from './json-file.ts';
 export {
   isListedModel,
   mergeSessionList,
@@ -32,8 +35,21 @@ export { displayPath } from './tool-display.ts';
 export { usableChoice, type DriverChoice, type UsableChoice } from './model-choice.ts';
 export { chosenValue, findOption, offeredEffort, thinkingLevels, thinkingOption, type ModelOption, type OptionValue } from '@goodvibes/contracts';
 export { limitResetText, usedUpUntil } from './limits.ts';
-export { readTaskList, showTaskList } from './task-list.ts';
-export { attachedImages, withAttachmentPaths, type AttachedImage } from './attachments.ts';
+export { AskedProgram, ProgramRefusalError } from './asked-program.ts';
+export { isLongJson, parseLongJson } from './long-json.ts';
+export { describeTaskList, readTaskList, showTaskList } from './task-list.ts';
+export {
+  CannotListConversationsError,
+  ProgramNotInstalledError,
+  readDataUrl,
+  storedAttachment,
+  StoredMessages,
+  type StoredConversation,
+  type StoredConversationPage,
+  type StoredConversations,
+  type StoredMessage,
+} from './stored-conversations.ts';
+export { attachedImages, attachedText, whoAttached, withAttachmentPaths, type AttachedImage } from './attachments.ts';
 export {
   backgroundWorkLabel,
   bringsResult,
@@ -80,6 +96,7 @@ export {
   resolvePathPreservingSymlinksBeforeDotDot,
   resolveHarnessSandboxBinds,
   codexHomeDir,
+  foldersIn,
   openCodeDirs,
   resolveIsolatedHarnessProfileDir,
   resolveSafeProbeCwd,
@@ -117,6 +134,10 @@ export {
   HarnessProviderService,
   type ProgramAccount,
 } from './provider-service.ts';
+export { ProgramSignIns, type SignInRequest, type SignInSource } from './program-sign-ins.ts';
+export { orAborted, SignInFlows, type SignInRun, type SignInStage } from './sign-in-flow.ts';
+export { checkedReturnAddress, deliverReturn, signInReturnOf, type SignInReturn } from './sign-in-return.ts';
+export { askLocalPort, type LocalRequest } from './local-port.ts';
 
 export interface DriverApprovalRequest {
   readonly callId: string;
@@ -153,9 +174,14 @@ export interface DriverApprovalOutcome {
 }
 
 export interface DriverTurnUsage {
+  /** Contains what was read from the cache and written to it, except in what Claude Code reports. */
   readonly inputTokens: number;
+  /** Contains `thinkingTokens`. */
   readonly outputTokens: number;
   readonly cacheReadTokens?: number | undefined;
+  readonly cacheWriteTokens?: number | undefined;
+  readonly thinkingTokens?: number | undefined;
+  /** Missing when nobody knows it; 0 is said only of what cost nothing. */
   readonly costUsd?: number | undefined;
   /** The model that did the work, when the program says which it was. */
   readonly model?: string | undefined;
@@ -236,6 +262,8 @@ export interface DriverTurnCallbacks {
   readonly promptSuggestions?: boolean | undefined;
   /** What the user might want to say next, as the program sees it; empty takes the last one back. */
   readonly onPromptSuggestion?: ((text: string) => void) | undefined;
+  /** An MCP server of the program's own settings needs a sign-in, so the program works without it. */
+  readonly onServerNeedsSignIn?: ((name: string) => void) | undefined;
 }
 
 export interface DriverRetry {
@@ -253,12 +281,6 @@ export interface DriverTurnResult {
   readonly toolRoundsExecuted?: number | undefined;
 }
 
-export interface DriverHistoryMessage {
-  readonly id?: string | undefined;
-  readonly role: 'user' | 'assistant' | 'system' | 'tool';
-  readonly content: string;
-}
-
 export interface DriverSessionOptions extends DriverChoice {
   readonly sessionId: string;
   readonly cwd: string;
@@ -272,8 +294,10 @@ export interface DriverSessionOptions extends DriverChoice {
   /** The level an external program gets as its own mode; absent means Low. */
   readonly autonomyLevel?: AutonomyLevel | undefined;
   readonly systemPrompt?: string | undefined;
-  readonly history?: ReadonlyArray<{ readonly role: 'user' | 'assistant' | 'system'; readonly content: string }> | undefined;
+  readonly history?: ReadonlyArray<{ readonly role: 'user' | 'assistant' | 'system' | 'tool'; readonly content: string }> | undefined;
   readonly mcpServers?: readonly DriverMcpServerSpec[] | undefined;
+  /** MCP servers of the program's own settings that the user does not want in GoodVibes, by name. */
+  readonly leftOutServers?: readonly string[] | undefined;
   readonly resumeSessionId?: string | undefined;
   /** The cost a reopened conversation had reached, for a program that reports running totals. */
   readonly resumeTotalCostUsd?: number | undefined;
@@ -377,7 +401,6 @@ export interface DriverSession {
    * that message. False: the driver has to be started again from the transcript.
    */
   rollback?(turns: number, firstRemovedUserMessageId?: string): Promise<boolean>;
-  replaceHistory?(messages: readonly DriverHistoryMessage[]): void | Promise<void>;
   /** False once the program behind the session is gone and the session cannot take another turn. */
   isAlive?(): boolean;
   /** The program was started with `systemPrompt` as its instructions, also when it reopened a conversation. */
@@ -394,6 +417,10 @@ export interface DriverSession {
   lastHeardAt?(): number;
   /** The program's own commands; `undefined` while it has not said which it has. */
   commands?(): readonly DriverCommand[] | undefined;
+  /** Signs in to an MCP server of the program's own settings; `undefined` while no program runs. */
+  signInToServer?(name: string, remote: boolean): SignInRun | undefined;
+  /** Another conversation has signed in to the server, so the program can connect to it now. */
+  reconnectServer?(name: string): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -464,20 +491,59 @@ export interface DriverAuthStatus {
   readonly subscriptionType?: string | undefined;
   readonly planLabel?: string | undefined;
   readonly detail?: string | undefined;
+  /** The program cannot say it, and no sign-in was seen yet. */
+  readonly isUnknown?: boolean | undefined;
+  /** The program works without an account as it is set up. */
+  readonly isNotNeeded?: boolean | undefined;
+  /** Missing when that is always possible for the driver. */
+  readonly canSignOut?: boolean | undefined;
+  /** Where to do what GoodVibes cannot. */
+  readonly help?: string | undefined;
 }
 
 export interface DriverAuthFlowSnapshot {
   readonly flowId: string;
-  readonly driverId: DriverId;
   readonly method: string;
-  readonly status: 'pending' | 'awaiting_url' | 'awaiting_code' | 'succeeded' | 'failed' | 'cancelled';
-  readonly authUrl?: string | undefined;
-  /** The sign-in page shows a code, or a return address, to paste. */
-  readonly acceptsCode?: boolean | undefined;
+  readonly status: SignInState;
+  readonly step?: SignInStep | undefined;
   /** What to do or what the program is doing while the sign-in is under way. */
   readonly message?: string | undefined;
   readonly error?: string | undefined;
   readonly startedAt: number;
+}
+
+/** A terminal in which a program asks for a sign-in; the user answers in it. */
+export interface SignInTerminal {
+  readonly ptyId: string;
+  readonly exited: Promise<number>;
+  /** The last of what the program printed, as plain text. */
+  printed(): string;
+  /** Types into it. */
+  write(text: string): void;
+  close(): Promise<void>;
+}
+
+export type OpenSignInTerminal = (program: {
+  readonly argv: readonly string[];
+  readonly env: Readonly<Record<string, string>>;
+  readonly cwd: string;
+}) => SignInTerminal;
+
+export interface DriverSignInOptions extends ProgramAccount {
+  readonly method?: string | undefined;
+  /** The browser is on another device, so a page cannot return to this one. */
+  readonly remote?: boolean | undefined;
+  /** Ends the conversations that run on the account which is about to change. */
+  readonly stopSessions?: (() => Promise<void>) | undefined;
+  readonly openTerminal?: OpenSignInTerminal | undefined;
+}
+
+/** Where a program keeps its conversations. Some of the folders may not be there. */
+export interface ProgramRecordFolders {
+  /** The folder of the account that was asked for. */
+  readonly account: string;
+  /** Those of the other accounts, and of the program when the user starts it. */
+  readonly others: readonly string[];
 }
 
 export interface AgentDriver {
@@ -489,29 +555,38 @@ export interface AgentDriver {
   /** For a program that GoodVibes can install and update. */
   readonly installer?: ProgramInstaller | undefined;
   probeStatus(options?: { readonly acpAgentId?: string | undefined }): Promise<DriverStatusRecord>;
+  /** All ACP agents together, for the list of programs. */
+  probeAllAgents?(): Promise<DriverStatusRecord>;
+  /** Asks the program for what `probeStatus` tells from its last answer. */
+  refreshStatus?(): Promise<void>;
   probeUsage?(options?: { readonly profileId?: string | undefined; readonly providerId?: string | undefined }): Promise<DriverUsageLimits>;
   /**
    * Asks the program for the models of its signed-in account. Throws when it does not answer. With
    * `forceRefresh` the user asked for it.
    */
   probeModels?(options?: ProgramAccount & { readonly forceRefresh?: boolean | undefined }): Promise<DriverModelList>;
-  authStatus?(options?: { readonly profileId?: string | undefined }): Promise<DriverAuthStatus>;
-  /** `stopSessions` ends the conversations that run on the account which is about to change. */
-  startAuthLogin?(options?: {
-    readonly method?: string | undefined;
-    readonly profileId?: string | undefined;
-    readonly remote?: boolean | undefined;
-    readonly stopSessions?: (() => Promise<void>) | undefined;
-  }): Promise<DriverAuthFlowSnapshot>;
+  authStatus?(options?: ProgramAccount): Promise<DriverAuthStatus>;
+  /** Answered without starting the program. */
+  recordFolders?(account?: ProgramAccount): ProgramRecordFolders;
+  /** The ways to sign in, the usual one first. */
+  signInMethods?(account?: ProgramAccount): Promise<readonly SignInMethod[]>;
+  startAuthLogin?(options?: DriverSignInOptions): Promise<DriverAuthFlowSnapshot>;
   getAuthFlow?(flowId: string): DriverAuthFlowSnapshot | undefined;
-  submitAuthCode?(flowId: string, code: string): Promise<DriverAuthFlowSnapshot>;
+  answerAuthLogin?(flowId: string, answer: SignInAnswer): Promise<DriverAuthFlowSnapshot>;
   cancelAuthLogin?(flowId: string): Promise<boolean>;
-  logoutAuth?(options?: {
-    readonly profileId?: string | undefined;
-    readonly stopSessions?: (() => Promise<void>) | undefined;
-  }): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }>;
-  rebuildSessionHistory?(sessionId: string, messages: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
-  resetSessionHistory?(sessionId: string, messages?: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
+  /**
+   * The conversations the program keeps itself, those begun outside GoodVibes among them. `cwd` is
+   * where a program is started that has to be. Throws `ProgramNotInstalledError`,
+   * `ProgramSignInNeededError` or `CannotListConversationsError` when that is why there are none.
+   */
+  openConversations?(options: ProgramAccount & { readonly cwd?: string | undefined }): Promise<StoredConversations>;
+  logoutAuth?(options?: ProgramAccount & Pick<DriverSignInOptions, 'stopSessions'>): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }>;
+  /** Where to sign in to a program that cannot be signed in to from GoodVibes. */
+  readonly signInHelp?: string | undefined;
+  /** The program was removed from GoodVibes: what is stored for its account goes too. */
+  forgetAccount?(account: ProgramAccount): void;
+  /** The same as `DriverSession.signInToServer`, with a program started for it alone. */
+  signInToServer?(name: string, options: { readonly remote: boolean; readonly cwd: string }): SignInRun;
   dispose?(): void;
   startSession(options: DriverSessionOptions): Promise<DriverSession>;
 }
@@ -769,7 +844,7 @@ export class DriverRegistry {
   }
 
   async probeAll(): Promise<DriverStatusRecord[]> {
-    return Promise.all(this.list().map((d) => d.probeStatus()));
+    return Promise.all(this.list().map((d) => d.probeAllAgents?.() ?? d.probeStatus()));
   }
 
   /**
@@ -816,30 +891,25 @@ export class NdjsonLineBuffer {
   }
 
   push(chunk: string): string[] {
-    this.buf += chunk;
     const lines: string[] = [];
     let start = 0;
-    while (true) {
-      const idx = this.buf.indexOf('\n', start);
-      if (idx === -1) {
-        if (this.buf.length - start > this.maxLineBytes) {
-          this.buf = '';
-          throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
-        }
-        break;
-      }
-      if (idx - start > this.maxLineBytes) {
-        this.buf = '';
-        throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
-      }
-      const end = idx > start && this.buf.charCodeAt(idx - 1) === 13 ? idx - 1 : idx;
-      if (end > start) {
-        lines.push(this.buf.slice(start, end));
-      }
-      start = idx + 1;
+    // A line can come in many pieces, so only the new one is searched for its end.
+    for (let end = chunk.indexOf('\n'); end !== -1; end = chunk.indexOf('\n', start)) {
+      this.add(chunk.slice(start, end));
+      const line = this.buf.endsWith('\r') ? this.buf.slice(0, -1) : this.buf;
+      this.buf = '';
+      if (line) lines.push(line);
+      start = end + 1;
     }
-    this.buf = start === 0 ? this.buf : this.buf.slice(start);
+    this.add(start === 0 ? chunk : chunk.slice(start));
     return lines;
+  }
+
+  private add(piece: string): void {
+    this.buf += piece;
+    if (this.buf.length <= this.maxLineBytes) return;
+    this.buf = '';
+    throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
   }
 
   flush(): string[] {

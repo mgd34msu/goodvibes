@@ -376,7 +376,9 @@ describe('ssh live policy and context', () => {
         cursor: 1,
         sessions: [sess],
         messagesBySession: { [sess.id]: sessionMsgs },
-      });
+      }, async (method) => (method === 'session.contextUse'
+        ? { model: 'gpt-5', contextWindow: 128_000, usedTokens: heavy ? 110_000 : 2_000, toolTokens: 440 }
+        : {}));
 
       let ctrl: FullScreenTuiController | undefined;
       let readyResolve!: () => void;

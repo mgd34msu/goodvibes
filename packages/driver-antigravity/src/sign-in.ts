@@ -72,7 +72,7 @@ export interface AntigravityAuthHost {
 /** What a sign-in is stopped with when nobody wants it any more. */
 const CANCELLED = new Error('The sign-in was cancelled.');
 
-type Progress = Pick<DriverAuthFlowSnapshot, 'status' | 'message' | 'authUrl' | 'acceptsCode' | 'error'>;
+type Progress = Pick<DriverAuthFlowSnapshot, 'status' | 'message' | 'step' | 'error'>;
 
 /** Something that runs in a profile and can be told to stop. */
 interface Running {
@@ -97,12 +97,12 @@ class SignIn {
 
   constructor(readonly profileId: string, readonly auth: AntigravityAuthConfig) {
     this.progress = usesGoogleAccount(auth.method)
-      ? { status: 'awaiting_url', message: 'Starting Antigravity.' }
-      : { status: 'pending', message: 'Trying the key with Antigravity.' };
+      ? { status: 'starting', message: 'Starting Antigravity.' }
+      : { status: 'checking', message: 'Trying the key with Antigravity.' };
   }
 
   get snapshot(): DriverAuthFlowSnapshot {
-    return { flowId: this.id, driverId: 'antigravity', method: this.auth.method, startedAt: this.startedAt, ...this.progress };
+    return { flowId: this.id, method: this.auth.method, startedAt: this.startedAt, ...this.progress };
   }
 
   private hintAfter(ms: number, message: string): void {
@@ -133,9 +133,8 @@ class SignIn {
     this.programAnswered();
     clearTimeout(this.hint);
     this.progress = {
-      status: 'awaiting_code',
-      authUrl: link.url,
-      acceptsCode: true,
+      status: 'waiting',
+      step: { kind: 'page', url: link.url, bringsBack: kind === 'code' ? 'code' : 'address' },
       message: kind === 'code'
         ? 'Sign in on Google\'s page. It then shows a code: paste it here.'
         : 'Sign in on Google\'s page. If your browser then shows an error for 127.0.0.1, copy the address of that page and paste it here.',
@@ -145,7 +144,7 @@ class SignIn {
   /** The answer is with the program: there is nothing left for the user to do. */
   answerSent(): void {
     this.isAnswered = true;
-    this.progress = { status: 'pending', message: 'Checking the sign-in.' };
+    this.progress = { status: 'checking', message: 'Checking the sign-in.' };
   }
 
   finish(progress: Progress): void {
@@ -296,7 +295,7 @@ export class AntigravityAuthFlowManager {
       });
       signal.throwIfAborted();
       writeAntigravityState(paths, { signedIn: true, method: auth.method, ...account });
-      signIn.finish({ status: 'succeeded' });
+      signIn.finish({ status: 'signed-in' });
     } catch (err) {
       putBack?.({ withState: !isOtherAccount });
       const reason: unknown = signal.aborted ? signal.reason : err;

@@ -1,8 +1,10 @@
+import { relative, resolve } from 'node:path';
 import { readWholeList } from '@goodvibes/client-runtime';
-import { unrefTimer } from '@goodvibes/contracts';
+import { parseDiffLines, unrefTimer } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { runContained } from '@goodvibes/sandbox';
 import type { ResourceInspectorModalKind } from '../../commands.ts';
+import { isOnThisComputer } from '../../session-folder.ts';
 import type { TerminalEvent } from '../compositor.ts';
 import type { KeybindingsManager } from '../keybindings.ts';
 import {
@@ -16,8 +18,9 @@ import {
   type SettingsModalEntry,
   type SettingsTopic,
 } from '../modals.ts';
-import { computeSemanticDiff } from '../semantic-diff.ts';
-import type { ActiveWorkspaceModal, TuiSessionState } from '../tui-state.ts';
+import { loadChangedFiles } from '../git-changes.ts';
+import { describeTool } from '../tool-words.ts';
+import { sessionFolder, type ActiveWorkspaceModal, type TuiSessionState } from '../tui-state.ts';
 
 export type ModalKeyEvent = Extract<TerminalEvent, { kind: 'key' }>;
 export type ModalNav = ReturnType<KeybindingsManager['translateNavigation']>;
@@ -37,124 +40,6 @@ export function projectFolder(tui: TuiSessionState): string {
   const { sessions, projects } = tui.client.getState();
   const projectId = sessions.find((session) => session.id === tui.activeSessionId)?.projectId;
   return projects.find((project) => project.id === projectId)?.path ?? tui.cwd;
-}
-
-/**
- * Unquote a Git C-quoted path token (`"a/caf\303\251.ts"`), decoding octal UTF-8 byte escapes
- * and standard C escapes into a UTF-8 string. Unquoted tokens are returned unchanged.
- */
-function unquoteGitPath(token: string): string {
-  if (token.length < 2 || !token.startsWith('"') || !token.endsWith('"')) {
-    return token;
-  }
-  const inner = token.slice(1, -1);
-  const bytes: number[] = [];
-  for (let i = 0; i < inner.length; i += 1) {
-    const ch = inner[i]!;
-    if (ch === '\\' && i + 1 < inner.length) {
-      const next = inner[i + 1]!;
-      if (next >= '0' && next <= '7' && i + 3 < inner.length && /^[0-7]{3}$/.test(inner.slice(i + 1, i + 4))) {
-        bytes.push(Number.parseInt(inner.slice(i + 1, i + 4), 8) & 0xff);
-        i += 3;
-        continue;
-      }
-      i += 1;
-      switch (next) {
-        case 'a': bytes.push(0x07); break;
-        case 'b': bytes.push(0x08); break;
-        case 't': bytes.push(0x09); break;
-        case 'n': bytes.push(0x0a); break;
-        case 'v': bytes.push(0x0b); break;
-        case 'f': bytes.push(0x0c); break;
-        case 'r': bytes.push(0x0d); break;
-        case '"': bytes.push(0x22); break;
-        case '\\': bytes.push(0x5c); break;
-        default:
-          for (const b of Buffer.from(next, 'utf8')) bytes.push(b);
-          break;
-      }
-      continue;
-    }
-    for (const b of Buffer.from(ch, 'utf8')) bytes.push(b);
-  }
-  return Buffer.from(bytes).toString('utf8');
-}
-
-function stripGitDiffPrefix(rawPath: string, prefix: 'a/' | 'b/'): string {
-  return rawPath.startsWith(prefix) ? rawPath.slice(prefix.length) : rawPath;
-}
-
-/**
- * Parse a unified `diff --git <old> <new>` header handling both unquoted paths (including spaces)
- * and Git C-quoted paths (`"a/..." "b/..."`, mixed quoted/unquoted).
- */
-function parseDiffGitHeader(line: string): { readonly oldPath: string; readonly newPath: string } | null {
-  if (!line.startsWith('diff --git ')) return null;
-  const rest = line.slice('diff --git '.length);
-  if (!rest) return null;
-
-  const readQuotedToken = (str: string, start: number): { readonly token: string; readonly end: number } | null => {
-    if (str[start] !== '"') return null;
-    for (let i = start + 1; i < str.length; i += 1) {
-      if (str[i] === '\\') {
-        i += 1;
-        continue;
-      }
-      if (str[i] === '"') {
-        return { token: str.slice(start, i + 1), end: i + 1 };
-      }
-    }
-    return null;
-  };
-
-  if (rest.startsWith('"')) {
-    const first = readQuotedToken(rest, 0);
-    if (!first || rest[first.end] !== ' ') return null;
-    const secondRaw = rest.slice(first.end + 1);
-    if (!secondRaw) return null;
-    const secondToken = secondRaw.startsWith('"')
-      ? readQuotedToken(secondRaw, 0)?.token
-      : secondRaw;
-    if (!secondToken) return null;
-    return {
-      oldPath: stripGitDiffPrefix(unquoteGitPath(first.token), 'a/'),
-      newPath: stripGitDiffPrefix(unquoteGitPath(secondToken), 'b/'),
-    };
-  }
-
-  const quotedSecondIdx = rest.indexOf(' "b/');
-  if (quotedSecondIdx > 0 && rest.endsWith('"')) {
-    const firstToken = rest.slice(0, quotedSecondIdx);
-    const secondToken = rest.slice(quotedSecondIdx + 1);
-    return {
-      oldPath: stripGitDiffPrefix(firstToken, 'a/'),
-      newPath: stripGitDiffPrefix(unquoteGitPath(secondToken), 'b/'),
-    };
-  }
-
-  // Unquoted paths (may contain spaces): prefer split where a/<p> matches b/<p>, else fallback to standard regex.
-  if (rest.startsWith('a/')) {
-    let searchFrom = 2;
-    let fallbackSplit = -1;
-    while (searchFrom < rest.length) {
-      const idx = rest.indexOf(' b/', searchFrom);
-      if (idx === -1) break;
-      const candOld = rest.slice(2, idx);
-      const candNew = rest.slice(idx + 3);
-      if (candOld === candNew && candOld.length > 0) {
-        return { oldPath: candOld, newPath: candNew };
-      }
-      if (fallbackSplit === -1) fallbackSplit = idx;
-      searchFrom = idx + 1;
-    }
-    if (fallbackSplit > 2) {
-      return {
-        oldPath: rest.slice(2, fallbackSplit),
-        newPath: rest.slice(fallbackSplit + 3),
-      };
-    }
-  }
-  return null;
 }
 
 interface RpcMcpServer {
@@ -560,7 +445,7 @@ export async function loadResourceInspector(
           items: [],
         };
       }
-      const res = await tui.client.call<{ worktrees?: Array<{ branch: string; path: string; isMain: boolean }> }>('git.worktree.list', { cwd: tui.cwd }).catch(() => ({ worktrees: [] }));
+      const res = await tui.client.call<{ worktrees?: Array<{ branch: string; path: string; isMain: boolean }> }>('git.worktree.list', { cwd: sessionFolder(tui) }).catch(() => ({ worktrees: [] }));
       const list = Array.isArray(res?.worktrees) ? res.worktrees : [];
       return {
         title: 'Git Worktrees',
@@ -612,11 +497,12 @@ export async function loadResourceInspector(
 }
 
 export async function loadRecentCommits(tui: TuiSessionState): Promise<string[]> {
-  if (tui.deps.sshActive) return [];
+  if (tui.deps.sshActive || !isOnThisComputer(tui.client)) return [];
   try {
+    const cwd = sessionFolder(tui);
     const res = await runContained(['git', 'log', '-n', '5', '--oneline'], {
-      cwd: tui.cwd,
-      workspaceRoot: tui.cwd,
+      cwd,
+      workspaceRoot: cwd,
       timeoutMs: 3_000,
       maxOutputBytes: 16 * 1024,
       useBubblewrap: false,
@@ -630,144 +516,44 @@ export async function loadRecentCommits(tui: TuiSessionState): Promise<string[]>
 
 export async function loadChangesModalFiles(tui: TuiSessionState, scope: ChangesViewScope): Promise<ChangedFileEntry[]> {
   if (tui.deps.sshActive) return [];
-  const mode = scope === 'staged' ? 'staged' : scope === 'head' ? 'head' : 'unstaged';
-  const [statusRes, diffRes] = await Promise.all([
-    tui.client.call<{
-      files?: Array<{ path: string; indexStatus?: string; worktreeStatus?: string; staged?: boolean }>;
-    }>('git.status', { cwd: tui.cwd }).catch(() => null),
-    tui.client.call<{ diff?: string }>('git.diff', { cwd: tui.cwd, mode }).catch(() => null),
+  const cwd = sessionFolder(tui);
+  const [files, own] = await Promise.all([
+    loadChangedFiles((method, params) => tui.client.call(method, params), cwd, scope),
+    scope === 'session' ? filesOfSession(tui, cwd) : undefined,
   ]);
-  const diffText = diffRes?.diff ?? '';
-  // Parse unified diff into per-file sections so hunks, first-hunk patch, and semantic diffs are accurate per file
-  const byPath = new Map<string, {
-    added: number;
-    removed: number;
-    hunks: string[];
-    before: string[];
-    after: string[];
-    oldHeader?: string;
-    newHeader?: string;
-    firstHunkLines: string[];
-    inFirstHunk: boolean;
-    sawFirstHunk: boolean;
-  }>();
-  let curPath: string | null = null;
-  for (const line of diffText.split('\n')) {
-    if (line.startsWith('diff --git ')) {
-      const parsedHdr = parseDiffGitHeader(line);
-      if (!parsedHdr || !parsedHdr.newPath) {
-        // Never allow an unrecognized header to bleed hunks onto the previous file.
-        curPath = null;
-        continue;
-      }
-      curPath = parsedHdr.newPath;
-      if (!byPath.has(curPath)) {
-        byPath.set(curPath, {
-          added: 0,
-          removed: 0,
-          hunks: [],
-          before: [],
-          after: [],
-          firstHunkLines: [],
-          inFirstHunk: false,
-          sawFirstHunk: false,
-        });
-      }
-      continue;
-    }
-    if (!curPath) continue;
-    const entry = byPath.get(curPath)!;
-    if (line.startsWith('--- ')) {
-      if (!entry.oldHeader) entry.oldHeader = line;
-      continue;
-    }
-    if (line.startsWith('+++ ')) {
-      if (!entry.newHeader) entry.newHeader = line;
-      continue;
-    }
-    if (line.startsWith('@@')) {
-      entry.hunks.push(line);
-      if (!entry.sawFirstHunk) {
-        entry.sawFirstHunk = true;
-        entry.inFirstHunk = true;
-        entry.firstHunkLines.push(line);
-      } else {
-        entry.inFirstHunk = false;
-      }
-    } else if (line.startsWith('+') && !line.startsWith('+++')) {
-      entry.added += 1;
-      entry.hunks.push(line);
-      entry.after.push(line.slice(1));
-      if (entry.inFirstHunk) entry.firstHunkLines.push(line);
-    } else if (line.startsWith('-') && !line.startsWith('---')) {
-      entry.removed += 1;
-      entry.hunks.push(line);
-      entry.before.push(line.slice(1));
-      if (entry.inFirstHunk) entry.firstHunkLines.push(line);
-    } else if (line.startsWith(' ')) {
-      entry.before.push(line.slice(1));
-      entry.after.push(line.slice(1));
-      if (entry.inFirstHunk) entry.firstHunkLines.push(line);
-    } else if (line === '\\ No newline at end of file') {
-      if (entry.inFirstHunk) entry.firstHunkLines.push(line);
-    } else if (entry.inFirstHunk) {
-      entry.inFirstHunk = false;
-    }
-  }
+  return own ? files.filter((file) => own.has(file.path) || (file.oldPath !== undefined && own.has(file.oldPath))) : files;
+}
 
-  const stagedByPath = new Map<string, boolean>();
-  for (const f of statusRes?.files ?? []) {
-    const cleanPath = unquoteGitPath(f.path);
-    const isStaged = f.staged ?? (Boolean(f.indexStatus) && f.indexStatus !== ' ' && f.indexStatus !== '?');
-    const hasWorktreeChange = Boolean(f.worktreeStatus) && f.worktreeStatus !== ' ';
-    const isUntracked = f.indexStatus === '?' || f.worktreeStatus === '?';
-    stagedByPath.set(cleanPath, isStaged);
-    const includeForScope =
-      scope === 'staged'
-        ? isStaged
-        : scope === 'head'
-          ? (isStaged || hasWorktreeChange || isUntracked)
-          : (hasWorktreeChange || isUntracked);
-    if (includeForScope && !byPath.has(cleanPath)) {
-      byPath.set(cleanPath, {
-        added: 0,
-        removed: 0,
-        hunks: [],
-        before: [],
-        after: [],
-        firstHunkLines: [],
-        inFirstHunk: false,
-        sawFirstHunk: false,
-      });
-    }
-  }
+const EDIT_TOOLS = new Set(['edit', 'write', 'multi_edit', 'undo_edit']);
 
-  const files: ChangedFileEntry[] = [];
-  for (const [path, info] of byPath.entries()) {
-    // `session` scope restricts to paths modified by tools in the active session
-    if (scope === 'session') {
-      const normalized = path.replace(/^\.\//, '');
-      if (!tui.sessionTouchedPaths.has(normalized) && !tui.sessionTouchedPaths.has(path)) {
-        continue;
+/** The files that the tools of the open session changed, as paths in its folder. */
+async function filesOfSession(tui: TuiSessionState, cwd: string): Promise<Set<string>> {
+  const files = new Set<string>();
+  const add = (path: string): void => { files.add(relative(cwd, resolve(cwd, path))); };
+  const unnamed: Array<{ readonly turnId: string; readonly callIds: string[] }> = [];
+  for (const message of tui.client.getState().messagesBySession[tui.activeSessionId] ?? []) {
+    for (const tool of message.tools ?? []) {
+      if (tool.status === 'error') continue;
+      if (tool.output?.kind === 'diff') {
+        if (tool.output.path) add(tool.output.path);
+        // A change to several files names them in its text.
+        else if (message.turnId) {
+          const last = unnamed.at(-1);
+          // One request takes 64 calls of one turn.
+          if (last?.turnId === message.turnId && last.callIds.length < 64) last.callIds.push(tool.callId);
+          else unnamed.push({ turnId: message.turnId, callIds: [tool.callId] });
+        }
+      } else if (!tool.output && EDIT_TOOLS.has(tool.toolName)) {
+        // From before the outputs of tools were kept.
+        const { arg } = describeTool(tool.toolName, tool.label);
+        if (arg) add(arg);
       }
     }
-    const staged = stagedByPath.get(path) ?? (scope === 'staged');
-    const sem = info.before.length > 0 || info.after.length > 0
-      ? computeSemanticDiff(info.before.join('\n'), info.after.join('\n'))
-      : undefined;
-    const firstHunkPatch = info.oldHeader && info.newHeader && info.firstHunkLines.length >= 2
-      ? `${[info.oldHeader, info.newHeader, ...info.firstHunkLines].join('\n')}\n`
-      : undefined;
-    files.push({
-      path,
-      added: info.added,
-      removed: info.removed,
-      staged,
-      ...(sem && sem.totalChanges > 0 ? { semanticDiff: sem } : {}),
-      ...(info.hunks.length > 0 ? { hunks: info.hunks.slice(0, 30) } : {}),
-      ...(firstHunkPatch ? { firstHunkPatch } : {}),
-    });
   }
+  await Promise.all(unnamed.map(async ({ turnId, callIds }) => {
+    const { outputs = [] } = await tui.client.call<{ outputs?: ReadonlyArray<{ readonly text: string }> }>('session.toolOutputs', { sessionId: tui.activeSessionId, turnId, callIds });
+    for (const { text } of outputs) for (const line of parseDiffLines(text.split('\n'))) if (line.kind === 'file') add(line.text);
+  }));
   return files;
 }
 

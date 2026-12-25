@@ -40,7 +40,7 @@ import {
   type RememberedRule,
   type RuleWarning,
 } from './policy-types.ts';
-import { commandsOf, sameThing, type KeptAnswer } from './kept-answers.ts';
+import { sameThing, type KeptAnswer } from './kept-answers.ts';
 import { hasMalformedRawInputCommands } from './product-reach.ts';
 import { matchRulesFromList, validateAllowPathPrefix, workspaceRootsMatch } from './remembered-rules.ts';
 import { checkNeverRunWithPatterns, evaluatePolicyRequest } from './policy-gate-eval.ts';
@@ -580,29 +580,40 @@ export class PolicyGate {
   }
 
   /**
+   * What the user said about a tool as a whole: `--allowed-tools`, `--disallowed-tools` and rules without a command or
+   * a path. It counts at every level, and for the helpers of the session too.
+   */
+  matchTool(req: PolicyRequest, action: 'allow' | 'deny', scope?: ApprovalScope): RememberedRule | undefined {
+    const tool = req.toolName.trim().toLowerCase();
+    return this.remembered.findLast((rule) => {
+      if (rule.action !== action || rule.matchKey || rule.commandPrefix || rule.pathPrefix) return false;
+      if (scope !== undefined && rule.scope !== scope) return false;
+      const name = rule.toolName.trim().toLowerCase();
+      if (name !== tool && name !== '*') return false;
+      if (rule.scope === 'session' && rule.sessionId !== req.sessionId && rule.sessionId !== req.userSessionId) return false;
+      if (rule.scope === 'workspace' && !workspaceRootsMatch(rule.workspaceRoot, req.workspaceRoot)) return false;
+      if (action === 'deny') return true;
+      // Up to 4.3.0 a lasting yes to reading one key file was saved like this as well, but without `covers`.
+      return (req.riskClass !== 'read' || rule.covers !== undefined) && !hasMalformedRawInputCommands(req.rawInput, req.toolName);
+    });
+  }
+
+  /**
    * The answer the user kept for exactly what this request does. It comes before every rule that would ask, unlike a
-   * rule for the first words of a command or a path. A tool the user allowed by its name alone counts as well.
+   * rule for the first words of a command or a path. A tool the user allowed as a whole counts as well.
    */
   matchKept(req: PolicyRequest, deletes: readonly string[], action: 'allow' | 'deny'): RememberedRule | undefined {
     const tool = req.toolName.trim().toLowerCase();
     let same: KeptAnswer | undefined;
     for (let i = this.remembered.length - 1; i >= 0; i -= 1) {
       const rule = this.remembered[i]!;
-      if (rule.action !== action || rule.toolName.trim().toLowerCase() !== tool) continue;
+      if (!rule.matchKey || rule.action !== action || rule.toolName.trim().toLowerCase() !== tool) continue;
       if (rule.scope === 'session' && rule.sessionId !== req.sessionId) continue;
       if (rule.scope === 'workspace' && !workspaceRootsMatch(rule.workspaceRoot, req.workspaceRoot)) continue;
-      if (rule.matchKey) {
-        same ??= sameThing(req, deletes);
-        if (same.matchKey === rule.matchKey) return rule;
-      } else if (
-        action === 'allow' && !rule.commandPrefix && !rule.pathPrefix
-        && (req.riskClass === 'network' || req.riskClass === 'admin')
-        && commandsOf(req).length === 0 && !hasMalformedRawInputCommands(req.rawInput, req.toolName)
-      ) {
-        return rule;
-      }
+      same ??= sameThing(req, deletes);
+      if (same.matchKey === rule.matchKey) return rule;
     }
-    return undefined;
+    return action === 'allow' ? this.matchTool(req, 'allow') : undefined;
   }
 
   /** The rules of all packs with this action. A path in one that doesn't allow counts from every folder of the session. */
@@ -664,6 +675,7 @@ export class PolicyGate {
         setModelFailing: (failing) => { this.modelFailing = failing; },
         semanticAllowCache: this.semanticAllowCache,
         matchMemory: (req, filterAction, precomputed) => this.matchMemory(req, filterAction, precomputed),
+        matchTool: (req, action, scope) => this.matchTool(req, action, scope),
         matchKept: (req, deletes, action) => this.matchKept(req, deletes, action),
         matchPolicyPackRules: (req, action, precomputed) => this.matchPolicyPackRules(req, action, precomputed),
       },

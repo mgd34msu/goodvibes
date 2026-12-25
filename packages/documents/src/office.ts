@@ -55,10 +55,13 @@ export interface OfficeLimits {
   readonly maxColumns?: number | undefined;
   /** Over all sheets. */
   readonly maxCells?: number | undefined;
+  /** Rows of a sheet that hold nothing stay in their places between the others. */
+  readonly keepsEmptyRows?: boolean | undefined;
 }
 
-const MAX_TABLE_ROWS = 500;
-const MAX_TABLE_COLS = 64;
+/** What Excel itself allows. Over all sheets, empty rows are kept up to this number. */
+const MAX_SHEET_ROWS = 1_048_576;
+const EMPTY_ROW: readonly string[] = [];
 
 type Files = ReadonlyMap<string, Uint8Array>;
 
@@ -171,7 +174,7 @@ function docxNotes(files: Files, main: string): readonly DocxNote[] {
 }
 
 export async function parseDocxDocument(bytes: Uint8Array, limits: OfficeLimits = {}): Promise<ParsedDocxDocument> {
-  const { maxBlocks = Infinity, maxRows = MAX_TABLE_ROWS, maxColumns = MAX_TABLE_COLS } = limits;
+  const { maxBlocks = Infinity, maxRows = Infinity, maxColumns = Infinity } = limits;
   const files = await parseSafeZipArchive(bytes, limits.archive);
   const main = mainPart(files, 'word/document.xml');
   const docXml = readZipText(files, main);
@@ -240,11 +243,16 @@ function columnLettersToIndex(letters: string): number {
   return Math.max(0, idx - 1);
 }
 
+/** Some programs write a prefix before each tag. */
+function sheetXml(files: Files, path: string): string {
+  return (readZipText(files, path) ?? '').replace(/<(\/?)x:/g, '<$1');
+}
+
 type DateStyle = 'date' | 'time' | 'both';
 
 /** How each cell style shows a number, if it shows it as a date. */
 function dateStyles(files: Files): readonly (DateStyle | undefined)[] {
-  const xml = readZipText(files, 'xl/styles.xml') ?? '';
+  const xml = sheetXml(files, 'xl/styles.xml');
   const formats = new Map<number, string>();
   for (const [tag] of xml.matchAll(/<numFmt\s[^>]*>/gi)) {
     formats.set(Number(attribute(tag, 'numFmtId')), attribute(tag, 'formatCode') ?? '');
@@ -277,16 +285,15 @@ function shownDate(serial: number, style: DateStyle, startsIn1904: boolean): str
 }
 
 export async function parseXlsxDocument(bytes: Uint8Array, limits: OfficeLimits = {}): Promise<ParsedXlsxDocument> {
-  const { maxRows = MAX_TABLE_ROWS, maxColumns = MAX_TABLE_COLS, maxCells = Infinity } = limits;
+  const { maxRows = Infinity, maxColumns = Infinity, maxCells = Infinity, keepsEmptyRows = false } = limits;
   const files = await parseSafeZipArchive(bytes, limits.archive);
-  const sharedStringsXml = readZipText(files, 'xl/sharedStrings.xml') ?? '';
   const sharedStrings: string[] = [];
-  for (const siMatch of sharedStringsXml.matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/gi)) {
+  for (const siMatch of sheetXml(files, 'xl/sharedStrings.xml').matchAll(/<si\b[^>]*?(?:\/>|>([\s\S]*?)<\/si>)/gi)) {
     sharedStrings.push(extractXmlTagTexts(siMatch[1] ?? '', 't'));
   }
 
   const main = mainPart(files, 'xl/workbook.xml');
-  const workbookXml = readZipText(files, main) ?? '';
+  const workbookXml = sheetXml(files, main);
   const relations = relationsOf(files, main);
   const startsIn1904 = /<workbookPr\b[^>]*\sdate1904="(?:1|true)"/i.test(workbookXml);
   const styles = dateStyles(files);
@@ -303,17 +310,17 @@ export async function parseXlsxDocument(bytes: Uint8Array, limits: OfficeLimits 
   const sheets: ParsedXlsxSheet[] = [];
   let cellCount = 0;
   let hasMissingResults = false;
+  let emptyRowCount = 0;
   for (const [sIdx, sheetPath] of sheetPaths.entries()) {
-    const xml = readZipText(files, sheetPath) ?? '';
-    const rows: string[][] = [];
+    const rows: (readonly string[])[] = [];
     let isCut = false;
-    for (const rowMatch of xml.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/gi)) {
+    for (const rowMatch of sheetXml(files, sheetPath).matchAll(/<row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/row>)/gi)) {
       if (rows.length >= maxRows || cellCount >= maxCells) {
         isCut = true;
         break;
       }
       const rowCells: string[] = [];
-      for (const cellMatch of (rowMatch[1] ?? '').matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/gi)) {
+      for (const cellMatch of (rowMatch[2] ?? '').matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/gi)) {
         const attrs = cellMatch[1] ?? '';
         const inner = cellMatch[2] ?? '';
         const refMatch = /\br="([A-Z]+)\d+"/i.exec(attrs);
@@ -343,9 +350,13 @@ export async function parseXlsxDocument(bytes: Uint8Array, limits: OfficeLimits 
         rowCells[column] = value;
         cellCount += 1;
       }
-      if (rowCells.some((c) => c.length > 0)) {
-        rows.push(rowCells);
+      if (!rowCells.some((c) => c.length > 0)) continue;
+      const number = Number(/\br="(\d+)"/i.exec(rowMatch[1] ?? '')?.[1] ?? 0);
+      while (keepsEmptyRows && rows.length < number - 1 && emptyRowCount < MAX_SHEET_ROWS) {
+        rows.push(EMPTY_ROW);
+        emptyRowCount += 1;
       }
+      rows.push(rowCells);
     }
     const name = listed.find((sheet) => sheet.path === sheetPath)?.name ?? listed[sIdx]?.name;
     sheets.push({ name: name ?? `Sheet ${sIdx + 1}`, rows, ...(isCut ? { isCut } : {}) });

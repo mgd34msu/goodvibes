@@ -1096,6 +1096,55 @@ const DIFF_ARGS = [
 ] as const;
 const DIFF_MODE_ARGS = { head: ['HEAD'], unstaged: [], staged: ['--cached'] } as const;
 
+export interface GitChanges {
+  readonly diff: string;
+  /** Every changed file with its number of lines, when `diff` was too long and ends somewhere in between. */
+  readonly counts?: ReadonlyArray<{ readonly path: string; readonly added: number; readonly removed: number }>;
+}
+
+/** The changes in `cwd` as `getGitDiff` gives them, and also the contents of new files that Git was not told of. */
+export async function getGitChanges(
+  cwd: string,
+  mode: 'head' | 'unstaged' | 'staged',
+  filePath?: string,
+  containment?: VcsContainmentOptions,
+): Promise<GitChanges> {
+  const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
+  const c = pickContainment(containment);
+  const where = ['--', filePath ? assertSafeGitPathspec(resolve(safeCwd), filePath, 'filePath', true) : '.'];
+  const isFirst = mode === 'head' && !(await git(safeCwd, ['rev-parse', '--verify', '-q', 'HEAD'], c)).ok;
+  const against = isFirst ? [(await git(safeCwd, ['hash-object', '-t', 'tree', '/dev/null'], c)).stdout.trim()] : DIFF_MODE_ARGS[mode];
+  const tmpDir = await createTempCheckpointIndexDir(safeCwd, c);
+  try {
+    const index = join(tmpDir, 'index');
+    let opts: GitExecOptions = c;
+    if (mode !== 'staged') {
+      const listed = await git(safeCwd, ['--literal-pathspecs', 'ls-files', '--others', '--exclude-standard', '-z', ...where], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES });
+      // A folder with a repository of its own ends with a slash. A name that is not UTF-8 is damaged by now.
+      const names = listed.stdout.split('\0').filter((name) => name && !name.endsWith('/') && !name.includes('\ufffd'));
+      if (names.length > 0) {
+        opts = { ...c, env: { GIT_INDEX_FILE: index }, extraRwBinds: [tmpDir] };
+        const { gitDir } = discoverRepoLayout(safeCwd);
+        if (gitDir && existsSync(join(gitDir, 'index'))) copyFileSync(join(gitDir, 'index'), index);
+        const list = join(tmpDir, 'new-files');
+        writeFileSync(list, names.join('\0'));
+        await git(safeCwd, ['--literal-pathspecs', 'add', '--intent-to-add', '--ignore-errors', `--pathspec-from-file=${list}`, '--pathspec-file-nul'], opts);
+      }
+    }
+    const res = await git(safeCwd, [...DIFF_ARGS, ...against, ...where], { ...opts, maxOutputBytes: DIFF_MAX_OUTPUT_BYTES });
+    if (!res.truncated) {
+      if (!res.ok) throw new Error(`git diff failed (exit ${res.exitCode}): ${res.stderr.trim() || res.stdout.trim()}`);
+      return { diff: res.stdout };
+    }
+    const counted = await git(safeCwd, [...DIFF_ARGS, '--numstat', '-z', ...against, ...where], { ...opts, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES });
+    const counts = new Map<string, { add: number; del: number }>();
+    parseNumstatZ(counted.stdout, counts);
+    return { diff: res.stdout, counts: [...counts].map(([path, { add, del }]) => ({ path, added: add, removed: del })) };
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 /** The changes in `cwd` while there is no commit yet to compare with: every file is new, also one that Git was not told of. */
 async function diffBeforeFirstCommit(cwd: string, pathArgs: readonly string[], c: VcsContainmentOptions): ReturnType<typeof git> {
   const nothing = await git(cwd, ['hash-object', '-t', 'tree', '/dev/null'], c);
@@ -2886,14 +2935,18 @@ export function createVcsGitModule(options?: {
           mode: z.enum(['head', 'unstaged', 'staged']).optional(),
           baseRef: z.string().min(1).optional(),
           targetRef: z.string().min(1).optional(),
+          /** Also the contents of new files that Git was not told of, and the number of lines of every file when the text is cut. */
+          newFiles: z.boolean().optional(),
         }),
-        handler: async (input) => ({
-          diff: await getGitDiff(input.cwd, input.filePath, input.mode, {
-            ...containment,
-            baseRef: input.baseRef,
-            targetRef: input.targetRef,
-          }),
-        }),
+        handler: async (input) => (input.newFiles && !input.baseRef && !input.targetRef
+          ? getGitChanges(input.cwd, input.mode ?? 'head', input.filePath, containment)
+          : {
+              diff: await getGitDiff(input.cwd, input.filePath, input.mode, {
+                ...containment,
+                baseRef: input.baseRef,
+                targetRef: input.targetRef,
+              }),
+            }),
       });
       ctx.registerRpc({
         method: 'git.worktree.list',

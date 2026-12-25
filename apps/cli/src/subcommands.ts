@@ -71,17 +71,19 @@ function escapeXml(value: string): string {
     .replace(/'/g, '&apos;');
 }
 
-function escapeSystemdExecArg(value: string): string {
+function escapeSystemdValue(value: string): string {
   if (/[\x00-\x1f\x7f]/.test(value)) {
-    throw new Error('Service binary path contains invalid control characters');
+    throw new Error('A path in the service file contains invalid control characters');
   }
   const escaped = value
     .replace(/\\/g, '\\\\')
     .replace(/"/g, '\\"')
-    .replace(/%/g, '%%')
-    .replace(/\$/g, () => '$$');
+    .replace(/%/g, '%%');
   return /[\s'"]/.test(value) ? `"${escaped}"` : escaped;
 }
+
+/** Only in a command does `$` stand for a variable. */
+const escapeSystemdExecArg = (value: string): string => escapeSystemdValue(value).replace(/\$/g, () => '$$');
 
 function isDedicatedDaemonBinary(binPath: string): boolean {
   const base = basename(binPath).toLowerCase();
@@ -119,8 +121,11 @@ export function resolvePreferredServiceBinary(opts?: {
   return goodvibesBin ?? daemonBin ?? null;
 }
 
-/** Generate a user-level systemd unit or macOS launchd plist for the GoodVibes daemon. */
-export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'goodvibes'): string {
+/**
+ * Generate a user-level systemd unit or macOS launchd plist for the GoodVibes daemon. `home` is the folder it keeps
+ * its data in, when that is not the usual one: a service does not see what is set in the user's shell.
+ */
+export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'goodvibes', home?: string): string {
   if (/[\x00-\x1f\x7f]/.test(binPath) || !binPath.trim()) {
     throw new Error('Invalid service binary path');
   }
@@ -143,6 +148,7 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
       '  <dict>',
       '    <key>GOODVIBES_SUPERVISED</key>',
       '    <string>1</string>',
+      ...(home ? ['    <key>GOODVIBES_HOME</key>', `    <string>${escapeXml(home)}</string>`] : []),
       '  </dict>',
       '  <key>RunAtLoad</key><true/>',
       '  <key>KeepAlive</key><true/>',
@@ -162,6 +168,7 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
     '[Service]',
     'Type=simple',
     'Environment=GOODVIBES_SUPERVISED=1',
+    ...(home ? [`Environment=${escapeSystemdValue(`GOODVIBES_HOME=${home}`)}`] : []),
     `ExecStart=${execStart}`,
     'Restart=on-failure',
     'RestartSec=3',
@@ -222,6 +229,7 @@ export async function readHiddenSecretFromTty(
   keyName: string,
   out: (s: string) => void,
   stdinStream?: NodeJS.ReadableStream,
+  signal?: AbortSignal,
 ): Promise<string | null> {
   const inputStream = (stdinStream ?? process.stdin) as NodeJS.ReadableStream & {
     isTTY?: boolean;
@@ -241,6 +249,7 @@ export async function readHiddenSecretFromTty(
         inputStream.off('end', onTerminate);
         inputStream.off('close', onTerminate);
         inputStream.off('error', onTerminate);
+        signal?.removeEventListener('abort', onTerminate);
         try { inputStream.setRawMode?.(false); } catch { /* ignore */ }
         try { inputStream.pause?.(); } catch { /* ignore */ }
         out('\n');
@@ -273,6 +282,7 @@ export async function readHiddenSecretFromTty(
       inputStream.once('end', onTerminate);
       inputStream.once('close', onTerminate);
       inputStream.once('error', onTerminate);
+      signal?.addEventListener('abort', onTerminate, { once: true });
     });
   }
   return new Promise<string | null>((resolveSecret) => {
@@ -317,9 +327,11 @@ export async function handleServiceSubcommand(
   const runContainedFn = opts?.runContainedImpl ?? runContained;
   const resolveBinaryFn = opts?.resolveBinaryImpl ?? (() => resolvePreferredServiceBinary({ which: whichFn }));
   const binPath = resolveBinaryFn() ?? 'goodvibes';
+  const ownHome = process.env['GOODVIBES_HOME']?.trim();
+  const home = ownHome ? resolve(cwd, ownHome) : undefined;
 
   if (action === 'print' || action === 'systemd' || action === 'launchd') {
-    out(generateServiceConfig(kind, binPath));
+    out(generateServiceConfig(kind, binPath, home));
     return 0;
   }
   if (action === 'check') {
@@ -345,7 +357,7 @@ export async function handleServiceSubcommand(
     }
     const tmpPath = `${unitPath}.tmp.${process.pid}.${randomUUID()}`;
     try {
-      writeFileSync(tmpPath, generateServiceConfig(kind, resolvedBin), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      writeFileSync(tmpPath, generateServiceConfig(kind, resolvedBin, home), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
       chmodSync(tmpPath, 0o600);
       renameSync(tmpPath, unitPath);
     } catch (err) {
@@ -767,19 +779,19 @@ export async function handleExtendedSubcommand(input: {
     const [secs, provs, drvs] = await Promise.all([
       client.call<{ secrets: Array<{ key: string; scope: string }> }>('secrets.list', {}),
       client.call<{ providers: Array<{ id: string; configured: boolean; apiKeyEnv?: string }> }>('providers.list', {}),
-      client.call<{ drivers: Array<{ id: string; installed: boolean; authenticated: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {}),
+      client.call<{ drivers: Array<{ id: string; installed: boolean; authenticated: boolean; signInUnknown?: boolean }> }>('drivers.status', {}),
     ]);
     const report = {
       storedSecrets: secs.secrets,
       configuredProviders: provs.providers.filter((p) => p.configured).map((p) => p.id),
-      drivers: drvs.drivers.map((d) => ({ id: d.id, installed: d.installed, authenticated: d.authenticated })),
+      drivers: drvs.drivers.map(({ id, installed, authenticated, signInUnknown }) => ({ id, installed, authenticated, ...(signInUnknown ? { signInUnknown } : {}) })),
     };
     if (output === 'json') printVal(report);
     else {
       out(`Stored Secrets (${secs.secrets.length}): ${secs.secrets.map((s) => sanitizeDisplayText(s.key)).join(', ') || '(none)'}\n`);
       out(`Configured Providers (${report.configuredProviders.length}): ${report.configuredProviders.map(sanitizeDisplayText).join(', ') || '(none)'}\n`);
       for (const d of report.drivers) {
-        out(`  driver ${sanitizeDisplayText(d.id).padEnd(13)} installed=${d.installed} authenticated=${d.authenticated}\n`);
+        out(`  driver ${sanitizeDisplayText(d.id).padEnd(13)} installed=${d.installed} authenticated=${d.signInUnknown ? 'unknown' : d.authenticated}\n`);
       }
     }
     return 0;
@@ -1349,8 +1361,9 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1] || subArgs.length < 3) {
         return emitUsageError('Usage: goodvibes ssh exec <hostId> <command>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-ssh', 'ssh.exec', { hostId: subArgs[1], command: subArgs.slice(2).join(' ') }));
-      return 0;
+      const ran = await ensureModuleRpc<{ exitCode?: number }>(client, 'mod-ssh', 'ssh.exec', { hostId: subArgs[1], command: subArgs.slice(2).join(' ') });
+      printVal(ran);
+      return ran.exitCode === 0 ? 0 : 1;
     }
     if (act !== undefined && act !== 'list' && act !== 'hosts') {
       return emitUsageError(`Unknown ssh subcommand "${act}". Usage: goodvibes ssh [list|exec <hostId> <command>]`, output, out, errOut);

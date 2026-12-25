@@ -19,9 +19,11 @@ import {
 } from 'lucide-react';
 import type { ClientRuntimeState, EnvironmentPoolRecord } from '@goodvibes/client-runtime';
 import type { SessionRecord } from '@goodvibes/contracts';
+import { ImportButton } from '../components/ImportButton.tsx';
 import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
 import { Spark } from '../components/Spark.tsx';
 import type { PluginWidgetEntry } from '../lib/plugin-ui-state.ts';
+import { isInputMethodKey } from '../lib/safe-browser.ts';
 import type { Destination } from './routes-and-cluster.ts';
 
 const AppAccountMenu = lazy(() =>
@@ -130,6 +132,7 @@ export const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarS
           value={renameText}
           onChange={(e) => onChangeRenameText(e.target.value)}
           onKeyDown={async (e) => {
+            if (isInputMethodKey(e)) return;
             if (e.key === 'Enter' && renameText.trim()) {
               e.stopPropagation();
               await onCommitRename(s.id);
@@ -358,6 +361,7 @@ export function AppSidebar(props: AppSidebarProps) {
                 Add
               </button>
             </div>
+            <ImportButton className="gv-nav-item" iconSize={15} />
           </div>
 
           <div className="gv-recent-header">

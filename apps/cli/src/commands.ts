@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient, type ProgramAccountRef } from '@goodvibes/client-runtime';
 import {
   type ApprovalRecord,
   type ApprovalScope,
@@ -14,10 +14,13 @@ import {
   type CheckpointRecord,
   type DriverId,
   type FleetNodeRecord,
+  type MessageRecord,
   type PermissionMode,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { USAGE_PERIODS } from '@goodvibes/contracts/usage';
 import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
+import { CLI_VERSION } from './cli/version.ts';
 import { isDisallowedSshDriverSetting } from './cli-daemon-bootstrap.ts';
 import {
   CliMultiHostController,
@@ -30,10 +33,21 @@ import {
   summarizePluginsReloadResponse,
 } from './plugin-command.ts';
 import { runPanelsSlashCommand } from './plugin-ui-events.ts';
+import {
+  namedProgram,
+  programLoginName,
+  signInToProgramInLines,
+  signInToSubscriptionInLines,
+  SUBSCRIPTION_LOGINS,
+  type LineTerminal,
+} from './program-login.ts';
 import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
+import { isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
+import { listChangedFiles } from './tui/git-changes.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
+import { readSignInProvider } from './tui/setting-switches.ts';
 import { getAllTuiThemes, TUI_THEME_IDS, type TuiThemePalette } from './tui/themes.ts';
 import { copyToClipboard } from './tui-helpers.ts';
 import {
@@ -44,6 +58,7 @@ import {
   runTreeSlashCommand,
   type RollbackAnswer,
 } from './tree-and-checkpoints.ts';
+import { usageAsText, usagePeriodOf } from './usage-text.ts';
 
 export type SlashCommandCategory = 'session' | 'model' | 'permissions' | 'fleet' | 'workspace' | 'modules' | 'system';
 
@@ -117,10 +132,12 @@ export type WorkspaceModalKind =
   | 'autonomy'
   | 'theme'
   | 'sessions'
+  | 'import'
   | 'modules'
   | 'plugins'
   | 'panels'
   | 'hosts'
+  | 'usage'
   | 'help'
   | ResourceInspectorModalKind;
 
@@ -128,11 +145,14 @@ export interface WorkspaceModalOptions {
   readonly initialQuery?: string | undefined;
   readonly initialTab?: string | undefined;
   readonly autoConfigure?: boolean | undefined;
+  /** A program whose sign-in starts with the screen. */
+  readonly signInTo?: ProgramAccountRef | undefined;
 }
 
 export interface SlashCommandContext {
   readonly client: GoodVibesClient;
   readonly sessionId: string;
+  /** The project and the folder of the session, which can be others than those the window was started in. */
   readonly projectId: string;
   readonly cwd: string;
   readonly dataDir?: string | undefined;
@@ -147,6 +167,8 @@ export interface SlashCommandContext {
   readonly onAutonomyChanged?: ((level: AutonomyLevel, mode: PermissionMode) => Promise<void> | void) | undefined;
   readonly openPalette?: (() => Promise<void>) | undefined;
   readonly openWorkspaceModal?: ((kind: WorkspaceModalKind, opts?: WorkspaceModalOptions) => Promise<void> | void) | undefined;
+  /** Where the terminal has no screens. */
+  readonly lines?: LineTerminal | undefined;
   readonly clearScreen?: (() => void) | undefined;
   readonly pushUndoPrompt?: (prompt: string) => void;
   readonly popUndoPrompt?: () => string | undefined;
@@ -169,9 +191,35 @@ export interface SlashCommandDef {
   readonly run: (args: string[], ctx: SlashCommandContext) => Promise<void> | void;
 }
 
+/** The folder of the project, also while the session works in a worktree of it. */
+function projectFolder(ctx: SlashCommandContext): string {
+  return ctx.client.getState().projects?.find((project) => project.id === ctx.projectId)?.path ?? ctx.cwd;
+}
+
 /** The session a command works on, with the program that answers it. */
 function answeredSession(ctx: SlashCommandContext): Pick<SessionRecord, 'id' | 'driverId' | 'model' | 'options'> {
   return ctx.client.getState().sessions.find((session) => session.id === ctx.sessionId) ?? { id: ctx.sessionId, driverId: 'native' };
+}
+
+/** What `session.rewind` keeps when the message at `index` goes: everything before it, and nothing before the first one. */
+function backToBefore(messages: readonly { readonly id: string }[], index: number): { upToMessageId: string } | { clearAll: true } {
+  const before = messages[index - 1];
+  return before ? { upToMessageId: before.id } : { clearAll: true };
+}
+
+/**
+ * The last turn: where it begins, and what the user said in it, with what was sent into it while it ran.
+ * An instruction a reply was stopped for (`withSteered`) belongs to the turn of that reply, though it is answered in one of its own.
+ */
+function lastTurn(messages: readonly MessageRecord[], options: { readonly withSteered: boolean }): { readonly start: number; readonly prompt: string } | undefined {
+  let start = messages.findLastIndex((m) => m.role === 'user');
+  if (start < 0) return undefined;
+  for (; start > 0; start -= 1) {
+    const before = messages[start - 1]!;
+    const isSameTurn = before.turnId !== undefined && before.turnId === messages[start]!.turnId;
+    if (!isSameTurn && !(options.withSteered && before.isSteered)) break;
+  }
+  return { start, prompt: messages.slice(start).filter((m) => m.role === 'user').map((m) => m.content).join('\n\n') };
 }
 
 export function defineCommand(cmd: SlashCommandDef): SlashCommandDef {
@@ -210,13 +258,6 @@ export function redactCommandLineForHistory(line: string, registry: ReadonlyMap<
 function inProject(ctx: SlashCommandContext, projectId: string | undefined): string {
   const project = ctx.client.getState().projects.find((p) => p.id === projectId);
   return project ? `  in ${sanitizeDisplayText(project.name)}` : '';
-}
-
-/** The folder of the project the open session belongs to. */
-function projectFolder(ctx: SlashCommandContext): string {
-  const { projects, sessions } = ctx.client.getState();
-  const projectId = sessions.find((session) => session.id === ctx.sessionId)?.projectId;
-  return projects.find((project) => project.id === projectId)?.path ?? ctx.cwd;
 }
 
 async function callWithAutoEnable<T>(
@@ -480,16 +521,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(_args, ctx) {
         await ctx.client.loadSessionDetail(ctx.sessionId);
         const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
-        let lastUserIdx = -1;
-        for (let i = msgs.length - 1; i >= 0; i -= 1) {
-          if (msgs[i]?.role === 'user') { lastUserIdx = i; break; }
-        }
-        if (lastUserIdx <= 0) {
-          ctx.write('Nothing earlier to rewind to (use /clear or /new to start fresh).\n');
+        const turn = lastTurn(msgs, { withSteered: true });
+        if (!turn) {
+          ctx.write('Nothing to undo.\n');
           return;
         }
-        const undonePrompt = msgs[lastUserIdx]!.content;
-        const anchor = msgs[lastUserIdx - 1]!;
+        const undonePrompt = turn.prompt;
         const res = await ctx.client.call<{
           removedMessages: number;
           workspaceRestored?: boolean;
@@ -498,7 +535,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           leftAlone?: readonly string[];
         }>('session.rewind', {
           sessionId: ctx.sessionId,
-          upToMessageId: anchor.id,
+          ...backToBefore(msgs, turn.start),
           restoreWorkspace: !ctx.sshActive,
         });
         ctx.pushUndoPrompt?.(undonePrompt);
@@ -530,22 +567,16 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         await ctx.client.loadSessionDetail(ctx.sessionId);
         const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
-        let lastUserIdx = -1;
-        for (let i = msgs.length - 1; i >= 0; i -= 1) {
-          if (msgs[i]?.role === 'user') { lastUserIdx = i; break; }
-        }
-        if (lastUserIdx < 0) { ctx.write('No prior user prompt to retry.\n'); return; }
+        const turn = lastTurn(msgs, { withSteered: false });
+        if (!turn) { ctx.write('No prior user prompt to retry.\n'); return; }
         const replacement = args.join(' ').trim();
-        const prompt = replacement || msgs[lastUserIdx]!.content;
-        let rewound: RollbackAnswer | undefined;
-        if (lastUserIdx > 0) {
-          rewound = await ctx.client.call<RollbackAnswer>('session.rewind', {
-            sessionId: ctx.sessionId,
-            upToMessageId: msgs[lastUserIdx - 1]!.id,
-            restoreWorkspace: !ctx.sshActive,
-          });
-          await ctx.client.loadSessionDetail(ctx.sessionId);
-        }
+        const prompt = replacement || turn.prompt;
+        const rewound = await ctx.client.call<RollbackAnswer>('session.rewind', {
+          sessionId: ctx.sessionId,
+          ...backToBefore(msgs, turn.start),
+          restoreWorkspace: !ctx.sshActive,
+        });
+        await ctx.client.loadSessionDetail(ctx.sessionId);
         await ctx.client.call('turn.send', { sessionId: ctx.sessionId, content: prompt });
         ctx.write(`${replacement ? 'Retrying with modified prompt...\n' : 'Retrying last prompt...\n'}${formatLeftAlone(rewound)}`);
       },
@@ -606,27 +637,21 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       },
     }),
     defineCommand({
-      name: 'cost',
-      aliases: ['usage'],
+      name: 'usage',
+      aliases: ['cost'],
       category: 'session',
-      summary: 'Show session and 7-day token/cost usage summary',
-      usage: '/cost [windowHours]',
+      summary: 'Tokens and cost over time, by program, model, project and conversation',
+      usage: `/usage [${USAGE_PERIODS.join('|')}]`,
+      complete: (a) => (a.length <= 1 ? USAGE_PERIODS : []),
       async run(args, ctx) {
-        const last = ctx.client.getState().lastUsageBySession[ctx.sessionId];
-        if (last) {
-          ctx.write(`Last turn: ${last.inputTokens} in / ${last.outputTokens} out${last.costUsd !== undefined ? ` ($${last.costUsd.toFixed(4)})` : ''}\n`);
+        const words = args.join(' ');
+        const period = usagePeriodOf(words);
+        if (words && !period) {
+          ctx.write(`Usage: /usage [${USAGE_PERIODS.join('|')}]\n`);
+          return;
         }
-        const windowHours = args[0] ? Math.max(1, Number.parseInt(args[0], 10) || 168) : 168;
-        const summary = await callWithAutoEnable<{
-          totalInputTokens: number;
-          totalOutputTokens: number;
-          totalCostUsd: number;
-          byModel: Array<{ model: string; turns: number; costUsd: number }>;
-        }>(ctx, 'mod-observe', 'observe.summary', { windowHours });
-        ctx.write(`Window (${windowHours}h): ${summary.totalInputTokens.toLocaleString()} in / ${summary.totalOutputTokens.toLocaleString()} out · $${summary.totalCostUsd.toFixed(4)}\n`);
-        for (const m of summary.byModel.slice(0, 10)) {
-          ctx.write(`  ${sanitizeDisplayText(m.model)}: ${m.turns} turns ($${m.costUsd.toFixed(4)})\n`);
-        }
+        if (ctx.openWorkspaceModal) await ctx.openWorkspaceModal('usage', { initialQuery: period });
+        else ctx.write(await usageAsText(ctx.client, period ?? '30d'));
       },
     }),
     defineCommand({
@@ -1224,9 +1249,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('changes');
           return;
         }
-        const st = await ctx.client.call<{ branch: string; totalAdditions: number; totalDeletions: number; files: Array<{ path: string; additions: number; deletions: number }> }>('git.status', { cwd: ctx.cwd });
-        ctx.write(`Branch: ${sanitizeDisplayText(st.branch)} (+${st.totalAdditions} / -${st.totalDeletions})\n`);
-        for (const f of st.files) ctx.write(`  ${sanitizeDisplayText(f.path)} (+${f.additions}/-${f.deletions})\n`);
+        ctx.write(await listChangedFiles((method, params) => ctx.client.call(method, params), ctx.cwd));
       },
     }),
     defineCommand({
@@ -1243,7 +1266,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('changes');
           return;
         }
-        const res = await ctx.client.call<{ diff: string }>('git.diff', { cwd: ctx.cwd });
+        const res = await ctx.client.call<{ diff: string }>('git.diff', { cwd: ctx.cwd, newFiles: true });
         const safeDiff = stripAllAnsi(res.diff);
         ctx.write(safeDiff.trim() ? `${safeDiff}\n` : 'Working tree clean.\n');
       },
@@ -1268,24 +1291,16 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(formatMultiRepoCheckpointList(cps));
           return;
         }
-        const resolveSessionCwd = (): string => {
-          const st = ctx.client.getState();
-          const activeSess = st.sessions.find((s) => s.id === ctx.sessionId);
-          const activeProj = activeSess?.projectId
-            ? st.projects.find((p) => p.id === activeSess.projectId)
-            : undefined;
-          return activeSess?.worktreePath ?? activeProj?.path ?? ctx.cwd;
-        };
         if (args[0] === 'restore' && args[1]) {
           const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
           const target = cps.find((c) => c.id === args[1] || c.commitSha.startsWith(args[1]!));
           if (!target) { ctx.write(`Checkpoint not found: ${sanitizeDisplayText(args[1])}\n`); return; }
-          const res = await ctx.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? resolveSessionCwd(), checkpoint: target });
+          const res = await ctx.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
           ctx.write(`Restored checkpoint:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
           return;
         }
         const cp = await ctx.client.call<CheckpointRecord>('git.checkpoint.create', {
-          cwd: resolveSessionCwd(),
+          cwd: ctx.cwd,
           sessionId: ctx.sessionId,
           turnNumber: ctx.nextCheckpointNum(),
         });
@@ -1310,13 +1325,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
         const target = cps.find((c) => c.id === id || c.commitSha.startsWith(id));
         if (!target) { ctx.write(`No matching checkpoint to roll back to: ${sanitizeDisplayText(id)}\n`); return; }
-        const st = ctx.client.getState();
-        const activeSess = st.sessions.find((s) => s.id === ctx.sessionId);
-        const activeProj = activeSess?.projectId
-          ? st.projects.find((p) => p.id === activeSess.projectId)
-          : undefined;
-        const restoreCwd = target.repoPath ?? activeSess?.worktreePath ?? activeProj?.path ?? ctx.cwd;
-        const res = await ctx.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target });
+        const res = await ctx.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
         ctx.write(`Restored workspace to checkpoint:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
       },
     }),
@@ -1333,12 +1342,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         if (args[0] === 'create' && args[1]) {
           const safe = args[1].replace(/[^a-zA-Z0-9._/-]/g, '-');
-          await ctx.client.call('git.worktree.create', { repoRoot: ctx.cwd, branchName: safe });
+          await ctx.client.call('git.worktree.create', { repoRoot: projectFolder(ctx), branchName: safe });
           ctx.write(`Created worktree for branch "${safe}".\n`);
           return;
         }
         if (args[0] === 'remove' && args[1]) {
-          await ctx.client.call('git.worktree.remove', { repoRoot: ctx.cwd, worktreePath: args[1] });
+          await ctx.client.call('git.worktree.remove', { repoRoot: projectFolder(ctx), worktreePath: args[1] });
           ctx.write(`Removed worktree ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
@@ -1984,78 +1993,37 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'login',
       category: 'model',
-      summary: 'Sign in to a subscription (OpenAI Codex, GitHub Copilot, Claude, Antigravity) or store an API key',
-      usage: '/login [openai-codex|github-copilot|claude-code|antigravity|<provider>|<ENV_KEY> <value>]',
+      summary: 'Sign in to a subscription or a program (ChatGPT, GitHub Copilot, Claude Code, Codex, Antigravity, ACP agents) or store an API key',
+      usage: '/login [openai-codex|github-copilot|claude-code|codex|antigravity|<ACP agent>|<provider>|<ENV_KEY> <value>]',
       secretArgIndices: [1],
-      complete: (a) => (a.length <= 1 ? ['openai-codex', 'github-copilot', 'claude-code', 'antigravity', 'openai', 'anthropic', 'google', 'openrouter'] : []),
+      complete: (a) => (a.length <= 1 ? ['openai-codex', 'github-copilot', 'claude-code', 'codex', 'antigravity', 'openai', 'anthropic', 'google', 'openrouter'] : []),
       async run(args, ctx) {
-        const rawTarget = args[0]?.trim();
-        if (!rawTarget && ctx.openWorkspaceModal) {
-          await ctx.openWorkspaceModal('providers', { initialTab: 'subscriptions' });
+        const target = args[0]?.trim() || await readSignInProvider(ctx.client);
+        if (!target) {
+          await ctx.openWorkspaceModal?.('providers', { initialTab: 'subscriptions' });
           return;
         }
-        const target = rawTarget || 'github-copilot';
         const lower = target.toLowerCase();
         if (args[1]) {
           await ctx.client.call('secrets.set', { key: target, value: args.slice(1).join(' ') });
           ctx.write(`Stored encrypted credential "${sanitizeDisplayText(target)}".\n`);
           return;
         }
-        if (ctx.openWorkspaceModal) {
-          const aliasMap: Readonly<Record<string, string>> = {
-            codex: 'openai-codex',
-            chatgpt: 'openai-codex',
-            'openai-codex': 'openai-codex',
-            copilot: 'github-copilot',
-            'github-copilot': 'github-copilot',
-            claude: 'claude-code',
-            'claude-code': 'claude-code',
-            antigravity: 'antigravity',
-            agy: 'antigravity',
-          };
-          const resolved = aliasMap[lower] ?? target;
-          const isSub = resolved === 'openai-codex' || resolved === 'github-copilot' || resolved === 'claude-code' || resolved === 'antigravity';
-          await ctx.openWorkspaceModal('providers', {
-            initialQuery: resolved,
-            ...(isSub ? { initialTab: 'subscriptions' } : {}),
-            autoConfigure: true,
+        const subscription = SUBSCRIPTION_LOGINS[lower];
+        const program = subscription ? undefined : await namedProgram(ctx.client, programLoginName(lower)).catch(() => undefined);
+        const { lines } = ctx;
+        const isRemote = ctx.sshActive === true || lines?.isRemote() === true;
+        if (lines && subscription) {
+          await signInToSubscriptionInLines(ctx.client, subscription, lines, isRemote);
+        } else if (lines && program) {
+          await signInToProgramInLines(ctx.client, program, lines, isRemote);
+        } else {
+          await ctx.openWorkspaceModal?.('providers', {
+            initialQuery: subscription ?? program?.acpAgentId ?? program?.driverId ?? target,
+            ...(subscription || program ? { initialTab: 'subscriptions' } : {}),
+            ...(program ? { signInTo: program } : { autoConfigure: true }),
           });
-          return;
         }
-        if (lower === 'github-copilot') {
-          const flow = await ctx.client.call<{ flowId?: string; userCode?: string; verificationUri?: string; expiresInSec?: number }>('auth.subscription.start', {
-            provider: 'github-copilot',
-            ...(ctx.sshActive ? { remote: true } : {}),
-          });
-          const flowSuffix = flow.flowId ? ` (flow ${sanitizeDisplayText(flow.flowId)})` : '';
-          ctx.write(`Open ${sanitizeDisplayText(flow.verificationUri ?? '')} and enter code: ${sanitizeDisplayText(flow.userCode ?? '')} (expires in ${flow.expiresInSec ?? 900}s)${flowSuffix}\n`);
-          return;
-        }
-        if (lower === 'openai-codex' || lower === 'codex' || lower === 'chatgpt') {
-          const flow = await ctx.client.call<{ authorizationUrl?: string; flowId: string }>('auth.subscription.start', {
-            provider: 'openai-codex',
-            ...(ctx.sshActive ? { remote: true } : {}),
-          });
-          ctx.write(`Open ${sanitizeDisplayText(flow.authorizationUrl ?? '')} to sign in to OpenAI ChatGPT / Codex subscription (flow ${sanitizeDisplayText(flow.flowId)}).\n`);
-          return;
-        }
-        if (lower === 'antigravity' || lower === 'agy') {
-          const flow = await ctx.client.call<{ authorizationUrl?: string; flowId: string; status: string; message?: string }>('auth.subscription.start', {
-            provider: 'antigravity',
-            ...(ctx.sshActive ? { remote: true } : {}),
-          });
-          let state = flow;
-          // Antigravity prints its link only once it has started.
-          for (let asked = 0; !state.authorizationUrl && state.status === 'pending' && asked < 60; asked++) {
-            await new Promise<void>((done) => setTimeout(done, 1_000));
-            state = { ...flow, ...(await ctx.client.call<{ status: string; authorizationUrl?: string; message?: string }>('auth.subscription.status', { flowId: flow.flowId })) };
-          }
-          ctx.write(state.authorizationUrl
-            ? `Open ${sanitizeDisplayText(state.authorizationUrl)} to sign in to Antigravity (flow ${sanitizeDisplayText(flow.flowId)}).\n`
-            : `${sanitizeDisplayText(state.message ?? 'Antigravity did not give a sign-in link.')}\n`);
-          return;
-        }
-        ctx.write('Usage: /login [openai-codex|github-copilot|claude-code|antigravity]  OR  /login <ENV_KEY> <value>\n');
       },
     }),
     defineCommand({
@@ -2101,7 +2069,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['check', 'status'] : []),
       async run(_args, ctx) {
         const st = ctx.client.getState();
-        ctx.write(`GoodVibes v4 (4.1.0) · Daemon: ${st.connection} · Update via \`git pull && ./scripts/install-from-checkout.sh\`.\n`);
+        const daemon = await ctx.client.call<{ version?: string }>('daemon.status', {}).catch(() => null);
+        ctx.write(`GoodVibes ${CLI_VERSION} · Daemon: ${daemon?.version ? `${sanitizeDisplayText(daemon.version)}, ` : ''}${st.connection} · Update via \`git pull && ./scripts/install-from-checkout.sh\`.\n`);
       },
     }),
     defineCommand({
@@ -2381,7 +2350,7 @@ export async function executeWriteQuit(
     ctx.write('[wq] Refused :wq while --ssh is active: local Git commit would target the local directory instead of the remote SSH workspace. Use /quit to exit.\n');
     return;
   }
-  if (!isInsideGitRepo(ctx.cwd)) {
+  if (isOnThisComputer(ctx.client) && !isInsideGitRepo(ctx.cwd)) {
     ctx.exit();
     return;
   }

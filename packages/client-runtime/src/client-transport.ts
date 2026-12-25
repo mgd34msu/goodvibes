@@ -882,6 +882,17 @@ export function openSocket(ctx: ClientTransportContext, singleAttempt = false): 
     ...ctx.state,
     connection: ctx.reconnectAttempt > 0 ? 'reconnecting' : 'connecting',
   });
+  const renewAccess = ctx.options.renewAccess;
+  if (renewAccess && ctx.reconnectAttempt > 0) {
+    void renewAccess()
+      .catch(() => null)
+      .then((access) => {
+        if (ctx.closed || ctx.disposed || ctx.connectGen !== gen) return;
+        if (access) ctx.applyAccess(access);
+        attachSocket(ctx, undefined, singleAttempt);
+      });
+    return;
+  }
   const routeToken = ctx.getTokenForRoute(ctx.activeRoute);
   if (hasBrowserWindow() && routeToken) {
     const preAuthAbort = new AbortController();

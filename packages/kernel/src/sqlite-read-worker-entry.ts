@@ -1,6 +1,10 @@
 import { Database, type SQLQueryBindings } from 'bun:sqlite';
+import { closeSync, fsyncSync, openSync } from 'node:fs';
 import {
   AUTONOMY_LEVELS,
+  foldedSearchTerms,
+  foldSearchText,
+  holdsEveryTerm,
   permissionModeToAutonomyLevel,
   type ApprovalRecord,
   type AttachmentRecord,
@@ -36,6 +40,7 @@ import {
 } from './event-retention.ts';
 import {
   buildFts5MatchQuery,
+  sessionsWithTitle,
   isFts5StructuralCorruptionError,
   type ReadEventsSinceResult,
   type ReadWorkerRequest,
@@ -43,6 +48,8 @@ import {
   type SearchSessionsAndMessagesResult,
   type WorkerShellSnapshotData,
 } from './sqlite-read-worker.ts';
+
+const MAX_CHECKPOINT_TIMES = 5;
 
 class WorkerDeadlineError extends Error {
   constructor(operation: string, timeoutMs: number) {
@@ -187,11 +194,9 @@ function executeSearch(
       return { result: { sessions: listSessions(db).slice(0, clamped), messages: [] }, ftsCorrupt: false };
     }
 
-    const sessionRows = queryAllFinalize<RawSessionRow>(
-      db,
-      'SELECT * FROM sessions WHERE INSTR(LOWER(title), ?) > 0 ORDER BY updated_at DESC LIMIT ?',
-      [needle, clamped],
-    );
+    const titles = queryAllFinalize<{ id: string; title: string }>(db, 'SELECT id, title FROM sessions ORDER BY updated_at DESC');
+    const sessionRows = sessionsWithTitle(titles, trimmed, clamped)
+      .flatMap((id) => queryAllFinalize<RawSessionRow>(db, 'SELECT * FROM sessions WHERE id = ?', [id]));
     const sessions = sessionRows.map((r) => {
       const roots = listSessionWorkspacesInDb(db, r.id);
       return rowToSession(r, roots.length > 0 ? roots : undefined);
@@ -238,13 +243,12 @@ function executeSearch(
              ORDER BY m.created_at DESC`,
           );
           if (streamingRows.length > 0) {
-            const tokens = needle.split(/\s+/).filter((tok) => /[\p{L}\p{N}]/u.test(tok));
+            const tokens = foldedSearchTerms(trimmed).filter((tok) => /[\p{L}\p{N}]/u.test(tok));
             const seenIds = new Set(msgRows.map((r) => r.id));
             for (const row of streamingRows) {
               if (msgRows.length >= clamped) break;
               if (seenIds.has(row.id)) continue;
-              const lower = row.content.toLowerCase();
-              if (tokens.every((tok) => lower.includes(tok))) {
+              if (holdsEveryTerm(foldSearchText(row.content), tokens)) {
                 msgRows.push(row);
                 seenIds.add(row.id);
               }
@@ -568,6 +572,35 @@ if (isWorkerRuntime) {
     }
 
     try {
+      if (req.kind === 'syncLog') {
+        // SQLite has its locks on the two other files, so closing this one drops none (see `isGoodVibesDatabaseFile`).
+        const log = openSync(`${req.dbPath}-wal`, 'r+');
+        try {
+          fsyncSync(log);
+        } finally {
+          closeSync(log);
+        }
+        workerPostMessage({ kind: 'syncLog', id: req.id, ok: true });
+        return;
+      }
+      if (req.kind === 'checkpoint') {
+        const writable = new Database(req.dbPath, { readwrite: true });
+        try {
+          writable.exec('PRAGMA checkpoint_fullfsync = ON;');
+          // SQLite begins its log anew only when nothing was added to it meanwhile. The next time there is little left to move.
+          const move = writable.query<{ checkpointed: number }, []>('PRAGMA wal_checkpoint(PASSIVE)');
+          let moved: number | undefined;
+          for (let times = 0; times < MAX_CHECKPOINT_TIMES; times += 1) {
+            const inAll = move.get()?.checkpointed;
+            if (inAll === moved) break;
+            moved = inAll;
+          }
+        } finally {
+          writable.close();
+        }
+        workerPostMessage({ kind: 'checkpoint', id: req.id, ok: true });
+        return;
+      }
       const db = ensureDb(req.dbPath);
       switch (req.kind) {
         case 'search': {

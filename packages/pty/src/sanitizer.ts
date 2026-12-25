@@ -149,17 +149,17 @@ export function stripDangerousTerminalEscapesStreaming(
     if (state.inDangerousEscape) {
       if (state.dangerousEscapeSawEsc) {
         state.dangerousEscapeSawEsc = false;
-        if (ch === '\\' || ch === '\x9c' || (ch === '\x07' && state.inDangerousEscapeIsOsc !== false)) {
-          state.inDangerousEscape = false;
-          state.inDangerousEscapeIsOsc = false;
-        } else if (ch === '\x1b') {
-          state.dangerousEscapeSawEsc = true;
-        } else if (isDangerousC1Introducer(ch)) {
-          state.inDangerousEscapeIsOsc = ch === '\x9d';
+        state.inDangerousEscape = false;
+        state.inDangerousEscapeIsOsc = false;
+        if (ch !== '\\') {
+          // The next escape sequence starts here, as in every terminal: one that was never closed hides nothing after it.
+          state.pendingEsc = true;
+          i -= 1;
         }
         continue;
       }
-      if (ch === '\x9c' || (ch === '\x07' && state.inDangerousEscapeIsOsc !== false)) {
+      // CAN and SUB break a sequence off.
+      if (ch === '\x9c' || ch === '\x18' || ch === '\x1a' || (ch === '\x07' && state.inDangerousEscapeIsOsc !== false)) {
         state.inDangerousEscape = false;
         state.inDangerousEscapeIsOsc = false;
       } else if (ch === '\x1b') {

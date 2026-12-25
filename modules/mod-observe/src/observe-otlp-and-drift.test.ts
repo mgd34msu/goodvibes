@@ -1078,13 +1078,13 @@ describe('mod-observe live OTLP exporter, spans, and judgment accuracy/drift/vol
       expect(flushRes.status.queuedItems).toBe(0);
       expect(fetchCalls).toBe(0);
 
-      const usageBefore = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_usage_ledger').get()!.c;
+      const usageBefore = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM usage_ledger').get()!.c;
       const spansBefore = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_observe_spans').get()!.c;
       const noOpUsage = svc.recordUsage({ sessionId: 's_post', driverId: 'native', model: 'm1', inputTokens: 99, outputTokens: 99 });
       const noOpSpan = svc.recordSpan({ name: 'span_post', kind: 'tool', startTimeMs: 30, endTimeMs: 40 });
       expect(noOpUsage.id).toBe('');
       expect(noOpSpan.id).toBe('');
-      expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_usage_ledger').get()!.c).toBe(usageBefore);
+      expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM usage_ledger').get()!.c).toBe(usageBefore);
       expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_observe_spans').get()!.c).toBe(spansBefore);
 
       // 3. createObserveModule RPC handlers never lazily resurrect ObserveService or timers after dispose()

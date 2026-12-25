@@ -1,5 +1,5 @@
 import { rmSync } from 'node:fs';
-import { GoodVibesClient } from '@goodvibes/client-runtime';
+import { GoodVibesClient, type ClientAccess } from '@goodvibes/client-runtime';
 import type {
   AutonomyLevel,
   PermissionMode,
@@ -35,6 +35,8 @@ export interface DaemonSessionLifecycleState {
   client: GoodVibesClient | null;
   bootstrapHostWsUrl: string | null;
   bootstrapHostToken: string | undefined;
+  /** Address and key of the service as it runs now. Unset when it runs inside this process. */
+  renewAccess: (() => Promise<ClientAccess | null>) | undefined;
   isStillOnBootstrapHost: () => boolean;
   overrideSessionToRestore: TransientSessionOverridesRestore | null;
   readonly priorConfigToRestore: Map<string, { readonly exists: boolean; readonly value: unknown }>;
@@ -48,6 +50,7 @@ export function createDaemonSessionLifecycleState(): DaemonSessionLifecycleState
     client: null,
     bootstrapHostWsUrl: null,
     bootstrapHostToken: undefined,
+    renewAccess: undefined,
     isStillOnBootstrapHost: () => true,
     overrideSessionToRestore: null,
     priorConfigToRestore: new Map(),
@@ -203,10 +206,18 @@ export async function connectCliDaemonSession(input: {
       return undefined;
     }
   })();
+  // Every start of the service has its own key: a window reads it again when it has lost the connection.
+  if (!conn.embeddedDaemon) {
+    lifecycle.renewAccess = async () => {
+      const live = await readLiveDiscovery(options.standaloneDaemonOptions?.dataDir ?? dataDir);
+      return live ? { wsUrl: live.wsUrl, token: live.token } : null;
+    };
+  }
   const rawClient = new GoodVibesClient({
     wsUrl,
     ...(derivedHttpBaseUrl ? { httpBaseUrl: derivedHttpBaseUrl } : {}),
     token,
+    ...(lifecycle.renewAccess ? { renewAccess: lifecycle.renewAccess } : {}),
     reconnect: isLongLivedClient,
     compact: true,
   });
@@ -249,9 +260,10 @@ export async function cleanupCliDaemonSession(
         // Never mutate a foreign peer host with the original host's transient rules/config/overrides,
         // and recover when the main client disconnected (e.g. `goodvibes run` with `reconnect: false`):
         // reconnect briefly to the original bootstrap host to restore cleanly instead.
+        const access = await lifecycle.renewAccess?.();
         const candidate = new GoodVibesClient({
-          wsUrl: bootstrapHostWsUrl,
-          token: bootstrapHostToken,
+          wsUrl: access?.wsUrl ?? bootstrapHostWsUrl,
+          token: access?.token ?? bootstrapHostToken,
           reconnect: false,
           compact: true,
         });

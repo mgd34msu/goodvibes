@@ -8,6 +8,7 @@ import {
   createVcsGitModule,
   createWorktree,
   diffWorktree,
+  getGitChanges,
   getGitDiff,
   getGitStatus,
   isMarkedProductWorktree,
@@ -117,6 +118,18 @@ describe('vcs-git', () => {
       await expect(
         getGitDiff(dir, undefined, 'head', { baseRef: 'main..HEAD', targetRef: 'feat/compare' }),
       ).rejects.toThrow(/Invalid git baseRef/i);
+
+      // New files come with their contents, and looking at them leaves the staged state as it is
+      writeFileSync(join(dir, 'file.txt'), 'v1\nstaged\n', 'utf8');
+      await stageFiles(dir, ['file.txt']);
+      writeFileSync(join(dir, 'file.txt'), 'v1\nstaged\nonly in the folder\n', 'utf8');
+      writeFileSync(join(dir, 'new.txt'), '++i;\n', 'utf8');
+      const stagedBefore = await getGitDiff(dir, undefined, 'staged');
+      const { diff, counts } = await getGitChanges(dir, 'unstaged');
+      expect(diff.split('\n').filter((line) => /^[+-][^+-]/.test(line) || line === '+++i;')).toEqual(['+only in the folder', '+++i;']);
+      expect(counts).toBeUndefined();
+      expect(await getGitDiff(dir, undefined, 'staged')).toBe(stagedBefore);
+      expect((await getGitStatus(dir)).files.find((f) => f.path === 'new.txt')?.indexStatus).toBe('?');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

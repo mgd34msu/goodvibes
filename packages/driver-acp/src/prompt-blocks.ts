@@ -4,6 +4,7 @@
  */
 import { pathToFileURL } from 'node:url';
 import type { AttachmentRecord } from '@goodvibes/contracts';
+import { attachedText } from '@goodvibes/driver-core';
 import { AcpRequestError } from './protocol.ts';
 
 type Block = Readonly<Record<string, unknown>>;
@@ -76,17 +77,6 @@ function sizeOf(dataBase64: string): number {
   return Math.floor((dataBase64.length * 3) / 4) - padding;
 }
 
-function textOf(dataBase64: string): string | undefined {
-  const bytes = Buffer.from(dataBase64, 'base64');
-  const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le' : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : 'utf-8';
-  try {
-    const text = new TextDecoder(encoding, { fatal: true }).decode(bytes);
-    return text.includes('\0') ? undefined : text;
-  } catch {
-    return undefined;
-  }
-}
-
 /** Counts what already goes along with a message. */
 class Room {
   private media = 0;
@@ -123,7 +113,7 @@ function blockForAgent(stated: string, data: string, can: (what: string) => bool
 }
 
 /** Antigravity says no to a whole message that holds too much, so nothing may go along that it refuses. */
-function blockForAntigravity(attachment: AttachmentRecord, stated: string, data: string, can: (what: string) => boolean, room: Room): Taken {
+function blockForAntigravity(prompt: string, attachment: AttachmentRecord, stated: string, data: string, can: (what: string) => boolean, room: Room): Taken {
   const bytes = sizeOf(data);
   const picture = pictureType(stated, data);
   if (picture && ANTIGRAVITY_PICTURES.has(picture)) {
@@ -154,8 +144,9 @@ function blockForAntigravity(attachment: AttachmentRecord, stated: string, data:
   const saysText = TEXT_TYPE.test(stated);
   if (!saysText && !TEXT_ENDINGS.has(/\.[^.]*$/.exec(attachment.name)?.[0].toLowerCase() ?? '')) return undefined;
   if (bytes > TEXT_LIMIT_MIB * MIB || !room.hasInMessage(bytes)) return undefined;
-  const text = textOf(data);
-  if (text === undefined) return undefined;
+  const text = attachedText(data);
+  // A short one stands in the message.
+  if (text === undefined || prompt.includes(text)) return undefined;
   return { block: { type: 'resource', resource: { uri, mimeType: saysText ? stated : 'text/plain', text } }, bytes, isMedia: false };
 }
 
@@ -178,7 +169,7 @@ export function acpPromptBlocks(
     if (!data) continue;
     const stated = statedType(attachment);
     const taken = isAntigravity
-      ? blockForAntigravity(attachment, stated, data, can, room)
+      ? blockForAntigravity(text, attachment, stated, data, can, room)
       : blockForAgent(stated, data, can, room);
     if (!taken) continue;
     room.take(taken.bytes, taken.isMedia);

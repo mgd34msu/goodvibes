@@ -1,4 +1,4 @@
-import type { AttachmentRecord } from '@goodvibes/contracts';
+import { fileText, type AttachmentRecord } from '@goodvibes/contracts';
 
 export interface AttachedImage {
   readonly name: string;
@@ -29,14 +29,22 @@ export function attachedImages(attachments: readonly AttachmentRecord[] | undefi
   });
 }
 
+/** The text in an attached file, or `undefined` when it holds something else. */
+export function attachedText(dataBase64: string): string | undefined {
+  return fileText(Buffer.from(dataBase64, 'base64'));
+}
+
+/** Where the files of a message are from, which is the user's when it has no `role`: those of a reply came from a tool. */
+export const whoAttached = (role?: string): string => (role === 'assistant' ? 'A tool gave' : 'The user attached');
+
 /** What the model reads about something attached: where it lies, and where its text does when it is a document. */
-function attachmentNote({ name, mimeType, path, textPath }: AttachmentRecord): string {
-  const kind = mimeType.startsWith('image/') ? 'picture' : 'file';
-  if (!path) return `[The user attached the ${kind} "${name}", but it could not be stored.]`;
-  return `[The user attached the ${kind} "${name}": ${path}${textPath ? ` – its text alone: ${textPath}` : ''}]`;
+function attachmentNote({ name, mimeType, path, textPath }: AttachmentRecord, role?: string): string {
+  const what = `${whoAttached(role)} the ${mimeType.startsWith('image/') ? 'picture' : 'file'} "${name}"`;
+  if (!path) return `[${what}, but it could not be stored.]`;
+  return `[${what}: ${path}${textPath ? ` – its text alone: ${textPath}` : ''}]`;
 }
 
 /** The message with a note about everything attached to it, for what the model does not get itself. */
-export function withAttachmentPaths(prompt: string, attachments: readonly AttachmentRecord[] = []): string {
-  return [prompt, ...attachments.map(attachmentNote)].filter(Boolean).join('\n\n');
+export function withAttachmentPaths(prompt: string, attachments: readonly AttachmentRecord[] = [], role?: string): string {
+  return [prompt, ...attachments.map((a) => attachmentNote(a, role))].filter(Boolean).join('\n\n');
 }

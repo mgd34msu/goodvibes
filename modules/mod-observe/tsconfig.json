@@ -8,6 +8,7 @@
     { "path": "../../packages/kernel" },
     { "path": "../../packages/policy" },
     { "path": "../../packages/redaction" },
-    { "path": "../../packages/sandbox" }
+    { "path": "../../packages/sandbox" },
+    { "path": "../../packages/usage-history" }
   ]
 }

@@ -3,8 +3,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
-import type { DriverStatusRecord } from '@goodvibes/contracts';
+import { dirname, join } from 'node:path';
+import type { DriverStatusRecord, SignInAnswer, SignInMethod } from '@goodvibes/contracts';
 import {
   AcpAgentDriver,
   AcpRequestError,
@@ -14,6 +14,7 @@ import {
   type AcpSubprocessLike,
 } from '@goodvibes/driver-acp';
 import {
+  foldersIn,
   isListedModel,
   mergeSessionList,
   ProgramSignInNeededError,
@@ -29,9 +30,11 @@ import {
   type DriverUsageLimits,
   type FoundProgram,
   type ProgramInstaller,
+  type ProgramRecordFolders,
 } from '@goodvibes/driver-core';
 import {
   ANTIGRAVITY_SIGN_IN_FIRST,
+  ANTIGRAVITY_SIGN_IN_METHODS,
   readAntigravitySettings,
   readAntigravityState,
   removeAntigravityState,
@@ -194,6 +197,19 @@ export class AntigravityAgentDriver implements AgentDriver {
       : `p-${createHash('sha256').update(profileId).digest('hex').slice(0, 16)}`);
     const geminiDir = join(profileDir, 'gemini');
     return { profileDir, geminiDir, appDataDir: join(geminiDir, ANTIGRAVITY_APP_DATA_NAME) };
+  }
+
+  recordFolders(opts?: { readonly profileId?: string | undefined }): ProgramRecordFolders {
+    const home = homedir();
+    const chosen = (process.env['ANTIGRAVITY_DATA_DIR'] ?? '').split(',').map((folder) => folder.trim()).filter(Boolean);
+    const usual = ['antigravity', 'antigravity-cli', 'antigravity-ide', 'antigravity-backup'].map((name) => join(home, '.gemini', name));
+    return {
+      account: this.paths(this.profileId(opts?.profileId)).appDataDir,
+      others: [
+        ...foldersIn(dirname(this.profileFolder('default'))).map((profile) => join(profile, 'gemini', ANTIGRAVITY_APP_DATA_NAME)),
+        ...(chosen.length > 0 ? chosen : [...usual, join(home, '.config', 'antigravity')]),
+      ],
+    };
   }
 
   private acpArgs(paths: AntigravityProfilePaths): readonly string[] {
@@ -451,8 +467,13 @@ export class AntigravityAgentDriver implements AgentDriver {
     return this.flows.getFlow(flowId);
   }
 
-  submitAuthCode(flowId: string, code: string): Promise<DriverAuthFlowSnapshot> {
-    return this.flows.submitCode(flowId, code);
+  async signInMethods(): Promise<readonly SignInMethod[]> {
+    const hasKey = Boolean(await this.options.readKey?.('GEMINI_API_KEY'));
+    return ANTIGRAVITY_SIGN_IN_METHODS.filter(({ id }) => id !== 'gemini-api-key' || hasKey);
+  }
+
+  answerAuthLogin(flowId: string, answer: SignInAnswer): Promise<DriverAuthFlowSnapshot> {
+    return this.flows.submitCode(flowId, answer.kind === 'text' ? answer.text : '');
   }
 
   cancelAuthLogin(flowId: string): Promise<boolean> {

@@ -1,13 +1,17 @@
 import { splitCommandLine } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
+import { folderOfSession, isOnThisComputer } from '../../session-folder.ts';
 import { formatLeftAlone, type RollbackAnswer } from '../../tree-and-checkpoints.ts';
 import { stripAllAnsi } from '../ansi-sanitize.ts';
+import { describeChangesError, loadCutFile } from '../git-changes.ts';
 import {
   buildSteerMessageFromReviewComments,
   filterBookmarks,
   filterInspectorItems,
+  isUnstaging,
   measureChangesDiffMaxScroll,
   measureContextInspectorScroll,
+  type ChangedFileEntry,
   type ChangesViewScope,
 } from '../modals.ts';
 import { getContextInspectorData } from '../render-frame.ts';
@@ -15,8 +19,10 @@ import { copyToClipboard } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import {
   formatCopyReceipt,
+  getActiveSession,
   hydrateSessionTranscript,
   readSafeSavedBookmarkFile,
+  sessionFolder,
   type ActiveWorkspaceModal,
   type TuiSessionActions,
   type TuiSessionState,
@@ -38,38 +44,96 @@ import {
 } from './loaders.ts';
 import { createAccountCode, followAccountCodes } from './channel-account-code.ts';
 
+type ChangesModal = Extract<ActiveWorkspaceModal, { kind: 'changes' }>;
+type Screen = Pick<TuiSessionActions, 'renderNow'>;
+
+export async function openChangesModal(tui: TuiSessionState, actions: Screen): Promise<void> {
+  const wm: ChangesModal = {
+    kind: 'changes',
+    scope: 'working',
+    files: [],
+    isLoading: true,
+    recentCommits: [],
+    selectedIndex: 0,
+    diffScrollOffset: 0,
+    commentMode: false,
+    commentDraft: '',
+    commitMode: false,
+    commitDraft: '',
+    comments: [],
+  };
+  tui.activeWorkspaceModal = wm;
+  actions.renderNow();
+  await Promise.all([
+    refreshChanges(tui, actions, wm),
+    loadRecentCommits(tui).then((commits) => {
+      wm.recentCommits = commits;
+      if (!tui.closed && tui.activeWorkspaceModal === wm) actions.renderNow();
+    }),
+  ]);
+}
+
+/** Reads the changes again and shows them, unless another reading began in the meantime. Says whether they are shown. */
+async function refreshChanges(tui: TuiSessionState, actions: Screen, wm: ChangesModal): Promise<boolean> {
+  const hostGen = tui.hostGen;
+  const scope = wm.scope;
+  const ticket = ++tui.changesLoadSeq;
+  const isCurrent = (): boolean =>
+    !tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.scope === scope && tui.changesLoadSeq === ticket;
+  let files: ChangedFileEntry[] = [];
+  let problem: string | undefined;
+  try {
+    files = await loadChangesModalFiles(tui, scope);
+  } catch (err) {
+    problem = describeChangesError(err);
+  }
+  if (!isCurrent()) return false;
+  const seen = new Map(wm.files.map((file) => [file.path, file]));
+  const selected = wm.files[wm.selectedIndex]?.path;
+  wm.isLoading = false;
+  wm.problem = problem;
+  // What was reviewed stays reviewed until it changes.
+  wm.files = files.map((file) => {
+    const before = seen.get(file.path);
+    return before?.reviewed && before.hunks?.join('\n') === file.hunks?.join('\n') ? { ...file, reviewed: true } : file;
+  });
+  const again = files.findIndex((file) => file.path === selected);
+  if (again < 0) wm.diffScrollOffset = 0;
+  wm.selectedIndex = again >= 0 ? again : Math.max(0, Math.min(wm.selectedIndex, files.length - 1));
+  showSelectedChange(tui, actions, wm);
+  return true;
+}
+
+/** Draws the window, and fetches the lines of the selected file when they did not come with those of the others. */
+export function showSelectedChange(tui: TuiSessionState, actions: Screen, wm: ChangesModal): void {
+  actions.renderNow();
+  const file = wm.files[wm.selectedIndex];
+  if (!file?.isCut) return;
+  void loadCutFile((method, params) => tui.client.call(method, params), sessionFolder(tui), wm.scope, file)
+    .catch((err: unknown): ChangedFileEntry => ({ ...file, isCut: undefined, noLines: describeChangesError(err) }))
+    .then((whole) => {
+      const at = wm.files.indexOf(file);
+      if (tui.closed || tui.activeWorkspaceModal !== wm || at < 0) return;
+      wm.files[at] = whole;
+      actions.renderNow();
+    });
+}
+
 export function switchChangesScope(
   tui: TuiSessionState,
   actions: TuiSessionActions,
-  wm: Extract<ActiveWorkspaceModal, { kind: 'changes' }>,
+  wm: ChangesModal,
   nextScope: ChangesViewScope,
 ): void {
-  const hostGen = tui.hostGen;
-  const ticket = ++tui.changesLoadSeq;
   wm.scope = nextScope;
+  wm.files = [];
+  wm.problem = undefined;
+  wm.isLoading = true;
   wm.selectedIndex = 0;
   wm.diffScrollOffset = 0;
   wm.statusNotice = undefined;
   actions.renderNow();
-  void loadChangesModalFiles(tui, nextScope)
-    .then((refreshed) => {
-      if (
-        !tui.closed
-        && tui.hostGen === hostGen
-        && tui.activeWorkspaceModal === wm
-        && wm.scope === nextScope
-        && tui.changesLoadSeq === ticket
-      ) {
-        wm.files = refreshed;
-        actions.renderNow();
-      }
-    })
-    .catch((err) => {
-      if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && tui.changesLoadSeq === ticket) {
-        wm.statusNotice = `Refresh failed: ${err instanceof Error ? err.message : String(err)}`;
-        actions.renderNow();
-      }
-    });
+  void refreshChanges(tui, actions, wm);
 }
 
 export function handleContextModalKey(
@@ -213,21 +277,14 @@ export function handleChangesModalKey(
       }
       if (msg && !isModalInFlight(wm, 'changes:commit')) {
         const hostGen = tui.hostGen;
-        const reqScope = wm.scope;
-        const ticket = ++tui.changesLoadSeq;
         setModalInFlight(wm, 'changes:commit', true);
-        void tui.client.call('git.commit', { cwd: tui.cwd, message: msg })
+        void tui.client.call('git.commit', { cwd: sessionFolder(tui), message: msg })
           .then(async () => {
             if (tui.closed || tui.hostGen !== hostGen) return;
-            const [refreshed, commits] = await Promise.all([
-              loadChangesModalFiles(tui, reqScope),
-              loadRecentCommits(tui),
-            ]);
+            const [isShown, commits] = await Promise.all([refreshChanges(tui, actions, wm), loadRecentCommits(tui)]);
             if (tui.closed || tui.hostGen !== hostGen) return;
-            if (tui.activeWorkspaceModal === wm && wm.scope === reqScope && tui.changesLoadSeq === ticket) {
-              wm.files = refreshed;
+            if (isShown) {
               wm.recentCommits = commits;
-              wm.selectedIndex = Math.min(wm.selectedIndex, Math.max(0, refreshed.length - 1));
               wm.statusNotice = `Committed: ${msg.slice(0, 60)}`;
             }
             actions.refreshGitDirty();
@@ -255,26 +312,23 @@ export function handleChangesModalKey(
   }
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
     clearModalConfirm(wm);
-    const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
+    const step = ev.name === 'home' ? wm.files.length : ev.name === 'pageup' ? 5 : 1;
     wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
     wm.diffScrollOffset = 0;
     wm.statusNotice = undefined;
-    actions.renderNow();
+    showSelectedChange(tui, actions, wm);
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
     clearModalConfirm(wm);
-    const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
+    const step = ev.name === 'end' ? wm.files.length : ev.name === 'pagedown' ? 5 : 1;
     wm.selectedIndex = Math.min(Math.max(0, wm.files.length - 1), wm.selectedIndex + step);
     wm.diffScrollOffset = 0;
     wm.statusNotice = undefined;
-    actions.renderNow();
-  } else if (nav === 'move-left' || ev.name === 'left') {
-    clearModalConfirm(wm);
-    wm.diffScrollOffset = Math.max(0, wm.diffScrollOffset - 4);
-    actions.renderNow();
-  } else if (nav === 'move-right' || ev.name === 'right') {
+    showSelectedChange(tui, actions, wm);
+  } else if (nav === 'move-left' || ev.name === 'left' || nav === 'move-right' || ev.name === 'right') {
     clearModalConfirm(wm);
     const { cols, rows } = tui.getSize();
-    const maxHunks = measureChangesDiffMaxScroll({
+    const { max, page } = measureChangesDiffMaxScroll({
+      scope: wm.scope,
       files: wm.files,
       selectedIndex: wm.selectedIndex,
       recentCommits: wm.recentCommits,
@@ -284,7 +338,9 @@ export function handleChangesModalKey(
       cols,
       rows,
     });
-    wm.diffScrollOffset = Math.min(maxHunks, wm.diffScrollOffset + 4);
+    const step = ev.shift ? page : 4;
+    const isBack = nav === 'move-left' || ev.name === 'left';
+    wm.diffScrollOffset = Math.max(0, Math.min(max, wm.diffScrollOffset + (isBack ? -step : step)));
     actions.renderNow();
   } else if (ev.name === 'tab' || ev.char === 'v') {
     clearModalConfirm(wm);
@@ -306,21 +362,15 @@ export function handleChangesModalKey(
       const opKey = `changes:stage:${cur.path}`;
       if (isModalInFlight(wm, opKey)) return;
       const hostGen = tui.hostGen;
-      const reqScope = wm.scope;
-      const targetMethod = cur.staged ? 'git.unstage' : 'git.stage';
+      const unstages = isUnstaging(wm.scope, cur);
+      const paths = (unstages ? cur.toUnstage : cur.toStage) ?? [cur.path];
       setModalInFlight(wm, opKey, true);
-      void tui.client.call(targetMethod, { cwd: tui.cwd, paths: [cur.path] })
-        .then(() => {
+      void tui.client.call(unstages ? 'git.unstage' : 'git.stage', { cwd: sessionFolder(tui), paths })
+        .then(async () => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          if (tui.activeWorkspaceModal === wm && wm.scope === reqScope) {
-            const idx = wm.files.findIndex((f) => f.path === cur.path);
-            if (idx >= 0) {
-              wm.files[idx] = { ...wm.files[idx]!, staged: !cur.staged };
-            }
-            const msg = `${cur.staged ? 'Unstaged' : 'Staged'} ${cur.path}`;
-            wm.statusNotice = msg;
-            actions.setTransientStatus(msg);
-          }
+          const msg = `${unstages ? 'Unstaged' : 'Staged'} ${cur.path}`;
+          if (await refreshChanges(tui, actions, wm)) wm.statusNotice = msg;
+          actions.setTransientStatus(msg);
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
@@ -341,6 +391,13 @@ export function handleChangesModalKey(
       return;
     }
     const cur = wm.files[wm.selectedIndex];
+    if (cur?.isUnknownToGit || (cur?.oldPath && !cur.firstHunkPatch)) {
+      wm.statusNotice = cur.isUnknownToGit
+        ? `${cur.path} is new, so Git has no copy to go back to. Delete the file yourself if you don't want it.`
+        : `${cur.path} was only renamed, there is no changed text to revert.`;
+      actions.renderNow();
+      return;
+    }
     if (cur) {
       const revertingHunk = Boolean(cur.firstHunkPatch && wm.scope !== 'staged');
       const opKey = `changes:revert:${wm.scope}:${cur.path}:${revertingHunk ? 'hunk' : 'file'}`;
@@ -351,24 +408,19 @@ export function handleChangesModalKey(
         return;
       }
       const hostGen = tui.hostGen;
-      const reqScope = wm.scope;
-      const ticket = ++tui.changesLoadSeq;
       setModalInFlight(wm, opKey, true);
       wm.statusNotice = `Reverting ${revertingHunk ? 'hunk in ' : ''}${cur.path}…`;
       actions.renderNow();
       const revertPromise = revertingHunk
-        ? tui.client.call('git.revertHunk', { cwd: tui.cwd, patch: cur.firstHunkPatch })
-        : tui.client.call('git.revertFile', { cwd: tui.cwd, filePath: cur.path });
+        ? tui.client.call('git.revertHunk', { cwd: sessionFolder(tui), patch: cur.firstHunkPatch })
+        : tui.client.call('git.revertFile', { cwd: sessionFolder(tui), filePath: cur.path });
       void revertPromise
         .then(async () => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          const refreshed = await loadChangesModalFiles(tui, reqScope);
-          if (tui.closed || tui.hostGen !== hostGen) return;
-          if (tui.activeWorkspaceModal === wm && wm.scope === reqScope && tui.changesLoadSeq === ticket) {
-            wm.files = refreshed;
-            wm.selectedIndex = Math.min(wm.selectedIndex, Math.max(0, refreshed.length - 1));
+          if (await refreshChanges(tui, actions, wm)) {
             wm.statusNotice = `Reverted ${revertingHunk ? 'hunk in ' : ''}${cur.path}`;
           }
+          if (tui.closed || tui.hostGen !== hostGen) return;
           actions.refreshGitDirty();
           actions.setTransientStatus(`Reverted ${revertingHunk ? 'hunk in ' : ''}${cur.path}`);
         })
@@ -392,42 +444,21 @@ export function handleChangesModalKey(
       return;
     }
     const cur = wm.files[wm.selectedIndex];
-    if (cur) {
+    if (cur && !isOnThisComputer(tui.client)) {
+      wm.statusNotice = 'This file is on another computer, so it cannot be opened here.';
+      actions.renderNow();
+    } else if (cur) {
       try {
-        const fullPath = assertWithinWorkspace(tui.cwd, cur.path);
+        const cwd = sessionFolder(tui);
+        const fullPath = assertWithinWorkspace(cwd, cur.path);
         const rawEditor = (process.env['VISUAL'] || process.env['EDITOR'] || 'vi').trim();
         const argv = splitCommandLine(rawEditor);
         if (argv.length > 0 && argv[0]) {
           actions.runWithSuspendedTty(() => {
-            runInteractiveTtyCommand([...argv, fullPath], { cwd: tui.cwd, env: process.env });
+            runInteractiveTtyCommand([...argv, fullPath], { cwd, env: process.env });
           });
           tui.compositor.invalidate();
-          const hostGen = tui.hostGen;
-          const reqScope = wm.scope;
-          const ticket = ++tui.changesLoadSeq;
-          void loadChangesModalFiles(tui, reqScope)
-            .then((refreshed) => {
-              if (
-                !tui.closed
-                && tui.hostGen === hostGen
-                && tui.activeWorkspaceModal === wm
-                && wm.scope === reqScope
-                && tui.changesLoadSeq === ticket
-              ) {
-                wm.files = refreshed;
-                wm.selectedIndex = Math.max(
-                  0,
-                  Math.min(wm.selectedIndex, refreshed.length - 1),
-                );
-                actions.renderNow();
-              }
-            })
-            .catch((err) => {
-              if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && tui.changesLoadSeq === ticket) {
-                wm.statusNotice = `Refresh failed: ${err instanceof Error ? err.message : String(err)}`;
-                actions.renderNow();
-              }
-            });
+          void refreshChanges(tui, actions, wm);
           actions.setTransientStatus(`Edited ${cur.path} in ${argv[0]}`);
         }
       } catch (err) {
@@ -726,12 +757,7 @@ export function handleInspectorModalKey(
         }
         setModalInFlight(wm, opKey, true);
         actions.closeModal(null);
-        const st = tui.client.getState();
-        const activeSess = st.sessions.find((s) => s.id === targetSessionId);
-        const activeProj = activeSess?.projectId
-          ? st.projects.find((p) => p.id === activeSess.projectId)
-          : undefined;
-        const restoreCwd = target.repoPath ?? activeSess?.worktreePath ?? activeProj?.path ?? tui.cwd;
+        const restoreCwd = target.repoPath ?? folderOfSession(tui.client, targetSessionId, tui.cwd);
         void tui.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target })
           .then((res) => {
             if (tui.closed || tui.hostGen !== hostGen) return;
@@ -775,7 +801,9 @@ export function handleInspectorModalKey(
         if (tui.deps.sshActive) {
           throw new Error('Removing local Git worktrees is disabled while --ssh is active.');
         }
-        await tui.client.call('git.worktree.remove', { repoRoot: tui.cwd, worktreePath: focused.id });
+        const { projectId } = getActiveSession(tui);
+        const project = tui.client.getState().projects.find((p) => p.id === projectId);
+        await tui.client.call('git.worktree.remove', { repoRoot: project?.path ?? tui.cwd, worktreePath: focused.id });
       }
       else return;
       if (tui.closed || tui.hostGen !== hostGen) return;

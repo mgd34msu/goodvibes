@@ -164,7 +164,9 @@ describe('WebUI workstream 3 controls & helpers', () => {
   test('WorkView approvals tab renders Interrupted Side-Effect Recovery panel and PersonalView renders Calendar ICS Subscriptions', () => {
     const state = createInitialClientState();
     const workHtml = renderToStaticMarkup(
-      <WorkView client={null} state={state} initialTab="approvals" onSelectSession={noop} onNotify={noop} />,
+      <WorkView
+        client={null} state={state} initialTab="approvals" onSelectSession={noop} usageMachines={[]} onOpenConversation={noop} onNotify={noop}
+      />,
     );
     expect(workHtml).toContain('Interrupted Side-Effect Recovery');
 

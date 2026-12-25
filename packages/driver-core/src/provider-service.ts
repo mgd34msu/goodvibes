@@ -1,12 +1,21 @@
-import { programKey, type DriverId, type ProgramModels } from '@goodvibes/contracts';
+import {
+  isSignInOver,
+  programKey,
+  PROGRAM_NAMES,
+  type DriverId,
+  type ProgramAccountStatus,
+  type ProgramModels,
+  type ProgramSignIn,
+} from '@goodvibes/contracts';
 import {
   sanitizeDriverErrorText,
   type AgentDriver,
-  type DriverAuthFlowSnapshot,
   type DriverAuthStatus,
   type DriverUsageLimits,
+  type OpenSignInTerminal,
 } from './index.ts';
 import { mergeSessionList, mergeSessionModels, ProgramSignInNeededError, SavedModelLists, type DriverModelList } from './program-models.ts';
+import { ProgramSignIns } from './program-sign-ins.ts';
 
 /**
  * Harness Provider Service lifted from `main@0793f5bee:harnesses/provider-service.ts`:
@@ -41,6 +50,7 @@ export class HarnessProviderService {
   private readonly inflightUsage = new Map<string, Promise<DriverUsageLimits>>();
   private readonly generations = new Map<string, number>();
   private readonly usageProbeSeq = new Map<string, number>();
+  private readonly subscriptions = new Map<string, boolean>();
   private readonly savedLists: SavedModelLists;
   /** The lists that were read since the start; a saved one is shown, and the program asked again. */
   private readonly askedModels = new Set<string>();
@@ -50,10 +60,13 @@ export class HarnessProviderService {
     readonly problem: NonNullable<ProgramModels['problem']>;
     readonly at: number;
   }>();
-  private readonly authFlowProfiles = new Map<string, { readonly profileId?: string | undefined; invalidated: boolean }>();
   private readonly now: () => number;
+  /** The sign-ins to the programs' accounts, and to the MCP servers the programs have themselves. */
+  readonly signIns = new ProgramSignIns();
   /** Ends the running conversations of a program's account, before that account changes. */
-  stopSessions: ((driverId: DriverId, profileId: string | undefined) => Promise<void>) | undefined;
+  stopSessions: ((driverId: DriverId, account: ProgramAccount) => Promise<void>) | undefined;
+  /** Missing where no terminal can be opened. */
+  openTerminal: OpenSignInTerminal | undefined;
   /** Whether the program is being replaced by another version, and must not be started. */
   isUpdating: ((driverId: DriverId) => boolean) | undefined;
 
@@ -88,20 +101,27 @@ export class HarnessProviderService {
     return nextGen;
   }
 
+  /** Whether a subscription pays for an account, once its program has said so since the start. Asks nobody. */
+  isSubscription(driverId: DriverId, profileId?: string): boolean | undefined {
+    const key = this.cacheKey(driverId, profileId);
+    return this.subscriptions.get(key) ?? (this.usageCache.get(key)?.usage.windows.length ? true : undefined);
+  }
+
   /** Another account is signed in, or none: the earlier one's list goes, and the program is asked again. */
-  accountChanged(driverId: DriverId, profileId?: string): void {
-    this.invalidate(driverId, profileId);
-    const key = this.modelsKey(driverId, { profileId });
+  accountChanged(driverId: DriverId, account: ProgramAccount): void {
+    this.invalidate(driverId, account.profileId);
+    this.subscriptions.delete(this.cacheKey(driverId, account.profileId));
+    const key = this.accountKey(driverId, account);
     this.savedLists.delete(key);
     this.askAgain(key);
-    this.refreshModels(driverId, profileId);
+    this.refreshModels(driverId, account);
   }
 
   /** The program itself is another one now, after an installation or update; the account is the same. */
   programUpdated(driverId: DriverId, profileId?: string): void {
     this.invalidate(driverId, profileId);
-    this.askAgain(this.modelsKey(driverId, { profileId }));
-    this.refreshModels(driverId, profileId);
+    this.askAgain(this.accountKey(driverId, { profileId }));
+    this.refreshModels(driverId, { profileId });
   }
 
   private askAgain(key: string): void {
@@ -111,8 +131,8 @@ export class HarnessProviderService {
     this.modelRequests.delete(key);
   }
 
-  private refreshModels(driverId: DriverId, profileId: string | undefined): void {
-    void this.getModels(driverId, { profileId }).catch(() => {});
+  private refreshModels(driverId: DriverId, account: ProgramAccount): void {
+    void this.getModels(driverId, account).catch(() => {});
   }
 
   /** Ingest a streamed/partial usage update from an active harness turn into cache without clobbering full snapshots or extending stale window TTLs. */
@@ -237,13 +257,13 @@ export class HarnessProviderService {
     return promise;
   }
 
-  private modelsKey(driverId: DriverId, account?: ProgramAccount): string {
+  private accountKey(driverId: DriverId, account?: ProgramAccount): string {
     return `${programKey(driverId, account?.acpAgentId)} ${account?.profileId?.trim() || 'default'}`;
   }
 
   /** The list known now; the program is not started. */
   savedModels(driverId: DriverId, account?: ProgramAccount): ProgramModels {
-    const key = this.modelsKey(driverId, account);
+    const key = this.accountKey(driverId, account);
     const list = this.savedLists.get(key);
     const failure = this.modelFailures.get(key);
     const age = list && this.askedModels.has(key) ? this.now() - list.checkedAt : Number.POSITIVE_INFINITY;
@@ -268,7 +288,7 @@ export class HarnessProviderService {
     const driver = this.getDriver(driverId);
     // After an update the program is asked in any case.
     if (!driver?.probeModels || this.isUpdating?.(driverId)) return this.savedModels(driverId, options);
-    const key = this.modelsKey(driverId, options);
+    const key = this.accountKey(driverId, options);
     const running = this.modelRequests.get(key);
     if (running) return running;
     if (!options?.forceRefresh) {
@@ -285,7 +305,7 @@ export class HarnessProviderService {
 
   /** Keeps what a running session says its program offers. */
   noteModels(driverId: DriverId, reported: DriverModelList, account?: ProgramAccount): void {
-    const key = this.modelsKey(driverId, account);
+    const key = this.accountKey(driverId, account);
     const saved = this.savedLists.get(key);
     if (reported.models.length === 0 && !reported.options?.length) return;
     // An agent can name only the model in use, or none, while it is still reading its list.
@@ -343,8 +363,8 @@ export class HarnessProviderService {
     const status = await driver.probeStatus({ acpAgentId: account?.acpAgentId }).catch(() => undefined);
     const name = status?.displayName ?? driver.displayName;
     if (status && !status.installed) return { reason: 'not-installed', message: `${name} is not installed.` };
-    const auth = await driver.authStatus?.({ profileId: account?.profileId }).catch(() => undefined);
-    if (!(auth ? auth.loggedIn : status?.authenticated ?? true)) {
+    const auth = await driver.authStatus?.({ profileId: account?.profileId, acpAgentId: account?.acpAgentId }).catch(() => undefined);
+    if (!(auth ? auth.loggedIn || auth.isUnknown || auth.isNotNeeded : status?.authenticated ?? true)) {
       return { reason: 'not-signed-in', message: `${name} is not signed in.` };
     }
     const saved = this.savedLists.get(key);
@@ -353,116 +373,111 @@ export class HarnessProviderService {
     return { reason: 'no-answer', message: detail ? `${name} gave no model list: ${detail}` : `${name} gave no model list.` };
   }
 
-  async authStatus(driverId: DriverId, profileId?: string): Promise<DriverAuthStatus> {
-    const driver = this.getDriver(driverId);
-    if (!driver) return { driverId, loggedIn: false, supported: false, detail: `Unknown driver: ${driverId}` };
-    if (driver.authStatus) {
-      return driver.authStatus({ profileId });
-    }
-    const status = await driver.probeStatus();
-    return { driverId, loggedIn: status.authenticated, supported: false };
+  /** Has a program say again whether it is signed in. Not while it or its account changes. */
+  async refreshStatus(driverId: DriverId, account: ProgramAccount): Promise<void> {
+    if (this.isUpdating?.(driverId) || this.isSigningIn(driverId, account)) return;
+    await this.getDriver(driverId)?.refreshStatus?.();
   }
 
-  async startAuthLogin(
+  /** The account of a program as the program itself describes it, with the sign-in that runs for it. */
+  async accountStatus(driverId: DriverId, wanted: ProgramAccount, device: string): Promise<ProgramAccountStatus> {
+    const driver = this.getDriver(driverId);
+    if (!driver) throw new Error(`There is no program "${driverId}".`);
+    const account = accountOf(wanted);
+    const key = this.accountKey(driverId, account);
+    const found = await driver.probeStatus({ acpAgentId: account.acpAgentId });
+    const shared = {
+      driverId,
+      ...account,
+      name: driverId === 'acp' ? found.displayName : PROGRAM_NAMES[driverId],
+    };
+    if (!found.installed) return { ...shared, state: 'not-installed', methods: [], canSignOut: false };
+    if (this.isUpdating?.(driverId)) {
+      return { ...shared, state: 'unknown', detail: `${shared.name} is being updated.`, methods: [], canSignOut: false };
+    }
+    const under = this.signIns.isUnderway(key);
+    // Nothing else may run on the account while it changes.
+    const auth: DriverAuthStatus = under
+      ? { driverId, loggedIn: false, supported: true, isUnknown: true }
+      : await driver.authStatus?.(account) ?? { driverId, loggedIn: found.authenticated, supported: false };
+    if (auth.loggedIn && auth.supported) this.subscriptions.set(this.cacheKey(driverId, account.profileId), auth.subscriptionType !== undefined);
+    const methods = under ? [] : await driver.signInMethods?.(account) ?? [];
+    const help = auth.help ?? driver.signInHelp;
+    const latest = this.signIns.of(key, device);
+    // What went wrong earlier is of no interest once the program is signed in. Who follows that sign-in still hears of it.
+    const signIn = latest && auth.loggedIn && isSignInOver(latest) ? undefined : latest;
+    return {
+      ...shared,
+      state: auth.loggedIn ? 'signed-in' : auth.isNotNeeded ? 'not-needed' : auth.isUnknown ? 'unknown' : 'signed-out',
+      ...(auth.email ? { email: auth.email } : {}),
+      ...(auth.planLabel ?? auth.subscriptionType ? { plan: auth.planLabel ?? auth.subscriptionType } : {}),
+      ...(auth.detail ? { detail: auth.detail } : {}),
+      methods,
+      canSignOut: auth.canSignOut ?? (auth.loggedIn && driver.logoutAuth !== undefined),
+      ...(help ? { help } : {}),
+      ...(signIn ? { signIn } : {}),
+    };
+  }
+
+  async startSignIn(
     driverId: DriverId,
-    options?: { readonly method?: string | undefined; readonly profileId?: string | undefined; readonly remote?: boolean | undefined },
-  ): Promise<DriverAuthFlowSnapshot> {
+    options: ProgramAccount & {
+      readonly method?: string | undefined;
+      readonly remote?: boolean | undefined;
+      readonly device: string;
+    },
+  ): Promise<ProgramSignIn> {
     const driver = this.getDriver(driverId);
-    if (!driver?.startAuthLogin) {
-      throw new Error(`Interactive auth login is not supported for driver "${driverId}"`);
-    }
+    const start = driver?.startAuthLogin?.bind(driver);
+    if (!driver || !start) throw new Error(`${driver?.displayName ?? driverId} cannot be signed in to from here.`);
     if (this.isUpdating?.(driverId)) throw new Error(`${driver.displayName} is being updated. Sign in when that is done.`);
-    this.invalidate(driverId, options?.profileId);
-    const snap = await driver.startAuthLogin({
-      ...options,
-      stopSessions: async () => this.stopSessions?.(driverId, options?.profileId),
-    });
-    const flowKey = `${driverId}\0${snap.flowId}`;
-    if (this.authFlowProfiles.size >= 256) {
-      const oldest = this.authFlowProfiles.keys().next().value;
-      if (oldest !== undefined) this.authFlowProfiles.delete(oldest);
-    }
-    const alreadySucceeded = snap.status === 'succeeded';
-    this.authFlowProfiles.set(flowKey, {
-      ...(options?.profileId !== undefined ? { profileId: options.profileId } : {}),
-      invalidated: alreadySucceeded,
-    });
-    if (alreadySucceeded) {
-      this.invalidate(driverId, options?.profileId);
-    }
-    return snap;
-  }
-
-  getAuthFlow(driverId: DriverId, flowId: string): DriverAuthFlowSnapshot | undefined {
-    const driver = this.getDriver(driverId);
-    const snap = driver?.getAuthFlow?.(flowId);
-    if (snap?.status === 'succeeded') {
-      const flowKey = `${driverId}\0${flowId}`;
-      const tracked = this.authFlowProfiles.get(flowKey);
-      if (tracked) {
-        if (!tracked.invalidated) {
-          tracked.invalidated = true;
-          this.invalidate(driverId, tracked.profileId);
-        }
-      } else {
-        if (this.authFlowProfiles.size >= 256) {
-          const oldest = this.authFlowProfiles.keys().next().value;
-          if (oldest !== undefined) this.authFlowProfiles.delete(oldest);
-        }
-        this.authFlowProfiles.set(flowKey, { invalidated: true });
-        this.invalidate(driverId);
-      }
-    }
-    return snap;
-  }
-
-  async submitAuthCode(driverId: DriverId, flowId: string, code: string, profileId?: string): Promise<DriverAuthFlowSnapshot> {
-    const driver = this.getDriver(driverId);
-    if (!driver?.submitAuthCode) {
-      throw new Error(`Auth code submission is not supported for driver "${driverId}"`);
-    }
-    const snap = await driver.submitAuthCode(flowId, code);
-    if (snap.status === 'succeeded') {
-      const flowKey = `${driverId}\0${flowId}`;
-      const tracked = this.authFlowProfiles.get(flowKey);
-      const effectiveProfileId = profileId ?? tracked?.profileId;
-      if (tracked) {
-        tracked.invalidated = true;
-      } else {
-        if (this.authFlowProfiles.size >= 256) {
-          const oldest = this.authFlowProfiles.keys().next().value;
-          if (oldest !== undefined) this.authFlowProfiles.delete(oldest);
-        }
-        this.authFlowProfiles.set(flowKey, {
-          ...(effectiveProfileId !== undefined ? { profileId: effectiveProfileId } : {}),
-          invalidated: true,
+    const account = accountOf(options);
+    return this.signIns.start({
+      key: this.accountKey(driverId, account),
+      driverId,
+      account,
+      method: options.method ?? (await driver.signInMethods?.(account))?.[0]?.id ?? '',
+      device: options.device,
+      source: {
+        get: (flowId) => driver.getAuthFlow?.(flowId),
+        answer: async (flowId, answer) => {
+          if (!driver.answerAuthLogin) throw new Error(`${driver.displayName} asks for nothing during a sign-in.`);
+          return driver.answerAuthLogin(flowId, answer);
+        },
+        cancel: async (flowId) => await driver.cancelAuthLogin?.(flowId) ?? false,
+      },
+      begin: () => {
+        this.invalidate(driverId, account.profileId);
+        return start({
+          ...account,
+          method: options.method,
+          remote: options.remote,
+          stopSessions: async () => this.stopSessions?.(driverId, account),
+          openTerminal: this.openTerminal,
         });
-      }
-      this.invalidate(driverId, effectiveProfileId);
-    }
-    return snap;
-  }
-
-  async cancelAuthLogin(driverId: DriverId, flowId: string): Promise<boolean> {
-    const driver = this.getDriver(driverId);
-    if (!driver?.cancelAuthLogin) return false;
-    const cancelled = await driver.cancelAuthLogin(flowId);
-    if (cancelled) {
-      this.authFlowProfiles.delete(`${driverId}\0${flowId}`);
-    }
-    return cancelled;
-  }
-
-  async logoutAuth(driverId: DriverId, profileId?: string): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }> {
-    const driver = this.getDriver(driverId);
-    if (!driver?.logoutAuth) {
-      throw new Error(`Auth logout is not supported for driver "${driverId}"`);
-    }
-    const res = await driver.logoutAuth({
-      profileId,
-      stopSessions: async () => this.stopSessions?.(driverId, profileId),
+      },
     });
-    this.accountChanged(driverId, profileId);
+  }
+
+  /** Comes back when no sign-in changes the account any more, so that a conversation can begin on it. */
+  async accountReady(driverId: DriverId, account: ProgramAccount): Promise<void> {
+    await this.signIns.untilOver(this.accountKey(driverId, account));
+  }
+
+  isSigningIn(driverId: DriverId, account: ProgramAccount): boolean {
+    return this.signIns.isUnderway(this.accountKey(driverId, account));
+  }
+
+  async signOut(driverId: DriverId, account: ProgramAccount): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }> {
+    const driver = this.getDriver(driverId);
+    if (!driver?.logoutAuth) throw new Error(`${driver?.displayName ?? driverId} cannot be signed out from here.`);
+    if (this.isSigningIn(driverId, account)) throw new Error(`${driver.displayName} is being signed in. Cancel that first.`);
+    const res = await driver.logoutAuth({ ...account, stopSessions: async () => this.stopSessions?.(driverId, account) });
+    this.accountChanged(driverId, account);
     return res;
   }
+}
+
+function accountOf({ profileId, acpAgentId }: ProgramAccount): ProgramAccount {
+  return { ...(profileId?.trim() ? { profileId: profileId.trim() } : {}), ...(acpAgentId?.trim() ? { acpAgentId: acpAgentId.trim() } : {}) };
 }

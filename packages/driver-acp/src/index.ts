@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { ApprovalQuestion, AttachmentRecord, DriverId, DriverStatusRecord, RiskClass } from '@goodvibes/contracts';
+import { signInNeededText, type ApprovalQuestion, type AttachmentRecord, type DriverId, type DriverStatusRecord, type RiskClass } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { TurnInputParty } from '@goodvibes/policy';
 import {
@@ -29,8 +29,10 @@ import {
   SteerNotPossibleError,
   sessionAutonomyLevel,
   spawnExternalProgram,
+  ProgramNotInstalledError,
   ProgramSignInNeededError,
   PROGRAM_STOP_GRACE_MS,
+  resolveSafeProbeCwd,
   type AgentDriver,
   type DriverApprovalRequest,
   type DriverChoice,
@@ -43,6 +45,7 @@ import {
   type DriverTurnUsage,
   type DriverUsageLimits,
   type DriverUsageWindow,
+  type StoredConversations,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
 import type { AcpAgentTraits } from './agent-traits.ts';
@@ -95,6 +98,7 @@ import {
 } from './protocol-v2.ts';
 import { hasRawInputCommandPayload, hasRawInputWritePayload, runnerCeilingRefusal, type AcpRunnerCeilingTask } from './runner-ceiling.ts';
 import { AcpSessionSettings } from './session-settings.ts';
+import { ACP_REOPEN_TIMEOUT_MS, MODEL_LIST_FOLDER, openAcpConversations } from './stored-conversations.ts';
 import {
   acpFinalStatus,
   acpRequestToolCall,
@@ -156,6 +160,7 @@ export {
   acpChildEnvironment,
   acpConnectionParty,
 } from './connection-party.ts';
+export { AcpAccounts, type AcpAccountsOptions } from './sign-in.ts';
 export {
   createAcpStdioHost,
   type AcpHostPermissionRequest,
@@ -228,6 +233,8 @@ export interface AcpDriverOptions {
   /** Sign-in method to use before the session is set up, for an agent that must be told up front. */
   readonly signInFirst?: string | undefined;
   readonly onStarted?: ((program: AcpSubprocessLike) => void) | undefined;
+  /** Called when a session was set up, and when the agent says that it needs a sign-in. */
+  readonly onSignInSeen?: ((isSignedIn: boolean) => void) | undefined;
   /** Called with the agent's answer to the opening message. An error it throws ends the start. */
   readonly onInitialized?: ((answer: Readonly<Record<string, unknown>>) => void) | undefined;
   /**
@@ -377,6 +384,12 @@ function normalizeAcpUsageLimits(driverId: DriverId, raw: unknown): DriverUsageL
   };
 }
 
+function findProgram(name: string, env: Record<string, string>, cwd?: string): string {
+  const found = resolveHarnessBinary(name, { env, ...(cwd ? { cwd } : {}) });
+  if (!found) throw new Error(`There is no program "${name}" on this computer. Install it, or add its folder to the search path (PATH).`);
+  return found;
+}
+
 function isAcpMethodUnsupportedError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return /method not found|-32601|not supported|unsupported|not implemented|unknown method/i.test(msg);
@@ -439,7 +452,7 @@ export class AcpAgentDriver implements AgentDriver {
     };
   }
 
-  protected resolveCommand(): readonly string[] {
+  command(): readonly string[] {
     if (this.options.command && this.options.command.length > 0) {
       return this.options.command;
     }
@@ -449,8 +462,49 @@ export class AcpAgentDriver implements AgentDriver {
     return fromEnv && fromEnv.length > 0 ? fromEnv : ['acp'];
   }
 
+  /** What the agent alone is given besides the user's own environment. */
+  ownVariables(): Readonly<Record<string, string>> {
+    return this.options.extraEnv ?? {};
+  }
+
+  /** The agent's environment when it is not started for a conversation. */
+  environment(): Record<string, string> {
+    return buildAcpHarnessEnv(process.env, this.options.extraEnv);
+  }
+
+  /** Where the agent's program is. */
+  program(): string {
+    const name = this.command()[0] ?? 'acp';
+    return this.options.spawnImpl ? name : findProgram(name, this.environment());
+  }
+
+  /** Starts the agent for something other than a conversation. */
+  startProgram(): AcpSubprocessLike {
+    const argv = [this.program(), ...this.command().slice(1)];
+    const env = this.environment();
+    const cwd = resolveSafeProbeCwd();
+    if (this.options.spawnImpl) return this.options.spawnImpl(argv, { cwd, env });
+    return this.withPipes(spawnExternalProgram(argv, {
+      cwd,
+      env,
+      driverId: this.id,
+      requireOsContainment: this.options.requireOsContainment,
+      stateDir: this.options.stateDir,
+      spawnContainedImpl: this.options.spawnContainedImpl,
+    }));
+  }
+
+  private withPipes(handle: ReturnType<typeof spawnExternalProgram>): AcpSubprocessLike {
+    const { pid, stdin, stdout, stderr, exited } = handle;
+    if (!stdin || !stdout) {
+      try { handle.kill(); } catch { /* ignore */ }
+      throw new Error(`ACP driver "${this.id}" failed to open stdio pipes`);
+    }
+    return { pid, stdin, stdout, stderr, exited, kill: (signal) => handle.kill(signal) };
+  }
+
   async probeStatus(): Promise<DriverStatusRecord> {
-    const cmd = this.resolveCommand();
+    const cmd = this.command();
     const bin = cmd[0] ?? 'acp';
     const found = this.options.spawnImpl
       ? bin
@@ -470,6 +524,15 @@ export class AcpAgentDriver implements AgentDriver {
 
   /** Asks the agent for its models by opening a session, in an empty folder, that nothing is sent to. */
   async probeModels(): Promise<DriverModelList> {
+    return this.modelsOfSession(ACP_LATE_MODELS_MS, AbortSignal.timeout(ACP_MODELS_TIMEOUT_MS));
+  }
+
+  /** Opens a session, in an empty folder, and ends it. Throws when the agent needs a sign-in for that. */
+  async openConversation(signal: AbortSignal): Promise<void> {
+    await this.modelsOfSession(0, AbortSignal.any([signal, AbortSignal.timeout(ACP_MODELS_TIMEOUT_MS)]));
+  }
+
+  private async modelsOfSession(waitForModelsMs: number, startSignal: AbortSignal): Promise<DriverModelList> {
     let list: DriverModelList = { models: [] };
     let gotModels: () => void = () => {};
     const listed = new Promise<void>((done) => { gotModels = done; });
@@ -484,24 +547,20 @@ export class AcpAgentDriver implements AgentDriver {
         if (list.models.length > 0) gotModels();
       },
     });
-    const cwd = await mkdtemp(join(tmpdir(), 'goodvibes-models-'));
+    const cwd = await mkdtemp(join(tmpdir(), MODEL_LIST_FOLDER));
     try {
-      const session = await asking.startSession({
-        sessionId: 'models',
-        cwd,
-        startSignal: AbortSignal.timeout(ACP_MODELS_TIMEOUT_MS),
-      });
-      if (list.models.length === 0) {
+      const session = await asking.startSession({ sessionId: 'models', cwd, startSignal });
+      if (list.models.length === 0 && waitForModelsMs > 0) {
         // Some agents read their list only after the session has been set up.
         let timer: ReturnType<typeof setTimeout> | undefined;
-        await Promise.race([listed, new Promise<void>((done) => { timer = setTimeout(done, ACP_LATE_MODELS_MS); })]);
+        await Promise.race([listed, new Promise<void>((done) => { timer = setTimeout(done, waitForModelsMs); })]);
         clearTimeout(timer);
       }
       await session.stop();
       return list;
     } catch (err) {
       const cause = err instanceof AcpHostError ? err.causeError : err;
-      if (cause instanceof AcpRequestError && cause.code === ACP_AUTH_REQUIRED_CODE) {
+      if (cause instanceof ProgramSignInNeededError || (cause instanceof AcpRequestError && cause.code === ACP_AUTH_REQUIRED_CODE)) {
         throw new ProgramSignInNeededError(`${this.displayName} is not signed in.`);
       }
       throw err;
@@ -510,9 +569,21 @@ export class AcpAgentDriver implements AgentDriver {
     }
   }
 
-  async startSession(sessionOpts: DriverSessionOptions): Promise<DriverSession> {
-    await this.options.beforeStart?.(sessionOpts);
-    const baseCmd = this.resolveCommand();
+  async openConversations({ cwd }: { readonly cwd?: string | undefined } = {}): Promise<StoredConversations> {
+    if (!this.options.spawnImpl && !resolveHarnessBinary(this.command()[0]!)) {
+      throw new ProgramNotInstalledError(`${this.displayName} is not installed.`);
+    }
+    const { proc } = this.launch({ sessionId: 'conversations', cwd: cwd ?? resolveSafeProbeCwd() });
+    return openAcpConversations({
+      program: proc,
+      name: this.displayName,
+      handshakeTimeoutMs: this.options.handshakeTimeoutMs,
+    });
+  }
+
+  /** Starts the program in the folder of a session, with what that session may open. */
+  private launch(sessionOpts: DriverSessionOptions) {
+    const baseCmd = this.command();
     const rawCombinedAdditional = [
       ...(sessionOpts.additionalWorkspaceRoots ?? []),
       ...(this.options.runnerCeiling?.workingDirectories ?? []),
@@ -602,14 +673,8 @@ export class AcpAgentDriver implements AgentDriver {
           }
         }
         // Start by the path `probeStatus` finds it at. A stand-in spawner takes made-up names.
-        let argv = cmd;
-        if (!this.options.spawnContainedImpl) {
-          const name = cmd[0]!;
-          const bin = resolveHarnessBinary(name, { env: baseEnv, cwd: sessionOpts.cwd });
-          if (!bin) throw new Error(`There is no program "${name}" on this computer. Install it, or add its folder to the search path (PATH).`);
-          argv = [bin, ...cmd.slice(1)];
-        }
-        const handle = spawnExternalProgram(argv, {
+        const argv = this.options.spawnContainedImpl ? cmd : [findProgram(cmd[0]!, baseEnv, sessionOpts.cwd), ...cmd.slice(1)];
+        proc = this.withPipes(spawnExternalProgram(argv, {
           cwd: sessionOpts.cwd,
           env: baseEnv,
           driverId: this.id,
@@ -625,24 +690,18 @@ export class AcpAgentDriver implements AgentDriver {
           extraRwBinds: optionRwBinds,
           stateDir: this.options.stateDir,
           spawnContainedImpl: this.options.spawnContainedImpl,
-        });
-        if (!handle.stdin || !handle.stdout) {
-          try { handle.kill(); } catch { /* ignore */ }
-          throw new Error(`ACP driver "${this.id}" failed to open stdio pipes`);
-        }
-        proc = {
-          pid: handle.pid,
-          stdin: handle.stdin,
-          stdout: handle.stdout,
-          stderr: handle.stderr,
-          exited: handle.exited,
-          kill: (sig) => handle.kill(sig),
-        };
+        }));
       }
     } catch (err) {
       throw new AcpHostError('spawn', err instanceof Error ? err.message : String(err), err);
     }
     this.options.onStarted?.(proc);
+    return { proc, baseEnv, level, folderMarks, extraWorkspaceRoots, combinedReadOnlyRoots, isNonOwnerSession };
+  }
+
+  async startSession(sessionOpts: DriverSessionOptions): Promise<DriverSession> {
+    await this.options.beforeStart?.(sessionOpts);
+    const { proc, baseEnv, level, folderMarks, extraWorkspaceRoots, combinedReadOnlyRoots, isNonOwnerSession } = this.launch(sessionOpts);
 
     const handshakeTimeoutMs = Math.max(500, this.options.handshakeTimeoutMs ?? ACP_HANDSHAKE_TIMEOUT_MS);
     const permissionWire = new AcpPermissionWire();
@@ -904,7 +963,7 @@ export class AcpAgentDriver implements AgentDriver {
             response = { outcome: { outcome: 'cancelled' } };
           } else {
             const acpKind = runsCommand ? 'execute' : typeof toolCall?.['kind'] === 'string' ? toolCall['kind'] : undefined;
-            const title =typeof toolCall?.['title'] === 'string' && toolCall['title'].trim()
+            const title = typeof toolCall?.['title'] === 'string' && toolCall['title'].trim()
               ? toolCall['title'].trim()
               : (acpKind ?? 'acp_tool');
             // Pass raw `rawInput` and `locations` UNMODIFIED into `runnerCeilingRefusal` so non-plain
@@ -1510,6 +1569,11 @@ export class AcpAgentDriver implements AgentDriver {
     const authenticate = async (methodId: string): Promise<void> => {
       await request('authenticate', { methodId }, ACP_SIGN_IN_TIMEOUT_MS);
     };
+    const signInNeeded = (err: AcpRequestError): ProgramSignInNeededError => {
+      this.options.onSignInSeen?.(false);
+      const said = /^\W*authentication (?:is )?required\W*$/i.test(err.message) ? '' : ` ${this.displayName} says: ${err.message}`;
+      return new ProgramSignInNeededError(`${signInNeededText(this.displayName)}${said}`);
+    };
 
     let initResult: Record<string, unknown> | null = null;
     let authMethods: readonly Record<string, unknown>[] = [];
@@ -1610,6 +1674,7 @@ export class AcpAgentDriver implements AgentDriver {
               ? ['session/load', 'session/resume']
               : ['session/resume', 'session/load'];
           for (const resumeMethod of resumeMethods) {
+            const isAnnounced = resumeMethod === 'session/load' ? supportsLoadSession : supportsResumeSession;
             try {
               const rawResumed = await request(resumeMethod, {
                 sessionId: sessionOpts.resumeSessionId,
@@ -1617,7 +1682,7 @@ export class AcpAgentDriver implements AgentDriver {
                 mcpServers: acpMcpServers,
                 ...folderParams,
                 ...setupExtras(true),
-              }, handshakeTimeoutMs);
+              }, isAnnounced ? this.options.handshakeTimeoutMs ?? ACP_REOPEN_TIMEOUT_MS : handshakeTimeoutMs);
               return { created: asRecord(version2 ? setupFromVersion2(rawResumed) : rawResumed), resumed: true };
             } catch (err) {
               if (closed || stopping || disconnected) throw err;
@@ -1633,24 +1698,18 @@ export class AcpAgentDriver implements AgentDriver {
         }, handshakeTimeoutMs);
         return { created: asRecord(version2 ? setupFromVersion2(created) : created), resumed: false };
       };
-      // The agent says when it needs a sign-in; only then is it signed in, and the setup tried once more.
       let setup: Awaited<ReturnType<typeof setUpSession>>;
       try {
         setup = await setUpSession();
       } catch (err) {
-        if (!(err instanceof AcpRequestError) || err.code !== ACP_AUTH_REQUIRED_CODE || authMethods.length === 0) throw err;
-        if (this.options.onlyListsModels) throw err;
-        const wanted = this.options.signInFirst;
-        const method = wanted
-          ? authMethods.find((m) => m['id'] === wanted)
-          : authMethods.find((m) => m['type'] === undefined || m['type'] === 'agent');
-        const methodId = wanted ?? (typeof method?.['id'] === 'string' ? method['id'] : undefined);
-        if (!methodId) {
-          throw new Error(`${this.displayName} needs a sign-in that only works in a terminal. Run it there once, then try again.`);
-        }
-        await authenticate(methodId);
+        const { signInFirst } = this.options;
+        if (!(err instanceof AcpRequestError) || err.code !== ACP_AUTH_REQUIRED_CODE) throw err;
+        if (signInFirst === undefined) throw signInNeeded(err);
+        if (authMethods.length === 0 || this.options.onlyListsModels) throw err;
+        await authenticate(signInFirst);
         setup = await setUpSession();
       }
+      this.options.onSignInSeen?.(true);
       const { created: sessionCreated, resumed: resumedExisting } = setup;
       // A resumed or loaded session already holds its history on the agent; do not send the handoff text again.
       if (!resumedExisting) {
@@ -1679,6 +1738,7 @@ export class AcpAgentDriver implements AgentDriver {
       }
     } catch (err) {
       await cleanupOnStartupError();
+      if (err instanceof ProgramSignInNeededError) throw err;
       throw new AcpHostError('session', err instanceof Error ? err.message : String(err), err);
     }
 
@@ -2038,7 +2098,10 @@ export class AcpAgentDriver implements AgentDriver {
                 }
                 if (promptNumber !== lastPrompt || turnSettled) return;
                 if (wentOn) isReplaced = true;
-                settle({ error: err });
+                const asksForSignIn = err instanceof AcpRequestError && err.code === ACP_AUTH_REQUIRED_CODE
+                  && this.options.signInFirst === undefined && authMethods.length > 0;
+                if (asksForSignIn) isReplaced = true;
+                settle({ error: asksForSignIn ? signInNeeded(err) : err });
               },
             );
             return sentId !== undefined && pending.has(sentId);

@@ -64,6 +64,28 @@ export interface PwaEnvironment {
   readonly removeWindowListener?: ((type: string, fn: EventListener) => void) | undefined;
   readonly readyState?: string | undefined;
   readonly reload?: (() => void) | undefined;
+  /** The start page as it is served now. */
+  readonly loadStartPage?: (() => Promise<string>) | undefined;
+  /** The head of the page that is open. */
+  readonly getOpenPage?: (() => string) | undefined;
+}
+
+/** The files a build of the app is made of, by their names in its page. They change with every build. */
+function buildFiles(html: string): readonly string[] {
+  return [...html.matchAll(/\s(?:src|href)="[^"]*\/assets\/([^"/?#]+)/g)].map((m) => m[1] ?? '');
+}
+
+async function loadStartPage(basePath: string): Promise<string> {
+  const response = await fetch(`${basePath}/`, { cache: 'no-store', headers: { accept: 'text/html' } }).catch(() => undefined);
+  if (!response?.ok) throw new Error('GoodVibes could not be reached to look for a new version.');
+  return response.text();
+}
+
+/** The Service Worker keeps the start page for times without a connection, and gives it out when the network is slow. */
+async function forgetStoredStartPage(): Promise<void> {
+  if (typeof caches === 'undefined') return;
+  const names = await caches.keys();
+  await Promise.all(names.filter((name) => /^goodvibes-.*shell/.test(name)).map((name) => caches.delete(name)));
 }
 
 export function detectIosSafari(userAgent: string): boolean {
@@ -329,12 +351,18 @@ export function createPwaController(env?: PwaEnvironment): PwaController {
       return 'dismissed';
     },
     checkForUpdate: async () => {
-      if (!registration || typeof registration.update !== 'function') return false;
-      await registration.update();
-      if (registration.waiting) {
-        setState({ swState: 'update-ready', updateAvailable: true });
-        return true;
-      }
+      // The desktop app brings its own copy of the page.
+      if (isDesktop()) return false;
+      const [served] = await Promise.all([
+        env?.loadStartPage ? env.loadStartPage() : loadStartPage(getBasePath()),
+        // Without it the comparison below still holds.
+        registration?.update?.().catch(() => undefined),
+      ]);
+      const open = new Set(buildFiles(env?.getOpenPage ? env.getOpenPage() : document.head.outerHTML));
+      const files = buildFiles(served);
+      if (open.size > 0 && files.length === 0) throw new Error('GoodVibes could not be reached to look for a new version.');
+      if (registration?.waiting) setState({ swState: 'update-ready', updateAvailable: true });
+      else if (files.some((file) => !open.has(file))) setState({ updateAvailable: true });
       return state.updateAvailable;
     },
     applyUpdate: () => {
@@ -345,7 +373,7 @@ export function createPwaController(env?: PwaEnvironment): PwaController {
       }
       if (!reloadedForUpdate) {
         reloadedForUpdate = true;
-        doReload();
+        void forgetStoredStartPage().catch(() => undefined).then(doReload);
       }
     },
   };

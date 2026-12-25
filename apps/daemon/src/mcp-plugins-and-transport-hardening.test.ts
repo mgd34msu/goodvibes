@@ -470,13 +470,6 @@ describe('Subscription OAuth async cancel/logout/supersede race & providers.heal
       activeSubscriptionFlows,
       cleanupSubscriptionFlow,
       secretValuesProvider: () => [],
-      harnessProviderService: {
-        cancelAuthLogin: async () => {},
-        logoutAuth: async () => {},
-        startAuthLogin: async () => ({ flowId: 'h1', status: 'pending' }),
-        getAuthFlow: () => undefined,
-        submitAuthCode: async () => ({ status: 'succeeded' }),
-      },
     } as unknown as DaemonContext;
 
     const exchangeGate: { release: (() => void) | null; started: (() => void) | null } = {

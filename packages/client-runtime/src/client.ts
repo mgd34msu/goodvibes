@@ -82,6 +82,7 @@ import {
   detachRelayTunnel,
   encodeOutboundWsFrames,
   type ActiveClientTransport,
+  type ClientAccess,
   type ClientTransportContext,
   type EventListener,
   type GoodVibesClientOptions,
@@ -220,6 +221,7 @@ export class GoodVibesClient {
       setState: (next) => this.setState(next),
       isRouteAllowedForCredentials: (route) => this.isRouteAllowedForCredentials(route),
       getTokenForRoute: (route) => this.getTokenForRoute(route),
+      applyAccess: (access) => this.applyAccess(access),
       resolveCurrentWsUrl: () => this.resolveCurrentWsUrl(),
       resolveCurrentHttpBaseUrl: () => this.resolveCurrentHttpBaseUrl(),
       hasMultiRouteOrRelay: () => this.hasMultiRouteOrRelay(),
@@ -380,6 +382,24 @@ export class GoodVibesClient {
   private getTokenForRoute(route: ClientRoute | null): string | undefined {
     if (!this.authToken || this.transport.disposed) return undefined;
     return this.isRouteAllowedForCredentials(route) ? this.authToken : undefined;
+  }
+
+  /** The daemon restarted: from here on the client talks to this address with this key, and with no other. */
+  private applyAccess(access: ClientAccess): void {
+    const t = this.transport;
+    this.authToken = access.token;
+    if (t.activeRoute && normalizeEndpointUrlForMatch(t.activeRoute.url) === normalizeEndpointUrlForMatch(access.wsUrl)) return;
+    const route: ClientRoute = {
+      id: t.activeRoute?.id ?? 'default',
+      kind: inferRouteKindFromUrl(access.wsUrl),
+      url: access.wsUrl,
+      httpBaseUrl: deriveHttpBaseUrl(access.wsUrl),
+      ...(t.activeRoute?.label ? { label: t.activeRoute.label } : {}),
+      primary: true,
+    };
+    this.boundEndpointKeys = new Set(computeRouteEndpointIdentityKeys([route], t.relayOptions));
+    t.routeSelector.setRoutes([route], this.environmentId);
+    t.activeRoute = route;
   }
 
   getStreamBudgetSnapshot(): StreamBudgetSnapshot {
@@ -1125,9 +1145,19 @@ export class GoodVibesClient {
 
   /** Ask the daemon for the drivers' current state and put it in `state.drivers`. */
   async refreshDrivers(): Promise<void> {
+    await this.readDrivers({});
+  }
+
+  /** For a list of the programs that the user opens: at once what is known, then what the programs say now. */
+  async openDrivers(): Promise<void> {
+    await this.readDrivers({});
+    await this.readDrivers({ refresh: true });
+  }
+
+  private async readDrivers(params: { readonly refresh?: true }): Promise<void> {
     const t = this.transport;
     const startGen = t.connectGen;
-    const res = await this.call<{ drivers?: ClientRuntimeState['drivers'] }>('drivers.status', {});
+    const res = await this.call<{ drivers?: ClientRuntimeState['drivers'] }>('drivers.status', params);
     if (t.closed || t.connectGen !== startGen || !Array.isArray(res?.drivers)) return;
     this.setState({ ...t.state, drivers: res.drivers });
   }

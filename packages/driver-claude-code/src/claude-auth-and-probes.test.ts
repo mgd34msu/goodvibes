@@ -140,9 +140,8 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     await Promise.resolve();
     await Promise.resolve();
     const updated = authMgr.getFlow(flow.flowId);
-    expect(updated?.acceptsCode).toBe(true);
-    expect(updated?.authUrl).toBe('https://claude.ai/oauth/authorize?state=xyz');
-    expect(updated?.status).toBe('awaiting_code');
+    expect(updated?.step).toEqual({ kind: 'page', url: 'https://claude.ai/oauth/authorize?state=xyz', bringsBack: 'code' });
+    expect(updated?.status).toBe('waiting');
 
     await authMgr.submitCode(flow.flowId, 'CODE-12345');
     expect(submittedLines).toEqual(['CODE-12345\n']);
@@ -178,9 +177,8 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
       const localFlow = await localMgr.startLogin({ method: 'claudeai', profileId: 'work', remote: false });
       // The link Claude Code opened leads to a page with a code, so a code is taken.
       expect(localMgr.getFlow(localFlow.flowId)).toMatchObject({
-        authUrl: 'https://claude.ai/oauth/authorize?state=posix_watch',
-        acceptsCode: true,
-        status: 'awaiting_code',
+        step: { kind: 'page', url: 'https://claude.ai/oauth/authorize?state=posix_watch', bringsBack: 'code' },
+        status: 'waiting',
       });
       // Claude Code can have saved an account although the sign-in was cancelled.
       expect(changed).toEqual([]);
@@ -229,6 +227,7 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     });
     const driver = new ClaudeCodeAgentDriver({ binaryPath: 'claude', spawnImpl: () => claude });
     const [list, usage] = await Promise.all([driver.probeModels(), driver.probeUsage()]);
+    expect(list.models.map(({ answersAs }) => answersAs)).toEqual(['claude-opus-5-6[1m]', 'claude-sonnet-5-6', undefined]);
     expect(list.account).toBe('u@example.com');
     // A window of a million tokens is an option of the model, unless the model only comes with it.
     expect(list.models.map(({ id, options = [] }) => [id, ...options.map((option) => option.id)])).toEqual([
@@ -895,17 +894,17 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     });
     const splitFlow = await splitMgr.startLogin({ method: 'claudeai', remote: true });
     for (let i = 0; i < 6; i++) await Promise.resolve();
-    // Chunk 1 ended mid-URL without whitespace/newline: must still be awaiting_url, not truncated!
-    expect(splitMgr.getFlow(splitFlow.flowId)?.authUrl).toBeUndefined();
-    expect(splitMgr.getFlow(splitFlow.flowId)?.status).toBe('awaiting_url');
+    // Chunk 1 ended mid-URL without whitespace/newline: must still be starting, not truncated!
+    expect(splitMgr.getFlow(splitFlow.flowId)?.step).toBeUndefined();
+    expect(splitMgr.getFlow(splitFlow.flowId)?.status).toBe('starting');
 
     // Enqueue remainder + newline: full un-truncated URL captured
     splitCtrl.enqueue(enc.encode('&code_challenge=xyz\n'));
     for (let i = 0; i < 6; i++) await Promise.resolve();
-    expect(splitMgr.getFlow(splitFlow.flowId)?.authUrl).toBe(
-      'https://claude.ai/oauth/authorize?client_id=abc&state=123&code_challenge=xyz',
-    );
-    expect(splitMgr.getFlow(splitFlow.flowId)?.status).toBe('awaiting_code');
+    expect(splitMgr.getFlow(splitFlow.flowId)?.step).toMatchObject({
+      url: 'https://claude.ai/oauth/authorize?client_id=abc&state=123&code_challenge=xyz',
+    });
+    expect(splitMgr.getFlow(splitFlow.flowId)?.status).toBe('waiting');
     await splitMgr.dispose();
 
     // 2. Remote mode: trailing URL without newline is flushed cleanly on stream EOF
@@ -930,8 +929,8 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     });
     const eofFlow = await eofMgr.startLogin({ method: 'claudeai', remote: true });
     for (let i = 0; i < 6; i++) await Promise.resolve();
-    expect(eofMgr.getFlow(eofFlow.flowId)?.authUrl).toBe('https://claude.ai/oauth/authorize?state=eof_only');
-    expect(eofMgr.getFlow(eofFlow.flowId)?.status).toBe('awaiting_code');
+    expect(eofMgr.getFlow(eofFlow.flowId)?.step).toMatchObject({ url: 'https://claude.ai/oauth/authorize?state=eof_only' });
+    expect(eofMgr.getFlow(eofFlow.flowId)?.status).toBe('waiting');
     await eofMgr.dispose();
 
     // 3. Local POSIX mode: stdout/stderr URL must NEVER clobber the authoritative BROWSER helper URL
@@ -964,8 +963,8 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
       });
       const localFlow = await localMgr.startLogin({ method: 'claudeai', remote: false });
       for (let i = 0; i < 6; i++) await Promise.resolve();
-      expect(localMgr.getFlow(localFlow.flowId)?.authUrl).toBe(authoritativeUrl);
-      expect(localMgr.getFlow(localFlow.flowId)?.status).toBe('pending');
+      expect(localMgr.getFlow(localFlow.flowId)?.step).toEqual({ kind: 'page', url: authoritativeUrl });
+      expect(localMgr.getFlow(localFlow.flowId)?.status).toBe('waiting');
       await localMgr.dispose();
     }
   });

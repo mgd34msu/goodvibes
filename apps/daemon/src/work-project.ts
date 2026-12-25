@@ -2,6 +2,7 @@ import { resolve, sep } from 'node:path';
 import { FOLDER_WITHOUT_PROJECT, type ProjectRecord, type ProjectResolver, type SessionRecord } from '@goodvibes/contracts';
 import type { EventSink } from '@goodvibes/kernel';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import type { DaemonContext } from './daemon-context.ts';
 
 /** The longest of these folders that is `inside` or holds it. */
 function nearestAbove<T>(inside: string, entries: readonly T[], folderOf: (entry: T) => string | undefined): T | undefined {
@@ -59,6 +60,17 @@ export function projectFolderFor(sink: EventSink, folder: string): string {
   if (project) return project.path;
   const real = resolvePathThroughSymlinks(folder);
   return sink.listProjects().find((p) => resolvePathThroughSymlinks(p.path) === real)?.path ?? folder;
+}
+
+/** Finds the skills of the projects again, after one was added. */
+export function discoverProjectSkills({ live, sink, dataDir }: Pick<DaemonContext, 'live' | 'sink' | 'dataDir'>): void {
+  if (!live.skillsRegistry) return;
+  try {
+    const projectRoots = [...new Set(sink.listProjects().map((project) => resolve(project.path)))].sort((a, b) => a.localeCompare(b));
+    live.skillsRegistry.autoDiscover({ projectRoots, dataDir });
+  } catch {
+    // The project is there without its skills.
+  }
 }
 
 /** Says which project a workflow, schedule, trigger, watcher or CI watch belongs to when it is made or started. */

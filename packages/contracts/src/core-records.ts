@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { SessionWorkspaceRootSchema } from './execution-schemas.ts';
-import { DRIVER_IDS, REASONING_EFFORTS, type ModelOption } from './programs.ts';
+import { DRIVER_IDS, REASONING_EFFORTS, type ModelOption, type ProgramServer, type ProgramServerRef } from './programs.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { MessagePartSchema } from './transcript.ts';
 
@@ -266,6 +266,18 @@ export const SessionRecordSchema = z.object({
 });
 export type SessionRecord = z.infer<typeof SessionRecordSchema>;
 
+const ProgramServerRefSchema = z.object({
+  driverId: DriverIdSchema,
+  profileId: z.string().min(1).optional(),
+  name: z.string().min(1),
+}) satisfies z.ZodType<ProgramServerRef>;
+
+export const ProgramServerSchema = ProgramServerRefSchema.extend({
+  signedIn: z.boolean().optional(),
+  leftOut: z.boolean().optional(),
+  quiet: z.boolean().optional(),
+}) satisfies z.ZodType<ProgramServer>;
+
 export const ToolActivitySummarySchema = z.object({
   callId: z.string().min(1),
   toolName: z.string().min(1),
@@ -277,6 +289,8 @@ export const ToolActivitySummarySchema = z.object({
   finishedAt: z.number().int().optional(),
   /** What it gave back, when that was kept; `session.toolOutputs` has the text. */
   output: ToolOutputInfoSchema.optional(),
+  /** The row says that this MCP server needs a sign-in. */
+  server: ProgramServerRefSchema.optional(),
 });
 export type ToolActivitySummary= z.infer<typeof ToolActivitySummarySchema>;
 
@@ -300,6 +314,8 @@ export const MessageRecordSchema = z.object({
   model: z.string().optional(),
   /** Why the turn failed. */
   error: z.string().optional(),
+  /** The reply was stopped for the instruction that follows it. */
+  isSteered: z.boolean().optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });
@@ -326,7 +342,7 @@ export const QueuedMessageRecordSchema = z.object({
   id: z.string().min(1),
   sessionId: z.string().min(1),
   content: z.string().min(1),
-  attachments: z.array(AttachmentRecordSchema).max(32).optional(),
+  attachments: z.array(AttachmentRecordSchema).optional(),
   /** The options it was written with. They count as long as the session keeps this program and model. */
   writtenWith: z.object({
     driverId: DriverIdSchema,
@@ -476,6 +492,8 @@ export const DriverStatusRecordSchema = z.object({
   displayName: z.string(),
   installed: z.boolean(),
   authenticated: z.boolean(),
+  /** The program has not said yet whether it is signed in. */
+  signInUnknown: z.boolean().optional(),
   version: z.string().optional(),
   binaryPath: z.string().optional(),
   e2eTestingPaused: z.boolean().optional(),

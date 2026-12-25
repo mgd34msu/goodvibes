@@ -156,6 +156,11 @@ export interface DaemonExecutionRuntime {
   readonly dispose: () => Promise<void>;
 }
 
+/** What is sent after a signal when whoever waited for it left no message of their own. */
+export function promptOfSignal(signalName: string, payload: unknown): string {
+  return `[Resumed from signal "${signalName}"] Payload: ${payload === undefined ? '{}' : JSON.stringify(payload).slice(0, 2_000)}`;
+}
+
 const SUSPENSION_WAKEUP_OUTBOX_KIND = 'turn.suspension.wakeup';
 const SUSPENSION_POLL_CAP_MS = 30_000;
 
@@ -300,7 +305,7 @@ export function createDaemonExecutionRuntime(
         ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
         ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
         goodvibesHomes: [daemon.dataDir],
-        sandboxed: daemon.hasOsContainment(),
+        sandboxed: daemon.hasOsContainment() && !daemon.isSandboxOff(),
         canIsolateNetwork: daemon.hasOsContainment(),
         autonomous: isAutonomousSession(req.sessionId),
         signal: req.signal,
@@ -459,7 +464,7 @@ export function createDaemonExecutionRuntime(
 
     // If this turn produced a multi-repo checkpoint group, perform atomic two-phase restore across ALL repos
     const firstWithGroup = matchingTurnCps.find((c) => Boolean(c.groupId));
-    const groupCps =firstWithGroup?.groupId ? daemon.sink.listCheckpointsByGroup(sessionId, firstWithGroup.groupId) : [];
+    const groupCps = firstWithGroup?.groupId ? daemon.sink.listCheckpointsByGroup(sessionId, firstWithGroup.groupId) : [];
     const targetCps = groupCps.length > 1 ? groupCps : [matchingTurnCps[0]!];
     const entries: Array<{ readonly cwd: string; readonly checkpoint: CheckpointRecord }> = [];
     for (const cp of targetCps) entries.push(...(await placesOf(cp)));
@@ -773,21 +778,16 @@ export function createDaemonExecutionRuntime(
         }
       }
       if (!resumePrompt && opts?.signalName) {
-        const payloadSnippet =
-          opts.signalPayload !== undefined
-            ? JSON.stringify(opts.signalPayload).slice(0, 2_000)
-            : '{}';
-        resumePrompt = `[Resumed from signal "${opts.signalName}"] Payload: ${payloadSnippet}`;
+        resumePrompt = promptOfSignal(opts.signalName, opts.signalPayload);
       } else if (!resumePrompt && opts?.resumedBy === 'timer') {
         resumePrompt = `[Resumed after durable suspension "${suspension.reason}"]`;
       }
-      let turnTriggered = false;
-      if (resumePrompt && sess.status === 'idle' && !daemon.pausedFleetSessions.has(sess.id)) {
-        const ov = daemon.engine.getSessionOverrides(sess.id);
-        daemon.engine.sendMessage(sess.id, resumePrompt, { explicitOwnerTurn: ov?.turnInputParty?.party !== 'other' });
-        turnTriggered = true;
-      }
-      return { resumed: true, turnTriggered };
+      if (!resumePrompt) return { resumed: true, turnTriggered: false };
+      // In a session that is paused the message waits in the queue.
+      const explicitOwnerTurn = daemon.engine.getSessionOverrides(sess.id)?.turnInputParty?.party !== 'other';
+      const sent = daemon.externalProtocols?.sendAfterWait(suspension, resumePrompt, explicitOwnerTurn)
+        ?? daemon.engine.sendMessage(sess.id, resumePrompt, { explicitOwnerTurn });
+      return { resumed: true, turnTriggered: sent.turnId !== undefined };
     } finally {
       resumingSuspensions.delete(suspension.id);
     }

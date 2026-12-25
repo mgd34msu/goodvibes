@@ -6,17 +6,12 @@ export function SubscriptionCard(props: {
   readonly signInLabel: string;
   readonly onSignIn: () => void;
   readonly onSignOut: () => void;
-  /** Other ways in, such as a stored API key. */
-  readonly others?: ReadonlyArray<{ readonly label: string; readonly run: () => void }> | undefined;
-  /** The sign-in under way. `authorizationUrl` is missing until the link is known. */
+  /** The sign-in under way. */
   readonly flow: {
-    readonly authorizationUrl?: string | undefined;
+    readonly authorizationUrl: string;
     readonly linkLabel: string;
-    readonly note?: string | undefined;
-    readonly codeField: boolean;
+    readonly note: string;
     readonly placeholder: string;
-    /** The sign-in is followed by itself, so there is nothing to check by hand. */
-    readonly reportsItself?: boolean | undefined;
   } | null;
   readonly onOpenLink: (url: string) => void;
   readonly code: string;
@@ -25,7 +20,6 @@ export function SubscriptionCard(props: {
   readonly onCancel: () => void;
 }) {
   const { flow, code } = props;
-  const url = flow?.authorizationUrl;
   return (
     <div className="gv-card">
       <div className="gv-row-between">
@@ -39,11 +33,6 @@ export function SubscriptionCard(props: {
               Sign Out
             </button>
           )}
-          {props.others?.map(({ label, run }) => (
-            <button key={label} type="button" className="gv-btn" onClick={run}>
-              {label}
-            </button>
-          ))}
           <button type="button" className="gv-btn gv-btn-accent" onClick={props.onSignIn}>
             {props.signInLabel}
           </button>
@@ -52,41 +41,30 @@ export function SubscriptionCard(props: {
       {flow && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12, marginTop: 6 }}>
           <div>
-            {url && (
-              <a
-                href={url}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={(e) => {
-                  e.preventDefault();
-                  props.onOpenLink(url);
-                }}
-              >
-                {flow.linkLabel}
-              </a>
-            )}
+            <a
+              href={flow.authorizationUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => {
+                e.preventDefault();
+                props.onOpenLink(flow.authorizationUrl);
+              }}
+            >
+              {flow.linkLabel}
+            </a>
             {flow.note}
           </div>
           <div className="gv-row">
-            {flow.codeField && (
-              <input
-                className="gv-input gv-mono"
-                style={{ flex: 1 }}
-                placeholder={flow.placeholder}
-                value={code}
-                onChange={(e) => props.onCodeChange(e.target.value)}
-              />
-            )}
-            {flow.codeField && (
-              <button
-                type="button"
-                className="gv-btn gv-btn-accent"
-                disabled={flow.reportsItself === true && !code.trim()}
-                onClick={props.onComplete}
-              >
-                {code.trim() || flow.reportsItself ? 'Complete Sign-In' : 'Check Status'}
-              </button>
-            )}
+            <input
+              className="gv-input gv-mono"
+              style={{ flex: 1 }}
+              placeholder={flow.placeholder}
+              value={code}
+              onChange={(e) => props.onCodeChange(e.target.value)}
+            />
+            <button type="button" className="gv-btn gv-btn-accent" onClick={props.onComplete}>
+              {code.trim() ? 'Complete Sign-In' : 'Check Status'}
+            </button>
             <button type="button" className="gv-btn" onClick={props.onCancel}>
               Cancel
             </button>

@@ -45,6 +45,8 @@ import {
   type ParsedPluginPromptEvent,
   type QuestionProgress,
 } from '../plugin-ui-events.ts';
+import { isReachedOverSsh, type LineTerminal } from '../program-login.ts';
+import { readHiddenSecretFromTty } from '../subcommands.ts';
 import {
   effortItems,
   loadPrograms,
@@ -59,10 +61,12 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
+import { projectOfSession } from '../session-folder.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
 import { InlineViewportRenderer, sanitizeTerminalPlainText } from '../tui/accessible.ts';
 import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
 import { createPasteBurstGuard, trackPasteFloodGuard } from '../tui/composer.ts';
+import { describeChangesError, listChangedFiles } from '../tui/git-changes.ts';
 import { emitToolResultImages, type InlineImagePayload } from '../tui/inline-images.ts';
 import { runInteractivePicker, type PickerItem } from '../tui/palette.ts';
 import {
@@ -117,7 +121,9 @@ export interface ExecuteSharedInteractiveLineHooks {
 export interface InlineReplSessionInput {
   readonly options: CliRunOptions;
   readonly parsed: ParsedCliArgs;
-  readonly cwd: string;
+  readonly folderOf: (sessionId: string) => string;
+  /** For what runs in this window itself. */
+  readonly folderHereOf: (sessionId: string) => string;
   readonly dataDir: string;
   readonly activeClient: GoodVibesClient;
   readonly snapshot: ShellSnapshot;
@@ -151,7 +157,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   const {
     options,
     parsed,
-    cwd,
+    folderOf,
+    folderHereOf,
     dataDir,
     activeClient,
     snapshot,
@@ -261,7 +268,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   if (!parsed.quiet && !inlineAccessible) {
     const cols = Math.max(40, process.stdout.columns ?? 92);
     const splashLines = renderSplashAnsi(cols, {
-      workingDir: cwd,
+      workingDir: folderOf(session.id),
       model: session.model ?? 'default',
       provider: session.driverId,
       toolCount: liveToolCount,
@@ -437,7 +444,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       inlineTurnActive = false;
       mdStream.reset();
       flushPendingInlineUsage();
-      writeInline('\n[Turn cancelled]\n');
+      writeInline(env.event.isSteered ? '\n' : '\n[Turn cancelled]\n');
       repaintPromptFn?.();
     } else if (env.event.type === 'turn.failed') {
       activeTools.clear();
@@ -464,7 +471,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         writeInlineErr('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
       }
     } else {
-      const expanded = expandAtFileMentions(promptToSend, cwd);
+      const expanded = expandAtFileMentions(promptToSend, folderHereOf(state.activeSessionId));
       for (const w of expanded.warnings) writeInlineErr(`${w}\n`);
       promptToSend = expanded.expanded;
     }
@@ -477,11 +484,15 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     let modalActive = false;
     let pendingYoloConfirmUntil = 0;
     let pendingAccessibleLineResolver: ((line: string | null) => void) | null = null;
+    /** A command waits for the next line, which is no message then. */
+    let lineAsked: { readonly isHidden: boolean; readonly take: (line: string | undefined) => void } | undefined;
+    /** Stops the command that is running, instead of the turn. */
+    let runningCommand: AbortController | undefined;
     const queuedAccessibleLines: string[] = [];
     let processingAccessibleLine = false;
 
     const completer = createInlineLineCompleter({
-      cwd,
+      getCwd: () => folderHereOf(state.activeSessionId),
       commands,
       slashMap,
       sshActive: Boolean(parsed.sshTarget),
@@ -496,8 +507,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       history: [...persistedHistory],
       historySize: 500,
     });
+    // Closing it on a terminal that is gone fails while it resets the keyboard, and it closes only when that is heard.
+    rl.on('error', () => {});
     const safePrompt = (): void => {
-      if (rlClosed || modalActive) return;
+      if (rlClosed || modalActive || (runningCommand && !lineAsked)) return;
       if (inlineAccessible) {
         writeInline('gv> ');
       } else {
@@ -514,7 +527,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     if (hasOutputMethod(rl)) {
       const writeEcho = rl._writeToOutput.bind(rl);
       rl._writeToOutput = (text: string): void => {
-        if (!secretAsked() || rl.line.startsWith('/') || text === '\n' || text === '\r\n') {
+        const isHidden = lineAsked ? lineAsked.isHidden : secretAsked() && !rl.line.startsWith('/');
+        if (!isHidden || text === '\n' || text === '\r\n') {
           writeEcho(text);
           return;
         }
@@ -585,6 +599,75 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
     };
 
+    /** Reads without showing what is typed, where the terminal itself would show it. */
+    const readHiddenLine = async (question: string, signal: AbortSignal): Promise<string | undefined> => {
+      const { stdin } = process;
+      // Readline listens to the same input, and would take the answer for a message.
+      const listeners = stdin.rawListeners('data') as Array<(...args: unknown[]) => void>;
+      stdin.removeAllListeners('data');
+      try {
+        return await readHiddenSecretFromTty(question, writeInline, stdin, signal) ?? undefined;
+      } finally {
+        for (const listener of listeners) stdin.on('data', listener);
+        if (!rlClosed) stdin.resume();
+      }
+    };
+
+    const askLine: LineTerminal['ask'] = async (question, { isHidden = false, signal }) => {
+      if (signal.aborted) return undefined;
+      const isTyped = !options.stdin && process.stdin.isTTY && queuedAccessibleLines.length === 0;
+      if (inlineAccessible && isHidden && isTyped) return readHiddenLine(question, signal);
+      const { promise, resolve } = Promise.withResolvers<string | undefined>();
+      const giveUp = (): void => resolve(undefined);
+      signal.addEventListener('abort', giveUp, { once: true });
+      try {
+        if (inlineAccessible) {
+          writeInline(`${question}: `);
+          void readAccessibleLine().then((line) => resolve(line ?? undefined));
+        } else {
+          if (rlClosed) return undefined;
+          lineAsked = { isHidden, take: resolve };
+          rl.setPrompt(`${question}: `);
+          safePrompt();
+        }
+        return await promise;
+      } finally {
+        signal.removeEventListener('abort', giveUp);
+        if (signal.aborted) {
+          pendingAccessibleLineResolver = null;
+          if (lineAsked && !rlClosed) {
+            rl.write(null, { ctrl: true, name: 'u' });
+            writeInline('\n');
+          }
+        }
+        lineAsked = undefined;
+        if (!inlineAccessible) rl.setPrompt('gv> ');
+      }
+    };
+
+    const lineTerminal: LineTerminal = {
+      write: (text) => writeInline(text),
+      ask: askLine,
+      choose: async (title, choices) => (await runWithModalPaused(() => invokePicker({
+        title,
+        items: choices,
+        theme: getEffectiveTheme(),
+        out: writeInline,
+        accessible: inlineAccessible,
+      })))?.id,
+      untilStopped: async (work) => {
+        const stop = new AbortController();
+        runningCommand = stop;
+        try {
+          await work(stop.signal);
+        } finally {
+          runningCommand = undefined;
+        }
+      },
+      isClosed: () => rlClosed,
+      isRemote: () => isReachedOverSsh() || activeClient.getActiveRoute()?.kind !== 'loopback',
+    };
+
     const liveHistory: string[] = [...persistedHistory];
 
     const activeSession = (): SessionRecord => activeClient.getState().sessions.find((s) => s.id === state.activeSessionId) ?? session;
@@ -614,7 +697,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (!picked) return;
       if (picked.id === REFRESH_ITEM) return pickProgramModel(program, true);
       if (picked.id === SIGN_IN_ITEM) {
-        writeInline(`Sign in with /login ${program.driverId}\n`);
+        writeInline(`Sign in with /login ${sanitizeDisplayText(program.acpAgentId ?? program.driverId)}\n`);
         return;
       }
       if (picked.id === OPTIONS_ITEM) {
@@ -663,13 +746,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           writeInline('Local Git changes/diff are disabled while --ssh is active (run `!git status` or `!git diff` for the remote repository).\n');
           return;
         }
-        const st = await activeClient.call<{ branch: string; totalAdditions: number; totalDeletions: number; files: Array<{ path: string; additions: number; deletions: number }> }>('git.status', { cwd }).catch(() => null);
-        if (!st) {
-          writeInline('Git status unavailable.\n');
-        } else {
-          writeInline(`Branch: ${sanitizeDisplayText(st.branch)} (+${st.totalAdditions} / -${st.totalDeletions})\n`);
-          for (const f of st.files) writeInline(`  ${sanitizeDisplayText(f.path)} (+${f.additions}/-${f.deletions})\n`);
-        }
+        writeInline(await listChangedFiles((method, params) => activeClient.call(method, params), folderOf(state.activeSessionId))
+          .catch((err: unknown) => `${describeChangesError(err)}\n`));
       } else if (kind === 'bookmarks') {
         const store = new BookmarkStore(join(dataDir, 'bookmarks.json'), join(dataDir, 'saved-blocks'));
         const items = store.list();
@@ -784,8 +862,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const buildCmdContext = (): SlashCommandContext => ({
       client: activeClient,
       sessionId: state.activeSessionId,
-      projectId: state.activeProjectId,
-      cwd,
+      projectId: projectOfSession(activeClient, state.activeSessionId, state.activeProjectId),
+      cwd: folderOf(state.activeSessionId),
       dataDir,
       sshActive: Boolean(parsed.sshTarget),
       nextCheckpointNum: () => ++state.checkpointCounter,
@@ -848,6 +926,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       },
       openPalette: openCommandPaletteModal,
       openWorkspaceModal: openInlineWorkspaceSummary,
+      lines: lineTerminal,
       onPluginsReloaded: async () => {
         await activeClient.call<{ tools?: unknown[] }>('tools.list', {}).catch(() => null);
       },
@@ -1287,7 +1366,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     } | null = null;
     // Live keypress shortcuts on interactive TTY (case-sensitive grace-windowed y/a/w/n approval, Shift+Tab w/ 2-step yolo confirm, Ctrl+K/Ctrl+P palette, Ctrl+R history, Ctrl+O/F2 fleet)
     const onKeypress = (ch: string, key?: { name?: string; shift?: boolean; ctrl?: boolean; meta?: boolean }): void => {
-      if (rlClosed || modalActive || !key) return;
+      if (rlClosed || modalActive || lineAsked || !key) return;
       inlineKeypressSeq += 1;
       const myKeypressSeq = inlineKeypressSeq;
       const now = Date.now();
@@ -1464,7 +1543,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
 
     // Redact sensitive slash command args immediately in readline history and persist
     rl.on('history', (history) => {
-      if (history[0] && secretAsked() && !isCommandWhileAsked(history[0])) {
+      if (history[0] && (lineAsked || (secretAsked() && !isCommandWhileAsked(history[0])))) {
         history.shift();
         return;
       }
@@ -1484,6 +1563,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           writeInline('\n[Cancelled]\n');
           resolve(null);
         }
+        return;
+      }
+      if (runningCommand) {
+        runningCommand.abort();
         return;
       }
       const st = activeClient.getState();
@@ -1623,6 +1706,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         drainAccessibleLines();
         return;
       }
+      if (lineAsked) {
+        lineAsked.take(line);
+        return;
+      }
       lineChain = lineChain
         .then(() => processTuiLine(line))
         .catch((err) => {
@@ -1632,6 +1719,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     });
     rl.on('close', () => {
       rlClosed = true;
+      lineAsked?.take(undefined);
       if (pendingAccessibleLineResolver) {
         const resolve = pendingAccessibleLineResolver;
         pendingAccessibleLineResolver = null;

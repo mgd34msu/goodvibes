@@ -54,7 +54,7 @@ describe('driver-native compaction, retry classification, wire SSE/tool assembly
           role: 'tool' as const,
           toolCallId: 'tc-sec-1',
           toolName: 'write',
-          content: `Wrote ${vaultSecret}`,
+          content: `Wrote ${vaultSecret}\n${'a line of the file\n'.repeat(40)}`,
         },
         {
           role: 'user' as const,

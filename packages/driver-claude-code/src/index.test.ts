@@ -52,7 +52,7 @@ describe('driver-claude-code', () => {
   });
 
   test('ClaudeAuthFlowManager.submitCode rejects without locking state on missing stdin or write throw', async () => {
-    // 1. Missing stdin rejects without setting codeSubmitted or status: 'pending'
+    // 1. Missing stdin rejects without setting codeSubmitted or status: 'checking'
     let resolveExit1!: (code: number) => void;
     const missingStdinMgr = new ClaudeAuthFlowManager({
       binaryPath: 'claude',
@@ -76,9 +76,9 @@ describe('driver-claude-code', () => {
     const flow1 = await missingStdinMgr.startLogin({ method: 'claudeai', remote: true });
     await Promise.resolve();
     await Promise.resolve();
-    expect(missingStdinMgr.getFlow(flow1.flowId)?.status).toBe('awaiting_code');
+    expect(missingStdinMgr.getFlow(flow1.flowId)?.status).toBe('waiting');
     await expect(missingStdinMgr.submitCode(flow1.flowId, 'CODE-1')).rejects.toThrow(/stdin pipe is unavailable/i);
-    expect(missingStdinMgr.getFlow(flow1.flowId)?.status).toBe('awaiting_code');
+    expect(missingStdinMgr.getFlow(flow1.flowId)?.status).toBe('waiting');
     // Still rejects with unavailable stdin (not "Code already submitted")
     await expect(missingStdinMgr.submitCode(flow1.flowId, 'CODE-2')).rejects.toThrow(/stdin pipe is unavailable/i);
     await missingStdinMgr.dispose();
@@ -120,11 +120,11 @@ describe('driver-claude-code', () => {
     const flow2 = await flakyStdinMgr.startLogin({ method: 'claudeai', remote: true });
     await Promise.resolve();
     await Promise.resolve();
-    expect(flakyStdinMgr.getFlow(flow2.flowId)?.status).toBe('awaiting_code');
+    expect(flakyStdinMgr.getFlow(flow2.flowId)?.status).toBe('waiting');
     await expect(flakyStdinMgr.submitCode(flow2.flowId, 'CODE-FIRST')).rejects.toThrow(/EPIPE-auth-stdin/);
-    expect(flakyStdinMgr.getFlow(flow2.flowId)?.status).toBe('awaiting_code');
+    expect(flakyStdinMgr.getFlow(flow2.flowId)?.status).toBe('waiting');
     const retrySnap = await flakyStdinMgr.submitCode(flow2.flowId, 'CODE-RETRY');
-    expect(retrySnap.status).toBe('pending');
+    expect(retrySnap.status).toBe('checking');
     expect(written).toEqual(['CODE-RETRY\n']);
     await flakyStdinMgr.dispose();
   });

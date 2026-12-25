@@ -61,6 +61,9 @@ function correctClaudeCodeCosts(db: Database): void {
   });
 }
 
+/** `UsageLedger` keeps the ledger now, for every user, and has taken over what was in this one. */
+const DROP_LEDGER = 'DROP TABLE mod_usage_ledger';
+
 export const MOD_OBSERVE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -75,5 +78,13 @@ export const MOD_OBSERVE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_observe_v2_claude_code_cost_per_turn',
     checksumSource: '-- data-v2:mod_usage_ledger(cost_usd)',
     up: correctClaudeCodeCosts,
+  },
+  {
+    version: 3,
+    name: 'mod_observe_v3_ledger_moved',
+    checksumSource: DROP_LEDGER,
+    up(db: Database): void {
+      db.exec(DROP_LEDGER);
+    },
   },
 ];

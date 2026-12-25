@@ -2,7 +2,7 @@ import type { ToolOutput } from '@goodvibes/contracts';
 import type { DriverTurnCallbacks } from '@goodvibes/driver-core';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
-import { toolAttachments, type CoreToolDefinition, type ReadImage, type ToolRegistry } from '@goodvibes/tools-core';
+import { toolAttachments, withFileIds, type CoreToolDefinition, type ReadImage, type ToolRegistry } from '@goodvibes/tools-core';
 import { withCompletionRepairContext } from './retry.ts';
 import { AdmittedLanes, planToolBatch, runBounded, toolCallLane } from './tool-batch.ts';
 import type { ConversationMessage, ParsedLlmResponse } from './wire-shared.ts';
@@ -92,6 +92,7 @@ export interface ExecuteToolCallRoundInput {
   readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly judgmentPort?: JudgmentPort | (() => JudgmentPort | undefined) | undefined;
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
+  readonly isSandboxOff?: (() => boolean) | undefined;
   readonly history: ConversationMessage[];
   readonly turnMessageId?: string | undefined;
   readonly trackedReadFiles: Set<string>;
@@ -138,6 +139,7 @@ export async function executeToolCallRound(
     taintLedger,
     judgmentPort,
     requireOsContainment,
+    isSandboxOff,
     history,
     turnMessageId,
     trackedReadFiles,
@@ -555,6 +557,7 @@ export async function executeToolCallRound(
                   taintLedger,
                   judgmentPort: typeof judgmentPort === 'function' ? judgmentPort() : judgmentPort,
                   ...(resolvedRequireOsContainment ? { requireOsContainment: true } : {}),
+                  ...(isSandboxOff?.() ? { isSandboxOff: true } : {}),
                   ...(approvalOutcome.isolateNetwork !== undefined ? { isolateNetwork: approvalOutcome.isolateNetwork } : {}),
                 });
                 if (toolOut.ok) {
@@ -565,14 +568,12 @@ export async function executeToolCallRound(
                   }
                 }
                 const detail = boundTextHeadTail(toolOut.summary ?? effectiveDesc.detail ?? '', MAX_TOOL_DETAIL_CHARS, 'tool detail') || undefined;
-                const boundedImages = boundToolImages(toolOut.images);
+                const files = toolAttachments(item.callId, toolOut.files);
+                const boundedImages = boundToolImages(withFileIds(toolOut.images, files));
                 const imageDropNotice = boundedImages.droppedCount > 0
                   ? `\n[Omitted ${boundedImages.droppedCount} tool image(s) exceeding image count/size cap]`
                   : '';
-                const shown: ToolOutput = {
-                  ...(toolOut.shown ?? { kind: 'text', text: toolOut.output }),
-                  files: toolAttachments(item.callId, toolOut.files),
-                };
+                const shown: ToolOutput = { ...(toolOut.shown ?? { kind: 'text', text: toolOut.output }), files };
                 const boundedOutput = boundTextHeadTail(toolOut.output, MAX_TOOL_OUTPUT_CHARS, 'tool output');
                 if (signal.aborted) {
                   safeOnToolResult(item.callId, 'cancelled', detail, 'Turn aborted', shown);

@@ -14,11 +14,20 @@ export function toolAttachments(callId: string, files: readonly ToolFile[] | und
   }));
 }
 
+/** The pictures and PDFs a call brought, those that are kept in the conversation with the attachment they are. */
+export function withFileIds(images: readonly ReadImage[] | undefined, attachments: readonly AttachmentRecord[]): readonly ReadImage[] | undefined {
+  if (attachments.length === 0) return images;
+  return images?.map((image) => {
+    const fileId = attachments.find((a) => a.dataBase64 === image.dataBase64)?.id;
+    return fileId === undefined ? image : { ...image, fileId };
+  });
+}
+
 /** The pictures and PDFs among the attachments of a reply that one of its calls brought. */
 export function imagesOfCall(callId: string, attachments: readonly AttachmentRecord[] | undefined): ReadImage[] {
   return (attachments ?? []).flatMap(({ id, name, mimeType, dataBase64 }) => (
     dataBase64 && id.startsWith(idPrefix(callId)) && /^(?:image\/(?:png|jpeg|gif|webp)|application\/pdf)$/.test(mimeType)
-      ? [{ mimeType, dataBase64, path: name }]
+      ? [{ mimeType, dataBase64, path: name, fileId: id }]
       : []));
 }
 

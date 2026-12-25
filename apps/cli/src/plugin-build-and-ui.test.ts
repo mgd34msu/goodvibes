@@ -310,6 +310,35 @@ describe('plugin init, validate AST+bundle dry-run, and build|pack E2E', () => {
     }
   });
 
+  test('init and build never replace or remove files that a build did not write', async () => {
+    const work = makeTmp('gv-keep-files-');
+    const dataDir = makeTmp('gv-keep-files-home-');
+    const contentOf = (path: string): string => readFileSync(join(work, path), 'utf8');
+    mkdirSync(join(work, 'project'));
+    writeFileSync(join(work, 'project', 'package.json'), 'my project');
+    const init = await execPluginCli(['plugin', 'init', '--id', 'keeper', '--out', 'project'], work, dataDir);
+    expect(init.code).toBe(1);
+    expect(init.stderr).toContain('package.json');
+    expect(readdirSync(join(work, 'project'))).toEqual(['package.json']);
+    expect(contentOf('project/package.json')).toBe('my project');
+
+    expect((await execPluginCli(['plugin', 'init', '--id', 'keeper', '--kind', 'skill', '--out', 'pack'], work, dataDir)).code).toBe(0);
+    mkdirSync(join(work, 'out', 'photos'), { recursive: true });
+    writeFileSync(join(work, 'out', 'photos', 'a.jpg'), 'photo');
+    const build = async () => execPluginCli(['plugin', 'build', 'pack', '--out', 'out'], work, dataDir);
+    expect((await build()).code).toBe(0);
+    writeFileSync(join(work, 'pack', 'skills', 'keeper', 'SKILL.md'), '---\nname: keeper\ndescription: second build\n---\n');
+    expect((await build()).code).toBe(0);
+    expect(contentOf('out/skills/keeper/SKILL.md')).toContain('second build');
+
+    writeFileSync(join(work, 'out', 'skills', 'keeper', 'SKILL.md'), 'written by hand');
+    const refused = await build();
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain('skills/keeper/SKILL.md');
+    expect(contentOf('out/skills/keeper/SKILL.md')).toBe('written by hand');
+    expect(contentOf('out/photos/a.jpg')).toBe('photo');
+  });
+
   test('validate and sign reject import macros and >2MiB / >8MiB snapshot byte limits', async () => {
     const work = makeTmp('gv-p3-b1-neg-');
     const dataDir = makeTmp('gv-p3-b1-neg-home-');

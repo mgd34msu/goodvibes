@@ -104,6 +104,8 @@ function makeStubActions(overrides: Partial<TuiSessionActions> = {}): {
     triggerModelWorkspaceRefresh: () => {},
     loadProvidersForModal: async () => [],
     startSubscriptionAuthFlow: () => {},
+    openInBrowser: () => {},
+    lendTerminal: () => () => {},
     refreshGitDirty: () => {},
     refreshAutonomyFallback: () => {},
     resyncActiveSession: () => {},
@@ -630,7 +632,7 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
           mode: 'oauth-pending',
           keyDraft: '',
           codeDraft: 'auth-code-123',
-          oauthInfo: { provider: 'claude-code', flowId: 'flow-1', kind: 'harness', acceptsCode: true },
+          oauthInfo: { provider: 'openai-codex', flowId: 'flow-1', kind: 'pkce' },
           refreshing: false,
           loadTicket: 1,
         };
@@ -671,7 +673,7 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
       expect(okStub.calls).toContain('cancelSubscriptionAuth');
       if (tui.activeWorkspaceModal?.kind === 'providers') {
         expect(tui.activeWorkspaceModal.mode).toBe('browse');
-        expect(tui.activeWorkspaceModal.statusNotice).toContain('Signed in to claude-code');
+        expect(tui.activeWorkspaceModal.statusNotice).toContain('Signed in to openai-codex');
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -927,7 +929,7 @@ describe('TUI approval safety, modal handlers, plugin prompts, and 8-bit C1 inpu
       // Sibling M6 audit: Changes modal diff scroll on narrow (40x18) compact pane must reach the last hunk line
       const hunks = Array.from({ length: 15 }, (_, i) => `+hunk-line-${String(i + 1).padStart(2, '0')}`);
       const files = [{ path: 'src/demo.ts', added: 15, removed: 0, hunks }];
-      const maxDiff = measureChangesDiffMaxScroll({ files, selectedIndex: 0, cols: 40, rows: 18 });
+      const { max: maxDiff } = measureChangesDiffMaxScroll({ scope: 'working', files, selectedIndex: 0, cols: 40, rows: 18 });
       expect(maxDiff).toBeGreaterThan(15 - 8);
       const chgLayer = buildChangesModal({
         scope: 'working',

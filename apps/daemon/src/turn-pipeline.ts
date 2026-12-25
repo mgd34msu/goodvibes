@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, realpathSync } from 'node:fs';
+import { mkdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import {
   acpSelection,
@@ -30,18 +30,13 @@ import {
   programCommand,
   resolveEffectiveHarnessRiskClass,
   sameProgramMode,
-  withAttachmentPaths,
   workForSession,
   type DriverSession,
+  type DriverSessionOptions,
   type DriverTurnUsage,
+  type ProgramAccount,
 } from '@goodvibes/driver-core';
-import {
-  type ContextEditEntry,
-  type DecisionRouterTier,
-  type NativeDriverSession,
-  type NativeDriverTurnCallbacks,
-  type NativePriorHistoryMessage,
-} from '@goodvibes/driver-native';
+import type { DecisionRouterTier, NativeDriverSession, NativeDriverTurnCallbacks } from '@goodvibes/driver-native';
 import type { WorkflowStepDef, WorkflowStepRunContext, WorkflowToolRunner } from '@goodvibes/mod-workflows';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import {
@@ -80,11 +75,12 @@ import type {
 } from './daemon-context.ts';
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
 import { asDriverChoice } from './model-choices.ts';
+import { keepConversation, storedConversation, withFileTexts } from './model-conversation.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
 import { instructionsHash, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
 import { conversationTitle, programAsking, programProfileId, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
-import { attachmentFilesDir, removeAttachmentFiles, saveAttachmentFiles } from './attachment-files.ts';
+import { attachmentFilesDir, removeAttachmentFiles, withAttachedFiles, withAttachedTexts, withEarlierFiles } from './attachment-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
@@ -302,6 +298,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     tools,
     harnessProviderService,
     programSetups,
+    programServers,
+    usageHistory,
     fleet,
     pluginHost,
     exposure,
@@ -325,6 +323,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     codeIndexStores,
     codeIndexSchedulers,
     hasOsContainment,
+    isSandboxOff,
     assertDriverAllowedByManagedPolicy,
     resolveEmbeddingProvider,
     resolveTargetProject,
@@ -541,10 +540,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             });
             provisionedRepoRoot = resolvedRepoRoot;
             provisionedWorktreeRoot = wt.path;
-            const candidateSubdirPath = hasSubdir ? join(wt.path, relSubdir) : wt.path;
-            effectiveWorktreePath = hasSubdir && existsSync(candidateSubdirPath)
-              ? candidateSubdirPath
-              : wt.path;
+            effectiveWorktreePath = hasSubdir ? join(wt.path, relSubdir) : wt.path;
+            // A project's folder that is not in the last commit yet is missing in the worktree.
+            if (hasSubdir) mkdirSync(effectiveWorktreePath, { recursive: true });
             effectiveBranchName = wt.branch;
             provisionedWorktree = true;
           } catch (err) {
@@ -1039,7 +1037,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             } else if (env.event.type === 'turn.failed') {
               finish({ sessionId: child.id, status: 'failed', content: env.event.error });
             } else if (env.event.type === 'turn.cancelled') {
-              finish({ sessionId: child.id, status: 'cancelled', content: env.event.partialContent });
+              // Stopped for an instruction, it goes on with that.
+              if (!env.event.isSteered) finish({ sessionId: child.id, status: 'cancelled', content: env.event.partialContent });
             } else if (env.event.type === 'session.deleted') {
               finish({ sessionId: child.id, status: 'cancelled', content: 'Delegated session deleted' });
             } else if (
@@ -1163,7 +1162,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
             ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
             goodvibesHomes: [dataDir],
-            sandboxed: hasOsContainment(),
+            sandboxed: hasOsContainment() && !isSandboxOff(),
             canIsolateNetwork: hasOsContainment(),
             autonomous: isAutonomousSession(ctx.sessionId),
             signal: ctx.signal,
@@ -1583,9 +1582,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         let liveSec = await readLiveSessionSecurity();
         let cached = activeDriverSessions.get(ctx.session.id);
         if (cached) idleDriverSessions.cancelRelease(cached);
+        /** The message this turn goes on from. */
+        const previousMessageId = sink.getMessage(ctx.userMessageId)?.parentId;
         const canGoOn = (entry: ActiveDriverSessionEntry, sec: Awaited<ReturnType<typeof readLiveSessionSecurity>>): boolean => {
           if (entry.session.isAlive?.() === false) return false;
-          if (entry.session.driverId === 'native') return entry.isNonOwner || !sec.nonOwner;
+          // GoodVibes' own agent is opened from what is stored when that is not where its conversation ends.
+          if (entry.session.driverId === 'native') return (entry.isNonOwner || !sec.nonOwner) && entry.seenThrough === previousMessageId;
           // A program is started read-only for a session a channel writes in.
           return entry.isNonOwner === sec.nonOwner;
         };
@@ -1631,6 +1633,20 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           }
           // Other instructions and additional folders wait for the next start.
           return !picked && work !== undefined;
+        };
+        /** A program does not start on an account that a sign-in is changing. */
+        const signInOver = async (account: ProgramAccount): Promise<void> => {
+          if (!harnessProviderService.isSigningIn(driver.id, account)) return;
+          const row: ToolActivitySummary = {
+            callId: `sign-in-${ctx.turnId}`,
+            toolName: 'sign_in',
+            label: `Waits until the sign-in to ${programAsking(driver.id)} is over`,
+            status: 'running',
+            startedAt: Date.now(),
+          };
+          engine.emitToolCall(ctx.session.id, ctx.turnId, row);
+          await doneOrAborted(harnessProviderService.accountReady(driver.id, account), ctx.signal);
+          if (!ctx.signal.aborted) engine.emitToolCall(ctx.session.id, ctx.turnId, { ...row, status: 'done', finishedAt: Date.now() });
         };
         const entryAtStart = cached;
         const wantsSuggestion = driver.id === 'native' ? undefined : nextMessages.wantedAfter(ctx);
@@ -1723,12 +1739,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           if (entryAtStart && driver.id !== 'native' && entryAtStart.mcpGeneration !== live.mcpConfigGeneration) {
             daemon.execution?.mcpGateway.revokeBySession(ctx.session.id);
           }
-          // Carry prior conversation history including preserved `tools` and `attachments` (never dropping tool-only assistant turns),
-          // preserving message IDs so `session.contextEdit` matches on cold/live turns.
           const storedMessages = sink.listMessages(ctx.session.id);
           // A message no program has got goes with the next prompt, so it is not also part of the history.
           const isOutstanding = (id: string): boolean => id === ctx.userMessageId || undelivered.has(ctx.session.id, id);
-          const allPriorRecords = storedMessages
+          const priorRecords = storedMessages
             .filter(
               (m) =>
                 m.id !== ctx.assistantMessageId
@@ -1739,28 +1753,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                   || (m.attachments !== undefined && m.attachments.length > 0)
                 ),
             );
-          const slicedRecords = allPriorRecords.slice(-40);
-          const fullNonSystemRecords = allPriorRecords.filter((m) => m.role !== 'system');
-          const priorMessages: Array<
-            Omit<NativePriorHistoryMessage, 'role'> & { readonly role: 'user' | 'assistant' | 'system' }
-          > = slicedRecords.map((m) => ({
-            id: m.id,
-            role: m.role,
-            content: m.content,
-            ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments } : {}),
-            ...(m.tools && m.tools.length > 0
-              ? {
-                  tools: m.tools.map((t) => ({
-                    callId: t.callId,
-                    toolName: t.toolName,
-                    label: t.label,
-                    ...(t.detail !== undefined ? { detail: t.detail } : {}),
-                    status: t.status,
-                    ...(t.error !== undefined ? { error: t.error } : {}),
-                  })),
-                }
-              : {}),
-          }));
+          const history: NonNullable<DriverSessionOptions['history']> = driver.id === 'native'
+            ? await withFileTexts(dataDir, ctx.session.id, storedConversation(sink, ctx.session.id, ctx.turnId))
+            : (await Promise.all(priorRecords.slice(-40).map((m) => withEarlierFiles(dataDir, ctx.session.id, m))))
+                .map((m) => ({ role: m.role, content: m.content }));
           const MAX_STARTUP_SECURITY_RETRIES = 2;
           let startedSession: DriverSession | undefined;
           let reopened: ReopenableConversation | undefined;
@@ -1771,6 +1767,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             await doneOrAborted(idleDriverSessions.ended(ctx.session.id, driver.id, liveSec.acpAgentId), ctx.signal);
             const updated = programSetups.busy(driver.id);
             if (updated) await doneOrAborted(updated, ctx.signal);
+            await signInOver(liveSec);
             if (live.daemonStopped || sink.isClosed() || ctx.signal.aborted) {
               throw new Error(`Daemon stopped or turn aborted before driver start: ${ctx.session.id}`);
             }
@@ -1798,6 +1795,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               attemptNonOwner || (driver.id === 'native' && attemptPermMode === 'plan')
                 ? []
                 : daemon.collectDriverMcpSpecs(driver.id, ctx.session.id);
+            const leftOutServers = programServers.leftOut(driver.id, attemptProfileId);
             const sessionWsCtx = daemon.execution?.getSessionWorkspaceContext(ctx.session.id);
             const effectiveTurnInputParty = attemptOv?.turnInputParty;
             // The conversation is no longer that of the transcript once a rewind or another branch has
@@ -1853,7 +1851,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(chosen.options?.length ? { options: chosen.options } : {}),
               ...(attemptSystemPrompt ? { systemPrompt: attemptSystemPrompt } : {}),
               ...(mcpServers.length > 0 ? { mcpServers } : {}),
-              ...(priorMessages.length > 0 ? { history: priorMessages } : {}),
+              ...(leftOutServers.length > 0 ? { leftOutServers } : {}),
+              ...(history.length > 0 ? { history } : {}),
               startSignal: ctx.signal,
             });
             const started = await new Promise<DriverSession>((resolveStart, rejectStart) => {
@@ -1914,7 +1913,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 || latest.systemPrompt !== attemptSystemPrompt
                 || latest.reasoning !== attemptReasoning
                 || latest.acpAgentId !== attemptAcpAgentId
-                || (driver.id !== 'native' && live.mcpConfigGeneration !== attemptMcpGen);
+                || (driver.id !== 'native' && live.mcpConfigGeneration !== attemptMcpGen)
+                || harnessProviderService.isSigningIn(driver.id, latest);
               if (boundaryChanged) {
                 if (attempt >= MAX_STARTUP_SECURITY_RETRIES) {
                   throw new Error(`Session security boundary changed repeatedly during driver startup: ${ctx.session.id}`);
@@ -1966,53 +1966,26 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             isNonOwner: liveSec.nonOwner,
             mcpGeneration: startedMcpGeneration,
             ...(driver.id === 'acp' ? { acpAgentId: liveSec.acpAgentId } : {}),
-            seenThrough: reopened?.lastMessageId,
+            seenThrough: driver.id === 'native' ? previousMessageId : reopened?.lastMessageId,
             isWorkStopped: reopened?.isWorkStopped,
             instructionsHash: (startedSession.hasInstructions ? undefined : reopened?.instructionsHash)
               ?? instructionsHash(liveSec.systemPrompt),
           };
           activeDriverSessions.set(ctx.session.id, cached);
-          // Replay any pending context edits recorded before this native driver session started,
-          // resolving any remaining `targetIndex` against full hydrated non-system history or mapping
-          // future indices accurately past the expanded hydrated conversation slot count.
-          const pendingEdits = pendingContextEdits.get(ctx.session.id);
-          if (pendingEdits && pendingEdits.length > 0) {
-            const nativeSess = startedSession as NativeDriverSession;
-            if (typeof nativeSess.addContextEdit === 'function') {
-              const expandedHydratedNonSystemCount =
-                nativeSess.getHistoryMessageIds?.().filter((m) => m.role !== 'system').length
-                ?? slicedRecords.reduce((acc, rec) => {
-                  if (rec.role === 'system') return acc;
-                  if (rec.role === 'assistant' && rec.tools && rec.tools.length > 0) {
-                    const hasFinal = rec.content.trim().length > 0 || (rec.attachments !== undefined && rec.attachments.length > 0);
-                    return acc + 1 + rec.tools.length + (hasFinal ? 1 : 0);
-                  }
-                  return acc + 1;
-                }, 0);
-              for (const edit of pendingEdits) {
-                if (edit.targetMessageId === undefined && edit.targetIndex !== undefined) {
-                  if (edit.targetIndex < 0) continue;
-                  const fullTarget = fullNonSystemRecords[edit.targetIndex];
-                  if (fullTarget) {
-                    const resolvedEdit: ContextEditEntry = {
-                      ...edit,
-                      targetMessageId: fullTarget.id,
-                      targetIndex: undefined,
-                    };
-                    nativeSess.addContextEdit(resolvedEdit);
-                    continue;
-                  }
-                  const futureOffset = edit.targetIndex - fullNonSystemRecords.length;
-                  if (futureOffset < 0) continue;
-                  nativeSess.addContextEdit({
-                    ...edit,
-                    targetIndex: expandedHydratedNonSystemCount + futureOffset,
-                  });
-                } else {
-                  nativeSess.addContextEdit(edit);
-                }
-              }
+          // What the user left out of the conversation, or gave the model in other words, holds for this session too.
+          // One that names its message by position counts the messages on screen, and can be about one still to come.
+          const nativeSess = startedSession as NativeDriverSession;
+          for (const edit of (nativeSess.addContextEdit && pendingContextEdits.get(ctx.session.id)) || []) {
+            if (edit.targetMessageId !== undefined || edit.targetIndex === undefined) {
+              nativeSess.addContextEdit?.(edit);
+              continue;
             }
+            const counted = priorRecords.filter((m) => m.role !== 'system');
+            const target = counted[edit.targetIndex];
+            const given = nativeSess.getHistoryMessageIds?.().filter((m) => m.role !== 'system').length ?? 0;
+            nativeSess.addContextEdit?.(target
+              ? { ...edit, targetMessageId: target.id, targetIndex: undefined }
+              : { ...edit, targetIndex: given + edit.targetIndex - counted.length });
           }
           // Commit Turn-1 skills baseline ONLY once the system prompt is actually delivered to driver.startSession
           if (live.skillsRegistry && live.optInRuntimes.skills && !liveSec.nonOwner && !skillsTurnOneRendered.has(ctx.session.id)) {
@@ -2060,6 +2033,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             && latestUsage.inputTokens === u.inputTokens
             && latestUsage.outputTokens === u.outputTokens
             && latestUsage.cacheReadTokens === u.cacheReadTokens
+            && latestUsage.cacheWriteTokens === u.cacheWriteTokens
+            && latestUsage.thinkingTokens === u.thinkingTokens
             && latestUsage.costUsd === u.costUsd;
           if (isCounted && latestUsage?.model === u.model) return;
           const prevUsage = latestUsage;
@@ -2189,7 +2164,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
               ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
               goodvibesHomes: [dataDir],
-              sandboxed: hasOsContainment(),
+              sandboxed: hasOsContainment() && !(driver.id === 'native' && isSandboxOff()),
               canIsolateNetwork: driver.id === 'native' && hasOsContainment(),
               autonomous: isTurnAutonomous,
               signal: effectiveSignal,
@@ -2250,23 +2225,26 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             const seen = transcript.findIndex((m) => m.id === program.seenThrough);
             const since = seen < 0
               ? []
-              : transcript.slice(seen + 1).filter((m) =>
-                  m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && m.content.trim() && !handed.some((h) => h.id === m.id));
+              : await Promise.all(transcript.slice(seen + 1)
+                  .filter((m) =>
+                    m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && m.content.trim() && !handed.some((h) => h.id === m.id))
+                  .map((m) => withEarlierFiles(dataDir, ctx.session.id, m)));
             const catchUp = formatHandoffPrefix({
               ...(program.instructionsHash === currentInstructions ? {} : { systemPrompt: liveSec.systemPrompt }),
               ...(since.some((m) => m.role === 'user') ? { history: since } : {}),
             }).trimEnd();
             if (catchUp) promptBlocks.unshift(catchUp);
-            const saved = await saveAttachmentFiles(dataDir, ctx.session.id, attachments);
-            userRequest = withAttachmentPaths(ctx.prompt, saved);
-            const earlier = await Promise.all(missed.map(async (m) => {
-              const files = await saveAttachmentFiles(dataDir, ctx.session.id, m.attachments);
-              return { files, text: withAttachmentPaths(m.text, files) };
-            }));
-            attachments = [...earlier.flatMap((m) => m.files), ...saved];
+            const current = await withAttachedFiles(dataDir, ctx.session.id, ctx.prompt, attachments);
+            userRequest = current.text;
+            const earlier = await Promise.all(missed.map((m) => withAttachedFiles(dataDir, ctx.session.id, m.text, m.attachments)));
+            attachments = [...earlier.flatMap((m) => m.files), ...current.files];
             if (earlier.length > 0) {
               promptBlocks.push(`[Earlier messages that did not reach you]\n${earlier.map((m) => m.text).join('\n\n')}`);
             }
+          } else {
+            const message = await withAttachedTexts(dataDir, ctx.session.id, { content: ctx.prompt, attachments });
+            userRequest = message.content;
+            attachments = message.attachments;
           }
           // One of the program's own commands goes alone; what it has missed goes with the message after it.
           const typed = driver.id === 'native' ? undefined : programCommand(ctx.prompt);
@@ -2296,6 +2274,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             undelivered.delivered(ctx.session.id, delivered);
             idleDriverSessions.remember(ctx.session.id, program);
           };
+          let isConversationKept = false;
+          /** Keeps what the model was given, so that the session can be opened with it again. */
+          const onConversation: NativeDriverTurnCallbacks['onConversation'] = (messages, summaryId) => {
+            if (sink.isClosed() || !sink.getMessage(ctx.userMessageId)) return;
+            keepConversation(sink, { sessionId: ctx.session.id, turnId: ctx.turnId }, messages, { startsTurn: !isConversationKept, summaryId });
+            isConversationKept = true;
+            program.seenThrough = ctx.assistantMessageId;
+          };
           /** The row that says the program tries a failed request again; it ends when the program goes on. */
           let retryRow: ToolActivitySummary | undefined;
           let retryRows = 0;
@@ -2324,9 +2310,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ...(attachments.length > 0 ? { attachments } : {}),
             userMessageId: ctx.userMessageId,
             assistantMessageId: ctx.assistantMessageId,
+            ...(driver.id === 'native' ? { userText: sink.getMessage(ctx.userMessageId)?.content ?? ctx.prompt } : {}),
             title: conversationTitle(sink.getSession(ctx.session.id)?.title ?? ctx.session.title, transcript),
             ...(ctx.continuation?.continuesReply ? { continuesCutOff: true } : {}),
             onPromptSent,
+            ...(driver.id === 'native' ? { onConversation } : {}),
             onPromptRefused: () => {
               isPromptSent = false;
               if (program.seenThrough === ctx.assistantMessageId) program.seenThrough = seenBefore;
@@ -2410,6 +2398,22 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               if (live.daemonStopped) return;
               const suggestion = nextMessages.suggest(ctx, text);
               if (suggestion) daemon.auth?.broadcastCustomEvent({ type: 'session.suggested', sessionId: ctx.session.id, suggestion });
+            },
+            onServerNeedsSignIn: (name) => {
+              if (!isCurrentTurnActive()) return;
+              const { profileId } = program;
+              const server = { driverId: driver.id, ...(profileId ? { profileId } : {}), name };
+              if (!programServers.noteMissingSignIn(ctx.session.id, server)) return;
+              const at = Date.now();
+              engine.emitToolCall(ctx.session.id, ctx.turnId, {
+                callId: `mcp-sign-in-${randomUUID()}`,
+                toolName: 'mcp_sign_in',
+                label: `The MCP server "${name}" needs a sign-in, so ${programAsking(driver.id)} works without it.`,
+                status: 'done',
+                startedAt: at,
+                finishedAt: at,
+                server,
+              });
             },
             onSignOfLife: () => noteSignOfLife(ctx.session.id),
             onToolCall: (tool) => {
@@ -2529,14 +2533,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         }
         if (!live.daemonStopped && !sink.isClosed() && latestUsage && (latestUsage.inputTokens > 0 || latestUsage.outputTokens > 0 || (latestUsage.costUsd ?? 0) > 0)) {
           try {
-            live.observeService?.recordUsage({
+            usageHistory.record({
+              ...latestUsage,
               sessionId: ctx.session.id,
               driverId: resolvedDriverId,
+              agent: resolvedDriverId === 'acp' ? idleEntry?.acpAgentId : undefined,
+              conversation: resolvedDriverId === 'native' ? undefined : idleEntry?.session.resumeState?.()?.sessionId,
+              folder: resolveSessionCwd(ctx.session.id),
               model: loggedModel,
-              inputTokens: latestUsage.inputTokens,
-              outputTokens: latestUsage.outputTokens,
-              ...(latestUsage.cacheReadTokens !== undefined ? { cacheReadTokens: latestUsage.cacheReadTokens } : {}),
-              ...(latestUsage.costUsd !== undefined ? { costUsd: latestUsage.costUsd } : {}),
             });
           } catch { /* ignore ledger write failure */ }
         }
@@ -2842,6 +2846,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           cleanup();
           rejectStep(new Error(ev.error));
         } else if (ev.type === 'turn.cancelled') {
+          // Stopped for an instruction, it goes on with that.
+          if (ev.isSteered) return;
           settled = true;
           cleanup();
           rejectStep(new Error('Workflow step cancelled'));
@@ -2961,7 +2967,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ...(wfTaintSpec && wfTaintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: wfTaintSpec.stripQuotedFields } : {}),
       ...(wfOwnerEmail ? { ownerAddresses: [wfOwnerEmail] } : {}),
       goodvibesHomes: [dataDir],
-      sandboxed: hasOsContainment(),
+      sandboxed: hasOsContainment() && !isSandboxOff(),
       canIsolateNetwork: hasOsContainment(),
       autonomous: isAutonomousSession(sess.id),
       signal: combinedSignal,
@@ -2988,6 +2994,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         taintLedger: policy.taintLedger,
         judgmentPort: live.currentJudgmentPort,
         requireOsContainment: policy.requiresOsContainment(),
+        ...(isSandboxOff() ? { isSandboxOff: true } : {}),
         ...(gate.isolateNetwork === true ? { isolateNetwork: true } : gate.allowNetworkOnce ? { isolateNetwork: false } : {}),
       });
     } catch (execErr) {

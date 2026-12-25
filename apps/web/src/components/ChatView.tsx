@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
 import {
   ArrowUp,
   Camera,
@@ -26,6 +26,7 @@ import {
   suggestedNextMessage,
   type ClientRuntimeState,
   type GoodVibesClient,
+  type ProgramAccountRef,
 } from '@goodvibes/client-runtime';
 import {
   acpSelection,
@@ -35,6 +36,7 @@ import {
   type ApprovalAnswer,
   type ApprovalScope,
   type DriverId,
+  type DriverStatusRecord,
   type MessageRecord,
   type ProgramCommands,
   type ReasoningEffort,
@@ -51,6 +53,7 @@ import {
   nextApprovalVisibilityState,
 } from '../lib/approval-hotkey-guard.ts';
 import { collectBranchLineage } from '../lib/branch-lineage.ts';
+import { useChatScroll } from '../lib/chat-scroll.ts';
 import {
   ClientStore,
   useBackgroundWorkLine,
@@ -76,15 +79,9 @@ import {
   isDesktopShell,
   type DesktopScreenshotResult,
 } from '../lib/desktop-bridge.ts';
+import { endSending, useDraft, type DraftFile } from '../lib/drafts.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
-import {
-  firstInSight,
-  useChatHistory,
-  useKeptMatch,
-  useKeptPlace,
-  useMessageWindow,
-  useRowInSight,
-} from '../lib/older-messages.ts';
+import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
 import {
   BUILTIN_SLASH_SUGGESTIONS,
   mergeSlashSuggestions,
@@ -92,7 +89,7 @@ import {
   useProgramSlashSuggestions,
 } from '../lib/plugin-slash-commands.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
-import { safeGetLocalStorage } from '../lib/safe-browser.ts';
+import { isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import {
   loadPersistedTurnFailures,
@@ -105,6 +102,9 @@ import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { setWakeSettingsInStorage } from '../lib/voice/wake-settings.ts';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
+import { ConversationTotal } from './ConversationTotal.tsx';
+import { ImportButton } from './ImportButton.tsx';
+import { ImportNote } from './ImportNote.tsx';
 import type { InspectorTab } from './InspectorPanels.tsx';
 import {
   fetchSessionTurnInjections,
@@ -131,23 +131,12 @@ const ModelOptionsMenu = lazy(() =>
 const ProgramModelPicker = lazy(() =>
   import('./ProgramModelPicker.tsx').then((m) => ({ default: m.ProgramModelPicker })),
 );
+const ProgramSignInDialog = lazy(() =>
+  import('./ProgramSignIn.tsx').then((m) => ({ default: m.ProgramSignInDialog })),
+);
 const ScreenshotAnnotatorModal = lazy(() =>
   import('./ScreenshotAnnotatorModal.tsx').then((m) => ({ default: m.ScreenshotAnnotatorModal })),
 );
-
-const VIRTUALIZE_THRESHOLD = 40;
-const VIRTUAL_WINDOW_SIZE = 44;
-const VIRTUAL_OVERSCAN = 10;
-const ESTIMATED_ROW_HEIGHT_PX = 112;
-
-export interface ComposerAttachment {
-  readonly id: string;
-  readonly name: string;
-  readonly mimeType: string;
-  readonly sizeBytes: number;
-  readonly dataBase64?: string | undefined;
-  readonly textPreview: string;
-}
 
 export async function retryFailedTurn(params: {
   readonly client: {
@@ -203,10 +192,17 @@ function readFileAsBase64(file: File): Promise<string> {
     reader.onload = () => {
       const result = typeof reader.result === 'string' ? reader.result : '';
       const comma = result.indexOf(',');
-      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+      resolve(comma >= 0 ? result.slice(comma + 1) : '');
     };
     reader.readAsDataURL(file);
   });
+}
+
+function driverBadge({ e2eTestingPaused, installed, authenticated, signInUnknown }: DriverStatusRecord): string {
+  if (e2eTestingPaused) return 'paused';
+  if (!installed) return 'missing';
+  if (authenticated) return 'ready';
+  return signInUnknown ? 'installed' : 'unauth';
 }
 
 function StopButton({ isStopping: isBeingStopped, title, onStop }: {
@@ -231,6 +227,8 @@ export function ChatView(props: {
   readonly client: GoodVibesClient | null;
   readonly state?: ClientRuntimeState | undefined;
   readonly clientStore?: ClientStore | undefined;
+  /** The computer whose sessions these are. */
+  readonly hostId?: string | undefined;
   readonly activeSession?: SessionRecord | undefined;
   readonly activeProjectName?: string | undefined;
   readonly activeCwd: string;
@@ -248,6 +246,7 @@ export function ChatView(props: {
     client,
     state: stateProp,
     clientStore: storeProp,
+    hostId = 'default',
     activeSession,
     activeCwd,
     reasoningEffort,
@@ -300,7 +299,7 @@ export function ChatView(props: {
     ? (activeSessionId ? (stateProp.olderMessagesBySession?.[activeSessionId] ?? 0) : 0)
     : storeOlderCount;
   const isNewChat = olderCount === 0 && messages.every(holdsOnlyStarted);
-  const queued =stateProp
+  const queued = stateProp
     ? (activeSessionId ? (stateProp.queuedBySession[activeSessionId] ?? []) : [])
     : storeQueued;
   const lastUsage = stateProp
@@ -320,8 +319,9 @@ export function ChatView(props: {
   /** The reply whose suggestion the user has put aside. */
   const [dismissedSuggestion, setDismissedSuggestion] = useState<string>();
 
-  const [composer, setComposer] = useState('');
-  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const draft = useDraft(activeSessionId, hostId);
+  const { text: composer, setText: setComposer, files: attachments, setFiles: setAttachments } = draft;
+  const isSending = draft.sending !== undefined && draft.sending.client === client;
   const [capturingScreenshot, setCapturingScreenshot] = useState(false);
   const [pendingScreenshot, setPendingScreenshot] = useState<DesktopScreenshotResult | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -340,6 +340,7 @@ export function ChatView(props: {
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [signInAccount, setSignInAccount] = useState<ProgramAccountRef>();
   const [optionsOpen, setOptionsOpen] = useState(false);
   const optionsButtonRef = useRef<HTMLButtonElement | null>(null);
   const [acpAgents, setAcpAgents] = useState<readonly { readonly id: string; readonly displayName: string }[]>([]);
@@ -357,7 +358,6 @@ export function ChatView(props: {
     readonly sessionId: string | undefined;
     readonly records: readonly TurnInjectionProvenanceRecord[];
   }>({ sessionId: undefined, records: [] });
-  const [sending, setSending] = useState(false);
   const {
     recording,
     speakingActive,
@@ -388,8 +388,10 @@ export function ChatView(props: {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchCursor, setSearchCursor] = useState(0);
+  /** Counts what a person asked the search for. Each leads to its match once, however long older messages take to load. */
+  const [searchCount, setSearchCount] = useState(0);
+  const shownSearchRef = useRef(0);
 
-  const sendInFlightRef = useRef(false);
   const retryingTurnRef = useRef(false);
   const retryGenRef = useRef(0);
   const [retryingTurn, setRetryingTurn] = useState(false);
@@ -406,13 +408,10 @@ export function ChatView(props: {
   const editingQueueSessionIdRef = useRef<string | undefined>(undefined);
   const hostGenRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const msgRefs = useRef<Record<string, HTMLElement | null>>({});
 
   useEffect(() => {
     hostGenRef.current += 1;
-    sendInFlightRef.current = false;
-    setSending(false);
     retryGenRef.current += 1;
     retryingTurnRef.current = false;
     setRetryingTurn(false);
@@ -435,7 +434,6 @@ export function ChatView(props: {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
-      sendInFlightRef.current = false;
       branchActionGenRef.current += 1;
       branchActionInFlightRef.current = false;
     };
@@ -516,15 +514,7 @@ export function ChatView(props: {
     return () => window.removeEventListener('keydown', onKey, true);
   }, [searchOpen]);
 
-  const scrollContainerRef = useRef<HTMLElement | null>(null);
-  const pinnedToBottomRef = useRef(true);
-  const lastScrollTopRef = useRef(0);
-  const autoScrollRafRef = useRef<number | null>(null);
-  const windowScrollRafRef = useRef<number | null>(null);
-  const rowHeightsRef = useRef<Map<string, number>>(new Map());
-  const [virtualWindow, setVirtualWindow] = useMessageWindow(messages, VIRTUAL_WINDOW_SIZE);
-  useKeptPlace(messages, scrollContainerRef, msgRefs);
-  const bringInSight = useRowInSight(scrollContainerRef, msgRefs);
+  const scroll = useChatScroll({ sessionId: activeSessionId, messages, thinking: thinkingByMessage, rowsRef: msgRefs });
   const isSearching = searchOpen && searchQuery.trim() !== '';
   const history = useChatHistory({
     client,
@@ -532,8 +522,8 @@ export function ChatView(props: {
     messages,
     olderCount,
     wantsAll: isSearching || compareOpen,
-    scrollRef: scrollContainerRef,
-    pinnedToBottomRef,
+    scrollRef: scroll.boxRef,
+    isAtEnd: scroll.isAtEnd,
     onError: (err) => {
       setCompareOpen(false);
       notifyRpcErr(err);
@@ -654,73 +644,23 @@ export function ChatView(props: {
   const searchMatchSet = useMemo(() => new Set(searchMatches), [searchMatches]);
   useKeptMatch(searchQuery, searchMatches, (by) => setSearchCursor((c) => c + by));
 
-  // Keep virtualized window anchored to bottom when messages grow and user is pinned to bottom.
-  // The newest rows have to be drawn before the chat scrolls to its end.
-  useLayoutEffect(() => {
-    if (messages.length <= VIRTUALIZE_THRESHOLD) {
-      setVirtualWindow({ start: 0, end: messages.length });
+  useEffect(() => {
+    if (shownSearchRef.current === searchCount) return;
+    const targetId = searchMatches[searchCursor % Math.max(1, searchMatches.length)];
+    if (targetId === undefined) {
+      // A match that only comes with a later message is not what was searched for.
+      if (olderCount === 0) shownSearchRef.current = searchCount;
       return;
     }
-    if (pinnedToBottomRef.current) {
-      const end = messages.length;
-      const start = Math.max(0, end - VIRTUAL_WINDOW_SIZE);
-      setVirtualWindow({ start, end });
-    }
-  }, [messages.length, activeSessionId]);
+    shownSearchRef.current = searchCount;
+    scroll.goTo(targetId, searchQuery.trim());
+  }, [searchCount, searchCursor, searchMatches, olderCount]);
 
-  useEffect(() => {
-    if (searchMatches.length === 0) {
-      setSearchCursor(0);
-      return;
-    }
-    const clamped = searchCursor % searchMatches.length;
-    const targetId = searchMatches[clamped];
-    if (!targetId) return;
-    if (messages.length > VIRTUALIZE_THRESHOLD) {
-      const targetIdx = messages.findIndex((m) => m.id === targetId);
-      if (targetIdx >= 0 && (targetIdx < virtualWindow.start || targetIdx >= virtualWindow.end)) {
-        const nextStart = Math.max(0, targetIdx - VIRTUAL_OVERSCAN);
-        const nextEnd = Math.min(messages.length, nextStart + VIRTUAL_WINDOW_SIZE);
-        setVirtualWindow({ start: nextStart, end: nextEnd });
-        // Not smoothly: the rows on the way are not drawn.
-        bringInSight(targetId);
-        return;
-      }
-    }
-    msgRefs.current[targetId]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }, [searchCursor, searchMatches, messages, virtualWindow.start, virtualWindow.end]);
-
-  // Coalesce streaming auto-scroll behind requestAnimationFrame
-  const lastMsg = messages[messages.length - 1];
-  const streamTick = `${messages.length}:${typeof lastMsg?.content === 'string' ? lastMsg.content.length : 0}:${Array.isArray(lastMsg?.tools) ? lastMsg.tools.length : 0}:${typeof lastMsg?.thinking === 'string' ? lastMsg.thinking.length : 0}:${queued.length}:${backgroundWork !== undefined}`;
-  useEffect(() => {
-    if (searchOpen || !pinnedToBottomRef.current) return undefined;
-    if (typeof requestAnimationFrame !== 'function') {
-      scrollEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
-      return undefined;
-    }
-    if (autoScrollRafRef.current !== null) return undefined;
-    autoScrollRafRef.current = requestAnimationFrame(() => {
-      autoScrollRafRef.current = null;
-      if (!searchOpen && pinnedToBottomRef.current) {
-        scrollEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
-      }
-    });
-    return undefined;
-  }, [streamTick, searchOpen]);
-
-  useEffect(() => {
-    return () => {
-      if (autoScrollRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(autoScrollRafRef.current);
-        autoScrollRafRef.current = null;
-      }
-      if (windowScrollRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(windowScrollRafRef.current);
-        windowScrollRafRef.current = null;
-      }
-    };
-  }, []);
+  const findNext = (): void => {
+    if (searchMatches.length === 0) return;
+    setSearchCursor((c) => (c + 1) % searchMatches.length);
+    setSearchCount((n) => n + 1);
+  };
 
   const resolveApprovalWithStepUp = async (
     approvalId: string,
@@ -987,22 +927,24 @@ export function ChatView(props: {
   };
 
   const ingestFiles = async (fileList: FileList | File[]): Promise<void> => {
-    const next: ComposerAttachment[] = [];
+    const next: DraftFile[] = [];
     const maxBytes = 8 * 1024 * 1024;
     const maxTotalBytes = 10 * 1024 * 1024;
     let totalBytes = attachments.reduce((sum, a) => sum + a.sizeBytes, 0);
-    for (const file of Array.from(fileList).slice(0, 8)) {
+    const skipped = new Map<string, string[]>();
+    const skip = (file: File, reason: string): void => {
+      skipped.set(reason, [...(skipped.get(reason) ?? []), file.name]);
+    };
+    for (const file of Array.from(fileList)) {
       if (file.size > maxBytes) {
-        onNotify(`Skipped ${file.name}: exceeds 8 MB attachment limit`, 'error');
+        skip(file, 'larger than 8 MB');
         continue;
       }
       if (totalBytes + file.size > maxTotalBytes) {
-        onNotify(`Skipped ${file.name}: combined attachments exceed 10 MB limit`, 'error');
+        skip(file, 'one message takes 10 MB of files');
         continue;
       }
       totalBytes += file.size;
-      const id = `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      const isImage = file.type.startsWith('image/');
       const lowerName = file.name.toLowerCase();
       const docMime = file.type === 'application/pdf' || lowerName.endsWith('.pdf')
         ? 'application/pdf'
@@ -1013,147 +955,73 @@ export function ChatView(props: {
             : lowerName.endsWith('.pptx')
               ? 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
               : '';
-      if (isImage || docMime) {
-        const dataBase64 = await readFileAsBase64(file).catch(() => '');
-        const label = docMime === 'application/pdf' ? 'PDF' : docMime ? 'Document' : 'Image';
-        next.push({
-          id,
-          name: file.name,
-          mimeType: docMime || file.type,
-          sizeBytes: file.size,
-          ...(dataBase64 ? { dataBase64 } : {}),
-          textPreview: `[${label}: ${file.name} (${Math.max(1, Math.round(file.size / 1024))} KB)]`,
-        });
-      } else {
-        const text = await file.text().catch(() => '');
-        next.push({ id, name: file.name, mimeType: file.type || 'text/plain', sizeBytes: file.size, textPreview: text.slice(0, 16_000) });
+      const dataBase64 = await readFileAsBase64(file).catch(() => undefined);
+      if (dataBase64 === undefined) {
+        skip(file, 'could not be read');
+        continue;
       }
+      next.push({
+        id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        name: file.name,
+        mimeType: docMime || file.type || 'text/plain',
+        sizeBytes: file.size,
+        dataBase64,
+      });
     }
     if (next.length > 0) setAttachments((prev) => [...prev, ...next]);
-  };
-
-  const buildOutboundPayload = (): {
-    readonly prompt: string;
-    readonly wireAttachments: Array<{ readonly id: string; readonly name: string; readonly mimeType: string; readonly sizeBytes: number; readonly dataBase64?: string | undefined }>;
-  } => {
-    const base = composer.trim();
-    const wireAttachments = attachments.map((a) => ({
-      id: a.id,
-      name: a.name,
-      mimeType: a.mimeType,
-      sizeBytes: a.sizeBytes,
-      ...(a.dataBase64 ? { dataBase64: a.dataBase64 } : {}),
-    }));
-    const textBlocks = attachments
-      .filter((a) => !a.dataBase64)
-      .map((a) => `<attachment name="${a.name}">\n${a.textPreview}\n</attachment>`);
-    const prompt = [base, ...textBlocks].filter(Boolean).join('\n\n')
-      || (wireAttachments.length > 0 ? `Attached ${wireAttachments.map((a) => a.name).join(', ')}` : '');
-    return { prompt, wireAttachments };
+    for (const [reason, names] of skipped) onNotify(`Skipped ${names.join(', ')}: ${reason}`, 'error');
   };
 
   const handleSend = async (steer = false): Promise<void> => {
     const raw = composer.trim();
-    if (!client || sending || sendInFlightRef.current) return;
-    if (!steer && raw.startsWith('/')) {
-      if (raw === '/model') {
-        setComposer('');
-        setModelPickerOpen(true);
-        return;
-      }
-      const reqClient = client;
-      const reqHostGen = hostGenRef.current;
-      sendInFlightRef.current = true;
-      setSending(true);
-      try {
+    if (!client || (!raw && attachments.length === 0)) return;
+    // Taken before the session is made, so that a second Enter makes no second one.
+    const sending = draft.startSending(client);
+    if (!sending) return;
+    const reqClient = client;
+    const reqHostGen = hostGenRef.current;
+    const isCurrent = (): boolean =>
+      !unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
+    let done: 'message' | 'command' | undefined;
+    try {
+      if (!steer && raw.startsWith('/')) {
+        if (raw === '/model') {
+          done = 'command';
+          setModelPickerOpen(true);
+          return;
+        }
         if (raw === '/export' || raw.startsWith('/export ')) {
-          const fmt = raw.includes('json') ? 'json' : 'markdown';
-          setComposer('');
-          await handleExportSession(fmt);
+          done = 'command';
+          await handleExportSession(raw.includes('json') ? 'json' : 'markdown');
           return;
         }
-        const handled = await onSlashCommand(raw);
-        if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
-        if (handled) {
-          setComposer('');
-          return;
-        }
+        if (await onSlashCommand(raw)) done = 'command';
+        if (done || !isCurrent()) return;
         // An outside program has commands of its own, and answers itself when it does not know one.
         const own = activeSessionId
           ? await reqClient.call<ProgramCommands>('session.commands', { sessionId: activeSessionId }).catch(() => undefined)
           : undefined;
-        if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
-        if (activeSessionIdRef.current !== activeSessionId) return;
+        if (!isCurrent() || activeSessionIdRef.current !== activeSessionId) return;
         if (!own?.program) {
           onNotify(`Unknown command "${raw.split(/\s+/)[0]}". Press Ctrl+K for the Command Palette.`, 'info');
           return;
         }
-      } catch (err) {
-        if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
-          notifyRpcErr(err);
-        }
-        return;
-      } finally {
-        if (activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
-          sendInFlightRef.current = false;
-        }
-        if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
-          setSending(false);
-        }
       }
-    }
-    const { prompt, wireAttachments } = buildOutboundPayload();
-    if (!prompt) return;
-    const reqClient = client;
-    const reqHostGen = hostGenRef.current;
-    const reqSessionId = activeSessionId;
-    // Acquire synchronous in-flight lock BEFORE `onEnsureSession()` to prevent double-Enter
-    // from creating two sessions and dispatching duplicate turns.
-    sendInFlightRef.current = true;
-    setSending(true);
-    // Without a connection a message waits for it, and more may have been typed or attached by then.
-    const clearSent = (): void => {
-      setComposer((now) => (now.startsWith(composer) ? now.slice(composer.length).trimStart() : now));
-      setAttachments((now) => now.filter((a) => !attachments.includes(a)));
-    };
-    if (connection !== 'connected') onNotify('No connection. Your message goes out once it is back.', 'info');
-    try {
+      if (connection !== 'connected') onNotify('No connection. Your message goes out once it is back.', 'info');
       const sid = await onEnsureSession();
-      if (!sid || unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
-      const isSameTargetSession = (): boolean =>
-        reqSessionId !== undefined
-          ? activeSessionIdRef.current === reqSessionId
-          : (activeSessionIdRef.current === undefined || activeSessionIdRef.current === sid);
-      if (steer && isTurnActive) {
-        await callWithStepUp('turn.steer', {
-          sessionId: sid,
-          content: prompt,
-          ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
-        }, { idempotencyKey: newIdempotencyKey() });
-        if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
-        if (isSameTargetSession()) clearSent();
-        onNotify('Steered active turn', 'info');
-      } else {
-        await callWithStepUp('turn.send', {
-          sessionId: sid,
-          content: prompt,
-          ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
-        }, { idempotencyKey: newIdempotencyKey() });
-        if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
-        if (isSameTargetSession()) clearSent();
-      }
+      if (!sid || !isCurrent()) return;
+      const isSteer = steer && isTurnActive;
+      await callWithStepUp(isSteer ? 'turn.steer' : 'turn.send', {
+        sessionId: sid,
+        content: raw || `Attached ${sending.files.map((file) => file.name).join(', ')}`,
+        ...(sending.files.length > 0 ? { attachments: sending.files } : {}),
+      }, { idempotencyKey: newIdempotencyKey() });
+      done = 'message';
+      if (isSteer && isCurrent()) onNotify('Steered active turn', 'info');
     } catch (err) {
-      // Preserve composer text and attachments when send/steer fails
-      if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
-        notifyRpcErr(err);
-      }
+      if (isCurrent()) notifyRpcErr(err);
     } finally {
-      if (activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
-        sendInFlightRef.current = false;
-      }
-      if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
-        setSending(false);
-      }
+      endSending(sending, done);
     }
   };
 
@@ -1287,7 +1155,12 @@ export function ChatView(props: {
       }
       setEditingMsgId(null);
       onSelectSession(targetBranch.id, { freshlyCreated: true });
-      await callWithStepUp('turn.send', { sessionId: targetBranch.id, content: newText.trim() });
+      const attachments = known.find((m) => m.id === editedId)?.attachments;
+      await callWithStepUp('turn.send', {
+        sessionId: targetBranch.id,
+        content: newText.trim(),
+        ...(attachments?.length ? { attachments } : {}),
+      });
       if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
       onNotify('Branched & re-sent non-destructively (original thread preserved)', 'success');
     } catch (err) {
@@ -1449,6 +1322,11 @@ export function ChatView(props: {
     };
   }, [client, activeDriverId, activeSessionId]);
 
+  const signInToProgram = (): void => {
+    if (activeDriverId === 'native') onOpenSettings('providers');
+    else setSignInAccount({ driverId: activeDriverId, acpAgentId: selectedAcpAgentId || undefined });
+  };
+
   const greeting = useMemo(() => {
     const hour = new Date().getHours();
     if (hour < 12) return 'Good morning';
@@ -1466,12 +1344,6 @@ export function ChatView(props: {
   // Stable callbacks for memoized MessageRow so streaming tokens do not re-render earlier rows
   const handleRegisterMsgRef = useCallback((messageId: string, el: HTMLElement | null) => {
     msgRefs.current[messageId] = el;
-    if (el) {
-      const h = el.getBoundingClientRect?.().height;
-      if (typeof h === 'number' && h > 0) {
-        rowHeightsRef.current.set(messageId, h);
-      }
-    }
   }, []);
   const handleToggleThinking = useCallback((messageId: string) => {
     setExpandedThinking((prev) => ({ ...prev, [messageId]: !prev[messageId] }));
@@ -1516,53 +1388,6 @@ export function ChatView(props: {
     void handleExportRef.current('markdown');
   }, []);
 
-  const handleChatScroll = (el: HTMLElement): void => {
-    const isNearEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-    // The end also moves away when a reply grows or a line above the message box appears.
-    if (isNearEnd || el.scrollTop < lastScrollTopRef.current) pinnedToBottomRef.current = isNearEnd;
-    lastScrollTopRef.current = el.scrollTop;
-    history.loadNearTop();
-    if (messages.length <= VIRTUALIZE_THRESHOLD) return;
-    if (windowScrollRafRef.current !== null) return;
-    const updateWindow = (): void => {
-      windowScrollRafRef.current = null;
-      const container = scrollContainerRef.current;
-      // Older messages may have come in since the person scrolled.
-      const messages = activeMessagesRef.current;
-      if (!container || messages.length <= VIRTUALIZE_THRESHOLD) return;
-      const scrollTop = container.scrollTop;
-      const viewHeight = container.clientHeight || 600;
-      let acc = 0;
-      // The estimated heights only count when no row is in sight: with them the window would run away from the rows in sight.
-      const inSight = firstInSight(messages, container, msgRefs.current);
-      let firstVisible = Math.max(0, inSight);
-      for (let i = 0; inSight === -1 && i < messages.length; i += 1) {
-        const h = rowHeightsRef.current.get(messages[i]!.id) ?? ESTIMATED_ROW_HEIGHT_PX;
-        if (acc + h >= scrollTop) {
-          firstVisible = i;
-          break;
-        }
-        acc += h;
-      }
-      let lastVisible = firstVisible;
-      let span = 0;
-      for (let i = firstVisible; i < messages.length; i += 1) {
-        span += rowHeightsRef.current.get(messages[i]!.id) ?? ESTIMATED_ROW_HEIGHT_PX;
-        lastVisible = i;
-        if (span >= viewHeight) break;
-      }
-      const nextStart = Math.max(0, firstVisible - VIRTUAL_OVERSCAN);
-      const nextEnd = Math.min(messages.length, Math.max(lastVisible + VIRTUAL_OVERSCAN + 1, nextStart + VIRTUAL_WINDOW_SIZE));
-      setVirtualWindow({ start: nextStart, end: nextEnd });
-      if (inSight === -1) bringInSight(messages[firstVisible]!.id);
-    };
-    if (typeof requestAnimationFrame === 'function') {
-      windowScrollRafRef.current = requestAnimationFrame(updateWindow);
-    } else {
-      updateWindow();
-    }
-  };
-
   return (
     <div
       className={`gv-chat-root ${dragging ? 'dragging' : ''}`}
@@ -1606,11 +1431,9 @@ export function ChatView(props: {
                 style={{ flex: 1, maxWidth: 280 }}
                 placeholder="Search in conversation..."
                 value={searchQuery}
-                onChange={(e) => { setSearchQuery(e.target.value); setSearchCursor(0); }}
+                onChange={(e) => { setSearchQuery(e.target.value); setSearchCursor(0); setSearchCount((n) => n + 1); }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && searchMatches.length > 0) {
-                    setSearchCursor((c) => (c + 1) % searchMatches.length);
-                  }
+                  if (e.key === 'Enter' && !isInputMethodKey(e)) findNext();
                 }}
               />
               <span className="gv-muted" style={{ fontSize: 12 }}>
@@ -1620,7 +1443,7 @@ export function ChatView(props: {
                 {isSearching && history.isLoading && ' Searching earlier messages…'}
               </span>
               {searchMatches.length > 1 && (
-                <button type="button" className="gv-btn" onClick={() => setSearchCursor((c) => (c + 1) % searchMatches.length)}>Next</button>
+                <button type="button" className="gv-btn" onClick={findNext}>Next</button>
               )}
               <button type="button" className="gv-icon-btn" aria-label="Close conversation search" onClick={() => { setSearchOpen(false); setSearchQuery(''); }}>
                 <X size={13} />
@@ -1631,11 +1454,16 @@ export function ChatView(props: {
       )}
 
       <section
-        ref={scrollContainerRef}
+        ref={scroll.boxRef}
         className="gv-chat-scroll"
         aria-live="polite"
-        onScroll={(e) => handleChatScroll(e.currentTarget)}
+        onScroll={() => {
+          scroll.onScroll();
+          history.loadNearTop();
+        }}
+        onClickCapture={scroll.onClick}
       >
+      <div ref={scroll.contentRef} className="gv-chat-content">
         {(() => {
           const compactionBoundaryIdx = messages.findIndex(
             (m) => m.role === 'system' && /compaction|compacted|summary/i.test(m.content),
@@ -1667,6 +1495,7 @@ export function ChatView(props: {
                     <span className="gv-hero-gem"><Spark size={26} /></span>
                     <h2 className="gv-greeting-title">{greeting}</h2>
                   </div>
+                  <ImportNote store={effectiveStore} sessionId={activeSessionId} />
                 </div>
               </>
             );
@@ -1694,26 +1523,9 @@ export function ChatView(props: {
           const failureText = liveFailure ?? failedTrailingDisplay?.extractedError ?? (failedTrailing ? failedTrailing.content || 'Turn failed' : undefined);
           const hasFailureRow = Boolean(!isTurnActive && failureText);
 
-          const isVirtualized = messages.length > VIRTUALIZE_THRESHOLD;
-          const winStart = isVirtualized
-            ? Math.max(0, Math.min(virtualWindow.start, messages.length - VIRTUAL_WINDOW_SIZE))
-            : 0;
-          const winEnd = isVirtualized
-            ? Math.min(messages.length, Math.max(virtualWindow.end, winStart + VIRTUAL_WINDOW_SIZE))
-            : messages.length;
-
-          let topSpacerPx = 0;
-          let bottomSpacerPx = 0;
-          if (isVirtualized) {
-            for (let i = 0; i < winStart; i += 1) {
-              topSpacerPx += rowHeightsRef.current.get(messages[i]!.id) ?? ESTIMATED_ROW_HEIGHT_PX;
-            }
-            for (let i = winEnd; i < messages.length; i += 1) {
-              bottomSpacerPx += rowHeightsRef.current.get(messages[i]!.id) ?? ESTIMATED_ROW_HEIGHT_PX;
-            }
-          }
-
-          const visibleSlice = isVirtualized ? messages.slice(winStart, winEnd) : messages;
+          const { start, end } = scroll.drawn;
+          const topSpacerPx = scroll.heightOf(0, start);
+          const bottomSpacerPx = scroll.heightOf(end, messages.length);
 
           return (
             <>
@@ -1727,7 +1539,8 @@ export function ChatView(props: {
                   {history.isLoading ? 'Loading earlier messages…' : 'Show earlier messages'}
                 </button>
               )}
-              {(compactionBoundaryIdx < 0 || (isVirtualized && compactionBoundaryIdx < winStart)) && compactionCard}
+              <ImportNote store={effectiveStore} sessionId={activeSessionId} />
+              {compactionBoundaryIdx < start && compactionCard}
               {topSpacerPx > 0 && (
                 <div
                   className="gv-virtual-spacer"
@@ -1735,8 +1548,8 @@ export function ChatView(props: {
                   aria-hidden="true"
                 />
               )}
-              {visibleSlice.map((m, localIdx) => {
-                const idx = winStart + localIdx;
+              {messages.slice(start, end).map((m, localIdx) => {
+                const idx = start + localIdx;
                 // What a session started before its first reply shows in Fleet.
                 if (holdsOnlyStarted(m)) return null;
                 const isFailedTrailingAssistant = Boolean(
@@ -1830,11 +1643,11 @@ export function ChatView(props: {
               retrying={retryingTurn}
               onRetry={() => void handleRetryFailedTurn()}
               onSwitchModel={() => setModelPickerOpen(true)}
-              onSignIn={() => onOpenSettings('providers')}
+              onSignIn={signInToProgram}
             />
           );
         })()}
-        <div ref={scrollEndRef} />
+      </div>
       </section>
 
       {sentWhileEditingDraft && (
@@ -2016,6 +1829,7 @@ export function ChatView(props: {
                       value={editingQueueText}
                       onChange={(e) => setEditingQueueText(e.target.value)}
                       onKeyDown={(e) => {
+                        if (isInputMethodKey(e)) return;
                         if (e.key === 'Enter') {
                           e.preventDefault();
                           void saveQueuedEdit();
@@ -2169,7 +1983,8 @@ export function ChatView(props: {
             onPaste={handlePaste}
             onChange={(e) => setComposer(e.target.value)}
             onKeyDown={(e) => {
-              if (offeredText !== undefined && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && !e.nativeEvent.isComposing) {
+              if (isInputMethodKey(e)) return;
+              if (offeredText !== undefined && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
                 if (e.key === 'Tab' || e.key === 'ArrowRight') {
                   e.preventDefault();
                   setComposer(offeredText);
@@ -2337,6 +2152,9 @@ export function ChatView(props: {
                   {lastUsage.costUsd !== undefined ? ` · $${lastUsage.costUsd.toFixed(4)}` : ''}
                 </span>
               )}
+              {client && activeSessionId && !isNewChat && connection === 'connected' && (
+                <ConversationTotal client={client} sessionId={activeSessionId} isAnswering={isTurnActive} onNotify={onNotify} />
+              )}
             </div>
 
             <div className="gv-row" style={{ gap: 6 }}>
@@ -2344,6 +2162,7 @@ export function ChatView(props: {
                 aria-label="Session harness"
                 className="gv-composer-harness-select"
                 value={activeDriverId}
+                onFocus={() => { void client?.openDrivers().catch(() => {}); }}
                 onChange={(e) => {
                   const nextDriver = e.target.value as DriverId;
                   void (async () => {
@@ -2360,13 +2179,8 @@ export function ChatView(props: {
               >
                 {quickSwitchDrivers.map((id) => {
                   const st = drivers.find((d) => d.id === id);
-                  const badge = st?.e2eTestingPaused
-                    ? ' (paused)'
-                    : st
-                      ? ` (${st.installed ? (st.authenticated ? 'ready' : 'unauth') : 'missing'})`
-                      : '';
                   return (
-                    <option key={id} value={id}>{id}{badge}</option>
+                    <option key={id} value={id}>{id}{st ? ` (${driverBadge(st)})` : ''}</option>
                   );
                 })}
               </select>
@@ -2443,7 +2257,7 @@ export function ChatView(props: {
                     type="button"
                     className="gv-btn"
                     style={{ padding: '4px 9px', fontSize: 12 }}
-                    disabled={sending || (!composer.trim() && attachments.length === 0)}
+                    disabled={isSending || (!composer.trim() && attachments.length === 0)}
                     title="Interrupt active turn and steer immediately (Ctrl+Enter)"
                     onClick={() => void handleSend(true)}
                   >
@@ -2457,7 +2271,7 @@ export function ChatView(props: {
                 className="gv-send-circle"
                 aria-label={isTurnActive ? 'Queue message' : 'Send message'}
                 title={isTurnActive ? 'Queue follow-up (Enter)' : 'Send message (Enter)'}
-                disabled={sending || (!composer.trim() && attachments.length === 0)}
+                disabled={isSending || (!composer.trim() && attachments.length === 0)}
                 onClick={() => void handleSend(false)}
               >
                 <ArrowUp size={16} />
@@ -2496,6 +2310,7 @@ export function ChatView(props: {
             >
               Models &amp; Harnesses
             </button>
+            <ImportButton className="gv-suggestion-chip" />
           </div>
         )}
       </footer>
@@ -2526,8 +2341,13 @@ export function ChatView(props: {
               setModelPickerOpen(false);
               setOptionsOpen(true);
             }}
-            onSignIn={() => onOpenSettings('providers')}
+            onSignIn={signInToProgram}
           />
+        </Suspense>
+      )}
+      {client && signInAccount && (
+        <Suspense fallback={null}>
+          <ProgramSignInDialog client={client} account={signInAccount} onNotify={onNotify} onClose={() => setSignInAccount(undefined)} />
         </Suspense>
       )}
 
@@ -2604,7 +2424,6 @@ export function ChatView(props: {
                   mimeType: 'image/png',
                   sizeBytes: approxBytes,
                   dataBase64,
-                  textPreview: `[Image: ${name}]`,
                 },
               ]);
               setPendingScreenshot(null);

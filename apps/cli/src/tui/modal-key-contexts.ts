@@ -45,8 +45,19 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
       { id: 'providers.remove-key', label: 'Remove stored API key', defaultBindings: ['ctrl+x'] },
       { id: 'providers.refresh', label: 'Refresh providers', defaultBindings: ['ctrl+r'] },
       { id: 'providers.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },
-      { id: 'providers.copy-code', label: 'Copy OAuth device code / URL', defaultBindings: ['ctrl+y'], scope: 'oauth-pending' },
+      { id: 'providers.copy-code', label: 'Copy the code or link of a sign-in', defaultBindings: ['ctrl+y'], scope: 'oauth-pending' },
+      { id: 'providers.email', label: 'Show the email of a signed-in program', defaultBindings: ['ctrl+e'] },
+      { id: 'providers.servers', label: 'Use the left out MCP servers of a program again', defaultBindings: ['ctrl+s'] },
       { id: 'providers.close', label: 'Close modal', defaultBindings: ['escape'] },
+    ],
+  },
+  {
+    id: 'modal.program-server',
+    title: 'MCP Server of a Program',
+    actions: [
+      { id: 'program-server.choose', label: 'Do what is selected', defaultBindings: ['enter'] },
+      { id: 'program-server.copy', label: 'Copy the link of a sign-in', defaultBindings: ['ctrl+y'], scope: 'sign-in' },
+      { id: 'program-server.close', label: 'Cancel the sign-in / close', defaultBindings: ['escape'] },
     ],
   },
   {
@@ -123,8 +134,25 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     actions: [
       { id: 'sessions.switch', label: 'Switch to session', defaultBindings: ['enter'] },
       { id: 'sessions.new', label: 'Create new session', defaultBindings: ['ctrl+n'] },
+      { id: 'sessions.import', label: 'Import conversations', defaultBindings: ['ctrl+o'] },
       { id: 'sessions.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },
       { id: 'sessions.close', label: 'Close Sessions', defaultBindings: ['escape'] },
+    ],
+  },
+  {
+    id: 'modal.import',
+    title: 'Import conversations',
+    actions: [
+      { id: 'import.import', label: 'Import, or open one that is here', defaultBindings: ['enter'] },
+      { id: 'import.select', label: 'Select several', defaultBindings: ['tab'] },
+      { id: 'import.select-all', label: 'Select all shown', defaultBindings: ['ctrl+a'] },
+      { id: 'import.previous-program', label: 'Previous program', defaultBindings: ['left'] },
+      { id: 'import.next-program', label: 'Next program', defaultBindings: ['right'] },
+      { id: 'import.folders', label: 'This folder or all folders', defaultBindings: ['ctrl+f'] },
+      { id: 'import.delete', label: 'Delete in the program', defaultBindings: ['ctrl+d'] },
+      { id: 'import.again', label: 'Ask the program again', defaultBindings: ['ctrl+r'] },
+      { id: 'import.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },
+      { id: 'import.close', label: 'Close Import conversations', defaultBindings: ['escape'] },
     ],
   },
   {
@@ -195,6 +223,7 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     title: 'Agent Drivers & Harnesses',
     actions: [
       { id: 'drivers.select', label: 'Switch active driver', defaultBindings: ['enter'] },
+      { id: 'drivers.import', label: 'Import conversations', defaultBindings: ['o'] },
       { id: 'drivers.close', label: 'Close Drivers', defaultBindings: ['escape'] },
     ],
   },
@@ -244,6 +273,23 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
       { id: 'hosts.confirm-delete', label: 'Confirm host removal', defaultBindings: ['y', 'enter'], scope: 'confirm' },
       { id: 'hosts.cancel-delete', label: 'Cancel host removal', defaultBindings: ['n', 'escape'], scope: 'confirm' },
       { id: 'hosts.form-save', label: 'Save host profile form', defaultBindings: ['enter', 'ctrl+s'], scope: 'form' },
+    ],
+  },
+  {
+    id: 'modal.usage',
+    title: 'Usage',
+    actions: [
+      { id: 'usage.table-next', label: 'Next table', defaultBindings: ['tab', 'right'] },
+      { id: 'usage.table-prev', label: 'Previous table', defaultBindings: ['shift+tab', 'left'] },
+      { id: 'usage.open', label: 'Open model details or a conversation', defaultBindings: ['enter'] },
+      { id: 'usage.show', label: 'Show or hide a program or a machine', defaultBindings: ['space'] },
+      { id: 'usage.measure', label: 'Cost or tokens', defaultBindings: ['c'] },
+      { id: 'usage.period', label: 'Next period', defaultBindings: ['d'] },
+      { id: 'usage.price', label: 'Set a price of your own', defaultBindings: ['p'] },
+      { id: 'usage.count', label: 'Leave a model out, or count it again', defaultBindings: ['x'] },
+      { id: 'usage.read', label: 'Read the records again', defaultBindings: ['r'] },
+      { id: 'usage.close', label: 'Back / close', defaultBindings: ['escape'] },
+      { id: 'usage.price-save', label: 'Save the price', defaultBindings: ['ctrl+s'], scope: 'form' },
     ],
   },
 ];

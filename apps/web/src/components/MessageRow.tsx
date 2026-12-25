@@ -15,6 +15,7 @@ import {
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord, ToolActivitySummary } from '@goodvibes/contracts';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
+import { useActiveClientStore } from '../lib/client-store.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-parsers.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';
 import { MarkdownMessage, isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
@@ -29,6 +30,9 @@ const DocumentArtifactViewer = lazy(() =>
 );
 const McpAppFrame = lazy(() =>
   import('./McpAppFrame.tsx').then((m) => ({ default: m.McpAppFrame })),
+);
+const ProgramServerActions = lazy(() =>
+  import('./ProgramServerActions.tsx').then((m) => ({ default: m.ProgramServerActions })),
 );
 
 function detectMcpUiResourceUri(text: string | undefined): string | undefined {
@@ -78,6 +82,22 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
   const [showMcpApp, setShowMcpApp] = useState(false);
   const durationMs = tool.finishedAt ? Math.max(0, tool.finishedAt - tool.startedAt) : null;
   const mcpUiUri = expanded ? detectMcpUiResourceUri(tool.detail) : undefined;
+  const store = useActiveClientStore();
+  if (tool.server) {
+    return (
+      <div className="gv-tool-card">
+        <div className="gv-tool-left" style={{ padding: '4px 6px', fontSize: 'var(--text-sm)' }}>
+          <span className="gv-dot" />
+          <span className="gv-tool-label">{tool.label}</span>
+        </div>
+        {client && store && sessionId && onNotify && (
+          <Suspense fallback={null}>
+            <ProgramServerActions client={client} store={store} sessionId={sessionId} server={tool.server} onNotify={onNotify} />
+          </Suspense>
+        )}
+      </div>
+    );
+  }
   return (
     <div className={`gv-tool-card ${tool.status}`}>
       <button

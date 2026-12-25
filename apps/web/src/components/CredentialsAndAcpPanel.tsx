@@ -1,10 +1,13 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Bot, KeyRound, Plus, RefreshCw, RotateCw, TestTube2, Trash2 } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { programKey } from '@goodvibes/contracts/programs';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
+import { useStableCallback } from '../lib/use-paged-list.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
+import { ImportButton } from './ImportButton.tsx';
 import { StepUpVerificationModal } from './Overlays.tsx';
 
 export interface AcpAgentView {
@@ -229,15 +232,29 @@ export function CredentialsAndAcpPanel(props: CredentialsAndAcpPanelProps) {
     }
   };
 
+  const showAgents = (res: unknown): void => {
+    setAcpAgents(normalizeAcpAgents(res));
+    const presets = normalizeAcpPresets(res);
+    if (presets) setAcpPresets(presets);
+  };
+
   const refreshAgents = async (): Promise<void> => {
     const req = hostGuard.capture();
     const res = await runRpc('acp.agents.list', () => client!.call('acp.agents.list', {}));
-    if (res !== undefined && hostGuard.isCurrent(req)) {
-      setAcpAgents(normalizeAcpAgents(res));
-      const presets = normalizeAcpPresets(res);
-      if (presets) setAcpPresets(presets);
-    }
+    if (res !== undefined && hostGuard.isCurrent(req)) showAgents(res);
   };
+
+  // The agents are there when the panel opens.
+  const loadAgents = useStableCallback((from: GoodVibesClient) => {
+    const req = hostGuard.capture();
+    from.call('acp.agents.list', {}).then(
+      (res) => { if (hostGuard.isCurrent(req)) showAgents(res); },
+      (err) => { if (hostGuard.isCurrent(req)) onNotify?.(errMsg(err), 'error'); },
+    );
+  });
+  useEffect(() => {
+    if (client && connected) loadAgents(client);
+  }, [client, connected, loadAgents]);
 
   const refreshSlots = async (targetProvider = poolProvider): Promise<void> => {
     const req = hostGuard.capture();
@@ -262,7 +279,7 @@ export function CredentialsAndAcpPanel(props: CredentialsAndAcpPanelProps) {
             disabled={disabled}
             onClick={() => void refreshAgents()}
           >
-            <RefreshCw size={12} /> Load Agents
+            <RefreshCw size={12} /> Refresh
           </button>
         </div>
 
@@ -347,6 +364,7 @@ export function CredentialsAndAcpPanel(props: CredentialsAndAcpPanelProps) {
                     {agent.command} {(agent.args ?? []).join(' ')}
                   </div>
                 </div>
+                <ImportButton className="gv-btn" program={programKey('acp', agent.id)} />
                 {agent.source !== 'first-party' && (
                   <button
                     type="button"

@@ -4,7 +4,6 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { defineModule } from '@goodvibes/contracts';
-import type { AgentDriver } from '@goodvibes/driver-core';
 import {
   base64UrlDecode,
   base64UrlEncode,
@@ -580,67 +579,14 @@ describe('Cycle 10 Phase B1 — webhooks, MCP, plugin loader, SSH/peer-links, re
     }
   });
 
-  test('L7 & L8: drivers.auth.flow requires admin riskClass and expired harness subscription flows cancel the underlying CLI login flow', async () => {
-    const dir = makeTmp('gv-c10-l7-l8-');
-    let nowMs = Date.now();
-    const cancelledFlows: string[] = [];
-    const caps: AgentDriver['capabilities'] = {
-      streaming: false,
-      tools: false,
-      steer: false,
-      rollback: false,
-      usageProbe: false,
-    };
-    const mockCodexDriver: AgentDriver = {
-      id: 'codex',
-      displayName: 'Mock Codex',
-      capabilities: caps,
-      probeStatus: async () => ({
-        id: 'codex',
-        displayName: 'Mock Codex',
-        installed: true,
-        authenticated: false,
-        models: [],
-        capabilities: caps,
-        version: '1.0.0',
-      }),
-      authStatus: async () => ({
-        driverId: 'codex',
-        loggedIn: false,
-        supported: true,
-      }),
-      startAuthLogin: async () => ({
-        flowId: 'harness_flow_1',
-        driverId: 'codex',
-        method: 'oauth',
-        status: 'pending',
-        authUrl: 'https://example.test/codex-auth',
-        startedAt: nowMs,
-      }),
-      getAuthFlow: (flowId) => ({
-        flowId,
-        driverId: 'codex',
-        method: 'oauth',
-        status: 'pending',
-        authUrl: 'https://example.test/codex-auth',
-        startedAt: nowMs,
-      }),
-      cancelAuthLogin: async (flowId) => {
-        cancelledFlows.push(flowId);
-        return true;
-      },
-      startSession: async () => {
-        throw new Error('not used');
-      },
-    };
-
+  test('L7: a device that may only read cannot follow the sign-in to a program', async () => {
+    const dir = makeTmp('gv-c10-l7-');
     const daemon = await startDaemon({
       port: 0,
       dataDir: dir,
       dbPath: join(dir, 'goodvibes.db'),
       writeDiscoveryFile: false,
       managedPolicy: null,
-      customDrivers: [mockCodexDriver],
     });
     try {
       // L7: drivers.auth.flow MUST be registered with riskClass 'admin'
@@ -657,40 +603,8 @@ describe('Cycle 10 Phase B1 — webhooks, MCP, plugin loader, SSH/peer-links, re
         deviceName: 'read-only-device',
         principalId: 'owner',
       });
-      const deniedFlow = await callRpc(daemon.url, redeemed.result!.bearerToken, 'drivers.auth.flow', {
-        driverId: 'codex',
-        flowId: 'harness_flow_1',
-      });
+      const deniedFlow = await callRpc(daemon.url, redeemed.result!.bearerToken, 'drivers.auth.flow', { id: 'sign_in_1' });
       expect(deniedFlow.ok).toBe(false);
-
-      // L8: Start a codex harness subscription flow, then trigger expiry via Date.now override
-      const started = await callRpc<{ flowId: string; kind: string; status: string }>(
-        daemon.url,
-        daemon.token,
-        'auth.subscription.start',
-        { provider: 'codex' },
-      );
-      expect(started.ok).toBe(true);
-      expect(started.result?.kind).toBe('harness');
-      expect(started.result?.status).toBe('pending');
-
-      const realDateNow = Date.now;
-      Date.now = () => realDateNow() + 15 * 60 * 1000;
-      try {
-        const statusAfterExpiry = await callRpc<{ status: string }>(
-          daemon.url,
-          daemon.token,
-          'auth.subscription.status',
-          { flowId: started.result!.flowId },
-        );
-        expect(statusAfterExpiry.ok).toBe(true);
-        expect(statusAfterExpiry.result?.status).toBe('expired');
-      } finally {
-        Date.now = realDateNow;
-      }
-      // Flush microtask for async cancelAuthLogin invocation
-      await Promise.resolve();
-      expect(cancelledFlows).toContain('harness_flow_1');
     } finally {
       await daemon.stop();
     }

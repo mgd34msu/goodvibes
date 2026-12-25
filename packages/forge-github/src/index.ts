@@ -1005,7 +1005,9 @@ export class GitHubForgeService {
       conclusion: s.state === 'pending' ? null : s.state === 'success' ? 'success' : 'failure',
       detailsUrl: s.target_url ?? undefined,
     }))));
-    out.push(...(statuses ?? [{ name: 'commit statuses (this token may not read them)', status: 'completed', conclusion: 'neutral' }]));
+    if (statuses) out.push(...statuses);
+    // Alone it would read as everything having passed, while nothing has checked the commit yet.
+    else if (out.length > 0) out.push({ name: 'commit statuses (this token may not read them)', status: 'completed', conclusion: 'neutral' });
     // A job that waits for another one is not listed until that one is over; its suite is not over then.
     if (out.length > 0 && out.every((c) => isOver(c) && c.conclusion !== 'failure')) {
       const suites = await this.unlessForbidden(() => this.everyPage<

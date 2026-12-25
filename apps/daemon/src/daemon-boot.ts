@@ -1423,6 +1423,8 @@ export function createDaemonAutoUpdater(deps: {
       }
       return active;
     }),
+    firstStartNeeds: options.autoUpdate?.firstStartNeeds
+      ?? (() => (defaultUpdaterBinaryPath ? bootRollback.dbBackupNeeds(dirname(defaultUpdaterBinaryPath)) : 0)),
     getRejectedVersion: options.autoUpdate?.getRejectedVersion ?? (() => bootRollback.getRejectedVersion()),
     stopGracefully: options.autoUpdate?.stopGracefully ?? (async () => { await getStopDaemon()?.(); }),
     onInstalled: (fromVersion, toVersion) => {

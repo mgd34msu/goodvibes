@@ -71,6 +71,12 @@ export interface BootReceipt {
   readonly at: number;
   readonly kind: 'rollback' | 'update' | 'update-error' | 'update-recovered';
   readonly message: string;
+  /** The version that was not to be installed or did not run, and why. */
+  readonly failed?: { readonly version: string; readonly reason: string } | undefined;
+}
+
+export function crashedAgain(failedStarts: number): string {
+  return `it crashed ${failedStarts} times in a row after its start`;
 }
 
 export interface LifecycleMarker {
@@ -227,6 +233,25 @@ export class BootRollbackTriggeredError extends Error {
 }
 
 const MAX_SIDECAR_VERSION_BYTES = 1_024;
+/** What a release brings beside its programs. It belongs to them: the service hands out the web app it finds there. */
+const RELEASE_FOLDERS = ['web-dist', 'sdk'] as const;
+
+function isRealFolder(path: string): boolean {
+  return lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+}
+
+/** Exchanges a folder and the one that was kept of the version before. */
+function exchangeWithPrevious(folder: string): void {
+  const aside = `${folder}.rollback-swap.${process.pid}.${randomBytes(6).toString('hex')}`;
+  renameSync(folder, aside);
+  try {
+    renameSync(`${folder}.previous`, folder);
+  } catch (err) {
+    renameSync(aside, folder);
+    throw err;
+  }
+  renameSync(aside, `${folder}.previous`);
+}
 
 function isRegularNonSymlinkFile(filePath: string): boolean {
   try {
@@ -391,6 +416,17 @@ export class BootRollbackCoordinator {
       return null;
     } catch {
       return null;
+    }
+  }
+
+  /** What the copy of the database takes that the first start of a new version makes, when it is on the disk of `folder`. */
+  dbBackupNeeds(folder: string): number {
+    try {
+      if (!this.dbPath) return 0;
+      const { dev, size } = statSync(this.dbPath);
+      return dev === statSync(folder).dev ? size + (statSync(`${this.dbPath}-wal`, { throwIfNoEntry: false })?.size ?? 0) : 0;
+    } catch {
+      return 0;
     }
   }
 
@@ -700,7 +736,11 @@ export class BootRollbackCoordinator {
           )
         ),
       );
+      const exchangedFolders: string[] = [];
       const unwindSwapped = (): void => {
+        for (const folder of exchangedFolders) {
+          try { exchangeWithPrevious(folder); } catch { /* the programs matter more */ }
+        }
         // Unwind all previously swapped targets in reverse order so install is never half-rolled-back
         for (let i = swapped.length - 1; i >= 0; i -= 1) {
           const entry = swapped[i]!;
@@ -835,6 +875,15 @@ export class BootRollbackCoordinator {
             throw err;
           }
         }
+        for (const place of new Set(restorable.map(({ path }) => dirname(path)))) {
+          for (const name of RELEASE_FOLDERS) {
+            const folder = join(place, name);
+            if (!isRealFolder(folder) || !isRealFolder(`${folder}.previous`)) continue;
+            exchangeWithPrevious(folder);
+            exchangedFolders.push(folder);
+          }
+          syncDirectoryBestEffort(place);
+        }
 
         const restoredLabels = [
           ...swapped.map((s) => s.target.label),
@@ -850,6 +899,7 @@ export class BootRollbackCoordinator {
           at: ts,
           kind: 'rollback',
           message: database ? `${told} ${whatIsKept(database, previousVersion ?? 'the version before')}` : told,
+          failed: { version: this.currentVersion, reason: crashedAgain(verdict.failedStarts) },
         };
 
         const anyHasKeptPrevious = swapped.some((entry) => entry.hadLive);

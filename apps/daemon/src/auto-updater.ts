@@ -1,5 +1,15 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statfsSync,
+} from 'node:fs';
+import { open } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
   pinnedHttpRequestAnyAddress,
@@ -7,16 +17,9 @@ import {
   readBoundedTextStrict,
   resolveSafePublicDestination,
   syncDirectoryBestEffort,
-  writeAllSync,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
-import {
-  allowedBinariesForPlatform,
-  extractReleaseArchive,
-  writeExtractedArchiveToStagingDir,
-  type ArchiveTargetPlatform,
-  type ReleaseArchiveFormat,
-} from './archive-extract.ts';
+import { RELEASE_PROGRAMS, unpackedSize, unpackReleaseArchive } from './archive-extract.ts';
 import {
   compareVersions,
   CRASH_LOOP_WINDOW_MS,
@@ -32,12 +35,14 @@ import { runCommand } from '@goodvibes/driver-core';
 
 export { compareVersions };
 
-export type ReleaseAssetFormat = ReleaseArchiveFormat | 'raw';
+export type ReleaseAssetFormat = 'tar.gz' | 'raw';
 
 export interface ReleaseAssetManifest {
   readonly version: string;
   readonly assetUrl: string;
   readonly sha256: string;
+  /** How many bytes it has, when the release page states it. */
+  readonly size?: number | undefined;
   readonly assetName?: string | undefined;
   readonly format?: ReleaseAssetFormat | undefined;
 }
@@ -129,7 +134,10 @@ export interface DaemonAutoUpdaterOptions {
   readonly failureQuietWindowMs?: number | undefined;
   readonly handoverStopDeadlineMs?: number | undefined;
   readonly maxMetadataBytes?: number | undefined;
-  readonly maxAssetBytes?: number | undefined;
+  /** The free space on the disk of a folder, in bytes. */
+  readonly freeSpaceIn?: ((folder: string) => number | undefined) | undefined;
+  /** What the first start of the new version will take on that disk besides, in bytes. */
+  readonly firstStartNeeds?: (() => number) | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly isIdle: () => boolean;
   readonly describeActiveWork?: (() => readonly string[]) | undefined;
@@ -154,8 +162,43 @@ const DEFAULT_BUSY_RETRY_MS = 60_000;
 const DEFAULT_FAILURE_QUIET_WINDOW_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_HANDOVER_STOP_DEADLINE_MS = 60_000;
 const DEFAULT_MAX_METADATA_BYTES = 2 * 1024 * 1024;
-const DEFAULT_MAX_ASSET_BYTES = 256 * 1024 * 1024;
 const MAX_REDIRECT_HOPS = 5;
+/** For a request to be answered. */
+const ANSWER_WITHIN_MS = 30_000;
+/** A download may take as long as it takes, but it ends when nothing more arrives. */
+const NOTHING_ARRIVED_MS = 60_000;
+
+const megabytes = (bytes: number): string => `${Math.ceil(bytes / 1_000_000)} MB`;
+const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+const sizeOrNone = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+
+function freeSpaceIn(folder: string): number | undefined {
+  try {
+    const { bavail, blocks, bsize } = statfsSync(folder);
+    // Some network disks do not tell.
+    return blocks > 0 ? bavail * bsize : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/** What an update that was cut off has left in the folder of the programs. One that another service makes right now stays. */
+function removeLeftovers(folder: string): void {
+  for (const file of readdirSync(folder)) {
+    const pid = Number(/^(?:.+\.staged|\.goodvibes-update-stage)\.(\d+)\.[\da-f]{12}$/.exec(file)?.[1]);
+    if (pid && (pid === process.pid || !isRunning(pid))) rmSync(join(folder, file), { recursive: true, force: true });
+  }
+}
 
 function extractSha256ForAsset(checksumsText: string, assetName: string): string | null {
   for (const line of checksumsText.split(/\r?\n/)) {
@@ -207,7 +250,8 @@ export class DaemonAutoUpdater {
   private readonly failureQuietWindowMs: number;
   private readonly handoverStopDeadlineMs: number;
   private readonly maxMetadataBytes: number;
-  private readonly maxAssetBytes: number;
+  private readonly freeSpaceIn: (folder: string) => number | undefined;
+  private readonly firstStartNeeds: () => number;
   private readonly dnsLookupFn?: DnsLookupFn | undefined;
   private readonly isIdle: () => boolean;
   private readonly describeActiveWork?: (() => readonly string[]) | undefined;
@@ -233,8 +277,10 @@ export class DaemonAutoUpdater {
   private checkingPromise: Promise<UpdateCheckOutcome> | null = null;
   /** The user has asked for the update that runs: it waits for running replies instead of being put off. */
   private request: { readonly onState: (status: DaemonUpdateStatus) => void } | undefined;
-  /** The last download whose programs cannot be used here. */
+  /** The last download that cannot be used here. */
   private unusable: { readonly sha256: string; readonly reason: string } | undefined;
+  /** The room the last download needs to be unpacked. */
+  private unpacked: { readonly sha256: string; readonly bytes: number } | undefined;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
   private readonly stopAbortController = new AbortController();
@@ -257,7 +303,8 @@ export class DaemonAutoUpdater {
     this.failureQuietWindowMs = Math.max(0, options.failureQuietWindowMs ?? DEFAULT_FAILURE_QUIET_WINDOW_MS);
     this.handoverStopDeadlineMs = Math.max(10, options.handoverStopDeadlineMs ?? DEFAULT_HANDOVER_STOP_DEADLINE_MS);
     this.maxMetadataBytes = Math.max(1024, options.maxMetadataBytes ?? DEFAULT_MAX_METADATA_BYTES);
-    this.maxAssetBytes = Math.max(1024, options.maxAssetBytes ?? DEFAULT_MAX_ASSET_BYTES);
+    this.freeSpaceIn = options.freeSpaceIn ?? freeSpaceIn;
+    this.firstStartNeeds = options.firstStartNeeds ?? (() => 0);
     this.dnsLookupFn = options.dnsLookupFn;
     this.isIdle = options.isIdle;
     this.describeActiveWork = options.describeActiveWork;
@@ -370,7 +417,8 @@ export class DaemonAutoUpdater {
     return resolveSafePublicDestination(url, undefined, { requireHttps: true });
   }
 
-  private async fetchSafe(url: string, label: string, headers: Record<string, string>, timeoutMs = 30_000): Promise<Response> {
+  /** `patience` ends the request in place of the usual time for an answer. */
+  private async fetchSafe(url: string, label: string, headers: Record<string, string>, patience?: AbortSignal): Promise<Response> {
     const usePinnedRealSocket = this.fetchImpl === fetch;
     let current = await this.resolvePublicHttpsUrl(url);
     const initialOrigin = current.url.origin;
@@ -380,7 +428,7 @@ export class DaemonAutoUpdater {
       if (this.stopped) {
         throw new Error('Auto-updater stopped');
       }
-      const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), this.stopAbortController.signal]);
+      const signal = AbortSignal.any([patience ?? AbortSignal.timeout(ANSWER_WITHIN_MS), this.stopAbortController.signal]);
       const res = usePinnedRealSocket && current.addresses.length > 0
         ? await pinnedHttpRequestAnyAddress(current.url, current.addresses, {
             method: 'GET',
@@ -461,7 +509,7 @@ export class DaemonAutoUpdater {
       throw new Error(`Release feed returned invalid semver version "${rawVersion}"`);
     }
 
-    // Direct manifest format: { version, assetUrl, sha256, assetName?, format? }
+    // Direct manifest format: { version, assetUrl, sha256, size?, assetName?, format? }
     if (typeof data['assetUrl'] === 'string' && typeof data['sha256'] === 'string') {
       const safeAssetUrl = (await this.resolvePublicHttpsUrl(data['assetUrl'])).url.toString();
       const manifestAssetName = typeof data['assetName'] === 'string' && data['assetName'].trim()
@@ -472,12 +520,13 @@ export class DaemonAutoUpdater {
         version,
         assetUrl: safeAssetUrl,
         sha256: assertValidSha256Hex(data['sha256'], manifestAssetName ?? this.assetName),
+        size: sizeOrNone(data['size']),
         ...(manifestAssetName !== undefined ? { assetName: manifestAssetName } : {}),
         format,
       };
     }
 
-    // GitHub releases API format: { tag_name, assets: [{ name, browser_download_url, sha256? }] }
+    // GitHub releases API format: { tag_name, assets: [{ name, browser_download_url, size, sha256? }] }
     const assets = Array.isArray(data['assets']) ? (data['assets'] as Array<Record<string, unknown>>) : [];
     let matchedAssetName = this.assetName;
     let target = assets.find((a) => a['name'] === this.assetName);
@@ -523,6 +572,7 @@ export class DaemonAutoUpdater {
       version,
       assetUrl: safeAssetUrl,
       sha256: assertValidSha256Hex(sha256, matchedAssetName),
+      size: sizeOrNone(target['size']),
       assetName: matchedAssetName,
       format: detectReleaseAssetFormat(safeAssetUrl, matchedAssetName),
     };
@@ -635,9 +685,66 @@ export class DaemonAutoUpdater {
       why = `cannot be started on this computer: ${err instanceof Error ? err.message : String(err)}`;
     }
     if (why === undefined) return;
-    const reason = `the new ${name} ${why}. ${this.currentVersion} stays`;
+    throw this.cannotUse(sha256, `the new ${name} ${why}. ${this.currentVersion} stays`);
+  }
+
+  /** The same download would not do another time either. */
+  private cannotUse(sha256: string, reason: string): Error {
     if (!this.stopped) this.unusable = { sha256, reason };
-    throw new Error(reason);
+    return new Error(reason);
+  }
+
+  private expectRoom(folder: string, bytes: number, version: string): void {
+    const needed = bytes + this.firstStartNeeds();
+    const free = this.freeSpaceIn(folder);
+    if (free === undefined || free >= needed) return;
+    throw new Error(`there is not enough space on the disk: ${version} needs ${megabytes(needed)} in ${folder}, and ${megabytes(free)} are free. ${this.currentVersion} stays`);
+  }
+
+  /** Fetches the release into a new file. Throws when it is not what the release page says. */
+  private async download({ assetUrl, sha256, size: stated, version }: ReleaseAssetManifest, path: string): Promise<void> {
+    const silence = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waitForMore = (): void => {
+      clearTimeout(timer);
+      timer = setTimeout(
+        () => silence.abort(new Error(`the download stopped: nothing more has arrived for ${NOTHING_ARRIVED_MS / 1_000} seconds`)),
+        NOTHING_ARRIVED_MS,
+      );
+    };
+    waitForMore();
+    try {
+      const response = await this.fetchSafe(assetUrl, 'update.assetUrl', { 'User-Agent': `goodvibes-daemon/${this.currentVersion}` }, silence.signal);
+      if (!response.ok) throw new Error(`Update download failed with HTTP ${response.status}`);
+      const size = stated ?? sizeOrNone(Number(response.headers.get('content-length')));
+      this.expectRoom(dirname(path), (size ?? 0) + (this.unpacked?.sha256 === sha256 ? this.unpacked.bytes : 0), version);
+      const hash = createHash('sha256');
+      let arrived = 0;
+      const file = await open(path, 'wx', 0o755);
+      try {
+        const reader = response.body?.getReader();
+        for (let next = await reader?.read(); next && !next.done; next = await reader?.read()) {
+          if (this.stopped) throw new Error('Auto-updater stopped');
+          waitForMore();
+          const { value } = next;
+          arrived += value.byteLength;
+          if (size !== undefined && arrived > size) throw new Error(`the download is bigger than the ${size} bytes it should have`);
+          hash.update(value);
+          for (let written = 0; written < value.byteLength;) written += (await file.write(value, written)).bytesWritten;
+        }
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      const actual = hash.digest('hex');
+      if (actual !== sha256) throw new Error(`SHA-256 verification failed: expected ${sha256}, got ${actual}`);
+    } catch (err) {
+      // Nothing more of it is wanted.
+      silence.abort(err);
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private async runCheckInternal(feedUrl: string | undefined): Promise<UpdateCheckOutcome> {
@@ -675,7 +782,7 @@ export class DaemonAutoUpdater {
     }
 
     // Downloading the same file every hour would not make it run. The user's own request tries it again.
-    if (!this.request && this.unusable?.sha256 === manifest.sha256) return this.handleFailure(this.unusable.reason);
+    if (!this.request && this.unusable?.sha256 === manifest.sha256) return this.handleFailure(this.unusable.reason, manifest.version);
 
     // First idle gate: do not even download while the daemon has work in flight
     if (!this.request && !this.isIdle()) {
@@ -684,72 +791,15 @@ export class DaemonAutoUpdater {
       return { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork };
     }
 
-    // Stream download directly to staging file while computing SHA-256 incrementally (avoids 256 MiB RAM spike & POSIX short writes)
     this.setState('downloading');
     const binDir = dirname(this.binaryPath);
     const stagedPath = `${this.binaryPath}.staged.${process.pid}.${randomBytes(6).toString('hex')}`;
     let stageExtractDir: string | undefined;
     let swappedOnDisk = false;
     try {
-      const assetRes = await this.fetchSafe(manifest.assetUrl, 'update.assetUrl', {
-        'User-Agent': `goodvibes-daemon/${this.currentVersion}`,
-      }, 5 * 60_000);
-      if (!assetRes.ok) {
-        await assetRes.body?.cancel().catch(() => {});
-        throw new Error(`Update download failed with HTTP ${assetRes.status}`);
-      }
-      const cl = Number.parseInt(assetRes.headers.get('content-length') ?? '', 10);
-      if (Number.isFinite(cl) && cl > this.maxAssetBytes) {
-        await assetRes.body?.cancel().catch(() => {});
-        throw new Error(`Update binary exceeded ${this.maxAssetBytes} byte limit`);
-      }
       mkdirSync(binDir, { recursive: true });
-      const hash = createHash('sha256');
-      let totalBytes = 0;
-      const fd = openSync(stagedPath, 'wx', 0o755);
-      try {
-        if (assetRes.body) {
-          const reader = assetRes.body.getReader();
-          try {
-            while (true) {
-              if (this.stopped) {
-                await reader.cancel().catch(() => {});
-                throw new Error('Auto-updater stopped');
-              }
-              const { value, done } = await reader.read();
-              if (done) break;
-              if (this.stopped) {
-                await reader.cancel().catch(() => {});
-                throw new Error('Auto-updater stopped');
-              }
-              if (!value || value.byteLength === 0) continue;
-              totalBytes += value.byteLength;
-              if (totalBytes > this.maxAssetBytes) {
-                await reader.cancel().catch(() => {});
-                throw new Error(`Update binary exceeded ${this.maxAssetBytes} byte limit`);
-              }
-              hash.update(value);
-              writeAllSync(fd, value);
-            }
-          } finally {
-            reader.releaseLock();
-          }
-        } else {
-          const fallbackBuf = new Uint8Array(await assetRes.arrayBuffer());
-          if (fallbackBuf.byteLength > this.maxAssetBytes) {
-            throw new Error(`Update binary exceeded ${this.maxAssetBytes} byte limit`);
-          }
-          hash.update(fallbackBuf);
-          writeAllSync(fd, fallbackBuf);
-        }
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-      const actualHash = hash.digest('hex');
-      if (actualHash !== manifest.sha256) {
-        throw new Error(`SHA-256 verification failed: expected ${manifest.sha256}, got ${actualHash}`);
-      }
+      removeLeftovers(binDir);
+      await this.download(manifest, stagedPath);
 
       /** The outcome when the swap may not happen now. Nothing of the download stays then. */
       const mayNotSwap = async (): Promise<UpdateCheckOutcome | undefined> => {
@@ -804,29 +854,21 @@ export class DaemonAutoUpdater {
           }
         }
       } else {
-        // Verified archive: strictly validate and extract in-memory before staging in binDir (same FS, avoids EXDEV)
-        const archivePlatform: ArchiveTargetPlatform = 'posix';
-        const rawArchiveBytes = readFileSync(stagedPath);
-        const extracted = extractReleaseArchive(
-          new Uint8Array(rawArchiveBytes.buffer, rawArchiveBytes.byteOffset, rawArchiveBytes.byteLength),
-          {
-            format: assetFormat,
-            platform: archivePlatform,
-            maxTotalBytes: this.maxAssetBytes,
-          },
-        );
-        const allowedBins = allowedBinariesForPlatform(archivePlatform);
-        const primaryBinName = basename(this.binaryPath);
-        const requiredBinName = allowedBins.has(primaryBinName)
-          ? primaryBinName
-          : 'goodvibes-daemon';
-        if (!extracted.binaries.has(requiredBinName)) {
-          throw new Error(`Release archive missing required binary "${requiredBinName}"`);
-        }
-
         this.setState('applying');
+        // The checksum is right, so it is the release as it was published: it may be as big as it is, when there is room for it.
+        this.unpacked = { sha256: manifest.sha256, bytes: unpackedSize(stagedPath) };
+        this.expectRoom(binDir, this.unpacked.bytes, manifest.version);
+        // Beside the programs, so that they only have to be renamed.
         stageExtractDir = join(binDir, `.goodvibes-update-stage.${process.pid}.${randomBytes(6).toString('hex')}`);
-        const staged = writeExtractedArchiveToStagingDir(extracted, stageExtractDir);
+        const staged = await unpackReleaseArchive(stagedPath, stageExtractDir).catch((err: NodeJS.ErrnoException) => {
+          // The disk failed, not the archive.
+          throw err.code?.startsWith('E') ? err : this.cannotUse(manifest.sha256, `the archive of ${manifest.version} cannot be used: ${messageOf(err)}. ${this.currentVersion} stays`);
+        });
+        const primaryBinName = basename(this.binaryPath);
+        const requiredBinName = RELEASE_PROGRAMS.has(primaryBinName) ? primaryBinName : 'goodvibes-daemon';
+        if (!staged.binaries.some(({ name }) => name === requiredBinName)) {
+          throw this.cannotUse(manifest.sha256, `the archive of ${manifest.version} cannot be used: ${requiredBinName} is missing in it. ${this.currentVersion} stays`);
+        }
         for (const { name, stagedPath: path } of staged.binaries) await this.expectRunning(path, name, manifest);
         const late = await mayNotSwap();
         if (late) return late;
@@ -996,7 +1038,7 @@ export class DaemonAutoUpdater {
       if (this.stopped) {
         return { status: 'disabled' };
       }
-      return this.handleFailure(err instanceof Error ? err.message : String(err));
+      return this.handleFailure(messageOf(err), manifest.version);
     }
 
     // Post-swap hooks are strictly best-effort: the live binary is already swapped on disk and
@@ -1086,7 +1128,8 @@ export class DaemonAutoUpdater {
     };
   }
 
-  private handleFailure(message: string): UpdateCheckOutcome {
+  /** `version` is the one that could not be installed; without it none was found. */
+  private handleFailure(message: string, version?: string): UpdateCheckOutcome {
     const ts = this.now();
     this.lastError = message;
     this.setState('error');
@@ -1100,7 +1143,9 @@ export class DaemonAutoUpdater {
       this.emitReceipt({
         at: ts,
         kind: 'update-error',
-        message: `Auto-update check failed at ${formatReceiptTimestamp(ts)}: ${message}`,
+        ...(version === undefined
+          ? { message: `Auto-update check failed at ${formatReceiptTimestamp(ts)}: ${message}` }
+          : { message: `The update to ${version} failed: ${message.replace(/\.$/, '')}.`, failed: { version, reason: message } }),
       });
       return { status: 'error', error: message, alerted: true };
     }

@@ -1284,6 +1284,8 @@ export function resolveDetachedDaemonCommand(
 export interface DetachedDaemonSpawnResult {
   readonly pid?: number | undefined;
   readonly isAlive?: (() => boolean) | undefined;
+  /** It has ended to be started again, as a service manager would: it went back to the version before. */
+  readonly wantsRestart?: (() => boolean) | undefined;
 }
 
 /** Check whether a spawned process PID is still alive (treating Linux zombies as exited). */
@@ -1324,19 +1326,24 @@ export function spawnDetachedSharedDaemon(
   }
   const args = cmd.slice(1);
   let exited = false;
+  let wantsRestart = false;
   const child = spawnChildProcess(executable, args, {
     cwd: options?.cwd ?? process.cwd(),
     env: stripInheritedSupervisorEnv(options?.env ?? process.env),
     detached: true,
     stdio: 'ignore',
   });
-  child.once('exit', () => { exited = true; });
+  child.once('exit', (code) => {
+    exited = true;
+    wantsRestart = code === 75;
+  });
   child.once('error', () => { exited = true; });
   child.unref();
   const pid = typeof child.pid === 'number' && child.pid > 0 ? child.pid : undefined;
   return {
     ...(pid !== undefined ? { pid } : {}),
     isAlive: () => !exited && pid !== undefined && isSpawnedPidAlive(pid),
+    wantsRestart: () => wantsRestart,
   };
 }
 
@@ -1464,6 +1471,7 @@ export async function bootstrapDaemonConnection(input: {
           let spawned = false;
           let spawnedPid: number | undefined;
           let isSpawnedAlive: (() => boolean) | null = null;
+          let launched: DetachedDaemonSpawnResult | undefined;
           try {
             if (input.spawnDetachedDaemonImpl) {
               const res = await input.spawnDetachedDaemonImpl(detachedCmd, spawnEnv);
@@ -1482,9 +1490,8 @@ export async function bootstrapDaemonConnection(input: {
                 }
               }
             } else {
-              const launched = spawnDetachedSharedDaemon(detachedCmd, { env: spawnEnv });
-              spawnedPid = launched.pid;
-              isSpawnedAlive = launched.isAlive ?? (launched.pid !== undefined ? () => isSpawnedPidAlive(launched.pid!) : null);
+              launched = spawnDetachedSharedDaemon(detachedCmd, { env: spawnEnv });
+              isSpawnedAlive = launched.isAlive ?? null;
             }
             spawned = true;
           } catch {
@@ -1501,12 +1508,16 @@ export async function bootstrapDaemonConnection(input: {
             const deadline = Date.now() + maxWaitMs;
             let discovered: DiscoveryFile | null = await readLiveDiscovery(effectiveDataDir);
             while (!discovered && Date.now() < deadline) {
-              if (isSpawnedAlive && !isSpawnedAlive()) {
+              const hasEnded = isSpawnedAlive !== null && !isSpawnedAlive();
+              await new Promise<void>((resolveWait) => setTimeout(resolveWait, pollIntervalMs));
+              if (hasEnded && launched?.wantsRestart?.()) {
+                launched = spawnDetachedSharedDaemon(detachedCmd, { env: spawnEnv });
+                isSpawnedAlive = launched.isAlive ?? null;
+              } else if (hasEnded) {
                 // Child exited before discovery appeared; perform one final probe before falling back.
                 discovered = await readLiveDiscovery(effectiveDataDir);
                 break;
               }
-              await new Promise<void>((resolveWait) => setTimeout(resolveWait, pollIntervalMs));
               discovered = await readLiveDiscovery(effectiveDataDir);
             }
             if (discovered) {

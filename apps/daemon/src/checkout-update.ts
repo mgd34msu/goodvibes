@@ -1,8 +1,26 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { Database } from 'bun:sqlite';
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runCommand, type CommandOptions, type CommandRunner } from '@goodvibes/driver-core';
-import { CRASH_LOOP_WINDOW_MS } from './boot-rollback.ts';
+import { acquireHomeSingleWriterLock, HomeLockBusyError, type HeldHomeLock } from '@goodvibes/kernel';
+import { writeFileAtomic } from '@goodvibes/sandbox';
+import { BootRollbackCoordinator, CRASH_LOOP_WINDOW_MS, type BootReceipt } from './boot-rollback.ts';
+import {
+  byHand,
+  CHECK_START_ENV,
+  PLAN_FILE,
+  PREPARED_FOLDER,
+  readPlan,
+  unfinishedPlan,
+  UPDATE_FOLDER,
+  type CheckoutVersion,
+  type UpdatePlan,
+} from './whole-checkout.ts';
+
+export type { CheckoutVersion };
 
 /** The Git checkout the service runs from, and how it was started. Only the programs themselves name it. */
 export interface CheckoutPlace {
@@ -10,24 +28,22 @@ export interface CheckoutPlace {
   readonly startCommand: readonly string[];
 }
 
-/** Set for a start that only shows whether the service comes up; it does no work and ends at once. */
-export const CHECK_START_ENV = 'GOODVIBES_CHECK_START';
-
-export interface CheckoutVersion {
-  readonly commit: string;
-  /** `4.5.0 (1a2b3c4)` */
-  readonly label: string;
-}
-
 const MAX_NAMED_FILES = 3;
 const LAUNCHER = 'goodvibes';
 const MAX_LAUNCHER_BYTES = 4_096;
 /** Where the web app of this checkout is built, below its root. */
 const WEB_APP = join('apps', 'web', 'dist');
+/** Where Bun keeps each package, whole. */
+const PACKAGES = join('node_modules', '.bun');
+const LOCK_LOOK_MS = 100;
 
 function named(files: readonly string[]): string {
   const rest = files.length - MAX_NAMED_FILES;
   return files.slice(0, MAX_NAMED_FILES).join(', ') + (rest > 0 ? ` and ${rest} more` : '');
+}
+
+function messageOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 /** The line of a failed command that says what went wrong. */
@@ -37,26 +53,38 @@ export function reasonIn(output: string): string | undefined {
   return said?.replace(/^(?:error|fatal):\s*/i, '').replace(/\.$/, '').slice(0, 300);
 }
 
+/** The data folder, unless a service runs on it. */
+function takeHome(dataDir: string): HeldHomeLock | undefined {
+  try {
+    return acquireHomeSingleWriterLock(dataDir);
+  } catch (err) {
+    if (err instanceof HomeLockBusyError) return undefined;
+    throw err;
+  }
+}
+
 /**
  * Brings a Git checkout GoodVibes runs from to its newest version, and back. What can fail without the
- * service (packages, the web app) is done beside the checkout first.
+ * service (packages, the web app) is done beside the checkout first. Before the first change of the checkout
+ * itself the plan is written down: when the change is cut off, the next start finishes it.
  */
 export class CheckoutUpdate {
   readonly root: string;
-  /** On the disk of the checkout, and Git ignores it. */
   private readonly workFolder: string;
   private readonly prepared: string;
   /** The web apps, new and replaced, wait here. */
   private readonly newWebApp: string;
   private readonly oldWebApp: string;
+  /** Files of the user's that were in the way, and where they are now. */
+  private readonly kept: string[] = [];
 
   constructor(
     private readonly place: CheckoutPlace,
     private readonly run: CommandRunner = runCommand,
   ) {
     this.root = realpathSync(place.root);
-    this.workFolder = join(this.root, '.tmp', 'goodvibes-update');
-    this.prepared = join(this.workFolder, 'checkout');
+    this.workFolder = join(this.root, UPDATE_FOLDER);
+    this.prepared = join(this.workFolder, PREPARED_FOLDER);
     this.newWebApp = join(this.workFolder, 'web-new');
     this.oldWebApp = join(this.workFolder, 'web-old');
   }
@@ -84,7 +112,7 @@ export class CheckoutUpdate {
   /** All of them, also when the list is longer than what is kept of an output. */
   private async changedFiles(...args: string[]): Promise<string[]> {
     const files: string[] = [];
-    await this.do(['git', '-c', 'core.quotePath=false', 'diff', '--name-only', ...args], { onLine: (line) => files.push(line) });
+    await this.do(['git', '-c', 'core.quotePath=false', 'diff', '--name-only', '--no-renames', ...args], { onLine: (line) => files.push(line) });
     return files;
   }
 
@@ -125,7 +153,7 @@ export class CheckoutUpdate {
     if (changed.length > 0) {
       throw new Error(`files in ${this.root} were changed: ${named(changed)}. Nothing there was touched`);
     }
-    const added = await this.changedFiles('--diff-filter=A', '--no-renames', 'HEAD', newest.commit);
+    const added = await this.changedFiles('--diff-filter=A', 'HEAD', newest.commit);
     const inTheWay = added.filter((path) => existsSync(join(this.root, path)));
     if (inTheWay.length > 0) {
       throw new Error(`the update would write over files in ${this.root} that are not from GoodVibes: ${named(inTheWay)}. Nothing there was touched`);
@@ -134,34 +162,213 @@ export class CheckoutUpdate {
 
   /** Fetches the packages of the newest version and builds its web app, beside the checkout. */
   async prepare(newest: CheckoutVersion, signal: AbortSignal): Promise<void> {
-    // What an update that was cut off has left.
-    await this.removePrepared();
-    this.cleanUp();
+    await this.cleanUp();
     mkdirSync(this.workFolder, { recursive: true });
     try {
       await this.do(['git', '-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '--force', '--detach', '--quiet', this.prepared, newest.commit], { signal });
       await this.do([process.execPath, 'install', '--frozen-lockfile'], { cwd: this.prepared, signal });
-      if (!existsSync(join(this.root, WEB_APP))) return;
-      await this.do([process.execPath, 'run', 'build:web'], { cwd: this.prepared, signal });
-      cpSync(join(this.prepared, WEB_APP), this.newWebApp, { recursive: true });
-    } finally {
-      await this.removePrepared();
+      if (existsSync(join(this.root, WEB_APP))) {
+        await this.do([process.execPath, 'run', 'build:web'], { cwd: this.prepared, signal });
+        renameSync(join(this.prepared, WEB_APP), this.newWebApp);
+      }
+      await this.flush();
+    } catch (err) {
+      await this.cleanUp();
+      throw err;
     }
   }
 
-  /** `git pull --ff-only`, its packages, its web app and its commands. The service must have ended. */
-  async moveTo(newest: CheckoutVersion): Promise<void> {
-    await this.git('merge', '--ff-only', '--quiet', newest.commit);
+  /**
+   * Changes the checkout to the prepared version, and back when that does not start. The service must have ended.
+   * What came of it is in the receipts. Throws when nothing was changed.
+   */
+  async change(old: CheckoutVersion, newest: CheckoutVersion, dataDir: string, bootRollback: BootRollbackCoordinator): Promise<void> {
+    const unlock = this.lock();
+    if (!unlock) throw new Error('another update is running');
+    try {
+      // Held so that nobody starts the service meanwhile.
+      const home = acquireHomeSingleWriterLock(dataDir);
+      try {
+        await this.expectUntouched(newest);
+        const { startCommand } = this.place;
+        const packages = existsSync(join(this.root, PACKAGES)) ? readdirSync(join(this.root, PACKAGES)) : [];
+        const plan: UpdatePlan = { step: 'forward', old, newest, begun: Date.now(), dataDir, startCommand, cwd: process.cwd(), packages };
+        this.write(plan);
+        await this.carryOut(plan, bootRollback, home, false);
+      } finally {
+        home.release();
+      }
+    } finally {
+      unlock();
+    }
+  }
+
+  isHalfChanged(): boolean {
+    return unfinishedPlan(this.root) !== undefined;
+  }
+
+  /** Finishes a change that was cut off, or waits for whoever is at it. Says what came of it when it was done here. */
+  async finish(): Promise<string | undefined> {
+    let unlock: (() => void) | undefined;
+    while (unfinishedPlan(this.root) && !(unlock = this.lock())) await Bun.sleep(LOCK_LOOK_MS);
+    if (!unlock) return undefined;
+    try {
+      const plan = unfinishedPlan(this.root);
+      if (!plan) return undefined;
+      const head = await this.git('rev-parse', '--verify', 'HEAD').then((commit) => commit.trim(), () => undefined);
+      if (head !== undefined && head !== plan.old.commit && head !== plan.newest.commit) {
+        // The user has brought it to another version since.
+        await this.cleanUp();
+        return undefined;
+      }
+      const home = takeHome(plan.dataDir);
+      try {
+        const bootRollback = new BootRollbackCoordinator({ dataDir: plan.dataDir, currentVersion: GOODVIBES_VERSION, dbPath: join(plan.dataDir, 'goodvibes.db') });
+        return await this.carryOut(plan, bootRollback, home, true);
+      } finally {
+        home?.release();
+      }
+    } finally {
+      unlock();
+    }
+  }
+
+  /**
+   * Goes back from a version that is in place and has crashed again and again since, counted as for a release.
+   * The caller has the data folder, and nothing in it is open. Says what came of it.
+   */
+  async goBackFromCrashes(dataDir: string, bootRollback: BootRollbackCoordinator): Promise<{ readonly crashes: number; readonly plan: UpdatePlan; readonly told: string } | undefined> {
+    const plan = readPlan(this.root);
+    if (plan?.step !== 'new' || plan.dataDir !== dataDir) return undefined;
+    const crashes = bootRollback.crashesSince(plan.begun);
+    if (crashes === undefined) return undefined;
+    if ((await this.git('rev-parse', '--verify', 'HEAD')).trim() !== plan.newest.commit) return undefined;
+    const unlock = this.lock();
+    if (!unlock) return undefined;
+    try {
+      const why = { kind: 'rollback', message: `${plan.newest.label} crashed ${crashes} times in a row after its start` } as const;
+      return { crashes, plan, told: await this.goBack({ ...plan, step: 'back', why }, bootRollback, true, false) };
+    } finally {
+      unlock();
+    }
+  }
+
+  /** The version in place has shown that it keeps running: what is there to go back from it is not needed any more. */
+  async settle(dataDir: string): Promise<void> {
+    const plan = readPlan(this.root);
+    if (plan?.step === 'new' && plan.dataDir === dataDir) await this.cleanUp();
+  }
+
+  /** Removes what was only needed for the update, the plan first. */
+  async cleanUp(): Promise<void> {
+    if (!existsSync(this.workFolder)) return;
+    if (readPlan(this.root)) {
+      rmSync(join(this.workFolder, PLAN_FILE), { force: true });
+      await this.flush();
+    }
+    await this.git('worktree', 'remove', '--force', '--force', this.prepared).catch(() => {});
+    await rm(this.workFolder, { recursive: true, force: true });
+  }
+
+  private write(plan: UpdatePlan): void {
+    writeFileAtomic(join(this.workFolder, PLAN_FILE), JSON.stringify(plan), { ensurePrivateParent: false });
+  }
+
+  /** Taken while the checkout is changed. The system lets go of it when the process ends, however it ends. */
+  private lock(): (() => void) | undefined {
+    const db = new Database(join(this.workFolder, 'lock'));
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      return () => db.close();
+    } catch (err) {
+      db.close();
+      if (/locked|busy/i.test(messageOf(err))) return undefined;
+      throw err;
+    }
+  }
+
+  /** Has the disk keep what was written: a power cut can take back what is only a few seconds old. */
+  private async flush(...folders: readonly string[]): Promise<void> {
+    // Elsewhere `sync` can only be told to write everything of the whole machine.
+    const only = process.platform === 'linux' ? ['-f', this.root, ...folders] : [];
+    await this.run(['sync', ...only], { cwd: this.root, env: this.env() }).catch(() => {});
+  }
+
+  /** Each step can be done again from its beginning. Without `home` somebody else runs a service on the data. */
+  private async carryOut(plan: UpdatePlan, bootRollback: BootRollbackCoordinator, home: HeldHomeLock | undefined, wasCutOff: boolean): Promise<string> {
+    if (plan.step === 'back') return this.goBack(plan, bootRollback, home !== undefined, wasCutOff);
+    const { old, newest, begun, dataDir } = plan;
+    let failure: string | undefined;
+    let again: HeldHomeLock | undefined;
+    try {
+      // A first start of the new version, before the cut, may have changed it already.
+      if (home) bootRollback.restoreDbBackupSince(begun);
+      await this.moveTo(plan, wasCutOff);
+      if (home) {
+        home.release();
+        failure = await this.whyNotStarting(plan).catch(messageOf);
+        // When somebody else has the folder, a terminal has started the new version in the meantime: it does start.
+        if (failure !== undefined && !(again = takeHome(dataDir))) failure = undefined;
+      }
+    } catch (err) {
+      failure = messageOf(err);
+    }
+    if (failure === undefined) {
+      await this.flush(dataDir);
+      this.write({ ...plan, step: 'new' });
+      return this.tell(bootRollback, 'update', `Updated from ${old.label} to ${newest.label}.`);
+    }
+    try {
+      const why = { kind: 'update-error', message: `The update to ${newest.label} failed: ${failure}` } as const;
+      return await this.goBack({ ...plan, step: 'back', why }, bootRollback, home !== undefined, wasCutOff);
+    } finally {
+      again?.release();
+    }
+  }
+
+  private async goBack(plan: UpdatePlan, bootRollback: BootRollbackCoordinator, mayTouchData: boolean, wasCutOff: boolean): Promise<string> {
+    const { old, newest, begun, why } = plan;
+    const isRollback = why?.kind === 'rollback';
+    try {
+      this.write(plan);
+      await this.goBackTo(plan, wasCutOff);
+      // What was done with a version that ran stays, unless the old one cannot read it.
+      if (mayTouchData) bootRollback.restoreDbBackupSince(begun, { onlyWhenChanged: isRollback });
+      await this.flush(plan.dataDir);
+    } catch (err) {
+      return this.tell(bootRollback, 'update-error', `${why?.message}. Going back failed too: ${messageOf(err)}. ${byHand(this.root, plan)}`);
+    }
+    if (isRollback) bootRollback.rejectCheckout(newest.label);
+    const told = this.tell(bootRollback, why?.kind ?? 'update-error', `${why?.message}. ${old.label} is back.`);
+    await this.cleanUp();
+    return told;
+  }
+
+  private tell(bootRollback: BootRollbackCoordinator, kind: BootReceipt['kind'], message: string): string {
+    const kept = this.kept.splice(0);
+    const told = kept.length > 0 ? `${message} What you had changed is in ${named(kept)}.` : message;
+    // Each start tries again to finish it, and may fail for the same reason.
+    if (bootRollback.getReceipts().at(-1)?.message !== told) bootRollback.appendReceipt({ at: Date.now(), kind, message: told });
+    return told;
+  }
+
+  /** The files, packages, web app and commands of the new version. */
+  private async moveTo({ old, newest, packages }: UpdatePlan, wasCutOff: boolean): Promise<void> {
+    await this.bringFilesTo(newest, old, wasCutOff);
+    if (wasCutOff) await this.removeNewPackages(packages, true);
     await this.do([process.execPath, 'install', '--frozen-lockfile']);
     if (existsSync(this.newWebApp)) {
-      renameSync(join(this.root, WEB_APP), this.oldWebApp);
-      renameSync(this.newWebApp, join(this.root, WEB_APP));
+      const webApp = join(this.root, WEB_APP);
+      // It is missing when the change was cut off between the two.
+      if (existsSync(webApp)) renameSync(webApp, this.oldWebApp);
+      renameSync(this.newWebApp, webApp);
     }
     await this.installCommands();
   }
 
-  async goBackTo(old: CheckoutVersion): Promise<void> {
-    await this.git('reset', '--keep', '--quiet', old.commit);
+  private async goBackTo({ old, newest, packages }: UpdatePlan, wasCutOff: boolean): Promise<void> {
+    await this.bringFilesTo(old, newest, wasCutOff);
+    await this.removeNewPackages(packages, wasCutOff);
     await this.do([process.execPath, 'install', '--frozen-lockfile']);
     if (existsSync(this.oldWebApp)) {
       rmSync(join(this.root, WEB_APP), { recursive: true, force: true });
@@ -170,25 +377,96 @@ export class CheckoutUpdate {
     await this.installCommands();
   }
 
+  /** Bun takes a package that is only half there for installed, so what an install that did not end has left goes. */
+  private async removeNewPackages(old: readonly string[], wasCutOff: boolean): Promise<void> {
+    const folder = join(this.root, PACKAGES);
+    if (existsSync(folder)) {
+      const had = new Set(old);
+      for (const name of readdirSync(folder)) if (!had.has(name)) await rm(join(folder, name), { recursive: true, force: true });
+    } else if (wasCutOff) {
+      // Where the user has set Bun to another layout, nothing tells the old packages from the new ones.
+      await rm(join(this.root, 'node_modules'), { recursive: true, force: true });
+    }
+  }
+
+  /**
+   * Brings the files and the branch from one version to the other. Each file takes the place of the old one in a
+   * single step, so wherever a power cut comes, every file is whole, of the one version or the other.
+   */
+  private async bringFilesTo(to: CheckoutVersion, from: CheckoutVersion, wasCutOff: boolean): Promise<void> {
+    if (wasCutOff) await this.repairGit();
+    // One that `from` does not have, or not as it is there, may be the user's.
+    const mayBeUsers = new Set([
+      ...await this.changedFiles(from.commit),
+      ...await this.changedFiles('--diff-filter=A', from.commit, to.commit),
+    ]);
+    const written = await this.changedFiles('--diff-filter=d', from.commit, to.commit);
+    const removed = await this.changedFiles('--diff-filter=D', from.commit, to.commit);
+    const folder = join(this.workFolder, 'files');
+    const files = join(folder, 'tree');
+    rmSync(folder, { recursive: true, force: true });
+    mkdirSync(files, { recursive: true });
+    if (written.length > 0) {
+      const env = { GIT_INDEX_FILE: join(folder, 'index') };
+      await this.do(['git', 'read-tree', to.commit], { env });
+      await this.do(['git', 'checkout-index', `--prefix=${files}/`, '--', ...written], { env });
+    }
+    await this.flush();
+    for (const path of removed) {
+      if (mayBeUsers.has(path)) this.keep(path);
+      rmSync(join(this.root, path), { force: true });
+      this.removeEmptyFolders(dirname(path));
+    }
+    for (const path of written) {
+      const file = join(this.root, path);
+      if (mayBeUsers.has(path)) this.keep(path, join(files, path));
+      mkdirSync(dirname(file), { recursive: true });
+      renameSync(join(files, path), file);
+    }
+    await this.git('-c', 'core.fsync=all', 'reset', '--quiet', to.commit);
+    rmSync(folder, { recursive: true, force: true });
+  }
+
+  /** Copies a file of the user's before it goes, unless it is the same as the one that takes its place. */
+  private keep(path: string, next?: string): void {
+    const file = join(this.root, path);
+    if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return;
+    if (next && lstatSync(next).isFile() && readFileSync(file).equals(readFileSync(next))) return;
+    let copy = `${path}.yours`;
+    for (let count = 2; existsSync(join(this.root, copy)); count += 1) copy = `${path}.yours${count}`;
+    cpSync(file, join(this.root, copy));
+    this.kept.push(copy);
+  }
+
+  /** Git keeps none, either. */
+  private removeEmptyFolders(from: string): void {
+    for (let folder = from; folder !== '.'; folder = dirname(folder)) {
+      try {
+        rmdirSync(join(this.root, folder));
+      } catch {
+        return;
+      }
+    }
+  }
+
+  /** When Git is cut off it leaves its locks, and its list of files may be damaged. */
+  private async repairGit(): Promise<void> {
+    const branch = await this.git('symbolic-ref', '--quiet', 'HEAD').then((name) => name.trim(), () => 'HEAD');
+    const [index = '', ...others] = await Promise.all(['index', 'HEAD', branch].map(async (name) => resolve(this.root, (await this.git('rev-parse', '--git-path', name)).trim())));
+    for (const file of [index, ...others]) rmSync(`${file}.lock`, { force: true });
+    rmSync(index, { force: true });
+    await this.git('reset', '--quiet');
+  }
+
   /** Starts what is in the checkout now once, as the service is started. Says why it does not come up. */
-  async whyNotStarting(): Promise<string | undefined> {
-    const { exitCode, stderr, stopped } = await this.run(this.place.startCommand, {
-      env: this.env({ [CHECK_START_ENV]: '1' }),
-      cwd: process.cwd(),
+  private async whyNotStarting({ startCommand, cwd, dataDir }: UpdatePlan): Promise<string | undefined> {
+    const { exitCode, stderr, stopped } = await this.run(startCommand, {
+      env: this.env({ [CHECK_START_ENV]: '1', GOODVIBES_HOME: dataDir }),
+      cwd: existsSync(cwd) ? cwd : this.root,
       timeoutMs: CRASH_LOOP_WINDOW_MS,
     });
     if (stopped) return 'the new version does not come up';
     return exitCode === 0 ? undefined : `the new version does not start: ${reasonIn(stderr) ?? `it ended with ${exitCode}`}`;
-  }
-
-  /** Removes what was only needed for the update. */
-  cleanUp(): void {
-    rmSync(this.workFolder, { recursive: true, force: true });
-  }
-
-  private async removePrepared(): Promise<void> {
-    await this.git('worktree', 'remove', '--force', '--force', this.prepared).catch(() => {});
-    rmSync(this.prepared, { recursive: true, force: true });
   }
 
   /** Writes the commands again, where they are ones of this checkout. */

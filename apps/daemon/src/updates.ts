@@ -1,5 +1,4 @@
 import type { UpdateJob, UpdateOverview } from '@goodvibes/contracts';
-import { acquireHomeSingleWriterLock, HomeLockBusyError, type HeldHomeLock } from '@goodvibes/kernel';
 import { compareVersions, type DaemonAutoUpdater, type DaemonUpdateStatus } from './auto-updater.ts';
 import type { BootRollbackCoordinator } from './boot-rollback.ts';
 import type { CheckoutUpdate, CheckoutVersion } from './checkout-update.ts';
@@ -28,6 +27,10 @@ export interface UpdatesHost {
 
 function reasonOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function rejected(version: string): Error {
+  return new Error(`${version} did not run on this computer, so it is not installed again. The next version will be`);
 }
 
 /** The updates the user asks for. Automatic ones are the updater's own. */
@@ -140,7 +143,7 @@ export class Updates {
         this.know(outcome.latestVersion, false);
         return `${version} is the newest version.`;
       case 'held-rejected':
-        throw new Error(`${outcome.version} did not start on this computer, so it is not installed again. The next version will be`);
+        throw rejected(outcome.version);
       case 'handover-incomplete':
         if (updater.canRestart()) throw new Error(outcome.reason);
         return `${outcome.toVersion} is installed. GoodVibes uses it when it is started again.`;
@@ -171,16 +174,17 @@ export class Updates {
     this.installedLabel = installed.label;
     this.know(newest.label, isNewer);
     if (!isNewer) return `${installed.label} is the newest version.`;
+    if (this.host.bootRollback.getRejectedVersion() === newest.label) throw rejected(newest.label);
     await checkout.expectUntouched(newest);
     this.say(`Downloading ${newest.label}`);
+    await checkout.prepare(newest, this.host.ended);
     try {
-      await checkout.prepare(newest, this.host.ended);
       do {
         await this.untilIdle();
         await checkout.expectUntouched(newest);
       } while (!this.host.isIdle());
     } catch (err) {
-      checkout.cleanUp();
+      await checkout.cleanUp();
       throw err;
     }
     this.say(`Installing ${newest.label}`);
@@ -196,46 +200,14 @@ export class Updates {
   /** Ends the service, changes the checkout, and changes it back when the new version does not start. */
   private async switchCheckout(checkout: CheckoutUpdate, old: CheckoutVersion, newest: CheckoutVersion): Promise<void> {
     const { bootRollback, dataDir } = this.host;
-    const begun = Date.now();
-    const tell = (kind: 'update' | 'update-error', message: string): void => {
-      bootRollback.appendReceipt({ at: Date.now(), kind, message });
-    };
-    const failed = `The update to ${newest.label} failed`;
     await this.host.stop();
-    // Held so that nobody starts the service from a checkout that is half changed.
-    let lock: HeldHomeLock;
     try {
-      lock = acquireHomeSingleWriterLock(dataDir);
+      await checkout.change(old, newest, dataDir, bootRollback);
     } catch (err) {
-      tell('update-error', `${failed}: ${reasonOf(err)}. Nothing was changed.`);
-      return;
-    }
-    let failure: string | undefined;
-    try {
-      try {
-        await checkout.moveTo(newest);
-        lock.release();
-        failure = await checkout.whyNotStarting();
-        // When somebody else has the folder, a terminal has started the new version in the meantime: it does start.
-        if (failure !== undefined) lock = acquireHomeSingleWriterLock(dataDir);
-      } catch (err) {
-        failure = err instanceof HomeLockBusyError ? undefined : reasonOf(err);
-      }
-      if (failure === undefined) {
-        tell('update', `Updated from ${old.label} to ${newest.label}.`);
-        return;
-      }
-      try {
-        await checkout.goBackTo(old);
-        bootRollback.restoreDbBackupSince(begun);
-      } catch (err) {
-        tell('update-error', `${failed}: ${failure}. Going back failed too: ${reasonOf(err)}. In ${checkout.root}, run: git reset --keep ${old.commit} && bun install`);
-        return;
-      }
-      tell('update-error', `${failed}: ${failure}. ${old.label} is back.`);
-    } finally {
-      lock.release();
-      checkout.cleanUp();
+      // The next start finishes it.
+      if (checkout.isHalfChanged()) throw err;
+      bootRollback.appendReceipt({ at: Date.now(), kind: 'update-error', message: `The update to ${newest.label} failed: ${reasonOf(err)}. ${old.label} stays.` });
+      await checkout.cleanUp();
     }
   }
 }

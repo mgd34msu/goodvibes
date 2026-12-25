@@ -56,10 +56,10 @@ Both kinds of installation are updated from GoodVibes itself:
 - **Terminal app:** `/settings`, part **System**, shows the installed and the newest version. **Update to the Newest Version** installs it, and so does `/update`. `/update check` only looks.
 - **Web app:** **Settings → Diagnostics & Health → Daemon Ops & Power** shows the version. **Check Updates** looks for a new one, and **Update** installs it.
 
-The update waits until the running replies are finished. Then the service installs the new version and starts again, and each app says how far it is and how it ended. If the new version doesn't start, the previous one comes back. A terminal window that is open keeps its own version until you open it again.
+The update waits until the running replies are finished. Then the service installs the new version and starts again, and each app says how far it is and how it ended. If the new version doesn't start, or crashes three times in a row soon after its start, the previous one comes back. A terminal window that is open keeps its own version until you open it again.
 
 - **A release** is replaced by the newest release, after its checksum was verified and each of its programs was started once with `--version`. If one doesn't run on this computer or is another version, the installed release stays, and the message says why. This works while automatic updates are off, too.
-- **A Git checkout** gets the newest commit of its branch, as with `git pull --ff-only`, with its packages, its commands and, when you have built it, its web app. If you changed files in the checkout or it has commits of its own, nothing there is touched, and GoodVibes tells you so. The service must have been started with the `goodvibes` command or as a [background service](#background-daemon-service-management).
+- **A Git checkout** gets the newest commit of its branch, as with `git pull --ff-only`, with its packages, its commands and, when you have built it, its web app. If you changed files in the checkout or it has commits of its own, nothing there is touched, and GoodVibes tells you so. When an update is cut off, by a power cut for example, the next start of GoodVibes finishes it first, or brings the previous version back. The service must have been started with the `goodvibes` command or as a [background service](#background-daemon-service-management).
 
 ---
 

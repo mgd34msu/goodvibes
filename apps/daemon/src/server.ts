@@ -289,7 +289,24 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       ...(dbPath !== ':memory:' ? { dbPath } : {}),
     });
     bootRollbackRef = bootRollback;
+    const checkout = options.checkout ? new CheckoutUpdate(options.checkout) : undefined;
     if (dbPath !== ':memory:') {
+      if (!options.checkStartOnly) {
+        const undone = await checkout?.goBackFromCrashes(dataDir, bootRollback).catch((err) => {
+          console.warn(`[goodvibes-daemon] Could not look whether the last update has to be undone; continuing startup: ${err instanceof Error ? err.message : String(err)}`);
+          return undefined;
+        });
+        if (undone) {
+          const { crashes: failedStarts, plan, told: message } = undone;
+          throw new BootRollbackTriggeredError({
+            rolledBack: true,
+            failedStarts,
+            restored: [plan.old.label],
+            rejectedVersion: plan.newest.label,
+            receipt: { at: Date.now(), kind: 'rollback', message },
+          });
+        }
+      }
       // Check BEFORE opening SQLite whether prior rapid crashes already require rollback (restoring
       // binaries AND matching pre-migration DB snapshot) without yet counting this start attempt.
       let bootAttempt: ReturnType<BootRollbackCoordinator['checkAndApplyRollbackOnly']> | undefined;
@@ -1232,7 +1249,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       dataDir,
       updater: autoUpdater,
       bootRollback,
-      checkout: options.checkout && restart ? new CheckoutUpdate(options.checkout) : undefined,
+      checkout: restart ? checkout : undefined,
       isIdle: isDaemonIdle,
       waitsFor: () => {
         if (sink.listSessions().some((s) => s.status === 'running')) return 'Waiting until the running replies are finished';
@@ -1717,7 +1734,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     // Delay committing healthy boot until the daemon survives its post-boot stability window (default 30s)
     // so an update that boots and crashes seconds later retains its failed-start record and triggers rollback.
     if (dbPath !== ':memory:' && !options.checkStartOnly) {
-      bootRollback.scheduleHealthyBootCommit();
+      bootRollback.scheduleHealthyBootCommit(undefined, () => { void checkout?.settle(dataDir).catch(() => {}); });
     }
     const bootTiming = bootTimer.finish();
 
@@ -1829,4 +1846,4 @@ export {
   stripInheritedSupervisorEnv,
   type RelaunchDaemonDetachedOptions,
   type RelaunchDaemonDetachedResult,
-} from './index.ts';
+} from './daemon-cli.ts';

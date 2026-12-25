@@ -1,7 +1,17 @@
 import { existsSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
-  approvalChoices, approvedText, commitAndWatch, commitDoneLine, commitRunLine, readWholeList, unofferedApprovalText, type GoodVibesClient,
+  approvalChoices,
+  approvedText,
+  commitAndWatch,
+  commitDoneLine,
+  commitRunLine,
+  lookForUpdate,
+  readWholeList,
+  unofferedApprovalText,
+  versionLine,
+  type GoodVibesClient,
+  type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import {
   type ApprovalRecord,
@@ -57,6 +67,7 @@ import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { listChangedFiles } from './tui/git-changes.ts';
+import { writeUpdate } from './tui/goodvibes-update.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 import { readSignInProvider } from './tui/setting-switches.ts';
 import { getAllTuiThemes, TUI_THEME_IDS, type TuiThemePalette } from './tui/themes.ts';
@@ -2100,13 +2111,20 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'update',
       category: 'system',
-      summary: 'Check GoodVibes CLI & daemon version status',
+      summary: 'Update GoodVibes to the newest version, or show the installed and the newest one',
       usage: '/update [check|status]',
       complete: (a) => (a.length <= 1 ? ['check', 'status'] : []),
-      async run(_args, ctx) {
-        const st = ctx.client.getState();
-        const daemon = await ctx.client.call<{ version?: string }>('daemon.status', {}).catch(() => null);
-        ctx.write(`GoodVibes ${CLI_VERSION} · Daemon: ${daemon?.version ? `${sanitizeDisplayText(daemon.version)}, ` : ''}${st.connection} · Update via \`git pull && ./scripts/install-from-checkout.sh\`.\n`);
+      async run(args, ctx) {
+        const call: ProgramRpcCall = (method, params, options) => ctx.client.call(method, params, options);
+        const writeLine = (text: string): void => ctx.write(`${sanitizeDisplayText(text)}\n`);
+        if (args.length === 0) {
+          // An update can wait for a long reply, and the next message must not wait for the update.
+          void writeUpdate(call, writeLine).catch((err) => writeLine(`The update failed: ${err instanceof Error ? err.message : String(err)}`));
+          return;
+        }
+        const found = await lookForUpdate(call, true);
+        writeLine(`GoodVibes ${versionLine(found)}`);
+        if (!found.installed.startsWith(CLI_VERSION)) writeLine(`This window runs ${CLI_VERSION}. Open it again to use the installed version.`);
       },
     }),
     defineCommand({

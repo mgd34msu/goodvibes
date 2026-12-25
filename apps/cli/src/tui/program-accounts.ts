@@ -41,6 +41,7 @@ import {
   type PublicAgent,
 } from '@goodvibes/contracts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
+import { doneNotice, failedNotice, failure } from './modals/notice.ts';
 import type { PageLine } from './modals/pages.ts';
 import {
   escapeOnPage,
@@ -172,7 +173,9 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
   install(account: ProgramAccountSettings): void {
     this.attempt(async () => {
       const begun = await beginProgramSetup(this.call, 'install', account.driverId);
-      await followProgramSetup(this.call, begun, ({ job }) => this.say(job?.message), this.isOver);
+      await followProgramSetup(this.call, begun, ({ job }) => this.say(
+        job?.status === 'done' ? doneNotice(job.message) : job?.status === 'failed' ? failedNotice(job.message) : job?.message,
+      ), this.isOver);
       await this.readStatus(account);
     });
   }
@@ -192,7 +195,7 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
       if (this.isOver()) return;
       this.back(this.screen.path.length - 1);
       this.open({ at: 'account', account });
-      this.say('Added. Sign in next, or change its settings first.');
+      this.say(doneNotice('Added. Sign in next, or change its settings first.'));
     });
   }
 }

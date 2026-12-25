@@ -60,6 +60,7 @@ import {
   getCurrentAutonomyLevel,
   getTuiTheme,
   hydrateSessionTranscript,
+  isAnswering,
   isSessionScopedWorkspaceModal,
   isTurnRunning,
   lastVisibleTreeRow,
@@ -259,7 +260,11 @@ export function handleTerminalEvent(
   tui: TuiSessionState,
   actions: TuiSessionActions,
   ev: TerminalEvent,
-  opts?: { readonly isBurstBatch?: boolean | undefined },
+  opts?: {
+    readonly isBurstBatch?: boolean | undefined;
+    /** Typed before the chat was open. It comes all at once, so its speed says nothing about a paste. */
+    readonly isTypedAhead?: boolean | undefined;
+  },
 ): void {
   if (tui.closed) return;
 
@@ -1416,8 +1421,8 @@ export function handleTerminalEvent(
     tui.pendingApprovalScopeConfirm = null;
   }
 
-  // Shortcuts modal on `?` when composer empty (skip on unbracketed paste burst)
-  if (ev.char === '?' && !isBurstBatch && tui.composer.isEmpty() && !ev.ctrl && !ev.alt) {
+  // Shortcuts modal on `?` when composer empty (skip on unbracketed paste burst); an answer may begin with it.
+  if (ev.char === '?' && !isBurstBatch && tui.composer.isEmpty() && !isAnswering(tui) && !ev.ctrl && !ev.alt) {
     actions.openShortcutsModal();
     return;
   }
@@ -1529,7 +1534,7 @@ export function handleTerminalEvent(
     return;
   }
   if (ev.name === 'return') {
-    const guardRes = trackPasteFloodGuard(tui.pasteGuard, Date.now());
+    const guardRes = opts?.isTypedAhead ? { dispatch: true, showHintNow: false } : trackPasteFloodGuard(tui.pasteGuard, Date.now());
     if (!guardRes.dispatch) {
       tui.composer.insertNewline();
       if (guardRes.showHintNow) {

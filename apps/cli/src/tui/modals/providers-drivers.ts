@@ -54,6 +54,7 @@ import {
 import type { TuiThemeTokens } from '../themes.ts';
 import { getDisplayWidth } from '../width.ts';
 import { safeIsoTime, safeIsoTimestamp, sanitizeModalInput } from './layout.ts';
+import { noticeLine } from './notice.ts';
 
 // ---------------------------------------------------------------------------
 // 5. Two-Column MCP Workspace Modal
@@ -105,19 +106,6 @@ export function filterMcpServers(
     .map((x) => x.s);
 }
 
-function mcpNoticeTone(text: string, tokens: TuiThemeTokens): TuiThemeTokens['text'] {
-  const said = text.replace(/"[^"]*"/g, '');
-  if (/failed|error|could not|cannot/i.test(said)) return tokens.error;
-  if (/redacted|required|warn|needs a sign-in|cancelled|another device/i.test(said)) return tokens.warning;
-  return /saving|connecting|refresh|…$/i.test(said) ? tokens.brand : tokens.success;
-}
-
-function mcpNoticeLine(statusNotice: string, tokens: TuiThemeTokens) {
-  const said = sanitizeModalInput(statusNotice);
-  const fg = mcpNoticeTone(said, tokens);
-  return { text: fg === tokens.success && !said.startsWith('✓') ? `✓ ${said}` : said, style: { fg, bold: true } };
-}
-
 export function buildMcpWorkspaceModal(input: {
   readonly mode: 'browse' | 'form' | 'sign-in';
   readonly servers: readonly McpWorkspaceServerEntry[];
@@ -144,7 +132,7 @@ export function buildMcpWorkspaceModal(input: {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
   if (input.mode === 'form' && input.form) {
     const f = input.form;
-    const noticeText = input.statusNotice ? sanitizeModalInput(input.statusNotice) : '';
+    const notice = input.statusNotice ? noticeLine(input.statusNotice, tokens) : undefined;
     const frame = beginModal(input.cols, input.rows, {
       title: 'MCP Workspace',
       crumbs: [f.editingId ? `Edit ${f.editingId}` : 'Add Server'],
@@ -177,22 +165,19 @@ export function buildMcpWorkspaceModal(input: {
     ];
     const formBottom = Math.min(frame.bottom, frame.top + rows.length - 1);
     drawList(frame.canvas, { rows, top: frame.top, bottom: formBottom, x0: frame.l, x1: frame.r });
-    if (noticeText && formBottom + 1 <= frame.bottom) {
-      const noticeFg = mcpNoticeTone(noticeText, tokens);
+    if (notice && formBottom + 1 <= frame.bottom) {
       const cardTop = formBottom + 2;
       const cardH = frame.bottom - cardTop + 1;
       if (cardH >= 3) {
         const p = inset(frame.canvas, frame.l, cardTop, innerW, cardH);
-        insetLines(frame.canvas, p, p.l, p.top, [
-          { text: noticeText, style: { fg: noticeFg, bold: true } },
-        ]);
+        insetLines(frame.canvas, p, p.l, p.top, [notice]);
       } else {
         const noticeRow = Math.min(frame.bottom, formBottom + 1);
-        const wrapped = wrapLines(noticeText, innerW);
+        const wrapped = wrapLines(notice.text, innerW);
         let y = noticeRow;
         for (const wl of wrapped) {
           if (y > frame.bottom) break;
-          frame.canvas.put(frame.l, y, clipText(wl, innerW), { fg: noticeFg, bold: true });
+          frame.canvas.put(frame.l, y, clipText(wl, innerW), notice.style);
           y += 1;
         }
       }
@@ -277,7 +262,7 @@ export function buildMcpWorkspaceModal(input: {
     const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
     frame.hintRight = scrollCountText(res.above, res.below);
     const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(3, frame.bottom - bodyTop + 1));
-    const noticeLines: InsetLine[] = input.statusNotice ? [mcpNoticeLine(input.statusNotice, tokens), { text: '' }] : [];
+    const noticeLines: InsetLine[] = input.statusNotice ? [noticeLine(input.statusNotice, tokens), { text: '' }] : [];
     const confirmLines: InsetLine[] = focused && input.confirmRemoveId === focused.id
       ? [{ text: `⚠ Remove "${focused.id}"? Press y or Enter to confirm, or n / Esc to cancel.`, style: { fg: tokens.error, bold: true } }, { text: '' }]
       : [];
@@ -353,8 +338,8 @@ export function buildMcpWorkspaceModal(input: {
       curTop += 1;
     }
     if (input.statusNotice && curTop <= frame.bottom) {
-      const { text, style } = mcpNoticeLine(input.statusNotice, tokens);
-      frame.canvas.put(frame.l, curTop, clipText(text, innerW), style);
+      const notice = noticeLine(input.statusNotice, tokens);
+      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
       curTop += 1;
     }
     const say = (text: string, fg: TuiThemeTokens['text']): void => {
@@ -759,9 +744,7 @@ export function buildProvidersModal(input: {
     frame.hintRight = scrollCountText(res.above, res.below);
     const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(0, frame.bottom - bodyTop + 1));
     const lines: InsetLine[] = [
-      ...(input.statusNotice
-        ? [{ text: input.statusNotice, style: { fg: tokens.success, bold: true } }, { text: '' }]
-        : []),
+      ...(input.statusNotice ? [noticeLine(input.statusNotice, tokens), { text: '' }] : []),
     ];
     if (submodeLines.length > 0) {
       if (focused && input.mode !== 'sign-in') {
@@ -836,7 +819,8 @@ export function buildProvidersModal(input: {
     let curTop = bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);
     if (input.statusNotice && curTop <= frame.bottom) {
-      frame.canvas.put(frame.l, curTop, clipText(input.statusNotice, innerW), { fg: tokens.success, bold: true });
+      const notice = noticeLine(input.statusNotice, tokens);
+      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
       curTop += 1;
     }
     if (submodeLines.length > 0 && curTop <= frame.bottom) {
@@ -887,7 +871,7 @@ export function buildProgramServerModal(input: {
   const width = Math.max(1, frame.r - frame.l + 1);
   const room = frame.bottom - frame.top + 1;
   const lines: InsetLine[] = [
-    ...(input.statusNotice ? [{ text: input.statusNotice, style: { fg: tokens.warning, bold: true } }] : []),
+    ...(input.statusNotice ? [noticeLine(input.statusNotice, tokens)] : []),
     ...(view
       ? programSignInLines(view, input.codeDraft, tokens)
       : [{ text: programServerNote(input.known, program) ?? `${program} works without this server until you sign in.`, style: { fg: tokens.text } }]),
@@ -1003,7 +987,7 @@ export function buildDriversModal(input: {
     frame.hintRight = scrollCountText(res.above, res.below);
     const p = inset(frame.canvas, listX1 + 3, frame.top, frame.r - (listX1 + 3) + 1, Math.max(3, frame.bottom - frame.top + 1));
     const lines: InsetLine[] = [
-      ...(input.statusNotice ? [{ text: input.statusNotice, style: { fg: tokens.warning, bold: true } }, { text: '' }] : []),
+      ...(input.statusNotice ? [noticeLine(input.statusNotice, tokens), { text: '' }] : []),
       ...(focused
         ? [
             { text: focused.displayName, style: { fg: tokens.text, bold: true } },
@@ -1024,7 +1008,8 @@ export function buildDriversModal(input: {
     let curTop = frame.top;
     const innerW = Math.max(1, frame.r - frame.l + 1);
     if (input.statusNotice && curTop <= frame.bottom) {
-      frame.canvas.put(frame.l, curTop, clipText(input.statusNotice, innerW), { fg: tokens.warning, bold: true });
+      const notice = noticeLine(input.statusNotice, tokens);
+      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
       curTop += 1;
     }
     // Two lines are enough for the version and what is being done about it.
@@ -1174,7 +1159,7 @@ export function buildPermissionsModal(input: {
     frame.hintRight = scrollCountText(res.above, res.below);
     const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(3, frame.bottom - bodyTop + 1));
     const lines: InsetLine[] = [
-      ...(input.statusNotice ? [{ text: input.statusNotice, style: { fg: tokens.success, bold: true } }, { text: '' }] : []),
+      ...(input.statusNotice ? [noticeLine(input.statusNotice, tokens), { text: '' }] : []),
     ];
     if (input.addingNeverRun) {
       lines.push(
@@ -1233,7 +1218,8 @@ export function buildPermissionsModal(input: {
     let curTop = bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);
     if (input.statusNotice && curTop <= frame.bottom) {
-      frame.canvas.put(frame.l, curTop, clipText(input.statusNotice, innerW), { fg: tokens.success, bold: true });
+      const notice = noticeLine(input.statusNotice, tokens);
+      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
       curTop += 1;
     }
     if (input.addingNeverRun && curTop <= frame.bottom) {

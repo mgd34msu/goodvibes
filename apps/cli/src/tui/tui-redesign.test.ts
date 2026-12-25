@@ -1326,6 +1326,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
           messagesBySession: {},
           toolCallsBySession: {},
           approvals: [],
+          pendingSecretPrompts: [],
           queuedBySession: {},
           fleet: [],
           drivers: [],

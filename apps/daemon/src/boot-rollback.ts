@@ -331,6 +331,18 @@ function removePreviousVersionSidecarBestEffort(targetPath: string): void {
   }
 }
 
+/** The newest update each part of GoodVibes has made to a database; `undefined` when it cannot be read. */
+function schemaOf(dbPath: string): string | undefined {
+  const db = new Database(dbPath);
+  try {
+    return JSON.stringify(db.query('SELECT namespace, MAX(version) FROM schema_migrations GROUP BY namespace ORDER BY namespace').values());
+  } catch {
+    return undefined;
+  } finally {
+    db.close();
+  }
+}
+
 export class BootRollbackCoordinator {
   readonly markerPath: string;
   private readonly currentVersion: string;
@@ -402,6 +414,8 @@ export class BootRollbackCoordinator {
   ensurePreMigrationDbBackup(opts?: {
     readonly coreLatestVersion?: number | undefined;
     readonly daemonLatestVersion?: number | undefined;
+    /** Also when nothing seems to change: this start may be undone. */
+    readonly always?: boolean | undefined;
   }): boolean {
     const dbPath = this.dbPath;
     const backupPath = this.getDbRollbackBackupPath();
@@ -418,6 +432,7 @@ export class BootRollbackCoordinator {
     const existingMeta = this.readDbBackupMeta();
     if (
       existingMeta
+      && !opts?.always
       && isRegularNonSymlinkFile(backupPath)
       && normalizeVersion(existingMeta.toVersion) === normalizeVersion(this.currentVersion)
     ) {
@@ -463,7 +478,7 @@ export class BootRollbackCoordinator {
         pendingMigrations = true;
       }
 
-      if (!versionUpgraded && !pendingMigrations) {
+      if (!versionUpgraded && !pendingMigrations && !opts?.always) {
         return false;
       }
 
@@ -1047,6 +1062,39 @@ export class BootRollbackCoordinator {
         try { unlinkSync(dbBackupMetaPath); } catch { /* best-effort */ }
       }
     }
+  }
+
+  /** How often the version that is in place since `at` has started and ended soon after, once that is too often. */
+  crashesSince(at: number): number | undefined {
+    const { version, failedStartTimestamps } = this.readMarker();
+    if (normalizeVersion(version) !== normalizeVersion(this.currentVersion)) return undefined;
+    const now = this.now();
+    const { length } = failedStartTimestamps.filter((t) => t >= at && t <= now && now - t <= this.windowMs);
+    return length >= this.threshold ? length : undefined;
+  }
+
+  /** A Git checkout went back from this version. It is not installed again. */
+  rejectCheckout(label: string): void {
+    this.writeMarker({ ...this.readMarker(), failedStartTimestamps: [], rejectedVersion: label });
+  }
+
+  /**
+   * Puts the database back that a start since `at` has backed up before it changed it for a newer version;
+   * with `onlyWhenChanged` only when the version before could not read it any more. Nothing may have the database open.
+   */
+  restoreDbBackupSince(at: number, { onlyWhenChanged = false }: { readonly onlyWhenChanged?: boolean } = {}): void {
+    const { dbPath } = this;
+    const backupPath = this.getDbRollbackBackupPath();
+    const metaPath = this.getDbRollbackBackupMetaPath();
+    const meta = this.readDbBackupMeta();
+    if (!dbPath || !backupPath || !metaPath || !meta || meta.createdAt < at || !isRegularNonSymlinkFile(backupPath)) return;
+    if (onlyWhenChanged && schemaOf(dbPath) === schemaOf(backupPath)) return;
+    for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`]) {
+      if (isRegularNonSymlinkFile(sidecar)) unlinkSync(sidecar);
+    }
+    renameSync(backupPath, dbPath);
+    syncDirectoryBestEffort(dirname(dbPath));
+    unlinkSync(metaPath);
   }
 
   appendReceipt(receipt: BootReceipt): void {

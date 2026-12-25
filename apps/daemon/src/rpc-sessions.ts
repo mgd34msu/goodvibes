@@ -240,7 +240,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const safeWorktreePath = p.worktreePath !== undefined
         ? resolveSessionWorktreePath(p.projectId, p.worktreePath)
         : undefined;
-      await runPreSessionHooks({
+      const tellWarnings = await runPreSessionHooks({
         projectId: p.projectId,
         title: p.title ?? 'New session',
         cwd: safeWorktreePath ?? project.path,
@@ -280,6 +280,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const curOv = engine.getSessionOverrides(created.id) ?? {};
         engine.setSessionOverrides(created.id, { ...curOv, acpAgentId: p.acpAgentId });
       }
+      tellWarnings(created.id);
       return sanitizeSessionRecordForPrincipal(sink.getSession(created.id) ?? created, caller, buildExportRedactionContext());
     },
   });
@@ -594,7 +595,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertSessionScope(p.sessionId);
       const source = sink.getSession(p.sessionId);
       if (!source) throw new Error(`Session not found: ${p.sessionId}`);
-      await runPreSessionHooks({
+      const tellWarnings = await runPreSessionHooks({
         projectId: source.projectId,
         title: p.title ?? `${source.title} (fork)`,
         cwd: resolveSessionCwd(p.sessionId),
@@ -613,6 +614,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const caller = requestPrincipalStorage.getStore();
       daemon.narrowSessionCeiling(forked.id, p.sessionId, linkSessionLimit(live.peerLinksStore, caller));
+      tellWarnings(forked.id);
       return sanitizeSessionRecordForPrincipal(forked, caller, buildExportRedactionContext());
     }),
   });
@@ -2230,7 +2232,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const effectiveDriver = requestedDriver ?? sink.getSetting<DriverId>('drivers.default', 'native');
       assertDriverAllowedByManagedPolicy(effectiveDriver);
       const title = `${p.title} (handoff)`;
-      await runPreSessionHooks({
+      const tellWarnings = await runPreSessionHooks({
         projectId: project.id,
         title,
         cwd: project.path,
@@ -2313,6 +2315,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         sink.commit(batch);
       }
       applyArrivedSecurity(daemon, created.id, p.security, requestPrincipalStorage.getStore());
+      tellWarnings(created.id);
       return {
         ok: true,
         sessionId: created.id,

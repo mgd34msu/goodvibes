@@ -1,5 +1,6 @@
 /** What stands in the list of an inspector: all its items, those the typed text filters, or what a search found. */
 import { filterInspectorItems, type ResourceInspectorItem } from '../modals.ts';
+import { failure } from '../modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
 import { callAutoEnableRpc, memoryItem, type MemoryEntry } from './loaders.ts';
 
@@ -79,7 +80,7 @@ export async function searchMemories(tui: TuiSessionState, actions: Pick<TuiSess
       if (isLast) return;
     }
   } catch (err) {
-    if (isWanted()) wm.statusNotice = `Search failed: ${err instanceof Error ? err.message : String(err)}`;
+    if (isWanted()) wm.statusNotice = failure(err, 'Search failed');
   }
   if (searches.get(wm) === search && wm.statusNotice === SEARCHING) wm.statusNotice = undefined;
   if (!tui.closed && tui.activeWorkspaceModal === wm) actions.renderNow();

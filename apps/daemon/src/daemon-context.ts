@@ -71,6 +71,7 @@ import type {
 import type { DaemonAuthManager, WorkspaceContainmentTools } from './auth-principals.ts';
 import type { DaemonAutoUpdater, DaemonAutoUpdaterOptions } from './auto-updater.ts';
 import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
+import type { CheckoutPlace } from './checkout-update.ts';
 import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type { Connections } from './connections.ts';
 import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
@@ -92,11 +93,14 @@ import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
+import type { Updates } from './updates.ts';
 import type { DaemonUsageHistory } from './usage-history.ts';
 
 export interface OptInModuleEntry {
   readonly manifest: ModuleManifest;
   readonly create: () => GoodVibesModule;
+  /** Brings in the code of the module and defines it, as the first step of its setup. Nothing begins work. */
+  readonly load?: (() => Promise<GoodVibesModule>) | undefined;
 }
 
 export interface DaemonOptions {
@@ -113,6 +117,10 @@ export interface DaemonOptions {
   readonly rollbackTargets?: readonly RollbackTargetFile[] | undefined;
   /** Optional auto-updater configuration overrides. */
   readonly autoUpdate?: Partial<DaemonAutoUpdaterOptions> | undefined;
+  /** The Git checkout an update asked for by the user may change. Only the programs themselves name it. */
+  readonly checkout?: CheckoutPlace | undefined;
+  /** Comes up on the user's data without doing any work, to see whether this version starts. */
+  readonly checkStartOnly?: boolean | undefined;
   readonly customDrivers?: readonly AgentDriver[] | undefined;
   readonly optInCatalog?: readonly OptInModuleEntry[] | undefined;
   /** Optional browser cookie session TTL override in ms (defaults to 12 hours). */
@@ -481,6 +489,7 @@ export interface DaemonContext {
   readonly exposure: ExposureTracker;
   readonly bootRollback: BootRollbackCoordinator;
   readonly autoUpdater: DaemonAutoUpdater;
+  readonly updates: Updates;
 
   // Live mutable service handles & runtime collections
   readonly live: DaemonLiveServices;
@@ -553,6 +562,7 @@ export interface DaemonContext {
   readonly refreshEmbeddingProvidersAsync: () => Promise<void>;
   readonly updatePromptCacheWarming: () => void;
   readonly updateTierModels: () => void;
+  /** Throws when a hook refuses the session. What it gives back tells the user in the new session what hooks warned of. */
   readonly runPreSessionHooks: (input: {
     readonly projectId: string;
     readonly title: string;
@@ -560,7 +570,7 @@ export interface DaemonContext {
     readonly driverId?: string | undefined;
     readonly model?: string | undefined;
     readonly source?: string | undefined;
-  }) => Promise<void>;
+  }) => Promise<(sessionId: string) => void>;
   readonly runPreTurnHooksForSteer: (input: {
     readonly sessionId: string;
     readonly cwd?: string | undefined;

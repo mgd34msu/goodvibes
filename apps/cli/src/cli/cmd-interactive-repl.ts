@@ -1,7 +1,17 @@
 import { join } from 'node:path';
 import { createInterface, emitKeypressEvents } from 'node:readline';
-import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
+  approvalChoices,
+  approvedText,
+  SECRET_WANTED,
+  secretEndText,
+  secretPromptIn,
+  unofferedApprovalText,
+  type GoodVibesClient,
+  type ProgramChoice,
+} from '@goodvibes/client-runtime';
+import {
+  type ApprovalQuestion,
   type ApprovalRecord,
   type ApprovalScope,
   AUTONOMY_LEVELS,
@@ -15,6 +25,7 @@ import {
   type AutonomyLevel,
   type DriverId,
   type FleetNodeRecord,
+  type OneUseSecretPromptRecord,
   type PermissionMode,
   type ProgramModels,
   type ProgramRef,
@@ -39,7 +50,8 @@ import {
   formatPluginNotifyLine,
   formatPluginPromptLines,
   formatQuestionLines,
-  isCommandWhileAsked,
+  HIDDEN_QUESTION_HINT,
+  isOwnText,
   parsePluginNotifyEvent,
   parsePluginPromptAnswer,
   parsePluginPromptEvent,
@@ -47,6 +59,7 @@ import {
   takeQuestionLine,
   type ParsedPluginPromptEvent,
   type QuestionProgress,
+  type QuestionStep,
 } from '../plugin-ui-events.ts';
 import { isReachedOverSsh, type LineTerminal } from '../program-login.ts';
 import { readHiddenSecretFromTty } from '../subcommands.ts';
@@ -91,6 +104,7 @@ import {
 } from '../tui/themes.ts';
 import { expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
+import { isLineEditor, LinesTogether, PastesInLine } from './pasted-lines.ts';
 
 export interface PendingLineScopeConfirm {
   readonly approvalId: string;
@@ -151,11 +165,10 @@ export interface InlineReplSessionInput {
   readonly persistedHistory: readonly string[];
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
-}
-
-/** Readline's own method for all it shows, which its types leave out. */
-function hasOutputMethod(rl: object): rl is { _writeToOutput: (text: string) => void } {
-  return '_writeToOutput' in rl && typeof rl._writeToOutput === 'function';
+  /** Said once under the status line. */
+  readonly startNote?: string | undefined;
+  /** What was typed before the chat was open. */
+  readonly typedAhead?: string | undefined;
 }
 
 export async function runInlineReplSession(input: InlineReplSessionInput): Promise<number> {
@@ -204,8 +217,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     inlineImages: false,
     ...(onInlineImage ? { onInlineImage } : {}),
   });
+  /** The line that is being written is drawn anew under what was printed since. */
+  let onPrinted: (() => void) | undefined;
   const writeInline = (chunk: string): void => {
     if (!chunk) return;
+    onPrinted?.();
     if (inlineAccessible) {
       const clean = sanitizeTerminalPlainText(chunk);
       if (!clean) return;
@@ -229,6 +245,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   };
   const writeInlineErr = (chunk: string): void => {
     if (!chunk) return;
+    onPrinted?.();
     if (inlineAccessible) {
       errOut(sanitizeTerminalPlainText(chunk));
     } else {
@@ -287,6 +304,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     writeInline(`GoodVibes v4 (${CLI_VERSION}) — Accessible screen-reader mode\n`);
   }
   printStatus();
+  if (input.startNote) writeInline(`${input.startNote}\n`);
   if (state.agentPaneOpen) {
     const f = await activeClient.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {});
     writeInline(renderAgentCockpitPane(true, f.nodes, { approvals: snapshot.approvals, theme: getEffectiveTheme() }));
@@ -312,7 +330,34 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const shown = activeClient.getState().approvals.find((a) => a.sessionId === state.activeSessionId);
     return shown?.questions?.length ? shown : undefined;
   };
-  const renderPendingApprovalsForActiveSession = (): void => {
+  /** The question of a card that is answered next. */
+  const nextQuestion = (card: ApprovalRecord | undefined): ApprovalQuestion | undefined =>
+    card?.questions?.[questionProgress.get(card.id)?.length ?? 0];
+  // With `--accessible` the terminal itself shows what is typed into the line, so a secret has a hidden field of its own.
+  const isLineShown = inlineAccessible && !options.stdin && process.stdin.isTTY;
+  const questionHint = (question: ApprovalQuestion | undefined): string =>
+    `${question?.secret && isLineShown ? HIDDEN_QUESTION_HINT : QUESTION_HINT} Ctrl+C stops the turn.`;
+  /** The secrets this window says the agent wants, by the id of the request. */
+  const requestsShown = new Map<string, string>();
+  /** Requests answered here of which the client's state doesn't know yet that they are over. */
+  const answeredSecrets = new Set<string>();
+  /** The request or the card whose secret is being typed. */
+  let typedSecret: { readonly askedBy: string; isOver: boolean } | undefined;
+  const wantedSecret = (): OneUseSecretPromptRecord | undefined => secretPromptIn(
+    activeClient.getState().pendingSecretPrompts.filter(({ id }) => !answeredSecrets.has(id)),
+    state.activeSessionId,
+  );
+  const showSecretRequest = (prompt: OneUseSecretPromptRecord): void => {
+    const label = sanitizeDisplayText(prompt.label);
+    requestsShown.set(prompt.id, label);
+    const about = prompt.description ? ` · ${sanitizeDisplayText(prompt.description)}` : '';
+    writeInline(`\nSecret wanted: ${label}${about}\nPress Enter on an empty line to type it, hidden.\n`);
+  };
+  /** Shows what the open session waits for: approvals, answers and secrets. */
+  const renderWaitingRequests = (): void => {
+    for (const prompt of activeClient.getState().pendingSecretPrompts) {
+      if (secretPromptIn([prompt], state.activeSessionId)) showSecretRequest(prompt);
+    }
     const pending = activeClient.getState().approvals.filter((a) => a.sessionId === state.activeSessionId);
     if (pending.length === 0) return;
     const theme = getEffectiveTheme();
@@ -321,7 +366,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (!approvalShownAtById.has(a.id)) {
         approvalShownAtById.set(a.id, now);
       }
-      writeInline(renderApprovalCard(a, theme));
+      writeInline(renderApprovalCard(a, theme, questionHint(a.questions?.[0])));
     }
   };
   let repaintPromptFn: (() => void) | null = null;
@@ -349,6 +394,25 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (state.activeModeOverride === undefined) {
         state.activeAutonomyLevel = undefined;
       }
+      return;
+    }
+    if (env.event.type === 'secret_prompt.requested') {
+      const { prompt } = env.event;
+      if (prompt.status !== 'pending' || requestsShown.has(prompt.id) || !secretPromptIn([prompt], state.activeSessionId)) return;
+      showSecretRequest(prompt);
+      repaintPromptFn?.();
+      return;
+    }
+    if (env.event.type === 'secret_prompt.resolved') {
+      const { promptId, status } = env.event;
+      const label = requestsShown.get(promptId);
+      requestsShown.delete(promptId);
+      answeredSecrets.delete(promptId);
+      if (label === undefined) return;
+      const isTyping = typedSecret?.askedBy === promptId;
+      if (isTyping && typedSecret) typedSecret.isOver = true;
+      writeInline(`\n${label}: ${secretEndText(status)}.${isTyping ? ' Press Enter to go back to your message.' : ''}\n`);
+      repaintPromptFn?.();
       return;
     }
     if (env.sessionId && env.sessionId !== state.activeSessionId) return;
@@ -409,8 +473,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
     } else if (env.event.type === 'approval.requested') {
       approvalShownAtById.set(env.event.approval.id, Date.now());
-      writeInline(renderApprovalCard(env.event.approval, theme));
+      writeInline(renderApprovalCard(env.event.approval, theme, questionHint(env.event.approval.questions?.[0])));
       repaintPromptFn?.();
+    } else if (env.event.type === 'approval.resolved' && typedSecret?.askedBy === env.event.approval.id) {
+      typedSecret.isOver = true;
+      writeInline('\nThis question is over. Press Enter to go back.\n');
     } else if (env.event.type === 'queue.enqueued') {
       writeInline(renderQueuedTray(activeClient.getState().queuedBySession[state.activeSessionId] ?? [], theme));
     } else if (env.event.type === 'turn.usage') {
@@ -471,7 +538,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
 
   // Render & seed grace-window timestamps for any pre-existing pending approvals on the active
   // session (e.g., `--resume`, `--continue`, or attaching to a session already waiting approval)
-  renderPendingApprovalsForActiveSession();
+  renderWaitingRequests();
 
   // If a positional prompt was passed to `goodvibes "<prompt>"`, dispatch it right away!
   if (parsed.prompt?.trim()) {
@@ -509,6 +576,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       getApprovals: () => activeClient.getState().approvals,
     });
 
+    const isTyped = !options.stdin && process.stdin.isTTY;
+    // When its input ends, readline hands over what is in the line. In a terminal that is a line nobody has sent.
+    let hasTerminalEnded = false;
+    if (isTyped) process.stdin.once('end', () => { hasTerminalEnded = true; });
+    const typedAhead = Buffer.from(input.typedAhead ?? '');
+    if (typedAhead.length > 0) process.stdin.unshift(typedAhead);
     // In `--accessible` or `TERM=dumb` mode, disable Node readline terminal/ANSI output so screen readers
     // and dumb terminals never receive cursor-left/clear-line escape sequences.
     const rl = createInterface({
@@ -529,24 +602,35 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     };
     repaintPromptFn = safePrompt;
 
-    const secretAsked = (): boolean => {
-      const card = openQuestionCard();
-      return Boolean(card?.questions?.[questionProgress.get(card.id)?.length ?? 0]?.secret);
-    };
-    // A secret answer is typed hidden; readline writes everything it shows through this one method.
-    if (hasOutputMethod(rl)) {
+    const secretAsked = (): boolean => nextQuestion(openQuestionCard())?.secret === true;
+    let pastes: PastesInLine | undefined;
+    if (isLineEditor(rl)) {
+      // A secret answer is typed hidden; readline writes everything it shows through this one method.
       const writeEcho = rl._writeToOutput.bind(rl);
       rl._writeToOutput = (text: string): void => {
-        const isHidden = lineAsked ? lineAsked.isHidden : secretAsked() && !rl.line.startsWith('/');
-        if (!isHidden || text === '\n' || text === '\r\n') {
-          writeEcho(text);
-          return;
-        }
-        const prompt = rl.getPrompt();
-        const typed = text.startsWith(prompt) ? text.slice(prompt.length) : text;
-        writeEcho(`${text.startsWith(prompt) ? prompt : ''}${'•'.repeat(typed.length)}`);
+        const isHidden = lineAsked ? lineAsked.isHidden : secretAsked();
+        const prompt = text.startsWith(rl.getPrompt()) ? rl.getPrompt() : '';
+        writeEcho(isHidden ? `${prompt}${text.slice(prompt.length).replace(/[^\r\n]/g, '•')}` : text);
       };
+      if (isTyped && !inlineAccessible) {
+        pastes = new PastesInLine(rl, process.stdin, typedAhead.length, (text) => { process.stdout.write(text); });
+        onPrinted = () => { rl.prevRows = 0; };
+        // Readline stops reading when the program goes on after Ctrl+Z.
+        rl.on('SIGCONT', () => rl.resume());
+      }
     }
+    /** The terminal itself shows and edits the line of `--accessible`, and hands it over whole. */
+    const linesTogether = isTyped && inlineAccessible
+      ? new LinesTogether(process.stdin, () => {
+          writeInline('\n[Not sent yet. Enter sends these lines together, Ctrl+C throws them away.]\n');
+          safePrompt();
+        })
+      : undefined;
+    /** Puts a text into the line, to be sent with Enter. */
+    const putInLine = (text: string): void => {
+      if (pastes) pastes.insert(text);
+      else rl.write(text);
+    };
 
     const readAccessibleLine = (): Promise<string | null> => {
       if (queuedAccessibleLines.length > 0) {
@@ -616,7 +700,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const listeners = stdin.rawListeners('data') as Array<(...args: unknown[]) => void>;
       stdin.removeAllListeners('data');
       try {
-        return await readHiddenSecretFromTty(question, writeInline, stdin, signal) ?? undefined;
+        return await readHiddenSecretFromTty(question, writeInline, stdin, signal, true) ?? undefined;
       } finally {
         for (const listener of listeners) stdin.on('data', listener);
         if (!rlClosed) stdin.resume();
@@ -625,8 +709,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
 
     const askLine: LineTerminal['ask'] = async (question, { isHidden = false, signal }) => {
       if (signal.aborted) return undefined;
-      const isTyped = !options.stdin && process.stdin.isTTY && queuedAccessibleLines.length === 0;
-      if (inlineAccessible && isHidden && isTyped) return readHiddenLine(question, signal);
+      if (inlineAccessible && isHidden && isTyped && queuedAccessibleLines.length === 0) return readHiddenLine(question, signal);
       const { promise, resolve } = Promise.withResolvers<string | undefined>();
       const giveUp = (): void => resolve(undefined);
       signal.addEventListener('abort', giveUp, { once: true });
@@ -676,6 +759,56 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       },
       isClosed: () => rlClosed,
       isRemote: () => isReachedOverSsh() || activeClient.getActiveRoute()?.kind !== 'loopback',
+    };
+
+    /** Reads a secret hidden: `null` when the person refuses, nothing when what asked for it is over. */
+    const typeHidden = async (askedBy: string, label: string, keys: string): Promise<string | null | undefined> => {
+      const field = { askedBy, isOver: false };
+      let value: string | undefined;
+      typedSecret = field;
+      writeInline(`${keys}\n`);
+      await lineTerminal.untilStopped(async (signal) => {
+        value = await askLine(label, { isHidden: true, signal });
+      });
+      typedSecret = undefined;
+      return field.isOver || rlClosed ? undefined : value ?? null;
+    };
+
+    /** Takes a line as the answer to a question of another program. Nothing when no answer has been given yet. */
+    const answerQuestion = async (card: ApprovalRecord, line: string): Promise<QuestionStep | undefined> => {
+      const question = nextQuestion(card);
+      const isEmpty = line.trim() === '';
+      if (!question?.secret || !isLineShown || (!isEmpty && !isOwnText(question, line))) {
+        return takeQuestionLine(card, questionProgress, line);
+      }
+      if (!isEmpty) {
+        writeInline(`Not sent, because the answer is a secret. ${HIDDEN_QUESTION_HINT}\n`);
+        return undefined;
+      }
+      const isOptional = question.required === false;
+      const typed = await typeHidden(card.id, 'the answer', `Enter alone ${isOptional ? 'leaves it empty' : 'goes back'}, Ctrl+C declines.`);
+      if (typed === undefined || (typed === '' && !isOptional)) return undefined;
+      return typed === null ? takeQuestionLine(card, questionProgress, 'n') : takeQuestionLine(card, questionProgress, typed, true);
+    };
+
+    /** Lets the person type a secret the agent asked for. */
+    const typeSecret = async (prompt: OneUseSecretPromptRecord): Promise<void> => {
+      const value = await typeHidden(prompt.id, sanitizeDisplayText(prompt.label), 'Enter alone goes back to your message, Ctrl+C refuses.');
+      if (value === undefined) return;
+      if (value !== '') {
+        answeredSecrets.add(prompt.id);
+        requestsShown.delete(prompt.id);
+        try {
+          if (value === null) await activeClient.call('secretPrompt.cancel', { promptId: prompt.id });
+          else await activeClient.call('secretPrompt.submit', { promptId: prompt.id, value });
+          writeInline(value === null ? '[Refused]\n' : '[Secret sent]\n');
+        } catch (err) {
+          answeredSecrets.delete(prompt.id);
+          writeInlineErr(`That didn't reach the agent: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+        }
+      }
+      const next = wantedSecret();
+      if (next) showSecretRequest(next);
     };
 
     const liveHistory: string[] = [...persistedHistory];
@@ -833,8 +966,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         const lines = getAllTuiThemes(dataDir).map((t) => `  ${sanitizeDisplayText(t.id).padEnd(18)} ${sanitizeDisplayText(t.name)}`);
         writeInline(`Themes (plus "system" / "auto"):\n${lines.join('\n')}\n`);
       } else if (kind === 'sessions') {
-        const sessions = activeClient.getState().sessions;
-        writeInline(sessions.length === 0 ? 'No sessions found.\n' : `Sessions:\n${sessions.slice(0, 20).map((s) => `  ${s.id === state.activeSessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)} [${sanitizeDisplayText(s.driverId)}] ${sanitizeDisplayText(s.title)}`).join('\n')}\n`);
+        const { sessions, pendingSecretPrompts } = activeClient.getState();
+        writeInline(sessions.length === 0 ? 'No sessions found.\n' : `Sessions:\n${sessions.slice(0, 20).map((s) => `  ${s.id === state.activeSessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)} [${sanitizeDisplayText(s.driverId)}] ${sanitizeDisplayText(s.title)}${secretPromptIn(pendingSecretPrompts, s.id) ? ` · ${SECRET_WANTED}` : ''}`).join('\n')}\n`);
       } else if (kind === 'modules') {
         if (parsed.sshTarget) {
           writeInline('Opt-in modules are disabled while --ssh remote-only isolation is active.\n');
@@ -891,7 +1024,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         activeTools.clear();
         inlineDeltaDedup.reset();
         mdStream.reset();
-        renderPendingApprovalsForActiveSession();
+        renderWaitingRequests();
       },
       getTheme: () => getEffectiveTheme(),
       setTheme: (nextTheme) => { state.themeId = nextTheme; },
@@ -957,7 +1090,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         if (nextSid) {
           buildCmdContext().setSessionId(nextSid);
         } else {
-          renderPendingApprovalsForActiveSession();
+          renderWaitingRequests();
         }
         await activeClient.call<{ tools?: unknown[] }>('tools.list', {}).catch(() => null);
       }),
@@ -1320,7 +1453,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         });
         if (!inlineAccessible) safePrompt();
       } else if (pickedAction?.kind === 'prefill' && !inlineAccessible) {
-        rl.write(pickedAction.text);
+        putInLine(pickedAction.text);
       }
     };
 
@@ -1336,7 +1469,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           accessible: inlineAccessible,
         });
         if (!picked) return null;
-        const cleanLine = stripAllAnsi(picked.label).replace(/[\r\n]+/g, ' ');
+        const cleanLine = stripAllAnsi(liveHistory[Number(picked.id)] ?? '');
         if (inlineAccessible) {
           writeInline(`Selected history: ${cleanLine}\nRun this line? (y/N): `);
           const confirm = await readAccessibleLine();
@@ -1361,7 +1494,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         if (!inlineAccessible) safePrompt();
       } else if (pickedAction?.kind === 'prefill' && !inlineAccessible) {
         // Load into prompt buffer for inspection/editing before pressing Enter
-        rl.write(pickedAction.line);
+        putInLine(pickedAction.line);
       }
     };
 
@@ -1376,7 +1509,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     } | null = null;
     // Live keypress shortcuts on interactive TTY (case-sensitive grace-windowed y/a/w/n approval, Shift+Tab w/ 2-step yolo confirm, Ctrl+K/Ctrl+P palette, Ctrl+R history, Ctrl+O/F2 fleet)
     const onKeypress = (ch: string, key?: { name?: string; shift?: boolean; ctrl?: boolean; meta?: boolean }): void => {
-      if (rlClosed || modalActive || lineAsked || !key) return;
+      if (rlClosed || modalActive || lineAsked || pastes?.isComing || !key) return;
       inlineKeypressSeq += 1;
       const myKeypressSeq = inlineKeypressSeq;
       const now = Date.now();
@@ -1553,19 +1686,23 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
 
     // Redact sensitive slash command args immediately in readline history and persist
     rl.on('history', (history) => {
-      if (history[0] && (lineAsked || (secretAsked() && !isCommandWhileAsked(history[0])))) {
+      if (history[0] && (lineAsked || secretAsked())) {
         history.shift();
         return;
       }
       if (history[0]) {
-        const clean = redactCommandLineForHistory(history[0], slashMap);
-        history[0] = clean;
-        liveHistory.unshift(clean);
+        liveHistory.unshift(redactCommandLineForHistory(pastes?.unfold(history[0]) ?? history[0], slashMap));
         if (liveHistory.length > 500) liveHistory.length = 500;
+        history[0] = redactCommandLineForHistory(history[0], slashMap);
       }
     });
 
     const onSigint = (): void => {
+      if (linesTogether?.drop()) {
+        writeInline('\n[Thrown away]\n');
+        safePrompt();
+        return;
+      }
       if (modalActive) {
         if (inlineAccessible && pendingAccessibleLineResolver) {
           const resolve = pendingAccessibleLineResolver;
@@ -1625,13 +1762,18 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         return;
       }
       const card = openQuestionCard();
-      if (card && !isCommandWhileAsked(line)) {
-        const step = takeQuestionLine(card, questionProgress, line);
+      if (card) {
+        const step = await answerQuestion(card, line);
+        if (!step) {
+          safePrompt();
+          return;
+        }
         if (step.kind === 'invalid') {
           writeInline(`${step.reason}\n`);
         } else if (step.kind === 'next') {
           const index = questionProgress.get(card.id)?.length ?? 0;
-          writeInline(`\n${formatQuestionLines(card.questions![index]!, index, card.questions!.length).join('\n')}\n${QUESTION_HINT}\n`);
+          const question = card.questions![index]!;
+          writeInline(`\n${formatQuestionLines(question, index, card.questions!.length).join('\n')}\n${questionHint(question)}\n`);
         } else {
           try {
             await activeClient.call('approval.resolve', {
@@ -1645,6 +1787,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             writeInlineErr(`Answer failed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
           }
         }
+        safePrompt();
+        return;
+      }
+      const prompt = line.trim() === '' ? wantedSecret() : undefined;
+      if (prompt) {
+        await typeSecret(prompt);
         safePrompt();
         return;
       }
@@ -1704,7 +1852,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           }
         });
     };
-    rl.on('line', (line) => {
+    rl.on('line', (typed) => {
+      if (hasTerminalEnded) return;
+      const line = linesTogether ? linesTogether.take(typed) : pastes?.unfold(typed) ?? typed;
+      if (line === undefined) return;
       if (inlineAccessible) {
         if (pendingAccessibleLineResolver) {
           const resolve = pendingAccessibleLineResolver;
@@ -1729,7 +1880,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     });
     rl.on('close', () => {
       rlClosed = true;
+      linesTogether?.drop();
       lineAsked?.take(undefined);
+      // The hidden field of `--accessible` reads by itself.
+      if (typedSecret) runningCommand?.abort();
       if (pendingAccessibleLineResolver) {
         const resolve = pendingAccessibleLineResolver;
         pendingAccessibleLineResolver = null;

@@ -121,7 +121,6 @@ import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
 export const MAX_TRANSCRIPT_LINES = 10_000;
 export const ESCAPE_DISAMBIGUATION_MS = 25;
 export const ESCAPE_SEQUENCE_CONTINUATION_MS = 1_000;
-export const PASTE_INACTIVITY_TIMEOUT_MS = 10_000;
 
 export type { WorkspaceModalKind } from '../commands.ts';
 
@@ -325,7 +324,6 @@ export type ActiveWorkspaceModal =
       selectedIndex: number;
       confirmAction?: PluginConfirmAction | undefined;
       statusNotice?: string | undefined;
-      statusFailed?: boolean | undefined;
       /** Of the selected row, or of the one whose log is open. */
       log?: PluginLogView | undefined;
     }
@@ -494,6 +492,10 @@ export interface FullScreenTuiDeps {
   /** Replaces the desktop as what opens a file; false when nothing could. */
   readonly openFile?: ((path: string) => boolean) | undefined;
   readonly initialPrompt?: string | undefined;
+  /** What was typed while the program started. */
+  readonly typedAhead?: string | undefined;
+  /** Said once in the open chat; it isn't kept with the session. */
+  readonly startNote?: string | undefined;
   readonly onSessionChanged?: ((id: string) => void) | undefined;
   readonly onModeOverrideChanged?: ((mode: PermissionMode | undefined) => void) | undefined;
   readonly onAutonomyLevelChanged?: ((level: AutonomyLevel | undefined) => void) | undefined;
@@ -1007,6 +1009,19 @@ export function sessionFolderHere(s: TuiSessionState): string {
 export function isTurnRunning(s: TuiSessionState): boolean {
   const cur = getActiveSession(s);
   return cur.status === 'running' || cur.status === 'waiting_approval' || Boolean(cur.activeTurnId);
+}
+
+/** The card on screen, when an external program asks a question with it. */
+export function openQuestionCard(s: TuiSessionState): ApprovalRecord | undefined {
+  const shown = s.client.getState().approvals.find(
+    (a) => a.sessionId === s.activeSessionId && !s.resolvingApprovalIds.has(a.id),
+  );
+  return shown?.questions?.length ? shown : undefined;
+}
+
+/** Whether what is typed now is an answer. It goes out as it is, also when it begins like a command. */
+export function isAnswering(s: TuiSessionState): boolean {
+  return s.pendingPluginPrompts.length > 0 || openQuestionCard(s) !== undefined;
 }
 
 /** What the session's program goes on with after its reply, as one line. */

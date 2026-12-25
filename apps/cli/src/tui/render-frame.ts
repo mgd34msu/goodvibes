@@ -10,6 +10,7 @@ import type { CompositorModalState, SlashCompletionOverlayState } from './compos
 import { shownContextUse } from './context-use.ts';
 import { contractChangeOnScreen } from './contract-change.ts';
 import { shownConversationTotal } from './conversation-total.ts';
+import { isVersionEntry } from './goodvibes-update.ts';
 import {
   buildAutonomyModal,
   buildBookmarksModal,
@@ -52,6 +53,7 @@ import {
   getActiveSession,
   getCurrentAutonomyLevel,
   getTuiTheme,
+  isAnswering,
   isTurnRunning,
   describeRunning,
   layoutTranscript,
@@ -68,7 +70,7 @@ import {
 export function getActiveSlashCompletions(s: TuiSessionState): SlashCompletionOverlayState | undefined {
   if (s.modal || s.activeWorkspaceModal || s.search.active) return undefined;
   const raw = s.composer.getDisplayText();
-  if (raw.includes('\n')) return undefined;
+  if (!raw || raw.includes('\n') || isAnswering(s)) return undefined;
   // 1. Slash command autocomplete when composer starts with `/` (no space)
   if (raw.startsWith('/') && !raw.includes(' ')) {
     const partial = raw.slice(1).toLowerCase();
@@ -244,7 +246,7 @@ function computeWorkspaceModalCacheKey(
       const st = s.client.getState();
       const curSess = getActiveSession(s);
       const tick = lvl === 'yolo' ? s.compositor.getSpinnerTick() : 0;
-      const vals = wm.entries.map((e) => e.value).join('|');
+      const vals = wm.entries.map((e) => (isVersionEntry(e) ? `${e.value} ${e.description}` : e.value)).join('|');
       return `${base}|${wm.query}|${wm.selectedIndex}|${wm.topicIndex}|${wm.focusRegion}|${wm.statusNotice ?? ''}|${lvl}|${s.autonomyFallbackActive ? 1 : 0}|${wm.decisionModelAvailable ? 1 : 0}|${tick}|${s.gitDirty ? 1 : 0}|${curSess.branchName ?? ''}|${st.sessions.length}|${st.connection}|${wm.mcpServerCount ?? ''}|${wm.modulesEnabled ?? ''}/${wm.modulesTotal ?? ''}|${vals}`;
     }
     case 'autonomy': {
@@ -255,7 +257,7 @@ function computeWorkspaceModalCacheKey(
     case 'theme':
       return `${base}|${wm.themes.length}|${wm.selectedIndex}`;
     case 'sessions':
-      return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${wm.sessions.length}`;
+      return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${wm.sessions.length}|${s.client.getState().pendingSecretPrompts.map((p) => p.id).join(',')}`;
     case 'import':
       return `${base}|${wm.revision}`;
     case 'modules':
@@ -593,6 +595,7 @@ function buildWorkspaceModalLayerUncached(
       cols,
       rows,
       sessions: wm.sessions,
+      secretPrompts: s.client.getState().pendingSecretPrompts,
       activeSessionId: s.activeSessionId,
       query: wm.query,
       selectedIndex: wm.selectedIndex,
@@ -632,7 +635,7 @@ function buildWorkspaceModalLayerUncached(
       selectedIndex: wm.selectedIndex,
       log: wm.log,
       ...(wm.confirmAction ? { confirmAction: wm.confirmAction } : {}),
-      ...(wm.statusNotice ? { statusNotice: wm.statusNotice, statusFailed: wm.statusFailed } : {}),
+      ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       isLight,
       tokens,
     });

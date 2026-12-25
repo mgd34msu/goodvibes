@@ -633,6 +633,8 @@ export class JobsElsewhere {
     }
     daemon.releaseDelegatedChild(agent.sessionId);
     agent.onEnd?.(state === 'failed' ? failure : undefined);
+    // What the user wrote meanwhile is next.
+    daemon.engine.drainSessionQueue(agent.sessionId);
   }
 
   private setIdle(agent: AgentElsewhere): void {

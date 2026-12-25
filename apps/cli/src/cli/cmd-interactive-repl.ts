@@ -576,6 +576,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       getApprovals: () => activeClient.getState().approvals,
     });
 
+    // When its input ends, readline hands over what is in the line. In a terminal that is a line nobody has sent.
+    let hasTerminalEnded = false;
+    if (!options.stdin && process.stdin.isTTY) process.stdin.once('end', () => { hasTerminalEnded = true; });
     // In `--accessible` or `TERM=dumb` mode, disable Node readline terminal/ANSI output so screen readers
     // and dumb terminals never receive cursor-left/clear-line escape sequences.
     const rl = createInterface({
@@ -1841,6 +1844,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         });
     };
     rl.on('line', (line) => {
+      if (hasTerminalEnded) return;
       if (inlineAccessible) {
         if (pendingAccessibleLineResolver) {
           const resolve = pendingAccessibleLineResolver;

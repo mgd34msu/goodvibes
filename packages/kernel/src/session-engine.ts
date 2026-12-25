@@ -765,6 +765,17 @@ export class SessionEngine {
     return session;
   }
 
+  /** The agents a session's replies started, and those these started in turn. */
+  agentsOf(sessionId: string): string[] {
+    const found = [sessionId];
+    for (const id of this.agentSessions) {
+      const parent = this.sink.getSession(id)?.parentSessionId;
+      // An agent is always younger than what started it, so its parent has come up before it.
+      if (parent && found.includes(parent)) found.push(id);
+    }
+    return found.slice(1);
+  }
+
   /** The session the user writes in: for an agent the one that started it, for any other session itself. */
   private userSessionOf(sessionId: string): string {
     let id = sessionId;

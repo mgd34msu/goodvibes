@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { ReasoningEffortSchema, type DriverStatusRecord, type OwnPrice } from '@goodvibes/contracts';
+import { ReasoningEffortSchema, type DriverStatusRecord, type OwnPrice, type PermissionMode } from '@goodvibes/contracts';
 import {
   inferProviderFamily,
   isNonOwnerTurn,
@@ -212,6 +212,8 @@ export interface NativeDriverOptions {
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   /** Whether the user has switched the OS sandbox off for the commands of tools. */
   readonly isSandboxOff?: (() => boolean) | undefined;
+  /** The mode a session has now; without it the one it was started with holds. */
+  readonly permissionModeOf?: ((sessionId: string) => PermissionMode) | undefined;
   readonly fetchImpl?: FetchLike | undefined;
   /** Optional DNS lookup override (for offline unit tests; never inferred from custom fetchImpl). */
   readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -2258,13 +2260,16 @@ export class NativeAgentDriver implements AgentDriver {
             toolsExecutedThisTurn = true;
             toolRoundsExecuted += 1;
 
-            const isReadOnlySession = sessionOpts.permissionMode === 'plan' || isNonOwnerTurn(sessionOpts.turnInputParty, this.options.env) || isNonOwnerTurn(sessionOpts.turnInputParty, process.env);
+            const isReadOnlySession = (): boolean =>
+              (this.options.permissionModeOf?.(sessionOpts.sessionId) ?? sessionOpts.permissionMode) === 'plan'
+              || isNonOwnerTurn(sessionOpts.turnInputParty, this.options.env)
+              || isNonOwnerTurn(sessionOpts.turnInputParty, process.env);
             const toolRoundOutcome = await executeToolCallRound({
               toolCalls: roundToolCalls, tools: this.options.tools, pinnedWireTools,
               sessionId: sessionOpts.sessionId, cwd: sessionOpts.cwd,
               additionalWorkspaceRoots: sessionOpts.additionalWorkspaceRoots,
               readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots,
-              ...(isReadOnlySession ? { isReadOnlySession: true } : {}),
+              isReadOnlySession,
               maxParallelToolCalls, activeRepairContext, signal: localAbort.signal, callbacks,
               exposure: this.options.exposure, taintLedger: this.options.taintLedger,
               judgmentPort: this.options.judgmentPort,

@@ -19,6 +19,8 @@ Cycle autonomy live in the TUI with `Shift+Tab`, adjust it in `/autonomy` or `/s
 
 At every stop, `yolo` included, the built-in and your own `never-run` rules, OS sandboxing (unless you switch off **OS Contained Sandbox** in the settings), SSRF guards, and payment-card containment stay in force. You are asked about every purchase at every stop, see [Purchases](#purchases).
 
+You can change the stop while a reply runs. The reply goes on, and the new stop counts from the agent's next action, also for the agents it has started. A card that is already open stays open until you answer it.
+
 ### How `high` decides
 
 - The decision model sees the action, what you wrote in this conversation, and what the fixed rules noticed about the action. Passwords, keys and card numbers are masked first. So a push or pull request you asked for simply runs.

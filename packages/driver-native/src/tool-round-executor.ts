@@ -83,7 +83,8 @@ export interface ExecuteToolCallRoundInput {
   readonly cwd: string;
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
-  readonly isReadOnlySession?: boolean | undefined;
+  /** Read for each call, as the user can change the level while the reply runs. */
+  readonly isReadOnlySession?: (() => boolean) | undefined;
   readonly maxParallelToolCalls: number;
   readonly activeRepairContext: string | undefined;
   readonly signal: AbortSignal;
@@ -551,7 +552,7 @@ export async function executeToolCallRound(
                   workspaceRoot: cwd,
                   ...(additionalWorkspaceRoots && additionalWorkspaceRoots.length > 0 ? { additionalWorkspaceRoots } : {}),
                   ...(readOnlyWorkspaceRoots && readOnlyWorkspaceRoots.length > 0 ? { readOnlyWorkspaceRoots } : {}),
-                  ...(isReadOnlySession ? { isReadOnlySession: true } : {}),
+                  ...(isReadOnlySession?.() ? { isReadOnlySession: true } : {}),
                   signal,
                   onProgress: (said) => callbacks.onToolProgress?.(item.callId, said),
                   exposure,

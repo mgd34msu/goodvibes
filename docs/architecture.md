@@ -21,7 +21,7 @@ Spine packages form the foundational core and **must never import upward** from 
 | Package | Responsibility |
 | --- | --- |
 | `@goodvibes/contracts` | Canonical Zod schemas, RPC envelopes, 7 `DriverId`s, 5 `PermissionMode`s, 6 `AutonomyLevel`s, and event types |
-| `@goodvibes/redaction` | Deterministic 3-tier redactor (`local`, `export`, `telemetry`), `StreamingSecretScrubber` (Aho-Corasick exact match + bounded holdback + ANSI escape awareness), credential detectors, and Luhn+IIN payment card masking |
+| `@goodvibes/redaction` | Deterministic redactor for logs, traces, support bundles and exports (tiers `local`, `export`, `log`, `telemetry`), credential detectors, and Luhn+IIN payment card masking |
 | `@goodvibes/judgment` | Model-agnostic System One / Jev decision client, ordered fallbacks, confidence calibration, and decision battery framework |
 | `@goodvibes/policy` | Policy evaluator, autonomy-to-mode resolution, bounded shell AST walker (`walkShellCommand`), `ProductReachProbe`, `never-run` hard-deny rail, 22 core security batteries, managed policy overlays, `ExposureTracker`, `UntrustedContentLedger`, and 148-key `CredentialScopeRegistry` |
 | `@goodvibes/sandbox` | Canonical OS process containment (`runContained`, `wrapContainedCommand` for Linux `bwrap` + Landlock fallback and macOS Seatbelt), symlink/workspace boundary validation, local runtime discovery, safe regex compilation, and canonical SSRF / DNS-rebinding guards (`ssrf.ts`) |
@@ -47,7 +47,7 @@ All engines implement the single `AgentDriver` contract in `@goodvibes/driver-co
 - `@goodvibes/relay-protocol` — Shared zero-knowledge E2EE Noise-NK handshake (`P-256` and `X25519`), `aes-256-gcm` / `chacha20-poly1305` framed tunnel, SAS verification codes, and bounded wire protocol shared by daemon and clients.
 - `@goodvibes/vcs-git` — Hardened Git execution (`GitHardeningError`), status/diff/stage/unstage/commit, hunk staging/reversion, per-thread worktrees, and hidden-ref turn checkpoints synchronized with conversation rollback.
 - `@goodvibes/forge-github` — GitHub issues, pull requests, checks, webhooks, and reviews.
-- `@goodvibes/pty` — Managed VT100 PTY terminal sessions with streaming output redaction.
+- `@goodvibes/pty` — Managed VT100 PTY terminal sessions with live output.
 - `@goodvibes/preview` — Dev-server port scanning and embedded live preview tunneling.
 - `@goodvibes/fleet` — Active-only Fleet & subagent orchestration graph with aggregate usage tracking.
 - `@goodvibes/import-v3` — Strictly read-only, idempotent one-way v3 migrator across 16 store categories (with explicit `--archive-v3` opt-in).

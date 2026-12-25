@@ -165,7 +165,7 @@ At every stop the `never-run` list, OS sandboxing, SSRF guards, and payment-card
 | [docs/cli-flags.md](docs/cli-flags.md) | Complete CLI subcommands, headless `goodvibes run`, and flag reference |
 | [docs/exit-codes.md](docs/exit-codes.md) | Standard process exit codes across all binaries |
 | [docs/architecture.md](docs/architecture.md) | Monorepo layout (25 packages, 37 modules, 4 apps), spine layering, event sourcing, wire protocol, and 20 automated CI checks |
-| [docs/security.md](docs/security.md) | Threat model, shell AST walker, OS sandboxing, SSRF containment, OS-keychain vault, streaming secret scrubbing, Git hardening, per-principal isolation, and Antigravity safety policy |
+| [docs/security.md](docs/security.md) | Threat model, shell AST walker, OS sandboxing, SSRF containment, OS-keychain vault, passwords and keys kept out of logs, Git hardening, per-principal isolation, and Antigravity safety policy |
 | [docs/llms-full.txt](docs/llms-full.txt) | Generated single-file reference index for LLMs (`bun run llms:generate`) |
 
 ---

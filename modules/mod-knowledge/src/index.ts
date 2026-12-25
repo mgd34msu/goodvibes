@@ -115,7 +115,6 @@ const MAX_KNOWLEDGE_SLUG_CHARS = 128;
 const MAX_KNOWLEDGE_TITLE_CHARS = 512;
 const MAX_KNOWLEDGE_BODY_CHARS = 65_536;
 const MAX_KNOWLEDGE_LIST_ROWS = 1_000;
-const MAX_KNOWLEDGE_SOURCE_URI_CHARS = 2_048;
 const MAX_KNOWLEDGE_ALIAS_CHARS = 256;
 const MAX_KNOWLEDGE_TOOL_OUTPUT_CHARS = 12_000;
 const MAX_KNOWLEDGE_TOOL_TITLE_CHARS = 200;
@@ -501,7 +500,7 @@ export class KnowledgeGraphStore {
       ? toSlug(input.slug.slice(0, MAX_KNOWLEDGE_SLUG_CHARS)).slice(0, MAX_KNOWLEDGE_SLUG_CHARS)
       : this.slugForTitle(space, title, title);
     const body = input.body.slice(0, MAX_KNOWLEDGE_BODY_CHARS);
-    const sourceUri = input.sourceUri?.trim().slice(0, MAX_KNOWLEDGE_SOURCE_URI_CHARS);
+    const sourceUri = input.sourceUri?.trim();
     const writtenBy = input.writtenBy?.trim().slice(0, 128) || undefined;
     const updatedAt = Date.now();
     const candidateId = `kn_${randomUUID().slice(0, 10)}`;
@@ -1902,7 +1901,7 @@ export function createKnowledgeModule(
           slug: z.string().trim().min(1).max(MAX_KNOWLEDGE_SLUG_CHARS).optional(),
           title: z.string().trim().min(1).max(MAX_KNOWLEDGE_TITLE_CHARS),
           body: z.string().max(MAX_KNOWLEDGE_BODY_CHARS),
-          sourceUri: z.string().max(MAX_KNOWLEDGE_SOURCE_URI_CHARS).optional(),
+          sourceUri: z.string().optional(),
           writtenBy: z.string().max(128).optional(),
         }),
         handler: async (p) => {

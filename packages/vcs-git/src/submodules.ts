@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, type Dirent } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { discoverRepoLayout } from './hardening.ts';
 import { CHECKPOINT_LISTING_MAX_OUTPUT_BYTES, countPorcelainZEntries, execHardenedGit, type VcsContainmentOptions } from './index.ts';
 
@@ -23,13 +23,49 @@ export interface SubmoduleWork {
 const SUBMODULES_AT_A_TIME = 8;
 const NOTHING = { files: 0, commits: 0, stashed: false, hidesChanges: false } as const;
 
-/** Whether the listing of the index has files that Git leaves out of its status: skip-worktree is `S`, assume-unchanged a small letter. */
-export function hidesFromStatus(listing: string): boolean {
-  return /(?:^|\0)[Sa-z]/.test(listing);
+const HIDDEN_FROM_STATUS = /(?:^|\0)([Sa-z]) (\d+ [0-9a-f]+) \d\t([^\0]+)/;
+
+export interface FilesHiddenFromStatus {
+  /** What a sparse checkout does not put on disk, each with its mode and content. */
+  readonly leftOut: ReadonlyMap<string, string>;
+  /** The ones that are on disk. */
+  readonly mayHaveChanged: readonly string[];
 }
 
-function submodulesIn(listing: string): string[] {
-  return [...listing.matchAll(/(?:^|\0)\S 160000 [^\t]*\t([^\0]+)/g)].map((entry) => entry[1]!);
+/**
+ * The files that the index marks so that Git leaves them out of its status: skip-worktree is `S`, assume-unchanged a
+ * small letter. `listing` is what `git ls-files -v --stage -z` says in `top`.
+ */
+export function filesHiddenFromStatus(top: string, listing: string): FilesHiddenFromStatus {
+  const isFolderThere = new Map<string, boolean>();
+  const isThere = (path: string): boolean => {
+    const folder = dirname(path);
+    let there = folder === '.' || isFolderThere.get(folder);
+    if (there === undefined) {
+      there = isThere(folder);
+      isFolderThere.set(folder, there);
+    }
+    if (!there) return false;
+    try {
+      lstatSync(join(top, path));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const leftOut = new Map<string, string>();
+  const mayHaveChanged: string[] = [];
+  for (const [, mark, content, path] of listing.matchAll(new RegExp(HIDDEN_FROM_STATUS, 'g'))) {
+    if (mark === 'S' && !isThere(path!)) leftOut.set(path!, content!);
+    else mayHaveChanged.push(path!);
+  }
+  return { leftOut, mayHaveChanged };
+}
+
+/** The submodules in the listing, without those that a sparse checkout leaves out. */
+function submodulesIn(top: string, listing: string): string[] {
+  return [...listing.matchAll(/(?:^|\0)(\S) 160000 [^\t]*\t([^\0]+)/g)]
+    .flatMap(([, mark, path]) => (mark === 'S' && !existsSync(join(top, path!)) ? [] : [path!]));
 }
 
 /**
@@ -103,7 +139,7 @@ async function inspectOne(folder: string, path: string, c: VcsContainmentOptions
         files: countPorcelainZEntries(status.stdout),
         commits,
         stashed: stash.stdout.trim() !== '',
-        hidesChanges: hidesFromStatus(files.stdout),
+        hidesChanges: HIDDEN_FROM_STATUS.test(files.stdout),
       },
       ...await inspectListed(folder, files.stdout, c, `${path}/`),
     ];
@@ -114,7 +150,7 @@ async function inspectOne(folder: string, path: string, c: VcsContainmentOptions
 
 async function inspectListed(top: string, listing: string, c: VcsContainmentOptions | undefined, within: string): Promise<SubmoduleWork[]> {
   const found: SubmoduleWork[] = [];
-  const paths = submodulesIn(listing);
+  const paths = submodulesIn(top, listing);
   for (let at = 0; at < paths.length; at += SUBMODULES_AT_A_TIME) {
     const some = await Promise.all(paths.slice(at, at + SUBMODULES_AT_A_TIME).map((path) => inspectOne(join(top, path), `${within}${path}`, c)));
     found.push(...some.flat());

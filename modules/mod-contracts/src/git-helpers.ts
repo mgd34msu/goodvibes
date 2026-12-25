@@ -6,6 +6,7 @@ import {
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
   runContained,
+  runGitAlsoOutsideSparse,
   spawnContainedProcess,
   stopChildGracefully,
 } from '@goodvibes/sandbox';
@@ -13,8 +14,9 @@ import {
   buildHardenedGitArgs,
   buildHardenedGitEnv,
   countCommitsOnlyHere,
+  discoverRepoLayout,
+  filesHiddenFromStatus,
   GitHardeningError,
-  hidesFromStatus,
   inspectSubmodules,
   prepareGit,
 } from '@goodvibes/vcs-git';
@@ -677,11 +679,37 @@ const STATUS_ARGS = ['-c', 'core.quotepath=false', 'status', '--porcelain', '--u
 const LISTING_ARGS = ['-c', 'core.quotepath=false', 'ls-files', '-v', '--stage', '-z'] as const;
 const HIDDEN_FROM_STATUS = 'Worktree git index contains skip-worktree or assume-unchanged entries; clear index flags and commit cleanly';
 
+/**
+ * Why the files of an attempt can't be taken for what its commit says, or undefined. `listing` is that of `top`.
+ * An attempt may leave out what the project's own sparse checkout leaves out. With more than that, its checks would
+ * pass without files that the project has.
+ */
+async function findHiddenFiles(top: string, listing: string, projectPath: string | undefined, requireOsContainment: boolean | undefined): Promise<string | undefined> {
+  const { leftOut, mayHaveChanged } = filesHiddenFromStatus(top, listing);
+  if (mayHaveChanged.length > 0) return HIDDEN_FROM_STATUS;
+  // A submodule that is left out is the same as one that is not checked out.
+  const files = [...leftOut].flatMap(([path, content]) => (content.startsWith('160000 ') ? [] : [path]));
+  if (files.length === 0) return undefined;
+  const project = projectPath === undefined ? undefined : discoverRepoLayout(projectPath).worktreeRoot;
+  if (project === undefined) return HIDDEN_FROM_STATUS;
+  const res = await runHardenedGit(project, LISTING_ARGS, { maxOutputBytes: MAX_FILE_LISTING_BYTES, requireOsContainment });
+  if (!res.ok || res.truncated) return `The files that the project leaves out can't be listed: ${res.truncated ? 'there are too many' : res.stderr.trim()}`;
+  const alsoThere = filesHiddenFromStatus(project, res.stdout).leftOut;
+  const missing = files.find((path) => !alsoThere.has(path));
+  return missing === undefined
+    ? undefined
+    : `The worktree leaves out files that the project has, for example "${missing}". Bring them back with "git sparse-checkout reapply" or "git sparse-checkout disable"`;
+}
+
 /** What is not in a commit in one of the submodules, also in one inside another, or undefined. `listing` is that of `top`. */
 async function findChangeInSubmodules(top: string, listing: string, requireOsContainment: boolean | undefined): Promise<string | undefined> {
   const submodules = await inspectSubmodules(top, listing, { requireOsContainment });
   const changed = submodules.find((submodule) => submodule.problem !== undefined || submodule.files > 0 || submodule.hidesChanges);
-  return changed && (changed.problem ?? `The submodule "${changed.path}" has changes that are not committed in it`);
+  if (changed === undefined) return undefined;
+  if (changed.problem !== undefined) return changed.problem;
+  return changed.files > 0
+    ? `The submodule "${changed.path}" has changes that are not committed in it`
+    : `The submodule "${changed.path}" leaves out files, or marks them as skip-worktree or assume-unchanged, so that changes in them do not show`;
 }
 
 /**
@@ -705,9 +733,11 @@ export async function findSubmoduleCommitOnlyHere(
   return undefined;
 }
 
+/** `projectPath` is the project that an attempt's worktree was made from. */
 export async function inspectGitWorktreeState(
   safeWorktreePath: string,
   requireOsContainment?: boolean,
+  projectPath?: string,
 ): Promise<{
   readonly isGitRepo: boolean;
   readonly clean: boolean;
@@ -767,9 +797,8 @@ export async function inspectGitWorktreeState(
       reason: `Failed to inspect git index flags${lsFilesRes.truncated ? ' (index listing truncated)' : ''}`,
     };
   }
-  if (hidesFromStatus(lsFilesRes.stdout)) {
-    return { isGitRepo: true, clean: false, headSha, reason: HIDDEN_FROM_STATUS };
-  }
+  const hidden = await findHiddenFiles(safeWorktreePath, lsFilesRes.stdout, projectPath, requireOsContainment);
+  if (hidden !== undefined) return { isGitRepo: true, clean: false, headSha, reason: hidden };
   const clean = statusRes.stdout.length === 0;
   const branch = branchRes.ok ? branchRes.stdout.trim() || undefined : undefined;
   if (!clean) {
@@ -809,6 +838,7 @@ export async function autoCommitContractWorktree(
   expectedBranch: string,
   commitMessage: string,
   requireOsContainment?: boolean,
+  projectPath?: string,
 ): Promise<
   | { readonly ok: true; readonly committed: boolean; readonly headSha: string }
   | { readonly ok: false; readonly reason: string }
@@ -858,7 +888,8 @@ export async function autoCommitContractWorktree(
       reason: `Failed to inspect git index flags before auto-commit${lsFilesRes.truncated ? ' (index listing truncated)' : ''}`,
     };
   }
-  if (hidesFromStatus(lsFilesRes.stdout)) return { ok: false, reason: HIDDEN_FROM_STATUS };
+  const hidden = await findHiddenFiles(safeWorktreePath, lsFilesRes.stdout, projectPath, requireOsContainment);
+  if (hidden !== undefined) return { ok: false, reason: hidden };
   const branch = branchRes.ok ? branchRes.stdout.trim() || undefined : undefined;
   if (!branch) {
     return { ok: false, reason: `Worktree HEAD is detached (expected branch ${expectedBranch})` };
@@ -874,11 +905,11 @@ export async function autoCommitContractWorktree(
   }
 
   try {
-    const addRes = await runHardenedGit(safeWorktreePath, ['add', '-A'], {
+    const addRes = await runGitAlsoOutsideSparse(['add', '-A'], () => discoverRepoLayout(safeWorktreePath).gitDir, (args) => runHardenedGit(safeWorktreePath, args, {
       timeoutMs: COMMIT_TIMEOUT_MS,
       requireOsContainment,
       writableGitDirs: true,
-    });
+    }));
     if (!addRes.ok) {
       return {
         ok: false,

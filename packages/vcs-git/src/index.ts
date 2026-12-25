@@ -14,6 +14,7 @@ import {
   isV4GoodVibesWorktreePath,
   planGitFilters,
   runContained,
+  runGitAlsoOutsideSparse,
   spawnContainedProcess,
 } from '@goodvibes/sandbox';
 import {
@@ -28,9 +29,10 @@ import { findNameBytes, isDamagedName, joinNames, listNameBytes, moveFile, onNam
 import { findHunkBytes, HUNK_PLACE, readPatchName, writePatchName, type PatchName } from './hunk-patch.ts';
 import { createNestedRepositoryLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 import { UserCommits, type UserCommitOptions } from './commits.ts';
-import { describeSubmoduleWork, findWorkOnlyInSubmodules, type SubmoduleWork } from './submodules.ts';
-export { buildHardenedGitArgs, buildHardenedGitEnv, GitHardeningError };
-export { countCommitsOnlyHere, hidesFromStatus, inspectSubmodules, type SubmoduleWork } from './submodules.ts';
+import { canBeSparse, keepLeftOutFiles, updateIndex } from './sparse-checkout.ts';
+import { describeSubmoduleWork, filesHiddenFromStatus, findWorkOnlyInSubmodules, type SubmoduleWork } from './submodules.ts';
+export { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, GitHardeningError };
+export { countCommitsOnlyHere, filesHiddenFromStatus, inspectSubmodules, type SubmoduleWork } from './submodules.ts';
 export * from './handoff-bundle.ts';
 export * from './multi-repo-checkpoints.ts';
 export * from './checkpoint-folders.ts';
@@ -573,12 +575,20 @@ export async function prepareGit(
   return { hardenedArgs: [...filters.flags, ...args], filters };
 }
 
-export async function execHardenedGit(
-  cwd: string,
-  args: readonly string[],
-  options?: GitExecOptions,
-): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number; truncated: boolean }> {
+interface GitExecResult {
+  readonly ok: boolean;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitCode: number;
+  readonly truncated: boolean;
+}
+
+export async function execHardenedGit(cwd: string, args: readonly string[], options?: GitExecOptions): Promise<GitExecResult> {
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
+  return runGitAlsoOutsideSparse(args, () => discoverRepoLayout(safeCwd).gitDir, (these) => execGitOnce(safeCwd, these, options));
+}
+
+async function execGitOnce(safeCwd: string, args: readonly string[], options: GitExecOptions | undefined): Promise<GitExecResult> {
   const hookRun = options?.hookRun;
   const requireContainment = isContainmentRequired(options);
   const effectiveUseBubblewrap = isContainmentRequested(options);
@@ -2421,6 +2431,7 @@ export async function createHiddenCheckpoint(input: {
     if (readTreeRes && !readTreeRes.ok) {
       throw new Error(`Checkpoint read-tree failed: ${readTreeRes.stderr || readTreeRes.stdout}`);
     }
+    await keepLeftOutFiles(safeCwd, c, indexExecOpts, true);
     let addRes = await git(safeCwd, ['add', '-A'], indexExecOpts);
     if (!addRes.ok) {
       // Git refuses the whole project over one repository inside it that has no commit yet.
@@ -2518,6 +2529,7 @@ export async function restoreHiddenCheckpoint(input: {
   }
   const targetFiles: string[] = [];
   const targetGitlinkSet = new Set<string>();
+  const targetContent = new Map<string, string>();
   for (const rawEntry of targetTreeRes.stdout.split('\0')) {
     if (!rawEntry) continue;
     const tabIdx = rawEntry.indexOf('\t');
@@ -2530,8 +2542,9 @@ export async function restoreHiddenCheckpoint(input: {
     if (!isSafeRepoRelativePath(absRoot, relTarget)) {
       throw new Error(`Checkpoint restore refused unsafe target path: "${relTarget}"`);
     }
-    const [mode, objType] = meta.split(' ');
+    const [mode, objType, sha] = meta.split(' ');
     targetFiles.push(relTarget);
+    targetContent.set(relTarget, `${mode} ${sha}`);
     if (mode === '160000' || objType === 'commit') {
       targetGitlinkSet.add(relTarget);
     }
@@ -2540,7 +2553,7 @@ export async function restoreHiddenCheckpoint(input: {
 
   const trackedRes = await git(
     safeCwd,
-    ['-c', 'core.quotepath=false', 'ls-files', '--stage', '-z'],
+    ['-c', 'core.quotepath=false', 'ls-files', '-v', '--stage', '-z'],
     { ...c, maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES },
   );
   if (!trackedRes.ok) {
@@ -2558,12 +2571,16 @@ export async function restoreHiddenCheckpoint(input: {
     const meta = rawEntry.slice(0, tabIdx);
     const relPath = rawEntry.slice(tabIdx + 1);
     if (!relPath) continue;
-    const [mode] = meta.split(' ');
+    const [, mode] = meta.split(' ');
     trackedBefore.push(relPath);
     if (mode === '160000') {
       trackedGitlinkSet.add(relPath);
     }
   }
+  // Files that a sparse checkout leaves out stay out. One that was changed there when it was saved comes back.
+  const staysOut = canBeSparse(safeCwd)
+    ? [...filesHiddenFromStatus(safeCwd, trackedRes.stdout).leftOut].flatMap(([path, content]) => (targetContent.get(path) === content ? [path] : []))
+    : [];
 
   let untrackedBefore: string[] = [];
   if (input.cleanUntracked !== false) {
@@ -2736,13 +2753,8 @@ export async function restoreHiddenCheckpoint(input: {
         }
       }
       // `checkout-index -f` would clear a folder out of a file's way, so these files leave the temporary index.
-      const skipped = [...notPutBack];
-      for (let i = 0; i < skipped.length; i += 500) {
-        const dropRes = await git(safeCwd, ['update-index', '--force-remove', '--', ...skipped.slice(i, i + 500)], indexExecOpts);
-        if (!dropRes.ok) {
-          throw new Error(`Checkpoint restore update-index failed: ${dropRes.stderr || dropRes.stdout}`);
-        }
-      }
+      await updateIndex(safeCwd, ['--force-remove', '--'], [...notPutBack].map((path) => [path]), indexExecOpts);
+      await updateIndex(safeCwd, ['--skip-worktree', '--'], staysOut.flatMap((path) => (notPutBack.has(path) ? [] : [[path]])), indexExecOpts);
 
       // 5. Checkout target tree into working directory using the isolated temporary GIT_INDEX_FILE
       //    so the user's real `.git/index` (staged hunks/files) is NEVER clobbered and subdirectory
@@ -2860,6 +2872,7 @@ async function readStagedFolder(cwd: string, folder: string, c: VcsContainmentOp
     const tree = await must(['write-tree', `--prefix=${folder}`], c);
     await must(['read-tree', `--prefix=${folder}`, tree], indexOpts);
   }
+  await keepLeftOutFiles(cwd, c, indexOpts, false);
 }
 
 /** Commit what is staged in `cwd`. What is staged elsewhere in the repository stays staged. Hooks run only with a `hookRun`. */

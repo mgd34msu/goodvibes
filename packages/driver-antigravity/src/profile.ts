@@ -14,7 +14,7 @@ import {
   writeFileSync,
   type Stats,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 
 export interface AntigravityProfilePaths {
   readonly profileDir: string;
@@ -196,7 +196,11 @@ export function takeOverFormerData({ profileDir, geminiDir, appDataDir }: Antigr
   const before = join(geminiDir, profileDir, 'app-data');
   if (!existsSync(before)) return false;
   renameSync(before, appDataDir);
-  symlinkSync(appDataDir, before);
+  try {
+    symlinkSync(relative(dirname(before), appDataDir), before);
+  } catch (err) {
+    logFailure('A version of GoodVibes before 4.4 has to sign in to Antigravity again', err);
+  }
   return true;
 }
 

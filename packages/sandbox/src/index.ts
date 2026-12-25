@@ -146,7 +146,7 @@ export { buildLandlockWrappedCommand } from './landlock.ts';
 export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 export { folderOfGitFolder, isOwnWorktreeSetting, setTrustedFolderCheck } from './worktree-git.ts';
-export { planGitFilters, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
+export { canLeaveOutFiles, planGitFilters, runGitAlsoOutsideSparse,type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
 export {
   CommitHookRun, findCommitHooks, hookLabel, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
 } from './git-hooks.ts';

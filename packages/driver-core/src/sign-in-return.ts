@@ -2,6 +2,7 @@
  * A sign-in page that leads back to a program on this machine. On another device the browser ends on an
  * address that does not answer there; the user pastes it, and GoodVibes calls it in the browser's place.
  */
+import { isThisComputer } from '@goodvibes/contracts';
 import { askLocalPort } from './local-port.ts';
 
 const DELIVERY_LIMIT_MS = 10_000;
@@ -13,8 +14,6 @@ export interface SignInReturn {
   readonly path: string;
   readonly state: string;
 }
-
-const LOOPBACK_HOSTS: readonly string[] = ['localhost', '127.0.0.1', '[::1]'];
 
 /** The one value a query has under a name. */
 function only(query: URLSearchParams, name: string): string | undefined {
@@ -29,7 +28,7 @@ export function signInReturnOf(page: string): SignInReturn | undefined {
   const state = only(query, 'state');
   if (!redirect || !state || !URL.canParse(redirect)) return undefined;
   const { protocol, hostname, port, origin, pathname } = new URL(redirect);
-  if (protocol !== 'http:' || !LOOPBACK_HOSTS.includes(hostname) || !port) return undefined;
+  if (protocol !== 'http:' || !isThisComputer(hostname) || !port) return undefined;
   return { origin, path: pathname, state };
 }
 
@@ -57,20 +56,16 @@ export function checkedReturnAddress(expected: SignInReturn, pasted: string): UR
 
 /** Calls the address on this machine once, following nothing. False when nobody listens there any more. */
 export async function deliverReturn(address: URL, signal: AbortSignal): Promise<boolean> {
-  try {
-    await askLocalPort(
-      Number(address.port),
-      {
-        method: 'GET',
-        path: `${address.pathname}${address.search}`,
-        host: address.hostname === '[::1]' ? '::1' : '127.0.0.1',
-        headers: { Host: address.host },
-      },
-      AbortSignal.any([signal, AbortSignal.timeout(DELIVERY_LIMIT_MS)]),
-    );
-    return true;
-  } catch (err) {
-    // The program can take the answer and close the connection without one of its own.
-    return !(err instanceof Error && 'code' in err && err.code === 'ECONNREFUSED');
+  const limit = AbortSignal.any([signal, AbortSignal.timeout(DELIVERY_LIMIT_MS)]);
+  const { hostname, host: named, port, pathname, search } = address;
+  for (const host of hostname === 'localhost' ? ['127.0.0.1', '::1'] : [hostname.replace(/^\[|\]$/g, '')]) {
+    try {
+      await askLocalPort(Number(port), { method: 'GET', path: `${pathname}${search}`, host, headers: { Host: named } }, limit);
+      return true;
+    } catch (err) {
+      // The program can take the answer and close the connection without one of its own.
+      if (!(err instanceof Error && 'code' in err && err.code === 'ECONNREFUSED')) return true;
+    }
   }
+  return false;
 }

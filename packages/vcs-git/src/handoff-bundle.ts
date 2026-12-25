@@ -16,6 +16,7 @@ import {
   type GitExecOptions,
   type VcsContainmentOptions,
 } from './index.ts';
+import { keepLeftOutFiles } from './sparse-checkout.ts';
 
 const DEFAULT_MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
 /** Commits that travel when all of the history is too much and nothing says what the other computer has. */
@@ -312,6 +313,7 @@ async function commitWorktree(
     .filter((path) => !left.folders.some((folder) => path.startsWith(`${folder}/`)));
   const files = await withTemporaryIndex(worktree, c, async (options, dir) => {
     if (headSha) await gitOutput(worktree, ['read-tree', headSha], 'read the last commit', options);
+    await keepLeftOutFiles(worktree, c, options, true);
     const excluded = left.folders.map((folder) => `:(top,exclude,literal)${folder}`);
     const added = await execHardenedGit(
       worktree,

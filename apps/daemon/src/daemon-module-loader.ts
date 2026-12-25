@@ -64,6 +64,7 @@ import {
 } from './auth-principals.ts';
 import type { DaemonAuthoritySync } from './daemon-authority-sync.ts';
 import { canonicalizeWorktreePath } from './daemon-boot.ts';
+import type { ChannelReplies } from './channel-replies.ts';
 import { createContractAttemptSessions } from './contract-sessions.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type {
@@ -403,6 +404,7 @@ export function populateOptInCatalog(deps: {
   readonly turnPipeline: DaemonTurnPipeline;
   readonly authoritySync: DaemonAuthoritySync;
   readonly channelBridge: DaemonChannelBridge;
+  readonly channelReplies: ChannelReplies;
   readonly contractWorktreeProvisioner: ContractWorktreeProvisioner;
   readonly optInMap: Map<string, OptInModuleEntry>;
   readonly builtinOptInIds: Set<string>;
@@ -462,6 +464,7 @@ export function populateOptInCatalog(deps: {
     turnPipeline,
     authoritySync,
     channelBridge,
+    channelReplies,
     contractWorktreeProvisioner,
     optInMap,
     builtinOptInIds,
@@ -554,6 +557,7 @@ export function populateOptInCatalog(deps: {
       engine,
       sink,
       live,
+      channelReplies,
       isTriggerOrigin: daemonCtx.isTriggerOrigin,
       subscribeSetting,
       started: () => daemonCtx.whenToolsReady([]),

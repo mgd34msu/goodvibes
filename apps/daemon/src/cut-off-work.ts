@@ -5,6 +5,7 @@
 import { CONTINUE_AFTER_RESTART, isSwitchOn, programKey, type SessionRecord } from '@goodvibes/contracts';
 import { bringsResult, isCompactCommand } from '@goodvibes/driver-core';
 import type { CutOffTurn, EventSink, SessionEngine } from '@goodvibes/kernel';
+import type { ChannelReplies } from './channel-replies.ts';
 import type { DriverConversations, ReopenableConversation } from './driver-reopen.ts';
 
 const CONTINUE_REPLY =
@@ -27,6 +28,8 @@ export class CutOffWork {
     private readonly canGoOnIn: (session: SessionRecord, conversation: ReopenableConversation) => boolean,
     /** Whether a session here worked on something for another of the user's machines. */
     private readonly isJobOfAnother: (sessionId: string) => boolean = () => false,
+    /** Has what the session goes on with said where the reply to `cutOff`, or what it was at work on, was to be said. */
+    private readonly goOn: ChannelReplies['goOn'] = (_sessionId, _cutOff, send) => send(),
   ) {}
 
   /** Call once, when the daemon has started and before queued messages go out. */
@@ -51,7 +54,7 @@ export class CutOffWork {
     const now = Date.now();
     const recent = (this.takenUp.get(sessionId) ?? []).filter((at) => at > now - IN_A_ROW_MS);
     if (recent.length >= MAX_IN_A_ROW) return;
-    if (this.engine.continueWork(sessionId, CONTINUE_BACKGROUND_WORK, false, { continuesReply: false, crashes: 0 })) {
+    if (this.goOn(sessionId, undefined, () => this.engine.continueWork(sessionId, CONTINUE_BACKGROUND_WORK, false, { continuesReply: false, crashes: 0 }))) {
       this.takenUp.set(sessionId, [...recent, now]);
     }
   }
@@ -69,7 +72,8 @@ export class CutOffWork {
     if (!prompt || isCompactCommand(prompt.content)) return;
     const crashes = turn.isStopped ? 0 : (turn.continuation?.crashes ?? 0) + 1;
     if (crashes > MAX_IN_A_ROW) return;
-    this.engine.continueWork(session.id, CONTINUE_REPLY, turn.explicitOwnerTurn, { continuesReply: true, crashes });
+    const to = messages.find((message) => message.role === 'user' && message.turnId === turn.turnId) ?? prompt;
+    this.goOn(session.id, { to, reply: messages[reply]! }, () => this.engine.continueWork(session.id, CONTINUE_REPLY, turn.explicitOwnerTurn, { continuesReply: true, crashes }));
   }
 
   private sessionToContinue(sessionId: string): SessionRecord | undefined {

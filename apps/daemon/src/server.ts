@@ -94,6 +94,7 @@ import {
   validateExplicitDaemonToken,
 } from './daemon-boot.ts';
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
+import { ChannelReplies } from './channel-replies.ts';
 import { codexAccount, codexFolders, CodexSignIns } from './codex-sign-ins.ts';
 import { programProfileId, resolveTurnDriver, sessionProfileId } from './turn-driver.ts';
 import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
@@ -1055,11 +1056,18 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         acpAgentId: acpAgentId ?? (driverId === 'acp' ? acpSelection(model).acpAgentId : undefined),
         profileId: sessionProfileId(sink, { driverId, accountId }, driverId),
       }, model));
+    const channelReplies = new ChannelReplies(
+      engine,
+      sink,
+      live,
+      pluginHost,
+      (sessionId) => programActivities.of(sessionId)?.background !== undefined,
+    );
     const cutOffWork = new CutOffWork(engine, sink, idleDriverSessions.conversations, (session, conversation) => {
       const { driverId, ...account } = modelChoices.programOf(session);
       return programAccounts.refusal(driverId, account, session.projectId) === undefined
         && hasConversation({ ...account, place: programAccounts.conversationPlace(driverId, account) }, conversation);
-    }, (sessionId) => daemonCtxRef?.clusterBridges?.isJobOfAnother(sessionId) === true);
+    }, (sessionId) => daemonCtxRef?.clusterBridges?.isJobOfAnother(sessionId) === true, (sessionId, cutOff, send) => channelReplies.goOn(sessionId, cutOff, send));
 
     // A driver may have to ask its program, so the start does not wait; clients ask `drivers.status`
     // while the list is empty.
@@ -1252,6 +1260,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const channelBridge = createDaemonChannelBridge({
       sink,
       engine,
+      channelReplies,
       policy,
       exposure,
       fleet,
@@ -1480,6 +1489,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       turnPipeline,
       authoritySync,
       channelBridge,
+      channelReplies,
       contractWorktreeProvisioner,
       optInMap,
       builtinOptInIds,

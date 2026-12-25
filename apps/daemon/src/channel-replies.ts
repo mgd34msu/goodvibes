@@ -1,0 +1,201 @@
+/**
+ * What goes to a chat channel: the reply to each message that came from it, and what the agent says in that
+ * session later by itself. What the user writes in the app is answered in the app.
+ */
+import type { MessageRecord, SessionEvent } from '@goodvibes/contracts';
+import type { EventSink, SessionEngine } from '@goodvibes/kernel';
+import type { DaemonLiveServices } from './daemon-context.ts';
+import { instructionAfter } from './own-reply.ts';
+import type { DaemonPluginHost } from './plugin-loader.ts';
+
+export interface Chat {
+  readonly channelId: string;
+  readonly sender: string;
+}
+
+/** A reply that ended before it was finished, and the message it was to. */
+export interface CutOffReply {
+  readonly to: MessageRecord;
+  readonly reply: MessageRecord;
+}
+
+interface ChatTurn {
+  readonly chat: Chat;
+  /** The message it replies to; none when the program began the turn by itself. */
+  readonly messageId?: string | undefined;
+}
+
+/** Stands in the place of a message for all that no message asked for. */
+const LATER = '';
+
+const PLUGIN = 'plugin:';
+
+/** What one message may hold. */
+const MESSAGE_CHARS = 3_800;
+const DISCORD_MESSAGE_CHARS = 2_000;
+
+function inMessages(text: string, limit: number): readonly string[] {
+  const parts: string[] = [];
+  let rest = text;
+  while (rest.length > limit) {
+    const room = rest.slice(0, limit);
+    const end = ['\n\n', '\n', ' '].map((gap) => room.lastIndexOf(gap)).find((at) => at > limit / 2)
+      ?? (/[\uD800-\uDBFF]$/.test(room) ? limit - 1 : limit);
+    parts.push(rest.slice(0, end).trimEnd());
+    rest = rest.slice(end).replace(/^(?:\n+| )/, '');
+  }
+  return [...parts, rest];
+}
+
+export class ChannelReplies {
+  /** Those of the running turns that are said in a chat. */
+  private readonly turns = new Map<string, ChatTurn>();
+  /** Where the message is from that is being sent to a session right now. */
+  private arriving: { readonly sessionId: string; readonly chat: Chat } | undefined;
+  /** One text after the other in each channel. */
+  private readonly sending = new Map<string, Promise<void>>();
+
+  constructor(
+    private readonly engine: SessionEngine,
+    private readonly sink: EventSink,
+    private readonly live: Pick<DaemonLiveServices, 'daemonStopped' | 'channelManager'>,
+    private readonly pluginHost: Pick<DaemonPluginHost, 'sendChannelMessage'>,
+    /** Whether the session's program still works on something after its reply. */
+    private readonly hasWork: (sessionId: string) => boolean,
+  ) {
+    sink.subscribe(({ event }) => this.follow(event));
+    engine.onLateReply(({ sessionId, turnId, text }) => {
+      const chat = this.chatOf(sessionId, LATER);
+      if (chat) this.say(chat, text, sessionId, turnId);
+    });
+  }
+
+  /** What `send` sends to the session is answered in this chat, also when it has to wait there. */
+  answerIn<T>(sessionId: string, chat: Chat | undefined, send: () => T): T {
+    this.arriving = chat && { sessionId, chat };
+    try {
+      return send();
+    } finally {
+      this.arriving = undefined;
+    }
+  }
+
+  /**
+   * The session goes on by itself with what `send` sends: with a reply that was cut off, or else with what it
+   * was last at work on. That is said where the reply was to be said, after what had been written of it.
+   */
+  goOn<T>(sessionId: string, cutOff: CutOffReply | undefined, send: () => T): T {
+    const asked = cutOff && this.chatOf(sessionId, cutOff.to.id);
+    if (cutOff && asked) this.forget(sessionId, cutOff.to.id);
+    const chat = asked ?? (!cutOff || cutOff.to.ownTurn ? this.chatOf(sessionId, LATER) : undefined);
+    if (cutOff && chat) this.say(chat, cutOff.reply.content, sessionId, cutOff.reply.turnId ?? cutOff.reply.id);
+    return this.answerIn(sessionId, chat, send);
+  }
+
+  private follow(event: SessionEvent): void {
+    switch (event.type) {
+      case 'queue.enqueued':
+        if (this.arriving?.sessionId === event.item.sessionId) this.expect(event.item.sessionId, event.item.id, this.arriving.chat);
+        return;
+      case 'queue.deleted':
+        this.forget(event.sessionId, event.itemId);
+        return;
+      case 'turn.started':
+        this.begin(event);
+        return;
+      case 'turn.completed': {
+        const turn = this.end(event);
+        if (turn) this.say(turn.chat, event.content, event.sessionId, event.turnId);
+        return;
+      }
+      case 'turn.failed': {
+        const turn = this.end(event);
+        const reason = event.error.trim();
+        const notice = reason ? `[GoodVibes] Turn failed: ${reason.slice(0, 400)}` : '[GoodVibes] Turn failed before a reply could be generated.';
+        if (turn) this.say(turn.chat, notice, event.sessionId, event.turnId);
+        return;
+      }
+      case 'turn.cancelled': {
+        const turn = this.end(event);
+        if (turn?.messageId === undefined) return;
+        const instruction = instructionAfter(this.sink, event);
+        if (instruction) this.expect(event.sessionId, instruction.id, turn.chat);
+        else this.say(turn.chat, '[GoodVibes] Request was cancelled before completion.', event.sessionId, event.turnId);
+        return;
+      }
+      case 'session.deleted':
+        this.sink.db.query('DELETE FROM daemon_channel_replies WHERE session_id = ?').run(event.sessionId);
+    }
+  }
+
+  private begin({ sessionId, turnId, userMessageId: messageId }: Extract<SessionEvent, { type: 'turn.started' }>): void {
+    const arriving = this.arriving?.sessionId === sessionId ? this.arriving.chat : undefined;
+    if (arriving) this.expect(sessionId, messageId, arriving);
+    const asked = arriving ?? this.chatOf(sessionId, messageId);
+    if (asked) {
+      this.expect(sessionId, LATER, asked);
+      this.turns.set(turnId, { chat: asked, messageId });
+      return;
+    }
+    const chat = this.chatOf(sessionId, LATER);
+    if (!chat) return;
+    if (this.sink.getMessage(messageId)?.ownTurn) {
+      this.turns.set(turnId, { chat });
+      return;
+    }
+    // The user goes on in the app. What the chat asked for and is still at work is told there all the same, but
+    // nothing more is said to someone else.
+    const isOthers = this.engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other';
+    if (isOthers || !this.hasWork(sessionId)) this.forget(sessionId, LATER);
+  }
+
+  private end({ sessionId, turnId }: { readonly sessionId: string; readonly turnId: string }): ChatTurn | undefined {
+    const turn = this.turns.get(turnId);
+    if (!turn) return undefined;
+    this.turns.delete(turnId);
+    if (turn.messageId !== undefined) this.forget(sessionId, turn.messageId);
+    return turn;
+  }
+
+  private chatOf(sessionId: string, messageId: string): Chat | undefined {
+    return this.sink.db.query<Chat, [string, string]>(
+      'SELECT channel_id AS channelId, sender FROM daemon_channel_replies WHERE session_id = ? AND message_id = ?',
+    ).get(sessionId, messageId) ?? undefined;
+  }
+
+  private expect(sessionId: string, messageId: string, { channelId, sender }: Chat): void {
+    this.sink.db.query('INSERT OR REPLACE INTO daemon_channel_replies (session_id, message_id, channel_id, sender) VALUES (?, ?, ?, ?)')
+      .run(sessionId, messageId, channelId, sender);
+  }
+
+  private forget(sessionId: string, messageId: string): void {
+    this.sink.db.query('DELETE FROM daemon_channel_replies WHERE session_id = ? AND message_id = ?').run(sessionId, messageId);
+  }
+
+  private say(chat: Chat, text: string, sessionId: string, turnId: string): void {
+    const said = text.trim();
+    if (!said || this.live.daemonStopped || this.sink.isClosed()) return;
+    const { channelId } = chat;
+    const sent = (this.sending.get(channelId) ?? Promise.resolve()).then(() => this.send(chat, said, sessionId, turnId));
+    this.sending.set(channelId, sent);
+    void sent.then(() => {
+      if (this.sending.get(channelId) === sent) this.sending.delete(channelId);
+    });
+  }
+
+  /** What a channel does not take is kept there among the messages that were not delivered. */
+  private async send({ channelId, sender }: Chat, text: string, sessionId: string, turnId: string): Promise<void> {
+    const plugin = channelId.startsWith(PLUGIN) ? channelId.slice(PLUGIN.length).trim() : undefined;
+    // Only with the plugin's name in front is it certain which channel is meant.
+    if (plugin !== undefined && !/^[^:]+:./.test(plugin)) return;
+    const isDiscord = this.live.channelManager?.getProfile(channelId)?.kind === 'discord';
+    for (const part of inMessages(text, isDiscord ? DISCORD_MESSAGE_CHARS : MESSAGE_CHARS)) {
+      try {
+        if (plugin !== undefined) await this.pluginHost.sendChannelMessage(plugin, { text: part, content: part, sessionId, turnId, sender });
+        else await this.live.channelManager?.send(channelId, part);
+      } catch {
+        // The rest of the text may still arrive.
+      }
+    }
+  }
+}

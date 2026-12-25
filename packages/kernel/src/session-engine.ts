@@ -308,6 +308,7 @@ export class SessionEngine {
     readonly sessionId: string;
   }) => void) | undefined;
   private readonly overridesListeners = new Set<(sessionId: string) => void>();
+  private readonly lateReplyListeners = new Set<(reply: { readonly sessionId: string; readonly turnId: string; readonly text: string }) => void>();
   private readonly sessionOverrides = new Map<string, {
     readonly permissionMode?: PermissionMode | undefined;
     readonly autonomyLevel?: AutonomyLevel | undefined;
@@ -1273,6 +1274,14 @@ export class SessionEngine {
       id: randomUUID(), sessionId, turnId, role: 'assistant', content: text,
       deliveryState: 'sent', createdAt: at, updatedAt: at,
     }));
+    for (const listener of this.lateReplyListeners) {
+      try { listener({ sessionId, turnId, text }); } catch { /* a listener never breaks the reply */ }
+    }
+  }
+
+  /** Told of every reply that is added without a turn of its own. */
+  onLateReply(listener: (reply: { readonly sessionId: string; readonly turnId: string; readonly text: string }) => void): void {
+    this.lateReplyListeners.add(listener);
   }
 
   /**

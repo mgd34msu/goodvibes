@@ -31,6 +31,7 @@ import {
   requestPrincipalStorage,
   withKeyedLock,
 } from './auth-principals.ts';
+import type { ChannelReplies } from './channel-replies.ts';
 import type { DaemonClusterBridges, RunOnLeader } from './cluster-bridges.ts';
 import type {
   ActiveDriverSessionEntry,
@@ -40,7 +41,6 @@ import type {
 import type { FinishedTurn } from './finished-turns.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ensureChannelSessionBindingsSchema } from './daemon-migrations.ts';
-import { instructionAfter } from './own-reply.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
@@ -93,6 +93,7 @@ export interface DaemonChannelBridge {
 export function createDaemonChannelBridge(deps: {
   readonly sink: EventSink;
   readonly engine: SessionEngine;
+  readonly channelReplies: ChannelReplies;
   readonly policy: PolicyGate;
   readonly exposure: ExposureTracker;
   readonly fleet: FleetCoordinator;
@@ -150,6 +151,7 @@ export function createDaemonChannelBridge(deps: {
   const {
     sink,
     engine,
+    channelReplies,
     policy,
     exposure,
     fleet,
@@ -191,63 +193,6 @@ export function createDaemonChannelBridge(deps: {
   } = deps;
 
   let sourceScreeningSeq = 0;
-
-  interface PendingChannelReply {
-    readonly sessionId: string;
-    readonly channelId: string;
-    readonly sender: string;
-    readonly messageId: string;
-    readonly turnId?: string | undefined;
-  }
-
-  const pendingChannelRepliesByMessageId = new Map<string, PendingChannelReply>();
-  const pendingChannelRepliesByTurnId = new Map<string, PendingChannelReply>();
-
-  const countPendingRepliesForSession = (sessionId: string): number => {
-    let count = 0;
-    for (const entry of pendingChannelRepliesByMessageId.values()) {
-      if (entry.sessionId === sessionId) count += 1;
-    }
-    for (const entry of pendingChannelRepliesByTurnId.values()) {
-      if (entry.sessionId === sessionId) count += 1;
-    }
-    return count;
-  };
-
-  const clearPendingRepliesForSession = (sessionId: string): void => {
-    for (const [msgId, entry] of pendingChannelRepliesByMessageId.entries()) {
-      if (entry.sessionId === sessionId) pendingChannelRepliesByMessageId.delete(msgId);
-    }
-    for (const [turnId, entry] of pendingChannelRepliesByTurnId.entries()) {
-      if (entry.sessionId === sessionId) pendingChannelRepliesByTurnId.delete(turnId);
-    }
-  };
-
-  const deliverChannelReply = (entry: PendingChannelReply, rawText: string, turnId: string): void => {
-    if (live.daemonStopped || sink.isClosed()) return;
-    const reply = rawText.trim();
-    if (reply.length === 0) return;
-    const boundedReply = reply.length > 3_800 ? `${reply.slice(0, 3_797)}...` : reply;
-
-    if (entry.channelId.startsWith('plugin:')) {
-      const pluginSelector = entry.channelId.slice('plugin:'.length).trim();
-      const colonIdx = pluginSelector.indexOf(':');
-      if (colonIdx > 0 && colonIdx < pluginSelector.length - 1) {
-        void pluginHost.sendChannelMessage(pluginSelector, {
-          text: boundedReply,
-          content: boundedReply,
-          sessionId: entry.sessionId,
-          turnId,
-          sender: entry.sender,
-        }).catch(() => {});
-      }
-      return;
-    }
-
-    if (live.channelManager) {
-      void live.channelManager.send(entry.channelId, boundedReply).catch(() => {});
-    }
-  };
 
   const ensureChannelBindingSenderColumn = (): void => {
     ensureChannelSessionBindingsSchema(sink.db);
@@ -640,25 +585,11 @@ export function createDaemonChannelBridge(deps: {
           const postStopSess = sink.getSession(lockedTargetSessionId);
           if (!postStopSess || postStopSess.status === 'closed') return;
         }
-        const sent = engine.sendMessage(
+        channelReplies.answerIn(lockedTargetSessionId, { channelId: msg.channelId, sender: safeSender }, () => engine.sendMessage(
           lockedTargetSessionId,
           `[Channel ${msg.channelId} from ${safeSender}]: ${text}`,
           { explicitOwnerTurn: !fromOutside },
-        );
-        if (countPendingRepliesForSession(lockedTargetSessionId) < 16) {
-          const pendingEntry: PendingChannelReply = {
-            sessionId: lockedTargetSessionId,
-            channelId: msg.channelId,
-            sender: safeSender,
-            messageId: sent.messageId,
-            ...(!sent.queued && sent.turnId ? { turnId: sent.turnId } : {}),
-          };
-          if (!sent.queued && sent.turnId) {
-            pendingChannelRepliesByTurnId.set(sent.turnId, pendingEntry);
-          } else {
-            pendingChannelRepliesByMessageId.set(sent.messageId, pendingEntry);
-          }
-        }
+        ));
       });
     }
   };
@@ -1197,7 +1128,6 @@ export function createDaemonChannelBridge(deps: {
         }
         fleet.pruneBySessionId(ev.sessionId);
         fleet.syncFromEvent(ev);
-        clearPendingRepliesForSession(ev.sessionId);
         try { sink.db.query('DELETE FROM channel_session_bindings WHERE session_id = ?').run(ev.sessionId); } catch { /* ignore */ }
         try { sink.db.query('DELETE FROM daemon_workflow_run_sessions WHERE session_id = ?').run(ev.sessionId); } catch { /* ignore */ }
         try { sink.db.query('UPDATE rooms SET session_id = NULL WHERE session_id = ?').run(ev.sessionId); } catch { /* ignore */ }
@@ -1250,46 +1180,6 @@ export function createDaemonChannelBridge(deps: {
       ) {
         fleet.finishNode(`sub_${ev.sessionId}`, ev.type === 'turn.failed' ? 'error' : 'done');
         releaseDelegatedChild(ev.sessionId);
-      }
-      if (ev.type === 'queue.dequeued') {
-        const queuedReply = pendingChannelRepliesByMessageId.get(ev.itemId);
-        if (queuedReply && queuedReply.sessionId === ev.sessionId) {
-          pendingChannelRepliesByMessageId.delete(ev.itemId);
-          pendingChannelRepliesByTurnId.set(ev.turnId, { ...queuedReply, turnId: ev.turnId });
-        }
-      } else if (ev.type === 'turn.started') {
-        const queuedReply = pendingChannelRepliesByMessageId.get(ev.userMessageId);
-        if (queuedReply && queuedReply.sessionId === ev.sessionId) {
-          pendingChannelRepliesByMessageId.delete(ev.userMessageId);
-          pendingChannelRepliesByTurnId.set(ev.turnId, { ...queuedReply, turnId: ev.turnId });
-        }
-      } else if (ev.type === 'queue.deleted') {
-        pendingChannelRepliesByMessageId.delete(ev.itemId);
-      }
-      if (ev.type === 'turn.failed') {
-        const pendingReply = pendingChannelRepliesByTurnId.get(ev.turnId);
-        if (pendingReply && pendingReply.sessionId === ev.sessionId) {
-          pendingChannelRepliesByTurnId.delete(ev.turnId);
-          const rawReason = ev.error.trim();
-          const notice = rawReason
-            ? `[GoodVibes] Turn failed: ${rawReason.slice(0, 400)}`
-            : '[GoodVibes] Turn failed before a reply could be generated.';
-          deliverChannelReply(pendingReply, notice, ev.turnId);
-        }
-      } else if (ev.type === 'turn.cancelled') {
-        const pendingReply = pendingChannelRepliesByTurnId.get(ev.turnId);
-        if (pendingReply && pendingReply.sessionId === ev.sessionId) {
-          pendingChannelRepliesByTurnId.delete(ev.turnId);
-          const instruction = instructionAfter(sink, ev);
-          if (instruction) pendingChannelRepliesByMessageId.set(instruction.id, pendingReply);
-          else deliverChannelReply(pendingReply, '[GoodVibes] Request was cancelled before completion.', ev.turnId);
-        }
-      } else if (ev.type === 'turn.completed') {
-        const pendingReply = pendingChannelRepliesByTurnId.get(ev.turnId);
-        if (pendingReply && pendingReply.sessionId === ev.sessionId) {
-          pendingChannelRepliesByTurnId.delete(ev.turnId);
-          deliverChannelReply(pendingReply, ev.content, ev.turnId);
-        }
       }
       if (live.remoteAccessService) {
         if (ev.type === 'approval.requested') {

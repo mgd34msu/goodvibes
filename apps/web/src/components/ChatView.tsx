@@ -1149,7 +1149,12 @@ export function ChatView(props: {
       }
       setEditingMsgId(null);
       onSelectSession(targetBranch.id, { freshlyCreated: true });
-      await callWithStepUp('turn.send', { sessionId: targetBranch.id, content: newText.trim() });
+      const attachments = known.find((m) => m.id === editedId)?.attachments;
+      await callWithStepUp('turn.send', {
+        sessionId: targetBranch.id,
+        content: newText.trim(),
+        ...(attachments?.length ? { attachments } : {}),
+      });
       if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
       onNotify('Branched & re-sent non-destructively (original thread preserved)', 'success');
     } catch (err) {

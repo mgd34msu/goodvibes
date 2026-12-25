@@ -218,7 +218,9 @@ export function createEmailModule(
             ...(account ? [`Account: ${account}`] : []),
             `Subject: ${m.subject}`,
             ...(m.attachments ? ['Attachments:'] : []),
-            ...(m.attachments ?? []).map((a) => `- [${a.id}] ${a.filename} (${a.contentType}, ${fileSizeText(a.sizeBytes)})`),
+            ...(m.attachments ?? []).map((a) => (a.link
+              ? `- ${a.filename} (not in the mail but kept online: ${a.link})`
+              : `- [${a.id}] ${a.filename} (${a.contentType}, ${fileSizeText(a.sizeBytes)})`)),
           ];
           return { output: `${head.join('\n')}\n\n${mailTextWithFiles(m.body, m.attachments ?? [])}`, detail: m.subject };
         },

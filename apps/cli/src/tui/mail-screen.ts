@@ -128,6 +128,12 @@ async function withFile(
 }
 
 function openFile(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, mail: OpenedMail, file: MailFile): void {
+  if (file.link) {
+    if (tui.deps.openFile?.(file.link) ?? openWithDesktop(file.link, tui.cwd)) return say(tui, actions, screen, `Opened ${file.filename}`);
+    screen.opened = { ...mail, scroll: 0, shownFile: { name: file.filename, text: `This file is kept online:\n\n${file.link}` } };
+    screen.notice = undefined;
+    return draw(actions, screen);
+  }
   void withFile(tui, actions, screen, file, async (bytes) => {
     // Closed meanwhile
     if (tui.activeWorkspaceModal !== screen || screen.opened !== mail) return undefined;

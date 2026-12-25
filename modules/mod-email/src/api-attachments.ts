@@ -144,6 +144,26 @@ export interface OutlookPart extends MailPart {
   readonly file?: ReceivedAttachment;
 }
 
+function webAddress(raw: string | undefined): string | null {
+  const url = URL.parse(raw ?? '');
+  return url && /^https?:$/.test(url.protocol) ? url.href : null;
+}
+
+/**
+ * Where a file is that a mail only points to. Outlook tells it only through the part of its interface that Microsoft
+ * may still change; without an answer it is the mail in Outlook on the web, where the file can be opened from.
+ */
+async function outlookLink(api: MailApi, outlookId: string, attachmentId: string): Promise<string | null> {
+  const attachments = buildContainedUrl('https://graph.microsoft.com/beta/me/messages/', outlookId, '/attachments/', 'Outlook messageId');
+  const attachment = (await api.json(buildContainedUrl(attachments, attachmentId, '', 'Outlook attachmentId')).catch(() => undefined)) as
+    { readonly sourceUrl?: string } | undefined;
+  const link = webAddress(attachment?.sourceUrl);
+  if (link) return link;
+  const mail = (await api.json(buildContainedUrl(`${OUTLOOK_MESSAGES}/`, outlookId, '?$select=webLink', 'Outlook messageId'))) as
+    { readonly webLink?: string } | undefined;
+  return webAddress(mail?.webLink);
+}
+
 /** What a mail has attached; undefined when there is no mail with this id. */
 export async function outlookAttachments(api: MailApi, outlookId: string): Promise<OutlookPart[] | undefined> {
   const ask = (more: string): Promise<unknown> => api.json(
@@ -152,8 +172,10 @@ export async function outlookAttachments(api: MailApi, outlookId: string): Promi
   // Only files have a contentId. Without it a picture is found in the text by its name.
   const listed = (await ask(',microsoft.graph.fileAttachment/contentId').catch(() => ask(''))) as
     { readonly value?: readonly OutlookAttachment[] } | undefined;
-  return listed && (listed.value ?? []).flatMap((a, index) => {
-    if (!a.id) return [];
+  if (!listed) return undefined;
+  const parts: OutlookPart[] = [];
+  for (const [index, a] of (listed.value ?? []).entries()) {
+    if (!a.id) continue;
     // A mail attached to a mail comes with its subject as name and no type.
     const isMail = a['@odata.type'] === '#microsoft.graph.itemAttachment';
     const isLink = a['@odata.type'] === '#microsoft.graph.referenceAttachment';
@@ -161,10 +183,11 @@ export async function outlookAttachments(api: MailApi, outlookId: string): Promi
       filename: isMail ? `${a.name || 'mail'}.eml` : a.name ?? undefined,
       contentType: a.contentType || (isMail ? 'message/rfc822' : 'application/octet-stream'),
       sizeBytes: a.size ?? 0,
-      place: { in: 'outlook', mail: outlookId, attachment: a.id, index, ...(isLink ? { isLink } : {}) },
+      place: { in: 'outlook', mail: outlookId, attachment: a.id, index, ...(isLink ? { link: await outlookLink(api, outlookId, a.id) } : {}) },
     });
-    return [{ type: file.contentType, filename: file.filename, ...(a.contentId ? { contentId: a.contentId } : {}), file }];
-  });
+    parts.push({ type: file.contentType, filename: file.filename, ...(a.contentId ? { contentId: a.contentId } : {}), file });
+  }
+  return parts;
 }
 
 /** Whether there are pictures in the text. Outlook does not count them when it says whether a mail has attachments. */

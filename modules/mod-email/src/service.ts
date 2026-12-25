@@ -403,7 +403,7 @@ export class EmailService {
       const attachments = attached.get(row.id);
       const mail = { ...this.mapEmailRow(row), ...(attachments ? { attachments } : {}) };
       if (sessionId !== undefined && isVerified && isForeignMail(row)) {
-        const words = [mail.fromAddr, ...(mail.replyTo ? [mail.replyTo] : []), mail.subject, mail.body, ...(attachments ?? []).map((a) => a.filename)];
+        const words = [mail.fromAddr, ...(mail.replyTo ? [mail.replyTo] : []), mail.subject, mail.body, ...(attachments ?? []).map((a) => `${a.filename} ${a.link ?? ''}`)];
         this.exposure?.record(sessionId, 'email', mail.fromAddr);
         this.transport?.taintLedger?.recordRead(sessionId, 'email', mail.fromAddr, words.join('\n'));
       }
@@ -780,8 +780,8 @@ export class EmailService {
 
   /** Get a file out of the mail account that its mail came from. */
   private async fetchAttachment(row: AttachmentRow, place: AttachmentPlace, signal: AbortSignal): Promise<Buffer> {
-    if (place.in === 'outlook' && place.isLink) {
-      throw new Error(`"${row.filename}" is not in the mail, which only has a link to it. Open the mail in Outlook to follow it.`);
+    if (place.in === 'outlook' && place.link !== undefined) {
+      throw new Error(`"${row.filename}" is not in the mail but kept online${place.link ? `: ${place.link}` : '. Open the mail in Outlook to follow the link to it.'}`);
     }
     const mail = this.db.query<{ accountId: string | null; uid: number | null; messageId: string | null }, [string]>(
       'SELECT account_id AS accountId, uid, message_id AS messageId FROM mod_emails WHERE id = ?',

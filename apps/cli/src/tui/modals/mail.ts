@@ -34,6 +34,8 @@ export interface MailFile {
   readonly contentType: string;
   readonly sizeBytes: number;
   readonly textAt?: number | undefined;
+  /** Where the file is when it is kept online and the mail only points to it. */
+  readonly link?: string | undefined;
 }
 
 export interface Mail {
@@ -162,7 +164,7 @@ function buildOpenedMail(screen: MailScreen, opened: OpenedMail, options: DrawOp
   if (fileRows > 0) {
     const rows: KitRow[] = files.map((file, index) => ({
       label: file.filename,
-      right: fileSizeText(file.sizeBytes),
+      right: file.link ? 'kept online' : fileSizeText(file.sizeBytes),
       selected: index === opened.fileIndex,
       hitId: `mail-file:${index}`,
     }));

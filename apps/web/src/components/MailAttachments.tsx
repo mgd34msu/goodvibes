@@ -1,7 +1,8 @@
 import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Download, Eye, Paperclip, X } from 'lucide-react';
+import { Download, ExternalLink, Eye, Paperclip, X } from 'lucide-react';
 import { readMailFile, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { fileSizeText, fileText, mailPieces, pictureType } from '@goodvibes/contracts';
+import { openExternalUrl } from '../lib/desktop-bridge.ts';
 import { detectDocumentKind } from '../lib/document-parsers.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -16,6 +17,7 @@ export interface MailAttachment {
   readonly contentType: string;
   readonly sizeBytes: number;
   readonly textAt?: number | undefined;
+  readonly link?: string | undefined;
 }
 
 type FileBytes = Uint8Array<ArrayBuffer>;
@@ -145,6 +147,27 @@ function PictureInMail({ client, file }: { readonly client: GoodVibesClient; rea
   return <div ref={placeRef}>{type && <Picture name={file.filename} type={type} bytes={bytes} />}</div>;
 }
 
+/** A file that is kept online: the mail only has a link to it. */
+function LinkToFile({ file, link }: { readonly file: MailAttachment; readonly link: string }) {
+  return (
+    <a
+      className="gv-btn"
+      style={{ flexShrink: 0 }}
+      href={link}
+      target="_blank"
+      rel="noopener noreferrer"
+      aria-label={`Open ${file.filename}`}
+      title={link}
+      onClick={(e) => {
+        e.preventDefault();
+        void openExternalUrl(link);
+      }}
+    >
+      <ExternalLink size={12} />
+    </a>
+  );
+}
+
 /** The files of a mail. They come from the mail account when they are opened or downloaded, and pictures in an open mail with it. */
 export function MailAttachments({ client, attachments, showPictures = false, onNotify }: {
   readonly client: GoodVibesClient | null;
@@ -175,23 +198,25 @@ export function MailAttachments({ client, attachments, showPictures = false, onN
             {showPictures && /^image\//i.test(a.contentType) && <PictureInMail client={client} file={a} />}
             <div className="gv-row-between">
               <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-                <Paperclip size={12} aria-hidden /> {a.filename} <span className="gv-muted">({fileSizeText(a.sizeBytes)})</span>
+                <Paperclip size={12} aria-hidden /> {a.filename} <span className="gv-muted">({a.link ? 'kept online' : fileSizeText(a.sizeBytes)})</span>
               </span>
-              <span className="gv-row" style={{ flexShrink: 0 }}>
-                <button type="button" className="gv-btn" aria-label={`Open ${a.filename}`} title="Open" onClick={() => setOpened(a)}>
-                  <Eye size={12} />
-                </button>
-                <button
-                  type="button"
-                  className="gv-btn"
-                  aria-label={`Download ${a.filename}`}
-                  title="Download"
-                  disabled={downloading.has(a.id)}
-                  onClick={() => void fetchAndDownload(a)}
-                >
-                  <Download size={12} />
-                </button>
-              </span>
+              {a.link ? <LinkToFile file={a} link={a.link} /> : (
+                <span className="gv-row" style={{ flexShrink: 0 }}>
+                  <button type="button" className="gv-btn" aria-label={`Open ${a.filename}`} title="Open" onClick={() => setOpened(a)}>
+                    <Eye size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    aria-label={`Download ${a.filename}`}
+                    title="Download"
+                    disabled={downloading.has(a.id)}
+                    onClick={() => void fetchAndDownload(a)}
+                  >
+                    <Download size={12} />
+                  </button>
+                </span>
+              )}
             </div>
           </li>
         ))}

@@ -10,8 +10,11 @@ import { sanitizeMimeContentType, sanitizeMimeFilename, type ImapPart } from './
 export type AttachmentPlace =
   | { readonly in: 'imap'; readonly section: string; readonly encoding: string }
   | { readonly in: 'gmail'; readonly mail: string; readonly part: string }
-  /** `index`: which of the attachments of the mail it is. `isLink`: a file kept online that the mail only points to. */
-  | { readonly in: 'outlook'; readonly mail: string; readonly attachment: string; readonly index: number; readonly isLink?: true };
+  /**
+   * `index`: which of the attachments of the mail it is. `link`: the address of a file kept online that the mail only
+   * points to; null when Outlook did not tell it.
+   */
+  | { readonly in: 'outlook'; readonly mail: string; readonly attachment: string; readonly index: number; readonly link?: string | null };
 
 export interface ReceivedAttachment {
   readonly filename: string;
@@ -35,6 +38,8 @@ export interface ListedAttachment {
   readonly createdAt: number;
   /** Before which character of the text it stands in the mail; missing for one behind the text. */
   readonly textAt?: number | undefined;
+  /** Where the file is when it is kept online and the mail only points to it. */
+  readonly link?: string | undefined;
 }
 
 /** A name for a file that came without one. */
@@ -103,12 +108,13 @@ export function keepReceivedAttachments(db: Database, emailId: string, attachmen
 export function attachmentsOfMails(db: Database, emailIds: readonly string[]): Map<string, ListedAttachment[]> {
   const found = new Map<string, ListedAttachment[]>();
   if (emailIds.length === 0) return found;
-  const rows = db.query<Omit<ListedAttachment, 'textAt'> & { readonly textAt: number | null }, [string]>(
-    `SELECT id, email_id AS emailId, filename, content_type AS contentType, size_bytes AS sizeBytes, created_at AS createdAt, text_at AS textAt
+  const rows = db.query<Omit<ListedAttachment, 'textAt' | 'link'> & { readonly textAt: number | null; readonly link: string | null }, [string]>(
+    `SELECT id, email_id AS emailId, filename, content_type AS contentType, size_bytes AS sizeBytes, created_at AS createdAt,
+       text_at AS textAt, json_extract(remote_place, '$.link') AS link
      FROM mod_email_attachments WHERE email_id IN (SELECT value FROM json_each(?)) ORDER BY created_at ASC, rowid ASC`,
   ).all(JSON.stringify(emailIds));
-  for (const { textAt, ...row } of rows) {
-    const attachment = { ...row, ...(textAt !== null ? { textAt } : {}) };
+  for (const { textAt, link, ...row } of rows) {
+    const attachment = { ...row, ...(textAt !== null ? { textAt } : {}), ...(link !== null ? { link } : {}) };
     const list = found.get(row.emailId);
     if (list) list.push(attachment);
     else found.set(row.emailId, [attachment]);

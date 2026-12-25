@@ -34,7 +34,7 @@ import type {
 } from '../commands.ts';
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
 import { programOf } from '../program-models.ts';
-import { formatPluginPromptLines,type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
+import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
 import { attachedFilesNotice, readSentPrompt } from '../tui-helpers.ts';
 import { sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
 import { probeTermCaps, type Line } from './cell-grid.ts';

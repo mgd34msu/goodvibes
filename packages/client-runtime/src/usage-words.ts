@@ -84,7 +84,7 @@ export function usageUnpricedRemark(figures: UsageFigures): string | undefined {
 
 /** The colours stand for programs in this order, whichever of them are there. */
 const COLOURED = ['native', 'claude-code', 'codex', 'opencode', 'muse', 'antigravity'];
-export const USAGE_COLOUR_COUNT = 8;
+const USAGE_COLOUR_COUNT = 8;
 
 /**
  * Which of the colours a program has. It keeps it when others are hidden. ACP agents take the two that are

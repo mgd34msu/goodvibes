@@ -146,7 +146,7 @@
 .gv-usage tbody tr:last-child > * { border-bottom: 0; }
 .gv-usage tbody th { font-weight: var(--weight-regular); overflow-wrap: anywhere; }
 .gv-usage tbody th > .gv-usage-small, .gv-usage td > .gv-usage-small { display: block; }
-.gv-usage tbody th > .gv-muted:first-child { display: inline-block; min-width: 22px; font-variant-numeric: tabular-nums; }
+.gv-usage-rank { display: inline-block; min-width: 22px; font-variant-numeric: tabular-nums; }
 .gv-usage details td { white-space: normal; overflow-wrap: anywhere; text-align: left; }
 .gv-usage details th { text-align: left; }
 .gv-usage summary { cursor: pointer; font-weight: var(--weight-semibold); }
@@ -189,5 +189,5 @@
   .gv-usage-days span:nth-last-child(even) { display: none; }
   .gv-usage-program, .gv-usage .gv-segmented-btn, .gv-usage .gv-check-label { min-height: 44px; }
   .gv-usage-link { min-height: 32px; }
-  .gv-usage tbody th > .gv-muted:first-child { display: none; }
+  .gv-usage-rank { display: none; }
 }

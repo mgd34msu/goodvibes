@@ -334,7 +334,7 @@ function Tables({ measure, table, usage, view, onTable, onModel, onSetPrice, onO
               {view.models.map(({ model, figures, programs }, index) => (
                 <tr key={model}>
                   <th scope="row">
-                    <span className="gv-muted">{index + 1}</span>
+                    <span className="gv-muted gv-usage-rank">{index + 1}</span>
                     <button type="button" className="gv-usage-link" onClick={() => onModel(model)}>{usageModelName(model)}</button>
                     <span className="gv-muted gv-usage-small">{programs.map((program) => names.get(program) ?? program).join(', ')}</span>
                   </th>

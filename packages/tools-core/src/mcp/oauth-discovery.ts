@@ -618,6 +618,8 @@ export function buildMcpOAuthPkceAuthorization(params: {
   readonly challengeScope?: string | undefined;
   readonly prmScopes?: readonly string[] | undefined;
   readonly allowedNativeSchemes?: readonly string[] | undefined;
+  /** Hosts whose sign-in page may be opened without HTTPS, besides this computer. */
+  readonly plainHttpHosts?: ReadonlySet<string> | undefined;
 }): {
   readonly authorizationUrl: string;
   readonly state: string;
@@ -650,7 +652,7 @@ export function buildMcpOAuthPkceAuthorization(params: {
   if (isCloudMetadataHost(authHost)) {
     throw new Error(`Refused cloud metadata authorization_endpoint "${params.asMetadata.authorization_endpoint}".`);
   }
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopback)) {
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && (isLoopback || params.plainHttpHosts?.has(authHost)))) {
     throw new Error(`Refused unsafe authorization_endpoint scheme "${url.protocol}" (expected https: or loopback http:).`);
   }
   url.searchParams.set('response_type', 'code');

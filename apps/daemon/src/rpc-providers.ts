@@ -1005,6 +1005,7 @@ export function registerProviderRpcs(
         resourceUrl: prm.resource,
         ...(p.scope ? { callerScope: p.scope } : {}),
         ...(prm.scopes_supported ? { prmScopes: prm.scopes_supported } : {}),
+        ...(p.allowHttp && approvedPrivateHosts ? { plainHttpHosts: approvedPrivateHosts } : {}),
       });
       // Prune expired flows (>10 min) and bound map size
       const now = Date.now();

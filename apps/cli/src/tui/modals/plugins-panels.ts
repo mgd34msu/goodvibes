@@ -164,11 +164,10 @@ export function buildPluginsManagerModal(input: {
     : [
         ['↑↓', 'move'],
         ['⏎', 'log'],
-        ['r', 'reload'],
-        ['u', 'unload'],
-        ['t', 'trust'],
-        ['ctrl+r', 'refresh'],
-        ['p', 'panels'],
+        ['ctrl+t', 'trust'],
+        ['ctrl+d', 'unload'],
+        ['ctrl+r', 'reload'],
+        ['ctrl+p', 'panels'],
         ['esc', 'close'],
       ];
 
@@ -307,7 +306,7 @@ export function buildPluginsManagerModal(input: {
         });
       }
       lines.push({ text: '' });
-      lines.push({ text: 'Actions: Enter log · r reload · u unload · t trust · Ctrl+R refresh · p panels', style: { fg: tokens.textFaint } });
+      lines.push({ text: 'Actions: Enter log · Ctrl+T trust · Ctrl+D unload · Ctrl+R reload · Ctrl+P panels', style: { fg: tokens.textFaint } });
     } else if (focused?.entryKind === 'bundle') {
       const b = focused.bundle;
       const safeId = sanitizeDisplayText(b.id);
@@ -323,10 +322,10 @@ export function buildPluginsManagerModal(input: {
         lines.push({ text: sanitizeDisplayText(b.description), style: { fg: tokens.textMuted } });
       }
       lines.push({ text: '' });
-      lines.push({ text: 'Actions: Enter log · r reload · t trust · Ctrl+R refresh', style: { fg: tokens.textFaint } });
+      lines.push({ text: 'Actions: Enter log · Ctrl+T trust · Ctrl+R reload', style: { fg: tokens.textFaint } });
     } else {
       lines.push({ text: 'Sandboxed QuickJS-WASM plugins & capability bundles.', style: { fg: tokens.textMuted } });
-      lines.push({ text: 'Press r to reload, Ctrl+R to refresh, or p to open Plugin Panels.', style: { fg: tokens.textFaint } });
+      lines.push({ text: 'Press Ctrl+R to reload, or Ctrl+P to open Plugin Panels.', style: { fg: tokens.textFaint } });
     }
     const next = insetLines(frame.canvas, p, p.l, linesTop, lines);
     if (input.log) drawLogEnd(frame.canvas, p, next + 1, input.log);

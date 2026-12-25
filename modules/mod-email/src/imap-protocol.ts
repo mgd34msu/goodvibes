@@ -39,7 +39,7 @@ export function quoteImapString(value: string, label = 'argument'): string {
 
 /**
  * Reconstruct RFC 3501 `LIST` response lines from literal-safe IMAP chunks,
- * inlining `{N}\r\n<literal>` mailbox names as IMAP quoted strings so `parseSpecialUseMailboxes`
+ * inlining `{N}\r\n<literal>` mailbox names as IMAP quoted strings so `parseListedMailboxes`
  * resolves literal mailbox names cleanly.
  */
 export function inlineImapListChunks(
@@ -58,16 +58,11 @@ export function inlineImapListChunks(
 }
 
 /**
- * Parse RFC 6154 `LIST` responses (`* LIST (\HasNoChildren \Drafts) "/" "[Gmail]/Drafts"`),
- * supporting both quoted/atom mailbox names and RFC 3501 literal mailbox names.
+ * The mailboxes in RFC 6154 `LIST` responses (`* LIST (\HasNoChildren \Drafts) "/" "[Gmail]/Drafts"`) that hold mails,
+ * with their attributes in small letters; supports quoted/atom and RFC 3501 literal mailbox names.
  */
-export function parseSpecialUseMailboxes(listLines: readonly string[]): SpecialUseMailboxes {
-  let drafts: string | undefined;
-  let archive: string | undefined;
-  let trash: string | undefined;
-  let sent: string | undefined;
-  let junk: string | undefined;
-
+export function parseListedMailboxes(listLines: readonly string[]): Array<{ readonly mailbox: string; readonly attrs: readonly string[] }> {
+  const listed: Array<{ readonly mailbox: string; readonly attrs: readonly string[] }> = [];
   for (let i = 0; i < listLines.length; i += 1) {
     const line = listLines[i]!;
     const m = /^\*\s+LIST\s+\(([^)]*)\)\s+(?:"(?:\\.|[^"\\])*"|NIL)\s+(.+)$/i.exec(line.trim());
@@ -85,14 +80,19 @@ export function parseSpecialUseMailboxes(listLines: readonly string[]): SpecialU
       ? rawName.slice(1, -1).replace(/\\(["\\])/g, '$1')
       : rawName;
     if (!mailbox || /^\{\d+\+?\}$/.test(mailbox)) continue;
-
-    if (attrs.includes('\\drafts')) drafts ??= mailbox;
-    if (attrs.includes('\\archive')) archive ??= mailbox;
-    if (attrs.includes('\\trash')) trash ??= mailbox;
-    if (attrs.includes('\\sent')) sent ??= mailbox;
-    if (attrs.includes('\\junk')) junk ??= mailbox;
+    listed.push({ mailbox, attrs });
   }
+  return listed;
+}
 
+export function parseSpecialUseMailboxes(listLines: readonly string[]): SpecialUseMailboxes {
+  const listed = parseListedMailboxes(listLines);
+  const first = (attr: string): string | undefined => listed.find(({ attrs }) => attrs.includes(attr))?.mailbox;
+  const drafts = first('\\drafts');
+  const archive = first('\\archive');
+  const trash = first('\\trash');
+  const sent = first('\\sent');
+  const junk = first('\\junk');
   return {
     ...(drafts ? { drafts } : {}),
     ...(archive ? { archive } : {}),

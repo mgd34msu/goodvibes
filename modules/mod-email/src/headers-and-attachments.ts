@@ -14,6 +14,7 @@ import {
   sanitizeMimeFilename,
   type MimeAttachmentSpec,
 } from './mime.ts';
+import type { ListedAttachment } from './received-attachments.ts';
 
 /** `archive` is received mail that Gmail does not have in the inbox (any more). */
 export const EMAIL_FOLDERS = ['inbox', 'sent', 'drafts', 'archive'] as const;
@@ -41,16 +42,11 @@ export interface EmailMessageRecord {
   readonly uid?: number | undefined;
   readonly flags?: readonly string[] | undefined;
   readonly triageStatus?: string | undefined;
+  readonly attachments?: readonly ListedAttachment[] | undefined;
 }
 
-export interface StoredEmailAttachment {
-  readonly id: string;
-  readonly emailId: string;
-  readonly filename: string;
-  readonly contentType: string;
-  readonly sizeBytes: number;
+export interface StoredEmailAttachment extends ListedAttachment {
   readonly contentBase64: string;
-  readonly createdAt: number;
 }
 
 export type EmailSenderFn = (msg: {

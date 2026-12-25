@@ -131,16 +131,45 @@ function parseSExpr(input: string): SExpr | null {
   }
 }
 
+interface ParamPiece {
+  readonly at: number;
+  readonly text: string;
+  readonly isEncoded: boolean;
+}
+
+/** A value written as RFC 2231 says: `filename*=UTF-8''r%C3%A9sum%C3%A9.pdf`, or in pieces, `filename*0*=`, `filename*1=`. */
+function joinParamPieces(pieces: readonly ParamPiece[]): string {
+  let charset = 'utf-8';
+  const bytes = [...pieces].sort((a, b) => a.at - b.at).map(({ text, isEncoded }, i) => {
+    if (!isEncoded) return Buffer.from(text, 'utf8');
+    const head = i === 0 ? /^([^']*)'[^']*'/.exec(text) : null;
+    if (head?.[1]) charset = head[1];
+    const value = text.slice(head?.[0].length ?? 0);
+    return Buffer.from(value.replace(/%([0-9a-f]{2})/gi, (_all, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))), 'latin1');
+  });
+  return decodeBytesWithCharset(Buffer.concat(bytes), charset);
+}
+
 function parseParamList(node: SExpr | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   if (!Array.isArray(node)) return out;
+  const clean = (value: string): string => value.replace(/[\r\n\0\x00-\x1f\x7f]+/g, ' ').trim();
+  const pieces = new Map<string, ParamPiece[]>();
   for (let i = 0; i + 1 < node.length; i += 2) {
     const k = node[i];
     const v = node[i + 1];
-    if (typeof k === 'string' && typeof v === 'string') {
-      out[k.toLowerCase()] = decodeRfc2047(v).replace(/[\r\n\0\x00-\x1f\x7f]+/g, ' ').trim();
+    if (typeof k !== 'string' || typeof v !== 'string') continue;
+    const piece = /^([^*]+)\*(?:(\d{1,4})(\*)?)?$/.exec(k.toLowerCase());
+    if (!piece) {
+      out[k.toLowerCase()] = clean(decodeRfc2047(v));
+      continue;
     }
+    const name = piece[1]!;
+    const known = pieces.get(name) ?? [];
+    known.push({ at: Number(piece[2] ?? 0), text: v, isEncoded: piece[2] === undefined || piece[3] !== undefined });
+    pieces.set(name, known);
   }
+  for (const [name, list] of pieces) out[name] = clean(joinParamPieces(list));
   return out;
 }
 
@@ -266,10 +295,16 @@ export function selectBodyParts(parts: readonly MimePartDescriptor[]): {
   };
 }
 
+/**
+ * Everything of a mail besides its text. Pictures inside the text are there too, since only its words are shown, and an
+ * invitation that comes as nothing but a part of the mail.
+ */
 export function listAttachments(parts: readonly MimePartDescriptor[]): MimePartDescriptor[] {
-  return parts.filter(
+  const files = parts.filter(
     (p) => p.disposition === 'attachment' || Boolean(p.filename) || (p.type !== 'text' && p.type !== 'multipart'),
   );
+  if (files.some((p) => p.subtype === 'ics' || p.subtype === 'calendar' || /\.ics$/i.test(p.filename ?? ''))) return files;
+  return parts.filter((p) => files.includes(p) || (p.type === 'text' && p.subtype === 'calendar'));
 }
 
 /**
@@ -318,18 +353,17 @@ export function decodeBytesWithCharset(bytes: Uint8Array, charset = 'utf-8'): st
   }
 }
 
+/** The bytes of a part, from the form it travels in. */
+export function decodeTransferEncoding(raw: Uint8Array, encoding: string): Buffer {
+  const enc = encoding.trim().toLowerCase();
+  const bytes = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+  if (enc === 'base64') return Buffer.from(bytes.toString('latin1').replace(/\s+/g, ''), 'base64');
+  return enc === 'quoted-printable' ? decodeQuotedPrintableToBytes(bytes.toString('latin1')) : bytes;
+}
+
 export function decodeMimeBody(raw: string | Uint8Array, encoding = '7bit', charset = 'utf-8'): string {
   const enc = encoding.trim().toLowerCase();
-  if (typeof raw !== 'string') {
-    if (enc === 'base64') {
-      const cleaned = Buffer.from(raw).toString('ascii').replace(/\s+/g, '');
-      return decodeBytesWithCharset(Buffer.from(cleaned, 'base64'), charset);
-    }
-    if (enc === 'quoted-printable') {
-      return decodeBytesWithCharset(decodeQuotedPrintableToBytes(Buffer.from(raw).toString('latin1')), charset);
-    }
-    return decodeBytesWithCharset(raw, charset);
-  }
+  if (typeof raw !== 'string') return decodeBytesWithCharset(decodeTransferEncoding(raw, enc), charset);
   if (enc === 'base64') {
     const cleaned = raw.replace(/\s+/g, '');
     return decodeBytesWithCharset(Buffer.from(cleaned, 'base64'), charset);

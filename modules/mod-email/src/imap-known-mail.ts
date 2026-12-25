@@ -1,0 +1,155 @@
+/** Mails that were fetched from an IMAP server before, looked at again wherever their account has them now. */
+import { redactKnownValues } from '@goodvibes/redaction';
+import { UNRESOLVED_MAIL_SECRET_REF_RE } from './headers-and-attachments.ts';
+import {
+  inlineImapListChunks,
+  parseImapFetchItems,
+  parseImapSelectMetadata,
+  parseListedMailboxes,
+  quoteImapString,
+} from './imap-protocol.ts';
+import type { ImapMailbox } from './imap.ts';
+import { parseBodyStructure, selectBodyParts } from './mime.ts';
+import {
+  connectPinnedMailSocket,
+  createLineSocketReader,
+  resolveSafeMailDestination,
+  type ImapResponseChunk,
+} from './pinned-transport.ts';
+import { attachmentsInImapMail, type AttachmentList } from './received-attachments.ts';
+
+export interface KnownMail {
+  /** The number it had in the inbox, for as long as the server numbers its mails the way `uidValidity` stands for. */
+  readonly uid: number;
+  readonly isNumberedBy: (uidValidity: number) => boolean;
+  readonly messageId: string | null;
+}
+
+interface Connection {
+  /** Send a command and return the tag its answer ends with. */
+  readonly send: (command: string) => string;
+  readonly answerTo: (tag: string) => Promise<{ readonly isOk: boolean; readonly status: string; readonly chunks: readonly ImapResponseChunk[] }>;
+  readonly end: () => void;
+}
+
+async function signIn(mailbox: ImapMailbox): Promise<Connection> {
+  const { user, pass, signal } = mailbox;
+  const { host, addresses } = !mailbox.socketFactory || mailbox.dnsLookupFn
+    ? await resolveSafeMailDestination(mailbox.host, 'IMAP', mailbox.dnsLookupFn)
+    : { host: mailbox.host.trim(), addresses: [] as readonly string[] };
+  if (UNRESOLVED_MAIL_SECRET_REF_RE.test(user.trim()) || UNRESOLVED_MAIL_SECRET_REF_RE.test(pass.trim())) {
+    throw new Error('Refused IMAP fetch: credentials contain an unresolved secret reference');
+  }
+  const port = Math.max(1, Math.min(65535, Math.floor(mailbox.port || 993)));
+  const sock = mailbox.socketFactory
+    ? await mailbox.socketFactory(host, port)
+    : await connectPinnedMailSocket({ host, port, addresses, implicitTls: true, label: 'IMAP', signal });
+  // This may take as long as it needs; only a server that says nothing for a minute counts as gone.
+  const io = createLineSocketReader(sock, { idleTimeoutMs: 60_000, commandDeadlineMs: Infinity, sessionDeadlineMs: Infinity, signal });
+  let sent = 0;
+  const connection: Connection = {
+    send: (command) => {
+      sent += 1;
+      io.sendLine(`M${sent} ${command}`);
+      return `M${sent}`;
+    },
+    answerTo: async (tag) => {
+      const chunks = await io.readImapChunksUntilTag(tag);
+      const status = redactKnownValues(chunks[chunks.length - 1]?.line ?? '', [pass]);
+      return { isOk: /^\S+\s+OK\b/i.test(status), status, chunks };
+    },
+    end: () => {
+      if (!io.isClosed()) {
+        try { io.sendLine('M0 LOGOUT'); } catch { /* ignore */ }
+      }
+      io.detach();
+      sock.destroy();
+    },
+  };
+  try {
+    const { isOk } = await connection.answerTo(connection.send(`LOGIN ${quoteImapString(user, 'user')} ${quoteImapString(pass, 'pass')}`));
+    if (!isOk) throw new Error('IMAP LOGIN failed');
+    return connection;
+  } catch (err) {
+    connection.end();
+    throw err;
+  }
+}
+
+/** The mailboxes besides the inbox in which a mail can be, the most likely first and the bin last. */
+function otherMailboxes(listLines: readonly string[]): string[] {
+  const rank = (attrs: readonly string[]): number => {
+    if (attrs.includes('\\all')) return 0;
+    if (attrs.includes('\\archive')) return 1;
+    if (attrs.includes('\\junk')) return 3;
+    return attrs.includes('\\trash') ? 4 : 2;
+  };
+  const listed = parseListedMailboxes(listLines)
+    .filter((m) => m.mailbox.toUpperCase() !== 'INBOX')
+    .map((m) => ({ name: m.mailbox, rank: rank(m.attrs) }))
+    .sort((a, b) => a.rank - b.rank);
+  // A mailbox that shows all mails of the account leaves out only the spam and the bin.
+  const isAllInOne = listed[0]?.rank === 0;
+  return listed.filter((m) => !isAllInOne || m.rank === 0 || m.rank > 2).map((m) => m.name);
+}
+
+/**
+ * Find mails and `read` each of them: in the inbox by its number, else by its Message-ID, in the other mailboxes too.
+ * `read` returns nothing for a number the open mailbox does not have. A mail that is gone is missing from the answer.
+ */
+async function readKnownMails<M extends KnownMail, T>(
+  mailbox: ImapMailbox,
+  mails: readonly M[],
+  read: (connection: Connection, uid: number, mail: M) => Promise<T | undefined>,
+): Promise<Map<M, T>> {
+  const found = new Map<M, T>();
+  const connection = await signIn(mailbox);
+  const ask = (command: string): ReturnType<Connection['answerTo']> => connection.answerTo(connection.send(command));
+  const tryRead = async (uid: number, mail: M): Promise<void> => {
+    const answer = found.has(mail) ? undefined : await read(connection, uid, mail);
+    if (answer !== undefined) found.set(mail, answer);
+  };
+  const wanted = (): M[] => mails.filter((m) => !found.has(m) && m.messageId !== null && /^[\x20-\x7e]+$/.test(m.messageId));
+  const searchOpenMailbox = async (): Promise<void> => {
+    for (const mail of wanted()) {
+      const { isOk, chunks } = await ask(`UID SEARCH HEADER Message-ID ${quoteImapString(mail.messageId!, 'Message-ID')}`);
+      if (!isOk) continue;
+      for (const { line } of chunks) {
+        for (const uid of /^\*\s+SEARCH\b([\d\s]*)/i.exec(line)?.[1]?.match(/\d+/g) ?? []) await tryRead(Number(uid), mail);
+      }
+    }
+  };
+  try {
+    const inbox = await ask('EXAMINE INBOX');
+    if (inbox.isOk) {
+      const { uidValidity } = parseImapSelectMetadata(inbox.chunks.map((c) => c.line));
+      for (const mail of mails) if (mail.isNumberedBy(uidValidity ?? 0)) await tryRead(mail.uid, mail);
+      await searchOpenMailbox();
+    }
+    if (wanted().length === 0) return found;
+    const list = await ask('LIST "" "*"');
+    for (const name of otherMailboxes(inlineImapListChunks(list.chunks))) {
+      if ((await ask(`EXAMINE ${quoteImapString(name, 'mailbox')}`)).isOk) await searchOpenMailbox();
+      if (wanted().length === 0) break;
+    }
+    return found;
+  } finally {
+    connection.end();
+  }
+}
+
+/** What the mails have attached. Those that are gone are missing from the answer. */
+export function readImapAttachmentLists<M extends KnownMail>(mailbox: ImapMailbox, mails: readonly M[]): Promise<Map<M, AttachmentList>> {
+  return readKnownMails(mailbox, mails, async ({ send, answerTo }, uid) => {
+    const { chunks } = await answerTo(send(`UID FETCH ${uid} (UID BODYSTRUCTURE)`));
+    const lines = inlineImapListChunks(chunks);
+    const at = lines.findIndex((line) => /^\*\s+\d+\s+FETCH\b.*\bBODYSTRUCTURE\b/i.test(line));
+    const structure = at === -1 ? undefined : parseImapFetchItems(lines.slice(at, -1).join('')).bodyStructure;
+    if (structure === undefined) return undefined;
+    const parts = parseBodyStructure(structure);
+    const { plain, html } = selectBodyParts(parts);
+    const [only] = parts;
+    const hasText = Boolean(plain ?? html) || (parts.length === 1 && only!.type === 'text' && only!.subtype !== 'calendar');
+    return { attachments: attachmentsInImapMail(parts), hasText };
+  });
+}

@@ -2209,7 +2209,7 @@ describe('mod-email', () => {
         }),
       });
       expect(fetched.length).toBe(1);
-      expect(fetched[0]?.attachmentNames).toEqual(['report 1.pdf']);
+      expect(fetched[0]?.attachments?.map((a) => a.filename)).toEqual(['report 1.pdf']);
       expect(fetched[0]?.body).toBe('Hello from part 1!');
 
       // P2-3a/b: Cursor explicit resets: lastUid=0 on uidValidityReset and history_id=NULL on Gmail 404 empty fallback
@@ -3382,7 +3382,8 @@ describe('mod-email', () => {
           const tag = line.split(' ')[0]!;
           if (line.includes(' SELECT ')) sock.write(`* ${mailbox.size} EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n`);
           const wanted = /UID FETCH ([\d,]+|\d+:\*) /.exec(line)?.[1];
-          if (wanted && !wanted.includes(':')) fetched.push(wanted);
+          // Attachments are looked up beside this, by the structure alone
+          if (wanted && !wanted.includes(':') && line.includes('BODY.PEEK[')) fetched.push(wanted);
           let seq = 0;
           for (const [uid, text] of line.includes(' FETCH ') ? mailbox : []) {
             seq += 1;
@@ -3420,7 +3421,8 @@ describe('mod-email', () => {
       svc.dispose();
       // What 4.3.0 left behind: the date of the fetch, a cut text, and no mark. Mail 3 is from before a renumbering.
       db.exec("UPDATE mod_emails SET received_at = 1796000000000, body = 'The whole'; UPDATE mod_emails SET id = 'ext_earlier' WHERE uid = 3");
-      db.exec("DROP INDEX idx_emails_reread; ALTER TABLE mod_emails DROP COLUMN reread_tries; DELETE FROM schema_migrations WHERE namespace = 'mod-email' AND version = 2");
+      db.exec("DROP INDEX idx_emails_attachment_tries; ALTER TABLE mod_emails DROP COLUMN attachment_tries; ALTER TABLE mod_email_attachments DROP COLUMN remote_place");
+      db.exec("DROP INDEX idx_emails_reread; ALTER TABLE mod_emails DROP COLUMN reread_tries; DELETE FROM schema_migrations WHERE namespace = 'mod-email' AND version >= 2");
       mailbox.delete(2);
       mailbox.set(4, 'A new mail');
 

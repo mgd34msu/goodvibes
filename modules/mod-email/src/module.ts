@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, fileSizeText, type GoodVibesModule } from '@goodvibes/contracts';
 import type { ExposureTracker } from '@goodvibes/policy';
 import type {
   EmailAccountCredentials,
@@ -189,7 +189,10 @@ export function createEmailModule(
           const p = input as { folder?: EmailFolder; limit?: number };
           const msgs = svc.list(p.folder, p.limit ?? 20, effectiveSessionId);
           return {
-            output: msgs.map((m) => `[${m.id}] (${m.folder}) From: ${m.fromAddr} | Subject: ${m.subject}`).join('\n') || '(no messages)',
+            output: msgs.map((m) => {
+              const names = m.attachments?.map((a) => a.filename).join(', ');
+              return `[${m.id}] (${m.folder}) From: ${m.fromAddr} | Subject: ${m.subject}${names ? ` | Attachments: ${names}` : ''}`;
+            }).join('\n') || '(no messages)',
             detail: `${msgs.length} emails`,
           };
         },
@@ -226,10 +229,15 @@ export function createEmailModule(
           const p = input as { id: string };
           const m = svc.read(p.id, effectiveSessionId);
           const account = svc.accountOf(m);
-          return {
-            output: `From: ${m.fromAddr}\nTo: ${m.toAddr}\n${account ? `Account: ${account}\n` : ''}Subject: ${m.subject}\n\n${m.body}`,
-            detail: m.subject,
-          };
+          const head = [
+            `From: ${m.fromAddr}`,
+            `To: ${m.toAddr}`,
+            ...(account ? [`Account: ${account}`] : []),
+            `Subject: ${m.subject}`,
+            ...(m.attachments ? ['Attachments:'] : []),
+            ...(m.attachments ?? []).map((a) => `- [${a.id}] ${a.filename} (${a.contentType}, ${fileSizeText(a.sizeBytes)})`),
+          ];
+          return { output: `${head.join('\n')}\n\n${m.body}`, detail: m.subject };
         },
       });
       ctx.registerTool?.({

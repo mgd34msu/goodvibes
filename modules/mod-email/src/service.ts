@@ -56,6 +56,21 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
       'CREATE INDEX IF NOT EXISTS idx_emails_reread ON mod_emails(account_id, reread_tries DESC, uid DESC) WHERE reread_tries > 0',
     );
   },
+}, {
+  // What a fetched mail has attached is listed with it. For those stored so far it is looked up; see old-attachments.ts.
+  version: 3,
+  name: 'mod_email_v3_received_attachments',
+  checksumSource: '-- additive-v3:mod_email_attachments.remote_place,mod_emails.attachment_tries',
+  up(db: Database): void {
+    const has = (table: string, col: string): boolean =>
+      db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().some((c) => c.name === col);
+    if (!has('mod_email_attachments', 'remote_place')) db.exec('ALTER TABLE mod_email_attachments ADD COLUMN remote_place TEXT');
+    if (!has('mod_emails', 'attachment_tries')) db.exec('ALTER TABLE mod_emails ADD COLUMN attachment_tries INTEGER');
+    db.query("UPDATE mod_emails SET attachment_tries = ? WHERE id LIKE 'ext\\_%' ESCAPE '\\'").run(ATTACHMENT_TRIES);
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_emails_attachment_tries ON mod_emails(account_id, attachment_tries DESC, received_at DESC) WHERE attachment_tries > 0',
+    );
+  },
 }];
 import {
   EmailAccountRegistry,
@@ -94,6 +109,7 @@ import {
   type EmailTransportOptions,
   type StoredEmailAttachment,
 } from './headers-and-attachments.ts';
+import { readImapAttachmentLists } from './imap-known-mail.ts';
 import { rereadOldImapMails, REREAD_TRIES } from './imap-reread.ts';
 import { appendDraftViaImap, fetchRecentViaImap, type ImapMailbox } from './imap.ts';
 import { extractCanonicalEmailAddress, InboundMailSupervisor } from './inbound-supervisor.ts';
@@ -102,11 +118,18 @@ import {
   decodeRfc2047,
   type MimeAttachmentSpec,
 } from './mime.ts';
+import { ATTACHMENT_TRIES, listOldAttachments, type OldMailLookUp } from './old-attachments.ts';
 import {
   combineEmailSignals,
   MAIL_SESSION_DEADLINE_MS,
   pinnedEmailHttpsFetch,
 } from './pinned-transport.ts';
+import {
+  attachmentsOfMails,
+  keepReceivedAttachments,
+  type ListedAttachment,
+  type ReceivedAttachment,
+} from './received-attachments.ts';
 import { sendViaSmtp } from './smtp.ts';
 
 /** The id under which a fetched mail is stored; the same mail always gets the same one. */
@@ -137,8 +160,8 @@ export class EmailService {
   private readonly gmailFoldersChecked = new Set<string>();
   /** Accounts for which Gmail could not say what changed since the last sync. */
   private readonly gmailChangesMissed = new Set<string>();
-  /** Accounts whose IMAP mails from before this version are being read again. */
-  private readonly rereading = new Set<string>();
+  /** What is being done for stored mails from before this version, and for which account. */
+  private readonly catchingUp = new Set<string>();
   private autoSyncCursor = 0;
   private disposed = false;
 
@@ -314,11 +337,14 @@ export class EmailService {
     sessionId: string | undefined,
   ): EmailMessageRecord[] {
     const isVerified = sessionId !== undefined && rows.some(isForeignMail) && this.isVerifiedSession(sessionId);
+    const attached = attachmentsOfMails(this.db, rows.map((row) => row.id));
     return rows.map((row) => {
-      const mail = this.mapEmailRow(row);
+      const attachments = attached.get(row.id);
+      const mail = { ...this.mapEmailRow(row), ...(attachments ? { attachments } : {}) };
       if (sessionId !== undefined && isVerified && isForeignMail(row)) {
+        const words = [mail.fromAddr, mail.subject, mail.body, ...(attachments ?? []).map((a) => a.filename)];
         this.exposure?.record(sessionId, 'email', mail.fromAddr);
-        this.transport?.taintLedger?.recordRead(sessionId, 'email', mail.fromAddr, `${mail.fromAddr}\n${mail.subject}\n${mail.body}`);
+        this.transport?.taintLedger?.recordRead(sessionId, 'email', mail.fromAddr, words.join('\n'));
       }
       return mail;
     });
@@ -507,6 +533,8 @@ export class EmailService {
     readonly uid?: number | undefined;
     readonly flags?: readonly string[] | undefined;
     readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
+    /** What the mail has attached in the mail account. */
+    readonly received?: readonly ReceivedAttachment[] | undefined;
     /** Where the mail belongs; the inbox unless the mailbox says otherwise. */
     readonly folder?: EmailFolder | undefined;
   }): EmailMessageRecord {
@@ -555,33 +583,31 @@ export class EmailService {
           ?? `thr_${createHash('sha256').update(`${acctScope}:${inReplyTo}`).digest('base64url').slice(0, 12)}`)
         : `thr_${createHash('sha256').update(`${acctScope}:${normalizedSubj || finalId}`).digest('base64url').slice(0, 12)}`);
 
-    this.db.query(
-      `INSERT OR IGNORE INTO mod_emails
-       (id, folder, from_addr, to_addr, subject, body, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr, uid, flags_json, triage_status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      finalId,
-      folder,
-      fromAddr,
-      toAddr,
-      subject,
-      body,
-      receivedAt,
-      input.accountId ?? 'default',
-      derivedThreadId,
-      messageId ?? null,
-      inReplyTo ?? null,
-      references ?? null,
-      input.uid ?? null,
-      input.flags ? JSON.stringify(input.flags) : null,
-      isReceived ? 'new' : null,
-    );
-
-    if (input.attachments) {
-      for (const att of input.attachments) {
-        this.storeAttachment(finalId, att);
-      }
-    }
+    this.db.transaction(() => {
+      this.db.query(
+        `INSERT OR IGNORE INTO mod_emails
+         (id, folder, from_addr, to_addr, subject, body, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr, uid, flags_json, triage_status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        finalId,
+        folder,
+        fromAddr,
+        toAddr,
+        subject,
+        body,
+        receivedAt,
+        input.accountId ?? 'default',
+        derivedThreadId,
+        messageId ?? null,
+        inReplyTo ?? null,
+        references ?? null,
+        input.uid ?? null,
+        input.flags ? JSON.stringify(input.flags) : null,
+        isReceived ? 'new' : null,
+      );
+      for (const att of input.attachments ?? []) this.storeAttachment(finalId, att);
+      keepReceivedAttachments(this.db, finalId, input.received ?? []);
+    })();
 
     if (!isReceived) return this.readRawRow(finalId)!;
 
@@ -636,19 +662,9 @@ export class EmailService {
     return { id, emailId, filename, contentType, sizeBytes, contentBase64: cleanB64, createdAt };
   }
 
-  listEmailAttachments(emailId: string, sessionId?: string): Array<Omit<StoredEmailAttachment, 'contentBase64'>> {
+  listEmailAttachments(emailId: string, sessionId?: string): ListedAttachment[] {
     const normalizedSessionId = normalizeEmailSessionId(sessionId);
-    const attachments = this.db.query<
-      { id: string; email_id: string; filename: string; content_type: string; size_bytes: number; created_at: number },
-      [string]
-    >('SELECT id, email_id, filename, content_type, size_bytes, created_at FROM mod_email_attachments WHERE email_id = ? ORDER BY created_at ASC').all(emailId).map((r) => ({
-      id: r.id,
-      emailId: r.email_id,
-      filename: r.filename,
-      contentType: r.content_type,
-      sizeBytes: r.size_bytes,
-      createdAt: r.created_at,
-    }));
+    const attachments = attachmentsOfMails(this.db, [emailId]).get(emailId) ?? [];
     if (normalizedSessionId && attachments.length > 0 && this.isVerifiedSession(normalizedSessionId)) {
       const parent = this.db.query<{ folder: string; from_addr: string }, [string]>(
         'SELECT folder, from_addr FROM mod_emails WHERE id = ?',
@@ -890,8 +906,16 @@ export class EmailService {
     return draft;
   }
 
+  private deleteMail(id: string, folder: EmailFolder): boolean {
+    return this.db.transaction(() => {
+      if (this.db.query('DELETE FROM mod_emails WHERE id = ? AND folder = ?').run(id, folder).changes === 0) return false;
+      this.db.query('DELETE FROM mod_email_attachments WHERE email_id = ?').run(id);
+      return true;
+    })();
+  }
+
   deleteDraft(id: string): boolean {
-    return this.db.query("DELETE FROM mod_emails WHERE id = ? AND folder = 'drafts'").run(id).changes > 0;
+    return this.deleteMail(id, 'drafts');
   }
 
   /** The Gmail labels a stored mail has; undefined when they are not known, or it is a draft changed here. */
@@ -1175,6 +1199,7 @@ export class EmailService {
         ...(m.references ? { references: m.references } : {}),
         ...(m.uid !== undefined ? { uid: m.uid } : {}),
         ...(m.flags ? { flags: m.flags } : {}),
+        ...(m.attachments ? { received: m.attachments } : {}),
       });
       if (before === 0) synced += 1;
     }
@@ -1187,12 +1212,21 @@ export class EmailService {
         ...(maxUid > 0 || uidValidityReset ? { lastUid: maxUid } : {}),
       });
     }
-    this.startReread({ accountId, mailbox, uidValidity: uidValidity ?? 0, externalScope: accountId, isStopped: isAccountChanged });
+    this.catchUpImap({ accountId, mailbox, uidValidity: uidValidity ?? 0, externalScope: accountId, isStopped: isAccountChanged });
     return { synced, provider: 'imap-smtp' };
   }
 
-  /** Put the mails right that 4.3.0 stored from an IMAP mailbox, without making the sync wait for it. */
-  private startReread(input: {
+  /** Do something for the stored mails of an account beside its syncs, once at a time. */
+  private catchUp(what: string, work: () => Promise<void>): void {
+    if (this.catchingUp.has(what)) return;
+    this.catchingUp.add(what);
+    void work()
+      .catch(() => { /* the next sync goes on with it */ })
+      .finally(() => this.catchingUp.delete(what));
+  }
+
+  /** Put the mails right that earlier versions stored from an IMAP mailbox, without making the sync wait for it. */
+  private catchUpImap(input: {
     readonly accountId: string;
     readonly mailbox: ImapMailbox;
     readonly uidValidity: number;
@@ -1200,19 +1234,30 @@ export class EmailService {
     readonly externalScope: string;
     readonly isStopped: () => boolean;
   }): void {
-    const { accountId, uidValidity } = input;
-    if (this.rereading.has(accountId)) return;
-    this.rereading.add(accountId);
-    void rereadOldImapMails({
-      db: this.db,
-      accountId,
-      mailbox: { ...input.mailbox, signal: this.disposeController.signal },
-      uidValidity,
-      storedId: (uid) => externalMailId(`imap:${input.externalScope}:${uidValidity}:${uid}`),
-      isStopped: input.isStopped,
-    })
-      .catch(() => { /* the next sync goes on with it */ })
-      .finally(() => this.rereading.delete(accountId));
+    const { accountId, uidValidity, isStopped } = input;
+    const mailbox = { ...input.mailbox, signal: this.disposeController.signal };
+    const storedId = (uid: number, numbering = uidValidity): string => externalMailId(`imap:${input.externalScope}:${numbering}:${uid}`);
+    this.catchUp(`texts of ${accountId}`, () => rereadOldImapMails({ db: this.db, accountId, mailbox, uidValidity, storedId, isStopped }));
+    this.catchUpAttachments(accountId, {
+      isImap: true,
+      // Every look logs in anew
+      atOnce: 25,
+      pauseMs: 5_000,
+      lookUp: async (mails) => {
+        const known = mails.flatMap((mail) => (mail.uid === null ? [] : [{
+          mail, uid: mail.uid, messageId: mail.messageId,
+          isNumberedBy: (numbering: number) => mail.id === storedId(mail.uid!, numbering),
+        }]));
+        const lists = await readImapAttachmentLists(mailbox, known);
+        return new Map([...lists].map(([{ mail }, list]) => [mail, list]));
+      },
+    }, isStopped);
+  }
+
+  private catchUpAttachments(accountId: string, lookUp: OldMailLookUp, isStopped: () => boolean): void {
+    this.catchUp(`attachments of ${accountId}`, () => listOldAttachments({
+      ...lookUp, db: this.db, accountId, signal: this.disposeController.signal, isStopped,
+    }));
   }
 
   /** Classify the owner's preferred reply register from recent sent emails using `emailStyleProfileBattery`. */
@@ -1448,6 +1493,7 @@ export class EmailService {
           ...(m.references ? { references: m.references } : {}),
           ...(m.uid !== undefined ? { uid: m.uid } : {}),
           ...(m.flags ? { flags: m.flags } : {}),
+          ...(m.attachments ? { received: m.attachments } : {}),
         });
         if (beforeCount === 0) synced += 1;
       }
@@ -1460,7 +1506,7 @@ export class EmailService {
           ...(maxUid > 0 || uidValidityReset ? { lastUid: maxUid } : {}),
         });
       }
-      this.startReread({ accountId: 'default', mailbox, uidValidity: uidValidity ?? 0, externalScope: imapHost, isStopped: () => this.disposed });
+      this.catchUpImap({ accountId: 'default', mailbox, uidValidity: uidValidity ?? 0, externalScope: imapHost, isStopped: () => this.disposed });
       return { synced, provider: 'imap' };
     }
 
@@ -1723,7 +1769,7 @@ export class EmailService {
     const rowId = gmailRowId && !this.isStored(gmailRowId) ? gmailRowId : `sent_${randomUUID().slice(0, 10)}`;
     if (gmailExternalId) {
       // A sync that ran in between can have fetched Gmail's own copy already
-      this.db.query("DELETE FROM mod_emails WHERE id = ? AND folder = 'sent'").run(externalMailId(gmailExternalId));
+      this.deleteMail(externalMailId(gmailExternalId), 'sent');
     }
     const receivedAt = Date.now();
     const refsStr = safeReferences && safeReferences.length > 0 ? safeReferences.join(' ') : null;

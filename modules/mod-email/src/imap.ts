@@ -20,9 +20,7 @@ import { MAX_TEXT_BYTES, noteMissing, type MissingText } from './mail-text.ts';
 import {
   decodeMimeBody,
   decodeRfc2047,
-  listAttachments,
   parseBodyStructure,
-  sanitizeMimeFilename,
   selectBodyParts,
   stripHtmlToText,
 } from './mime.ts';
@@ -32,6 +30,7 @@ import {
   resolveSafeMailDestination,
   type ImapResponseChunk,
 } from './pinned-transport.ts';
+import { attachmentsInImapMail, type ReceivedAttachment } from './received-attachments.ts';
 
 export interface ImapFetchedMessage {
   readonly uid?: number | undefined;
@@ -49,7 +48,7 @@ export interface ImapFetchedMessage {
   readonly receivedAt?: number | undefined;
   /** When the server took the mail in, in milliseconds. */
   readonly arrivedAt?: number | undefined;
-  readonly attachmentNames?: readonly string[] | undefined;
+  readonly attachments?: readonly ReceivedAttachment[] | undefined;
   /**
    * Set when the text did not come whole, for a reason that may be gone with another try: `cut` when `body` is the
    * beginning of the text with a note, `raw` when it is the beginning of the raw mail.
@@ -179,7 +178,7 @@ function incompleteness(isTextRead: boolean, missing: MissingText | undefined): 
 }
 
 /** The bytes a server answered for one section of a mail, sent as a literal or as a quoted string. */
-function readSectionPiece(
+export function readSectionPiece(
   chunks: readonly ImapResponseChunk[],
   section: string,
 ): { readonly origin: number | undefined; readonly bytes: Buffer } | undefined {
@@ -820,7 +819,7 @@ async function fetchViaImap(config: ImapMailbox & {
       };
       if (!rec.bodyStructure && /^text\//i.test(contentType)) missing = await loadWholeBody();
       let body = decodeMimeBody(rawBodyInput, transferEncoding, charsetMatch?.[1] ?? 'utf-8');
-      let attachmentNames: string[] | undefined;
+      let attachments: readonly ReceivedAttachment[] = [];
       /** False while `body` is the raw beginning of a mail with several parts instead of its text. */
       let isTextRead = true;
 
@@ -830,11 +829,7 @@ async function fetchViaImap(config: ImapMailbox & {
         try {
           parts = parseBodyStructure(rec.bodyStructure);
           selected = selectBodyParts(parts);
-          const atts = listAttachments(parts);
-          const names = atts
-            .map((a) => a.filename ? sanitizeMimeFilename(a.filename) : undefined)
-            .filter((f): f is string => typeof f === 'string' && f.length > 0);
-          if (names.length > 0) attachmentNames = names;
+          attachments = attachmentsInImapMail(parts);
         } catch { /* ignore malformed BODYSTRUCTURE */ }
 
         const targetPart = selected.plain ?? selected.html;
@@ -902,9 +897,12 @@ async function fetchViaImap(config: ImapMailbox & {
           missing = await loadWholeBody();
           const decodedPart = decodeMimeBody(rawBodyInput, targetPart.encoding || transferEncoding, targetPart.charset ?? charsetMatch?.[1] ?? 'utf-8');
           body = !selected.plain && selected.html ? stripHtmlToText(decodedPart) : decodedPart;
-        } else if (!isMultipart && /^text\//i.test(contentType)) {
+        } else if (!isMultipart && /^text\/(?!calendar\b)/i.test(contentType)) {
           missing = await loadWholeBody();
           body = decodeMimeBody(rawBodyInput, transferEncoding, charsetMatch?.[1] ?? 'utf-8');
+        } else if (attachments.length > 0) {
+          // Nothing of this mail is a text; what was fetched is the raw beginning of its files.
+          body = '';
         }
       } else if (/text\/html/i.test(contentType)) {
         body = stripHtmlToText(body);
@@ -914,7 +912,7 @@ async function fetchViaImap(config: ImapMailbox & {
       if (missing && missing !== 'too-long' && messages.length > 0) break;
       body = noteMissing(body, missing);
 
-      if (fromAddr || body) {
+      if (fromAddr || body || attachments.length > 0) {
         const receivedAt = mailDate(hdrs.get('date'), rec.internalDate);
         messages.push({
           ...(rec.uid !== undefined ? { uid: rec.uid } : {}),
@@ -930,7 +928,7 @@ async function fetchViaImap(config: ImapMailbox & {
           body: body.trim(),
           ...(receivedAt !== undefined ? { receivedAt } : {}),
           ...(rec.internalDate !== undefined ? { arrivedAt: rec.internalDate } : {}),
-          ...(attachmentNames ? { attachmentNames } : {}),
+          ...(attachments.length > 0 ? { attachments } : {}),
           ...incompleteness(isTextRead, missing),
         });
       }

@@ -9,6 +9,7 @@ import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { CardCvvField } from './CardCvvField.tsx';
 import { CardExpiryFields, formatExpiry, isCurrentExpiry, NO_EXPIRY } from './CardExpiryFields.tsx';
 import { HaEntityList, type HaEntity } from './HaEntityList.tsx';
+import { MailAttachments, type MailAttachment } from './MailAttachments.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 
 type MailFolder = 'inbox' | 'sent' | 'drafts' | 'archive';
@@ -46,7 +47,7 @@ export function PersonalView(props: {
   const [tab, setTab] = useState<PersonalTab>('calendar');
   const [disabledMod, setDisabledMod] = useState<string | null>(null);
 
-  const [emails, setEmails] = useState<Array<{ id: string; fromAddr: string; toAddr: string; subject: string; body: string }>>([]);
+  const [emails, setEmails] = useState<Array<{ id: string; fromAddr: string; toAddr: string; subject: string; body: string; attachments?: readonly MailAttachment[] }>>([]);
   /** The folder the listed mail is from; the ref is the one asked for last, which may still be loading. */
   const [mailFolder, setMailFolder] = useState<MailFolder>('inbox');
   const mailFolderRef = useRef<MailFolder>('inbox');
@@ -67,7 +68,7 @@ export function PersonalView(props: {
   const [expFromPattern, setExpFromPattern] = useState('');
   const [expSubjectPattern, setExpSubjectPattern] = useState('');
   const [expTtlHours, setExpTtlHours] = useState('72');
-  const [selectedEmail, setSelectedEmail] = useState<{ id: string; folder: MailFolder; fromAddr: string; toAddr?: string; subject: string; body: string; accountId?: string; createdAt?: number } | null>(null);
+  const [selectedEmail, setSelectedEmail] = useState<{ id: string; folder: MailFolder; fromAddr: string; toAddr?: string; subject: string; body: string; accountId?: string; createdAt?: number; attachments?: readonly MailAttachment[] } | null>(null);
   const [events, setEvents] = useState<Array<{
     readonly id: string;
     readonly title: string;
@@ -1334,6 +1335,7 @@ export function PersonalView(props: {
                         {listsOwnMail ? `To: ${em.toAddr}` : `From: ${em.fromAddr}`}
                       </div>
                       <div>{em.body}</div>
+                      <MailAttachments attachments={em.attachments} />
                     </div>
                   ))
                 )}
@@ -1368,7 +1370,12 @@ export function PersonalView(props: {
                     <div className="gv-muted" style={{ fontSize: 12 }}>
                       From: {selectedEmail.fromAddr}{selectedEmail.toAddr ? ` · To: ${selectedEmail.toAddr}` : ''}
                     </div>
-                    <pre className="gv-code" style={{ whiteSpace: 'pre-wrap', maxHeight: 240, overflowY: 'auto' }}>{selectedEmail.body}</pre>
+                    <MailAttachments attachments={selectedEmail.attachments} />
+                    {selectedEmail.body.trim() ? (
+                      <pre className="gv-code" style={{ whiteSpace: 'pre-wrap', maxHeight: 240, overflowY: 'auto' }}>{selectedEmail.body}</pre>
+                    ) : (
+                      <div className="gv-muted">This mail has no text.</div>
+                    )}
                   </div>
                 )}
               </div>

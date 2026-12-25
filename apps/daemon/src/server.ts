@@ -1107,7 +1107,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       const program = modelChoices.programOf(session);
       return programAccounts.refusal(program, session.projectId) === undefined
         && hasConversation(programAccounts.conversationPlace(program), conversation);
-    }, (sessionId) => daemonCtxRef?.clusterBridges?.isJobOfAnother(sessionId) === true, channelReplies);
+    }, {
+      stateOf: (sessionId) => daemonCtxRef?.clusterBridges?.jobStateOf(sessionId),
+      goOn: () => daemonCtxRef?.clusterBridges?.goOnWithJobs(),
+    }, channelReplies);
 
     // A driver may have to ask its program, so the start does not wait; clients ask `drivers.status`
     // while the list is empty.

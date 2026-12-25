@@ -811,6 +811,22 @@ export function PlacesView(props: {
     return () => clearInterval(timer);
   }, [waitsForAccountCode, client]);
 
+  // The links to the other machines come and go by themselves.
+  const showsMeshLinks = tab === 'infra' && state.connection === 'connected' && clusterStatus?.group.inGroup === true;
+  useEffect(() => {
+    if (!showsMeshLinks || !client) return undefined;
+    const reqClient = client;
+    const reqHostGen = hostGenRef.current;
+    const timer = setInterval(() => {
+      const reqGen = loadGenRef.current;
+      void reqClient.call<ClusterStatusSnapshot>('cluster.status', {}).then((st) => {
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'infra') return;
+        setClusterStatus(st);
+      }).catch(() => {});
+    }, 5_000);
+    return () => clearInterval(timer);
+  }, [showsMeshLinks, client]);
+
   const enableMod = async (modId: string): Promise<void> => {
     const reqClient = client;
     if (!reqClient) return;
@@ -2780,7 +2796,7 @@ export function PlacesView(props: {
                         {clusterStatus && clusterStatus.mesh.connectedPeers.length + (clusterStatus.mesh.waitingPeers?.length ?? 0) > 0 && (
                           <div className="gv-row-wrap" style={{ gap: 6, fontSize: 11 }}>
                             {[...clusterStatus.mesh.connectedPeers, ...(clusterStatus.mesh.waitingPeers ?? [])].map((pid) => (
-                              <span key={pid} className="gv-row" style={{ gap: 4 }}>
+                              <span key={pid} className="gv-row-wrap" style={{ gap: 4 }}>
                                 {clusterStatus.mesh.connectedPeers.includes(pid) ? (
                                   <code className="gv-pill gv-pill-ok">{pid}</code>
                                 ) : (

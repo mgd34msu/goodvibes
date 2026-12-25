@@ -1,7 +1,7 @@
 import { Suspense, lazy, useState } from 'react';
 import { Sliders } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { errMsg } from '../lib/rpc-helpers.ts';
+import { errMsg, previewJson } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -15,14 +15,6 @@ export interface DriversAndContextPanelProps {
   readonly client: GoodVibesClient | null;
   readonly connected: boolean;
   readonly onNotify?: ((msg: string, tone?: 'info' | 'success' | 'error') => void) | undefined;
-}
-
-function previewJson(val: unknown): string {
-  try {
-    return JSON.stringify(val, null, 2).slice(0, 4000);
-  } catch {
-    return String(val);
-  }
 }
 
 export function DriversAndContextPanel(props: DriversAndContextPanelProps) {

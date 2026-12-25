@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { FolderGit2, GitBranch, PauseCircle, Plus, RefreshCw, Send, Sparkles, Trash2 } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { PROGRAM_NAMES } from '@goodvibes/contracts';
-import { errMsg } from '../lib/rpc-helpers.ts';
+import { errMsg, previewJson } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -22,14 +22,6 @@ export interface SessionTreeAndWorkspacesPanelProps {
   readonly state?: ClientRuntimeState | undefined;
   readonly activeSessionId?: string | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
-}
-
-function previewJson(val: unknown): string {
-  try {
-    return JSON.stringify(val, null, 2).slice(0, 4000);
-  } catch {
-    return String(val);
-  }
 }
 
 export function normalizeTreeNodes(res: unknown): SessionTreeNodeView[] {

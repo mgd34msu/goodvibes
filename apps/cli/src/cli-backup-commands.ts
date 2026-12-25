@@ -36,7 +36,9 @@ import {
 import type {
   BackupImportMode,
   ExportEncryptedHomeBackupOptions,
+  ExportEncryptedHomeBackupResult,
   ImportEncryptedHomeBackupOptions,
+  ImportEncryptedHomeBackupResult,
   MasterKeyStorageMode,
 } from '@goodvibes/secrets';
 import { emitUsageError, resolveGoodVibesV4HomeFast } from './cli/args-parse.ts';
@@ -377,7 +379,7 @@ function validateTransferHttpUrl(rawUrl: string): URL {
   return parsed;
 }
 
-function formatExportText(res: BackupExportResultLike): string {
+function formatExportText(res: ExportEncryptedHomeBackupResult): string {
   return [
     'Encrypted home backup exported:',
     `  Archive:             ${sanitizeDisplayText(res.outFile)}`,
@@ -390,7 +392,7 @@ function formatExportText(res: BackupExportResultLike): string {
   ].join('\n');
 }
 
-function formatImportText(res: BackupImportResultLike): string {
+function formatImportText(res: ImportEncryptedHomeBackupResult): string {
   const lines = [
     `Encrypted home backup imported (${res.mode} mode):`,
     `  Target directory:    ${sanitizeDisplayText(res.targetDir)}`,

@@ -1,5 +1,5 @@
 import { relative, resolve } from 'node:path';
-import { contractRounds, readWholeList, unchangeableReason, type ChangeableContract } from '@goodvibes/client-runtime';
+import { channelListener, contractRounds, readWholeList, unchangeableReason, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
   parseDiffLines,
   SCHEDULES_AND_WATCHERS,
@@ -9,6 +9,7 @@ import {
   type McpServerAfterCalls,
   type McpServerSignIn,
   type McpServerVariable,
+  type ProjectRecord,
 } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { runContained } from '@goodvibes/sandbox';
@@ -186,50 +187,65 @@ export async function callAutoEnableRpc<T>(
   }
 }
 
-interface ChannelProfileEntry {
-  readonly id: string;
-  readonly kind: string;
-  readonly label: string;
-  readonly enabled: boolean;
-  readonly accountRequired?: boolean | undefined;
-  readonly allowedSenderIds?: readonly string[] | undefined;
-  readonly accountCode?: string | undefined;
+/** The code the channel waits for, while it is on. */
+export function waitingCode({ enabled, accountRequired, accountCode }: MessagingChannel): string | undefined {
+  return enabled && accountRequired ? accountCode : undefined;
 }
 
-/** One channel in the list. A narrow window shows only the row, so the code to send is in it too. */
-function channelItem(c: ChannelProfileEntry): ResourceInspectorItem {
-  const accounts = c.allowedSenderIds ?? [];
-  const needsAccount = c.enabled && c.accountRequired === true && accounts.length === 0;
-  const code = c.enabled && c.accountRequired ? c.accountCode : undefined;
-  const accountLines = !c.enabled || !c.accountRequired ? [] : [
-    needsAccount
-      ? 'Nobody can write to GoodVibes here yet, you included. Your own account has to be added first.'
-      : `Your accounts: ${accounts.join(', ')}`,
-    '',
+export function needsAccount({ enabled, accountRequired, allowedSenderIds }: MessagingChannel): boolean {
+  return enabled && accountRequired === true && (allowedSenderIds?.length ?? 0) === 0;
+}
+
+/** Whether you can write to GoodVibes in a channel that takes only added accounts, and the code to send if one waits. */
+export function channelAccountLines(channel: MessagingChannel): string[] {
+  if (!channel.enabled || !channel.accountRequired) return [];
+  const code = waitingCode(channel);
+  const listener = channelListener(channel);
+  // The code comes first: a small window has room for the first lines only.
+  return [
     ...(code
       ? [
-          'Send this code once in the channel from your own account:',
-          code,
-          'GoodVibes then remembers that account as yours. The code works once, and the agent does not see it. Enter makes a new code.',
+          `Send this code once in the channel from your own account: ${code}`,
+          ...(listener && !channel.listenerActive
+            ? [`Start listening first, so that it can arrive${channel.kind === 'slack' ? ', unless Slack sends messages here by webhook' : ''}.`]
+            : []),
+          'GoodVibes then remembers that account as yours. The code works once, and the agent does not see it.',
         ]
-      : [`Press Enter for a code that adds ${needsAccount ? 'your account' : 'another account of yours'}.`]),
-    ...(needsAccount ? ['You can also enter your account ID in the web app under Places, Channels.'] : []),
-    '',
+      : []),
+    needsAccount(channel)
+      ? 'Nobody can write to GoodVibes here yet, you included. Your own account has to be added first.'
+      : `Your accounts: ${(channel.allowedSenderIds ?? []).join(', ')}`,
   ];
+}
+
+/** The project the messages of a channel go to. */
+export function channelProjectText({ projectId }: MessagingChannel, projects: readonly Pick<ProjectRecord, 'id' | 'name'>[]): string {
+  if (!projectId) return 'Auto';
+  return projects.find(({ id }) => id === projectId)?.name ?? 'project is gone';
+}
+
+/** One channel in the list. A narrow window shows only the row, so the code to send and the project are in it too. */
+function channelItem(channel: MessagingChannel, projects: readonly ProjectRecord[]): ResourceInspectorItem {
+  const { id, kind, label, enabled, projectId, accountRequired } = channel;
+  const code = waitingCode(channel);
+  const project = channelProjectText(channel, projects);
+  const accountLines = channelAccountLines(channel);
   return {
-    id: c.id,
-    label: c.label || c.id,
-    desc: code ? `${c.kind} · send ${code}` : c.kind,
-    right: needsAccount ? 'no account' : c.enabled ? 'on' : 'off',
-    status: needsAccount ? 'warn' : c.enabled ? 'ok' : 'off',
-    ...(code ? { accountCode: code } : {}),
+    id,
+    label: label || id,
+    desc: [kind, ...(code ? [`send ${code}`] : []), project].join(' · '),
+    right: needsAccount(channel) ? 'no account' : enabled ? 'on' : 'off',
+    status: needsAccount(channel) ? 'warn' : enabled ? 'ok' : 'off',
+    channel,
     detailLines: [
       ...accountLines,
-      `Kind: ${c.kind}`,
-      `ID: ${c.id}`,
-      `Status: ${c.enabled ? 'enabled' : 'disabled'}`,
+      ...(accountLines.length > 0 ? [''] : []),
+      projectId ? (project === 'project is gone' ? 'Its project is no longer in GoodVibes.' : `Project: ${project}`) : 'Project: Auto, the one you used last',
+      `Kind: ${kind}`,
+      `ID: ${id}`,
+      `Status: ${enabled ? 'enabled' : 'disabled'}`,
       '',
-      'Use /channels send <channelId> <message> to send a message.',
+      `Press Enter to choose its project${accountRequired ? ', add your account' : ''} or send a message.`,
     ],
   };
 }
@@ -430,13 +446,14 @@ async function readResourceInspector(
       };
     }
     case 'channels': {
-      const res = await callAutoEnableRpc<{ profiles?: ChannelProfileEntry[] }>(tui, 'mod-channels', 'channels.listProfiles', {}).catch(otherwise({ profiles: [] }));
+      const res = await callAutoEnableRpc<{ profiles?: MessagingChannel[] }>(tui, 'mod-channels', 'channels.listProfiles', {}).catch(otherwise({ profiles: [] }));
       const list = Array.isArray(res?.profiles) ? res.profiles : [];
+      const { projects } = tui.client.getState();
       return {
         title: 'Messaging Channels',
         emptyMessage: 'No messaging channels configured.',
-        ...(list.some((c) => c.accountRequired) ? { primaryHint: 'code for your account' } : {}),
-        items: list.map(channelItem),
+        ...(list.length > 0 ? { primaryHint: 'project and more' } : {}),
+        items: list.map((channel) => channelItem(channel, projects)),
       };
     }
     case 'templates': {

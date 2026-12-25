@@ -63,6 +63,7 @@ import { usagePeriodOf } from '../usage-text.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { openExternalEditor, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft } from './composer.ts';
 import { buildTuiShortcutsHelpLines } from './compositor.ts';
+import { followAccountCodes } from './channel-screen.ts';
 import { refreshContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
@@ -82,7 +83,6 @@ import {
   refreshPluginCommandsLive,
 } from './modal-keys/plugins-panels.ts';
 import { openConnection } from './connections.ts';
-import { followAccountCodes } from './modal-keys/channel-account-code.ts';
 import { searchMemories } from './modal-keys/inspector-items.ts';
 import {
   filterProviderModalEntries,

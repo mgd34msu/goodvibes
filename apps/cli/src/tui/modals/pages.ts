@@ -47,6 +47,8 @@ export interface PageEditorView {
   readonly label: string;
   readonly help?: string | undefined;
   readonly isHidden: boolean;
+  /** What Enter does with it, when that is not to save it. */
+  readonly enter?: string | undefined;
   readonly text: string;
   readonly problem?: string | undefined;
 }
@@ -75,7 +77,7 @@ export function buildPagesModal(input: {
     title: input.name,
     ...(view.title ? { crumbs: [sanitizeDisplayText(view.title)] } : input.machine ? { sub: `on ${sanitizeDisplayText(input.machine)}` } : {}),
     hints: editor
-      ? [['⏎', 'save'], ['ctrl+u', 'empty'], ['esc', 'back']]
+      ? [['⏎', editor.enter ?? 'save'],['ctrl+u', 'empty'], ['esc', 'back']]
       : [...(view.rows.length > 0 ? [['↑↓', 'move'], ['⏎', 'choose']] as const : []), ...(view.keys ?? []), ['esc', view.title ? 'back' : 'close']],
     height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,

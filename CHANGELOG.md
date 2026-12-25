@@ -8,9 +8,11 @@ For earlier GoodVibes v3 history (through `v3.11.1`), see the [`v3-archive`](htt
 
 ---
 
-## [Unreleased]
+## [4.4.0] - 2026-12-25
 
-Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVibes as they do in your terminal, with your own settings and sign-in. They decide themselves what to ask, and you see every request, question and plan.
+Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVibes as they do in your terminal, with your own settings and sign-in. They decide themselves what to ask, and you see every request, question and plan. You can use several accounts with each, bring in the conversations you began there, and see what all of them used and cost.
+
+GoodVibes' own agent buys things for you from the checkout to the order, reads passwords and keys as they are, and asks far less at `high` and `max`. The limit of 16 sources per session is gone, and more than 170 other faults are fixed.
 
 ### Added
 
@@ -42,7 +44,9 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVi
 - **Usage history**: See what every agent program and GoodVibes' own agent used and cost, by hour or day, program, model, project and conversation, in the web app, on the phone and in the terminal. All your accounts count, also one you have removed. The usage of several machines can be added up, and the same records are counted once. Beside its context display, a conversation shows what it used since it began.
 - **Your own prices**: Set a price for a model, count a name like another model, or leave a model out.
 - **Web pages without setup**: GoodVibes' own agent clicks and types on web pages in a browser of its own. It gets a page's text along with its controls, sees what is in frames from other sites, follows links into new tabs, and can answer the boxes a page brings up.
-- **Expiry dates of payment cards**: Each stored card has its own. The CVV can be typed with the card. It is kept in memory for one purchase only and never saved.
+- **The agent buys by itself**: It goes from the checkout to the order, and you are asked once about each purchase. At `low`, `medium` and `high` it buys only what you confirm. At `max` and `yolo` it buys without an answer after 10 minutes, within the card's limit and your rule for the shop; what you decline is not bought. You change the waiting time under **Personal** → **Payments**. When the shop's total goes up, you are asked again.
+- **Answering a purchase**: On the card in the web app, on the phone and in the terminal, by writing "confirm" or "decline" in the chat, or from your connected Telegram chat. A purchase that waits goes on after a restart or a change of the autonomy level, and schedules, workflows and `goodvibes run` ask and wait in the same way.
+- **CVV and expiry date of payment cards**: Both are stored encrypted with the card, and you enter them only once. The Payments page says when a card has no CVV yet.
 - **Search in your lists**: Notes, bookmarks and Home Assistant devices have a search field, and the lists show all of them.
 
 ### Changed
@@ -50,7 +54,7 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVi
 - **High decides on its own**: At `high` the decision model decides alone. It knows what you asked for in the conversation (passwords and keys are masked before it sees that), so a push or pull request you asked for simply runs. When it isn't sure, the agent is told why and finds another way. You get a card only for extremely serious damage that can't be undone, such as destroying production data or overwriting the shared history of a main branch.
 - **Passwords and keys stay readable**: The agent reads passwords, keys, tokens and card numbers in files, output, pages and mails as they are, and can use them in files, commands and messages. Conversations show the same text on all your screens, and exports, shared links and sessions you hand over carry it too, so treat an export as you treat the session. A secret the agent asks you to type can be used as often as needed, also after a restart. Before, all of these showed `[REDACTED]`. Cards you stored for purchases are still never shown to the agent.
 - **Logs without passwords**: Passwords, keys, tokens and card numbers are taken out of the service's log output, traces and support bundles.
-- **Max shows no cards**: `max` runs everything except what is on the `never-run` list, such as wiping the system, and what your own rules refuse. Outside tools, MCP servers and the browser follow the same rule. `yolo` is never stricter than `max`.
+- **Max shows no cards, except for purchases**: `max` runs everything else except what is on the `never-run` list, such as wiping the system, and what your own rules refuse. Outside tools, MCP servers and the browser follow the same rule. `yolo` is never stricter than `max`.
 - **Medium and High without a decision model**: They now act like `max` instead of `low`. If a model is set but doesn't answer, you are told once, not for every command.
 - **Schedules, triggers and other runs you don't watch**: Your level now means the same there as in a session you work in, also for the network. Only what would need your answer on a card is not run, and the run says so.
 - **Deletions name the actual path**: At every level a deletion with a wildcard, a variable or another pattern in its path is not run. The same goes for `git clean -fd` without a path, and for Python, JavaScript, Perl, Ruby or PHP code in a command. The agent is told to look up the files and name them. `rm -rf dist` is fine. Cards show the full path of what would be deleted.
@@ -79,7 +83,8 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVi
 ### When you update
 
 - Settings that had no effect in 4.3.0 take effect now. If you had switched the OS sandbox off, named a tunnel or picked a default provider for `/login`, look at them once in the settings.
-- Payment cards you stored earlier keep 12/2029 as their expiry date until you store them again.
+- Payment cards you stored earlier keep 12/2029 as their expiry date until you store them again. Enter their CVV once under **Personal** → **Payments** for shops that ask for it.
+- At `max` and `yolo` the agent now buys by itself when you don't answer within 10 minutes. Look at the limits of your cards and your rules for shops once.
 - Sessions you paused in 4.3.0 go on once at the first start. After that they stay paused.
 - Machines linked in a group: connect each link once more after the update, because 4.3.0 didn't store its address. A session can move with its Git state only between machines that both have the new version.
 - Key storage: if an earlier `goodvibes backup export` moved the key of your saved secrets to the keychain, start GoodVibes once from a desktop terminal so that the service gets it back.
@@ -241,7 +246,10 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVi
 - **Order numbers**: They and page addresses are no longer refused as card data.
 - **Card limits**: Every order that was sent counts. One that wasn't placed can be taken out under **Personal** → **Payments**.
 - **Stored cards**: They show as stored, and typing the CVV with the card no longer gets the card refused.
-- **Purchases with a decision model**: The agent can ask for one when a decision model is set.
+- **Card details in the agent's browser**: What the agent filled in stayed in plain text in the profile of its browser. It is no longer written there, and what earlier versions left is removed when that browser next starts.
+- **Bank checks**: A purchase that waits for your bank can no longer be approved again and sent twice, and the chat tells you that the bank wants to check it.
+- **Carts and checkout steps**: Buttons such as "Add to cart" and "Continue to payment" are no longer blocked as something that can't be undone.
+- **Purchases with a decision model**: The agent can buy when a decision model is set. The model has no say in what is bought.
 
 #### Notes, memory and profile
 
@@ -255,8 +263,8 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVi
 
 - **Your phone, sign-ins and linked machines are you**: Writing to a session from a paired phone, a share link, SSO or a linked machine no longer locks it to reading, lowers its autonomy level or counts your words as untrusted content. The level you pick for a machine link is still the upper limit for sessions started over that link. Sessions that were locked are unlocked when the new version first starts. They keep the level they were lowered to until you raise it.
 - **Reading never locks a session**: A session can read from as many websites, mails, MCP tools and other places as it needs. The limit of 16 is gone, and sessions it had locked to reading are unlocked when the new version first starts.
-- **No extra questions after reading**: What a session has read no longer causes an approval, a refusal or a restart of its program. Every action is decided as in a session that has read nothing: `low` asks before everything except reading, and on `medium` the decision model still asks about what it sees as going out. Purchases are the one exception: after a session has read a web page they still need your approval.
-- **Buying what the agent has read about**: A purchase is no longer refused because its shop, item or total also stands on a page or in a mail the agent has read, which was the case in most shops. It waits for your approval.
+- **No extra questions after reading**: What a session has read no longer causes an approval, a refusal or a restart of its program. Every action is decided as in a session that has read nothing: `low` asks before everything except reading, and on `medium` the decision model still asks about what it sees as going out.
+- **Buying what the agent has read about**: A purchase is no longer refused because its shop, item or total also stands on a page or in a mail the agent has read, which was the case in most shops.
 - **Saving while a session has read something**: Bookmarks, check-ins, templates, occasions, your profile, SSH hosts, Home Assistant, issues and pull requests can be saved and created again. They were refused as soon as a session had read a web page.
 - **Steering and triggers after reading**: A message you send into a running reply reaches it directly, and your triggers start on a session's messages, also after the session has read a web page.
 - **Approvals from your phone**: A phone paired with `goodvibes pair` can answer approvals and change settings. Phones paired earlier get the same once. To pair one that can only chat, untick approvals in **Places**.

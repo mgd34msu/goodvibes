@@ -697,6 +697,9 @@ export function populateOptInCatalog(deps: {
     onChannelsReady: (mgr) => { live.channelManager = mgr; },
     onWatchersReady: (reg) => { live.watchersRegistry = reg; },
     onHooksReady: (eng) => { live.hooksEngine = eng; },
+    onHookWarning: (sessionId, warning) => {
+      if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.addRuleNote(sessionId, warning);
+    },
     onMemoryReady: (h) => {
       live.memoryHandle = h;
       daemonCtx.clusterBridges?.onMemoryReady(h);

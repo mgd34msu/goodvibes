@@ -528,6 +528,7 @@ export interface DaemonContext {
   readonly refreshEmbeddingProvidersAsync: () => Promise<void>;
   readonly updatePromptCacheWarming: () => void;
   readonly updateTierModels: () => void;
+  /** Throws when a hook refuses the session. What it gives back tells the user in the new session what hooks warned of. */
   readonly runPreSessionHooks: (input: {
     readonly projectId: string;
     readonly title: string;
@@ -535,7 +536,7 @@ export interface DaemonContext {
     readonly driverId?: string | undefined;
     readonly model?: string | undefined;
     readonly source?: string | undefined;
-  }) => Promise<void>;
+  }) => Promise<(sessionId: string) => void>;
   readonly runPreTurnHooksForSteer: (input: {
     readonly sessionId: string;
     readonly cwd?: string | undefined;

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
+import type { RuleWarning } from '@goodvibes/policy';
 import { MOD_HOOKS_MIGRATIONS } from './migrations.ts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -236,7 +237,7 @@ export function matchesHookPattern(
 }
 
 type RichHookPayloadValue = {
-  readonly decision?: 'allow' | 'deny' | 'ask' | undefined;
+  readonly decision?: HookAction | undefined;
   readonly allow?: boolean | undefined;
   readonly reason?: string | undefined;
   readonly updatedInput?: Record<string, unknown> | undefined;
@@ -257,14 +258,14 @@ function validateRichHookPayload(
   }
   const parsed = parsedUnknown as Record<string, unknown>;
   const dec = parsed['decision'];
-  if (dec !== undefined && dec !== 'allow' && dec !== 'deny' && dec !== 'ask') {
+  const decision = dec === 'allow' || dec === 'deny' || dec === 'ask' || dec === 'warn' ? dec : undefined;
+  if (dec !== undefined && !decision) {
     return { kind: 'malformed', reason: `${sourceLabel} returned invalid JSON decision value (fail-closed)` };
   }
   const allowRaw = parsed['allow'];
   if (allowRaw !== undefined && typeof allowRaw !== 'boolean') {
     return { kind: 'malformed', reason: `${sourceLabel} returned non-boolean JSON allow value (fail-closed)` };
   }
-  const decision = dec === 'allow' || dec === 'deny' || dec === 'ask' ? dec : undefined;
   const allow = typeof allowRaw === 'boolean' ? allowRaw : undefined;
   const reason = typeof parsed['reason'] === 'string' ? parsed['reason'] : undefined;
   const updatedInput = parsed['updatedInput'] && typeof parsed['updatedInput'] === 'object' && !Array.isArray(parsed['updatedInput'])
@@ -478,6 +479,7 @@ export class HookChainEngine {
   private readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   private readonly secretStore?: HookSecretStore | undefined;
   private readonly requireOsContainment?: (() => boolean) | undefined;
+  private readonly onWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
   private readonly memoryTraces: HookTraceRecord[] = [];
   private readonly disposeController = new AbortController();
 
@@ -488,9 +490,12 @@ export class HookChainEngine {
       readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
       readonly secretStore?: HookSecretStore | undefined;
       readonly requireOsContainment?: (() => boolean) | undefined;
+      /** Tells the user what a hook warns of in a session. */
+      readonly onWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
     },
   ) {
     this.db = db;
+    this.onWarning = options?.onWarning;
     this.isNeverRun = options?.isNeverRun;
     this.judgmentPort = options?.judgmentPort;
     this.secretStore = options?.secretStore;
@@ -821,6 +826,12 @@ export class HookChainEngine {
     const additionalContext: string[] = [];
     let updatedInput: Record<string, unknown> | undefined;
     let pendingAsk: { readonly ruleName: string; readonly reason: string } | undefined;
+    const warn = (rule: HookRule, reason: string, durationMs: number): void => {
+      const text = `${rule.name}: ${reason}`;
+      warnings.push(text);
+      this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'warn', durationMs, detail: reason });
+      if (context?.sessionId !== undefined) this.onWarning?.(context.sessionId, { id: `hook_${rule.id}`, text });
+    };
 
     for (const rule of this.listInternal()) {
       // Re-verify live rule membership across async `await` boundaries so rules removed or
@@ -981,6 +992,10 @@ export class HookChainEngine {
             const reason = rich.reason ?? rule.message;
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'ask', durationMs: dur, detail: reason });
             pendingAsk ??= { ruleName: rule.name, reason };
+            continue;
+          }
+          if (rich.decision === 'warn') {
+            warn(rule, rich.reason ?? rule.message, dur);
             continue;
           }
         }
@@ -1214,6 +1229,10 @@ export class HookChainEngine {
               pendingAsk ??= { ruleName: rule.name, reason };
               continue;
             }
+            if (data.decision === 'warn') {
+              warn(rule, data.reason ?? rule.message, dur);
+              continue;
+            }
           } else {
             await resp.body?.cancel().catch(() => {});
             if (stage.startsWith('pre-')) {
@@ -1358,10 +1377,7 @@ export class HookChainEngine {
         pendingAsk ??= { ruleName: rule.name, reason: rule.message };
         continue;
       }
-      if (rule.action === 'warn') {
-        warnings.push(`${rule.name}: ${rule.message}`);
-        this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'warn', durationMs: 0, detail: rule.message });
-      }
+      if (rule.action === 'warn') warn(rule, rule.message, 0);
     }
     if (pendingAsk) {
       return {
@@ -1392,6 +1408,7 @@ export function createHooksModule(
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
     readonly secretStore?: HookSecretStore | undefined;
     readonly requireOsContainment?: (() => boolean) | undefined;
+    readonly onWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
   },
 ): GoodVibesModule {
   let engine: HookChainEngine | undefined = engineOrDb instanceof HookChainEngine ? engineOrDb : undefined;

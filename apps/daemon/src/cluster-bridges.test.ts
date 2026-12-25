@@ -160,7 +160,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         markDelegatedChild: () => {},
         isTriggerOrigin: () => false,
         markTriggerOrigin: () => {},
-        runPreSessionHooks: async () => {},
+        runPreSessionHooks: async () => () => {},
         delegationDepth: new Map<string, number>(),
         programActivities: { showElsewhere: () => {} },
         live: {
@@ -336,7 +336,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       markDelegatedChild: (sid) => { markedChildren.push(sid); },
       isTriggerOrigin: () => false,
       markTriggerOrigin: () => {},
-      runPreSessionHooks: async () => {},
+      runPreSessionHooks: async () => () => {},
       delegationDepth: new Map<string, number>(),
       programActivities: { showElsewhere: () => {} },
       live: {
@@ -595,7 +595,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       markDelegatedChild: () => {},
       isTriggerOrigin: () => false,
       markTriggerOrigin: () => {},
-      runPreSessionHooks: async () => {},
+      runPreSessionHooks: async () => () => {},
       delegationDepth: new Map<string, number>(),
       programActivities: { showElsewhere: () => {} },
       live: {

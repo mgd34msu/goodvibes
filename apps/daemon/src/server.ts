@@ -827,7 +827,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       readonly driverId?: string | undefined;
       readonly model?: string | undefined;
       readonly source?: string | undefined;
-    }): Promise<void> => {
+    }): Promise<(sessionId: string) => void> => {
+      let warnings: readonly string[] = [];
       const effectiveCwd = input.cwd ?? sink.listProjects().find((pr) => pr.id === input.projectId)?.path;
       const target = input.driverId ?? input.source ?? 'session';
       if (live.hooksEngine) {
@@ -849,6 +850,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             `Session creation denied by hook${preSessionRes.deniedBy ? ` "${preSessionRes.deniedBy}"` : ''}: ${preSessionRes.reason ?? 'blocked by pre-session hook'}`,
           );
         }
+        ({ warnings } = preSessionRes);
       }
       const pluginPreSession = await pluginHost.runHooks('pre-session', {
         target,
@@ -864,6 +866,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           `Session creation denied by plugin hook: ${pluginPreSession.reason ?? 'blocked by pre-session hook'}`,
         );
       }
+      return (sessionId) => {
+        for (const [i, text] of warnings.entries()) engine.addRuleNote(sessionId, { id: `pre-session_${i}`, text });
+      };
     };
 
     const runPreTurnHooksForSteer = async (input: {

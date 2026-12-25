@@ -561,7 +561,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
       let createdChildId: string | undefined;
       try {
-        await runPreSessionHooks({
+        const tellWarnings = await runPreSessionHooks({
           projectId,
           title: req.title,
           cwd: effectiveWorktreePath ?? project.path,
@@ -579,6 +579,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           ...(effectiveBranchName ? { branchName: effectiveBranchName } : {}),
         });
         createdChildId = child.id;
+        tellWarnings(child.id);
         req.onSessionCreated?.(child.id);
         if (req.parentSessionId) {
           exposure.inherit(req.parentSessionId, child.id);
@@ -2801,15 +2802,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const fullPrompt = priorSummary ? `Previous step outputs:\n${priorSummary}\n\nTask (${step.name}):\n${step.prompt}` : step.prompt;
     const earlier = context?.continueIn ? sink.getSession(context.continueIn) : undefined;
     const interrupted = earlier && earlier.status !== 'closed' ? earlier : undefined;
-    if (!interrupted) {
-      await runPreSessionHooks({
-        projectId: project.id,
-        title: `Workflow: ${step.name}`,
-        cwd: project.path,
-        source: 'workflow',
-      });
-    }
+    const tellWarnings = interrupted ? undefined : await runPreSessionHooks({
+      projectId: project.id,
+      title: `Workflow: ${step.name}`,
+      cwd: project.path,
+      source: 'workflow',
+    });
     const sess = interrupted ?? engine.createSession({ projectId: project.id, title: `Workflow: ${step.name}` });
+    tellWarnings?.(sess.id);
     context?.onSession?.(sess.id);
     stepCallStorage.getStore()?.onSession?.(sess.id);
     // Prevent workflow-generated turns from re-triggering `mod-triggers` in a loop
@@ -2948,13 +2948,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const rawArgs = step.toolInput ?? {};
     const repaired = await tools.prepareArguments(tool.name, rawArgs, { judgmentPort: live.currentJudgmentPort });
     const parsed = tool.inputSchema.parse(repaired.args);
-    await runPreSessionHooks({
+    const tellWarnings = await runPreSessionHooks({
       projectId: project.id,
       title: `Workflow tool: ${step.name}`,
       cwd: project.path,
       source: 'workflow-tool',
     });
     const sess = engine.createSession({ projectId: project.id, title: `Workflow tool: ${step.name}` });
+    tellWarnings(sess.id);
     context.onSession?.(sess.id);
     stepCallStorage.getStore()?.onSession?.(sess.id);
     markTriggerOrigin(sess.id);

@@ -34,6 +34,7 @@ import {
 import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type {
   ActiveDriverSessionEntry,
+  DaemonContext,
   DaemonLiveServices,
   NarrowSessionCeilingOverrides,
 } from './daemon-context.ts';
@@ -125,14 +126,7 @@ export function createDaemonChannelBridge(deps: {
     hint?: { readonly cwd?: string | undefined; readonly sessionId?: string | undefined },
   ) => ProjectRecord;
   readonly resolveSessionCwd: (sessionId: string) => string | undefined;
-  readonly runPreSessionHooks: (input: {
-    readonly projectId: string;
-    readonly title: string;
-    readonly cwd?: string | undefined;
-    readonly driverId?: string | undefined;
-    readonly model?: string | undefined;
-    readonly source?: string | undefined;
-  }) => Promise<void>;
+  readonly runPreSessionHooks: DaemonContext['runPreSessionHooks'];
   readonly markTriggerOrigin: (sessionId: string, parentSessionId?: string) => void;
   readonly isTriggerOrigin: (sessionId: string) => boolean;
   readonly releaseDelegatedChild: (sessionId: string) => void;
@@ -418,7 +412,7 @@ export function createDaemonChannelBridge(deps: {
         }
         let createdSessionId: string | undefined;
         try {
-          await runPreSessionHooks({
+          const tellWarnings = await runPreSessionHooks({
             projectId: project.id,
             title: `CI failure: ${target.owner}/${target.repo}@${target.ref}`,
             cwd: project.path,
@@ -430,6 +424,7 @@ export function createDaemonChannelBridge(deps: {
           }
           const s = engine.createSession({ projectId: project.id, title: `CI failure: ${target.owner}/${target.repo}@${target.ref}` });
           createdSessionId = s.id;
+          tellWarnings(s.id);
           markTriggerOrigin(s.id);
           const bound = capturedCiWatch.completeContinuation(contRes.continuation.id, 'running', s.id);
           if (!bound) {
@@ -552,8 +547,9 @@ export function createDaemonChannelBridge(deps: {
       }
       if (project) {
         const channelTitle = `Channel: ${safeSender.slice(0, 32)}`;
+        let tellWarnings: Awaited<ReturnType<typeof runPreSessionHooks>>;
         try {
-          await runPreSessionHooks({
+          tellWarnings = await runPreSessionHooks({
             projectId: project.id,
             title: channelTitle,
             cwd: project.path,
@@ -564,6 +560,7 @@ export function createDaemonChannelBridge(deps: {
         }
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
         const created = engine.createSession({ projectId: project.id, title: channelTitle });
+        tellWarnings(created.id);
         sink.db.query(
           'INSERT OR IGNORE INTO channel_session_bindings (channel_id, session_id, created_at, sender_key) VALUES (?, ?, ?, ?)',
         ).run(msg.channelId, created.id, Date.now(), safeSender);
@@ -664,8 +661,9 @@ export function createDaemonChannelBridge(deps: {
           if (outcome.rule.grantId) continue; // Already executed via pinned action grant
           const project = projectOfRule(outcome.rule) ?? eventProject;
           if (!project) continue;
+          let tellWarnings: Awaited<ReturnType<typeof runPreSessionHooks>>;
           try {
-            await runPreSessionHooks({
+            tellWarnings = await runPreSessionHooks({
               projectId: project.id,
               title: `Trigger: ${outcome.rule.name}`,
               cwd: project.path,
@@ -688,6 +686,7 @@ export function createDaemonChannelBridge(deps: {
             try { engine.deleteSession(sess.id); } catch { /* ignore */ }
             continue;
           }
+          tellWarnings(sess.id);
           markTriggerOrigin(sess.id);
           try {
             engine.sendMessage(sess.id, outcome.rule.actionPrompt, { explicitOwnerTurn: false });
@@ -729,6 +728,7 @@ export function createDaemonChannelBridge(deps: {
     if (!isSurfaceLeader('schedules') && await runScheduleOnLeader(sched, project, runCtx)) return;
     if (live.daemonStopped || sink.isClosed() || runCtx?.signal.aborted || daemonShutdownAbort.signal.aborted) return;
     const hookAbortSentinel = Symbol('schedule-hook-abort');
+    let tellWarnings: Awaited<ReturnType<typeof runPreSessionHooks>>;
     try {
       const hookPromise = runPreSessionHooks({
         projectId: project.id,
@@ -740,7 +740,7 @@ export function createDaemonChannelBridge(deps: {
       void hookPromise.catch(() => {});
       let onHookAbort: (() => void) | undefined;
       try {
-        await Promise.race([
+        tellWarnings = await Promise.race([
           hookPromise,
           new Promise<never>((_resolve, reject) => {
             onHookAbort = (): void => {
@@ -774,6 +774,7 @@ export function createDaemonChannelBridge(deps: {
     }
     if (live.daemonStopped || sink.isClosed() || runCtx?.signal.aborted || daemonShutdownAbort.signal.aborted) return;
     const session = engine.createSession({ projectId: project.id, title: `Schedule: ${sched.name}` });
+    tellWarnings(session.id);
     markTriggerOrigin(session.id);
     const schedReason = `Schedule: ${sched.name}`;
     const releaseSchedulePowerLock = (): void => {
@@ -926,8 +927,9 @@ export function createDaemonChannelBridge(deps: {
           const safeChangePath = screenedPath.text
             .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f]+/g, ' ')
             .trim();
+          let tellWarnings: Awaited<ReturnType<typeof runPreSessionHooks>>;
           try {
-            await runPreSessionHooks({
+            tellWarnings = await runPreSessionHooks({
               projectId: project.id,
               title: `Watcher: ${outcome.rule.name}`,
               cwd: project.path,
@@ -950,6 +952,7 @@ export function createDaemonChannelBridge(deps: {
             try { engine.deleteSession(s.id); } catch { /* ignore */ }
             continue;
           }
+          tellWarnings(s.id);
           markTriggerOrigin(s.id);
           exposure.record(s.id, 'watcher', ch.watcherId);
           policy.taintLedger.recordRead(s.id, 'watcher', ch.watcherId, safeChangePath);
@@ -971,8 +974,9 @@ export function createDaemonChannelBridge(deps: {
     } catch {
       return;
     }
+    let tellWarnings: Awaited<ReturnType<typeof runPreSessionHooks>>;
     try {
-      await runPreSessionHooks({
+      tellWarnings = await runPreSessionHooks({
         projectId: project.id,
         title: `Trigger: ${outcome.rule.name}`,
         cwd: project.path,
@@ -994,6 +998,7 @@ export function createDaemonChannelBridge(deps: {
     }
     registerTransferredTriggerSlot(sess.id, dispatchCtx.releaseSlot);
     markTriggerOrigin(sess.id);
+    tellWarnings(sess.id);
     try {
       engine.sendMessage(sess.id, outcome.rule.actionPrompt, { explicitOwnerTurn: false });
     } catch {
@@ -1009,7 +1014,7 @@ export function createDaemonChannelBridge(deps: {
     const safeConvId =
       (req.conversationId ?? '').slice(0, 256).replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 64) || 'assist';
     const haTitle = `Home Assistant: ${safeConvId}`;
-    await runPreSessionHooks({
+    const tellWarnings = await runPreSessionHooks({
       projectId: project.id,
       title: haTitle,
       cwd: project.path,
@@ -1020,6 +1025,7 @@ export function createDaemonChannelBridge(deps: {
     }
     // What arrives from Home Assistant is the user, so it runs like a message typed here.
     const sess = engine.createSession({ projectId: project.id, title: haTitle });
+    tellWarnings(sess.id);
     return new Promise<string>((resolveReply, rejectReply) => {
       let settled = false;
       const cleanup = (): void => {

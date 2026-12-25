@@ -45,7 +45,7 @@ import type {
   WorkflowStepRunner,
   WorkflowToolRunner,
 } from '@goodvibes/mod-workflows';
-import { classifyCredentialScope, type ExposureTracker, type UntrustedContentLedger } from '@goodvibes/policy';
+import { classifyCredentialScope, type ExposureTracker, type RuleWarning, type UntrustedContentLedger } from '@goodvibes/policy';
 import { CardMaterialRedactor, redactKnownValues } from '@goodvibes/redaction';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
@@ -531,6 +531,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly autoResumeInterruptedWorkflows?: boolean | undefined;
   readonly whenToolsReady?: ((toolNames: readonly string[]) => Promise<void>) | undefined;
   readonly onHooksReady?: ((engine: HookChainEngine | null) => void) | undefined;
+  readonly onHookWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
   readonly onMemoryReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
   readonly onKnowledgeReady?: ((store: KnowledgeGraphStore | null) => void) | undefined;
   readonly getEmbeddingProvider?: (() => EmbeddingProvider) | undefined;
@@ -1155,6 +1156,7 @@ export function createDefaultOptInCatalog(deps: {
           judgmentPort: deps.judgmentPort,
           secretStore: resolvedSecretPort,
           requireOsContainment: deps.requireOsContainment,
+          onWarning: deps.onHookWarning,
         },
       ));
     }),

@@ -1753,10 +1753,7 @@ export class SessionEngine {
       });
     }
     if (decision.action === 'deny') return { allowed: false, scope: 'once', reason: decision.reason, ...hookExtras };
-    // Once for a turn, however many calls a rule is about.
-    for (const { id, text } of [...hookWarnings, ...(decision.warnings ?? [])]) {
-      this.addNote({ sessionId: this.userSessionOf(input.sessionId), id: ruleNoteId(input.turnId, id), text, tone: 'plain' });
-    }
+    for (const warning of [...hookWarnings, ...(decision.warnings ?? [])]) this.addRuleNote(input.sessionId, warning, input.turnId);
     const meta = this.activeToolMeta.get(metaKey);
     if (decision.deletes && meta) {
       this.activeToolMeta.set(metaKey, { ...meta, deletes: decision.deletes });
@@ -2204,6 +2201,11 @@ export class SessionEngine {
       tone: note.tone,
       text: left > 0 ? `${text.slice(0, MAX_SESSION_NOTE_CHARS)}\n… ${left.toLocaleString('en-US')} characters not kept …` : text,
     });
+  }
+
+  /** Tell the user what a rule or a hook has to say in a session: once for a turn, however many calls it is about. */
+  addRuleNote(sessionId: string, { id, text }: RuleWarning, turnId = this.sink.getSession(sessionId)?.activeTurnId ?? randomUUID()): void {
+    this.addNote({ sessionId: this.userSessionOf(sessionId), id: ruleNoteId(turnId, id), text, tone: 'plain' });
   }
 
   recordCheckpoint(checkpoint: CheckpointRecord): void {

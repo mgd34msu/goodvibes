@@ -220,12 +220,13 @@ export class JobsHere {
     const title = textOf(params['title']) ?? `Cluster job ${frame.jobId}`;
     const isSchedule = params['origin'] === 'schedule';
     let project: { readonly id: string; readonly path: string };
+    let tellWarnings: ((sessionId: string) => void) | undefined;
     if (isSchedule) {
       // The other machine has asked for the project before, so it is this one or none.
       const asked = daemon.sink.listProjects().find((p) => p.id === textOf(params['projectId']));
       if (!asked) throw new Error('The project of the schedule is not there any more.');
       project = asked;
-      await daemon.runPreSessionHooks({ projectId: asked.id, title, cwd: asked.path, source: 'schedule' });
+      tellWarnings = await daemon.runPreSessionHooks({ projectId: asked.id, title, cwd: asked.path, source: 'schedule' });
       if (job.isOver || this.isClosing()) return;
       if (job.isStopped) {
         this.finish(job, false, undefined, 'Stopped');
@@ -240,6 +241,7 @@ export class JobsHere {
       driverId,
       ...(model ? { model } : {}),
     });
+    tellWarnings?.(session.id);
     if (isSchedule) daemon.markTriggerOrigin(session.id);
     job.agentSessionId = session.id;
     this.follow(job, session.id);

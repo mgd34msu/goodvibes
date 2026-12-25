@@ -19,7 +19,8 @@ import { useActiveClientStore } from '../lib/client-store.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-parsers.ts';
 import type { OwnTurnPlace } from '../lib/own-turns.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';
-import { MarkdownMessage, isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
+import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
+import { MarkdownMessage } from './MarkdownMessage.tsx';
 import {
   MemoryProvenanceChip,
   type TurnInjectionProvenanceRecord,
@@ -350,15 +351,8 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
               const mime = typeof att.mimeType === 'string' ? att.mimeType.trim() : '';
               const name = typeof att.name === 'string' && att.name.trim() ? att.name : 'attachment';
               const key = typeof att.id === 'string' && att.id ? att.id : `att_${attIdx}`;
-              if (isSafeAttachmentImageMime(mime) && typeof att.dataBase64 === 'string' && att.dataBase64) {
-                return (
-                  <img
-                    key={key}
-                    src={`data:${mime};base64,${att.dataBase64}`}
-                    alt={name}
-                    style={{ maxHeight: 140, borderRadius: 8, border: '1px solid var(--line)' }}
-                  />
-                );
+              if (attachedPictureType(att)) {
+                return <AttachedPicture key={key} client={client} sessionId={m.sessionId} messageId={m.id} attachment={att} maxHeight={140} />;
               }
               const docKind = detectDocumentKind(mime, name);
               if (docKind && typeof att.dataBase64 === 'string' && att.dataBase64) {

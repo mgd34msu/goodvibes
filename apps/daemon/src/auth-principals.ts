@@ -621,6 +621,7 @@ function findForeignSessionIdInParams(
 
 const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
   'session.agentRuns',
+  'session.attachedPicture',
   'session.note',
   'session.signal',
   'session.tree',

@@ -2,7 +2,9 @@
 import avifWasm from '@jsquash/avif/codec/dec/avif_dec.wasm' with { type: 'file' };
 import heifWasm from 'libheif-js/libheif-wasm/libheif.wasm' with { type: 'file' };
 import type { IFD } from 'utif2';
+import { avifOrientation } from './avif-orientation.ts';
 import type { Picture } from './pictures.ts';
+import { turned } from './turned-pictures.ts';
 import { bmpPixels, iconPicture, type Pixels } from './windows-pictures.ts';
 
 const JPEG_QUALITY = 90;
@@ -74,29 +76,12 @@ function isSeeThrough(rgba: Uint8Array): boolean {
   return false;
 }
 
-function upright(image: Bun.Image, orientation: number): Bun.Image {
-  switch (orientation) {
-    case 2: return image.flop();
-    case 3: return image.rotate(180);
-    case 4: return image.flip();
-    case 6: return image.rotate(90);
-    case 8: return image.rotate(270);
-    default: return image;
-  }
-}
-
-/**
- * A photo becomes a JPEG, everything else and what one can see through a PNG.
- * @param orientation how it is to be turned to stand upright, as TIFF counts it; 1 is not at all
- */
+/** A photo becomes a JPEG, everything else and what one can see through a PNG. */
 async function pictureOf(pixels: Pixels, isPhoto: boolean, orientation = 1): Promise<Picture> {
-  let image = new Bun.Image(plainPng(pixels));
-  // These two are mirrored as well, and `Bun.Image` turns before it mirrors.
-  if (orientation === 5 || orientation === 7) image = new Bun.Image(await image.flop().png({ compressionLevel: 1 }).bytes());
-  const turned = upright(image, orientation === 5 ? 8 : orientation === 7 ? 6 : orientation);
+  const image = await turned(new Bun.Image(plainPng(pixels)), orientation);
   return isPhoto && !isSeeThrough(pixels.rgba)
-    ? { mimeType: 'image/jpeg', bytes: await turned.jpeg({ quality: JPEG_QUALITY }).bytes() }
-    : { mimeType: 'image/png', bytes: await turned.png().bytes() };
+    ? { mimeType: 'image/jpeg', bytes: await image.jpeg({ quality: JPEG_QUALITY }).bytes() }
+    : { mimeType: 'image/png', bytes: await image.png().bytes() };
 }
 
 async function heic(bytes: Uint8Array): Promise<Picture[]> {
@@ -124,7 +109,7 @@ async function avif(bytes: Uint8Array): Promise<Picture[]> {
   if (!image) throw new UnreadablePicture('It is damaged.');
   const { width, height, data } = image;
   checkSize(width, height);
-  return [await pictureOf({ width, height, rgba: new Uint8Array(data.buffer, data.byteOffset, data.byteLength) }, true)];
+  return [await pictureOf({ width, height, rgba: new Uint8Array(data.buffer, data.byteOffset, data.byteLength) }, true, avifOrientation(bytes))];
 }
 
 const JPEG_IN_TIFF = 7;

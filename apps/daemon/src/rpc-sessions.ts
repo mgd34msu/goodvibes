@@ -91,7 +91,7 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { withAttachedFiles } from './attachment-files.ts';
+import { pictureToShow, withAttachedFiles } from './attachment-files.ts';
 import { changeLevelOf } from './chat-level.ts';
 import { packTranscript, storeRestored, storeSummary, undoSummary } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
@@ -930,6 +930,25 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         requestPrincipalStorage.getStore(),
         buildExportRedactionContext(),
       );
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.attachedPicture',
+    riskClass: 'read',
+    description: 'Fetch one page of a picture attached to a message as PNG or JPEG, for clients that cannot show its kind',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      messageId: z.string().min(1),
+      attachmentId: z.string().min(1),
+      page: z.number().int().positive().optional(),
+    }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      const message = sink.getMessage(p.messageId);
+      const file = message?.sessionId === p.sessionId ? message.attachments?.find(({ id }) => id === p.attachmentId) : undefined;
+      if (!file?.dataBase64) throw new Error('This file is no longer attached to the message.');
+      return pictureToShow(dataDir, p.sessionId, file, p.page ?? 1);
     },
   });
 

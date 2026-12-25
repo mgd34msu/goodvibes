@@ -19,6 +19,10 @@
       "types": "./src/pictures.ts",
       "default": "./src/pictures.ts"
     },
+    "./picture-types": {
+      "types": "./src/picture-types.ts",
+      "default": "./src/picture-types.ts"
+    },
     "./picture-files": {
       "types": "./src/picture-files.ts",
       "default": "./src/picture-files.ts"

@@ -1,5 +1,9 @@
-/** Tells the kind of a picture, and makes a PNG or JPEG of one that is not taken as it is. */
+/** Makes a PNG or JPEG of a picture that is not taken as it is, or that lies on its side. */
 import { inMediaWorker } from './media-worker.ts';
+import { doesWebpMove, isPhoto, orientationOf, pictureTypeOf } from './picture-types.ts';
+import { turned } from './turned-pictures.ts';
+
+export { COMMON_PICTURES, mediaTypeOf, orientationOf, pictureTypeOf } from './picture-types.ts';
 
 export interface Picture {
   readonly mimeType: string;
@@ -16,48 +20,6 @@ export interface PictureLimits {
   readonly isDrawnAnew?: boolean | undefined;
 }
 
-const latin1 = (bytes: Uint8Array, start: number, end: number): string =>
-  Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('latin1', start, end);
-
-/** What a file in the format of MP4 says it is, for the kinds that hold pictures. */
-function isoType(bytes: Buffer): string | undefined {
-  if (bytes.toString('latin1', 4, 8) !== 'ftyp') return undefined;
-  const brands = bytes.toString('latin1', 8, Math.min(bytes.length, bytes.readUInt32BE(0), 128)).match(/.{4}/gs) ?? [];
-  if (brands.some((brand) => brand === 'avif' || brand === 'avis')) return 'image/avif';
-  return brands.some((brand) => /^(?:hei[cxms]|hev[cx]|mif1|msf1)$/.test(brand)) ? 'image/heic' : undefined;
-}
-
-/** The kind of picture the first bytes of a file say it is; `undefined` for anything else. */
-export function pictureTypeOf(file: Uint8Array): string | undefined {
-  const bytes = Buffer.from(file.buffer, file.byteOffset, Math.min(file.byteLength, 128));
-  if (bytes.length < 16) return undefined;
-  const start = bytes.toString('latin1', 0, 12);
-  if (start.startsWith('\x89PNG\r\n\x1a\n')) return 'image/png';
-  if (start.startsWith('\xff\xd8\xff')) return 'image/jpeg';
-  if (start.startsWith('GIF87a') || start.startsWith('GIF89a')) return 'image/gif';
-  if (start.startsWith('RIFF') && start.endsWith('WEBP')) return 'image/webp';
-  if (start.startsWith('II*\0') || start.startsWith('MM\0*')) return 'image/tiff';
-  // A text can begin with these letters; the size of the head after them cannot be one.
-  if (start.startsWith('BM') && bytes.length >= 18 && [12, 40, 52, 56, 64, 108, 124].includes(bytes.readUInt32LE(14))) return 'image/bmp';
-  if (start.startsWith('\0\0\x01\0') && bytes.readUInt16LE(4) > 0 && bytes[9] === 0) return 'image/x-icon';
-  return isoType(bytes);
-}
-
-/** The kinds of picture nearly every model reads, and the programs that hand them on. */
-export const COMMON_PICTURES: ReadonlySet<string> = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
-
-/** The same for PDFs too: what a model is to look at. */
-export function mediaTypeOf(file: Uint8Array): string | undefined {
-  return latin1(file, 0, 5) === '%PDF-' ? 'application/pdf' : pictureTypeOf(file);
-}
-
-/** Whether a picture was made with losses and has nothing to see through. */
-function isPhoto(type: string, bytes: Uint8Array): boolean {
-  return type === 'image/jpeg' || (type === 'image/webp' && latin1(bytes, 12, 16) === 'VP8 ');
-}
-
-const doesMove = (webp: Uint8Array): boolean => latin1(webp, 12, 16) === 'VP8X' && ((webp[20] ?? 0) & 2) !== 0;
-
 /** Whether the head of a PNG lets one see through some of it. */
 function isSeeThrough({ mimeType, bytes }: Picture): boolean {
   const file = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -70,22 +32,27 @@ const jpeg = async (image: Bun.Image): Promise<Picture> => ({ mimeType: 'image/j
 
 async function converted(type: string | undefined, bytes: Uint8Array, signal?: AbortSignal): Promise<readonly Picture[]> {
   if (type === 'image/webp' || type === 'image/gif' || type === 'image/bmp') {
-    const picture = await (isPhoto(type, bytes) ? jpeg : png)(new Bun.Image(bytes)).catch(() => undefined);
+    const picture = await turned(new Bun.Image(bytes), orientationOf(type, bytes)).then(isPhoto(type, bytes) ? jpeg : png).catch(() => undefined);
     if (picture) return [picture];
   }
   return inMediaWorker('pictures', { mimeType: type ?? '', bytes }, signal);
 }
 
-/** The picture as large as the limits let it be. */
+/** The picture upright, and as large as the limits let it be. */
 async function within(picture: Picture, limits: PictureLimits): Promise<Picture> {
-  const { maxSide = Infinity, maxBytes = Infinity, isDrawnAnew = false } = limits;
+  const { maxSide = Infinity, maxBytes = Infinity } = limits;
+  const orientation = orientationOf(picture.mimeType, picture.bytes);
+  const isDrawnAnew = limits.isDrawnAnew || orientation !== 1;
   if (!isDrawnAnew && maxSide === Infinity && picture.bytes.length <= maxBytes) return picture;
   const { width, height } = await new Bun.Image(picture.bytes).metadata();
   const longest = Math.max(width, height);
   let side = Math.min(longest, maxSide);
   if (!isDrawnAnew && side === longest && picture.bytes.length <= maxBytes) return picture;
-  const drawnAs = (draw: typeof png): Promise<Picture> =>
-    draw(new Bun.Image(picture.bytes).resize(side, side, { fit: 'inside', withoutEnlargement: true }));
+  const drawnAs = async (draw: typeof png): Promise<Picture> => {
+    // A JPEG is turned when it is read.
+    const image = await turned(new Bun.Image(picture.bytes), picture.mimeType === 'image/jpeg' ? 1 : orientation);
+    return draw(image.resize(side, side, { fit: 'inside', withoutEnlargement: true }));
+  };
   const draw = isPhoto(picture.mimeType, picture.bytes) || (picture.bytes.length > maxBytes && !isSeeThrough(picture)) ? jpeg : png;
   let smaller = await drawnAs(draw);
   while (smaller.bytes.length > maxBytes && side > 64) {
@@ -116,7 +83,7 @@ export async function picturesWithin(bytes: Uint8Array, limits: PictureLimits, s
   const alsoTakes = limits.isDrawnAnew ? [] : limits.alsoTakes ?? [];
   const isTaken = type === 'image/png' || type === 'image/jpeg'
     || (type === 'image/gif' && alsoTakes.includes(type))
-    || (type === 'image/webp' && alsoTakes.includes(type) && (!doesMove(bytes) || alsoTakes.includes('image/gif')));
+    || (type === 'image/webp' && alsoTakes.includes(type) && (!doesWebpMove(bytes) || alsoTakes.includes('image/gif')));
   const pictures = isTaken ? [{ mimeType: type, bytes }] : await converted(type, bytes, signal);
   return Promise.all(pictures.map((picture) => within(picture, limits).catch(() => {
     if (limits.isDrawnAnew) throw new Error('It is damaged.');

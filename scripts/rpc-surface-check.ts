@@ -597,6 +597,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'secretPrompt.cancel': 'ui',
   'secretPrompt.submit': 'ui',
   'session.agentRuns': 'ui',
+  'session.attachedPicture': 'ui',
   'session.branch.summarize': 'ui',
   'session.branch.switch': 'ui',
   'session.commands': 'ui',

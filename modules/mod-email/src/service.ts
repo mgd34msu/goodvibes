@@ -1617,7 +1617,7 @@ export class EmailService {
           fromAddr: from || 'unknown@gmail.com',
           toAddr: to || (folder === 'sent' || folder === 'drafts' ? '' : 'me@gmail.com'),
           replyTo: replyAddresses(mail.header('reply-to'), from),
-          subject: mail.header('subject') ?? '(no subject)',
+          subject: mail.header('subject') || '(no subject)',
           body: mail.text,
           ...(mail.receivedAt !== undefined ? { receivedAt: mail.receivedAt } : {}),
           folder,

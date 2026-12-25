@@ -291,6 +291,7 @@
         "@goodvibes/policy": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
+        "entities": "^9.0.0",
         "zod": "^3.24.2",
       },
     },

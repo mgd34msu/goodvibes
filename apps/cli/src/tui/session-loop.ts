@@ -62,6 +62,7 @@ import { openExternalEditor, type ComposerDraft } from './composer.ts';
 import { buildTuiShortcutsHelpLines } from './compositor.ts';
 import { loadConversationTotal } from './conversation-total.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
+import { showVersions, versionEntries } from './goodvibes-update.ts';
 import { openImportScreen } from './import-screen.ts';
 import {
   loadResourceInspector,
@@ -1424,8 +1425,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           kind: 'action',
           value: 'Launch Setup',
         },
+        ...versionEntries(),
       ];
-      tui.activeWorkspaceModal = {
+      const settings: Extract<ActiveWorkspaceModal, { kind: 'settings' }> = {
         kind: 'settings',
         sessionId: openSessionId,
         entries,
@@ -1439,6 +1441,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         modulesEnabled: enabledModCount,
         modulesTotal: optInMods.length,
       };
+      tui.activeWorkspaceModal = settings;
+      showVersions(tui, { renderNow }, settings);
       syncSpinner();
       renderNow();
       return;

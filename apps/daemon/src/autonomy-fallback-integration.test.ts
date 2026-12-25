@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -74,6 +74,7 @@ describe('& + model-free autonomy fallback', () => {
     const dataDir = join(dir, 'data');
     const binPath = join(dir, 'goodvibes-daemon');
     writeFileSync(binPath, 'v1-binary');
+    let isFeedDown = false;
     const daemon = await startDaemon({
       host: '127.0.0.1',
       port: 0,
@@ -85,6 +86,9 @@ describe('& + model-free autonomy fallback', () => {
         releasesLatestUrl: 'https://93.184.216.34/releases/latest',
         firstCheckDelayMs: 600_000,
         checkIntervalMs: 600_000,
+        fetchImpl: async () => (isFeedDown
+          ? new Response('down', { status: 503 })
+          : Response.json({ version: '99.0.0', assetUrl: 'https://93.184.216.34/goodvibes', sha256: 'a'.repeat(64) })),
       },
     });
     try {
@@ -99,9 +103,14 @@ describe('& + model-free autonomy fallback', () => {
       const afterNull = await callRpc<{ enabled: boolean }>(daemon.url, daemon.token, 'daemon.update.status', {});
       expect(afterNull.ok).toBe(true);
       expect(afterNull.result?.enabled).toBe(false);
-      const checkDisabled = await callRpc<{ status: string }>(daemon.url, daemon.token, 'daemon.update.check', {});
-      expect(checkDisabled.ok).toBe(true);
-      expect(checkDisabled.result?.status).toBe('disabled');
+      // The user can still look for a new version. That installs nothing, and says why when it fails.
+      const looked = await callRpc<{ newest?: string; isNewer: boolean }>(daemon.url, daemon.token, 'daemon.update.check', {});
+      expect(looked.result).toMatchObject({ newest: '99.0.0', isNewer: true });
+      expect(readFileSync(binPath, 'utf8')).toBe('v1-binary');
+      isFeedDown = true;
+      const lookFailed = await callRpc(daemon.url, daemon.token, 'daemon.update.check', {});
+      expect(lookFailed.ok).toBe(false);
+      expect(JSON.stringify(lookFailed)).toContain('HTTP 503');
 
       // Explicitly clearing update.releasesUrl to "" MUST also keep it disabled
       const clearEmpty = await callRpc(daemon.url, daemon.token, 'settings.set', { key: 'update.releasesUrl', value: '' });

@@ -70,6 +70,7 @@ import type {
 import type { DaemonAuthManager, WorkspaceContainmentTools } from './auth-principals.ts';
 import type { DaemonAutoUpdater, DaemonAutoUpdaterOptions } from './auto-updater.ts';
 import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
+import type { CheckoutPlace } from './checkout-update.ts';
 import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
@@ -90,6 +91,7 @@ import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
+import type { Updates } from './updates.ts';
 import type { DaemonUsageHistory } from './usage-history.ts';
 
 export interface OptInModuleEntry {
@@ -111,6 +113,10 @@ export interface DaemonOptions {
   readonly rollbackTargets?: readonly RollbackTargetFile[] | undefined;
   /** Optional auto-updater configuration overrides. */
   readonly autoUpdate?: Partial<DaemonAutoUpdaterOptions> | undefined;
+  /** The Git checkout an update asked for by the user may change. Only the programs themselves name it. */
+  readonly checkout?: CheckoutPlace | undefined;
+  /** Comes up on the user's data without doing any work, to see whether this version starts. */
+  readonly checkStartOnly?: boolean | undefined;
   readonly customDrivers?: readonly AgentDriver[] | undefined;
   readonly optInCatalog?: readonly OptInModuleEntry[] | undefined;
   /** Optional browser cookie session TTL override in ms (defaults to 12 hours). */
@@ -456,6 +462,7 @@ export interface DaemonContext {
   readonly exposure: ExposureTracker;
   readonly bootRollback: BootRollbackCoordinator;
   readonly autoUpdater: DaemonAutoUpdater;
+  readonly updates: Updates;
 
   // Live mutable service handles & runtime collections
   readonly live: DaemonLiveServices;

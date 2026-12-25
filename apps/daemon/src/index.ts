@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { cleanLogOutput } from '@goodvibes/redaction';
 import { BootRollbackTriggeredError } from './boot-rollback.ts';
+import { CHECK_START_ENV, type CheckoutPlace } from './checkout-update.ts';
 import { startDaemon, type RunningDaemon } from './server.ts';
 
 export interface ResolveDaemonWebDistDirOptions {
@@ -74,6 +75,27 @@ export function resolveDaemonRelaunchArgs(argv: readonly string[] = process.argv
   return argv.slice(1).filter((arg) => !arg.startsWith('/$bunfs/') && !arg.startsWith('B:/~BUN/'));
 }
 
+/** Whether this process runs from source files, and not as a program of a release. */
+function runsFromSource(): boolean {
+  return !import.meta.dir.startsWith('/$bunfs/') && !import.meta.dir.startsWith('B:/~BUN/');
+}
+
+/** The arguments that start this process again. Bun's own come first: without them it would read `.env` files. */
+function ownArgs(): string[] {
+  return [...(runsFromSource() ? process.execArgv : []), ...resolveDaemonRelaunchArgs()];
+}
+
+/** The Git checkout this service runs from. Tests run from one too, and may not have it updated. */
+export function ownCheckout(): CheckoutPlace | undefined {
+  if (!runsFromSource() || process.env['GOODVIBES_TEST_ISOLATED'] === '1') return undefined;
+  return { root: resolve(import.meta.dir, '..', '..', '..'), startCommand: [process.execPath, ...ownArgs()] };
+}
+
+/** This start only shows whether the service comes up. */
+export function isStartCheck(): boolean {
+  return process.env[CHECK_START_ENV] === '1';
+}
+
 export interface RelaunchDaemonDetachedOptions {
   readonly executable?: string | undefined;
   readonly args?: readonly string[] | undefined;
@@ -94,7 +116,7 @@ export interface RelaunchDaemonDetachedResult {
  */
 export function relaunchDaemonDetached(opts?: RelaunchDaemonDetachedOptions): RelaunchDaemonDetachedResult {
   const executable = opts?.executable ?? process.execPath;
-  const args = opts?.args !== undefined ? [...opts.args] : resolveDaemonRelaunchArgs(process.argv);
+  const args = opts?.args !== undefined ? [...opts.args] : ownArgs();
   const envSource = opts?.env ?? process.env;
   const spawnFn = opts?.spawnImpl ?? spawnChildProcess;
   if (!executable || !executable.trim()) {
@@ -183,6 +205,8 @@ async function runDaemonCli(): Promise<void> {
     daemon = await startDaemon({
       host,
       port,
+      checkStartOnly: isStartCheck(),
+      checkout: ownCheckout(),
       ...(webDistDir ? { webDistDir } : {}),
       autoUpdate: {
         requestRestart: async () => {
@@ -222,6 +246,10 @@ async function runDaemonCli(): Promise<void> {
       process.exit(75);
     }
     throw err;
+  }
+  if (isStartCheck()) {
+    await daemon.stop();
+    process.exit(0);
   }
 
   for (const line of formatDaemonStartupLines({ url: daemon.url, wsUrl: daemon.wsUrl, webDistDir })) {

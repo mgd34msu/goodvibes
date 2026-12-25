@@ -198,6 +198,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     exposure,
     bootRollback,
     autoUpdater,
+    updates,
     live,
     auth,
     containment,
@@ -1678,20 +1679,32 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'daemon.update.status',
     riskClass: 'read',
-    description: 'Return auto-updater state, rejected version, and update/rollback receipts',
+    description: 'Return the installed and the newest known version, how an update goes on, auto-updater state, rejected version, and update/rollback receipts',
     inputSchema: z.object({}).optional(),
     handler: async () => ({
       ...autoUpdater.getStatus(),
       receipts: bootRollback.getReceipts(),
+      ...await updates.overview(),
     }),
   });
 
   ctx.registerRpc({
     method: 'daemon.update.check',
     riskClass: 'admin',
-    description: 'Trigger an immediate daemon update check against the configured release feed',
+    description: 'Look for the newest version of GoodVibes: the newest release, or the newest commit of the Git checkout it runs from. Installs nothing',
+    inputSchema: z.object({
+      /** Ask now, also when the answer of the last hour is there. */
+      fresh: z.boolean().optional(),
+    }).optional(),
+    handler: async (p) => updates.look(p?.fresh !== false),
+  });
+
+  ctx.registerRpc({
+    method: 'daemon.update.install',
+    riskClass: 'admin',
+    description: 'Update GoodVibes to the newest version once the running replies are finished, and restart it. Answers at once; daemon.update.status says how it goes on',
     inputSchema: z.object({}).optional(),
-    handler: async () => autoUpdater.checkNow(),
+    handler: async () => updates.install(),
   });
 
   ctx.registerRpc({

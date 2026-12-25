@@ -142,6 +142,9 @@ export interface DaemonAutoUpdaterOptions {
   readonly beforeTargetSwap?: ((targetPath: string) => void) | undefined;
 }
 
+/** Where a user's own request looks when no other feed is set. Automatic updates need the setting. */
+const DEFAULT_RELEASES_URL = 'https://api.github.com/repos/mgd34msu/goodvibes/releases/latest';
+const IDLE_LOOK_MS = 1_000;
 const DEFAULT_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 const DEFAULT_FIRST_CHECK_DELAY_MS = 30_000;
 const DEFAULT_BUSY_RETRY_MS = 60_000;
@@ -225,6 +228,8 @@ export class DaemonAutoUpdater {
   private paused = false;
   private scheduleSuspended = false;
   private checkingPromise: Promise<UpdateCheckOutcome> | null = null;
+  /** The user has asked for the update that runs: it waits for running replies instead of being put off. */
+  private request: { readonly onState: (status: DaemonUpdateStatus) => void } | undefined;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
   private readonly stopAbortController = new AbortController();
@@ -290,6 +295,7 @@ export class DaemonAutoUpdater {
   private setState(next: UpdateState): void {
     this.state = next;
     this.onStateChange?.(this.getStatus());
+    this.request?.onState(this.getStatus());
   }
 
   private emitReceipt(receipt: BootReceipt): void {
@@ -522,10 +528,51 @@ export class DaemonAutoUpdater {
     if (!this.isEnabled()) return { status: 'disabled' };
     if (this.paused) return { status: 'paused' };
     if (this.checkingPromise) return this.checkingPromise;
-    this.checkingPromise = this.runCheckInternal().finally(() => {
+    this.checkingPromise = this.runCheckInternal(this.resolveFeedUrl()).finally(() => {
       this.checkingPromise = null;
     });
     return this.checkingPromise;
+  }
+
+  private feedForUser(): string {
+    if (!this.binaryPath) throw new Error('only an installed release, or the service `goodvibes` starts from its Git checkout, can be updated');
+    return this.resolveFeedUrl() ?? this.releasesLatestUrl ?? DEFAULT_RELEASES_URL;
+  }
+
+  /** The newest release for this computer, also while automatic updates are off. */
+  async newestVersion(): Promise<string> {
+    const { version } = await this.resolveLatestManifest(this.feedForUser());
+    this.latestVersion = version;
+    return version;
+  }
+
+  /** The user's own request: it works while automatic updates are off, and waits for running replies. */
+  async installNow(onState: (status: DaemonUpdateStatus) => void): Promise<UpdateCheckOutcome> {
+    const feedUrl = this.feedForUser();
+    while (this.checkingPromise) await this.checkingPromise.catch(() => {});
+    if (this.stopped) return { status: 'disabled' };
+    if (this.paused) return { status: 'paused' };
+    this.request = { onState };
+    this.checkingPromise = this.runCheckInternal(feedUrl).finally(() => {
+      this.checkingPromise = null;
+      this.request = undefined;
+    });
+    return this.checkingPromise;
+  }
+
+  canRestart(): boolean {
+    return this.requestRestart !== undefined;
+  }
+
+  /** Whether the update has to be put off for running work; the user's own request waits for it here instead. */
+  private async mustPutOff(): Promise<boolean> {
+    while (!this.isIdle()) {
+      this.activeWork = this.describeActiveWork?.() ?? ['active-turn'];
+      this.setState('deferred-busy');
+      if (!this.request || this.stopped) return true;
+      await new Promise((resolve) => setTimeout(resolve, IDLE_LOOK_MS));
+    }
+    return false;
   }
 
   private recordRecoveryIfNeeded(): void {
@@ -562,8 +609,7 @@ export class DaemonAutoUpdater {
     }
   }
 
-  private async runCheckInternal(): Promise<UpdateCheckOutcome> {
-    const feedUrl = this.resolveFeedUrl();
+  private async runCheckInternal(feedUrl: string | undefined): Promise<UpdateCheckOutcome> {
     if (!feedUrl || !this.binaryPath) {
       return { status: 'disabled' };
     }
@@ -598,7 +644,7 @@ export class DaemonAutoUpdater {
     }
 
     // First idle gate: do not even download while the daemon has work in flight
-    if (!this.isIdle()) {
+    if (!this.request && !this.isIdle()) {
       this.activeWork = this.describeActiveWork?.() ?? ['active-turn'];
       this.setState('deferred-busy');
       return { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork };
@@ -677,12 +723,10 @@ export class DaemonAutoUpdater {
         return { status: 'disabled' };
       }
 
-      // Second synchronous idle gate immediately before extraction / live binary swap
-      if (!this.isIdle()) {
+      // Second idle gate immediately before extraction / live binary swap
+      if (await this.mustPutOff()) {
         rmSync(stagedPath, { force: true });
-        this.activeWork = this.describeActiveWork?.() ?? ['active-turn'];
-        this.setState('deferred-busy');
-        return { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork };
+        return { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork ?? [] };
       }
 
       const assetFormat = manifest.format ?? detectReleaseAssetFormat(manifest.assetUrl, manifest.assetName);
@@ -740,11 +784,9 @@ export class DaemonAutoUpdater {
           rmSync(stagedPath, { force: true });
           return { status: 'disabled' };
         }
-        if (!this.isIdle()) {
+        if (await this.mustPutOff()) {
           rmSync(stagedPath, { force: true });
-          this.activeWork = this.describeActiveWork?.() ?? ['active-turn'];
-          this.setState('deferred-busy');
-          return { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork };
+          return { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork ?? [] };
         }
 
         this.setState('applying');
@@ -930,7 +972,7 @@ export class DaemonAutoUpdater {
     const receipt: BootReceipt = {
       at: ts,
       kind: 'update',
-      message: `Updated daemon from ${this.currentVersion} to ${manifest.version} at ${formatReceiptTimestamp(ts)}`,
+      message: `Updated from ${this.currentVersion} to ${manifest.version}.`,
     };
     try {
       this.emitReceipt(receipt);

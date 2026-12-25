@@ -23,6 +23,7 @@ import { resolvePushHostScope } from './lib/push-scope.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
 import { isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
 import { isStepUpCancelledError, submitConnectionStepUpAssertion } from './lib/step-up-rpc.ts';
+import { useBegunUpdate } from './lib/update-watch.ts';
 import { normalizeDeepLinkPath, type TabDeepLinkRequest, type WorkSubTab } from './lib/work-deeplink.ts';
 import { AppTopbar } from './app/AppTopbar.tsx';
 import { ArtifactsPanelBridge, ClientStateBridge } from './app/ClientStoreBridge.tsx';
@@ -541,6 +542,7 @@ export function App() {
     onSignOutResetUi,
   });
 
+  useBegunUpdate(activeClientState, notify);
   usePersistPluginUiState(activeEnvId, signedOut, {
     inspectorTab,
     selectedPluginPanelKey,

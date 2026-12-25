@@ -402,6 +402,8 @@ export class BootRollbackCoordinator {
   ensurePreMigrationDbBackup(opts?: {
     readonly coreLatestVersion?: number | undefined;
     readonly daemonLatestVersion?: number | undefined;
+    /** Also when nothing seems to change: this start may be undone. */
+    readonly always?: boolean | undefined;
   }): boolean {
     const dbPath = this.dbPath;
     const backupPath = this.getDbRollbackBackupPath();
@@ -418,6 +420,7 @@ export class BootRollbackCoordinator {
     const existingMeta = this.readDbBackupMeta();
     if (
       existingMeta
+      && !opts?.always
       && isRegularNonSymlinkFile(backupPath)
       && normalizeVersion(existingMeta.toVersion) === normalizeVersion(this.currentVersion)
     ) {
@@ -463,7 +466,7 @@ export class BootRollbackCoordinator {
         pendingMigrations = true;
       }
 
-      if (!versionUpgraded && !pendingMigrations) {
+      if (!versionUpgraded && !pendingMigrations && !opts?.always) {
         return false;
       }
 
@@ -1047,6 +1050,24 @@ export class BootRollbackCoordinator {
         try { unlinkSync(dbBackupMetaPath); } catch { /* best-effort */ }
       }
     }
+  }
+
+  /**
+   * Puts the database back that a start since `at` has backed up before it changed it for a newer version.
+   * Nothing may have the database open.
+   */
+  restoreDbBackupSince(at: number): void {
+    const { dbPath } = this;
+    const backupPath = this.getDbRollbackBackupPath();
+    const metaPath = this.getDbRollbackBackupMetaPath();
+    const meta = this.readDbBackupMeta();
+    if (!dbPath || !backupPath || !metaPath || !meta || meta.createdAt < at || !isRegularNonSymlinkFile(backupPath)) return;
+    for (const sidecar of [`${dbPath}-wal`, `${dbPath}-shm`]) {
+      if (isRegularNonSymlinkFile(sidecar)) unlinkSync(sidecar);
+    }
+    renameSync(backupPath, dbPath);
+    syncDirectoryBestEffort(dirname(dbPath));
+    unlinkSync(metaPath);
   }
 
   appendReceipt(receipt: BootReceipt): void {

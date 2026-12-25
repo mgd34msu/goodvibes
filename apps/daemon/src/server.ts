@@ -96,6 +96,7 @@ import {
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import { codexAccount, codexFolders, CodexSignIns } from './codex-sign-ins.ts';
 import { programProfileId, resolveTurnDriver, sessionProfileId } from './turn-driver.ts';
+import { CheckoutUpdate } from './checkout-update.ts';
 import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
 import { applyEventRetentionPolicyFromSettings, startDaemonIdleMaintenanceTimer } from './daemon-storage.ts';
 import { createDaemonChannelBridge } from './daemon-channel-bridge.ts';
@@ -148,6 +149,7 @@ import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
+import { Updates } from './updates.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
 
@@ -167,7 +169,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     ? validateExplicitDaemonToken(options.token)
     : randomBytes(24).toString('hex');
   const host = options.host ?? '127.0.0.1';
-  const requestedPort = options.port ?? 4878;
+  const requestedPort = options.checkStartOnly ? 0 : options.port ?? 4878;
   const clockNow = options.now ?? Date.now;
   const bootTimer = createDaemonBootTimer(clockNow);
 
@@ -308,7 +310,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       try {
         const coreLatestVersion = CORE_MIGRATIONS.length > 0 ? CORE_MIGRATIONS[CORE_MIGRATIONS.length - 1]!.version : 0;
         const daemonLatestVersion = DAEMON_MIGRATIONS.length > 0 ? DAEMON_MIGRATIONS[DAEMON_MIGRATIONS.length - 1]!.version : 0;
-        bootRollback.ensurePreMigrationDbBackup({ coreLatestVersion, daemonLatestVersion });
+        bootRollback.ensurePreMigrationDbBackup({ coreLatestVersion, daemonLatestVersion, always: options.checkStartOnly });
       } catch (backupErr) {
         console.warn(
           `[goodvibes-daemon] Pre-migration DB rollback backup skipped: ${backupErr instanceof Error ? backupErr.message : String(backupErr)}`,
@@ -1224,6 +1226,30 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       getStopDaemon: () => stopDaemonRef,
     });
     cleanupRefs.autoUpdater = autoUpdater;
+    const restart = options.autoUpdate?.requestRestart;
+    const updates = new Updates({
+      version: DAEMON_VERSION,
+      dataDir,
+      updater: autoUpdater,
+      bootRollback,
+      checkout: options.checkout && restart ? new CheckoutUpdate(options.checkout) : undefined,
+      isIdle: isDaemonIdle,
+      waitsFor: () => {
+        if (sink.listSessions().some((s) => s.status === 'running')) return 'Waiting until the running replies are finished';
+        if (sink.listApprovals(true).length > 0) return 'Waiting for your answer to an open question';
+        return 'Waiting until the running work is finished';
+      },
+      forbidden: () => policy.requiresOsContainment()
+        ? 'a managed policy keeps programs contained on this machine, so GoodVibes cannot update its Git checkout'
+        : undefined,
+      stop: async () => { await stopDaemonRef?.(); },
+      restart: async () => {
+        const { ok, reason = 'GoodVibes could not be started again' } = await restart?.() ?? { ok: false };
+        // Without an end the process would stay, with nothing in it.
+        if (!ok) options.autoUpdate?.onIncompleteHandover?.(reason, true);
+      },
+      ended: daemonShutdownAbort.signal,
+    });
 
     const authoritySync = createDaemonAuthoritySync({
       options,
@@ -1336,6 +1362,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       exposure,
       bootRollback,
       autoUpdater,
+      updates,
       live,
       auth,
       containment,
@@ -1549,23 +1576,26 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       syncObservedFleetProcesses,
     });
 
-    await autoLoadEnabledOptInModules({
-      registry,
-      managedPolicy,
-      allowThirdPartyPlugins,
-      optInMap,
-      thirdPartyOptInIds,
-      failedBootModules,
-      getEnabledModules,
-      createContainedOptInModule,
-      secretValuesProvider,
-    });
+    // None of these can keep the service from coming up, and each may begin work: no part of a start that only checks.
+    if (!options.checkStartOnly) {
+      await autoLoadEnabledOptInModules({
+        registry,
+        managedPolicy,
+        allowThirdPartyPlugins,
+        optInMap,
+        thirdPartyOptInIds,
+        failedBootModules,
+        getEnabledModules,
+        createContainedOptInModule,
+        secretValuesProvider,
+      });
 
-    // Load installed sandboxed third-party plugins (fail-safe: per-plugin quarantine/errors never crash daemon)
-    await pluginHost.loadAll();
+      // Load installed sandboxed third-party plugins (fail-safe: per-plugin quarantine/errors never crash daemon)
+      await pluginHost.loadAll();
 
-    // Reconnect persisted MCP servers cleanly on startup (reading encrypted headers/env from EncryptedSecretsStore)
-    await mcpManager.restoreSavedMcpServers();
+      // Reconnect persisted MCP servers cleanly on startup (reading encrypted headers/env from EncryptedSecretsStore)
+      await mcpManager.restoreSavedMcpServers();
+    }
     bootTimer.endPhase('modulesMs');
 
     const hub = new KernelWsHub(sink, registry);
@@ -1597,7 +1627,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
     // Record the crash-rollback start attempt ONLY AFTER the HTTP/WS listener binds successfully so
     // unrelated startup failures such as port conflicts (EADDRINUSE) never trigger binary rollback.
-    if (dbPath !== ':memory:') {
+    if (dbPath !== ':memory:' && !options.checkStartOnly) {
       try {
         bootRollback.recordBootAttempt();
         bootAttemptRecorded = true;
@@ -1611,12 +1641,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     if (
       managedPolicy?.limits?.allowRemoteAccess !== false
       && live.remoteAccessService
+      && !options.checkStartOnly
       && sink.getSetting<boolean>('remote.relayEnabled', false) === true
     ) {
       await reconcileRelayReachability();
     }
 
-    if (dbPath !== ':memory:') {
+    if (dbPath !== ':memory:' && !options.checkStartOnly) {
       if (nativeDriver && process.env['GOODVIBES_TEST_ISOLATED'] !== '1') {
         void nativeDriver.modelCatalog.refresh({ force: false }).catch(() => {});
       }
@@ -1648,16 +1679,18 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         }
       }
     }
-    autoUpdater.start();
+    if (!options.checkStartOnly) {
+      autoUpdater.start();
 
-    // Lift boot outbox drain hold ONLY now that hooks, opt-in modules, plugins, MCP servers, and HTTP/WS
-    // listener are ready, then drain any recovered replay_safe outbox rows AND persisted queued prompts for idle sessions.
-    started.resolve();
-    void engine.startOutboxDrain();
-    cutOffWork.continueAfterStart(cutOffTurns);
-    for (const s of sink.listSessions()) {
-      if (s.status === 'idle' && !pausedFleetSessions.has(s.id) && sink.listQueued(s.id).length > 0) {
-        engine.drainSessionQueue(s.id);
+      // Lift boot outbox drain hold ONLY now that hooks, opt-in modules, plugins, MCP servers, and HTTP/WS
+      // listener are ready, then drain any recovered replay_safe outbox rows AND persisted queued prompts for idle sessions.
+      started.resolve();
+      void engine.startOutboxDrain();
+      cutOffWork.continueAfterStart(cutOffTurns);
+      for (const s of sink.listSessions()) {
+        if (s.status === 'idle' && !pausedFleetSessions.has(s.id) && sink.listQueued(s.id).length > 0) {
+          engine.drainSessionQueue(s.id);
+        }
       }
     }
 
@@ -1673,7 +1706,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const wsUrl = `ws://${connectableHost}:${actualPort}/ws`;
     const discoveryPath = join(dataDir, 'daemon.json');
 
-    if (options.writeDiscoveryFile !== false) {
+    if (options.writeDiscoveryFile !== false && !options.checkStartOnly) {
       writeFileAtomic(
         discoveryPath,
         JSON.stringify({ pid: process.pid, host, port: actualPort, url: httpUrl, wsUrl, token, startedAt: Date.now() }, null, 2),
@@ -1683,7 +1716,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
     // Delay committing healthy boot until the daemon survives its post-boot stability window (default 30s)
     // so an update that boots and crashes seconds later retains its failed-start record and triggers rollback.
-    if (dbPath !== ':memory:') {
+    if (dbPath !== ':memory:' && !options.checkStartOnly) {
       bootRollback.scheduleHealthyBootCommit();
     }
     const bootTiming = bootTimer.finish();
@@ -1762,7 +1795,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       bootTiming,
       getRelayReachability: () => live.relayReachabilityController,
       dispatchHttp: (req) => localHttpDispatchRef!(req),
-      stop: stopDaemon,
+      stop: async () => {
+        await stopDaemon();
+        await updates.whenWhole();
+      },
     };
   } catch (startupErr) {
     await cleanupFailedStartup({
@@ -1772,7 +1808,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       subscriptionFlows,
       clockNow,
     });
-    if (dbPath !== ':memory:' && bootRollbackRef && !bootAttemptRecorded && !isNonRollbackStartupError(startupErr)) {
+    if (dbPath !== ':memory:' && !options.checkStartOnly && bootRollbackRef && !bootAttemptRecorded && !isNonRollbackStartupError(startupErr)) {
       try {
         bootRollbackRef.recordBootAttempt();
       } catch {
@@ -1786,6 +1822,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 export {
   INHERITED_SUPERVISOR_ENV_KEYS,
   isDaemonSupervised,
+  isStartCheck,
+  ownCheckout,
   relaunchDaemonDetached,
   resolveDaemonRelaunchArgs,
   stripInheritedSupervisorEnv,

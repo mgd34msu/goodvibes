@@ -40,6 +40,7 @@ import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 export * from './command-line.ts';
 export * from './programs.ts';
 export * from './program-conversations.ts';
+export * from './updates.ts';
 export * from './purchases.ts';
 export * from './usage.ts';
 export * from './core-records.ts';

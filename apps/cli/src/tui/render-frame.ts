@@ -9,6 +9,7 @@ import { closedMatches } from './closed-matches.ts';
 import type { CompositorModalState, SlashCompletionOverlayState } from './compositor.ts';
 import { shownContextUse } from './context-use.ts';
 import { shownConversationTotal } from './conversation-total.ts';
+import { isVersionEntry } from './goodvibes-update.ts';
 import {
   buildAutonomyModal,
   buildBookmarksModal,
@@ -234,7 +235,7 @@ function computeWorkspaceModalCacheKey(
       const st = s.client.getState();
       const curSess = getActiveSession(s);
       const tick = lvl === 'yolo' ? s.compositor.getSpinnerTick() : 0;
-      const vals = wm.entries.map((e) => e.value).join('|');
+      const vals = wm.entries.map((e) => (isVersionEntry(e) ? `${e.value} ${e.description}` : e.value)).join('|');
       return `${base}|${wm.query}|${wm.selectedIndex}|${wm.topicIndex}|${wm.focusRegion}|${wm.statusNotice ?? ''}|${lvl}|${s.autonomyFallbackActive ? 1 : 0}|${wm.decisionModelAvailable ? 1 : 0}|${tick}|${s.gitDirty ? 1 : 0}|${curSess.branchName ?? ''}|${st.sessions.length}|${st.connection}|${wm.mcpServerCount ?? ''}|${wm.modulesEnabled ?? ''}/${wm.modulesTotal ?? ''}|${vals}`;
     }
     case 'autonomy': {

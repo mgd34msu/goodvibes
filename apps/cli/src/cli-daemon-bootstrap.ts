@@ -13,6 +13,8 @@ import {
 } from '@goodvibes/contracts';
 import {
   isDaemonSupervised,
+  isStartCheck,
+  ownCheckout,
   relaunchDaemonDetached,
   startDaemon,
   stripInheritedSupervisorEnv,
@@ -712,7 +714,7 @@ export async function handleDaemonOrWebCommand(input: {
       try { launchDetachedCommand([opener, cleanUrl], { cwd }); } catch { /* best effort */ }
     }
   };
-  if (parsed.command === 'web' && !parsed.standalone) {
+  if (parsed.command === 'web' && !parsed.standalone && !isStartCheck()) {
     const existing = await readLiveDiscovery(dataDir);
     if (existing?.url) {
       const cleanWebUrl = existing.url.replace(/\/$/, '');
@@ -787,7 +789,8 @@ export async function handleDaemonOrWebCommand(input: {
         host: parsed.hostname ?? '127.0.0.1',
         port: parsed.port ?? (parsed.standalone ? 0 : 4878),
         dataDir: effectiveDataDir,
-        ...(parsed.standalone ? { writeDiscoveryFile: false } : {}),
+        ...(parsed.standalone ? { writeDiscoveryFile: false } : { checkout: ownCheckout() }),
+        checkStartOnly: isStartCheck(),
         ...(resolvedWebDistDir ? { webDistDir: resolvedWebDistDir } : {}),
         ...restStandaloneOpts,
         autoUpdate: mergedAutoUpdate,
@@ -800,6 +803,10 @@ export async function handleDaemonOrWebCommand(input: {
       throw startErr;
     }
     const activeRunning = running;
+    if (isStartCheck()) {
+      await activeRunning.stop();
+      return 0;
+    }
     const cleanRunningUrl = activeRunning.url.replace(/\/$/, '');
     out(`GoodVibes v4 daemon listening on ${cleanRunningUrl}${parsed.hostname && parsed.hostname !== activeRunning.host ? ` (bound ${parsed.hostname})` : ''}\n`);
     if (resolvedWebDistDir) {

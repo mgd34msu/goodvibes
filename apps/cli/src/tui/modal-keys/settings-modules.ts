@@ -21,6 +21,7 @@ import {
   type ModuleModalEntry,
   type SettingsModalEntry,
 } from '../modals.ts';
+import { chooseVersionEntry, isVersionEntry } from '../goodvibes-update.ts';
 import { MODULE_SWITCH_OVER_SSH, moduleBehind, setModuleSwitch, SIGN_IN_PROVIDERS, SIGN_IN_SETTING } from '../setting-switches.ts';
 import { getAllTuiThemes } from '../themes.ts';
 import { deleteLastCodePoint } from '../width.ts';
@@ -44,6 +45,10 @@ export function activateSettingsEntry(
 ): void {
   if (entry.id !== 'cycle:autonomy') {
     wm.pendingYoloConfirm = false;
+  }
+  if (isVersionEntry(entry)) {
+    chooseVersionEntry(tui, actions, wm, entry.id);
+    return;
   }
   if (entry.kind === 'action') {
     const target = entry.id.slice('open:'.length) as WorkspaceModalKind;

@@ -1728,9 +1728,35 @@ export class FleetCoordinator {
   }
 
   /**
+   * The rows of a session show that it was paused or resumed, in another row or on the machine its agent works on
+   * (`isElsewhere`).
+   */
+  showPause(
+    sessionId: string,
+    state: 'paused' | 'running' | 'idle',
+    { exceptNodeId, isElsewhere = false }: { readonly exceptNodeId?: string; readonly isElsewhere?: boolean } = {},
+  ): void {
+    for (const record of this.sink.listFleetNodes()) {
+      if (record.id === exceptNodeId || this.resolveSessionNodeSessionId(record) !== sessionId || isRemoteFleetNode(record) !== isElsewhere) continue;
+      const meta = this.ensureMeta(record);
+      if (state === 'paused' ? meta.state === 'paused' || TERMINAL_STATES.has(meta.state) : meta.state !== 'paused') continue;
+      meta.state = state;
+      meta.generation += 1;
+      meta.controlGen += 1;
+      meta.needsAttention = undefined;
+      this.sink.commit([{ event: { type: 'fleet.upserted', node: { ...record, status: toCoarseStatus(state), updatedAt: Date.now() } } }]);
+    }
+  }
+
+  /** What a resumed node is when nothing goes on in it. A session, also one of an agent, waits for the user. */
+  private stateWithoutWork(record: FleetNodeRecord): ProcessState {
+    return record.kind === 'session' || this.resolveSessionNodeSessionId(record) !== undefined ? 'idle' : 'done';
+  }
+
+  /**
    * Re-arm a paused node. Refuses killed/interrupted/terminal nodes.
    * When `onResumeNode` returns `false` (no queued/active work started), settles the node out of `'paused'`
-   * into `'idle'` (for long-lived `session` nodes) or `'done'` (for ephemeral `subagent` / `external-harness` / task nodes)
+   * into `'idle'` (for sessions, also those of agents) or `'done'` (for ephemeral `external-harness` / task nodes)
    * rather than leaving a zombie `'running'` node.
    */
   resumeNode(nodeId: string): FleetProcessNode | undefined {
@@ -1791,7 +1817,7 @@ export class FleetCoordinator {
       }
       currentMeta.controlFailure = undefined;
       if (started === false) {
-        const nextState: ProcessState = currentRecord.kind === 'session' ? 'idle' : 'done';
+        const nextState = this.stateWithoutWork(currentRecord);
         currentMeta.state = nextState;
         currentMeta.generation += 1;
         currentMeta.needsAttention = undefined;
@@ -1996,7 +2022,7 @@ export class FleetCoordinator {
           this.revertRemoteControlFailure(nodeId, meta, resumeGen, prevState, prevStatus, 'resume', 'Remote resume denied');
           return undefined;
         }
-        const nextState: ProcessState = currentRecord.kind === 'session' ? 'idle' : 'done';
+        const nextState = this.stateWithoutWork(currentRecord);
         currentMeta.state = nextState;
         currentMeta.generation += 1;
         currentMeta.needsAttention = undefined;

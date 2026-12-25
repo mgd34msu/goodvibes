@@ -113,6 +113,41 @@ function looksLikeSecret(value: string, name: string): boolean {
   return (text.length >= 16 && /\d\D*\d/.test(text)) || (text.length >= 24 && /\d/.test(text) && /[a-z]/.test(text) && /[A-Z]/.test(text));
 }
 
+/** What has letters and digits in it and is known: `oauth2`, `sha256`, `RFC7519`, `10:00am`, `30seconds`, `foo@1.2.3`, `dan@example.com`. */
+const KNOWN_FORM_RE = new RegExp([
+  '^(?:oauth|openid|base|sha|md|hs|rs|es|ps|rfc|iso|aes|rsa|ed|utf|http|error|code|version|node|python|java|step|line|page|port|win|arm|amd|ipv)-?v?\\d+\\w?$',
+  '^\\d{1,2}(?::\\d\\d){1,2}(?:\\.\\d+)?(?:am|pm|z)?$',
+  '^\\d+(?:[.,]\\d+)?-?(?:ms|s|sec|seconds?|min|minutes?|h|hours?|days?|weeks?|months?|years?|x|th|st|nd|rd|px|[kmgt]i?b|bytes?|bits?|chars?|characters?|digits?|letters?)$',
+  '^@?[a-z][\\w./-]*@[~^]?\\d+(?:\\.[\\dx]+){0,2}(?:-[a-z]+[.\\d]*)?$',
+  '^[\\w.+-]+@[\\w-]+(?:\\.[\\w-]+)+$',
+  '^[\\w./-]+\\.(?:md|html?)#[\\w-]+$',
+  '^%\\w+%$',
+].join('|'), 'i');
+
+/** Whether a word of a sentence is a password or a key: letters, digits and signs mixed as in no word, name, number or address. */
+export function standsOutAsSecret(word: string): boolean {
+  if (word.length < 5 || JOINED_WORDS_RE.test(word) || NO_SECRET_RE.test(word) || CODE_RE.test(word) || KNOWN_FORM_RE.test(word)) return false;
+  if (/^\$[A-Z][A-Z\d_]*$/.test(word)) return false;
+  if (/^\d{6,}$/.test(word)) return true;
+  if (!/[A-Za-z]/.test(word)) return false;
+  // `C++` and `docs?` end in a sign and are words, `aBcD^` is none
+  if (/\d|[A-Za-z][!@#$%^&*?+=~]+[A-Za-z]|[A-Za-z][!?]*[@#$%^&=~]/.test(word)) return true;
+  const letters = word.replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, '');
+  return letters.length >= 5 && /^[A-Za-z]+$/.test(letters) && !isMadeOfWords(letters);
+}
+
+/** Whether letters read like one word or, as in `userId` and `PostgreSQL`, like several. */
+function isMadeOfWords(letters: string): boolean {
+  if (/[^aeiouy]{6,}/i.test(letters) && /[a-z]/.test(letters)) return false;
+  if (/^[A-Z]?[a-z]+$|^[A-Z]+$/.test(letters)) return letters.length <= 24;
+  const parts = letters.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2').split(' ');
+  const isReadable = (part: string, i: number): boolean => {
+    if (part.length === 1) return i === 0 && /[eiosux]/i.test(part);
+    return /[aeiouy]/i.test(part) || /^(?:[A-Z]{2,4}|[Jj]s|[Tt]s|[Dd]b|[Ff]s|[Vv]m|[Pp]r)$/.test(part);
+  };
+  return parts.every(isReadable) && (parts.length < 3 || letters.length / parts.length >= 3) && parts.filter((part) => /^[^aeiouyAEIOUYa-z]+$/.test(part)).length < 2;
+}
+
 const SETTING_VALUE_RE = /^(?:-?\d{1,7}(?:\.\d+)?|true|false|yes|no|on|off)$/i;
 
 /** Whether what a name holds is hidden, once it is known that something stands there. */

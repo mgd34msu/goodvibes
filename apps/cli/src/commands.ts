@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
-  approvalChoices, approvedText, commitAndWatch, commitDoneLine, commitRunLine, unofferedApprovalText, type GoodVibesClient, type ProgramAccountRef,
+  approvalChoices, approvedText, commitAndWatch, commitDoneLine, commitRunLine, readWholeList, unofferedApprovalText, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import {
   type ApprovalRecord,
@@ -10,16 +10,23 @@ import {
   AUTONOMY_LEVEL_SPECS,
   type CommitResult,
   DRIVER_IDS,
+  keyHoldLine,
+  mcpServerAfterCallsLine,
   parseAutonomyLevel,
   PERMISSION_MODES,
   REASONING_EFFORTS,
+  SCHEDULES_AND_WATCHERS,
+  scheduleTimeText,
   shownMessage,
   type AutonomyLevel,
   type CheckpointRecord,
   type DriverId,
   type FleetNodeRecord,
+  type KeyHold,
+  type ListedSchedule,
   type MessageRecord,
   type PermissionMode,
+  type ProgramRef,
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { USAGE_PERIODS } from '@goodvibes/contracts/usage';
@@ -46,7 +53,7 @@ import {
   type LineTerminal,
 } from './program-login.ts';
 import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
-import { isOnThisComputer } from './session-folder.ts';
+import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { listChangedFiles } from './tui/git-changes.ts';
@@ -132,6 +139,7 @@ export type WorkspaceModalKind =
   | 'program-accounts'
   | 'permissions'
   | 'effort'
+  | 'speech-language'
   | 'setup'
   | 'settings'
   | 'autonomy'
@@ -142,6 +150,7 @@ export type WorkspaceModalKind =
   | 'plugins'
   | 'panels'
   | 'hosts'
+  | 'mail'
   | 'usage'
   | 'help'
   | ResourceInspectorModalKind;
@@ -151,7 +160,7 @@ export interface WorkspaceModalOptions {
   readonly initialTab?: string | undefined;
   readonly autoConfigure?: boolean | undefined;
   /** A program whose sign-in starts with the screen. */
-  readonly signInTo?: ProgramAccountRef | undefined;
+  readonly signInTo?: ProgramRef | undefined;
 }
 
 export interface SlashCommandContext {
@@ -160,6 +169,8 @@ export interface SlashCommandContext {
   /** The project and the folder of the session, which can be others than those the window was started in. */
   readonly projectId: string;
   readonly cwd: string;
+  /** The folder in the project that a new session starts in, when it is not the project's own. */
+  readonly startIn?: string | undefined;
   readonly dataDir?: string | undefined;
   readonly sshActive?: boolean | undefined;
   readonly nextCheckpointNum: () => number;
@@ -351,7 +362,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         const title = args.join(' ').trim() || 'New terminal chat';
         const created = await ctx.client.call<SessionRecord>('session.create', {
-          projectId: ctx.projectId,
+          ...inStartFolder({ id: ctx.projectId, startIn: ctx.startIn }),
           title,
           ...(ctx.sshActive ? { driverId: 'native' } : {}),
         });
@@ -442,7 +453,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         });
         if (targetId === ctx.sessionId) {
           const fresh = await ctx.client.call<SessionRecord>('session.create', {
-            projectId: ctx.projectId,
+            ...inStartFolder({ id: ctx.projectId, startIn: ctx.startIn }),
             title: 'New terminal chat',
             ...(ctx.sshActive ? { driverId: 'native' } : {}),
           });
@@ -709,7 +720,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/clear',
       async run(_args, ctx) {
         const fresh = await ctx.client.call<SessionRecord>('session.create', {
-          projectId: ctx.projectId,
+          ...inStartFolder({ id: ctx.projectId, startIn: ctx.startIn }),
           title: 'New terminal chat',
           ...(ctx.sshActive ? { driverId: 'native' } : {}),
         });
@@ -1004,7 +1015,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const q = filter.toLowerCase();
-        const res = await ctx.client.call<{ providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; defaultModels?: readonly string[] }> }>('providers.list', {});
+        const res = await ctx.client.call<{ providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; hold?: KeyHold; defaultModels?: readonly string[] }> }>('providers.list', {});
         const matched = res.providers.filter((p) => {
           const label = p.displayName ?? p.name ?? p.id;
           return !q || p.id.toLowerCase().includes(q) || label.toLowerCase().includes(q);
@@ -1012,7 +1023,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         for (const p of matched.slice(0, 30)) {
           const label = p.displayName ?? p.name ?? p.id;
           const firstModel = p.defaultModels?.[0] ?? '';
-          ctx.write(`  [${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(label)} (${sanitizeDisplayText(firstModel)})\n`);
+          const hold = p.hold ? ` · ${keyHoldLine(p.hold)}` : '';
+          ctx.write(`  [${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(label)} (${sanitizeDisplayText(firstModel)})${hold}\n`);
         }
         if (matched.length > 30) ctx.write(`  ...and ${matched.length - 30} more (use /providers <filter>)\n`);
       },
@@ -1423,8 +1435,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx.write('Refused /mcp reconnect while --ssh is active: local MCP server management is disabled under remote-only SSH isolation.\n');
             return;
           }
-          const res = await ctx.client.call<{ id: string; toolNames: string[] }>('mcp.servers.reconnect', { id: args[1] });
-          ctx.write(`Reconnected MCP server "${sanitizeDisplayText(res.id)}" (${res.toolNames.length} tools).\n`);
+          const res = await ctx.client.call<{ id: string; toolNames: string[]; afterCalls?: boolean }>('mcp.servers.reconnect', { id: args[1] });
+          const name = `MCP server "${sanitizeDisplayText(res.id)}"`;
+          ctx.write(res.afterCalls ? `${name}: ${mcpServerAfterCallsLine('reconnect')}\n` : `Reconnected ${name} (${res.toolNames.length} tools).\n`);
           return;
         }
         if (args[0] === 'remove' && args[1]) {
@@ -1443,12 +1456,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           }
           const isHttp = /^https?:\/\//i.test(args[2]);
           const project = projectFolder(ctx);
-          await ctx.client.call('mcp.servers.add', {
+          const { needsSignIn } = await ctx.client.call<{ needsSignIn?: boolean }>('mcp.servers.add', {
             id: args[1],
             project,
             ...(isHttp ? { transport: 'http', url: args[2] } : { transport: 'stdio', command: args.slice(2), cwd: project }),
           });
-          ctx.write(`Connected MCP server "${sanitizeDisplayText(args[1])}" for this project.\n`);
+          const name = `MCP server "${sanitizeDisplayText(args[1])}"`;
+          ctx.write(needsSignIn ? `Saved ${name} for this project. It connects when you have signed in to it: press Enter at it in /mcp.\n` : `Connected ${name} for this project.\n`);
           return;
         }
         if (!args[0] && ctx.openWorkspaceModal) {
@@ -1467,15 +1481,16 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             toolCount: number;
             status?: string;
             lastError?: string;
+            needsSignIn?: boolean;
           }>;
         }>('mcp.servers.list', {});
         if (res.servers.length === 0) { ctx.write('No MCP servers configured.\n'); return; }
         for (const s of res.servers) {
-          const status = s.status ?? 'connected';
+          const status = s.needsSignIn ? 'sign-in needed' : s.status ?? 'connected';
           const detail = status === 'connected'
             ? `${s.toolCount} tools`
-            : `${sanitizeDisplayText(status)}${s.lastError ? `: ${sanitizeDisplayText(s.lastError)}` : ''}`;
-          ctx.write(`  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)}, ${sanitizeDisplayText(s.project ?? 'all projects')}) — ${detail}\n`);
+            : `${sanitizeDisplayText(status)}${s.lastError && !s.needsSignIn ? `: ${sanitizeDisplayText(s.lastError)}` : ''}`;
+          ctx.write(`  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)},${sanitizeDisplayText(s.project ?? 'all projects')}) — ${detail}\n`);
         }
       },
     }),
@@ -1564,11 +1579,15 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('memory', q ? { initialQuery: q } : undefined);
           return;
         }
-        const res = q
-          ? await callWithAutoEnable<{ memories: Array<{ id: string; title: string; content: string }> }>(ctx, 'mod-memory', 'memory.search', { query: q })
-          : await callWithAutoEnable<{ memories: Array<{ id: string; title: string; content: string }> }>(ctx, 'mod-memory', 'memory.list', {});
-        if (res.memories.length === 0) { ctx.write('No memories found.\n'); return; }
-        for (const m of res.memories.slice(0, 15)) ctx.write(`  [${sanitizeDisplayText(m.id)}] ${sanitizeDisplayText(m.title)}: ${sanitizeDisplayText(m.content).slice(0, 100)}\n`);
+        const memories = await readWholeList(async (offset) => {
+          const res = await callWithAutoEnable<{ memories: Array<{ id: string; title: string; content: string }>; total?: number }>(
+            ctx, 'mod-memory', q ? 'memory.search' : 'memory.list', q ? { query: q, limit: 100, offset } : { limit: 500, offset },
+          );
+          // A daemon up to 4.4.0 gives no total, and only the first ones
+          return { items: res.memories, total: res.total ?? 0 };
+        });
+        if (memories.length === 0) { ctx.write('No memories found.\n'); return; }
+        for (const m of memories) ctx.write(`  [${sanitizeDisplayText(m.id)}] ${sanitizeDisplayText(m.title)}: ${sanitizeDisplayText(m.content).slice(0, 100)}\n`);
       },
     }),
     defineCommand({
@@ -1798,7 +1817,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'schedules',
       category: 'modules',
-      summary: 'List, toggle, or delete cron schedules',
+      summary: 'List, toggle, or delete schedules',
       usage: '/schedules [list|toggle <id> <on|off>|delete <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'toggle', 'delete'] : []),
       async run(args, ctx) {
@@ -1816,9 +1835,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('schedules');
           return;
         }
-        const res = await callWithAutoEnable<{ schedules: Array<{ id: string; name: string; projectId?: string; cron: string; enabled: boolean }> }>(ctx, 'mod-schedules', 'schedules.list', {});
+        const res = await callWithAutoEnable<{
+          schedules: Array<ListedSchedule & { id: string; name: string; projectId?: string; enabled: boolean }>;
+          defaultTimeZone?: string;
+          areOn?: boolean;
+        }>(ctx, 'mod-schedules', 'schedules.list', {});
         if (res.schedules.length === 0) { ctx.write('No schedules configured.\n'); return; }
-        for (const s of res.schedules) ctx.write(`  [${s.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(s.cron)}  ${sanitizeDisplayText(s.name)}${inProject(ctx, s.projectId)}\n`);
+        if (res.areOn === false) ctx.write(`  ${SCHEDULES_AND_WATCHERS.whenOff}\n`);
+        for (const s of res.schedules) ctx.write(`  [${s.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(scheduleTimeText(s, res.defaultTimeZone))}  ${sanitizeDisplayText(s.name)}${inProject(ctx, s.projectId)}\n`);
       },
     }),
     defineCommand({

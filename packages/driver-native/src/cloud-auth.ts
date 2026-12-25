@@ -1601,7 +1601,7 @@ export async function startCopilotDeviceAuth(options?: {
     headers: {
       Accept: 'application/json',
       'Content-Type': 'application/json',
-      'User-Agent': 'GoodVibes-Copilot-Auth/1.0',
+      'User-Agent': `GoodVibes-Copilot-Auth/${GOODVIBES_VERSION}`,
     },
     body: JSON.stringify({
       client_id: options?.clientId ?? DEFAULT_COPILOT_OAUTH_CLIENT_ID,
@@ -1663,7 +1663,7 @@ export async function pollCopilotDeviceAuth(input: {
     headers: {
       Accept: 'application/json',
       'Content-Type': 'application/json',
-      'User-Agent': 'GoodVibes-Copilot-Auth/1.0',
+      'User-Agent': `GoodVibes-Copilot-Auth/${GOODVIBES_VERSION}`,
     },
     body: JSON.stringify({
       client_id: input.clientId ?? DEFAULT_COPILOT_OAUTH_CLIENT_ID,

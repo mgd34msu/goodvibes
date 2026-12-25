@@ -25,7 +25,7 @@ import type {
   ShellSnapshot,
   TurnUsage,
 } from '@goodvibes/contracts';
-import { addTextPart, addThinkingPart, putPart, settleParts, withToolAttachments } from '@goodvibes/contracts/message-parts';
+import { addTextPart, addThinkingPart, putPart, settleParts, withProgress, withToolAttachments } from '@goodvibes/contracts/message-parts';
 import { nameProgramWork } from '@goodvibes/contracts/programs';
 import { permissionModeToAutonomyLevel } from './runtime-helpers.ts';
 
@@ -83,6 +83,8 @@ export interface ClientRuntimeState {
   readonly notesBySession?: Readonly<Record<string, readonly SessionNote[]>> | undefined;
   readonly suggestionBySession?: Readonly<Record<string, NextMessageSuggestion>> | undefined;
   readonly activityBySession?: Readonly<Record<string, ProgramActivity>> | undefined;
+  /** How often each work contract changed since this client connected; a screen that shows it loads it again. */
+  readonly contractChanges?: Readonly<Record<string, number>> | undefined;
   /** What came of the sign-ins that MCP servers of the programs needed. */
   readonly programServers?: readonly ProgramServer[] | undefined;
   /** The accounts of the outside programs; missing until a session or the list of them was opened. */
@@ -641,6 +643,14 @@ export function backgroundWorkLine(state: ClientRuntimeState, sessionId: string)
   return `${background.program} still works in the background${names && `: ${names}`}`;
 }
 
+/** How a row of the fleet stands, in one word. One that waits, though nobody is asked anything, is paused. */
+export function fleetNodeStatus(state: ClientRuntimeState, { sessionId, status, hostNodeId }: FleetNodeRecord): FleetNodeRecord['status'] | 'paused' {
+  if (status !== 'waiting' || !sessionId) return status;
+  if (hostNodeId) return elsewhereLine(state, sessionId) ? 'paused' : status;
+  const session = state.sessions.find(({ id }) => id === sessionId);
+  return session?.status === 'idle' || session?.status === 'running' ? 'paused' : status;
+}
+
 /** What a Stop or Pause of the session's agent has come to on the machine it works on. */
 export function elsewhereLine(state: ClientRuntimeState, sessionId: string): string | undefined {
   return getOwn(state.activityBySession, sessionId)?.elsewhere;
@@ -988,6 +998,11 @@ export function applySessionEvent(
       return { ...state, suggestionBySession: setOwnRecordEntry(state.suggestionBySession ?? {}, ev.sessionId, ev.suggestion) };
     case 'session.activity':
       return { ...state, activityBySession: setOwnRecordEntry(state.activityBySession ?? {}, ev.sessionId, ev.activity) };
+    case 'contract.updated':
+      return {
+        ...state,
+        contractChanges: setOwnRecordEntry(state.contractChanges ?? {}, ev.contractId, (getOwn(state.contractChanges, ev.contractId) ?? 0) + 1),
+      };
     case 'message.upserted': {
       const prev = getOwn(state.messagesBySession, ev.message.sessionId) ?? [];
       // A message from before the loaded ones comes with its part when that is loaded.
@@ -1171,7 +1186,7 @@ export function applySessionEvent(
               ? { ...m, usage: ev.usage, ...(ev.usage.model ? { model: ev.usage.model } : {}) }
               : m))),
         } : {}),
-        lastUsageBySession: setOwnRecordEntry(state.lastUsageBySession, ev.sessionId, ev.usage),
+        ...(ev.isOfEarlierTurn ? {} : { lastUsageBySession: setOwnRecordEntry(state.lastUsageBySession, ev.sessionId, ev.usage) }),
       };
     }
     case 'turn.tool_call': {
@@ -1191,6 +1206,23 @@ export function applySessionEvent(
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
       };
     }
+    case 'turn.tool_progress': {
+      const prev = getOwn(state.messagesBySession, ev.sessionId);
+      if (!prev) return state;
+      const touchedIds: string[] = [];
+      const updated = prev.map((m) => {
+        if (m.turnId !== ev.turnId || m.role !== 'assistant' || !m.tools) return m;
+        touchedIds.push(m.id);
+        const tools = m.tools.map((t) => (t.callId === ev.callId && t.status === 'running' ? withProgress(t, ev.progress, ev.since) : t));
+        return { ...m, tools, updatedAt: Math.max(m.updatedAt, effectiveTs) };
+      });
+      const nextMsgCursors = recordMessageCursors(state.messageCursorById, touchedIds, eventSeq);
+      return {
+        ...state,
+        messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, updated),
+        ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+      };
+    }
     case 'turn.tool_result': {
       const prev = getOwn(state.messagesBySession, ev.sessionId);
       if (!prev) return state;
@@ -1198,18 +1230,17 @@ export function applySessionEvent(
       const updated = prev.map((m) => {
         if (m.turnId !== ev.turnId || m.role !== 'assistant') return m;
         touchedIds.push(m.id);
-        const tools = (m.tools ?? []).map((t) =>
-          t.callId === ev.callId
-            ? {
-                ...t,
-                status: ev.status,
-                ...(ev.detail !== undefined ? { detail: ev.detail } : {}),
-                ...(ev.error !== undefined ? { error: ev.error } : {}),
-                ...(ev.output !== undefined ? { output: ev.output } : {}),
-                finishedAt: ev.finishedAt,
-              }
-            : t,
-        );
+        const tools = (m.tools ?? []).map((t) => {
+          if (t.callId !== ev.callId) return t;
+          return {
+            ...withProgress(t),
+            status: ev.status,
+            ...(ev.detail !== undefined ? { detail: ev.detail } : {}),
+            ...(ev.error !== undefined ? { error: ev.error } : {}),
+            ...(ev.output !== undefined ? { output: ev.output } : {}),
+            finishedAt: ev.finishedAt,
+          };
+        });
         return {
           ...m,
           tools,

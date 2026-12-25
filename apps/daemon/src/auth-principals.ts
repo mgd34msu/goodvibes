@@ -622,6 +622,7 @@ function findForeignSessionIdInParams(
 
 const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
   'session.agentRuns',
+  'session.attachedPicture',
   'session.note',
   'session.signal',
   'session.tree',
@@ -1237,6 +1238,8 @@ export const ADMIN_ONLY_RPC_METHODS = new Set([
   'mcp.repin',
   'mcp.oauthStart',
   'mcp.oauthComplete',
+  'mcp.servers.signIn',
+  'mcp.servers.signOut',
 ]);
 
 export const ADMIN_ONLY_RPC_PREFIXES = [

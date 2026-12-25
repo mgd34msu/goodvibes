@@ -17,6 +17,8 @@ export {
   readBoundedTextStrict,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
+  wasConnectionLost,
+  wasNeverSent,
   type DnsLookupFn,
   type PinnedHttpsFetchImpl,
   type PinnedHttpsFetchOptions,
@@ -117,6 +119,7 @@ export {
   type LinuxCgroupWrapResult,
   type WrapWithLinuxCgroupOptions,
 } from './linux-cgroup.ts';
+export { removeOldSessionFolders, removeSessionFolder, sessionFolder, shareSessionFolder } from './session-folder.ts';
 export {
   resolveShellCommandArgv,
   type ResolveShellCommandOptions,
@@ -140,8 +143,9 @@ export {
 } from './loopback-peer.ts';
 export { buildSeatbeltProfile } from './seatbelt.ts';
 export { buildLandlockWrappedCommand } from './landlock.ts';
-export { newFolderBehindLink, StandInFolders } from './new-files.ts';
+export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
+export { setTrustedFolderCheck } from './worktree-git.ts';
 export { planGitFilters, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
 export {
   CommitHookRun, findCommitHooks, hookLabel, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
@@ -151,9 +155,11 @@ export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, q
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfJob } from './workflow-jobs.ts';
 export { Pace, rest, STEP_MS } from './pace.ts';
 export {
+  endCommand,
   launchDetachedCommand,
   runContained,
   runInteractiveTtyCommand,
+  signalCommand,
   spawnContainedProcess,
   stopChildGracefully,
   unrefTimer,

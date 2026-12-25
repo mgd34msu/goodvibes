@@ -69,6 +69,11 @@ jobs:
       - name: Build apps/web/dist
         run: bun run build:web
 
+      # They go with web-dist into every archive and desktop package, and onto the computer. The updater of installed
+      # versions takes no other new entry in an archive.
+      - name: Put the licenses of everything built in into apps/web/dist/licenses
+        run: bun scripts/collect-licenses.ts --out apps/web/dist/licenses
+
       - name: Build @goodvibes/plugin-sdk distributable package & tarball
         run: |
           set -euo pipefail
@@ -213,6 +218,9 @@ jobs:
           test -x "${SMOKE_ROOT}/bin/goodvibes-agent"
           test -x "${SMOKE_ROOT}/bin/goodvibes-daemon"
           test -f "${SMOKE_ROOT}/runtime/web-dist/index.html"
+          test -s "${SMOKE_ROOT}/runtime/web-dist/licenses/LIST.txt"
+          test -s "${SMOKE_ROOT}/runtime/web-dist/licenses/GPL-3.0.txt"
+          test -s "${SMOKE_ROOT}/runtime/web-dist/licenses/npm-packages.txt"
           test -f "${SMOKE_ROOT}/runtime/sdk/dist/index.d.ts"
           test -f "${SMOKE_ROOT}/runtime/sdk/dist/index.js"
           bun scripts/release-smoke.ts \
@@ -238,6 +246,9 @@ jobs:
           printf '%s\n' "$LIST" | grep -qx 'goodvibes-agent'
           printf '%s\n' "$LIST" | grep -qx 'goodvibes-daemon'
           printf '%s\n' "$LIST" | grep -qx 'web-dist/index.html'
+          printf '%s\n' "$LIST" | grep -qx 'web-dist/licenses/LIST.txt'
+          printf '%s\n' "$LIST" | grep -qx 'web-dist/licenses/GPL-3.0.txt'
+          printf '%s\n' "$LIST" | grep -qx 'web-dist/licenses/npm-packages.txt'
           printf '%s\n' "$LIST" | grep -qx 'sdk/dist/index.d.ts'
           printf '%s\n' "$LIST" | grep -qx 'sdk/dist/index.js'
           if ! printf '%s\n' "$LIST" | awk '/^\// || /(^|\/)\.\.(\/|$)/ || /\\/ { exit 1 }'; then
@@ -339,6 +350,9 @@ jobs:
           test -f apps/web/dist/index.html
           bun run desktop:bundle-check
 
+      - name: Add the licenses of the desktop program's Rust crates
+        run: bun scripts/collect-licenses.ts --out apps/web/dist/licenses --desktop "${{ matrix.rust_triple }}"
+
       - name: Build Tauri v2 desktop install images (${{ matrix.target }})
         shell: bash
         env:
@@ -349,7 +363,7 @@ jobs:
           cd apps/desktop
           bunx --bun @tauri-apps/cli@2 build \
             --bundles "${{ matrix.bundles }}" \
-            --config '{"bundle":{"externalBin":["binaries/goodvibes-daemon"]}}'
+            --config '{"bundle":{"externalBin":["binaries/goodvibes-daemon"],"resources":{"../../web/dist/licenses/":"licenses/"}}}'
 
       - name: Stage normalized Linux desktop install images
         if: matrix.os == 'linux'
@@ -364,6 +378,8 @@ jobs:
           # Verify both goodvibes-desktop and goodvibes-daemon sidecar are bundled inside .deb and .AppImage
           dpkg-deb -c "${DEB_SRC}" | grep -E '/goodvibes-desktop$'
           dpkg-deb -c "${DEB_SRC}" | grep -E '/goodvibes-daemon$'
+          dpkg-deb -c "${DEB_SRC}" | grep -E '/licenses/LIST\.txt$'
+          dpkg-deb -c "${DEB_SRC}" | grep -E '/licenses/desktop-crates\.txt$'
           CHECK_DIR="$(mktemp -d)"
           trap 'rm -rf "${CHECK_DIR}"' EXIT
           cp "${APPIMAGE_SRC}" "${CHECK_DIR}/check.AppImage"
@@ -372,6 +388,10 @@ jobs:
           ls -lh "${CHECK_DIR}/squashfs-root/usr/bin/"
           test -x "${CHECK_DIR}/squashfs-root/usr/bin/goodvibes-desktop"
           test -x "${CHECK_DIR}/squashfs-root/usr/bin/goodvibes-daemon"
+          test -s "${CHECK_DIR}/squashfs-root/usr/lib/GoodVibes/licenses/LIST.txt"
+          test -s "${CHECK_DIR}/squashfs-root/usr/lib/GoodVibes/licenses/desktop-crates.txt"
+          # The system libraries in the AppImage bring their licenses with them.
+          ls "${CHECK_DIR}/squashfs-root/usr/share/doc/" | grep -E '^libwebkit2gtk'
           cp "${APPIMAGE_SRC}" "dist-desktop/goodvibes-desktop-v4-${{ matrix.os }}-${{ matrix.arch }}.AppImage"
           chmod 0755 "dist-desktop/goodvibes-desktop-v4-${{ matrix.os }}-${{ matrix.arch }}.AppImage"
           cp "${DEB_SRC}" "dist-desktop/goodvibes-desktop-v4-${{ matrix.os }}-${{ matrix.arch }}.deb"
@@ -391,6 +411,7 @@ jobs:
           hdiutil attach "${DMG_SRC}" -nobrowse -readonly -mountpoint "${MOUNT_DIR}" >/dev/null
           APP_BUNDLE="$(find "${MOUNT_DIR}" -maxdepth 2 -type d -name 'GoodVibes*.app' | head -n 1)"
           test -n "${APP_BUNDLE}" && test -x "${APP_BUNDLE}/Contents/MacOS/goodvibes-desktop" && test -x "${APP_BUNDLE}/Contents/MacOS/goodvibes-daemon"
+          test -s "${APP_BUNDLE}/Contents/Resources/licenses/LIST.txt" && test -s "${APP_BUNDLE}/Contents/Resources/licenses/desktop-crates.txt"
           hdiutil detach "${MOUNT_DIR}" -force >/dev/null
           cp "${DMG_SRC}" "dist-desktop/goodvibes-desktop-v4-${{ matrix.os }}-${{ matrix.arch }}.dmg"
           ls -lh dist-desktop/

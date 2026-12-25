@@ -10,7 +10,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { assertSafeAttendeeEmail, assertSafeCaldavBaseUrl, isSafeAttendeeEmail, type RsvpStatus } from './caldav.ts';
-import { MAX_CALENDAR_BYTES, tooLargeError } from './ics-parts.ts';
+import { MAX_CALENDAR_BYTES, NO_TITLE, tooLargeError } from './ics-parts.ts';
 import { hasTable } from './migrations.ts';
 import { isValidCalendarDate, zonedWallClockToUtcMs } from './timezone.ts';
 import { resolveTimeZoneName } from './zone-names.ts';
@@ -1052,7 +1052,6 @@ export class CalendarAccountRegistry {
       const endIso = normalizeGraphDt(ev.end?.dateTime, ev.end?.timeZone);
       if (
         !isSafeCalendarPathSegment(ev.id)
-        || !ev.subject?.trim()
         || !startIso
         || !endIso
         || Date.parse(endIso) < Date.parse(startIso)
@@ -1066,7 +1065,7 @@ export class CalendarAccountRegistry {
         }));
       events.push({
         id: ev.id,
-        title: ev.subject,
+        title: ev.subject?.trim() || NO_TITLE,
         startIso,
         endIso,
         ...(ev.isAllDay === true ? { allDay: true } : {}),
@@ -1186,6 +1185,18 @@ export class CalendarAccountRegistry {
     const removed = this.db.transaction(() => {
       if (hasTable(this.db, 'mod_calendar_events')) this.db.query('DELETE FROM mod_calendar_events WHERE subscription_id = ?').run(id);
       this.readSharedFeedsAgain(id);
+      // What was deleted counts as long as a feed fills that calendar, or Google or a CalDAV server without an account.
+      if (hasTable(this.db, 'mod_calendar_deleted')) {
+        this.db.query(
+          `DELETE FROM mod_calendar_deleted
+            WHERE calendar_id = (SELECT calendar_id FROM mod_calendar_subscriptions WHERE id = ?)
+              AND calendar_id NOT IN (SELECT calendar_id FROM mod_calendar_subscriptions WHERE id <> ?)
+              AND NOT EXISTS (
+                SELECT 1 FROM mod_calendar_events ev
+                 WHERE ev.calendar_id = mod_calendar_deleted.calendar_id AND ev.account_id IS NULL AND ev.subscription_id IS NULL
+                   AND (ev.remote_href IS NOT NULL OR ev.id LIKE 'gcal\\_%' ESCAPE '\\'))`,
+        ).run(id, id);
+      }
       return this.db.query('DELETE FROM mod_calendar_subscriptions WHERE id = ?').run(id).changes > 0;
     })();
     if (removed) {

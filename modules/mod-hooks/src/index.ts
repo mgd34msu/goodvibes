@@ -5,14 +5,14 @@ import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contr
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_HOOKS_MIGRATIONS } from './migrations.ts';
-import { redactKnownValues } from '@goodvibes/redaction';
+import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpUrl,
   assertSafeServiceBaseUrl,
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
   pinnedHttpRequestAnyAddress,
-  readBoundedJsonStrict,
+  readBoundedTextStrict,
   resolveSafePublicDestination,
   resolveSafeServiceDestination, resolveShellCommandArgv,
   spawnContainedProcess,
@@ -288,7 +288,7 @@ function parseRichHookJson(raw: string): RichHookJsonParseResult {
   if (!trimmed.startsWith('{')) return { kind: 'none' };
   let parsedUnknown: unknown;
   try {
-    parsedUnknown = JSON.parse(trimmed);
+    parsedUnknown = parseJsonExactly(trimmed);
   } catch {
     return { kind: 'malformed', reason: 'Hook command returned malformed JSON payload (fail-closed)' };
   }
@@ -371,6 +371,7 @@ export type HookCommandRunnerFn = (
     readonly timeoutMs: number;
     readonly maxOutputBytes: number;
     readonly boundary?: 'host-allowed' | 'required' | undefined;
+    readonly sessionFolder?: string | undefined;
     readonly signal?: AbortSignal | undefined;
   },
 ) => Promise<HookCommandRunResult>;
@@ -384,6 +385,7 @@ async function runHookCommandWithStdin(
     readonly timeoutMs: number;
     readonly maxOutputBytes: number;
     readonly boundary?: 'host-allowed' | 'required' | undefined;
+    readonly sessionFolder?: string | undefined;
     readonly signal?: AbortSignal | undefined;
   },
 ): Promise<HookCommandRunResult> {
@@ -407,6 +409,7 @@ async function runHookCommandWithStdin(
     stderr: 'pipe',
     sandboxPolicy: 'contain',
     boundary: options.boundary ?? 'host-allowed',
+    sessionFolder: options.sessionFolder,
   });
   try {
     proc.stdin?.write(stdinPayload);
@@ -478,6 +481,7 @@ export class HookChainEngine {
   private readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   private readonly secretStore?: HookSecretStore | undefined;
   private readonly requireOsContainment?: (() => boolean) | undefined;
+  private readonly commandFolder?: ((sessionId?: string) => string | undefined) | undefined;
   private readonly memoryTraces: HookTraceRecord[] = [];
   private readonly disposeController = new AbortController();
 
@@ -488,6 +492,8 @@ export class HookChainEngine {
       readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
       readonly secretStore?: HookSecretStore | undefined;
       readonly requireOsContainment?: (() => boolean) | undefined;
+      /** What a session's commands have as `/tmp`, see `sessionFolder`. */
+      readonly commandFolder?: ((sessionId?: string) => string | undefined) | undefined;
     },
   ) {
     this.db = db;
@@ -495,6 +501,7 @@ export class HookChainEngine {
     this.judgmentPort = options?.judgmentPort;
     this.secretStore = options?.secretStore;
     this.requireOsContainment = options?.requireOsContainment;
+    this.commandFolder = options?.commandFolder;
     if (db) {
       runSchemaMigrations(db, 'mod-hooks', MOD_HOOKS_MIGRATIONS, {
         allowBaselineChecksumAdoption: true,
@@ -890,6 +897,7 @@ export class HookChainEngine {
             timeoutMs: 15_000,
             maxOutputBytes: 64 * 1024,
             boundary,
+            sessionFolder: this.commandFolder?.(context?.sessionId),
             signal,
             env: {
               GV_HOOK_STAGE: stage,
@@ -1173,7 +1181,7 @@ export class HookChainEngine {
           if (isJsonResp) {
             let parsed: unknown;
             try {
-              parsed = await readBoundedJsonStrict(resp, 32 * 1024, 'HTTP hook');
+              parsed = parseJsonExactly((await readBoundedTextStrict(resp, 32 * 1024, 'HTTP hook')).trim() || '{}');
             } catch (err) {
               const bodyDur = Date.now() - t0;
               if (!this.disposeController.signal.aborted && !context?.signal?.aborted && this.rules.get(rule.id) !== rule) {
@@ -1392,6 +1400,7 @@ export function createHooksModule(
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
     readonly secretStore?: HookSecretStore | undefined;
     readonly requireOsContainment?: (() => boolean) | undefined;
+    readonly commandFolder?: ((sessionId?: string) => string | undefined) | undefined;
   },
 ): GoodVibesModule {
   let engine: HookChainEngine | undefined = engineOrDb instanceof HookChainEngine ? engineOrDb : undefined;

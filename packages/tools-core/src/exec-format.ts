@@ -6,12 +6,15 @@
 
 export type ExecVerbosity = 'count_only' | 'minimal' | 'standard' | 'verbose';
 
-/** What a script gets to see of a tool that failed: the reason, and what the tool or command had put out. */
+/**
+ * What a model or a script gets to see of a tool that failed: the reason, and what the tool or command had put out.
+ * Tools of modules and MCP servers have only one text for both.
+ */
 export function toolFailureText(name: string, result: { readonly error?: string | undefined; readonly output: string }): string {
   const error = result.error?.trim() ?? '';
-  const output = result.output.trim();
+  const output = result.output.trimEnd();
   if (!error) return output || `Tool "${name}" failed`;
-  return output && !error.includes(output) ? `${error}\n${output}` : error;
+  return output && output.trim() !== error ? `${error}\n${output}` : error;
 }
 
 export const EXEC_LINES_KEPT: Readonly<Record<ExecVerbosity, number | null>> = {

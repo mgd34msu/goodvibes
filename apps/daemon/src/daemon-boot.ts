@@ -24,13 +24,12 @@ import {
   ProgramSignInNeededError,
   SteerNotPossibleError,
   SteerNotSentError,
-  withAccounts,
+  withAccount,
   type AgentDriver,
   type DriverModelList,
   type ProgramAccount,
 } from '@goodvibes/driver-core';
 import {
-  CredentialPoolManager,
   NativeAgentDriver,
   type DecisionRouterTier,
 } from '@goodvibes/driver-native';
@@ -78,10 +77,8 @@ export { isExecutionReservedHttpPath };
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { ProgramAccounts } from './program-accounts.ts';
 import { createDaemonShareAndRoomsService } from './share-and-rooms.ts';
-import { programProfileId } from './turn-driver.ts';
 import { ownPrices } from './usage-history.ts';
 
-const credentialPoolByRegistry = new WeakMap<DriverRegistry, CredentialPoolManager>();
 const acpRegistryByDriverRegistry = new WeakMap<DriverRegistry, DynamicAcpRegistry>();
 
 export function registerAcpRegistryForDriverRegistry(
@@ -522,8 +519,9 @@ export interface SessionProvenanceTracker {
 export function createSessionProvenanceTracker(deps: {
   readonly sink: EventSink;
   readonly live: DaemonLiveServices;
+  readonly isCutOffByPause: (sessionId: string) => boolean;
 }): SessionProvenanceTracker {
-  const { sink, live } = deps;
+  const { sink, live, isCutOffByPause } = deps;
   const delegatedChildSessions = new Set<string>();
   const delegationDepth = new Map<string, number>();
   const triggerOriginSessions = new Set<string>();
@@ -553,7 +551,7 @@ export function createSessionProvenanceTracker(deps: {
     if (
       row.is_delegated_child === 1
       && existingSess.status !== 'closed'
-      && (Boolean(existingSess.activeTurnId) || sink.listQueued(row.session_id).length > 0)
+      && (Boolean(existingSess.activeTurnId) || isCutOffByPause(row.session_id) || sink.listQueued(row.session_id).length > 0)
     ) {
       delegatedChildSessions.add(row.session_id);
     }
@@ -714,7 +712,7 @@ export interface DaemonDriversBundle {
 }
 
 export function createDaemonDrivers(deps: {
-  readonly programAccounts: Pick<ProgramAccounts, 'start' | 'startNow' | 'noteWarnings'>;
+  readonly programAccounts: Pick<ProgramAccounts, 'start' | 'startNow'>;
   readonly options: DaemonOptions;
   readonly dataDir: string;
   readonly dbPath: string;
@@ -735,6 +733,7 @@ export function createDaemonDrivers(deps: {
   readonly secretValuesProvider: () => readonly string[];
   readonly resolveSessionCwd: (sessionId: string) => string | undefined;
   readonly getActiveTurnSignal: (sessionId: string) => AbortSignal | undefined;
+  readonly permissionModeOf: (sessionId: string) => PermissionMode;
 }): DaemonDriversBundle {
   const {
     programAccounts,
@@ -755,6 +754,7 @@ export function createDaemonDrivers(deps: {
     secretValuesProvider,
     resolveSessionCwd,
     getActiveTurnSignal,
+    permissionModeOf,
   } = deps;
 
   const readTierModelsFromSettings = (): Partial<Record<DecisionRouterTier, string>> => {
@@ -818,11 +818,6 @@ export function createDaemonDrivers(deps: {
   const harnessProviderService = new HarnessProviderService((id) => drivers.get(id), {
     ...(dbPath !== ':memory:' ? { modelsFile: join(dataDir, 'program-models.json') } : {}),
   });
-  const credentialPool = new CredentialPoolManager({
-    secretStore: secrets,
-    ...(dbPath !== ':memory:' ? { metadataPath: join(dataDir, 'credential-pool.json') } : {}),
-  });
-  credentialPoolByRegistry.set(drivers, credentialPool);
 
   if (options.customDrivers && options.customDrivers.length > 0) {
     for (const d of options.customDrivers) drivers.register(d);
@@ -848,7 +843,6 @@ export function createDaemonDrivers(deps: {
       tools: directToolsRegistry,
       exposure,
       taintLedger: policy.taintLedger,
-      credentialPool,
       judgmentPort: () => live.currentJudgmentPort,
       resolveEndpoint: (model) => pluginHost.resolveProviderEndpoint(model),
       secretResolver: (k) => secrets.resolveRef(k),
@@ -857,6 +851,7 @@ export function createDaemonDrivers(deps: {
       secretValuesProvider,
       requireOsContainment: () => policy.requiresOsContainment(),
       isSandboxOff: () => sink.getSetting<unknown>('safety.sandbox', true) === false,
+      permissionModeOf,
       customProvidersPath: join(dataDir, 'providers.json'),
       compactionSnapshotDir: dbPath !== ':memory:' ? join(dataDir, 'compaction-snapshots') : undefined,
       contextWindowOverridesPath: dbPath !== ':memory:' ? join(dataDir, 'context-window-overrides.json') : undefined,
@@ -972,12 +967,12 @@ export function createDaemonDrivers(deps: {
     claudeDriver = new ClaudeCodeAgentDriver({
       stateDir: dataDir,
       requireOsContainment: requireOsContainmentFn,
-      onAuthChanged: (profileId) => harnessProviderService.accountChanged('claude-code', { profileId }),
+      onAuthChanged: () => harnessProviderService.accountChanged('claude-code', {}),
     });
     // Built per session, so the permission mode is clamped live and a session started from a channel gets a read-only ceiling.
     const baseAcpDriver = new AcpAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn });
-    const asSetUp = (account: ProgramAccount): Pick<DynamicAcpLaunchOptions, 'program' | 'arguments' | 'env'> => {
-      const set = programAccounts.startNow(account, 'acp');
+    const asSetUp = ({ acpAgentId }: ProgramAccount): Pick<DynamicAcpLaunchOptions, 'program' | 'arguments' | 'env'> => {
+      const set = programAccounts.startNow({ driverId: 'acp', acpAgentId });
       return set ? { program: set.path, arguments: set.arguments, env: accountEnv(process.env, set.variables) } : {};
     };
     const acpAgentDriver = (account: ProgramAccount, extraEnv: Record<string, string> = {}): AcpAgentDriver => {
@@ -995,7 +990,7 @@ export function createDaemonDrivers(deps: {
     const acpAccounts = new AcpAccounts({
       ...(dbPath !== ':memory:' ? { file: join(dataDir, 'acp-accounts.json') } : {}),
       driverFor: acpAgentDriver,
-      firstMethod: (account) => programAccounts.startNow(account, 'acp')?.fields[METHOD_FIELD],
+      firstMethod: ({ acpAgentId }) => programAccounts.startNow({ driverId: 'acp', acpAgentId })?.fields[METHOD_FIELD],
       secrets: {
         get: (key) => secrets.get(key),
         set: (key, value) => secrets.set(key, value, 'daemon-needed'),
@@ -1015,7 +1010,7 @@ export function createDaemonDrivers(deps: {
       probeAllAgents: async () => {
         const listed = acpRegistryByDriverRegistry.get(drivers)?.listAgents() ?? [];
         const agents = [...(isBareAcpAllowed() ? [undefined] : []), ...listed.map(({ acpAgentId }) => acpAgentId)]
-          .map((acpAgentId): ProgramAccount => ({ acpAgentId, profileId: programProfileId(sink, 'acp', acpAgentId) }));
+          .map((acpAgentId): ProgramAccount => ({ acpAgentId }));
         const statuses = await Promise.all(agents.map((account) => acpAgentDriver(account).probeStatus()));
         const seen = agents.flatMap((account, at) => (statuses[at]?.installed ? [acpAccounts.seenSignIn(account)] : []));
         const isSignedIn = seen.includes(true);
@@ -1050,7 +1045,7 @@ export function createDaemonDrivers(deps: {
       forgetAccount: (account) => { acpAccounts.remove(account); },
       dispose: () => { acpAccounts.dispose(); },
       startSession: async (sessionOpts) => {
-        const account: ProgramAccount = { acpAgentId: sessionOpts.acpAgentId, profileId: sessionOpts.profileId };
+        const account: ProgramAccount = { acpAgentId: sessionOpts.acpAgentId };
         const forAccount = {
           extraEnv: { ...acpAccounts.driver(account).ownVariables() },
           onModels: (list: DriverModelList) => harnessProviderService.noteModels('acp', list, account),
@@ -1112,7 +1107,7 @@ export function createDaemonDrivers(deps: {
     drivers.register(codex(accountDeps));
     drivers.register(openCode(accountDeps));
     drivers.register(muse(accountDeps));
-    drivers.register(withAccounts(dynamicAcpDriver, { accounts: programAccounts, create: () => dynamicAcpDriver }));
+    drivers.register(withAccount(dynamicAcpDriver, { accounts: programAccounts, create: () => dynamicAcpDriver }));
     drivers.register(antigravity(accountDeps));
   }
 
@@ -1194,63 +1189,55 @@ export function createDaemonFleetCoordinator(deps: {
     onRemoteControl,
   } = deps;
 
+  const endPause = (sessionId: string): void => {
+    pausedFleetSessions.delete(sessionId);
+    engine.dropPausedTurn(sessionId);
+  };
+
   const fleet = new FleetCoordinator(sink, {
     ...(onRemoteControl ? { onRemoteControl } : {}),
     pausedSessions: pausedFleetSessions,
     onStopNode: (node) => {
       if (node.sessionId) {
-        pausedFleetSessions.delete(node.sessionId);
+        endPause(node.sessionId);
         releaseDelegatedChild(node.sessionId);
         programActivities.stop(node.sessionId);
       }
     },
     onInterruptNode: (node) => {
       if (node.sessionId) {
-        pausedFleetSessions.delete(node.sessionId);
+        endPause(node.sessionId);
         releaseDelegatedChild(node.sessionId);
         programActivities.stop(node.sessionId);
       }
     },
     onKillNode: (node) => {
       if (node.sessionId) {
-        pausedFleetSessions.delete(node.sessionId);
+        endPause(node.sessionId);
         releaseDelegatedChild(node.sessionId);
         engine.cancelTurn(node.sessionId);
         void idleDriverSessions.closeOf(node.sessionId);
       }
     },
     onPauseNode: (node) => {
-      if (node.sessionId) {
-        pausedFleetSessions.add(node.sessionId);
-        programActivities.stop(node.sessionId);
-      }
+      if (!node.sessionId || pausedFleetSessions.has(node.sessionId)) return;
+      pausedFleetSessions.add(node.sessionId);
+      // Resumed and paused again, before what the first pause cut off has ended.
+      if (!engine.isCutOffByPause(node.sessionId)) programActivities.stop(node.sessionId);
+      fleet.showPause(node.sessionId, 'paused', { exceptNodeId: node.id });
+      live.contractsEngine?.noteSessionChange(node.sessionId);
     },
     onResumeNode: (node) => {
       if (!node.sessionId) return false;
       const sid = node.sessionId;
       pausedFleetSessions.delete(sid);
-      const drained = engine.drainSessionQueue(sid);
-      const refreshedSess = sink.getSession(sid);
-      const hasQueued = sink.listQueued(sid).length > 0;
-      const isStillRunningTurn = Boolean(refreshedSess && refreshedSess.status !== 'idle' && refreshedSess.activeTurnId);
+      // Resumed so soon that the paused turn has not ended yet, what it was at work on, or what waits, comes next.
+      const goesOn = engine.drainSessionQueue(sid) || Boolean(sink.getSession(sid)?.activeTurnId);
+      fleet.showPause(sid, goesOn ? 'running' : 'idle', { exceptNodeId: node.id });
+      live.contractsEngine?.noteSessionChange(sid);
       // Ephemeral `turn_*` nodes belong to a single cancelled turn; even if a queued turn drains
       // (creating a brand-new `turn_<next>` node), this `turn_*` node must settle cleanly to `'done'`.
-      if (node.id.startsWith('turn_')) {
-        return false;
-      }
-      if (drained) {
-        return true;
-      }
-      // Rapid pause->resume while Turn 1 is still settling its abort and queued work is waiting to drain:
-      if (isStillRunningTurn && hasQueued) {
-        return true;
-      }
-      // No queued work resumed and no pending drain: release any delegated subagent slot and return `false`
-      // so `FleetCoordinator.resumeNode` settles the node cleanly to `'idle'` (session) or `'done'` (subagent).
-      if (delegatedChildSessions.has(sid) && !isStillRunningTurn) {
-        releaseDelegatedChild(sid);
-      }
-      return false;
+      return goesOn && !node.id.startsWith('turn_');
     },
     onSteerNode: async (node, message) => {
       if (!node.sessionId) {
@@ -1446,8 +1433,7 @@ export function attachDistributedAndExecutionServices(
   daemonCtx.handoffV2 = createDaemonHandoffV2Service(daemonCtx);
   daemonCtx.shareAndRooms = createDaemonShareAndRoomsService(daemonCtx);
   daemonCtx.oidcAuth = createDaemonOidcAuthService(daemonCtx);
-  const pool = credentialPoolByRegistry.get(daemonCtx.drivers);
-  daemonCtx.execution = createDaemonExecutionRuntime(daemonCtx, pool);
+  daemonCtx.execution = createDaemonExecutionRuntime(daemonCtx);
   if (cleanupRefs) cleanupRefs.execution = daemonCtx.execution;
   acpRegistryByDriverRegistry.set(daemonCtx.drivers, daemonCtx.execution.acpRegistry);
   daemonCtx.externalProtocols = new ExternalProtocolsHandler(daemonCtx);

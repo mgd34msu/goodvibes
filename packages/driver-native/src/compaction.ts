@@ -10,6 +10,7 @@ import {
   type JudgmentPort,
 } from '@goodvibes/judgment';
 import { registerDecisionBatteries } from '@goodvibes/policy';
+import { PICTURE_TOKENS } from '@goodvibes/tools-core';
 import {
   COMPACTION_HANDOFF_HEADER,
   isSummary,
@@ -511,7 +512,6 @@ export type CompactionLifecycleEvent =
 // 2. Token Estimation, Auto-Compact Thresholds & Window Budgets
 // ---------------------------------------------------------------------------
 
-export const IMAGE_TOKEN_ESTIMATE = 1_600;
 export const DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT = 80;
 export const COMPACTION_BUFFER_TOKENS = 15_000;
 export const SAFETY_BUFFER_MAX_WINDOW_FRACTION = 0.125;
@@ -527,6 +527,16 @@ export const REINJECTED_END_MARKER = '<!-- goodvibes:reinjected-instructions:end
 export function estimateTextTokens(text: string): number {
   return Math.ceil(text.length / 4);
 }
+
+/** How much the files of messages take, where it is known: a PDF can be anything from one page to a book. */
+const fileTokens = new WeakMap<object, number>();
+
+export function setFileTokens(file: object, tokens: number): void {
+  fileTokens.set(file, tokens);
+}
+
+const tokensOfFiles = (files: readonly unknown[] | undefined): number =>
+  (files ?? []).reduce<number>((sum, file) => sum + ((typeof file === 'object' && file !== null ? fileTokens.get(file) : undefined) ?? PICTURE_TOKENS), 0);
 
 export function estimateMessageTokens(msg: CompactableMessage): number {
   let total = estimateTextTokens(msg.content);
@@ -545,13 +555,7 @@ export function estimateMessageTokens(msg: CompactableMessage): number {
   if (msg.toolCalls && msg.toolCalls.length > 0) {
     total += estimateTextTokens(JSON.stringify(msg.toolCalls));
   }
-  if (msg.images && msg.images.length > 0) {
-    total += msg.images.length * IMAGE_TOKEN_ESTIMATE;
-  }
-  if (msg.attachments && msg.attachments.length > 0) {
-    total += msg.attachments.length * IMAGE_TOKEN_ESTIMATE;
-  }
-  return Math.max(1, total);
+  return Math.max(1, total + tokensOfFiles(msg.images) + tokensOfFiles(msg.attachments));
 }
 
 export function estimateConversationTokens(messages: readonly CompactableMessage[]): number {

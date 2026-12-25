@@ -22,6 +22,9 @@ import {
 } from './paths.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 
+/** Linux takes no single argument of 128 KiB or more. */
+const MAX_CONFIG_BYTES = 128 * 1024;
+
 const LANDLOCK_BUN_LAUNCHER = [
   'import { constants, fstatSync } from "node:fs";',
   'import { dlopen, FFIType, ptr } from "bun:ffi";',
@@ -77,6 +80,7 @@ const LANDLOCK_BUN_LAUNCHER = [
   'const RW_FILE = ((1n << 0n) | (1n << 1n) | (1n << 2n) | (1n << 14n)) & fsAll;',
   'const pa = new Uint8Array(12);',
   'const paView = new DataView(pa.buffer);',
+  'const READ_FILES = 1n << 2n;',
   'const addPaths = (paths, isRw) => {',
   '  for (const p of paths || []) {',
   '    const fd = libc.open(Buffer.from(p + "\\0"), OPEN_FLAGS);',
@@ -85,7 +89,7 @@ const LANDLOCK_BUN_LAUNCHER = [
   '      const st = fstatSync(fd);',
   '      if (st.isSymbolicLink()) continue;',
   '      const isDir = st.isDirectory();',
-  '      const rights = isRw ? (isDir ? RW_DIR : RW_FILE) : (isDir ? RO_DIR : RO_FILE);',
+  '      const rights = p === "/proc" ? READ_FILES : isRw ? (isDir ? RW_DIR : RW_FILE) : (isDir ? RO_DIR : RO_FILE);',
   '      paView.setBigUint64(0, rights, true);',
   '      paView.setInt32(8, fd, true);',
   '      if (Number(scAdd(445n, rfd, 1, ptr(pa), 0)) < 0) {',
@@ -151,6 +155,10 @@ export function buildLandlockWrappedCommand(
     readonly around?: readonly string[] | undefined;
     /** The folder of `gitIdentityFolder`. */
     readonly gitIdentity?: string | undefined;
+    /** The home folder and other folders of the person that a command may read and write, except for what is denied in them. */
+    readonly ownFolders?: readonly string[] | undefined;
+    /** `privateTmpDir` lies in GoodVibes' own folder, which stays closed otherwise. */
+    readonly isSessionTmp?: boolean | undefined;
     readonly noOtherPrograms?: boolean | undefined;
   },
 ): string[] {
@@ -251,10 +259,12 @@ export function buildLandlockWrappedCommand(
   const addRoIfExists = (p: string): void => {
     if (p && existsSync(p)) roSet.add(p);
   };
-  // NEVER grant `/proc` root under Landlock (host PID namespace would expose `/proc/<daemon-pid>/environ`)
-  // and NEVER grant `/dev` root (Landlock traverses mountpoints, which would grant read/list access to
-  // `/dev/shm`, `/dev/mqueue`, and `/dev/pts`). Grant only `/proc/self` (which also backs `/dev/fd` and
-  // `/dev/stdin`/`stdout`/`stderr` symlinks) plus explicit safe character device nodes.
+  // Files in `/proc` can be read by their name, but not listed: Bun and other programs read their own memory map there
+  // when they start, and give up without it. Every new process gets a new folder, so a rule for that one alone isn't
+  // possible. What belongs to processes outside (their environment, memory, open files and folders) stays closed: Landlock
+  // itself refuses that. What anybody on the computer can read of them, such as the command line, is readable.
+  // NEVER grant `/dev` root (Landlock traverses mountpoints, which would grant read/list access to
+  // `/dev/shm`, `/dev/mqueue`, and `/dev/pts`), only explicit safe character device nodes.
   for (const sysRo of [
     '/usr',
     '/lib',
@@ -262,7 +272,7 @@ export function buildLandlockWrappedCommand(
     '/bin',
     '/sbin',
     '/etc',
-    '/proc/self',
+    '/proc',
     '/dev/null',
     '/dev/zero',
     '/dev/full',
@@ -526,7 +536,9 @@ export function buildLandlockWrappedCommand(
     ? options.privateTmpDir.trim()
     : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
   const tmpTarget = assertNotForbiddenSystemCwd(effectiveTmp, 'Landlock private temp directory');
-  if (existsSync(tmpTarget) && !overlapsDenied(tmpTarget)) {
+  if (options.isSessionTmp) {
+    rwSet.add(tmpTarget);
+  } else if (existsSync(tmpTarget) && !overlapsDenied(tmpTarget)) {
     grantRwExcludingSubtrees(tmpTarget, false);
   }
   if (existsSync('/dev/null')) rwSet.add('/dev/null');
@@ -549,7 +561,7 @@ export function buildLandlockWrappedCommand(
   }
 
   if (options.gitIdentity) roSet.add(options.gitIdentity);
-  const configJson = JSON.stringify({
+  const config = (): string => JSON.stringify({
     ro: [...roSet],
     rw: [...rwSet],
     abi: options.abiVersion,
@@ -557,6 +569,16 @@ export function buildLandlockWrappedCommand(
     // Git gives up when it can't open the person's own settings, so it gets others in their place.
     env: { GIT_CONFIG_GLOBAL: options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null' },
   });
+  const withoutOwnFolders = config();
+  for (const folder of options.ownFolders ?? []) {
+    const readable = new Set(roSet);
+    grantRwExcludingSubtrees(folder, false);
+    grantRo(folder, false);
+    for (const path of rwSet) if (!readable.has(path)) roSet.delete(path);
+  }
+  const withOwnFolders = config();
+  // A longer argument isn't possible. Without these folders a command that writes there gets an error.
+  const configJson = Buffer.byteLength(withOwnFolders) < MAX_CONFIG_BYTES ? withOwnFolders : withoutOwnFolders;
   const launcherPath = options.launcherPath?.trim() || process.execPath;
   return [launcherPath, '-e', LANDLOCK_BUN_LAUNCHER, '--', configJson, ...effectiveArgv];
 }

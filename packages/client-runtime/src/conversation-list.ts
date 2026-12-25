@@ -3,15 +3,14 @@
  * list, newest first, read page by page from each program by itself.
  */
 import {
-  conversationSourceName,
   UNTITLED_CONVERSATION,
   type ConversationImport,
   type ConversationPage,
   type ConversationSource,
   type ListedConversation,
 } from '@goodvibes/contracts/program-conversations';
-import { FIRST_ACCOUNT, programKey } from '@goodvibes/contracts/programs';
-import type { ProgramRpcCall } from './program-models.ts';
+import { programKey, type ProgramRef } from '@goodvibes/contracts/programs';
+import { programParams, type ProgramRpcCall } from './program-models.ts';
 import { newIdempotencyKey } from './rpc-error.ts';
 
 /** A program may have to start first, and an agent may take a minute for that. */
@@ -22,7 +21,7 @@ const MAX_PER_IMPORT = 1_000;
 export interface ConversationListChoice {
   /** A folder; without one, the conversations of all folders. */
   readonly cwd?: string | undefined;
-  /** The `key` of one of the `choices`; without one, all of them. */
+  /** The `key` of one of the `programs`; without one, all of them. */
   readonly program?: string | undefined;
   readonly search?: string | undefined;
 }
@@ -30,7 +29,7 @@ export interface ConversationListChoice {
 export interface ConversationRow extends ListedConversation {
   readonly key: string;
   readonly source: ConversationSource;
-  /** The program, with the account when it has more than one. */
+  /** The name of the program. */
   readonly from: string;
   readonly canDelete: boolean;
   /** What was said in it cannot be shown here; it only goes on. */
@@ -46,15 +45,10 @@ export interface ConversationProgram {
   readonly problem?: string | undefined;
 }
 
-/** A program, or one account of a program whose accounts have their conversations apart. */
-export type ConversationChoice = Pick<ConversationProgram, 'key' | 'name' | 'isNotInstalled'>;
-
 export interface ConversationListView {
   readonly rows: readonly ConversationRow[];
-  /** Everything that can be asked, also what is not chosen: the programs, and their accounts one by one. */
+  /** All that can be asked, also those that are not chosen. */
   readonly programs: readonly ConversationProgram[];
-  /** What the list can be narrowed to. */
-  readonly choices: readonly ConversationChoice[];
   /** The programs could not even be named. */
   readonly problem?: string | undefined;
   readonly isAsking: boolean;
@@ -70,11 +64,11 @@ export interface ImportOutcome {
 
 /** Before the programs have been named. */
 export const NO_CONVERSATIONS_YET: ConversationListView = {
-  rows: [], programs: [], choices: [], isAsking: true, isAnswered: false, hasMore: false,
+  rows: [], programs: [], isAsking: true, isAnswered: false, hasMore: false,
 };
 
-/** The key that `ConversationListChoice.program` takes for a program with all its accounts. */
-export function conversationProgramKey({ driverId, acpAgentId }: Pick<ConversationSource, 'driverId' | 'acpAgentId'>): string {
+/** The key that `ConversationListChoice.program` takes for a program. */
+export function conversationProgramKey({ driverId, acpAgentId }: ProgramRef): string {
   return programKey(driverId, acpAgentId);
 }
 
@@ -106,12 +100,6 @@ export function lastUsedText(at: number | undefined, now = Date.now()): string {
   const days = Math.round(minutes / 1_440);
   return days < 14 ? `${days} ${days === 1 ? 'day' : 'days'} ago` : new Date(at).toLocaleDateString();
 }
-
-const paramsOf = ({ driverId, acpAgentId, profileId }: ConversationSource) => ({
-  driverId,
-  ...(acpAgentId ? { acpAgentId } : {}),
-  ...(profileId ? { profileId } : {}),
-});
 
 const reasonOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
@@ -189,7 +177,7 @@ export class ConversationList {
     await Promise.all(parts.map(async ({ source, rows: picked }) => {
       try {
         const answer = await this.call('conversations.import', {
-          ...paramsOf(source),
+          ...programParams(source),
           conversations: picked.map(pickedConversation),
         }, { timeoutMs: 0, idempotencyKey: newIdempotencyKey() }) as ConversationImport;
         for (const row of picked) {
@@ -208,7 +196,7 @@ export class ConversationList {
 
   /** Deletes a conversation in the program that has it. */
   async delete(row: ConversationRow): Promise<void> {
-    await this.call('conversations.delete', { ...paramsOf(row.source), id: row.id }, { timeoutMs: LIST_TIMEOUT_MS });
+    await this.call('conversations.delete', { ...programParams(row.source), id: row.id }, { timeoutMs: LIST_TIMEOUT_MS });
     this.changeRows((known) => (known.key === row.key ? undefined : known));
   }
 
@@ -233,23 +221,12 @@ export class ConversationList {
 
   private chosen(): readonly KeyedSource[] {
     const { program } = this.choice;
-    return (this.sources ?? []).filter((source) => !program || source.key === program || conversationProgramKey(source) === program);
+    return (this.sources ?? []).filter((source) => !program || source.key === program);
   }
 
   /** Only what is on is named, and the settings lead here also from a program that is off. */
   private get isOff(): boolean {
     return this.sources !== undefined && this.choice.program !== undefined && this.chosen().length === 0;
-  }
-
-  private choices(programs: readonly ConversationProgram[]): readonly ConversationChoice[] {
-    const sources = this.sources ?? [];
-    return programs.flatMap(({ key, name, isNotInstalled }, at): readonly ConversationChoice[] => {
-      const one = { key, name, isNotInstalled };
-      const program = conversationProgramKey(sources[at]!);
-      if (key === program || sources.findIndex((source) => conversationProgramKey(source) === program) < at) return [one];
-      const isNowhere = programs.every((other, index) => other.isNotInstalled || conversationProgramKey(sources[index]!) !== program);
-      return [{ key: program, name: `${sources[at]!.name}, all accounts`, isNotInstalled: isNowhere }, one];
-    });
   }
 
   private shown(): ReadonlyArray<{ readonly source: KeyedSource; readonly reading: Reading }> {
@@ -286,11 +263,7 @@ export class ConversationList {
   private async nameSources(): Promise<void> {
     try {
       const sources = await this.call('conversations.programs', {}) as readonly ConversationSource[];
-      this.sources = sources.map((source) => {
-        const program = conversationProgramKey(source);
-        const isOnly = sources.filter((other) => conversationProgramKey(other) === program).length === 1;
-        return { ...source, key: isOnly ? program : `${program} ${source.profileId ?? FIRST_ACCOUNT}` };
-      });
+      this.sources = sources.map((source) => ({ ...source, key: conversationProgramKey(source) }));
       this.askMissing();
     } catch (err) {
       this.problem = reasonOf(err);
@@ -308,7 +281,7 @@ export class ConversationList {
     let next: Reading;
     try {
       const page = await this.call('conversations.list', {
-        ...paramsOf(source),
+        ...programParams(source),
         ...(cwd ? { cwd } : {}),
         ...(search ? { search } : {}),
         ...(reading.cursor === undefined ? {} : { cursor: reading.cursor }),
@@ -317,9 +290,9 @@ export class ConversationList {
       next = page.problem ? { ...reading, isAsking: false, problem: page.problem } : {
         rows: [...reading.rows, ...page.conversations.filter(({ id }) => !known.has(id)).map((conversation) => ({
           ...conversation,
-          key: `${conversationProgramKey(source)} ${conversation.id}`,
+          key: `${source.key} ${conversation.id}`,
           source,
-          from: conversationSourceName(source),
+          from: source.name,
           canDelete: page.canDelete === true,
           isWithoutHistory: page.isWithoutHistory === true,
         }))],
@@ -357,23 +330,19 @@ export class ConversationList {
     const problem = this.problem ?? (this.isOff ? 'This program is off.' : undefined);
     const shown = this.shown();
     const until = this.shownUntil(shown);
-    // Two accounts of an agent may both know a conversation.
-    const known = new Set<string>();
     const rows = shown
       .flatMap(({ reading }) => reading.rows)
-      .filter(({ key }) => !known.has(key) && known.add(key))
       .filter((row) => (row.lastUsedAt ?? 0) >= until && (!search || `${row.title}\n${row.cwd}`.toLowerCase().includes(search)))
       .sort((a, b) => (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0));
     const programs = (this.sources ?? []).map((source): ConversationProgram => {
-      const { key } = source;
+      const { key, name } = source;
       const { isAsking, problem: why } = shown.find((one) => one.source === source)?.reading ?? { isAsking: false };
       const isNotInstalled = why?.reason === 'not-installed';
-      return { key, name: conversationSourceName(source), isAsking, isNotInstalled, ...(why && !isNotInstalled ? { problem: why.message } : {}) };
+      return { key, name, isAsking, isNotInstalled, ...(why && !isNotInstalled ? { problem: why.message } : {}) };
     });
     this.onChange({
       rows,
       programs,
-      choices: this.choices(programs),
       ...(problem ? { problem } : {}),
       isAsking: !this.sources ? !problem : shown.some(({ reading }) => reading.isAsking),
       isAnswered: shown.some(({ reading }) => reading.isRead),

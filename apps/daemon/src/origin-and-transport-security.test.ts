@@ -1268,26 +1268,21 @@ describe('origin and transport security', () => {
     }
   });
 
-  test('session.setOverrides persists updates & clears synchronously BEFORE awaiting slow driver stop()', async () => {
+  test('session.setOverrides lets a running reply go on, and the next message starts at the new level', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r2-overrides-'));
     const startedModes: Array<string | undefined> = [];
     let stopCount = 0;
-    let stopEntered!: () => void;
-    let releaseStop!: () => void;
-    let stopEnteredPromise = new Promise<void>((r) => { stopEntered = r; });
-    let stopGate = new Promise<void>((r) => { releaseStop = r; });
-    const resetStopGate = (): void => {
-      stopEnteredPromise = new Promise<void>((r) => { stopEntered = r; });
-      stopGate = new Promise<void>((r) => { releaseStop = r; });
-    };
-    let gateNextStop = false;
+    let replyStarted!: () => void;
+    let finishReply!: () => void;
+    const isReplying = new Promise<void>((r) => { replyStarted = r; });
+    const isFinished = new Promise<void>((r) => { finishReply = r; });
 
     const stubDriver: AgentDriver = {
       id: 'native',
-      displayName: 'Stub Native Slow Stop',
+      displayName: 'Stub Native',
       capabilities: { streaming: true, tools: true, steer: false, rollback: false, usageProbe: false },
       async probeStatus() {
-        return { id: 'native', displayName: 'Stub Native Slow Stop', installed: true, authenticated: true, models: ['openai/gpt-5'], capabilities: this.capabilities };
+        return { id: 'native', displayName: 'Stub Native', installed: true, authenticated: true, models: ['openai/gpt-5'], capabilities: this.capabilities };
       },
       async startSession(opts) {
         startedModes.push(opts.permissionMode);
@@ -1295,16 +1290,15 @@ describe('origin and transport security', () => {
           driverId: 'native',
           sessionId: opts.sessionId,
           async sendTurn(prompt) {
+            if (prompt.includes('turn 1')) {
+              replyStarted();
+              await isFinished;
+            }
             return { content: `ok:${prompt}`, cancelled: false };
           },
           async interrupt() {},
           async stop() {
             stopCount += 1;
-            if (gateNextStop) {
-              gateNextStop = false;
-              stopEntered();
-              await stopGate;
-            }
           },
         };
       },
@@ -1333,55 +1327,41 @@ describe('origin and transport security', () => {
       const proj = daemon.engine.upsertProject({ name: 'OvProj', path: dir });
       const sess = daemon.engine.createSession({ projectId: proj.id, title: 'Override Sync Test' });
 
-      // Populate activeDriverSessions cache with initial jev-decides session
       let done = waitTurnDone(sess.id);
       await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: sess.id, content: 'turn 1' });
-      expect(await done).toBe('turn.completed');
+      await isReplying;
       expect(startedModes).toEqual(['jev-decides']);
 
-      // Conflicting permissionMode + autonomyLevel must throw without mutating overrides or evicting cached driver
+      // A mode and a level that contradict each other change nothing
       const conflictRes = await callRpc(daemon.url, daemon.token, 'session.setOverrides', {
         sessionId: sess.id,
         permissionMode: 'plan',
         autonomyLevel: 'yolo',
       });
       expect(conflictRes.ok).toBe(false);
-      expect(stopCount).toBe(0);
       expect(daemon.engine.getSessionOverrides(sess.id)).toBeUndefined();
 
-      // Narrow override while stop() is paused: override MUST already be persisted before stop() resolves
-      gateNextStop = true;
-      const setPromise = callRpc(daemon.url, daemon.token, 'session.setOverrides', {
+      const setRes = await callRpc(daemon.url, daemon.token, 'session.setOverrides', {
         sessionId: sess.id,
         permissionMode: 'plan',
         autonomyLevel: 'off',
       });
-      await stopEnteredPromise;
-
+      expect(setRes.ok).toBe(true);
       expect(daemon.engine.getSessionOverrides(sess.id)?.permissionMode).toBe('plan');
       expect(daemon.engine.getSessionOverrides(sess.id)?.autonomyLevel).toBe('off');
+      expect(stopCount).toBe(0);
+      finishReply();
+      expect(await done).toBe('turn.completed');
 
-      // A turn launched while old stop() is still pending MUST see the persisted 'plan' override immediately
       done = waitTurnDone(sess.id);
-      await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: sess.id, content: 'turn 2 during stop' });
+      await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: sess.id, content: 'turn 2' });
       expect(await done).toBe('turn.completed');
       expect(startedModes).toEqual(['jev-decides', 'plan']);
 
-      releaseStop();
-      expect((await setPromise).ok).toBe(true);
-
-      // Clear branch must ALSO clear overrides synchronously before slow stop() resolves
-      resetStopGate();
-      gateNextStop = true;
-      const clearPromise = callRpc(daemon.url, daemon.token, 'session.setOverrides', {
-        sessionId: sess.id,
-        clear: true,
-      });
-      await stopEnteredPromise;
+      expect((await callRpc(daemon.url, daemon.token, 'session.setOverrides', { sessionId: sess.id, clear: true })).ok).toBe(true);
       expect(daemon.engine.getSessionOverrides(sess.id)).toBeUndefined();
-      releaseStop();
-      expect((await clearPromise).ok).toBe(true);
     } finally {
+      finishReply();
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });
     }

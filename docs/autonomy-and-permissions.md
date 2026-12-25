@@ -19,6 +19,8 @@ Cycle autonomy live in the TUI with `Shift+Tab`, adjust it in `/autonomy` or `/s
 
 At every stop, `yolo` included, the built-in and your own `never-run` rules, OS sandboxing (unless you switch off **OS Contained Sandbox** in the settings), SSRF guards, and payment-card containment stay in force. You are asked about every purchase at every stop, see [Purchases](#purchases).
 
+You can change the stop while a reply runs. The reply goes on, and the new stop counts from the agent's next action, also for the agents it has started. A card that is already open stays open until you answer it.
+
 ### How `high` decides
 
 - The decision model sees the action, what you wrote in this conversation, and what the fixed rules noticed about the action. Passwords, keys and card numbers are masked first. So a push or pull request you asked for simply runs.
@@ -27,7 +29,7 @@ At every stop, `yolo` included, the built-in and your own `never-run` rules, OS 
 
 ### Without a decision model
 
-With no decision model set, `medium` and `high` act like `max`. The same goes for one that is set but doesn't answer; then GoodVibes tells you once and goes back to it as soon as it answers again. If a managed policy allows no level as high as `max`, they act like `low` instead.
+With no decision model set, `medium` and `high` act like `max`. The same goes for one that is set but doesn't answer: GoodVibes waits for it once, 30 seconds at most, tells you, and goes on without it everywhere. Meanwhile it tests in the background whether the model answers, and goes back to it as soon as it does. If a managed policy allows no level as high as `max`, they act like `low` instead.
 
 ### Runs nobody is watching
 
@@ -44,7 +46,7 @@ With `mod-payments` and a stored card, the agent buys in the browser by itself, 
 | `max`, `yolo` | Confirmed: bought at once. Declined: not bought. No answer in time: the agent buys it by itself |
 
 - `max` and `yolo` wait 10 minutes for your answer. You change that under **Personal → Payments**, or with the setting `payments.waitMinutes`. The card says at what time it is bought.
-- The spending limit of the payment card counts at every stop, per purchase and per day, together with other open purchases. Above it nothing is bought.
+- The spending limit of the payment card counts at every stop, per purchase and per day, together with other open purchases. Above it nothing is bought. A day begins at midnight in the time zone of your profile, or in that of the computer when the profile has none.
 - A rule for a shop, such as up to $50 at `shop.example.com`, limits what `max` and `yolo` buy there without an answer. Above the amount only what you confirm is bought. At the other stops you confirm every purchase, whatever the rules say.
 - The stop that is set when the time is up decides. After an answer that neither confirms nor declines, only a clear one counts.
 - When the shop asks for more in the end than you were asked about, you are asked again.

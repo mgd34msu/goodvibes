@@ -28,6 +28,7 @@ import { getActiveSession, getCurrentAutonomyLevel, setReplyDetails, type Active
 import {
   type ModalKeyEvent,
   type ModalNav,
+  listStep,
   getSettingsTopics,
   isModalInFlight,
   setModalInFlight,
@@ -323,15 +324,13 @@ export function handleSettingsModalKey(
   // Strictly isolate left topic-rail navigation so Left/Space/etc. NEVER leak into right-pane settings!
   if (!searching && wm.focusRegion === 'topics') {
     if (nav === 'move-up' || ev.name === 'pageup' || ev.name === 'home') {
-      const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
-      wm.topicIndex = Math.max(0, wm.topicIndex - step);
+      wm.topicIndex = Math.max(0, wm.topicIndex - listStep(ev));
       wm.selectedIndex = 0;
       wm.statusNotice = undefined;
       wm.pendingYoloConfirm = false;
       actions.renderNow();
     } else if (nav === 'move-down' || ev.name === 'pagedown' || ev.name === 'end') {
-      const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
-      wm.topicIndex = Math.min(Math.max(0, presentTopics.length - 1), wm.topicIndex + step);
+      wm.topicIndex = Math.min(Math.max(0, presentTopics.length - 1), wm.topicIndex + listStep(ev));
       wm.selectedIndex = 0;
       wm.statusNotice = undefined;
       wm.pendingYoloConfirm = false;
@@ -354,16 +353,14 @@ export function handleSettingsModalKey(
 
   // Right pane (`rows`) or active search results
   if (nav === 'move-up' || ev.name === 'pageup' || ev.name === 'home') {
-    const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
+    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
     wm.statusNotice = undefined;
     wm.pendingYoloConfirm = false;
     actions.renderNow();
     return;
   }
   if (nav === 'move-down' || ev.name === 'pagedown' || ev.name === 'end') {
-    const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
-    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + step);
+    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + listStep(ev));
     wm.statusNotice = undefined;
     wm.pendingYoloConfirm = false;
     actions.renderNow();
@@ -447,16 +444,14 @@ export function handleThemeModalKey(
   nav: ModalNav,
 ): void {
   if (nav === 'move-up' || ev.name === 'pageup' || ev.name === 'home') {
-    const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
+    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
     const previewTheme = wm.themes[wm.selectedIndex];
     if (previewTheme) actions.setThemeId(previewTheme.id);
     actions.renderNow();
     return;
   }
   if (nav === 'move-down' || ev.name === 'pagedown' || ev.name === 'end') {
-    const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
-    wm.selectedIndex = Math.min(Math.max(0, wm.themes.length - 1), wm.selectedIndex + step);
+    wm.selectedIndex = Math.min(Math.max(0, wm.themes.length - 1), wm.selectedIndex + listStep(ev));
     const previewTheme = wm.themes[wm.selectedIndex];
     if (previewTheme) actions.setThemeId(previewTheme.id);
     actions.renderNow();
@@ -489,14 +484,12 @@ export function handleSessionsModalKey(
     return;
   }
   if (nav === 'move-up' || ev.name === 'pageup' || ev.name === 'home') {
-    const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
+    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
     actions.renderNow();
     return;
   }
   if (nav === 'move-down' || ev.name === 'pagedown' || ev.name === 'end') {
-    const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
-    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + step);
+    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + listStep(ev));
     actions.renderNow();
     return;
   }
@@ -568,15 +561,13 @@ export function handleModulesModalKey(
     return;
   }
   if (nav === 'move-up' || ev.name === 'pageup' || ev.name === 'home') {
-    const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
+    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
     wm.statusNotice = undefined;
     actions.renderNow();
     return;
   }
   if (nav === 'move-down' || ev.name === 'pagedown' || ev.name === 'end') {
-    const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
-    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + step);
+    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + listStep(ev));
     wm.statusNotice = undefined;
     actions.renderNow();
     return;
@@ -636,13 +627,13 @@ export function handleOnboardingModalKey(
     wm.topicIndex = (wm.topicIndex + 1) % ONBOARDING_TOPICS.length;
     wm.selectedIndex = 0;
     actions.renderNow();
-  } else if (nav === 'move-up' || ev.name === 'up') {
+  } else if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
     wm.pendingYoloConfirm = false;
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - 1);
+    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
     actions.renderNow();
-  } else if (nav === 'move-down' || ev.name === 'down') {
+  } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
     wm.pendingYoloConfirm = false;
-    wm.selectedIndex = Math.min(Math.max(0, fields.length - 1), wm.selectedIndex + 1);
+    wm.selectedIndex = Math.min(Math.max(0, fields.length - 1), wm.selectedIndex + listStep(ev));
     actions.renderNow();
   } else if (ev.char === ' ' || nav === 'choose' || ev.name === 'return') {
     const f = fields[wm.selectedIndex];

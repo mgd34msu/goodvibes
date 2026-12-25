@@ -157,6 +157,91 @@ CREATE TABLE IF NOT EXISTS daemon_program_accounts (
 );
 `;
 
+/**
+ * Each outside program has one account from now on: the one it had first, named `default` until then. What
+ * is left to do for its others is done after the start, from `daemon_former_accounts`. A conversation from
+ * before there were places is only known to be with another account by the account it names.
+ */
+const DAEMON_ONE_ACCOUNT_EACH_SQL = `
+CREATE TABLE daemon_former_accounts (
+  driver_id TEXT NOT NULL,
+  acp_agent_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  account_json TEXT NOT NULL,
+  PRIMARY KEY (driver_id, acp_agent_id, account_id)
+);
+INSERT INTO daemon_former_accounts (driver_id, acp_agent_id, account_id, account_json)
+SELECT driver_id, acp_agent_id, account_id, account_json FROM daemon_program_accounts WHERE account_id <> 'default';
+CREATE TABLE daemon_one_account_each (
+  driver_id TEXT NOT NULL,
+  acp_agent_id TEXT NOT NULL,
+  account_json TEXT NOT NULL,
+  PRIMARY KEY (driver_id, acp_agent_id)
+);
+INSERT INTO daemon_one_account_each (driver_id, acp_agent_id, account_json)
+SELECT driver_id, acp_agent_id, CASE WHEN json_valid(account_json) THEN json_remove(account_json, '$.color') ELSE account_json END
+FROM daemon_program_accounts WHERE account_id = 'default';
+DROP TABLE daemon_program_accounts;
+ALTER TABLE daemon_one_account_each RENAME TO daemon_program_accounts;
+DELETE FROM settings WHERE key GLOB 'drivers.*.account';
+DELETE FROM settings WHERE key IN (
+  SELECT 'drivers.' || CASE WHEN acp_agent_id = '' THEN driver_id ELSE driver_id || ':' || acp_agent_id END || kind.column1 || account_id
+  FROM daemon_former_accounts, (VALUES ('.model.'), ('.options.')) AS kind
+);
+UPDATE OR REPLACE settings SET key = substr(key, 1, length(key) - length('.default')) WHERE key GLOB 'drivers.*.options.default';
+DELETE FROM daemon_driver_conversations
+WHERE json_valid(conversation_json)
+  AND json_extract(conversation_json, '$.profileId') IS NOT NULL AND json_extract(conversation_json, '$.place') IS NULL;
+`;
+
+/** What the user wanted of an MCP server in a program's own settings was kept for each account. */
+function leaveOutServersOfFormerAccounts(db: Database): void {
+  const row = db.query<{ value_json: string }, []>("SELECT value_json FROM settings WHERE key = 'drivers.mcpServers'").get();
+  let servers: unknown;
+  try {
+    servers = row ? JSON.parse(row.value_json) : undefined;
+  } catch {
+    // Not readable, and read as nothing.
+  }
+  if (!Array.isArray(servers)) return;
+  const left = servers.filter((server: unknown) => !(server && typeof server === 'object' && 'profileId' in server));
+  if (left.length < servers.length) {
+    db.query("UPDATE settings SET value_json = ? WHERE key = 'drivers.mcpServers'").run(JSON.stringify(left));
+  }
+}
+
+/** The chat each reply is said in, by the message it replies to. An empty `message_id` stands for what the agent says later by itself. */
+const DAEMON_CHANNEL_REPLIES_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_channel_replies (
+  session_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  sender TEXT NOT NULL,
+  PRIMARY KEY (session_id, message_id)
+);
+`;
+
+/** Until then only the messages themselves said which chat they came from: the last one of a session, and those that wait. */
+function findChatsOfSessions(db: Database): void {
+  const lastOf = db.query<{ id: string; content: string }, [string]>(
+    "SELECT id, content FROM messages WHERE session_id = ? AND role = 'user' AND own_turn_json IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1",
+  );
+  const waitingOf = db.query<{ id: string; content: string }, [string]>('SELECT id, content FROM queued_messages WHERE session_id = ?');
+  const store = db.query('INSERT OR IGNORE INTO daemon_channel_replies (session_id, message_id, channel_id, sender) VALUES (?, ?, ?, ?)');
+  const bindings = db.query<{ channel_id: string; session_id: string }, []>('SELECT channel_id, session_id FROM channel_session_bindings').all();
+  for (const { channel_id: channelId, session_id: sessionId } of bindings) {
+    const start = `[Channel ${channelId} from `;
+    const last = lastOf.get(sessionId);
+    for (const message of [...(last ? [last] : []), ...waitingOf.all(sessionId)]) {
+      const end = message.content.startsWith(start) ? message.content.indexOf(']: ') : -1;
+      if (end < 0) continue;
+      const sender = message.content.slice(start.length, end);
+      store.run(sessionId, message.id, channelId, sender);
+      if (message === last) store.run(sessionId, '', channelId, sender);
+    }
+  }
+}
+
 /** Every conversation of an outside program that a session has gone on in. One belongs to one session only. */
 const DAEMON_PROGRAM_CONVERSATIONS_DDL = `
 CREATE TABLE IF NOT EXISTS daemon_program_conversations (
@@ -557,6 +642,24 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: DAEMON_PROGRAM_ACCOUNTS_DDL,
     up(db) {
       db.exec(DAEMON_PROGRAM_ACCOUNTS_DDL);
+    },
+  },
+  {
+    version: 9,
+    name: 'daemon_one_account_each_v9',
+    checksumSource: DAEMON_ONE_ACCOUNT_EACH_SQL,
+    up(db) {
+      db.exec(DAEMON_ONE_ACCOUNT_EACH_SQL);
+      leaveOutServersOfFormerAccounts(db);
+    },
+  },
+  {
+    version: 10,
+    name: 'daemon_channel_replies_v10',
+    checksumSource: `${DAEMON_CHANNEL_REPLIES_DDL}\nSessions whose last message came from a chat channel go on there.`,
+    up(db) {
+      db.exec(DAEMON_CHANNEL_REPLIES_DDL);
+      findChatsOfSessions(db);
     },
   },
 ];

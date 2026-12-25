@@ -1,6 +1,6 @@
 /**
- * The accounts of the outside programs on the login screen, and signing in to them and to the MCP
- * servers that are in their own settings.
+ * The accounts of the outside programs on the login screen, and signing in to them and to MCP servers:
+ * those in the programs' own settings, and those of GoodVibes.
  */
 import {
   answerProgramSignIn,
@@ -9,29 +9,38 @@ import {
   followProgramSignIn,
   loadProgramAccount,
   loadProgramAccounts,
-  programAccountKey,
-  signInRef,
+  signInToMcpServer,
   signInToProgramServer,
+  signOutOfMcpServer,
   signOutOfProgram,
   startProgramSignIn,
-  type ProgramAccountRef,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import {
-  FIRST_ACCOUNT,
   isSameServer,
   isSignInLink,
   isSignInOver,
+  programKey,
   programServerActions,
   type DriverId,
   type ProgramAccountStatus,
+  type ProgramRef,
   type ProgramServerRef,
   type ProgramSignIn,
   type SignInAnswer,
 } from '@goodvibes/contracts';
 import { isReachedOverSsh } from '../program-login.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
-import { reconcileProviderSelection, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
+import {
+  isModalInFlight,
+  listStep,
+  readMcpServers,
+  reconcileProviderSelection,
+  setModalInFlight,
+  showMcpServers,
+  type ModalKeyEvent,
+  type ModalNav,
+} from './modal-keys/loaders.ts';
 import { fieldToFill, filterProviderModalEntries, type ProviderModalEntry } from './modals.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -39,16 +48,18 @@ import { deleteLastCodePoint } from './width.ts';
 
 type LoginScreen = Extract<ActiveWorkspaceModal, { kind: 'providers' }>;
 type ServerScreen = Extract<ActiveWorkspaceModal, { kind: 'program-server' }>;
-type SignInScreen = LoginScreen | ServerScreen;
+type McpScreen = Extract<ActiveWorkspaceModal, { kind: 'mcp' }>;
+type SignInScreen = LoginScreen | ServerScreen | McpScreen;
 type Actions = Pick<TuiSessionActions, 'renderNow' | 'openInBrowser' | 'lendTerminal'>;
 
 /** Ctrl+\ gives a terminal back that a program does not leave by itself. */
 const GIVE_BACK_KEY = '\x1c';
 
-function accountEntries(account: ProgramAccountRef, status: ProgramAccountStatus, models: readonly string[]): readonly ProviderModalEntry[] {
+const keyOf = ({ driverId, acpAgentId }: ProgramRef): string => programKey(driverId, acpAgentId);
+
+function accountEntries(account: ProgramRef, status: ProgramAccountStatus, models: readonly string[]): readonly ProviderModalEntry[] {
   if (status.state === 'not-installed') return [];
-  const isFirst = (account.profileId ?? FIRST_ACCOUNT) === FIRST_ACCOUNT;
-  const id = `${account.acpAgentId ?? account.driverId}${isFirst ? '' : `-${account.profileId}`}`;
+  const id = account.acpAgentId ?? account.driverId;
   const name = sanitizeDisplayText(status.name);
   const shared = { configured: status.state === 'signed-in', defaultModels: models, modelCount: models.length };
   if (status.methods.length === 0) return [{ ...shared, id, displayName: name, program: { account, status } }];
@@ -133,8 +144,12 @@ class SignInVisit {
     this.say(
       ended?.state === 'signed-in' ? `✓ Signed in to ${name}`
         : ended?.state === 'cancelled' ? 'The sign-in was cancelled.'
-          : ended?.error ?? `The sign-in to ${name} did not succeed.`,
+          : this.failure(name, ended?.error),
     );
+  }
+
+  protected failure(name: string, error: string | undefined): string {
+    return error ?? `The sign-in to ${name} did not succeed.`;
   }
 
   /** Connects the user's own terminal to the program, until the program ends. */
@@ -209,13 +224,13 @@ class LoginVisit extends SignInVisit {
   }
 
   /** Reads every account; each one shows as soon as its program has answered. */
-  async readAll(onAccount: (status: ProgramAccountStatus, account: ProgramAccountRef) => void): Promise<void> {
+  async readAll(onAccount: (status: ProgramAccountStatus, account: ProgramRef) => void): Promise<void> {
     const { drivers } = await this.client.call<{
       drivers: ReadonlyArray<{ id: DriverId; models?: readonly string[] }>;
     }>('drivers.status', {});
     const { accounts } = await loadProgramAccounts(this.call);
-    const refs = accounts.filter(({ isOn }) => isOn).map(signInRef);
-    const keys = new Set(refs.map(programAccountKey));
+    const refs = accounts.filter(({ isOn }) => isOn).map(({ driverId, acpAgentId }): ProgramRef => ({ driverId, acpAgentId }));
+    const keys = new Set(refs.map(keyOf));
     for (const key of this.tui.programAccounts.keys()) if (!keys.has(key)) this.tui.programAccounts.delete(key);
     await Promise.all(refs.map(async (account) => {
       const models = account.driverId === 'acp' ? [] : drivers.find(({ id }) => id === account.driverId)?.models ?? [];
@@ -225,11 +240,11 @@ class LoginVisit extends SignInVisit {
     }));
   }
 
-  private async read(account: ProgramAccountRef, models = this.modelsOf(account)): Promise<ProgramAccountStatus | undefined> {
+  private async read(account: ProgramRef, models = this.modelsOf(account)): Promise<ProgramAccountStatus | undefined> {
     const status = await loadProgramAccount(this.call, account);
     if (this.isOver()) return undefined;
     const { login, tui } = this;
-    tui.programAccounts.set(programAccountKey(account), accountEntries(account, status, models));
+    tui.programAccounts.set(keyOf(account), accountEntries(account, status, models));
     const focused = filterProviderModalEntries(login.providers, login.query, login.filter)[login.selectedIndex]?.id;
     login.providers = [
       ...login.providers.filter(({ program }) => !program),
@@ -240,39 +255,92 @@ class LoginVisit extends SignInVisit {
     return status;
   }
 
-  select(account: ProgramAccountRef): void {
-    reconcileProviderSelection(this.login, this.tui.programAccounts.get(programAccountKey(account))?.[0]?.id);
+  select(account: ProgramRef): void {
+    reconcileProviderSelection(this.login, this.tui.programAccounts.get(keyOf(account))?.[0]?.id);
   }
 
-  private modelsOf(account: ProgramAccountRef): readonly string[] {
-    return this.tui.programAccounts.get(programAccountKey(account))?.[0]?.defaultModels ?? [];
+  private modelsOf(account: ProgramRef): readonly string[] {
+    return this.tui.programAccounts.get(keyOf(account))?.[0]?.defaultModels ?? [];
   }
 
-  async show(name: string, account: ProgramAccountRef, begun: ProgramSignIn, opensPages: boolean): Promise<void> {
+  async show(name: string, account: ProgramRef, begun: ProgramSignIn, opensPages: boolean): Promise<void> {
     await this.follow(name, begun, opensPages);
     if (!this.isOver()) await this.read(account);
   }
 
-  begin(name: string, account: ProgramAccountRef, method: string | undefined): void {
+  begin(name: string, account: ProgramRef, method: string | undefined): void {
     this.say(`Starting the sign-in to ${name}…`);
     void startProgramSignIn(this.call, account, { method, remote: this.isRemote })
       .then((begun) => this.show(name, account, begun, true))
       .catch(this.sayError);
   }
 
-  useServersAgain(account: ProgramAccountRef, servers: readonly ProgramServerRef[]): void {
+  useServersAgain(account: ProgramRef, servers: readonly ProgramServerRef[]): void {
     void Promise.all(servers.map((server) => chooseForProgramServer(this.call, server, 'use'))).then(async () => {
       this.say(`Used again: ${servers.map(({ name }) => name).join(', ')}`);
       await this.read(account);
     }).catch(this.sayError);
   }
 
-  signOut(name: string, account: ProgramAccountRef): Promise<void> {
+  signOut(name: string, account: ProgramRef): Promise<void> {
     return signOutOfProgram(this.call, account).then(async () => {
       this.say(`Signed out of ${name}`);
       await this.read(account);
     }).catch(this.sayError);
   }
+}
+
+/** The MCP servers that GoodVibes connects itself. */
+class McpVisit extends SignInVisit {
+  constructor(tui: TuiSessionState, actions: Actions, private readonly mcp: McpScreen) {
+    super(tui, actions, mcp);
+  }
+
+  protected override failure(name: string, error: string | undefined): string {
+    return `The sign-in to ${name} failed${error ? `: ${error}` : '.'}`;
+  }
+
+  /** Shows how the servers stand now. Why a sign-in failed stands at its server. */
+  private async read(id: string): Promise<void> {
+    this.tui.mcpLoadSeq += 1;
+    const servers = await readMcpServers(this.tui);
+    if (this.isOver()) return;
+    showMcpServers(this.mcp, servers);
+    if (servers.find((server) => server.id === id)?.signIn?.state === 'failed') this.mcp.statusNotice = undefined;
+    this.actions.renderNow();
+  }
+
+  private run(id: string, what: string, work: () => Promise<void>): void {
+    const opKey = `mcp:sign-in:${id}`;
+    if (isModalInFlight(this.mcp, opKey)) return;
+    setModalInFlight(this.mcp, opKey, true);
+    void work()
+      .catch((err: unknown) => this.say(`${what} failed: ${err instanceof Error ? err.message : String(err)}`))
+      .then(() => this.read(id))
+      .catch(() => {})
+      .finally(() => setModalInFlight(this.mcp, opKey, false));
+  }
+
+  signIn(id: string): void {
+    this.say(`Starting the sign-in to "${id}"…`);
+    this.run(id, 'The sign-in', async () => this.follow(`"${id}"`, await signInToMcpServer(this.call, id, this.isRemote), true));
+  }
+
+  signOut(id: string): void {
+    this.say(`Signing out of "${id}"…`);
+    this.run(id, 'Signing out', async () => {
+      await signOutOfMcpServer(this.call, id);
+      this.say(`Signed out of "${id}"`);
+    });
+  }
+}
+
+export function signInToMcp(tui: TuiSessionState, actions: Actions, screen: McpScreen, id: string): void {
+  new McpVisit(tui, actions, screen).signIn(id);
+}
+
+export function signOutOfMcp(tui: TuiSessionState, actions: Actions, screen: McpScreen, id: string): void {
+  new McpVisit(tui, actions, screen).signOut(id);
 }
 
 /** The accounts read earlier show at once with the other providers. */
@@ -281,10 +349,10 @@ export function knownProgramAccounts(tui: TuiSessionState): readonly ProviderMod
 }
 
 /** Asks the programs how their accounts stand. `wanted` is signed in to as soon as its program has answered. */
-export function showProgramAccounts(tui: TuiSessionState, actions: Actions, screen: LoginScreen, wanted?: ProgramAccountRef): void {
+export function showProgramAccounts(tui: TuiSessionState, actions: Actions, screen: LoginScreen, wanted?: ProgramRef): void {
   const visit = new LoginVisit(tui, actions, screen);
   void visit.readAll((status, account) => {
-    if (wanted && screen.mode === 'browse' && programAccountKey(account) === programAccountKey(wanted)) {
+    if (wanted && screen.mode === 'browse' && keyOf(account) === keyOf(wanted)) {
       visit.select(account);
       const [method] = status.methods;
       if (method) {
@@ -313,8 +381,8 @@ export function signInToProgram(tui: TuiSessionState, actions: Actions, screen: 
 export function useProgramServersAgain(tui: TuiSessionState, actions: Actions, screen: LoginScreen, { program }: ProviderModalEntry): void {
   const names = program?.status.leftOutServers;
   if (!program || !names?.length) return;
-  const { driverId, profileId } = program.status;
-  new LoginVisit(tui, actions, screen).useServersAgain(program.account, names.map((name) => ({ driverId, profileId, name })));
+  const { driverId } = program.status;
+  new LoginVisit(tui, actions, screen).useServersAgain(program.account, names.map((name) => ({ driverId, name })));
 }
 
 /** Opens what can be done about an MCP server that needs a sign-in, from the line that says so. */
@@ -338,10 +406,10 @@ export function handleProgramServerKey(tui: TuiSessionState, actions: Actions, s
   }
   const { choices } = programServerOnScreen(tui, screen);
   const last = Math.max(0, choices.length - 1);
-  if (nav === 'move-up' || ev.name === 'up') {
-    screen.selectedIndex = Math.max(0, screen.selectedIndex - 1);
-  } else if (nav === 'move-down' || ev.name === 'down') {
-    screen.selectedIndex = Math.min(last, screen.selectedIndex + 1);
+  if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
+    screen.selectedIndex = Math.max(0, screen.selectedIndex - listStep(ev));
+  } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
+    screen.selectedIndex = Math.min(last, screen.selectedIndex + listStep(ev));
   } else if (nav === 'choose' || ev.name === 'return') {
     const choice = choices[Math.min(last, screen.selectedIndex)];
     if (!choice) return;

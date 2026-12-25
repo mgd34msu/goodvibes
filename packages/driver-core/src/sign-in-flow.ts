@@ -52,7 +52,7 @@ interface Flow {
 function toldWithout(err: unknown, secrets: ReadonlySet<string>): string {
   let text = err instanceof Error ? err.message : String(err);
   for (const secret of [...secrets].sort((a, b) => b.length - a.length)) text = text.replaceAll(secret, '…');
-  return sanitizeDriverErrorText(text.replace(/https?:\/\/\S+/g, '…'), MAX_ERROR_CHARS);
+  return sanitizeDriverErrorText(text.replace(/https?:\/\/[^\s"]+/g, '…'), MAX_ERROR_CHARS);
 }
 
 function noteSecretsOf(answer: SignInAnswer, secrets: Set<string>): void {

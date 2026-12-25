@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { spokenText } from '@goodvibes/contracts';
 
 /**
  * Streaming spoken-turn pipeline lifted from v3 `platform/voice/spoken-turn/`:
  * - `StreamingCodeFenceFilter`: strips ``` fenced code blocks across streaming chunk boundaries
- * - `stripMarkdownForSpeech`: turns headings, links, bold/italic, tables, and inline code into natural speech
+ * - `stripMarkdownForSpeech`: the words of one piece of text, in one line
  * - `TtsTextChunker`: accumulates streaming deltas and flushes clean sentence chunks
  * - `StreamingVoiceSessionManager`: bounded 2-slot synthesis pipeline with immediate `interrupt()` (barge-in)
  */
@@ -72,18 +73,7 @@ export class StreamingCodeFenceFilter {
 }
 
 export function stripMarkdownForSpeech(raw: string): string {
-  return raw
-    .replace(/```[\s\S]*?```/g, ' (code omitted) ')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/!\[([^\[\]\r\n]*)\]\([^()\r\n]+\)/g, '$1')
-    .replace(/\[([^\[\]\r\n]+)\]\([^()\r\n]+\)/g, '$1')
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/^>\s+/gm, '')
-    .replace(/^[-*+]\s+/gm, '')
-    .replace(/(\*\*|__|\*|_)(.*?)\1/g, '$2')
-    .replace(/https?:\/\/\S+/g, 'a link')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return spokenText(raw.replace(/```[\s\S]*?```/g, ' (code omitted) ')).replace(/\s+/g, ' ').trim();
 }
 
 export class TtsTextChunker {
@@ -185,12 +175,17 @@ export interface SpokenTurnStatus {
   readonly interrupted: boolean;
 }
 
+/** `message` is what is spoken up to the end of this piece, which alone may not tell its language. `language` is that of the listener. */
 export type ChunkSynthesizerFn = (
   text: string,
   voice?: string,
   provider?: string,
   signal?: AbortSignal,
+  about?: { readonly message: string; readonly language?: string | undefined },
 ) => Promise<{ readonly mimeType: string; readonly audioBase64: string }>;
+
+/** So much of what was spoken last is kept to tell the language. */
+const MAX_MESSAGE_CHARS = 2_000;
 
 export const MAX_SPOKEN_DELTA_CHARS = 8_192;
 export const MAX_SPOKEN_SESSION_CHARS = 65_536;
@@ -204,6 +199,8 @@ interface InternalSpokenSession {
   readonly turnId: string;
   readonly voice?: string | undefined;
   readonly provider?: string | undefined;
+  readonly language?: string | undefined;
+  message: string;
   readonly chunker: TtsTextChunker;
   readonly chunks: SpokenAudioChunk[];
   readonly pending: Array<Promise<void>>;
@@ -281,7 +278,12 @@ export class StreamingVoiceSessionManager {
   }
 
   start(
-    voiceOrOptions?: string | { readonly voice?: string | undefined; readonly provider?: string | undefined; readonly turnId?: string | undefined },
+    voiceOrOptions?: string | {
+      readonly voice?: string | undefined;
+      readonly provider?: string | undefined;
+      readonly turnId?: string | undefined;
+      readonly language?: string | undefined;
+    },
     providerArg?: string,
   ): string {
     this.hooks?.assertActive?.();
@@ -307,6 +309,8 @@ export class StreamingVoiceSessionManager {
       turnId: requestedTurnId || id,
       ...(voice ? { voice } : {}),
       ...(provider ? { provider } : {}),
+      language: typeof voiceOrOptions === 'object' ? voiceOrOptions.language : undefined,
+      message: '',
       chunker: new TtsTextChunker(),
       chunks: [],
       pending: [],
@@ -386,6 +390,11 @@ export class StreamingVoiceSessionManager {
     s.chunks.sort((a, b) => a.index - b.index);
   }
 
+  private speakPiece(s: InternalSpokenSession, text: string): ReturnType<ChunkSynthesizerFn> {
+    s.message = `${s.message} ${text}`.trimStart().slice(-MAX_MESSAGE_CHARS);
+    return this.synthesizeChunk(text, s.voice, s.provider, s.abortController.signal, { message: s.message, language: s.language });
+  }
+
   async pushDelta(sessionId: string, delta: string): Promise<number> {
     this.hooks?.assertActive?.();
     const now = this.nowMs();
@@ -432,7 +441,7 @@ export class StreamingVoiceSessionManager {
         }
         const idx = s.nextIndex++;
         queued += 1;
-        const task = this.synthesizeChunk(text, s.voice, s.provider, s.abortController.signal)
+        const task = this.speakPiece(s, text)
           .then((res) => {
             this.bufferChunkOrFail(s, idx, text, res);
           })
@@ -493,7 +502,7 @@ export class StreamingVoiceSessionManager {
             break;
           }
           const idx = s.nextIndex++;
-          const task = this.synthesizeChunk(text, s.voice, s.provider, s.abortController.signal)
+          const task = this.speakPiece(s, text)
             .then((res) => {
               this.bufferChunkOrFail(s, idx, text, res);
             })

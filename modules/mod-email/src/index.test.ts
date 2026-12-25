@@ -6,8 +6,8 @@ import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import {
   createEmailModule,
   EmailService,
-  extractGmailBody,
   fetchRecentViaImap,
+  readGmailContent,
   runSingleFlight,
   type GmailMessagePart,
   type SingleFlightEntry,
@@ -27,13 +27,16 @@ describe('mod-email', () => {
       svc.read(mail.id, 'sess-1');
       expect(exposure.isExposed('sess-1')).toBe(true);
       await svc.send({ to: 'friend@example.com', subject: 'Hi', body: 'Hello' });
-      expect(sent).toEqual(['friend@example.com']);
+      // What looks like an address in a name is not one, and nobody gets a mail twice.
+      await svc.send({ to: '"Sales, a@x.example" <bob@example.com>, Team: Ann (home) <ann@example.com>, BOB@example.com;', subject: 'Hi', body: 'Hello' });
+      expect(sent).toEqual(['friend@example.com', 'bob@example.com, ann@example.com']);
+      await expect(svc.send({ to: 'friend@example.com, Bob', subject: 'Hi', body: 'Hello' })).rejects.toThrow('"Bob"');
     } finally {
       db.close();
     }
   });
 
-  test('getAttachment forces taintLedger incomplete for binary/opaque/disguised/over-long attachments and retains full 35 KiB textual attachments', () => {
+  test('getAttachment forces taintLedger incomplete for binary/opaque/disguised/over-long attachments and retains full 35 KiB textual attachments', async () => {
     const db = new Database(':memory:');
     try {
       const exposure = new ExposureTracker();
@@ -54,7 +57,7 @@ describe('mod-email', () => {
         contentType: 'text/plain',
         contentBase64: Buffer.from(text35k, 'utf8').toString('base64'),
       });
-      svc.getAttachment(att35k.id, 'sess-35k');
+      await svc.getAttachment(att35k.id, 'sess-35k');
       expect(taintLedger.isIncomplete('sess-35k')).toBe(false);
       expect(taintLedger.getSources('sess-35k')[0]?.text).toContain(tail35k);
 
@@ -65,7 +68,7 @@ describe('mod-email', () => {
           contentType: 'text/plain',
           contentBase64: Buffer.from('b'.repeat(chars), 'utf8').toString('base64'),
         });
-        svc.getAttachment(huge.id, `sess-${chars}`);
+        await svc.getAttachment(huge.id, `sess-${chars}`);
         expect(taintLedger.isIncomplete(`sess-${chars}`)).toBe(true);
       }
 
@@ -75,7 +78,7 @@ describe('mod-email', () => {
         contentType: 'application/pdf',
         contentBase64: Buffer.from('%PDF-1.7 fake pdf content', 'utf8').toString('base64'),
       });
-      svc.getAttachment(pdfAtt.id, 'sess-pdf');
+      await svc.getAttachment(pdfAtt.id, 'sess-pdf');
       expect(exposure.isExposed('sess-pdf')).toBe(true);
       expect(taintLedger.hasSources('sess-pdf')).toBe(true);
       expect(taintLedger.isIncomplete('sess-pdf')).toBe(true);
@@ -86,7 +89,7 @@ describe('mod-email', () => {
         contentType: 'text/plain',
         contentBase64: Buffer.from([0x61, 0x00, 0x62, 0x63]).toString('base64'),
       });
-      svc.getAttachment(nulAtt.id, 'sess-nul');
+      await svc.getAttachment(nulAtt.id, 'sess-nul');
       expect(taintLedger.isIncomplete('sess-nul')).toBe(true);
 
       const badUtf8Att = svc.storeAttachment(msg.id, {
@@ -94,7 +97,7 @@ describe('mod-email', () => {
         contentType: 'text/plain',
         contentBase64: Buffer.from([0xff, 0xfe, 0x80, 0x81]).toString('base64'),
       });
-      svc.getAttachment(badUtf8Att.id, 'sess-badutf8');
+      await svc.getAttachment(badUtf8Att.id, 'sess-badutf8');
       expect(taintLedger.isIncomplete('sess-badutf8')).toBe(true);
 
       // 5. Truly empty 0-byte attachment does not spuriously mark incomplete
@@ -103,7 +106,7 @@ describe('mod-email', () => {
         contentType: 'text/plain',
         contentBase64: '',
       });
-      svc.getAttachment(emptyAtt.id, 'sess-empty');
+      await svc.getAttachment(emptyAtt.id, 'sess-empty');
       expect(taintLedger.isIncomplete('sess-empty')).toBe(false);
       expect(taintLedger.getSources('sess-empty')[0]?.text).toBe('empty.txt');
     } finally {
@@ -274,7 +277,7 @@ describe('mod-email', () => {
     }
   });
 
-  test('runSingleFlight evicts aborted entry immediately, extractGmailBody bounds deep recursion, and email tools enforce caller/known session checks without ephemeral exposure pollution', async () => {
+  test('runSingleFlight evicts aborted entry immediately, readGmailContent bounds deep recursion, and email tools enforce caller/known session checks without ephemeral exposure pollution', async () => {
     // M-10: runSingleFlight evicts aborted entry immediately so a subsequent caller does not inherit the abort error
     const map = new Map<string, SingleFlightEntry<string>>();
     let attempts = 0;
@@ -310,7 +313,7 @@ describe('mod-email', () => {
     for (let i = 0; i < 2_000; i += 1) {
       deep = { mimeType: 'multipart/mixed', parts: [deep] };
     }
-    expect(await extractGmailBody(deep, 'fallback-snippet')).toBe('fallback-snippet');
+    expect((await readGmailContent(deep, async () => undefined)).hasText).toBe(false);
 
     // M-5: email_list and email_read enforce resolveCallerSessionId & isKnownSession and never pollute ExposureTracker
     const db = new Database(':memory:');

@@ -1,0 +1,254 @@
+/**
+ * `providers.json`: the proxies and model servers a person added, by hand or in the settings.
+ * What GoodVibes doesn't know in the file stays as it was written.
+ */
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import type { ConnectionFormat } from '@goodvibes/contracts/connections';
+import { assertSafeServiceBaseUrl, isCloudMetadataHost, writeFileAtomic } from '@goodvibes/sandbox';
+import { BUILTIN_PROVIDER_MAP, type BuiltinProviderSpec } from './provider-catalog.ts';
+import { asRecord } from './wire-shared.ts';
+
+/** What follows `provider.connection.` in the name the key of a connection is stored under. */
+export function connectionKeyPart(id: string): string {
+  // An id written by hand may have characters or a length that no stored name can have.
+  return /^[a-z0-9._-]{1,100}$/.test(id) ? id : createHash('sha256').update(id).digest('hex');
+}
+
+export function connectionKeyName(id: string): string {
+  return `provider.connection.${connectionKeyPart(id)}`;
+}
+
+/** One entry of the file. */
+export interface ConnectionEntry {
+  /** The id of the provider, or a mark of its own (`#…`) when the entry can't be used. */
+  readonly id: string;
+  readonly name: string;
+  readonly address: string;
+  readonly format: ConnectionFormat;
+  readonly keyName?: string | undefined;
+  readonly models: readonly string[];
+  /** Missing when the entry can't be used; `problem` says why. */
+  readonly spec?: BuiltinProviderSpec | undefined;
+  readonly problem?: string | undefined;
+}
+
+export interface ConnectionFile {
+  readonly entries: readonly ConnectionEntry[];
+  /** Why the file can't be read. */
+  readonly problem?: string | undefined;
+}
+
+const NO_FILE: ConnectionFile = { entries: [] };
+
+/** What is wrong with an address that is written out in full. */
+export function addressProblem(address: string): string | undefined {
+  if (!address.trim()) return 'It has no address.';
+  let url: URL;
+  try {
+    url = new URL(address.trim());
+  } catch {
+    return `"${address.trim()}" is not an address. An address looks like https://models.example.com/v1.`;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return 'An address begins with http:// or https://.';
+  if (url.username || url.password) return 'An address has no user name or password in it. The key has a field of its own.';
+  if (url.search || url.hash) return 'An address has no ? or # in it.';
+  if (isCloudMetadataHost(url.hostname)) return `${url.hostname} gives out the credentials of a cloud machine and is never asked.`;
+  return undefined;
+}
+
+function idProblem(id: string, seen: ReadonlySet<string>): string | undefined {
+  if (!id) return 'It has no id.';
+  if (/[\\/\s:]/.test(id)) return `Its id "${id}" has a space, a slash or a colon in it.`;
+  if (id === 'multi' || BUILTIN_PROVIDER_MAP.has(id)) return `Its id "${id}" belongs to a provider that GoodVibes already has.`;
+  return seen.has(id) ? `Another entry has the id "${id}" too.` : undefined;
+}
+
+function formatOf(protocol: unknown): ConnectionFormat {
+  if (protocol === 'anthropic') return 'anthropic';
+  return protocol === 'gemini' || protocol === 'google' ? 'gemini' : 'openai';
+}
+
+const text = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
+
+/** The field of an entry its address is in. */
+function addressField(entry: Readonly<Record<string, unknown>>): 'defaultBaseUrl' | 'baseUrl' {
+  return typeof entry['defaultBaseUrl'] === 'string' ? 'defaultBaseUrl' : 'baseUrl';
+}
+
+/** A model as the address calls it. The file has it with or without the id in front. */
+function withoutId(model: string, id: string): string {
+  return id && model.toLowerCase().startsWith(`${id}/`) ? model.slice(id.length + 1) : model;
+}
+
+function markOf(item: unknown): string {
+  return `#${createHash('sha256').update(JSON.stringify(item) ?? '').digest('hex').slice(0, 12)}`;
+}
+
+function listOf(root: unknown): readonly unknown[] | undefined {
+  if (Array.isArray(root)) return root;
+  const record = asRecord(root);
+  if (!record) return undefined;
+  if (record['providers'] === undefined) return [];
+  return Array.isArray(record['providers']) ? record['providers'] : undefined;
+}
+
+function readEntries(list: readonly unknown[]): readonly ConnectionEntry[] {
+  const seen = new Set<string>();
+  return list.map((item, index): ConnectionEntry => {
+    const entry = asRecord(item);
+    if (!entry) {
+      return { id: markOf(item), name: `Entry ${index + 1}`, address: '', format: 'openai', models: [], problem: 'It is not an object.' };
+    }
+    const id = text(entry['id']).toLowerCase();
+    const address = text(entry[addressField(entry)]);
+    const format = formatOf(entry['protocol']);
+    const name = text(entry['displayName']) || id || `Entry ${index + 1}`;
+    const keyName = text(entry['apiKeyEnv']) || undefined;
+    const written = Array.isArray(entry['defaultModels'])
+      ? entry['defaultModels'].filter((model): model is string => typeof model === 'string' && model.trim() !== '').map((model) => model.trim())
+      : [];
+    const models = [...new Set(written.map((model) => withoutId(model, id)))];
+    const shown = { name, address, format, keyName, models };
+    const problem = idProblem(id, seen) ?? addressProblem(address);
+    if (problem) return { ...shown, id: markOf(item), problem };
+    seen.add(id);
+    return {
+      ...shown,
+      id,
+      spec: {
+        id,
+        displayName: name,
+        protocol: format,
+        defaultBaseUrl: assertSafeServiceBaseUrl(address, `Connection "${name}"`),
+        ...(keyName ? { apiKeyEnv: keyName } : {}),
+        defaultModels: models.map((model) => `${id}/${model}`),
+        localOnly: entry['localOnly'] === true,
+        isConnection: true,
+        keySecret: connectionKeyName(id),
+      },
+    };
+  });
+}
+
+interface ReadFile {
+  readonly root: unknown;
+  readonly list: readonly unknown[];
+  readonly text: string;
+}
+
+/** Throws with a sentence for the person when the file is there and is not a list of providers. */
+function readFile(path: string): ReadFile | undefined {
+  if (!existsSync(path)) return undefined;
+  let written: string;
+  let root: unknown;
+  try {
+    written = readFileSync(path, 'utf8');
+    root = written.trim() ? JSON.parse(written) as unknown : { providers: [] };
+  } catch (error) {
+    throw new Error(`${path} can't be read: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const list = listOf(root);
+  if (!list) throw new Error(`${path} can't be read: it holds neither a list nor an object with "providers".`);
+  return { root, list, text: written };
+}
+
+const cached = new Map<string, { readonly stamp: string; readonly file: ConnectionFile }>();
+
+/** The connections of the file. A request asks for them several times, so the file is read only when it changed. */
+export function readConnectionFile(path: string | undefined): ConnectionFile {
+  if (!path) return NO_FILE;
+  const stat = statSync(path, { throwIfNoEntry: false });
+  if (!stat) return NO_FILE;
+  const stamp = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+  const known = cached.get(path);
+  if (known?.stamp === stamp) return known.file;
+  let file: ConnectionFile;
+  try {
+    file = { entries: readEntries(readFile(path)?.list ?? []) };
+  } catch (error) {
+    file = { entries: [], problem: error instanceof Error ? error.message : String(error) };
+  }
+  cached.set(path, { stamp, file });
+  return file;
+}
+
+/** The connections that can be used, as providers. */
+export function loadCustomProviders(path: string | undefined): BuiltinProviderSpec[] {
+  return readConnectionFile(path).entries.flatMap(({ spec }) => (spec ? [spec] : []));
+}
+
+/** An id for a new connection, out of its name. It stays when the name changes: conversations name their model with it. */
+function newId(name: string, isTaken: (id: string) => boolean): string {
+  const base = name.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '') || 'connection';
+  let id = base;
+  for (let count = 2; id === 'multi' || BUILTIN_PROVIDER_MAP.has(id) || isTaken(id); count += 1) id = `${base}-${count}`;
+  return id;
+}
+
+export interface ConnectionChange {
+  /** Missing for a new one. */
+  readonly id?: string | undefined;
+  readonly name: string;
+  readonly address: string;
+  readonly format: ConnectionFormat;
+  /** Missing: as they are. */
+  readonly models?: readonly string[] | undefined;
+  /** It has no key any more, so the name of one goes too. */
+  readonly withoutKey?: boolean | undefined;
+}
+
+/** Puts a connection into the file and returns its id. `isTaken` knows the names that are in use elsewhere. */
+export function writeConnection(path: string, change: ConnectionChange, isTaken: (id: string) => boolean): string {
+  const read = readFile(path);
+  const list = read?.list ?? [];
+  const entries = readEntries(list);
+  const index = change.id === undefined ? -1 : entries.findIndex(({ id }) => id === change.id);
+  if (change.id !== undefined && index < 0) throw new Error('This connection is no longer there.');
+  const before = entries[index];
+  const raw = asRecord(list[index]) ?? {};
+  const others = new Set(entries.flatMap((entry, at) => (at !== index && entry.spec ? [entry.id] : [])));
+  const written = text(raw['id']).toLowerCase();
+  const id = before?.spec?.id
+    ?? (written && idProblem(written, others) === undefined && !isTaken(written)
+      ? written
+      : newId(change.name, (name) => others.has(name) || isTaken(name)));
+  const isSameList = change.models === undefined || (before !== undefined && JSON.stringify(before.models) === JSON.stringify(change.models));
+  const { defaultModels: writtenModels, apiKeyEnv: keyName, ...rest } = raw;
+  const models = isSameList
+    ? (writtenModels === undefined ? {} : { defaultModels: writtenModels })
+    : (change.models ?? []).length > 0 ? { defaultModels: (change.models ?? []).map((model) => `${id}/${model}`) } : {};
+  const next: Record<string, unknown> = {
+    ...rest,
+    id: text(raw['id']).toLowerCase() === id ? raw['id'] : id,
+    displayName: change.name,
+    protocol: raw['protocol'] !== undefined && formatOf(raw['protocol']) === change.format ? raw['protocol'] : change.format,
+    [addressField(raw)]: change.address,
+    ...(keyName !== undefined && !change.withoutKey ? { apiKeyEnv: keyName } : {}),
+    ...models,
+  };
+  save(path, read, index < 0 ? [...list, next] : list.map((item, at) => (at === index ? next : item)));
+  return id;
+}
+
+/** Takes a connection out of the file. Returns what was there. */
+export function removeConnection(path: string, id: string): ConnectionEntry | undefined {
+  const read = readFile(path);
+  if (!read) return undefined;
+  const entries = readEntries(read.list);
+  const index = entries.findIndex((entry) => entry.id === id);
+  if (index < 0) return undefined;
+  save(path, read, read.list.filter((_, at) => at !== index));
+  return entries[index];
+}
+
+function save(path: string, read: ReadFile | undefined, list: readonly unknown[]): void {
+  const root = Array.isArray(read?.root) ? list : { ...asRecord(read?.root), providers: list };
+  const indent = /^([\t ]+)\S/m.exec(read?.text ?? '')?.[1] ?? '  ';
+  // A file that is linked to from elsewhere stays linked.
+  const target = read ? realpathSync(path) : path;
+  writeFileAtomic(target, `${JSON.stringify(root, null, indent)}\n`, {
+    mode: read ? statSync(target).mode & 0o777 : 0o600,
+    ensurePrivateParent: false,
+  });
+}

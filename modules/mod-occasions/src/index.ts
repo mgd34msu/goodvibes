@@ -1,7 +1,16 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, MOD_OCCASIONS_DDL, unrefTimer } from '@goodvibes/contracts';
+import {
+  calendarDayIn,
+  defineModule,
+  isTimeZone,
+  MOD_OCCASIONS_DDL,
+  unrefTimer,
+  userTimeZone,
+  type CalendarDay,
+  type GoodVibesModule,
+} from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
@@ -144,44 +153,6 @@ function occasionUtcForYear(year: number, month: number, day: number): number {
   return Date.UTC(year, month - 1, effectiveDay);
 }
 
-function isValidIanaTimeZone(tz: string): boolean {
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: tz });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function resolveCalendarDateInTimeZone(
-  date: Date,
-  rawTimeZone?: string,
-): { readonly year: number; readonly month: number; readonly day: number } {
-  const tz = rawTimeZone?.trim();
-  if (!tz || tz.toUpperCase() === 'UTC' || !isValidIanaTimeZone(tz)) {
-    return {
-      year: date.getUTCFullYear(),
-      month: date.getUTCMonth() + 1,
-      day: date.getUTCDate(),
-    };
-  }
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: tz,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(date);
-  let year = date.getUTCFullYear();
-  let month = date.getUTCMonth() + 1;
-  let day = date.getUTCDate();
-  for (const p of parts) {
-    if (p.type === 'year') year = Number(p.value);
-    else if (p.type === 'month') month = Number(p.value);
-    else if (p.type === 'day') day = Number(p.value);
-  }
-  return { year, month, day };
-}
-
 /** Words that may stand beside the owner's name in the title of the owner's own date ("Dan's 40th birthday party"). */
 const OWN_DATE_WORDS: ReadonlySet<string> = new Set([
   'birthday', 'birthdate', 'bday', 'b', 'day', 'name', 'anniversary', 'wedding', 'work', 'graduation', 'retirement',
@@ -314,6 +285,14 @@ function isValidStrictIso(raw: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** Where to count from. A date without a time is that day in every time zone. */
+function parseFrom(raw: string | undefined): Date | CalendarDay {
+  if (!raw) return new Date();
+  const { ms } = parseStrictIsoTimestamp(raw, 'fromIso');
+  const [, year, month, day, hour] = STRICT_ISO_RE.exec(raw.trim()) ?? [];
+  return hour === undefined ? { year: Number(year), month: Number(month), day: Number(day) } : new Date(ms);
 }
 
 export class OccasionStore {
@@ -641,14 +620,14 @@ export class OccasionStore {
 
   upcoming(
     withinDays = 30,
-    fromDate = new Date(),
+    from: Date | CalendarDay = new Date(),
     timezone?: string,
   ): Array<OccasionRecord & { readonly daysUntil: number; readonly targetYear: number }> {
-    if (Number.isNaN(fromDate.getTime())) throw new Error('Invalid date');
+    if (from instanceof Date && Number.isNaN(from.getTime())) throw new Error('Invalid date');
     if (!Number.isFinite(withinDays) || withinDays < 0) throw new Error('withinDays must be a non-negative finite number');
     const cappedDays = Math.min(366, Math.floor(withinDays));
-    const effectiveTz = timezone ?? this.options?.getTimeZone?.() ?? this.options?.getOwnerTimezone?.();
-    const today = resolveCalendarDateInTimeZone(fromDate, effectiveTz);
+    const zone = userTimeZone(timezone ?? this.options?.getTimeZone?.() ?? this.options?.getOwnerTimezone?.());
+    const today = from instanceof Date ? calendarDayIn(zone, from) : from;
     const baseUtc = Date.UTC(today.year, today.month - 1, today.day);
     const year = today.year;
     return this.list()
@@ -717,11 +696,11 @@ export class OccasionStore {
    */
   sweepDue(
     withinDays = 14,
-    fromDate = new Date(),
+    from: Date | CalendarDay = new Date(),
     timezone?: string,
   ): Array<OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: OccasionCadenceStage }> {
     const ownerNames = this.options?.getOwnerNames?.() ?? [];
-    return this.upcoming(withinDays, fromDate, timezone)
+    return this.upcoming(withinDays, from, timezone)
       .filter((occ) => {
         if (occ.actionKind === 'neither') return false;
         if (occ.subjectAttribution === 'owner') return false;
@@ -1206,15 +1185,14 @@ export function createOccasionsModule(
         inputSchema: z.object({
           withinDays: z.number().int().min(0).max(366).optional(),
           fromIso: z.string().trim().max(128).refine(isValidStrictIso, 'Invalid ISO date').optional(),
-          timezone: z.string().trim().min(1).max(128).refine((tz) => isValidIanaTimeZone(tz), 'Invalid IANA timezone').optional(),
+          timezone: z.string().trim().min(1).max(128).refine(isTimeZone, 'Invalid IANA timezone').optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }).optional(),
         handler: async (p) => {
           const active = assertActive();
           assertOwnerSession('occasions.upcoming', p?.sessionId);
-          const fromDate = p?.fromIso ? new Date(parseStrictIsoTimestamp(p.fromIso, 'fromIso').ms) : new Date();
           return {
-            upcoming: active.upcoming(p?.withinDays ?? 30, fromDate, p?.timezone),
+            upcoming: active.upcoming(p?.withinDays ?? 30, parseFrom(p?.fromIso), p?.timezone),
           };
         },
       });
@@ -1225,15 +1203,14 @@ export function createOccasionsModule(
         inputSchema: z.object({
           withinDays: z.number().int().min(0).max(366).optional(),
           fromIso: z.string().trim().max(128).refine(isValidStrictIso, 'Invalid ISO date').optional(),
-          timezone: z.string().trim().min(1).max(128).refine((tz) => isValidIanaTimeZone(tz), 'Invalid IANA timezone').optional(),
+          timezone: z.string().trim().min(1).max(128).refine(isTimeZone, 'Invalid IANA timezone').optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }).optional(),
         handler: async (p) => {
           const active = assertActive();
           assertOwnerSession('occasions.sweepDue', p?.sessionId);
-          const fromDate = p?.fromIso ? new Date(parseStrictIsoTimestamp(p.fromIso, 'fromIso').ms) : new Date();
           return {
-            due: active.sweepDue(p?.withinDays ?? 14, fromDate, p?.timezone),
+            due: active.sweepDue(p?.withinDays ?? 14, parseFrom(p?.fromIso), p?.timezone),
           };
         },
       });

@@ -106,6 +106,8 @@ export interface PtyManagerOptions {
   readonly isolateNetwork?: boolean | undefined;
   /** Optional OS resource limits (Linux cgroup v2) applied to spawned PTYs. */
   readonly resourceLimits?: ContainmentResourceLimits | undefined;
+  /** What a contained terminal of the user has as `/tmp`, see `sessionFolder`. */
+  readonly commandFolder?: ((sessionId?: string) => string | undefined) | undefined;
   /**
    * Optional live resolver returning the caller's principal/session/workspace context
    * (e.g. backed by `AsyncLocalStorage` in the daemon). When set, every PTY is bound to its
@@ -626,6 +628,7 @@ export class PtyManager {
       useBubblewrap,
       boundary: requireContainment ? 'required' : 'host-allowed',
       isolateNetwork,
+      sessionFolder: useBubblewrap && !isNonAdminCaller ? this.options?.commandFolder?.(boundSessionId) : undefined,
       resourceLimits: this.options?.resourceLimits,
     });
     const spawnArgv = wrapped.cmd;

@@ -6,11 +6,12 @@ import {
   arrangeModels,
   DriverIdSchema,
   effortSettingKey,
-  FIRST_ACCOUNT,
+  isSignInOver,
   joinCommandLine,
   type DriverId,
   type ModuleContext,
   type ProgramModels,
+  type ProgramSignIn,
   unrefTimer,
 } from '@goodvibes/contracts';
 import { assertProviderDriverCompatible, type AgentDriver } from '@goodvibes/driver-core';
@@ -28,25 +29,16 @@ import {
 } from '@goodvibes/driver-native';
 import { endpointKind } from '@goodvibes/judgment';
 import { redactExportText, redactLocalText, redactValue } from '@goodvibes/redaction';
-import { assertWithinWorkspace, discoverLocalOpenAiRuntimes, ensurePrivateSafeTmpCwd, isCloudMetadataHost } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, discoverLocalOpenAiRuntimes, ensurePrivateSafeTmpCwd } from '@goodvibes/sandbox';
 import {
-  buildMcpOAuthPkceAuthorization,
   canonicalizeMcpPinEndpoint,
   canonicalToolSchemaHash,
-  discoverAuthorizationServerMetadata,
-  discoverProtectedResourceMetadata,
-  exchangeMcpOAuthCode,
   McpHttpClient,
   mcpOAuthSecretKey,
   McpStdioPluginClient,
-  oauthTokenMatchesServerUrl,
   readRegularFileNoFollow,
-  registerMcpOAuthClient,
   RESERVED_BUILTIN_PROVIDER_IDS,
   resolveMcpPinEndpoint,
-  validateMcpOAuthRedirectUri,
-  type McpOAuthClientRegistration,
-  type McpOAuthTokenRecord,
   type PinnableMcpTool,
 } from '@goodvibes/tools-core';
 import {
@@ -61,32 +53,24 @@ import {
   sanitizeDriverStatusesForPrincipal,
   validateWorkspacePath,
 } from './auth-principals.ts';
-import type { ActiveSubscriptionFlow, DaemonContext, PendingMcpOAuthFlow } from './daemon-context.ts';
+import type { ActiveSubscriptionFlow, DaemonContext, McpServerConnectionState } from './daemon-context.ts';
 import { savedMcpFolder } from './daemon-migrations.ts';
 import {
+  endPendingMcpSignIns,
   findUntrustedMcpSecretRef,
-  normalizeMcpUrlForComparison,
   resolveMcpRecordSecretRefs,
   runWithMcpServerLock,
+  storedMcpSignIn,
   valueContainsMcpSecretRef,
 } from './mcp-manager.ts';
+import { mcpSignInKey, registerMcpSignInRpcs } from './mcp-sign-ins.ts';
+import { askingDevice } from './rpc-program-sign-ins.ts';
 import {
   emitPluginChangedEvent,
   registerPluginAdminRpcs,
   sanitizeRenderedPanelForRpc,
 } from './rpc-plugin-admin.ts';
-import { askedAccount, programProfileId } from './turn-driver.ts';
 import { projectFolderFor } from './work-project.ts';
-
-const mcpOAuthFlowMeta = new WeakMap<
-  PendingMcpOAuthFlow,
-  {
-    readonly existedAtStart: boolean;
-    readonly expectedServerUrl: string;
-    readonly allowHttp?: boolean | undefined;
-    readonly approvedPrivateHosts?: ReadonlySet<string> | undefined;
-  }
->();
 
 const MAX_SUBSCRIPTION_FLOWS = 64;
 const TERMINAL_SUBSCRIPTION_FLOW_RETENTION_MS = 5 * 60 * 1000;
@@ -105,6 +89,15 @@ function escapeHtml(raw: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function savedCommand(json: string | null): string[] | undefined {
+  try {
+    const parsed = JSON.parse(json ?? 'null') as unknown;
+    return Array.isArray(parsed) ? parsed.filter((part): part is string => typeof part === 'string') : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export interface SubscriptionOAuthHooks {
@@ -194,7 +187,7 @@ export function registerProviderRpcs(
             ...((programs[p.id.toLowerCase()] ?? 'native') === 'native' ? {} : { defaultModels: [] }),
           })),
           ...pluginProviders,
-        ],
+        ].map((p) => (p.configured ? { ...p, hold: nativeDriver?.keyHold(p.id) } : p)),
       };
     },
   });
@@ -214,7 +207,6 @@ export function registerProviderRpcs(
     description: 'Probe live subscription usage/rate-limit windows for external harnesses (generation-cached)',
     inputSchema: z.object({
       driverId: DriverIdSchema.optional(),
-      profileId: z.string().min(1).optional(),
       forceRefresh: z.boolean().optional(),
     }).optional(),
     handler: async (p) => {
@@ -225,10 +217,7 @@ export function registerProviderRpcs(
         ? [drivers.get(p.driverId)].filter((d): d is AgentDriver => Boolean(d && !d.e2eTestingPaused))
         : drivers.list().filter((d) => typeof d.probeUsage === 'function' && !d.e2eTestingPaused && isDriverAllowedByManagedPolicy(d.id));
       const results = await Promise.all(
-        targets.map((d) => harnessProviderService.getUsage(d.id, {
-          profileId: p?.profileId === FIRST_ACCOUNT ? undefined : p?.profileId,
-          forceRefresh: p?.forceRefresh,
-        })),
+        targets.map((d) => harnessProviderService.getUsage(d.id, { forceRefresh: p?.forceRefresh })),
       );
       return { usage: results };
     },
@@ -294,7 +283,6 @@ export function registerProviderRpcs(
     inputSchema: z.object({
       driverId: DriverIdSchema,
       acpAgentId: z.string().trim().min(1).max(64).optional(),
-      profileId: z.string().min(1).optional(),
       /** The last list, at once and without asking the program. */
       saved: z.boolean().optional(),
       forceRefresh: z.boolean().optional(),
@@ -303,16 +291,11 @@ export function registerProviderRpcs(
     }),
     handler: async (p): Promise<ProgramModels> => {
       assertDriverAllowedByManagedPolicy(p.driverId);
-      const account = askedAccount(sink, p);
+      const { acpAgentId, forceRefresh } = p;
       const found = p.saved
-        ? harnessProviderService.savedModels(p.driverId, account)
-        : await harnessProviderService.getModels(p.driverId, { ...account, forceRefresh: p.forceRefresh });
-      const name = account.profileId && programAccounts.accountName(p.driverId, account);
-      const list = {
-        ...found,
-        models: [...arrangeModels(found.models, programAccounts.models(p.driverId, account), p.hidden)],
-        ...(name && found.problem?.reason === 'not-signed-in' ? { problem: { ...found.problem, message: `${name} is not signed in.` } } : {}),
-      };
+        ? harnessProviderService.savedModels(p.driverId, { acpAgentId })
+        : await harnessProviderService.getModels(p.driverId, { acpAgentId, forceRefresh });
+      const list = { ...found, models: [...arrangeModels(found.models, programAccounts.models(p), p.hidden)] };
       const effort = sink.getSetting<string | null>(effortSettingKey(p.driverId, p.acpAgentId), null)
         ?? sink.getSetting<string | null>('model.reasoningEffort', null);
       return effort ? { ...list, effort } : list;
@@ -333,9 +316,8 @@ export function registerProviderRpcs(
       models: [
         ...catalog.models.filter((model) => !given.has(model.provider.toLowerCase())),
         ...programs.flatMap(([provider, driverId]) => {
-          const account = { profileId: programProfileId(sink, driverId) };
-          const list = harnessProviderService.savedModels(driverId, account);
-          if (list.stale) void harnessProviderService.getModels(driverId, account).catch(() => {});
+          const list = harnessProviderService.savedModels(driverId);
+          if (list.stale) void harnessProviderService.getModels(driverId).catch(() => {});
           return list.models
             .filter((model) => model.providerId === undefined || model.providerId === provider)
             .map((model): ModelCatalogRecord => ({
@@ -387,6 +369,17 @@ export function registerProviderRpcs(
         if (url) return redactLocalText(url, secretValues);
         return redactLocalText(joinCommandLine(command ?? []), secretValues);
       };
+      const device = askingDevice();
+      /** How a server stands with its sign-in: missing or there, and the one that runs now or has failed. */
+      const signInOf = (id: string, state: McpServerConnectionState | undefined) => {
+        const needsSignIn = state?.needsSignIn === true;
+        const signIn = harnessProviderService.signIns.of(mcpSignInKey(id), device);
+        const isNews = signIn && (!isSignInOver(signIn) || (signIn.state === 'failed' && (needsSignIn || state?.status !== 'connected')));
+        return {
+          ...(needsSignIn ? { needsSignIn } : secrets.has(mcpOAuthSecretKey(id)) ? { signedIn: true } : {}),
+          ...(isNews ? { signIn } : {}),
+        };
+      };
 
       const servers: Array<{
         readonly id: string;
@@ -400,119 +393,84 @@ export function registerProviderRpcs(
         readonly nextRetryAt?: number | undefined;
         readonly attemptCount: number;
         readonly changedTools?: readonly string[] | undefined;
+        readonly needsSignIn?: boolean | undefined;
+        readonly signedIn?: boolean | undefined;
+        readonly signIn?: ProgramSignIn | undefined;
+        /** It connects anew when its running calls have ended, for a change or because the user wants that. */
+        readonly afterCalls?: 'change' | 'reconnect' | undefined;
         readonly toolCount: number;
         readonly tools: readonly string[];
         readonly digest: string;
       }> = [];
 
-      for (const [id, entry] of mcpClients.entries()) {
+      const saved = new Map(sink.db
+        .query<{
+          id: string;
+          transport: string;
+          command_json: string | null;
+          url: string | null;
+          expected_digest: string | null;
+          project: string;
+        }, []>('SELECT id, transport, command_json, url, expected_digest, project FROM mcp_servers')
+        .all()
+        .map((row) => [row.id, row]));
+      for (const id of new Set([...mcpClients.keys(), ...saved.keys()])) {
+        const entry = mcpClients.get(id);
+        const row = saved.get(id);
         const connState = daemon.mcpServerStates?.get(id);
-        entry.client.checkIsAlive(30_000);
+        entry?.client.checkIsAlive(30_000);
+        // The running connection may still have the settings from before a change.
+        const url = row ? row.url : entry?.client.config.url;
+        const command = row ? savedCommand(row.command_json) : entry?.client.config.command;
+        const project = row ? row.project : entry?.project;
+        const transport = row ? row.transport : entry?.client.config.transport ?? (url ? 'http' : 'stdio');
         servers.push({
           id,
-          transport: entry.client.config.transport ?? (entry.client.config.url ? 'http' : 'stdio'),
-          target: formatRedactedTarget(entry.client.config.url, entry.client.config.command),
-          ...(entry.project ? { project: entry.project } : {}),
-          status: connState?.status ?? 'connected',
+          transport: transport === 'http' || transport === 'sse' ? transport : 'stdio',
+          target: formatRedactedTarget(url, command),
+          ...(project ? { project } : {}),
+          status: entry ? connState?.status ?? 'connected' : connState?.status === 'reconnecting' ? 'reconnecting' : 'offline',
           ...(connState?.lastError !== undefined ? { lastError: connState.lastError } : {}),
           ...(connState?.lastAttemptAt !== undefined ? { lastAttemptAt: connState.lastAttemptAt } : {}),
           ...(connState?.nextRetryAt !== undefined ? { nextRetryAt: connState.nextRetryAt } : {}),
           ...(connState?.changedTools ? { changedTools: connState.changedTools } : {}),
+          ...(connState?.afterCalls ? { afterCalls: connState.afterCalls } : {}),
+          ...(url ? signInOf(id, connState) : {}),
           attemptCount: connState?.attemptCount ?? 0,
-          toolCount: entry.toolNames.length,
-          tools: entry.toolNames,
-          digest: entry.client.getToolsDigest() ?? '',
+          toolCount: entry?.toolNames.length ?? 0,
+          tools: entry?.toolNames ?? [],
+          digest: (entry ? entry.client.getToolsDigest() : row?.expected_digest) ?? '',
         });
-      }
-
-      if (sink.db && !sink.isClosed()) {
-        let persistedRows: Array<{
-          readonly id: string;
-          readonly transport: string;
-          readonly command_json: string | null;
-          readonly url: string | null;
-          readonly expected_digest: string | null;
-          readonly project: string;
-        }> = [];
-        try {
-          persistedRows = sink.db
-            .query<
-              {
-                id: string;
-                transport: string;
-                command_json: string | null;
-                url: string | null;
-                expected_digest: string | null;
-                project: string;
-              },
-              []
-            >('SELECT id, transport, command_json, url, expected_digest, project FROM mcp_servers')
-            .all();
-        } catch {
-          persistedRows = [];
-        }
-        for (const row of persistedRows) {
-          if (mcpClients.has(row.id)) continue;
-          let cmd: string[] | undefined;
-          if (row.command_json) {
-            try {
-              const parsedCmd = JSON.parse(row.command_json) as unknown;
-              if (Array.isArray(parsedCmd)) {
-                cmd = parsedCmd.filter((item): item is string => typeof item === 'string');
-              }
-            } catch {
-              // ignore malformed stored command JSON
-            }
-          }
-          const connState = daemon.mcpServerStates?.get(row.id);
-          const status: 'reconnecting' | 'offline' =
-            connState?.status === 'reconnecting' ? 'reconnecting' : 'offline';
-          const transport: 'stdio' | 'http' | 'sse' =
-            row.transport === 'sse' ? 'sse' : row.transport === 'http' ? 'http' : 'stdio';
-          servers.push({
-            id: row.id,
-            transport,
-            target: formatRedactedTarget(row.url, cmd),
-            ...(row.project ? { project: row.project } : {}),
-            status,
-            ...(connState?.lastError !== undefined ? { lastError: connState.lastError } : {}),
-            ...(connState?.lastAttemptAt !== undefined ? { lastAttemptAt: connState.lastAttemptAt } : {}),
-            ...(connState?.nextRetryAt !== undefined ? { nextRetryAt: connState.nextRetryAt } : {}),
-            ...(connState?.changedTools ? { changedTools: connState.changedTools } : {}),
-            attemptCount: connState?.attemptCount ?? 0,
-            toolCount: 0,
-            tools: [],
-            digest: row.expected_digest ?? '',
-          });
-        }
       }
 
       return { servers };
     },
   });
 
-  const removeMcpServer = (id: string): Promise<{ readonly removed: boolean }> => runWithMcpServerLock(mcpServerLocks, id, async () => {
+  const removeMcpServer = (id: string, isRenamed = false): Promise<{ readonly removed: boolean }> => runWithMcpServerLock(mcpServerLocks, id, async () => {
     if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
       throw new Error('Daemon shutting down');
     }
+    // Before the calls that wait for it go on: they find it gone, and none begins at a connection that ends now.
+    const entry = mcpClients.get(id);
+    mcpClients.delete(id);
+    for (const name of entry?.toolNames ?? []) tools.unregister(name);
     daemon.cancelMcpReconnect?.(id);
     daemon.mcpServerStates?.delete(id);
-    for (const [st, flow] of [...pendingMcpOAuthFlows.entries()]) {
-      if (flow.serverId === id) pendingMcpOAuthFlows.delete(st);
-    }
+    endPendingMcpSignIns(pendingMcpOAuthFlows, id, 'The server was removed.');
+    await harnessProviderService?.signIns.drop(mcpSignInKey(id));
     const dbDeleted = sink.db.query('DELETE FROM mcp_servers WHERE id = ?').run(id).changes > 0;
     const headersDeleted = secrets.delete(`mcp.${id}.headers`);
     const envDeleted = secrets.delete(`mcp.${id}.env`);
     const oauthDeleted = secrets.delete(mcpOAuthSecretKey(id));
     const secretsDeleted = headersDeleted || envDeleted || oauthDeleted;
-    const entry = mcpClients.get(id);
     if (!entry) return { removed: dbDeleted || secretsDeleted };
-    mcpClients.delete(id);
-    for (const name of entry.toolNames) tools.unregister(name);
     // A removed server goes at once, also from a program whose turn is left running.
     daemon.execution?.mcpGateway.revokeByServer(id);
     await daemon.evictExternalDriverSessionsForMcpChange();
-    await entry.client.stop().catch(() => {});
+    // Calls that run under the old name of a server come to their end.
+    if (isRenamed) await daemon.stopMcpClient(entry.client);
+    else await entry.client.stop().catch(() => {});
     return { removed: true };
   });
 
@@ -544,8 +502,9 @@ export function registerProviderRpcs(
         renames: oldId,
         ...(p.project ? { project: projectFolderFor(sink, validateWorkspacePath(p.project)) } : {}),
         keepsTheRest: true,
+        savesBeforeSignIn: true,
       });
-      if (oldId) await removeMcpServer(oldId);
+      if (oldId) await removeMcpServer(oldId, true);
       return saved;
     },
   });
@@ -640,7 +599,7 @@ export function registerProviderRpcs(
         if (name === undefined) continue;
         try {
           const command = spec.command ? [spec.command, ...(spec.args ?? [])] : undefined;
-          await daemon.connectAndPersistMcpServer({
+          const { needsSignIn } = await daemon.connectAndPersistMcpServer({
             id: name,
             transport: spec.url ? 'http' : 'stdio',
             command,
@@ -650,8 +609,10 @@ export function registerProviderRpcs(
             cwd: safeRoot,
             project,
             useBubblewrap: true,
+            savesBeforeSignIn: true,
           });
           imported.push(name);
+          if (needsSignIn) warnings.push(`${name}: needs a sign-in`);
           if (name !== id) warnings.push(`${id}: saved as ${name}, because another project has a server called ${id}`);
         } catch (err) {
           warnings.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);
@@ -699,7 +660,8 @@ export function registerProviderRpcs(
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
         throw new Error('Daemon shutting down');
       }
-      const liveClient = mcpClients.get(p.id);
+      // While a change waits for running calls, the saved settings are the ones that count.
+      const liveClient = daemon.mcpServerStates?.get(p.id)?.afterCalls === 'change' ? undefined : mcpClients.get(p.id);
         const persisted = sink.db.query<{
           id: string;
           transport: string;
@@ -800,17 +762,8 @@ export function registerProviderRpcs(
           }
           const resolvedHeaders = await resolveMcpRecordSecretRefs(secrets, p.id, savedHeaders ?? liveHeaders, 'header');
           const resolvedEnv = await resolveMcpRecordSecretRefs(secrets, p.id, savedEnv ?? liveEnv, 'env');
-          const oauthKeySuffix = mcpOAuthSecretKey(p.id).slice('GOODVIBES_MCP_OAUTH_'.length);
-          const loadLatestOAuthToken = (): McpOAuthTokenRecord | undefined => {
-            const raw = secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
-            if (!raw) return undefined;
-            try {
-              return JSON.parse(raw) as McpOAuthTokenRecord;
-            } catch {
-              return undefined;
-            }
-          };
-          const savedOAuthToken = loadLatestOAuthToken() ?? liveClient?.client.config.oauthToken;
+          const storedSignIn = storedMcpSignIn(secrets, () => mcpOAuthSecretKey(p.id));
+          const savedOAuthToken = storedSignIn.load() ?? liveClient?.client.config.oauthToken;
           const requireOsContainment = policy.requiresOsContainment();
           const effectiveCwd = savedFolder ?? ensurePrivateSafeTmpCwd('goodvibes-mcp');
           const effectiveBoundary: 'host-allowed' | 'required' | undefined =
@@ -820,7 +773,6 @@ export function registerProviderRpcs(
             : (liveClient?.client.config.useBubblewrap ?? (persisted ? persisted.use_bubblewrap !== 0 : true));
           const effectiveIsolateNetwork =
             liveClient?.client.config.isolateNetwork ?? (persisted?.isolate_network === 1);
-          let probeActive = true;
           const probeClient = transport === 'http' || transport === 'sse'
             ? new McpHttpClient({
                 id: p.id,
@@ -829,13 +781,12 @@ export function registerProviderRpcs(
                 headers: resolvedHeaders,
                 cwd: effectiveCwd,
                 ...(savedOAuthToken ? { oauthToken: savedOAuthToken } : {}),
-                onOAuthTokenRefreshed: (refreshed) => {
-                  if (!probeActive || !persisted || live.daemonStopped || sink.isClosed()) return;
-                  secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, JSON.stringify(refreshed), 'daemon-needed');
-                },
+                onOAuthTokenRefreshed: storedSignIn.keepRenewed,
+                onUnauthorized: liveClient?.client.config.onUnauthorized,
                 oauthOptions: {
+                  allowHttp: true,
                   ...(daemon.dbPath !== ':memory:' ? { lockDir: join(daemon.dataDir, 'locks') } : {}),
-                  loadLatestToken: () => (probeActive ? loadLatestOAuthToken() : undefined),
+                  loadLatestToken: storedSignIn.load,
                 },
               })
             : new McpStdioPluginClient({
@@ -855,7 +806,6 @@ export function registerProviderRpcs(
             }
             toolsToPin = [...(await probeClient.listRawTools())];
           } finally {
-            probeActive = false;
             await probeClient.stop().catch(() => {});
           }
         }
@@ -909,7 +859,13 @@ export function registerProviderRpcs(
         if (nextReconnectCfg) {
           try {
             const reconnected = await daemon.connectAndPersistMcpServer(nextReconnectCfg);
-            return { ok: true, ...pin, reconnected: true, toolNames: reconnected.toolNames };
+            return {
+              ok: true,
+              ...pin,
+              reconnected: !reconnected.afterCalls,
+              toolNames: reconnected.toolNames,
+              ...(reconnected.afterCalls ? { afterCalls: true } : {}),
+            };
           } catch (reconnectErr) {
             try {
               mcpPinStore.restoreServerPin(priorPinSnapshot);
@@ -933,241 +889,7 @@ export function registerProviderRpcs(
       }),
   });
 
-  ctx.registerRpc({
-    method: 'mcp.oauthStart',
-    riskClass: 'admin',
-    description: 'Start OAuth 2.1 PKCE + RFC 9728/8414/7591 discovery flow for a remote MCP server',
-    inputSchema: z.object({
-      id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
-      serverUrl: z.string().url(),
-      redirectUri: z.string().url(),
-      scope: z.string().optional(),
-      clientId: z.string().min(1).optional(),
-      clientName: z.string().min(1).optional(),
-      allowHttp: z.boolean().optional(),
-      allowPrivateHost: z.boolean().optional(),
-    }),
-    handler: async (p) => {
-      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-        throw new Error('Daemon shutting down');
-      }
-      const validatedRedirectUri = validateMcpOAuthRedirectUri(p.redirectUri);
-      const existingLive = mcpClients.get(p.id);
-      const existingPersisted = sink.db
-        .query<{ transport: string; url: string | null }, [string]>('SELECT transport, url FROM mcp_servers WHERE id = ?')
-        .get(p.id);
-      const existedAtStart = Boolean(existingLive || existingPersisted);
-      const existingUrlRaw = existingLive?.client.config.url ?? existingPersisted?.url ?? undefined;
-      if (existedAtStart) {
-        const existingTransport = existingLive?.client.config.transport ?? existingPersisted?.transport;
-        if (existingTransport !== 'http' && existingTransport !== 'sse') {
-          throw new Error(
-            `Refused mcp.oauthStart for "${p.id}": server uses non-HTTP transport "${existingTransport ?? 'unknown'}"`,
-          );
-        }
-        const existingUrl = normalizeMcpUrlForComparison(existingUrlRaw);
-        const requestedUrl = normalizeMcpUrlForComparison(p.serverUrl);
-        if (existingUrl && requestedUrl !== existingUrl) {
-          throw new Error(
-            `Refused mcp.oauthStart for "${p.id}": serverUrl "${requestedUrl}" does not match configured server URL "${existingUrl}"`,
-          );
-        }
-      }
-      const expectedServerUrl = normalizeMcpUrlForComparison(existingUrlRaw ?? p.serverUrl);
-      let approvedPrivateHosts: ReadonlySet<string> | undefined;
-      if (p.allowPrivateHost) {
-        const parsedServer = new URL(p.serverUrl);
-        const serverHostLower = parsedServer.hostname.toLowerCase();
-        if (isCloudMetadataHost(serverHostLower)) {
-          throw new Error(`Refused cloud metadata OAuth URL "${p.serverUrl}"`);
-        }
-        approvedPrivateHosts = new Set<string>([serverHostLower]);
-      }
-      const fetchOpts = {
-        ...(p.allowHttp ? { allowHttp: true } : {}),
-        ...(approvedPrivateHosts ? { approvedPrivateHosts } : {}),
-      };
-      const prm = await discoverProtectedResourceMetadata(p.serverUrl, fetchOpts);
-      if (existingUrlRaw && !oauthTokenMatchesServerUrl(prm.resource, existingUrlRaw)) {
-        throw new Error(
-          `Refused mcp.oauthStart for "${p.id}": discovered OAuth resource "${prm.resource}" does not match configured server URL "${expectedServerUrl}"`,
-        );
-      }
-      if (!oauthTokenMatchesServerUrl(prm.resource, p.serverUrl)) {
-        throw new Error(
-          `Refused mcp.oauthStart for "${p.id}": discovered OAuth resource "${prm.resource}" does not match requested server URL "${normalizeMcpUrlForComparison(p.serverUrl)}"`,
-        );
-      }
-      const authServerUrl = prm.authorization_servers[0];
-      if (!authServerUrl) {
-        throw new Error(`Protected resource metadata for "${p.serverUrl}" returned no authorization_servers`);
-      }
-      const asMetadata = await discoverAuthorizationServerMetadata(authServerUrl, fetchOpts);
-      let registration: McpOAuthClientRegistration;
-      if (p.clientId) {
-        registration = {
-          clientId: p.clientId,
-          tokenEndpointAuthMethod: 'none',
-          redirectUris: [validatedRedirectUri],
-        };
-      } else {
-        registration = await registerMcpOAuthClient(
-          asMetadata,
-          {
-            clientName: p.clientName ?? 'GoodVibes',
-            redirectUris: [validatedRedirectUri],
-            ...(p.scope ? { scope: p.scope } : {}),
-          },
-          fetchOpts,
-        );
-      }
-      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-        throw new Error('Daemon shutting down');
-      }
-      const auth = buildMcpOAuthPkceAuthorization({
-        asMetadata,
-        clientId: registration.clientId,
-        redirectUri: validatedRedirectUri,
-        resourceUrl: prm.resource,
-        ...(p.scope ? { callerScope: p.scope } : {}),
-        ...(prm.scopes_supported ? { prmScopes: prm.scopes_supported } : {}),
-      });
-      // Prune expired flows (>10 min) and bound map size
-      const now = Date.now();
-      for (const [st, entry] of [...pendingMcpOAuthFlows.entries()]) {
-        if (now - entry.createdAt > 10 * 60_000) pendingMcpOAuthFlows.delete(st);
-      }
-      while (pendingMcpOAuthFlows.size >= 64) {
-        const oldest = pendingMcpOAuthFlows.keys().next().value;
-        if (oldest === undefined) break;
-        pendingMcpOAuthFlows.delete(oldest);
-      }
-      const flowRecord: PendingMcpOAuthFlow = {
-        serverId: p.id,
-        serverUrl: prm.resource,
-        redirectUri: validatedRedirectUri,
-        codeVerifier: auth.codeVerifier,
-        asMetadata,
-        registration,
-        createdAt: now,
-      };
-      mcpOAuthFlowMeta.set(flowRecord, {
-        existedAtStart,
-        expectedServerUrl,
-        ...(p.allowHttp ? { allowHttp: true } : {}),
-        ...(approvedPrivateHosts ? { approvedPrivateHosts } : {}),
-      });
-      pendingMcpOAuthFlows.set(auth.state, flowRecord);
-      return {
-        state: auth.state,
-        authorizationUrl: auth.authorizationUrl,
-        issuer: asMetadata.issuer,
-        resource: auth.resource,
-        clientId: registration.clientId,
-      };
-    },
-  });
-
-  ctx.registerRpc({
-    method: 'mcp.oauthComplete',
-    riskClass: 'admin',
-    description: 'Complete OAuth 2.1 PKCE token exchange for a remote MCP server and store tokens in encrypted vault',
-    inputSchema: z.object({
-      state: z.string().min(1),
-      code: z.string().min(1),
-      iss: z.string().optional(),
-      allowHttp: z.boolean().optional(),
-      allowPrivateHost: z.boolean().optional(),
-    }),
-    handler: async (p) => {
-      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-        throw new Error('Daemon shutting down');
-      }
-      const initialPending = pendingMcpOAuthFlows.get(p.state);
-      if (!initialPending || Date.now() - initialPending.createdAt > 10 * 60_000) {
-        pendingMcpOAuthFlows.delete(p.state);
-        throw new Error('Invalid or expired MCP OAuth state');
-      }
-      return runWithMcpServerLock(mcpServerLocks, initialPending.serverId, async () => {
-        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-          throw new Error('Daemon shutting down');
-        }
-        const pending = pendingMcpOAuthFlows.get(p.state);
-        pendingMcpOAuthFlows.delete(p.state);
-        if (!pending || pending !== initialPending || Date.now() - pending.createdAt > 10 * 60_000) {
-          throw new Error('Invalid or expired MCP OAuth state');
-        }
-        const meta = mcpOAuthFlowMeta.get(pending);
-        const assertServerStillMatches = (): void => {
-          const liveEntry = mcpClients.get(pending.serverId);
-          const persistedRow = sink.db
-            .query<{ transport: string; url: string | null }, [string]>('SELECT transport, url FROM mcp_servers WHERE id = ?')
-            .get(pending.serverId);
-          if (meta?.existedAtStart && !liveEntry && !persistedRow) {
-            throw new Error(`MCP server "${pending.serverId}" was removed before OAuth completed`);
-          }
-          if (liveEntry || persistedRow) {
-            const currentTransport = liveEntry?.client.config.transport ?? persistedRow?.transport;
-            if (currentTransport !== 'http' && currentTransport !== 'sse') {
-              throw new Error(`MCP server "${pending.serverId}" was retargeted to non-HTTP transport before OAuth completed`);
-            }
-            const currentUrlRaw = liveEntry?.client.config.url ?? persistedRow?.url ?? undefined;
-            const currentUrl = normalizeMcpUrlForComparison(currentUrlRaw);
-            const expectedUrl = meta?.expectedServerUrl ?? normalizeMcpUrlForComparison(pending.serverUrl);
-            const resourceUrl = normalizeMcpUrlForComparison(pending.serverUrl);
-            if (currentUrl && currentUrl !== expectedUrl && currentUrl !== resourceUrl) {
-              throw new Error(`MCP server "${pending.serverId}" was retargeted before OAuth completed`);
-            }
-            if (currentUrlRaw && !oauthTokenMatchesServerUrl(pending.serverUrl, currentUrlRaw)) {
-              throw new Error(`MCP server "${pending.serverId}" URL does not match OAuth resource "${pending.serverUrl}"`);
-            }
-          }
-        };
-        assertServerStillMatches();
-        const effectiveAllowHttp = Boolean(p.allowHttp || meta?.allowHttp);
-        let effectiveApprovedPrivateHosts: ReadonlySet<string> | undefined = meta?.approvedPrivateHosts;
-        if (!effectiveApprovedPrivateHosts && p.allowPrivateHost) {
-          const parsedResource = new URL(pending.serverUrl);
-          const resourceHost = parsedResource.hostname.toLowerCase();
-          if (isCloudMetadataHost(resourceHost)) {
-            throw new Error(`Refused cloud metadata OAuth URL "${pending.serverUrl}"`);
-          }
-          effectiveApprovedPrivateHosts = new Set<string>([resourceHost]);
-        }
-        const token = await exchangeMcpOAuthCode(
-          {
-            asMetadata: pending.asMetadata,
-            registration: pending.registration,
-            code: p.code,
-            codeVerifier: pending.codeVerifier,
-            redirectUri: pending.redirectUri,
-            resourceUrl: pending.serverUrl,
-            ...(p.iss !== undefined ? { callbackIss: p.iss } : {}),
-          },
-          {
-            ...(effectiveAllowHttp ? { allowHttp: true } : {}),
-            ...(effectiveApprovedPrivateHosts ? { approvedPrivateHosts: effectiveApprovedPrivateHosts } : {}),
-          },
-        );
-        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-          throw new Error('Daemon shutting down');
-        }
-        assertServerStillMatches();
-        const oauthSuffix = mcpOAuthSecretKey(pending.serverId).slice('GOODVIBES_MCP_OAUTH_'.length);
-        const oauthKey = `GOODVIBES_MCP_OAUTH_${oauthSuffix}`;
-        secrets.set(oauthKey, JSON.stringify(token), 'daemon-needed');
-        daemon.execution?.onSecretChanged(oauthKey);
-        return {
-          ok: true,
-          serverId: pending.serverId,
-          issuer: token.issuer,
-          resource: token.resource,
-          ...(token.expiresAt !== undefined ? { expiresAt: token.expiresAt } : {}),
-          hasRefreshToken: Boolean(token.refreshToken),
-        };
-      });
-    },
-  });
+  registerMcpSignInRpcs(ctx, daemon);
 
   const assertPluginSurfaceCaller = (action: string): ReturnType<typeof requestPrincipalStorage.getStore> => {
     const caller = requestPrincipalStorage.getStore();
@@ -1181,15 +903,22 @@ export function registerProviderRpcs(
     method: 'plugins.status',
     riskClass: 'admin',
     description: 'Inspect sandboxed third-party plugin runtime statuses, trust tiers, active VM count, and all 10 bridged surfaces',
-    inputSchema: z.object({ includeLogs: z.boolean().optional() }).optional(),
-    handler: async (p) => ({
+    inputSchema: z.object({}).optional(),
+    handler: async () => ({
       allowThirdPartyPlugins,
       activeVmCount: pluginHost.activeVmCount,
       plugins: pluginHost.getStatus(),
       commands: pluginHost.listCommands(),
       surfaces: pluginHost.getSurfaces(),
-      ...(p?.includeLogs ? { logs: pluginHost.getLogs(50) } : {}),
     }),
+  });
+
+  ctx.registerRpc({
+    method: 'plugins.logs',
+    riskClass: 'admin',
+    description: 'Read what one plugin wrote to its log since the service was started, with what the service noted about it',
+    inputSchema: z.object({ id: z.string().trim().min(1) }),
+    handler: async ({ id }) => pluginHost.logOf(id),
   });
 
   ctx.registerRpc({
@@ -2201,7 +1930,7 @@ export function registerProviderRpcs(
     }).optional(),
     handler: async (p) => {
       if (p?.refresh) {
-        await Promise.all(drivers.list().map(({ id }) => harnessProviderService.refreshStatus(id, { profileId: programProfileId(sink, id) })));
+        await Promise.all(drivers.list().map(({ id }) => harnessProviderService.refreshStatus(id, {})));
       }
       const statuses = await drivers.probeAll();
       sink.setDriverStatuses(statuses);

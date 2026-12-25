@@ -1,8 +1,11 @@
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { Briefcase, Download, Plus, ShieldAlert } from 'lucide-react';
-import { approvalChoices, approvalDetailLabel, approvedText, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import {
+  approvalChoices, approvalDetailLabel, approvedText, CANDIDATE_COUNTS, CANDIDATE_DRIVERS, contractCandidates, fleetNodeStatus,
+  type ChangeableContract, type ClientRuntimeState, type ContractChange as ContractChangeInput, type GoodVibesClient,
+} from '@goodvibes/client-runtime';
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
-import type { ApprovalAnswer, ApprovalScope } from '@goodvibes/contracts';
+import type { ApprovalAnswer, ApprovalScope, DriverId } from '@goodvibes/contracts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -18,6 +21,7 @@ import {
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { AttemptComparison, type ContractAttemptView } from './AttemptComparison.tsx';
 import { AutomationView } from './AutomationView.tsx';
+import { ContractChange } from './ContractChange.tsx';
 
 const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
@@ -26,13 +30,8 @@ const UsagePage = lazy(() => import('./UsagePage.tsx'));
 
 export { parseContractCriteria, parseWorkApprovalParams, type PendingApprovalDeepLink, type WorkSubTab };
 
-interface ContractRow {
-  readonly id: string;
+interface ContractRow extends ChangeableContract {
   readonly projectId: string;
-  readonly title: string;
-  readonly goal: string;
-  readonly criteria?: readonly string[] | undefined;
-  readonly status: string;
   readonly createdAt: number;
 }
 
@@ -87,7 +86,7 @@ export function WorkView(props: {
   const [newTaskTitle, setNewTaskTitle] = useState('');
   const [newTaskDep, setNewTaskDep] = useState('');
   const [bestOfCount, setBestOfCount] = useState<number>(2);
-  const [bestOfDrivers, setBestOfDrivers] = useState<string[]>(['native', 'native', 'native', 'native']);
+  const [bestOfDrivers, setBestOfDrivers] = useState<readonly DriverId[]>(['native', 'native', 'native', 'native']);
   const [unknownOutboxRows, setUnknownOutboxRows] = useState<UnknownOutboxRowView[]>([]);
   const [resolvingOutboxId, setResolvingOutboxId] = useState<number | null>(null);
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
@@ -150,6 +149,7 @@ export function WorkView(props: {
   const prevClientRef = useRef<GoodVibesClient | null>(client);
   const hostGenRef = useRef(0);
   const hostChangedSinceEffect = prevClientRef.current !== client;
+  const selectedContractChanges = selectedContractId ? state.contractChanges?.[selectedContractId] : undefined;
   const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
     mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
 
@@ -237,6 +237,8 @@ export function WorkView(props: {
       );
       if (reqGen !== detailGenRef.current || !isCurrentHost(reqClient, reqHostGen) || selectedContractIdRef.current !== contractId) return;
       const nextTasks = Array.isArray(res?.tasks) ? res.tasks : [];
+      const fresh = res?.contract;
+      if (fresh) setContracts((prev) => prev.map((c) => (c.id === fresh.id ? fresh : c)));
       setTasks(nextTasks);
       setAttempts(Array.isArray(res?.attempts) ? res.attempts : []);
       setNewTaskDep((prev) => (prev && nextTasks.some((t) => t.id === prev && t.contractId === contractId) ? prev : ''));
@@ -287,13 +289,20 @@ export function WorkView(props: {
 
   useEffect(() => {
     if (state.connection !== 'connected') return undefined;
-    if (subTab === 'contracts') void loadContracts();
     if (subTab === 'approvals') void loadUnknownOutbox();
     return () => {
-      contractsGenRef.current += 1;
       outboxGenRef.current += 1;
     };
   }, [subTab, state.connection, client]);
+
+  // Loaded again whenever a contract changes: an attempt begins, is paused or ends, a round is used, one is added.
+  useEffect(() => {
+    if (state.connection !== 'connected') return undefined;
+    if (subTab === 'contracts') void loadContracts();
+    return () => {
+      contractsGenRef.current += 1;
+    };
+  }, [subTab, state.connection, client, state.contractChanges]);
 
   useEffect(() => {
     if (hostChangedSinceEffect) return undefined;
@@ -304,11 +313,11 @@ export function WorkView(props: {
       setTasks([]);
       setAttempts([]);
     }
-    if (selectedContractId && contractsEnabled) void loadContractDetail(selectedContractId);
+    if (selectedContractId && contractsEnabled && state.connection === 'connected' && subTab === 'contracts') void loadContractDetail(selectedContractId);
     return () => {
       detailGenRef.current += 1;
     };
-  }, [selectedContractId, contractsEnabled, client, hostChangedSinceEffect]);
+  }, [selectedContractId, selectedContractChanges, contractsEnabled, client, hostChangedSinceEffect, state.connection, subTab]);
 
   const enableMod = async (moduleId: string): Promise<void> => {
     const reqClient = client;
@@ -325,6 +334,23 @@ export function WorkView(props: {
     }
   };
 
+  const changeContract = async (contractId: string, { instruction, add, reword, dropIds }: ContractChangeInput): Promise<boolean> => {
+    const reqClient = client;
+    if (!reqClient) return false;
+    const reqHostGen = hostGenRef.current;
+    try {
+      await callWithStepUp('contracts.amend', { contractId, instruction, add, reword, dropIds });
+      if (!isCurrentHost(reqClient, reqHostGen)) return false;
+      await loadContractDetail(contractId);
+      if (isCurrentHost(reqClient, reqHostGen)) onNotify('Changed the contract. It has new rounds.', 'success');
+      return true;
+    } catch (err) {
+      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+      return false;
+    }
+  };
+
+  const selectedContract = contracts.find((c) => c.id === selectedContractId);
   const projectId = activeProjectId ?? state.projects[0]?.id ?? 'default';
 
   return (
@@ -445,23 +471,21 @@ export function WorkView(props: {
                       value={String(bestOfCount)}
                       onChange={(e) => setBestOfCount(Math.max(2, Math.min(4, Number(e.target.value) || 2)))}
                     >
-                      <option value="2">2 candidates</option>
-                      <option value="3">3 candidates</option>
-                      <option value="4">4 candidates</option>
+                      {CANDIDATE_COUNTS.map((count) => <option key={count} value={count}>{count} candidates</option>)}
                     </select>
                     {Array.from({ length: bestOfCount }, (_, idx) => (
                       <select
                         key={idx}
                         aria-label={`Candidate ${idx + 1} driver`}
                         className="gv-select"
-                        value={bestOfDrivers[idx] ?? state.defaultDriver}
+                        value={bestOfDrivers[idx] ?? 'native'}
                         onChange={(e) => {
                           const next = [...bestOfDrivers];
-                          next[idx] = e.target.value;
+                          next[idx] = CANDIDATE_DRIVERS.find((driver) => driver === e.target.value) ?? 'native';
                           setBestOfDrivers(next);
                         }}
                       >
-                        {(['native', 'claude-code', 'codex', 'opencode', 'muse', 'acp'] as const).map((drv) => (
+                        {CANDIDATE_DRIVERS.map((drv) => (
                           <option key={drv} value={drv}>#{idx + 1}: {drv}</option>
                         ))}
                       </select>
@@ -478,10 +502,7 @@ export function WorkView(props: {
                         runningContractRef.current = true;
                         setRunningContract(true);
                         try {
-                          const candidates = Array.from({ length: bestOfCount }, (_, idx) => ({
-                            label: `Attempt ${idx + 1}`,
-                            driverId: bestOfDrivers[idx] || state.defaultDriver,
-                          }));
+                          const candidates = contractCandidates(bestOfCount, bestOfDrivers);
                           await callWithStepUp('contracts.run', {
                             contractId: reqContractId,
                             candidates,
@@ -506,6 +527,13 @@ export function WorkView(props: {
               </div>
               {selectedContractId ? (
                 <>
+                  {selectedContract?.structuredCriteria && (
+                    <ContractChange
+                      key={`criteria:${selectedContract.id}`}
+                      contract={selectedContract}
+                      onSave={(change) => changeContract(selectedContract.id, change)}
+                    />
+                  )}
                   <div className="gv-row">
                     <input
                       className="gv-input"
@@ -638,7 +666,7 @@ export function WorkView(props: {
                     key={selectedContractId}
                     client={client}
                     contractId={selectedContractId}
-                    contractGoal={contracts.find((c) => c.id === selectedContractId)?.goal ?? ''}
+                    contractGoal={selectedContract?.goal ?? ''}
                     attempts={attempts}
                     onWinnerPicked={async () => {
                       await loadContractDetail(selectedContractId);
@@ -817,7 +845,7 @@ export function WorkView(props: {
                   {n.label} ({n.kind})
                   {n.hostNodeId ? ` · remote: ${n.hostNodeId}` : ''}
                 </span>
-                <span className="gv-pill">{n.status}</span>
+                <span className="gv-pill">{fleetNodeStatus(state, n)}</span>
               </div>
             ))}
           </div>

@@ -1,4 +1,5 @@
-import { resolve, sep } from 'node:path';
+import { homedir } from 'node:os';
+import { parse, resolve, sep } from 'node:path';
 import { FOLDER_WITHOUT_PROJECT, type ProjectRecord, type ProjectResolver, type SessionRecord } from '@goodvibes/contracts';
 import type { EventSink } from '@goodvibes/kernel';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
@@ -34,6 +35,27 @@ export function projectOfFolder(
   const session = nearestAbove(written, sessions, (s) => (s.worktreePath ? resolve(s.worktreePath) : undefined))
     ?? nearestAbove(real, sessions, (s) => (s.worktreePath ? resolvePathThroughSymlinks(resolve(s.worktreePath)) : undefined));
   return session ? projects.find((p) => p.id === session.projectId) : undefined;
+}
+
+const realFolder = (folder: string): string => resolvePathThroughSymlinks(resolve(folder)) || resolve(folder);
+
+export const isSameFolder = (a: string, b: string): boolean => realFolder(a) === realFolder(b);
+
+/**
+ * The project for work that is started in a folder: the nearest one above it. The home folder and the root hold everything
+ * a user has: a project there is only for work that is started in that very folder.
+ */
+export function projectToStartIn(
+  folder: string,
+  sink: { readonly listProjects: () => readonly ProjectRecord[]; readonly listSessions: () => readonly SessionRecord[] },
+): ProjectRecord | undefined {
+  const here = realFolder(folder.trim());
+  const home = realFolder(homedir());
+  const projects = sink.listProjects().filter(({ path }) => {
+    const real = realFolder(path);
+    return real === here || (real !== home && real !== parse(real).root);
+  });
+  return projectOfFolder(folder, projects, []) ?? projectOfFolder(folder, projects, sink.listSessions());
 }
 
 /**
@@ -87,7 +109,7 @@ export function createProjectResolver(deps: {
   return (from) => {
     if (from.projectId) return deps.resolveTargetProject(from.projectId, 'start work').id;
     const session = from.sessionId ? deps.getSession(from.sessionId) : undefined;
-    if (from.cwd && !session && !projectOfFolder(from.cwd, deps.listProjects(), deps.listSessions())) {
+    if (from.cwd && !session && !projectToStartIn(from.cwd, deps)) {
       throw new Error(`The folder ${from.cwd} ${FOLDER_WITHOUT_PROJECT}`);
     }
     try {

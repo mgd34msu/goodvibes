@@ -1020,4 +1020,12 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       ensureColumn(db, 'sessions', 'account_id', 'TEXT');
     },
   },
+  {
+    version: 16,
+    name: 'core_v4_one_account',
+    checksumSource: '-- dropped:sessions(account_id)',
+    up(db) {
+      db.exec('ALTER TABLE sessions DROP COLUMN account_id');
+    },
+  },
 ];

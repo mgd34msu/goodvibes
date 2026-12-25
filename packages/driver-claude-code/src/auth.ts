@@ -3,14 +3,13 @@
  * its credentials to itself: GoodVibes sees the link of the sign-in page, passes on a pasted code, and
  * otherwise goes by exit codes and by what `claude auth status` says.
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { join } from 'node:path';
 import { isSignInOver, unrefTimer, type SignInMethod } from '@goodvibes/contracts';
 import {
   resolveHarnessBinary,
-  resolvePathPreservingSymlinksBeforeDotDot,
   resolveSafeProbeCwd,
   runCommand,
   sanitizeDriverErrorText,
@@ -18,7 +17,7 @@ import {
   type DriverAuthFlowSnapshot,
   type DriverAuthStatus,
 } from '@goodvibes/driver-core';
-import { listGoodVibesProductHomes, stopChildGracefully, type ContainedProcessHandle } from '@goodvibes/sandbox';
+import { stopChildGracefully, type ContainedProcessHandle } from '@goodvibes/sandbox';
 import { asPlainRecord } from './approval-guard.ts';
 import { buildClaudeCodeEnv, type ClaudeEnv } from './claude-settings.ts';
 import { answeredWithin } from './launch.ts';
@@ -58,37 +57,6 @@ const MAX_LINK_LENGTH = 16_384;
 const MAX_ERROR_LENGTH = 512;
 /** The end of an unfinished line, long enough for any link that is taken. */
 const KEPT_LINE_LENGTH = 2 * MAX_LINK_LENGTH;
-
-/**
- * The folder of a named profile's Claude Code. The default profile has none: with `CLAUDE_CONFIG_DIR`
- * set, Claude Code would not find the sign-in it keeps in the keychain of a Mac. Below GoodVibes' own
- * folders a sandbox could not open it without opening those, so it goes to the user's cache instead.
- */
-export function resolveClaudeProfileDir(
-  stateDir: string | undefined,
-  profileId?: string,
-  options?: { readonly create?: boolean | undefined },
-): string | undefined {
-  const clean = profileId?.trim();
-  if (!clean || clean === 'default' || !stateDir?.trim()) {
-    return undefined;
-  }
-  const digest = createHash('sha256').update(clean).digest('hex').slice(0, 32);
-  const resolvedState = resolvePathPreservingSymlinksBeforeDotDot(stateDir.trim());
-  const home = homedir();
-  const gvHomes = listGoodVibesProductHomes(home).map((h) => resolvePathPreservingSymlinksBeforeDotDot(h));
-  const insideGoodVibes = gvHomes.some((gvRoot) => {
-    const relToGv = relative(gvRoot, resolvedState);
-    return relToGv === '' || (relToGv !== '..' && !relToGv.startsWith(`..${sep}`) && !isAbsolute(relToGv));
-  });
-  const dir = insideGoodVibes && home
-    ? resolve(join(home, '.cache', 'goodvibes-harness-profiles', 'claude', digest))
-    : resolve(join(resolvedState, 'providers', 'claude', digest));
-  if (options?.create !== false) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-  }
-  return dir;
-}
 
 /** The link when it leads to one of Anthropic's own sign-in pages, else null. */
 export function claudeSignInLink(value: string): string | null {
@@ -227,7 +195,7 @@ class SignIn {
   private hasEnded = false;
   private stopping: Promise<void> | undefined;
 
-  constructor(readonly profileKey: string, private readonly input: {
+  constructor(private readonly input: {
     readonly flowId: string;
     readonly method: ClaudeAuthMethod;
     readonly program: SignInProgram;
@@ -448,7 +416,6 @@ function removeFolder(folder: string): void {
 
 interface ClaudeLoginInput {
   readonly method?: string | undefined;
-  readonly profileId?: string | undefined;
   readonly claudeConfigDir?: string | undefined;
   /** The browser is on another device, so a page cannot return to this one. */
   readonly remote?: boolean | undefined;
@@ -458,7 +425,7 @@ interface ClaudeLoginInput {
 
 export class ClaudeAuthFlowManager {
   private readonly signIns = new Map<string, SignIn>();
-  private readonly profileLocks = new Map<string, Promise<void>>();
+  private lastStart: Promise<unknown> | undefined;
   private disposed = false;
 
   constructor(private readonly options: {
@@ -469,7 +436,7 @@ export class ClaudeAuthFlowManager {
     readonly spawnImpl?: ClaudeAuthSpawnFn | undefined;
     readonly platform?: NodeJS.Platform | undefined;
     /** Once per sign-in, whatever came of it, but not while GoodVibes stops. */
-    readonly onChanged?: ((profileId?: string) => void) | undefined;
+    readonly onChanged?: (() => void) | undefined;
   } = {}) {}
 
   getFlow(flowId: string): DriverAuthFlowSnapshot | undefined {
@@ -480,24 +447,12 @@ export class ClaudeAuthFlowManager {
     if (this.disposed) throw new Error(DISPOSED);
   }
 
-  /** Two sign-ins at once would write to the same profile. */
-  private async withProfileLock<T>(profileKey: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.profileLocks.get(profileKey) ?? Promise.resolve();
-    let release!: () => void;
-    const gate = new Promise<void>((r) => {
-      release = r;
-    });
-    const chained = prev.then(() => gate);
-    this.profileLocks.set(profileKey, chained);
-    await prev;
-    try {
-      return await fn();
-    } finally {
-      release();
-      if (this.profileLocks.get(profileKey) === chained) {
-        this.profileLocks.delete(profileKey);
-      }
-    }
+  /** Two sign-ins at once would write to the same account. */
+  private oneAtATime<T>(start: () => Promise<T>): Promise<T> {
+    const begun = (this.lastStart ?? Promise.resolve()).then(start);
+    const over: Promise<void> = begun.then(() => {}, () => {}).finally(() => { if (this.lastStart === over) this.lastStart = undefined; });
+    this.lastStart = over;
+    return begun;
   }
 
   async startLogin(input: ClaudeLoginInput = {}): Promise<DriverAuthFlowSnapshot> {
@@ -505,20 +460,18 @@ export class ClaudeAuthFlowManager {
     const wanted = input.method?.trim() || 'claudeai';
     const method = CLAUDE_AUTH_METHODS.find((known) => known === wanted);
     if (!method) throw new Error(`Claude Code has no sign-in called "${wanted}". It has: ${CLAUDE_AUTH_METHODS.join(', ')}.`);
-    const profileKey = input.profileId?.trim() || 'default';
-    return this.withProfileLock(profileKey, async () => {
+    return this.oneAtATime(async () => {
       this.assertNotDisposed();
-      const earlier = [...this.signIns.values()].filter((signIn) => signIn.profileKey === profileKey);
-      await Promise.all(earlier.map((signIn) => signIn.stop('cancelled')));
+      await Promise.all([...this.signIns.values()].map((signIn) => signIn.stop('cancelled')));
       await input.stopSessions?.();
       this.assertNotDisposed();
-      return this.open(profileKey, method, input);
+      return this.open(method, input);
     });
   }
 
-  private open(profileKey: string, method: ClaudeAuthMethod, input: ClaudeLoginInput): DriverAuthFlowSnapshot {
+  private open(method: ClaudeAuthMethod, input: ClaudeLoginInput): DriverAuthFlowSnapshot {
     const { env = process.env, stateDir, runImpl, spawnImpl, platform = process.platform } = this.options;
-    const claudeConfigDir = input.claudeConfigDir ?? resolveClaudeProfileDir(stateDir, input.profileId);
+    const { claudeConfigDir } = input;
     const binaryPath = claudeBinary(this.options);
     const flowId = `claude_auth_${randomUUID()}`;
     const folder = mkdtempSync(join(tmpdir(), 'goodvibes-claude-sign-in-'));
@@ -543,7 +496,7 @@ export class ClaudeAuthFlowManager {
       removeFolder(folder);
       throw err;
     }
-    const signIn = new SignIn(profileKey, {
+    const signIn = new SignIn({
       flowId,
       method,
       program,
@@ -553,7 +506,7 @@ export class ClaudeAuthFlowManager {
       onEnded: () => {
         if (this.disposed) return;
         try {
-          this.options.onChanged?.(input.profileId);
+          this.options.onChanged?.();
         } catch {
           // The sign-in goes on whatever GoodVibes does with the news.
         }
@@ -580,13 +533,9 @@ export class ClaudeAuthFlowManager {
   async dispose(): Promise<void> {
     this.disposed = true;
     const stopAll = (): Promise<unknown> => Promise.all([...this.signIns.values()].map((signIn) => signIn.stop('cancelled')));
-    for (;;) {
-      await stopAll();
-      const pendingLocks = [...this.profileLocks.values()];
-      if (pendingLocks.length === 0) break;
-      // A start that waits here finds the manager disposed; one that had begun is stopped with the next round.
-      await Promise.allSettled(pendingLocks);
-    }
+    await stopAll();
+    // A start that waits here finds the manager disposed; one that had begun is stopped with the next round.
+    while (this.lastStart) await this.lastStart;
     await stopAll();
     this.signIns.clear();
   }

@@ -151,8 +151,8 @@ export class AcpAccounts {
     }
   }
 
-  private key({ acpAgentId = 'default', profileId }: ProgramAccount): string {
-    return profileId ? `${acpAgentId}.${profileId}` : acpAgentId;
+  private key({ acpAgentId = 'default' }: ProgramAccount): string {
+    return acpAgentId;
   }
 
   private secretKey(account: ProgramAccount): string {
@@ -169,7 +169,7 @@ export class AcpAccounts {
     if (this.options.file) saveJsonFile(this.options.file, Object.fromEntries(this.records), "what is known of the ACP agents' sign-ins");
   }
 
-  /** The agent of an account with the values the user entered for it, which no other program gets. */
+  /** The agent with the values the user entered for it, which no other program gets. */
   driver(account: ProgramAccount): AcpAgentDriver {
     const { driverFor } = this.options;
     const plain = driverFor(account, {});
@@ -330,7 +330,7 @@ export class AcpAccounts {
         this.forgetValues(options);
       }
       this.noteSignIn(options, true);
-      this.options.onChanged({ acpAgentId: options.acpAgentId, profileId: options.profileId });
+      this.options.onChanged({ acpAgentId: options.acpAgentId });
     };
   }
 

@@ -1,5 +1,6 @@
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import type { RuleWarning } from '@goodvibes/policy';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import { assertSafeWorkspaceDir, runContained } from '@goodvibes/sandbox';
 import {
   isPluginHookStage,
@@ -533,7 +534,7 @@ export async function runPluginHooks(
       const trimmedStdout = cmdRes.stdout.trim();
       if (trimmedStdout.startsWith('{') && trimmedStdout.endsWith('}')) {
         try {
-          const parsed: unknown = JSON.parse(trimmedStdout);
+          const parsed = parseJsonExactly(trimmedStdout);
           if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
             parsedOut = parsed as Record<string, unknown>;
           }

@@ -4,14 +4,19 @@ export * from './wire-compact.ts';
 export * from './pool.ts';
 export * from './ranking.ts';
 export * from './model-options.ts';
+export * from './connections.ts';
+export * from './plugin-log.ts';
 export * from './program-accounts.ts';
 export * from './program-models.ts';
 export * from './program-setups.ts';
 export * from './program-sign-ins.ts';
 export * from './commits.ts';
+export * from './call-times.ts';
+export * from './contract-change.ts';
 export * from './conversation-list.ts';
 export * from './approval-choices.ts';
 export * from './mobile-adapter.ts';
+export * from './mail-file.ts';
 export * from './whole-list.ts';
 export * from './left-alone.ts';
 
@@ -23,6 +28,7 @@ export {
   backgroundWorkLine,
   createInitialClientState,
   elsewhereLine,
+  fleetNodeStatus,
   isStopping,
   suggestedNextMessage,
   type ApplyEventOptions,

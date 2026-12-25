@@ -1,3 +1,4 @@
+import { readUtf8Or } from '@goodvibes/contracts';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import { attachmentsInGmailMail } from './api-attachments.ts';
 import { isBoundedJsonOversizeOrParseError, type EmailFolder } from './headers-and-attachments.ts';
@@ -84,6 +85,14 @@ export interface GmailMessagePart {
   readonly parts?: readonly GmailMessagePart[] | undefined;
 }
 
+export function partHeader(part: GmailMessagePart, name: string): string {
+  return part.headers?.find((h) => h.name?.toLowerCase() === name)?.value ?? '';
+}
+
+export function partCharset(part: GmailMessagePart): string | undefined {
+  return /charset=["']?([^"';\s]+)/i.exec(partHeader(part, 'content-type'))?.[1];
+}
+
 const MAX_GMAIL_PART_DEPTH = 32;
 const MAX_GMAIL_PART_NODES = 2_000;
 /** As base64 this is a little more than the longest text that is kept, so that a cut is noticed. */
@@ -98,26 +107,28 @@ export async function extractGmailBody(
   snippet?: string,
   loadPart?: (attachmentId: string) => Promise<string>,
 ): Promise<string> {
-  const found: { plain?: GmailMessagePart['body']; html?: GmailMessagePart['body'] } = {};
+  const found: { plain?: GmailMessagePart; html?: GmailMessagePart } = {};
   let visitedNodes = 0;
   const walk = (part?: GmailMessagePart, depth = 0): void => {
     if (!part || depth > MAX_GMAIL_PART_DEPTH || visitedNodes >= MAX_GMAIL_PART_NODES) return;
     visitedNodes += 1;
     const mime = (part.mimeType ?? '').toLowerCase();
     if ((part.body?.data || part.body?.attachmentId) && !part.filename) {
-      if (mime === 'text/plain' || !mime) found.plain ??= part.body;
-      else if (mime === 'text/html') found.html ??= part.body;
+      if (mime === 'text/plain' || !mime) found.plain ??= part;
+      else if (mime === 'text/html') found.html ??= part;
     }
     if (Array.isArray(part.parts)) {
       for (const child of part.parts) walk(child, depth + 1);
     }
   };
   walk(payload, 0);
-  for (const body of [found.plain, found.html]) {
-    if (!body) continue;
-    const data = body.data || (body.attachmentId ? await loadPart?.(body.attachmentId) : undefined);
-    const { text, missing } = cutText(Buffer.from(data ?? '', 'base64url'));
-    if (text.trim()) return noteMissing(body === found.html ? stripHtmlToText(text) : text.trim(), missing);
+  for (const part of [found.plain, found.html]) {
+    if (!part?.body) continue;
+    const { data, attachmentId } = part.body;
+    const bytes = Buffer.from(data || (attachmentId ? await loadPart?.(attachmentId) : undefined) || '', 'base64url');
+    // Gmail hands on most texts as UTF-8 and still names the character set they came in.
+    const { text, missing } = cutText(readUtf8Or(bytes, partCharset(part)));
+    if (text.trim()) return noteMissing(part === found.html ? stripHtmlToText(text) : text.trim(), missing);
   }
   return snippet ?? '';
 }

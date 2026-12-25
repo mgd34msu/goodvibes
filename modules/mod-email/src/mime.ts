@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { readCharacters } from '@goodvibes/contracts';
 
 /**
  * Full MIME, RFC 3501 BODYSTRUCTURE, RFC 2047 header decoding, transfer-encoding decoding,
@@ -139,7 +140,7 @@ interface ParamPiece {
 
 /** A value written as RFC 2231 says: `filename*=UTF-8''r%C3%A9sum%C3%A9.pdf`, or in pieces, `filename*0*=`, `filename*1=`. */
 function joinParamPieces(pieces: readonly ParamPiece[]): string {
-  let charset = 'utf-8';
+  let charset = '';
   const bytes = [...pieces].sort((a, b) => a.at - b.at).map(({ text, isEncoded }, i) => {
     if (!isEncoded) return Buffer.from(text, 'utf8');
     const head = i === 0 ? /^([^']*)'[^']*'/.exec(text) : null;
@@ -147,7 +148,7 @@ function joinParamPieces(pieces: readonly ParamPiece[]): string {
     const value = text.slice(head?.[0].length ?? 0);
     return Buffer.from(value.replace(/%([0-9a-f]{2})/gi, (_all, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))), 'latin1');
   });
-  return decodeBytesWithCharset(Buffer.concat(bytes), charset);
+  return readCharacters(Buffer.concat(bytes), charset);
 }
 
 function parseParamList(node: SExpr | undefined): Record<string, string> {
@@ -308,21 +309,23 @@ export function listAttachments(parts: readonly MimePartDescriptor[]): MimePartD
 }
 
 /**
- * Decode RFC 2047 encoded-words (`=?UTF-8?B?...?=` and `=?ISO-8859-1?Q?...?=`).
+ * Decode RFC 2047 encoded-words (`=?UTF-8?B?...?=` and `=?ISO-8859-1?Q?...?=`). Words that follow each other are read
+ * as one, without the space between them: some programs part a letter between two words.
  */
 export function decodeRfc2047(headerValue: string): string {
   if (!headerValue.includes('=?')) return headerValue;
-  // Collapse whitespace solely between adjacent encoded words per RFC 2047 §6.2
-  const collapsed = headerValue.replace(/\?=\s+=\?/g, '?==?');
-  return collapsed.replace(/=\?([^?\s]+)\?([bBqQ])\?([^?]*)\?=/g, (_full, charset: string, enc: string, payload: string) => {
-    try {
-      const bytes = enc.toUpperCase() === 'B'
-        ? Buffer.from(payload, 'base64')
-        : decodeQuotedPrintableToBytes(payload.replace(/_/g, ' '));
-      return decodeBytesWithCharset(bytes, charset);
-    } catch {
-      return payload;
+  return headerValue.replace(/=\?[^?\s]+\?[bq]\?[^?]*\?=(?:\s*=\?[^?\s]+\?[bq]\?[^?]*\?=)*/gi, (words) => {
+    const runs: Array<{ readonly charset: string; readonly bytes: Buffer[] }> = [];
+    // A language can stand behind the character set: `=?iso-8859-1*en?…`
+    for (const [, charset, enc, payload] of words.matchAll(/=\?([^?\s*]+)(?:\*[^?\s]*)?\?([bq])\?([^?]*)\?=/gi)) {
+      const bytes = enc!.toUpperCase() === 'B'
+        ? Buffer.from(payload!, 'base64')
+        : decodeQuotedPrintableToBytes(payload!.replace(/_/g, ' '));
+      const last = runs.at(-1);
+      if (last?.charset === charset!.toLowerCase()) last.bytes.push(bytes);
+      else runs.push({ charset: charset!.toLowerCase(), bytes: [bytes] });
     }
+    return runs.map(({ charset, bytes }) => readCharacters(Buffer.concat(bytes), charset)).join('');
   });
 }
 
@@ -344,15 +347,6 @@ export function decodeQuotedPrintableToBytes(input: string): Buffer {
   return Buffer.from(bytes);
 }
 
-export function decodeBytesWithCharset(bytes: Uint8Array, charset = 'utf-8'): string {
-  const normalized = charset.trim().toLowerCase().replace(/^["']|["']$/g, '') || 'utf-8';
-  try {
-    return new TextDecoder(normalized, { fatal: false }).decode(bytes);
-  } catch {
-    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-  }
-}
-
 /** The bytes of a part, from the form it travels in. */
 export function decodeTransferEncoding(raw: Uint8Array, encoding: string): Buffer {
   const enc = encoding.trim().toLowerCase();
@@ -361,21 +355,9 @@ export function decodeTransferEncoding(raw: Uint8Array, encoding: string): Buffe
   return enc === 'quoted-printable' ? decodeQuotedPrintableToBytes(bytes.toString('latin1')) : bytes;
 }
 
-export function decodeMimeBody(raw: string | Uint8Array, encoding = '7bit', charset = 'utf-8'): string {
-  const enc = encoding.trim().toLowerCase();
-  if (typeof raw !== 'string') return decodeBytesWithCharset(decodeTransferEncoding(raw, enc), charset);
-  if (enc === 'base64') {
-    const cleaned = raw.replace(/\s+/g, '');
-    return decodeBytesWithCharset(Buffer.from(cleaned, 'base64'), charset);
-  }
-  if (enc === 'quoted-printable') {
-    return decodeBytesWithCharset(decodeQuotedPrintableToBytes(raw), charset);
-  }
-  const normalizedCharset = charset.trim().toLowerCase();
-  if (normalizedCharset === 'utf-8' || normalizedCharset === 'utf8' || normalizedCharset === 'us-ascii') {
-    return raw;
-  }
-  return decodeBytesWithCharset(Buffer.from(raw, 'latin1'), charset);
+export function decodeMimeBody(raw: string | Uint8Array, encoding = '7bit', charset?: string): string {
+  if (typeof raw === 'string' && !/^\s*(?:base64|quoted-printable)\s*$/i.test(encoding)) return raw;
+  return readCharacters(decodeTransferEncoding(typeof raw === 'string' ? Buffer.from(raw) : raw, encoding), charset);
 }
 
 function asciiLower(input: string): string {

@@ -1,5 +1,7 @@
+import { isUtf8 } from 'node:buffer';
 import type * as net from 'node:net';
 import type * as tls from 'node:tls';
+import { readCharacters } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import type { DnsLookupFn } from '@goodvibes/sandbox';
 import {
@@ -28,6 +30,7 @@ import {
   connectPinnedMailSocket,
   createLineSocketReader,
   resolveSafeMailDestination,
+  setNamedIn,
   type ImapResponseChunk,
 } from './pinned-transport.ts';
 import { attachmentsInImapMail, type ReceivedAttachment } from './received-attachments.ts';
@@ -76,8 +79,14 @@ function mailDate(dateHeader: string | undefined, internalDate: number | undefin
   return written > 0 && written <= latest ? written : internalDate;
 }
 
-function parseHeaderBlock(rawHeaders: string): Map<string, string> {
+function parseHeaderBlock(raw: Buffer | string, structure = ''): Map<string, string> {
   const map = new Map<string, string>();
+  let rawHeaders = raw.toString();
+  if (typeof raw !== 'string' && !isUtf8(raw)) {
+    // Older programs write names and subjects as they are, in the character set of the text.
+    const named = /^content-type:(?:[^\r\n]|\r?\n[ \t])*?charset=["']?([^"';\s]+)/im.exec(raw.toString('latin1'))?.[1];
+    rawHeaders = readCharacters(raw, named ?? setNamedIn(structure));
+  }
   // Unfold RFC 5322 folded headers
   const unfolded = rawHeaders.replace(/\r?\n[ \t]+/g, ' ');
   for (const line of unfolded.split(/\r?\n/)) {
@@ -536,7 +545,7 @@ async function fetchViaImap(config: ImapMailbox & {
               let inFetch = false;
               let metaBuffer = '';
               let prevNonBodyLiteral = false;
-              let hdrRaw = '';
+              let hdrRaw: Buffer | string = '';
               let bodyRaw = '';
               let bodyBytes: Buffer | undefined;
               for (const c of sChunks) {
@@ -564,7 +573,7 @@ async function fetchViaImap(config: ImapMailbox & {
                 const sep = metaBuffer.length === 0 || prevNonBodyLiteral ? '' : ' ';
                 if (c.literal !== undefined) {
                   if (/BODY\[HEADER[^\]]*\]\s*(?:<\d+>)?\s*\{\d+\}$/i.test(c.line)) {
-                    hdrRaw = c.literal;
+                    hdrRaw = c.literalBytes ?? c.literal;
                     metaBuffer += `${sep}${c.line}`;
                     prevNonBodyLiteral = false;
                   } else if (/BODY\[TEXT\]\s*(?:<\d+>)?\s*\{\d+\}$/i.test(c.line)) {
@@ -607,7 +616,7 @@ async function fetchViaImap(config: ImapMailbox & {
               const inReplyTo = hdrs.get('in-reply-to') ? sanitizeInboundHeader(hdrs.get('in-reply-to')!) : undefined;
               const references = hdrs.get('references') ? sanitizeInboundHeader(hdrs.get('references')!) : undefined;
               const receivedAt = mailDate(hdrs.get('date'), parsedSingle.internalDate);
-              const ct = hdrs.get('content-type') ?? 'text/plain; charset=utf-8';
+              const ct = hdrs.get('content-type') ?? 'text/plain';
               const cte = hdrs.get('content-transfer-encoding') ?? '7bit';
               const csMatch = /charset=["']?([^"';\s]+)/i.exec(ct);
               let missing: MissingText | undefined;
@@ -627,7 +636,7 @@ async function fetchViaImap(config: ImapMailbox & {
               }
               // The next sync starts with this mail and gets it whole.
               if (missing && missing !== 'too-long' && recovered.length > 0) break;
-              let body = decodeMimeBody(bodyBytes ?? bodyRaw, cte, csMatch?.[1] ?? 'utf-8');
+              let body = decodeMimeBody(bodyBytes ?? bodyRaw, cte, csMatch?.[1]);
               if (/text\/html/i.test(ct)) body = stripHtmlToText(body);
               body = noteMissing(body, missing);
               recovered.push({
@@ -700,7 +709,7 @@ async function fetchViaImap(config: ImapMailbox & {
       internalDate?: number | undefined;
       metaBuffer: string;
       prevEndedWithNonBodyLiteral: boolean;
-      headerRaw: string;
+      headerRaw: Buffer | string;
       bodyRaw: string;
       bodyRawBytes?: Buffer | undefined;
     }
@@ -749,7 +758,7 @@ async function fetchViaImap(config: ImapMailbox & {
       const joinSep = current.metaBuffer.length === 0 || current.prevEndedWithNonBodyLiteral ? '' : ' ';
       if (chunk.literal !== undefined) {
         if (/BODY\[HEADER[^\]]*\]\s*(?:<\d+>)?\s*\{\d+\}$/i.test(line)) {
-          current.headerRaw = chunk.literal;
+          current.headerRaw = chunk.literalBytes ?? chunk.literal;
           current.metaBuffer += `${joinSep}${line}`;
           current.prevEndedWithNonBodyLiteral = false;
         } else if (/BODY\[TEXT\]\s*(?:<\d+>)?\s*\{\d+\}$/i.test(line)) {
@@ -789,7 +798,7 @@ async function fetchViaImap(config: ImapMailbox & {
       if (messages.length > 0 && Date.now() > textDeadlineAt) break;
       const fetchTarget = rec.uid !== undefined ? `UID FETCH ${rec.uid}` : `FETCH ${rec.seq!}`;
       let missing: MissingText | undefined;
-      const hdrs = parseHeaderBlock(rec.headerRaw);
+      const hdrs = parseHeaderBlock(rec.headerRaw, rec.bodyStructure);
       // M-15 / Cycle 7 #1: Extract canonical address from raw pre-RFC-2047 From: header before decoding display names.
       const rawFrom = sanitizeInboundHeader(hdrs.get('from') ?? '');
       const fromAddr = formatDecodedAddressHeader(rawFrom);
@@ -798,7 +807,7 @@ async function fetchViaImap(config: ImapMailbox & {
       const messageId = hdrs.get('message-id') ? sanitizeInboundHeader(hdrs.get('message-id')!) : undefined;
       const inReplyTo = hdrs.get('in-reply-to') ? sanitizeInboundHeader(hdrs.get('in-reply-to')!) : undefined;
       const references = hdrs.get('references') ? sanitizeInboundHeader(hdrs.get('references')!) : undefined;
-      const contentType = hdrs.get('content-type') ?? 'text/plain; charset=utf-8';
+      const contentType = hdrs.get('content-type') ?? 'text/plain';
       const transferEncoding = hdrs.get('content-transfer-encoding') ?? '7bit';
       const charsetMatch = /charset=["']?([^"';\s]+)/i.exec(contentType);
       let rawBodyInput: string | Uint8Array = rec.bodyRawBytes ?? rec.bodyRaw;
@@ -818,7 +827,7 @@ async function fetchViaImap(config: ImapMailbox & {
         return whole.missing;
       };
       if (!rec.bodyStructure && /^text\//i.test(contentType)) missing = await loadWholeBody();
-      let body = decodeMimeBody(rawBodyInput, transferEncoding, charsetMatch?.[1] ?? 'utf-8');
+      let body = decodeMimeBody(rawBodyInput, transferEncoding, charsetMatch?.[1]);
       let attachments: readonly ReceivedAttachment[] = [];
       /** False while `body` is the raw beginning of a mail with several parts instead of its text. */
       let isTextRead = true;
@@ -866,7 +875,7 @@ async function fetchViaImap(config: ImapMailbox & {
                   });
                   missing = whole.missing;
                   isTextRead = true;
-                  const decodedPart = decodeMimeBody(whole.bytes, targetPart.encoding, targetPart.charset ?? 'utf-8');
+                  const decodedPart = decodeMimeBody(whole.bytes, targetPart.encoding, targetPart.charset);
                   body = !selected.plain && selected.html ? stripHtmlToText(decodedPart) : decodedPart;
                 } else if (!selected.plain && selected.html) {
                   body = stripHtmlToText(body);
@@ -895,11 +904,11 @@ async function fetchViaImap(config: ImapMailbox & {
           }
         } else if (targetPart) {
           missing = await loadWholeBody();
-          const decodedPart = decodeMimeBody(rawBodyInput, targetPart.encoding || transferEncoding, targetPart.charset ?? charsetMatch?.[1] ?? 'utf-8');
+          const decodedPart = decodeMimeBody(rawBodyInput, targetPart.encoding || transferEncoding, targetPart.charset ?? charsetMatch?.[1]);
           body = !selected.plain && selected.html ? stripHtmlToText(decodedPart) : decodedPart;
         } else if (!isMultipart && /^text\/(?!calendar\b)/i.test(contentType)) {
           missing = await loadWholeBody();
-          body = decodeMimeBody(rawBodyInput, transferEncoding, charsetMatch?.[1] ?? 'utf-8');
+          body = decodeMimeBody(rawBodyInput, transferEncoding, charsetMatch?.[1]);
         } else if (attachments.length > 0) {
           // Nothing of this mail is a text; what was fetched is the raw beginning of its files.
           body = '';

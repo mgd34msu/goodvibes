@@ -37,6 +37,7 @@ import {
   type ProgramAccount,
 } from '@goodvibes/driver-core';
 import type { DecisionRouterTier, NativeDriverSession, NativeDriverTurnCallbacks } from '@goodvibes/driver-native';
+import type { LongText } from '@goodvibes/mod-contracts';
 import type { WorkflowStepDef, WorkflowStepRunContext, WorkflowToolRunner } from '@goodvibes/mod-workflows';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import {
@@ -81,7 +82,7 @@ import { projectFolderOf, projectOfFolder } from './work-project.ts';
 import { instructionsHash, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
 import { asHistory } from './own-turns.ts';
 import { conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel, sessionProfileId } from './turn-driver.ts';
-import { attachmentFilesDir, earlierMessages, removeAttachmentFiles, withAttachedFiles, withAttachedTexts } from './attachment-files.ts';
+import { attachmentFilesDir, earlierMessages, removeAttachmentFiles, withAttachedFiles, withAttachedTexts, withLongTexts } from './attachment-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
@@ -261,15 +262,20 @@ export function createApprovalAwareStepTimeout<THandle = ReturnType<typeof setTi
   };
 }
 
+/** What GoodVibes itself delegates with can have more than a request from outside. */
+export interface DelegateRequest extends SpawnDelegatedSessionRequest {
+  readonly onSessionCreated?: ((sessionId: string) => void) | undefined;
+  /** Texts the prompt only names. */
+  readonly longTexts?: readonly LongText[] | undefined;
+}
+
 export interface DaemonTurnPipeline {
   readonly narrowSessionCeiling: (
     sessionId: string,
     sourceSessionId?: string,
     extraOverrides?: NarrowSessionCeilingOverrides,
   ) => void;
-  readonly spawnDelegatedSession: (
-    req: SpawnDelegatedSessionRequest & { readonly onSessionCreated?: ((sessionId: string) => void) | undefined },
-  ) => Promise<SpawnDelegatedSessionResult>;
+  readonly spawnDelegatedSession: (req: DelegateRequest) => Promise<SpawnDelegatedSessionResult>;
   readonly getActiveTurnSignal: (sessionId: string) => AbortSignal | undefined;
   readonly clearCoreToolSession: (sessionId: string) => void;
   readonly clearAllCoreToolState: () => void;
@@ -471,9 +477,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   };
 
   // Unified subagent delegation helper shared by the `delegate` tool, `mod-contracts`, and `delegate.spawn` RPC
-  const spawnDelegatedSession = async (
-    req: SpawnDelegatedSessionRequest & { readonly onSessionCreated?: ((sessionId: string) => void) | undefined },
-  ): Promise<SpawnDelegatedSessionResult> => {
+  const spawnDelegatedSession = async (req: DelegateRequest): Promise<SpawnDelegatedSessionResult> => {
     const parentDepth = req.parentSessionId ? (delegationDepth.get(req.parentSessionId) ?? 0) : 0;
     if (parentDepth >= MAX_DELEGATE_DEPTH) {
       throw new Error(`Delegation depth limit (${MAX_DELEGATE_DEPTH}) reached; cannot spawn nested subagent`);
@@ -602,7 +606,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           status: 'running',
           isBackgroundService: false,
         });
-        const sent = engine.sendMessage(child.id, req.prompt, { explicitOwnerTurn: false });
+        const prompt = req.longTexts?.length ? await withLongTexts(dataDir, child, req.prompt, req.longTexts) : req.prompt;
+        const sent = engine.sendMessage(child.id, prompt, { explicitOwnerTurn: false });
         const resultSummary = worktreeWarning
           ? `${req.title} — Warning: ${worktreeWarning}`
           : req.title;

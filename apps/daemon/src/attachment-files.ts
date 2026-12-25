@@ -6,9 +6,10 @@ import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { AttachmentRecord, MessageRecord } from '@goodvibes/contracts';
+import type { AttachmentRecord, MessageRecord, SessionRecord } from '@goodvibes/contracts';
 import { officeTextFile } from '@goodvibes/documents/text-file';
 import { attachedText, newestWithin, whoAttached, withAttachmentPaths, type DriverSessionOptions } from '@goodvibes/driver-core';
+import type { LongText } from '@goodvibes/mod-contracts';
 
 /** Up to this size an outside program gets a text in the message too, and need not open the file. */
 const SHORT_TEXT_BYTES = 16_000;
@@ -97,6 +98,20 @@ export async function withAttachedFiles(
     return short === undefined ? [] : [textBlock(file.name, short)];
   });
   return { files, text: [withAttachmentPaths(text, named), ...texts].filter(Boolean).join('\n\n') };
+}
+
+/** A prompt that names long texts it does not hold, with where each is: a file for an outside program, a tool for GoodVibes' own agent. */
+export async function withLongTexts(
+  dataDir: string,
+  chat: Pick<SessionRecord, 'id' | 'driverId'>,
+  prompt: string,
+  texts: readonly LongText[],
+): Promise<string> {
+  const files = chat.driverId === 'native' ? [] : await saveAttachmentFiles(dataDir, chat.id, texts.map(({ name, text }) => {
+    const bytes = Buffer.from(text);
+    return { id: name, name, mimeType: 'text/plain', sizeBytes: bytes.length, dataBase64: bytes.toString('base64') };
+  }));
+  return `${prompt}\n\n${texts.map(({ name, readWith }, i) => `"${name}": ${files[i]?.path ?? readWith}`).join('\n')}`;
 }
 
 /**

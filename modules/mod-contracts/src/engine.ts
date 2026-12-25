@@ -671,6 +671,7 @@ export class ContractEngine {
     contractId: string,
     attemptId: string,
     patch?: {
+      readonly failureReason?: string | undefined;
       readonly summary?: string | undefined;
       readonly answer?: string | undefined;
       readonly diffStat?: string | undefined;
@@ -697,6 +698,7 @@ export class ContractEngine {
             diff_stat = COALESCE(?, diff_stat),
             unified_diff = COALESCE(?, unified_diff),
             verification_status = 'failed',
+            failure_reason = ?,
             verified_head_sha = NULL
         WHERE id = ? AND contract_id = ?
       `).run(
@@ -704,6 +706,7 @@ export class ContractEngine {
         patch?.answer ?? null,
         patch?.diffStat ?? null,
         patch?.unifiedDiff ?? null,
+        patch?.failureReason ?? null,
         attemptId,
         contractId,
       );

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Award, FileDiff, Scale } from 'lucide-react';
+import { AlertTriangle, Award, FileDiff, FileText, Scale } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { parseUnifiedDiff } from '../lib/diff-parser.ts';
 import { computeLineDiff } from '../lib/line-diff.ts';
@@ -74,6 +74,8 @@ export function AttemptComparison(props: {
   const [leftId, setLeftId] = useState<string>('');
   const [rightId, setRightId] = useState<string>('');
   const [expandedDiffId, setExpandedDiffId] = useState<string | null>(null);
+  /** The attempt whose text is shown whole, not only its start. */
+  const [wholeId, setWholeId] = useState<string | null>(null);
   const [confirmPick, setConfirmPick] = useState<ContractAttemptView | null>(null);
   const [promoting, setPromoting] = useState(false);
   const promotingRef = useRef(false);
@@ -105,6 +107,7 @@ export function AttemptComparison(props: {
     setJudgingIds(new Set());
     setVerdicts({});
     setExpandedDiffId(null);
+    setWholeId(null);
     setLeftId('');
     setRightId('');
   }, [client, contractId]);
@@ -221,11 +224,26 @@ export function AttemptComparison(props: {
                 {att.toolCalls !== undefined && <span>{att.toolCalls} tool call{att.toolCalls === 1 ? '' : 's'}</span>}
               </div>
               {att.failureReason && (
-                <div className="gv-text-danger" style={{ fontSize: 12 }}>
+                <div
+                  className="gv-text-danger"
+                  style={{ fontSize: 12, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 160, overflowY: 'auto' }}
+                >
                   Failure reason: {att.failureReason}
                 </div>
               )}
-              <pre className="gv-code" style={{ maxHeight: 160, overflowY: 'auto' }}>{att.summary}</pre>
+              <pre className="gv-code" style={wholeId === att.id ? undefined : { maxHeight: 160, overflowY: 'auto' }}>
+                {wholeId === att.id ? att.answer : att.summary}
+              </pre>
+              {att.answer !== undefined && att.answer.length > att.summary.length && (
+                <button
+                  type="button"
+                  className="gv-btn"
+                  aria-expanded={wholeId === att.id}
+                  onClick={() => setWholeId((prev) => (prev === att.id ? null : att.id))}
+                >
+                  <FileText size={12} /> {wholeId === att.id ? 'Show Less' : isFailed ? 'Show Whole Failure' : 'Show Whole Answer'}
+                </button>
+              )}
               {parsedWorktreeDiff.length > 0 && (
                 <div className="gv-dest-stack">
                   <button

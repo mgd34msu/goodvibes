@@ -17,6 +17,7 @@ import {
   groupJudgeBattery,
 } from './batteries.ts';
 import { pickUpAttempts } from './after-restart.ts';
+import { earlierFailures, readAttempt } from './earlier-failures.ts';
 import { ContractEngine } from './engine.ts';
 import {
   createAcceptancePolicySnapshot,
@@ -560,7 +561,8 @@ export function createContractsModule(
           const tasksBlock = detail.tasks.length > 0
             ? `\nTasks:\n${detail.tasks.map((t) => `- [${t.status}] ${t.title}`).join('\n')}`
             : '';
-          const prompt = `Work Contract: ${detail.contract.title}\nGoal: ${detail.contract.goal}${criteriaBlock}${tasksBlock}\n\nExecute this contract thoroughly and summarize verifiable results.`;
+          const failures = earlierFailures(detail.attempts);
+          const prompt = `Work Contract: ${detail.contract.title}\nGoal: ${detail.contract.goal}${criteriaBlock}${tasksBlock}${failures.prompt}\n\nExecute this contract thoroughly and summarize verifiable results.`;
           const launched: Array<{
             attemptId: string;
             sessionId: string;
@@ -630,6 +632,7 @@ export function createContractsModule(
                 projectId: detail.contract.projectId,
                 title: `${detail.contract.title} — ${cand.label}`,
                 prompt: candidatePrompt,
+                ...(failures.longTexts.length > 0 ? { longTexts: failures.longTexts } : {}),
                 driverId: cand.driverId,
                 model: cand.model,
                 // Always disable implicit subagent worktree auto-provisioning in the launcher:
@@ -1394,23 +1397,38 @@ export function createContractsModule(
       });
       ctx.registerTool?.({
         name: 'contract_list',
-        description: 'List active GoodVibes work contracts and their goals/criteria.',
+        description: 'List active GoodVibes work contracts and their goals/criteria. With attemptId: the whole text one attempt ended with, and why it failed.',
         riskClass: 'read',
-        inputSchema: z.object({ limit: z.number().int().min(1).max(50).optional() }),
-        activityLabel: () => 'Listing work contracts',
+        inputSchema: z.object({
+          limit: z.number().int().min(1).max(50).optional(),
+          attemptId: z.string().min(1).optional(),
+          from: z.number().int().min(0).optional().describe('With attemptId: the character to read on from'),
+        }),
+        activityLabel: (input) => ((input as { attemptId?: string }).attemptId ? 'Reading an earlier attempt' : 'Listing work contracts'),
         execute: async (input, toolCtx) => {
           const eng = assertActive();
-          const parsed = input as { limit?: number };
+          const parsed = input as { limit?: number; attemptId?: string; from?: number };
           const sessionId = toolCtx?.sessionId ?? '';
           const nonOwner = Boolean(options?.isNonOwnerSession?.(sessionId));
-          if (nonOwner) {
-            const projectId = sessionId ? options?.getSessionProjectId?.(sessionId)?.trim() : undefined;
-            if (!projectId) {
-              return {
-                output: 'Non-owner session cannot list work contracts without a scoped project.',
-                isError: true,
-              };
+          const projectId = nonOwner && sessionId ? options?.getSessionProjectId?.(sessionId)?.trim() : undefined;
+          if (nonOwner && !projectId) {
+            return {
+              output: 'Non-owner session cannot list work contracts without a scoped project.',
+              isError: true,
+            };
+          }
+          if (parsed.attemptId !== undefined) {
+            const attempt = eng.getAttempt(parsed.attemptId);
+            if (!attempt || (nonOwner && eng.getContractDetail(attempt.contractId)?.contract.projectId !== projectId)) {
+              return { output: `Contract attempt not found: ${parsed.attemptId}`, isError: true };
             }
+            const text = readAttempt(attempt, parsed.from);
+            return {
+              output: nonOwner ? redactValue(text, 'export', buildHostExportRedactionContext()) as string : text,
+              detail: attempt.label,
+            };
+          }
+          if (nonOwner) {
             const list = redactValue(eng.listContracts(parsed.limit ?? 20, projectId), 'export', buildHostExportRedactionContext()) as WorkContractRecord[];
             return { output: JSON.stringify(list, null, 2), detail: `${list.length} contracts` };
           }

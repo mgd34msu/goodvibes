@@ -58,11 +58,14 @@ export interface ContractAttemptRecord {
   readonly projectFolder?: string | undefined;
   readonly branchName?: string | undefined;
   readonly verifiedHeadSha?: string | undefined;
+  /** The start of the answer. */
   readonly summary: string;
+  /** What it said at the end, or the error it ended with. */
   readonly answer?: string | undefined;
   readonly diffStat?: string | undefined;
   readonly unifiedDiff?: string | undefined;
   readonly verificationStatus: 'pending' | 'passed' | 'failed';
+  readonly failureReason?: string | undefined;
   readonly decisionId?: string | undefined;
   readonly score?: number | undefined;
   readonly winner: boolean;
@@ -284,6 +287,7 @@ export interface RawAttemptRow {
   diff_stat: string | null;
   unified_diff: string | null;
   verification_status: string | null;
+  failure_reason: string | null;
   decision_id: string | null;
   score: number | null;
   winner: number;
@@ -369,6 +373,7 @@ export function rowToAttempt(a: RawAttemptRow): ContractAttemptRecord {
     verificationStatus: (a.verification_status === 'passed' || a.verification_status === 'failed'
       ? a.verification_status
       : 'pending'),
+    ...(a.failure_reason !== null ? { failureReason: a.failure_reason } : {}),
     ...(a.decision_id !== null ? { decisionId: a.decision_id } : {}),
     ...(a.score !== null ? { score: a.score } : {}),
     winner: a.winner === 1,
@@ -439,10 +444,19 @@ export function isPastFixing(
     && isFixRoundBudgetExhausted(contract.status, contract.fixRounds, contract.maxFixRounds);
 }
 
+/** A text the prompt names but does not hold, because it is long. */
+export interface LongText {
+  readonly name: string;
+  readonly text: string;
+  /** How an agent with GoodVibes' tools reads it. The others get it as a file. */
+  readonly readWith: string;
+}
+
 export type ContractRunLauncherFn = (input: {
   readonly projectId: string;
   readonly title: string;
   readonly prompt: string;
+  readonly longTexts?: readonly LongText[] | undefined;
   readonly driverId?: string | undefined;
   readonly model?: string | undefined;
   readonly cwd?: string | undefined;

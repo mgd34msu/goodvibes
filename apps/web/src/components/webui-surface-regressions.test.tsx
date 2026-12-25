@@ -664,6 +664,7 @@ function makeMockClient(
     onEvent: () => noop,
     subscribe: () => noop,
     getState: () => EMPTY_STATE,
+    openDrivers: async () => {},
   } as unknown as GoodVibesClient;
 }
 

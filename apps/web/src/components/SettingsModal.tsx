@@ -3,6 +3,7 @@ import { Activity, Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, Refresh
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   DRIVER_IDS,
+  KEEPS_CONVERSATIONS,
   PERMISSION_MODES,
   REASONING_EFFORTS,
   type DriverId,
@@ -29,6 +30,7 @@ import {
   setWakeSettingsInStorage,
 } from '../lib/voice/wake-settings.ts';
 import { AutonomySlider } from './AutonomySlider.tsx';
+import { ImportButton } from './ImportButton.tsx';
 import { resolveProviderDisplayName } from './ModelPicker.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { ProgramSetupLine, useProgramSetups } from './ProgramSetup.tsx';
@@ -762,6 +764,9 @@ export function SettingsModal(props: {
                           </div>
                         </div>
                         {setup && <ProgramSetupLine setup={setup} setups={programSetups} />}
+                        {d.installed && KEEPS_CONVERSATIONS.includes(d.id) && (
+                          <span className="gv-row"><ImportButton className="gv-btn" program={d.id} /></span>
+                        )}
                         {d.installed && usage?.windows.length === 0 && usage.summary && (
                           <span className="gv-muted" style={{ fontSize: 11 }}>{usage.summary}</span>
                         )}

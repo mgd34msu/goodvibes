@@ -1,0 +1,104 @@
+/* "Import conversations": one list for all programs, the whole screen on a phone */
+
+.gv-import-modal {
+  width: min(760px, 94vw);
+  max-width: 760px;
+  height: 85vh;
+}
+
+.gv-import-choices { display: flex; gap: 8px; }
+.gv-import-choices .gv-select { min-width: 0; max-width: 180px; }
+
+.gv-import-search {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  color: var(--text-3);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+}
+.gv-import-search:focus-within { border-color: var(--accent); }
+.gv-import-search .gv-palette-input { min-width: 0; font-size: var(--text-sm); }
+
+.gv-import-problem { font-size: var(--text-sm); color: var(--text-2); }
+.gv-import-problem .gv-btn { flex-shrink: 0; }
+.gv-import-missing { font-size: var(--text-xs); }
+
+.gv-import-list { flex: 1; min-height: 0; overflow-y: auto; }
+
+.gv-import-note {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  font-size: var(--text-sm);
+}
+
+.gv-import-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 52px;
+}
+
+.gv-import-pick { display: flex; align-self: stretch; align-items: center; padding: 0 6px; }
+
+.gv-import-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.gv-import-main:hover:enabled { background: var(--surface-2); }
+.gv-import-main:disabled { color: var(--text-3); cursor: default; }
+.gv-import-main:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+
+.gv-import-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.gv-import-about { display: flex; gap: 10px; min-width: 0; font-size: var(--text-xs); }
+.gv-import-about > span:not(.gv-truncate) { flex-shrink: 0; }
+/* A long folder is cut at its beginning. */
+.gv-import-folder { direction: rtl; text-align: left; }
+.gv-import-action { flex-shrink: 0; font-size: var(--text-sm); color: var(--accent); }
+.gv-import-main:disabled .gv-import-action { color: var(--text-3); }
+
+.gv-import-foot { padding-top: 4px; }
+
+.gv-import-button { flex-shrink: 0; white-space: nowrap; }
+
+.gv-chat-import-note { margin: 0 auto; max-width: var(--reading-width); font-size: var(--text-sm); text-align: center; }
+
+@media (max-width: 720px) {
+  .gv-import-backdrop { padding: 0; }
+
+  .gv-import-modal {
+    width: 100vw;
+    max-width: 100vw;
+    height: 100dvh;
+    max-height: 100dvh;
+    border: 0;
+    border-radius: 0;
+    padding: calc(12px + env(safe-area-inset-top, 0px)) 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .gv-import-choices { flex-wrap: wrap; }
+  .gv-import-search { flex: 1 0 100%; min-height: 44px; }
+  .gv-import-choices .gv-select { flex: 1; max-width: none; }
+  .gv-import-pick { min-width: 44px; justify-content: center; }
+  .gv-import-main { min-height: 52px; }
+}

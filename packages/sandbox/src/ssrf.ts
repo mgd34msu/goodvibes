@@ -575,6 +575,7 @@ export interface PinnedRequestInit {
   readonly isOpenEnded?: boolean | undefined;
 }
 
+const CUT_OFF = 'Pinned HTTP response stream closed prematurely';
 const LOOK_FOR_CONNECTION_MS = 30_000;
 
 function proxyPort(isHttps: boolean): number | undefined {
@@ -732,7 +733,7 @@ export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: 
               if (init?.signal?.aborted) {
                 controller.error(makeAbortError());
               } else if (!res.complete) {
-                controller.error(new Error('Pinned HTTP response stream closed prematurely'));
+                controller.error(new Error(CUT_OFF));
               } else {
                 controller.close();
               }
@@ -793,6 +794,11 @@ export function wasNeverSent(err: unknown): boolean {
   return typeof code === 'string' && (UNSENT_CODES.has(code) || CERTIFICATE_CODE.test(code));
 }
 
+/** The connection stood, and then was reset, closed, or given up by the system because nothing answered on the other side. */
+export function wasConnectionLost(err: unknown): boolean {
+  return err instanceof Error && (('code' in err && err.code === 'ECONNRESET') || err.message === CUT_OFF);
+}
+
 /**
  * Tries the addresses of a host in order. What could do something twice only goes on to the next one while
  * nothing of it can have arrived; reading does so after any failure.
@@ -835,6 +841,7 @@ export async function fetchSafePublicText(
     readonly fetchImpl?: typeof fetch | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
     readonly requireHttps?: boolean | undefined;
+    readonly isOpenEnded?: boolean | undefined;
   },
 ): Promise<{ readonly status: number; readonly ok: boolean; readonly finalUrl: string; readonly text: string; readonly truncated: boolean }> {
   const fetchFn = options?.fetchImpl ?? fetch;
@@ -864,6 +871,7 @@ export async function fetchSafePublicText(
           method: 'GET',
           headers: activeHeaders,
           signal,
+          isOpenEnded: options?.isOpenEnded,
         })
       : await fetchFn(current.url.toString(), {
           method: 'GET',

@@ -11,6 +11,7 @@ import {
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
   resolveSafeServiceDestination,
+  wasConnectionLost,
   wrapContainedCommand,
   type DnsLookupFn,
   type ResolvedDestination,
@@ -443,10 +444,6 @@ function whyStopped(signal: AbortSignal): Error {
   return signal.reason instanceof Error ? signal.reason : new Error('The call was stopped');
 }
 
-/** It stood, and then was reset, closed, or given up by the system because nothing answered on the other side. */
-const isConnectionLost = (err: unknown): boolean => err instanceof Error
-  && (('code' in err && err.code === 'ECONNRESET') || err.message === 'Pinned HTTP response stream closed prematurely');
-
 const connectionLostText = (serverId: string): string => `The connection to the MCP server "${serverId}" was lost before the answer came`;
 
 /** The answer to the request `id`, which whoever hears it hands to the entry in `pending`. */
@@ -637,7 +634,7 @@ abstract class McpClientBase {
     try {
       return await this.sendCall({ name, arguments: args, ...(token !== undefined ? { _meta: { progressToken: token } } : {}) }, call);
     } catch (err) {
-      throw isConnectionLost(err) ? new Error(connectionLostText(this.config.id)) : err;
+      throw wasConnectionLost(err) ? new Error(connectionLostText(this.config.id)) : err;
     } finally {
       signal.removeEventListener('abort', onStop);
       progress?.end();
@@ -2203,9 +2200,9 @@ export class McpHttpClient extends McpClientBase {
         this.noticeSilence();
         throw new Error(`MCP HTTP "${this.config.id}" request "${method}" timed out after ${timeoutMs}ms`);
       }
-      const why = isConnectionLost(err) ? 'the connection was lost' : `it cannot be reached: ${err instanceof Error ? err.message : String(err)}`;
+      const why = wasConnectionLost(err) ? 'the connection was lost' : `it cannot be reached: ${err instanceof Error ? err.message : String(err)}`;
       this.reportUnreachable(why, call !== undefined);
-      throw call && isConnectionLost(err) ? err : new Error(`MCP server "${this.config.id}" is not running: ${why}`);
+      throw call && wasConnectionLost(err) ? err : new Error(`MCP server "${this.config.id}" is not running: ${why}`);
     }
     // A proxy says this of a server behind it that is gone.
     if (resp.status === 502 || resp.status === 503) this.reportUnreachable(`it answered HTTP ${resp.status}`, call !== undefined);

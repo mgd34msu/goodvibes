@@ -23,6 +23,7 @@ import {
   resolveSafePublicDestination,
   resolveSafeServiceDestination, resolveShellCommandArgv,
   runContained,
+  wasConnectionLost,
   wrapContainedCommand,
   writeFileAtomic,
   type DnsLookupFn,
@@ -1958,17 +1959,30 @@ export function createBuiltinCoreTools(options?: {
     },
   };
 
-  const fetchTool: CoreToolDefinition<{ url: string }> = {
+  const fetchTool: CoreToolDefinition<{ url: string; timeoutMs?: number | undefined }> = {
     name: 'fetch',
     riskClass: 'network',
     description: 'Fetch text content from a public HTTP/HTTPS URL (SSRF-protected, bounded read, marks session exposed).',
-    inputSchema: z.object({ url: z.string().url().describe('Public HTTP or HTTPS URL') }),
+    inputSchema: z.object({
+      url: z.string().url().describe('Public HTTP or HTTPS URL'),
+      timeoutMs: z.number().int().positive().max(2_147_483_647).optional()
+        .describe('Give up after this many milliseconds. Without it the request waits for as long as the connection stands or until the user stops it'),
+    }),
     describeActivity(input) {
       return { label: `Fetching ${input.url}`, detail: input.url };
     },
     async execute(input, ctx) {
       assertNoUnconsumedSecretRefs(input, 'fetch tool input');
-      const res = await fetchSafePublicText(input.url, { signal: ctx.signal, maxBytes: 128 * 1024, fetchImpl, dnsLookupFn });
+      const limit = input.timeoutMs === undefined ? undefined : AbortSignal.timeout(input.timeoutMs);
+      const signal = limit ? AbortSignal.any([ctx.signal, limit]) : ctx.signal;
+      let res: Awaited<ReturnType<typeof fetchSafePublicText>>;
+      try {
+        res = await fetchSafePublicText(input.url, { signal, maxBytes: 128 * 1024, fetchImpl, dnsLookupFn, isOpenEnded: true });
+      } catch (err) {
+        if (limit?.aborted && !ctx.signal.aborted) return { ok: false, output: '', error: `No full answer within ${(input.timeoutMs ?? 0) / 1000} s` };
+        if (wasConnectionLost(err)) return { ok: false, output: '', error: 'The connection was lost before the whole answer came' };
+        throw err;
+      }
       const origin = new URL(res.finalUrl).origin;
       ctx.exposure?.record(ctx.sessionId, 'web', origin);
       ctx.taintLedger?.recordRead(ctx.sessionId, 'web', origin, res.text);

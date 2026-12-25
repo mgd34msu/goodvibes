@@ -14,9 +14,9 @@ import { MAX_ENVELOPE_BYTES, type ClusterEnvelope, type WireClusterEnvelope } fr
  * - Every job lease is persisted in SQLite (`mod_cluster_job_leases`) with a strictly monotonic
  *   `fencingEpoch`. Stale workers from a partition or crash are fenced out on heartbeats,
  *   streaming deltas, results, and control frames.
- * - All 7 mesh execution frame kinds (`job.claim`, `job.heartbeat`, `job.delta`, `job.result`,
- *   `job.control`, `session.delta`, `memory.delta`) automatically chunk into SHA-256 verified
- *   `mesh.frame.chunk` envelopes strictly below `WsMeshTransport`'s 32 KiB `MAX_ENVELOPE_BYTES`.
+ * - All 8 mesh execution frame kinds (`job.claim`, `job.heartbeat`, `job.delta`, `job.result`,
+ *   `job.received`, `job.control`, `session.delta`, `memory.delta`) automatically chunk into SHA-256
+ *   verified `mesh.frame.chunk` envelopes strictly below `WsMeshTransport`'s 32 KiB `MAX_ENVELOPE_BYTES`.
  * - Worker bearer auth tokens live solely in the encrypted vault under `cluster.worker.<nodeId>`
  *   with scope `'daemon-needed'` and are blocked from cluster config secret replication.
  */
@@ -26,6 +26,7 @@ export const MESH_EXECUTION_FRAME_KINDS = [
   'job.heartbeat',
   'job.delta',
   'job.result',
+  'job.received',
   'job.control',
   'session.delta',
   'memory.delta',
@@ -52,6 +53,9 @@ export const MESH_EXECUTION_MAX_RETIRED_TRANSFERS = 512;
 export const DEFAULT_JOB_LEASE_TTL_MS = 30_000;
 export const MIN_JOB_LEASE_TTL_MS = 1_000;
 export const MAX_JOB_LEASE_TTL_MS = 10 * 60_000;
+
+/** For so long the machine that gave a job away can be off and still get its result. */
+const KEPT_RESULT_MS = 7 * 24 * 60 * 60_000;
 
 export type JobControlAction = 'interrupt' | 'kill' | 'pause' | 'resume' | 'steer';
 
@@ -80,6 +84,8 @@ export interface JobHeartbeatFrame {
   readonly progress?: string | undefined;
   /** Set while the job waits for an answer that only the worker's machine can be given. */
   readonly waitingForUser?: true | undefined;
+  /** Set while the job is paused on the worker's machine. */
+  readonly paused?: true | undefined;
   readonly sentAt: number;
 }
 
@@ -106,6 +112,15 @@ export interface JobResultFrame {
   readonly result?: unknown;
   readonly error?: string | undefined;
   readonly finishedAt: number;
+}
+
+/** The machine that gave the job away has its result, so the worker need not send it again. */
+export interface JobReceivedFrame {
+  readonly kind: 'job.received';
+  readonly jobId: string;
+  readonly ownerNodeId: string;
+  readonly fencingEpoch: number;
+  readonly sentAt: number;
 }
 
 export interface JobControlFrame {
@@ -145,6 +160,7 @@ export type MeshExecutionFrame =
   | JobHeartbeatFrame
   | JobDeltaFrame
   | JobResultFrame
+  | JobReceivedFrame
   | JobControlFrame
   | SessionDeltaFrame
   | MemoryDeltaFrame;
@@ -523,6 +539,8 @@ export interface JobLeaseRecord {
   readonly result?: unknown;
   readonly error?: string | undefined;
   readonly updatedAt: number;
+  /** The machine that has the job has not said yet that it stopped it. */
+  readonly stopPending?: true | undefined;
 }
 
 interface RawJobLeaseRow {
@@ -540,6 +558,7 @@ interface RawJobLeaseRow {
   readonly result_json: string | null;
   readonly error: string | null;
   readonly updated_at: number;
+  readonly stop_pending: number;
 }
 
 function clampLeaseTtl(ttlMs?: number): number {
@@ -573,6 +592,7 @@ function rowToJobLeaseRecord(row: RawJobLeaseRow): JobLeaseRecord {
     ...(parsedResult !== undefined ? { result: parsedResult } : {}),
     ...(row.error !== null ? { error: row.error } : {}),
     updatedAt: row.updated_at,
+    ...(row.stop_pending === 1 ? { stopPending: true as const } : {}),
   };
 }
 
@@ -603,7 +623,11 @@ export class ClusterJobLeaseManager {
   private readonly controlListeners = new Set<(frame: JobControlFrame) => void>();
   private readonly resultListeners = new Set<(frame: JobResultFrame, lease: JobLeaseRecord) => void>();
   private readonly heartbeatListeners = new Set<(frame: JobHeartbeatFrame) => void>();
+  private readonly expiredListeners = new Set<(lease: JobLeaseRecord) => void>();
+  private readonly stoppedListeners = new Set<(lease: JobLeaseRecord) => void>();
   private readonly chunkAssembler: MeshFrameChunkAssembler;
+  /** Asked when a job that was given up is heard of again: whether it can go on here. */
+  takesUpAgain: ((lease: JobLeaseRecord) => boolean) | undefined;
 
   constructor(
     private readonly db: Database,
@@ -646,6 +670,139 @@ export class ClusterJobLeaseManager {
     return () => {
       this.heartbeatListeners.delete(listener);
     };
+  }
+
+  /** A job whose machine has not been heard from in time, once for each. */
+  onExpired(listener: (lease: JobLeaseRecord) => void): () => void {
+    this.expiredListeners.add(listener);
+    return () => {
+      this.expiredListeners.delete(listener);
+    };
+  }
+
+  /** The machine that had a job says that it has stopped it. */
+  onStopped(listener: (lease: JobLeaseRecord) => void): () => void {
+    this.stoppedListeners.add(listener);
+    return () => {
+      this.stoppedListeners.delete(listener);
+    };
+  }
+
+  /** Remember which session here works on a job of another machine. */
+  setWorkerSession(jobId: string, sessionId: string): void {
+    this.db.query('UPDATE mod_cluster_job_leases SET worker_session_id = ? WHERE job_id = ?').run(sessionId, jobId);
+  }
+
+  /** Whether a session here worked on a job of another machine. */
+  isWorkerSession(sessionId: string): boolean {
+    return this.db.query<{ job_id: string }, [string]>(
+      'SELECT job_id FROM mod_cluster_job_leases WHERE worker_session_id = ? LIMIT 1',
+    ).get(sessionId) !== null;
+  }
+
+  /** On the machine that works on a job: keep how it ended, until the machine that waits for it knows. */
+  keepResult(frame: JobResultFrame): void {
+    this.db.query(`
+      UPDATE mod_cluster_job_leases SET status = ?, result_json = ?, error = ?, result_due = 1, updated_at = ?
+      WHERE job_id = ? AND worker_node_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused', 'expired')
+    `).run(
+      frame.ok ? 'completed' : 'failed',
+      frame.result !== undefined ? JSON.stringify(frame.result) : null,
+      frame.error ?? null,
+      this.nowFn(),
+      frame.jobId,
+      frame.workerNodeId,
+      frame.fencingEpoch,
+    );
+  }
+
+  /** On the machine that works on a job: it goes on with it, however long the other one is not to be reached. */
+  keepOwnLease(jobId: string, workerNodeId: string): void {
+    const now = this.nowFn();
+    this.db.query(`
+      UPDATE mod_cluster_job_leases
+      SET status = CASE status WHEN 'expired' THEN 'active' ELSE status END, last_heartbeat_at = ?, expires_at = ? + lease_ttl_ms, updated_at = ?
+      WHERE job_id = ? AND worker_node_id = ? AND status IN ('active', 'paused', 'expired')
+    `).run(now, now, now, jobId, workerNodeId);
+  }
+
+  /** The other machine has the result. */
+  forgetResult(jobId: string): void {
+    this.db.query('UPDATE mod_cluster_job_leases SET result_due = 0, result_json = NULL WHERE job_id = ?').run(jobId);
+  }
+
+  /** The results another machine may not have got yet. */
+  listKeptResults(ownerNodeId: string, workerNodeId: string): JobResultFrame[] {
+    return this.db.query<RawJobLeaseRow, [string, string]>(`
+      SELECT * FROM mod_cluster_job_leases
+      WHERE result_due = 1 AND owner_node_id = ? AND worker_node_id = ? AND status IN ('completed', 'failed')
+      ORDER BY updated_at ASC
+    `).all(ownerNodeId, workerNodeId).map(rowToJobLeaseRecord).map((lease) => ({
+      kind: 'job.result',
+      jobId: lease.jobId,
+      sessionId: lease.sessionId,
+      workerNodeId: lease.workerNodeId,
+      fencingEpoch: lease.fencingEpoch,
+      ok: lease.status === 'completed',
+      ...(lease.result !== undefined ? { result: lease.result } : {}),
+      ...(lease.error !== undefined ? { error: lease.error } : {}),
+      finishedAt: lease.updatedAt,
+    }));
+  }
+
+  /** After a start: what this machine was working on for others ended with the last run. */
+  endWorkerJobs(workerNodeId: string, error: string): void {
+    const now = this.nowFn();
+    this.db.query(
+      "UPDATE mod_cluster_job_leases SET status = 'failed', error = ?, result_due = 1, updated_at = ? WHERE worker_node_id = ? AND owner_node_id != ? AND status IN ('active', 'paused')",
+    ).run(error, now, workerNodeId, workerNodeId);
+    this.db.query(
+      'UPDATE mod_cluster_job_leases SET result_due = 0, result_json = NULL WHERE result_due = 1 AND updated_at < ?',
+    ).run(now - KEPT_RESULT_MS);
+  }
+
+  /** Gives every job, or one, more time to be heard of. */
+  extendLeases(ms: number, jobId?: string): void {
+    const until = this.nowFn() + ms;
+    this.db.query(
+      "UPDATE mod_cluster_job_leases SET expires_at = ? WHERE status IN ('active', 'paused') AND expires_at < ? AND (? IS NULL OR job_id = ?)",
+    ).run(until, until, jobId ?? null, jobId ?? null);
+  }
+
+  /** The jobs this machine has stopped or given up whose machine has not said yet that it stopped them. */
+  listPendingStops(ownerNodeId: string): JobLeaseRecord[] {
+    return this.db.query<RawJobLeaseRow, [string]>(
+      'SELECT * FROM mod_cluster_job_leases WHERE stop_pending = 1 AND owner_node_id = ? ORDER BY updated_at ASC',
+    ).all(ownerNodeId).map(rowToJobLeaseRecord);
+  }
+
+  /** Nobody here waits for this job any more: its machine is to stop it when it can be reached. */
+  requestStop(jobId: string): void {
+    this.db.query(
+      "UPDATE mod_cluster_job_leases SET stop_pending = 1, updated_at = ? WHERE job_id = ? AND status IN ('expired', 'failed')",
+    ).run(this.nowFn(), jobId);
+  }
+
+  /** The Stop is done, or there is nobody left to tell it to. */
+  settleStop(jobId: string): void {
+    const lease = this.getLease(jobId);
+    if (!lease?.stopPending) return;
+    this.db.query('UPDATE mod_cluster_job_leases SET stop_pending = 0, updated_at = ? WHERE job_id = ?').run(this.nowFn(), jobId);
+    for (const listener of [...this.stoppedListeners]) listener(lease);
+  }
+
+  /** Tell the machine that has the job once more to stop it. */
+  repeatStop(lease: JobLeaseRecord, meshSender: Pick<MeshEnvelopeSenderPort, 'nodeId' | 'sendEnvelope'>): void {
+    sendMeshExecutionFrame(meshSender, {
+      kind: 'job.control',
+      jobId: lease.jobId,
+      sessionId: lease.sessionId,
+      senderNodeId: lease.ownerNodeId,
+      targetWorkerNodeId: lease.workerNodeId,
+      fencingEpoch: lease.fencingEpoch,
+      action: lease.controlState === 'interrupt' ? 'interrupt' : 'kill',
+      issuedAt: this.nowFn(),
+    }, lease.workerNodeId);
   }
 
   getLease(jobId: string): JobLeaseRecord | null {
@@ -756,6 +913,9 @@ export class ClusterJobLeaseManager {
             control_state = NULL,
             result_json = NULL,
             error = NULL,
+            stop_pending = 0,
+            result_due = 0,
+            worker_session_id = NULL,
             updated_at = excluded.updated_at
         `)
         .run(jobId, sessionId, ownerNodeId, workerNodeId, nextEpoch, ttlMs, now, now, expiresAt, now);
@@ -800,9 +960,7 @@ export class ClusterJobLeaseManager {
       };
     }
     if (existing.expiresAt <= now) {
-      this.db
-        .query("UPDATE mod_cluster_job_leases SET status = 'expired', updated_at = ? WHERE job_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused')")
-        .run(now, input.jobId, existing.fencingEpoch);
+      this.expireLease(existing, now);
       return { ok: false, reason: `Job lease "${input.jobId}" already expired at ${existing.expiresAt}` };
     }
 
@@ -820,6 +978,17 @@ export class ClusterJobLeaseManager {
       return { ok: false, reason: 'Concurrent lease modification rejected heartbeat renewal' };
     }
     return { ok: true, lease: this.getLease(input.jobId)! };
+  }
+
+  private expireLease(lease: JobLeaseRecord, now: number): void {
+    const { changes } = this.db
+      .query("UPDATE mod_cluster_job_leases SET status = 'expired', updated_at = ? WHERE job_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused')")
+      .run(now, lease.jobId, lease.fencingEpoch);
+    if (changes > 0) this.notifyExpired({ ...lease, status: 'expired', updatedAt: now });
+  }
+
+  private notifyExpired(lease: JobLeaseRecord): void {
+    for (const listener of [...this.expiredListeners]) listener(lease);
   }
 
   /**
@@ -847,7 +1016,9 @@ export class ClusterJobLeaseManager {
         updatedAt: now,
       }));
     });
-    return tx();
+    const expired = tx();
+    for (const lease of expired) this.notifyExpired(lease);
+    return expired;
   }
 
   /**
@@ -926,6 +1097,10 @@ export class ClusterJobLeaseManager {
     if (!lease) {
       return { accepted: false, reason: `Unknown job lease "${frame.jobId}"` };
     }
+    // Whatever its end was there, the job this machine had stopped has ended.
+    if (lease.stopPending && lease.workerNodeId === frame.workerNodeId && lease.fencingEpoch === frame.fencingEpoch) {
+      this.settleStop(lease.jobId);
+    }
     if (lease.status !== 'active' && lease.status !== 'paused') {
       return { accepted: false, reason: `Job lease "${frame.jobId}" is already terminal (status=${lease.status})` };
     }
@@ -939,9 +1114,7 @@ export class ClusterJobLeaseManager {
       };
     }
     if (lease.expiresAt <= now) {
-      this.db
-        .query("UPDATE mod_cluster_job_leases SET status = 'expired', updated_at = ? WHERE job_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused')")
-        .run(now, frame.jobId, lease.fencingEpoch);
+      this.expireLease(lease, now);
       return { accepted: false, reason: `Expired lease rejected for job.result on "${frame.jobId}"` };
     }
 
@@ -1029,7 +1202,7 @@ export class ClusterJobLeaseManager {
       ? this.db
           .query(`
             UPDATE mod_cluster_job_leases
-            SET status = ?, control_state = ?, updated_at = ?
+            SET status = ?, control_state = ?, stop_pending = 1, updated_at = ?
             WHERE job_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused')
           `)
           .run(nextStatus, input.action, now, lease.jobId, lease.fencingEpoch)
@@ -1085,7 +1258,10 @@ export class ClusterJobLeaseManager {
         reason: `Session mismatch for job.control ("${frame.sessionId}" !== "${lease.sessionId}")`,
       };
     }
-    if (lease.status !== 'active' && lease.status !== 'paused') {
+    const isCancellation = frame.action === 'kill' || frame.action === 'interrupt';
+    // The work here may still go on after its lease has run out, and a Stop ends it all the same.
+    const isOpen = lease.status === 'active' || lease.status === 'paused' || (isCancellation && lease.status === 'expired');
+    if (!isOpen) {
       return {
         accepted: false,
         reason: `Cannot apply job.control action "${frame.action}" to lease in status "${lease.status}"`,
@@ -1105,7 +1281,6 @@ export class ClusterJobLeaseManager {
     }
 
     const now = this.nowFn();
-    const isCancellation = frame.action === 'kill' || frame.action === 'interrupt';
     if (!isCancellation && lease.expiresAt <= now) {
       return {
         accepted: false,
@@ -1120,7 +1295,7 @@ export class ClusterJobLeaseManager {
 
     const res = isCancellation
       ? this.db
-          .query("UPDATE mod_cluster_job_leases SET status = ?, control_state = ?, updated_at = ? WHERE job_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused')")
+          .query("UPDATE mod_cluster_job_leases SET status = ?, control_state = ?, updated_at = ? WHERE job_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused', 'expired')")
           .run(nextStatus, frame.action, now, lease.jobId, lease.fencingEpoch)
       : this.db
           .query("UPDATE mod_cluster_job_leases SET status = ?, control_state = ?, updated_at = ? WHERE job_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused') AND expires_at > ?")
@@ -1148,20 +1323,22 @@ export class ClusterJobLeaseManager {
         }
         const res = this.chunkAssembler.ingest(env.senderId, env.payload);
         if (res.status === 'complete') {
-          this.dispatchInboundFrame(env.senderId, res.frame);
+          this.dispatchInboundFrame(group, env.senderId, res.frame);
         }
         return;
       }
       if (isMeshExecutionFrameKind(env.kind) && env.payload && typeof env.payload === 'object' && !Array.isArray(env.payload)) {
-        this.dispatchInboundFrame(env.senderId, env.payload as MeshExecutionFrame);
+        this.dispatchInboundFrame(group, env.senderId, env.payload as MeshExecutionFrame);
       }
     });
   }
 
-  private dispatchInboundFrame(senderId: string, frame: MeshExecutionFrame): void {
+  private dispatchInboundFrame(group: MeshEnvelopeSenderPort, senderId: string, frame: MeshExecutionFrame): void {
     switch (frame.kind) {
       case 'job.heartbeat':
-        if (frame.workerNodeId === senderId && this.renewHeartbeat(frame).ok) {
+        if (frame.workerNodeId === senderId) {
+          this.takeUpLate(frame);
+          if (!this.renewHeartbeat(frame).ok) break;
           for (const listener of [...this.heartbeatListeners]) listener(frame);
         }
         break;
@@ -1172,9 +1349,18 @@ export class ClusterJobLeaseManager {
         break;
       case 'job.result':
         if (frame.workerNodeId === senderId) {
+          this.takeUpLate(frame);
           this.completeJob(frame);
+          this.confirmResult(group, frame);
         }
         break;
+      case 'job.received': {
+        const lease = this.getLease(frame.jobId);
+        if (frame.ownerNodeId === senderId && lease?.ownerNodeId === senderId && lease.fencingEpoch === frame.fencingEpoch) {
+          this.forgetResult(frame.jobId);
+        }
+        break;
+      }
       case 'job.control':
         if (frame.senderNodeId === senderId) {
           this.handleControlFrame(frame);
@@ -1184,6 +1370,36 @@ export class ClusterJobLeaseManager {
       case 'session.delta':
       case 'memory.delta':
         break;
+    }
+  }
+
+  /** A machine that could not be reached in time says that it still has a job, or how it ended. */
+  private takeUpLate(frame: JobHeartbeatFrame | JobResultFrame): void {
+    const lease = typeof frame.jobId === 'string' ? this.getLease(frame.jobId) : null;
+    if (!lease || lease.workerNodeId !== frame.workerNodeId || lease.fencingEpoch !== frame.fencingEpoch || lease.stopPending) return;
+    const now = this.nowFn();
+    const isLate = lease.status === 'expired'
+      ? this.takesUpAgain?.(lease) === true
+      : (lease.status === 'active' || lease.status === 'paused') && lease.expiresAt <= now;
+    if (!isLate) return;
+    this.db.query(
+      "UPDATE mod_cluster_job_leases SET status = CASE status WHEN 'expired' THEN 'active' ELSE status END, error = NULL, expires_at = ? + lease_ttl_ms, updated_at = ? WHERE job_id = ?",
+    ).run(now, now, lease.jobId);
+  }
+
+  /** Whatever became of the result here, sending it once more would change nothing. */
+  private confirmResult(group: MeshEnvelopeSenderPort, frame: JobResultFrame): void {
+    if (typeof frame.jobId !== 'string') return;
+    try {
+      sendMeshExecutionFrame(group, {
+        kind: 'job.received',
+        jobId: frame.jobId,
+        ownerNodeId: group.nodeId,
+        fencingEpoch: frame.fencingEpoch,
+        sentAt: this.nowFn(),
+      }, frame.workerNodeId);
+    } catch {
+      // The worker sends its result again, and that one is answered.
     }
   }
 }

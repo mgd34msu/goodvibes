@@ -334,7 +334,8 @@ describe('R424-B3 Handoff Git Fixes, Checkpoint Restore (Subdir & Attached), and
     expect(hoRes.result?.remote.importedCheckpoints).toBe(1);
     const qWt = hoRes.result?.remote.quarantineWorktreePath;
     expect(qWt && existsSync(qWt)).toBe(true);
-    expect(readFileSync(join(qWt!, 'packages', 'app', 'index.ts'), 'utf8')).toBe('export const v = 2;\n');
+    // It goes on in the project's folder, not at the top of the repository
+    expect(readFileSync(join(qWt!, 'index.ts'), 'utf8')).toBe('export const v = 2;\n');
 
     // Verify the transferred hidden checkpoint can actually be restored on the target daemon!
     const dstDetail = dstDaemon.sink.getSessionDetail(hoRes.result!.remote.sessionId);
@@ -344,7 +345,7 @@ describe('R424-B3 Handoff Git Fixes, Checkpoint Restore (Subdir & Attached), and
       checkpointId: dstDetail!.checkpoints[0]!.id,
     });
     expect(restoreRes.ok).toBe(true);
-    expect(readFileSync(join(qWt!, 'packages', 'app', 'index.ts'), 'utf8')).toBe('export const v = 1;\n');
+    expect(readFileSync(join(qWt!, 'index.ts'), 'utf8')).toBe('export const v = 1;\n');
 
     // Non-git project handoff surfaces explicit warning instead of silently dropping git state
     const nonGitProj = (await callRpc<{ id: string }>(srcDaemon.url, srcAuth, 'project.upsert', { name: 'Plain', path: nonGitDir })).result!;

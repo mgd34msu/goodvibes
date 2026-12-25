@@ -777,7 +777,7 @@ describe('vcs-git', () => {
       // 2. M-21: getGitStatus throws when `git status` fails instead of silently reporting dirty: false
       const nonGitDir = join(root, 'not-a-repo');
       mkdirSync(nonGitDir, { recursive: true });
-      await expect(getGitStatus(nonGitDir)).rejects.toThrow(/git status failed/i);
+      await expect(getGitStatus(nonGitDir)).rejects.toThrow(/not a git repository/i);
 
       // 3. L-20: getGitDiff rejects orphan targetRef without baseRef
       await expect(getGitDiff(repo, undefined, 'head', { targetRef: 'main' })).rejects.toThrow(/requires baseRef/i);

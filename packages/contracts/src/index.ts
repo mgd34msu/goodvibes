@@ -191,6 +191,8 @@ export const ProgramActivitySchema = z.object({
     /** The names of that work; none when the program does not give any. */
     work: z.array(z.string()),
   }).optional(),
+  /** What a Stop or Pause of an agent on another machine has come to there, in words to show. */
+  elsewhere: z.string().optional(),
 });
 export type ProgramActivity = z.infer<typeof ProgramActivitySchema>;
 

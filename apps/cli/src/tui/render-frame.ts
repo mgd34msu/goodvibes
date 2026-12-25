@@ -50,6 +50,7 @@ import {
   sessionFolder,
   sessionFolderHere,
   shownBackgroundWork,
+  shownElsewhere,
   stopKey,
   type ActiveWorkspaceModal,
   type TuiSessionState,
@@ -656,6 +657,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
   const cur = getActiveSession(s);
   const nextMessage = offeredNextMessage(s);
   const backgroundWork = shownBackgroundWork(s);
+  const elsewhere = shownElsewhere(s);
   const isBeingStopped = isStopping(st, s.activeSessionId);
   const pendingApproval = st.approvals.find(
     (a) => a.sessionId === s.activeSessionId && !s.resolvingApprovalIds.has(a.id),
@@ -753,7 +755,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
               // In an agent's session Esc goes back, and Ctrl+C leaves.
               ...(isBeingStopped || stopKey(s) !== 'esc' ? {} : { throbberKey: { key: 'esc', does: 'stop' } }),
             }
-          : {}),
+          : elsewhere !== undefined ? { throbberText: elsewhere } : {}),
     },
     splash: {
       workingDir: sessionFolder(s),

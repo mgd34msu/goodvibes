@@ -10,6 +10,7 @@ import {
   parseAutonomyLevel,
   PERMISSION_MODES,
   REASONING_EFFORTS,
+  shownMessage,
   type AutonomyLevel,
   type CheckpointRecord,
   type DriverId,
@@ -493,7 +494,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write('Nothing earlier to rewind to (use /clear or /new to start fresh).\n');
           return;
         }
-        const undonePrompt = msgs[lastUserIdx]!.content;
+        const undone = msgs[lastUserIdx]!;
         const anchor = msgs[lastUserIdx - 1]!;
         const res = await ctx.client.call<{
           removedMessages: number;
@@ -506,12 +507,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           upToMessageId: anchor.id,
           restoreWorkspace: !ctx.sshActive,
         });
-        ctx.pushUndoPrompt?.(undonePrompt);
+        // Nobody typed what a program went on with by itself, so there is nothing to send again.
+        if (!undone.ownTurn) ctx.pushUndoPrompt?.(undone.content);
         await ctx.client.loadSessionDetail(ctx.sessionId);
+        const redoHint = undone.ownTurn ? '' : ' Use /redo to resend.';
         if (!ctx.sshActive && !res.workspaceRestored) {
-          ctx.write(`Undid last turn (${res.removedMessages} messages removed; files were not restored because no git checkpoint exists for that turn). Use /redo to resend.\n`);
+          ctx.write(`Undid last turn (${res.removedMessages} messages removed; files were not restored because no git checkpoint exists for that turn).${redoHint}\n`);
         } else {
-          ctx.write(formatUndoSummary(res, Boolean(ctx.sshActive)));
+          ctx.write(`${formatUndoSummary(res, Boolean(ctx.sshActive))}${redoHint}\n${formatLeftAlone(res)}`);
         }
       },
     }),
@@ -535,10 +538,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         await ctx.client.loadSessionDetail(ctx.sessionId);
         const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
-        let lastUserIdx = -1;
-        for (let i = msgs.length - 1; i >= 0; i -= 1) {
-          if (msgs[i]?.role === 'user') { lastUserIdx = i; break; }
-        }
+        const lastUserIdx = msgs.findLastIndex((m) => m.role === 'user' && !m.ownTurn);
         if (lastUserIdx < 0) { ctx.write('No prior user prompt to retry.\n'); return; }
         const replacement = args.join(' ').trim();
         const prompt = replacement || msgs[lastUserIdx]!.content;
@@ -587,7 +587,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const items = ctx.client.getState().queuedBySession[ctx.sessionId] ?? [];
         if (items.length === 0) { ctx.write('No queued follow-ups.\n'); return; }
         for (const [idx, item] of items.entries()) {
-          ctx.write(`  #${idx + 1} [${sanitizeDisplayText(item.id)}] ${sanitizeDisplayText(item.content)}\n`);
+          ctx.write(`  #${idx + 1} [${sanitizeDisplayText(item.id)}] ${sanitizeDisplayText(shownMessage(item))}\n`);
         }
       },
     }),

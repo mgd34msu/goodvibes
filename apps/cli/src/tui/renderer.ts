@@ -1,6 +1,7 @@
 import {
   AUTONOMY_LEVEL_SPECS,
   permissionModeToAutonomyLevel,
+  shownMessage,
   type ApprovalRecord,
   type AutonomyLevel,
   type FleetNodeRecord,
@@ -253,7 +254,7 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
 /** Render live queued follow-up messages visibly below the stream. */
 export function renderQueuedTray(items: readonly QueuedMessageRecord[], theme: TuiThemePalette = resolveTuiTheme()): string {
   if (items.length === 0) return '';
-  const lines = items.map((q, idx) => `  ${ansiWrap(theme.accent, `#${idx + 1}`)} ${sanitizeDisplayText(q.content).slice(0, 100)}`);
+  const lines = items.map((q, idx) => `  ${ansiWrap(theme.accent, `#${idx + 1}`)} ${sanitizeDisplayText(shownMessage(q)).slice(0, 100)}`);
   return `\n${ansiWrap(theme.accent, `▸ Queued Follow-Ups (${items.length})`)}\n${lines.join('\n')}\n`;
 }
 

@@ -2,10 +2,12 @@ import { useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, FileText, ZoomIn, ZoomOut } from 'lucide-react';
 import {
   decodeBase64Bytes,
+  MAX_SHEET_COLUMNS,
   parseDocumentArtifact,
   type DocumentArtifactKind,
   type ParsedDocumentArtifact,
 } from '../lib/document-parsers.ts';
+import { SheetTable } from './SheetTable.tsx';
 
 export interface DocumentArtifactViewerProps {
   readonly kind: DocumentArtifactKind;
@@ -263,32 +265,19 @@ export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
                 </button>
               ))}
             </div>
-            <div style={{ maxHeight: '52vh', overflow: 'auto' }}>
-              {activeSheet && activeSheet.rows.length > 0 ? (
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
-                  <tbody>
-                    {activeSheet.rows.map((row, rIdx) => (
-                      <tr key={rIdx}>
-                        {row.map((cell, cIdx) => (
-                          <td
-                            key={cIdx}
-                            style={{
-                              border: '1px solid var(--line, rgba(255,255,255,0.14))',
-                              padding: '4px 8px',
-                              fontWeight: rIdx === 0 ? 600 : 400,
-                            }}
-                          >
-                            {cell}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              ) : (
-                <div className="gv-muted" style={{ fontSize: 12 }}>Empty worksheet.</div>
-              )}
-            </div>
+            {activeSheet && activeSheet.rows.length > 0
+              ? <SheetTable key={clampedSheetIdx} rows={activeSheet.rows} />
+              : <div className="gv-muted" style={{ fontSize: 12 }}>Empty worksheet.</div>}
+            {activeSheet?.isCut && (
+              <div className="gv-muted" style={{ fontSize: 12 }}>
+                This sheet is too wide to show all of it here. The columns after the first {MAX_SHEET_COLUMNS.toLocaleString('en-US')} are left out.
+              </div>
+            )}
+            {parsed.hasMissingResults && (
+              <div className="gv-muted" style={{ fontSize: 12 }}>
+                Some formulas were saved without their results. Their cells are empty here.
+              </div>
+            )}
           </div>
         );
       })()}

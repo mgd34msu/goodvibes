@@ -1,5 +1,6 @@
 import {
   MAX_DOCUMENT_BYTES,
+  OFFICE_ARCHIVE,
   parseDocxDocument,
   parsePptxDocument,
   parseXlsxDocument,
@@ -67,12 +68,15 @@ export function decodeBase64Bytes(raw: string): Uint8Array | null {
   return bytes;
 }
 
+/** A sheet with more of them is too wide for the page. */
+export const MAX_SHEET_COLUMNS = 1024;
+
 export async function parseDocumentArtifact(
   kind: DocumentArtifactKind,
   bytes: Uint8Array,
 ): Promise<ParsedDocumentArtifact> {
   if (kind === 'pdf') return (await import('./pdf-text.ts')).parsePdfDocument(bytes);
-  if (kind === 'docx') return parseDocxDocument(bytes);
-  if (kind === 'xlsx') return parseXlsxDocument(bytes);
-  return parsePptxDocument(bytes);
+  if (kind === 'docx') return parseDocxDocument(bytes, { archive: OFFICE_ARCHIVE });
+  if (kind === 'xlsx') return parseXlsxDocument(bytes, { archive: OFFICE_ARCHIVE, maxColumns: MAX_SHEET_COLUMNS, keepsEmptyRows: true });
+  return parsePptxDocument(bytes, { archive: OFFICE_ARCHIVE });
 }

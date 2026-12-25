@@ -1,4 +1,5 @@
 /** The text of an Office file as Markdown, for a model that cannot open the file itself. */
+import type { ArchiveOptions } from './archive.ts';
 import {
   noteMark,
   parseDocxDocument,
@@ -11,9 +12,13 @@ import {
 
 const MAX_OUTPUT_CHARS = 1024 * 1024;
 
+/** All that tells what an Office file says. Pictures and fonts are not read. */
+export const OFFICE_ARCHIVE: ArchiveOptions = {
+  wants: (path) => /\.(?:xml|rels)$/i.test(path), maxEntries: 20_000, maxEntryBytes: 64 * 1024 * 1024, maxTotalBytes: 64 * 1024 * 1024,
+};
+
 const LIMITS: OfficeLimits = {
-  // Pictures and fonts are not read.
-  archive: { wants: (path) => /\.(?:xml|rels)$/i.test(path), maxEntries: 20_000, maxEntryBytes: 64 * 1024 * 1024, maxTotalBytes: 64 * 1024 * 1024 },
+  archive: OFFICE_ARCHIVE,
   maxBlocks: 10_000,
   maxRows: 10_000,
   maxColumns: 512,

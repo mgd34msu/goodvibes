@@ -413,6 +413,8 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'git.checkpoint.create': SCOPED_WRITE_SESSION_REQUIRED,
   'git.checkpoint.restore': ADMIN_SESSION_REQUIRED_RELAY,
   'git.commit': SCOPED_WRITE_FORBIDDEN,
+  'git.commit.state': SCOPED_READ_FORBIDDEN,
+  'git.commit.stop': SCOPED_WRITE_FORBIDDEN,
   'git.diff': SCOPED_READ_FORBIDDEN,
   'git.revertFile': SCOPED_WRITE_FORBIDDEN,
   'git.revertHunk': SCOPED_WRITE_FORBIDDEN,

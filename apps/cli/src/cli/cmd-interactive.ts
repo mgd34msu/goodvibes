@@ -605,8 +605,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       if (!parsed.quiet) {
         out(
           trusted
-            ? `Trusted workspace ${sanitizeDisplayText(cwd)} (repo-local skills enabled).\n`
-            : `Kept workspace ${sanitizeDisplayText(cwd)} restricted (repo-local skills inactive).\n`,
+            ? `Trusted workspace ${sanitizeDisplayText(cwd)} (repo-local skills enabled, Git hooks run on commits).\n`
+            : `Kept workspace ${sanitizeDisplayText(cwd)} restricted (repo-local skills and Git hooks inactive).\n`,
         );
       }
       if (ended || inputStream.readableEnded) {
@@ -641,6 +641,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             ...(c.pluginId ? { pluginId: c.pluginId } : {}),
           }))
       : [];
+    let noteAfterExit: string | undefined;
     await runFullScreenTuiSession({
       client: activeClient,
       cwd,
@@ -769,7 +770,10 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
                 await io.refreshTools?.();
               }),
               refreshStatus: () => {},
-              exit: () => io.exitTui(),
+              exit: (note) => {
+                noteAfterExit = note;
+                io.exitTui();
+              },
             }),
           });
         } catch (err) {
@@ -809,6 +813,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       removeHostProfile: (id) => hostController.removeHostProfile(id),
       ...(parsed.sshTarget ? {} : { usageMachines: () => usageMachines.list() }),
     });
+    if (noteAfterExit) out(noteAfterExit);
     return 0;
   }
     return await runInlineReplSession({

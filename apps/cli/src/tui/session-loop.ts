@@ -1487,7 +1487,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
 
     if (kind === 'changes') {
-      await openChangesModal(tui, { renderNow });
+      await openChangesModal(tui, { renderNow, setTransientStatus, refreshGitDirty });
       return;
     }
 

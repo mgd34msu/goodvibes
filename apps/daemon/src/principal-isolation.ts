@@ -1045,6 +1045,8 @@ export function sanitizeGitRpcOutputForPrincipal<T>(
         ...rec,
         path: `[workspace]/${basename(rec['path']) || 'worktree'}`,
       };
+    } else if (method === 'git.commit.state' && typeof rec['trustFolder'] === 'string') {
+      out = { ...rec, trustFolder: `[workspace]/${basename(rec['trustFolder'])}` };
     } else if (method === 'git.checkpoint.create' && 'repoPath' in rec) {
       const { repoPath: _rp, ...rest } = rec;
       out = rest;

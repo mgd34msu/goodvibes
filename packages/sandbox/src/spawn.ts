@@ -72,6 +72,8 @@ export interface ContainedRunOptions {
   readonly timeoutMs?: number | undefined;
   readonly maxOutputBytes?: number | undefined;
   readonly signal?: AbortSignal | undefined;
+  /** Gets the number of the process once it runs. */
+  readonly onStart?: ((pid: number) => void) | undefined;
   readonly boundary?: 'required' | 'host-allowed' | undefined;
   readonly isolateNetwork?: boolean | undefined;
   readonly useBubblewrap?: boolean | undefined;
@@ -231,6 +233,7 @@ export async function runContained(
       stdout: 'pipe',
       stderr: 'pipe',
     });
+    options.onStart?.(proc.pid);
 
     let procExited = false;
     const procExitedPromise = proc.exited.finally(() => {

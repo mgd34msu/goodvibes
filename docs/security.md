@@ -46,7 +46,8 @@ GoodVibes v4.4.0 enforces defense in depth across its spine, drivers, tools, dae
 
 ### Git Execution Hardening (`@goodvibes/vcs-git`)
 
-- Invokes Git through a strict hardened flag profile disabling hooks (`core.hooksPath=/dev/null`), `core.fsmonitor`, `core.sshCommand`, remote/external protocols (`protocol.*.allow=never`), submodule recursion, external diff/merge/editor/gpg/credential helpers, and automatic GC.
+- **Git Hooks on Your Own Commits**: In a folder you trust, the commits you make in the web Git panel, the terminal's Changes window or with `:wq` run the repository's `pre-commit`, `prepare-commit-msg`, `commit-msg` and `post-commit` hooks, from `.git/hooks` or its `core.hooksPath`, in worktrees and submodules too. They get your `PATH` and run in the same sandbox as the agent's commands, without a time limit; you see which one runs and can stop it. In any other folder they are left out, and the panel says so.
+- Everything GoodVibes does with Git itself (checkpoints, status, hand-offs, rewinds) runs without hooks, and all of its Git calls go through a strict hardened flag profile disabling hooks other than those (`core.hooksPath=/dev/null`), `core.fsmonitor`, `core.sshCommand`, remote/external protocols (`protocol.*.allow=never`), submodule recursion, external diff/merge/editor/gpg/credential helpers, and automatic GC.
 - Validates repository layouts, gitfiles, symlinks (bounded hop cap), config includes (bounded depth and file count), and index size limits before executing workspace Git operations (`GitHardeningError`).
 
 ### Per-Principal Daemon Isolation & Remote Access (`apps/daemon`, `@goodvibes/relay-protocol`, `mod-remote-access`, `mod-cloudflare`)

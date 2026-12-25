@@ -1190,7 +1190,15 @@ export async function registerCoreAndBuiltinModules(deps: {
     if (!ds?.session.rollback) return false;
     return ds.session.rollback(turns, firstPromptOfLastTurns(sink.listMessages(sessionId), turns));
   };
-  const rawVcsGitModule = createVcsGitModule({ requireOsContainment: requireGitOsContainment, rollbackDriverForSession });
+  const rawVcsGitModule = createVcsGitModule({
+    requireOsContainment: requireGitOsContainment,
+    rollbackDriverForSession,
+    trustOf: (cwd) => {
+      const folder = sink.getWorkspaceTrust(cwd) === 'unknown' ? projectFolderFor(sink, cwd) : cwd;
+      return { folder, isTrusted: sink.isWorkspaceTrusted(folder) };
+    },
+    isSandboxOff: daemonCtx.isSandboxOff,
+  });
   await registry.register(
     containment.wrapModuleWithWorkspaceContainment(
       {

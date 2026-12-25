@@ -337,7 +337,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'workspace.trust.set',
     riskClass: 'admin',
-    description: 'Persist one-time workspace folder trust decision and activate or restrict repo-local skills',
+    description: 'Persist one-time workspace folder trust decision and activate or restrict its repo-local skills and the Git hooks on the user\'s commits',
     inputSchema: z.object({
       path: z.string().min(1),
       trusted: z.boolean(),

@@ -7,6 +7,7 @@ import { defineModule, type CheckpointRecord, type GoodVibesModule, unrefTimer }
 import {
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
+  type CommitHookRun,
   type GitFilterPlan,
   hasOsContainmentBackend,
   isV4GoodVibesWorktreePath,
@@ -25,6 +26,7 @@ import {
 import { findNameBytes, isDamagedName, joinNames, listNameBytes, moveFile, onNames } from './file-names.ts';
 import { findHunkBytes, HUNK_PLACE, readPatchName, writePatchName, type PatchName } from './hunk-patch.ts';
 import { createNestedRepositoryLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
+import { UserCommits, type UserCommitOptions } from './commits.ts';
 export { buildHardenedGitArgs, buildHardenedGitEnv, GitHardeningError };
 export * from './handoff-bundle.ts';
 export * from './multi-repo-checkpoints.ts';
@@ -428,6 +430,8 @@ export interface GitExecOptions extends VcsContainmentOptions {
   readonly filesWorktree?: string | undefined;
   /** Store and put back files as they are, without the repository's own filters. */
   readonly exactFiles?: boolean | undefined;
+  /** The hooks to run around a commit of the user. They may take as long as they like. */
+  readonly hookRun?: CommitHookRun | undefined;
 }
 
 function pickContainment(opts?: VcsContainmentOptions): VcsContainmentOptions {
@@ -438,11 +442,19 @@ function pickContainment(opts?: VcsContainmentOptions): VcsContainmentOptions {
   };
 }
 
-function isContainmentRequested(opts?: VcsContainmentOptions): boolean {
-  const req = typeof opts?.requireOsContainment === 'function'
+function isContainmentRequired(opts?: VcsContainmentOptions): boolean {
+  return typeof opts?.requireOsContainment === 'function'
     ? Boolean(opts.requireOsContainment())
     : Boolean(opts?.requireOsContainment);
-  return req || Boolean(opts?.useBubblewrap);
+}
+
+function isContainmentRequested(opts?: VcsContainmentOptions): boolean {
+  return isContainmentRequired(opts) || Boolean(opts?.useBubblewrap);
+}
+
+/** Whether Git as a whole runs in the sandbox. */
+export function isGitContained(opts?: VcsContainmentOptions): boolean {
+  return isContainmentRequired(opts) || (Boolean(opts?.useBubblewrap) && hasOsContainmentBackend());
 }
 
 function isPathEqualOrInside(candidate: string, ancestor: string): boolean {
@@ -542,11 +554,9 @@ export async function execHardenedGit(
   options?: GitExecOptions,
 ): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number; truncated: boolean }> {
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
-  const requireContainment =
-    typeof options?.requireOsContainment === 'function'
-      ? Boolean(options.requireOsContainment())
-      : Boolean(options?.requireOsContainment);
-  const effectiveUseBubblewrap = requireContainment || Boolean(options?.useBubblewrap);
+  const hookRun = options?.hookRun;
+  const requireContainment = isContainmentRequired(options);
+  const effectiveUseBubblewrap = isContainmentRequested(options);
   // Strip ambient GIT_INDEX_FILE from host process.env while allowing explicit per-call options.env overrides
   // (used by isolated temporary-index checkpoints), and harden the full merged environment with replaceEnv: true
   // so host GIT_DIR / GIT_CONFIG / GIT_SSH_COMMAND / SSH_ASKPASS can never leak back into the child.
@@ -563,13 +573,13 @@ export async function execHardenedGit(
     sanitizedEnv,
     allowGitIndex !== undefined ? { allowGitIndexFile: true } : undefined,
   );
-  const { hardenedArgs, filters } = await prepareGit(safeCwd, args, gitEnv, {
-    contained: requireContainment || (effectiveUseBubblewrap && hasOsContainmentBackend()),
+  const { hardenedArgs, filters } = await prepareGit(safeCwd, hookRun ? [...hookRun.flags, ...args] : args, gitEnv, {
+    contained: isGitContained(options),
     worktree: options?.filesWorktree,
     exactFiles: options?.exactFiles,
   });
   const hardenedEnv = { ...gitEnv, ...filters.env };
-  const timeoutMs = options?.timeoutMs ?? 30_000;
+  const timeoutMs = options?.timeoutMs ?? (hookRun ? 0 : 30_000);
   const maxBytes = options?.maxOutputBytes ?? 256 * 1024;
 
   if (effectiveUseBubblewrap) {
@@ -597,8 +607,9 @@ export async function execHardenedGit(
       layout.commonDir,
       layout.gitDir,
       ...(options?.extraRwBinds ?? []),
+      ...(hookRun?.writable ?? []),
     ]);
-    const extraRoBinds = pruneMinimalBinds(effectiveSandboxCwd, [...(options?.extraRoBinds ?? []), ...filters.programs]);
+    const extraRoBinds = pruneMinimalBinds(effectiveSandboxCwd, [...(options?.extraRoBinds ?? []), ...filters.programs, ...(hookRun?.readable ?? [])]);
     const handle = spawnContainedProcess(['git', ...effectiveGitArgs], {
       cwd: effectiveSandboxCwd,
       env: hardenedEnv,
@@ -608,11 +619,12 @@ export async function execHardenedGit(
       stderr: 'pipe',
       sandboxPolicy: 'contain',
       boundary: requireContainment ? 'required' : 'host-allowed',
-      noOtherPrograms: !filters.active,
+      noOtherPrograms: !filters.active && !hookRun,
       ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
       ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
       ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
     });
+    hookRun?.begun(handle.pid);
 
     const readerKillController = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -656,6 +668,7 @@ export async function execHardenedGit(
     boundary: 'host-allowed',
     useBubblewrap: false,
     allowDangerousEnvKeys: allowedGitEnvKeys,
+    ...(hookRun ? { onStart: (pid: number) => hookRun.begun(pid) } : {}),
     ...(options?.maxOutputBytes !== undefined ? { maxOutputBytes: options.maxOutputBytes } : {}),
   }).finally(filters.finish);
   return {
@@ -2678,9 +2691,14 @@ async function readStagedFolder(cwd: string, folder: string, c: VcsContainmentOp
   }
 }
 
-/** Commit what is staged in `cwd`. What is staged elsewhere in the repository stays staged. */
-export async function commitStaged(cwd: string, message: string, containment?: VcsContainmentOptions): Promise<{ readonly sha: string; readonly summary: string }> {
-  const c = pickContainment(containment);
+/** Commit what is staged in `cwd`. What is staged elsewhere in the repository stays staged. Hooks run only with a `hookRun`. */
+export async function commitStaged(
+  cwd: string,
+  message: string,
+  options?: VcsContainmentOptions & { readonly hookRun?: CommitHookRun | undefined },
+): Promise<{ readonly sha: string; readonly summary: string }> {
+  const c = pickContainment(options);
+  const hookRun = options?.hookRun;
   const cleanMsg = message.trim();
   if (!cleanMsg) throw new Error('Commit message cannot be empty');
   const args = ['commit', '--no-gpg-sign', '-m', cleanMsg];
@@ -2691,12 +2709,23 @@ export async function commitStaged(cwd: string, message: string, containment?: V
     try {
       const indexOpts: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: join(tmpDir, 'index') }, extraRwBinds: [tmpDir] };
       await readStagedFolder(cwd, folder, c, indexOpts);
-      res = await git(cwd, args, indexOpts);
+      const meant = hookRun ? await git(cwd, ['write-tree'], indexOpts) : undefined;
+      res = await git(cwd, args, { ...indexOpts, hookRun });
+      // What a hook has staged is only in the temporary index. In the other one it would now show as taken back.
+      const top = discoverRepoLayout(cwd).worktreeRoot;
+      if (res.ok && meant?.ok && top) {
+        const changed = await listNameBytes(top, ['diff-tree', '-r', '--name-only', meant.stdout.trim(), 'HEAD'], c);
+        if (changed.length > 0) {
+          await unstageNames(top, changed, c).catch((err: unknown) => {
+            throw new Error(`The commit is made, but files that a hook has changed still show as staged: ${err instanceof Error ? err.message : String(err)}`);
+          });
+        }
+      }
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   } else {
-    res = await git(cwd, args, c);
+    res = await git(cwd, args, { ...c, hookRun });
   }
   if (!res.ok) throw new Error(`git commit failed: ${res.stderr || res.stdout}`);
   const head = await git(cwd, ['rev-parse', 'HEAD'], c);
@@ -2964,9 +2993,11 @@ export const DEFAULT_CHECKPOINT_ROLLBACK_TURNS = 1;
  */
 export function createVcsGitModule(options?: {
   readonly rollbackDriverForSession?: ((sessionId: string, turns: number) => Promise<boolean>) | undefined;
-} & VcsContainmentOptions): GoodVibesModule {
+} & UserCommitOptions & VcsContainmentOptions): GoodVibesModule {
   const containment = pickContainment(options);
+  const commits = new UserCommits(containment, options ?? {});
   return defineModule({
+    dispose: () => commits.dispose(),
     manifest: {
       id: 'vcs-git',
       name: 'Git & Worktrees',
@@ -2980,6 +3011,8 @@ export function createVcsGitModule(options?: {
         'git.stage',
         'git.unstage',
         'git.commit',
+        'git.commit.state',
+        'git.commit.stop',
         'git.revertFile',
         'git.revertHunk',
         'git.stageHunk',
@@ -3129,9 +3162,23 @@ export function createVcsGitModule(options?: {
       ctx.registerRpc({
         method: 'git.commit',
         riskClass: 'write',
-        description: 'Create a git commit from staged changes',
-        inputSchema: z.object({ cwd: z.string().min(1), message: z.string().trim().min(1) }),
-        handler: async (input) => commitStaged(input.cwd, input.message, containment),
+        description: 'Create a git commit from staged changes. In a folder the user trusts, the hooks of the repository run around it; it answers once they have ended',
+        inputSchema: z.object({ cwd: z.string().min(1), message: z.string().trim().min(1), commitId: z.string().min(1).optional() }),
+        handler: async (input) => commits.commit(input.cwd, input.message, input.commitId),
+      });
+      ctx.registerRpc({
+        method: 'git.commit.state',
+        riskClass: 'read',
+        description: 'Which hooks run around a commit in this folder, and which of them runs at the moment. With commitId also how that commit ended',
+        inputSchema: z.object({ cwd: z.string().min(1), commitId: z.string().min(1).optional() }),
+        handler: async (input) => commits.state(input.cwd, input.commitId),
+      });
+      ctx.registerRpc({
+        method: 'git.commit.stop',
+        riskClass: 'write',
+        description: 'Stop the hook that a commit in this folder waits for, so that nothing is committed. The hook may put things in order first; with force it ends at once',
+        inputSchema: z.object({ cwd: z.string().min(1), force: z.boolean().optional() }),
+        handler: async (input) => ({ stopped: commits.stop(input.cwd, input.force ?? false) }),
       });
       ctx.registerRpc({
         method: 'git.revertFile',

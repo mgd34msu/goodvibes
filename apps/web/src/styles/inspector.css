@@ -148,6 +148,34 @@
   flex-wrap: wrap;
 }
 
+/* Commit */
+.gv-commit-run,
+.gv-commit-note,
+.gv-commit-report {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.gv-commit-run .gv-btn,
+.gv-commit-note .gv-btn,
+.gv-commit-report .gv-icon-btn {
+  flex-shrink: 0;
+}
+
+.gv-commit-output {
+  max-height: 320px;
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--code);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
 /* Preview */
 .gv-preview-frame-wrap {
   display: flex;

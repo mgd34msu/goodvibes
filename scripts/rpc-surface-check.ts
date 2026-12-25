@@ -314,6 +314,8 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'git.checkpoint.create': 'ui',
   'git.checkpoint.restore': 'ui',
   'git.commit': 'ui',
+  'git.commit.state': 'ui',
+  'git.commit.stop': 'ui',
   'git.diff': 'ui',
   'git.revertFile': 'ui',
   'git.revertHunk': 'ui',

@@ -94,8 +94,8 @@ const saysWhatIsHidden = (room: number): boolean => room >= 4;
 
 const countLines = (n: number): string => `${n.toLocaleString('en-US')} ${n === 1 ? 'line' : 'lines'}`;
 
-/** The rows of a diff from `scroll` on, and what is above and below them. */
-export function diffRows(lines: readonly string[], scroll: number, width: number, room: number, tokens: TuiThemeTokens): InsetLine[] {
+/** The rows of a diff from `scroll` on, and what is above and below them. In a text that is no diff (`isPlain`) no sign has a meaning. */
+export function diffRows(lines: readonly string[], scroll: number, width: number, room: number, tokens: TuiThemeTokens, isPlain = false): InsetLine[] {
   const layout = layoutOf(lines, Math.max(1, width));
   const total = layout.starts[lines.length]!;
   const from = Math.max(0, Math.min(scroll, maxDiffScroll(lines, width, room)));
@@ -108,10 +108,11 @@ export function diffRows(lines: readonly string[], scroll: number, width: number
   let row = from;
   for (let i = lineAt(layout, from); i < lines.length && left > 0; i += 1) {
     const line = lines[i]!;
-    const fg = line.startsWith('+') ? tokens.success
-      : line.startsWith('-') ? tokens.error
-        : line.startsWith('@@') ? tokens.info
-          : tokens.textMuted;
+    const fg = isPlain ? tokens.text
+      : line.startsWith('+') ? tokens.success
+        : line.startsWith('-') ? tokens.error
+          : line.startsWith('@@') ? tokens.info
+            : tokens.textMuted;
     for (const text of cutLine(shownLine(line, layout.showsLineEnds), layout.width).slice(row - layout.starts[i]!, row - layout.starts[i]! + left)) {
       out.push({ text, style: { fg } });
       row += 1;

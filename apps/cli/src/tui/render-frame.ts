@@ -30,6 +30,7 @@ import {
   buildSessionPickerModal,
   buildSettingsModal,
   buildThemePickerModal,
+  commitViewOf,
   ONBOARDING_TOPICS,
   type SettingsLiveContext,
 } from './modals.ts';
@@ -205,7 +206,7 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.selectedIndex}|${wm.entries.length}|${wm.entries[0]?.snapshotId ?? ''}`;
     case 'changes': {
       const f = wm.files[wm.selectedIndex];
-      return `${base}|${wm.scope}|${wm.selectedIndex}|${wm.diffScrollOffset}|${wm.files.length}|${wm.isLoading ? 1 : 0}${wm.problem ?? ''}|${keyOf(wm.files)}:${f?.path ?? ''}:${f?.isCut ? 1 : 0}:${f?.reviewed ? 1 : 0}|${wm.recentCommits.length}|${wm.commentMode ? `c:${wm.commentDraft}` : ''}|${wm.commitMode ? `g:${wm.commitDraft}` : ''}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.scope}|${wm.selectedIndex}|${wm.diffScrollOffset}|${wm.files.length}|${wm.isLoading ? 1 : 0}${wm.problem ?? ''}|${keyOf(wm.files)}:${f?.path ?? ''}:${f?.isCut ? 1 : 0}:${f?.reviewed ? 1 : 0}|${wm.recentCommits.length}|${wm.commentMode ? `c:${wm.commentDraft}` : ''}|${wm.commitMode ? `g:${wm.commitDraft}` : ''}|${wm.statusNotice ?? ''}|${wm.commitRun ? `${wm.commitRun.hook}${wm.commitRun.isStopping}` : ''}|${wm.commitReport ? keyOf(wm.commitReport) : ''}|${wm.commitState ? keyOf(wm.commitState) : ''}`;
     }
     case 'bookmarks': {
       const list = s.bookmarks.list();
@@ -349,6 +350,7 @@ function buildWorkspaceModalLayerUncached(
       ...(wm.commentMode ? { commentDraft: wm.commentDraft } : {}),
       ...(wm.commitMode ? { commitDraft: wm.commitDraft } : {}),
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      commit: commitViewOf(wm),
       problem: wm.problem,
       isLoading: wm.isLoading,
       isLight,

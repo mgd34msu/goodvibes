@@ -950,7 +950,7 @@ export class GoodVibesClient {
     callOptions: GoodVibesRpcCallOptions,
     repeatable = true,
   ): Promise<TResult> {
-    const giveUpAt = Date.now() + RPC_RESEND_WITHIN_MS;
+    const startedAt = Date.now();
     for (;;) {
       const connection = this.currentConnection();
       try {
@@ -961,7 +961,8 @@ export class GoodVibesClient {
           || !(repeatable || canGoOn(params))
           || callOptions.signal?.aborted
           || this.options.reconnect === false
-          || !(await this.hasOtherConnection(connection, giveUpAt, callOptions.signal))
+          // Work without a time limit may be long under way when its connection breaks.
+          || !(await this.hasOtherConnection(connection, (callOptions.timeoutMs === 0 ? Date.now() : startedAt) + RPC_RESEND_WITHIN_MS, callOptions.signal))
         ) {
           throw err;
         }

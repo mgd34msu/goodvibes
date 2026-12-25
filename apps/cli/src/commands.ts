@@ -1,11 +1,14 @@
 import { existsSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient, type ProgramAccountRef } from '@goodvibes/client-runtime';
+import {
+  approvalChoices, approvedText, commitAndWatch, commitDoneLine, commitRunLine, unofferedApprovalText, type GoodVibesClient, type ProgramAccountRef,
+} from '@goodvibes/client-runtime';
 import {
   type ApprovalRecord,
   type ApprovalScope,
   AUTONOMY_LEVELS,
   AUTONOMY_LEVEL_SPECS,
+  type CommitResult,
   DRIVER_IDS,
   parseAutonomyLevel,
   PERMISSION_MODES,
@@ -178,7 +181,8 @@ export interface SlashCommandContext {
   readonly listHosts?: (() => Promise<CliHostsListResult>) | undefined;
   readonly switchHost?: ((target: string) => Promise<CliHostSwitchResult>) | undefined;
   readonly refreshStatus?: () => void;
-  readonly exit: () => void;
+  /** With a screen of its own the app shows `note` once that is closed. */
+  readonly exit: (note?: string) => void;
 }
 
 export interface SlashCommandDef {
@@ -2346,14 +2350,39 @@ export function buildWriteQuitCommitMessage(changes: readonly WriteQuitGitChange
   return scopeLabel ? `Update ${scopeLabel}` : `Update ${changes.length} files`;
 }
 
+type WriteQuitContext = Pick<SlashCommandContext, 'client' | 'cwd' | 'write' | 'exit' | 'sshActive' | 'openWorkspaceModal' | 'lines'>;
+
+/** Commits, says which hook of the repository runs meanwhile, and lets the user stop it. */
+async function commitBeforeQuit(ctx: WriteQuitContext, message: string): Promise<CommitResult> {
+  const { client, cwd, lines } = ctx;
+  let hook: string | undefined;
+  let isOver = false;
+  const made = commitAndWatch(client, cwd, message, (run) => {
+    if (!run?.hook || run.hook === hook) return;
+    // The window shows how it goes on and can stop it.
+    if (!hook && !lines) void ctx.openWorkspaceModal?.('changes');
+    hook = run.hook;
+    ctx.write(`[wq] ${commitRunLine(run)}${lines ? ' Ctrl+C stops it.' : ''}\n`);
+  }).finally(() => { isOver = true; });
+  let force = false;
+  while (lines && !isOver) {
+    await lines.untilStopped(async (stopped) => {
+      await Promise.race([made.catch(() => {}), new Promise((go) => { stopped.addEventListener('abort', go, { once: true }); })]);
+    });
+    if (isOver) break;
+    const answer = await client.call<{ readonly stopped: boolean }>('git.commit.stop', { cwd, force });
+    if (answer.stopped && !force) ctx.write('[wq] Stopping the hook. Ctrl+C again ends it at once.\n');
+    force ||= answer.stopped;
+  }
+  return made;
+}
+
 /**
  * Exact v3 `:wq` shared quit handler: checks for a Git repository, stages all changes,
  * builds a descriptive commit message, waits for commit completion, and exits.
  * Non-Git directories quit cleanly; commit failures report the error and keep the session open.
  */
-export async function executeWriteQuit(
-  ctx: Pick<SlashCommandContext, 'client' | 'cwd' | 'write' | 'exit' | 'sshActive'>,
-): Promise<void> {
+export async function executeWriteQuit(ctx: WriteQuitContext): Promise<void> {
   if (ctx.sshActive) {
     ctx.write('[wq] Refused :wq while --ssh is active: local Git commit would target the local directory instead of the remote SSH workspace. Use /quit to exit.\n');
     return;
@@ -2385,13 +2414,15 @@ export async function executeWriteQuit(
     const changes = collectWriteQuitChanges(files);
     const message = buildWriteQuitCommitMessage(changes);
     ctx.write(`[wq] Committing ${changes.length} change${changes.length === 1 ? '' : 's'}: ${sanitizeDisplayText(message)}\n`);
-    const result = await ctx.client.call<{ sha?: string; summary?: string }>('git.commit', { cwd: ctx.cwd, message });
+    const result = await commitBeforeQuit(ctx, message);
     const shortHash = typeof result?.sha === 'string' && result.sha.length > 0 ? result.sha.slice(0, 7) : 'unknown';
-    ctx.write(`[wq] Commit complete: ${shortHash} ${sanitizeDisplayText(message)}\n`);
-    ctx.exit();
+    const done = `[wq] Commit complete: ${commitDoneLine(`${shortHash} ${sanitizeDisplayText(message)}`, result)}\n`;
+    if (result.hookOutput) ctx.write(`${stripAllAnsi(result.hookOutput)}\n`);
+    ctx.write(done);
+    ctx.exit(result.afterwards || result.hooksLeftOut ? done : undefined);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    ctx.write(`[wq] Commit failed: ${sanitizeDisplayText(msg)}\n`);
+    ctx.write(`[wq] Commit failed: ${stripAllAnsi(msg).trim()}\n`);
   }
 }
 

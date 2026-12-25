@@ -13,6 +13,8 @@ import {
   type ApprovalRecord,
   type AttachmentRecord,
   type AutonomyLevel,
+  type CommitRun,
+  type CommitState,
   type MessageRecord,
   type NextMessageSuggestion,
   type PermissionMode,
@@ -144,6 +146,12 @@ export type ActiveWorkspaceModal =
       commentDraft: string;
       commitMode: boolean;
       commitDraft: string;
+      /** The hooks of this repository, and whether they run. */
+      commitState?: CommitState | undefined;
+      /** The commit that is being made. */
+      commitRun?: CommitRun | undefined;
+      /** What the hooks or Git printed about the last commit, until another file is looked at. */
+      commitReport?: readonly string[] | undefined;
       comments: Array<{ readonly path: string; readonly comment: string }>;
       isLoading?: boolean | undefined;
       /** Why the changes could not be read. */

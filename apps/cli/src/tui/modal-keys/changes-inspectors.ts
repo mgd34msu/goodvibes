@@ -1,4 +1,5 @@
-import { splitCommandLine } from '@goodvibes/contracts';
+import { commitAndWatch, commitDoneLine, commitRunLine, followCommit, splitCommitError } from '@goodvibes/client-runtime';
+import { splitCommandLine, type CommitOutcome, type CommitRun, type CommitState } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { folderOfSession, isOnThisComputer } from '../../session-folder.ts';
 import { formatLeftAlone, type RollbackAnswer } from '../../tree-and-checkpoints.ts';
@@ -6,6 +7,9 @@ import { stripAllAnsi } from '../ansi-sanitize.ts';
 import { describeChangesError, loadCutFile } from '../git-changes.ts';
 import {
   buildSteerMessageFromReviewComments,
+  canStopCommit,
+  commitViewOf,
+  FAILED,
   filterBookmarks,
   filterInspectorItems,
   isUnstaging,
@@ -23,6 +27,7 @@ import {
   hydrateSessionTranscript,
   readSafeSavedBookmarkFile,
   sessionFolder,
+  showNote,
   type ActiveWorkspaceModal,
   type TuiSessionActions,
   type TuiSessionState,
@@ -46,8 +51,9 @@ import { createAccountCode, followAccountCodes } from './channel-account-code.ts
 
 type ChangesModal = Extract<ActiveWorkspaceModal, { kind: 'changes' }>;
 type Screen = Pick<TuiSessionActions, 'renderNow'>;
+type ChangesActions = Pick<TuiSessionActions, 'renderNow' | 'setTransientStatus' | 'refreshGitDirty'>;
 
-export async function openChangesModal(tui: TuiSessionState, actions: Screen): Promise<void> {
+export async function openChangesModal(tui: TuiSessionState, actions: ChangesActions): Promise<void> {
   const wm: ChangesModal = {
     kind: 'changes',
     scope: 'working',
@@ -70,7 +76,111 @@ export async function openChangesModal(tui: TuiSessionState, actions: Screen): P
       wm.recentCommits = commits;
       if (!tui.closed && tui.activeWorkspaceModal === wm) actions.renderNow();
     }),
+    readCommitState(tui, actions, wm),
   ]);
+}
+
+/** Asks which hooks the repository has, and shows a commit that is being made already. */
+async function readCommitState(tui: TuiSessionState, actions: ChangesActions, wm: ChangesModal): Promise<void> {
+  if (tui.deps.sshActive) return;
+  const hostGen = tui.hostGen;
+  const cwd = sessionFolder(tui);
+  const isOpen = (): boolean => !tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm;
+  const state = await tui.client.call<CommitState>('git.commit.state', { cwd }).catch(() => undefined);
+  if (!state?.hooks || !isOpen()) return;
+  wm.commitState = state;
+  if (state.run && !isModalInFlight(wm, 'changes:commit')) {
+    wm.commitRun = state.run;
+    setModalInFlight(wm, 'changes:commit', true);
+    const closed = new AbortController();
+    void followCommit(tui.client, cwd, state.run.id, (run) => {
+      if (!isOpen()) return closed.abort();
+      showCommitRun(tui, actions, wm, run);
+    }, closed.signal).then((outcome) => {
+      if (isOpen()) return showCommitEnd(tui, actions, wm, outcome);
+    }).finally(() => setModalInFlight(wm, 'changes:commit', false));
+  }
+  actions.renderNow();
+}
+
+function showCommitRun(tui: TuiSessionState, actions: ChangesActions, wm: ChangesModal, run: CommitRun | null): void {
+  wm.commitRun = run ?? undefined;
+  if (tui.activeWorkspaceModal === wm) actions.renderNow();
+  // A hook may take long, and the window can be closed meanwhile.
+  else if (run?.hook) actions.setTransientStatus(commitRunLine(run));
+}
+
+/** Shows how a commit ended. What the hooks have printed takes the place of the lines of a file. */
+async function showCommitEnd(tui: TuiSessionState, actions: ChangesActions, wm: ChangesModal, outcome: CommitOutcome | null, message?: string): Promise<void> {
+  wm.commitRun = undefined;
+  wm.diffScrollOffset = 0;
+  if (outcome && 'error' in outcome) {
+    const { head, output } = splitCommitError(stripAllAnsi(outcome.error));
+    wm.statusNotice = `${FAILED}${head}`;
+    wm.commitReport = output ? output.split('\n') : undefined;
+    // The window may be closed by now, or opened again.
+    const open = tui.activeWorkspaceModal?.kind === 'changes' ? tui.activeWorkspaceModal : undefined;
+    if (!open) showNote(tui, [head, message && `Commit message: ${message}`, output].filter(Boolean).join('\n\n'), true);
+    else if (message && !open.commitDraft) open.commitDraft = message;
+    actions.setTransientStatus(head);
+    actions.renderNow();
+    // The hook may have changed files.
+    if (open === wm) await refreshChanges(tui, actions, wm);
+    return;
+  }
+  const hostGen = tui.hostGen;
+  let isShown = false;
+  if (tui.activeWorkspaceModal === wm) {
+    const [isRead, commits] = await Promise.all([refreshChanges(tui, actions, wm), loadRecentCommits(tui), readCommitState(tui, actions, wm)]);
+    if (isRead) wm.recentCommits = commits;
+    isShown = isRead;
+  }
+  if (tui.closed || tui.hostGen !== hostGen || !outcome) return;
+  const { result } = outcome;
+  const done = commitDoneLine(`Committed: ${(message ?? result.summary).slice(0, 60)}`, result);
+  if (isShown) {
+    wm.statusNotice = done;
+    wm.commitReport = result.hookOutput ? stripAllAnsi(result.hookOutput).split('\n') : undefined;
+  }
+  actions.refreshGitDirty();
+  actions.setTransientStatus(done);
+}
+
+function startCommit(tui: TuiSessionState, actions: ChangesActions, wm: ChangesModal, message: string): void {
+  const hostGen = tui.hostGen;
+  const isHere = (): boolean => !tui.closed && tui.hostGen === hostGen;
+  setModalInFlight(wm, 'changes:commit', true);
+  wm.statusNotice = undefined;
+  wm.commitReport = undefined;
+  void commitAndWatch(tui.client, sessionFolder(tui), message, (run) => {
+    if (isHere()) showCommitRun(tui, actions, wm, run);
+  })
+    .then(
+      (result): CommitOutcome => ({ id: '', result }),
+      (err: unknown): CommitOutcome => ({ id: '', error: err instanceof Error ? err.message : String(err) }),
+    )
+    .then((outcome) => (isHere() ? showCommitEnd(tui, actions, wm, outcome, message) : undefined))
+    .finally(() => setModalInFlight(wm, 'changes:commit', false));
+}
+
+/** Ends the hook that the commit waits for: first like Ctrl+C, the second time at once. */
+function stopCommit(tui: TuiSessionState, actions: ChangesActions, wm: ChangesModal, run: CommitRun): void {
+  void tui.client.call('git.commit.stop', { cwd: sessionFolder(tui), force: run.isStopping })
+    .catch((err: unknown) => actions.setTransientStatus(err instanceof Error ? err.message : String(err)));
+  wm.commitRun = { ...run, isStopping: true };
+  actions.renderNow();
+}
+
+function trustFolder(tui: TuiSessionState, actions: ChangesActions, wm: ChangesModal, state: CommitState): void {
+  void tui.client.call('workspace.trust.set', { path: state.trustFolder, trusted: true })
+    .then(() => {
+      if (tui.activeWorkspaceModal === wm) wm.statusNotice = `Trusted ${state.trustFolder}. Its hooks run on commits, and its skills are active.`;
+      return readCommitState(tui, actions, wm);
+    })
+    .catch((err: unknown) => {
+      if (tui.activeWorkspaceModal === wm) wm.statusNotice = `${FAILED}${err instanceof Error ? err.message : String(err)}`;
+      actions.renderNow();
+    });
 }
 
 /** Reads the changes again and shows them, unless another reading began in the meantime. Says whether they are shown. */
@@ -132,6 +242,7 @@ export function switchChangesScope(
   wm.selectedIndex = 0;
   wm.diffScrollOffset = 0;
   wm.statusNotice = undefined;
+  wm.commitReport = undefined;
   actions.renderNow();
   void refreshChanges(tui, actions, wm);
 }
@@ -275,31 +386,7 @@ export function handleChangesModalKey(
         actions.renderNow();
         return;
       }
-      if (msg && !isModalInFlight(wm, 'changes:commit')) {
-        const hostGen = tui.hostGen;
-        setModalInFlight(wm, 'changes:commit', true);
-        void tui.client.call('git.commit', { cwd: sessionFolder(tui), message: msg })
-          .then(async () => {
-            if (tui.closed || tui.hostGen !== hostGen) return;
-            const [isShown, commits] = await Promise.all([refreshChanges(tui, actions, wm), loadRecentCommits(tui)]);
-            if (tui.closed || tui.hostGen !== hostGen) return;
-            if (isShown) {
-              wm.recentCommits = commits;
-              wm.statusNotice = `Committed: ${msg.slice(0, 60)}`;
-            }
-            actions.refreshGitDirty();
-            actions.setTransientStatus(`Committed: ${msg.slice(0, 60)}`);
-          })
-          .catch((err) => {
-            if (tui.closed || tui.hostGen !== hostGen) return;
-            const m = `Git commit error: ${err instanceof Error ? err.message : String(err)}`;
-            if (tui.activeWorkspaceModal === wm) wm.statusNotice = m;
-            actions.setTransientStatus(m);
-          })
-          .finally(() => {
-            setModalInFlight(wm, 'changes:commit', false);
-          });
-      }
+      if (msg) startCommit(tui, actions, wm, msg);
       actions.renderNow();
     } else if (ev.name === 'backspace') {
       wm.commitDraft = deleteLastCodePoint(wm.commitDraft);
@@ -316,6 +403,7 @@ export function handleChangesModalKey(
     wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
     wm.diffScrollOffset = 0;
     wm.statusNotice = undefined;
+    wm.commitReport = undefined;
     showSelectedChange(tui, actions, wm);
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
     clearModalConfirm(wm);
@@ -323,6 +411,7 @@ export function handleChangesModalKey(
     wm.selectedIndex = Math.min(Math.max(0, wm.files.length - 1), wm.selectedIndex + step);
     wm.diffScrollOffset = 0;
     wm.statusNotice = undefined;
+    wm.commitReport = undefined;
     showSelectedChange(tui, actions, wm);
   } else if (nav === 'move-left' || ev.name === 'left' || nav === 'move-right' || ev.name === 'right') {
     clearModalConfirm(wm);
@@ -335,6 +424,7 @@ export function handleChangesModalKey(
       commentDraft: wm.commentMode ? wm.commentDraft : undefined,
       commitDraft: wm.commitMode ? wm.commitDraft : undefined,
       statusNotice: wm.statusNotice,
+      commit: commitViewOf(wm),
       cols,
       rows,
     });
@@ -474,9 +564,17 @@ export function handleChangesModalKey(
     }
   } else if (ev.char === 'g') {
     clearModalConfirm(wm);
+    if (isModalInFlight(wm, 'changes:commit')) {
+      actions.setTransientStatus('The last commit is still being made.');
+      return;
+    }
+    // The message of a commit that was refused is still there.
     wm.commitMode = true;
-    wm.commitDraft = '';
     actions.renderNow();
+  } else if (ev.char === 'x' && wm.commitRun && canStopCommit(wm.commitRun)) {
+    stopCommit(tui, actions, wm, wm.commitRun);
+  } else if (ev.char === 't' && wm.commitState && commitViewOf(wm).canTrust) {
+    trustFolder(tui, actions, wm, wm.commitState);
   } else if (ev.char === 'c') {
     clearModalConfirm(wm);
     wm.commentMode = true;

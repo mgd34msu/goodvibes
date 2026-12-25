@@ -502,6 +502,7 @@ export function handleTerminalEvent(
               if (Number.isFinite(idx) && idx >= 0 && idx < tui.activeWorkspaceModal.files.length) {
                 tui.activeWorkspaceModal.selectedIndex = idx;
                 tui.activeWorkspaceModal.diffScrollOffset = 0;
+                tui.activeWorkspaceModal.commitReport = undefined;
                 showSelectedChange(tui, actions, tui.activeWorkspaceModal);
               }
             }

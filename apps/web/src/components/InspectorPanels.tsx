@@ -4,7 +4,6 @@ import {
   ExternalLink,
   FolderOpen,
   GitBranch,
-  GitCommitHorizontal,
   GitPullRequest,
   History,
   Monitor,
@@ -31,6 +30,7 @@ import {
 } from '../lib/desktop-bridge.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
 import type { ParsedDiffHunk } from '../lib/diff-parser.ts';
+import { folderCommits } from '../lib/folder-commits.ts';
 import {
   buildPreviewTunnelWsUrl,
   extractPreviewTargetPort,
@@ -46,6 +46,7 @@ import {
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, resolveClientAuthToken } from '../lib/step-up-rpc.ts';
 import { useForgeList } from '../lib/use-forge-list.ts';
+import { CommitBox } from './CommitBox.tsx';
 import { DiffFileCard } from './DiffFileCard.tsx';
 import { ForgeListRows } from './ForgeListRows.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -171,6 +172,9 @@ export function InspectorPanels(props: {
   readonly initialPluginPanelKey?: string | undefined;
   readonly onSelectPluginPanelKey?: ((key: string) => void) | undefined;
   readonly onOpenPluginPage?: ((panelKey: string) => void) | undefined;
+  /** Goes up when the user has decided whether they trust a folder. */
+  readonly trustChanges?: number | undefined;
+  readonly onTrustFolder?: ((folder: string) => Promise<void>) | undefined;
 }) {
   const {
     client,
@@ -187,6 +191,8 @@ export function InspectorPanels(props: {
     initialPluginPanelKey,
     onSelectPluginPanelKey,
     onOpenPluginPage,
+    trustChanges = 0,
+    onTrustFolder,
   } = props;
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
@@ -228,8 +234,6 @@ export function InspectorPanels(props: {
   } | null>(null);
   const [savingCheckpoint, setSavingCheckpoint] = useState(false);
   const savingCheckpointRef = useRef(false);
-  const [committingGit, setCommittingGit] = useState(false);
-  const committingGitRef = useRef(false);
   const [creatingWorktree, setCreatingWorktree] = useState(false);
   const creatingWorktreeRef = useRef(false);
   const [creatingPr, setCreatingPr] = useState(false);
@@ -383,8 +387,6 @@ export function InspectorPanels(props: {
       setConfirmStopFleetNode(null);
       savingCheckpointRef.current = false;
       setSavingCheckpoint(false);
-      committingGitRef.current = false;
-      setCommittingGit(false);
       creatingWorktreeRef.current = false;
       setCreatingWorktree(false);
       creatingPrRef.current = false;
@@ -463,6 +465,7 @@ export function InspectorPanels(props: {
     const reqHostGen = panelHostGenRef.current;
     const mode = modeOverride ?? diffMode;
     const reqGen = ++gitReqGenRef.current;
+    void folderCommits(reqClient, reqCwd).load();
     try {
       const [s, d, wt] = await Promise.all([
         reqClient.call<GitStatusView>('git.status', { cwd: reqCwd }),
@@ -1372,56 +1375,21 @@ export function InspectorPanels(props: {
                   <RefreshCw size={13} /> Refresh
                 </button>
               </div>
-              <div className="gv-row-between">
-                <label className="gv-check-label" style={{ fontSize: 12 }}>
-                  <input type="checkbox" checked={stageAllOnCommit} onChange={(e) => setStageAllOnCommit(e.target.checked)} />
-                  Stage all modified files on commit
-                </label>
-              </div>
-              <div className="gv-row">
-                <input
-                  className="gv-input"
-                  style={{ flex: 1 }}
-                  placeholder="Commit message..."
-                  value={commitMessage}
-                  onChange={(e) => setCommitMessage(e.target.value)}
+              {activeCwd && (
+                <CommitBox
+                  key={activeCwd}
+                  client={client}
+                  cwd={activeCwd}
+                  message={commitMessage}
+                  onMessage={setCommitMessage}
+                  stageAll={stageAllOnCommit}
+                  onStageAll={setStageAllOnCommit}
+                  trustChanges={trustChanges}
+                  onTrustFolder={onTrustFolder}
+                  onChanged={() => void refreshGit()}
+                  onNotify={onNotify}
                 />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={committingGit || !commitMessage.trim() || !activeCwd}
-                  onClick={async () => {
-                    if (committingGitRef.current || !commitMessage.trim() || !activeCwd) return;
-                    const reqClient = client;
-                    const reqHostGen = panelHostGenRef.current;
-                    const reqCwd = activeCwd;
-                    committingGitRef.current = true;
-                    setCommittingGit(true);
-                    try {
-                      if (stageAllOnCommit) {
-                        await reqClient.call('git.stage', { cwd: reqCwd, paths: ['.'] });
-                        if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      }
-                      await reqClient.call('git.commit', { cwd: reqCwd, message: commitMessage.trim() });
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setCommitMessage('');
-                      await refreshGit();
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      onNotify(stageAllOnCommit ? 'Staged all & committed' : 'Committed staged changes', 'success');
-                    } catch (err) {
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      onNotify(err instanceof Error ? err.message : String(err), 'error');
-                    } finally {
-                      if (isCurrentHost(reqClient, reqHostGen)) {
-                        committingGitRef.current = false;
-                        setCommittingGit(false);
-                      }
-                    }
-                  }}
-                >
-                  <GitCommitHorizontal size={13} /> {committingGit ? 'Committing…' : 'Commit'}
-                </button>
-              </div>
+              )}
             </div>
 
             {/* Parsed Diff Multibuffer */}

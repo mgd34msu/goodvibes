@@ -2,6 +2,7 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
+import { Pace } from './pace.ts';
 
 const RESTRICTED_HOSTS = new Set([
   'localhost',
@@ -421,26 +422,37 @@ export async function readBoundedTextStream(resp: Response, maxBytes: number): P
   return { text: new TextDecoder().decode(combined), truncated };
 }
 
-/** Read raw response bytes strictly bounded to `maxBytes`, throwing if exceeded. */
-export async function readBoundedBytesStrict(resp: Response, maxBytes: number, label = 'Response'): Promise<Uint8Array> {
-  if (!resp.body) return new Uint8Array(0);
+/** The pieces of a body. When much of it is there already, the thread is free in between. */
+async function* boundedPieces(resp: Response, maxBytes: number, label: string): AsyncGenerator<Uint8Array> {
+  if (!resp.body) return;
   const reader = resp.body.getReader();
-  const chunks: Uint8Array[] = [];
+  const pace = new Pace();
   let total = 0;
   try {
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done) return;
       if (!value) continue;
-      if (total + value.byteLength > maxBytes) {
+      total += value.byteLength;
+      if (total > maxBytes) {
         await reader.cancel().catch(() => {});
         throw new Error(`${label} exceeded ${maxBytes} byte limit`);
       }
-      chunks.push(value);
-      total += value.byteLength;
+      yield value;
+      if (pace.isDue()) await pace.rest();
     }
   } finally {
     reader.releaseLock();
+  }
+}
+
+/** Read raw response bytes strictly bounded to `maxBytes`, throwing if exceeded. */
+export async function readBoundedBytesStrict(resp: Response, maxBytes: number, label = 'Response'): Promise<Uint8Array> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const piece of boundedPieces(resp, maxBytes, label)) {
+    chunks.push(piece);
+    total += piece.byteLength;
   }
   const combined = new Uint8Array(total);
   let off = 0;
@@ -450,8 +462,10 @@ export async function readBoundedBytesStrict(resp: Response, maxBytes: number, l
 
 /** Read a response body strictly bounded to `maxBytes`, throwing if exceeded. */
 export async function readBoundedTextStrict(resp: Response, maxBytes: number, label = 'Response'): Promise<string> {
-  const bytes = await readBoundedBytesStrict(resp, maxBytes, label);
-  return bytes.byteLength === 0 ? '' : new TextDecoder().decode(bytes);
+  const decoder = new TextDecoder();
+  let text = '';
+  for await (const piece of boundedPieces(resp, maxBytes, label)) text += decoder.decode(piece, { stream: true });
+  return text + decoder.decode();
 }
 
 /** Read and parse a JSON response body strictly bounded to `maxBytes`. */

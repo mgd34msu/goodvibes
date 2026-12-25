@@ -1,7 +1,8 @@
 /** A program that is only asked something, over JSON-RPC with one message to a line. */
 import { unrefTimer } from '@goodvibes/contracts';
-import { stopChildGracefully } from '@goodvibes/sandbox';
+import { Pace, stopChildGracefully } from '@goodvibes/sandbox';
 import { createStderrRingBuffer, drainStream, NdjsonLineBuffer, sanitizeDriverErrorText } from './index.ts';
+import { isLongJson, parseLongJson } from './long-json.ts';
 
 type Json = Readonly<Record<string, unknown>>;
 
@@ -12,6 +13,15 @@ const UNKNOWN_METHOD_CODE = -32601;
 
 const record = (value: unknown): Json | undefined =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Json) : undefined;
+
+/** Undefined for a line that is no message. An answer can be a whole conversation. */
+async function readJson(line: string): Promise<Json | undefined> {
+  try {
+    return record(isLongJson(line) ? await parseLongJson(line) : JSON.parse(line));
+  } catch {
+    return undefined;
+  }
+}
 
 interface ProgramStreams {
   readonly pid?: number | undefined;
@@ -115,10 +125,14 @@ export class AskedProgram {
     this.stop.signal.addEventListener('abort', () => { void reader.cancel().catch(() => {}); }, { once: true });
     const lines = new NdjsonLineBuffer(MAX_LINE_CHARS);
     const decoder = new TextDecoder();
+    const pace = new Pace();
     try {
       for (;;) {
         const { value, done } = await reader.read();
-        for (const line of done ? lines.flush() : lines.push(decoder.decode(value, { stream: true }))) this.take(line);
+        for (const line of done ? lines.flush() : lines.push(decoder.decode(value, { stream: true }))) {
+          this.take(await readJson(line));
+          if (pace.isDue()) await pace.rest();
+        }
         if (done) break;
       }
     } catch (err) {
@@ -129,13 +143,7 @@ export class AskedProgram {
     }
   }
 
-  private take(line: string): void {
-    let message: Json | undefined;
-    try {
-      message = record(JSON.parse(line));
-    } catch {
-      return;
-    }
+  private take(message: Json | undefined): void {
     const { id, method } = message ?? {};
     if (typeof method === 'string' && id === undefined) {
       this.on.notice?.(method, record(message?.['params']) ?? {});

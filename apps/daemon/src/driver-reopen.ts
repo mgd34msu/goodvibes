@@ -137,7 +137,7 @@ export class DriverConversations {
     sink.subscribe(({ event }) => {
       if (event.type === 'session.deleted' && !sink.isClosed()) {
         sink.db.query('DELETE FROM daemon_driver_conversations WHERE session_id = ?').run(event.sessionId);
-        sink.db.query('DELETE FROM daemon_program_conversations WHERE session_id = ?').run(event.sessionId);
+        this.unclaim(event.sessionId);
       }
     });
   }
@@ -153,9 +153,31 @@ export class DriverConversations {
   }
 
   /**
-   * The session goes on in a conversation the program had already. Call in the transaction that stores
-   * the session: it fails when the conversation belongs to another one.
+   * Keeps a conversation the program had already for a session that is only now being stored. It fails
+   * when the conversation belongs to another one.
    */
+  claim(sessionId: string, program: string, nativeId: string): void {
+    this.sink.db
+      .query('INSERT INTO daemon_program_conversations (program, native_id, session_id) VALUES (?, ?, ?)')
+      .run(program, nativeId, sessionId);
+  }
+
+  /** Conversations claimed for sessions that are not there: all of them, or this one of a program. */
+  claimedForNone(program?: string, nativeId?: string): readonly string[] {
+    return this.sink.db
+      .query<{ session_id: string }, [string | null, string | null]>(
+        `SELECT DISTINCT session_id FROM daemon_program_conversations
+         WHERE (?1 IS NULL OR (program = ?1 AND native_id = ?2)) AND session_id NOT IN (SELECT id FROM sessions)`,
+      )
+      .all(program ?? null, nativeId ?? null)
+      .map((row) => row.session_id);
+  }
+
+  unclaim(sessionId: string): void {
+    this.sink.db.query('DELETE FROM daemon_program_conversations WHERE session_id = ?').run(sessionId);
+  }
+
+  /** The session goes on in the conversation claimed for it. Call in the transaction that adds the session. */
   takeOver(
     sessionId: string,
     program: string,
@@ -167,15 +189,6 @@ export class DriverConversations {
     },
   ): void {
     const { nativeId, title, lastMessageId, ...where } = taken;
-    this.sink.db
-      .query(
-        `DELETE FROM daemon_program_conversations
-         WHERE program = ? AND native_id = ? AND session_id NOT IN (SELECT id FROM sessions)`,
-      )
-      .run(program, nativeId);
-    this.sink.db
-      .query('INSERT INTO daemon_program_conversations (program, native_id, session_id) VALUES (?, ?, ?)')
-      .run(program, nativeId, sessionId);
     this.set(sessionId, program, {
       ...where,
       isNonOwner: false,

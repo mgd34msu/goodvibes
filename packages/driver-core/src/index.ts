@@ -33,6 +33,7 @@ export { displayPath } from './tool-display.ts';
 export { offeredEffort } from '@goodvibes/contracts';
 export { limitResetText, usedUpUntil } from './limits.ts';
 export { AskedProgram, ProgramRefusalError } from './asked-program.ts';
+export { isLongJson, parseLongJson } from './long-json.ts';
 export { describeTaskList, readTaskList, showTaskList } from './task-list.ts';
 export {
   CannotListConversationsError,
@@ -821,30 +822,25 @@ export class NdjsonLineBuffer {
   }
 
   push(chunk: string): string[] {
-    this.buf += chunk;
     const lines: string[] = [];
     let start = 0;
-    while (true) {
-      const idx = this.buf.indexOf('\n', start);
-      if (idx === -1) {
-        if (this.buf.length - start > this.maxLineBytes) {
-          this.buf = '';
-          throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
-        }
-        break;
-      }
-      if (idx - start > this.maxLineBytes) {
-        this.buf = '';
-        throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
-      }
-      const end = idx > start && this.buf.charCodeAt(idx - 1) === 13 ? idx - 1 : idx;
-      if (end > start) {
-        lines.push(this.buf.slice(start, end));
-      }
-      start = idx + 1;
+    // A line can come in many pieces, so only the new one is searched for its end.
+    for (let end = chunk.indexOf('\n'); end !== -1; end = chunk.indexOf('\n', start)) {
+      this.add(chunk.slice(start, end));
+      const line = this.buf.endsWith('\r') ? this.buf.slice(0, -1) : this.buf;
+      this.buf = '';
+      if (line) lines.push(line);
+      start = end + 1;
     }
-    this.buf = start === 0 ? this.buf : this.buf.slice(start);
+    this.add(start === 0 ? chunk : chunk.slice(start));
     return lines;
+  }
+
+  private add(piece: string): void {
+    this.buf += piece;
+    if (this.buf.length <= this.maxLineBytes) return;
+    this.buf = '';
+    throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
   }
 
   flush(): string[] {

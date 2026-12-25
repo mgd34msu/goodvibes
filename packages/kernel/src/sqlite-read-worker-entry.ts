@@ -566,6 +566,16 @@ if (isWorkerRuntime) {
     }
 
     try {
+      if (req.kind === 'checkpoint') {
+        const writable = new Database(req.dbPath, { readwrite: true });
+        try {
+          writable.exec('PRAGMA checkpoint_fullfsync = ON; PRAGMA wal_checkpoint(PASSIVE);');
+        } finally {
+          writable.close();
+        }
+        workerPostMessage({ kind: 'checkpoint', id: req.id, ok: true });
+        return;
+      }
       const db = ensureDb(req.dbPath);
       switch (req.kind) {
         case 'search': {

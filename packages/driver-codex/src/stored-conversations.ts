@@ -11,6 +11,7 @@ import {
   type StoredConversationPage,
   type StoredConversations,
 } from '@goodvibes/driver-core';
+import { Pace } from '@goodvibes/sandbox';
 import { CodexNoAnswerError, CodexRefusalError, type CodexAppServer } from './app-server.ts';
 import { list, record, words, type Fields } from './fields.ts';
 import { codexItemLabel, codexItemOutcome, codexItemOutput, isCodexWorkItem } from './tool-display.ts';
@@ -58,7 +59,8 @@ export class CodexStoredConversations implements StoredConversations {
     if (!about) throw new Error('Codex no longer has this conversation.');
     const folder = words(about['cwd']) ?? cwd;
     const said = new StoredMessages();
-    for await (const turn of this.turns(id)) await putTurn(said, turn, folder);
+    const pace = new Pace();
+    for await (const turn of this.turns(id)) await putTurn(said, turn, folder, pace);
     const file = words(about['path']);
     const model = file ? await lastModelIn(file).catch(() => undefined) : undefined;
     return said.finish({ title: titleFrom(words(about['name']) ?? ''), cwd: folder, model });
@@ -155,7 +157,7 @@ function asTyped(sent: string): string {
   return at < 0 ? sent : sent.slice(at + EDITOR_REQUEST.length).trim();
 }
 
-async function putTurn(said: StoredMessages, turn: Fields, cwd: string): Promise<void> {
+async function putTurn(said: StoredMessages, turn: Fields, cwd: string, pace: Pace): Promise<void> {
   const startedAt = time(turn['startedAt']);
   const completedAt = time(turn['completedAt']);
   const items = records(turn['items']);
@@ -167,6 +169,7 @@ async function putTurn(said: StoredMessages, turn: Fields, cwd: string): Promise
     else if (type === 'agentMessage' || type === 'plan') said.text(String(item['text'] ?? ''), at);
     else if (type === 'reasoning') said.thinking(reasoningOf(item), at);
     else if (isCodexWorkItem(type)) putWork(said, `${String(turn['id'])}:${String(item['id'])}`, item, cwd, at);
+    if (pace.isDue()) await pace.rest();
   }
   if (turn['status'] === 'interrupted') said.stopped();
   if (turn['status'] === 'failed') {

@@ -3,6 +3,8 @@ import { titleFrom, type AttachmentRecord, type ProgramConversation } from '@goo
 import {
   CannotListConversationsError,
   describeTaskList,
+  isLongJson,
+  parseLongJson,
   readDataUrl,
   readTaskList,
   storedAttachment,
@@ -11,7 +13,7 @@ import {
   type StoredConversationPage,
   type StoredConversations,
 } from '@goodvibes/driver-core';
-import { readBoundedTextStrict } from '@goodvibes/sandbox';
+import { Pace, readBoundedTextStrict } from '@goodvibes/sandbox';
 import {
   discardBody,
   encodeSafePathSegment,
@@ -88,7 +90,7 @@ async function get(
   }
   if (!response.ok) throw new Error(await refusalOf(response));
   const text = await readBoundedTextStrict(response, limits.maxBytes, 'OpenCode conversations');
-  return { body: JSON.parse(text), headers: response.headers, bytes: text.length };
+  return { body: isLongJson(text) ? await parseLongJson(text) : JSON.parse(text), headers: response.headers, bytes: text.length };
 }
 
 /** Nothing for a helper's conversation. */
@@ -136,11 +138,13 @@ class FirstGeneration {
     const said = new StoredMessages();
     said.leaveOut(leftOut);
     let plan = 0;
+    const pace = new Pace();
     for (const page of pages.toReversed()) {
       for (const entry of page) {
         const { info, parts } = record(entry);
         if (record(info)['role'] === 'user') plan += 1;
         putMessage(said, record(info), list(parts).map(record), folder, `plan-${plan}`);
+        if (pace.isDue()) await pace.rest();
       }
     }
     return said.finish({ title: titleOf(about), cwd: folder });
@@ -259,6 +263,7 @@ class SecondGeneration {
     const said = new StoredMessages();
     let plan = 0;
     let cursor: string | undefined;
+    const pace = new Pace();
     do {
       const answer = await get(
         this.server,
@@ -270,6 +275,7 @@ class SecondGeneration {
       for (const message of messages) {
         if (message['type'] === 'user') plan += 1;
         putSecondMessage(said, message, folder, `plan-${plan}`);
+        if (pace.isDue()) await pace.rest();
       }
       const next = messages.length > 0 ? words(record(record(answer?.body)['cursor'])['next']) : undefined;
       cursor = next === cursor ? undefined : next;

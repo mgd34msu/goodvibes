@@ -13,6 +13,7 @@ import {
   type StoredConversationPage,
   type StoredConversations,
 } from '@goodvibes/driver-core';
+import { Pace } from '@goodvibes/sandbox';
 import type { MuseSubprocessLike } from './index.ts';
 
 type Json = Readonly<Record<string, unknown>>;
@@ -77,9 +78,11 @@ export async function openMuseConversations(program: MuseSubprocessLike): Promis
       const about = record(session);
       const said = new StoredMessages();
       let requests = 0;
+      const pace = new Pace();
       for (const item of records(record(history)['items'])) {
         if (item['kind'] === 'userMessage') requests += 1;
         putItem(said, item, `plan-${requests}`);
+        if (pace.isDue()) await pace.rest();
       }
       return said.finish({ title: titleOf(about), cwd: words(about['workspaceRoot']) ?? cwd, model: words(about['modelId']) });
     },

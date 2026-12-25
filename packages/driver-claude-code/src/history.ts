@@ -1,7 +1,8 @@
 /** What Claude Code has stored of its conversations, to go on with one that was cut off and to import others. */
 import { existsSync } from 'node:fs';
 import { open, type FileHandle } from 'node:fs/promises';
-import type { StoredConversations } from '@goodvibes/driver-core';
+import type { StoredConversation, StoredConversations } from '@goodvibes/driver-core';
+import { rest } from '@goodvibes/sandbox';
 import { asPlainRecord, plainRecords } from './approval-guard.ts';
 import type { HistoryAnswer, HistoryQuestions } from './history-worker-entry.ts';
 
@@ -42,6 +43,7 @@ function askWorker<K extends keyof HistoryQuestions>(
   request: HistoryQuestions[K]['ask'],
   env: Readonly<Record<string, string>>,
   timeoutMs: number,
+  onPart?: (messages: StoredConversation['messages']) => void,
 ): Promise<HistoryQuestions[K]['answer']> {
   const worker = new Worker(workerFile(), { type: 'module', env: { ...env } });
   return new Promise<HistoryQuestions[K]['answer']>((resolve, reject) => {
@@ -51,6 +53,11 @@ function askWorker<K extends keyof HistoryQuestions>(
       act();
     };
     worker.onmessage = ({ data }: MessageEvent<HistoryAnswer>) => {
+      if ('part' in data) {
+        onPart?.(data.part);
+        void rest().then(() => worker.postMessage('next'));
+        return;
+      }
       done(() => {
         if ('error' in data) reject(new Error(data.error));
         else resolve(data.answer as HistoryQuestions[K]['answer']);
@@ -73,7 +80,11 @@ export async function readClaudeHistory(
 export function claudeStoredConversations(env: Readonly<Record<string, string>>): StoredConversations {
   return {
     list: ({ cwd, cursor, limit }) => askWorker('list', { cwd, offset: Number(cursor ?? 0) || 0, limit }, env, READ_TIMEOUT_MS),
-    read: ({ id, cwd }) => askWorker('conversation', { sessionId: id, cwd }, env, WHOLE_READ_TIMEOUT_MS),
+    read: async ({ id, cwd }) => {
+      const messages: StoredConversation['messages'][number][] = [];
+      const about = await askWorker('conversation', { sessionId: id, cwd }, env, WHOLE_READ_TIMEOUT_MS, (part) => { messages.push(...part); });
+      return { ...about, messages };
+    },
     close: async () => {},
   };
 }

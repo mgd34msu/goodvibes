@@ -34,7 +34,7 @@ import {
 } from '@goodvibes/driver-core';
 import { mapLimit } from '@goodvibes/judgment';
 import { UNNAMED_SESSION } from '@goodvibes/kernel';
-import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { Pace, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { validateWorkspacePath, withKeyedLock } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { programProfileId } from './turn-driver.ts';
@@ -73,6 +73,10 @@ export class ProgramConversations {
     daemon.daemonShutdownAbort.signal.addEventListener('abort', () => {
       for (const [key, program] of this.open) this.close(key, program);
     }, { once: true });
+    // Imports the service was stopped in the middle of.
+    for (const sessionId of daemon.idleDriverSessions.conversations.claimedForNone()) {
+      void this.clearImport(sessionId).catch(() => {});
+    }
   }
 
   /** The programs that can be asked for their conversations. None is started to find out. */
@@ -296,46 +300,65 @@ export class ProgramConversations {
     });
 
     const sessionId = randomUUID();
-    const { messages, outputs } = asMessages(sessionId, driverId, read);
+    const { messages, outputs } = await asMessages(sessionId, driverId, read);
     const toolOutputs = await mapLimit(outputs, 8, async ({ text, ...call }) => ({ ...call, body: await Bun.zstdCompress(text) }));
+    const { conversations } = idleDriverSessions;
+    const key = programKey(driverId, acpAgentId);
     if (live.daemonStopped || sink.isClosed()) throw new Error('GoodVibes is stopping.');
-    // Another import may have added the project in the meantime.
-    const known = this.projectAt(folder);
-    const project = known ?? added;
-    const startedAt = messages[0]?.createdAt ?? picked.lastUsedAt ?? now;
-    const session: SessionRecord = {
-      id: sessionId,
-      projectId: project.id,
-      title,
-      driverId,
-      ...(model ? { model } : {}),
-      status: 'idle',
-      activeTurnId: null,
-      createdAt: startedAt,
-      updatedAt: messages.at(-1)?.updatedAt ?? startedAt,
-    };
-    const note = this.whatIsMissing(program, read);
-    sink.importSession(
-      {
-        ...(known ? {} : { project }),
-        session,
-        messages,
-        toolOutputs,
-        ...(note ? { note: { id: importNoteId(sessionId), sessionId, tone: 'plain', text: note, createdAt: startedAt } satisfies SessionNote } : {}),
-      },
-      () => {
-        idleDriverSessions.conversations.takeOver(sessionId, programKey(driverId, acpAgentId), {
-          profileId,
-          cwd: project.path,
-          nativeId: picked.id,
-          title,
-          lastMessageId: messages.at(-1)?.id,
-        });
-        if (acpAgentId) sink.setSetting(`session.overrides.${sessionId}`, { acpAgentId });
-      },
-    );
-    if (!known) discoverProjectSkills(this.daemon);
+    for (const unfinished of conversations.claimedForNone(key, picked.id)) await this.clearImport(unfinished);
+    // From here on until the session is added, a claim for a session that is not there tells what has to be cleared.
+    conversations.claim(sessionId, key, picked.id);
+    let isNewProject: boolean;
+    try {
+      await sink.storeAhead(sessionId, messages, toolOutputs);
+      if (live.daemonStopped) throw new Error('GoodVibes is stopping.');
+      // Another import may have added the project in the meantime.
+      const known = this.projectAt(folder);
+      isNewProject = known === undefined;
+      const project = known ?? added;
+      const startedAt = messages[0]?.createdAt ?? picked.lastUsedAt ?? now;
+      const session: SessionRecord = {
+        id: sessionId,
+        projectId: project.id,
+        title,
+        driverId,
+        ...(model ? { model } : {}),
+        status: 'idle',
+        activeTurnId: null,
+        createdAt: startedAt,
+        updatedAt: messages.at(-1)?.updatedAt ?? startedAt,
+      };
+      const note = this.whatIsMissing(program, read);
+      sink.importSession(
+        {
+          ...(isNewProject ? { project } : {}),
+          session,
+          ...(note ? { note: { id: importNoteId(sessionId), sessionId, tone: 'plain', text: note, createdAt: startedAt } satisfies SessionNote } : {}),
+        },
+        () => {
+          conversations.takeOver(sessionId, key, {
+            profileId,
+            cwd: project.path,
+            nativeId: picked.id,
+            title,
+            lastMessageId: messages.at(-1)?.id,
+          });
+          if (acpAgentId) sink.setSetting(`session.overrides.${sessionId}`, { acpAgentId });
+        },
+      );
+    } catch (err) {
+      // When that fails too, as while the service stops, it is done at the next start.
+      await this.clearImport(sessionId).catch(() => {});
+      throw err;
+    }
+    if (isNewProject) discoverProjectSkills(this.daemon);
     return sessionId;
+  }
+
+  /** Takes away the messages stored for a session that was never added, and lets go of its conversation. */
+  private async clearImport(sessionId: string): Promise<void> {
+    await this.daemon.sink.clearImport(sessionId);
+    this.daemon.idleDriverSessions.conversations.unclaim(sessionId);
   }
 
   private projectAt(folder: string): ProjectRecord | undefined {
@@ -371,21 +394,25 @@ async function withMissingFolders(rows: readonly ListedConversation[]): Promise<
   return rows.map((row) => (row.sessionId === undefined && gone.has(row.cwd) ? { ...row, isFolderGone: true } : row));
 }
 
-function asMessages(sessionId: string, driverId: ConversationSource['driverId'], read: StoredConversation): {
+async function asMessages(sessionId: string, driverId: ConversationSource['driverId'], read: StoredConversation): Promise<{
   readonly messages: readonly MessageRecord[];
   readonly outputs: ReadonlyArray<{ readonly turnId: string; readonly callId: string; readonly text: string }>;
-} {
+}> {
   const outputs: Array<{ readonly turnId: string; readonly callId: string; readonly text: string }> = [];
-  const messages = read.messages.map((said): MessageRecord => {
+  const messages: MessageRecord[] = [];
+  const pace = new Pace();
+  for (const said of read.messages) {
+    if (pace.isDue()) await pace.rest();
     const { role, content, deliveryState } = said;
     const times = { createdAt: said.startedAt, updatedAt: said.endedAt };
     if (role === 'user') {
       const attachments = said.attachments.length > 0 ? { attachments: [...said.attachments] } : {};
-      return { id: randomUUID(), sessionId, role, content, deliveryState, ...attachments, ...times };
+      messages.push({ id: randomUUID(), sessionId, role, content, deliveryState, ...attachments, ...times });
+      continue;
     }
     const turnId = randomUUID();
     outputs.push(...said.outputs.map((output) => ({ turnId, ...output })));
-    return {
+    messages.push({
       id: randomUUID(),
       sessionId,
       turnId,
@@ -399,7 +426,7 @@ function asMessages(sessionId: string, driverId: ConversationSource['driverId'],
       ...(said.model ? { model: said.model } : {}),
       ...(said.error ? { error: said.error } : {}),
       ...times,
-    };
-  });
+    });
+  }
   return { messages, outputs };
 }

@@ -1,7 +1,7 @@
 /** The connection to one `codex app-server`: JSON-RPC over its pipes, a message to a line, both ways. */
 import { unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { createStderrRingBuffer, drainStream, NdjsonLineBuffer } from '@goodvibes/driver-core';
+import { createStderrRingBuffer, drainStream, isLongJson, NdjsonLineBuffer, parseLongJson } from '@goodvibes/driver-core';
 import { record, type Fields } from './fields.ts';
 
 export interface CodexSubprocessLike {
@@ -151,9 +151,13 @@ export class CodexAppServer {
     const lines = new NdjsonLineBuffer(this.maxLineChars);
     try {
       for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
-        for (const line of lines.push(decoder.decode(chunk.value, { stream: true }))) this.take(line);
+        for (const line of lines.push(decoder.decode(chunk.value, { stream: true }))) {
+          // A long thread can come in one answer.
+          if (isLongJson(line)) this.take(record(await parseLongJson(line).catch(() => undefined)));
+          else this.takeLine(line);
+        }
       }
-      for (const line of [...lines.push(decoder.decode()), ...lines.flush()]) this.take(line);
+      for (const line of [...lines.push(decoder.decode()), ...lines.flush()]) this.takeLine(line);
     } catch (err) {
       if (!signal.aborted) this.errorOutput.append(err instanceof Error ? err.message : String(err));
     } finally {
@@ -171,13 +175,17 @@ export class CodexAppServer {
     }
   }
 
-  private take(line: string): void {
-    let message: Fields | undefined;
+  private takeLine(line: string): void {
+    let message: unknown;
     try {
-      message = record(JSON.parse(line));
+      message = JSON.parse(line);
     } catch {
       return;
     }
+    this.take(record(message));
+  }
+
+  private take(message: Fields | undefined): void {
     if (!message) return;
     this.heardAt = Date.now();
     const { id, method } = message;

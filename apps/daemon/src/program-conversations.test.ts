@@ -46,7 +46,8 @@ test('a conversation of another program is imported whole and only once, and goe
       };
     },
   };
-  const daemon = await startDaemon({ port: 0, dataDir, writeDiscoveryFile: false, customDrivers: [driver] });
+  const start = () => startDaemon({ port: 0, dataDir, writeDiscoveryFile: false, customDrivers: [driver] });
+  let daemon = await start();
   const client = new GoodVibesClient({ wsUrl: daemon.wsUrl, token: daemon.token, reconnect: false });
   try {
     await client.connect();
@@ -62,23 +63,30 @@ test('a conversation of another program is imported whole and only once, and goe
     const page = await client.call<ConversationPage>('conversations.list', { driverId: 'codex', cwd });
     expect(page.conversations).toMatchObject([{ id: 'lamp', sessionId }]);
 
-    // Whatever cannot be written takes all the rest with it.
     const { sink } = daemon;
-    const [session] = sessions;
-    const [message] = sink.listMessages(sessionId);
-    expect(() => sink.importSession(
-      { session: { ...session!, id: 'second' }, messages: [{ ...message!, id: 'second-1', sessionId: 'second' }], toolOutputs: [] },
-      () => sink.db.query('INSERT INTO daemon_program_conversations (program, native_id, session_id) VALUES (?, ?, ?)').run('codex', 'lamp', 'second'),
-    )).toThrow();
-    expect(sink.getSession('second')).toBeUndefined();
-    expect(sink.listMessages('second')).toEqual([]);
-
     const done = Promise.withResolvers<void>();
     client.subscribeEvents(({ event }) => { if (event.type === 'turn.completed') done.resolve(); });
     await client.call('turn.send', { sessionId, content: 'And brighter' });
     await done.promise;
     expect(opened).toMatchObject([{ sessionId, cwd, resumeSessionId: 'lamp' }]);
     expect(sink.listMessages(sessionId).map(({ content }) => content)).toEqual(['Make the lamp green', 'It is green now.', 'And brighter', 'Brighter.']);
+
+    // An import that the service was stopped in the middle of: nobody finds it, and the next start clears it away.
+    const [message] = sink.listMessages(sessionId);
+    const claim = (nativeId: string): unknown => sink.db
+      .query('INSERT INTO daemon_program_conversations (program, native_id, session_id) VALUES (?, ?, ?)')
+      .run('codex', nativeId, 'cut-off');
+    expect(() => claim('lamp')).toThrow();
+    claim('lantern');
+    await sink.storeAhead('cut-off', [{ ...message!, id: 'm1', sessionId: 'cut-off', content: 'Mend the lantern' }], [{ turnId: 't1', callId: 'c1', body: new Uint8Array(1) }]);
+    expect(await sink.searchSessionsAndMessagesAsync('lantern')).toEqual({ sessions: [], messages: [] });
+    await daemon.stop();
+    daemon = await start();
+    const rows = (table: string): unknown => daemon.sink.db.query(`SELECT * FROM ${table} WHERE session_id = 'cut-off'`).all();
+    // It is cleared behind the other work of the service, and one after the other.
+    await daemon.sink.clearImport('another');
+    expect(['messages', 'tool_outputs', 'daemon_program_conversations'].map(rows)).toEqual([[], [], []]);
+    expect(daemon.sink.listMessages(sessionId)).toHaveLength(4);
   } finally {
     client.disconnect();
     await daemon.stop();

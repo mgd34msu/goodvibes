@@ -1,5 +1,5 @@
 import { chmodSync, existsSync, mkdirSync, readdirSync, readlinkSync, realpathSync, symlinkSync, type Dirent } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { chmod, readdir, rm } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { Mount } from './mounts.ts';
 import { isPathAtOrInside, isProtectedCoverRoot, listStandInRoots } from './paths.ts';
@@ -58,11 +58,25 @@ const sharedBy = (all: string, links: readonly Dirent[]): ReadonlySet<string> =>
     }
   }));
 
+/** Deletes a folder with what commands have left in it, also where they have made folders read-only, as Go does. */
+export async function removeWithContents(folder: string): Promise<void> {
+  const open = async (path: string): Promise<void> => {
+    await chmod(path, 0o700);
+    for (const entry of await readdir(path, { withFileTypes: true })) {
+      if (entry.isDirectory()) await open(join(path, entry.name));
+    }
+  };
+  await rm(folder, { recursive: true, force: true }).catch(async () => {
+    await open(folder);
+    await rm(folder, { recursive: true, force: true });
+  });
+}
+
 /** Deletes the folder of a session that has been deleted, unless an agent it started still has it. */
 export async function removeSessionFolder(sessionId: string, dataDir?: string): Promise<void> {
   const all = allSessions(dataDir);
   if (sessionId && !sharedBy(all, entriesOf(all)).has(nameOf(sessionId))) {
-    await rm(join(all, nameOf(sessionId)), { recursive: true, force: true });
+    await removeWithContents(join(all, nameOf(sessionId)));
   }
 }
 
@@ -75,7 +89,8 @@ export async function removeOldSessionFolders(sessionIds: () => ReadonlySet<stri
   const old = entries.filter((entry) => !kept.has(entry.name));
   const shared = sharedBy(all, entries.filter((entry) => !old.includes(entry)));
   for (const { name } of old) {
-    if (!shared.has(name)) await rm(join(all, name), { recursive: true, force: true });
+    // One that can't be deleted keeps no other one from it.
+    if (!shared.has(name)) await removeWithContents(join(all, name)).catch(() => {});
   }
 }
 

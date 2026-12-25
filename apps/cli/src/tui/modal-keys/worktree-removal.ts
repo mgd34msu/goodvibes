@@ -52,13 +52,13 @@ export async function removeWorktree(
       await tui.client.call('git.worktree.remove', { ...worktree, confirmed: confirmed.state });
       const fresh = await loadResourceInspector(tui, 'worktrees');
       if (!isShown()) return;
-      showItems(wm, fresh.items);
+      showItems(wm, fresh.problem === undefined ? fresh : { ...wm, items: wm.items.filter((one) => one.id !== item.id) });
       wm.statusNotice = doneNotice(`Removed ${worktreeName(confirmed)}`);
     } else {
       const loss = await tui.client.call<WorktreeLoss>('git.worktree.inspect', worktree);
       const isSelected = shownItems(wm)[wm.selectedIndex]?.id === item.id;
       if (!isShown() || !isSelected) return;
-      showItems(wm, wm.items.map((one) => (one.id === item.id ? withLoss(one, loss) : one)));
+      showItems(wm, { ...wm, items: wm.items.map((one) => (one.id === item.id ? withLoss(one, loss) : one)) });
       shownLoss.set(wm, loss);
       wm.readFrom = 0;
       wm.statusNotice = `Press Ctrl+D again to remove it${loss.lost.length > 0 ? ' anyway' : ''} (Esc to keep it)`;

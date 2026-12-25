@@ -52,6 +52,7 @@ export * from './core-records.ts';
 export * from './tool-output.ts';
 export * from './paged-list.ts';
 export * from './rpc-parts.ts';
+export * from './pdf-question.ts';
 export type * from './commits.ts';
 export * from './message-parts.ts';
 export * from './own-turn.ts';

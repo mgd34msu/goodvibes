@@ -1,5 +1,6 @@
-/** The pages of an attached PDF, as the service draws and reads them: fetched as they are looked at, and kept while they are near. */
+/** The pages of a PDF, as the service draws and reads them: fetched as they are looked at, and kept while they are near. */
 import type { PdfWords } from '@goodvibes/documents/pdf';
+import type { AskAboutPdf } from './shown-pdf.ts';
 
 export type { PdfWords };
 
@@ -36,8 +37,6 @@ export interface PagePicture {
   readonly part?: Part | undefined;
 }
 
-export type AskForPdf = <T>(method: 'session.attachedPdf' | 'session.attachedPdfPage' | 'session.attachedPdfWords', params: Record<string, unknown>) => Promise<T>;
-
 const holds = (whole: Part, part: Part): boolean =>
   part.x >= whole.x && part.y >= whole.y && part.x + part.width <= whole.x + whole.width && part.y + part.height <= whole.y + whole.height;
 
@@ -67,7 +66,7 @@ export class PdfPages {
   private readonly unreadable = new Set<number>();
   private readonly running = new Set<string>();
   private readonly listeners = new Set<() => void>();
-  private ask: AskForPdf | undefined;
+  private ask: AskAboutPdf | undefined;
 
   constructor(readonly read: ReadPdf) {}
 
@@ -79,7 +78,7 @@ export class PdfPages {
   readonly getVersion = (): number => this.version;
 
   /** Whom to ask; nobody while there is no connection. What failed is tried again. */
-  connect(ask: AskForPdf | undefined): void {
+  connect(ask: AskAboutPdf | undefined): void {
     this.ask = ask;
     if (!ask) return;
     this.problem = undefined;
@@ -120,7 +119,7 @@ export class PdfPages {
     const count = this.read.sizes?.length;
     if (count === undefined) {
       this.run('sizes', async (ask) => {
-        this.read.sizes = (await ask<{ pages: ReadonlyArray<readonly [number, number]> }>('session.attachedPdf', {})).pages;
+        this.read.sizes = (await ask<{ pages: ReadonlyArray<readonly [number, number]> }>({})).pages;
       }, (problem) => { this.problem = problem; });
       return;
     }
@@ -138,10 +137,9 @@ export class PdfPages {
       if (this.isThere(want)) continue;
       const { page, width, part } = want;
       this.run(`page ${page}${part ? ' part' : ''}`, async (ask) => {
-        const { mimeType, dataBase64 } = await ask<{ mimeType: string; dataBase64: string }>(
-          'session.attachedPdfPage',
-          { page, width, ...(part ? { part: part.drawn } : {}) },
-        );
+        const { mimeType, dataBase64 } = await ask<{ mimeType: string; dataBase64: string }>({
+          draw: { page, width, ...(part ? { part: part.drawn } : {}) },
+        });
         const url = `data:${mimeType};base64,${dataBase64}`;
         if (part) this.parts.set(page, { url, width, part: part.drawn });
         else this.pictures.set(page, { url, width });
@@ -161,7 +159,7 @@ export class PdfPages {
     const most = Math.min(count, first + atOnce - 1);
     while (last < most && isMissing(last + 1)) last += 1;
     this.run('words', async (ask) => {
-      const { pages } = await ask<{ pages: ReadonlyArray<readonly PdfWords[]> }>('session.attachedPdfWords', { first, last });
+      const { pages } = await ask<{ pages: ReadonlyArray<readonly PdfWords[]> }>({ words: { first, last } });
       for (const [i, words] of pages.entries()) known.set(first + i, words);
       if (pages.length === 0) known.set(first, []);
     }, () => {
@@ -170,7 +168,7 @@ export class PdfPages {
     });
   }
 
-  private run(name: string, work: (ask: AskForPdf) => Promise<void>, failed: (problem: string) => void): void {
+  private run(name: string, work: (ask: AskAboutPdf) => Promise<void>, failed: (problem: string) => void): void {
     const { ask } = this;
     if (!ask || this.running.has(name)) return;
     this.running.add(name);

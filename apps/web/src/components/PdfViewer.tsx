@@ -1,7 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import type { AttachmentRecord } from '@goodvibes/contracts';
 import {
   layoutOf,
   pageAt,
@@ -10,33 +8,24 @@ import {
   selectFromEmptyPlaces,
   wantsFor,
   WORDS_WIDTH,
-  type AskForPdf,
   type PagePicture,
   type PageWant,
   type Part,
   type PdfWords,
   type ReadPdf,
 } from '../lib/pdf-pages.ts';
+import type { ShownPdf } from '../lib/shown-pdf.ts';
 import { useIsConnected } from './AttachedPicture.tsx';
 import '../styles/pdf.css';
 
-/** A large file with many pages takes long on a slow computer. */
-const READ_TIMEOUT_MS = 5 * 60_000;
 const ZOOMS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4];
 
-export interface AttachedPdf {
-  readonly client: GoodVibesClient | null | undefined;
-  readonly sessionId: string;
-  readonly messageId: string;
-  readonly attachment: AttachmentRecord;
-}
+/** What was read of a file stays while its message or its mail is on the page. */
+const read = new WeakMap<object, ReadPdf>();
 
-/** What was read of a file stays while its message is on the page. */
-const read = new WeakMap<AttachmentRecord, ReadPdf>();
-
-function readOf(attachment: AttachmentRecord): ReadPdf {
-  const known = read.get(attachment) ?? { words: new Map() };
-  read.set(attachment, known);
+function readOf(file: object): ReadPdf {
+  const known = read.get(file) ?? { words: new Map() };
+  read.set(file, known);
   return known;
 }
 
@@ -86,9 +75,9 @@ function seenOf(box: HTMLElement): Part {
   };
 }
 
-/** The pages of an attached PDF below each other, with their text to be selected and searched. */
-export function PdfViewer({ client, sessionId, messageId, attachment }: AttachedPdf) {
-  const [pdf] = useState(() => new PdfPages(readOf(attachment)));
+/** The pages of a PDF below each other, with their text to be selected and searched. */
+export function PdfViewer({ name, file, ask }: ShownPdf) {
+  const [pdf] = useState(() => new PdfPages(readOf(file)));
   const version = useSyncExternalStore(pdf.subscribe, pdf.getVersion, pdf.getVersion);
   const isConnected = useIsConnected();
   const [room, setRoom] = useState(0);
@@ -98,13 +87,14 @@ export function PdfViewer({ client, sessionId, messageId, attachment }: Attached
   /** What stands at the top of the box: a page, and how far into it. */
   const place = useRef({ page: 1, into: 0 });
 
+  const newestAsk = useRef(ask);
+  newestAsk.current = ask;
+  const canAsk = ask !== undefined && isConnected;
   useEffect(() => {
-    if (!client || !isConnected) return undefined;
-    const ask: AskForPdf = (method, params) =>
-      client.call(method, { sessionId, messageId, attachmentId: attachment.id, ...params }, { timeoutMs: READ_TIMEOUT_MS });
-    pdf.connect(ask);
+    if (!canAsk) return undefined;
+    pdf.connect((question) => newestAsk.current?.(question) ?? Promise.reject(new Error('there is no connection.')));
     return () => pdf.connect(undefined);
-  }, [client, isConnected, pdf, sessionId, messageId, attachment.id]);
+  }, [canAsk, pdf]);
 
   const { sizes } = pdf.read;
   const layout = useMemo(() => (sizes && room > 0 ? layoutOf(sizes, room, zoom) : undefined), [sizes, room, zoom]);
@@ -220,7 +210,7 @@ export function PdfViewer({ client, sessionId, messageId, attachment }: Attached
           </button>
         </div>
       </div>
-      <div ref={box} className="gv-pdf-pages" data-testid="pdf-pages" tabIndex={0} role="region" aria-label={attachment.name}>
+      <div ref={box} className="gv-pdf-pages" data-testid="pdf-pages" tabIndex={0} role="region" aria-label={name}>
         {pages}
       </div>
     </div>

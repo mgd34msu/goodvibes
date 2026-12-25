@@ -55,6 +55,7 @@ import { CardMaterialRedactor, redactKnownValues } from '@goodvibes/redaction';
 import { asItCounts, type FailedJobMeans } from '@goodvibes/sandbox';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
+import { removeShownMailFiles, shownMailFile } from './attachment-files.ts';
 import { isAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
 import type { OptInModuleEntry } from './daemon-context.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
@@ -1206,8 +1207,14 @@ export function createDefaultOptInCatalog(deps: {
     entry('mod-email', async () => {
       const { createEmailModule } = await import('@goodvibes/mod-email');
       const { officeTextIn } = await import('@goodvibes/documents/text-file');
+      const { answerAboutPdf } = await import('@goodvibes/documents/pdf');
+      const { dataDir } = deps;
+      if (dataDir) await removeShownMailFiles(dataDir);
       return wrapModuleWithWarmSecrets(createEmailModule(deps.db, deps.exposure, undefined, {
         officeText: officeTextIn,
+        ...(dataDir ? {
+          pdfAnswer: async (attachmentId, fetchFile, question) => answerAboutPdf(await shownMailFile(dataDir, attachmentId, fetchFile), question),
+        } : {}),
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,

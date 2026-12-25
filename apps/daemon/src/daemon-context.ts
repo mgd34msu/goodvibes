@@ -3,6 +3,7 @@ import type {
   AutonomyLevel,
   DriverId,
   GoodVibesModule,
+  McpServerSignIn,
   ModuleManifest,
   OptionValue,
   PermissionMode,
@@ -73,6 +74,7 @@ import type { DaemonAutoUpdater, DaemonAutoUpdaterOptions } from './auto-updater
 import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
 import type { CheckoutPlace } from './checkout-update.ts';
 import type { DaemonClusterBridges } from './cluster-bridges.ts';
+import type { McpKeyChange, McpVariableChange } from './mcp-keys.ts';
 import type { Connections } from './connections.ts';
 import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
@@ -293,6 +295,8 @@ export interface McpServerConnectionState {
   readonly changedTools?: readonly string[] | undefined;
   /** The server refuses requests until the user signs in to it. */
   readonly needsSignIn?: boolean | undefined;
+  /** It has no key, or not the right one. With `needsSignIn` as well when either may be what the server wants. */
+  readonly needsKey?: McpServerSignIn['needsKey'];
   /** What the running server said about its sign-in when it refused a request. */
   readonly refusal?: BearerChallenge | undefined;
   /** It connects anew when its running calls have ended: with settings that were changed, or as it is because the user wants that. */
@@ -325,6 +329,10 @@ export interface McpConnectConfig {
   readonly url?: string | undefined;
   readonly headers?: Record<string, string> | undefined;
   readonly env?: Record<string, string> | undefined;
+  /** The key for its address, `null` for none; the other headers stay. */
+  readonly key?: McpKeyChange | null | undefined;
+  /** Variables of its program to set, or to remove with `null`; the others stay. */
+  readonly variables?: Readonly<Record<string, McpVariableChange | null>> | undefined;
   readonly cwd?: string | undefined;
   readonly useBubblewrap?: boolean | undefined;
   readonly boundary?: 'host-allowed' | 'required' | undefined;
@@ -340,7 +348,7 @@ export interface McpConnectConfig {
   readonly keepsTheRest?: boolean | undefined;
   /** The saved server that gets this name, with its sign-in and everything else that isn't named here. */
   readonly renames?: string | undefined;
-  /** A server that wants a sign-in first is saved all the same, for the user to sign in to it. */
+  /** A server that wants a sign-in or a key first is saved all the same, for the user to give it that. */
   readonly savesBeforeSignIn?: boolean | undefined;
 }
 
@@ -352,8 +360,9 @@ export interface McpConnectResult {
   readonly digest: string | undefined;
   /** What was saved for the address or the program the server had before, and not taken along. */
   readonly notKept?: readonly McpNotKept[] | undefined;
-  /** It is saved, and connects once the user has signed in to it. */
+  /** It is saved, and connects once the user has signed in to it or given it a key. */
   readonly needsSignIn?: boolean | undefined;
+  readonly needsKey?: McpServerSignIn['needsKey'];
   /** It is saved, and applies when the calls that run at the server have ended. */
   readonly afterCalls?: true | undefined;
 }

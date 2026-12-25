@@ -187,6 +187,20 @@ function nameUserSkills(geminiDir: string, userGeminiDir: string): void {
 }
 
 /**
+ * Up to 4.3 `agy` got an absolute `--app-data-dir`, which it joined beneath the Gemini folder, so that is where
+ * its data with the sign-in lies. Should such a version come back, a link leads it to where they are now. Returns
+ * whether it was brought from there now.
+ */
+export function takeOverFormerData({ profileDir, geminiDir, appDataDir }: AntigravityProfilePaths): boolean {
+  if (existsSync(appDataDir)) return false;
+  const before = join(geminiDir, profileDir, 'app-data');
+  if (!existsSync(before)) return false;
+  renameSync(before, appDataDir);
+  symlinkSync(appDataDir, before);
+  return true;
+}
+
+/**
  * Make the profile `agy` runs in: its own folders for its sign-in, with the user's rules, skills and
  * MCP servers from `~/.gemini`. Plugins, hooks and the user's own sign-in are not carried over.
  */
@@ -197,13 +211,7 @@ export function bringProfileUpToDate(paths: AntigravityProfilePaths, userGeminiD
   };
   privateDir(paths.profileDir);
   privateDir(paths.geminiDir);
-  // Carried over from 4.3.0, which passed an absolute `--app-data-dir`: `agy` joined it beneath the
-  // Gemini folder, so that is where the stored sign-in of that release lies. When it comes back, a link leads it there.
-  const before = join(paths.geminiDir, paths.profileDir, 'app-data');
-  if (!existsSync(paths.appDataDir) && existsSync(before)) {
-    renameSync(before, paths.appDataDir);
-    symlinkSync(paths.appDataDir, before);
-  }
+  takeOverFormerData(paths);
   privateDir(paths.appDataDir);
 
   takeUserConfig(paths.geminiDir, userGeminiDir);

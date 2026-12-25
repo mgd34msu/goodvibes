@@ -876,7 +876,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   private lastStoreIdentity: string | null = null;
   private entries: Record<string, StoredSecretEntry> = Object.create(null) as Record<string, StoredSecretEntry>;
   /** Keys that are answered with the entry of another one. */
-  private readonly standIns = new Map<string, { readonly from: string; readonly onEnded: () => void }>();
+  private readonly standIns = new Map<string, { readonly from: string; readonly onEnded: (() => void) | undefined }>();
   private readonly externalRefResolvers = new Map<string, ExternalSecretRefResolver>();
   private readonly asyncExternalRefResolvers = new WeakSet<ExternalSecretRefResolver>();
   private readonly externalRefCache = new Map<string, { readonly scheme: string; readonly value: string; readonly expiresAt: number }>();
@@ -1969,7 +1969,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
    * From now on `keyRaw` is answered with what is stored under `from`. The file stays as it is, so a version of
    * GoodVibes that comes back finds there what it left. Ends when somebody writes or deletes `keyRaw`.
    */
-  answerWith(keyRaw: string, from: string, onEnded: () => void): void {
+  answerWith(keyRaw: string, from: string, onEnded?: () => void): void {
     this.standIns.set(validateSecretKey(keyRaw), { from: validateSecretKey(from), onEnded });
     this.cacheGeneration += 1;
   }
@@ -1977,7 +1977,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   private endStandIn(key: string): boolean {
     const standIn = this.standIns.get(key);
     this.standIns.delete(key);
-    standIn?.onEnded();
+    standIn?.onEnded?.();
     return standIn !== undefined;
   }
 

@@ -1,9 +1,11 @@
 import type { Database } from 'bun:sqlite';
-import { basename } from 'node:path';
-import { acpSelection, DRIVER_IDS, modelSettingKey, type DriverId } from '@goodvibes/contracts';
+import { existsSync } from 'node:fs';
+import { basename, dirname } from 'node:path';
+import { acpSelection, DRIVER_IDS, HOME_FIELD, modelSettingKey, type DriverId } from '@goodvibes/contracts';
 import { assertDriverModelCompatible, inferProviderFamily } from '@goodvibes/driver-core';
 import type { EventSink, SchemaMigrationResult, SchemaMigrationSpec } from '@goodvibes/kernel';
-import { takeOverNamedAccount } from './named-account.ts';
+import { namedAccountFolders, PROGRAMS_WITH_NAMED_ACCOUNT } from './named-accounts.ts';
+import type { StoredAccount } from './program-accounts.ts';
 
 export const DAEMON_MIGRATIONS_NAMESPACE = 'daemon';
 
@@ -195,20 +197,94 @@ WHERE json_valid(conversation_json)
   AND json_extract(conversation_json, '$.profileId') IS NOT NULL AND json_extract(conversation_json, '$.place') IS NULL;
 `;
 
-/** What the user wanted of an MCP server in a program's own settings was kept for each account. */
-function leaveOutServersOfFormerAccounts(db: Database): void {
-  const row = db.query<{ value_json: string }, []>("SELECT value_json FROM settings WHERE key = 'drivers.mcpServers'").get();
-  let servers: unknown;
+/** What the setting holds; nothing when it isn't there or can't be read. */
+function settingValue(db: Database, key: string): unknown {
+  const row = db.query<{ value_json: string }, [string]>('SELECT value_json FROM settings WHERE key = ?').get(key);
   try {
-    servers = row ? JSON.parse(row.value_json) : undefined;
+    return row ? JSON.parse(row.value_json) : undefined;
   } catch {
-    // Not readable, and read as nothing.
+    return undefined;
   }
+}
+
+type ServerOfAccount = { readonly driverId?: unknown; readonly profileId?: unknown };
+
+/** What the user wanted of an MCP server in a program's own settings was kept for each account. */
+function changeServersOfAccounts(db: Database, change: (server: ServerOfAccount) => readonly ServerOfAccount[]): void {
+  const servers = settingValue(db, 'drivers.mcpServers');
   if (!Array.isArray(servers)) return;
-  const left = servers.filter((server: unknown) => !(server && typeof server === 'object' && 'profileId' in server));
-  if (left.length < servers.length) {
-    db.query("UPDATE settings SET value_json = ? WHERE key = 'drivers.mcpServers'").run(JSON.stringify(left));
+  const changed = servers.flatMap((server: unknown) => (server && typeof server === 'object' ? change(server) : []));
+  db.query("UPDATE settings SET value_json = ? WHERE key = 'drivers.mcpServers'").run(JSON.stringify(changed));
+}
+
+/** What 4.4 called an account the user added. */
+const ADDED_ACCOUNT_RE = /^a[0-9a-f]{10}$/;
+
+/**
+ * Up to 4.3 a setting could name the one account of a program, and 4.4 made an account of that name of it. Where
+ * it is still the one in use, and nothing was set for the other, it is the one that stays.
+ */
+function keepNamedAccounts(db: Database): void {
+  for (const driverId of PROGRAMS_WITH_NAMED_ACCOUNT) {
+    const id = settingValue(db, `drivers.${driverId}.account`);
+    if (typeof id !== 'string' || id === 'default' || ADDED_ACCOUNT_RE.test(id)) continue;
+    const kept = db.query(
+      `UPDATE daemon_program_accounts SET account_id = 'default', account_json = json_set(account_json, '$.profile', account_id)
+       WHERE driver_id = ?1 AND acp_agent_id = '' AND account_id = ?2 AND json_valid(account_json)
+         AND NOT EXISTS (SELECT 1 FROM daemon_program_accounts WHERE driver_id = ?1 AND acp_agent_id = '' AND account_id = 'default')`,
+    ).run(driverId, id);
+    if (kept.changes === 0) continue;
+    const rename = db.query('UPDATE OR REPLACE settings SET key = ? WHERE key = ?');
+    rename.run(`drivers.${driverId}.model`, `drivers.${driverId}.model.${id}`);
+    rename.run(`drivers.${driverId}.options.default`, `drivers.${driverId}.options.${id}`);
+    changeServersOfAccounts(db, (server) => {
+      if (server.driverId !== driverId) return [server];
+      const { profileId, ...rest } = server;
+      return profileId === id ? [rest] : [];
+    });
   }
+}
+
+/**
+ * That account goes on in its folder: Claude Code is given the folder itself, Antigravity the name. Its secrets are
+ * stored under the name still, so it is one of the former accounts until they have moved.
+ */
+function goOnWithNamedAccounts(db: Database): void {
+  const dataDir = db.filename === ':memory:' ? undefined : dirname(db.filename);
+  const all = settingValue(db, 'drivers.profiles');
+  for (const driverId of PROGRAMS_WITH_NAMED_ACCOUNT) {
+    const folderOf = (id: string): string | undefined =>
+      dataDir === undefined ? undefined : namedAccountFolders(driverId, dataDir, id).find((folder) => existsSync(folder));
+    const named = settingValue(db, `drivers.${driverId}.profileId`)
+      ?? (all && typeof all === 'object' ? (all as Readonly<Record<string, unknown>>)[driverId] : undefined);
+    const asked = typeof named === 'string' ? named.trim() : '';
+    if (asked && asked !== 'default' && folderOf(asked)) {
+      db.query("INSERT OR IGNORE INTO daemon_program_accounts (driver_id, acp_agent_id, account_json) VALUES (?, '', ?)")
+        .run(driverId, JSON.stringify({ profile: asked } satisfies StoredAccount));
+    }
+    db.query('DELETE FROM settings WHERE key = ?').run(`drivers.${driverId}.profileId`);
+
+    const row = db
+      .query<{ account_json: string }, [string]>("SELECT account_json FROM daemon_program_accounts WHERE driver_id = ? AND acp_agent_id = ''")
+      .get(driverId);
+    let stored: StoredAccount = {};
+    try {
+      if (row) stored = JSON.parse(row.account_json) as StoredAccount;
+    } catch {
+      // Said where the accounts are read.
+    }
+    const { profile, ...others } = stored;
+    if (!row || profile === undefined) continue;
+    if (stored.storedFields || stored.variables?.some(({ isStored }) => isStored)) {
+      db.query("INSERT INTO daemon_former_accounts (driver_id, acp_agent_id, account_id, account_json) VALUES (?, '', ?, ?)")
+        .run(driverId, profile, row.account_json);
+    }
+    if (driverId === 'antigravity') continue;
+    const folder = others.fields?.[HOME_FIELD]?.trim() ? undefined : folderOf(profile);
+    const next: StoredAccount = { ...others, ...(folder ? { fields: { ...others.fields, [HOME_FIELD]: folder } } : {}) };
+    db.query("UPDATE daemon_program_accounts SET account_json = ? WHERE driver_id = ? AND acp_agent_id = ''").run(JSON.stringify(next), driverId);
+  }
+  db.query("DELETE FROM settings WHERE key = 'drivers.profiles'").run();
 }
 
 /** The chat each reply is said in, by the message it replies to. An empty `message_id` stands for what the agent says later by itself. */
@@ -271,6 +347,9 @@ export function ensureMcpServersSchema(db: Database): void {
   if (!mcpCols.has('isolate_network')) db.exec('ALTER TABLE mcp_servers ADD COLUMN isolate_network INTEGER NOT NULL DEFAULT 0');
   if (!mcpCols.has('explicit_tools_pin')) db.exec('ALTER TABLE mcp_servers ADD COLUMN explicit_tools_pin INTEGER NOT NULL DEFAULT 0');
   if (!mcpCols.has('project')) db.transaction(() => giveMcpServersTheirProject(db))();
+  // The header the user gave the key in, and the variables that are no secret; without them the names decide, and all are secret.
+  if (!mcpCols.has('key_header')) db.exec('ALTER TABLE mcp_servers ADD COLUMN key_header TEXT');
+  if (!mcpCols.has('shown_variables_json')) db.exec('ALTER TABLE mcp_servers ADD COLUMN shown_variables_json TEXT');
 }
 
 /** The folder a server was saved with; GoodVibes 4.3.0 and older saved a temporary one when the user had named none. */
@@ -650,8 +729,10 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'daemon_one_account_each_v9',
     checksumSource: DAEMON_ONE_ACCOUNT_EACH_SQL,
     up(db) {
+      keepNamedAccounts(db);
       db.exec(DAEMON_ONE_ACCOUNT_EACH_SQL);
-      leaveOutServersOfFormerAccounts(db);
+      goOnWithNamedAccounts(db);
+      changeServersOfAccounts(db, (server) => ('profileId' in server ? [] : [server]));
     },
   },
   {
@@ -664,10 +745,11 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     },
   },
   {
+    // Was only done where the servers are read, so a version that came back could not be given back what this changes.
     version: 11,
-    name: 'daemon_named_account_v11',
-    checksumSource: 'The account that a setting named for all conversations of Claude Code is its account.',
-    up: takeOverNamedAccount,
+    name: 'daemon_mcp_servers_v11',
+    checksumSource: 'MCP servers have their project, the header of their key and the variables that are no secret.',
+    up: ensureMcpServersSchema,
   },
 ];
 

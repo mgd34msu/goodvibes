@@ -367,7 +367,7 @@ export class GitLabForgeService {
     }
     const head = isRecord(commit) ? commit['id'] : undefined;
     const elsewhere = typeof head === 'string' ? await this.pipelinesOfRequestsElsewhere(project, head) : [];
-    if (elsewhere.length > 0) return [...(ofBranch?.sha === head ? [ofBranch] : []), ...elsewhere];
+    if (elsewhere.length > 0) return [...(ofBranch && ofBranch.sha === head ? [ofBranch] : []), ...elsewhere];
     return ofBranch ? [ofBranch] : [];
   }
 

@@ -726,6 +726,11 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
           bundle: admitRes.body.result!.bundle!,
         }).ok,
       ).toBe(true);
+      workerCluster.group.onEnvelope(({ kind, senderId, payload }) => {
+        if (kind !== 'project.ask') return;
+        const { askId } = payload as { readonly askId: string };
+        workerCluster.group.sendEnvelope('project.answer', { askId, projectId: 'proj_there' }, senderId);
+      });
       const workerMeshInfo = workerCluster.listenMesh({ host: '127.0.0.1', port: 0 });
       expect((await callRpc(daemon.url, ownerAuth, 'cluster.mesh.connectPeer', {
         peerId: 'worker-gpu-posture-1',

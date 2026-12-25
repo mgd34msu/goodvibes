@@ -268,11 +268,12 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     handler: async (p) => {
       const path = validateWorkspacePath(p.path);
       const existing = p.orProjectAbove ? projectToStartIn(path, sink) : undefined;
-      const upserted = engine.upsertProject(existing ?? {
-        name: p.name,
-        path,
-        ...(p.id !== undefined ? { id: p.id } : {}),
-        ...(p.defaultBranch !== undefined ? { defaultBranch: p.defaultBranch } : {}),
+      const { id, name, defaultBranch } = existing ?? p;
+      const upserted = engine.upsertProject({
+        name,
+        path: existing?.path ?? path,
+        ...(id !== undefined ? { id } : {}),
+        ...(defaultBranch !== undefined ? { defaultBranch } : {}),
       });
       discoverProjectSkills(daemon);
       return { ...upserted, ...(existing && !isSameFolder(existing.path, path) ? { startIn: path } : {}) };

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Power, RefreshCw, RotateCcw, Server, ShieldAlert, Zap } from 'lucide-react';
+import { Power, RotateCcw, Server, ShieldAlert, Zap } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';

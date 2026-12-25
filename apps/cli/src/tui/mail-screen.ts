@@ -4,7 +4,7 @@ import { readMailFile } from '@goodvibes/client-runtime';
 import { fileText } from '@goodvibes/contracts';
 import { openWithDesktop } from './full-table.ts';
 import { callAutoEnableRpc, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
-import { MAIL_FOLDERS, maxMailScroll, shownMails, type Mail, type MailFile, type MailFolder, type MailScreen, type OpenedMail } from './modals/mail.ts';
+import { MAIL_FOLDERS, maxMailScroll, shownMails, type Mail, type MailFile, type MailFolder, type OpenedMail } from './modals/mail.ts';
 import { saveToDownloads, writeToOpen } from './received-files.ts';
 import { collapseHome } from './splash.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';

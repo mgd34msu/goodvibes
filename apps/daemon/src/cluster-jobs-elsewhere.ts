@@ -62,6 +62,8 @@ export interface AgentElsewhere {
   /** A Pause or Resume its machine has not followed yet. */
   wanted?: 'pause' | 'resume' | undefined;
   askedAt: number;
+  /** How often GoodVibes was restarted there and the agent went on after that, as far as is known here. */
+  restarts?: number | undefined;
   /** The session has gone on here while the agent could not be followed: it only gets what the agent writes. */
   readonly isBeside?: boolean | undefined;
   /** Told once when the agent is over here, with what went wrong if anything did. */
@@ -530,7 +532,8 @@ export class JobsElsewhere {
     const isReachable = this.svc.isPeerReachableOnMesh(agent.nodeId);
     const text = agent.wanted === 'pause' ? (isReachable ? `Pausing on ${label}…` : `Pauses on ${label} as soon as it can be reached`)
       : agent.wanted === 'resume' ? (isReachable ? `Resuming on ${label}…` : `Resumes on ${label} as soon as it can be reached`)
-        : agent.isPaused ? `Paused on ${label}` : undefined;
+        : agent.isPaused ? `Paused on ${label}`
+          : agent.restarts && !agent.isWaiting ? `Goes on after the restart on ${label}` : undefined;
     this.daemon.programActivities.showElsewhere(agent.sessionId, text);
   }
 
@@ -584,6 +587,7 @@ export class JobsElsewhere {
       const from = frame.metadata?.['from'];
       agent.text = (typeof from === 'number' ? agent.text.slice(0, from) : agent.text) + frame.content;
       this.goOnBelow(agent, frame.metadata?.['starts']);
+      this.noteRestart(agent, frame.metadata?.['restarts']);
       this.write(agent, agent.text, 'streaming');
       // Only says that the agent begins another reply.
       if (!frame.content) return;
@@ -608,6 +612,7 @@ export class JobsElsewhere {
     else if (typeof result?.['summary'] === 'string' && result['summary'].trim() && !text) text = result['summary'];
     agent.text = text;
     this.goOnBelow(agent, result?.['starts']);
+    this.noteRestart(agent, result?.['restarts']);
     // Monotonic taint/exposure propagation back from remote worker result
     if (result && (result['exposed'] === true || Array.isArray(result['exposure']))) {
       const origin = `cluster-worker:${frame.workerNodeId}`;
@@ -656,6 +661,19 @@ export class JobsElsewhere {
       agent.isWrittenTo = false;
     }
     agent.replies = Math.max(agent.replies, starts.length);
+  }
+
+  /** Its machine was restarted, and the agent has gone on after that: `restarts` is how often. Said once for each. */
+  private noteRestart(agent: AgentElsewhere, restarts: unknown): void {
+    if (typeof restarts !== 'number' || restarts <= (agent.restarts ?? 0)) return;
+    agent.restarts = restarts;
+    this.showAgent(agent);
+    this.daemon.engine.addNote({
+      sessionId: agent.sessionId,
+      id: `rback_${agent.jobId}_${restarts}`,
+      text: `GoodVibes was restarted on ${this.labelOf(agent.nodeId)}, and the agent went on with its work there.`,
+      tone: 'plain',
+    });
   }
 
   /** `text` is all the agent has written, with what is to be said about it. */

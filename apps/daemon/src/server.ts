@@ -101,7 +101,7 @@ import { ChannelReplies } from './channel-replies.ts';
 import { CheckoutUpdate } from './checkout-update.ts';
 import { commandFolder } from './command-folder.ts';
 import { Connections } from './connections.ts';
-import { letGoOfFormerAccounts } from './former-accounts.ts';
+import { answerWithSecretsOfRenamed, letGoOfFormerAccounts } from './former-accounts.ts';
 import { FormerKeys } from './former-keys.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
 import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
@@ -1032,6 +1032,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     // Before any driver is used: stop external programs that a previous daemon left running.
     await stopLeftoverPrograms(dataDir);
 
+    answerWithSecretsOfRenamed({ secrets, sink });
     const formerKeys = new FormerKeys({ dataDir, secrets, sink });
     if (dbPath !== ':memory:' && !options.checkStartOnly) {
       try {
@@ -1106,7 +1107,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       const program = modelChoices.programOf(session);
       return programAccounts.refusal(program, session.projectId) === undefined
         && hasConversation(programAccounts.conversationPlace(program), conversation);
-    }, (sessionId) => daemonCtxRef?.clusterBridges?.isJobOfAnother(sessionId) === true, channelReplies);
+    }, {
+      stateOf: (sessionId) => daemonCtxRef?.clusterBridges?.jobStateOf(sessionId),
+      goOn: () => daemonCtxRef?.clusterBridges?.goOnWithJobs(),
+    }, channelReplies);
 
     // A driver may have to ask its program, so the start does not wait; clients ask `drivers.status`
     // while the list is empty.
@@ -1196,7 +1200,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       activeDriverSessions,
       idleDriverSessions,
       programActivities,
-      delegatedChildSessions: provenance.delegatedChildSessions,
       sessionMutationLocks,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       resolveSessionCwd,

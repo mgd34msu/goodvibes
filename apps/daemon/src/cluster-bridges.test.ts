@@ -167,6 +167,8 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         delegationDepth: new Map<string, number>(),
       whenToolsReady: async () => {},
         programActivities: { showElsewhere: () => {} },
+        pausedFleetSessions: new Set<string>(),
+        cutOffWork: { hasStarted: false, goOnWithJob: () => undefined },
         live: {
           daemonStopped: false,
           ciWatchService: null,
@@ -358,6 +360,8 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       delegationDepth: new Map<string, number>(),
       whenToolsReady: async () => {},
       programActivities: { showElsewhere: () => {} },
+      pausedFleetSessions: new Set<string>(),
+      cutOffWork: { hasStarted: false, goOnWithJob: () => undefined },
       live: {
         daemonStopped: false,
         ciWatchService: null,
@@ -633,6 +637,8 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       delegationDepth: new Map<string, number>(),
       whenToolsReady: async () => {},
       programActivities: { showElsewhere: () => {} },
+      pausedFleetSessions: new Set<string>(),
+      cutOffWork: { hasStarted: false, goOnWithJob: () => undefined },
       live: {
         daemonStopped: false,
         ciWatchService: null,
@@ -697,9 +703,10 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
           capturedClaims.push(env.payload as JobClaimFrame);
         }
       });
-      const results = new Map<string, PromiseWithResolvers<JobResultFrame>>();
-      const resultOf = (jobId: string): PromiseWithResolvers<JobResultFrame> => {
-        const result = results.get(jobId) ?? Promise.withResolvers<JobResultFrame>();
+      const awaited = () => Promise.withResolvers<JobResultFrame>();
+      const results = new Map<string, ReturnType<typeof awaited>>();
+      const resultOf = (jobId: string): ReturnType<typeof awaited> => {
+        const result = results.get(jobId) ?? awaited();
         results.set(jobId, result);
         return result;
       };

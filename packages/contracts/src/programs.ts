@@ -15,6 +15,7 @@ import {
 } from './model-options.ts';
 
 export * from './model-options.ts';
+export * from './mcp-server-variables.ts';
 export * from './program-sign-ins.ts';
 export * from './program-accounts.ts';
 export * from './account-fields.ts';
@@ -87,7 +88,7 @@ export interface ProgramSwitch {
 export const CONTINUE_AFTER_RESTART: ProgramSwitch = {
   key: 'drivers.continueAfterRestart',
   label: 'Go on after a restart',
-  description: 'A reply of Claude Code, Codex or another program, or one to a chat message, that an update, a crash or a restart cut off goes on by itself.',
+  description: 'What an update, a crash or a restart cut off goes on by itself: a reply of Claude Code, Codex or another program, one to a chat message, and the work of an agent for another of your machines.',
   isOnByDefault: true,
 };
 

@@ -616,7 +616,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       const maxChars = Math.max(2_000, effectiveMaxTokens * 4);
 
       const descriptors: CodemodeToolDescriptor[] = host.registry
-        .list()
+        .list(ctx.sessionId)
         .filter((t) => t.name !== 'codemode' && t.name !== 'codemode_classify' && t.name !== 'codemode_generate_images')
         .map((t) => ({
           name: t.name,
@@ -659,7 +659,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         if (host.invokeTool) {
           return host.invokeTool(name, args, subCtx);
         }
-        const tool = host.registry.get(name);
+        const tool = host.registry.get(name, ctx.sessionId);
         if (!tool) throw new Error(`Unknown tool "${name}"`);
         const parsed = tool.inputSchema.parse(args);
         const res = await tool.execute(parsed, subCtx);

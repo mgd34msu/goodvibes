@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { unrefTimer, type DriverId, type PermissionMode } from '@goodvibes/contracts';
 import {
   canShowMcpPrompt,
@@ -35,7 +35,8 @@ import type {
   McpNotKept,
   McpServerConnectionState,
 } from './daemon-context.ts';
-import { ensureMcpServersSchema } from './daemon-migrations.ts';
+import { ensureMcpServersSchema, savedMcpFolder } from './daemon-migrations.ts';
+import { projectFolderOf } from './work-project.ts';
 
 const heldMcpServerLocksStorage = new AsyncLocalStorage<ReadonlySet<string>>();
 
@@ -230,7 +231,12 @@ interface SavedMcpServerRow {
   readonly isolate_network: number;
   readonly expected_digest: string | null;
   readonly explicit_tools_pin: number;
+  /** The folder of the only project it is for; empty when it is for every project. */
+  readonly project: string;
 }
+
+const SAVED_COLUMNS =
+  'id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, expected_digest, explicit_tools_pin, project';
 
 const DEFAULT_MCP_RECONNECT_BASE_DELAY_MS = 5_000;
 const DEFAULT_MCP_RECONNECT_MAX_DELAY_MS = 60_000;
@@ -242,11 +248,6 @@ const WORKED_MS = 10_000;
 
 /** How long a call waits for a server that is being started again. */
 export const MCP_RESTART_WAIT_MS = 15_000;
-
-/** The folder a server was saved with; GoodVibes 4.3.0 and older saved a temporary one when the user had named none. */
-export function savedMcpFolder(cwd: string | undefined): string | undefined {
-  return cwd && !/^goodvibes-mcp-\d+(-\w{6})?$/.test(basename(cwd)) ? cwd : undefined;
-}
 
 export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager {
   const {
@@ -343,9 +344,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   const loadSavedMcpServerRow = (id: string): SavedMcpServerRow | null => {
     if (sink.isClosed()) return null;
     return sink.db
-      .query<SavedMcpServerRow, [string]>(
-        'SELECT id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, expected_digest, explicit_tools_pin FROM mcp_servers WHERE id = ?',
-      )
+      .query<SavedMcpServerRow, [string]>(`SELECT ${SAVED_COLUMNS} FROM mcp_servers WHERE id = ?`)
       .get(id);
   };
 
@@ -367,6 +366,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       isolateNetwork: row.isolate_network === 1,
       expectedToolsDigest: row.expected_digest ?? undefined,
       hasExplicitToolsPin: row.explicit_tools_pin === 1,
+      project: row.project,
       persist: false,
       isPersistedServer: true,
       replace: true,
@@ -524,7 +524,13 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   ): string[] => listed.map((tool) => {
     const offered: CoreToolDefinition = {
       ...tool,
+      get project() { return mcpClients.get(id)?.project; },
       execute: async (input, ctx) => {
+        const project = mcpClients.get(id)?.project;
+        const here = project === undefined ? undefined : projectFolderOf(sink, ctx.sessionId);
+        if (here !== project && here !== undefined) {
+          return { ok: false, output: '', error: `The MCP server "${id}" is only for the project ${project}.` };
+        }
         if (client.endedBecause !== undefined || mcpClients.get(id)?.client !== client) {
           const tooLong = AbortSignal.timeout(MCP_RESTART_WAIT_MS);
           await whenToolsReady([tool.name], ctx.signal ? AbortSignal.any([ctx.signal, tooLong]) : tooLong);
@@ -626,7 +632,20 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       boundary: change.boundary ?? saved.boundary,
       isolateNetwork: change.isolateNetwork ?? saved.isolateNetwork,
       expectedToolsDigest: change.expectedToolsDigest ?? (saved.hasExplicitToolsPin ? saved.expectedToolsDigest : undefined),
+      project: change.project ?? saved.project,
     };
+  };
+
+  /** Give a saved server to one project, or to all of them. It goes on running as it is. */
+  const giveToProject = async (row: SavedMcpServerRow, project: string): Promise<McpConnectResult> => {
+    sink.db.query('UPDATE mcp_servers SET project = ?, updated_at = ? WHERE id = ?').run(project, Date.now(), row.id);
+    const entry = mcpClients.get(row.id);
+    if (entry) {
+      mcpClients.set(row.id, { ...entry, project: project || undefined });
+      daemon.execution?.mcpGateway.revokeByServer(row.id);
+      await evictExternalDriverSessionsForMcpChange();
+    }
+    return { id: row.id, toolNames: entry?.toolNames ?? [], digest: row.expected_digest ?? undefined };
   };
 
   const connectAndPersistMcpServer = async (given: McpConnectConfig): Promise<McpConnectResult> =>
@@ -634,13 +653,18 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
         throw new Error('Daemon shutting down');
       }
+      const existingRow = loadSavedMcpServerRow(given.id);
+      const { id: _id, replace: _replace, keepsTheRest: _keepsTheRest, project: newProject, ...others } = given;
+      if (given.replace && given.keepsTheRest && existingRow && newProject !== undefined && Object.values(others).every((v) => v === undefined)) {
+        return giveToProject(existingRow, newProject);
+      }
       const cfg = given.keepsTheRest ? withSavedSettings(given) : given;
       const prevEntry = mcpClients.get(cfg.id);
       if (prevEntry && !cfg.replace) throw new Error(`MCP server already connected: ${cfg.id}`);
-      const existingRow = loadSavedMcpServerRow(cfg.id);
       if (cfg.persist !== false && !cfg.replace && existingRow) {
         throw new Error(`MCP server already configured: ${cfg.id}`);
       }
+      const project = cfg.project ?? existingRow?.project ?? prevEntry?.project ?? '';
       const safeCwd = cfg.cwd ? validateWorkspacePath(cfg.cwd) : ensurePrivateSafeTmpCwd('goodvibes-mcp');
       const transport: 'stdio' | 'http' | 'sse' =
         cfg.transport === 'sse' ? 'sse' : cfg.url || cfg.transport === 'http' ? 'http' : 'stdio';
@@ -864,8 +888,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
               if (oauthTouched) notKept.push('sign-in');
             }
             sink.db.query(`
-              INSERT OR REPLACE INTO mcp_servers (id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, expected_digest, explicit_tools_pin, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              INSERT OR REPLACE INTO mcp_servers (${SAVED_COLUMNS}, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `).run(
               cfg.id,
               transport,
@@ -877,6 +901,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
               cfg.isolateNetwork ? 1 : 0,
               client.getToolsDigest() ?? cfg.expectedToolsDigest ?? null,
               hasExplicitToolsPin ? 1 : 0,
+              project,
               Date.now(),
             );
           } catch (persistErr) {
@@ -928,6 +953,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           requiresContainment,
           hasExplicitToolsPin,
           ...(referencedSecretKeys.size > 0 ? { referencedSecretKeys } : {}),
+          project: project || undefined,
         });
         clientCommitted = true;
         clearReconnectTimerOnly(cfg.id);
@@ -964,18 +990,21 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
 
   const collectDriverMcpSpecs = (driverId?: DriverId, sessionId?: string): DriverMcpServerSpec[] => {
     const isExternalDriver = driverId !== 'native';
+    const project = sessionId ? projectFolderOf(sink, sessionId) : undefined;
     // Route external harnesses through the credential-stripping loopback MCP gateway (`/mcp/up/:name`)
     // whenever a sessionId and active gateway are available so secret-backed, pinned, and contained
     // MCP servers remain usable without upstream credentials ever leaving the daemon!
     if (isExternalDriver && sessionId && daemon.execution?.mcpGateway) {
       const gatewaySpecs = daemon.execution.mcpGateway.buildExternalDriverMcpSpecs(sessionId);
-      if (gatewaySpecs.length > 0 || mcpClients.size === 0) {
+      const hasOwn = [...mcpClients.values()].some((entry) => entry.project === undefined || entry.project === project);
+      if (gatewaySpecs.length > 0 || !hasOwn) {
         return gatewaySpecs;
       }
     }
     const requireOsContainment = policy.requiresOsContainment();
     const out: DriverMcpServerSpec[] = [];
     for (const [id, entry] of mcpClients.entries()) {
+      if (entry.project !== undefined && entry.project !== project) continue;
       // Never disclose resolved plaintext `op://` / `secret://` / `goodvibes://` credentials
       // into driver session configs (e.g. Claude `/tmp` MCP files or external harness JSON-RPC).
       if (entry.hasSecretRefCredentials) {
@@ -1140,9 +1169,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     });
 
   const restoreSavedMcpServers = async (): Promise<void> => {
-    const savedMcpRows = sink.db.query<SavedMcpServerRow, []>(
-      'SELECT id, transport, command_json, url, cwd, use_bubblewrap, boundary, isolate_network, expected_digest, explicit_tools_pin FROM mcp_servers',
-    ).all();
+    const savedMcpRows = sink.db.query<SavedMcpServerRow, []>(`SELECT ${SAVED_COLUMNS} FROM mcp_servers`).all();
     for (const row of savedMcpRows) {
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) break;
       try {

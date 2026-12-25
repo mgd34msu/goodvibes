@@ -626,7 +626,7 @@ export class NativeAgentDriver implements AgentDriver {
     let reasoningEffort = ReasoningEffortSchema.safeParse(sessionOpts.reasoningEffort).data;
     const nextMessageId = (): string => `msg_${randomUUID().slice(0, 12)}`;
     const listDirectWireTools = (): CoreToolDefinition[] =>
-      this.options.tools.list().filter((t) => t.exposure !== 'codemode');
+      this.options.tools.list(sessionOpts.sessionId).filter((t) => t.exposure !== 'codemode');
     const history: ConversationMessage[] = [];
     if (sessionOpts.systemPrompt) {
       history.push({ id: 'sys_0', role: 'system', content: sessionOpts.systemPrompt });

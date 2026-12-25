@@ -1,4 +1,5 @@
 import type { Database } from 'bun:sqlite';
+import { basename } from 'node:path';
 import { acpSelection, DRIVER_IDS, modelSettingKey, type DriverId } from '@goodvibes/contracts';
 import { assertDriverModelCompatible, inferProviderFamily } from '@goodvibes/driver-core';
 import type { EventSink,SchemaMigrationResult, SchemaMigrationSpec } from '@goodvibes/kernel';
@@ -152,6 +153,38 @@ export function ensureMcpServersSchema(db: Database): void {
   if (!mcpCols.has('boundary')) db.exec('ALTER TABLE mcp_servers ADD COLUMN boundary TEXT');
   if (!mcpCols.has('isolate_network')) db.exec('ALTER TABLE mcp_servers ADD COLUMN isolate_network INTEGER NOT NULL DEFAULT 0');
   if (!mcpCols.has('explicit_tools_pin')) db.exec('ALTER TABLE mcp_servers ADD COLUMN explicit_tools_pin INTEGER NOT NULL DEFAULT 0');
+  if (!mcpCols.has('project')) db.transaction(() => giveMcpServersTheirProject(db))();
+}
+
+/** The folder a server was saved with; GoodVibes 4.3.0 and older saved a temporary one when the user had named none. */
+export function savedMcpFolder(cwd: string | undefined): string | undefined {
+  return cwd && !/^goodvibes-mcp-\d+(-\w{6})?$/.test(basename(cwd)) ? cwd : undefined;
+}
+
+/**
+ * Servers were offered in every project, also those the terminal showed as a project's: it kept that word
+ * in a setting of its own. One that runs in the folder of a project belongs to it, unless it was meant for all.
+ */
+function giveMcpServersTheirProject(db: Database): void {
+  db.exec("ALTER TABLE mcp_servers ADD COLUMN project TEXT NOT NULL DEFAULT ''");
+  const servers = db.query<{ id: string; cwd: string }, []>('SELECT id, cwd FROM mcp_servers').all();
+  if (servers.length === 0) return;
+  const saved = db.query<{ value_json: string }, []>("SELECT value_json FROM settings WHERE key = 'mcp.serverScopes'").get();
+  let scopes: Readonly<Record<string, unknown>> = {};
+  try {
+    const value: unknown = saved ? JSON.parse(saved.value_json) : undefined;
+    if (value && typeof value === 'object') scopes = value as Record<string, unknown>;
+  } catch {
+    // Not readable: the folders decide.
+  }
+  const projects = new Set(db.query<{ path: string }, []>('SELECT path FROM projects').all().map((project) => project.path));
+  for (const server of servers) {
+    const folder = savedMcpFolder(server.cwd);
+    if (folder && projects.has(folder) && scopes[server.id] !== 'global') {
+      db.query('UPDATE mcp_servers SET project = ? WHERE id = ?').run(folder, server.id);
+    }
+  }
+  db.query("DELETE FROM settings WHERE key = 'mcp.serverScopes'").run();
 }
 
 export function ensurePhoneCommandsSchema(db: Database): void {

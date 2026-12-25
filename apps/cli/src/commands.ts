@@ -1414,10 +1414,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             return;
           }
           const isHttp = /^https?:\/\//i.test(args[2]);
-          await ctx.client.call('mcp.servers.add', isHttp
-            ? { id: args[1], transport: 'http', url: args[2] }
-            : { id: args[1], transport: 'stdio', command: args.slice(2), cwd: ctx.cwd });
-          ctx.write(`Connected MCP server "${sanitizeDisplayText(args[1])}".\n`);
+          await ctx.client.call('mcp.servers.add', {
+            id: args[1],
+            project: ctx.cwd,
+            ...(isHttp ? { transport: 'http', url: args[2] } : { transport: 'stdio', command: args.slice(2), cwd: ctx.cwd }),
+          });
+          ctx.write(`Connected MCP server "${sanitizeDisplayText(args[1])}" for this project.\n`);
           return;
         }
         if (!args[0] && ctx.openWorkspaceModal) {
@@ -1432,6 +1434,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           servers: Array<{
             id: string;
             transport: string;
+            project?: string;
             toolCount: number;
             status?: string;
             lastError?: string;
@@ -1443,7 +1446,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const detail = status === 'connected'
             ? `${s.toolCount} tools`
             : `${sanitizeDisplayText(status)}${s.lastError ? `: ${sanitizeDisplayText(s.lastError)}` : ''}`;
-          ctx.write(`  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)}) — ${detail}\n`);
+          ctx.write(`  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)}, ${sanitizeDisplayText(s.project ?? 'all projects')}) — ${detail}\n`);
         }
       },
     }),

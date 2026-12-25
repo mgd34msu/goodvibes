@@ -53,6 +53,7 @@ export {
 export {
   type McpWorkspaceServerEntry,
   filterMcpServers,
+  mcpProjectText,
   buildMcpWorkspaceModal,
   type ProviderFilterTab,
   type SubscriptionAuthKind,

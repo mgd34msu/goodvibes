@@ -32,6 +32,13 @@ function projectName(tui: TuiSessionState, projectId: string | undefined): strin
   return tui.client.getState().projects.find((p) => p.id === projectId)?.name;
 }
 
+/** The folder of the project the open session belongs to. */
+export function projectFolder(tui: TuiSessionState): string {
+  const { sessions, projects } = tui.client.getState();
+  const projectId = sessions.find((session) => session.id === tui.activeSessionId)?.projectId;
+  return projects.find((project) => project.id === projectId)?.path ?? tui.cwd;
+}
+
 /**
  * Unquote a Git C-quoted path token (`"a/caf\303\251.ts"`), decoding octal UTF-8 byte escapes
  * and standard C escapes into a UTF-8 string. Unquoted tokens are returned unchanged.
@@ -152,7 +159,7 @@ function parseDiffGitHeader(line: string): { readonly oldPath: string; readonly 
 
 interface RpcMcpServer {
   readonly id: string;
-  readonly scope?: string | undefined;
+  readonly project?: string | undefined;
   readonly transport?: string | undefined;
   readonly toolCount?: number | undefined;
   readonly status?: string | undefined;
@@ -167,13 +174,9 @@ interface RpcMcpServer {
 
 /** The servers for the MCP window. */
 export async function readMcpServers(tui: TuiSessionState): Promise<McpWorkspaceServerEntry[]> {
-  const [listed, scopes] = await Promise.all([
-    tui.client.call<{ servers?: RpcMcpServer[] }>('mcp.servers.list', {}),
-    tui.client.call<{ value?: unknown }>('settings.get', { key: 'mcp.serverScopes' }).catch(() => null),
-  ]);
-  const saved = scopes?.value;
-  const savedScopes = saved && typeof saved === 'object' && !Array.isArray(saved) ? (saved as Record<string, unknown>) : {};
-  return (listed.servers ?? []).map((srv) => mapRpcMcpServerEntry(srv, savedScopes));
+  const listed = await tui.client.call<{ servers?: RpcMcpServer[] }>('mcp.servers.list', {});
+  const here = projectFolder(tui);
+  return (listed.servers ?? []).map((srv) => mapRpcMcpServerEntry(srv, here));
 }
 
 const MCP_REFRESH_MS = 3_000;
@@ -212,17 +215,8 @@ export function keepMcpModalUpToDate(
 
 function mapRpcMcpServerEntry(
   srv: RpcMcpServer,
-  savedScopes: Readonly<Record<string, unknown>>,
+  here: string,
 ): McpWorkspaceServerEntry {
-  const savedScope = savedScopes[srv.id];
-  const scope: 'project' | 'global' =
-    savedScope === 'global'
-      ? 'global'
-      : savedScope === 'project'
-        ? 'project'
-        : srv.scope === 'global'
-          ? 'global'
-          : 'project';
   const transport: 'stdio' | 'http' | 'sse' =
     srv.transport === 'http'
       ? 'http'
@@ -241,7 +235,8 @@ function mapRpcMcpServerEntry(
             : 'connected';
   return {
     id: srv.id,
-    scope,
+    scope: srv.project ? 'project' : 'global',
+    ...(srv.project && srv.project !== here ? { otherProject: srv.project } : {}),
     transport,
     status,
     toolCount: srv.toolCount ?? 0,

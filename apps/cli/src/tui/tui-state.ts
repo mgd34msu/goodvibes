@@ -148,7 +148,7 @@ export type ActiveWorkspaceModal =
       confirmRemoveId?: string | undefined;
       editingId?: string | undefined;
       formField: 0 | 1 | 2 | 3;
-      form: { name: string; scope: 'project' | 'global'; transport: 'stdio' | 'http' | 'sse'; target: string };
+      form: { name: string; scope: 'project' | 'global'; otherProject?: string | undefined; transport: 'stdio' | 'http' | 'sse'; target: string };
       statusNotice?: string | undefined;
     }
   | {

@@ -31,6 +31,7 @@ import {
   SandboxedHtmlHardeningError,
   SandboxedHtmlTooLargeError,
 } from './mcp-app-html.ts';
+import { projectFolderOf } from './work-project.ts';
 
 // ---------------------------------------------------------------------------
 // Upstream MCP Gateway (`/mcp/up/:name`) & Opaque-Origin MCP Apps Route
@@ -424,7 +425,9 @@ export class McpUpstreamGateway {
    */
   buildExternalDriverMcpSpecs(sessionId: string): DriverMcpServerSpec[] {
     const out: DriverMcpServerSpec[] = [];
-    for (const [serverName] of this.daemon.mcpClients.entries()) {
+    const project = projectFolderOf(this.daemon.sink, sessionId);
+    for (const [serverName, entry] of this.daemon.mcpClients.entries()) {
+      if (entry.project !== undefined && entry.project !== project) continue;
       const minted = this.getOrMintToken(sessionId, serverName);
       if (!minted) continue;
       out.push({

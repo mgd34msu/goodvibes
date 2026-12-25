@@ -1113,7 +1113,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         registry: tools,
         journal: sink,
         invokeTool: async (toolName, args, ctx) => {
-          const tool = tools.get(toolName);
+          const tool = tools.get(toolName, ctx.sessionId);
           if (!tool) throw new Error(`Unknown tool "${toolName}"`);
           const repaired = await tools.prepareArguments(toolName, args, { judgmentPort: ctx.judgmentPort });
           const parsed = tool.inputSchema.parse(repaired.args);
@@ -2877,6 +2877,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       throw new Error(`Workflow tool step "${step.name}" references unknown tool "${toolName}"`);
     }
     const project = resolveTargetProject(context.projectId, `run workflow tool step "${step.name}"`);
+    if (tool.project !== undefined && tool.project !== project.path) {
+      throw new Error(`Workflow tool step "${step.name}" uses "${toolName}", which is only for the project ${tool.project}`);
+    }
     const rawArgs = step.toolInput ?? {};
     const repaired = await tools.prepareArguments(tool.name, rawArgs, { judgmentPort: live.currentJudgmentPort });
     const parsed = tool.inputSchema.parse(repaired.args);

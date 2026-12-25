@@ -1081,7 +1081,7 @@ export class PythonPtcKernelManager {
     if (!name || FORBIDDEN_RECURSIVE_TOOLS.has(name)) {
       return { ok: false, error: `Refused recursive or invalid tool call "${name}" from Python PTC kernel.` };
     }
-    const tool = this.options.registry.get(name);
+    const tool = this.options.registry.get(name, ctx.sessionId);
     if (!tool) {
       return { ok: false, error: `Unknown tool "${name}".` };
     }

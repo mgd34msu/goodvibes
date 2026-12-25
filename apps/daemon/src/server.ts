@@ -139,7 +139,7 @@ import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
-import { projectOfFolder } from './work-project.ts';
+import { projectFolderOf, projectOfFolder } from './work-project.ts';
 
 export {
   bindDualStackLoopbackCallbackServer,
@@ -479,7 +479,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       });
     });
 
-    const tools = new ToolRegistry();
+    const tools = new ToolRegistry((sessionId) => projectFolderOf(sink, sessionId));
     const registeredOutboxKinds = new Set<string>();
     const registeredModuleHttpRoutes = new Set<string>();
     const registry = new ModuleRegistry(sink, {

@@ -1041,6 +1041,7 @@ export async function handleMcpSubcommand(input: {
     servers: Array<{
       readonly id: string;
       readonly transport: string;
+      readonly project?: string | undefined;
       readonly status?: string | undefined;
       readonly lastError?: string | undefined;
       readonly lastAttemptAt?: number | undefined;
@@ -1060,7 +1061,7 @@ export async function handleMcpSubcommand(input: {
   }
   const lines = servers.map((s) => {
     const status = s.status ?? 'connected';
-    const base = `  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)}) [${sanitizeDisplayText(status)}] · ${s.toolCount} tool${s.toolCount === 1 ? '' : 's'}`;
+    const base = `  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)}) [${sanitizeDisplayText(status)}] · ${s.toolCount} tool${s.toolCount === 1 ? '' : 's'} · ${sanitizeDisplayText(s.project ?? 'all projects')}`;
     if (status !== 'connected' && s.lastError) {
       return `${base}\n    error: ${sanitizeDisplayText(s.lastError)}`;
     }

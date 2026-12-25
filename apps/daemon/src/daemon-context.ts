@@ -289,6 +289,8 @@ export interface McpClientEntry {
   readonly requiresContainment?: boolean | undefined;
   readonly hasExplicitToolsPin?: boolean | undefined;
   readonly referencedSecretKeys?: ReadonlySet<string> | undefined;
+  /** The folder of the only project whose sessions get its tools. */
+  readonly project?: string | undefined;
 }
 
 export interface McpConnectConfig {
@@ -304,6 +306,8 @@ export interface McpConnectConfig {
   readonly isolateNetwork?: boolean | undefined;
   readonly expectedToolsDigest?: string | undefined;
   readonly hasExplicitToolsPin?: boolean | undefined;
+  /** The folder of the only project it is for; empty for every project. Without it a saved server stays where it is. */
+  readonly project?: string | undefined;
   readonly persist?: boolean | undefined;
   readonly isPersistedServer?: boolean | undefined;
   readonly replace?: boolean | undefined;

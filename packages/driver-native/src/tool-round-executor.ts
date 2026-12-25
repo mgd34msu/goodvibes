@@ -219,7 +219,7 @@ export async function executeToolCallRound(
         preparedCalls.push({ kind: 'error', callId: call.id, toolName: call.name, errMsg });
         continue;
       }
-      const tool = tools.get(call.name);
+      const tool = tools.get(call.name, sessionId);
       if (!tool) {
         const wasPinned = pinnedWireTools?.some((t) => t.name === call.name) ?? false;
         const errMsg = wasPinned

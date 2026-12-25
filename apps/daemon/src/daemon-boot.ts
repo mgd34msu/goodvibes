@@ -813,7 +813,7 @@ export function createDaemonDrivers(deps: {
     const directToolsRegistry = new Proxy(tools, {
       get(target, prop, receiver) {
         if (prop === 'list') {
-          return () => target.listDirectTools();
+          return (sessionId?: string) => target.listDirectTools(sessionId);
         }
         const value: unknown = Reflect.get(target, prop, receiver);
         return typeof value === 'function'

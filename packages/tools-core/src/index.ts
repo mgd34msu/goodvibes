@@ -271,6 +271,8 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly exposureReason?: string | undefined;
   /** Optional MCP Apps `_meta.ui.resourceUri` (`ui://...`) associated with this tool. */
   readonly uiResourceUri?: string | undefined;
+  /** The folder of the only project whose sessions get this tool; without it every session does. */
+  readonly project?: string | undefined;
   /** Human-readable activity label shown live in WebUI/Desktop/CLI. */
   describeActivity(input: TInput, context?: ToolActivityContext): { readonly label: string; readonly detail?: string | undefined; readonly command?: string | undefined; readonly targetPaths?: readonly string[] | undefined };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
@@ -2745,6 +2747,9 @@ export function createBuiltinCoreTools(options?: {
 export class ToolRegistry {
   private readonly tools = new Map<string, CoreToolDefinition>();
 
+  /** `projectOf` tells the folder of a session's project, for tools that belong to one. */
+  constructor(private readonly projectOf?: (sessionId: string) => string | undefined) {}
+
   register(tool: CoreToolDefinition): void {
     this.tools.set(tool.name, tool);
   }
@@ -2790,17 +2795,24 @@ export class ToolRegistry {
     });
   }
 
-  get(name: string): CoreToolDefinition | undefined {
-    return this.tools.get(name);
+  /** With a session, only a tool that session gets. */
+  get(name: string, sessionId?: string): CoreToolDefinition | undefined {
+    const tool = this.tools.get(name);
+    if (sessionId === undefined || tool?.project === undefined) return tool;
+    return tool.project === this.projectOf?.(sessionId) ? tool : undefined;
   }
 
-  list(): CoreToolDefinition[] {
-    return [...this.tools.values()];
+  /** With a session, only the tools that session gets. */
+  list(sessionId?: string): CoreToolDefinition[] {
+    const all = [...this.tools.values()];
+    if (sessionId === undefined || all.every((tool) => tool.project === undefined)) return all;
+    const project = this.projectOf?.(sessionId);
+    return all.filter((tool) => tool.project === undefined || tool.project === project);
   }
 
   /** List only tools safe for direct LLM provider tool declarations (excluding `exposure: 'codemode'`). */
-  listDirectTools(): CoreToolDefinition[] {
-    return [...this.tools.values()].filter((t) => t.exposure !== 'codemode');
+  listDirectTools(sessionId?: string): CoreToolDefinition[] {
+    return this.list(sessionId).filter((t) => t.exposure !== 'codemode');
   }
 
   /** Run 2-phase argument auto-repair + unknown-parameter typo hints against a registered tool's schema. */

@@ -19,6 +19,7 @@ import {
 } from '../lib/cluster-routes.ts';
 import { ClusterRoutesCard, InfraView } from './InfraView.tsx';
 import { ChannelAccountSetup } from './ChannelAccountSetup.tsx';
+import { McpProjectSelect } from './McpProjectSelect.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PhoneNodeView } from './PhoneNodeView.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
@@ -271,6 +272,7 @@ export function PlacesView(props: {
     readonly id: string;
     readonly transport: string;
     readonly target?: string | undefined;
+    readonly project?: string | undefined;
     readonly status?: 'connected' | 'reconnecting' | 'offline' | undefined;
     readonly lastError?: string | undefined;
     readonly lastAttemptAt?: number | undefined;
@@ -284,6 +286,7 @@ export function PlacesView(props: {
   const [mcpId, setMcpId] = useState('');
   const [mcpCmd, setMcpCmd] = useState('');
   const [mcpUrl, setMcpUrl] = useState('');
+  const [mcpProject, setMcpProject] = useState('');
 
   const [secretKeys, setSecretKeys] = useState<Array<{ key: string; scope: string; updatedAt: number }>>([]);
   const [secKey, setSecKey] = useState('');
@@ -812,6 +815,18 @@ export function PlacesView(props: {
     return () => clearInterval(timer);
   }, [waitsForAccountCode, client]);
 
+  const giveMcpServerToProject = async (id: string, project: string): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
+    try {
+      await callWithStepUp('mcp.servers.add', { id, replace: true, project });
+      if (isCurrentHost(reqClient, reqHostGen)) await loadTab('mcp');
+    } catch (err) {
+      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+    }
+  };
+
   // A server can end or come back at any time.
   const showsMcpServers = tab === 'mcp' && state.connection === 'connected';
   useEffect(() => {
@@ -924,6 +939,7 @@ export function PlacesView(props: {
                 <input className="gv-input" placeholder="Server ID (e.g. filesystem)" value={mcpId} onChange={(e) => setMcpId(e.target.value)} />
                 <input className="gv-input" placeholder="Stdio command (e.g. npx -y @modelcontextprotocol/server-memory)" value={mcpCmd} onChange={(e) => setMcpCmd(e.target.value)} />
                 <input className="gv-input" placeholder="OR HTTP URL (https://...)" value={mcpUrl} onChange={(e) => setMcpUrl(e.target.value)} />
+                <McpProjectSelect label="Projects that get its tools" projects={state.projects} value={mcpProject} onChange={setMcpProject} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -935,6 +951,7 @@ export function PlacesView(props: {
                     try {
                       await callWithStepUp('mcp.servers.add', {
                         id: mcpId.trim(),
+                        project: mcpProject,
                         ...(mcpUrl.trim()
                           ? { transport: 'http', url: mcpUrl.trim() }
                           : { transport: 'stdio', command: splitCommandLine(mcpCmd) }),
@@ -955,6 +972,7 @@ export function PlacesView(props: {
                 <button
                   type="button"
                   className="gv-btn"
+                  disabled={!activeCwd || activeCwd === '.'}
                   onClick={() => {
                     const workspacePath = activeCwd || '.';
                     setConfirmAction({
@@ -972,7 +990,9 @@ export function PlacesView(props: {
                           });
                           if (!isCurrentHost(reqClient, reqHostGen)) return;
                           await loadTab();
-                          if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Imported ${res.imported.length} server(s) from .mcp.json`, 'success');
+                          if (isCurrentHost(reqClient, reqHostGen)) {
+                            onNotify([`Imported ${res.imported.length} server(s) from .mcp.json`, ...res.warnings].join('. '), 'success');
+                          }
                         } catch (err) {
                           if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                         }
@@ -1013,7 +1033,13 @@ export function PlacesView(props: {
                           </div>
                         )}
                       </div>
-                      <div className="gv-row-wrap" style={{ flexShrink: 0 }}>
+                      <div className="gv-row-wrap" style={{ justifyContent: 'flex-end' }}>
+                        <McpProjectSelect
+                          label={`Projects that get the tools of ${s.id}`}
+                          projects={state.projects}
+                          value={s.project ?? ''}
+                          onChange={(project) => void giveMcpServerToProject(s.id, project)}
+                        />
                         {s.changedTools && (
                           <button
                             type="button"

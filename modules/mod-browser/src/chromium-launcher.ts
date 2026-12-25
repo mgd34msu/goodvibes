@@ -10,6 +10,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
 import { connect as netConnect, createServer as createNetServer, isIP, type Socket } from 'node:net';
@@ -128,6 +129,20 @@ function ensureSafeProfileDirectory(profilesRoot: string, profileName: string): 
     throw new Error(`Refused managed Chromium launch: profileDir "${profileName}" escaped profilesRoot via symlink.`);
   }
   return realProfile;
+}
+
+/**
+ * Chromium keeps the open pages in this folder to restore them, with what stands in their forms: a card the agent filled
+ * in would lie there in plain text. A file in its place keeps Chromium from writing any of it.
+ */
+function blockTabRestoreFiles(profileDir: string): void {
+  const inner = join(profileDir, 'Default');
+  assertNotSymlinkIfExists(inner, 'the profile\'s folder "Default"');
+  const sessions = join(inner, 'Sessions');
+  if (isExistingRegularFile(sessions)) return;
+  rmSync(sessions, { recursive: true, force: true });
+  mkdirSync(inner, { recursive: true, mode: 0o700 });
+  writeFileSync(sessions, '');
 }
 
 function assertSafeActivePortFilePath(activePortFile: string, profileDir: string): void {
@@ -1043,6 +1058,7 @@ export class ManagedChromiumManager {
     try {
       rmSync(activePortFile, { force: true });
     } catch { /* ignore */ }
+    blockTabRestoreFiles(profileDir);
 
     // Never silently attach to a pre-existing process listening on a fixed debugPort!
     if (requestedPort > 0) {

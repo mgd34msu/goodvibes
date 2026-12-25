@@ -208,7 +208,6 @@ export async function synthesizeElevenLabs(params: {
   readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly mimeType: string; readonly audioBase64: string }> {
   const apiKey = assertResolvedCloudApiKey(params.apiKey, 'ElevenLabs API key');
-  const safeText = redactLocalText(params.text, [apiKey]);
   const fetchImpl = params.fetchImpl ?? fetch;
   const rawVoiceId = params.voiceId?.trim() || '21m00Tcm4TlvDq8ikWAM';
   if (!ELEVENLABS_VOICE_ID_RE.test(rawVoiceId)) {
@@ -227,7 +226,7 @@ export async function synthesizeElevenLabs(params: {
           accept: 'audio/mpeg',
         },
         body: JSON.stringify({
-          text: safeText,
+          text: params.text,
           model_id: params.modelId ?? 'eleven_turbo_v2_5',
         }),
         signal: buildVoiceSignal(params.signal),
@@ -299,7 +298,7 @@ export async function transcribeDeepgram(params: {
     const transcript = typeof alt?.transcript === 'string' ? alt.transcript : '';
     const confidence = typeof alt?.confidence === 'number' && Number.isFinite(alt.confidence) ? alt.confidence : undefined;
     return {
-      text: redactLocalText(transcript, [apiKey]),
+      text: transcript,
       ...(confidence !== undefined ? { confidence } : {}),
     };
   } catch (err) {
@@ -320,7 +319,6 @@ export async function synthesizeGoogleCloud(params: {
   readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly mimeType: string; readonly audioBase64: string }> {
   const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Google Cloud TTS API key');
-  const safeText = redactLocalText(params.text, [apiKey]);
   const fetchImpl = params.fetchImpl ?? fetch;
   const trimmedVoiceName = params.voiceName?.trim();
   const explicitLanguageCode = params.languageCode?.trim();
@@ -339,7 +337,7 @@ export async function synthesizeGoogleCloud(params: {
           'content-type': 'application/json',
         },
         body: JSON.stringify({
-          input: { text: safeText },
+          input: { text: params.text },
           voice: {
             languageCode,
             ...(trimmedVoiceName ? { name: trimmedVoiceName } : {}),
@@ -425,7 +423,7 @@ export async function transcribeGoogleCloud(params: {
       .filter(Boolean)
       .join(' ')
       .trim();
-    return { text: redactLocalText(transcript, [apiKey]) };
+    return { text: transcript };
   } catch (err) {
     throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [apiKey]));
   }
@@ -448,14 +446,13 @@ export async function synthesizeAzureSpeech(params: {
   readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly mimeType: string; readonly audioBase64: string }> {
   const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Azure Speech API key');
-  const safeText = redactLocalText(params.text, [apiKey]);
   const fetchImpl = params.fetchImpl ?? fetch;
   const region = params.region.trim().toLowerCase();
   if (!/^[a-z0-9-]{2,32}$/.test(region)) throw new Error('Invalid Azure Speech region');
   const voice = params.voiceName?.trim() || 'en-US-JennyNeural';
   const langMatch = /^([a-z]{2,3}-[A-Za-z]{2,4})(?=-)/.exec(voice);
   const xmlLang = langMatch?.[1] ?? 'en-US';
-  const ssml = `<speak version='1.0' xml:lang='${escapeXmlForSsml(xmlLang)}'><voice name='${escapeXmlForSsml(voice)}'>${escapeXmlForSsml(safeText)}</voice></speak>`;
+  const ssml = `<speak version='1.0' xml:lang='${escapeXmlForSsml(xmlLang)}'><voice name='${escapeXmlForSsml(voice)}'>${escapeXmlForSsml(params.text)}</voice></speak>`;
   try {
     const resp = await cloudVoicePost(
       `https://${region}.tts.speech.microsoft.com/cognitiveservices/v1`,
@@ -527,7 +524,7 @@ export async function transcribeAzureSpeech(params: {
       && typeof (parsed as { DisplayText?: unknown }).DisplayText === 'string'
       ? (parsed as { DisplayText: string }).DisplayText
       : '';
-    return { text: redactLocalText(displayText, [apiKey]) };
+    return { text: displayText };
   } catch (err) {
     throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [apiKey]));
   }

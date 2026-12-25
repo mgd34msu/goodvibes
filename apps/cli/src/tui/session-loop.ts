@@ -1328,7 +1328,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: 'toggle:telemetry',
           category: 'Automation',
           label: 'Local Telemetry & Metrics',
-          description: 'Record local token, latency, and cost metrics in the SQLite spine.',
+          description: 'Keep on this computer how long replies, tools and decisions take. Tokens and costs are always in /usage.',
           kind: 'toggle',
           settingKey: 'telemetry.enabled',
           value: switchValue('telemetry.enabled'),
@@ -1703,7 +1703,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         { id: 'memory.enabled', label: 'Persistent Session Memory', kind: 'checklist', description: 'Save and recall cross-session facts automatically', value: isOn('memory.enabled') },
       ],
       telemetry: [
-        { id: 'telemetry.enabled', label: 'Local Observability Telemetry', kind: 'checklist', description: 'Record local token/cost/latency metrics', value: isOn('telemetry.enabled') },
+        { id: 'telemetry.enabled', label: 'Local Observability Telemetry', kind: 'checklist', description: 'Keep on this computer how long replies, tools and decisions take', value: isOn('telemetry.enabled') },
       ],
       automation: [
         { id: 'automation.enabled', label: 'Background Schedules & Watchers', kind: 'checklist', description: 'Enable scheduled jobs, watchers, and triggers', value: automationEnabled },

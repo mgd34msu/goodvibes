@@ -26,6 +26,7 @@ import { ConnectionGate, ShortcutsModal, ToastStack } from './Overlays.tsx';
 import { PersonalView } from './PersonalView.tsx';
 import { PhoneNodeView, resolveSelectedPushDeviceId } from './PhoneNodeView.tsx';
 import { PlacesView } from './PlacesView.tsx';
+import { ProgramModelPicker } from './ProgramModelPicker.tsx';
 import { SettingsModal } from './SettingsModal.tsx';
 
 const WEB_SRC = join(import.meta.dir, '..');
@@ -649,6 +650,10 @@ function cleanupMiniDom(): void {
   delete g['IS_REACT_ACT_ENVIRONMENT'];
 }
 
+function createMiniRoot(rootEl: MiniElement): ReturnType<typeof createRoot> {
+  return createRoot(rootEl as unknown as HTMLElement);
+}
+
 function makeMockClient(
   callImpl: (method: string, params?: Record<string, unknown>) => Promise<unknown>,
   routeUrl = 'wss://phone.tailnet.ts.net/ws',
@@ -692,7 +697,7 @@ describe('H2 & L11: Plugin providers without displayName & ModelPicker search fi
       return {};
     });
 
-    const root = createRoot(rootEl as unknown as HTMLElement);
+    const root = createMiniRoot(rootEl);
     try {
       await act(async () => {
         root.render(
@@ -731,6 +736,54 @@ describe('H2 & L11: Plugin providers without displayName & ModelPicker search fi
       expect(doc.body.textContent).toContain('No preset models listed');
       expect(doc.body.textContent).not.toContain('anthropic/claude-sonnet-4');
       expect(doc.body.textContent).not.toContain('groq/llama-3.3-70b-versatile');
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  test('a program\'s picker shows its last list at once, then the one it gives now, names a model the account no longer has, and sends back the program\'s own id', async () => {
+    const { doc, rootEl } = installMiniDom();
+    const asked: unknown[] = [];
+    let answer: (list: unknown) => void = noop;
+    const client = makeMockClient((method, params) => {
+      asked.push([method, params]);
+      return params?.['saved']
+        ? Promise.resolve({ driverId: 'claude-code', stale: true, models: [{ id: 'opus', displayName: 'Opus (saved)' }] })
+        : new Promise((resolve) => { answer = resolve; });
+    });
+    const picked: Array<string | undefined> = [];
+    const root = createMiniRoot(rootEl);
+    try {
+      await act(async () => {
+        root.render(
+          <ProgramModelPicker
+            client={client}
+            program={{ driverId: 'claude-code' }}
+            programName="Claude Code"
+            currentModel="claude-retired-1"
+            onClose={noop}
+            onSelectModel={(modelId) => { picked.push(modelId); }}
+            onChangeEffort={noop}
+            onSignIn={noop}
+          />,
+        );
+        await flushMicrotasks();
+      });
+      expect(doc.body.textContent).toContain('Opus (saved)');
+
+      await act(async () => {
+        answer({ driverId: 'claude-code', stale: false, models: [{ id: 'sonnet[1m]', displayName: 'Sonnet, long context' }] });
+        await flushMicrotasks();
+      });
+      expect(doc.body.textContent).not.toContain('Opus (saved)');
+      expect(doc.body.textContent).toContain('claude-retired-1, which is not among the models Claude Code lists for your account');
+      const row = [...doc.body.querySelectorAll('button')].find((button) => button.textContent.includes('Sonnet, long context'));
+      act(() => row?.click());
+      expect(picked).toEqual(['sonnet[1m]']);
+      expect(asked).toEqual([
+        ['drivers.models', { driverId: 'claude-code', saved: true }],
+        ['drivers.models', { driverId: 'claude-code' }],
+      ]);
     } finally {
       act(() => root.unmount());
     }

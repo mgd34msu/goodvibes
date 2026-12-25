@@ -108,6 +108,8 @@ export interface DriverUsageEntry {
   readonly driverId: string;
   readonly available: boolean;
   readonly plan?: string | undefined;
+  /** Without windows, why there are none. */
+  readonly summary?: string | undefined;
   readonly windows: ReadonlyArray<{ readonly label: string; readonly usedPct?: number | undefined; readonly resetsAt?: string | undefined }>;
 }
 

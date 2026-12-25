@@ -12,12 +12,12 @@ import {
 import {
   getDesktopInfo,
   isDesktopShell,
-  isLoopbackHostName,
   openExternalUrl,
   type DesktopInfo,
 } from '../lib/desktop-bridge.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
+import { validateOAuthAuthorizationUrl } from '../lib/oauth-url.ts';
 import { dispatchPermissionModeChange } from '../lib/permission-mode-guard.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
@@ -31,6 +31,9 @@ import {
 import { AutonomySlider } from './AutonomySlider.tsx';
 import { resolveProviderDisplayName } from './ModelPicker.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
+import { ProgramSetupLine, useProgramSetups } from './ProgramSetup.tsx';
+import { ProgramSignInCard, useProgramSignIn, type SignInProgram } from './ProgramSignIn.tsx';
+import { ProgramSwitches } from './ProgramSwitches.tsx';
 import {
   SETTINGS_SEARCH_INDEX,
   SETTINGS_SECTION_META,
@@ -42,6 +45,7 @@ import {
   type ProviderEntry,
   type SettingsSection,
 } from './settings-sections.ts';
+import { SubscriptionCard } from './SubscriptionCard.tsx';
 
 export type { SettingsSection };
 
@@ -60,29 +64,6 @@ const DesktopShellSettings = lazy(() =>
 
 export type UiTheme = 'dark' | 'light' | 'auto' | 'neon';
 export type UiDensity = 'comfortable' | 'compact';
-
-/**
- * Strictly validate an OAuth `authorizationUrl` returned by the daemon before rendering or opening:
- * permits `https:` strictly, or `http:` ONLY for loopback hosts (`127.0.0.1`, `localhost`, `::1`),
- * and rejects embedded credentials or non-HTTP(S) schemes such as `javascript:` or `data:`.
- */
-export function validateOAuthAuthorizationUrl(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.username || parsed.password || !parsed.hostname) return null;
-    if (parsed.protocol === 'https:') {
-      return parsed.toString();
-    }
-    if (parsed.protocol === 'http:' && isLoopbackHostName(parsed.hostname)) {
-      return parsed.toString();
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
 
 export function SettingsModal(props: {
   readonly open: boolean;
@@ -174,6 +155,7 @@ export function SettingsModal(props: {
   const [copilotFlow, setCopilotFlow] = useState<{ deviceCode: string; userCode: string; verificationUri: string } | null>(null);
   const [codexSubFlow, setCodexSubFlow] = useState<{ flowId: string; authorizationUrl: string; localCallbackListening?: boolean | undefined } | null>(null);
   const [codexSubCode, setCodexSubCode] = useState('');
+  const [hasGeminiKey, setHasGeminiKey] = useState(false);
   const [pairingBaseOrigin, setPairingBaseOrigin] = useState<string>(() => getDefaultPairingOrigin(client));
   const [pairCode, setPairCode] = useState('');
   const [pairQrSvg, setPairQrSvg] = useState('');
@@ -235,6 +217,28 @@ export function SettingsModal(props: {
     }
   };
 
+  const claudeSignIn = useProgramSignIn({ client, isOpen: open, program: 'claude-code', programName: 'Claude Code', onNotify });
+  const agySignIn = useProgramSignIn({ client, isOpen: open, program: 'antigravity', programName: 'Antigravity', onNotify });
+  const programSetups = useProgramSetups({
+    client,
+    isShown: open && section === 'harnesses' && state.connection === 'connected',
+    callWithStepUp,
+    onNotify,
+    onError: notifyRpcErr,
+    onChanged: (driverId) => void refreshUsageOf(driverId),
+  });
+  const signOutOfProgram = async (program: SignInProgram, programName: string): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
+    try {
+      await callWithStepUp('auth.subscription.logout', { provider: program });
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
+      await reqClient.refreshDrivers();
+      onNotify(`Signed out of ${programName}.`, 'info');
+    } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
+  };
+
   useEffect(() => {
     if (prevClientRef.current !== client) {
       prevClientRef.current = client;
@@ -243,6 +247,7 @@ export function SettingsModal(props: {
       usageReqGenRef.current += 1;
       stopActiveAudio();
       cancelCodexSubFlow(false);
+      setHasGeminiKey(false);
       setConfirmSecurityAction(null);
       setModules([]);
       setProviders([]);
@@ -318,15 +323,38 @@ export function SettingsModal(props: {
     if (open && props.initialSection) setSection(props.initialSection);
   }, [open, props.initialSection]);
 
-  const refreshUsage = async (): Promise<void> => {
+  // The snapshot holds the drivers' status from when this client connected; ask again on opening.
+  useEffect(() => {
+    if (!open || !client || state.connection !== 'connected') return;
+    const refreshDrivers = async (): Promise<void> => {
+      try {
+        await client.refreshDrivers();
+      } catch {
+        // The list already shown stays.
+      }
+    };
+    void refreshDrivers();
+  }, [open, client, state.connection]);
+
+  const refreshUsage = async (forceRefresh = false): Promise<void> => {
     const reqClient = client;
     if (!reqClient || activeClientRef.current !== reqClient) return;
     const reqHostGen = hostGenRef.current;
     const reqGen = ++usageReqGenRef.current;
     try {
-      const res = await reqClient.call<{ usage: DriverUsageEntry[] }>('drivers.usage', {});
+      const res = await reqClient.call<{ usage: DriverUsageEntry[] }>('drivers.usage', { forceRefresh });
       if (reqGen !== usageReqGenRef.current || !isCurrentHost(reqClient, reqHostGen)) return;
       setDriverUsage(res.usage ?? []);
+    } catch { /* ignore */ }
+  };
+  const refreshUsageOf = async (driverId: DriverId): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
+    try {
+      const { usage } = await reqClient.call<{ usage: DriverUsageEntry[] }>('drivers.usage', { driverId });
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
+      setDriverUsage((known) => [...known.filter((entry) => entry.driverId !== driverId), ...usage]);
     } catch { /* ignore */ }
   };
 
@@ -346,6 +374,9 @@ export function SettingsModal(props: {
     }).catch(() => {});
     void client.call<{ providers: ProviderEntry[] }>('providers.list', {}).then((r) => {
       if (!cancelled) setProviders(r.providers);
+    }).catch(() => {});
+    void client.call<{ secrets?: Array<{ key: string }> }>('secrets.list', {}).then((r) => {
+      if (!cancelled) setHasGeminiKey(Boolean(r?.secrets?.some((s) => s.key === 'GEMINI_API_KEY')));
     }).catch(() => {});
     void client.call<{ rules: PolicyRuleEntry[] }>('permissions.rules.list', {}).then((r) => {
       if (!cancelled) setRules(r.rules);
@@ -646,6 +677,13 @@ export function SettingsModal(props: {
                   )}
                 </div>
 
+                <ProgramSwitches
+                  client={client}
+                  isConnected={state.connection === 'connected'}
+                  onSet={(key, value) => callWithStepUp('settings.set', { key, value })}
+                  onError={notifyRpcErr}
+                />
+
                 <div className="gv-card">
                   <strong>Max Tool Rounds</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
@@ -705,12 +743,13 @@ export function SettingsModal(props: {
                 <div className="gv-card">
                   <div className="gv-row-between">
                     <strong>Installed Drivers &amp; Quota Windows ({state.drivers.length})</strong>
-                    <button type="button" className="gv-btn" onClick={() => void refreshUsage()}>
+                    <button type="button" className="gv-btn" onClick={() => void refreshUsage(true)}>
                       <RefreshCw size={12} /> Probe Usage
                     </button>
                   </div>
                   {state.drivers.map((d) => {
                     const usage = driverUsage.find((u) => u.driverId === d.id);
+                    const setup = programSetups.of(d.id);
                     return (
                       <div key={d.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                         <div className="gv-row-between" style={{ fontSize: 12 }}>
@@ -720,6 +759,10 @@ export function SettingsModal(props: {
                             <span className={`gv-pill ${d.authenticated ? 'gv-pill-ok' : ''}`}>{d.authenticated ? 'auth ok' : 'unauth'}</span>
                           </div>
                         </div>
+                        {setup && <ProgramSetupLine setup={setup} setups={programSetups} />}
+                        {d.installed && usage?.windows.length === 0 && usage.summary && (
+                          <span className="gv-muted" style={{ fontSize: 11 }}>{usage.summary}</span>
+                        )}
                         {usage && usage.windows.length > 0 && (
                           <div className="gv-row-wrap" style={{ fontSize: 11 }}>
                             {usage.windows.map((w) => (
@@ -746,145 +789,125 @@ export function SettingsModal(props: {
                     </select>
                   </div>
                 </div>
-                <div className="gv-card">
-                  <div className="gv-row-between">
-                    <div>
-                      <strong>OpenAI ChatGPT / Codex Subscription</strong>
-                      <div className="gv-muted" style={{ fontSize: 11 }}>
-                        Sign in via OpenAI OAuth PKCE (browser callback on localhost:1455 or callback URL/code paste)
-                      </div>
-                    </div>
-                    <div className="gv-row">
-                      {providers.some((p) => p.id === 'openai-codex' && p.configured) && (
-                        <button
-                          type="button"
-                          className="gv-btn"
-                          onClick={async () => {
-                            const reqClient = client;
-                            if (!reqClient) return;
-                            const reqHostGen = hostGenRef.current;
-                            try {
-                              await callWithStepUp('auth.subscription.logout', { provider: 'openai-codex' });
-                              if (!isCurrentHost(reqClient, reqHostGen)) return;
-                              const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', {});
-                              if (!isCurrentHost(reqClient, reqHostGen)) return;
-                              setProviders(refreshed.providers);
-                              onNotify('Signed out of OpenAI Codex subscription.', 'info');
-                            } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
-                          }}
-                        >
-                          Sign Out
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="gv-btn gv-btn-accent"
-                        onClick={async () => {
-                          const reqClient = client;
-                          if (!reqClient) return;
-                          const reqHostGen = hostGenRef.current;
-                          // Cancel any prior pending OpenAI OAuth PKCE listener before starting a new flow
-                          cancelCodexSubFlow(false);
-                          try {
-                            const flow = await reqClient.call<{ flowId: string; authorizationUrl?: string; localCallbackListening?: boolean }>('auth.subscription.start', { provider: 'openai-codex' });
-                            if (!isCurrentHost(reqClient, reqHostGen) || !openRef.current) {
-                              if (flow?.flowId) {
-                                void reqClient.call('auth.subscription.cancel', { flowId: flow.flowId }).catch(() => {});
-                              }
-                              return;
-                            }
-                            if (flow.authorizationUrl) {
-                              const safeAuthUrl = validateOAuthAuthorizationUrl(flow.authorizationUrl);
-                              if (!safeAuthUrl) {
-                                void reqClient.call('auth.subscription.cancel', { flowId: flow.flowId }).catch(() => {});
-                                onNotify('Refused unsafe OAuth authorization URL (must be https:// or loopback http://).', 'error');
-                                return;
-                              }
-                              activeCodexFlowRef.current = { flowId: flow.flowId, client: reqClient };
-                              setCodexSubFlow({ flowId: flow.flowId, authorizationUrl: safeAuthUrl, localCallbackListening: flow.localCallbackListening });
-                              setCodexSubCode('');
-                              const opened = await openExternalUrl(safeAuthUrl);
-                              if (!isCurrentHost(reqClient, reqHostGen) || !openRef.current) return;
-                              onNotify(
-                                opened
-                                  ? 'Opened OpenAI sign-in in your browser. Complete sign-in or paste the callback URL below.'
-                                  : 'Could not launch browser automatically. Use the OpenAI sign-in link below or paste the callback URL.',
-                                'info',
-                              );
-                            }
-                          } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
-                        }}
-                      >
-                        Sign In with OpenAI
-                      </button>
-                    </div>
-                  </div>
-                  {codexSubFlow && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12, marginTop: 6 }}>
-                      <div>
-                        <a
-                          href={codexSubFlow.authorizationUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={(e) => {
-                            e.preventDefault();
-                            void openExternalUrl(codexSubFlow.authorizationUrl);
-                          }}
-                        >
-                          Open OpenAI Sign-In Link
-                        </a>
-                        {codexSubFlow.localCallbackListening ? ' · Listening on localhost:1455/auth/callback' : ''}
-                      </div>
-                      <div className="gv-row">
-                        <input
-                          className="gv-input gv-mono"
-                          style={{ flex: 1 }}
-                          placeholder="Paste callback URL or authorization code (if not auto-completed)..."
-                          value={codexSubCode}
-                          onChange={(e) => setCodexSubCode(e.target.value)}
-                        />
-                        <button
-                          type="button"
-                          className="gv-btn gv-btn-accent"
-                          onClick={async () => {
-                            const reqClient = client;
-                            if (!reqClient) return;
-                            const reqHostGen = hostGenRef.current;
-                            try {
-                              if (codexSubCode.trim()) {
-                                await reqClient.call('auth.subscription.complete', { flowId: codexSubFlow.flowId, codeOrUrl: codexSubCode.trim() });
-                              } else {
-                                const st = await reqClient.call<{ status: string; message?: string }>('auth.subscription.status', { flowId: codexSubFlow.flowId });
-                                if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                if (st.status !== 'authorized') {
-                                  onNotify(`Sign-in status: ${st.status}${st.message ? ` (${st.message})` : ''}`, 'info');
-                                  return;
-                                }
-                              }
-                              if (!isCurrentHost(reqClient, reqHostGen)) return;
-                              activeCodexFlowRef.current = null;
-                              setCodexSubFlow(null);
-                              setCodexSubCode('');
-                              const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', {});
-                              if (!isCurrentHost(reqClient, reqHostGen)) return;
-                              setProviders(refreshed.providers);
-                              onNotify('OpenAI ChatGPT / Codex subscription connected!', 'success');
-                            } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
-                          }}
-                        >
-                          {codexSubCode.trim() ? 'Complete Sign-In' : 'Check Status'}
-                        </button>
-                        <button
-                          type="button"
-                          className="gv-btn"
-                          onClick={() => cancelCodexSubFlow(true)}
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
+                <SubscriptionCard
+                  title="OpenAI ChatGPT / Codex Subscription"
+                  description="Sign in via OpenAI OAuth PKCE (browser callback on localhost:1455 or callback URL/code paste)"
+                  signedIn={providers.some((p) => p.id === 'openai-codex' && p.configured)}
+                  signInLabel="Sign In with OpenAI"
+                  onSignOut={async () => {
+                    const reqClient = client;
+                    if (!reqClient) return;
+                    const reqHostGen = hostGenRef.current;
+                    try {
+                      await callWithStepUp('auth.subscription.logout', { provider: 'openai-codex' });
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
+                      const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', {});
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
+                      setProviders(refreshed.providers);
+                      onNotify('Signed out of OpenAI Codex subscription.', 'info');
+                    } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
+                  }}
+                  onSignIn={async () => {
+                    const reqClient = client;
+                    if (!reqClient) return;
+                    const reqHostGen = hostGenRef.current;
+                    // Cancel any prior pending OpenAI OAuth PKCE listener before starting a new flow
+                    cancelCodexSubFlow(false);
+                    try {
+                      const flow = await reqClient.call<{ flowId: string; authorizationUrl?: string; localCallbackListening?: boolean }>('auth.subscription.start', { provider: 'openai-codex' });
+                      if (!isCurrentHost(reqClient, reqHostGen) || !openRef.current) {
+                        if (flow?.flowId) {
+                          void reqClient.call('auth.subscription.cancel', { flowId: flow.flowId }).catch(() => {});
+                        }
+                        return;
+                      }
+                      if (flow.authorizationUrl) {
+                        const safeAuthUrl = validateOAuthAuthorizationUrl(flow.authorizationUrl);
+                        if (!safeAuthUrl) {
+                          void reqClient.call('auth.subscription.cancel', { flowId: flow.flowId }).catch(() => {});
+                          onNotify('Refused unsafe OAuth authorization URL (must be https:// or loopback http://).', 'error');
+                          return;
+                        }
+                        activeCodexFlowRef.current = { flowId: flow.flowId, client: reqClient };
+                        setCodexSubFlow({ flowId: flow.flowId, authorizationUrl: safeAuthUrl, localCallbackListening: flow.localCallbackListening });
+                        setCodexSubCode('');
+                        const opened = await openExternalUrl(safeAuthUrl);
+                        if (!isCurrentHost(reqClient, reqHostGen) || !openRef.current) return;
+                        onNotify(
+                          opened
+                            ? 'Opened OpenAI sign-in in your browser. Complete sign-in or paste the callback URL below.'
+                            : 'Could not launch browser automatically. Use the OpenAI sign-in link below or paste the callback URL.',
+                          'info',
+                        );
+                      }
+                    } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
+                  }}
+                  flow={codexSubFlow ? {
+                    authorizationUrl: codexSubFlow.authorizationUrl,
+                    linkLabel: 'Open OpenAI Sign-In Link',
+                    note: codexSubFlow.localCallbackListening ? ' · Listening on localhost:1455/auth/callback' : '',
+                    codeField: true,
+                    placeholder: 'Paste callback URL or authorization code (if not auto-completed)...',
+                  } : null}
+                  onOpenLink={(url) => void openExternalUrl(url)}
+                  code={codexSubCode}
+                  onCodeChange={setCodexSubCode}
+                  onComplete={async () => {
+                    const reqClient = client;
+                    if (!reqClient || !codexSubFlow) return;
+                    const reqHostGen = hostGenRef.current;
+                    try {
+                      if (codexSubCode.trim()) {
+                        await reqClient.call('auth.subscription.complete', { flowId: codexSubFlow.flowId, codeOrUrl: codexSubCode.trim() });
+                      } else {
+                        const st = await reqClient.call<{ status: string; message?: string }>('auth.subscription.status', { flowId: codexSubFlow.flowId });
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        if (st.status !== 'authorized') {
+                          onNotify(`Sign-in status: ${st.status}${st.message ? ` (${st.message})` : ''}`, 'info');
+                          return;
+                        }
+                      }
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
+                      activeCodexFlowRef.current = null;
+                      setCodexSubFlow(null);
+                      setCodexSubCode('');
+                      const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', {});
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
+                      setProviders(refreshed.providers);
+                      onNotify('OpenAI ChatGPT / Codex subscription connected!', 'success');
+                    } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
+                  }}
+                  onCancel={() => cancelCodexSubFlow(true)}
+                />
+                {state.drivers.some((d) => d.id === 'claude-code' && d.installed) && (
+                  <ProgramSignInCard
+                    signIn={claudeSignIn}
+                    title="Claude Code"
+                    description="Claude Code signs in by itself and keeps the sign-in. GoodVibes does not read it."
+                    signedIn={state.drivers.some((d) => d.id === 'claude-code' && d.authenticated)}
+                    signInLabel="Claude subscription"
+                    others={[
+                      { label: 'Anthropic Console', method: 'console' },
+                      { label: 'Single sign-on', method: 'sso' },
+                    ]}
+                    onSignOut={() => void signOutOfProgram('claude-code', 'Claude Code')}
+                  />
+                )}
+                {state.drivers.some((d) => d.id === 'antigravity' && d.installed) && (
+                  <ProgramSignInCard
+                    signIn={agySignIn}
+                    title="Antigravity"
+                    description="Antigravity keeps this sign-in apart from your own."
+                    signedIn={state.drivers.some((d) => d.id === 'antigravity' && d.authenticated)}
+                    signInLabel="Google account"
+                    others={[
+                      ...(hasGeminiKey ? [{ label: 'Gemini API key', method: 'gemini-api-key' }] : []),
+                      { label: 'Gemini Enterprise', method: 'oauth-business' },
+                      { label: 'Agent Platform', method: 'agent-platform' },
+                    ]}
+                    onSignOut={() => void signOutOfProgram('antigravity', 'Antigravity')}
+                  />
+                )}
                 <div className="gv-card">
                   <div className="gv-row-between">
                     <strong>GitHub Copilot OAuth Sign-In</strong>

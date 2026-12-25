@@ -3,6 +3,9 @@ export * from './relay-client.ts';
 export * from './wire-compact.ts';
 export * from './pool.ts';
 export * from './ranking.ts';
+export * from './program-models.ts';
+export * from './program-setups.ts';
+export * from './approval-choices.ts';
 export * from './mobile-adapter.ts';
 
 export {
@@ -10,7 +13,10 @@ export {
   applySessionDetail,
   applySessionEvent,
   applyShellSnapshot,
+  backgroundWorkLine,
   createInitialClientState,
+  isStopping,
+  suggestedNextMessage,
   type ApplyEventOptions,
   type ClientRuntimeState,
   type ConnectionState,

@@ -1016,7 +1016,8 @@ export function InspectorPanels(props: {
                           Open Session
                         </button>
                       )}
-                      {node.status === 'running' && (
+                      {/* A program started elsewhere is only watched: nothing here can pause or stop it. */}
+                      {node.status === 'running' && !(node.id.startsWith('obs_') && node.kind === 'external-harness') && (
                         <>
                           <button
                             type="button"

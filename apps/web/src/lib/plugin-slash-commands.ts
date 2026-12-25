@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { ConnectionState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { programCommandSummary, type ProgramCommands } from '@goodvibes/contracts/programs';
 
 export interface SlashCommandSuggestion {
   readonly command: string;
@@ -70,6 +71,41 @@ export function mergeSlashSuggestions(
   const seen = new Set<string>(builtins.map((b) => b.command.trim().toLowerCase()));
   const extra = pluginCmds.filter((p) => !seen.has(p.command.trim().toLowerCase()));
   return extra.length > 0 ? [...builtins, ...extra] : builtins;
+}
+
+const NO_SUGGESTIONS: readonly SlashCommandSuggestion[] = [];
+
+/** The commands of the outside program that answers the session, read again whenever a command is begun. */
+export function useProgramSlashSuggestions(
+  client: GoodVibesClient | null,
+  connection: ConnectionState,
+  sessionId: string | undefined,
+  isTypingCommand: boolean,
+): readonly SlashCommandSuggestion[] {
+  const [found, setFound] = useState<{ readonly sessionId: string; readonly commands: readonly SlashCommandSuggestion[] }>();
+
+  useEffect(() => {
+    if (!client || connection !== 'connected' || !sessionId || !isTypingCommand) return undefined;
+    let isCancelled = false;
+    void client.call<ProgramCommands>('session.commands', { sessionId })
+      .then(({ program, commands }) => {
+        if (isCancelled) return;
+        setFound({
+          sessionId,
+          // The space leaves room for what the command is to work on.
+          commands: commands.map((command) => ({
+            command: `/${command.name} `,
+            description: programCommandSummary(program, command),
+          })),
+        });
+      })
+      .catch(() => {});
+    return () => {
+      isCancelled = true;
+    };
+  }, [client, connection, sessionId, isTypingCommand]);
+
+  return found && found.sessionId === sessionId ? found.commands : NO_SUGGESTIONS;
 }
 
 export function usePluginSlashSuggestions(

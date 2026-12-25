@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runContained } from '@goodvibes/sandbox';
@@ -16,6 +16,38 @@ async function gitExec(cwd: string, args: string[]): Promise<string> {
   }
   return res.stdout.trim();
 }
+
+test('a checkpoint in a sparse checkout keeps the files in the folders it leaves out', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gv-vcs-sparse-'));
+  try {
+    await gitExec(dir, ['init']);
+    await gitExec(dir, ['config', 'user.email', 'test@goodvibes.local']);
+    await gitExec(dir, ['config', 'user.name', 'Test User']);
+    const changed = join(dir, 'out', 'changed.txt');
+    const left = join(dir, 'out', 'deep', 'left.txt');
+    mkdirSync(join(dir, 'in'));
+    mkdirSync(join(dir, 'out', 'deep'), { recursive: true });
+    for (const file of [join(dir, 'in', 'a.txt'), changed, left]) writeFileSync(file, 'committed\n');
+    await gitExec(dir, ['add', '-A']);
+    await gitExec(dir, ['commit', '-m', 'v1']);
+    await gitExec(dir, ['sparse-checkout', 'set', 'in']);
+    mkdirSync(join(dir, 'out'), { recursive: true });
+    writeFileSync(changed, 'my work\n');
+    const checkpoint = await createHiddenCheckpoint({ cwd: dir, sessionId: 'sparse', turnNumber: 1 });
+
+    rmSync(join(dir, 'out'), { recursive: true });
+    await restoreHiddenCheckpoint({ cwd: dir, checkpoint });
+    expect(readFileSync(changed, 'utf8')).toBe('my work\n');
+    expect(existsSync(left)).toBe(false);
+
+    // Brought back into the checkout since: a restore doesn't take it for a new file and delete it.
+    await gitExec(dir, ['sparse-checkout', 'disable']);
+    await restoreHiddenCheckpoint({ cwd: dir, checkpoint });
+    expect(readFileSync(left, 'utf8')).toBe('committed\n');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 describe('single-repo restoreHiddenCheckpoint atomic rollback on mid-restore failure', () => {
   test('rolls back working tree to pre-restore safety snapshot if checkout-index fails after deleting post-checkpoint files', async () => {

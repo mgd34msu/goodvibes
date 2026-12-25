@@ -325,6 +325,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'git.unstage': 'ui',
   'git.unstageHunk': 'ui',
   'git.worktree.create': 'ui',
+  'git.worktree.inspect': 'ui',
   'git.worktree.list': 'ui',
   'git.worktree.remove': 'ui',
   'github.checks': 'ui',

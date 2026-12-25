@@ -116,7 +116,7 @@ describe('resolveGitRepoRoot & inspectWorktreeSafety', () => {
       // 2. Untracked file makes it unsafe, also when Git is set to leave untracked files out of its status
       await runContained(['git', 'config', 'status.showUntrackedFiles', 'no'], { cwd: repo, workspaceRoot: repo });
       writeFileSync(join(wtPath, 'draft.txt'), 'uncommitted work\n', 'utf8');
-      await expect(removeManagedWorktree(repo, wtPath)).rejects.toThrow('untracked files');
+      await expect(removeManagedWorktree(repo, wtPath)).rejects.toThrow('1 file that is in no commit: draft.txt');
       expect(existsSync(join(wtPath, 'draft.txt'))).toBe(true);
       const dirtyReport = await inspectWorktreeSafety(repo, wtPath, 'gv/subagent-safety-1');
       expect(dirtyReport.safeToDelete).toBe(false);
@@ -200,7 +200,7 @@ describe('resolveGitRepoRoot & inspectWorktreeSafety', () => {
       await git(worktree, 'submodule', 'update', '--init');
 
       writeFileSync(join(inLib, 'new.txt'), 'new\n');
-      expect(await cleanUp()).toBe('1 uncommitted/untracked file(s) in the submodule "lib"');
+      expect(await cleanUp()).toBe('1 uncommitted file in the submodule "lib"');
       await expect(removeManagedWorktree(repo, worktree)).rejects.toThrow('in the submodule "lib"');
 
       await git(inLib, 'add', '-A');
@@ -211,7 +211,7 @@ describe('resolveGitRepoRoot & inspectWorktreeSafety', () => {
       await git(inLib, 'checkout', '-b', 'mine');
       await git(inLib, 'commit', '-m', 'mine');
       await git(inLib, 'checkout', '--detach', 'HEAD~1');
-      expect(await cleanUp()).toBe('1 commit(s) that were never pushed in the submodule "lib"');
+      expect(await cleanUp()).toBe('1 commit that was never pushed in the submodule "lib"');
 
       await git(inLib, 'push', 'origin', 'mine');
       expect(await cleanUp()).toBeUndefined();

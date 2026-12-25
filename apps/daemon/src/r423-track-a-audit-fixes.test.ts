@@ -423,7 +423,7 @@ describe('Track A R423 audit fixes', () => {
       expect(delA.result?.worktreePreserved).toBe(true);
       expect(delA.result?.dirtyFilesCount).toBe(0);
       expect(delA.result?.unmergedCommitsCount).toBe(1);
-      expect(delA.result?.warning).toContain('unmerged commit');
+      expect(delA.result?.warning).toMatch(/1 commit that is on no other branch: [0-9a-f]+ unmerged feature/);
       expect(existsSync(childA.worktreePath)).toBe(true);
 
       // Case B: Dirty uncommitted file -> preserved on default session.delete!

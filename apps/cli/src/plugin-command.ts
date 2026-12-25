@@ -17,6 +17,7 @@ import {
   BundlePinRefusal,
   fetchAndVerifyBundle,
   installVerifiedBundle,
+  leftOutLines,
   listInstalledBundles,
   MAX_MARKETPLACE_INDEX_BYTES,
   type PinnedBundleSource,
@@ -1265,9 +1266,10 @@ export async function handlePluginSubcommand(input: {
       const othersNote = others.length > 0
         ? `Left as it was in that folder: ${sanitizeDisplayText(others.slice(0, 8).join(', '))}${others.length > 8 ? ` and ${others.length - 8} more` : ''}.\n`
         : '';
+      const leftOutNote = leftOutLines(built.leftOut).map((line) => `${sanitizeDisplayText(line)}\n`).join('');
       emit(
         { ok: true, ...built, ...(bundleNpm ? { warnings: [BUNDLE_NPM_SUPPLY_CHAIN_WARNING] } : {}) },
-        `Built plugin "${sanitizeDisplayText(built.srcDir)}" -> "${sanitizeDisplayText(built.outDir)}" (${built.files.length} files, ${built.bundledBytes} bytes bundled${bundleNpm ? ', --bundle-npm' : ''}).\n${othersNote}`,
+        `Built plugin "${sanitizeDisplayText(built.srcDir)}" -> "${sanitizeDisplayText(built.outDir)}" (${built.files.length} files, ${built.bundledBytes} bytes bundled${bundleNpm ? ', --bundle-npm' : ''}).\n${leftOutNote}${othersNote}`,
       );
       return 0;
     } catch (err) {

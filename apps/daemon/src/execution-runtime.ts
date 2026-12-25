@@ -28,6 +28,7 @@ import {
   createHiddenCheckpoint,
   createMultiRepoCheckpointGroup,
   describeUnsavedWork,
+  inspectWorktreeRemoval,
   inspectWorktreeSafety,
   isMarkedProductWorktree,
   listWorktrees,
@@ -87,6 +88,8 @@ export interface PreservedWorktreeInfo {
   readonly dirtyFilesCount: number;
   readonly unmergedCommitsCount: number;
   readonly reason: string;
+  /** What would be lost with it and its branch, a line for each kind. Empty when all of it is somewhere else as well. */
+  readonly lost: readonly string[];
 }
 
 export interface SessionWorktreeCleanupSummary {
@@ -606,12 +609,15 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
           );
           if (!safety.safeToDelete) {
             const effectiveBranch = safety.branchName ?? target.branchName;
+            const reason = describeUnsavedWork(safety);
+            const loss = await inspectWorktreeRemoval(target.repoRoot, target.worktreePath, { requireOsContainment: requireOs, branchGoesToo: true }).catch(() => undefined);
             preservedWorktrees.push({
               worktreePath: target.worktreePath,
               ...(effectiveBranch ? { branchName: effectiveBranch } : {}),
               dirtyFilesCount: safety.dirtyFilesCount,
               unmergedCommitsCount: safety.unmergedCommitsCount,
-              reason: describeUnsavedWork(safety),
+              reason,
+              lost: loss?.lost ?? [reason],
             });
             continue;
           }

@@ -47,6 +47,7 @@ export * from './program-conversations.ts';
 export * from './updates.ts';
 export * from './purchases.ts';
 export * from './usage.ts';
+export * from './worktrees.ts';
 export * from './core-records.ts';
 export * from './tool-output.ts';
 export * from './paged-list.ts';

@@ -30,7 +30,7 @@ const VALID_MCP_APP_NAV_TOKEN_RE = /^[a-fA-F0-9]{32,128}$/;
  * execute while blocking network egress, cross-origin framing, forms, and `<base>`.
  */
 export const MCP_APPS_OPAQUE_CSP =
-  "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://tauri.localhost https://tauri.localhost tauri://localhost";
+  "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://tauri.localhost https://tauri.localhost tauri://localhost";
 
 /**
  * Authoritative opaque-origin HTTP Content-Security-Policy for `GET /api/plugins/panel-html/:pluginId/:panelId`.
@@ -39,7 +39,7 @@ export const MCP_APPS_OPAQUE_CSP =
  * form submission, nested frames, or `<base>` URL hijacking.
  */
 export const PLUGIN_PANEL_HTML_SANDBOX_CSP =
-  "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://tauri.localhost https://tauri.localhost tauri://localhost";
+  "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://tauri.localhost https://tauri.localhost tauri://localhost";
 
 export interface HardenSandboxedSrcDocOptions {
   readonly allowForms?: boolean | undefined;
@@ -383,6 +383,7 @@ export function buildSandboxedSrcDocCsp(options?: {
     ...(allowInlineScripts ? ["script-src 'unsafe-inline'"] : []),
     "style-src 'unsafe-inline'",
     'img-src data:',
+    'font-src data:',
     "connect-src 'none'",
     "frame-src 'none'",
     formAction,

@@ -1554,9 +1554,12 @@ export async function autoLoadEnabledOptInModules(deps: EnabledModulesDeps & {
 }): Promise<void> {
   const { registry, failedBootModules, createContainedOptInModule, secretValuesProvider } = deps;
 
+  // What a schedule missed runs as soon as its module starts. It needs the user's time zone and what the other modules
+  // can do, so that module comes last.
+  const isLast = ({ manifest }: OptInModuleEntry): number => Number(manifest.id === 'mod-schedules');
   // Auto-load previously enabled opt-in modules (wrapped with workspace containment for non-admin devices;
   // per-module fault boundary prevents a single broken module from aborting daemon boot or blocking sibling modules)
-  for (const entry of enabledOptInEntries(deps)) {
+  for (const entry of enabledOptInEntries(deps).sort((a, b) => isLast(a) - isLast(b))) {
     const modId = entry.manifest.id;
     if (!registry.has(modId)) {
       const mod = createContainedOptInModule(entry);

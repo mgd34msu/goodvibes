@@ -759,7 +759,7 @@ describe('vcs-git', () => {
       expect(v4Cp.commitSha).toMatch(/^[0-9a-f]{40}$/);
 
       // Dirty worktree refusal without force, then clean force removal + branch cleanup
-      await expect(removeManagedWorktree(repo, v4Wt, { force: false, ...containment })).rejects.toThrow(/modified or untracked|dirty/i);
+      await expect(removeManagedWorktree(repo, v4Wt, { force: false, ...containment })).rejects.toThrow(/1 file that is in no commit: root\.txt/);
       const removedV4 = await removeManagedWorktree(repo, v4Wt, {
         force: true,
         deleteBranch: true,
@@ -808,7 +808,7 @@ describe('vcs-git', () => {
       const listed = await listWorktrees(repo);
       const userEntry = listed.find((w) => !w.isMain);
       expect(userEntry?.markedByProduct).toBe(false);
-      await expect(removeManagedWorktree(repo, userWt, { force: true })).rejects.toThrow(/missing goodvibes-created/i);
+      await expect(removeManagedWorktree(repo, userWt, { force: true })).rejects.toThrow(/GoodVibes did not make/);
       const pruned = await pruneOrphanManagedWorktrees(repo, new Set<string>(), { minAgeMs: 0 });
       expect(pruned.removedWorktreePaths).toEqual([]);
       expect(existsSync(userWt)).toBe(true);

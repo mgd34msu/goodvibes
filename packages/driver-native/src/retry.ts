@@ -113,6 +113,14 @@ export function isContextSizeExceededError(err: unknown): boolean {
   return /context_length_exceeded|prompt is too long|input is too long|too many tokens|maximum context length|request_too_large|string_above_max_length|exceeds? (?:the )?(?:model'?s? )?(?:max(?:imum)? )?context/i.test(text);
 }
 
+/** The provider will never take the request because of a picture or file in it: too big, or of a kind the model cannot read. */
+export function isRefusalOfFiles(err: unknown): boolean {
+  if (!(err instanceof ProviderHttpError)) return false;
+  if (err.statusCode === 413 || err.statusCode === 415) return true;
+  return (err.statusCode === 400 || err.statusCode === 422)
+    && /image|picture|vision|modalit|media|\bfiles?\b|attachment|document|\bpdf\b|audio|video/i.test(`${err.message} ${err.body}`);
+}
+
 /** Parse HTTP `Retry-After` header (delta seconds OR HTTP-date) into ms. */
 export function parseRetryAfterMs(rawHeader: string | null | undefined, now = Date.now()): number | undefined {
   if (!rawHeader) return undefined;

@@ -33,6 +33,14 @@ export {
   writeFileAtomic,
 } from './fs-safety.ts';
 export {
+  commitHomeReplacement,
+  dropHomeReplacement,
+  finishHomeReplacement,
+  HOME_REPLACEMENT_NAMES,
+  isHomeReplacementReady,
+  prepareHomeReplacement,
+} from './home-replacement.ts';
+export {
   DEFAULT_LOCAL_OPENAI_RUNTIMES,
   discoverLocalOpenAiRuntimes,
   discoverOpenAiModels,
@@ -63,6 +71,7 @@ export {
   FORBIDDEN_SYSTEM_PREFIXES,
   FORBIDDEN_SYSTEM_ROOTS,
   isCaseInsensitivePlatform,
+  isGoodVibesDatabaseFile,
   isPathAtOrInside,
   isPathEqual,
   isV4GoodVibesWorktreePath,
@@ -135,6 +144,7 @@ export { newFolderBehindLink, StandInFolders } from './new-files.ts';
 export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 export { planGitFilters, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
 export { MAX_LIST_PAGE_BYTES, namesNextPage, readAllPages, type ListPage } from './paged-list.ts';
+export { Pace, rest, STEP_MS } from './pace.ts';
 export {
   launchDetachedCommand,
   runContained,

@@ -672,9 +672,13 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   // If the local daemon restarts while a loopback browser tab is open, its in-memory session
   // cookie expires with 401; transparently re-establish a local same-origin session and reconnect.
   // Never override an explicit manual bearer-token login on loopback (M1).
+  // The client tries again by itself right after a refusal, so the connection is mostly `reconnecting` here.
+  const isSessionRefused = (connection === 'disconnected' || connection === 'reconnecting')
+    && /\b401\b|unauthorized|authentication failed/i.test(lastError ?? '');
   useEffect(() => {
     if (
-      isTauriDesktop()
+      !isSessionRefused
+      || isTauriDesktop()
       || !isLoopbackBrowserOrigin()
       || signedOut
       || pendingPair !== null
@@ -682,19 +686,18 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       || manualExplicitTokenRef.current.has('default')
       || activeEnvId !== 'default'
       || activeEnvIdRef.current !== 'default'
-      || connection !== 'disconnected'
     ) {
       return undefined;
     }
-    if (!/\b401\b|unauthorized|authentication failed/i.test(lastError ?? '')) {
-      return undefined;
-    }
-    const now = Date.now();
-    if (now - lastLocalReauthAttemptRef.current < 5_000) return undefined;
-    lastLocalReauthAttemptRef.current = now;
     const reqEpoch = hostEpochRef.current;
     let cancelled = false;
-    void bootstrapLocalLoopbackSessionDetailed({ preferFreshNonce: true }).then((res) => {
+    let isBusy = false;
+    const signInAgain = async (): Promise<void> => {
+      if (isBusy || Date.now() - lastLocalReauthAttemptRef.current < 5_000) return;
+      lastLocalReauthAttemptRef.current = Date.now();
+      isBusy = true;
+      const res = await bootstrapLocalLoopbackSessionDetailed({ preferFreshNonce: true });
+      isBusy = false;
       if (
         cancelled
         || hostEpochRef.current !== reqEpoch
@@ -711,11 +714,14 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       } else if (res.status === 'stale-nonce') {
         triggerGuardedLocalReauthReload();
       }
-    });
+    };
+    void signInAgain();
+    const timer = setInterval(() => void signInAgain(), 1_000);
     return () => {
       cancelled = true;
+      clearInterval(timer);
     };
-  }, [activeEnvId, activeEnvIdRef, connectClient, connection, hostEpochRef, lastError, pendingPair, signedOut]);
+  }, [activeEnvId, activeEnvIdRef, connectClient, hostEpochRef, isSessionRefused, pendingPair, signedOut]);
 
   // Cold-boot / reconnect desktop daemon re-discovery: if local daemon boots slowly (>4s)
   // or rotates token on restart, keep polling discover_daemon until connected.

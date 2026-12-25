@@ -18,7 +18,7 @@ import type {
   HarnessProviderService,
   ProgramSetups,
 } from '@goodvibes/driver-core';
-import type { ContextEditEntry, DecisionRouterTier, NativeAgentDriver } from '@goodvibes/driver-native';
+import type { DecisionRouterTier, NativeAgentDriver } from '@goodvibes/driver-native';
 import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
 import type { JudgmentAdapterKind, JudgmentPort } from '@goodvibes/judgment';
@@ -80,6 +80,7 @@ import type { DaemonExecutionRuntime } from './execution-runtime.ts';
 import type { CutOffWork } from './cut-off-work.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { ModelChoices } from './model-choices.ts';
+import type { ContextEdits } from './model-conversation.ts';
 import type { NextMessages } from './next-message.ts';
 import type { ProgramActivities } from './program-activity.ts';
 import type { ProgramAccounts } from './program-accounts.ts';
@@ -88,6 +89,7 @@ import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
+import type { DaemonUsageHistory } from './usage-history.ts';
 
 export interface OptInModuleEntry {
   readonly manifest: ModuleManifest;
@@ -427,6 +429,7 @@ export interface DaemonContext {
   readonly programServers: ProgramServers;
   /** What the user set for each account of an outside program. */
   readonly programAccounts: ProgramAccounts;
+  readonly usageHistory: DaemonUsageHistory;
   readonly fleet: FleetCoordinator;
   readonly pluginHost: DaemonPluginHost;
   readonly exposure: ExposureTracker;
@@ -469,7 +472,7 @@ export interface DaemonContext {
   readonly getTurnInjectionHistory: () => Promise<TurnInjectionHistory>;
   readonly sessionCwdCache: Map<string, string>;
   readonly pausedFleetSessions: Set<string>;
-  readonly pendingContextEdits: Map<string, ContextEditEntry[]>;
+  readonly pendingContextEdits: ContextEdits;
   readonly delegatedChildSessions: Set<string>;
   readonly delegationDepth: Map<string, number>;
   readonly triggerOriginSessions: Set<string>;
@@ -485,6 +488,8 @@ export interface DaemonContext {
   readonly getBootTiming: () => DaemonBootTiming;
   readonly rpcBudgetMonitor: DaemonRpcBudgetMonitor;
   readonly hasOsContainment: () => boolean;
+  /** Whether the user has switched the sandbox off for the commands of GoodVibes' own agent. */
+  readonly isSandboxOff: () => boolean;
   readonly secretValuesProvider: () => readonly string[];
   readonly assertDriverAllowedByManagedPolicy: (driverId: DriverId) => void;
   readonly assertModuleAllowedByManagedPolicy: (moduleId: string) => void;

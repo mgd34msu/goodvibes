@@ -28,6 +28,7 @@ import {
 } from '@goodvibes/contracts';
 import type { ContextEditEntry } from '@goodvibes/driver-native';
 import { cleanMessage } from './clean-messages.ts';
+import { conversationToMove, keepMovedConversation, MovedConversationSchema } from './model-conversation.ts';
 import { STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 import {
   redactExportText,
@@ -96,6 +97,8 @@ const HandoffEnvelopeV2Schema = z.object({
   toolOutputs: z.record(z.string().min(1).max(256), z.array(z.object({ turnId: z.string(), callId: z.string(), text: z.string() }))).optional(),
   /** Text shown between messages, by session. */
   notes: z.record(z.string().min(1).max(256), z.array(SessionNoteSchema).max(MAX_SESSION_NOTES)).optional(),
+  /** What the model of GoodVibes' own agent was given, by session. */
+  modelMessages: z.record(z.string().min(1).max(256), MovedConversationSchema).optional(),
   warnings: z.array(z.string()).optional(),
 });
 
@@ -494,6 +497,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
 
     const toolOutputs: NonNullable<HandoffEnvelopeV2['toolOutputs']> = {};
     const notes: NonNullable<HandoffEnvelopeV2['notes']> = {};
+    const modelMessages: NonNullable<HandoffEnvelopeV2['modelMessages']> = {};
     let shownCharsLeft = MAX_HANDOFF_SHOWN_CHARS;
 
     /** Take along what a session shows besides its messages, as far as there is room. */
@@ -518,6 +522,8 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         }
       }
       if (outputs.length > 0) toolOutputs[sessionId] = outputs;
+      const moved = conversationToMove(daemon.sink, sessionId, (text) => redactExportText(text, exportCtx));
+      if (moved.length > 0) modelMessages[sessionId] = moved;
     };
 
     const exportNodeCommon = async (sessionId: string): Promise<{
@@ -533,7 +539,8 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       if (!detail) {
         throw new Error(`Session not found during handoff export: ${sessionId}`);
       }
-      const { worktreePath: _wt, ...sessionNoHostPath } = detail.session;
+      // The other machine has accounts of its own.
+      const { worktreePath: _wt, accountId: _account, ...sessionNoHostPath } = detail.session;
       const attachedWorkspaces = daemon.sink.listSessionWorkspaces(sessionId);
       const safeWorkspaceRoots = attachedWorkspaces.length > 0
         ? attachedWorkspaces.map((r) => {
@@ -681,6 +688,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       ...(Object.keys(subagentGitBundles).length > 0 ? { subagentGitBundles } : {}),
       ...(Object.keys(toolOutputs).length > 0 ? { toolOutputs } : {}),
       ...(Object.keys(notes).length > 0 ? { notes } : {}),
+      ...(Object.keys(modelMessages).length > 0 ? { modelMessages } : {}),
       ...(exportWarnings.length > 0 ? { warnings: exportWarnings } : {}),
     };
   };
@@ -927,6 +935,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
           ...(m.usage ? { usage: m.usage } : {}),
           ...(m.model ? { model: m.model } : {}),
           ...(m.error ? { error: m.error } : {}),
+          ...(m.isSteered ? { isSteered: true } : {}),
           ...(m.turnId ? { turnId: m.turnId } : {}),
           createdAt: m.createdAt ?? (now + msgIdx),
           updatedAt: m.updatedAt ?? m.createdAt ?? (now + msgIdx),
@@ -944,12 +953,14 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         }];
       });
 
-      // Restore context edits in memory
-      if (node.contextEdits.length > 0) {
-        const restoredEdits: ContextEditEntry[] = node.contextEdits.map((e, i) => ({
+      /** The messages left out of what the model gets, by the ids they have here. */
+      const arrivedEdits = (): ContextEditEntry[] => node.contextEdits.flatMap((e, i) => {
+        const targetMessageId = e.targetMessageId === undefined ? undefined : messageIds.get(e.targetMessageId);
+        if (e.targetMessageId !== undefined && targetMessageId === undefined) return [];
+        return [{
           type: 'context_edit' as const,
           editId: e.editId,
-          ...(e.targetMessageId !== undefined ? { targetMessageId: e.targetMessageId } : {}),
+          ...(targetMessageId !== undefined ? { targetMessageId } : {}),
           ...(e.targetIndex !== undefined ? { targetIndex: e.targetIndex } : {}),
           operation: e.operation,
           ...(e.replacementContent !== undefined
@@ -958,9 +969,8 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
           ...(e.reason !== undefined ? { reason: e.reason } : {}),
           createdAt: e.createdAt,
           sequence: e.sequence ?? i,
-        }));
-        daemon.pendingContextEdits.set(created.id, restoredEdits);
-      }
+        }];
+      });
 
       // Restore queued messages cleanly
       for (let qIdx = 0; qIdx < node.queued.length; qIdx += 1) {
@@ -1054,6 +1064,8 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       const arrived = [...messages, ...arrivedNotes(), ...batch];
       if (arrived.length > 0) daemon.sink.commit(arrived);
       daemon.sink.addToolOutputs(created.id, outputs);
+      keepMovedConversation(daemon.sink, created.id, validated.modelMessages?.[node.session.id] ?? [], messageIds);
+      daemon.pendingContextEdits.set(created.id, arrivedEdits());
       totalImportedMessages += messages.length;
 
       return created.id;
@@ -1101,7 +1113,11 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
     });
     let payloadBuf = Buffer.from(JSON.stringify(envelope), 'utf8');
     // The conversation goes before what is shown beside it.
-    for (const without of [{ toolOutputs: undefined }, { toolOutputs: undefined, notes: undefined }]) {
+    for (const without of [
+      { modelMessages: undefined },
+      { modelMessages: undefined, toolOutputs: undefined },
+      { modelMessages: undefined, toolOutputs: undefined, notes: undefined },
+    ]) {
       if (payloadBuf.byteLength <= MAX_HANDOFF_V2_BYTES) break;
       payloadBuf = Buffer.from(JSON.stringify({ ...envelope, ...without }), 'utf8');
     }

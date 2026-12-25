@@ -20,7 +20,7 @@ import type { ProgramAccounts } from './program-accounts.ts';
 const MUSE_KEY = 'META_API_KEY';
 
 export interface AccountDriversDeps {
-  readonly accounts: Pick<ProgramAccounts, 'start' | 'noteWarnings'>;
+  readonly accounts: Pick<ProgramAccounts, 'start' | 'startNow' | 'noteWarnings'>;
   readonly harnessProviderService: HarnessProviderService;
   readonly dataDir: string;
   readonly requireOsContainment: () => boolean;
@@ -36,7 +36,7 @@ function common({ path, variables }: AccountStart): { readonly binaryPath?: stri
 
 export function claudeCode({ accounts, harnessProviderService, dataDir, requireOsContainment, mayHaveFullAccess }: AccountDriversDeps, plain: ClaudeCodeAgentDriver): AgentDriver {
   return withAccounts(plain, {
-    settings: (account) => accounts.start(account, 'claude-code'),
+    accounts,
     create: (set) => {
       const compactAt = set.fields[COMPACT_FIELD];
       const options: ClaudeCodeDriverOptions = {
@@ -57,7 +57,7 @@ export function claudeCode({ accounts, harnessProviderService, dataDir, requireO
 export function codex({ accounts, harnessProviderService, dataDir, requireOsContainment }: AccountDriversDeps): AgentDriver {
   const shared: CodexDriverOptions = { stateDir: dataDir, requireOsContainment };
   return withAccounts(new CodexAgentDriver({ ...shared, onAuthChanged: () => harnessProviderService.accountChanged('codex', {}) }), {
-    settings: (account) => accounts.start(account, 'codex'),
+    accounts,
     create: (set, account) => new CodexAgentDriver({
       ...shared,
       ...common(set),
@@ -72,7 +72,7 @@ export function codex({ accounts, harnessProviderService, dataDir, requireOsCont
 export function openCode({ accounts, dataDir, requireOsContainment }: AccountDriversDeps): AgentDriver {
   const shared = { stateDir: dataDir, requireOsContainment };
   return withAccounts(new OpenCodeAgentDriver(shared), {
-    settings: (account) => accounts.start(account, 'opencode'),
+    accounts,
     create: (set) => {
       const { [ADDRESS_FIELD]: address, [PASSWORD_FIELD]: password } = set.fields;
       return new OpenCodeAgentDriver({ ...shared, ...common(set), ...(address === undefined ? { password } : { server: { address, password } }) });
@@ -83,7 +83,7 @@ export function openCode({ accounts, dataDir, requireOsContainment }: AccountDri
 export function muse({ accounts, dataDir, requireOsContainment }: AccountDriversDeps): AgentDriver {
   const shared = { stateDir: dataDir, requireOsContainment };
   return withAccounts(new MuseAgentDriver(shared), {
-    settings: (account) => accounts.start(account, 'muse'),
+    accounts,
     create: (set) => new MuseAgentDriver({ ...shared, ...common(set), apiKey: set.variables[MUSE_KEY] }),
   });
 }
@@ -98,7 +98,7 @@ export function antigravity({ accounts, harnessProviderService, dataDir, require
     onModels: (list, profileId) => harnessProviderService.noteModels('antigravity', list, { profileId }),
   };
   return withAccounts(new AntigravityAgentDriver(shared), {
-    settings: (account) => accounts.start(account, 'antigravity'),
+    accounts,
     create: (set) => {
       const { [METHOD_FIELD]: method, [KEY_FIELD]: apiKey, [PROJECT_FIELD]: project, [LOCATION_FIELD]: location } = set.fields;
       return new AntigravityAgentDriver({

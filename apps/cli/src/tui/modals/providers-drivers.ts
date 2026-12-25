@@ -2,6 +2,7 @@ import { rankProviders, type ProgramAccountRef } from '@goodvibes/client-runtime
 import {
   ACCOUNT_STATE_LABELS,
   FIRST_ACCOUNT,
+  KEEPS_CONVERSATIONS,
   PROGRAM_NAMES,
   programAccountLine,
   programServerNote,
@@ -782,6 +783,10 @@ export function driverSetupKeys(setup: ProgramSetup): ReadonlyArray<{
   ];
 }
 
+/** Whether "Import conversations" can ask it; what is not installed has none. ACP agents are asked one by one. */
+export const keepsConversations = ({ id, installed }: Pick<DriverModalEntry, 'id' | 'installed'>): boolean =>
+  id === 'acp' || (installed && KEEPS_CONVERSATIONS.some((known) => known === id));
+
 function driverSetupLines(setup: ProgramSetup, tokens: TuiThemeTokens): InsetLine[] {
   const { problem, job } = setup;
   const terminalCommand = updateForTerminal(setup);
@@ -829,6 +834,7 @@ export function buildDriversModal(input: {
       ['⏎', 'switch driver'],
       ...(focused && focused.id !== 'native' ? [['a', 'accounts and settings'] satisfies KitHint] : []),
       ...(focused?.setup ? driverSetupKeys(focused.setup).map(({ key, label }): [string, string] => [key, label]) : []),
+      ...(focused && keepsConversations(focused) ? [['o', 'import conversations'] as const] : []),
       ['esc', 'close'],
     ],
     height: fitModalPresetHeight(input.rows, 'standard'),

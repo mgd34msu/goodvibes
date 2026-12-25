@@ -92,6 +92,7 @@ export interface ExecuteToolCallRoundInput {
   readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly judgmentPort?: JudgmentPort | (() => JudgmentPort | undefined) | undefined;
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
+  readonly isSandboxOff?: (() => boolean) | undefined;
   readonly history: ConversationMessage[];
   readonly turnMessageId?: string | undefined;
   readonly trackedReadFiles: Set<string>;
@@ -138,6 +139,7 @@ export async function executeToolCallRound(
     taintLedger,
     judgmentPort,
     requireOsContainment,
+    isSandboxOff,
     history,
     turnMessageId,
     trackedReadFiles,
@@ -555,6 +557,7 @@ export async function executeToolCallRound(
                   taintLedger,
                   judgmentPort: typeof judgmentPort === 'function' ? judgmentPort() : judgmentPort,
                   ...(resolvedRequireOsContainment ? { requireOsContainment: true } : {}),
+                  ...(isSandboxOff?.() ? { isSandboxOff: true } : {}),
                   ...(approvalOutcome.isolateNetwork !== undefined ? { isolateNetwork: approvalOutcome.isolateNetwork } : {}),
                 });
                 if (toolOut.ok) {

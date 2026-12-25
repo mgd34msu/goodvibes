@@ -22,6 +22,7 @@ import {
   modelSettingKey,
   optionsSettingKey,
   PASSWORD_FIELD,
+  PATH_FIELD,
   PROGRAM_NAMES,
   programKey,
   sameAccount,
@@ -43,8 +44,6 @@ import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import { accountFolders, conversationPlace, type AccountFolders, type AccountPlace } from './account-folders.ts';
 import { programProfileId } from './turn-driver.ts';
 
-const PATH_FIELD = 'path';
-
 interface Stored {
   readonly name?: string | undefined;
   readonly color?: string | undefined;
@@ -62,6 +61,13 @@ interface StoredVariable extends AccountVariable {
 }
 
 type SecretChange = { readonly name: string;readonly value: string | undefined };
+
+export interface KnownAccount extends ProgramAccount {
+  readonly name: string;
+  readonly isOn: boolean;
+  /** The server of the user that it runs on. */
+  readonly server: string | undefined;
+}
 
 export interface ProgramAccountsDeps {
   readonly sink: EventSink;
@@ -146,6 +152,18 @@ export class ProgramAccounts {
         .filter((ref) => programKey(ref.driverId, ref.acpAgentId) === key && ref.id !== FIRST_ACCOUNT);
       return [{ ...program, id: FIRST_ACCOUNT }, ...others];
     });
+  }
+
+  /** The accounts of one program, as its driver takes them, the first one in front. */
+  of(driverId: DriverId, acpAgentId?: string): readonly KnownAccount[] {
+    const key = programKey(driverId, acpAgentId);
+    return this.refs().filter((ref) => programKey(ref.driverId, ref.acpAgentId) === key).map((ref) => ({
+      acpAgentId,
+      profileId: ref.id === FIRST_ACCOUNT ? undefined : ref.id,
+      name: this.nameOf(ref),
+      isOn: this.stored(ref).isOff !== true,
+      server: serverOf(this.stored(ref).fields?.[ADDRESS_FIELD]) || undefined,
+    }));
   }
 
   private stored(ref: AccountRef): Stored {

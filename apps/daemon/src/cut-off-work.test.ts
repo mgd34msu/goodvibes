@@ -22,7 +22,7 @@ function boot(name: string, whileUp: (sink: EventSink, engine: SessionEngine, co
   const engine = new SessionEngine(sink, undefined, { deferOutboxDrain: true });
   const conversations = new DriverConversations(sink);
   const before = new Set(sink.listSessions().flatMap(({ id }) => sink.listMessages(id).map((message) => message.id)));
-  new CutOffWork(engine, sink, conversations).continueAfterStart(cutOffTurns);
+  new CutOffWork(engine, sink, conversations, () => true).continueAfterStart(cutOffTurns);
   const prompts = sink.listSessions().flatMap(({ id }) =>
     sink.listMessages(id).filter((message) => message.role === 'user' && !before.has(message.id)).map((message) => message.content.split('.')[0]!),
   );

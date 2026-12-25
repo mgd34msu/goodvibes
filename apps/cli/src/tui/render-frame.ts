@@ -7,6 +7,8 @@ import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
 import { closedMatches } from './closed-matches.ts';
 import type { CompositorModalState, SlashCompletionOverlayState } from './compositor.ts';
+import { shownContextUse } from './context-use.ts';
+import { shownConversationTotal } from './conversation-total.ts';
 import {
   buildAutonomyModal,
   buildBookmarksModal,
@@ -32,7 +34,9 @@ import {
   type SettingsLiveContext,
 } from './modals.ts';
 import { programOf } from '../program-models.ts';
+import { buildImportModal } from './modals/import-conversations.ts';
 import { buildProgramAccountsModal } from './modals/program-accounts.ts';
+import { buildUsageModal } from './modals/usage.ts';
 import { programAccountsOnScreen } from './program-accounts.ts';
 import { programServerOnScreen } from './program-sign-in.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
@@ -46,6 +50,8 @@ import {
   describeRunning,
   layoutTranscript,
   offeredNextMessage,
+  sessionFolder,
+  sessionFolderHere,
   shownBackgroundWork,
   stopKey,
   type ActiveWorkspaceModal,
@@ -116,7 +122,7 @@ export function getActiveSlashCompletions(s: TuiSessionState): SlashCompletionOv
   if (atMatch) {
     if (s.deps.sshActive) return undefined;
     const partial = atMatch[1] ?? '';
-    const files = completeAtFileCandidates(partial, s.cwd).slice(0, 10);
+    const files = completeAtFileCandidates(partial, sessionFolderHere(s)).slice(0, 10);
     if (files.length === 0) return undefined;
     if (raw !== s.lastSlashQuery) {
       s.slashCompletionIndex = 0;
@@ -131,26 +137,51 @@ export function getActiveSlashCompletions(s: TuiSessionState): SlashCompletionOv
 }
 
 export function getContextInspectorData(s: TuiSessionState): {
-  readonly contextWindow: number;
+  /** Missing until the service has told it. */
+  readonly contextWindow?: number | undefined;
   readonly systemTokens: number;
   readonly toolSchemaTokens: number;
+  /** What the whole conversation takes, when that was counted and not guessed from the texts shown. */
+  readonly usedTokens?: number | undefined;
   readonly messages: readonly { readonly role: 'system' | 'user' | 'assistant' | 'tool'; readonly label: string; readonly tokens: number }[];
   readonly warnCompact: boolean;
 } {
   const msgs = (s.client.getState().messagesBySession[s.activeSessionId] ?? []).filter((m) => !holdsOnlyStarted(m));
   const cur = getActiveSession(s);
-  const contextWindow = cur.model?.includes('claude') ? 200_000 : cur.model?.includes('gemini') ? 1_000_000 : 128_000;
-  const systemTokens = 1_200;
-  const toolSchemaTokens = s.toolCount * 110;
   const messages = msgs.map((m) => ({
     role: m.role,
     label: m.content.replace(/\s+/g, ' ').slice(0, 72) || '(empty)',
     tokens: Math.max(1, Math.ceil(m.content.length / 4)),
   }));
+  if (cur.driverId === 'native') {
+    const use = shownContextUse(s);
+    return {
+      contextWindow: use?.contextWindow,
+      systemTokens: 0,
+      toolSchemaTokens: use?.toolTokens ?? 0,
+      usedTokens: use?.usedTokens,
+      messages,
+      warnCompact: use !== undefined && use.usedTokens >= use.contextWindow * 0.8,
+    };
+  }
+  const contextWindow = cur.model?.includes('claude') ? 200_000 : cur.model?.includes('gemini') ? 1_000_000 : 128_000;
+  const systemTokens = 1_200;
+  const toolSchemaTokens = s.toolCount * 110;
   const totalMsgTokens = messages.reduce((a, m) => a + m.tokens, 0);
   const totalTokens = systemTokens + toolSchemaTokens + totalMsgTokens;
-  const pct = contextWindow > 0 ? (totalTokens / contextWindow) * 100 : 0;
-  return { contextWindow, systemTokens, toolSchemaTokens, messages, warnCompact: pct >= 80 };
+  return { contextWindow, systemTokens, toolSchemaTokens, messages, warnCompact: totalTokens >= contextWindow * 0.8 };
+}
+
+const listNumbers = new WeakMap<object, number>();
+let lastListNumber = 0;
+
+/** A number for a list as it was loaded: another one means other contents. */
+function keyOf(list: object): number {
+  const known = listNumbers.get(list);
+  if (known !== undefined) return known;
+  lastListNumber += 1;
+  listNumbers.set(list, lastListNumber);
+  return lastListNumber;
 }
 
 function computeWorkspaceModalCacheKey(
@@ -166,13 +197,14 @@ function computeWorkspaceModalCacheKey(
       const msgs = s.client.getState().messagesBySession[s.activeSessionId] ?? [];
       const cur = getActiveSession(s);
       const last = msgs[msgs.length - 1];
-      return `${base}|${wm.scrollBack}|${msgs.length}|${last?.id ?? ''}:${last?.content.length ?? 0}|${s.toolCount}|${cur.model ?? ''}`;
+      const use = shownContextUse(s);
+      return `${base}|${wm.scrollBack}|${msgs.length}|${last?.id ?? ''}:${last?.content.length ?? 0}|${s.toolCount}|${cur.model ?? ''}|${use?.usedTokens ?? ''}/${use?.contextWindow ?? ''}`;
     }
     case 'compaction':
       return `${base}|${wm.selectedIndex}|${wm.entries.length}|${wm.entries[0]?.snapshotId ?? ''}`;
     case 'changes': {
       const f = wm.files[wm.selectedIndex];
-      return `${base}|${wm.scope}|${wm.selectedIndex}|${wm.diffScrollOffset}|${wm.files.length}|${f?.path ?? ''}:${f?.staged ? 1 : 0}:${f?.reviewed ? 1 : 0}:${f?.added ?? 0}:${f?.removed ?? 0}|${wm.recentCommits.length}|${wm.commentMode ? `c:${wm.commentDraft}` : ''}|${wm.commitMode ? `g:${wm.commitDraft}` : ''}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.scope}|${wm.selectedIndex}|${wm.diffScrollOffset}|${wm.files.length}|${wm.isLoading ? 1 : 0}${wm.problem ?? ''}|${keyOf(wm.files)}:${f?.path ?? ''}:${f?.isCut ? 1 : 0}:${f?.reviewed ? 1 : 0}|${wm.recentCommits.length}|${wm.commentMode ? `c:${wm.commentDraft}` : ''}|${wm.commitMode ? `g:${wm.commitDraft}` : ''}|${wm.statusNotice ?? ''}`;
     }
     case 'bookmarks': {
       const list = s.bookmarks.list();
@@ -213,6 +245,8 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.themes.length}|${wm.selectedIndex}`;
     case 'sessions':
       return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${wm.sessions.length}`;
+    case 'import':
+      return `${base}|${wm.revision}`;
     case 'modules':
       return `${base}|${wm.query}|${wm.selectedIndex}|${wm.modules.map((m) => (m.enabled ? '1' : '0')).join('')}|${wm.statusNotice ?? ''}`;
     case 'plugins':
@@ -221,6 +255,8 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.panels.length}|${wm.selectedPanelIndex}|${wm.loading ? 1 : 0}|${wm.error ?? ''}|${wm.scrollOffset}|${wm.selectedActionIndex}|${wm.activeTabId ?? ''}|${wm.formEditing ? 1 : 0}|${JSON.stringify(wm.formValues)}|${wm.renderedPanel?.id ?? ''}:${wm.renderedPanel?.content?.length ?? 0}:${wm.renderedPanel?.structured?.text ?? ''}|${wm.statusNotice ?? ''}`;
     case 'hosts':
       return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.hosts.map((h) => `${h.id}:${h.active ? 1 : 0}:${h.routeTier}:${h.powerState}:${h.status}:${h.isDefault ? 1 : 0}`).join(',')}|${wm.confirmRemoveId ?? ''}|${wm.statusNotice ?? ''}|${wm.powerSummary ?? ''}|${wm.formField}|${wm.form.label}|${wm.form.url}|${wm.form.relayUrl}|${wm.form.routeTier}|${wm.form.isDefault ? 1 : 0}`;
+    case 'usage':
+      return `${base}|${wm.change}`;
     case 'setup': {
       const topic = ONBOARDING_TOPICS[wm.topicIndex] ?? 'model';
       const fields = wm.fieldsByTopic[topic] ?? [];
@@ -281,6 +317,7 @@ function buildWorkspaceModalLayerUncached(
       contextWindow: ctxData.contextWindow,
       systemTokens: ctxData.systemTokens,
       toolSchemaTokens: ctxData.toolSchemaTokens,
+      usedTokens: ctxData.usedTokens,
       scrollBack: wm.scrollBack,
       messages: ctxData.messages,
       isLight,
@@ -311,6 +348,8 @@ function buildWorkspaceModalLayerUncached(
       ...(wm.commentMode ? { commentDraft: wm.commentDraft } : {}),
       ...(wm.commitMode ? { commitDraft: wm.commitDraft } : {}),
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      problem: wm.problem,
+      isLoading: wm.isLoading,
       isLight,
       tokens,
     });
@@ -455,7 +494,8 @@ function buildWorkspaceModalLayerUncached(
   }
   if (wm.kind === 'settings') {
     const ctxData = getContextInspectorData(s);
-    const usedTok = ctxData.systemTokens + ctxData.toolSchemaTokens + ctxData.messages.reduce((sum, m) => sum + m.tokens, 0);
+    const usedTok = ctxData.usedTokens
+      ?? ctxData.systemTokens + ctxData.toolSchemaTokens + ctxData.messages.reduce((sum, m) => sum + m.tokens, 0);
     const curSess = getActiveSession(s);
     const st = s.client.getState();
     const liveContext: SettingsLiveContext = {
@@ -532,6 +572,10 @@ function buildWorkspaceModalLayerUncached(
     });
     return { kind: 'surface', title: 'Sessions', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
+  if (wm.kind === 'import') {
+    const layer = buildImportModal({ screen: wm, cols, rows, isLight, tokens });
+    return { kind: 'surface', title: 'Import conversations', query: wm.query, items: [], selectedIndex: 0, surfaceLayer: layer };
+  }
   if (wm.kind === 'modules') {
     const layer = buildModulesModal({
       cols,
@@ -597,6 +641,10 @@ function buildWorkspaceModalLayerUncached(
     });
     return { kind: 'surface', title: 'Hosts & Remote Daemons', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
+  if (wm.kind === 'usage') {
+    const layer = buildUsageModal(wm, { cols, rows, isLight, tokens });
+    return { kind: 'surface', title: 'Usage', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+  }
   const topic = ONBOARDING_TOPICS[wm.topicIndex] ?? 'model';
   const fields = wm.fieldsByTopic[topic] ?? [];
   const layer = buildOnboardingWizardModal({
@@ -657,8 +705,13 @@ export function renderTuiFrame(s: TuiSessionState): void {
 
   const effectivePermMode = s.activeModeOverride ?? st.permissionMode;
   const sessionMsgs = (st.messagesBySession[s.activeSessionId] ?? []).filter((m) => !holdsOnlyStarted(m));
-  const estTokens = sessionMsgs.reduce((acc, m) => acc + Math.ceil(m.content.length / 4), 0);
-  const contextPercent = sessionMsgs.length > 0 ? Math.min(100, Math.max(1, Math.round((estTokens / 200_000) * 100))) : undefined;
+  const contextUse = shownContextUse(s);
+  const usedShare = cur.driverId !== 'native'
+    ? sessionMsgs.reduce((acc, m) => acc + Math.ceil(m.content.length / 4), 0) / 200_000
+    : contextUse && contextUse.usedTokens / contextUse.contextWindow;
+  const contextPercent = sessionMsgs.length > 0 && usedShare !== undefined
+    ? Math.min(100, Math.max(1, Math.round(usedShare * 100)))
+    : undefined;
   const slashCompletions = getActiveSlashCompletions(s);
 
   const activePluginPrompt = s.pendingPluginPrompts[0];
@@ -681,7 +734,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
   const frame = s.compositor.render({
     header: {
       driverId: cur.driverId,
-      model: cur.model,
+      model: cur.model ?? contextUse?.model,
       permissionMode: effectivePermMode,
       autonomyLevel: getCurrentAutonomyLevel(s),
       gitBranch: cur.branchName,
@@ -698,6 +751,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
       version: s.deps.cliVersion,
       where: formatActiveHostChrome(s),
       ...(contextPercent !== undefined ? { contextPercent } : {}),
+      conversationTotal: shownConversationTotal(s),
       fallbackActive: s.autonomyFallbackActive,
       ...(isTurnRunning(s)
         ? {
@@ -714,7 +768,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
           : {}),
     },
     splash: {
-      workingDir: s.cwd,
+      workingDir: sessionFolder(s),
       model: cur.model ?? 'default',
       provider: cur.driverId,
       toolCount: s.toolCount,

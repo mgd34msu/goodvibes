@@ -64,6 +64,9 @@ const STOP_RETRY_MS = 200;
 const FORCED_STOP_GRACE_MS = 10;
 const LAST_STOP_TIMEOUT_MS = 2_000;
 const MODEL_LIST_TIMEOUT_MS = 5_000;
+/** Codex reads the whole thread before it answers. */
+const REOPEN_TIMEOUT_MS = 90_000;
+const IS_WRITTEN_IN = /active writer|thread writer/i;
 const STEER_SPEED_TIMEOUT_MS = 5_000;
 
 export interface CodexConversationInput {
@@ -162,14 +165,23 @@ export class CodexConversation implements DriverSession {
     let isReopened = false;
     if (resumeSessionId) {
       try {
-        opened = await this.openThread('thread/resume', { threadId: resumeSessionId }, shortening);
+        opened = await this.openThread(
+          'thread/resume',
+          { threadId: resumeSessionId, excludeTurns: true },
+          shortening,
+          Math.max(startTimeoutMs, REOPEN_TIMEOUT_MS),
+        );
         isReopened = true;
       } catch (err) {
-        // Codex no longer has the thread: a new one begins below, with the history as text.
-        if (this.server.hasEnded) throw err;
+        // A new thread, begun below with the history as text, only when Codex no longer has this one:
+        // while another Codex writes in it, or when no answer came, that would part the conversation.
+        if (!(err instanceof CodexRefusalError)) throw err;
+        if (IS_WRITTEN_IN.test(err.message)) {
+          throw new Error(`This conversation is open in another Codex. Close it there, then send the message again. Codex says: ${err.message}`);
+        }
       }
     }
-    if (!isReopened) opened = await this.openThread('thread/start', {}, shortening);
+    if (!isReopened) opened = await this.openThread('thread/start', {}, shortening, startTimeoutMs);
     const thread = record(opened?.['thread']);
     this.threadId = String(thread?.['id'] ?? opened?.['threadId'] ?? (isReopened ? resumeSessionId : sessionOpts.sessionId));
     this.threadModel = words(opened?.['model']) ?? words(thread?.['model'])
@@ -184,12 +196,17 @@ export class CodexConversation implements DriverSession {
    * Codex refuses to leave out a server that is no longer in its settings. Which one that is it says in
    * its error, and otherwise it is asked again without any.
    */
-  private async openThread(method: 'thread/start' | 'thread/resume', which: Fields, shortening: Fields): Promise<Fields | undefined> {
-    const { sessionOpts, startTimeoutMs } = this.input;
+  private async openThread(
+    method: 'thread/start' | 'thread/resume',
+    which: Fields,
+    shortening: Fields,
+    timeoutMs: number,
+  ): Promise<Fields | undefined> {
+    const { sessionOpts } = this.input;
     let leftOut = (sessionOpts.leftOutServers ?? []).filter((name) => canLeaveOutServer({ driverId: 'codex', name }));
     for (;;) {
       try {
-        return record(await this.server.request(method, { ...which, ...this.threadSettings(leftOut, shortening) }, { timeoutMs: startTimeoutMs }));
+        return record(await this.server.request(method, { ...which, ...this.threadSettings(leftOut, shortening) }, { timeoutMs }));
       } catch (err) {
         if (leftOut.length === 0 || !(err instanceof CodexRefusalError)) throw err;
         const others = leftOut.filter((name) => !err.message.includes(name));

@@ -362,6 +362,8 @@ export const MessageRecordSchema = z.object({
   model: z.string().optional(),
   /** Why the turn failed. */
   error: z.string().optional(),
+  /** The reply was stopped for the instruction that follows it. */
+  isSteered: z.boolean().optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });

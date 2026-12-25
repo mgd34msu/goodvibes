@@ -189,6 +189,8 @@ export interface ToolExecutionContext {
   readonly judgmentPort?: JudgmentPort | undefined;
   /** Require OS sandbox containment fail-closed (e.g. from ManagedPolicy `requireOsContainment`). */
   readonly requireOsContainment?: boolean | undefined;
+  /** The user has switched the OS sandbox off. What has to run in it still does. */
+  readonly isSandboxOff?: boolean | undefined;
   /** Network isolation directive propagated from PolicyDecision / session policy (`true` = disable network, `false` = explicitly permitted). */
   readonly isolateNetwork?: boolean | undefined;
   /** Optional OS containment backend availability probe override for deterministic unit tests. */
@@ -199,6 +201,8 @@ export interface ToolContainmentResolution {
   readonly requireBoundary: boolean;
   readonly isolateNetwork: boolean;
   readonly hasOsContainment: boolean;
+  /** False only when the user has switched the sandbox off and nothing else asks for it. */
+  readonly useSandbox: boolean;
   readonly blockedError?: string | undefined;
 }
 
@@ -207,7 +211,7 @@ export interface ToolContainmentResolution {
  * `exec`, `bg_exec`, and `repl`.
  */
 export function resolveToolContainment(
-  ctx: Pick<ToolExecutionContext, 'requireOsContainment' | 'isolateNetwork' | 'hasOsContainment'>,
+  ctx: Pick<ToolExecutionContext, 'requireOsContainment' | 'isSandboxOff' | 'isolateNetwork' | 'hasOsContainment' | 'isReadOnlySession' | 'readOnlyWorkspaceRoots'>,
   input?: {
     readonly requireSandbox?: boolean | undefined;
     readonly isolateNetwork?: boolean | undefined;
@@ -219,13 +223,16 @@ export function resolveToolContainment(
     ? ctx.hasOsContainment()
     : hasOsContainmentBackend();
   const needsOsContainment = requireBoundary || isolateNetwork;
+  // Only the sandbox keeps a command from writing where the session may only read.
+  const isPartReadOnly = ctx.isReadOnlySession === true || (ctx.readOnlyWorkspaceRoots?.length ?? 0) > 0;
+  const useSandbox = ctx.isSandboxOff !== true || needsOsContainment || isPartReadOnly;
   if (needsOsContainment && !hasOsContainment) {
     const blockedError = isolateNetwork
       ? 'Refused to execute with isolateNetwork=true because no OS sandbox backend (bwrap, seatbelt, or Landlock) is available.'
       : 'Refused to execute because OS sandbox containment (bwrap, seatbelt, or Landlock) is required but unavailable on this host.';
-    return { requireBoundary, isolateNetwork, hasOsContainment, blockedError };
+    return { requireBoundary, isolateNetwork, hasOsContainment, useSandbox, blockedError };
   }
-  return { requireBoundary, isolateNetwork, hasOsContainment };
+  return { requireBoundary, isolateNetwork, hasOsContainment, useSandbox };
 }
 
 export interface ToolRunOutput {
@@ -1471,7 +1478,7 @@ export function createBuiltinCoreTools(options?: {
   }> = {
     name: 'exec',
     riskClass: 'exec',
-    description: 'Execute a shell command inside the workspace through the OS sandbox (bwrap on Linux, Seatbelt on macOS) with 4-level stream shaping.',
+    description: 'Execute a shell command inside the workspace through the OS sandbox (bwrap on Linux, Seatbelt on macOS), unless the user has switched the sandbox off, with 4-level stream shaping.',
     inputSchema: z.object({
       command: z.string().min(1).describe('Shell command to execute'),
       cwd: z.string().optional().describe('Optional working directory inside workspace'),
@@ -1514,7 +1521,7 @@ export function createBuiltinCoreTools(options?: {
           ...(binds.extraRwBinds.length > 0 ? { extraRwBinds: binds.extraRwBinds } : {}),
           ...(binds.extraRoBinds.length > 0 ? { extraRoBinds: binds.extraRoBinds } : {}),
           ...(binds.readOnlyCwd ? { readOnlyCwd: true } : {}),
-          useBubblewrap: true,
+          useBubblewrap: containment.useSandbox,
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
           timeoutMs,
@@ -1543,7 +1550,7 @@ export function createBuiltinCoreTools(options?: {
       const isSandboxed = res.sandboxedWithBwrap || sandboxBoundary !== 'none';
       const containmentWarning =
         res.containmentWarning?.trim()
-        || (!isSandboxed
+        || (!isSandboxed && containment.useSandbox
           ? 'OS containment is unavailable on this host (no bwrap, Seatbelt, or Landlock backend); command ran unconfined on the host with a sanitized environment.'
           : undefined);
       const formatted = formatExecResult(
@@ -2441,7 +2448,7 @@ export function createBuiltinCoreTools(options?: {
       try {
         wrapped = wrapContainedCommand(resolveShellCommandArgv(cmd), {
           cwd: safeCwd,
-          useBubblewrap: true,
+          useBubblewrap: containment.useSandbox,
           ...(bgBinds.extraRwBinds.length > 0 ? { extraRwBinds: bgBinds.extraRwBinds } : {}),
           ...(bgBinds.extraRoBinds.length > 0 ? { extraRoBinds: bgBinds.extraRoBinds } : {}),
           ...(bgBinds.readOnlyCwd ? { readOnlyCwd: true } : {}),
@@ -2590,7 +2597,7 @@ export function createBuiltinCoreTools(options?: {
       });
       const bgWarning =
         wrapped.containmentWarning?.trim()
-        || (!wrapped.sandboxedWithBwrap && wrapped.sandboxBackend === 'none'
+        || (!wrapped.sandboxedWithBwrap && wrapped.sandboxBackend === 'none' && containment.useSandbox
           ? 'OS containment is unavailable on this host (no bwrap, Seatbelt, or Landlock backend); background process is running unconfined on the host with a sanitized environment.'
           : undefined);
       return {

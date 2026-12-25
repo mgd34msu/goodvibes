@@ -21,6 +21,7 @@ import {
   type ModuleModalEntry,
   type SettingsModalEntry,
 } from '../modals.ts';
+import { MODULE_SWITCH_OVER_SSH, moduleBehind, setModuleSwitch, SIGN_IN_PROVIDERS, SIGN_IN_SETTING } from '../setting-switches.ts';
 import { getAllTuiThemes } from '../themes.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import { getActiveSession, getCurrentAutonomyLevel, setReplyDetails, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
@@ -59,10 +60,9 @@ export function activateSettingsEntry(
   const hostGen = tui.hostGen;
   const rawIdx = wm.entries.findIndex((e) => e.id === entry.id);
   if (entry.kind === 'toggle' && entry.settingKey) {
-    if (entry.settingKey === 'channels.enabled' && tui.deps.sshActive) {
-      const msg = 'Chat App Bridges (mod-channels) cannot be enabled or disabled while --ssh remote-only isolation is active.';
-      wm.statusNotice = msg;
-      actions.setTransientStatus(msg);
+    if (moduleBehind(entry.settingKey) && tui.deps.sshActive) {
+      wm.statusNotice = MODULE_SWITCH_OVER_SSH;
+      actions.setTransientStatus(MODULE_SWITCH_OVER_SSH);
       actions.renderNow();
       return;
     }
@@ -75,11 +75,8 @@ export function activateSettingsEntry(
     if (entry.id === 'toggle:showThinking') setReplyDetails(tui, nextBool, tui.showUsage);
     if (entry.id === 'toggle:showUsage') setReplyDetails(tui, tui.showThinking, nextBool);
     wm.statusNotice = `${entry.label}: ${nextVal}`;
-    const applyToggle = entry.settingKey === 'channels.enabled'
-      ? (async () => {
-          await tui.client.call('modules.setEnabled', { moduleId: 'mod-channels', enabled: nextBool });
-          await tui.client.call('settings.set', { key: 'channels.enabled', value: nextBool }).catch(() => {});
-        })()
+    const applyToggle = moduleBehind(entry.settingKey)
+      ? setModuleSwitch(tui.client, entry.settingKey, nextBool)
       : tui.client.call('settings.set', { key: entry.settingKey, value: nextBool });
     void applyToggle
       .then(() => {
@@ -503,6 +500,10 @@ export function handleSessionsModalKey(
     actions.renderNow();
     return;
   }
+  if (ev.ctrl && ev.name === 'o') {
+    void actions.openWorkspaceModal('import');
+    return;
+  }
   if (ev.ctrl && ev.name === 'n') {
     actions.closeModal(null);
     tui.lineChain = tui.lineChain
@@ -672,6 +673,9 @@ export function handleOnboardingModalKey(
         const themeChoices = ['auto', ...getAllTuiThemes(tui.dataDir).map((t) => t.id)];
         const curIdx = themeChoices.indexOf(String(f.value));
         fields[wm.selectedIndex] = { ...f, value: themeChoices[(curIdx + 1) % themeChoices.length]!, dirty: true, validationError: undefined };
+      } else if (f.id === SIGN_IN_SETTING) {
+        const curIdx = SIGN_IN_PROVIDERS.findIndex((name) => name === f.value);
+        fields[wm.selectedIndex] = { ...f, value: SIGN_IN_PROVIDERS[(curIdx + 1) % SIGN_IN_PROVIDERS.length]!, dirty: true, validationError: undefined };
       } else if (f.id === 'model.reasoningEffort') {
         const curIdx = REASONING_EFFORTS.indexOf(String(f.value) as (typeof REASONING_EFFORTS)[number]);
         fields[wm.selectedIndex] = { ...f, value: REASONING_EFFORTS[(curIdx + 1) % REASONING_EFFORTS.length]!, dirty: true, validationError: undefined };
@@ -746,6 +750,11 @@ export function handleOnboardingModalKey(
           const val = typeof f.value === 'string' ? f.value.trim() : '';
           if (!allowedThemes.includes(val)) {
             validationError = `Invalid theme "${val}". Allowed: ${allowedThemes.join(', ')}`;
+          }
+        } else if (f.id === SIGN_IN_SETTING) {
+          const val = typeof f.value === 'string' ? f.value.trim() : '';
+          if (!SIGN_IN_PROVIDERS.some((name) => name === val)) {
+            validationError = `Unknown provider "${val}". Allowed: ${SIGN_IN_PROVIDERS.join(', ')}`;
           }
         }
         topicFields[fIdx] = { ...f, validationError };
@@ -883,7 +892,7 @@ export function handleOnboardingModalKey(
               },
             });
           }
-        } else if (f.id === 'channels.enabled') {
+        } else if (moduleBehind(f.id)) {
           const nextEnabled = Boolean(f.value);
           saveTasks.push({
             topicIdx: tIdx,
@@ -891,11 +900,8 @@ export function handleOnboardingModalKey(
             label: f.label,
             submittedValue: f.value,
             run: async () => {
-              if (tui.deps.sshActive) {
-                throw new Error('Chat App Bridges (mod-channels) cannot be changed while --ssh remote-only isolation is active.');
-              }
-              await tui.client.call('modules.setEnabled', { moduleId: 'mod-channels', enabled: nextEnabled });
-              await tui.client.call('settings.set', { key: 'channels.enabled', value: nextEnabled }).catch(() => {});
+              if (tui.deps.sshActive) throw new Error(MODULE_SWITCH_OVER_SSH);
+              await setModuleSwitch(tui.client, f.id, nextEnabled);
             },
           });
         } else {

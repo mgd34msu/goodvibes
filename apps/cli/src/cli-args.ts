@@ -18,20 +18,20 @@ export * from './cli/args-parse.ts';
  * filenames or dynamic command suggestions can never inject raw terminal escapes.
  */
 export function createInlineLineCompleter(options: {
-  readonly cwd: string;
+  readonly getCwd: () => string;
   readonly commands: readonly SlashCommandDef[];
   readonly slashMap: ReadonlyMap<string, SlashCommandDef>;
   readonly sshActive?: boolean | undefined;
   /** The open approval cards, so `/approve` completes only the answers a card offers. */
   readonly getApprovals?: (() => readonly ApprovalRecord[]) | undefined;
 }): (line: string) => [string[], string] {
-  const { cwd, commands, slashMap, sshActive, getApprovals } = options;
+  const { getCwd, commands, slashMap, sshActive, getApprovals } = options;
   return (line: string): [string[], string] => {
     const atMatch = /(?:^|\s)@([A-Za-z0-9._/-]*)$/.exec(line);
     if (atMatch) {
       if (sshActive) return [[], line];
       const partial = atMatch[1] ?? '';
-      const entries = completeAtFileCandidates(partial, cwd);
+      const entries = completeAtFileCandidates(partial, getCwd());
       const prefix = line.slice(0, line.length - partial.length);
       return [entries.map((e) => `${prefix}${e}`), line];
     }

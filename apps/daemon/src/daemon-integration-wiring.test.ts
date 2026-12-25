@@ -583,7 +583,7 @@ describe('Daemon integration wiring regressions', () => {
     }
   });
 
-  test('fleet.pause preserves queued messages on cancel and fleet.resume drains them cleanly; manual session.compact preserves tool activity without corrupting to user role and clears pendingContextEdits', async () => {
+  test('fleet.pause preserves queued messages on cancel and fleet.resume drains them cleanly; manual session.compact preserves tool activity without corrupting to user role and keeps the edits of kept messages', async () => {
     const dataDir = makeTempDir('gv-pause-compact-');
     const workspaceDir = makeTempDir('gv-pause-ws-');
 
@@ -787,13 +787,14 @@ describe('Daemon integration wiring regressions', () => {
       expect(assistantWithTools?.tools?.[0]?.toolName).toBe('read');
       expect(assistantWithTools?.tools?.[0]?.detail).toBe('contents of file_5.ts');
 
-      // pendingContextEdits must have been cleared on compaction
-      const editsAfter = await rpc<{ readonly edits: readonly unknown[] }>(daemon.url, daemon.token, 'session.contextEdit', {
+      // The changed message is still there, and so is the change of what the model gets of it
+      const editsAfter = await rpc<{ readonly edits: ReadonlyArray<{ readonly targetMessageId?: string }> }>(daemon.url, daemon.token, 'session.contextEdit', {
         sessionId: s2,
         action: 'list',
       });
       expect(editsAfter.ok).toBe(true);
-      expect(editsAfter.result?.edits.length).toBe(0);
+      expect(editsAfter.result?.edits.map((e) => e.targetMessageId)).toEqual(['m_u_5']);
+      expect(afterCompact.some((m) => m.id === 'm_u_5')).toBe(true);
 
       // Cold hydration passes persisted message IDs into driver.startSession({ history })
       receivedHistoryIds.length = 0;

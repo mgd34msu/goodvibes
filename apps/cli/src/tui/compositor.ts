@@ -948,6 +948,8 @@ export interface CompositorHeaderState {
   readonly version?: string | undefined;
   readonly where?: string | undefined;
   readonly contextPercent?: number | undefined;
+  /** What the session used since it began, in a few words. */
+  readonly conversationTotal?: string | undefined;
   readonly fallbackActive?: boolean | undefined;
   readonly throbberText?: string | undefined;
   readonly throbberElapsedMs?: number | undefined;
@@ -958,7 +960,7 @@ export interface CompositorHeaderState {
 }
 
 export interface FooterHitTarget {
-  readonly id: 'autonomy' | 'changes' | 'context' | 'model' | 'palette' | 'fleet';
+  readonly id: 'autonomy' | 'changes' | 'context' | 'usage' | 'model' | 'palette' | 'fleet';
   readonly row: number;
   readonly startCol: number;
   readonly endCol: number;
@@ -1753,6 +1755,9 @@ export function buildScreenFrame(
     const ctxColor = pct >= 80 ? tokens.error : pct >= 65 ? tokens.warning : tokens.textFaint;
     rightCandidates.push({ priority: 3, rendered: `${fg(ctxColor)}context ${pct}%${rst}` });
   }
+  if (state.header.conversationTotal) {
+    rightCandidates.push({ priority: 1, rendered: `${fg(tokens.textFaint)}${state.header.conversationTotal}${rst}` });
+  }
   rightCandidates.push({ priority: 4, rendered: `${fg(tokens.textFaint)}model ${truncateDisplay(safeModelLabel, 28)}${rst}` });
   rightCandidates.push({ priority: 5, rendered: `${renderKeycapPill('ctrl+k', tokens, colorOn)} ${fg(tokens.textFaint)}menu${rst}` });
 
@@ -2223,6 +2228,7 @@ export function buildScreenFrame(
     const pct = Math.max(0, Math.min(100, Math.round(state.header.contextPercent)));
     addFooterRange('context', `context ${pct}%`);
   }
+  if (state.header.conversationTotal) addFooterRange('usage', state.header.conversationTotal);
   addFooterRange('model', `model ${truncateDisplay(safeModelLabel, 28)}`);
   addFooterRange('palette', 'ctrl+k', 'menu');
   if (state.header.activeFleetCount > 0) {

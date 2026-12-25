@@ -20,7 +20,6 @@ import {
   MAX_NON_SSE_RESPONSE_BYTES,
   MAX_STREAM_TOOL_CALLS,
   nonEmptyString,
-  providerCostOrFallback,
   readSseLines,
   readWireJsonResponse,
   setHeaderCaseInsensitive,
@@ -433,10 +432,6 @@ export async function callGemini(
           }
         }
       }
-      const freshInput = Math.max(0, inputTokens - cacheReadTokens);
-      const costUsd = endpoint.localOnly
-        ? undefined
-        : providerCostOrFallback(model, { inputTokens: freshInput, outputTokens, cacheReadTokens });
       return {
         text,
         toolCalls,
@@ -445,7 +440,7 @@ export async function callGemini(
           inputTokens,
           outputTokens,
           cacheReadTokens,
-          ...(costUsd !== undefined ? { costUsd } : {}),
+          ...(lastThoughtsTokens > 0 ? { thinkingTokens: lastThoughtsTokens } : {}),
         },
       };
     },

@@ -10,6 +10,17 @@ import {
   type JudgmentPort,
 } from '@goodvibes/judgment';
 import { registerDecisionBatteries } from '@goodvibes/policy';
+import {
+  COMPACTION_HANDOFF_HEADER,
+  isSummary,
+  lengthForEach,
+  shortened,
+  userMessagesLimit,
+  userMessagesSection,
+  withoutUserMessages,
+} from './user-messages.ts';
+
+export { COMPACTION_HANDOFF_HEADER } from './user-messages.ts';
 
 function isCompactionAbortError(err: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) return true;
@@ -35,6 +46,8 @@ export interface CompactableMessage {
   turnMessageId?: string | undefined;
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  /** What the user wrote of a user message that holds more than that; empty when the agent wrote it. */
+  written?: string | undefined;
   isError?: boolean | undefined;
   toolCallId?: string | undefined;
   toolName?: string | undefined;
@@ -212,7 +225,7 @@ function projectWithStructuralRepair<T extends CompactableMessage>(
     if (state.contentOverride !== undefined || state.stripToolCalls || state.filteredToolCalls !== undefined) {
       const next: T = {
         ...msg,
-        ...(state.contentOverride !== undefined ? { content: state.contentOverride } : {}),
+        ...(state.contentOverride !== undefined ? { content: state.contentOverride, written: undefined } : {}),
         ...(state.filteredToolCalls !== undefined ? { toolCalls: state.filteredToolCalls } : {}),
       };
       if (state.stripToolCalls && 'toolCalls' in next) {
@@ -508,8 +521,6 @@ export const DISTILLER_RESERVED_TOKENS = 8_000;
 export const LOW_QUALITY_THRESHOLD = 0.4;
 export const MAX_COMPRESSION_RATIO = 0.8;
 
-export const COMPACTION_HANDOFF_HEADER =
-  'IMPORTANT: This session is not new! Context was compacted, please read the following for proper handoff so you may resume work!';
 export const REINJECTED_START_MARKER = '<!-- goodvibes:reinjected-instructions:start -->';
 export const REINJECTED_END_MARKER = '<!-- goodvibes:reinjected-instructions:end -->';
 
@@ -585,11 +596,14 @@ export function routeCompactionStrategy(input: {
   readonly forcedByModelWarning?: boolean | undefined;
   readonly contextWindow: number;
   readonly messageCount: number;
+  /** The conversation is longer than the model takes. */
+  readonly isTooLong?: boolean | undefined;
 }): { readonly strategy: CompactionStrategy; readonly trigger: CompactionTrigger } | null {
   if (input.forcedByModelWarning) {
     return { strategy: 'reactive', trigger: 'prompt_too_long' };
   }
   if (input.contextWindow > 0 && input.contextWindow < SMALL_WINDOW_THRESHOLD) {
+    if (input.isTooLong) return { strategy: 'reactive', trigger: 'prompt_too_long' };
     if (input.messageCount <= SMALL_WINDOW_KEEP_RECENT) return null;
     return { strategy: 'microcompact', trigger: 'auto' };
   }
@@ -666,20 +680,15 @@ export class CompactionQualityError extends Error {
   }
 }
 
-/** A message with attached files that the model cannot take in full. */
+/** The message, or the files with it, is more than the model takes. Nothing was left out of it to make it fit. */
 export class MessageTooLargeError extends Error {
-  /** By its size alone, before the model was asked. */
-  readonly isCertain: boolean;
-
-  /** @param limit how much the model takes, where that is known */
-  constructor(model: string, tokens: number, limit: number | undefined) {
-    const isCertain = limit !== undefined && tokens > limit;
-    const sizes = isCertain
-      ? `: it is about ${tokens.toLocaleString('en-US')} tokens long, and the model takes ${limit.toLocaleString('en-US')}`
-      : '';
-    super(`Your message with the attached files is too large for ${model}${sizes}. Attach less, or use a model that takes more.`);
+  /** @param room how much a message to the model can have beside the instructions and the tools, where that is known */
+  constructor(model: string, tokens: number, room: number | undefined) {
+    const size = tokens.toLocaleString('en-US');
+    super(room === undefined || room >= tokens
+      ? `Your message is too large for ${model}: it is about ${size} tokens long. Send less at once, or use a model that takes more.`
+      : `Your message is too large for ${model}: it is about ${size} tokens long, and there is room for about ${room.toLocaleString('en-US')}. Send less at once, or use a model that takes more.`);
     this.name = 'MessageTooLargeError';
-    this.isCertain = isCertain;
   }
 }
 
@@ -717,6 +726,32 @@ function groupAtomicUnits(messages: readonly CompactableMessage[]): CompactableM
   return units;
 }
 
+type Units = readonly (readonly CompactableMessage[])[];
+
+/** Where begins what the model has not read yet: the results of its last calls, and every message after its last answer. */
+function firstUnread(units: Units): number {
+  const answer = units.findLastIndex((unit) => unit[0]?.role === 'assistant');
+  return answer >= 0 && units[answer]?.[0]?.toolCalls?.length ? answer : answer + 1;
+}
+
+/** Of what the model has not read, what it cannot do without: its newest message, or the results of its last calls. */
+const firstNeeded = (units: Units): number =>
+  Math.max(firstUnread(units), units.findLastIndex((unit) => unit[0]?.written !== ''));
+
+/** The messages at the end of a conversation that the model cannot do without. */
+export function neededMessages<T extends CompactableMessage>(messages: readonly T[]): T[] {
+  const units = groupAtomicUnits(messages.filter((m) => m.role !== 'system'));
+  return units.slice(firstNeeded(units)).flat() as T[];
+}
+
+/** Shortens the longest results among `needed` until all of it takes `maxTokens`. */
+export function shortenResults<T extends CompactableMessage>(needed: readonly T[], maxTokens: number): T[] {
+  const results = needed.filter((m) => m.role === 'tool');
+  const others = estimateConversationTokens(needed) - results.reduce((sum, m) => sum + estimateTextTokens(m.content), 0);
+  const each = lengthForEach(results.map((m) => m.content.length), Math.max(results.length * 200, (maxTokens - others) * 4));
+  return needed.map((m) => (m.role === 'tool' && m.content.length > each ? { ...m, content: shortened(m.content, each) } : m));
+}
+
 export function hasOrphanToolResult(messages: readonly CompactableMessage[]): boolean {
   let activeCallIds: Set<string> | null = null;
   for (const m of messages) {
@@ -750,7 +785,10 @@ export function hasOrphanToolUse(messages: readonly CompactableMessage[]): boole
   return false;
 }
 
-/** Split conversation into `(older, tail)` keeping atomic recent tail within `min(window * 0.4, totalTokens * 0.35)`. */
+/**
+ * Split conversation into `(older, tail)`: the tail has everything the model has not read yet, and
+ * recent messages before it while it stays within `min(window * 0.4, totalTokens * 0.35)`.
+ */
 export function splitOversizedTail(
   nonSystem: readonly CompactableMessage[],
   contextWindow: number,
@@ -766,15 +804,15 @@ export function splitOversizedTail(
   }
 
   // Track exact contiguous split index `splitUnitIdx` in `units` so `[...older, ...tail]` is ALWAYS an exact partition of `nonSystem`
-  let splitUnitIdx = units.length;
-  let tailTokens = 0;
+  const unread = firstUnread(units);
+  let splitUnitIdx = unread;
+  let tailTokens = estimateConversationTokens(units.slice(unread).flat());
 
-  for (let i = units.length - 1; i >= 1; i -= 1) {
+  for (let i = unread - 1; i >= 1; i -= 1) {
     const unit = units[i]!;
     // Never include a leading orphan `tool` unit in `tail`, and stop rather than skipping over it (which would break contiguity)
     if (unit[0]?.role === 'tool') break;
     const unitTokens = estimateConversationTokens(unit);
-    // If even the final unit alone exceeds maxTailTokens, leave tail empty and fold it into older so it is summarized instead of dropped
     if (tailTokens + unitTokens > maxTailTokens) break;
     splitUnitIdx = i;
     tailTokens += unitTokens;
@@ -784,23 +822,12 @@ export function splitOversizedTail(
     }
   }
 
-  // If `units[units.length - 1]` itself was an orphan `tool`, tail stays empty and all units go to `older`
-  // Otherwise, if a user turn exists inside `units[splitUnitIdx..]`, advance `splitUnitIdx` to start on it
-  if (splitUnitIdx < units.length) {
-    let firstUserIdx = -1;
-    for (let i = splitUnitIdx; i < units.length; i += 1) {
-      if (units[i]?.[0]?.role === 'user') {
-        firstUserIdx = i;
-        break;
-      }
-    }
-    if (firstUserIdx > splitUnitIdx) {
-      splitUnitIdx = firstUserIdx;
-    }
-    // Never leave an orphan tool message at the start of tail
-    while (splitUnitIdx < units.length && units[splitUnitIdx]?.[0]?.role === 'tool') {
-      splitUnitIdx += 1;
-    }
+  // Start on a user turn when there is one before the unread part or at its beginning
+  const firstUser = units.findIndex((unit, i) => i >= splitUnitIdx && i <= unread && unit[0]?.role === 'user');
+  if (firstUser >= 0) splitUnitIdx = firstUser;
+  // Never leave an orphan tool message at the start of tail
+  while (splitUnitIdx < units.length && units[splitUnitIdx]?.[0]?.role === 'tool') {
+    splitUnitIdx += 1;
   }
 
   const older = units.slice(0, splitUnitIdx).flat();
@@ -835,10 +862,14 @@ export function trimKeptTailToBudget(
   return build(kept);
 }
 
-/** Small-window microcompact: keeps last `keepRecent` messages without orphan tool results or emptying the conversation. */
+/**
+ * Small-window microcompact: keeps the last `keepRecent` messages, and everything the model has not read yet,
+ * without orphan tool results or emptying the conversation.
+ */
 export function compactSmallWindow(
   messages: readonly CompactableMessage[],
   keepRecent = SMALL_WINDOW_KEEP_RECENT,
+  contextWindow = SMALL_WINDOW_THRESHOLD,
 ): { readonly messages: CompactableMessage[]; readonly sectionsIncluded: readonly string[]; readonly summary: string } {
   const system = messages.filter((m) => m.role === 'system');
   const nonSystem = messages.filter((m) => m.role !== 'system');
@@ -855,15 +886,10 @@ export function compactSmallWindow(
     unitStart = i;
     keptMsgCount += u.length;
   }
-  // Prefer starting on a user turn inside `[unitStart, units.length)`
-  let userInTail = -1;
-  for (let i = unitStart; i < units.length; i += 1) {
-    if (units[i]?.[0]?.role === 'user') {
-      userInTail = i;
-      break;
-    }
-  }
-  let chosenUnitStart = userInTail;
+  const unread = firstUnread(units);
+  unitStart = Math.min(unitStart, unread);
+  // Prefer starting on a user turn before the unread part or at its beginning
+  let chosenUnitStart = units.findIndex((unit, i) => i >= unitStart && i <= unread && unit[0]?.role === 'user');
   if (chosenUnitStart === -1) {
     // No user message in the last `keepRecent` messages (e.g. long tool chain): walk backward to preceding user turn if it still drops older turns
     for (let i = unitStart - 1; i >= 1; i -= 1) {
@@ -888,7 +914,11 @@ export function compactSmallWindow(
   if (droppedCount <= 0 || cleanTail.length === 0) {
     throw new NothingToCompactError('Unable to drop older messages without breaking turn structure');
   }
-  const notice = `${COMPACTION_HANDOFF_HEADER}\nDropped ${droppedCount} older message(s) to fit the model's small context window.`;
+  const written = userMessagesSection(units.slice(0, chosenUnitStart).flat(), userMessagesLimit(contextWindow));
+  const notice = [
+    `${COMPACTION_HANDOFF_HEADER}\nDropped ${droppedCount} older message(s) to fit the model's small context window.`,
+    ...(written ? [written] : []),
+  ].join('\n\n');
   const needsBridge = cleanTail[0]?.role === 'user';
   const result: CompactableMessage[] = [
     ...system,
@@ -1152,8 +1182,10 @@ export async function scoreCompactionQuality(input: {
   readonly judgmentPort?: JudgmentPort | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<CompactionQualityScore> {
-  const compressionRatio = input.tokensBefore > 0
-    ? Math.max(0, (input.tokensBefore - input.tokensAfter) / input.tokensBefore)
+  // What the model has yet to read stays as it is: it says nothing about the summary.
+  const summarizable = input.tokensBefore - estimateConversationTokens(neededMessages(input.sourceMessages));
+  const compressionRatio = summarizable > 0
+    ? Math.max(0, Math.min(1, (input.tokensBefore - input.tokensAfter) / summarizable))
     : 0;
   const compressionScore = Math.max(0, Math.min(1, compressionRatio / MAX_COMPRESSION_RATIO));
   const maxAllowedMessages = input.tokensAfter < input.tokensBefore
@@ -1246,6 +1278,8 @@ export async function scoreCompactionQuality(input: {
 
 export interface StructuredCompactionOptions {
   readonly contextWindow: number;
+  /** The whole window of the model, when `contextWindow` is only the part of it to be used. */
+  readonly modelWindow?: number | undefined;
   readonly reinjectedInstructions?: string | undefined;
   readonly trackedModifiedFiles?: readonly string[] | undefined;
   readonly trackedReadFiles?: readonly string[] | undefined;
@@ -1273,9 +1307,10 @@ export function extractCumulativeTrackedFiles(
   for (const m of messages) {
     // Recover tracked files strictly from the `## Tracked Files` section of prior compaction handoffs (user role)
     if (m.role === 'user') {
-      const trackedHeaderIdx = m.content.indexOf('## Tracked Files');
+      const summary = withoutUserMessages(m);
+      const trackedHeaderIdx = summary.indexOf('## Tracked Files');
       if (trackedHeaderIdx !== -1) {
-        const afterHeader = m.content.slice(trackedHeaderIdx + '## Tracked Files'.length);
+        const afterHeader = summary.slice(trackedHeaderIdx + '## Tracked Files'.length);
         const nextHeadingIdx = afterHeader.indexOf('\n## ');
         const sectionBody = nextHeadingIdx === -1 ? afterHeader : afterHeader.slice(0, nextHeadingIdx);
         const modMatch = /^Modified:\s*(.+)$/m.exec(sectionBody);
@@ -1333,26 +1368,21 @@ function assembleSummaryAndTail(
 }
 
 /**
- * Fit `summaryText` into `bodyBudget` WITHOUT dropping any unsummarized `tail` messages,
- * preserving `COMPACTION_HANDOFF_HEADER` and both head & tail sections of the summary.
+ * Fit `head` and `body` into `bodyBudget` WITHOUT dropping any unsummarized `tail` messages:
+ * `head` (the handoff header and what the user wrote) stays whole, `body` keeps its beginning and end.
  */
 function fitSummaryTextToTokenBudget(
-  summaryText: string,
+  head: string,
+  body: string,
   tail: readonly CompactableMessage[],
   bodyBudget: number,
 ): string {
   const fits = (candidate: string): boolean =>
     estimateConversationTokens(assembleSummaryAndTail([{ role: 'user', content: candidate }], tail)) <= bodyBudget;
-  if (fits(summaryText)) return summaryText;
-  const header = COMPACTION_HANDOFF_HEADER;
-  const hasHeader = summaryText.startsWith(header);
-  const body = hasHeader ? summaryText.slice(header.length).trimStart() : summaryText;
-  if (!body) return summaryText;
-  const makeCandidate = (maxBodyChars: number): string => {
-    if (maxBodyChars <= 0) return hasHeader ? header : clipHeadTail(summaryText, 64);
-    const clipped = clipHeadTail(body, maxBodyChars);
-    return hasHeader ? `${header}\n\n${clipped}` : clipped;
-  };
+  const makeCandidate = (maxBodyChars: number): string =>
+    (maxBodyChars > 0 && body ? `${head}\n\n${clipHeadTail(body, maxBodyChars)}` : head);
+  const whole = makeCandidate(body.length);
+  if (fits(whole)) return whole;
   let lo = 0;
   let hi = body.length;
   let best = makeCandidate(0);
@@ -1374,41 +1404,36 @@ function partitionForCompaction(
   contextWindow: number,
   bodyBudget: number,
 ): { readonly older: CompactableMessage[]; readonly tail: CompactableMessage[] } {
-  let { older, tail } = splitOversizedTail(nonSystem, contextWindow);
-  if (older.length === 0) {
-    return { older, tail };
-  }
+  const { older, tail } = splitOversizedTail(nonSystem, contextWindow);
   const minSummaryReserve = Math.min(1_024, Math.max(256, Math.floor(bodyBudget * 0.25)));
   // Reserve both the minimum summary budget AND any assistant bridge turn so `tail` never
   // has to be silently dropped after summarization.
   const maxTailBudget = Math.max(0, bodyBudget - minSummaryReserve - COMPACTION_BRIDGE_RESERVE_TOKENS);
-  if (tail.length > 0 && estimateConversationTokens(tail) > maxTailBudget) {
-    const tailUnits = groupAtomicUnits(tail);
-    const lastUnit = tailUnits[tailUnits.length - 1];
-    if (!lastUnit || estimateConversationTokens(lastUnit) > maxTailBudget) {
-      // Final unit alone cannot fit alongside the handoff summary: fold all of tail into older before summarizing
-      older = [...nonSystem];
-      tail = [];
-    } else {
-      const movedToOlder: CompactableMessage[] = [];
-      while (tailUnits.length > 0 && estimateConversationTokens(tailUnits.flat()) > maxTailBudget) {
-        movedToOlder.push(...tailUnits.shift()!);
-        while (tailUnits.length > 0 && tailUnits[0]?.[0]?.role === 'tool') {
-          movedToOlder.push(...tailUnits.shift()!);
-        }
-      }
-      // Keep the retained tail starting on a user turn when one exists so assistant replies are never stranded.
-      while (tailUnits.length > 1 && tailUnits[0]?.[0]?.role !== 'user' && tailUnits.some((u) => u[0]?.role === 'user')) {
-        movedToOlder.push(...tailUnits.shift()!);
-        while (tailUnits.length > 0 && tailUnits[0]?.[0]?.role === 'tool') {
-          movedToOlder.push(...tailUnits.shift()!);
-        }
-      }
-      older = [...older, ...movedToOlder];
-      tail = tailUnits.flat();
-    }
+  if (estimateConversationTokens(tail) <= maxTailBudget) return { older, tail };
+
+  const units = groupAtomicUnits(tail);
+  // What the model cannot do without stays, however long it is.
+  const needed = firstNeeded(units);
+  let start = 0;
+  const skipOrphans = (): void => {
+    while (start < needed && units[start]?.[0]?.role === 'tool') start += 1;
+  };
+  while (start < needed && estimateConversationTokens(units.slice(start).flat()) > maxTailBudget) {
+    start += 1;
+    skipOrphans();
   }
-  return { older, tail };
+  // Keep the retained tail starting on a user turn when one exists so assistant replies are never stranded.
+  while (start < needed && units[start]?.[0]?.role !== 'user' && units.slice(start, needed + 1).some((u) => u[0]?.role === 'user')) {
+    start += 1;
+    skipOrphans();
+  }
+  return { older: [...older, ...units.slice(0, start).flat()], tail: units.slice(start).flat() };
+}
+
+/** The beginning of a summary: that it is one, and what the user wrote in the messages it stands for. */
+function summaryHead(older: readonly CompactableMessage[], modelWindow: number, availableTokens: number): string[] {
+  const written = userMessagesSection(older, Math.min(userMessagesLimit(modelWindow), Math.floor(availableTokens / 2)));
+  return [COMPACTION_HANDOFF_HEADER, ...(written ? [written] : [])];
 }
 
 function formatBoundedReinjectedSection(
@@ -1501,8 +1526,9 @@ export async function compactStructured(
   const availableSummaryTokens = Math.max(128, bodyBudget - tailTokens - bridgeReserve);
   const bodyBudgetCharsCap = Math.max(400, Math.min(bodyBudget * 3, availableSummaryTokens * 3));
   const summaryBudgetCapChars = Math.min(Math.floor(olderStructuredChars * 0.45), bodyBudgetCharsCap);
-  const sections: string[] = [COMPACTION_HANDOFF_HEADER];
-  const included: string[] = ['handoff-header'];
+  const head = summaryHead(older, options.modelWindow ?? options.contextWindow, availableSummaryTokens);
+  const sections: string[] = [];
+  const included: string[] = ['handoff-header', ...(head.length > 1 ? ['user-messages'] : [])];
 
   const reinjectedSection = formatBoundedReinjectedSection(options.reinjectedInstructions, bodyBudgetCharsCap);
   if (reinjectedSection) {
@@ -1510,9 +1536,9 @@ export async function compactStructured(
     included.push('reinjected-instructions');
   }
 
-  const firstUser = older.find((m) => m.role === 'user');
+  const firstUser = older.find((m) => m.role === 'user' && !isSummary(m) && m.written !== '');
   if (firstUser) {
-    sections.push(`## Current Task\n${clipHeadTail(stripReinjectedInstructions(firstUser.content), Math.min(400, Math.floor(summaryBudgetCapChars * 0.25)))}`);
+    sections.push(`## Current Task\n${clipHeadTail(stripReinjectedInstructions(firstUser.written ?? firstUser.content), Math.min(400, Math.floor(summaryBudgetCapChars * 0.25)))}`);
     included.push('current-task');
   }
 
@@ -1526,7 +1552,7 @@ export async function compactStructured(
   const recentConvCandidates = convCandidates.slice(-24);
   for (let i = recentConvCandidates.length - 1; i >= 0; i -= 1) {
     const m = recentConvCandidates[i]!;
-    const clean = stripReinjectedInstructions(m.content).trim();
+    const clean = stripReinjectedInstructions(withoutUserMessages(m)).trim();
     if (!clean) continue;
     let keep = true;
     if (options.judgmentPort && callsUsed < 12 && clean.length < 4_000) {
@@ -1645,7 +1671,7 @@ export async function compactStructured(
     );
     for (const m of depCandidates.slice(-6)) {
       if (callsUsed >= 24) break;
-      const clean = stripReinjectedInstructions(m.content).trim();
+      const clean = stripReinjectedInstructions(withoutUserMessages(m)).trim();
       if (!clean || clean.length >= 4_000) continue;
       throwIfCompactionAborted(options.signal);
       callsUsed += 1;
@@ -1687,7 +1713,7 @@ export async function compactStructured(
 
   // Fit the structured summary into the budget remaining after `tail` so unsummarized recent
   // `tail` messages are NEVER silently dropped.
-  const summary = fitSummaryTextToTokenBudget(sections.join('\n\n'), tail, bodyBudget);
+  const summary = fitSummaryTextToTokenBudget(head.join('\n\n'), sections.join('\n\n'), tail, bodyBudget);
   const summaryMsgs: CompactableMessage[] = [{ role: 'user', content: summary }];
   const combinedNonSystem = assembleSummaryAndTail(summaryMsgs, tail);
 
@@ -1695,6 +1721,95 @@ export async function compactStructured(
     messages: [...system, ...combinedNonSystem],
     sectionsIncluded: included,
     summary,
+  };
+}
+
+/**
+ * Without a summary, when there is nothing to summarise or a summary is not enough: only what the model cannot do
+ * without stays, and what the user wrote before. The newest message stays whole, the rest is shortened to `target`.
+ */
+function cutToFit(
+  messages: readonly CompactableMessage[],
+  target: number,
+  takes: number,
+  modelWindow: number,
+): { readonly messages: CompactableMessage[]; readonly summary: string } {
+  const sys = messages.filter((m) => m.role === 'system');
+  const nonSys = messages.filter((m) => m.role !== 'system');
+  const sysTokens = estimateConversationTokens(sys);
+  const tokensBefore = estimateConversationTokens(messages);
+  const units = groupAtomicUnits(nonSys).filter((u) => u[0]?.role !== 'tool');
+  const needed = firstNeeded(units);
+  const from = needed < units.length ? needed : Math.max(0, units.length - 2);
+  const older = units.slice(0, from).flat();
+  const whole = new Set(units.slice(needed).flat().filter((m) => m.role === 'user' && m.written !== ''));
+  const wholeTokens = estimateConversationTokens([...whole]);
+  if (whole.size > 0 && sysTokens + wholeTokens > takes) {
+    throw new NothingToCompactError('The newest message alone is more than the model takes');
+  }
+  const goal = whole.size > 0 ? Math.min(takes, target + wholeTokens) : target;
+  const body = Math.max(512, goal - sysTokens);
+
+  let kept = units.slice(from).flat();
+  const anchor: string[] = [];
+  if (older.length > 0) {
+    anchor.push(...summaryHead(older, modelWindow, Math.floor(body / 2)),'[The messages before this one are left out: they were too long for the model.]');
+  } else if (kept.length === 0) {
+    anchor.push(COMPACTION_HANDOFF_HEADER, clipHeadTail(nonSys.at(-1)?.content.trim() ?? '', 512) || '[Recovered after emergency context truncation]');
+  } else if (kept[0]?.role !== 'user') {
+    anchor.push('[Continued after emergency context truncation]');
+  }
+  const start: CompactableMessage[] = anchor.length > 0 ? [{ role: 'user', content: anchor.join('\n\n') }] : [];
+  const build = (tail: readonly CompactableMessage[]): CompactableMessage[] => [...sys, ...assembleSummaryAndTail(start, tail)];
+  const isTooMuch = (): boolean => {
+    const tokens = estimateConversationTokens(build(kept));
+    return tokens >= tokensBefore || tokens > goal;
+  };
+  const change = (how: (m: CompactableMessage) => CompactableMessage): void => {
+    kept = kept.map((m) => (whole.has(m) ? m : how(m)));
+  };
+
+  kept = shortenResults(kept, body - estimateConversationTokens(start) - COMPACTION_BRIDGE_RESERVE_TOKENS);
+  const uncut = kept;
+  let longest = Math.max(0, ...kept.map((m) => m.content.length));
+  while (isTooMuch() && longest > 64) {
+    longest = Math.max(64, Math.floor(longest / 2));
+    kept = uncut;
+    change((m) => ({ ...m, content: clipHeadTail(m.content, longest) }));
+  }
+  if (isTooMuch()) {
+    change((m) => {
+      if (!m.images?.length && !m.attachments?.length) return m;
+      const { images: _images, attachments: _attachments, ...rest } = m;
+      return { ...rest, content: rest.content ? `${rest.content}\n[media omitted]` : '[media omitted]' };
+    });
+  }
+  if (isTooMuch()) {
+    change((m) => {
+      const thinking: unknown = Reflect.get(m, 'thinkingBlocks');
+      if (!Array.isArray(thinking) || thinking.length === 0) return m;
+      const clone: CompactableMessage = { ...m };
+      Reflect.deleteProperty(clone, 'thinkingBlocks');
+      return clone;
+    });
+  }
+  if (isTooMuch()) {
+    // Keep valid JSON objects
+    change((m) => (m.toolCalls?.length
+      ? { ...m, toolCalls: m.toolCalls.map((tc) => (tc.arguments.length > 64 ? { ...tc, arguments: '{}' } : tc)) }
+      : m));
+  }
+  let result = build(kept);
+  if (hasOrphanToolResult(result) || hasOrphanToolUse(result)) {
+    // Strip any broken tool pairings while keeping surviving text
+    result = repairTranscriptToolPairings(result);
+    if (!result.some((m) => m.role !== 'system')) {
+      result = [...sys, { role: 'user', content: `${COMPACTION_HANDOFF_HEADER}\n\n[Recovered after emergency context truncation]` }];
+    }
+  }
+  return {
+    messages: result,
+    summary: older.length > 0 ? anchor.join('\n\n') : `${COMPACTION_HANDOFF_HEADER}\n\n[Reactive emergency truncation applied due to context window limit]`,
   };
 }
 
@@ -1713,7 +1828,13 @@ const DISTILLER_SYSTEM_PROMPT = [
   '## Open Threads',
   '## Key References',
   'Preserve all active requirements, constraints, exact file paths, identifiers, errors, and commands verbatim.',
+  'What the user wrote is kept word for word beside your document, only long texts are shortened there: do not repeat it, except for what matters in long texts.',
 ].join('\n');
+
+/** Less than this is not worth a request to the model. */
+const MIN_DISTILLED_TOKENS = 200;
+/** How much of a message the model never read goes into the request for a summary. */
+const MAX_UNREAD_CHARS = 4_000;
 
 const MANDATORY_DISTILLER_HEADINGS = ['## Task State', '## Decisions Made', '## Open Threads', '## Key References'] as const;
 
@@ -1734,11 +1855,18 @@ export async function distillConversation(
   if (older.length === 0) {
     throw new NothingToCompactError('No older turns available to distill');
   }
+  if (tail.length > 0 && estimateConversationTokens(older) < MIN_DISTILLED_TOKENS) {
+    throw new NothingToCompactError('The older messages are as short as a summary of them');
+  }
 
   const reserved = Math.min(DISTILLER_RESERVED_TOKENS, Math.floor(options.contextWindow / 2));
   const maxTranscriptChars = Math.max(4_000, (options.contextWindow - reserved) * 4);
-  const formattedLines = older.map((m) => {
-    const body = stripReinjectedInstructions(m.content);
+  const units = groupAtomicUnits(nonSystem);
+  const readCount = units.slice(0, firstUnread(units)).flat().length;
+  const formattedLines = older.map((m, i) => {
+    const text = stripReinjectedInstructions(withoutUserMessages(m));
+    // One that was too long to be read is not read by the way of its summary either.
+    const body = i < readCount ? text : clipHeadTail(text, MAX_UNREAD_CHARS);
     const toolsSuffix = m.toolCalls && m.toolCalls.length > 0
       ? ` [toolCalls: ${m.toolCalls.map((t) => `${t.name}(${t.arguments.slice(0, 300)})`).join(', ')}]`
       : '';
@@ -1775,8 +1903,8 @@ export async function distillConversation(
     const bridgeReserve = tail[0]?.role === 'user' ? COMPACTION_BRIDGE_RESERVE_TOKENS : 0;
     const availableSummaryTokens = Math.max(128, bodyBudget - tailTokens - bridgeReserve);
     const bodyBudgetCharsCap = Math.max(400, Math.min(bodyBudget * 3, availableSummaryTokens * 3));
-    const parts = [COMPACTION_HANDOFF_HEADER];
-    const sectionsIncluded = ['handoff-header', 'distiller'];
+    const parts = summaryHead(older, options.modelWindow ?? options.contextWindow, availableSummaryTokens);
+    const sectionsIncluded = ['handoff-header', ...(parts.length > 1 ? ['user-messages'] : []), 'distiller'];
     const reinjectedSection = formatBoundedReinjectedSection(options.reinjectedInstructions, bodyBudgetCharsCap);
     if (reinjectedSection) {
       parts.push(reinjectedSection);
@@ -1838,6 +1966,8 @@ export interface CompactionSnapshot {
   readonly tokensBeforeEstimate: number;
   readonly tokensAfterEstimate: number;
   readonly before: readonly CompactableMessage[];
+  /** The messages on screen, packed, when the summary took their place there too. */
+  readonly transcript?: string | undefined;
   readonly lineage?: { readonly originalTask: string | null; readonly entries: readonly string[] } | undefined;
 }
 
@@ -1897,8 +2027,19 @@ export class CompactionSnapshotStore {
       snapshotId: generateCompactionSnapshotId(input.timestamp),
       before: structuredClone(input.before),
     };
-    this.memory.set(snapshot.snapshotId, snapshot);
+    this.keep(snapshot);
+    this.pruneOverflow();
+    return snapshot;
+  }
 
+  /** Keep the messages on screen with a summary that takes their place there. */
+  keepTranscript(snapshotId: string, transcript: string): void {
+    const snapshot = this.memory.get(snapshotId);
+    if (snapshot) this.keep({ ...snapshot, transcript });
+  }
+
+  private keep(snapshot: CompactionSnapshot): void {
+    this.memory.set(snapshot.snapshotId, snapshot);
     if (this.snapshotDir) {
       const targetPath = join(this.snapshotDir, `${snapshot.snapshotId}.json`);
       const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}`;
@@ -1910,9 +2051,6 @@ export class CompactionSnapshotStore {
         try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
       }
     }
-
-    this.pruneOverflow();
-    return snapshot;
   }
 
   private pruneOverflow(): void {
@@ -2180,6 +2318,8 @@ export class CompactionManager {
     readonly trackedModifiedFiles?: readonly string[] | undefined;
     readonly trackedReadFiles?: readonly string[] | undefined;
     readonly signal?: AbortSignal | undefined;
+    /** The most the conversation may take after a refusal, where that is less than the model's window. */
+    readonly maxTokens?: number | undefined;
     readonly beforeCommit?: ((compacted: CompactableMessage[]) => Promise<void>) | undefined;
   }): Promise<CompactionRunOutcome> {
     if (this._disposed) {
@@ -2228,12 +2368,13 @@ export class CompactionManager {
         let usedDistiller = false;
 
         if (input.strategy === 'microcompact') {
-          const res = compactSmallWindow(workingMessages);
+          const res = compactSmallWindow(workingMessages, SMALL_WINDOW_KEEP_RECENT, contextWindow);
           compactedMsgs = res.messages;
           summary = res.summary;
         } else if (input.strategy === 'collapse') {
           const res = await compactStructured(workingMessages, {
             contextWindow: Math.max(4_096, Math.floor(contextWindow * 0.6)),
+            modelWindow: contextWindow,
             reinjectedInstructions: input.reinjectedInstructions,
             trackedModifiedFiles: input.trackedModifiedFiles,
             trackedReadFiles: input.trackedReadFiles,
@@ -2246,8 +2387,9 @@ export class CompactionManager {
         } else if (input.strategy === 'reactive') {
           const workingSys = workingMessages.filter((m) => m.role === 'system');
           const workingSysTokens = estimateConversationTokens(workingSys);
-          const halfWindow = Math.floor(contextWindow * 0.5);
-          // Target 50% of contextWindow when immutable system prompts fit below 50%.
+          const takes = Math.min(contextWindow, input.maxTokens ?? contextWindow);
+          const halfWindow = Math.floor(takes * 0.5);
+          // Target 50% of the window when immutable system prompts fit below 50%.
           // When systemTokens >= 50% of contextWindow, target an achievable budget above
           // workingSysTokens (half of remaining non-system headroom, bounded to at least 1,024
           // when room permits and 512 otherwise) so valid structured summaries are NOT
@@ -2256,17 +2398,23 @@ export class CompactionManager {
           if (workingSysTokens < halfWindow) {
             reactiveTargetWindow = Math.max(2_048, halfWindow);
           } else {
-            const remainingNonSys = Math.max(0, contextWindow - workingSysTokens);
+            const remainingNonSys = Math.max(0, takes - workingSysTokens);
             const bodyTarget = remainingNonSys >= 1_024
               ? Math.min(remainingNonSys, Math.max(1_024, Math.floor(remainingNonSys * 0.5)))
               : Math.max(512, remainingNonSys);
             reactiveTargetWindow = workingSysTokens + bodyTarget;
           }
+          // More than that where the model has more than that to read.
+          const toRead = estimateConversationTokens(neededMessages(workingMessages));
+          const structuredWindow = toRead * 2 > reactiveTargetWindow - workingSysTokens
+            ? Math.max(reactiveTargetWindow, Math.min(takes, workingSysTokens + toRead + Math.max(1_536, Math.floor(takes * 0.1))))
+            : reactiveTargetWindow;
           let structuredMsgs: CompactableMessage[] | null = null;
           let structuredSummary: string | null = null;
           try {
             const res = await compactStructured(workingMessages, {
-              contextWindow: reactiveTargetWindow,
+              contextWindow: structuredWindow,
+              modelWindow: contextWindow,
               reinjectedInstructions: input.reinjectedInstructions,
               trackedModifiedFiles: input.trackedModifiedFiles,
               trackedReadFiles: input.trackedReadFiles,
@@ -2285,7 +2433,7 @@ export class CompactionManager {
             structuredMsgs
             && structuredSummary !== null
             && structuredTokens < tokensBefore
-            && structuredTokens <= reactiveTargetWindow
+            && structuredTokens <= structuredWindow
             && structuredMsgs.length >= 1
             && structuredTokens > 0
             && (!hasWorkingNonSystem || structuredMsgs.some((m) => m.role !== 'system'))
@@ -2296,96 +2444,9 @@ export class CompactionManager {
             compactedMsgs = structuredMsgs;
             summary = structuredSummary;
           } else {
-            // Emergency recovery when structured compaction has no older turns to fold (e.g. 1 oversized turn)
-            // or failed to shrink tokens. Preserve atomic assistant+tool units so orphan tool results are never emitted.
-            const sys = workingSys;
-            const nonSys = workingMessages.filter((m) => m.role !== 'system');
-            const units = groupAtomicUnits(nonSys).filter((u) => u[0]?.role !== 'tool');
-            let tailUnits = units.slice(-2);
-            if (tailUnits.length === 0) {
-              const last = nonSys[nonSys.length - 1]?.content?.trim();
-              const anchorContent = last
-                ? `${COMPACTION_HANDOFF_HEADER}\n\n${clipHeadTail(last, 512)}`
-                : `${COMPACTION_HANDOFF_HEADER}\n\n[Recovered after emergency context truncation]`;
-              tailUnits = [[{ role: 'user', content: anchorContent }]];
-            } else if (tailUnits[0]?.[0]?.role !== 'user') {
-              if (units.length >= 3 && units[units.length - 3]?.[0]?.role === 'user') {
-                tailUnits = units.slice(-3);
-              } else {
-                const firstUser = nonSys.find((m) => m.role === 'user');
-                const anchorContent = firstUser
-                  ? clipHeadTail(firstUser.content, 512)
-                  : '[Continued after emergency context truncation]';
-                tailUnits = [[{ role: 'user', content: anchorContent }], ...tailUnits];
-              }
-            }
-            const retainedNonSys = tailUnits.flat();
-            const reactiveBodyTarget = Math.max(512, reactiveTargetWindow - workingSysTokens);
-            const targetChars = Math.max(1_024, Math.floor(reactiveBodyTarget * 2));
-            let perMsgBudget = Math.max(256, Math.floor(targetChars / Math.max(1, retainedNonSys.length)));
-            const clipRetained = (budget: number): CompactableMessage[] =>
-              retainedNonSys.map((m) => ({
-                ...m,
-                content: clipHeadTail(m.content, budget),
-              }));
-            const needsMoreReduction = (msgs: readonly CompactableMessage[]): boolean => {
-              const est = estimateConversationTokens(msgs);
-              return est >= tokensBefore || est > reactiveTargetWindow;
-            };
-            let trimmedNonSys = clipRetained(perMsgBudget);
-            while (
-              needsMoreReduction([...sys, ...trimmedNonSys])
-              && perMsgBudget > 64
-            ) {
-              perMsgBudget = Math.max(64, Math.floor(perMsgBudget / 2));
-              trimmedNonSys = clipRetained(perMsgBudget);
-            }
-            if (needsMoreReduction([...sys, ...trimmedNonSys])) {
-              // Strip media attachments/images if clipping text alone could not reduce tokens (e.g. media-only oversized turn)
-              trimmedNonSys = trimmedNonSys.map((m) => {
-                const hadImages = Boolean(m.images && m.images.length > 0);
-                const hadAttachments = Boolean(m.attachments && m.attachments.length > 0);
-                if (!hadImages && !hadAttachments) return m;
-                const { images: _imgs, attachments: _atts, ...rest } = m;
-                const note = rest.content ? `${rest.content}\n[media omitted]` : '[media omitted]';
-                return { ...rest, content: note };
-              });
-            }
-            if (needsMoreReduction([...sys, ...trimmedNonSys])) {
-              // Strip thinkingBlocks (extended thinking / redacted thinking) if clipping text/media alone
-              // could not reduce tokens (e.g. extended-thinking turns hitting Anthropic context limits).
-              trimmedNonSys = trimmedNonSys.map((m) => {
-                const tbs: unknown = Reflect.get(m, 'thinkingBlocks');
-                if (!Array.isArray(tbs) || tbs.length === 0) return m;
-                const clone: CompactableMessage = { ...m };
-                Reflect.deleteProperty(clone, 'thinkingBlocks');
-                return clone;
-              });
-            }
-            if (needsMoreReduction([...sys, ...trimmedNonSys])) {
-              // Truncate oversized toolCalls arguments as a final emergency fallback while keeping valid JSON objects
-              trimmedNonSys = trimmedNonSys.map((m) => {
-                if (!m.toolCalls || m.toolCalls.length === 0) return m;
-                return {
-                  ...m,
-                  toolCalls: m.toolCalls.map((tc) =>
-                    tc.arguments.length > 64 ? { ...tc, arguments: '{}' } : tc,
-                  ),
-                };
-              });
-            }
-            compactedMsgs = [...sys, ...trimmedNonSys];
-            if (hasOrphanToolResult(compactedMsgs) || hasOrphanToolUse(compactedMsgs)) {
-              // Strip any broken tool pairings in emergency recovery while keeping surviving text
-              compactedMsgs = repairTranscriptToolPairings(compactedMsgs);
-              if (compactedMsgs.filter((m) => m.role !== 'system').length === 0) {
-                compactedMsgs = [
-                  ...sys,
-                  { role: 'user', content: `${COMPACTION_HANDOFF_HEADER}\n\n[Recovered after emergency context truncation]` },
-                ];
-              }
-            }
-            summary = `${COMPACTION_HANDOFF_HEADER}\n\n[Reactive emergency truncation applied due to context window limit]`;
+            const cut = cutToFit(workingMessages, reactiveTargetWindow, takes, contextWindow);
+            compactedMsgs = cut.messages;
+            summary = cut.summary;
           }
         } else if (input.preferDistiller && input.callDistiller) {
           const res = await distillConversation(workingMessages, {

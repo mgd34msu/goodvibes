@@ -26,6 +26,7 @@ import {
   SteerNotPossibleError,
   SteerNotSentError,
   resolveSafeProbeCwd,
+  ProgramNotInstalledError,
   readTaskList,
   sanitizeMcpServers,
   showTaskList,
@@ -45,6 +46,8 @@ import {
   type DriverTurnResult,
   type DriverTurnUsage,
   type DriverUsageLimits,
+  type ProgramRecordFolders,
+  type StoredConversations,
 } from '@goodvibes/driver-core';
 import {
   ContainmentUnavailableError,
@@ -59,6 +62,7 @@ import { checkGivenServer, givenServerBase, openCodeAuthorization, type GivenOpe
 import { OpenCodeChoices, readAgentOption, readOpenCodeOffer } from './model-options.ts';
 import { openCodeToolOutput } from './tool-display.ts';
 import { OpenCodeHelperSessions, openCodeSessionReader } from './helper-sessions.ts';
+import { openCodeConversations, type RunningOpenCode } from './stored-conversations.ts';
 import { OpenCodeTurnClock } from './turn-clock.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 import {
@@ -242,6 +246,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
     return password || (ofMachine && ofMachine.length >= MIN_PASSWORD_CHARS ? ofMachine : randomBytes(24).toString('base64url'));
   }
 
+  recordFolders(): ProgramRecordFolders {
+    const chosen = (this.env['OPENCODE_DATA_DIR'] ?? '').split(',').map((folder) => folder.trim()).filter(Boolean);
+    const [account = openCodeDirs(this.env).data, ...others] = chosen;
+    return { account, others };
+  }
+
   async probeStatus(): Promise<DriverStatusRecord> {
     const bin = this.options.binaryPath ?? 'opencode';
     const isElsewhere = Boolean(this.options.server ?? this.options.baseUrl);
@@ -259,12 +269,39 @@ export class OpenCodeAgentDriver implements AgentDriver {
   }
 
   async probeModels(): Promise<DriverModelList> {
+    const { server, generation, close } = await this.openServer();
+    try {
+      return generation === 'v2'
+        ? { models: await listOpenCodeV2Models(server, resolveSafeProbeCwd()), options: [] }
+        : await readOpenCodeOffer(server);
+    } finally {
+      await close();
+    }
+  }
+
+  async openConversations(): Promise<StoredConversations> {
+    const { binaryPath, baseUrl, env, server } = this.options;
+    if (!baseUrl && !server && !resolveHarnessBinary(binaryPath ?? 'opencode', { env })) {
+      throw new ProgramNotInstalledError('OpenCode is not installed.');
+    }
+    return openCodeConversations(await this.openServer());
+  }
+
+  /** A server for requests that belong to no conversation: the user's own where there is one. */
+  private async openServer(): Promise<RunningOpenCode> {
     const fetchImpl = this.options.fetchImpl ?? fetch;
     let baseClean: string;
     let password = this.options.password;
     let ephemeralProc: ContainedProcessHandle | null = null;
     let generation: OpenCodeGeneration | undefined;
+    let childExited = false;
     const probeStreamAbort = new AbortController();
+    const close = async (): Promise<void> => {
+      probeStreamAbort.abort();
+      if (ephemeralProc) {
+        await stopChildGracefully(ephemeralProc, { graceMs: 250, forcedExitMs: 2_000 }).catch(() => {});
+      }
+    };
     try {
       if (this.options.server) {
         baseClean = givenServerBase(this.options.server.address);
@@ -287,7 +324,6 @@ export class OpenCodeAgentDriver implements AgentDriver {
         });
         void drainStream(ephemeralProc.stdout, undefined, probeStreamAbort.signal);
         void drainStream(ephemeralProc.stderr, undefined, probeStreamAbort.signal);
-        let childExited = false;
         void ephemeralProc.exited.then(() => { childExited = true; }).catch(() => { childExited = true; });
         const deadline = Date.now() + OPENCODE_PROBE_START_TIMEOUT_MS;
         const probeAuth = openCodeAuthorization(password);
@@ -322,14 +358,10 @@ export class OpenCodeAgentDriver implements AgentDriver {
       }
       const server = { baseClean, headers, fetchImpl };
       if (this.options.server) generation = await checkGivenServer(server);
-      return generation === 'v2'
-        ? { models: await listOpenCodeV2Models(server, resolveSafeProbeCwd()), options: [] }
-        : await readOpenCodeOffer(server);
-    } finally {
-      probeStreamAbort.abort();
-      if (ephemeralProc) {
-        await stopChildGracefully(ephemeralProc, { graceMs: 250, forcedExitMs: 2_000 }).catch(() => {});
-      }
+      return { server, generation: generation ?? 'v1', hasEnded: () => childExited, close };
+    } catch (err) {
+      await close();
+      throw err;
     }
   }
 

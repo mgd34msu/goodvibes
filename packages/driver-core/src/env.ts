@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { DriverId } from '@goodvibes/contracts';
@@ -647,6 +647,15 @@ export function openCodeDirs(
     data: join(at('XDG_DATA_HOME') ?? join(home, '.local', 'share'), 'opencode'),
     config: at('OPENCODE_CONFIG_DIR') ?? join(at('XDG_CONFIG_HOME') ?? join(home, '.config'), 'opencode'),
   };
+}
+
+/** The folders in a folder; none when it is not there. */
+export function foldersIn(parent: string): string[] {
+  try {
+    return readdirSync(parent, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map(({ name }) => join(parent, name));
+  } catch {
+    return [];
+  }
 }
 
 export function resolveHarnessSandboxBinds(

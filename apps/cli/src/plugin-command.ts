@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { loadManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
@@ -932,7 +932,10 @@ export async function handlePluginSubcommand(input: {
       return emitError(`Invalid --kind "${kindRaw}"`, 2, 'usage_error');
     }
     try {
-      mkdirSync(outDir, { recursive: true });
+      const files: { readonly path: string; readonly content: string | Uint8Array }[] = [];
+      const add = (path: string, content: string | Uint8Array): void => {
+        files.push({ path, content });
+      };
       const toolName = `${id.replace(/-/g, '_')}_status`.slice(0, 64);
       const defaultPluginCaps = ['register.panel', 'register.command', 'register.tool', 'filesystem.read'] as const;
       const skillRelPath = `skills/${id}/SKILL.md`;
@@ -966,12 +969,10 @@ export async function handlePluginSubcommand(input: {
           channels: [],
         },
       };
-      writeFileSync(join(outDir, 'goodvibes-bundle.json'), `${JSON.stringify(bundleManifest, null, 2)}\n`, 'utf8');
+      add('goodvibes-bundle.json', `${JSON.stringify(bundleManifest, null, 2)}\n`);
       if (kindRaw === 'skill') {
-        const skillDir = join(outDir, 'skills', id);
-        mkdirSync(skillDir, { recursive: true });
-        writeFileSync(
-          join(skillDir, 'SKILL.md'),
+        add(
+          skillRelPath,
           [
             '---',
             `name: ${id}`,
@@ -983,11 +984,10 @@ export async function handlePluginSubcommand(input: {
             `Describe when and how the assistant should apply the ${id} skill.`,
             '',
           ].join('\n'),
-          'utf8',
         );
       } else if (kindRaw === 'hook-pack') {
-        writeFileSync(
-          join(outDir, 'hooks.json'),
+        add(
+          'hooks.json',
           `${JSON.stringify(
             {
               hooks: [
@@ -1004,11 +1004,10 @@ export async function handlePluginSubcommand(input: {
             null,
             2,
           )}\n`,
-          'utf8',
         );
       } else if (kindRaw === 'policy-pack') {
-        writeFileSync(
-          join(outDir, 'policy.json'),
+        add(
+          'policy.json',
           `${JSON.stringify(
             {
               version: 1,
@@ -1025,7 +1024,6 @@ export async function handlePluginSubcommand(input: {
             null,
             2,
           )}\n`,
-          'utf8',
         );
       }
       if (kindRaw === 'plugin') {
@@ -1060,10 +1058,8 @@ export async function handlePluginSubcommand(input: {
 
         let localSdkTypesRelPath: string | undefined;
         if (resolvedSdkDts) {
-          const typesDir = join(outDir, 'types');
-          mkdirSync(typesDir, { recursive: true });
           const targetName = resolvedSdkDts.endsWith('.d.ts') ? 'goodvibes-plugin-sdk.d.ts' : 'goodvibes-plugin-sdk.ts';
-          copyFileSync(resolvedSdkDts, join(typesDir, targetName));
+          add(`types/${targetName}`, readFileSync(resolvedSdkDts));
           localSdkTypesRelPath = `./types/${targetName}`;
         }
 
@@ -1071,8 +1067,8 @@ export async function handlePluginSubcommand(input: {
           ? `file:${resolvedSdkDir}`
           : 'https://github.com/mgd34msu/goodvibes/releases/latest/download/goodvibes-plugin-sdk-v4.tgz';
 
-        writeFileSync(
-          join(outDir, 'manifest.json'),
+        add(
+          'manifest.json',
           `${JSON.stringify(
             {
               name: id,
@@ -1084,15 +1080,13 @@ export async function handlePluginSubcommand(input: {
             null,
             2,
           )}\n`,
-          'utf8',
         );
-        writeFileSync(
-          join(outDir, 'package.json'),
+        add(
+          'package.json',
           `${JSON.stringify({ name: `@goodvibes-plugin/${id}`, version: '0.1.0', private: true, type: 'module', main: 'index.ts', devDependencies: { '@goodvibes/plugin-sdk': sdkDepSpec } }, null, 2)}\n`,
-          'utf8',
         );
-        writeFileSync(
-          join(outDir, 'tsconfig.json'),
+        add(
+          'tsconfig.json',
           `${JSON.stringify(
             {
               compilerOptions: {
@@ -1111,7 +1105,6 @@ export async function handlePluginSubcommand(input: {
             null,
             2,
           )}\n`,
-          'utf8',
         );
         const pluginSource = [
           `/**`,
@@ -1181,7 +1174,20 @@ export async function handlePluginSubcommand(input: {
           `export default plugin;`,
           ``,
         ].join('\n');
-        writeFileSync(join(outDir, 'index.ts'), pluginSource, 'utf8');
+        add('index.ts', pluginSource);
+      }
+      const existing = files.map((f) => f.path).filter((path) => lstatSync(join(outDir, path), { throwIfNoEntry: false }));
+      if (existing.length > 0) {
+        return emitError(
+          `Nothing was written. These files already exist in ${outDir}: ${existing.join(', ')}. Choose another folder with --out, or move them away.`,
+          1,
+          'files_exist',
+        );
+      }
+      for (const file of files) {
+        const target = join(outDir, file.path);
+        mkdirSync(dirname(target), { recursive: true });
+        writeFileSync(target, file.content, { flag: 'wx' });
       }
       emit({ ok: true, id, kind: kindRaw, dir: outDir }, `Initialized ${kindRaw} "${sanitizeDisplayText(id)}" in ${sanitizeDisplayText(outDir)}\n`);
       return 0;
@@ -1209,10 +1215,14 @@ export async function handlePluginSubcommand(input: {
       errOut(`${BUNDLE_NPM_SUPPLY_CHAIN_WARNING}\n`);
     }
     try {
-      const built = await buildPluginPackage({ srcDir, outDir, bundleNpm });
+      const built = await buildPluginPackage({ srcDir, outDir, bundleNpm, recordFile: join(dataDir, 'plugin-builds.json') });
+      const others = built.otherFiles;
+      const othersNote = others.length > 0
+        ? `Left as it was in that folder: ${sanitizeDisplayText(others.slice(0, 8).join(', '))}${others.length > 8 ? ` and ${others.length - 8} more` : ''}.\n`
+        : '';
       emit(
         { ok: true, ...built, ...(bundleNpm ? { warnings: [BUNDLE_NPM_SUPPLY_CHAIN_WARNING] } : {}) },
-        `Built plugin "${sanitizeDisplayText(built.srcDir)}" -> "${sanitizeDisplayText(built.outDir)}" (${built.files.length} files, ${built.bundledBytes} bytes bundled${bundleNpm ? ', --bundle-npm' : ''}).\n`,
+        `Built plugin "${sanitizeDisplayText(built.srcDir)}" -> "${sanitizeDisplayText(built.outDir)}" (${built.files.length} files, ${built.bundledBytes} bytes bundled${bundleNpm ? ', --bundle-npm' : ''}).\n${othersNote}`,
       );
       return 0;
     } catch (err) {

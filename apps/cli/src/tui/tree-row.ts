@@ -272,7 +272,7 @@ function groupRow(kind: ToolGroup, members: readonly Bead[]): Bead {
     ...(members.every((m) => m.count !== undefined)
       ? { result: [{ text: kind === 'read' ? countOf(total, 'line') : countOf(total, 'match', 'matches'), tone: 'plain' }] }
       : {}),
-    elapsedMs: timeSpent(members),
+    ...(members.some((m) => m.elapsedMs !== undefined) ? { elapsedMs: timeSpent(members) } : {}),
     members: members.map((m) => m.id),
   };
 }

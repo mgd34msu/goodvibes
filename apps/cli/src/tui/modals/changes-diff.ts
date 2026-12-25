@@ -1,4 +1,3 @@
-import { stripAllAnsi } from '../ansi-sanitize.ts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { BookmarkRecord } from '../selection-clipboard.ts';
 import { formatSemanticDiffChip, type SemanticDiffSummary } from '../semantic-diff.ts';
@@ -22,6 +21,7 @@ import {
   type KitRow,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
+import { diffRows, maxDiffScroll } from './diff-pane.ts';
 import { sanitizeModalInput } from './layout.ts';
 
 // ---------------------------------------------------------------------------
@@ -32,13 +32,29 @@ export type ChangesViewScope = 'session' | 'working' | 'staged' | 'head';
 
 export interface ChangedFileEntry {
   readonly path: string;
+  /** Where a renamed file was before. */
+  readonly oldPath?: string | undefined;
   readonly added: number;
   readonly removed: number;
+  /** All of its changes are staged. */
   readonly staged?: boolean | undefined;
+  readonly partlyStaged?: boolean | undefined;
+  /** What `git add` and `git reset` have to be told for it: a renamed file is two paths. */
+  readonly toStage?: readonly string[] | undefined;
+  readonly toUnstage?: readonly string[] | undefined;
   readonly reviewed?: boolean | undefined;
+  /** What happened to it besides its lines, such as "new" or "renamed from a.txt". */
+  readonly what?: string | undefined;
   readonly semanticDiff?: SemanticDiffSummary | undefined;
+  /** Every changed line, and the unchanged ones around it. */
   readonly hunks?: readonly string[] | undefined;
+  /** Said when there are no lines. */
+  readonly noLines?: string | undefined;
+  /** `hunks` do not hold all of it yet. */
+  readonly isCut?: boolean | undefined;
   readonly firstHunkPatch?: string | undefined;
+  /** A new file: nothing could bring it back. */
+  readonly isUnknownToGit?: boolean | undefined;
 }
 
 export function buildSteerMessageFromReviewComments(
@@ -51,19 +67,42 @@ export function buildSteerMessageFromReviewComments(
   ].join('\n');
 }
 
-const CHANGES_MODAL_HINTS: readonly KitHint[] = [
+/** Whether the stage key stages what is not staged yet, or takes back what is. */
+export function isUnstaging(scope: ChangesViewScope, file: ChangedFileEntry): boolean {
+  if (!file.toUnstage || !file.toStage) return Boolean(file.staged);
+  return file.toUnstage.length > 0 && (scope === 'staged' || file.toStage.length === 0);
+}
+
+const changesHints = (scope: ChangesViewScope, focused: ChangedFileEntry | undefined): readonly KitHint[] => [
   ['tab', 'scope'],
-  ['s', 'stage'],
+  ['s', focused && isUnstaging(scope, focused) ? 'unstage' : 'stage'],
   ['r', 'revert'],
   ['c', 'comment'],
   ['g', 'commit'],
   ['m', 'reviewed'],
-  ['←→', 'scroll diff'],
+  ['←→', 'scroll'],
+  ['shift+←→', 'page'],
   ['esc', 'close'],
 ];
 
-/** Measure exact maximum `diffScrollOffset` for the focused file in `buildChangesModal`. */
+const linesMissing = (file: ChangedFileEntry): string => (file.isCut ? 'Loading…' : file.noLines ?? 'No lines to show.');
+
+/** What stands above the changed lines of a file, as rows. */
+function headOfFile(focused: ChangedFileEntry, notice: string | undefined, width: number): { text: string; kind: 'notice' | 'path' | 'meta' }[] {
+  const sem = focused.semanticDiff ? formatSemanticDiffChip(focused.semanticDiff) : '';
+  const state = focused.staged ? 'staged' : focused.partlyStaged ? 'partly staged' : 'unstaged';
+  const meta = [`+${focused.added} / -${focused.removed}`, state, focused.what, focused.reviewed ? 'reviewed' : '', sem].filter(Boolean).join(' · ');
+  const rows = (text: string, most: number): string[] => wrapLines(sanitizeModalInput(text), width).slice(0, most);
+  return [
+    ...(notice ? [...rows(`✓ ${notice}`, 3), ''].map((text) => ({ text, kind: 'notice' as const })) : []),
+    ...rows(focused.path, 2).map((text) => ({ text, kind: 'path' as const })),
+    ...[...rows(meta, 3), ''].map((text) => ({ text, kind: 'meta' as const })),
+  ];
+}
+
+/** Measure exact maximum `diffScrollOffset` for the focused file in `buildChangesModal`, and the rows a page has. */
 export function measureChangesDiffMaxScroll(input: {
+  readonly scope: ChangesViewScope;
   readonly files: readonly ChangedFileEntry[];
   readonly selectedIndex: number;
   readonly recentCommits?: readonly string[] | undefined;
@@ -72,14 +111,14 @@ export function measureChangesDiffMaxScroll(input: {
   readonly statusNotice?: string | undefined;
   readonly cols: number;
   readonly rows: number;
-}): number {
+}): { readonly max: number; readonly page: number } {
   const clamped = input.files.length > 0 ? Math.max(0, Math.min(input.files.length - 1, input.selectedIndex)) : 0;
   const focused = input.files[clamped];
   const hunks = focused?.hunks;
-  if (!hunks || hunks.length <= 1) return 0;
+  if (!focused || !hunks || hunks.length <= 1) return { max: 0, page: 1 };
 
   const layout = computeModalFrameLayout(input.cols, input.rows, {
-    hints: CHANGES_MODAL_HINTS,
+    hints: changesHints(input.scope, focused),
     height: fitModalPresetHeight(input.rows, 'workspace'),
     center: true,
   });
@@ -87,7 +126,7 @@ export function measureChangesDiffMaxScroll(input: {
   const draftCount = (input.commentDraft !== undefined ? 1 : 0) + (input.commitDraft !== undefined ? 1 : 0);
   const draftStartY = draftCount > 0 ? Math.max(layout.top, layout.bottom - draftCount + 1) : layout.bottom + 1;
   const listBottom = Math.min(layout.bottom, draftCount > 0 ? draftStartY - 1 : layout.bottom);
-  if (bodyTop > listBottom) return Math.max(0, hunks.length - 1);
+  if (bodyTop > listBottom) return { max: 0, page: 1 };
 
   const innerW = layout.r - layout.l + 1;
   const twoCol = input.cols >= NARROW_MODAL_BREAKPOINT && innerW >= 72;
@@ -99,9 +138,8 @@ export function measureChangesDiffMaxScroll(input: {
     const insetW = layout.r - (listX1 + 3) + 1;
     const insetH = Math.max(0, listBottom - bodyTop + 1);
     const insetRoom = Math.max(0, insetH - 2);
-    const headerLines = 3 + (input.statusNotice ? 2 : 0) + 1; // path, meta, blank, optional notice, scroll-up indicator
-    roomLines = Math.max(1, insetRoom - headerLines);
     wrapW = Math.max(1, insetW - 4);
+    roomLines = Math.max(1, insetRoom - headOfFile(focused, input.statusNotice, wrapW).length);
   } else {
     let curTop = bodyTop;
     if (input.statusNotice && curTop <= listBottom) curTop += 1;
@@ -116,22 +154,10 @@ export function measureChangesDiffMaxScroll(input: {
       roomLines = Math.max(1, insetRoom - 1); // 1 header line in compact diff pane
       wrapW = Math.max(1, innerW - 4);
     } else {
-      return 0;
+      return { max: 0, page: 1 };
     }
   }
-
-  // Count how many trailing hunks fit inside `roomLines` accounting for wrapping
-  let usedLines = 0;
-  let tailHunks = 0;
-  for (let i = hunks.length - 1; i >= 0; i -= 1) {
-    const clean = stripAllAnsi(hunks[i]!);
-    const lineCount = clean === '' ? 1 : wrapLines(clean, wrapW).length;
-    if (tailHunks > 0 && usedLines + lineCount > roomLines) break;
-    usedLines += lineCount;
-    tailHunks += 1;
-    if (usedLines >= roomLines) break;
-  }
-  return Math.max(0, hunks.length - Math.max(1, tailHunks));
+  return { max: maxDiffScroll(hunks, wrapW, roomLines), page: Math.max(1, roomLines - 3) };
 }
 
 export function buildChangesModal(input: {
@@ -144,6 +170,9 @@ export function buildChangesModal(input: {
   readonly commentDraft?: string | undefined;
   readonly commitDraft?: string | undefined;
   readonly statusNotice?: string | undefined;
+  /** Why the changes could not be read. */
+  readonly problem?: string | undefined;
+  readonly isLoading?: boolean | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -156,11 +185,11 @@ export function buildChangesModal(input: {
   const totalRemoved = input.files.reduce((sum, f) => sum + f.removed, 0);
   const subLabel = input.files.length > 0
     ? `${input.files.length} file${input.files.length === 1 ? '' : 's'} · +${totalAdded}/-${totalRemoved}`
-    : 'clean';
+    : input.problem || input.isLoading ? '' : 'clean';
   const frame = beginModal(input.cols, input.rows, {
     title: 'Changes & Diff Review',
     sub: subLabel,
-    hints: CHANGES_MODAL_HINTS,
+    hints: changesHints(input.scope, focused),
     height: fitModalPresetHeight(input.rows, 'workspace'),
     center: true,
     tokens,
@@ -187,10 +216,10 @@ export function buildChangesModal(input: {
   const listBottom = Math.min(frame.bottom, draftLines.length > 0 ? draftStartY - 1 : frame.bottom);
 
   const fileRows: KitRow[] = input.files.length === 0
-    ? [{ label: 'Working tree clean in this scope.', muted: true }]
+    ? [{ label: input.isLoading ? 'Loading…' : input.problem ? 'No changes to show.' : 'Working tree clean in this scope.', muted: true }]
     : input.files.map((f, idx) => ({
-        mark: f.reviewed ? '✓' : f.staged ? '●' : '○',
-        markFg: f.reviewed || f.staged ? tokens.success : tokens.textFaint,
+        mark: f.reviewed ? '✓' : f.staged ? '●' : f.partlyStaged ? '◐' : '○',
+        markFg: f.reviewed || f.staged || f.partlyStaged ? tokens.success : tokens.textFaint,
         label: f.path,
         right: `+${f.added}/-${f.removed}`,
         rightFg: tokens.textMuted,
@@ -209,42 +238,26 @@ export function buildChangesModal(input: {
 
       const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(0, listBottom - bodyTop + 1));
       const detail: InsetLine[] = [];
-      if (input.statusNotice) {
-        detail.push({ text: `✓ ${sanitizeModalInput(input.statusNotice)}`, style: { fg: tokens.success, bold: true } });
-        detail.push({ text: '' });
+      if (!focused && input.statusNotice) {
+        detail.push({ text: `✓ ${sanitizeModalInput(input.statusNotice)}`, style: { fg: tokens.success, bold: true } }, { text: '' });
       }
       if (focused) {
-        detail.push({ text: focused.path, style: { fg: tokens.text, bold: true } });
-        const sem = focused.semanticDiff ? formatSemanticDiffChip(focused.semanticDiff) : '';
-        detail.push({
-          text: `+${focused.added} / -${focused.removed} · ${focused.staged ? 'staged' : 'unstaged'}${focused.reviewed ? ' · reviewed' : ''}${sem ? ` · ${sem}` : ''}`,
-          style: { fg: tokens.brand },
-        });
-        detail.push({ text: '' });
+        const width = Math.max(1, p.r - p.l + 1);
+        const styles = { notice: { fg: tokens.success, bold: true }, path: { fg: tokens.text, bold: true }, meta: { fg: tokens.brand } };
+        for (const { text, kind } of headOfFile(focused, input.statusNotice, width)) detail.push({ text, style: styles[kind] });
         if (focused.hunks && focused.hunks.length > 0) {
-          const diffStart = Math.max(0, Math.min(Math.max(0, focused.hunks.length - 1), input.diffScrollOffset ?? 0));
-          if (diffStart > 0) {
-            detail.push({ text: `↑ ${diffStart} lines above (← to scroll up)`, style: { fg: tokens.textFaint } });
-          }
-          for (const h of focused.hunks.slice(diffStart, diffStart + 28)) {
-            const clean = stripAllAnsi(h);
-            const fg = clean.startsWith('+')
-              ? tokens.success
-              : clean.startsWith('-')
-                ? tokens.error
-                : clean.startsWith('@@')
-                  ? tokens.info
-                  : tokens.textMuted;
-            detail.push({ text: clean, style: { fg } });
-          }
+          const room = Math.max(1, p.bottom - p.top + 1 - detail.length);
+          detail.push(...diffRows(focused.hunks, input.diffScrollOffset ?? 0, width, room, tokens));
         } else {
-          detail.push({ text: 'No unified diff hunks available for this file.', style: { fg: tokens.textFaint } });
+          detail.push({ text: linesMissing(focused), style: { fg: tokens.textFaint } });
         }
+      } else if (input.problem) {
+        detail.push({ text: sanitizeModalInput(input.problem), style: { fg: tokens.error } });
       } else if (input.recentCommits && input.recentCommits.length > 0) {
         detail.push({ text: 'Recent commits', style: { fg: tokens.text, bold: true } });
         detail.push({ text: '' });
         for (const c of input.recentCommits.slice(0, 6)) detail.push({ text: c, style: { fg: tokens.textMuted } });
-      } else {
+      } else if (!input.isLoading) {
         detail.push({ text: 'No changed files in this scope.', style: { fg: tokens.textFaint } });
       }
       insetLines(frame.canvas, p, p.l, p.top, detail);
@@ -265,24 +278,14 @@ export function buildChangesModal(input: {
         const diffH = listBottom - diffTop + 1;
         if (diffH >= 3) {
           const p = inset(frame.canvas, frame.l, diffTop, innerW, diffH);
+          const width = Math.max(1, p.r - p.l + 1);
           const detail: InsetLine[] = [
-            { text: `${focused.path} (+${focused.added}/-${focused.removed})`, style: { fg: tokens.brand, bold: true } },
+            { text: clipText(`${focused.path} (+${focused.added}/-${focused.removed}${focused.what ? ` · ${focused.what}` : ''})`, width), style: { fg: tokens.brand, bold: true } },
           ];
           if (focused.hunks && focused.hunks.length > 0) {
-            const diffStart = Math.max(0, Math.min(Math.max(0, focused.hunks.length - 1), input.diffScrollOffset ?? 0));
-            for (const h of focused.hunks.slice(diffStart, diffStart + Math.max(1, diffH - 2))) {
-              const clean = stripAllAnsi(h);
-              const fg = clean.startsWith('+')
-                ? tokens.success
-                : clean.startsWith('-')
-                  ? tokens.error
-                  : clean.startsWith('@@')
-                    ? tokens.info
-                    : tokens.textMuted;
-              detail.push({ text: clean, style: { fg } });
-            }
+            detail.push(...diffRows(focused.hunks, input.diffScrollOffset ?? 0, width, Math.max(1, p.bottom - p.top), tokens));
           } else {
-            detail.push({ text: 'No unified diff hunks available for this file.', style: { fg: tokens.textFaint } });
+            detail.push({ text: linesMissing(focused), style: { fg: tokens.textFaint } });
           }
           insetLines(frame.canvas, p, p.l, p.top, detail);
         }

@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { FIRST_ACCOUNT, type DriverStatusRecord, type SignInAnswer } from '@goodvibes/contracts';
+import { FIRST_ACCOUNT, type DriverId, type DriverStatusRecord, type SignInAnswer } from '@goodvibes/contracts';
 import type { AgentDriver, DriverAuthStatus, DriverSignInOptions } from './index.ts';
 import type { ProgramAccount } from './provider-service.ts';
 
@@ -59,8 +59,13 @@ async function unlessUnavailable<T>(look: Promise<T>, instead: (reason: string) 
 }
 
 export interface AccountDriverOptions {
-  /** `undefined` for an account with nothing set. Throws `AccountUnavailableError` for one that cannot be used. */
-  readonly settings: (account: ProgramAccount) => Promise<AccountStart | undefined>;
+  /** What is set for the accounts; `undefined` for one with nothing set. */
+  readonly accounts: {
+    /** Throws `AccountUnavailableError` for an account that cannot be used. */
+    readonly start: (account: ProgramAccount, driverId: DriverId) => Promise<AccountStart | undefined>;
+    /** For a look that starts nothing, also at an account that cannot be used. */
+    readonly startNow: (account: ProgramAccount, driverId: DriverId) => AccountStart | undefined;
+  };
   /** The program as this account is set up. */
   readonly create: (settings: AccountStart, account: ProgramAccount) => AgentDriver;
 }
@@ -69,14 +74,17 @@ export interface AccountDriverOptions {
  * One program with several accounts. An account with settings of its own has a driver of its own, made
  * again when they change; what still runs keeps the one it began with. All others share the plain one.
  */
-export function withAccounts(plain: AgentDriver, { settings, create }: AccountDriverOptions): AgentDriver {
+export function withAccounts(plain: AgentDriver, { accounts, create }: AccountDriverOptions): AgentDriver {
   const made = new Map<string, { readonly fingerprint: string; readonly driver: AgentDriver }>();
   const flows = new Map<string, AgentDriver>();
+  const asKept = ({ acpAgentId, profileId }: ProgramAccount): ProgramAccount =>
+    ({ acpAgentId, profileId: profileId === FIRST_ACCOUNT ? undefined : profileId });
+  const keyOf = ({ acpAgentId, profileId }: ProgramAccount): string => JSON.stringify([acpAgentId ?? '', profileId ?? '']);
 
   const of = async (account: ProgramAccount = {}): Promise<AgentDriver> => {
-    const wanted = { acpAgentId: account.acpAgentId, profileId: account.profileId === FIRST_ACCOUNT ? undefined : account.profileId };
-    const key = JSON.stringify([wanted.acpAgentId ?? '', wanted.profileId ?? '']);
-    const set = await settings(wanted);
+    const wanted = asKept(account);
+    const key = keyOf(wanted);
+    const set = await accounts.start(wanted, plain.id);
     if (!set) {
       made.delete(key);
       return plain;
@@ -88,7 +96,14 @@ export function withAccounts(plain: AgentDriver, { settings, create }: AccountDr
     return driver;
   };
   const running = (flowId: string): AgentDriver => flows.get(flowId) ?? plain;
-  const firstInUse = (): AgentDriver => made.get(JSON.stringify(['', '']))?.driver ?? plain;
+  const firstInUse = (): AgentDriver => made.get(keyOf({}))?.driver ?? plain;
+  const asSetNow = (account: ProgramAccount): AgentDriver => {
+    const wanted = asKept(account);
+    const set = accounts.startNow(wanted, plain.id);
+    if (!set) return plain;
+    const known = made.get(keyOf(wanted));
+    return known?.fingerprint === set.fingerprint ? known.driver : create(set, wanted);
+  };
 
   return {
     id: plain.id,
@@ -114,6 +129,8 @@ export function withAccounts(plain: AgentDriver, { settings, create }: AccountDr
           ),
         }
       : {}),
+    ...(plain.recordFolders ? { recordFolders: (account: ProgramAccount = {}) => asSetNow(account).recordFolders!(account) } : {}),
+    ...(plain.openConversations ? { openConversations: async (options) => (await of(options)).openConversations!(options) } : {}),
     ...(plain.signInMethods
       ? {
           signInMethods: async (account?: ProgramAccount) => unlessUnavailable(

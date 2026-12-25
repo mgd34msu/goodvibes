@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
@@ -20,6 +21,8 @@ import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import {
   acquireHomeSingleWriterLock,
+  CORE_MIGRATIONS,
+  getSchemaVersion,
   HomeLockBusyError,
   HomeLockUnavailableError,
   type HeldHomeLock,
@@ -30,65 +33,18 @@ import {
   isCloudMetadataHost,
   type ContainedKeychainCommandRunner,
 } from '@goodvibes/sandbox';
+import type {
+  BackupImportMode,
+  ExportEncryptedHomeBackupOptions,
+  ExportEncryptedHomeBackupResult,
+  ImportEncryptedHomeBackupOptions,
+  ImportEncryptedHomeBackupResult,
+  MasterKeyStorageMode,
+} from '@goodvibes/secrets';
 import { emitUsageError, resolveGoodVibesV4HomeFast } from './cli/args-parse.ts';
 import { readLiveDiscovery } from './cli-daemon-bootstrap.ts';
 import { readHiddenSecretFromTty } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
-
-export type BackupImportMode = 'migrate' | 'clone';
-
-export interface BackupExportOptionsLike {
-  readonly dataDir: string;
-  readonly outFile: string;
-  readonly passphrase: string;
-  readonly includeCodeIndexes?: boolean | undefined;
-  readonly allowWithoutLock?: boolean | undefined;
-  readonly secretsStoreOptions?: {
-    readonly keyStorage?: 'auto' | 'keychain' | 'dpapi' | 'file' | undefined;
-    readonly keychainRunner?: ContainedKeychainCommandRunner | undefined;
-  } | undefined;
-  readonly kdfN?: number | undefined;
-}
-
-export interface BackupExportResultLike {
-  readonly outFile: string;
-  readonly bytesWritten: number;
-  readonly entryCount: number;
-  readonly secretsExported: number;
-  readonly includedDatabases: readonly string[];
-  readonly includedFiles: readonly string[];
-  readonly outboxQuarantined: number;
-  readonly createdAt: number;
-}
-
-export interface BackupImportOptionsLike {
-  readonly inFile: string;
-  readonly targetDir: string;
-  readonly passphrase: string;
-  readonly mode: BackupImportMode;
-  readonly force?: boolean | undefined;
-  readonly keyStorage?: 'auto' | 'keychain' | 'dpapi' | 'file' | undefined;
-  readonly secretsStoreOptions?: {
-    readonly keychainRunner?: ContainedKeychainCommandRunner | undefined;
-  } | undefined;
-}
-
-export interface BackupImportResultLike {
-  readonly targetDir: string;
-  readonly mode: BackupImportMode;
-  readonly secretsImported: number;
-  readonly restoredDatabases: readonly string[];
-  readonly restoredFiles: readonly string[];
-  readonly newRuntimeEpoch: number;
-  readonly outboxQuarantined: number;
-  readonly droppedVec0Tables: readonly string[];
-  readonly rebuiltFtsTables: readonly string[];
-  readonly rotatedClusterNodeId?: string | undefined;
-  readonly clearedHostBoundTables: readonly string[];
-}
-
-type ExportBackupFn = (opts: BackupExportOptionsLike) => Promise<BackupExportResultLike>;
-type ImportBackupFn = (opts: BackupImportOptionsLike) => Promise<BackupImportResultLike>;
 
 export interface BackupCommandOptions {
   readonly cwd?: string | undefined;
@@ -103,7 +59,7 @@ export interface BackupCommandOptions {
   readonly fetchImpl?: typeof fetch | undefined;
   readonly readPassphraseImpl?: ((promptLabel: string) => Promise<string | null>) | undefined;
   readonly kdfN?: number | undefined;
-  readonly keyStorage?: 'auto' | 'keychain' | 'dpapi' | 'file' | undefined;
+  readonly keyStorage?: MasterKeyStorageMode | undefined;
   readonly keychainRunner?: ContainedKeychainCommandRunner | undefined;
 }
 
@@ -111,9 +67,9 @@ export function resolveBackupVaultOptions(
   keyStorage: BackupCommandOptions['keyStorage'],
   keychainRunnerOverride?: ContainedKeychainCommandRunner,
 ): {
-  readonly exportSecretsStoreOptions: BackupExportOptionsLike['secretsStoreOptions'];
-  readonly importKeyStorage?: 'auto' | 'keychain' | 'dpapi' | 'file' | undefined;
-  readonly importSecretsStoreOptions?: BackupImportOptionsLike['secretsStoreOptions'] | undefined;
+  readonly exportSecretsStoreOptions: ExportEncryptedHomeBackupOptions['secretsStoreOptions'];
+  readonly importKeyStorage?: MasterKeyStorageMode | undefined;
+  readonly importSecretsStoreOptions?: ImportEncryptedHomeBackupOptions['secretsStoreOptions'];
 } {
   if (keyStorage === 'file') {
     return {
@@ -130,6 +86,21 @@ export function resolveBackupVaultOptions(
     ...(keyStorage !== undefined ? { importKeyStorage: keyStorage } : {}),
     importSecretsStoreOptions: { keychainRunner },
   };
+}
+
+/** A newer GoodVibes may have changed how its data is stored; this one would then refuse to start on it. */
+async function assertBackupIsNotNewer(dbPath: string): Promise<void> {
+  const { DAEMON_MIGRATIONS } = await import('@goodvibes/daemon');
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    for (const [namespace, known] of [['core', CORE_MIGRATIONS], ['daemon', DAEMON_MIGRATIONS]] as const) {
+      if (getSchemaVersion(db, namespace) > Math.max(...known.map((migration) => migration.version))) {
+        throw new Error('This backup was made by a newer version of GoodVibes. Update GoodVibes here first. Nothing has been changed.');
+      }
+    }
+  } finally {
+    db.close();
+  }
 }
 
 const MAX_SECRET_FILE_BYTES = 64 * 1024;
@@ -152,33 +123,6 @@ export function formatBackupHelpText(): string {
     '  - `clone` mode rotates cluster node_id and clears host-bound pairing/push tables; `migrate` preserves identity for hardware moves.',
     '',
   ].join('\n');
-}
-
-async function loadBackupPrimitives(): Promise<{
-  readonly exportEncryptedHomeBackup: ExportBackupFn;
-  readonly importEncryptedHomeBackup: ImportBackupFn;
-}> {
-  const candidates = [
-    '@goodvibes/secrets',
-    resolve(import.meta.dir, '../../../packages/secrets/src/index.ts'),
-  ];
-  for (const spec of candidates) {
-    try {
-      const mod: unknown = await import(spec);
-      if (!mod || typeof mod !== 'object') continue;
-      const exportFn: unknown = Reflect.get(mod, 'exportEncryptedHomeBackup');
-      const importFn: unknown = Reflect.get(mod, 'importEncryptedHomeBackup');
-      if (typeof exportFn === 'function' && typeof importFn === 'function') {
-        return {
-          exportEncryptedHomeBackup: exportFn as ExportBackupFn,
-          importEncryptedHomeBackup: importFn as ImportBackupFn,
-        };
-      }
-    } catch {
-      // Try next candidate
-    }
-  }
-  throw new Error('Encrypted backup module (@goodvibes/secrets) is unavailable in this installation.');
 }
 
 function detectRequestedOutput(
@@ -435,7 +379,7 @@ function validateTransferHttpUrl(rawUrl: string): URL {
   return parsed;
 }
 
-function formatExportText(res: BackupExportResultLike): string {
+function formatExportText(res: ExportEncryptedHomeBackupResult): string {
   return [
     'Encrypted home backup exported:',
     `  Archive:             ${sanitizeDisplayText(res.outFile)}`,
@@ -448,7 +392,7 @@ function formatExportText(res: BackupExportResultLike): string {
   ].join('\n');
 }
 
-function formatImportText(res: BackupImportResultLike): string {
+function formatImportText(res: ImportEncryptedHomeBackupResult): string {
   const lines = [
     `Encrypted home backup imported (${res.mode} mode):`,
     `  Target directory:    ${sanitizeDisplayText(res.targetDir)}`,
@@ -656,7 +600,7 @@ export async function runBackupCommand(
   };
 
   try {
-    const { exportEncryptedHomeBackup, importEncryptedHomeBackup } = await loadBackupPrimitives();
+    const { exportEncryptedHomeBackup, importEncryptedHomeBackup } = await import('@goodvibes/secrets');
 
     if (subcommand === 'export') {
       const outArg = positionals[0];
@@ -748,6 +692,7 @@ export async function runBackupCommand(
           passphrase: capturedPassphrase,
           mode: effectiveMode,
           force,
+          checkDatabase: assertBackupIsNotNewer,
           ...(vaultOpts.importKeyStorage !== undefined ? { keyStorage: vaultOpts.importKeyStorage } : {}),
           ...(vaultOpts.importSecretsStoreOptions !== undefined ? { secretsStoreOptions: vaultOpts.importSecretsStoreOptions } : {}),
         });
@@ -948,6 +893,7 @@ export async function runBackupCommand(
           passphrase: capturedPassphrase,
           mode: effectiveMode,
           force,
+          checkDatabase: assertBackupIsNotNewer,
           ...(vaultOpts.importKeyStorage !== undefined ? { keyStorage: vaultOpts.importKeyStorage } : {}),
           ...(vaultOpts.importSecretsStoreOptions !== undefined ? { secretsStoreOptions: vaultOpts.importSecretsStoreOptions } : {}),
         });

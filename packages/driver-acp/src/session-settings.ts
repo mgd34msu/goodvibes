@@ -98,7 +98,7 @@ function toChoices(choices: readonly Choice[], current: unknown, fromLevel?: (id
 }
 
 /** The models a session offers: its model select option, or else `models.availableModels`. */
-function offeredModels(setup: Fields): { readonly models: readonly DriverModelInfo[]; readonly current: string | undefined } {
+export function offeredModels(setup: Fields): { readonly models: readonly DriverModelInfo[]; readonly current: string | undefined } {
   const select = selectOption(setup, 'model');
   const listed = asRecord(setup['models']);
   const current = select ? select['currentValue'] : listed?.['currentModelId'];

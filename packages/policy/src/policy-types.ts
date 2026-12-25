@@ -26,6 +26,8 @@ export interface RequestContext {
 
 export interface PolicyRequest {
   readonly sessionId: string;
+  /** For a helper, the user's session it works for: the tools allowed and turned off there count for the helper too. */
+  readonly userSessionId?: string | undefined;
   readonly workspaceRoot: string;
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   readonly toolName: string;

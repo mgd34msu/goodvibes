@@ -2,7 +2,7 @@
 import type { Stats } from 'node:fs';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { isPathAtOrInside } from '@goodvibes/sandbox';
+import { isGoodVibesDatabaseFile, isPathAtOrInside } from '@goodvibes/sandbox';
 import { AcpRequestError } from './protocol.ts';
 
 const BAD_REQUEST = -32602;
@@ -52,6 +52,7 @@ export async function readClientFile(
     return refuse('is outside the folders of this session');
   }
   if (found.isMissing) return refuse('does not exist', NOT_FOUND);
+  if (isGoodVibesDatabaseFile(found.place)) return refuse('is not a text file');
 
   // What was looked at is what is read: the place itself, not the path that led there.
   let info: Stats;

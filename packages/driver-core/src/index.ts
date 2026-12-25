@@ -10,6 +10,7 @@ import { isListedModel, type DriverModelList } from './program-models.ts';
 import type { ProgramInstaller } from './program-setup.ts';
 import type { ProgramAccount } from './provider-service.ts';
 import type { SignInRun } from './sign-in-flow.ts';
+import type { StoredConversations } from './stored-conversations.ts';
 export { ProgramChecks, programIdentity, versionIn, type ProgramCheck } from './program-check.ts';
 export {
   ProgramSetups,
@@ -43,7 +44,20 @@ export { displayPath } from './tool-display.ts';
 export { usableChoice, type DriverChoice, type UsableChoice } from './model-choice.ts';
 export { chosenValue, findOption, offeredEffort, thinkingLevels, thinkingOption, type ModelOption, type OptionValue } from '@goodvibes/contracts';
 export { limitResetText, usedUpUntil } from './limits.ts';
-export { readTaskList, showTaskList } from './task-list.ts';
+export { AskedProgram, ProgramRefusalError } from './asked-program.ts';
+export { isLongJson, parseLongJson } from './long-json.ts';
+export { describeTaskList, readTaskList, showTaskList } from './task-list.ts';
+export {
+  CannotListConversationsError,
+  ProgramNotInstalledError,
+  readDataUrl,
+  storedAttachment,
+  StoredMessages,
+  type StoredConversation,
+  type StoredConversationPage,
+  type StoredConversations,
+  type StoredMessage,
+} from './stored-conversations.ts';
 export { attachedImages, attachedText, withAttachmentPaths, type AttachedImage } from './attachments.ts';
 export {
   backgroundWorkLabel,
@@ -91,6 +105,7 @@ export {
   resolvePathPreservingSymlinksBeforeDotDot,
   resolveHarnessSandboxBinds,
   codexHomeDir,
+  foldersIn,
   openCodeDirs,
   resolveIsolatedHarnessProfileDir,
   resolveSafeProbeCwd,
@@ -168,9 +183,14 @@ export interface DriverApprovalOutcome {
 }
 
 export interface DriverTurnUsage {
+  /** Contains what was read from the cache and written to it, except in what Claude Code reports. */
   readonly inputTokens: number;
+  /** Contains `thinkingTokens`. */
   readonly outputTokens: number;
   readonly cacheReadTokens?: number | undefined;
+  readonly cacheWriteTokens?: number | undefined;
+  readonly thinkingTokens?: number | undefined;
+  /** Missing when nobody knows it; 0 is said only of what cost nothing. */
   readonly costUsd?: number | undefined;
   /** The model that did the work, when the program says which it was. */
   readonly model?: string | undefined;
@@ -270,12 +290,6 @@ export interface DriverTurnResult {
   readonly toolRoundsExecuted?: number | undefined;
 }
 
-export interface DriverHistoryMessage {
-  readonly id?: string | undefined;
-  readonly role: 'user' | 'assistant' | 'system' | 'tool';
-  readonly content: string;
-}
-
 export interface DriverSessionOptions extends DriverChoice {
   readonly sessionId: string;
   readonly cwd: string;
@@ -289,7 +303,7 @@ export interface DriverSessionOptions extends DriverChoice {
   /** The level an external program gets as its own mode; absent means Low. */
   readonly autonomyLevel?: AutonomyLevel | undefined;
   readonly systemPrompt?: string | undefined;
-  readonly history?: ReadonlyArray<{ readonly role: 'user' | 'assistant' | 'system'; readonly content: string }> | undefined;
+  readonly history?: ReadonlyArray<{ readonly role: 'user' | 'assistant' | 'system' | 'tool'; readonly content: string }> | undefined;
   /** How much of the history goes along as text. */
   readonly historyTokens?: number | undefined;
   readonly mcpServers?: readonly DriverMcpServerSpec[] | undefined;
@@ -398,7 +412,6 @@ export interface DriverSession {
    * that message. False: the driver has to be started again from the transcript.
    */
   rollback?(turns: number, firstRemovedUserMessageId?: string): Promise<boolean>;
-  replaceHistory?(messages: readonly DriverHistoryMessage[]): void | Promise<void>;
   /** False once the program behind the session is gone and the session cannot take another turn. */
   isAlive?(): boolean;
   /** The program was started with `systemPrompt` as its instructions, also when it reopened a conversation. */
@@ -536,6 +549,14 @@ export interface DriverSignInOptions extends ProgramAccount {
   readonly openTerminal?: OpenSignInTerminal | undefined;
 }
 
+/** Where a program keeps its conversations. Some of the folders may not be there. */
+export interface ProgramRecordFolders {
+  /** The folder of the account that was asked for. */
+  readonly account: string;
+  /** Those of the other accounts, and of the program when the user starts it. */
+  readonly others: readonly string[];
+}
+
 export interface AgentDriver {
   readonly id: DriverId;
   readonly displayName: string;
@@ -556,12 +577,20 @@ export interface AgentDriver {
    */
   probeModels?(options?: ProgramAccount & { readonly forceRefresh?: boolean | undefined }): Promise<DriverModelList>;
   authStatus?(options?: ProgramAccount): Promise<DriverAuthStatus>;
+  /** Answered without starting the program. */
+  recordFolders?(account?: ProgramAccount): ProgramRecordFolders;
   /** The ways to sign in, the usual one first. */
   signInMethods?(account?: ProgramAccount): Promise<readonly SignInMethod[]>;
   startAuthLogin?(options?: DriverSignInOptions): Promise<DriverAuthFlowSnapshot>;
   getAuthFlow?(flowId: string): DriverAuthFlowSnapshot | undefined;
   answerAuthLogin?(flowId: string, answer: SignInAnswer): Promise<DriverAuthFlowSnapshot>;
   cancelAuthLogin?(flowId: string): Promise<boolean>;
+  /**
+   * The conversations the program keeps itself, those begun outside GoodVibes among them. `cwd` is
+   * where a program is started that has to be. Throws `ProgramNotInstalledError`,
+   * `ProgramSignInNeededError` or `CannotListConversationsError` when that is why there are none.
+   */
+  openConversations?(options: ProgramAccount & { readonly cwd?: string | undefined }): Promise<StoredConversations>;
   logoutAuth?(options?: ProgramAccount & Pick<DriverSignInOptions, 'stopSessions'>): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }>;
   /** Where to sign in to a program that cannot be signed in to from GoodVibes. */
   readonly signInHelp?: string | undefined;
@@ -569,8 +598,6 @@ export interface AgentDriver {
   forgetAccount?(account: ProgramAccount): void;
   /** The same as `DriverSession.signInToServer`, with a program started for it alone. */
   signInToServer?(name: string, options: ProgramAccount & { readonly remote: boolean; readonly cwd: string }): SignInRun;
-  rebuildSessionHistory?(sessionId: string, messages: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
-  resetSessionHistory?(sessionId: string, messages?: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
   dispose?(): void;
   startSession(options: DriverSessionOptions): Promise<DriverSession>;
 }
@@ -875,30 +902,25 @@ export class NdjsonLineBuffer {
   }
 
   push(chunk: string): string[] {
-    this.buf += chunk;
     const lines: string[] = [];
     let start = 0;
-    while (true) {
-      const idx = this.buf.indexOf('\n', start);
-      if (idx === -1) {
-        if (this.buf.length - start > this.maxLineBytes) {
-          this.buf = '';
-          throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
-        }
-        break;
-      }
-      if (idx - start > this.maxLineBytes) {
-        this.buf = '';
-        throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
-      }
-      const end = idx > start && this.buf.charCodeAt(idx - 1) === 13 ? idx - 1 : idx;
-      if (end > start) {
-        lines.push(this.buf.slice(start, end));
-      }
-      start = idx + 1;
+    // A line can come in many pieces, so only the new one is searched for its end.
+    for (let end = chunk.indexOf('\n'); end !== -1; end = chunk.indexOf('\n', start)) {
+      this.add(chunk.slice(start, end));
+      const line = this.buf.endsWith('\r') ? this.buf.slice(0, -1) : this.buf;
+      this.buf = '';
+      if (line) lines.push(line);
+      start = end + 1;
     }
-    this.buf = start === 0 ? this.buf : this.buf.slice(start);
+    this.add(start === 0 ? chunk : chunk.slice(start));
     return lines;
+  }
+
+  private add(piece: string): void {
+    this.buf += piece;
+    if (this.buf.length <= this.maxLineBytes) return;
+    this.buf = '';
+    throw new Error(`NDJSON line exceeded ${this.maxLineBytes} bytes`);
   }
 
   flush(): string[] {

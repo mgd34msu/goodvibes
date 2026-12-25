@@ -23,6 +23,8 @@ export class CutOffWork {
     private readonly engine: SessionEngine,
     private readonly sink: EventSink,
     private readonly conversations: DriverConversations,
+    /** Whether the account of the session takes messages and has this conversation. */
+    private readonly canGoOnIn: (session: SessionRecord, conversation: ReopenableConversation) => boolean,
   ) {}
 
   /** Call once, when the daemon has started and before queued messages go out. */
@@ -75,7 +77,7 @@ export class CutOffWork {
     return isFromChannel || this.sink.isAgentSession(sessionId) ? undefined : session;
   }
 
-  /** The conversation that ends with this message, if its program is still the session's. */
+  /** The conversation that ends with this message, if the session can still go on in it. */
   private conversationOf(session: SessionRecord, lastMessageId: string): ReopenableConversation | undefined {
     const found = this.conversations.endingWith(session.id, lastMessageId);
     if (!found) return undefined;
@@ -83,6 +85,6 @@ export class CutOffWork {
     const isSame = session.driverId === 'acp' && !agent
       ? found.program.startsWith('acp')
       : found.program === programKey(session.driverId, agent);
-    return isSame ? found.conversation : undefined;
+    return isSame && this.canGoOnIn(session, found.conversation) ? found.conversation : undefined;
   }
 }

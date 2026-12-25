@@ -4,7 +4,7 @@
 
 import { homedir } from 'node:os';
 import { basename } from 'node:path';
-import type { RiskClass } from '@goodvibes/contracts';
+import type { ApprovalScope, RiskClass } from '@goodvibes/contracts';
 import { describeModelUnavailableReason, modelDecidesAlone } from './gate-reading.ts';
 import { applyManagedPolicyToPermissionMode, type ManagedPolicy } from './managed-policy.ts';
 import {
@@ -78,6 +78,7 @@ export interface PolicyGateEvalContext {
       readonly candidateCwds?: readonly string[] | undefined;
     },
   ) => RememberedRule | undefined;
+  readonly matchTool: (req: PolicyRequest, action: 'allow' | 'deny', scope?: ApprovalScope) => RememberedRule | undefined;
   readonly matchKept: (req: PolicyRequest, deletes: readonly string[], action: 'allow' | 'deny') => RememberedRule | undefined;
   readonly matchPolicyPackRules: (
     req: PolicyRequest,
@@ -635,7 +636,11 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   if (unnamedDeletion) return unnamedDeletion;
 
   // 0b. Explicit remembered & policy-pack DENY rules MUST run BEFORE Step 0e (`reachesProductPastGate` -> `ask`)
-  //     so an explicit `deny` rule is never downgraded into a user-approvable `ask` (unless yolo).
+  //     so an explicit `deny` rule is never downgraded into a user-approvable `ask`. YOLO skips the saved ones, but
+  //     not the tools turned off for this session (`--disallowed-tools`).
+  if (ctx.matchTool(req, 'deny', 'session')) {
+    return { action: 'deny', reason: `The user turned off "${req.toolName}" for this session.`, decidedBy: 'memory' };
+  }
   if (req.mode !== 'yolo') {
     const memDeny = ctx.matchKept(req, deletions.paths, 'deny') ?? ctx.matchMemory(req, 'deny', { cmdCandidates, candidateCwds });
     if (memDeny) {

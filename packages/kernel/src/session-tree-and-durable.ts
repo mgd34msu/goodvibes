@@ -21,6 +21,7 @@ import type {
   TurnSuspensionStatus,
   TurnUsage,
 } from '@goodvibes/contracts';
+import { deleteModelConversation, deleteOrphanModelConversation } from './model-conversation.ts';
 import { deleteNotes, deleteOrphanNotes } from './transcript-projection.ts';
 
 // ---------------------------------------------------------------------------
@@ -44,6 +45,7 @@ export interface RawMessageRowWithTree {
   readonly usage_json?: string | null;
   readonly model?: string | null;
   readonly error?: string | null;
+  readonly is_steered?: number | null;
   readonly created_at: number;
   readonly updated_at: number;
 }
@@ -79,6 +81,7 @@ export function rowToMessageWithTree(r: RawMessageRowWithTree): MessageRecord {
     ...(r.usage_json ? { usage: JSON.parse(r.usage_json) as TurnUsage } : {}),
     ...(r.model ? { model: r.model } : {}),
     ...(r.error ? { error: r.error } : {}),
+    ...(r.is_steered ? { isSteered: true } : {}),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
@@ -448,26 +451,11 @@ export function recordTurnSignalInDb(
   });
 }
 
-export function consumeTurnSignalInDb(
-  db: Database,
-  sessionId: string,
-  signalName: string,
-  deliveredAt = Date.now(),
-): TurnSignalRecord | undefined {
-  return db.transaction(() => {
-    const row = db.query<RawTurnSignalRow, [string, string]>(
-      'SELECT * FROM turn_signals WHERE session_id = ? AND signal_name = ? AND delivered_at IS NULL ORDER BY created_at ASC, rowid ASC LIMIT 1',
-    ).get(sessionId, signalName);
-    if (!row) return undefined;
-    const res = db.query(
-      'UPDATE turn_signals SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL',
-    ).run(deliveredAt, row.id);
-    if (res.changes === 0) return undefined;
-    return {
-      ...rowToTurnSignal(row),
-      deliveredAt,
-    };
-  })();
+/** Keeps that this signal has woken what waited for it. False when it had done so before. */
+export function markTurnSignalDeliveredInDb(db: Database, signalId: string, deliveredAt = Date.now()): boolean {
+  return db.query(
+    'UPDATE turn_signals SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL',
+  ).run(deliveredAt, signalId).changes > 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -987,6 +975,7 @@ export function deleteDurableSessionRowsInDb(db: Database, sessionId: string): v
   db.query('DELETE FROM codemode_runs WHERE session_id = ?').run(sessionId);
   db.query('DELETE FROM branch_summaries WHERE session_id = ?').run(sessionId);
   db.query('DELETE FROM tool_outputs WHERE session_id = ?').run(sessionId);
+  deleteModelConversation(db, sessionId);
   deleteNotes(db, sessionId);
 }
 
@@ -1072,6 +1061,7 @@ export function applySessionRewoundInDb(
     db.query('DELETE FROM messages WHERE session_id = ?').run(sessionId);
     db.query('DELETE FROM branch_summaries WHERE session_id = ?').run(sessionId);
     db.query('DELETE FROM tool_outputs WHERE session_id = ?').run(sessionId);
+    deleteModelConversation(db, sessionId);
     deleteNotes(db, sessionId);
     db.query('UPDATE sessions SET active_leaf_id = NULL, updated_at = ? WHERE id = ?').run(now, sessionId);
     return;
@@ -1087,6 +1077,7 @@ export function applySessionRewoundInDb(
       db.query(
         'DELETE FROM tool_outputs WHERE session_id = ? AND turn_id NOT IN (SELECT turn_id FROM messages WHERE session_id = ? AND turn_id IS NOT NULL)',
       ).run(sessionId, sessionId);
+      deleteOrphanModelConversation(db, sessionId);
       db.query(
         'DELETE FROM branch_summaries WHERE session_id = ? AND leaf_message_id NOT IN (SELECT id FROM messages WHERE session_id = ?)',
       ).run(sessionId, sessionId);

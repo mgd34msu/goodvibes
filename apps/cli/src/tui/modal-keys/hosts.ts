@@ -6,6 +6,7 @@ import {
   removeSavedHostProfile,
   upsertSavedHostProfile,
   type CliHostSummary,
+  type CliHostSwitchResult,
   type SavedHostProfile,
 } from '../../cli-hosts.ts';
 import type { WorkspaceModalOptions } from '../../commands.ts';
@@ -217,6 +218,24 @@ function submitHostForm(
     });
 }
 
+/** Shows the machine the terminal works on now, with the session it was given there. */
+export function enterSwitchedHost(tui: TuiSessionState, actions: TuiSessionActions, res: CliHostSwitchResult): void {
+  tui.hostGen += 1;
+  tui.modalGen += 1;
+  tui.sessionSwitchGen += 1;
+  tui.activeModeOverride = undefined;
+  tui.explicitAutonomyOverride = undefined;
+  tui.resolvingApprovalIds.clear();
+  tui.shownApprovalId = undefined;
+  if (res.switchedSessionId) {
+    actions.setSessionId(res.switchedSessionId);
+  }
+  const label = sanitizeDisplayText(res.host.label);
+  const tier = formatRouteTierBadge(res.host.routeTier);
+  actions.resyncActiveSession(`Switched host -> ${label} (${tier})`);
+  actions.renderNow();
+}
+
 function triggerSwitchToHost(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -245,23 +264,10 @@ function triggerSwitchToHost(
     .switchHost(target.id)
     .then((res) => {
       if (tui.closed) return;
-      tui.hostGen += 1;
-      tui.modalGen += 1;
-      tui.sessionSwitchGen += 1;
-      tui.activeModeOverride = undefined;
-      tui.explicitAutonomyOverride = undefined;
-      tui.resolvingApprovalIds.clear();
-      tui.shownApprovalId = undefined;
       if (tui.activeWorkspaceModal === wm) {
         actions.closeModal(null);
       }
-      if (res.switchedSessionId) {
-        actions.setSessionId(res.switchedSessionId);
-      }
-      const label = sanitizeDisplayText(res.host.label);
-      const tier = formatRouteTierBadge(res.host.routeTier);
-      actions.resyncActiveSession(`Switched host -> ${label} (${tier})`);
-      actions.renderNow();
+      enterSwitchedHost(tui, actions, res);
     })
     .catch((err) => {
       if (tui.closed || tui.hostGen !== hostGen) return;

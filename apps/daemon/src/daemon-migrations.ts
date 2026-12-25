@@ -156,6 +156,25 @@ CREATE TABLE IF NOT EXISTS daemon_program_accounts (
 );
 `;
 
+/** Every conversation of an outside program that a session has gone on in. One belongs to one session only. */
+const DAEMON_PROGRAM_CONVERSATIONS_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_program_conversations (
+  program TEXT NOT NULL,
+  native_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  PRIMARY KEY (program, native_id)
+);
+CREATE INDEX IF NOT EXISTS idx_daemon_program_conversations_session ON daemon_program_conversations (session_id);
+`;
+
+const KNOWN_PROGRAM_CONVERSATIONS_SQL = `
+INSERT OR IGNORE INTO daemon_program_conversations (program, native_id, session_id)
+SELECT program, json_extract(conversation_json, '$.resume.sessionId'), session_id
+FROM daemon_driver_conversations
+WHERE json_type(conversation_json, '$.resume.sessionId') = 'text'
+ORDER BY updated_at DESC;
+`;
+
 export function ensureMcpServersSchema(db: Database): void {
   db.exec(MCP_SERVERS_DDL);
   const mcpCols = new Set(
@@ -492,7 +511,16 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   },
   {
     version: 7,
-    name: 'daemon_program_accounts_v7',
+    name: 'daemon_program_conversations_v7',
+    checksumSource: `${DAEMON_PROGRAM_CONVERSATIONS_DDL}\n${KNOWN_PROGRAM_CONVERSATIONS_SQL}`,
+    up(db) {
+      db.exec(DAEMON_PROGRAM_CONVERSATIONS_DDL);
+      db.exec(KNOWN_PROGRAM_CONVERSATIONS_SQL);
+    },
+  },
+  {
+    version: 8,
+    name: 'daemon_program_accounts_v8',
     checksumSource: DAEMON_PROGRAM_ACCOUNTS_DDL,
     up(db) {
       db.exec(DAEMON_PROGRAM_ACCOUNTS_DDL);

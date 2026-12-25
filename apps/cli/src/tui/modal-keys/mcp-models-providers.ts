@@ -6,6 +6,7 @@ import {
   driverSetupKeys,
   filterMcpServers,
   filterProviderModalEntries,
+  keepsConversations,
   resolveModelWorkspaceView,
   type ModelCategoryFilter,
   type ModelGroupBy,
@@ -17,7 +18,7 @@ import { changeProgram } from '../program-setups.ts';
 import { handleSignInKey, signInToProgram, signOutOfProgramAccount, useProgramServersAgain } from '../program-sign-in.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
-import type { ActiveWorkspaceModal, RpcModelCatalogResponse, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
+import { sessionFolder, type ActiveWorkspaceModal, type RpcModelCatalogResponse, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
 import {
   type ModalKeyEvent,
   type ModalNav,
@@ -167,7 +168,7 @@ export function handleMcpModalKey(
               id,
               transport: 'stdio' as const,
               command: parseEditorCommand(target),
-              ...(scope === 'project' ? { cwd: tui.cwd } : {}),
+              ...(scope === 'project' ? { cwd: sessionFolder(tui) } : {}),
             }
           : { id, transport, url: target };
         const saveFlow = async (): Promise<void> => {
@@ -460,7 +461,7 @@ export function handleMcpModalKey(
     setModalInFlight(wm, 'mcp:import', true);
     wm.statusNotice = 'Importing MCP servers from .mcp.json…';
     actions.renderNow();
-    void tui.client.call<{ imported?: string[]; warnings?: string[] }>('mcp.servers.importProjectConfig', { workspaceRoot: tui.cwd })
+    void tui.client.call<{ imported?: string[]; warnings?: string[] }>('mcp.servers.importProjectConfig', { workspaceRoot: sessionFolder(tui) })
       .then(async (imp) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
         const [mcpRes, savedScopes] = await Promise.all([
@@ -1114,12 +1115,16 @@ export function handleDriversModalKey(
         actions.setTransientStatus(`Driver switch error: ${err instanceof Error ? err.message : String(err)}`);
       });
   } else if (!ev.ctrl && !ev.alt) {
-    const picked = wm.drivers[wm.selectedIndex];
-    if (ev.char === 'a' && picked && picked.id !== 'native') {
-      void actions.openWorkspaceModal('program-accounts', { initialQuery: picked.id });
+    const driver = wm.drivers[wm.selectedIndex];
+    if (ev.char === 'a' && driver && driver.id !== 'native') {
+      void actions.openWorkspaceModal('program-accounts', { initialQuery: driver.id });
       return;
     }
-    const setup = picked?.setup;
+    if (ev.char === 'o' && driver && keepsConversations(driver)) {
+      void actions.openWorkspaceModal('import', { initialTab: driver.id === 'acp' ? undefined : driver.id });
+      return;
+    }
+    const setup = driver?.setup;
     const change = setup && driverSetupKeys(setup).find(({ key }) => key === ev.char);
     if (!change) return;
     wm.statusNotice = undefined;

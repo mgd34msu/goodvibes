@@ -13,8 +13,8 @@ import {
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { ProgramSetups, stopLeftoverPrograms } from '@goodvibes/driver-core';
-import type { ContextEditEntry, DecisionRouterTier } from '@goodvibes/driver-native';
-import type { FleetCoordinator } from '@goodvibes/fleet';
+import type { DecisionRouterTier } from '@goodvibes/driver-native';
+import { PausedSessions, type FleetCoordinator } from '@goodvibes/fleet';
 import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
 import { SqliteDecisionLog } from '@goodvibes/judgment';
 import {
@@ -129,8 +129,10 @@ import {
 } from './daemon-shutdown.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CutOffWork } from './cut-off-work.ts';
+import { hasConversation } from './driver-reopen.ts';
 import { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ModelChoices } from './model-choices.ts';
+import { storedContextEdits } from './model-conversation.ts';
 import { NextMessages } from './next-message.ts';
 import { ProgramActivities } from './program-activity.ts';
 import { ProgramAccounts } from './program-accounts.ts';
@@ -144,9 +146,11 @@ import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
+import { DaemonUsageHistory } from './usage-history.ts';
 import { projectOfFolder } from './work-project.ts';
 
 export {
+  DAEMON_MIGRATIONS,
   bindDualStackLoopbackCallbackServer,
   isValidWildcardOriginPattern,
   ownBrowserOrigins,
@@ -313,6 +317,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     bootTimer.startPhase('vaultMs');
     const secrets = await EncryptedSecretsStore.open(dataDir, {
       keychainRunner: createContainedKeychainRunner(),
+      needsKeyAtEveryStart: true,
       ...(options.keyStorage !== undefined ? { keyStorage: options.keyStorage } : {}),
     });
     bootTimer.endPhase('vaultMs');
@@ -469,7 +474,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       }
     }
 
-    const pausedFleetSessions = new Set<string>();
+    const pausedFleetSessions = new PausedSessions(sink);
     const engine = new SessionEngine(sink, policy, {
       isSessionPaused: (sessionId) => pausedFleetSessions.has(sessionId),
       deferOutboxDrain: true,
@@ -568,7 +573,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const activeRemotePowerIds = new Map<string, string>();
     const activeSchedulePowerIds = new Map<string, string>();
     const activeClusterPowerIds = new Map<string, string>();
-    const pendingContextEdits = new Map<string, ContextEditEntry[]>();
+    const pendingContextEdits = storedContextEdits(sink);
     const activeMcpToolCallStorage = new AsyncLocalStorage<ActiveMcpToolCallContext>();
     const turnVirtualModelOverridesStorage = new AsyncLocalStorage<{
       readonly fallbackModels?: readonly string[] | undefined;
@@ -594,7 +599,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const programActivities = new ProgramActivities(engine, sink, activeDriverSessions, idleDriverSessions, (event) => {
       cleanupRefs.auth?.broadcastCustomEvent({ ...event });
     });
-    const cutOffWork = new CutOffWork(engine, sink, idleDriverSessions.conversations);
     const nextMessages = new NextMessages(sink);
     const provenance = createSessionProvenanceTracker({ sink, live });
     const codeIndexStores = new Map<string, CodeIndexStore>();
@@ -982,6 +986,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         if (sink.isClosed()) return;
         const all = programAccounts.list();
         codexSignIns.follow(codexFolders(all));
+        usageHistory.accountsChanged();
         auth.broadcastCustomEvent({ type: 'settings.program_accounts', programAccounts: [...all] });
       },
       setAnew: ({ driverId, acpAgentId, id }) => {
@@ -1037,6 +1042,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         acpAgentId: acpAgentId ?? (driverId === 'acp' ? acpSelection(model).acpAgentId : undefined),
         profileId: sessionProfileId(sink, { driverId, accountId }, driverId),
       }, model));
+    const cutOffWork = new CutOffWork(engine, sink, idleDriverSessions.conversations, (session, conversation) => {
+      const { driverId, ...account } = modelChoices.programOf(session);
+      return programAccounts.refusal(driverId, account, session.projectId) === undefined
+        && hasConversation({ ...account, place: programAccounts.conversationPlace(driverId, account) }, conversation);
+    });
 
     // A driver may have to ask its program, so the start does not wait; clients ask `drivers.status`
     // while the list is empty.
@@ -1122,7 +1132,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const createContainedOptInModule = createContainedOptInModuleFactory(containment);
 
     const { fleet, syncObservedFleetProcesses } = createDaemonFleetCoordinator({
-      sink, engine, policy, live,
+      sink, engine, live,
       pausedFleetSessions,
       activeDriverSessions,
       idleDriverSessions,
@@ -1242,7 +1252,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       sessionMutationLocks,
       sessionCwdCache,
       pausedFleetSessions,
-      pendingContextEdits,
       skillsDeltaTrackers,
       skillsTurnOneRendered,
       skillsTurnOneIndex,
@@ -1268,6 +1277,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       narrowSessionCeiling: (sid, sourceSid, extra) => narrowSessionCeilingRef(sid, sourceSid, extra),
       clearCoreToolSession: (sid) => clearCoreToolSessionRef(sid),
     });
+
+    const usageHistory = new DaemonUsageHistory({
+      dataDir, dbPath, drivers, engine, harnessProviderService, idleDriverSessions, live, managedPolicy, nativeDriver, programAccounts,
+      resolveSessionCwd, sink,
+      acpAgentName: (agentId) => daemonCtx.execution?.acpRegistry.getAgent(agentId)?.displayName,
+    });
+    daemonShutdownAbort.signal.addEventListener('abort', () => usageHistory.dispose(), { once: true });
 
     const started = Promise.withResolvers<void>();
     // Assemble typed DaemonContext shared cleanly across MCP manager, Turn pipeline, RPC modules, and HTTP router
@@ -1295,6 +1311,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       programSetups,
       programServers,
       programAccounts,
+      usageHistory,
       fleet,
       pluginHost,
       exposure,
@@ -1346,6 +1363,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       getBootTiming: bootTimer.snapshot,
       rpcBudgetMonitor: createDaemonRpcBudgetMonitor({ clockNow }),
       hasOsContainment,
+      isSandboxOff: () => sink.getSetting<unknown>('safety.sandbox', true) === false && !policy.requiresOsContainment(),
       secretValuesProvider,
       assertDriverAllowedByManagedPolicy,
       assertModuleAllowedByManagedPolicy,
@@ -1454,7 +1472,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       activeDriverSessions,
       sessionMutationLocks,
       pausedFleetSessions,
-      pendingContextEdits,
       delegatedChildSessions: provenance.delegatedChildSessions,
       delegationDepth: provenance.delegationDepth,
       triggerOriginSessions: provenance.triggerOriginSessions,
@@ -1500,7 +1517,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       fleet,
       activeDriverSessions,
       sessionMutationLocks,
-      pendingContextEdits,
       sessionScopeLookup,
       getLatestCalibrationEndpoint: () => latestCalibrationEndpoint,
       buildJevEvaluator,

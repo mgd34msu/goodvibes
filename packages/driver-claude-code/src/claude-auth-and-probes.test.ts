@@ -227,6 +227,7 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     });
     const driver = new ClaudeCodeAgentDriver({ binaryPath: 'claude', spawnImpl: () => claude });
     const [list, usage] = await Promise.all([driver.probeModels(), driver.probeUsage()]);
+    expect(list.models.map(({ answersAs }) => answersAs)).toEqual(['claude-opus-5-6[1m]', 'claude-sonnet-5-6', undefined]);
     expect(list.account).toBe('u@example.com');
     // A window of a million tokens is an option of the model, unless the model only comes with it.
     expect(list.models.map(({ id, options = [] }) => [id, ...options.map((option) => option.id)])).toEqual([

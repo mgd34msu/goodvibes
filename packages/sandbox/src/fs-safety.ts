@@ -3,7 +3,6 @@ import {
   chmodSync,
   closeSync,
   constants,
-  existsSync,
   fchmodSync,
   fstatSync,
   fsyncSync,
@@ -221,31 +220,36 @@ export function readTextFileNoFollowSync(
   return readFileNoFollowSync(filePath, options).toString('utf8');
 }
 
-/** Best-effort tighten a private state file (e.g. SQLite DB, WAL, SHM, token file) to `0600` without following symlinks. */
+/** Linux: a handle on a file's place only, not on its contents. Node has no name for it. */
+const O_PATH = 0o10000000;
+
+/**
+ * Best-effort tighten a private state file (e.g. SQLite DB, WAL, SHM, token file) to `0600` without following symlinks.
+ * The file itself is never opened: closing a handle on a database would drop the locks SQLite holds on it in this
+ * process (see `isGoodVibesDatabaseFile`). Closing an `O_PATH` handle leaves them alone.
+ */
 export function chmodPrivateFile(filePath: string): void {
-  if (!existsSync(filePath)) return;
-  if (process.platform !== 'win32' && constants.O_NOFOLLOW !== undefined) {
+  try {
+    const st = lstatSync(filePath);
+    if (!st.isFile() || (st.mode & 0o7777) === 0o600) return;
+  } catch {
+    return;
+  }
+  if (process.platform === 'linux' && constants.O_NOFOLLOW !== undefined) {
     try {
-      const openFlags = constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0);
-      const fd = openSync(filePath, openFlags);
+      const fd = openSync(filePath, O_PATH | constants.O_NOFOLLOW);
       try {
-        const st = fstatSync(fd);
-        if (!st.isFile()) return;
-        fchmodSync(fd, 0o600);
+        if (fstatSync(fd).isFile()) chmodSync(`/proc/self/fd/${fd}`, 0o600);
       } finally {
         closeSync(fd);
       }
       return;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === 'ELOOP' || code === 'EMLINK' || code === 'ENOENT' || code === 'ENXIO') return;
+    } catch {
+      // No /proc here
     }
   }
   try {
-    const st = lstatSync(filePath);
-    if (!st.isSymbolicLink() && st.isFile()) {
-      chmodSync(filePath, 0o600);
-    }
+    chmodSync(filePath, 0o600);
   } catch {
     // Ignore on filesystems without POSIX chmod
   }

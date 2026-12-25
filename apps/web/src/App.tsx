@@ -2,6 +2,8 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import { newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, PermissionMode, ReasoningEffort, SessionRecord } from '@goodvibes/contracts';
 import { ErrorBoundary, ToastStack, type ToastItem } from './components/AppChromeOverlays.tsx';
+import { OpenImport } from './components/ImportButton.tsx';
+import type { ImportStart } from './components/ImportConversations.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
 import type { PluginPromptItem } from './components/Overlays.tsx';
 import type { SettingsSection, UiDensity, UiTheme } from './components/SettingsModal.tsx';
@@ -239,6 +241,7 @@ const StepUpVerificationModal = lazy(() => import('./components/Overlays.tsx').t
 const LazySignedOutGate = lazy(() => import('./app/SignedOutGate.tsx').then((m) => ({ default: m.SignedOutGate })));
 const ChatView = lazy(() => import('./components/ChatView.tsx').then((m) => ({ default: m.ChatView })));
 const InspectorPanels = lazy(() => import('./components/InspectorPanels.tsx').then((m) => ({ default: m.InspectorPanels })));
+const ImportConversations = lazy(() => import('./components/ImportConversations.tsx').then((m) => ({ default: m.ImportConversations })));
 const LibraryView = lazy(() => import('./components/LibraryView.tsx').then((m) => ({ default: m.LibraryView })));
 const PersonalView = lazy(() => import('./components/PersonalView.tsx').then((m) => ({ default: m.PersonalView })));
 const PlacesView = lazy(() => import('./components/PlacesView.tsx').then((m) => ({ default: m.PlacesView })));
@@ -294,6 +297,7 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('harnesses');
   const [artifactsOpen, setArtifactsOpen] = useState(false);
+  const [importStart, setImportStart] = useState<ImportStart | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [pendingPair, setPendingPair] = useState<PendingPairInfo | null>(() => {
@@ -466,6 +470,7 @@ export function App() {
     setSettingsOpen(false);
     setInspectorOpen(false);
     setArtifactsOpen(false);
+    setImportStart(null);
     setPaletteOpen(false);
     setShortcutsOpen(false);
     setConfirmDeleteId(null);
@@ -930,6 +935,11 @@ export function App() {
     [projects, activeSession],
   );
   const activeCwd = activeSession?.worktreePath ?? activeProject?.path ?? '.';
+
+  const openImport = useCallback((program?: string): void => {
+    if (isMobileViewport(960)) setSidebarOpen(false);
+    setImportStart(program ? { program } : { projectId: selectedProjectId === 'all' ? activeProject?.id : selectedProjectId });
+  }, [activeProject?.id, selectedProjectId]);
 
   useEffect(() => {
     const activeClient = activeClientState ?? clientRef.current;
@@ -1450,6 +1460,7 @@ export function App() {
   return (
     <ErrorBoundary>
       <ClientStoreContext.Provider value={clientStore}>
+      <OpenImport.Provider value={openImport}>
       <div className={`gv-shell ${sidebarOpen ? '' : 'sidebar-collapsed'}`}>
         {((isNarrowViewport && sidebarOpen) || inspectorOpen) && (
           <button
@@ -1670,6 +1681,15 @@ export function App() {
                     initialTab={workInitialTab}
                     focusApprovalId={focusApprovalId}
                     onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
+                    usageMachines={poolEnvironments.flatMap(({ environmentId, label, connected }) => {
+                      const machine = poolRef.current?.getClient(environmentId);
+                      return machine ? [{ id: environmentId, name: label ?? environmentId, client: machine, isReachable: connected }] : [];
+                    })}
+                    onOpenConversation={(id, environmentId) => {
+                      if (environmentId !== activeEnvId) handleSwitchPoolEnvironment(environmentId);
+                      setActiveSessionId(id);
+                      navigate('chat');
+                    }}
                     onNotify={notify}
                   />
                 )}
@@ -2044,7 +2064,27 @@ export function App() {
         </Suspense>
       )}
 
+      {importStart && clientRef.current && (
+        <Suspense fallback={null}>
+          <ImportConversations
+            key={hostMountKey}
+            client={clientRef.current}
+            projects={projects}
+            start={importStart}
+            onClose={() => setImportStart(null)}
+            onOpenSession={(id) => {
+              setImportStart(null);
+              setSettingsOpen(false);
+              selectSession(id, { freshlyCreated: true });
+              navigate('chat');
+            }}
+            onNotify={notify}
+          />
+        </Suspense>
+      )}
+
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      </OpenImport.Provider>
       </ClientStoreContext.Provider>
     </ErrorBoundary>
   );

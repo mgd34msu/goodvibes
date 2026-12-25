@@ -11,8 +11,11 @@ import {
   autonomyLevelToPermissionMode,
   DriverIdSchema,
   FIRST_ACCOUNT,
+  foldedSearchTerms,
+  foldSearchText,
   HandoffSecurityStateSchema,
   PermissionModeSchema,
+  holdsEveryTerm,
   holdsOnlyStarted,
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
@@ -88,12 +91,14 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { withAttachedFiles, withAttachedTexts } from './attachment-files.ts';
-import { firstPromptOfLastTurns } from './driver-reopen.ts';
+import { withAttachedFiles } from './attachment-files.ts';
+import { packTranscript, storeRestored, storeSummary, undoSummary } from './conversation-summary.ts';
+import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-v2.ts';
+import { storedConversation, withFileTexts } from './model-conversation.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './opt-in-catalog.ts';
-import { programAsking, resolveTurnDriver, sessionProfileId } from './turn-driver.ts';
+import { programAsking, resolveTurnDriver, sessionOrDefaultModel, sessionProfileId } from './turn-driver.ts';
 
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
   const {
@@ -584,12 +589,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       };
       if (isRestrictedDevicePrincipal(caller)) {
         const redacted = redactValue(scopedResults, 'export', exportCtx) as typeof scopedResults;
-        const tokens = p.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+        const tokens = foldedSearchTerms(p.query);
         if (tokens.length === 0) return redacted;
-        const matchesAllTokens = (text: string): boolean => {
-          const lower = text.toLowerCase();
-          return tokens.every((tok) => lower.includes(tok));
-        };
+        const matchesAllTokens = (text: string): boolean => holdsEveryTerm(foldSearchText(text), tokens);
         return {
           sessions: redacted.sessions.filter((s) => matchesAllTokens(s.title)),
           messages: redacted.messages.filter(
@@ -708,7 +710,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         p.sessionId,
         p.clearAll === true ? null : p.upToMessageId!,
       );
-      pendingContextEdits.delete(p.sessionId);
       await daemon.execution?.onSessionRewind(p.sessionId);
       await evictCachedDriver(p.sessionId);
       return {
@@ -799,7 +800,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       triggerOriginSessions.delete(p.sessionId);
       deleteSessionProvenance(p.sessionId);
       pausedFleetSessions.delete(p.sessionId);
-      pendingContextEdits.delete(p.sessionId);
       await evictCachedDriver(p.sessionId);
       const cleanup = await daemon.execution?.cleanupSessionResources(
         p.sessionId,
@@ -1083,10 +1083,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'turn.cancel',
     riskClass: 'write',
-    description: 'Cancel the active turn in a session',
-    inputSchema: z.object({ sessionId: z.string().min(1) }),
+    description: 'Cancel the active turn in a session; with a turnId only when it is that one',
+    inputSchema: z.object({ sessionId: z.string().min(1), turnId: z.string().min(1).optional() }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
+      if (p.turnId !== undefined && sink.getSession(p.sessionId)?.activeTurnId !== p.turnId) return { ok: true, cancelled: false };
       // A program can take some seconds to end; the session shows it until then.
       return { ok: true, cancelled: programActivities.stop(p.sessionId).cancelled };
     },
@@ -1120,11 +1121,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertNotStopped();
       reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
       const ds = activeDriverSessions.get(p.sessionId);
-      const sessionOv = engine.getSessionOverrides(p.sessionId);
-      const effectivePermMode = policy.clampPermissionMode(
-        sessionOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
-      );
-      const nowNonOwner = sessionOv?.turnInputParty?.party === 'other';
       const steerOpts = { explicitOwnerTurn: true };
       // One of a program's own commands needs a turn to itself, so it comes after this one.
       const typed = ds && ds.session.driverId !== 'native' ? programCommand(p.content) : undefined;
@@ -1135,44 +1131,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }));
         return { steeredInPlace: false, steered: false, messageId };
       }
-      // A changed level restarts only GoodVibes' own agent. The message goes into the running reply of
-      // another program, and its next turn applies the level.
-      if (
-        ds?.session.driverId === 'native'
-        && (
-          ds.permissionMode !== effectivePermMode
-          || nowNonOwner
-        )
-      ) {
-        activeDriverSessions.delete(p.sessionId);
-        if (session.status === 'idle') {
-          await ds.session.stop().catch(() => {});
-          if (live.daemonStopped || sink.isClosed()) {
-            throw new Error('Daemon shutting down');
-          }
-          const liveAfterStop = sink.getSession(p.sessionId);
-          if (!liveAfterStop) throw new Error(`Session not found: ${p.sessionId}`);
-          if (liveAfterStop.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
-          if (pausedFleetSessions.has(p.sessionId)) {
-            throw new Error(`Session "${p.sessionId}" is paused via fleet.pause; call fleet.resume to continue`);
-          }
-          fleet.clearSessionTerminated(p.sessionId);
-          const res = engine.steerMessage(p.sessionId, p.content, p.attachments, steerOpts);
-          return { steeredInPlace: false, ...res };
-        }
-        let res: ReturnType<typeof engine.steerMessage>;
-        try {
-          fleet.clearSessionTerminated(p.sessionId);
-          res = engine.steerMessage(p.sessionId, p.content, p.attachments, steerOpts);
-        } catch (err) {
-          await ds.session.stop().catch(() => {});
-          throw err;
-        }
-        await ds.session.stop().catch(() => {});
-        return { steeredInPlace: false, ...res };
-      }
-      const takesAttachments = ds !== undefined && ds.session.driverId !== 'native';
-      if (session?.status === 'running' && ds?.session.steer && (takesAttachments || !p.attachments?.length)) {
+      // An outside program can take the message into its running reply. GoodVibes' own agent is stopped for it.
+      if (session.status === 'running' && ds?.session.steer) {
         const preSteerHook = await runPreTurnHooksForSteer({
           sessionId: p.sessionId,
           cwd: resolveSessionCwd(p.sessionId),
@@ -1194,28 +1154,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         if (pausedFleetSessions.has(p.sessionId)) {
           throw new Error(`Session "${p.sessionId}" is paused via fleet.pause; call fleet.resume to continue`);
         }
-        // Re-verify live security boundaries after awaiting pre-turn hooks so a concurrent
-        // non-owner transition or permission-mode change cannot bypass boundary checks.
-        const postHookOv = engine.getSessionOverrides(p.sessionId);
-        const postHookPermMode = policy.clampPermissionMode(
-          postHookOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
-        );
-        const postHookNonOwner = postHookOv?.turnInputParty?.party === 'other';
         const liveDsAfterHook = activeDriverSessions.get(p.sessionId);
-        const boundaryChangedDuringHook = Boolean(
-          liveDsAfterHook?.session.driverId === 'native'
-          && (
-            liveDsAfterHook.permissionMode !== postHookPermMode
-            || postHookNonOwner
-          ),
-        );
         let inPlaceSteerDelivered = false;
-        if (boundaryChangedDuringHook && liveDsAfterHook) {
-          if (activeDriverSessions.get(p.sessionId) === liveDsAfterHook) {
-            activeDriverSessions.delete(p.sessionId);
-          }
-          await liveDsAfterHook.session.stop().catch(() => {});
-        } else if (liveSessAfterHook.status === 'running' && liveDsAfterHook?.session.steer) {
+        if (liveSessAfterHook.status === 'running' && liveDsAfterHook?.session.steer) {
           try {
             await liveDsAfterHook.session.steer(
               steered.text,
@@ -1237,26 +1178,18 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           }
           const now = Date.now();
           const steerMessageId = randomUUID();
-          sink.commit([
-            {
-              event: {
-                type: 'message.upserted',
-                message: {
-                  id: steerMessageId,
-                  sessionId: p.sessionId,
-                  ...(freshSess.activeTurnId ? { turnId: freshSess.activeTurnId } : {}),
-                  role: 'user',
-                  content: hookedContent,
-                  ...(p.attachments?.length ? { attachments: p.attachments } : {}),
-                  driverId: freshSess.driverId,
-                  deliveryState: 'sent',
-                  createdAt: now,
-                  updatedAt: now,
-                },
-              },
-              sessionId: p.sessionId,
-            },
-          ]);
+          sink.commit(sink.asNewestMessage({
+            id: steerMessageId,
+            sessionId: p.sessionId,
+            ...(freshSess.activeTurnId ? { turnId: freshSess.activeTurnId } : {}),
+            role: 'user',
+            content: hookedContent,
+            ...(p.attachments?.length ? { attachments: p.attachments } : {}),
+            driverId: freshSess.driverId,
+            deliveryState: 'sent',
+            createdAt: now,
+            updatedAt: now,
+          }));
           if (liveDsAfterHook) liveDsAfterHook.seenThrough = steerMessageId;
           return { steeredInPlace: true, messageId: steerMessageId };
         }
@@ -1472,33 +1405,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
 
       const priorMsgs = sink.listMessages(p.sessionId);
       const inferredTurns = Math.max(1, checkpoints.length - cpIdx);
-      let turns = p.rollbackTurns ?? inferredTurns;
-      let rewindAnchorMessageId: string | null | undefined;
-      if (p.forceFilesystemOnly !== true && priorMsgs.length > 0) {
-        if (p.rollbackTurns === undefined && checkpoint.turnId) {
-          const firstTurnMsgIdx = priorMsgs.findIndex((m) => m.turnId === checkpoint.turnId);
-          if (firstTurnMsgIdx >= 0) {
-            rewindAnchorMessageId = firstTurnMsgIdx === 0 ? null : (priorMsgs[firstTurnMsgIdx - 1]?.id ?? null);
-            let rewoundUserTurns = 0;
-            for (let i = firstTurnMsgIdx; i < priorMsgs.length; i += 1) {
-              if (priorMsgs[i]?.role === 'user') rewoundUserTurns += 1;
-            }
-            if (rewoundUserTurns > 0) {
-              turns = Math.min(100, rewoundUserTurns);
-            }
-          }
-        }
-        if (rewindAnchorMessageId === undefined) {
-          const userIndices: number[] = [];
-          for (let i = 0; i < priorMsgs.length; i += 1) {
-            if (priorMsgs[i]?.role === 'user') userIndices.push(i);
-          }
-          if (userIndices.length > 0) {
-            const cutUserIdx = userIndices[Math.max(0, userIndices.length - turns)] ?? 0;
-            rewindAnchorMessageId = cutUserIdx === 0 ? null : (priorMsgs[cutUserIdx - 1]?.id ?? null);
-          }
-        }
-      }
+      const takenBack = p.forceFilesystemOnly === true
+        ? undefined
+        : turnsToTakeBack(priorMsgs, {
+            ...(p.rollbackTurns === undefined && checkpoint.turnId ? { turnId: checkpoint.turnId } : {}),
+            turns: p.rollbackTurns ?? inferredTurns,
+          });
+      const turns = takenBack?.turns ?? p.rollbackTurns ?? inferredTurns;
 
       const ds = activeDriverSessions.get(p.sessionId);
       const rollbackDriverFn = p.forceFilesystemOnly !== true && ds?.session.rollback
@@ -1593,29 +1506,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const shouldEvictDriverSession = p.forceFilesystemOnly !== true && !driverRolledBack;
       const liveDs = activeDriverSessions.get(p.sessionId);
       const closing = shouldEvictDriverSession ? idleDriverSessions.closeOf(p.sessionId) : undefined;
-      if (p.forceFilesystemOnly !== true && rewindAnchorMessageId !== undefined) {
-        sink.rewindSessionMessages(p.sessionId, rewindAnchorMessageId);
+      if (takenBack) {
+        sink.rewindSessionMessages(p.sessionId, takenBack.keepUpTo);
         if (driverRolledBack && liveDs) {
           liveDs.seenThrough = sink.listMessages(p.sessionId).at(-1)?.id;
           idleDriverSessions.remember(p.sessionId, liveDs);
-        }
-      }
-      pendingContextEdits.delete(p.sessionId);
-      try {
-        nativeDriver?.clearContextEdits(p.sessionId);
-      } catch {
-        // Best-effort in-memory cleanup; SQLite rewind already succeeded
-      }
-      try {
-        (liveDs?.session as NativeDriverSession | undefined)?.clearContextEdits?.();
-      } catch {
-        // Ignore concurrently stopped native driver session
-      }
-      if (ds && ds !== liveDs) {
-        try {
-          (ds.session as NativeDriverSession | undefined)?.clearContextEdits?.();
-        } catch {
-          // Ignore concurrently stopped native driver session
         }
       }
       if (shouldEvictDriverSession) {
@@ -1738,115 +1633,16 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           `Compaction denied by plugin hook: ${pluginPreCompact.reason ?? 'blocked by pre-compact hook'}`,
         );
       }
-      // Capture the original unexpanded non-system messages BEFORE expanding `m.tools` into
-      // extra `role: 'tool'` entries so future-indexed `pendingContextEdits` never collide with expanded tool rows.
-      const unexpandedNonSystem = stored.filter(
-        (m) =>
-          m.role !== 'system'
-          && (
-            m.content.trim().length > 0
-            || (m.tools !== undefined && m.tools.length > 0)
-            || (m.attachments !== undefined && m.attachments.length > 0)
-          ),
-      );
-      // Preserve full conversation + attachments + tool-call/tool-result history when compacting manually
-      const sourceMsgs: Array<{
-        id?: string | undefined;
-        turnMessageId?: string | undefined;
-        role: 'system' | 'user' | 'assistant' | 'tool';
-        content: string;
-        isError?: boolean | undefined;
-        toolCallId?: string | undefined;
-        toolName?: string | undefined;
-        toolCalls?: Array<{ id: string; name: string; arguments: string }> | undefined;
-        attachments?: readonly AttachmentRecord[] | undefined;
-      }> = [];
-      for (const m of stored) {
-        const role = m.role === 'assistant' ? 'assistant' : m.role === 'system' ? 'system' : 'user';
-        const toolCalls = role === 'assistant' && m.tools && m.tools.length > 0
-          ? m.tools.map((t) => ({ id: t.callId, name: t.toolName, arguments: '{}' }))
-          : undefined;
-        sourceMsgs.push({
-          id: m.id,
-          ...(role === 'assistant' ? { turnMessageId: m.id } : {}),
-          role,
-          content: m.content,
-          ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments } : {}),
-          ...(toolCalls ? { toolCalls } : {}),
-        });
-        if (role === 'assistant' && m.tools && m.tools.length > 0) {
-          for (const t of m.tools) {
-            const isErr = t.status === 'error' || t.status === 'cancelled' || Boolean(t.error);
-            sourceMsgs.push({
-              turnMessageId: m.id,
-              role: 'tool',
-              toolCallId: t.callId,
-              toolName: t.toolName,
-              content: t.error ? `Error: ${t.error}` : (t.detail ?? t.label),
-              ...(isErr ? { isError: true } : {}),
-            });
-          }
-        }
-      }
+      const sourceMsgs = await withFileTexts(dataDir, p.sessionId, storedConversation(sink, p.sessionId));
       const maxChars = p.maxChars ?? 16_000;
       const now = Date.now();
-      const activeNative = activeDriverSessions.get(p.sessionId)?.session as NativeDriverSession | undefined;
-      const pendingForSession = pendingContextEdits.get(p.sessionId) ?? [];
-      const pendingByEditId = new Map(pendingForSession.map((pe) => [pe.editId, pe] as const));
-      const existingEdits: readonly ContextEditEntry[] = [
-        ...(activeNative?.getContextEdits?.() ?? pendingForSession),
-      ];
-      const liveNonSystemHistory = activeNative?.getHistoryMessageIds?.().filter((m) => m.role !== 'system');
-      const resolvedEdits: ContextEditEntry[] = [];
-      for (const edit of existingEdits) {
-        if (edit.targetMessageId !== undefined) {
-          resolvedEdits.push(edit);
-          continue;
-        }
-        if (edit.targetIndex === undefined) {
-          continue;
-        }
-        const pendingMatch = pendingByEditId.get(edit.editId);
-        if (!activeNative || pendingMatch?.targetIndex !== undefined) {
-          const unexpandedIdx = pendingMatch?.targetIndex ?? edit.targetIndex;
-          if (unexpandedIdx < 0 || unexpandedIdx >= unexpandedNonSystem.length) {
-            // Unresolved future targetIndex — do NOT apply against expanded `sourceMsgs`
-            continue;
-          }
-          const matchedMsg = unexpandedNonSystem[unexpandedIdx];
-          if (!matchedMsg) continue;
-          const { targetIndex: _omittedIdx, ...restEdit } = edit;
-          resolvedEdits.push({
-            ...restEdit,
-            targetMessageId: matchedMsg.id,
-          });
-          continue;
-        }
-        if (liveNonSystemHistory) {
-          if (edit.targetIndex < 0 || edit.targetIndex >= liveNonSystemHistory.length) {
-            continue;
-          }
-          const liveMsg = liveNonSystemHistory[edit.targetIndex];
-          if (liveMsg?.id) {
-            const { targetIndex: _omittedIdx, ...restEdit } = edit;
-            resolvedEdits.push({
-              ...restEdit,
-              targetMessageId: liveMsg.id,
-            });
-            continue;
-          }
-        }
-        if (edit.targetIndex >= 0 && edit.targetIndex < unexpandedNonSystem.length) {
-          const matchedMsg = unexpandedNonSystem[edit.targetIndex];
-          if (matchedMsg) {
-            const { targetIndex: _omittedIdx, ...restEdit } = edit;
-            resolvedEdits.push({
-              ...restEdit,
-              targetMessageId: matchedMsg.id,
-            });
-          }
-        }
-      }
+      // An edit that names its message by position counts the messages on screen, and can be about one still to come.
+      const counted = stored.filter((m) => m.role !== 'system' && (m.content.trim() || m.tools?.length || m.attachments?.length));
+      const resolvedEdits = (pendingContextEdits.get(p.sessionId) ?? []).flatMap((edit): ContextEditEntry[] => {
+        if (edit.targetMessageId !== undefined) return [edit];
+        const target = edit.targetIndex === undefined ? undefined : counted[edit.targetIndex];
+        return target ? [{ ...edit, targetMessageId: target.id, targetIndex: undefined }] : [];
+      });
       const projected = resolvedEdits.length > 0
         ? applyContextEdits(sourceMsgs, resolvedEdits)
         : sourceMsgs;
@@ -1857,9 +1653,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       let strategyUsed = 'manual';
       let focusApplied = false;
       if (nativeDriver && sess.driverId === 'native') {
+        const effectiveModel = sessionOrDefaultModel(sink, sess) ?? await nativeDriver.automaticModel();
         const targetWindow = p.maxChars !== undefined
           ? Math.max(2_048, Math.floor(p.maxChars / 4))
-          : nativeDriver.contextWindows.resolve(sess.model ?? 'default').tokens;
+          : nativeDriver.contextWindows.resolve(effectiveModel ?? 'default').tokens;
         const cm = new CompactionManager({
           sessionId: p.sessionId,
           contextWindow: targetWindow,
@@ -1868,23 +1665,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         for (const edit of resolvedEdits) {
           cm.recordContextEdit(edit);
         }
-        const effectiveModel = sess.model ?? sink.getSetting<string | null>('model.default', null) ?? undefined;
         const canRunLiveDistiller = Boolean(
           effectiveModel
           && process.env['GOODVIBES_TEST_ISOLATED'] !== '1'
           && nativeDriver.listProviders().some((pr) => pr.configured),
         );
         try {
-          // The summary is written from the text of attached files too. A message that is kept stays as it was.
-          const readable = await Promise.all(sourceMsgs.map((m) => withAttachedTexts(dataDir, p.sessionId, m)));
-          const withoutTexts = (m: CompactableMessage): CompactableMessage => {
-            const at = m.id === undefined ? -1 : sourceMsgs.findIndex((source) => source.id === m.id);
-            const source = sourceMsgs[at];
-            if (!source?.attachments) return m;
-            return { ...m, attachments: source.attachments, content: m.content === readable[at]?.content ? source.content : m.content };
-          };
           const outcome = await cm.run({
-            messages: readable,
+            messages: sourceMsgs,
             trigger: 'manual',
             strategy: 'autocompact',
             preferDistiller: true,
@@ -1921,7 +1709,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
                 }
               : {}),
           });
-          compacted = outcome.messages.map(withoutTexts);
+          compacted = outcome.messages;
           snapshotId = outcome.snapshot?.snapshotId;
           strategyUsed = outcome.strategy;
           if (focusNote) {
@@ -1976,87 +1764,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           });
           snapshotId = snap.snapshotId;
         }
-        const storedToolsByCallId = new Map<string, ToolActivitySummary>();
-        for (const orig of stored) {
-          for (const t of orig.tools ?? []) {
-            storedToolsByCallId.set(t.callId, t);
-          }
-        }
-        const compactedRecords: MessageRecord[] = [];
-        let lastAssistantTools: ToolActivitySummary[] | undefined;
-        let msgSeq = 0;
-        for (const m of compacted) {
-          if (m.role === 'tool') {
-            const matchedOrig = m.toolCallId ? storedToolsByCallId.get(m.toolCallId) : undefined;
-            const summary: ToolActivitySummary = matchedOrig
-              ? (() => {
-                  const isCancelled = matchedOrig.status === 'cancelled';
-                  const isErr = isCancelled || matchedOrig.status === 'error' || Boolean(m.isError) || matchedOrig.error !== undefined;
-                  const base: ToolActivitySummary = {
-                    callId: matchedOrig.callId,
-                    toolName: matchedOrig.toolName,
-                    status: isCancelled ? 'cancelled' : isErr ? 'error' : matchedOrig.status,
-                    label: matchedOrig.label,
-                    startedAt: matchedOrig.startedAt,
-                    ...(matchedOrig.finishedAt !== undefined ? { finishedAt: matchedOrig.finishedAt } : {}),
-                  };
-                  return isErr
-                    ? { ...base, error: m.content }
-                    : { ...base, detail: m.content };
-                })()
-              : {
-                  callId: m.toolCallId ?? `cmp_tool_${now}_${msgSeq}`,
-                  toolName: m.toolName ?? 'tool',
-                  status: m.isError ? 'error' : 'done',
-                  label: m.toolName ?? 'tool',
-                  ...(m.isError ? { error: m.content } : { detail: m.content }),
-                  startedAt: now + msgSeq,
-                  finishedAt: now + msgSeq,
-                };
-            if (lastAssistantTools) {
-              lastAssistantTools.push(summary);
-            } else {
-              // Orphaned tool result without a preceding assistant message: keep as system tool-result note, never a fake user message
-              compactedRecords.push({
-                id: `cmp_${now}_${msgSeq}`,
-                sessionId: p.sessionId,
-                role: 'system',
-                content: `[Tool result (${summary.toolName})]: ${m.content}`,
-                deliveryState: 'sent',
-                createdAt: now + msgSeq,
-                updatedAt: now + msgSeq,
-              });
-              msgSeq += 1;
-            }
-            continue;
-          }
-          const recRole: 'user' | 'assistant' | 'system' =
-            m.role === 'assistant' ? 'assistant' : m.role === 'system' ? 'system' : 'user';
-          const toolsArr: ToolActivitySummary[] | undefined = recRole === 'assistant' ? [] : undefined;
-          const preservedAttachments = extractValidAttachments(m.attachments);
-          const record: MessageRecord = {
-            id: `cmp_${now}_${msgSeq}`,
-            sessionId: p.sessionId,
-            role: recRole,
-            content: m.content,
-            ...(preservedAttachments ? { attachments: preservedAttachments } : {}),
-            ...(toolsArr ? { tools: toolsArr } : {}),
-            deliveryState: 'sent',
-            createdAt: now + msgSeq,
-            updatedAt: now + msgSeq,
-          };
-          compactedRecords.push(record);
-          lastAssistantTools = toolsArr;
-          msgSeq += 1;
-        }
-        // Strip empty `tools: []` arrays from assistant messages that had no attached tool results
-        const normalizedRecords: MessageRecord[] = compactedRecords.map((rec) => {
-          if (rec.tools && rec.tools.length === 0) {
-            const { tools: _unusedTools, ...rest } = rec;
-            return rest;
-          }
-          return rec;
-        });
         if (live.daemonStopped || sink.isClosed()) {
           throw new Error('Daemon is shutting down');
         }
@@ -2076,30 +1783,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ) {
           throw new Error(`Cannot commit compaction: session "${p.sessionId}" transcript changed concurrently`);
         }
-        const batch: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [
-          {
-            sessionId: p.sessionId,
-            event: {
-              type: 'session.rewound',
-              sessionId: p.sessionId,
-              clearAll: true,
-              removedCount: stored.length,
-            },
-          },
-          ...normalizedRecords.map((message) => ({
-            sessionId: p.sessionId,
-            event: { type: 'message.upserted' as const, message },
-          })),
-          {
-            sessionId: p.sessionId,
-            event: {
-              type: 'session.updated',
-              session: { ...liveSess, updatedAt: now },
-            },
-          },
-        ];
-        sink.commit(batch);
-        pendingContextEdits.delete(p.sessionId);
+        if (snapshotId) nativeDriver?.compactionSnapshots.keepTranscript(snapshotId, packTranscript(sink, p.sessionId));
+        storeSummary(sink, p.sessionId, stored, compacted, snapshotId ?? `cmp_${now}`);
         await evictCachedDriver(p.sessionId);
         if (live.hooksEngine) {
           await live.hooksEngine.dispatchAsync('post-compact', 'manual', {
@@ -2140,6 +1825,23 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   });
 
   ctx.registerRpc({
+    method: 'session.contextUse',
+    riskClass: 'read',
+    description: "How much of its model's window a conversation with GoodVibes' own agent takes; nothing for another program",
+    inputSchema: z.object({ sessionId: z.string().min(1) }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      const session = sink.getSession(p.sessionId);
+      if (!session) throw new Error(`Session "${p.sessionId}" not found`);
+      if (!nativeDriver || session.driverId !== 'native') return {};
+      return nativeDriver.contextUse(
+        { id: session.id, model: sessionOrDefaultModel(sink, session) },
+        () => withFileTexts(dataDir, session.id, storedConversation(sink, session.id)),
+      );
+    },
+  });
+
+  ctx.registerRpc({
     method: 'session.contextEdit',
     riskClass: 'write',
     description: 'Record or inspect non-destructive append-only context edits (`rewrite` / `omit`) on a native session',
@@ -2156,11 +1858,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertSessionScope(p.sessionId);
       const sess = sink.getSession(p.sessionId);
       if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
-      const activeNative = activeDriverSessions.get(p.sessionId)?.session as NativeDriverSession | undefined;
       const mode = p.action ?? (p.operation !== undefined ? 'add' : 'list');
       const caller = requestPrincipalStorage.getStore();
       if (mode === 'list') {
-        const edits = activeNative?.getContextEdits?.() ?? pendingContextEdits.get(p.sessionId) ?? [];
+        const edits = pendingContextEdits.get(p.sessionId) ?? [];
         const payload = { ok: true, sessionId: p.sessionId, edits };
         return cleanRpcOutputForPrincipal(payload, caller, buildExportRedactionContext());
       }
@@ -2251,8 +1952,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const existing = pendingContextEdits.get(p.sessionId) ?? [];
       existing.push(pendingEntry);
       pendingContextEdits.set(p.sessionId, existing);
-      const edits = liveNative?.getContextEdits?.() ?? existing;
-      const addPayload = { ok: true, sessionId: p.sessionId, edit: entry, edits };
+      const addPayload = { ok: true, sessionId: p.sessionId, edit: pendingEntry, edits: existing };
       return cleanRpcOutputForPrincipal(addPayload, caller, buildExportRedactionContext());
     }),
   });
@@ -2693,8 +2393,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const snap = nativeDriver.compactionSnapshots.get(p.snapshotRef, p.sessionId);
       if (!snap) throw new Error(`Compaction snapshot not found: ${p.snapshotRef}`);
       sink.flushStreamingDeltas();
+      const restoredMessageCount = undoSummary(sink, p.sessionId, snap, nativeDriver.compactionSnapshots.list(p.sessionId));
+      if (restoredMessageCount !== undefined) {
+        await evictCachedDriver(p.sessionId);
+        return { ok: true, snapshotId: snap.snapshotId, restoredMessages: restoredMessageCount };
+      }
+      // Of a summary made by version 4.3.0 or older only what the model had before is there.
       const prevMessages = sink.listMessages(p.sessionId);
-      const prevCount = prevMessages.length;
       const existingToolsByCallId = new Map<string, ToolActivitySummary>();
       for (const prevMsg of prevMessages) {
         for (const t of prevMsg.tools ?? []) {
@@ -2793,7 +2498,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
                 callId: tc.id,
                 toolName: tc.name,
                 status: restoredStatus,
-                label: tc.name,
+                label: existingToolsByCallId.get(tc.id)?.label ?? tc.name,
                 ...(text !== undefined
                   ? (storeAsError ? { error: text } : { detail: text })
                   : {}),
@@ -2826,34 +2531,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (liveSess.status !== 'idle' || Boolean(liveSess.activeTurnId)) {
         throw new Error(`Cannot commit compaction restore for session "${p.sessionId}": status changed to "${liveSess.status}"`);
       }
-      const batch: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [
-        {
-          sessionId: p.sessionId,
-          event: {
-            type: 'session.rewound',
-            sessionId: p.sessionId,
-            clearAll: true,
-            removedCount: prevCount,
-          },
-        },
-        ...restoredMessages.map((message) => ({
-          sessionId: p.sessionId,
-          event: {
-            type: 'message.upserted' as const,
-            message,
-          },
-        })),
-        {
-          sessionId: p.sessionId,
-          event: {
-            type: 'session.updated',
-            session: { ...liveSess, updatedAt: now },
-          },
-        },
-      ];
       const closing = idleDriverSessions.closeOf(p.sessionId);
-      sink.commit(batch);
-      pendingContextEdits.delete(p.sessionId);
+      storeRestored(sink, p.sessionId, restoredMessages, snap.before.filter((m) => m.role !== 'system'), snap.snapshotId);
       await closing;
       await nativeDriver.evictSession(p.sessionId).catch(() => {});
       return { ok: true, snapshotId: snap.snapshotId, restoredMessages: restoredCount };

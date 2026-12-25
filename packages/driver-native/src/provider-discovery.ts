@@ -215,6 +215,15 @@ export interface ProviderDiscoveryContext {
   readonly vertexAuth: GoogleVertexAuthManager;
   readonly codexAuth: OpenAiCodexAuthManager;
   readonly copilotAuth: GitHubCopilotSessionManager;
+  /** Gets how much each model can read, when the list of the provider says it. */
+  readonly onContextWindows?: ((windows: ReadonlyArray<readonly [model: string, tokens: number]>) => void) | undefined;
+}
+
+/** How much a model of a subscription can read: often less than the same model reads with an API key. */
+function subscriptionWindow(entry: Record<string, unknown>): number | undefined {
+  const limits = asRecord(asRecord(entry['capabilities'])?.['limits']);
+  return [entry['context_window'], limits?.['max_prompt_tokens'], limits?.['max_context_window_tokens']]
+    .find((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
 }
 
 /** Load optional user-defined custom providers from `~/.goodvibes/v4/providers.json`. */
@@ -520,12 +529,13 @@ async function discoverSubscriptionModels(
     }
   }
 
-  const ids = entries.flatMap((m) => {
+  const listed = entries.flatMap((m) => {
     const id = [m['slug'], m['id']].find((v): v is string => typeof v === 'string' && v.trim().length > 0);
-    return id ? [qualifyDiscoveredModelId(spec.id, id.trim())] : [];
-  });
-  if (ids.length === 0) throw new Error('The service listed no models for this account.');
-  return ids.slice(0, MAX_SUBSCRIPTION_MODELS);
+    return id ? [{ id: qualifyDiscoveredModelId(spec.id, id.trim()), window: subscriptionWindow(m) }] : [];
+  }).slice(0, MAX_SUBSCRIPTION_MODELS);
+  if (listed.length === 0) throw new Error('The service listed no models for this account.');
+  ctx.onContextWindows?.(listed.flatMap(({ id, window }) => (window === undefined ? [] : [[id, window] as const])));
+  return listed.map((m) => m.id);
 }
 
 async function fetchSubscriptionModels(

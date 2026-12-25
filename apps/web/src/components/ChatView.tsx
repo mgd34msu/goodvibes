@@ -103,9 +103,11 @@ import { useModelOptions } from '../lib/use-model-options.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { setWakeSettingsInStorage } from '../lib/voice/wake-settings.ts';
 import { AccountMark } from './AccountParts.tsx';
-import { AccountTrouble } from './AccountTrouble.tsx';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
+import { ConversationTotal } from './ConversationTotal.tsx';
+import { ImportButton } from './ImportButton.tsx';
+import { ImportNote } from './ImportNote.tsx';
 import type { InspectorTab } from './InspectorPanels.tsx';
 import {
   fetchSessionTurnInjections,
@@ -120,6 +122,9 @@ import { TurnFailureRow } from './TurnFailureRow.tsx';
 import { WakeBanner, WakeChip } from './WakeIndicator.tsx';
 import { useChatVoice } from './useChatVoice.ts';
 
+const AccountTrouble = lazy(() =>
+  import('./AccountTrouble.tsx').then((m) => ({ default: m.AccountTrouble })),
+);
 const BranchCompareDrawer = lazy(() =>
   import('./BranchCompareDrawer.tsx').then((m) => ({ default: m.BranchCompareDrawer })),
 );
@@ -1528,6 +1533,7 @@ export function ChatView(props: {
                     <span className="gv-hero-gem"><Spark size={26} /></span>
                     <h2 className="gv-greeting-title">{greeting}</h2>
                   </div>
+                  <ImportNote store={effectiveStore} sessionId={activeSessionId} />
                 </div>
               </>
             );
@@ -1571,6 +1577,7 @@ export function ChatView(props: {
                   {history.isLoading ? 'Loading earlier messages…' : 'Show earlier messages'}
                 </button>
               )}
+              <ImportNote store={effectiveStore} sessionId={activeSessionId} />
               {compactionBoundaryIdx < start && compactionCard}
               {topSpacerPx > 0 && (
                 <div
@@ -1681,13 +1688,15 @@ export function ChatView(props: {
       </section>
 
       {programAccounts.trouble && (
-        <AccountTrouble
-          trouble={programAccounts.trouble}
-          choices={programAccounts.choices}
-          onGoOn={goOnWith}
-          onChoose={() => setModelPickerOpen(true)}
-          onOpenSettings={() => onOpenSettings('providers')}
-        />
+        <Suspense fallback={null}>
+          <AccountTrouble
+            trouble={programAccounts.trouble}
+            choices={programAccounts.choices}
+            onGoOn={goOnWith}
+            onChoose={() => setModelPickerOpen(true)}
+            onOpenSettings={() => onOpenSettings('providers')}
+          />
+        </Suspense>
       )}
 
       {sentWhileEditingDraft && (
@@ -2192,6 +2201,9 @@ export function ChatView(props: {
                   {lastUsage.costUsd !== undefined ? ` · $${lastUsage.costUsd.toFixed(4)}` : ''}
                 </span>
               )}
+              {client && activeSessionId && !isNewChat && connection === 'connected' && (
+                <ConversationTotal client={client} sessionId={activeSessionId} isAnswering={isTurnActive} onNotify={onNotify} />
+              )}
             </div>
 
             <div className="gv-row" style={{ gap: 6 }}>
@@ -2348,6 +2360,7 @@ export function ChatView(props: {
             >
               Models &amp; Harnesses
             </button>
+            <ImportButton className="gv-suggestion-chip" />
           </div>
         )}
       </footer>

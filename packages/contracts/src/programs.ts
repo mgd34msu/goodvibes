@@ -17,6 +17,8 @@ import {
 export * from './model-options.ts';
 export * from './program-sign-ins.ts';
 export * from './program-accounts.ts';
+export * from './account-fields.ts';
+export * from './program-work.ts';
 
 export const DRIVER_IDS = [
   'native',
@@ -133,14 +135,6 @@ export function historyBudget(stored: unknown, contextWindow = ASSUMED_WINDOW): 
   return Math.max(0, Math.min(isHistoryTokens(stored) ? stored : HISTORY_AS_TEXT.initial, contextWindow - reserve));
 }
 
-const MAX_NAMED_WORK = 3;
-
-/** The first names of a program's background work and how many more there are; empty when it gave none. */
-export function nameProgramWork(work: readonly string[]): string {
-  const more = work.length - MAX_NAMED_WORK;
-  return work.slice(0, MAX_NAMED_WORK).join(', ') + (more > 0 ? ` and ${more} more` : '');
-}
-
 /** An installation or update of a program, and how it ended. */
 export interface ProgramSetupJob {
   readonly kind: 'install' | 'update';
@@ -214,6 +208,8 @@ export interface ProgramModel {
   /** The program's own id, sent back to it unchanged. */
   readonly id: string;
   readonly displayName: string;
+  /** The name its replies carry, when that is another one. */
+  readonly answersAs?: string | undefined;
   /** Whose model it is, for a program that offers models of several providers. */
   readonly providerId?: string | undefined;
   readonly providerName?: string | undefined;
@@ -246,6 +242,15 @@ export interface ProgramModels {
 
 /** What Claude Code adds to a model's name for its larger context window. */
 export const LARGE_CONTEXT = /\[1m\]$/i;
+
+/** The model of a program's list that wrote a reply, by the name the reply has for it. */
+export function findAnsweringModel(models: readonly ProgramModel[], writer: string | undefined): ProgramModel | undefined {
+  if (!writer) return undefined;
+  const plain = (name: string): string => name.toLowerCase().replace(/\[[^\]]*\]$/, '').replace(/-\d{8}$/, '');
+  return findProgramModel(models, writer)
+    ?? models.find((m) => m.answersAs === writer)
+    ?? models.find((m) => plain(m.answersAs ?? m.id) === plain(writer));
+}
 
 /**
  * The model of a program's list that a conversation's model names. Models picked before the lists

@@ -2,7 +2,7 @@ import type { ToolOutput } from '@goodvibes/contracts';
 import type { DriverTurnCallbacks } from '@goodvibes/driver-core';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
-import { toolAttachments, withFileIds, type CoreToolDefinition, type ReadImage, type ToolRegistry } from '@goodvibes/tools-core';
+import { toolAttachments, toolFailureText, withFileIds, type CoreToolDefinition, type ReadImage, type ToolRegistry } from '@goodvibes/tools-core';
 import { withCompletionRepairContext } from './retry.ts';
 import { AdmittedLanes, planToolBatch, runBounded, toolCallLane } from './tool-batch.ts';
 import type { ConversationMessage, ParsedLlmResponse } from './wire-shared.ts';
@@ -574,7 +574,11 @@ export async function executeToolCallRound(
                   ? `\n[Omitted ${boundedImages.droppedCount} tool image(s) exceeding image count/size cap]`
                   : '';
                 const shown: ToolOutput = { ...(toolOut.shown ?? { kind: 'text', text: toolOut.output }), files };
-                const boundedOutput = boundTextHeadTail(toolOut.output, MAX_TOOL_OUTPUT_CHARS, 'tool output');
+                const boundedOutput = boundTextHeadTail(
+                  toolOut.ok ? toolOut.output : `Error: ${toolFailureText(tool.name, toolOut)}`,
+                  MAX_TOOL_OUTPUT_CHARS,
+                  'tool output',
+                );
                 if (signal.aborted) {
                   safeOnToolResult(item.callId, 'cancelled', detail, 'Turn aborted', shown);
                   const boundedAbortedOutput = toolOut.ok
@@ -598,9 +602,7 @@ export async function executeToolCallRound(
                   error,
                   shown,
                 );
-                const baseToolContent = toolOut.ok
-                  ? `${boundedOutput}${imageDropNotice}`
-                  : `Error: ${error ?? 'failed'}\n${boundedOutput}${imageDropNotice}`;
+                const baseToolContent = `${boundedOutput}${imageDropNotice}`;
                 const withParamHints =
                   item.unknownParamHints.length > 0
                     ? `${baseToolContent}\n[Parameter hints: ${item.unknownParamHints.join(' ')}]`

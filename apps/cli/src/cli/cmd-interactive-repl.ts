@@ -11,6 +11,7 @@ import {
   type ProgramChoice,
 } from '@goodvibes/client-runtime';
 import {
+  type ApprovalQuestion,
   type ApprovalRecord,
   type ApprovalScope,
   AUTONOMY_LEVELS,
@@ -49,7 +50,9 @@ import {
   formatPluginNotifyLine,
   formatPluginPromptLines,
   formatQuestionLines,
+  HIDDEN_QUESTION_HINT,
   isCommandWhileAsked,
+  isOwnText,
   parsePluginNotifyEvent,
   parsePluginPromptAnswer,
   parsePluginPromptEvent,
@@ -57,6 +60,7 @@ import {
   takeQuestionLine,
   type ParsedPluginPromptEvent,
   type QuestionProgress,
+  type QuestionStep,
 } from '../plugin-ui-events.ts';
 import { accountLoginName, isReachedOverSsh, type LineTerminal } from '../program-login.ts';
 import { readHiddenSecretFromTty } from '../subcommands.ts';
@@ -326,12 +330,19 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const shown = activeClient.getState().approvals.find((a) => a.sessionId === state.activeSessionId);
     return shown?.questions?.length ? shown : undefined;
   };
+  /** The question of a card that is answered next. */
+  const nextQuestion = (card: ApprovalRecord | undefined): ApprovalQuestion | undefined =>
+    card?.questions?.[questionProgress.get(card.id)?.length ?? 0];
+  // With `--accessible` the terminal itself shows what is typed into the line, so a secret has a hidden field of its own.
+  const isLineShown = inlineAccessible && !options.stdin && process.stdin.isTTY;
+  const questionHint = (question: ApprovalQuestion | undefined): string =>
+    question?.secret && isLineShown ? HIDDEN_QUESTION_HINT : QUESTION_HINT;
   /** The secrets this window says the agent wants, by the id of the request. */
   const shownSecrets = new Map<string, string>();
   /** Requests answered here of which the client's state doesn't know yet that they are over. */
   const answeredSecrets = new Set<string>();
-  /** The request whose secret is being typed. */
-  let typedSecret: { readonly promptId: string; isOver: boolean } | undefined;
+  /** The request or the card whose secret is being typed. */
+  let typedSecret: { readonly askedBy: string; isOver: boolean } | undefined;
   const wantedSecret = (): OneUseSecretPromptRecord | undefined => secretPromptIn(
     activeClient.getState().pendingSecretPrompts.filter(({ id }) => !answeredSecrets.has(id)),
     state.activeSessionId,
@@ -355,7 +366,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (!approvalShownAtById.has(a.id)) {
         approvalShownAtById.set(a.id, now);
       }
-      writeInline(renderApprovalCard(a, theme));
+      writeInline(renderApprovalCard(a, theme, questionHint(a.questions?.[0])));
     }
   };
   let repaintPromptFn: (() => void) | null = null;
@@ -398,7 +409,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       shownSecrets.delete(promptId);
       answeredSecrets.delete(promptId);
       if (label === undefined) return;
-      const isTyping = typedSecret?.promptId === promptId;
+      const isTyping = typedSecret?.askedBy === promptId;
       if (isTyping && typedSecret) typedSecret.isOver = true;
       writeInline(`\n${label}: ${secretEndText(status)}.${isTyping ? ' Press Enter to go back to your message.' : ''}\n`);
       repaintPromptFn?.();
@@ -462,8 +473,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
     } else if (env.event.type === 'approval.requested') {
       approvalShownAtById.set(env.event.approval.id, Date.now());
-      writeInline(renderApprovalCard(env.event.approval, theme));
+      writeInline(renderApprovalCard(env.event.approval, theme, questionHint(env.event.approval.questions?.[0])));
       repaintPromptFn?.();
+    } else if (env.event.type === 'approval.resolved' && typedSecret?.askedBy === env.event.approval.id) {
+      typedSecret.isOver = true;
+      writeInline('\nThis question is over. Press Enter to go back.\n');
     } else if (env.event.type === 'queue.enqueued') {
       writeInline(renderQueuedTray(activeClient.getState().queuedBySession[state.activeSessionId] ?? [], theme));
     } else if (env.event.type === 'turn.usage') {
@@ -582,15 +596,17 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     };
     repaintPromptFn = safePrompt;
 
-    const secretAsked = (): boolean => {
-      const card = openQuestionCard();
-      return Boolean(card?.questions?.[questionProgress.get(card.id)?.length ?? 0]?.secret);
+    const secretAsked = (): boolean => nextQuestion(openQuestionCard())?.secret === true;
+    /** Whether the line can still become a command; a secret may begin with a slash too. */
+    const isCommandBegun = (line: string): boolean => {
+      const [, name, rest] = /^\/([\w-]*)(\s)?/.exec(line) ?? [];
+      return name !== undefined && (rest ? slashMap.has(name) : [...slashMap.keys()].some((known) => known.startsWith(name)));
     };
     // A secret answer is typed hidden; readline writes everything it shows through this one method.
     if (hasOutputMethod(rl)) {
       const writeEcho = rl._writeToOutput.bind(rl);
       rl._writeToOutput = (text: string): void => {
-        const isHidden = lineAsked ? lineAsked.isHidden : secretAsked() && !rl.line.startsWith('/');
+        const isHidden = lineAsked ? lineAsked.isHidden : secretAsked() && !isCommandBegun(rl.line);
         if (!isHidden || text === '\n' || text === '\r\n') {
           writeEcho(text);
           return;
@@ -731,25 +747,47 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       isRemote: () => isReachedOverSsh() || activeClient.getActiveRoute()?.kind !== 'loopback',
     };
 
-    /** Lets the person type a secret the agent asked for. */
-    const typeSecret = async (prompt: OneUseSecretPromptRecord): Promise<void> => {
-      const label = sanitizeDisplayText(prompt.label);
-      const field = { promptId: prompt.id, isOver: false };
+    /** Reads a secret hidden: `null` when the person refuses, nothing when what asked for it is over. */
+    const typeHidden = async (askedBy: string, label: string, keys: string): Promise<string | null | undefined> => {
+      const field = { askedBy, isOver: false };
       let value: string | undefined;
       typedSecret = field;
-      writeInline('Enter alone goes back to your message, Ctrl+C refuses.\n');
+      writeInline(`${keys}\n`);
       await lineTerminal.untilStopped(async (signal) => {
         value = await askLine(label, { isHidden: true, signal });
       });
       typedSecret = undefined;
-      if (field.isOver || rlClosed) return;
+      return field.isOver || rlClosed ? undefined : value ?? null;
+    };
+
+    /** Takes a line as the answer to a question of another program. Nothing when no answer has been given yet. */
+    const answerQuestion = async (card: ApprovalRecord, line: string): Promise<QuestionStep | undefined> => {
+      const question = nextQuestion(card);
+      const isEmpty = line.trim() === '';
+      if (!question?.secret || !isLineShown || (!isEmpty && !isOwnText(question, line))) {
+        return takeQuestionLine(card, questionProgress, line);
+      }
+      if (!isEmpty) {
+        writeInline(`Not sent, because the answer is a secret. ${HIDDEN_QUESTION_HINT}\n`);
+        return undefined;
+      }
+      const isOptional = question.required === false;
+      const typed = await typeHidden(card.id, 'the answer', `Enter alone ${isOptional ? 'leaves it empty' : 'goes back'}, Ctrl+C declines.`);
+      if (typed === undefined || (typed === '' && !isOptional)) return undefined;
+      return typed === null ? takeQuestionLine(card, questionProgress, 'n') : takeQuestionLine(card, questionProgress, typed, true);
+    };
+
+    /** Lets the person type a secret the agent asked for. */
+    const typeSecret = async (prompt: OneUseSecretPromptRecord): Promise<void> => {
+      const value = await typeHidden(prompt.id, sanitizeDisplayText(prompt.label), 'Enter alone goes back to your message, Ctrl+C refuses.');
+      if (value === undefined) return;
       if (value !== '') {
         answeredSecrets.add(prompt.id);
         shownSecrets.delete(prompt.id);
         try {
-          if (value === undefined) await activeClient.call('secretPrompt.cancel', { promptId: prompt.id });
+          if (value === null) await activeClient.call('secretPrompt.cancel', { promptId: prompt.id });
           else await activeClient.call('secretPrompt.submit', { promptId: prompt.id, value });
-          writeInline(value === undefined ? '[Refused]\n' : '[Secret sent]\n');
+          writeInline(value === null ? '[Refused]\n' : '[Secret sent]\n');
         } catch (err) {
           answeredSecrets.delete(prompt.id);
           writeInlineErr(`That didn't reach the agent: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
@@ -1713,12 +1751,17 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       const card = openQuestionCard();
       if (card && !isCommandWhileAsked(line)) {
-        const step = takeQuestionLine(card, questionProgress, line);
+        const step = await answerQuestion(card, line);
+        if (!step) {
+          safePrompt();
+          return;
+        }
         if (step.kind === 'invalid') {
           writeInline(`${step.reason}\n`);
         } else if (step.kind === 'next') {
           const index = questionProgress.get(card.id)?.length ?? 0;
-          writeInline(`\n${formatQuestionLines(card.questions![index]!, index, card.questions!.length).join('\n')}\n${QUESTION_HINT}\n`);
+          const question = card.questions![index]!;
+          writeInline(`\n${formatQuestionLines(question, index, card.questions!.length).join('\n')}\n${questionHint(question)}\n`);
         } else {
           try {
             await activeClient.call('approval.resolve', {

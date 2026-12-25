@@ -146,6 +146,9 @@ export function parsePluginPromptAnswer(
 /** Said under a question of an external program. */
 export const QUESTION_HINT = 'Type a number or an answer, or n to decline.';
 
+/** The same for a secret, where the terminal shows what is typed into the line. */
+export const HIDDEN_QUESTION_HINT = 'Press Enter on an empty line to type the answer, hidden, or n to decline.';
+
 /** The answers given so far to a card's questions, which are asked one after the other. */
 export type QuestionProgress = Map<string, ApprovalAnswer[]>;
 
@@ -187,20 +190,29 @@ function parseQuestionAnswer(
   return { invalidReason: `Choose 1-${count}, or n to decline.` };
 }
 
+/** Whether a line is a text of its own, and neither one of the options nor the n that declines. */
+export function isOwnText(question: ApprovalQuestion, line: string): boolean {
+  const parsed = parseQuestionAnswer(question, line);
+  return 'answer' in parsed && parsed.answer.text !== undefined;
+}
+
 /** A typed line that is a slash command rather than an answer; a path such as `/tmp/x` is an answer. */
 export function isCommandWhileAsked(line: string): boolean {
   return /^\/[a-z][\w-]*(?:\s|$)/i.test(line.trim()) || /^:(?:q|wq|qa|q!)$/.test(line.trim());
 }
 
-/** Take a typed line as the answer to the next question of a card. */
+export type QuestionStep =
+  | { readonly kind: 'invalid'; readonly reason: string }
+  | { readonly kind: 'next' }
+  | { readonly kind: 'send'; readonly approved: boolean; readonly answers?: ApprovalAnswer[] | undefined };
+
+/** Take a typed line as the answer to the next question of a card. `isExact` takes every character of it as the answer. */
 export function takeQuestionLine(
   card: Pick<ApprovalRecord, 'id' | 'questions'>,
   progress: QuestionProgress,
   rawLine: string,
-):
-  | { readonly kind: 'invalid'; readonly reason: string }
-  | { readonly kind: 'next' }
-  | { readonly kind: 'send'; readonly approved: boolean; readonly answers?: ApprovalAnswer[] | undefined } {
+  isExact = false,
+): QuestionStep {
   const questions = card.questions ?? [];
   const given = progress.get(card.id) ?? [];
   const question = questions[given.length];
@@ -208,7 +220,7 @@ export function takeQuestionLine(
     progress.delete(card.id);
     return { kind: 'send', approved: false };
   }
-  const parsed = parseQuestionAnswer(question, rawLine);
+  const parsed = isExact && rawLine ? { answer: { options: [], text: rawLine } } : parseQuestionAnswer(question, rawLine);
   if ('invalidReason' in parsed) return { kind: 'invalid', reason: parsed.invalidReason };
   if ('declined' in parsed) {
     progress.delete(card.id);

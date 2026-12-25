@@ -1090,6 +1090,7 @@ export {
   copyExactly,
   fromScriptValue,
   isLongNumber,
+  longNumbersAsText,
   parseJsonExactly,
   roundLongNumbers,
   stringifyExactly,

@@ -85,6 +85,9 @@ const mapNumbers = (value: unknown, map: (item: LongNumber | bigint) => unknown)
 /** For code that has only JavaScript's numbers: long ones are rounded. What has none comes back as it is. */
 export const roundLongNumbers = (value: unknown): unknown => mapNumbers(value, (item) => Number(typeof item === 'bigint' ? item : item.rawJSON));
 
+/** For a reader of whom it is not known what he does with a long number: each is the text of its digits. */
+export const longNumbersAsText = (value: unknown): unknown => mapNumbers(value, (item) => (typeof item === 'bigint' ? item.toString() : item.rawJSON));
+
 /** For a script: a long whole number becomes a BigInt, which has all its digits. Others have none, and are rounded. */
 export const toScriptValue = (value: unknown): unknown => mapNumbers(value, (item) => {
   if (typeof item === 'bigint') return item;

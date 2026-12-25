@@ -565,17 +565,29 @@ async function readStreamBoundedGit(
   return { text: new TextDecoder().decode(combined), truncated };
 }
 
-/** The arguments for one run of Git: safe ones, and with the filters its files have to pass through. */
-export async function prepareGit(
+/** What one run of Git is started with: safe arguments, and the filters its files have to pass through. */
+export interface PreparedGit {
+  readonly hardenedArgs: readonly string[];
+  readonly hardenedEnv: Readonly<Record<string, string>>;
+  readonly filters: GitFilterPlan;
+}
+
+/** Prepares one run of Git and clears up after it, also when `run` never comes to start it. */
+export async function withPreparedGit<T>(
   cwd: string,
   args: readonly string[],
   env: Readonly<Record<string, string>>,
   options: { readonly contained: boolean; readonly worktree?: string | undefined; readonly exactFiles?: boolean | undefined },
-): Promise<{ readonly hardenedArgs: string[]; readonly filters: GitFilterPlan }> {
+  run: (prepared: PreparedGit) => Promise<T>,
+): Promise<T> {
   let repository: RepositoryFilters = { layout: { configFiles: [], submoduleConfigFiles: [] }, repoFilters: [], repoLfsPrograms: false };
   const safetyFlags = buildHardenedGitArgs(cwd, [], (found) => { repository = found; });
   const filters = await planGitFilters({ cwd, safetyFlags, args, env, ...repository, ...options });
-  return { hardenedArgs: [...filters.flags, ...args], filters };
+  try {
+    return await run({ hardenedArgs: [...filters.flags, ...args], hardenedEnv: { ...env, ...filters.env }, filters });
+  } finally {
+    filters.finish();
+  }
 }
 
 interface GitExecResult {
@@ -593,8 +605,6 @@ export async function execHardenedGit(cwd: string, args: readonly string[], opti
 
 async function execGitOnce(safeCwd: string, args: readonly string[], options: GitExecOptions | undefined): Promise<GitExecResult> {
   const hookRun = options?.hookRun;
-  const requireContainment = isContainmentRequired(options);
-  const effectiveUseBubblewrap = isContainmentRequested(options);
   // Strip ambient GIT_INDEX_FILE from host process.env while allowing explicit per-call options.env overrides
   // (used by isolated temporary-index checkpoints), and harden the full merged environment with replaceEnv: true
   // so host GIT_DIR / GIT_CONFIG / GIT_SSH_COMMAND / SSH_ASKPASS can never leak back into the child.
@@ -611,12 +621,22 @@ async function execGitOnce(safeCwd: string, args: readonly string[], options: Gi
     sanitizedEnv,
     allowGitIndex !== undefined ? { allowGitIndexFile: true } : undefined,
   );
-  const { hardenedArgs, filters } = await prepareGit(safeCwd, hookRun ? [...hookRun.flags, ...args] : args, gitEnv, {
+  return withPreparedGit(safeCwd, hookRun ? [...hookRun.flags, ...args] : args, gitEnv, {
     contained: isGitContained(options),
     worktree: options?.filesWorktree,
     exactFiles: options?.exactFiles,
-  });
-  const hardenedEnv = { ...gitEnv, ...filters.env };
+  }, (prepared) => runPreparedGit(safeCwd, prepared, allowedGitEnvKeys, options));
+}
+
+async function runPreparedGit(
+  safeCwd: string,
+  { hardenedArgs, hardenedEnv, filters }: PreparedGit,
+  allowedGitEnvKeys: readonly string[],
+  options: GitExecOptions | undefined,
+): Promise<GitExecResult> {
+  const hookRun = options?.hookRun;
+  const requireContainment = isContainmentRequired(options);
+  const effectiveUseBubblewrap = isContainmentRequested(options);
   const timeoutMs = options?.timeoutMs ?? (hookRun ? 0 : 30_000);
   const maxBytes = options?.maxOutputBytes ?? 256 * 1024;
 
@@ -696,7 +716,6 @@ async function execGitOnce(safeCwd: string, args: readonly string[], options: Gi
     } finally {
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
-      filters.finish();
     }
   }
 
@@ -714,7 +733,7 @@ async function execGitOnce(safeCwd: string, args: readonly string[], options: Gi
       filters.begun(pid);
     },
     ...(options?.maxOutputBytes !== undefined ? { maxOutputBytes: options.maxOutputBytes } : {}),
-  }).finally(filters.finish);
+  });
   return {
     ok: res.exitCode === 0,
     stdout: res.stdout,

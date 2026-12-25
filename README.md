@@ -24,8 +24,10 @@ Requires [Bun](https://bun.sh) `>= 1.3.14` (and Rust/Cargo only if building the 
 ### From a Release (SHA-256 Verified)
 
 ```sh
-sh scripts/install.sh [--version <tag|latest>] [--bin-dir <path>]
+curl -fsSL https://raw.githubusercontent.com/mgd34msu/goodvibes/main/scripts/install.sh | sh
 ```
+
+The same command brings an existing installation to the newest release.
 
 ### From a Git Checkout
 

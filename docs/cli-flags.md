@@ -27,6 +27,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `goodvibes status` | Show live daemon connectivity, cursor, mode, default driver, sessions, and active Fleet count |
 | `goodvibes doctor [explain <tool\|cmd>\|routing\|hooks] [--strict] [--json]` | Run workspace, daemon, routing, hook, and live policy diagnostics |
 | `goodvibes service <print\|status\|check\|install\|start\|stop\|restart\|uninstall> [systemd\|launchd]` | Manage the OS user background daemon service (`systemd --user` / `launchd`) |
+| `goodvibes service refresh` | Once the running replies are finished, restart GoodVibes with the installed version |
 | `goodvibes support-bundle [export [path]\|inspect <path>\|import <path>]` | Create, inspect, or import a diagnostic support bundle, with passwords, keys and who you are taken out |
 
 ### Providers, Sessions, Fleet, MCP, Plugins & Resources

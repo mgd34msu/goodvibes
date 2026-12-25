@@ -1211,7 +1211,7 @@ export function PlacesView(props: {
             <div className="gv-dest-stack">
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Create Cron Schedule (UTC)</strong>
+                <strong>Create Cron Schedule{defaultTimeZone && ` (${defaultTimeZone})`}</strong>
                 <input className="gv-input" placeholder="Schedule name" value={schName} onChange={(e) => setSchName(e.target.value)} />
                 <input className="gv-input gv-mono" placeholder="*/30 * * * *" value={schCron} onChange={(e) => setSchCron(e.target.value)} />
                 <textarea className="gv-input" rows={2} placeholder="Prompt to run on schedule..." value={schPrompt} onChange={(e) => setSchPrompt(e.target.value)} />
@@ -1228,7 +1228,6 @@ export function PlacesView(props: {
                         name: schName.trim(),
                         ...(activeProjectId ? { from: { projectId: activeProjectId } } : {}),
                         cron: schCron.trim(),
-                        timezone: 'UTC',
                         prompt: schPrompt.trim(),
                       });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;

@@ -343,8 +343,12 @@ export async function loadResourceInspector(
       };
     }
     case 'schedules': {
-      const res = await callAutoEnableRpc<{ schedules?: Array<{ id: string; name: string; projectId?: string; cron: string; enabled: boolean }> }>(tui, 'mod-schedules', 'schedules.list', {}).catch(() => ({ schedules: [] }));
+      const res = await callAutoEnableRpc<{
+        schedules?: Array<{ id: string; name: string; projectId?: string; cron: string; timezone?: string; enabled: boolean }>;
+        defaultTimeZone?: string;
+      }>(tui, 'mod-schedules', 'schedules.list', {}).catch(() => ({ schedules: [], defaultTimeZone: '' }));
       const list = Array.isArray(res?.schedules) ? res.schedules : [];
+      const zoneOf = (s: { readonly cron: string; readonly timezone?: string }): string => (s.cron ? ` ${s.timezone ?? res.defaultTimeZone ?? ''}` : '');
       return {
         title: 'Cron Schedules',
         emptyMessage: 'No cron schedules configured.',
@@ -356,7 +360,7 @@ export async function loadResourceInspector(
           desc: `${s.cron} · ${projectName(tui, s.projectId) ?? 'project used last'}`,
           right: s.enabled ? 'on' : 'off',
           status: s.enabled ? ('ok' as const) : ('off' as const),
-          detailLines: [`Cron: ${s.cron}`, `Runs in: ${projectName(tui, s.projectId) ?? 'the project used last'}`, `Status: ${s.enabled ? 'enabled' : 'disabled'}`, `ID: ${s.id}`, '', 'Press Enter to toggle enabled state, or Ctrl+D to delete.'],
+          detailLines: [`Cron: ${s.cron}${zoneOf(s)}`, `Runs in: ${projectName(tui, s.projectId) ?? 'the project used last'}`, `Status: ${s.enabled ? 'enabled' : 'disabled'}`, `ID: ${s.id}`, '', 'Press Enter to toggle enabled state, or Ctrl+D to delete.'],
         })),
       };
     }

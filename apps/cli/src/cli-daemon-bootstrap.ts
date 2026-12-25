@@ -16,6 +16,7 @@ import {
   isStartCheck,
   ownCheckout,
   relaunchDaemonDetached,
+  relaunchWhenUnwatched,
   startDaemon,
   stripInheritedSupervisorEnv,
   type DaemonOptions,
@@ -801,6 +802,7 @@ export async function handleDaemonOrWebCommand(input: {
     } catch (startErr) {
       if (startErr instanceof Error && startErr.name === 'BootRollbackTriggeredError') {
         console.error(`[goodvibes-daemon] ${startErr.message}`);
+        relaunchWhenUnwatched();
         return 75;
       }
       throw startErr;

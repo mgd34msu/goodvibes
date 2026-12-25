@@ -6,7 +6,7 @@ import { existsSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { ShellSnapshot } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { CRASH_LOOP_FAILED_START_THRESHOLD, isDaemonSupervised } from '@goodvibes/daemon';
+import { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD, isDaemonSupervised } from '@goodvibes/daemon';
 import { runCommand } from '@goodvibes/driver-core';
 import { acquireHomeSingleWriterLock, HomeLockBusyError } from '@goodvibes/kernel';
 import {
@@ -100,6 +100,13 @@ async function untilIdle(dataDir: string, pid: number, say: Say): Promise<void> 
   }
 }
 
+/** Writes down which modules run: when one of them does not start in the new version, the one before comes back. */
+async function noteModules(dataDir: string, service: DiscoveryFile, version: string): Promise<void> {
+  const { modules } = await ask<{ modules: ReadonlyArray<{ readonly id: string; readonly enabled: boolean; readonly builtIn: boolean }> }>(service, 'modules.list');
+  const running = modules.filter(({ enabled, builtIn }) => enabled && !builtIn).map(({ id }) => id);
+  new BootRollbackCoordinator({ dataDir, currentVersion: version }).recordPreviousVersion(version, GOODVIBES_VERSION, running);
+}
+
 /** The service that runs now, once it answers. Undefined when it does not come up. */
 async function untilNewRuns(dataDir: string, oldPid: number, isComing: () => boolean | Promise<boolean>, lookMs: number): Promise<DiscoveryFile | undefined> {
   while (true) {
@@ -169,6 +176,8 @@ export async function refreshService(dataDir: string, say: Say): Promise<number>
     return 0;
   }
   await untilIdle(dataDir, pid, say);
+  // It may have ended meanwhile, and then nobody knows.
+  if (service.version !== undefined) await noteModules(dataDir, service, service.version).catch(() => {});
   let now: DiscoveryFile | undefined;
   if (isKeptBySystemd) {
     now = await restartUnit(dataDir, pid);
@@ -190,7 +199,8 @@ export async function refreshService(dataDir: string, say: Say): Promise<number>
     say(`GoodVibes ${GOODVIBES_VERSION} runs now.`);
     return 0;
   }
-  const { receipts } = await ask<{ receipts?: ReadonlyArray<{ readonly message: string }> }>(now, 'daemon.update.status');
-  say(`GoodVibes ${GOODVIBES_VERSION} does not run on this computer, and ${now.version} is back. ${receipts?.at(-1)?.message ?? ''}`);
+  const { receipts } = await ask<{ receipts?: ReadonlyArray<{ readonly kind: string; readonly message: string }> }>(now, 'daemon.update.status');
+  const last = receipts?.at(-1);
+  say(last?.kind === 'rollback' ? last.message : `GoodVibes ${GOODVIBES_VERSION} does not run on this computer, and ${now.version} is back.`);
   return 1;
 }

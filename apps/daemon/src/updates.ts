@@ -15,8 +15,8 @@ export interface UpdatesHost {
   readonly bootRollback: BootRollbackCoordinator;
   /** Set when the service runs from a Git checkout. */
   readonly checkout?: CheckoutUpdate | undefined;
-  /** The enabled modules that could not be started here. */
-  brokenModules(): readonly string[];
+  /** The opt-in modules that run. */
+  runningModules(): readonly string[];
   isIdle(): boolean;
   /** What a restart would cut off, for the user. */
   waitsFor(): string;
@@ -46,19 +46,26 @@ export class Updates {
 
   async overview(): Promise<UpdateOverview> {
     const job = this.job ?? (this.isEndOld ? undefined : this.jobBeforeRestart());
-    const problem = this.problem();
+    const installed = await this.installed();
+    const { newest, isNewer } = this.known ?? this.triedBefore(installed);
+    const problem = newest !== undefined && isNewer ? this.problem(newest) : undefined;
     return {
-      installed: await this.installed(),
-      ...(this.known ? { newest: this.known.newest, isNewer: this.known.isNewer } : { isNewer: false }),
+      installed,
+      ...(newest !== undefined ? { newest } : {}),
+      isNewer,
       ...(job ? { job } : {}),
       ...(problem ? { problem } : {}),
     };
   }
 
+  /** The version this one was last to be updated to, when that has failed. Nobody has looked for a newer one since the start. */
+  private triedBefore(installed: string): Pick<UpdateOverview, 'newest' | 'isNewer'> {
+    const last = this.host.bootRollback.getReceipts().findLast(({ failed }) => failed)?.failed;
+    return last?.stayed === installed ? { newest: last.version, isNewer: true } : { isNewer: false };
+  }
+
   /** Why the newest version is not installed, when it was tried before, also by itself or before a restart. */
-  private problem(): UpdateProblem | undefined {
-    if (!this.known?.isNewer) return undefined;
-    const { newest } = this.known;
+  private problem(newest: string): UpdateProblem | undefined {
     const { bootRollback } = this.host;
     if (bootRollback.getRejectedVersion() === newest) {
       return { message: `It is not installed again: ${this.whyRejected(newest)}. The next version will be.`, isFinal: true };
@@ -110,7 +117,7 @@ export class Updates {
         (err) => {
           this.job = { status: 'failed', message: `The update failed: ${reasonOf(err)}.` };
           // The updater of the releases has written it down itself.
-          if (checkout && this.known?.isNewer && !this.host.ended.aborted) this.noteFailure(this.known.newest, reasonOf(err));
+          if (checkout && this.known?.isNewer && !this.host.ended.aborted) this.noteFailure(this.known.newest, reasonOf(err), this.installedLabel);
         },
       );
     }
@@ -127,10 +134,10 @@ export class Updates {
     this.job = { status: 'running', message };
   }
 
-  private noteFailure(version: string, reason: string, more = ''): void {
+  private noteFailure(version: string, reason: string, stayed: string | undefined, more = ''): void {
     // Of a version that is not installed again it stays known why.
     if (this.host.bootRollback.getRejectedVersion() === version) return;
-    this.host.bootRollback.appendReceipt({ at: Date.now(), kind: 'update-error', message: `The update to ${version} failed: ${reason}.${more}`, failed: { version, reason } });
+    this.host.bootRollback.appendReceipt({ at: Date.now(), kind: 'update-error', message: `The update to ${version} failed: ${reason}.${more}`, failed: { version, reason, stayed } });
   }
 
   private know(newest: string, isNewer: boolean): void {
@@ -234,14 +241,14 @@ export class Updates {
   /** Ends the service, changes the checkout, and changes it back when the new version does not start. */
   private async switchCheckout(checkout: CheckoutUpdate, old: CheckoutVersion, newest: CheckoutVersion): Promise<void> {
     const { bootRollback, dataDir } = this.host;
-    const brokenModules = this.host.brokenModules();
+    const modulesBefore = this.host.runningModules();
     await this.host.stop();
     try {
-      await checkout.change({ old, newest, dataDir, brokenModules }, bootRollback);
+      await checkout.change({ old, newest, dataDir, modulesBefore }, bootRollback);
     } catch (err) {
       // The next start finishes it.
       if (checkout.isHalfChanged()) throw err;
-      this.noteFailure(newest.label, reasonOf(err), ` ${old.label} stays.`);
+      this.noteFailure(newest.label, reasonOf(err), old.label, ` ${old.label} stays.`);
       await checkout.cleanUp();
     }
   }

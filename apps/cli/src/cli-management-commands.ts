@@ -21,6 +21,8 @@ import {
   GoodVibesRpcError,
   groupProgramModels,
   loadProgramSetups,
+  readUpdate,
+  versionLine,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import {
@@ -526,9 +528,13 @@ export async function handleDaemonManagementCommand(input: {
       activeFleet: snapshot.fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length,
       pendingApprovals: snapshot.approvals.length,
     };
+    // An older service does not say it.
+    const update = await readUpdate((method, params, callOptions) => client.call(method, params, callOptions)).catch(() => undefined);
+    const version = update && { installed: update.installed, newest: update.newest, problem: update.problem?.message };
     out(parsed.output === 'json'
-      ? `${JSON.stringify(summary, null, 2)}\n`
-      : `Daemon: connected (cursor ${summary.cursor}) | Mode: ${summary.permissionMode} | Driver: ${summary.defaultDriver} | Sessions: ${summary.sessions} | Active Fleet: ${summary.activeFleet}\n`);
+      ? `${JSON.stringify({ ...summary, version }, null, 2)}\n`
+      : `Daemon: connected (cursor ${summary.cursor}) | Mode: ${summary.permissionMode} | Driver: ${summary.defaultDriver} | Sessions: ${summary.sessions} | Active Fleet: ${summary.activeFleet}\n${
+        update ? `GoodVibes ${sanitizeDisplayText(versionLine(update))}\n` : ''}`);
     return 0;
   }
 

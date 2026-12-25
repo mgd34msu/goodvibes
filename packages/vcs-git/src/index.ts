@@ -2242,7 +2242,7 @@ async function listCommittedFiles(cwd: string, c: VcsContainmentOptions): Promis
 }
 
 /** Files below `cwd` that Git tracks although they are ignored: committed ones, and ones staged with `git add -f`. */
-async function listIgnoredTrackedFiles(cwd: string, options: GitExecOptions): Promise<readonly string[]> {
+export async function listIgnoredTrackedFiles(cwd: string, options: GitExecOptions): Promise<readonly string[]> {
   const res = await git(cwd, ['ls-files', '--cached', '--ignored', '--exclude-standard', '--stage', '-z'], {
     ...options,
     maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES,
@@ -2305,8 +2305,8 @@ async function listIgnoredFilesInTheWay(cwd: string, commit: string, options: Gi
   return [...inTheWay].filter((path) => !isStored.has(path));
 }
 
-/** `git add -A` passes over ignored files, also those that are staged. This adds them to the index of a checkpoint. */
-async function addIgnoredFiles(cwd: string, ignored: readonly string[], tmpDir: string, options: GitExecOptions): Promise<void> {
+/** `git add -A` passes over ignored files, also those that are staged. This adds them, as they are now, to the index in `options`. */
+export async function addIgnoredFiles(cwd: string, ignored: readonly string[], tmpDir: string, options: GitExecOptions): Promise<void> {
   if (ignored.length === 0) return;
   const stored = new Set(await listIgnoredTrackedFiles(cwd, options));
   const nested = createNestedRepositoryLookup(cwd);

@@ -29,9 +29,13 @@ import { createRpcSseWsHandlers } from './http/rpc-sse-ws.ts';
 import {
   createHttpRequestHelpers,
   MAX_RPC_BODY_BYTES,
+  onRequestArrived,
   type HttpRouterState,
 } from './http/shared.ts';
 import { createWebhookRouteHandlers } from './http/webhooks.ts';
+
+/** How long a connection may be silent while nobody works on an answer for it. */
+const IDLE_SECONDS = 10;
 
 export {
   isLoopbackPeerSameUid,
@@ -631,9 +635,11 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       // Allow up to MAX_HANDOFF_V2_BYTES (64 MiB) for `/api/handoff/upload`; all other routes
       // enforce strict bounded stream reads at MAX_RPC_BODY_BYTES (2 MiB) or 16 KiB.
       maxRequestBodySize: MAX_HANDOFF_V2_BYTES,
-      fetch(req, srv) {
+      idleTimeout: IDLE_SECONDS,
+      async fetch(req, srv) {
         const reqIp = srv.requestIP(req);
-        return handleHttpRequest(req, {
+        onRequestArrived(req, () => srv.timeout(req, 0));
+        const response = await handleHttpRequest(req, {
           boundPort: srv.port ?? requestedPort,
           remoteAddress: reqIp?.address ?? '',
           remotePort: reqIp?.port,
@@ -642,6 +648,9 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
             ...(opts.headers ? { headers: opts.headers } : {}),
           }),
         });
+        // The connection may be kept for further requests: from here on it counts as idle again.
+        if (response && !response.headers.get('content-type')?.startsWith('text/event-stream')) srv.timeout(req, IDLE_SECONDS);
+        return response;
       },
       websocket: rpcSseWs.createBunWebsocketHandler(),
     });

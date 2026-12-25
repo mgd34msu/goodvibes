@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { DriverId, ProjectRecord, SessionRecord, TurnSuspensionRecord } from '@goodvibes/contracts';
+import { unrefTimer, type DriverId, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
 import type { ExternalProtocolRunRecord } from '@goodvibes/kernel';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 import { redactExportText } from '@goodvibes/redaction';
@@ -42,6 +42,7 @@ const MAX_PERSISTED_RUNS = 2_000;
 const RUN_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const MAX_OPENAI_SSE_PENDING_BYTES = 4 * 1024 * 1024;
 export const MAX_OPENAI_SSE_PENDING_EVENTS = 512;
+const KEEP_ALIVE_MS = 15_000;
 
 interface TrackedExternalRun {
   readonly id: string;
@@ -768,6 +769,7 @@ export class ExternalProtocolsHandler {
         start: (controller) => {
           let closed = false;
           let normalClosing = false;
+          let keepAlive: ReturnType<typeof setInterval> | undefined;
           const pendingChunks: Uint8Array[] = [];
           let pendingBytes = 0;
           const streamAbort = new AbortController();
@@ -776,6 +778,7 @@ export class ExternalProtocolsHandler {
           const cleanup = (): void => {
             if (closed) return;
             closed = true;
+            clearInterval(keepAlive);
             pendingChunks.length = 0;
             pendingBytes = 0;
             this.daemon.auth.activeSseClients.delete(clientHandle);
@@ -886,6 +889,12 @@ export class ExternalProtocolsHandler {
           if (!revalidate()) {
             return;
           }
+
+          // While the model thinks, nothing else tells the caller, or a proxy in between, that the answer is still coming.
+          keepAlive = setInterval(() => {
+            if (pendingChunks.length === 0) enqueueChunk(encoder.encode(': keepalive\n\n'));
+          }, KEEP_ALIVE_MS);
+          unrefTimer(keepAlive);
 
           run({
             signal: combinedSignal,

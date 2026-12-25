@@ -1,23 +1,21 @@
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   buildMuseHarnessEnv,
   drainStream,
-  inferProviderFamily,
   NdjsonLineBuffer,
-  redactLocalText,
   resolveHarnessBinary,
-  resolveHarnessSandboxBinds,
   resolveSafeProbeCwd,
+  spawnExternalProgram,
   type DriverModelInfo,
   type DriverUsageLimits,
   type DriverUsageWindow,
 } from '@goodvibes/driver-core';
 import {
   runContained,
-  spawnContainedProcess,
   stopChildGracefully,
+  type spawnContainedProcess,
   type ContainedProcessHandle,
   type ContainedRunResult,
-  type SpawnSandboxPolicy,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
 
@@ -33,9 +31,8 @@ const MUSE_QUOTA_FAILURE_RE = /\b(?:429|usage\s+limit|rate\s+limit|quota\s+excee
 const MAX_MUSE_PROBE_ERROR_CHARS = 512;
 
 function sanitizeDriverErrorText(raw: unknown): string {
-  const str = raw instanceof Error ? raw.message : String(raw ?? '');
-  const redacted = redactLocalText(str).trim();
-  return redacted.length <= MAX_MUSE_PROBE_ERROR_CHARS ? redacted : `${redacted.slice(0, MAX_MUSE_PROBE_ERROR_CHARS - 3)}...`;
+  const str = (raw instanceof Error ? raw.message : String(raw ?? '')).trim();
+  return str.length <= MAX_MUSE_PROBE_ERROR_CHARS ? str : `${str.slice(0, MAX_MUSE_PROBE_ERROR_CHARS - 3)}...`;
 }
 
 export type MuseCommandRunner = (
@@ -61,7 +58,7 @@ export interface MuseStatusCheck {
   readonly detail?: string | undefined;
 }
 
-/** Run `muse --version` (8s timeout, 16 KiB capture, sanitized env, OS-contained) distinguishing incomplete binary installs. */
+/** Run `muse --version` (8s timeout, 16 KiB capture, the session's environment) distinguishing incomplete binary installs. */
 export async function checkMuseStatus(options?: {
   readonly binaryPath?: string | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
@@ -81,12 +78,12 @@ export async function checkMuseStatus(options?: {
     runContained(argv, {
       cwd: opts.cwd,
       env: opts.env,
-      replaceEnv: true,
+      exactEnv: true,
       timeoutMs: opts.timeoutMs,
       maxOutputBytes: opts.maxOutputBytes,
-      useBubblewrap: true,
-      boundary: requireOsContainment ? 'required' : 'host-allowed',
-      isolateNetwork: true,
+      ...(requireOsContainment
+        ? { useBubblewrap: true, boundary: 'required' as const, isolateNetwork: true }
+        : {}),
     })
   );
   try {
@@ -129,52 +126,81 @@ function asRecord(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
+/** Meta's own models of a `model/list` answer, with the thinking levels each takes. */
+export function museModels(answer: unknown): DriverModelInfo[] {
+  const rawResult = asRecord(answer);
+  const list = Array.isArray(rawResult?.['models'])
+    ? rawResult['models']
+    : Array.isArray(rawResult?.['data'])
+      ? rawResult['data']
+      : [];
+  const topProviderId = typeof rawResult?.['providerId'] === 'string' ? rawResult['providerId'].trim().toLowerCase() : '';
+  const out: DriverModelInfo[] = [];
+  for (const item of list) {
+    const r = asRecord(item);
+    if (!r) continue;
+    const providerId = typeof r['providerId'] === 'string' ? r['providerId'].trim().toLowerCase() : topProviderId;
+    if (providerId !== 'meta') continue;
+    const id = typeof r['modelId'] === 'string' && r['modelId'].trim()
+      ? r['modelId'].trim()
+      : typeof r['id'] === 'string'
+        ? r['id'].trim()
+        : '';
+    if (!id || out.some((m) => m.id === id)) continue;
+    const displayName = typeof r['displayLabel'] === 'string' && r['displayLabel'].trim()
+      ? r['displayLabel']
+      : typeof r['name'] === 'string' && r['name'].trim()
+        ? r['name']
+        : typeof r['displayName'] === 'string' && r['displayName'].trim()
+          ? r['displayName']
+          : id;
+    const variants = Array.isArray(r['variants']) ? r['variants'] : [];
+    const effortLevels = variants
+      .map((v) => (typeof v === 'string' ? v.toLowerCase() : typeof asRecord(v)?.['reasoningEffort'] === 'string' ? String(asRecord(v)!['reasoningEffort']).toLowerCase() : ''))
+      .filter((e) => MUSE_EFFORT_LEVELS.has(e));
+    const defaultEffort = typeof r['defaultReasoningEffort'] === 'string' && MUSE_EFFORT_LEVELS.has(r['defaultReasoningEffort'].toLowerCase())
+      ? r['defaultReasoningEffort'].toLowerCase()
+      : undefined;
+    out.push({
+      id,
+      displayName,
+      ...(effortLevels.length > 0 ? { effortLevels: [...new Set(effortLevels)] } : {}),
+      ...(defaultEffort ? { defaultEffort } : {}),
+    });
+  }
+  return out;
+}
+
 /**
  * Spawn a short-lived read-only MSP host (`muse serve --disable-shell --disable-write --no-session-log`),
  * send `initialize` + `model/list`, strictly filter `providerId === 'meta'`, extract `effortLevels`,
- * and shut down unconditionally.
+ * and shut down unconditionally. Throws when Muse does not start or answer.
  */
 export async function probeMuseModels(options?: {
   readonly binaryPath?: string | undefined;
   readonly cwd?: string | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly timeoutMs?: number | undefined;
-  readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
+  readonly stateDir?: string | undefined;
   readonly spawnImpl?: MuseProbeSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
 }): Promise<DriverModelInfo[]> {
-  const bin = options?.binaryPath ?? resolveHarnessBinary('muse', { env: options?.env });
-  if (!bin && !options?.spawnImpl) return [];
+  const bin = options?.binaryPath ?? resolveHarnessBinary('muse', { env: options?.env }) ?? 'muse';
   const cwd = resolveSafeProbeCwd(options?.cwd);
   const env = buildMuseHarnessEnv(options?.env ?? process.env);
-  const timeoutMs = Math.max(500, options?.timeoutMs ?? 12_000);
+  const timeoutMs = Math.max(500, options?.timeoutMs ?? 20_000);
   const args = ['serve', '--disable-shell', '--disable-write', '--no-session-log'];
-  const binds = resolveHarnessSandboxBinds('muse', { env });
-  const requireOsContainment =
-    typeof options?.requireOsContainment === 'function'
-      ? options.requireOsContainment()
-      : options?.requireOsContainment === true;
-  const requestedSandboxPolicy = options?.sandboxPolicy ?? 'contain';
-  const effectiveSandboxPolicy: SpawnSandboxPolicy =
-    requireOsContainment && requestedSandboxPolicy === 'host' ? 'contain' : requestedSandboxPolicy;
-  const spawnContained = options?.spawnContainedImpl ?? spawnContainedProcess;
-  let proc: Pick<ContainedProcessHandle, 'stdin' | 'stdout' | 'stderr' | 'exited' | 'kill'>;
-  try {
-    proc = options?.spawnImpl
-      ? options.spawnImpl([bin ?? 'muse', ...args], { cwd, env })
-      : spawnContained([bin!, ...args], {
-          cwd,
-          env,
-          sandboxPolicy: effectiveSandboxPolicy,
-          boundary: requireOsContainment ? 'required' : 'host-allowed',
-          isolateNetwork: false,
-          extraRoBinds: binds.extraRoBinds,
-          extraRwBinds: binds.extraRwBinds,
-        });
-  } catch {
-    return [];
-  }
+  const proc: Pick<ContainedProcessHandle, 'stdin' | 'stdout' | 'stderr' | 'exited' | 'kill'> = options?.spawnImpl
+    ? options.spawnImpl([bin, ...args], { cwd, env })
+    : spawnExternalProgram([bin, ...args], {
+        cwd,
+        env,
+        driverId: 'muse',
+        requireOsContainment: options?.requireOsContainment,
+        stateDir: options?.stateDir,
+        spawnContainedImpl: options?.spawnContainedImpl,
+      });
   const probeAbort = new AbortController();
   void drainStream(proc.stderr, undefined, probeAbort.signal);
 
@@ -272,94 +298,18 @@ export async function probeMuseModels(options?: {
 
   let readOutPromise: Promise<void> = Promise.resolve();
   try {
-    if (!proc.stdout || !proc.stdin) return [];
+    if (!proc.stdout || !proc.stdin) throw new Error('Muse failed to open stdio pipes');
     readOutPromise = readOut();
-    await request('initialize', {
-      clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: '4.3.0' },
+    const initResult = asRecord(await request('initialize', {
+      clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: GOODVIBES_VERSION },
       capabilities: { requestedCapabilities: [] },
-    });
-    const rawResult = asRecord(await request('model/list', {}));
-    const list = Array.isArray(rawResult?.['models'])
-      ? rawResult['models']
-      : Array.isArray(rawResult?.['data'])
-        ? rawResult['data']
-        : [];
-    const topProviderId = typeof rawResult?.['providerId'] === 'string' ? rawResult['providerId'].trim().toLowerCase() : '';
-    const out: DriverModelInfo[] = [];
-    for (const item of list) {
-      const r = asRecord(item);
-      if (!r) continue;
-      // Strict Meta-only provider filter (anti-ban / subscription isolation invariant)
-      const providerId = typeof r['providerId'] === 'string' ? r['providerId'].trim().toLowerCase() : topProviderId;
-      if (providerId !== 'meta') continue;
-      const rawId = typeof r['modelId'] === 'string' && r['modelId'].trim()
-        ? r['modelId'].trim()
-        : typeof r['id'] === 'string'
-          ? r['id'].trim()
-          : '';
-      if (!rawId) continue;
-      let id: string;
-      if (rawId.includes('/')) {
-        const slashIdx = rawId.indexOf('/');
-        const prefix = rawId.slice(0, slashIdx).trim().toLowerCase();
-        const rest = rawId.slice(slashIdx + 1).trim();
-        if (prefix !== 'meta' || !rest || rest.includes('/')) continue;
-        if (rest.includes(':')) {
-          const colonIdx = rest.indexOf(':');
-          const colonPrefix = rest.slice(0, colonIdx).trim().toLowerCase();
-          const colonRest = rest.slice(colonIdx + 1).trim();
-          if (colonPrefix === 'meta' && colonRest && !colonRest.includes(':')) {
-            id = `meta/${colonRest}`;
-          } else {
-            if (inferProviderFamily(rest) !== 'meta') continue;
-            id = `meta/${rest}`;
-          }
-        } else {
-          id = `meta/${rest}`;
-        }
-      } else if (/^[a-z0-9][a-z0-9._-]{1,31}:/i.test(rawId)) {
-        const colonIdx = rawId.indexOf(':');
-        const prefix = rawId.slice(0, colonIdx).trim().toLowerCase();
-        const rest = rawId.slice(colonIdx + 1).trim();
-        if (prefix === 'meta' && rest) {
-          id = `meta/${rest}`;
-        } else {
-          // Reject foreign colon-prefixed providers (e.g. `openai:gpt-5`, `OpenAI:gpt-5`, `anthropic:claude-4`)
-          if (inferProviderFamily(rawId) !== 'meta') continue;
-          id = `meta/${rawId}`;
-        }
-      } else if (rawId.includes(':')) {
-        if (inferProviderFamily(rawId) !== 'meta') continue;
-        id = `meta/${rawId}`;
-      } else {
-        id = `meta/${rawId}`;
-      }
-      if (inferProviderFamily(id) !== 'meta') continue;
-      const displayName = typeof r['displayLabel'] === 'string' && r['displayLabel'].trim()
-        ? r['displayLabel']
-        : typeof r['name'] === 'string' && r['name'].trim()
-          ? r['name']
-          : typeof r['displayName'] === 'string' && r['displayName'].trim()
-            ? r['displayName']
-            : id;
-      const variants = Array.isArray(r['variants']) ? r['variants'] : [];
-      const effortLevels = variants
-        .map((v) => (typeof v === 'string' ? v.toLowerCase() : typeof asRecord(v)?.['reasoningEffort'] === 'string' ? String(asRecord(v)!['reasoningEffort']).toLowerCase() : ''))
-        .filter((e) => MUSE_EFFORT_LEVELS.has(e));
-      const defaultEffort = typeof r['defaultReasoningEffort'] === 'string' && MUSE_EFFORT_LEVELS.has(r['defaultReasoningEffort'].toLowerCase())
-        ? r['defaultReasoningEffort'].toLowerCase()
-        : undefined;
-      out.push({
-        id,
-        displayName,
-        providerId: 'meta',
-        ...(effortLevels.length > 0 ? { effortLevels: [...new Set(effortLevels)] } : {}),
-        ...(defaultEffort ? { defaultEffort } : {}),
-      });
+    }));
+    const schemaVersion = asRecord(initResult?.['schema'])?.['version'];
+    if (schemaVersion !== undefined && schemaVersion !== 1) {
+      throw new Error(`Muse speaks version ${String(schemaVersion)} of its protocol; GoodVibes knows version 1.`);
     }
-    return out;
-  } catch {
-    return [];
+    proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'initialized' })}\n`);
+    return museModels(await request('model/list', {}));
   } finally {
     closed = true;
     probeAbort.abort();

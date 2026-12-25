@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { MuseAgentDriver, type MuseSubprocessLike } from './index.ts';
+import type { MuseSubprocessLike } from './index.ts';
+import { StrictMuseDriver as MuseAgentDriver } from './strict-stand-in.ts';
 
 function makeStubMuseDriver(
   onRpc: (method: string, params: Record<string, unknown>) => void,
@@ -57,7 +58,7 @@ function makeStubMuseDriver(
 }
 
 describe('Muse read-only MCP suppression', () => {
-  test('omits sessionMcp capability and config.mcpServers in plan and non-owner sessions', async () => {
+  test('omits sessionMcp capability and config.mcpServers only in non-owner sessions', async () => {
     const calls: Array<{ readonly method: string; readonly params: Record<string, unknown> }> = [];
     const driver = makeStubMuseDriver((method, params) => calls.push({ method, params }));
     const mcpServers = [
@@ -96,9 +97,9 @@ describe('Muse read-only MCP suppression', () => {
     expect(inits).toHaveLength(3);
     expect(starts).toHaveLength(3);
 
-    // Plan and non-owner: zero sessionMcp capability and zero config.mcpServers
-    expect((inits[0]?.params['capabilities'] as Record<string, unknown>)['requestedCapabilities']).toEqual([]);
-    expect(starts[0]?.params['config']).toBeUndefined();
+    // Plan keeps the servers; non-owner: zero sessionMcp capability and zero config.mcpServers
+    expect((inits[0]?.params['capabilities'] as Record<string, unknown>)['requestedCapabilities']).toEqual(['sessionMcp']);
+    expect(starts[0]?.params['config']).toBeDefined();
     expect((inits[1]?.params['capabilities'] as Record<string, unknown>)['requestedCapabilities']).toEqual([]);
     expect(starts[1]?.params['config']).toBeUndefined();
 

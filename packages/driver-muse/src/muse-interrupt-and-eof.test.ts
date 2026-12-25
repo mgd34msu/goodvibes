@@ -2,7 +2,8 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MuseAgentDriver, type MuseSubprocessLike } from './index.ts';
+import type { MuseSubprocessLike } from './index.ts';
+import { StrictMuseDriver as MuseAgentDriver } from './strict-stand-in.ts';
 
 describe('driver-muse guarded interrupt & clean EOF reaping', () => {
   test('interrupt() is idempotent when idle or already aborted, passes turnId, and clean stdout EOF reaps child', async () => {

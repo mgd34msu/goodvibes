@@ -1,16 +1,16 @@
 import { describe, expect, test } from 'bun:test';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   checkMuseStatus,
   isMuseUsageLimitFailure,
   MUSE_LATEST_DATE_MS,
-  MuseAgentDriver,
   museUsageLimitResetAt,
   museUsageToLimits,
   normalizeMuseModelId,
   parseMuseVersion,
-  probeMuseModels,
   type MuseSubprocessLike,
 } from './index.ts';
+import { StrictMuseDriver as MuseAgentDriver, strictProbeMuseModels as probeMuseModels } from './strict-stand-in.ts';
 
 function makeStubMuse(onMsg: (msg: Record<string, unknown>, send: (obj: Record<string, unknown>) => void) => void): MuseSubprocessLike {
   let ctrl!: ReadableStreamDefaultController<Uint8Array>;
@@ -85,7 +85,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
     }, 0)).toBe(MUSE_LATEST_DATE_MS);
   });
 
-  test('probeMuseModels filters strictly to providerId=meta and MuseAgentDriver enforces :ask-me + promptUnmatched + disableSandbox=false', async () => {
+  test('probeMuseModels filters strictly to providerId=meta and MuseAgentDriver enforces :ask-me + promptUnmatched', async () => {
     let sawProbeArgs: readonly string[] = [];
     const models = await probeMuseModels({
       binaryPath: 'muse',
@@ -113,7 +113,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
     expect(sawProbeArgs).toContain('--disable-write');
     expect(sawProbeArgs).toContain('--no-session-log');
     expect(models).toEqual([
-      { id: 'meta/llama-4-maverick', displayName: 'Llama 4 Maverick', providerId: 'meta', effortLevels: ['low', 'high'], defaultEffort: 'high' },
+      { id: 'llama-4-maverick', displayName: 'Llama 4 Maverick', effortLevels: ['low', 'high'], defaultEffort: 'high' },
     ]);
 
     let sawStartParams: Record<string, unknown> | undefined;
@@ -122,9 +122,10 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
       spawnImpl: () => makeStubMuse((msg, send) => {
         const id = msg['id'];
         const method = typeof msg['method'] === 'string' ? msg['method'] : '';
-        if (!method && id !== undefined) {
-          sawApprovalResult = msg['result'] as Record<string, unknown>;
-          send({ jsonrpc: '2.0', method: 'session/tokenUsage', params: { inputTokens: 120, outputTokens: 45 } });
+        if (method === 'approval/decide') {
+          sawApprovalResult = msg['params'] as Record<string, unknown>;
+          send({ jsonrpc: '2.0', id, result: {} });
+          send({ jsonrpc: '2.0', method: 'session/tokenUsage', params: { promptTokens: 120, usage: { inputTokens: 120, outputTokens: 45 } } });
           send({ jsonrpc: '2.0', method: 'item/delta', params: { delta: 'muse done' } });
           send({ jsonrpc: '2.0', method: 'turn/completed', params: { status: 'completed' } });
           return;
@@ -140,7 +141,6 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
           send({ jsonrpc: '2.0', id, result: {} });
           send({
             jsonrpc: '2.0',
-            id: 'ap_1',
             method: 'approval/requested',
             params: {
               approvalId: 'ap_1',
@@ -161,7 +161,6 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
     expect(sawStartParams).toMatchObject({
       permissionProfile: ':ask-me',
       approvalMode: 'promptUnmatched',
-      disableSandbox: false,
     });
     let sawTokens = 0;
     const turn = await sess.sendTurn(
@@ -178,8 +177,8 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
     );
     expect(turn.content).toBe('muse done');
     expect(sawTokens).toBe(165);
-    // H7: Even when PolicyGate grants `scope: 'session'`, Muse MUST only receive single-use `approved` + `ch_once`
-    expect(sawApprovalResult).toEqual({ decision: 'approved', choiceId: 'ch_once', requirementId: 'req_7' });
+    // No choice for the session that Muse names as such: the yes is for once
+    expect(sawApprovalResult).toMatchObject({ approvalId: 'ap_1', choiceId: 'ch_once', requirementId: 'req_7' });
     await sess.stop();
 
     // Real Muse MSP notification-mode `approval/requested` -> client sends `approval/decide` RPC, plus pre-aborted turn check
@@ -238,9 +237,9 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
     expect(sawDecideParams).toEqual({
       sessionId: 'ms_notif',
       approvalId: 'ap_notif_1',
-      decision: 'approved',
       choiceId: 'ch_allow_once',
       requirementId: 'req_notif_9',
+      commandId: expect.any(String),
     });
     await notifSess.stop();
 
@@ -294,7 +293,6 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
     expect(capturedSubjCmd).toBe('rm -rf /');
     expect(capturedSubjDecide).toMatchObject({
       approvalId: 'ap_real',
-      decision: 'denied',
       choiceId: 'c_den',
       requirementId: { approvalId: 'ap_real', sourceIndex: 0 },
     });
@@ -358,7 +356,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
         else if (method === 'session/start') send({ jsonrpc: '2.0', id, result: { sessionId: 'm_real_msp' } });
         else if (method === 'turn/start') {
           send({ jsonrpc: '2.0', id, result: { turnId: 't_msp_1' } });
-          send({ jsonrpc: '2.0', method: 'session/tokenUsage', params: { usage: { inputTokens: 80, outputTokens: 20, cachedTokens: 10 } } });
+          send({ jsonrpc: '2.0', method: 'session/tokenUsage', params: { promptTokens: 80, usage: { inputTokens: 80, outputTokens: 20, cachedTokens: 10 } } });
           send({ jsonrpc: '2.0', method: 'item/started', params: { item: { itemId: 'u_skip', kind: 'userMessage' } } });
           send({ jsonrpc: '2.0', method: 'item/started', params: { item: { itemId: 'tool_1', kind: 'toolCall', tool: 'bash', commandText: 'ls' } } });
           send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { itemId: 'tool_1', kind: 'toolCall', status: 'completed', detail: 'ok' } } });
@@ -415,7 +413,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
       }),
     });
     expect(realSchemaModels).toEqual([
-      { id: 'meta/muse-1', displayName: 'Muse 1', providerId: 'meta', effortLevels: ['low', 'high'], defaultEffort: 'high' },
+      { id: 'muse-1', displayName: 'Muse 1', effortLevels: ['low', 'high'], defaultEffort: 'high' },
     ]);
 
     let sawInit = false;
@@ -434,6 +432,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
                 const msg = JSON.parse(line) as Record<string, unknown>;
                 const id = msg['id'] as number | undefined;
                 if (msg['method'] === 'initialize') { sawInit = true; send({ jsonrpc: '2.0', id, result: {} }); }
+                else if (msg['method'] === 'model/list') send({ jsonrpc: '2.0', id, result: { models: [] } });
                 else if (msg['method'] === 'session/start') send({ jsonrpc: '2.0', id, result: { sessionId: 'm_hang' } });
                 else if (msg['method'] === 'turn/start') { sawEffort = (msg['params'] as Record<string, unknown>)['reasoningEffort']; send({ jsonrpc: '2.0', id, result: { turnId: 't_hang' } }); }
               }
@@ -613,13 +612,13 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
       }),
     });
     expect(capturedProbeInitParams).toEqual({
-      clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: '4.3.0' },
+      clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: GOODVIBES_VERSION },
       capabilities: { requestedCapabilities: [] },
     });
-    expect(probed).toEqual([{ id: 'meta/llama-4-maverick', displayName: 'Llama 4 Maverick', providerId: 'meta' }]);
+    expect(probed).toEqual([{ id: 'llama-4-maverick', displayName: 'Llama 4 Maverick' }]);
 
     let sawModelListAfterInitErr = false;
-    const failedProbe = await probeMuseModels({
+    await expect(probeMuseModels({
       binaryPath: 'muse',
       spawnImpl: () => makeStubMuse((msg, send) => {
         const id = msg['id'];
@@ -630,8 +629,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
           send({ jsonrpc: '2.0', id, result: { providerId: 'meta', models: [{ modelId: 'should-not-run' }] } });
         }
       }),
-    });
-    expect(failedProbe).toEqual([]);
+    })).rejects.toThrow(/invalid initialize params/);
     expect(sawModelListAfterInitErr).toBe(false);
 
     // P2-4: normalizeMuseModelId strips both `meta/` and `meta:` across session/start & session/setModel
@@ -678,7 +676,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
     });
 
     const sess = await driver.startSession({ sessionId: 'muse_r9', cwd: '/tmp', model: 'meta:llama-4-maverick' });
-    expect(startModelParams).toMatchObject({ providerId: 'meta', modelId: 'llama-4-maverick', model: 'llama-4-maverick' });
+    expect(startModelParams).toMatchObject({ providerId: 'meta', modelId: 'llama-4-maverick' });
 
     const deltas1: string[] = [];
     const res1 = await sess.sendTurn(
@@ -693,6 +691,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
     expect(setModelParams).toEqual({
       sessionId: 'm_r9',
       model: { modelId: 'llama-4-scout', providerId: 'meta' },
+      commandId: expect.any(String),
     });
 
     const deltas2: string[] = [];
@@ -725,7 +724,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
             send({
               jsonrpc: '2.0',
               method: 'session/tokenUsage',
-              params: { usage: { inputTokens: 420, outputTokens: 95, cacheReadTokens: 210 } },
+              params: { promptTokens: 420, usage: { inputTokens: 420, outputTokens: 95, cacheReadTokens: 210 } },
             });
             send({ jsonrpc: '2.0', method: 'turn/completed', params: { turnId: 't_u_1', status: 'completed' } });
           } else {

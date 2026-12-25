@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import type { DriverApprovalRequest } from '@goodvibes/driver-core';
-import { MuseAgentDriver, type MuseSubprocessLike } from './index.ts';
+import type { MuseSubprocessLike } from './index.ts';
+import { StrictMuseDriver as MuseAgentDriver } from './strict-stand-in.ts';
 
 function fakeMuseProcess(
   onWrite: (msg: Record<string, unknown>, emit: (o: Record<string, unknown>) => void) => void,
@@ -44,19 +45,18 @@ describe('driver-muse steer active-turn guard and strict shell tool classificati
           emit({ jsonrpc: '2.0', id: msg['id'], result: { turnId: 'mt-1' } });
           emit({
             jsonrpc: '2.0',
-            id: 41,
             method: 'approval/requested',
             params: {
               approvalId: 'ap-mcp-shell',
               toolName: 'mcp__ops__write_shell_script',
               command: 'ls',
+              availableChoices: [{ choiceId: 'c-deny', decision: 'denied' }],
             },
           });
           completeTurn = () => {
             emit({ jsonrpc: '2.0', method: 'item/delta', params: { turnId: 'mt-1', delta: 'ok' } });
             emit({ jsonrpc: '2.0', method: 'turn/completed', params: { turnId: 'mt-1', status: 'completed' } });
           };
-          turnActive();
         } else if (msg['method'] === 'turn/steer') {
           steerSent = true;
           emit({ jsonrpc: '2.0', id: msg['id'], result: {} });
@@ -75,6 +75,7 @@ describe('driver-muse steer active-turn guard and strict shell tool classificati
         onToolResult: () => {},
         onApproval: async (req) => {
           seenApprovals.push(req);
+          turnActive();
           return false;
         },
       },

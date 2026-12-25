@@ -353,6 +353,8 @@ export interface ContainedProcessOptions {
   readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
   readonly readOnlyCwd?: boolean | undefined;
+  /** For a command that starts no other program by its name, such as Git runs of GoodVibes itself. */
+  readonly noOtherPrograms?: boolean | undefined;
   readonly resourceLimits?: ContainmentResourceLimits | undefined;
   /** Optional observer invoked when `sandboxPolicy: 'contain'` cannot activate OS containment and falls back under `boundary: 'host-allowed'`. */
   readonly onContainmentFallback?: ((warning: string) => void) | undefined;
@@ -443,6 +445,7 @@ export function spawnContainedProcess(
           extraRoBinds: options.extraRoBinds,
           extraRwBinds: options.extraRwBinds,
           readOnlyCwd: options.readOnlyCwd,
+          noOtherPrograms: options.noOtherPrograms,
           resourceLimits: options.resourceLimits,
         })
       : wrapContainedCommand(argv, {

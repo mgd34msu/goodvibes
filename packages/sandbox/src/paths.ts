@@ -142,7 +142,7 @@ export function isCaseInsensitivePlatform(): boolean {
 }
 
 function stripTrailingSeparators(p: string): string {
-  if (p.length <= 1) return p;
+  if (p.length <= 1 || !(p.endsWith('/') || p.endsWith('\\'))) return p;
   if (/^[a-zA-Z]:[\\/]+$/.test(p)) {
     return `${p.slice(0, 2)}/`;
   }
@@ -158,10 +158,15 @@ export function isPathEqual(a: string, b: string, caseInsensitive = isCaseInsens
   return normalizePathForCompare(a, caseInsensitive) === normalizePathForCompare(b, caseInsensitive);
 }
 
+/** From the root, without `.`, `..` or double slashes: then a path is inside another if it begins with it. */
+const isPlainPath = (path: string): boolean => path.startsWith('/') && !/\/(?:\.{0,2}\/|\.{1,2}$)/.test(path);
+
 export function isPathAtOrInside(candidate: string, ancestor: string, caseInsensitive = isCaseInsensitivePlatform()): boolean {
   const candNorm = normalizePathForCompare(candidate, caseInsensitive);
   const ancNorm = normalizePathForCompare(ancestor, caseInsensitive);
   if (candNorm === ancNorm) return true;
+  // The sandbox compares thousands of pairs for each command, and `relative` is slow.
+  if (isPlainPath(candNorm) && isPlainPath(ancNorm)) return candNorm.startsWith(ancNorm === '/' ? '/' : `${ancNorm}/`);
   return !escapesRelative(relative(ancNorm, candNorm));
 }
 
@@ -169,6 +174,7 @@ export function isPathStrictlyInside(candidate: string, ancestor: string, caseIn
   const candNorm = normalizePathForCompare(candidate, caseInsensitive);
   const ancNorm = normalizePathForCompare(ancestor, caseInsensitive);
   if (candNorm === ancNorm) return false;
+  if (isPlainPath(candNorm) && isPlainPath(ancNorm)) return candNorm.startsWith(ancNorm === '/' ? '/' : `${ancNorm}/`);
   const rel = relative(ancNorm, candNorm);
   return rel !== '' && !escapesRelative(rel);
 }

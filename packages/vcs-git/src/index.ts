@@ -626,6 +626,7 @@ export async function execHardenedGit(
       stderr: 'pipe',
       sandboxPolicy: 'contain',
       boundary: requireContainment ? 'required' : 'host-allowed',
+      noOtherPrograms: true,
       ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
       ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
     });

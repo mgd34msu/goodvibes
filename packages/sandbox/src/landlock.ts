@@ -151,6 +151,7 @@ export function buildLandlockWrappedCommand(
     readonly around?: readonly string[] | undefined;
     /** The folder of `gitIdentityFolder`. */
     readonly gitIdentity?: string | undefined;
+    readonly noOtherPrograms?: boolean | undefined;
   },
 ): string[] {
   if (options.isolateNetwork) {
@@ -349,7 +350,7 @@ export function buildLandlockWrappedCommand(
     }
   }
   // The command is nearly always a shell, so the programs it starts by name have to be readable too.
-  for (const { at, source } of programPlaces(process.env['PATH'], realHome)) {
+  for (const { at, source } of options.noOtherPrograms ? [] : programPlaces(process.env['PATH'], realHome)) {
     // Landlock goes by real paths and leaves links alone.
     if (source === LINUXBREW_FOLDER || (isSafeLandlockExtra(source, false) && !overlapsDenied(at))) roSet.add(source);
   }

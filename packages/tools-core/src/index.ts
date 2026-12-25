@@ -1803,7 +1803,7 @@ export function createBuiltinCoreTools(options?: {
             unreadable.push(target.prefixFull ? target.dir : input.dir ?? '.');
             continue;
           }
-          const rgArgs =[rgPath, '--no-config', '--no-follow', '-n', '--no-heading', '-0', '-m', String(maxMatches + 1)];
+          const rgArgs = [rgPath, '--no-config', '--no-follow', '-n', '--no-heading', '-0', '-m', String(maxMatches + 1)];
           if (!input.regex) rgArgs.push('-F');
           if (input.glob) {
             rgArgs.push('--glob', input.glob);

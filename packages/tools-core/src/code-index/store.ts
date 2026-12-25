@@ -420,6 +420,8 @@ export class CodeIndexStore {
   private activeBuild: Promise<CodeIndexBuildReport> | null = null;
   private lastBuild?: CodeIndexBuildReport | undefined;
   private keepCurrentFlag: boolean;
+  /** Until a search has found none left: new ones are never added, and the look at all of them takes time. */
+  private mayHoldOldChunks = true;
 
   constructor(opts: CodeIndexStoreOptions) {
     this.workspaceRoot = resolve(opts.workspaceRoot);
@@ -1243,11 +1245,11 @@ export class CodeIndexStore {
         snippet,
       });
     }
-    const old = db.query(`SELECT 1 FROM code_chunks WHERE ${OLD_CHUNKING_SQL} LIMIT 1`).get();
+    this.mayHoldOldChunks &&= db.query(`SELECT 1 FROM code_chunks WHERE ${OLD_CHUNKING_SQL} LIMIT 1`).get() !== null;
     return {
       hits,
       retrieval: retrievalMode,
-      ...(old ? { reason: 'This index is from an earlier version and lacks the code outside functions. `codebase_build` adds it.' } : {}),
+      ...(this.mayHoldOldChunks ? { reason: 'This index is from an earlier version and lacks the code outside functions. `codebase_build` adds it.' } : {}),
     };
   }
 

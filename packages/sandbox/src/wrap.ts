@@ -104,6 +104,8 @@ export function wrapContainedCommand(
     readonly readOnlyCwd?: boolean | undefined;
     /** For programs of others, such as plugins: nothing of the repository around their folder is shown to them. */
     readonly ownFolderOnly?: boolean | undefined;
+    /** For a command that starts no other program by its name, such as Git runs of GoodVibes itself. */
+    readonly noOtherPrograms?: boolean | undefined;
     readonly resourceLimits?: ContainmentResourceLimits | undefined;
   },
 ): WrappedCommand {
@@ -150,11 +152,20 @@ export function wrapContainedCommand(
       ...(realHome ? SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
       ...relocatedWriteDeniedEntries.map((e) => e.path),
     ];
+    // The same protected paths are asked for again and again while one command is prepared.
+    const realTargets = new Map<string, string>();
+    const realTargetOf = (path: string): string => {
+      const known = realTargets.get(path);
+      if (known !== undefined) return known;
+      const found = resolveRealOrParent(path);
+      realTargets.set(path, found);
+      return found;
+    };
     const expandBwrapTargets = (targets: readonly string[]): string[] =>
       targets.flatMap((d) => {
         const list = [d];
         try {
-          const resolved = resolveRealOrParent(d);
+          const resolved = realTargetOf(d);
           if (
             resolved !== d
             && !isProtectedCoverRoot(resolved)
@@ -333,11 +344,12 @@ export function wrapContainedCommand(
 
       // The command is nearly always a shell, so the programs it starts by name have to be there too, read-only.
       const shownWritable = [realCwd, ...(options.extraRwBinds ?? []).filter((raw) => raw && existsSync(raw)).map((raw) => resolveRealOrParent(raw))];
-      for (const { at, source } of programPlaces(process.env['PATH'], realHome)) {
+      for (const { at, source } of options.noOtherPrograms ? [] : programPlaces(process.env['PATH'], realHome)) {
         if (source !== LINUXBREW_FOLDER && isBlockedAutoBindDir(source)) continue;
         if (addedRoBinds.some((root) => isPathAtOrInside(at, root))) continue;
         if (shownWritable.some((root) => isPathAtOrInside(at, root) || isPathAtOrInside(root, at))) continue;
-        if (expandedDeniedTargets.some((d) => [at, source].some((p) => isPathAtOrInside(p, d) || isPathAtOrInside(d, p)))) continue;
+        const isDenied = (path: string): boolean => expandedDeniedTargets.some((d) => isPathAtOrInside(path, d) || isPathAtOrInside(d, path));
+        if (isDenied(at) || (source !== at && isDenied(source))) continue;
         seenRoBinds.add(at);
         addedRoBinds.push(at);
       }
@@ -577,7 +589,7 @@ export function wrapContainedCommand(
       const addSpec = (spec: BwrapSensitiveSpec): void => {
         upsertSpec(spec);
         try {
-          const resolved = resolveRealOrParent(spec.target);
+          const resolved = realTargetOf(spec.target);
           if (resolved !== spec.target && !isRealTargetProtectedOrHomeAncestor(resolved)) {
             const origSt = pathEntryLstat(spec.target);
             const resolvedSt = pathEntryLstat(resolved);
@@ -792,7 +804,7 @@ export function wrapContainedCommand(
         // Also register overlay ancestors for symlink-resolved targets inside writableBoundRoots
         // (e.g. `~/.bashrc -> ~/dotfiles/bashrc` overlays `~/dotfiles` so `mv ~/dotfiles ...` returns EBUSY!).
         try {
-          const realTarget = resolveRealOrParent(spec.target);
+          const realTarget = realTargetOf(spec.target);
           if (
             realTarget !== spec.target
             && !isRealTargetProtectedOrHomeAncestor(realTarget)
@@ -1112,7 +1124,7 @@ export function wrapContainedCommand(
         }
       }
       const programFolders: string[] = [];
-      for (const { at, source } of programPlaces(process.env['PATH'], realHome)) {
+      for (const { at, source } of options.noOtherPrograms ? [] : programPlaces(process.env['PATH'], realHome)) {
         (statSync(source).isDirectory() ? programFolders : seatbeltRoFiles).push(at);
       }
       const effectivePrivateTmpDir = options.privateTmpDir?.trim()
@@ -1167,6 +1179,7 @@ export function wrapContainedCommand(
             readOnlyCwd: options.readOnlyCwd,
             homeDir: rawHome,
             gitIdentity,
+            noOtherPrograms: options.noOtherPrograms,
           }),
           sandboxedWithBwrap: false,
           sandboxBackend: 'landlock',

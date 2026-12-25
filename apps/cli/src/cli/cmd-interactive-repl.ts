@@ -338,7 +338,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   const questionHint = (question: ApprovalQuestion | undefined): string =>
     question?.secret && isLineShown ? HIDDEN_QUESTION_HINT : QUESTION_HINT;
   /** The secrets this window says the agent wants, by the id of the request. */
-  const shownSecrets = new Map<string, string>();
+  const requestsShown = new Map<string, string>();
   /** Requests answered here of which the client's state doesn't know yet that they are over. */
   const answeredSecrets = new Set<string>();
   /** The request or the card whose secret is being typed. */
@@ -349,7 +349,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   );
   const showSecretRequest = (prompt: OneUseSecretPromptRecord): void => {
     const label = sanitizeDisplayText(prompt.label);
-    shownSecrets.set(prompt.id, label);
+    requestsShown.set(prompt.id, label);
     const about = prompt.description ? ` · ${sanitizeDisplayText(prompt.description)}` : '';
     writeInline(`\nSecret wanted: ${label}${about}\nPress Enter on an empty line to type it, hidden.\n`);
   };
@@ -398,15 +398,15 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     }
     if (env.event.type === 'secret_prompt.requested') {
       const { prompt } = env.event;
-      if (prompt.status !== 'pending' || shownSecrets.has(prompt.id) || !secretPromptIn([prompt], state.activeSessionId)) return;
+      if (prompt.status !== 'pending' || requestsShown.has(prompt.id) || !secretPromptIn([prompt], state.activeSessionId)) return;
       showSecretRequest(prompt);
       repaintPromptFn?.();
       return;
     }
     if (env.event.type === 'secret_prompt.resolved') {
       const { promptId, status } = env.event;
-      const label = shownSecrets.get(promptId);
-      shownSecrets.delete(promptId);
+      const label = requestsShown.get(promptId);
+      requestsShown.delete(promptId);
       answeredSecrets.delete(promptId);
       if (label === undefined) return;
       const isTyping = typedSecret?.askedBy === promptId;
@@ -783,7 +783,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (value === undefined) return;
       if (value !== '') {
         answeredSecrets.add(prompt.id);
-        shownSecrets.delete(prompt.id);
+        requestsShown.delete(prompt.id);
         try {
           if (value === null) await activeClient.call('secretPrompt.cancel', { promptId: prompt.id });
           else await activeClient.call('secretPrompt.submit', { promptId: prompt.id, value });

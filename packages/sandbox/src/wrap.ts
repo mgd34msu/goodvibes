@@ -41,6 +41,7 @@ import {
   hasActiveResourceLimits,
   normalizeContainmentResourceLimits,
 } from './resource-limits.ts';
+import { gitFoldersForWorktrees } from './worktree-git.ts';
 
 export interface WrappedCommand {
   readonly cmd: string[];
@@ -137,6 +138,19 @@ export function wrapContainedCommand(
     const relocatedEnvEntries = collectRelocatedSensitiveEnvPaths(realHome || rawHome);
     const relocatedWriteDeniedEntries = collectRelocatedWriteDeniedEnvPaths(realHome || rawHome);
     const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
+    // No Git command works in a worktree without the Git folder of its project.
+    const attached = (options.extraRwBinds ?? []).filter((path) => !isV4GoodVibesWorktreePath(path, realHome));
+    const gitFolders = gitFoldersForWorktrees(
+      options.readOnlyCwd ? attached : [realCwd, ...attached],
+      options.readOnlyCwd ? [realCwd, ...(options.extraRoBinds ?? [])] : (options.extraRoBinds ?? []),
+    );
+    if (gitFolders.length > 0) {
+      options = {
+        ...options,
+        extraRwBinds: [...(options.extraRwBinds ?? []), ...gitFolders.filter((git) => git.writable).map((git) => git.path)],
+        extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.filter((git) => !git.writable).map((git) => git.path)],
+      };
+    }
     const deniedHomeTargets = [
       ...(realHome ? SEATBELT_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
       ...productHomes,
@@ -404,6 +418,10 @@ export function wrapContainedCommand(
         seenRwBinds.add(realRw);
         addedRwBinds.push(realRw);
         extraRwBindsArgs.push('--bind', realRw, realRw);
+        const git = gitFolders.find((folder) => folder.path === realRw);
+        // As a mount of its own, a folder can't be moved away with what is fixed in it.
+        for (const path of git?.onTheWay ?? []) extraRwBindsArgs.push('--bind', path, path);
+        for (const path of git?.fixed ?? []) extraRwBindsArgs.push('--ro-bind', path, path);
       }
 
       // Cover sensitive $HOME subpaths (including ~/.goodvibes, ~/.ssh, ~/.aws, ~/.cargo/credentials*,
@@ -1066,7 +1084,7 @@ export function wrapContainedCommand(
             seatbelt,
             '-p',
             buildSeatbeltProfile(realCwd, Boolean(options.isolateNetwork), rawHome, effectivePrivateTmpDir, {
-              extraRoBinds: options.extraRoBinds,
+              extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.flatMap((git) => git.fixed)],
               extraRwBinds: options.extraRwBinds,
               extraRoFiles: seatbeltRoFiles,
               programFolders,
@@ -1094,7 +1112,12 @@ export function wrapContainedCommand(
             cwd: realCwd,
             isolateNetwork: options.isolateNetwork,
             privateTmpDir: effectivePrivateTmpDir,
-            extraRoBinds: options.extraRoBinds,
+            // With Landlock no new file can be made in a folder that holds something fixed, and Git has to make some in
+            // the folder of the worktree.
+            extraRoBinds: [
+              ...(options.extraRoBinds ?? []),
+              ...gitFolders.flatMap((git) => git.fixed.filter((path) => dirname(path) === git.path)),
+            ],
             extraRwBinds: options.extraRwBinds,
             readOnlyCwd: options.readOnlyCwd,
             homeDir: rawHome,

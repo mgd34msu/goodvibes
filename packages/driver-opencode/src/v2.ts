@@ -3,7 +3,14 @@
  * is told in one stream of events for all sessions. A reply is over with the end of an execution of our
  * session that had the message.
  */
-import type { ApprovalAnswer, ApprovalQuestion, AttachmentRecord, ToolOutput } from '@goodvibes/contracts';
+import {
+  ownTurnName,
+  type ApprovalAnswer,
+  type ApprovalQuestion,
+  type AttachmentRecord,
+  type OwnTurnCause,
+  type ToolOutput,
+} from '@goodvibes/contracts';
 import {
   backgroundWorkLabel,
   doneOrAborted,
@@ -64,6 +71,7 @@ const EXIT_NOTICE_MS = 500;
 const MAX_ANSWER_BYTES = 8 * 1024 * 1024;
 const MAX_REPLY_CHARS = 4 * 1024 * 1024;
 const MAX_DETAIL_CHARS = 200;
+const MAX_ENDED = 32;
 /** What GoodVibes tells OpenCode about the session, beside the instructions OpenCode has of its own. */
 const INSTRUCTIONS_NAME = 'goodvibes';
 
@@ -289,11 +297,26 @@ interface Turn {
   /** The user added a message that is not to wait for a running command. */
   isHurried: boolean;
   readonly calls: Map<string, { readonly name: string; readonly startedAt: number; input: Fields }>;
+  /** What OpenCode had begun by itself and this turn shows as well; a rewind takes that away with it. */
+  ownItem?: string | undefined;
   /** How much of each piece of text and thinking has come. */
   readonly streamed: Map<string, number>;
   content: string;
   usage?: DriverTurnUsage;
   stopping?: Promise<void>;
+}
+
+/** What OpenCode has done by itself since the last turn: it answers the reports of its helpers and commands. */
+interface OwnReply {
+  readonly kept: OpenCodeEvent[];
+  readonly causes: OwnTurnCause[];
+  /** How many turns a rewind could go back to when it began. */
+  readonly pointsBefore: number;
+  /** The first report it answers. */
+  firstItem: string | undefined;
+  isAsked: boolean;
+  /** How it has ended; `undefined` while it goes on. */
+  end: TurnEnd | undefined;
 }
 
 class OpenCodeV2Conversation implements DriverSession {
@@ -322,9 +345,17 @@ class OpenCodeV2Conversation implements DriverSession {
   private executions = 0;
   /** Helpers at work and running commands: every one that began and has not ended, and those known to be ours. */
   private readonly begun = new Set<string>();
-  private readonly work = new Map<string, DriverBackgroundWork>();
+  private readonly work = new Map<string, DriverBackgroundWork & { readonly name: string | undefined }>();
   /** What helpers asked while no turn ran; the next turn asks the user. */
   private readonly unasked = new Map<string, (turn: Turn) => Promise<void>>();
+  /** What has ended and OpenCode has not read of yet, and the reports it has not come to. */
+  private ended: Array<{ readonly id: string; readonly cause: OwnTurnCause }> = [];
+  private readonly reports = new Map<string, OwnTurnCause>();
+  /** The calls that started helpers, by the helpers' sessions. */
+  private readonly helperCalls = new Map<string, string>();
+  private ownReply: OwnReply | undefined;
+  /** The user wants to see nothing of what OpenCode does now. */
+  private isSkipping = false;
 
   constructor(private readonly input: OpenCodeV2SessionInput) {
     const { sessionOpts, reopened } = input;
@@ -358,6 +389,28 @@ class OpenCodeV2Conversation implements DriverSession {
     if (maxTurns !== undefined && maxTurns > 0 && this.completedTurns >= maxTurns) {
       throw new Error(`OpenCode session reached maxTurns limit (${maxTurns})`);
     }
+    return this.runTurn(callbacks, signal, (turn) => this.begin(turn, prompt));
+  }
+
+  async showOwnTurn(callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> {
+    if (this.turn) throw new Error(`OpenCode session "${this.sessionId}" already has a turn in flight`);
+    const own = this.ownReply;
+    if (!own || signal.aborted) return { content: '', cancelled: signal.aborted };
+    return this.runTurn(callbacks, signal, async (turn) => {
+      turn.sending = Promise.resolve();
+      turn.taken.resolve(true);
+      isolated(() => { callbacks.onPromptSent?.(); });
+      this.showKept(turn, own);
+      this.askUnasked(turn);
+      if (own.end !== undefined) this.settle(turn, own.end);
+    });
+  }
+
+  private async runTurn(
+    callbacks: DriverTurnCallbacks,
+    signal: AbortSignal,
+    begin: (turn: Turn) => Promise<void>,
+  ): Promise<DriverTurnResult> {
     const turn: Turn = {
       callbacks,
       completedBefore: this.completedTurns,
@@ -378,11 +431,27 @@ class OpenCodeV2Conversation implements DriverSession {
     turnClock.start(turnTimeoutMs, () => { void this.endReply(turn, openCodeTimeLimitError(turnTimeoutMs)); });
     const onStop = (): void => { void this.endReply(turn, 'cancelled'); };
     signal.addEventListener('abort', onStop, { once: true });
-    this.begin(turn, prompt).catch((err: unknown) => this.endReply(turn, err instanceof Error ? err : new Error(String(err))));
+    begin(turn).catch((err: unknown) => this.endReply(turn, err instanceof Error ? err : new Error(String(err))));
     try {
       return await turn.result.promise;
     } finally {
       signal.removeEventListener('abort', onStop);
+    }
+  }
+
+  /** From here on, what OpenCode does by itself is part of this turn. */
+  private showKept(turn: Turn, own: OwnReply): void {
+    this.ownReply = undefined;
+    turn.hasBegun = true;
+    // Shown after a later message, going back to it would take that message away in OpenCode as well.
+    if (own.pointsBefore === this.rewindPoints.length) turn.ownItem = own.firstItem;
+    for (const { type, data } of own.kept) this.onReplyEvent(turn, type, data);
+  }
+
+  private askUnasked(turn: Turn): void {
+    for (const [id, answer] of this.unasked) {
+      this.unasked.delete(id);
+      void answer(turn);
     }
   }
 
@@ -400,18 +469,16 @@ class OpenCodeV2Conversation implements DriverSession {
       this.startedAnew = false;
       isolated(() => { callbacks.onStartedAnew?.(); });
     }
-    // OpenCode can be at work on what a finished command or helper gave back; that is not our reply.
+    // OpenCode can be at work on what a finished command or helper gave back. It takes the message into that.
     turn.hasBegun = !this.isAtWork;
+    if (this.isAtWork && this.ownReply) this.showKept(turn, this.ownReply);
     turn.sending = isCompaction
       ? this.send(turn, '/compact', {}, this.input.serverExited)
       : command
         ? this.sendCommand(turn, command)
         : this.sendPrompt(turn, prompt);
     isolated(() => { callbacks.onPromptSent?.(); });
-    for (const [id, answer] of this.unasked) {
-      this.unasked.delete(id);
-      void answer(turn);
-    }
+    this.askUnasked(turn);
     await turn.sending;
   }
 
@@ -510,9 +577,10 @@ class OpenCodeV2Conversation implements DriverSession {
     turn.taken.resolve(false);
     this.input.helpers.clear();
     const { userMessageId } = turn.callbacks;
+    const nativeId = turn.ownItem ?? turn.messageId;
     // Going back to a command sent ahead of the earlier conversation would lose that conversation.
-    if (userMessageId && turn.messageId && !this.handoffPrefix) {
-      this.rewindPoints.push({ messageId: userMessageId, nativeId: turn.messageId, completedBefore: turn.completedBefore });
+    if (userMessageId && nativeId && !this.handoffPrefix) {
+      this.rewindPoints.push({ messageId: userMessageId, nativeId, completedBefore: turn.completedBefore });
     }
     if (end === 'done') this.completedTurns += 1;
     if (end instanceof Error) turn.result.reject(end);
@@ -594,13 +662,14 @@ class OpenCodeV2Conversation implements DriverSession {
 
   private onServerExit(): void {
     this.forgetWork();
-    if (!this.turn || this.turn.stopping || this.isClosed) return;
     let reason = new Error('OpenCode ended while it was replying.');
     try {
       this.input.assertServerAlive();
     } catch (err) {
       if (err instanceof Error) reason = err;
     }
+    if (this.ownReply) this.ownReply.end ??= reason;
+    if (!this.turn || this.turn.stopping || this.isClosed) return;
     this.settle(this.turn, reason);
   }
 
@@ -678,14 +747,89 @@ class OpenCodeV2Conversation implements DriverSession {
     return true;
   }
 
+  // --- What OpenCode does by itself --------------------------------------------------------------
+
+  /** Takes an event of our session that is not part of a turn. */
+  private onEventOutsideTurn(event: OpenCodeEvent): void {
+    const { onOwnTurn } = this.input.sessionOpts;
+    const { type, data } = event;
+    const hasEnded = type === 'session.execution.succeeded' || type === 'session.execution.interrupted' || type === 'session.execution.failed';
+    if (this.isSkipping || !onOwnTurn) {
+      this.countUnshown([event]);
+      return;
+    }
+    if (type === 'session.execution.started') {
+      // A second one before the first was shown: both are one reply.
+      const pointsBefore = this.rewindPoints.length;
+      this.ownReply ??= { kept: [], causes: [], pointsBefore, firstItem: undefined, isAsked: false, end: undefined };
+      this.ownReply.end = undefined;
+      return;
+    }
+    const own = this.ownReply;
+    if (!own || type === 'session.inbox.enqueued') return;
+    if (type === 'session.inbox.delivered') {
+      const id = words(data['inboxID']);
+      if (!id) return;
+      own.firstItem ??= id;
+      own.causes.push(this.reports.get(id) ?? { kind: 'task', result: 'unknown' });
+      this.reports.delete(id);
+      return;
+    }
+    if (!hasEnded) {
+      own.kept.push(event);
+    } else if (own.kept.length > 0 || type === 'session.execution.failed') {
+      own.end = executionEnd(type, data);
+    } else {
+      this.ownReply = undefined;
+      return;
+    }
+    if (own.isAsked) return;
+    // Only now, when it has been told of everything it begins with.
+    own.isAsked = true;
+    isolated(() => {
+      onOwnTurn({
+        now: () => (this.ownReply === own
+          ? { reason: { isHeld: true, causes: own.causes.length > 0 ? [...own.causes] : [{ kind: 'program', result: 'unknown' }] } }
+          : undefined),
+        onDropped: () => { this.dropOwnReply(own); },
+      });
+    });
+  }
+
+  private dropOwnReply(own: OwnReply): void {
+    if (this.ownReply !== own) return;
+    this.ownReply = undefined;
+    this.countUnshown(own.kept);
+    if (own.end !== undefined) return;
+    this.isSkipping = true;
+    void tell(this.server, 'POST', sessionPath(this.ownId, '/interrupt'), 'OpenCode did not stop').catch(() => {});
+  }
+
+  private countUnshown(events: readonly OpenCodeEvent[]): void {
+    let usage: DriverTurnUsage | undefined;
+    for (const { type, data } of events) {
+      if (type !== 'session.step.ended' && type !== 'session.step.failed') continue;
+      usage = addOpenCodeStepUsage(usage, data['tokens'], data['cost']);
+    }
+    if (usage) isolated(() => { this.input.sessionOpts.onUsageOutsideTurn?.(usage); });
+  }
+
+  /** A report of something that has ended; it need not say what, and then it is the last thing that has. */
+  private noteReport(id: string, item: Fields): void {
+    const said = JSON.stringify(item);
+    const named = this.ended.findIndex(({ id: endedId }) => said.includes(endedId));
+    const [ended] = this.ended.splice(named, 1);
+    this.reports.set(id, ended?.cause ?? { kind: 'task', result: 'unknown', ...ownTurnName(words(item['description'])) });
+  }
+
   // --- Work that goes on after a reply -----------------------------------------------------------
 
   hasBackgroundWork(): boolean {
-    return this.backgroundWork().length > 0;
+    return this.ownReply !== undefined || this.backgroundWork().length > 0;
   }
 
   backgroundWork(): readonly DriverBackgroundWork[] {
-    const work = [...this.work.values()];
+    const work = [...this.work.values()].map(({ id, kind, label }): DriverBackgroundWork => ({ id, kind, label }));
     // OpenCode answers by itself when something it left running has ended.
     if (this.isAtWork && !this.turn) {
       work.push({ id: this.ownId, kind: 'task', label: backgroundWorkLabel(undefined, 'a reply to finished work', '') });
@@ -693,17 +837,35 @@ class OpenCodeV2Conversation implements DriverSession {
     return work;
   }
 
-  private async beginWork(id: string, sessionId: string, describe: () => Omit<DriverBackgroundWork, 'id'>): Promise<void> {
+  private async beginWork(
+    id: string,
+    sessionId: string,
+    kind: 'shell' | 'subagent',
+    named: () => string | undefined,
+  ): Promise<void> {
     this.begun.add(id);
     // It can be over before the server has said whose session it is.
     if (!(await this.isOurs(sessionId)) || !this.begun.has(id)) return;
-    this.work.set(id, { id, ...describe() });
+    const name = named();
+    const label = backgroundWorkLabel(name?.split('\n', 1)[0], kind === 'shell' ? 'command' : 'helper', '');
+    this.work.set(id, { id, kind, label, name });
     this.onWorkChanged();
   }
 
-  private endWork(id: string): void {
+  private endWork(id: string, how: Pick<OwnTurnCause, 'result' | 'exitCode'>): void {
     this.begun.delete(id);
-    if (this.work.delete(id)) this.onWorkChanged();
+    const work = this.work.get(id);
+    if (!work) return;
+    this.work.delete(id);
+    const callId = this.helperCalls.get(id);
+    const cause: OwnTurnCause = {
+      kind: work.kind === 'shell' ? 'command' : 'helper',
+      ...how,
+      ...ownTurnName(work.name),
+      ...(callId !== undefined ? { callId } : {}),
+    };
+    this.ended = [...this.ended, { id, cause }].slice(-MAX_ENDED);
+    this.onWorkChanged();
   }
 
   private forgetWork(): void {
@@ -725,6 +887,7 @@ class OpenCodeV2Conversation implements DriverSession {
     if (this.isFollowing) return;
     const { ended } = await openOpenCodeEvents(
       this.server,
+      'v2',
       (event) => { isolated(() => { this.onEvent(event); }); },
       signal,
       this.closing.signal,
@@ -736,11 +899,14 @@ class OpenCodeV2Conversation implements DriverSession {
 
   private async onStreamEnd(): Promise<void> {
     this.isFollowing = false;
+    this.isSkipping = false;
     this.forgetWork();
-    const { turn } = this;
-    if (!turn || this.isClosed) return;
+    const { turn, ownReply: own } = this;
+    if ((!turn && !own) || this.isClosed) return;
     await doneOrAborted(pause(EXIT_NOTICE_MS), this.input.serverExited);
-    await this.endReply(turn, new Error('OpenCode closed the connection its replies come through, so the reply was stopped.'));
+    const reason = new Error('OpenCode closed the connection its replies come through, so the reply was stopped.');
+    if (own) own.end ??= reason;
+    if (turn) await this.endReply(turn, reason);
   }
 
   private async isActive(signal: AbortSignal): Promise<boolean> {
@@ -760,9 +926,15 @@ class OpenCodeV2Conversation implements DriverSession {
         this.onCommandStart(words(info['id']), words(record(info['metadata'])['sessionID']), words(info['command']));
         return;
       }
-      case 'shell.exited':
+      case 'shell.exited': {
+        const { exit } = data;
+        this.endWork(String(data['id']), typeof exit === 'number'
+          ? { result: exit === 0 ? 'finished' : 'failed', exitCode: exit }
+          : { result: 'unknown' });
+        return;
+      }
       case 'shell.deleted':
-        this.endWork(String(data['id']));
+        this.endWork(String(data['id']), { result: 'cancelled' });
         return;
       case 'form.created': {
         const form = record(data['form']);
@@ -781,33 +953,33 @@ class OpenCodeV2Conversation implements DriverSession {
         this.unasked.delete(String(data['requestID']));
         return;
       default:
-        if (sessionId === this.ownId) this.onOwnEvent(type, data);
+        if (sessionId === this.ownId) this.onOwnEvent({ type, data });
         else if (sessionId) this.onHelperEvent(type, sessionId);
     }
   }
 
   private onHelperEvent(type: string, sessionId: string): void {
     if (type === 'session.execution.started') {
-      void this.beginWork(sessionId, sessionId, () => ({
-        kind: 'subagent',
-        label: backgroundWorkLabel(this.input.helpers.titleOf(sessionId), 'helper', ''),
-      }));
+      void this.beginWork(sessionId, sessionId, 'subagent', () => this.input.helpers.titleOf(sessionId));
     } else if (type.startsWith('session.execution.')) {
-      this.endWork(sessionId);
+      const result = type.endsWith('succeeded') ? 'finished' : type.endsWith('failed') ? 'failed' : 'cancelled';
+      this.endWork(sessionId, { result });
     }
   }
 
   private onCommandStart(id: string | undefined, sessionId: string | undefined, command: string | undefined): void {
     if (!id || !sessionId) return;
     if (this.turn?.isHurried && sessionId === this.ownId) void this.releaseCommand();
-    void this.beginWork(id, sessionId, () => ({
-      kind: 'shell',
-      label: backgroundWorkLabel(command?.split('\n', 1)[0], 'command', ''),
-    }));
+    void this.beginWork(id, sessionId, 'shell', () => command);
   }
 
-  private onOwnEvent(type: string, data: Fields): void {
+  private onOwnEvent(event: OpenCodeEvent): void {
     const { turn } = this;
+    const { type, data } = event;
+    if (type === 'session.inbox.enqueued' && record(data['item'])['type'] === 'synthetic') {
+      this.noteReport(String(data['inboxID']), record(data['item']));
+    }
+    if (!turn?.sending) this.onEventOutsideTurn(event);
     switch (type) {
       case 'session.execution.started':
         this.isAtWork = true;
@@ -819,12 +991,10 @@ class OpenCodeV2Conversation implements DriverSession {
       case 'session.execution.interrupted':
       case 'session.execution.failed': {
         this.isAtWork = false;
+        this.isSkipping = false;
         this.onWorkChanged();
         if (!turn?.sending) return;
-        const end = type === 'session.execution.succeeded'
-          ? 'done'
-          : type === 'session.execution.interrupted' ? 'cancelled' : openCodeTurnFailure(errorText(data['error']));
-        void this.onExecutionEnd(turn, end).catch((err: unknown) => this.endReply(turn, err instanceof Error ? err : new Error(String(err))));
+        void this.onExecutionEnd(turn, executionEnd(type, data)).catch((err: unknown) => this.endReply(turn, err instanceof Error ? err : new Error(String(err))));
         return;
       }
       case 'session.inbox.enqueued': {
@@ -837,6 +1007,7 @@ class OpenCodeV2Conversation implements DriverSession {
       case 'session.inbox.delivered': {
         const id = words(data['inboxID']);
         if (!turn || !id) return;
+        this.reports.delete(id);
         turn.delivered.add(id);
         turn.queued.delete(id);
         if (id === turn.messageId) turn.hasBegun = true;
@@ -845,6 +1016,7 @@ class OpenCodeV2Conversation implements DriverSession {
       default:
         // What a stopped reply still writes and uses belongs to it as well.
         if (turn?.hasBegun) this.onReplyEvent(turn, type, data);
+        else if (turn?.sending) this.countUnshown([event]);
     }
   }
 
@@ -925,6 +1097,9 @@ class OpenCodeV2Conversation implements DriverSession {
       call.input = record(data['input']);
       this.showCall(turn, id);
     } else if (type === 'session.tool.success' || type === 'session.tool.failed') {
+      const metadata = record(data['metadata']);
+      const helper = words(metadata['sessionID']) ?? words(metadata['sessionId']);
+      if (helper) this.helperCalls.set(helper, id);
       turn.calls.delete(id);
       this.showResult(turn, id, call, type === 'session.tool.success' ? undefined : errorText(data['error']), data);
     }
@@ -1040,6 +1215,11 @@ function newText(turn: Turn, kind: 'text' | 'thinking', data: Fields): string {
 
 function promptFiles(attachments: readonly AttachmentRecord[] | undefined): ReadonlyArray<{ readonly uri: string; readonly name: string }> {
   return openCodeFiles(attachments).map(({ url, filename }) => ({ uri: url, name: filename }));
+}
+
+function executionEnd(type: string, data: Fields): TurnEnd {
+  if (type === 'session.execution.succeeded') return 'done';
+  return type === 'session.execution.interrupted' ? 'cancelled' : openCodeTurnFailure(errorText(data['error']));
 }
 
 function errorText(error: unknown): string {

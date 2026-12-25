@@ -501,6 +501,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       history: [...persistedHistory],
       historySize: 500,
     });
+    // Closing it on a terminal that is gone fails while it resets the keyboard, and it closes only when that is heard.
+    rl.on('error', () => {});
     const safePrompt = (): void => {
       if (rlClosed || modalActive) return;
       if (inlineAccessible) {

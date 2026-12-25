@@ -67,6 +67,19 @@ export interface RunInteractiveCliSessionInput {
   readonly errOut: (s: string) => void;
 }
 
+let isReadyForClosedTerminal = false;
+
+/**
+ * When a terminal is closed, reading and writing fail and the hangup signal comes. A window ends in its own way then:
+ * it keeps what was typed and puts back what it had set for this run. Neither of the two may end the process before that.
+ */
+function getReadyForClosedTerminal(): void {
+  if (isReadyForClosedTerminal) return;
+  isReadyForClosedTerminal = true;
+  for (const stream of [process.stdin, process.stdout, process.stderr]) stream.on('error', () => {});
+  process.on('SIGHUP', () => {});
+}
+
 export async function runInteractiveCliSession(input: RunInteractiveCliSessionInput): Promise<number> {
   const {
     options,
@@ -599,6 +612,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       }
     }
   }
+
+  if (isInteractiveTty) getReadyForClosedTerminal();
 
   const useFullScreenCompositor = isInteractiveTty
     && !parsed.noAltScreen

@@ -93,6 +93,8 @@ export interface MasterKeyMetaRecord {
   readonly backend: string;
   readonly fingerprint: string;
   readonly migratedAt?: number | undefined;
+  /** The service could not reach the OS keychain when it needed the key: the key belongs in `secrets.key` and stays there. */
+  readonly keepInFile?: true | undefined;
   readonly updatedAt: number;
 }
 
@@ -131,6 +133,10 @@ export interface EncryptedSecretsStoreAsyncOptions extends Omit<EncryptedSecrets
   readonly asyncKeychainRunner?: AsyncKeychainCommandRunner | undefined;
   /** Accepts either an async keychain runner (e.g. `createContainedKeychainRunner()`) or a sync `KeychainCommandRunner`. */
   readonly keychainRunner?: AsyncKeychainCommandRunner | KeychainCommandRunner | undefined;
+  /** For a look into the vault from beside the service, e.g. a backup: the key is read where it lies and never moved. */
+  readonly leaveKeyInPlace?: boolean | undefined;
+  /** For the service: when it cannot reach the OS keychain, the next one to open the vault that can puts the key back into `secrets.key`. */
+  readonly needsKeyAtEveryStart?: boolean | undefined;
 }
 
 interface InternalPreloadedKeychainState {
@@ -671,9 +677,92 @@ function readKeyMetaFromPath(keyMetaPath: string): MasterKeyMetaRecord | null {
     backend: obj['backend'].trim(),
     fingerprint: obj['fingerprint'].toLowerCase(),
     ...(migratedAt !== undefined ? { migratedAt } : {}),
+    ...(obj['keepInFile'] === true ? { keepInFile: true as const } : {}),
     updatedAt: obj['updatedAt'],
   };
 }
+
+/** Writes `secrets.key` unless there is one already; the answer says whether it was written. */
+function writeKeyfileExclusive(keyPath: string, keyBytes: Buffer): boolean {
+  const hexBytes = Buffer.from(keyBytes.toString('hex'), 'utf8');
+  const dir = dirname(keyPath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try { chmodSync(dir, 0o700); } catch { /* ignore on filesystems without chmod */ }
+  const tmpKey = `${keyPath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+  try {
+    const fd = openSync(tmpKey, 'wx', 0o600);
+    try {
+      writeAllSync(fd, hexBytes);
+      try { fchmodSync(fd, 0o600); } catch { /* ignore on filesystems without fchmod */ }
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    try {
+      linkSync(tmpKey, keyPath);
+    } catch (linkErr) {
+      const code = (linkErr as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') {
+        return false;
+      }
+      // Fallback for filesystems without hard-link support (EXDEV/EPERM/ENOTSUP/ENOSYS)
+      if (code === 'EXDEV' || code === 'EPERM' || code === 'ENOTSUP' || code === 'ENOSYS') {
+        try {
+          const directFd = openSync(keyPath, 'wx', 0o600);
+          try {
+            writeAllSync(directFd, hexBytes);
+            try { fchmodSync(directFd, 0o600); } catch { /* ignore on filesystems without fchmod */ }
+            fsyncSync(directFd);
+          } finally {
+            closeSync(directFd);
+          }
+        } catch (directErr) {
+          if ((directErr as NodeJS.ErrnoException).code === 'EEXIST') {
+            return false;
+          }
+          throw directErr;
+        }
+      } else {
+        throw linkErr;
+      }
+    }
+    syncDirectoryBestEffort(dir);
+    return true;
+  } finally {
+    zeroBuffer(hexBytes);
+    try { unlinkSync(tmpKey); } catch { /* ignore */ }
+  }
+}
+
+/** Notes that the key belongs in `secrets.key`, and puts it there when it is at hand. */
+function keepKeyInFile(dataDir: string, key: Buffer | null): void {
+  const keyMetaPath = join(dataDir, 'secrets.key.meta');
+  withCrossProcessLock(join(dataDir, 'secrets.lock.sqlite'), () => {
+    const meta = readKeyMetaFromPath(keyMetaPath);
+    if (meta === null) return;
+    // The note first: without it a key that lies in both places would be taken for one on its way into the keychain.
+    if (!meta.keepInFile) writePrivateJsonAtomic(keyMetaPath, { ...meta, keepInFile: true, updatedAt: Date.now() } satisfies MasterKeyMetaRecord);
+    if (key !== null) writeKeyfileExclusive(join(dataDir, 'secrets.key'), key);
+  });
+}
+
+/** A service that was started without the desktop's settings still finds the user's session bus in its usual place. */
+function usualSessionBusEnv(
+  platform: NodeJS.Platform,
+  env: Readonly<Record<string, string | undefined>>,
+): Readonly<Record<string, string | undefined>> | null {
+  if (platform !== 'linux' || env['DBUS_SESSION_BUS_ADDRESS']?.trim()) return null;
+  const bus = join(env['XDG_RUNTIME_DIR']?.trim() || `/run/user/${process.getuid?.() ?? ''}`, 'bus');
+  try {
+    if (!statSync(bus).isSocket()) return null;
+  } catch {
+    return null;
+  }
+  return { ...env, DBUS_SESSION_BUS_ADDRESS: `unix:path=${bus}` };
+}
+
+const KEY_OUT_OF_REACH_HELP = 'Start GoodVibes once from a terminal on your desktop: '
+  + 'it then puts the key back into secrets.key, where a service without the keychain can read it.';
 
 function resolveKeyStorageMode(
   options?: Pick<EncryptedSecretsStoreOptions, 'keyStorage' | 'env'>,
@@ -815,7 +904,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     const rawMax = options?.externalRefCacheMaxEntries ?? DEFAULT_EXTERNAL_REF_CACHE_MAX_ENTRIES;
     this.externalRefCacheMaxEntries = Math.max(1, Math.min(1024, Math.floor(Number.isFinite(rawMax) ? rawMax : DEFAULT_EXTERNAL_REF_CACHE_MAX_ENTRIES)));
     this.nowFn = options?.now ?? Date.now;
-    this.keychain = this.keyStorageMode === 'file'
+    this.keychain = this.keyStorageMode === 'file' || (this.keyStorageMode !== 'keychain' && this.isKeyKeptInFile())
       ? null
       : (options?.keychain
         ?? createPlatformOsKeychainBackend({
@@ -860,6 +949,14 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     };
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     try { chmodSync(dataDir, 0o700); } catch { /* ignore */ }
+    const storePath = join(dataDir, 'secrets.enc');
+    const keyPath = join(dataDir, 'secrets.key');
+    const keyMetaPath = join(dataDir, 'secrets.key.meta');
+    const openWithKeyFile = (): EncryptedSecretsStore => new EncryptedSecretsStore(dataDir, { ...baseSyncOptions, keyStorage: 'file' });
+    const existingMeta = readKeyMetaFromPath(keyMetaPath);
+    const hasKeyFile = statIdentity(keyPath) !== null;
+    if (options?.leaveKeyInPlace && (hasKeyFile || existingMeta === null)) return openWithKeyFile();
+    if (hasKeyFile && existingMeta?.keepInFile && mode !== 'keychain') return openWithKeyFile();
     const effectiveRunner = options?.asyncKeychainRunner ?? options?.keychainRunner;
     const asyncKeychain = mode === 'file'
       ? null
@@ -875,9 +972,6 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       return new EncryptedSecretsStore(dataDir, baseSyncOptions);
     }
 
-    const storePath = join(dataDir, 'secrets.enc');
-    const keyPath = join(dataDir, 'secrets.key');
-    const keyMetaPath = join(dataDir, 'secrets.key.meta');
     // Keep the async OS keychain initialization lock (`secrets.init.lock.sqlite`) separate from the
     // synchronous vault write lock (`secrets.lock.sqlite`) so `open()` NEVER holds `secrets.lock.sqlite`
     // across `await` (preventing same-process self-deadlock & 15s event-loop freeze when sync vault
@@ -892,19 +986,39 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       available = false;
     }
 
-    const existingMeta = readKeyMetaFromPath(keyMetaPath);
+    /** Called when the key lies out of reach; the answer goes into the error message. */
+    const askForKey = (): string => {
+      if (!options?.needsKeyAtEveryStart || mode === 'keychain') return '';
+      try { keepKeyInFile(dataDir, null); } catch { return ''; }
+      return `. ${KEY_OUT_OF_REACH_HELP}`;
+    };
     if (!available) {
       if (mode === 'keychain') {
         throw new SecretStoreUnreadableError(
           `OS keychain (${asyncKeychain.name}) is unavailable while keyStorage="keychain" is enforced`,
         );
       }
-      if (existingMeta && statIdentity(storePath) !== null && statIdentity(keyPath) === null) {
+      if (existingMeta && statIdentity(storePath) !== null && !hasKeyFile) {
+        const busEnv = options?.asyncKeychain ? null : usualSessionBusEnv(options?.platform ?? process.platform, options?.env ?? process.env);
+        const onUsualBus = busEnv && createPlatformAsyncOsKeychainBackend({ dataDir, runner: effectiveRunner, platform: options?.platform, env: busEnv });
+        let key: Buffer | null = null;
+        try {
+          if (onUsualBus && await onUsualBus.isAvailable()) key = await onUsualBus.getMasterKey();
+          if (key && computeMasterKeyFingerprint(key) === existingMeta.fingerprint) {
+            if (!options?.needsKeyAtEveryStart) return new EncryptedSecretsStore(dataDir, baseSyncOptions, { masterKey: key, backend: existingMeta.backend });
+            keepKeyInFile(dataDir, key);
+            return openWithKeyFile();
+          }
+        } catch {
+          // Not to be had there either
+        } finally {
+          zeroBuffer(key);
+        }
         throw new SecretStoreUnreadableError(
-          `Vault master key is stored in OS keychain (${existingMeta.backend}), which is currently unavailable`,
+          `Vault master key is stored in OS keychain (${existingMeta.backend}), which is currently unavailable${askForKey()}`,
         );
       }
-      return new EncryptedSecretsStore(dataDir, { ...baseSyncOptions, keyStorage: 'file' });
+      return openWithKeyFile();
     }
 
     const readExistingKeychainMasterKey = async (meta: MasterKeyMetaRecord): Promise<Buffer> => {
@@ -913,7 +1027,8 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
         kcKey = await asyncKeychain.getMasterKey();
       } catch (err) {
         throw new SecretStoreUnreadableError(
-          `Failed to read master key from OS keychain (${meta.backend}): ${err instanceof Error ? err.message : String(err)}`,
+          `Failed to read master key from OS keychain (${meta.backend}): ${err instanceof Error ? err.message : String(err)}`
+          + (err instanceof OsKeychainError && err.code === 'unavailable' ? askForKey() : ''),
         );
       }
       if (!kcKey) {
@@ -937,6 +1052,10 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       // needs no exclusive cross-process lock across async OS keychain IPC.
       if (existingMeta !== null && statIdentity(keyPath) === null) {
         hydratedKey = await readExistingKeychainMasterKey(existingMeta);
+        if (existingMeta.keepInFile && mode !== 'keychain') {
+          keepKeyInFile(dataDir, hydratedKey);
+          return openWithKeyFile();
+        }
       } else {
         hydratedKey = await withCrossProcessLockAsync(initLockPath, async () => {
           for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -1163,8 +1282,13 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     return readKeyBytesFromPath(this.keyPath);
   }
 
+  /** The metadata of a key that lies in the OS keychain. */
   private readKeyMetaFromDisk(): MasterKeyMetaRecord | null {
-    return readKeyMetaFromPath(this.keyMetaPath);
+    return this.isKeyKeptInFile() ? null : readKeyMetaFromPath(this.keyMetaPath);
+  }
+
+  private isKeyKeptInFile(): boolean {
+    return statIdentity(this.keyPath) !== null && readKeyMetaFromPath(this.keyMetaPath)?.keepInFile === true;
   }
 
   private readMasterKeyFromDisk(): Buffer {
@@ -1296,57 +1420,6 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       );
     }
     return outcome.value;
-  }
-
-  private writeKeyfileExclusive(keyBytes: Buffer): boolean {
-    const hexBytes = Buffer.from(keyBytes.toString('hex'), 'utf8');
-    const dir = dirname(this.keyPath);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    try { chmodSync(dir, 0o700); } catch { /* ignore on filesystems without chmod */ }
-    const tmpKey = `${this.keyPath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
-    try {
-      const fd = openSync(tmpKey, 'wx', 0o600);
-      try {
-        writeAllSync(fd, hexBytes);
-        try { fchmodSync(fd, 0o600); } catch { /* ignore on filesystems without fchmod */ }
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-      try {
-        linkSync(tmpKey, this.keyPath);
-      } catch (linkErr) {
-        const code = (linkErr as NodeJS.ErrnoException).code;
-        if (code === 'EEXIST') {
-          return false;
-        }
-        // Fallback for filesystems without hard-link support (EXDEV/EPERM/ENOTSUP/ENOSYS)
-        if (code === 'EXDEV' || code === 'EPERM' || code === 'ENOTSUP' || code === 'ENOSYS') {
-          try {
-            const directFd = openSync(this.keyPath, 'wx', 0o600);
-            try {
-              writeAllSync(directFd, hexBytes);
-              try { fchmodSync(directFd, 0o600); } catch { /* ignore on filesystems without fchmod */ }
-              fsyncSync(directFd);
-            } finally {
-              closeSync(directFd);
-            }
-          } catch (directErr) {
-            if ((directErr as NodeJS.ErrnoException).code === 'EEXIST') {
-              return false;
-            }
-            throw directErr;
-          }
-        } else {
-          throw linkErr;
-        }
-      }
-      syncDirectoryBestEffort(dir);
-      return true;
-    } finally {
-      zeroBuffer(hexBytes);
-      try { unlinkSync(tmpKey); } catch { /* ignore */ }
-    }
   }
 
   private readMasterKeyFromKeychain(meta: MasterKeyMetaRecord): Buffer {
@@ -1532,7 +1605,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       }
 
       // Keyfile was removed while this process holds the cached master key: restore atomically with O_EXCL.
-      if (this.writeKeyfileExclusive(this.masterKey)) {
+      if (writeKeyfileExclusive(this.keyPath, this.masterKey)) {
         return this.masterKey;
       }
       // Lost restore race: verify the winner wrote the identical key, else refuse write.
@@ -1606,7 +1679,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       );
     }
 
-    if (!this.writeKeyfileExclusive(fresh)) {
+    if (!writeKeyfileExclusive(this.keyPath, fresh)) {
       zeroBuffer(fresh);
       return this.readMasterKeyFromDisk();
     }

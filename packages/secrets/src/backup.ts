@@ -585,7 +585,7 @@ export async function exportEncryptedHomeBackup(
     // 1. Export portable secrets vault (in-memory decrypt, NEVER copying secrets.key*)
     const vaultEntries: PortableVaultEntry[] = [];
     if (existsSync(join(canonicalDataDir, 'secrets.enc'))) {
-      const store = await EncryptedSecretsStore.open(canonicalDataDir, opts.secretsStoreOptions);
+      const store = await EncryptedSecretsStore.open(canonicalDataDir, { ...opts.secretsStoreOptions, leaveKeyInPlace: true });
       try {
         for (const meta of store.list()) {
           const val = store.get(meta.key);

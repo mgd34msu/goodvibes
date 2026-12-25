@@ -308,6 +308,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     bootTimer.startPhase('vaultMs');
     const secrets = await EncryptedSecretsStore.open(dataDir, {
       keychainRunner: createContainedKeychainRunner(),
+      needsKeyAtEveryStart: true,
       ...(options.keyStorage !== undefined ? { keyStorage: options.keyStorage } : {}),
     });
     bootTimer.endPhase('vaultMs');

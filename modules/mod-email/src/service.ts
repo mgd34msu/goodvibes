@@ -73,6 +73,7 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
     );
   },
 }];
+import { askGmailForThread, askOutlookForSentId, askOutlookForThread, referenceTo, type MailThread } from './answered-mail.ts';
 import {
   EmailAccountRegistry,
   runSingleFlight,
@@ -128,6 +129,7 @@ import { extractCanonicalEmailAddress, InboundMailSupervisor } from './inbound-s
 import {
   composeRfc5322Message,
   decodeRfc2047,
+  isComposedMessageId,
   type MimeAttachmentSpec,
 } from './mime.ts';
 import { ATTACHMENT_TRIES, listOldAttachments, type OldMail, type OldMailLookUp } from './old-attachments.ts';
@@ -169,6 +171,9 @@ function externalMailId(externalId: string): string {
 function sentMailId(externalId: string): string {
   return `sent_${createHash('sha256').update(externalId).digest('base64url').slice(0, 32)}`;
 }
+
+/** How the number of a conversation begins that was made up here, where the mail service gave none. */
+const LOCAL_THREAD = 'thr_';
 
 function canSendMail(account: EmailAccountRecord): boolean {
   return account.provider !== 'imap-smtp' || Boolean(account.smtpHost);
@@ -612,8 +617,8 @@ export class EmailService {
     const derivedThreadId = input.threadId
       ?? (inReplyTo
         ? (this.db.query<{ thread_id: string | null }, [string, string]>('SELECT thread_id FROM mod_emails WHERE message_id = ? AND account_id = ? LIMIT 1').get(inReplyTo, acctScope)?.thread_id
-          ?? `thr_${createHash('sha256').update(`${acctScope}:${inReplyTo}`).digest('base64url').slice(0, 12)}`)
-        : `thr_${createHash('sha256').update(`${acctScope}:${normalizedSubj || finalId}`).digest('base64url').slice(0, 12)}`);
+          ?? `${LOCAL_THREAD}${createHash('sha256').update(`${acctScope}:${inReplyTo}`).digest('base64url').slice(0, 12)}`)
+        : `${LOCAL_THREAD}${createHash('sha256').update(`${acctScope}:${normalizedSubj || finalId}`).digest('base64url').slice(0, 12)}`);
 
     this.db.transaction(() => {
       this.db.query(
@@ -862,6 +867,8 @@ export class EmailService {
     readonly subject: string;
     readonly body: string;
     readonly fromAddr?: string | undefined;
+    /** The id of the stored mail this answers; `inReplyTo` and `references` then come from it. */
+    readonly repliesTo?: string | undefined;
     readonly inReplyTo?: string | undefined;
     readonly references?: string | undefined;
     readonly accountId?: string | undefined;
@@ -873,11 +880,14 @@ export class EmailService {
     const toAddr = assertNoHeaderInjection(input.toAddr, 'toAddr');
     const subject = assertNoHeaderInjection(input.subject, 'subject');
     const body = input.body;
-    const inReplyTo = input.inReplyTo !== undefined
-      ? (assertNoHeaderInjection(input.inReplyTo, 'inReplyTo') || undefined)
+    const answered = input.repliesTo === undefined ? undefined : referenceTo(this.answeredMail(input.repliesTo));
+    const givenInReplyTo = input.inReplyTo ?? answered?.inReplyTo;
+    const givenReferences = input.references ?? answered?.references.join(' ');
+    const inReplyTo = givenInReplyTo !== undefined
+      ? (assertNoHeaderInjection(givenInReplyTo, 'inReplyTo') || undefined)
       : undefined;
-    const references = input.references !== undefined
-      ? (assertNoHeaderInjection(input.references, 'references') || undefined)
+    const references = givenReferences !== undefined
+      ? (assertNoHeaderInjection(givenReferences, 'references') || undefined)
       : undefined;
     const now = Date.now();
     const existingRow = this.db.query<{ folder: string }, [string]>('SELECT folder FROM mod_emails WHERE id = ?').get(id);
@@ -894,8 +904,8 @@ export class EmailService {
          body = excluded.body,
          received_at = excluded.received_at,
          account_id = CASE WHEN ? = 1 THEN excluded.account_id ELSE mod_emails.account_id END,
-         in_reply_to = excluded.in_reply_to,
-         references_hdr = excluded.references_hdr,
+         in_reply_to = CASE WHEN ? = 1 THEN excluded.in_reply_to ELSE mod_emails.in_reply_to END,
+         references_hdr = CASE WHEN ? = 1 THEN excluded.references_hdr ELSE mod_emails.references_hdr END,
          flags_json = excluded.flags_json
        WHERE mod_emails.folder = 'drafts'`,
     ).run(
@@ -911,6 +921,8 @@ export class EmailService {
       JSON.stringify(['\\Draft']),
       hasExplicitFromAddr ? 1 : 0,
       hasExplicitAccountId ? 1 : 0,
+      givenInReplyTo !== undefined ? 1 : 0,
+      givenInReplyTo !== undefined || givenReferences !== undefined ? 1 : 0,
     );
     return this.readRawRow(id)!;
   }
@@ -987,6 +999,7 @@ export class EmailService {
     readonly subject: string;
     readonly body: string;
     readonly fromAddr?: string | undefined;
+    readonly repliesTo?: string | undefined;
     readonly inReplyTo?: string | undefined;
     readonly references?: string | undefined;
     readonly accountId?: string | undefined;
@@ -1552,6 +1565,10 @@ export class EmailService {
         if (!folder || (folder === 'sent' && this.isStored(sentMailId(externalId(rawId))))) continue;
         this.ingestInbound({
           externalId: externalId(rawId),
+          threadId: mail.threadId,
+          messageId: mail.header('message-id'),
+          inReplyTo: mail.header('in-reply-to'),
+          references: mail.header('references'),
           fromAddr: from || 'unknown@gmail.com',
           toAddr: to || (folder === 'sent' || folder === 'drafts' ? '' : 'me@gmail.com'),
           subject: mail.header('subject') ?? '(no subject)',
@@ -1741,12 +1758,92 @@ export class EmailService {
     return account ? describeAccount(account) : undefined;
   }
 
+  private answeredMail(id: string): EmailMessageRecord {
+    const mail = this.readRawRow(id.trim());
+    if (!mail) throw new Error(`Email not found: ${id}`);
+    if (mail.folder === 'drafts') throw new Error(`"${id}" is a draft. Name the mail that is answered.`);
+    return mail;
+  }
+
+  /**
+   * What an answered mail says about its conversation. The mail service is asked for what is not stored here: the
+   * Message-ID Gmail and Outlook gave a mail sent from here, and what earlier versions left out.
+   */
+  private async askForThread(mail: EmailMessageRecord): Promise<MailThread & { readonly accountId: string }> {
+    const accountId = mail.accountId ?? 'default';
+    const provider = accountId === 'default' ? 'gmail-oauth' : this.accounts.getAccount(accountId)?.provider;
+    const hasMadeUpId = mail.folder === 'sent' && isComposedMessageId(mail.messageId);
+    const known = { ...mail, accountId };
+    const { signal } = this.disposeController;
+    let found: MailThread | undefined;
+    try {
+      if (provider === 'gmail-oauth' && (!mail.messageId || hasMadeUpId || mail.threadId?.startsWith(LOCAL_THREAD))) {
+        const request = await this.apiRequestOf(accountId, provider, signal);
+        const externalId = (gmailId: string): string => (accountId === 'default' ? `gmail_${gmailId}` : `gmail:${accountId}:${gmailId}`);
+        found = request && await askGmailForThread(mailApi('Gmail', request, signal), {
+          receivedAt: mail.receivedAt,
+          isSentFromHere: hasMadeUpId,
+          isIt: (gmailId) => mail.id === externalMailId(externalId(gmailId)) || mail.id === sentMailId(externalId(gmailId)),
+        });
+      } else if (provider === 'msgraph-oauth' && mail.messageId && (hasMadeUpId || !(mail.references ?? mail.inReplyTo))) {
+        const request = await this.apiRequestOf(accountId, provider, signal);
+        const api = request && mailApi('Outlook', request, signal);
+        if (api && hasMadeUpId) {
+          const to = parseMailbox(mail.toAddr)?.address ?? mail.toAddr;
+          found = { messageId: await askOutlookForSentId(api, { sentAt: mail.receivedAt, to, subject: mail.subject }) };
+        } else if (api) {
+          found = await askOutlookForThread(api, mail.messageId);
+        }
+      }
+    } catch { /* the reply goes out with what is known here */ }
+    if (!found) return known;
+    const clean = (value: string | undefined): string | undefined => (value && sanitizeInboundHeader(value)) || undefined;
+    const thread = {
+      messageId: clean(found.messageId) ?? mail.messageId,
+      inReplyTo: mail.inReplyTo ?? clean(found.inReplyTo),
+      references: mail.references ?? clean(found.references),
+      threadId: found.threadId ?? mail.threadId,
+    };
+    this.db.query('UPDATE mod_emails SET message_id = ?, in_reply_to = ?, references_hdr = ?, thread_id = ? WHERE id = ?')
+      .run(thread.messageId ?? null, thread.inReplyTo ?? null, thread.references ?? null, thread.threadId ?? null, mail.id);
+    return { ...thread, accountId };
+  }
+
+  /** Hand a mail to Gmail, into the conversation it belongs to there. */
+  private async sendViaGmail(accessToken: string, raw: string, threadId: string | undefined): Promise<{ readonly id?: string; readonly threadId?: string }> {
+    const post = (conversation: { readonly threadId?: string }): Promise<Response> => pinnedEmailHttpsFetch(
+      'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+      this.transport?.fetchImpl ?? fetch,
+      this.transport?.dnsLookupFn,
+      {
+        method: 'POST',
+        headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json' },
+        signal: combineEmailSignals(15_000, this.disposeController.signal),
+        body: JSON.stringify({ raw: Buffer.from(raw, 'utf8').toString('base64url'), ...conversation }),
+      },
+    );
+    const isGmails = threadId !== undefined && !threadId.startsWith(LOCAL_THREAD);
+    let resp = await post(isGmails ? { threadId } : {});
+    if (isGmails && (resp.status === 404 || resp.status === 400)) {
+      // The conversation was deleted there, so nothing was sent.
+      await resp.body?.cancel().catch(() => {});
+      resp = await post({});
+    }
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`Gmail send failed: HTTP ${resp.status}`);
+    }
+    return (await readBoundedJsonStrict(resp, 64 * 1024, 'Gmail send')) as { id?: string; threadId?: string };
+  }
+
   async send(input: {
     readonly to: string;
     readonly subject: string;
     readonly body: string;
     readonly fromAddr?: string | undefined;
     readonly accountId?: string | undefined;
+    /** The id of the stored mail this answers; `inReplyTo` and `references` then come from it. */
+    readonly repliesTo?: string | undefined;
     readonly inReplyTo?: string | undefined;
     readonly references?: readonly string[] | undefined;
     readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
@@ -1785,12 +1882,23 @@ export class EmailService {
     // The header and the stored mail keep the name; the mail servers are given the address alone.
     const safeTo = recipient.header;
     const toAddress = recipient.address;
-    const safeInReplyTo = input.inReplyTo !== undefined
-      ? (assertNoHeaderInjection(input.inReplyTo, 'inReplyTo') || undefined)
+    const answered = input.repliesTo === undefined ? undefined : await this.askForThread(this.answeredMail(input.repliesTo));
+    const reference = answered && referenceTo(answered);
+    const inReplyTo = input.inReplyTo ?? reference?.inReplyTo;
+    const references = input.references ?? reference?.references;
+    const safeInReplyTo = inReplyTo !== undefined
+      ? (assertNoHeaderInjection(inReplyTo, 'inReplyTo') || undefined)
       : undefined;
-    const safeReferences = input.references !== undefined
-      ? input.references.map((r) => assertNoHeaderInjection(r, 'references')).filter(Boolean)
+    const safeReferences = references !== undefined
+      ? references.map((r) => assertNoHeaderInjection(r, 'references')).filter(Boolean)
       : undefined;
+    const acctScope = targetAccount?.id ?? 'default';
+    // M-15: Scope Message-ID thread merging strictly per accountId (never merge across different accounts)
+    const answeredThreadId = answered?.accountId === acctScope && answered.threadId
+      ? answered.threadId
+      : safeInReplyTo
+        ? this.db.query<{ thread_id: string | null }, [string, string]>('SELECT thread_id FROM mod_emails WHERE message_id = ? AND account_id = ? LIMIT 1').get(safeInReplyTo, acctScope)?.thread_id ?? undefined
+        : undefined;
     const composed = composeRfc5322Message({
       from: safeFrom,
       to: safeTo,
@@ -1803,6 +1911,7 @@ export class EmailService {
 
     let result: { readonly messageId: string } | undefined;
     let gmailExternalId: string | undefined;
+    let gmailThreadId: string | undefined;
     if (this.sender) {
       result = await this.sender({
         to: toAddress,
@@ -1813,27 +1922,11 @@ export class EmailService {
         ...(safeAttachments ? { attachments: safeAttachments } : {}),
       });
     } else if (targetAccount) {
-      const fetchImpl = this.transport?.fetchImpl ?? fetch;
       if (targetAccount.provider === 'gmail-oauth') {
         const accessToken = await this.accounts.resolveFreshAccessToken(targetAccount.id, Date.now(), 'gmail-oauth', this.disposeController.signal);
-        const raw = Buffer.from(composed.raw, 'utf8').toString('base64url');
-        const resp = await pinnedEmailHttpsFetch(
-          'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
-          fetchImpl,
-          this.transport?.dnsLookupFn,
-          {
-            method: 'POST',
-            headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json' },
-            signal: combineEmailSignals(15_000, this.disposeController.signal),
-            body: JSON.stringify({ raw }),
-          },
-        );
-        if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`Gmail send failed: HTTP ${resp.status}`);
-        }
-        const sentData = (await readBoundedJsonStrict(resp, 64 * 1024, 'Gmail send')) as { id?: string };
+        const sentData = await this.sendViaGmail(accessToken, composed.raw, answeredThreadId);
         result = { messageId: sentData.id ?? composed.messageId };
+        gmailThreadId = sentData.threadId;
         if (sentData.id) gmailExternalId = `gmail:${targetAccount.id}:${sentData.id}`;
       } else if (targetAccount.provider === 'msgraph-oauth') {
         result = await this.accounts.sendViaMicrosoftGraph(targetAccount.id, {
@@ -1869,25 +1962,9 @@ export class EmailService {
       }
     } else {
       if (gmailToken) {
-        const fetchImpl = this.transport?.fetchImpl ?? fetch;
-        const raw = Buffer.from(composed.raw, 'utf8').toString('base64url');
-        const resp = await pinnedEmailHttpsFetch(
-          'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
-          fetchImpl,
-          this.transport?.dnsLookupFn,
-          {
-            method: 'POST',
-            headers: { authorization: `Bearer ${gmailToken}`, 'content-type': 'application/json' },
-            signal: combineEmailSignals(15_000, this.disposeController.signal),
-            body: JSON.stringify({ raw }),
-          },
-        );
-        if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          throw new Error(`Gmail send failed: HTTP ${resp.status}`);
-        }
-        const sentData = (await readBoundedJsonStrict(resp, 64 * 1024, 'Gmail send')) as { id?: string };
+        const sentData = await this.sendViaGmail(gmailToken, composed.raw, answeredThreadId);
         result = { messageId: sentData.id ?? composed.messageId };
+        gmailThreadId = sentData.threadId;
         if (sentData.id) gmailExternalId = `gmail_${sentData.id}`;
       } else if (defaultSmtp) {
         result = await sendViaSmtp({
@@ -1916,12 +1993,8 @@ export class EmailService {
     }
     const receivedAt = Date.now();
     const refsStr = safeReferences && safeReferences.length > 0 ? safeReferences.join(' ') : null;
-    const acctScope = targetAccount?.id ?? 'default';
-    // M-15: Scope Message-ID thread merging strictly per accountId (never merge across different accounts)
-    const threadId = safeInReplyTo
-      ? (this.db.query<{ thread_id: string | null }, [string, string]>('SELECT thread_id FROM mod_emails WHERE message_id = ? AND account_id = ? LIMIT 1').get(safeInReplyTo, acctScope)?.thread_id
-        ?? `thr_${createHash('sha256').update(`${acctScope}:${safeInReplyTo}`).digest('base64url').slice(0, 12)}`)
-      : `thr_${createHash('sha256').update(`${acctScope}:${safeSubject.replace(/^(?:re|fwd?):\s*/i, '').trim().toLowerCase() || rowId}`).digest('base64url').slice(0, 12)}`;
+    const threadId = gmailThreadId ?? answeredThreadId
+      ?? `${LOCAL_THREAD}${createHash('sha256').update(`${acctScope}:${safeInReplyTo || safeSubject.replace(/^(?:re|fwd?):\s*/i, '').trim().toLowerCase() || rowId}`).digest('base64url').slice(0, 12)}`;
     this.db.query(
       `INSERT INTO mod_emails (id, folder, from_addr, to_addr, subject, body, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr)
        VALUES (?, 'sent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,

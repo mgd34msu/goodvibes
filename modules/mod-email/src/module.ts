@@ -161,6 +161,7 @@ export function createEmailModule(
           body: z.string(),
           fromAddr: z.string().trim().optional(),
           accountId: z.string().trim().min(1).optional(),
+          repliesTo: z.string().trim().min(1).optional(),
           inReplyTo: z.string().trim().optional(),
           references: z.array(z.string()).optional(),
           attachments: z.array(z.object({
@@ -270,6 +271,8 @@ export function createEmailModule(
           body: z.string(),
           from: z.string().min(1).optional()
             .describe('Address or label of the connected account to send from. Needed when several are connected; answer a mail from the account it came to.'),
+          repliesTo: z.string().min(1).optional()
+            .describe('When this answers a mail: the ID of that mail from email_list, so that both stay in one conversation.'),
         }),
         activityLabel: (input) => {
           const { to = '', from } = input as { to?: string; from?: string };
@@ -279,7 +282,7 @@ export function createEmailModule(
           const { refused } = toolSession('email_send', toolCtx, 'send email on behalf of the owner');
           if (refused) return refused;
           const svc = getService();
-          const { from, ...mail } = input as { to: string; subject: string; body: string; from?: string };
+          const { from, ...mail } = input as { to: string; subject: string; body: string; from?: string; repliesTo?: string };
           const accountId = from ? await svc.senderNamed(from) : undefined;
           const sent = await svc.send({ ...mail, ...(accountId ? { accountId } : {}) });
           return { output: `Sent email ${sent.id} from ${sent.fromAddr} to ${sent.toAddr} (subject: ${sent.subject})`, detail: sent.toAddr };
@@ -305,6 +308,7 @@ export function createEmailModule(
           subject: z.string().min(1),
           body: z.string(),
           fromAddr: z.string().optional(),
+          repliesTo: z.string().trim().min(1).optional(),
           inReplyTo: z.string().optional(),
           references: z.string().optional(),
           accountId: z.string().optional(),

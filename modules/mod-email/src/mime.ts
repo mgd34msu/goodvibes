@@ -687,6 +687,11 @@ function wrapBase64(b64: string): string {
   return chunks.join('\r\n');
 }
 
+/** Whether a Message-ID was made up here. Gmail and Outlook give a mail that is sent through them another one. */
+export function isComposedMessageId(messageId: string | undefined): boolean {
+  return /^<gv-[0-9a-f]{24}@goodvibes\.local>$/.test(messageId ?? '');
+}
+
 /**
  * Compose a complete RFC 5322 message supporting threading (`In-Reply-To`, `References`),
  * `Cc`, optional `multipart/mixed` base64 attachments, and 76-char quoted-printable bodies.
@@ -722,7 +727,16 @@ export function composeRfc5322Message(input: {
     headers.push(`In-Reply-To: ${assertSafeHeader(input.inReplyTo, 'In-Reply-To')}`);
   }
   if (input.references && input.references.length > 0) {
-    headers.push(`References: ${input.references.map((r) => assertSafeHeader(r, 'References')).join(' ')}`);
+    // A long conversation has more of them than fit on one line.
+    let line = 'References:';
+    for (const id of input.references.map((r) => assertSafeHeader(r, 'References'))) {
+      if (line.length + id.length >= 78 && line !== 'References:') {
+        headers.push(line);
+        line = '';
+      }
+      line += ` ${id}`;
+    }
+    headers.push(line);
   }
   headers.push('MIME-Version: 1.0');
 

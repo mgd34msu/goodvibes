@@ -48,7 +48,7 @@ GoodVibes v4.4.0 keeps its core spine small and fast by packaging **37 opt-in mo
 | Module | Package | Capabilities |
 | --- | --- | --- |
 | `mod-calendar` | `@goodvibes/mod-calendar` | CalDAV / local calendar events and scheduling |
-| `mod-email` | `@goodvibes/mod-email` | Email of your IMAP, Gmail and Outlook accounts: reading, drafting and sending (marks sessions externally exposed). Mail is under Personal in the web app and under Settings, Workspace in the terminal. Attached files stay in the mail account until you or the agent open or save one |
+| `mod-email` | `@goodvibes/mod-email` | Email of your IMAP, Gmail and Outlook accounts: reading, drafting and sending (marks sessions externally exposed). Mail is under Personal in the web app and under Settings, Workspace in the terminal. A reply, yours or the agent's, stays in the conversation of the mail it answers. Attached files stay in the mail account until you or the agent open or save one |
 | `mod-channels` | `@goodvibes/mod-channels` | External messaging channel connectors & routing profiles (Telegram, Slack, Discord, Signal, WhatsApp, Matrix) |
 | `mod-checkins` | `@goodvibes/mod-checkins` | Scheduled proactive check-ins governed by PolicyGate |
 | `mod-occasions` | `@goodvibes/mod-occasions` | Important dates, reminders, and recurring occasions |

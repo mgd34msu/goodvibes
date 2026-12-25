@@ -1,4 +1,4 @@
-/** What mails in Gmail and Outlook have attached, and the files themselves. */
+/** Finds mails in Gmail and Outlook, what they have attached, and the files themselves. */
 import { unrefTimer } from '@goodvibes/contracts';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import type { GmailMessagePart } from './gmail.ts';
@@ -105,7 +105,7 @@ export function attachmentsInGmailMail(gmailId: string, payload: GmailMessagePar
   });
 }
 
-function gmailMailUrl(gmailId: string, query: string): string {
+export function gmailMailUrl(gmailId: string, query: string): string {
   return buildContainedUrl(`${GMAIL_MESSAGES}/`, gmailId, query, 'Gmail messageId');
 }
 
@@ -115,17 +115,28 @@ async function gmailParts(api: MailApi, gmailId: string, fields: string): Promis
   return mail && (mail.payload ?? {});
 }
 
-/** What a mail that is stored already has attached. `isIt` tells its id in Gmail; undefined when it is gone. */
+/**
+ * The id Gmail has a stored mail under, which the mail itself does not hold; `isIt` tells whether one is right.
+ * Undefined when it is gone. The newest mails up to `until` are looked through: up to 4.3.0 a mail could be stored with
+ * the time it was fetched at, when it was among the newest.
+ */
+export async function findGmailMail(
+  api: MailApi,
+  mail: { readonly until: number; readonly isIt: (gmailId: string) => boolean; readonly label?: 'SENT' },
+): Promise<string | undefined> {
+  const before = Math.floor(mail.until / 1000) + 2;
+  const listed = (await api.json(
+    `${GMAIL_MESSAGES}?maxResults=100&includeSpamTrash=true${mail.label ? `&labelIds=${mail.label}` : ''}&q=before:${before}`,
+  )) as { readonly messages?: ReadonlyArray<{ readonly id?: string }> } | undefined;
+  return listed?.messages?.map((m) => m.id).find((found) => found !== undefined && mail.isIt(found));
+}
+
+/** What a mail that is stored already has attached; undefined when it is gone. */
 export async function lookUpGmailAttachments(
   api: MailApi,
   mail: { readonly receivedAt: number; readonly isIt: (gmailId: string) => boolean },
 ): Promise<ReceivedAttachment[] | undefined> {
-  // The stored mail does not hold Gmail's own id, only what tells whether one is right.
-  const second = Math.floor(mail.receivedAt / 1000);
-  const listed = (await api.json(
-    `${GMAIL_MESSAGES}?maxResults=100&includeSpamTrash=true&q=${encodeURIComponent(`after:${second - 1} before:${second + 2}`)}`,
-  )) as { readonly messages?: ReadonlyArray<{ readonly id?: string }> } | undefined;
-  const id = listed?.messages?.map((m) => m.id).find((found) => found !== undefined && mail.isIt(found));
+  const id = await findGmailMail(api, { until: mail.receivedAt, isIt: mail.isIt });
   if (id === undefined) return undefined;
   const payload = await gmailParts(api, id, partFields());
   return payload && attachmentsInGmailMail(id, payload);
@@ -160,7 +171,8 @@ export async function fetchGmailFile(api: MailApi, place: Extract<AttachmentPlac
 
 // --- Outlook ---
 
-const OUTLOOK_MESSAGES = 'https://graph.microsoft.com/v1.0/me/messages';
+export const OUTLOOK_MAILBOX = 'https://graph.microsoft.com/v1.0/me';
+const OUTLOOK_MESSAGES = `${OUTLOOK_MAILBOX}/messages`;
 
 interface OutlookAttachment {
   readonly '@odata.type'?: string;

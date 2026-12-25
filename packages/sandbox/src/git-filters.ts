@@ -7,7 +7,9 @@ import {
   hasNetworkIsolationBackend,
 } from './backends.ts';
 import { explainHookName } from './git-identity.ts';
-import { ensurePrivateSafeTmpCwd, isPathAtOrInside } from './paths.ts';
+import { isPathAtOrInside } from './paths.ts';
+import { PrivateFolder } from './private-folder.ts';
+import { foldersOfPerson } from './session-folder.ts';
 import { runContained } from './spawn.ts';
 import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 
@@ -55,6 +57,10 @@ export interface GitFilterPlan {
   readonly programs: readonly string[];
   /** Whether Git as a whole has to run without network because of the filters. */
   readonly closeNetwork: boolean;
+  /** When Git as a whole runs in the sandbox: what the filters need there, see `wrapContainedCommand`. */
+  readonly sessionFolder?: string | undefined;
+  /** To be told once Git runs. */
+  readonly begun: (pid: number) => void;
   /** Call it once Git has ended: it clears up after the sandboxes the filters ran in. */
   readonly finish: () => void;
   /** What Git said, in plain words when it was a filter that failed. */
@@ -219,6 +225,13 @@ function locateProgram(command: string, path: string | undefined): FilterProgram
   return { command: `${quote(real)}${rest}`, shown: [real] };
 }
 
+/** A program sees the folders of the person anyway, with what is protected in them closed. */
+function outOfSight(paths: readonly string[]): readonly string[] {
+  if (paths.length === 0) return paths;
+  const inSight = foldersOfPerson(realpathSync(process.env['HOME']?.trim() || homedir()));
+  return paths.filter((path) => !inSight.some((folder) => isPathAtOrInside(path, folder)));
+}
+
 /** The filter as a command for Git that starts it in the sandbox. */
 function sandboxedCommand(
   key: 'clean' | 'smudge' | 'process',
@@ -226,8 +239,10 @@ function sandboxedCommand(
   worktree: string,
   commonDir: string,
   isolateNetwork: boolean,
+  sessionFolder: string,
 ): { readonly line: string; readonly release: WrappedCommand['release'] } {
-  const temp = detectBubblewrapPath() ? '/tmp' : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
+  const onDisk = join(sessionFolder, 'tmp');
+  const temp = detectBubblewrapPath() ? '/tmp' : onDisk;
   // Git puts the quoted name of the file where %f stands. Here it goes in as the first argument of the shell.
   const command = key === 'process'
     ? program.command
@@ -237,8 +252,10 @@ function sandboxedCommand(
     boundary: 'required',
     isolateNetwork,
     extraRwBinds: [commonDir],
-    extraRoBinds: program.shown,
-    privateTmpDir: temp,
+    // What is in sight already would be read-only as a mount of its own.
+    extraRoBinds: outOfSight(program.shown),
+    privateTmpDir: onDisk,
+    sessionFolder,
   });
   const line = `${wrapped.sandboxBackend === 'landlock' ? 'BUN_BE_BUN=1 ' : ''}${wrapped.cmd.map(quote).join(' ')}`;
   return { line: key === 'process' ? line : `${line.replace(/%/g, '%%')} %f`, release: wrapped.release };
@@ -267,7 +284,7 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
   const { gitDir } = input.layout;
   const worktree = input.worktree ?? input.layout.worktreeRoot;
   const none: GitFilterPlan = {
-    active: false, flags: input.safetyFlags, env: {}, programs: [], closeNetwork: false, finish: () => {},
+    active: false, flags: input.safetyFlags, env: {}, programs: [], closeNetwork: false, begun: () => {}, finish: () => {},
     explain: (stderr) => explainHookName(stderr, input.layout.worktreeRoot ?? cwd),
   };
   if (!use || !worktree || !gitDir || (input.exactFiles && (contained || !input.repoLfsPrograms))) return none;
@@ -288,6 +305,8 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
     flags = flags.filter((flag, i) => !(flag.startsWith(`filter.${name}.`) || (flag === '-c' && flags[i + 1]?.startsWith(`filter.${name}.`))));
   };
   let active = false;
+  let ownFolder: PrivateFolder | undefined;
+  let sessionFolder: string | undefined;
   const isolateNetwork = hasNetworkIsolationBackend();
   for (const def of await readFilterDefinitions(cwd, env, [])) {
     const usesLfs = /\blfs\b/.test(`${def.clean ?? ''} ${def.smudge ?? ''} ${def.process ?? ''}`);
@@ -317,11 +336,12 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
         try {
           // A Git folder made up of parts from different places could show the filter another repository.
           if (!isPathAtOrInside(gitDir, commonDir)) throw new Error('the Git folder of this repository is spread over several places.');
+          sessionFolder ??= (ownFolder = new PrivateFolder('git-filters')).makeSessionFolder();
           if (contained) {
-            for (const shown of program.shown) programs.add(shown);
+            for (const shown of outOfSight(program.shown)) programs.add(shown);
             started = detectBubblewrapPath() ? `export TMPDIR=/tmp; ${program.command}` : program.command;
           } else {
-            const { line, release } = sandboxedCommand(key, program, worktree, commonDir, isolateNetwork);
+            const { line, release } = sandboxedCommand(key, program, worktree, commonDir, isolateNetwork, sessionFolder);
             started = line;
             if (release) releases.push(release);
           }
@@ -342,8 +362,11 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
     env: { LANGUAGE: 'C' },
     programs: [...programs],
     closeNetwork: contained && isolateNetwork,
+    sessionFolder,
+    begun: (pid) => ownFolder?.begun(pid),
     finish: () => {
       for (const note of releases.splice(0).flatMap((release) => release())) console.warn(`[goodvibes:sandbox] ${note}`);
+      ownFolder?.remove();
     },
     explain: (stderr) => explainFailure(none.explain(stderr), reasons),
   };

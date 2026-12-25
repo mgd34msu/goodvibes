@@ -8,6 +8,7 @@ import {
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
   type CommitHookRun,
+  folderOfGitFolder,
   type GitFilterPlan,
   hasOsContainmentBackend,
   isV4GoodVibesWorktreePath,
@@ -1263,6 +1264,12 @@ export async function getGitDiff(
 export async function listWorktrees(cwd: string, containment?: VcsContainmentOptions): Promise<GitWorktreeInfo[]> {
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const expectedCommonGitDir = resolveRepoCommonGitDir(safeCwd);
+  // Where the Git folder is not in the files' own folder, as in a submodule, Git gives the Git folder as the first worktree.
+  const placeOfMain = (path: string): string => {
+    if (expectedCommonGitDir === undefined || path !== expectedCommonGitDir) return path;
+    const { worktreeRoot, commonDir } = discoverRepoLayout(safeCwd);
+    return folderOfGitFolder(path) ?? (commonDir === undefined ? worktreeRoot : undefined) ?? path;
+  };
   const res = await git(safeCwd, ['worktree', 'list', '--porcelain', '-z'], {
     ...pickContainment(containment),
     maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES,
@@ -1282,7 +1289,7 @@ export async function listWorktrees(cwd: string, containment?: VcsContainmentOpt
           ? null
           : getProductWorktreeOwnership(current.path, expectedCommonGitDir, branch);
       entries.push({
-        path: current.path,
+        path: isMain ? placeOfMain(current.path) : current.path,
         headSha: current.head ?? '',
         branch,
         isMain,
@@ -1315,11 +1322,21 @@ function assertSafeGitArg(value: string, label: string): string {
   return trimmed;
 }
 
-/** Where a worktree goes when no place is named: next to the repository, also when `cwd` is a folder of it. */
+/**
+ * Where a worktree goes when no place is named: next to the repository, also when `cwd` is a folder of it. The one of a
+ * submodule goes next to the project around it, where it would be a new folder to commit.
+ */
 async function placeBesideRepository(cwd: string, branchName: string, containment: VcsContainmentOptions): Promise<string> {
   const top = await resolveGitRepoRoot(cwd, containment);
   if (!top) throw new Error(`This folder is not in a Git repository: ${cwd}`);
-  return join(dirname(top), `wt-${branchName.trim().replace(/\//g, '-')}`);
+  let outer = top;
+  for (;;) {
+    const around = await resolveGitRepoRoot(dirname(outer), containment);
+    if (!around || around === outer) break;
+    outer = around;
+  }
+  const name = `${outer === top ? '' : `${basename(top)}-`}${branchName.trim().replace(/\//g, '-')}`;
+  return join(dirname(outer), `wt-${name}`);
 }
 
 export async function createWorktree(input: {

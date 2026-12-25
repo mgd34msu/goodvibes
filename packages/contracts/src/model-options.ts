@@ -192,11 +192,9 @@ export function isFast(use: OptionsInUse): boolean {
   return speed.kind === 'switch' ? value === true : speed.choices.some(({ id, isFast }) => id === value && isFast === true);
 }
 
-const MAX_SUMMARY_PARTS = 3;
-
 /** The values in force in a few words, for the button that opens the options: "High, 1M". */
 export function optionsSummary(use: OptionsInUse): string {
-  const parts = use.options.flatMap((option): string[] => {
+  return use.options.flatMap((option): string[] => {
     const value = valueInUse(use, option);
     if (option.kind === 'switch') {
       if (option.id === SPEED_OPTION || value === undefined) return [];
@@ -208,8 +206,7 @@ export function optionsSummary(use: OptionsInUse): string {
     const isChosen = chosenValue(use.values, option.id) === value && value !== option.default;
     if (option.id === SPEED_OPTION && isFast(use)) return [];
     return isAlwaysNamed || isChosen ? [runsAt(option, value)?.name ?? choiceName(option, value)] : [];
-  });
-  return parts.slice(0, MAX_SUMMARY_PARTS).join(', ');
+  }).join(', ');
 }
 
 /** The next thinking level up or down from the one in force; undefined at either end. */

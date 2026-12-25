@@ -76,6 +76,7 @@ import type {
 } from './daemon-context.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { MailNotices } from './mail-notices.ts';
+import { isOutside, ModuleStartError, thrownText } from './module-start.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { createPurchaseHost } from './purchase-host.ts';
@@ -1531,27 +1532,32 @@ function enabledOptInEntries(deps: EnabledModulesDeps): OptInModuleEntry[] {
   });
 }
 
-/** Throws when an enabled module cannot be loaded, except for those that did not run before either. Starts none of them. */
-export async function expectEnabledModulesLoad(deps: EnabledModulesDeps, except: readonly string[]): Promise<void> {
+/** The enabled opt-in modules that run. */
+export function runningOptInModules(deps: EnabledModulesDeps, registry: ModuleRegistry): string[] {
+  return enabledOptInEntries(deps).map(({ manifest }) => manifest.id).filter((id) => registry.has(id));
+}
+
+/** Throws when one of these modules cannot be loaded. Starts none of them. */
+export async function expectModulesLoad(deps: EnabledModulesDeps, moduleIds: readonly string[]): Promise<void> {
   for (const { manifest, load } of enabledOptInEntries(deps)) {
-    if (except.includes(manifest.id)) continue;
+    if (!moduleIds.includes(manifest.id)) continue;
     try {
       await load?.();
     } catch (err) {
-      // What Bun throws for a missing package has a message and is no `Error`.
-      const reason = err !== null && typeof err === 'object' && 'message' in err ? err.message : err;
-      throw new Error(`the module "${manifest.name}" cannot be loaded: ${String(reason)}`);
+      throw new Error(`the module "${manifest.name}" cannot be loaded: ${thrownText(err)}`);
     }
   }
 }
 
+/** Throws a `ModuleStartError` when one of `modulesBefore` does not start, unless something outside GoodVibes is the reason. */
 export async function autoLoadEnabledOptInModules(deps: EnabledModulesDeps & {
   readonly registry: ModuleRegistry;
   readonly failedBootModules: Map<string, string>;
   readonly createContainedOptInModule: (entry: OptInModuleEntry) => GoodVibesModule;
   readonly secretValuesProvider: () => readonly string[];
+  readonly modulesBefore: readonly string[];
 }): Promise<void> {
-  const { registry, failedBootModules, createContainedOptInModule, secretValuesProvider } = deps;
+  const { registry, failedBootModules, createContainedOptInModule, secretValuesProvider, modulesBefore } = deps;
 
   // Auto-load previously enabled opt-in modules (wrapped with workspace containment for non-admin devices;
   // per-module fault boundary prevents a single broken module from aborting daemon boot or blocking sibling modules)
@@ -1563,10 +1569,7 @@ export async function autoLoadEnabledOptInModules(deps: EnabledModulesDeps & {
         await registry.register(mod);
         failedBootModules.delete(modId);
       } catch (err) {
-        const safeErr = redactLocalText(
-          err instanceof Error ? err.message : String(err),
-          secretValuesProvider(),
-        );
+        const safeErr = redactLocalText(thrownText(err), secretValuesProvider());
         failedBootModules.set(modId, safeErr);
         console.warn(`[goodvibes-daemon] Failed to auto-load opt-in module "${modId}" at boot: ${safeErr}`);
         try {
@@ -1579,6 +1582,7 @@ export async function autoLoadEnabledOptInModules(deps: EnabledModulesDeps & {
         } catch {
           // best-effort cleanup of partially initialized module handles/services
         }
+        if (modulesBefore.includes(modId) && !isOutside(err)) throw new ModuleStartError(entry.manifest.name, safeErr);
       }
     }
   }

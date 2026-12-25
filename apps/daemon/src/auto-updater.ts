@@ -1145,7 +1145,7 @@ export class DaemonAutoUpdater {
         kind: 'update-error',
         ...(version === undefined
           ? { message: `Auto-update check failed at ${formatReceiptTimestamp(ts)}: ${message}` }
-          : { message: `The update to ${version} failed: ${message.replace(/\.$/, '')}.`, failed: { version, reason: message } }),
+          : { message: `The update to ${version} failed: ${message.replace(/\.$/, '')}.`, failed: { version, reason: message, stayed: this.currentVersion } }),
       });
       return { status: 'error', error: message, alerted: true };
     }

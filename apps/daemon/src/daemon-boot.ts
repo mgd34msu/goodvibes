@@ -1376,10 +1376,11 @@ export function createDaemonAutoUpdater(deps: {
   readonly sink: EventSink;
   readonly live: DaemonLiveServices;
   readonly bootRollback: BootRollbackCoordinator;
+  readonly runningModules: () => readonly string[];
   readonly isDaemonIdle: () => boolean;
   readonly getStopDaemon: () => (() => Promise<void>) | undefined;
 }): DaemonAutoUpdater {
-  const { options, sink, live, bootRollback, isDaemonIdle, getStopDaemon } = deps;
+  const { options, sink, live, bootRollback, runningModules, isDaemonIdle, getStopDaemon } = deps;
   const defaultUpdaterBinaryPath = options.autoUpdate?.binaryPath
     ? resolveRuntimeBinaryPath(options.autoUpdate.binaryPath)
     : resolveDefaultRollbackTargets(options)?.[0]?.path;
@@ -1413,7 +1414,7 @@ export function createDaemonAutoUpdater(deps: {
     getRejectedVersion: options.autoUpdate?.getRejectedVersion ?? (() => bootRollback.getRejectedVersion()),
     stopGracefully: options.autoUpdate?.stopGracefully ?? (async () => { await getStopDaemon()?.(); }),
     onInstalled: (fromVersion, toVersion) => {
-      bootRollback.recordPreviousVersion(fromVersion, toVersion);
+      bootRollback.recordPreviousVersion(fromVersion, toVersion, runningModules());
       options.autoUpdate?.onInstalled?.(fromVersion, toVersion);
     },
     onReceipt: (receipt) => {

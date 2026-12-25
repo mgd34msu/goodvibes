@@ -552,7 +552,8 @@ async function readResourceInspector(
           label: c.title,
           desc: c.id,
           right: c.status,
-          status: c.status === 'active' || c.status === 'completed' ? ('ok' as const) : ('warn' as const),
+          status: c.status === 'failed' ? ('warn' as const)
+            : ['running', 'verifying', 'completed'].includes(c.status) ? ('ok' as const) : ('off' as const),
           detailLines: [
             `Status: ${c.status}, ${contractRounds(c)}`,
             `Goal: ${c.goal}`,

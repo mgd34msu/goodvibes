@@ -1,5 +1,6 @@
 import type * as net from 'node:net';
 import type * as tls from 'node:tls';
+import type { PdfQuestion } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { UntrustedContentLedger } from '@goodvibes/policy';
 import type { DnsLookupFn } from '@goodvibes/sandbox';
@@ -88,6 +89,8 @@ export interface EmailTransportOptions {
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
   /** Reads the text in an Office file. */
   readonly officeText?: ((filename: string, bytes: Uint8Array) => Promise<string | undefined>) | undefined;
+  /** Tells a viewer about a PDF, which it gets with `fetchFile` the first time. */
+  readonly pdfAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, question: PdfQuestion) => Promise<object>) | undefined;
 }
 
 export const VALID_FOLDERS: ReadonlySet<EmailFolder> = new Set(EMAIL_FOLDERS);

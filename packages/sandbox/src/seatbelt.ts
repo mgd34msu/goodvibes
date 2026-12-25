@@ -54,6 +54,8 @@ export function buildSeatbeltProfile(
     readonly gitCommand?: Pick<GitCommand, 'readable' | 'writable'> | null | undefined;
     /** The home folder and other folders of the person that a command may read and write, except for what is denied in them. */
     readonly ownFolders?: readonly string[] | undefined;
+    /** The home folder a program has for itself. It lies in GoodVibes' own folder as well. */
+    readonly ownHome?: string | undefined;
     /** `privateTmpDir` lies in GoodVibes' own folder, which stays closed otherwise. */
     readonly isSessionTmp?: boolean | undefined;
     readonly readOnlyCwd?: boolean | undefined;
@@ -383,7 +385,10 @@ export function buildSeatbeltProfile(
   const worktreeWriteCarveOut = isGoodVibesWorktree && !cwdIsReadOnly ? [`(allow file-write* ${worktreeAllowExpr})`] : [];
   // What a command may use in GoodVibes' own folder. The folders themselves stay.
   const variantsOf = (paths: readonly string[]): string[] => paths.flatMap((path) => macPathVariants(path)).map(escapeSbplString);
-  const ownWritable = [...(extra?.isSessionTmp ? tmpVariants.map(escapeSbplString) : []), ...variantsOf(extra?.gitCommand?.writable ?? [])];
+  const ownWritable = [
+    ...(extra?.isSessionTmp ? tmpVariants.map(escapeSbplString) : []),
+    ...variantsOf([...(extra?.ownHome ? [extra.ownHome] : []), ...(extra?.gitCommand?.writable ?? [])]),
+  ];
   const ownReadable = [...ownWritable, ...variantsOf(extra?.gitCommand?.readable ?? [])];
 
   // Explicitly deny writes to every read-only bind (and to cwd when cwdIsReadOnly) AFTER

@@ -1,4 +1,4 @@
-import { fileSizeText, fileText, pictureType } from '@goodvibes/contracts';
+import { fileSizeText, fileText, pictureType, textPiece } from '@goodvibes/contracts';
 import type { EmailTransportOptions } from './headers-and-attachments.ts';
 
 export interface OpenedFile {
@@ -27,10 +27,5 @@ export async function attachmentView(
   if (text === undefined) {
     return { output: `${head}\n[${seen ? 'This file is too large to be shown' : 'This file holds no text that can be shown'}. Save it with email_save_attachment to work with it.]` };
   }
-  // Never between the two halves of one character
-  const at = (index: number): number => (/^[\ud800-\udbff][\udc00-\udfff]/.test(text.slice(index - 1, index + 1)) ? index - 1 : index);
-  const start = at(Math.min(offset, text.length));
-  const end = at(Math.min(start + TEXT_PIECE_CHARS, text.length));
-  const rest = end < text.length ? `\n\n[Characters ${start}-${end} of ${text.length}. Go on with offset ${end}, or save the file with email_save_attachment.]` : '';
-  return { output: `${head}\n\n${text.slice(start, end)}${rest}` };
+  return { output: `${head}\n\n${textPiece(text, offset, TEXT_PIECE_CHARS, (next) => `Go on with offset ${next}, or save the file with email_save_attachment.`)}` };
 }

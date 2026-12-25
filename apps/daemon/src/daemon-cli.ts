@@ -13,11 +13,15 @@ export interface ResolveDaemonWebDistDirOptions {
   readonly exists?: ((candidate: string) => boolean) | undefined;
 }
 
+/** Set for a service that an update has started. Nobody is there who would start it again. */
+const UNWATCHED_ENV = 'GOODVIBES_UNWATCHED';
+
 /**
  * Environment variables set by OS service managers (`systemd` / `launchd`) that must be
  * stripped when spawning an unsupervised child daemon from a CLI or relaunching detached.
  */
 export const INHERITED_SUPERVISOR_ENV_KEYS = [
+  UNWATCHED_ENV,
   'GOODVIBES_SUPERVISED',
   'INVOCATION_ID',
   'NOTIFY_SOCKET',
@@ -122,7 +126,7 @@ export function relaunchDaemonDetached(opts?: RelaunchDaemonDetachedOptions): Re
   if (!executable || !executable.trim()) {
     return { ok: false, reason: 'Daemon executable path is empty' };
   }
-  const cleanEnv = stripInheritedSupervisorEnv(envSource);
+  const cleanEnv = { ...stripInheritedSupervisorEnv(envSource), [UNWATCHED_ENV]: '1' };
   try {
     const child = spawnFn(executable, args, {
       detached: true,
@@ -141,6 +145,13 @@ export function relaunchDaemonDetached(opts?: RelaunchDaemonDetachedOptions): Re
       reason: err instanceof Error ? err.message : String(err),
     };
   }
+}
+
+/** Starts the version before that was put back, when nobody watches this process who would. */
+export function relaunchWhenUnwatched(): void {
+  if (process.env[UNWATCHED_ENV] !== '1') return;
+  const { ok, reason } = relaunchDaemonDetached();
+  if (!ok) console.error(`[goodvibes-daemon] GoodVibes could not be started again: ${reason}`);
 }
 
 /**
@@ -243,6 +254,7 @@ export async function runDaemonCli(): Promise<void> {
       console.error(`[goodvibes-daemon] ${err.message}`);
       // Non-zero exit (EX_TEMPFAIL) signals systemd (`Restart=on-failure`) / launchd (`SuccessfulExit: false`)
       // to immediately relaunch the restored `.previous` binary.
+      relaunchWhenUnwatched();
       process.exit(75);
     }
     throw err;

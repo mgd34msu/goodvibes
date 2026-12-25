@@ -2,7 +2,7 @@
 import { filterInspectorItems, type ResourceInspectorItem } from '../modals.ts';
 import { failure } from '../modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
-import { callAutoEnableRpc, memoryItem, type MemoryEntry } from './loaders.ts';
+import { callAutoEnableRpc, memoryItem, type MemoryEntry, type ResourceInspectorList } from './loaders.ts';
 
 export type InspectorModal = Extract<ActiveWorkspaceModal, { kind: 'inspector' }>;
 
@@ -29,8 +29,14 @@ export function shownItems(wm: InspectorModal): readonly ResourceInspectorItem[]
   }];
 }
 
-/** Shows the items as they are now. The selected one stays selected, and open if it was, as long as it is among them. */
-export function showItems(wm: InspectorModal, items: ResourceInspectorItem[]): void {
+/**
+ * Shows the items as they are now, or those of before when they could not be loaded. The selected one stays selected,
+ * and open if it was, as long as it is among them.
+ */
+export function showItems(wm: InspectorModal, { items, subtitle, emptyMessage, problem }: ResourceInspectorList): void {
+  if (problem !== undefined) return;
+  wm.subtitle = subtitle;
+  wm.emptyMessage = emptyMessage;
   const before = shownItems(wm)[wm.selectedIndex];
   wm.items = items;
   if (wm.found) {

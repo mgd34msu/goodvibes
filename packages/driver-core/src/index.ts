@@ -113,7 +113,7 @@ export {
   sanitizeMcpServers,
   type DriverMcpServerSpec,
 } from './env.ts';
-export { remainsEnded, spawnExternalProgram, type ExternalProgramOptions } from './spawn-program.ts';
+export { containedTmpFolder, remainsEnded, spawnExternalProgram, type ExternalProgramOptions } from './spawn-program.ts';
 export { stopLeftoverPrograms } from './program-ledger.ts';
 export { PROGRAM_STOP_GRACE_MS } from './program-remains.ts';
 export { hasServerRunning, noteMessage, workForSession } from './session-programs.ts';

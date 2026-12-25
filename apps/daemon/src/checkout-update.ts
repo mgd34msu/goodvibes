@@ -7,7 +7,7 @@ import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runCommand, type CommandOptions, type CommandRunner } from '@goodvibes/driver-core';
 import { acquireHomeSingleWriterLock, HomeLockBusyError, type HeldHomeLock } from '@goodvibes/kernel';
 import { writeFileAtomic } from '@goodvibes/sandbox';
-import { BootRollbackCoordinator, crashedAgain, CRASH_LOOP_WINDOW_MS, type BootReceipt } from './boot-rollback.ts';
+import { BootRollbackCoordinator, crashedAgain, CRASH_LOOP_WINDOW_MS, type BootReceipt, type UndoReason, type Undone } from './boot-rollback.ts';
 import { whatIsKept } from './kept-database.ts';
 import {
   byHand,
@@ -183,7 +183,7 @@ export class CheckoutUpdate {
    * Changes the checkout to the prepared version, and back when that does not start. The service must have ended.
    * What came of it is in the receipts. Throws when nothing was changed.
    */
-  async change(what: Pick<UpdatePlan, 'old' | 'newest' | 'dataDir' | 'brokenModules'>, bootRollback: BootRollbackCoordinator): Promise<void> {
+  async change(what: Pick<UpdatePlan, 'old' | 'newest' | 'dataDir' | 'modulesBefore'>, bootRollback: BootRollbackCoordinator): Promise<void> {
     const unlock = this.lock();
     if (!unlock) throw new Error('another update is running');
     try {
@@ -235,20 +235,52 @@ export class CheckoutUpdate {
   }
 
   /**
-   * Goes back from a version that is in place and has crashed again and again since, counted as for a release.
-   * The caller has the data folder, and nothing in it is open. Says what came of it.
+   * Goes back from a version that is in place and has crashed again and again since, counted as for a release, or that
+   * the last start wanted gone.
    */
-  async goBackFromCrashes(dataDir: string, bootRollback: BootRollbackCoordinator): Promise<{ readonly crashes: number; readonly plan: UpdatePlan; readonly told: string } | undefined> {
-    const plan = readPlan(this.root);
-    if (plan?.step !== 'new' || plan.dataDir !== dataDir) return undefined;
+  async goBackFromFailure(dataDir: string, bootRollback: BootRollbackCoordinator): Promise<Undone | undefined> {
+    const plan = this.planOnTrial(dataDir);
+    if (!plan) return undefined;
+    const noted = bootRollback.notedUndo();
+    if (noted) return this.undo(dataDir, bootRollback, noted, 1);
     const crashes = bootRollback.crashesSince(plan.begun);
     if (crashes === undefined) return undefined;
-    if ((await this.git('rev-parse', '--verify', 'HEAD')).trim() !== plan.newest.commit) return undefined;
-    const unlock = this.lock();
+    const why = { message: `${plan.newest.label} crashed ${crashes} times in a row after its start`, reason: crashedAgain(crashes) };
+    return this.undo(dataDir, bootRollback, why, crashes);
+  }
+
+  /** The version in place and the one it can go back to, while that is so. */
+  async versionsOnTrial(dataDir: string): Promise<{ readonly now: string; readonly before: string } | undefined> {
+    const plan = await this.undoablePlan(dataDir);
+    return plan && { now: plan.newest.label, before: plan.old.label };
+  }
+
+  /** The modules that ran before the update to the version in place, while that one has yet to show that it runs. */
+  modulesBefore(dataDir: string): readonly string[] {
+    return this.planOnTrial(dataDir)?.modulesBefore ?? [];
+  }
+
+  /** Not when the user has brought the checkout to another version since. */
+  private async undoablePlan(dataDir: string): Promise<UpdatePlan | undefined> {
+    const plan = this.planOnTrial(dataDir);
+    return plan && (await this.git('rev-parse', '--verify', 'HEAD')).trim() === plan.newest.commit ? plan : undefined;
+  }
+
+  /** Goes back from the version in place. The caller has the data folder, and nothing in it is open. */
+  private async undo(dataDir: string, bootRollback: BootRollbackCoordinator, reason: UndoReason, failedStarts: number): Promise<Undone | undefined> {
+    const plan = await this.undoablePlan(dataDir);
+    const unlock = plan && this.lock();
     if (!unlock) return undefined;
     try {
-      const why = { kind: 'rollback', message: `${plan.newest.label} crashed ${crashes} times in a row after its start`, reason: crashedAgain(crashes) } as const;
-      return { crashes, plan, told: await this.goBack({ ...plan, step: 'back', why }, bootRollback, true, false) };
+      const why = { kind: 'rollback', ...reason } as const;
+      const message = await this.goBack({ ...plan, step: 'back', why }, bootRollback, true, false);
+      return {
+        rolledBack: true,
+        failedStarts,
+        restored: [plan.old.label],
+        rejectedVersion: plan.newest.label,
+        receipt: { at: Date.now(), kind: 'rollback', message },
+      };
     } finally {
       unlock();
     }
@@ -256,8 +288,13 @@ export class CheckoutUpdate {
 
   /** The version in place has shown that it keeps running: what is there to go back from it is not needed any more. */
   async settle(dataDir: string): Promise<void> {
+    if (this.planOnTrial(dataDir)) await this.cleanUp();
+  }
+
+  /** The plan of an update that has ended with the new version in place, until that one has shown that it runs. */
+  private planOnTrial(dataDir: string): UpdatePlan | undefined {
     const plan = readPlan(this.root);
-    if (plan?.step === 'new' && plan.dataDir === dataDir) await this.cleanUp();
+    return plan?.step === 'new' && plan.dataDir === dataDir ? plan : undefined;
   }
 
   /** Removes what was only needed for the update, the plan first. */
@@ -331,7 +368,7 @@ export class CheckoutUpdate {
 
   private async goBack(plan: UpdatePlan, bootRollback: BootRollbackCoordinator, mayTouchData: boolean, wasCutOff: boolean): Promise<string> {
     const { old, newest, begun, why } = plan;
-    const failed = { version: newest.label, reason: why?.reason ?? why?.message ?? 'it did not run' };
+    const failed = { version: newest.label, reason: why?.reason ?? why?.message ?? 'it did not run', stayed: old.label };
     const isRollback = why?.kind === 'rollback';
     let kept = '';
     try {

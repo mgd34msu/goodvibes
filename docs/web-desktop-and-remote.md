@@ -93,7 +93,7 @@ Enable only the remote transport modules you need via `/modules` or **Settings â
     ```
 - **Cloudflare Zero Trust (`mod-cloudflare`)**:
   - Manages `cloudflared` named and quick tunnels, custom hostnames, and reachability health directly from GoodVibes.
-  - Lists, adds, changes and deletes the DNS records of a zone. **Change Record** gives the record with the entered ID the type, name and content above it. **Upsert Record** never touches the others when a name has several.
+  - Lists, adds, changes and deletes the DNS records of a zone. **Add Record** adds an A, AAAA, TXT, MX, NS, CAA or SRV record beside the others of its name; only a CNAME is changed, because a name can have just one. **Change Record** gives the record you selected in the list, or whose ID you entered, the type, name and content above it. MX, SRV and CAA are written as in a zone file, such as `10 mail.example.com`.
   - Supports **Cloudflare Access** Zero Trust policies with `RS256`/`ES256` Access JWT verification, coalesced JWKS caching, and redirect-safe `CF-Access-Client-Id` / `CF-Access-Client-Secret` service-token forwarding (preventing credential leaks across cross-origin or HTTP-downgrade redirects).
 - **Tailscale (`mod-tailscale`)**: Tailnet status, peer discovery, and Tailscale Serve/Funnel integration.
 - **Peer Links (`mod-peer-links`)**: Links between your machines, with restricted worktree controls. The level you pick when you create a link is the upper limit for sessions started or handed over through it; sessions already on the machine keep their own level. A session you hand over goes on at the other machine's level. A lower level you set on the session goes with it, and so does the record of the websites and other sources it had read.

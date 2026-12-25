@@ -8,7 +8,7 @@ import {
   type McpPrompt,
 } from '@goodvibes/driver-core';
 import { redactLocalText } from '@goodvibes/redaction';
-import { ensurePrivateSafeTmpCwd, isRestrictedHost, resolveSafeServiceDestination } from '@goodvibes/sandbox';
+import { ensurePrivateSafeTmpCwd, isRestrictedHost, resolveSafeServiceDestination, sessionFolder } from '@goodvibes/sandbox';
 import { isUnresolvedSecretRefValue, type EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
   containsOneUseSecretRef,
@@ -1037,6 +1037,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             command: cfg.command,
             env: resolvedEnv,
             cwd: safeCwd,
+            // One server works for all sessions.
+            sessionFolder: sessionFolder('no-session', dataDir),
             useBubblewrap: effectiveUseBubblewrap,
             boundary: effectiveBoundary,
             isolateNetwork: cfg.isolateNetwork,

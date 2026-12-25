@@ -657,11 +657,14 @@ async function execGitOnce(safeCwd: string, args: readonly string[], options: Gi
       stderr: 'pipe',
       sandboxPolicy: 'contain',
       boundary: requireContainment ? 'required' : 'host-allowed',
-      noOtherPrograms: !filters.active && !hookRun,      ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
+      noOtherPrograms: !filters.active && !hookRun,
+      sessionFolder: hookRun?.sessionFolder ?? filters.sessionFolder,
+      ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
       ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
       ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
     });
     hookRun?.begun(handle.pid);
+    filters.begun(handle.pid);
 
     const readerKillController = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -693,6 +696,7 @@ async function execGitOnce(safeCwd: string, args: readonly string[], options: Gi
     } finally {
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
+      filters.finish();
     }
   }
 
@@ -705,7 +709,10 @@ async function execGitOnce(safeCwd: string, args: readonly string[], options: Gi
     boundary: 'host-allowed',
     useBubblewrap: false,
     allowDangerousEnvKeys: allowedGitEnvKeys,
-    ...(hookRun ? { onStart: (pid: number) => hookRun.begun(pid) } : {}),
+    onStart: (pid) => {
+      hookRun?.begun(pid);
+      filters.begun(pid);
+    },
     ...(options?.maxOutputBytes !== undefined ? { maxOutputBytes: options.maxOutputBytes } : {}),
   }).finally(filters.finish);
   return {

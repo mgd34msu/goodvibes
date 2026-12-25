@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Bot, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { programKey } from '@goodvibes/contracts/programs';
-import { errMsg } from '../lib/rpc-helpers.ts';
+import { errMsg, previewJson } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
@@ -76,14 +76,6 @@ const DEFAULT_ACP_PRESETS: readonly AcpPresetView[] = [
     installed: false,
   },
 ];
-
-function previewJson(val: unknown): string {
-  try {
-    return JSON.stringify(val, null, 2).slice(0, 4000);
-  } catch {
-    return String(val);
-  }
-}
 
 function normalizeAcpAgents(res: unknown): AcpAgentView[] {
   if (!res || typeof res !== 'object') return [];

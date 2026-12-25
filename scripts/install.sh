@@ -106,8 +106,8 @@ EOF
     cp "${FROM_DIR}/${ASSET}" "$ARCHIVE"
     cp "${FROM_DIR}/SHA256SUMS.txt" "${WORK_DIR}/SHA256SUMS.txt"
   else
-    curl --proto '=https' --proto-redir '=https' -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${WORK_DIR}/SHA256SUMS.txt"
-    curl --proto '=https' --proto-redir '=https' -fsSL "${BASE_URL}/${ASSET}" -o "$ARCHIVE"
+    fetch SHA256SUMS.txt
+    fetch "$ASSET"
   fi
 
   EXPECTED_SHA="$(awk -v file="$ASSET" '$2 == file || $2 == "*"file { print $1; exit }' "${WORK_DIR}/SHA256SUMS.txt" | tr '[:upper:]' '[:lower:]')"
@@ -144,7 +144,7 @@ EOF
   fi
 
   NEEDED_KB="$(gzip -l "$ARCHIVE" | awk 'NR == 2 { printf "%d", $2 / 1024 + 1 }')"
-  FREE_KB="$(df -Pk "$WORK_DIR" | awk 'NR == 2 { print $4 }')"
+  FREE_KB="$(free_kb)"
   # The first start of a new version makes a copy of the database.
   DB="${GOODVIBES_HOME:-$HOME/.goodvibes/v4}/goodvibes.db"
   if [ -f "$DB" ] && [ "$(disk_of "$DB")" = "$(disk_of "$WORK_DIR")" ]; then
@@ -246,6 +246,22 @@ EOF
     cat "${WORK_DIR}/refresh" >&2
     exit "$refreshed"
   fi
+}
+
+# A file of the release.
+fetch() {
+  fetched=0
+  curl --proto '=https' --proto-redir '=https' -fsSL "${BASE_URL}/$1" -o "${WORK_DIR}/$1" || fetched="$?"
+  # It could not write what it had received.
+  if [ "$fetched" -eq 23 ]; then
+    rm -f "${WORK_DIR}/$1"
+    echo "Not enough space on the disk: $1 does not fit into the $(($(free_kb) / 1024)) MB that are free in ${INSTALL_DIR}. Nothing was changed." >&2
+  fi
+  return "$fetched"
+}
+
+free_kb() {
+  df -Pk "$WORK_DIR" | awk 'NR == 2 { print $4 }'
 }
 
 # `goodvibes 4.5.0` and the like.

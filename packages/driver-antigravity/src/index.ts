@@ -14,6 +14,7 @@ import {
   type AcpSubprocessLike,
 } from '@goodvibes/driver-acp';
 import {
+  containedTmpFolder,
   isListedModel,
   mergeSessionList,
   ProgramSignInNeededError,
@@ -337,8 +338,9 @@ export class AntigravityAgentDriver implements AgentDriver {
     const logFile = join(logs, `acp-server-goodvibes-${randomUUID()}.log`);
     mkdirSync(logs, { recursive: true, mode: 0o700 });
     const isContained = typeof requireOsContainment === 'function' ? requireOsContainment() : requireOsContainment === true;
-    // A contained program has a temporary folder that goes with its container.
-    const folder = spawnImpl || isContained ? undefined : new AntigravityRunFolder(paths);
+    // A contained program sees no other temporary folder than that of its session.
+    const tmp = isContained ? containedTmpFolder(session.sessionId, stateDir) : tmpdir();
+    const folder = spawnImpl || !tmp ? undefined : new AntigravityRunFolder(paths, tmp);
     const removeFiles = (): void => {
       folder?.end();
       rmSync(logFile, { force: true });

@@ -1,5 +1,7 @@
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import type { DriverId } from '@goodvibes/contracts';
-import { spawnContainedProcess, type ContainedProcessHandle } from '@goodvibes/sandbox';
+import { sessionFolder, spawnContainedProcess, type ContainedProcessHandle } from '@goodvibes/sandbox';
 import { resolveHarnessSandboxBinds } from './env.ts';
 import { recordProgram } from './program-ledger.ts';
 import { endRemains, programLaunch, type ProgramIdentity } from './program-remains.ts';
@@ -12,6 +14,8 @@ export interface ExternalProgramOptions {
   readonly driverId: DriverId;
   /** A managed policy that requires OS containment: the program is contained, or it does not start. */
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
+  /** The session it works for, if any: a contained program shares `/tmp` with the session's commands. */
+  readonly sessionId?: string | undefined;
   readonly claudeConfigDir?: string | undefined;
   /** The session's folders, bound into the sandbox when containment is required. */
   readonly workspaceRoots?: {
@@ -22,9 +26,27 @@ export interface ExternalProgramOptions {
   readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
   readonly stdin?: 'pipe' | 'ignore' | undefined;
-  /** Where running programs are recorded, so that the next daemon start can stop ones left behind. */
+  /** GoodVibes' data: where running programs are recorded, so that the next daemon start can stop ones left behind. */
   readonly stateDir?: string | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
+}
+
+/** Makes the program's own folders, which it couldn't make itself in a home folder it doesn't see. */
+function madeFolders(folders: readonly string[]): readonly string[] {
+  return folders.filter((folder) => {
+    try {
+      mkdirSync(folder, { recursive: true, mode: 0o700 });
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** What a contained program has as `/tmp`: where that is on the computer. */
+export function containedTmpFolder(sessionId: string, stateDir: string | undefined): string | undefined {
+  const folder = sessionFolder(sessionId, stateDir);
+  return folder && join(folder, 'tmp');
 }
 
 /** Programs that have ended, while something they started is still being ended. */
@@ -79,13 +101,23 @@ export function spawnExternalProgram(
       claudeConfigDir: options.claudeConfigDir,
     });
     const roots = options.workspaceRoots;
+    const folder = sessionFolder(options.sessionId ?? 'no-session', options.stateDir);
+    // It sees and writes the home folder like the agent's commands. In a session that may only read, it has just its own
+    // folders there, and those of the programs it may start.
+    const isHomeOpen = folder !== undefined && !roots?.primaryReadOnly;
     handle = spawnContained(argv, {
       ...common,
       sandboxPolicy: 'contain',
       boundary: 'required',
+      ...(folder ? { sessionFolder: folder } : {}),
       ...(roots?.primaryReadOnly ? { readOnlyCwd: true } : {}),
-      extraRoBinds: [...new Set([...binds.extraRoBinds, ...(options.extraRoBinds ?? []), ...(roots?.roRoots ?? [])])],
-      extraRwBinds: [...new Set([...binds.extraRwBinds, ...(options.extraRwBinds ?? []), ...(roots?.rwRoots ?? [])])],
+      extraRoBinds: [...new Set([...(isHomeOpen ? [] : binds.extraRoBinds), ...(options.extraRoBinds ?? []), ...(roots?.roRoots ?? [])])],
+      extraRwBinds: [...new Set([
+        ...binds.extraRwBinds,
+        ...(isHomeOpen ? [] : madeFolders(binds.missingFolders)),
+        ...(options.extraRwBinds ?? []),
+        ...(roots?.rwRoots ?? []),
+      ])],
     });
   } else {
     handle = spawnContained(argv, {

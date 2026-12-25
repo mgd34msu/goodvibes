@@ -13,6 +13,7 @@ import {
   foldedSearchTerms,
   foldSearchText,
   HandoffSecurityStateSchema,
+  PDF_QUESTION,
   PermissionModeSchema,
   holdsEveryTerm,
   holdsOnlyStarted,
@@ -31,7 +32,7 @@ import {
   type SessionRecord,
   type ToolActivitySummary,
 } from '@goodvibes/contracts';
-import { drawPdfPart, pdfPageSizes, pdfWords } from '@goodvibes/documents/pdf';
+import { answerAboutPdf } from '@goodvibes/documents/pdf';
 import {
   COMPACT_COMMAND,
   programCommand,
@@ -945,8 +946,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     if (!file?.dataBase64) throw new Error('This file is no longer attached to the message.');
     return file;
   };
-  const attachedFile = (p: z.infer<typeof attachmentInput>): Promise<string> =>
-    shownFile(dataDir, p.sessionId, `${p.messageId}\n${p.attachmentId}`, () => attachmentOf(p));
 
   ctx.registerRpc({
     method: 'session.attachedPicture',
@@ -962,43 +961,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'session.attachedPdf',
     riskClass: 'read',
-    description: 'Say how many pages a PDF attached to a message has, and how large each is in points',
-    inputSchema: attachmentInput,
+    description: 'Say how large the pages of a PDF attached to a message are, or draw one of them, or fetch the words on some with their places',
+    inputSchema: attachmentInput.extend(PDF_QUESTION),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
-      return { pages: await pdfPageSizes(await attachedFile(p)) };
-    },
-  });
-
-  ctx.registerRpc({
-    method: 'session.attachedPdfPage',
-    riskClass: 'read',
-    description: 'Fetch a page of a PDF attached to a message as a picture, drawn that many pixels wide, or a part of it',
-    inputSchema: attachmentInput.extend({
-      page: z.number().int().positive(),
-      width: z.number().int().positive(),
-      part: z.object({
-        x: z.number().int().nonnegative(),
-        y: z.number().int().nonnegative(),
-        width: z.number().int().positive(),
-        height: z.number().int().positive(),
-      }).optional(),
-    }),
-    handler: async (p) => {
-      assertSessionScope(p.sessionId);
-      const { mimeType, bytes } = await drawPdfPart(await attachedFile(p), p);
-      return { mimeType, dataBase64: Buffer.from(bytes).toString('base64') };
-    },
-  });
-
-  ctx.registerRpc({
-    method: 'session.attachedPdfWords',
-    riskClass: 'read',
-    description: 'Fetch the words on some pages of a PDF attached to a message with their places, or on fewer pages when they hold very much',
-    inputSchema: attachmentInput.extend({ first: z.number().int().positive(), last: z.number().int().positive() }),
-    handler: async (p) => {
-      assertSessionScope(p.sessionId);
-      return { pages: await pdfWords(await attachedFile(p), p.first, p.last) };
+      return answerAboutPdf(await shownFile(dataDir, p.sessionId, `${p.messageId}\n${p.attachmentId}`, () => attachmentOf(p)), p);
     },
   });
 

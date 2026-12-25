@@ -20,14 +20,14 @@ export function followAccountCodes(tui: TuiSessionState, actions: Pick<TuiSessio
     const ticket = inspectorRefreshTicketMap.get(wm);
     void loadResourceInspector(tui, 'channels').then((fresh) => {
       if (!isOpen()) return;
-      // An empty answer is a daemon that did not reply; a refresh or a new code since then is newer than this one.
-      if (fresh.items.length > 0 && inspectorRefreshTicketMap.get(wm) === ticket) {
+      // A refresh or a new code since then is newer than this one.
+      if (fresh.problem === undefined && inspectorRefreshTicketMap.get(wm) === ticket) {
         const added = wm.items.find((i) => {
           if (!i.accountCode) return false;
           const now = fresh.items.find((f) => f.id === i.id);
           return now !== undefined && now.status === 'ok' && !now.accountCode;
         });
-        showItems(wm, fresh.items);
+        showItems(wm, fresh);
         if (added) wm.statusNotice = doneNotice(`Your account was added to ${added.label}`);
         actions.renderNow();
       }
@@ -49,7 +49,7 @@ export function createAccountCode(tui: TuiSessionState, actions: TuiSessionActio
     .then(async ({ code }) => {
       const fresh = await loadResourceInspector(tui, 'channels');
       if (!isOpen() || inspectorRefreshTicketMap.get(wm) !== ticket) return;
-      showItems(wm, fresh.items);
+      showItems(wm, fresh);
       wm.statusNotice = `Send ${code} once in ${channel.label}`;
       actions.renderNow();
       followAccountCodes(tui, actions, wm);

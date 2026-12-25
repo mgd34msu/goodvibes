@@ -1,14 +1,20 @@
+import { randomUUID } from 'node:crypto';
 import {
-  accessSync, closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeFileSync,
+  accessSync, closeSync, constants, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { detectBubblewrapPath, runBackendSyncProbe } from './backends.ts';
 import { readTextFileNoFollowSync } from './fs-safety.ts';
 import { pythonEnvironment, quote } from './git-filters.ts';
-import { ensurePrivateSafeTmpCwd, isPathAtOrInside, listStandInRoots } from './paths.ts';
+import { explainHookName } from './git-identity.ts';
+import { isPathAtOrInside } from './paths.ts';
+import { PrivateFolder } from './private-folder.ts';
+import { foldersOfPerson } from './session-folder.ts';
 import { runContained, unrefTimer } from './spawn.ts';
 import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
+
+const homeFolder = (): string => process.env['HOME']?.trim() || homedir();
 
 /** The hooks Git runs around a commit, in its order. Every other hook of a repository stays off. */
 export const COMMIT_HOOKS = ['pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit'] as const;
@@ -74,7 +80,7 @@ export async function findCommitHooks(
   const named = async (at: CommitHook): Promise<CommitHookProgram[]> => {
     if (!isSet.has(at)) return [];
     const res = await ask('hook', 'list', '-z', at);
-    if (res.exitCode === 128) fault ??= res.stderr.replace(/^fatal: /gm, '').trim();
+    if (res.exitCode === 128) fault ??= explainHookName(res.stderr, worktree).replace(/^fatal: /gm, '').trim();
     return (res.exitCode === 0 ? res.stdout.split('\0') : []).flatMap((name) => {
       const command = commands.get(name);
       if (command?.trim() === '') fault ??= `The setting hook.${name}.command is empty.`;
@@ -116,7 +122,7 @@ function commandInSandbox(
   command: string,
   isShown: (path: string) => boolean,
 ): { readonly text: string; readonly outside: readonly string[] } {
-  const home = process.env['HOME']?.trim() || homedir();
+  const home = homeFolder();
   const outside = new Set<string>();
   const text = command.replace(PATHS_IN_COMMAND, (word: string, bare?: string, inDouble?: string, inSingle?: string) => {
     const path = (bare ?? inDouble ?? inSingle ?? '').replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/)/, home);
@@ -146,7 +152,7 @@ function commandInSandbox(
 }
 
 /** What the safety flags and the environment of Git runs would otherwise hand down to the Git runs of a hook. */
-const NOT_FOR_HOOKS = 'GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_NOSYSTEM GIT_ALLOW_PROTOCOL GIT_NO_LAZY_FETCH GIT_ASKPASS GIT_PAGER';
+const NOT_FOR_HOOKS = 'GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_NOSYSTEM GIT_ALLOW_PROTOCOL GIT_NO_LAZY_FETCH GIT_ASKPASS GIT_PAGER LANGUAGE';
 
 /** Of a longer output the end is shown, where a program says what went wrong. */
 const MAX_OUTPUT_BYTES = 1024 * 1024;
@@ -180,23 +186,36 @@ export class CommitHookRun {
   /** What the sandbox has to show when Git as a whole runs in it. */
   readonly writable: readonly string[];
   readonly readable: readonly string[];
+  /** What the hooks of this commit see as `/tmp`, as for a session. With it they see all that an agent's commands see. */
+  readonly sessionFolder: string;
   private readonly programs: readonly CommitHookProgram[];
   private readonly folder: string;
   private readonly releases: NonNullable<WrappedCommand['release']>[] = [];
+  private readonly keepFor: NonNullable<WrappedCommand['keepFor']>[] = [];
   private pid: number | undefined;
   private isOver = false;
 
-  constructor(input: CommitHookInput) {
-    const { hooks, gitDir, contained } = input;
+  static async prepare(input: CommitHookInput): Promise<CommitHookRun> {
+    return new CommitHookRun(input, await PrivateFolder.make('commit-hooks'));
+  }
+
+  private constructor(input: CommitHookInput, private readonly ownFolder: PrivateFolder) {
+    const { hooks, worktree, gitDir, gitFolder, contained } = input;
     this.programs = hooks.programs;
-    this.folder = contained ? mkdtempSync(join(gitDir, 'gv-hooks-')) : makePrivateFolder();
+    this.folder = ownFolder.path;
     try {
+      if (contained) this.folder = ownFolder.makeElsewhere(join(gitDir, `gv-hooks-${randomUUID()}`));
+      this.sessionFolder = ownFolder.makeSessionFolder();
+      const inSight = [worktree, gitFolder, ...foldersOfPerson(realpathSync(homeFolder()))];
+      const isShown = (path: string): boolean => inSight.some((folder) => isPathAtOrInside(path, folder));
       const shown = new Set<string>();
+      const language = process.env['LANGUAGE'];
+      const ownLanguage = language ? `export LANGUAGE=${quote(language)}\n` : '';
       for (const at of new Set(hooks.programs.map((program) => program.at))) {
-        const steps = hooks.programs.flatMap((program, i) => (program.at === at ? [this.stepFor(program, i, input, shown)] : []));
+        const steps = hooks.programs.flatMap((program, i) => (program.at === at ? [this.stepFor(program, i, input, isShown, shown)] : []));
         const script = join(this.folder, at);
         // As Git does it, all of them run, also when one has failed.
-        writeFileSync(script, `#!/bin/sh\nunset ${NOT_FOR_HOOKS}\nfailed=0\n${steps.join('')}exit "$failed"\n`, { mode: 0o700, flag: 'wx' });
+        writeFileSync(script, `#!/bin/sh\nunset ${NOT_FOR_HOOKS}\n${ownLanguage}failed=0\n${steps.join('')}exit "$failed"\n`, { mode: 0o700, flag: 'wx' });
         // Git leaves out what it can't start, and says nothing.
         accessSync(script, constants.X_OK);
       }
@@ -209,10 +228,12 @@ export class CommitHookRun {
     }
   }
 
-  /** The part of a script that runs one program. What the sandbox has to show for it is added to `shown`. */
-  private stepFor(program: CommitHookProgram, i: number, input: CommitHookInput, shown: Set<string>): string {
-    const { worktree, gitFolder, contained, useSandbox } = input;
-    const isShown = (path: string): boolean => isPathAtOrInside(path, worktree) || isPathAtOrInside(path, gitFolder);
+  /**
+   * The part of a script that runs one program. The sandbox shows it what `isShown` says. What it has to show for this
+   * program besides that is added to `shown`.
+   */
+  private stepFor(program: CommitHookProgram, i: number, input: CommitHookInput, isShown: (path: string) => boolean, shown: Set<string>): string {
+    const { worktree, contained, useSandbox } = input;
     const inTemp = (temp: string): string => `export TMPDIR=${quote(temp)} TEMP=${quote(temp)} TMP=${quote(temp)}`;
     let argv: readonly string[];
     let inSandbox: string;
@@ -230,23 +251,28 @@ export class CommitHookRun {
       const real = realpathSync(isAbsolute(file) ? file : join(worktree, file));
       argv = [isAbsolute(file) ? file : `./${file}`];
       inSandbox = 'exec "$0" "$@"';
-      outside = [...(isAbsolute(folder) && !isShown(folder) ? [folder] : []), ...(isShown(real) ? [] : [real])];
+      outside = [...(isAbsolute(folder) ? [folder] : []), real];
     }
+    // What is in sight already would be read-only as a mount of its own.
+    outside = outside.filter((path) => !isShown(path));
     for (const path of outside) shown.add(path);
 
     let command = argv.map(quote).join(' ');
     if (contained) {
       if (detectBubblewrapPath()) command = `${inTemp('/tmp')}\n${command}`;
     } else if (useSandbox) {
-      const temp = detectBubblewrapPath() ? '/tmp' : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
+      const onDisk = join(this.sessionFolder, 'tmp');
+      const temp = detectBubblewrapPath() ? '/tmp' : onDisk;
       const wrapped = wrapContainedCommand(['/bin/sh', '-c', `${inTemp(temp)}\n${inSandbox}`, argv.at(-1)!], {
         cwd: worktree,
         useBubblewrap: true,
         boundary: 'host-allowed',
         extraRoBinds: outside,
-        privateTmpDir: temp,
+        privateTmpDir: onDisk,
+        sessionFolder: this.sessionFolder,
       });
       if (wrapped.release) this.releases.push(wrapped.release);
+      if (wrapped.keepFor) this.keepFor.push(wrapped.keepFor);
       if (wrapped.containmentStatus === 'active') {
         command = `${wrapped.sandboxBackend === 'landlock' ? 'BUN_BE_BUN=1 ' : ''}${wrapped.cmd.map(quote).join(' ')}`;
       }
@@ -271,7 +297,8 @@ rm -f ${at('running')}
   /** To be told once Git runs. */
   begun(pid: number): void {
     this.pid = pid;
-    this.write('git', String(pid));
+    this.ownFolder.begun(pid);
+    for (const keepFor of this.keepFor) keepFor(pid);
   }
 
   /** Never through a link: what runs in the sandbox may be able to put one there. */
@@ -363,7 +390,7 @@ rm -f ${at('running')}
   finish(): void {
     this.isOver = true;
     for (const note of this.releases.splice(0).flatMap((release) => release())) console.warn(`[goodvibes:sandbox] ${note}`);
-    rmSync(this.folder, { recursive: true, force: true });
+    this.ownFolder.remove();
   }
 }
 
@@ -401,38 +428,5 @@ function signal(processes: readonly SeenProcess[], name: NodeJS.Signals): void {
     } catch {
       // It has just ended.
     }
-  }
-}
-
-/** A folder that is covered in every sandbox: the scripts in it run outside, so nothing in there may write to them. */
-function makePrivateFolder(): string {
-  const place = listStandInRoots(process.env['HOME']?.trim() || homedir())[0];
-  if (!place) throw new Error('the folder of GoodVibes was not found');
-  const root = join(dirname(place), 'commit-hooks');
-  mkdirSync(root, { recursive: true, mode: 0o700 });
-  clearAbandoned(root);
-  return mkdtempSync(join(root, `${process.pid}-`));
-}
-
-const isRunning = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
-  }
-};
-
-/** Removes what a service that was killed has left behind, once its commit has ended too. */
-function clearAbandoned(root: string): void {
-  for (const entry of readdirSync(root)) {
-    if (isRunning(Number.parseInt(entry, 10) || process.pid)) continue;
-    let git = 0;
-    try {
-      git = Number(readFileSync(join(root, entry, 'git'), 'utf8'));
-    } catch {
-      // It never came to the commit.
-    }
-    if (!git || !isRunning(git)) rmSync(join(root, entry), { recursive: true, force: true });
   }
 }

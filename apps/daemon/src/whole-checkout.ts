@@ -37,8 +37,8 @@ export interface UpdatePlan {
   readonly cwd: string;
   /** The packages the old version has, as Bun names their folders. */
   readonly packages: readonly string[];
-  /** The enabled modules that did not run in the old version either: they do not hold the new one up. */
-  readonly brokenModules: readonly string[];
+  /** The opt-in modules that ran in the old version. They have to run in the new one too. */
+  readonly modulesBefore: readonly string[];
   /** Why it goes back. */
   readonly why?: { readonly kind: 'update-error' | 'rollback'; readonly message: string; readonly reason?: string | undefined } | undefined;
 }

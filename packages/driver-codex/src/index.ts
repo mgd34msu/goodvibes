@@ -101,6 +101,7 @@ export class CodexAgentDriver implements AgentDriver {
     cwd: string,
     party?: DriverSessionOptions['turnInputParty'],
     folders?: {
+      readonly sessionId: string;
       readonly workspace: ReturnType<typeof partitionWorkspaceBinds>;
       readonly attachments: string | undefined;
     },
@@ -123,6 +124,7 @@ export class CodexAgentDriver implements AgentDriver {
       env,
       driverId: 'codex',
       requireOsContainment: this.options.requireOsContainment,
+      sessionId: folders?.sessionId,
       workspaceRoots: folders?.workspace,
       extraRoBinds: folders?.attachments ? [folders.attachments] : undefined,
       stateDir: this.options.stateDir,
@@ -338,6 +340,7 @@ export class CodexAgentDriver implements AgentDriver {
     const marked = partitionWorkspaceBinds(cwd, additionalWorkspaceRoots, readOnlyWorkspaceRoots);
     return CodexConversation.open({
       program: await this.spawnAppServer(cwd, turnInputParty, {
+        sessionId: sessionOpts.sessionId,
         workspace: partitionWorkspaceBinds(cwd, additionalWorkspaceRoots, readOnlyWorkspaceRoots, level === 'off' || isNonOwner),
         attachments: attachmentsDir,
       }),

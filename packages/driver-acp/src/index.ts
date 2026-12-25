@@ -683,6 +683,7 @@ export class AcpAgentDriver implements AgentDriver {
           env: baseEnv,
           driverId: this.id,
           requireOsContainment: this.options.requireOsContainment,
+          sessionId: sessionOpts.sessionId,
           claudeConfigDir: sessionOpts.claudeConfigDir,
           workspaceRoots: activeBinds,
           extraRoBinds: [

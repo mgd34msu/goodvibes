@@ -13,7 +13,7 @@ import {
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { ReadListPage } from '@goodvibes/contracts';
 import { openExternalUrl } from '../lib/desktop-bridge.ts';
-import { errMsg } from '../lib/rpc-helpers.ts';
+import { errMsg, previewJson } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useForgeList, type ForgeList } from '../lib/use-forge-list.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
@@ -94,14 +94,6 @@ function ForgeRow(props: { readonly name: string; readonly title: string; readon
 }
 
 const KANBAN_STATUSES = ['backlog', 'triage', 'ready', 'in_progress', 'review', 'done', 'blocked'] as const;
-
-function previewJson(val: unknown): string {
-  try {
-    return JSON.stringify(val, null, 2).slice(0, 4000);
-  } catch {
-    return String(val);
-  }
-}
 
 function asRecord(val: unknown): Record<string, unknown> | null {
   return val !== null && typeof val === 'object' && !Array.isArray(val)

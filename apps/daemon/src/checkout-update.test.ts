@@ -84,7 +84,7 @@ async function change(root: string, run: CommandRunner, dataDir: string, receipt
   const update = new CheckoutUpdate({ root, startCommand: ['start'] }, run);
   const { installed, newest } = await update.look();
   await update.prepare(newest, new AbortController().signal);
-  await update.change({ old: installed, newest, dataDir, brokenModules: [] }, receipts);
+  await update.change({ old: installed, newest, dataDir, modulesBefore: [] }, receipts);
   return update;
 }
 
@@ -143,13 +143,13 @@ describe('updating a Git checkout', () => {
     const update = await change(root, machine(root), dataDir, receipts);
     const crashing = new BootRollbackCoordinator({ dataDir, currentVersion: '1.1.0' });
     for (let start = 1; start <= 3; start += 1) {
-      expect(await update.goBackFromCrashes(dataDir, crashing)).toBeUndefined();
+      expect(await update.goBackFromFailure(dataDir, crashing)).toBeUndefined();
       crashing.recordBootAttempt();
     }
     write(root, 'page.txt', 'mine');
-    const undone = await update.goBackFromCrashes(dataDir, crashing);
-    expect(undone?.told).toMatch(/^1\.1\.0 \(\w+\) crashed 3 times in a row after its start\. 1\.0\.0 \(\w+\) is back\. What was done since the update is still there\. What you had changed is in page\.txt\.yours\.$/);
+    const undone = await update.goBackFromFailure(dataDir, crashing);
+    expect(undone?.receipt.message).toMatch(/^1\.1\.0 \(\w+\) crashed 3 times in a row after its start\. 1\.0\.0 \(\w+\) is back\. What was done since the update is still there\. What you had changed is in page\.txt\.yours\.$/);
     expect([versionIn(root), webAppIn(root), packageIn(root, '1.0.0'), readFileSync(join(root, 'page.txt.yours'), 'utf8')]).toEqual(['1.0.0', '1.0.0', '1.0.0', 'mine']);
-    expect(receipts.getRejectedVersion()).toBe(undone?.plan.newest.label ?? '');
+    expect(receipts.getRejectedVersion()).toBe(undone?.rejectedVersion ?? '');
   });
 });

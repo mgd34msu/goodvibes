@@ -1071,22 +1071,16 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       writeFileSync(join(bareSub, 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
       expect(buildHardenedGitArgs(bareSub, ['status'])).toContain('filter.outerevil.clean=');
 
-      // 4. Git 2.55 hook.<event>.enabled=false emits only hook.<event>.enabled=false (no fatal hook.<event>.event=),
-      //    while hook.<event>.{command,event} colliding with known hook event names fails closed.
-      writeFileSync(cfgPath, `${baseCfg}\n[hook "pre-commit"]\n\tenabled = false\n`, 'utf8');
-      const hookEnabledArgs = buildHardenedGitArgs(dir, ['status']);
-      expect(hookEnabledArgs).toContain('hook.pre-commit.enabled=false');
-      expect(hookEnabledArgs).not.toContain('hook.pre-commit.event=');
-      expect(hookEnabledArgs).not.toContain('hook.pre-commit.command=');
+      // 4. Every hook with an event is switched off by its name. Without an event it never runs, and to switch it off by
+      //    a name that is an event's would switch off the hook files for that event too.
+      writeFileSync(cfgPath, `${baseCfg}\n[hook "pre-commit"]\n\tenabled = true\n\tcommand = echo pwn\n`, 'utf8');
+      expect(buildHardenedGitArgs(dir, ['status']).join(' ')).not.toContain('hook.pre-commit.');
 
-      writeFileSync(cfgPath, `${baseCfg}\n[hook "pre-commit"]\n\tcommand = echo pwn\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
-
-      writeFileSync(cfgPath, `${baseCfg}\n[hook "custom-hook"]\n\tevent = pre-commit\n\tcommand = echo pwn\n`, 'utf8');
+      writeFileSync(cfgPath, `${baseCfg}\n[hook "custom-hook"]\n\tevent = pre-commit\n\tcommand = echo pwn\n[hook "a=b"]\n\tevent = pre-commit\n`, 'utf8');
       const customHookArgs = buildHardenedGitArgs(dir, ['status']);
       expect(customHookArgs).toContain('hook.custom-hook.event=');
-      expect(customHookArgs).toContain('hook.custom-hook.command=');
       expect(customHookArgs).toContain('hook.custom-hook.enabled=false');
+      expect(customHookArgs).toContain('--config-env=hook.a=b.enabled=GIT_TERMINAL_PROMPT');
 
       // 5. OS containment option threads through both direct helpers and createVcsGitModule
       rmSync(reftableDecoy, { recursive: true, force: true });

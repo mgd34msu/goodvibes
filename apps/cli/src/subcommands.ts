@@ -15,6 +15,7 @@ import {
 } from '@goodvibes/contracts';
 import { runContained } from '@goodvibes/sandbox';
 import { emitUsageError } from './cli-args.ts';
+import { readKnowledge } from './knowledge-entries.ts';
 import { projectToStartIn } from './session-folder.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { runInteractivePicker } from './tui/palette.ts';
@@ -1146,18 +1147,8 @@ export async function handleExtendedSubcommand(input: {
       return emitUsageError(`Unknown knowledge subcommand "${act}". Usage: goodvibes knowledge [search <query>|save <title> <body>|delete <id>]`, output, out, errOut);
     }
     const q = act === 'search' ? subArgs.slice(1).join(' ').trim() : '';
-    if (q) {
-      printVal(await ensureModuleRpc(client, 'mod-knowledge', 'knowledge.search', { query: q }, { autoEnable: false }));
-      return 0;
-    }
-    printVal({
-      nodes: await readWholeList(async (offset) => {
-        const page = await ensureModuleRpc<{ nodes: Array<{ id: string }>; total: number }>(
-          client, 'mod-knowledge', 'knowledge.list', { limit: 500, offset }, { autoEnable: false },
-        );
-        return { items: page.nodes, total: page.total };
-      }),
-    });
+    const found = await readKnowledge((method, params) => ensureModuleRpc(client, 'mod-knowledge', method, params, { autoEnable: false }), q);
+    printVal(q ? found : { nodes: found.nodes });
     return 0;
   }
 
@@ -1342,7 +1333,7 @@ export async function handleExtendedSubcommand(input: {
       return 124;
     }
     if (act === 'runs') {
-      printVal(await ensureModuleRpc(client, 'mod-workflows', 'workflows.runs', {}, { autoEnable: false }));
+      printVal(await ensureModuleRpc(client, 'mod-workflows', 'workflows.runs', { limit: 500 }, { autoEnable: false }));
       return 0;
     }
     if (act !== undefined && act !== 'list') {

@@ -657,7 +657,12 @@ export function resolveHarnessSandboxBinds(
     readonly homeDir?: string | undefined;
     readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   },
-): { readonly extraRoBinds: string[]; readonly extraRwBinds: string[] } {
+): {
+  readonly extraRoBinds: string[];
+  readonly extraRwBinds: string[];
+  /** The program's own folders that aren't there yet. Not for ACP: the list has those of several agents. */
+  readonly missingFolders: string[];
+} {
   const effectiveEnv = options?.env ?? process.env;
   const home = options?.homeDir?.trim() || getEnvValueCaseInsensitive(effectiveEnv, 'HOME') || homedir();
   const expandHomePath = (raw: string): string => {
@@ -748,6 +753,7 @@ export function resolveHarnessSandboxBinds(
   return {
     extraRoBinds: roCandidates.filter((p) => existsSync(p)),
     extraRwBinds: rwCandidates.filter((p) => existsSync(p)),
+    missingFolders: driverId === 'acp' ? [] : rwCandidates.filter((p) => !p.endsWith('.json') && !existsSync(p)),
   };
 }
 

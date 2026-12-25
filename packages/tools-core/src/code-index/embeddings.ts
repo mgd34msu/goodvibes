@@ -7,7 +7,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { CODE_VECTOR_DIMS, normalizeVector } from './sqlite-vec-loader.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { foldSearchText, unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Shared 384-dim embedding provider registry with deterministic hashed fallback and HTTP batch
@@ -89,6 +89,39 @@ export const HASHED_EMBEDDING_PROVIDER: EmbeddingProvider = {
     });
   },
 };
+
+/** The words of a text without capitals and accents, those within a name like `runBackupScript` included. */
+function wordsIn(text: string): ReadonlySet<string> {
+  const words = foldSearchText(text.replace(/([a-z0-9])([A-Z])/g, '$1 $2')).split(/[^\p{L}\p{N}]+/u);
+  return new Set(words.filter((word) => word.length >= 3));
+}
+
+/**
+ * The vectors of the built-in provider are so short that texts with nothing in common come close to each other by
+ * chance. This tells whether a text it found really holds a word like one of the query ("tomatos" and "tomatoes").
+ */
+export function holdsWordLike(query: string): (text: string) => boolean {
+  const piecesOf = (word: string): ReadonlySet<string> => new Set(Array.from({ length: word.length - 2 }, (_, i) => word.slice(i, i + 3)));
+  const wanted = [...wordsIn(query)].map((word) => ({ word, pieces: piecesOf(word) }));
+  const wantedWith = new Map<string, Array<(typeof wanted)[number]>>();
+  for (const entry of wanted) {
+    for (const piece of entry.pieces) wantedWith.set(piece, [...(wantedWith.get(piece) ?? []), entry]);
+  }
+  return (text) => {
+    for (const word of wordsIn(text)) {
+      const pieces = piecesOf(word);
+      const shared = new Map<(typeof wanted)[number], number>();
+      for (const piece of pieces) {
+        for (const entry of wantedWith.get(piece) ?? []) shared.set(entry, (shared.get(entry) ?? 0) + 1);
+      }
+      for (const [entry, count] of shared) {
+        const isPart = count === Math.min(entry.pieces.size, pieces.size) && Math.min(entry.word.length, word.length) >= 4;
+        if (word === entry.word || isPart || 4 * count >= entry.pieces.size + pieces.size) return true;
+      }
+    }
+    return false;
+  };
+}
 
 export interface HttpEmbeddingProviderConfig {
   readonly id: 'openai' | 'openai-compatible' | 'gemini' | 'mistral' | 'ollama';

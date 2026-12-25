@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import type { DnsLookupFn } from '@goodvibes/sandbox';
 import { CloudflareApiClient } from './client.ts';
+import { type CloudflareDnsRecordInput, DNS_RECORD_TYPES, dnsContentKey, dnsRecordBody } from './dns-content.ts';
 import { assertValidDnsRecordName, normalizeHostname } from './hostnames.ts';
 import { CloudflareControlPlaneManager, type CloudflareManagerOptions } from './manager.ts';
 import {
@@ -122,52 +123,23 @@ export class CloudflareService {
   }
 
   /**
-   * Changes the record `recordId`. Without one it changes the only record of that type and name, and adds a record when
-   * there is none or when there are several with other contents: which of those was meant is not known.
+   * Changes the record `recordId`. Without one it adds a record beside the others of its name. One that says the same
+   * already gets what else was given, and as a name can have only one CNAME, that one is changed.
    */
-  async upsertDnsRecord(input: {
-    readonly zoneId: string;
-    readonly recordId?: string | undefined;
-    readonly type: 'A' | 'AAAA' | 'CNAME' | 'TXT';
-    readonly name: string;
-    readonly content: string;
-    readonly proxied?: boolean | undefined;
-    readonly ttl?: number | undefined;
-    readonly comment?: string | undefined;
-  }): Promise<CloudflareDnsRecord> {
+  async upsertDnsRecord(
+    input: CloudflareDnsRecordInput & { readonly zoneId: string; readonly recordId?: string | undefined },
+  ): Promise<CloudflareDnsRecord> {
     const client = await this.getApiClient();
-    const normalizedName = assertValidDnsRecordName(input.name);
-    let recordId = input.recordId;
-    if (recordId === undefined) {
-      const existing = await client.listDnsRecords(input.zoneId, {
-        type: input.type,
-        name: normalizedName,
-      });
-      const matches = existing.filter(
-        (r) => r.type.toUpperCase() === input.type && normalizeHostname(r.name) === normalizedName,
-      );
-      const targetContent = input.content.trim();
-      recordId = (matches.find((r) => r.content.trim() === targetContent) ?? (matches.length === 1 ? matches[0] : undefined))?.id;
-    }
-    if (recordId) {
-      return client.updateDnsRecord(input.zoneId, recordId, {
-        type: input.type,
-        name: normalizedName,
-        content: input.content,
-        proxied: input.proxied,
-        ttl: input.ttl,
-        comment: input.comment,
-      });
-    }
-    return client.createDnsRecord({
-      zoneId: input.zoneId,
-      type: input.type,
-      name: normalizedName,
-      content: input.content,
-      proxied: input.proxied,
-      ...(input.ttl !== undefined ? { ttl: input.ttl } : {}),
-      ...(input.comment !== undefined ? { comment: input.comment } : {}),
-    });
+    const { zoneId, recordId, ...given } = input;
+    const record = { ...given, name: assertValidDnsRecordName(input.name) };
+    if (recordId !== undefined) return client.updateDnsRecord(zoneId, recordId, record);
+    dnsRecordBody(record); // Refuses what can't be sent before anything is asked.
+    const key = dnsContentKey(input.type, input.content);
+    const same = (await client.listDnsRecords(zoneId, { type: input.type, name: record.name })).find((r) =>
+      r.type.toUpperCase() === input.type
+      && normalizeHostname(r.name) === record.name
+      && (input.type === 'CNAME' || dnsContentKey(input.type, r.content) === key));
+    return same ? client.updateDnsRecord(zoneId, same.id, record) : client.createDnsRecord({ ...record, zoneId });
   }
 
   async deleteDnsRecord(zoneId: string, recordId: string): Promise<void> {
@@ -556,12 +528,12 @@ export function createCloudflareModule(
       ctx.registerRpc({
         method: 'cloudflare.dns.upsert',
         riskClass: 'admin',
-        description: 'Change the DNS record recordId, or without one: change the only record of that type and name, otherwise add one (upsert)',
+        description: 'Change the DNS record recordId, or without one: add a record beside the others of its name (upsert; a name has only one CNAME, which is changed). content is written as in a zone file, for example "10 mail.example.com" for MX, "10 5 5060 sip.example.com" for SRV, 0 issue "letsencrypt.org" for CAA',
         inputSchema: z
           .object({
             zoneId: z.string().min(1),
             recordId: z.string().min(1).optional(),
-            type: z.enum(['A', 'AAAA', 'CNAME', 'TXT']),
+            type: z.enum(DNS_RECORD_TYPES),
             name: z.string().min(1),
             content: z.string().min(1),
             proxied: z.boolean().optional(),

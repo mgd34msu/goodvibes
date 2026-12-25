@@ -119,7 +119,7 @@ export {
   type LinuxCgroupWrapResult,
   type WrapWithLinuxCgroupOptions,
 } from './linux-cgroup.ts';
-export { removeOldSessionFolders, removeSessionFolder, sessionFolder, shareSessionFolder } from './session-folder.ts';
+export { discardFolder, removeOldSessionFolders, removeSessionFolder, sessionFolder, shareSessionFolder } from './session-folder.ts';
 export {
   resolveShellCommandArgv,
   type ResolveShellCommandOptions,
@@ -150,7 +150,7 @@ export { canLeaveOutFiles, planGitFilters, runGitAlsoOutsideSparse,type GitFilte
 export {
   CommitHookRun, findCommitHooks, hookLabel, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
 } from './git-hooks.ts';
-export { withoutPersonalHooks } from './git-identity.ts';
+export { withoutHook, withoutPersonalHooks } from './git-identity.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfJob } from './workflow-jobs.ts';
 export { Pace, rest, STEP_MS } from './pace.ts';

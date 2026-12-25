@@ -643,6 +643,7 @@ sleep 10
 
     const updatedSsh = await svc.upsertDnsRecord({
       zoneId: 'zone_40',
+      recordId: 'rec_ssh',
       type: 'A',
       name: 'ssh.example.com',
       content: '203.0.113.20',

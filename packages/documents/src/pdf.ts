@@ -28,17 +28,21 @@ export interface PdfPagePart {
  */
 export type PdfWords = [text: string, x: number, y: number, length: number, height: number, degrees: number, isLineEnd: 0 | 1];
 
-/** How wide and high each page of the PDF in this file is, in points. Fails with the reason when it cannot be opened. */
-export const pdfPageSizes = (path: string, signal?: AbortSignal): Promise<ReadonlyArray<readonly [number, number]>> =>
-  inMediaWorker('pdfSizes', { path }, signal);
-
-/** A page of the PDF in this file as a picture. */
-export const drawPdfPart = (path: string, which: PdfPagePart, signal?: AbortSignal): Promise<Picture> =>
-  inMediaWorker('pdfPart', { path, ...which }, signal);
-
-/** The words on the pages from `first` to `last` of the PDF in this file. It can be fewer pages when they hold very much. */
-export const pdfWords = (path: string, first: number, last: number, signal?: AbortSignal): Promise<ReadonlyArray<readonly PdfWords[]>> =>
-  inMediaWorker('pdfWords', { path, first, last }, signal);
+/**
+ * What a viewer gets of the PDF in this file: a page drawn as a picture, or the words on the pages from `first` to `last`,
+ * which can be fewer pages when they hold very much. Without either: how wide and high each page is, in points. Fails
+ * with the reason when the file or the page cannot be read.
+ */
+export async function answerAboutPdf(path: string, { draw, words }: {
+  readonly draw?: PdfPagePart | undefined;
+  readonly words?: { readonly first: number; readonly last: number } | undefined;
+}): Promise<object> {
+  if (draw) {
+    const { mimeType, bytes } = await inMediaWorker('pdfPart', { path, ...draw });
+    return { mimeType, dataBase64: Buffer.from(bytes).toString('base64') };
+  }
+  return { pages: words ? await inMediaWorker('pdfWords', { path, ...words }) : await inMediaWorker('pdfSizes', { path }) };
+}
 
 /** The pages of a PDF. Fails with the reason when it cannot be opened. */
 export const readPdf = (bytes: Uint8Array, signal?: AbortSignal): Promise<readonly PdfPage[]> =>

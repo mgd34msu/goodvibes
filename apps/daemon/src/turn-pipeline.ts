@@ -89,7 +89,7 @@ import { asHistory } from './own-turns.ts';
 import { conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 import { connectionTools } from './rpc-connections.ts';
 import {
-  attachmentFilesDir, earlierMessages, readAttachment, removeAttachmentFiles, withAttachedFiles, withAttachedTexts, withLongTexts,
+  attachmentFilesDir, earlierMessages, readAttachment, removeAttachmentFiles, renewAttachedTexts, withAttachedFiles, withAttachedTexts, withLongTexts,
 } from './attachment-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
 import { noteReadOutside, workflowSources } from './workflow-sources.ts';
@@ -372,6 +372,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     () => new Set(sink.db.query<{ id: string }, []>('SELECT id FROM sessions').all().map((row) => row.id)),
     dataDir,
   ).catch(() => {});
+  void renewAttachedTexts(dataDir).catch(() => {});
 
   const isAutonomousSession = (sid: string): boolean =>
     isTriggerOrigin(sid) && !engine.isSessionInteractiveOwner(sid);

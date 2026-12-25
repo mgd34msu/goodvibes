@@ -19,6 +19,7 @@ import { useActiveClientStore } from '../lib/client-store.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-parsers.ts';
 import type { OwnTurnPlace } from '../lib/own-turns.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';
+import { pdfOfMessage } from '../lib/shown-pdf.ts';
 import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
 import { MarkdownMessage } from './MarkdownMessage.tsx';
 import {
@@ -356,7 +357,8 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
                 return <AttachedPicture key={key} client={client} sessionId={m.sessionId} messageId={m.id} attachment={att} maxHeight={140} />;
               }
               const docKind = detectDocumentKind(mime, name);
-              if (docKind && typeof att.dataBase64 === 'string' && att.dataBase64) {
+              // The service draws the pages of a PDF, so its contents need not be here.
+              if (docKind && (att.dataBase64 || (docKind === 'pdf' && att.dataLeftOut))) {
                 const isOpen = openDocAttachment?.key === key;
                 return (
                   <button
@@ -382,7 +384,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
                 kind={openDocAttachment.kind}
                 title={openDocAttachment.name}
                 dataBase64OrUri={openDocAttachment.attachment.dataBase64}
-                attached={{ client, sessionId: m.sessionId, messageId: m.id, attachment: openDocAttachment.attachment }}
+                pdf={pdfOfMessage(client, m.sessionId, m.id, openDocAttachment.attachment)}
               />
             </Suspense>
           )}

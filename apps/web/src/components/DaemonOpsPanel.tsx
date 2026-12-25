@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Power, RotateCcw, Server, ShieldAlert, Zap } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { errMsg } from '../lib/rpc-helpers.ts';
+import { errMsg, previewJson } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -21,14 +21,6 @@ interface DeadLetterRow {
   readonly status?: string | undefined;
   readonly attempts?: number | undefined;
   readonly lastError?: string | undefined;
-}
-
-function previewJson(val: unknown): string {
-  try {
-    return JSON.stringify(val, null, 2).slice(0, 4000);
-  } catch {
-    return String(val);
-  }
 }
 
 export function DaemonOpsPanel(props: DaemonOpsPanelProps) {

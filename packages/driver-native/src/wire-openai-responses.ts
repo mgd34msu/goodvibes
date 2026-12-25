@@ -45,7 +45,12 @@ export async function callOpenAiResponses(
   fetchImpl: FetchLike,
   reasoningEffort?: ReasoningEffort,
   retryOpts: { readonly maxRetries: number; readonly baseDelayMs: number; readonly canRetry?: (() => boolean) | undefined } = { maxRetries: 2, baseDelayMs: 250 },
-  cacheOpts?: { readonly noCacheWrite?: boolean | undefined; readonly customProviderIds?: ReadonlySet<string> | undefined },
+  cacheOpts?: {
+    readonly noCacheWrite?: boolean | undefined;
+    readonly customProviderIds?: ReadonlySet<string> | undefined;
+    /** How long the answer can be. Without it the provider decides. */
+    readonly longestAnswer?: number | undefined;
+  },
   secretValues?: readonly string[] | undefined,
 ): Promise<ParsedLlmResponse> {
   const headers: Record<string, string> = {
@@ -95,6 +100,7 @@ export async function callOpenAiResponses(
     input: inputItems,
     stream: true,
     parallel_tool_calls: true,
+    ...(cacheOpts?.longestAnswer !== undefined ? { max_output_tokens: cacheOpts.longestAnswer } : {}),
     ...(!cacheOpts?.noCacheWrite && endpoint.headers?.['session_id'] ? { prompt_cache_key: endpoint.headers['session_id'] } : {}),
     ...(tools.length > 0
       ? {

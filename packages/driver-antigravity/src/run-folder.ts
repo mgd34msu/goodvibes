@@ -6,7 +6,6 @@
  */
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { AcpSubprocessLike } from '@goodvibes/driver-acp';
 import type { AntigravityProfilePaths } from './profile.ts';
@@ -49,13 +48,14 @@ function isRunning(pid: number): boolean {
 
 export class AntigravityRunFolder {
   /** Short, because sockets are made in it, and their paths may not be long. */
-  readonly path = mkdtempSync(join(tmpdir(), FOLDER_PREFIX));
+  readonly path: string;
   private readonly record: string;
   private pid: number | undefined;
   private unpacked: readonly string[] | undefined;
   private isOver = false;
 
-  constructor(paths: Pick<AntigravityProfilePaths, 'profileDir'>) {
+  constructor(paths: Pick<AntigravityProfilePaths, 'profileDir'>, tmp: string) {
+    this.path = mkdtempSync(join(tmp, FOLDER_PREFIX));
     mkdirSync(runsFolder(paths), { recursive: true, mode: 0o700 });
     this.record = join(runsFolder(paths), `${randomUUID()}.json`);
   }

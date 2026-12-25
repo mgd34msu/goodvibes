@@ -17,6 +17,7 @@ import { detectLandlockHelper } from './landlock-helper.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
 import { detectMountHelper, helperArgs, helperList, mountArgs, mountsOf, type Mount } from './mounts.ts';
 import { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
+import { linksInOwnHome } from './own-home.ts';
 import {
   assertNotForbiddenSystemCwd,
   collectRelocatedSensitiveEnvPaths,
@@ -61,6 +62,8 @@ export interface WrappedCommand {
    * home folder in their place for good, and returns what is worth telling about them.
    */
   readonly release?: (() => readonly string[]) | undefined;
+  /** For a command that goes on when GoodVibes is killed: the process that has to end before its folders are cleared. */
+  readonly keepFor?: ((pid: number) => void) | undefined;
 }
 
 function applyPostWrapResourceLimits(
@@ -147,6 +150,13 @@ export function wrapContainedCommand(
      * protected. Wherever else they write, they get an error.
      */
     readonly sessionFolder?: string | undefined;
+    /**
+     * With `ownFolderOnly` and `sessionFolder`: the home folder of the program, which lasts. The caller sets `HOME` to it.
+     * `/tmp` then comes from `sessionFolder`, and wherever else the program writes, it gets an error.
+     */
+    readonly homeFolder?: string | undefined;
+    /** With `sessionFolder`: the program's temporary folder, if that is not `/tmp` itself. It lies in there or in `cwd`. */
+    readonly temporaryFolder?: string | undefined;
     /**
      * The caller starts the command with `detached: true` and stops it with `signalCommand`. Bubblewrap then stays in the
      * process group it starts in: a signal to that group ends the command also while the sandbox is still being set up.
@@ -256,8 +266,9 @@ export function wrapContainedCommand(
       return above.length === 0
         || (isV4GoodVibesWorktreePath(top, realHome) && above.every((d) => isWorktreeExemptProductHome(d, top, true)));
     };
-    const sessionFolder = options.ownFolderOnly ? undefined : options.sessionFolder;
-    const mayWriteAround = Boolean(sessionFolder)
+    const { sessionFolder } = options;
+    const isOfSession = Boolean(sessionFolder) && !options.ownFolderOnly;
+    const mayWriteAround = isOfSession
       && !options.readOnlyCwd
       && !(options.extraRoBinds ?? []).some((path) => path.trim() !== '' && isPathAtOrInside(realCwd, resolveRealOrParent(path)));
     // What lies in or above the folder of the command is there already.
@@ -288,6 +299,12 @@ export function wrapContainedCommand(
       return real === path || ownFolders.some((folder) => isPathAtOrInside(real, folder));
     };
     const aroundToShow = around.filter((top) => !isInOwnFolder(top));
+    const programPlacesOn = remembered((searchPath) => programPlaces(searchPath, realHome));
+    const ownHome = sessionFolder && options.ownFolderOnly ? options.homeFolder : undefined;
+    const before = ownHome
+      ? linksInOwnHome(ownHome, realHome, [realCwd, ...programPlacesOn(process.env['PATH'] ?? '').map(({ at }) => at)]
+          .filter((path) => !expandedDeniedTargets.some((denied) => isPathAtOrInside(path, denied) || isPathAtOrInside(denied, path))))
+      : [];
 
     if (bwrap) {
       // Read-only bind the directory (or safe tool-manager prefix) of argv[0] if it lives outside
@@ -414,7 +431,7 @@ export function wrapContainedCommand(
       const searchPath = ownFolders.length > 0
         ? (process.env['PATH'] ?? '').split(delimiter).filter((folder) => !isAbsolute(folder) || !isInOwnFolder(folder)).join(delimiter)
         : process.env['PATH'];
-      for (const { at, source } of options.noOtherPrograms ? [] : programPlaces(searchPath, realHome)) {
+      for (const { at, source } of options.noOtherPrograms ? [] : programPlacesOn(searchPath ?? '')) {
         if (source !== LINUXBREW_FOLDER && isBlockedAutoBindDir(source)) continue;
         if (isInOwnFolder(at)) continue;
         if (addedRoBinds.some((root) => isPathAtOrInside(at, root))) continue;
@@ -448,6 +465,7 @@ export function wrapContainedCommand(
       const extraRwBindsArgs: string[] = [];
       const boundGitFolders: GitFolder[] = [];
       const addedRwBinds: string[] = [];
+      const inOpenFolders: string[] = [];
       const seenRwBinds = new Set<string>([realCwd]);
       const isSafeExtraBind = (candidate: string, isWritable: boolean, allowV4WorktreeRo = false): boolean => {
         const norm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
@@ -534,8 +552,13 @@ export function wrapContainedCommand(
           continue;
         }
         seenRwBinds.add(realRw);
-        addedRwBinds.push(realRw);
         const git = gitFolders.find((folder) => folder.path === realRw);
+        if (!git && isInOwnFolder(absRw) && isInOwnFolder(realRw)) {
+          // It is open there already. As a mount of its own, a file couldn't be replaced, nor a folder moved.
+          inOpenFolders.push(realRw);
+          continue;
+        }
+        addedRwBinds.push(realRw);
         if (git) boundGitFolders.push(git);
         else extraRwBindsArgs.push('--bind', realRw, realRw);
       }
@@ -1125,13 +1148,13 @@ export function wrapContainedCommand(
       // those out, or the person's own settings files are covered, it takes their place: Git gives up when it can't open them.
       const settingsAreCovered = options.withoutSystemGitSettings === true
         || (realHome !== '' && gitSettingsFiles(realHome).some((file) => isStrictlyInsideAnyRoot(file, hostBoundRoots)));
-      const gitIdentity = gitIdentityFolder(realHome, [realCwd, ...addedRwBinds, ...safeExtraRoPaths, ...around], !settingsAreCovered);
+      const gitIdentity = gitIdentityFolder(realHome, [realCwd, ...addedRwBinds, ...inOpenFolders, ...safeExtraRoPaths, ...around], !settingsAreCovered);
       const gitIdentityMounts: readonly Mount[] = gitIdentity ? [{ kind: 'ro-bind', source: gitIdentity, path: '/run/goodvibes-git' }] : [];
       const gitIdentityArgs = settingsAreCovered
         ? ['--setenv', 'GIT_CONFIG_GLOBAL', gitIdentity ? '/run/goodvibes-git/0' : '/dev/null']
         : gitIdentity ? ['--setenv', 'GIT_CONFIG_SYSTEM', '/run/goodvibes-git/0'] : [];
 
-      const settingsFiles = helper && sessionFolder ? boundGitFolders.map(settingsFileOf) : [];
+      const settingsFiles = helper && isOfSession ? boundGitFolders.map(settingsFileOf) : [];
       const gitSettings = standIns?.showGitSettings(settingsFiles) ?? [];
       const replacedFiles = new Set(gitSettings.map(({ path }) => path));
 
@@ -1147,15 +1170,21 @@ export function wrapContainedCommand(
           ...covers,
           ...gitIdentityMounts,
           ...(sessionFolder ? sessionMounts(sessionFolder) : []),
+          ...(ownHome ? [{ kind: 'bind' as const, source: ownHome, path: ownHome, folder: true }] : []),
           ...(ownFolders.length > 0 ? linksToFolders([rawHome], isShown) : []),
         ].map((mount) => ({ mount, depth: depthOf(mount.path) })).sort((a, b) => a.depth - b.depth).map(({ mount }) => mount);
       }
       if (sessionFolder) {
         closedFolders.push('/dev', '/', ...covers.filter(({ kind }) => kind === 'tmpfs').map(({ path }) => path));
+        const chosenTmp = options.temporaryFolder ?? join(sessionFolder, 'tmp');
+        const inTmp = relative(join(sessionFolder, 'tmp'), chosenTmp);
+        const tmp = escapesRelative(inTmp) ? chosenTmp : join('/tmp', inTmp);
+        const hasCache = Boolean(ownHome)
+          || (realHome !== '' && (isShown(realHome) || addedRwBinds.some((path) => isPathAtOrInside(path, join(realHome, '.cache')))));
         sessionArgs = [
-          ...['TMPDIR', 'TEMP', 'TMP'].flatMap((name) => ['--setenv', name, '/tmp']),
+          ...['TMPDIR', 'TEMP', 'TMP'].flatMap((name) => ['--setenv', name, tmp]),
           // Where the home folder isn't there, programs that can't do without a cache get one for the session.
-          ...(realHome !== '' && isShown(realHome) ? [] : ['--setenv', 'XDG_CACHE_HOME', '/tmp/.cache', '--setenv', 'npm_config_cache', '/tmp/.npm']),
+          ...(hasCache ? [] : ['--setenv', 'XDG_CACHE_HOME', '/tmp/.cache', '--setenv', 'npm_config_cache', '/tmp/.npm']),
         ];
       }
       mounts = standIns?.begin(mounts, protectedPaths, helper?.canWatch) ?? mounts;
@@ -1185,12 +1214,13 @@ export function wrapContainedCommand(
                   if (!helper?.canWatch) removePlanted(gitFolders);
                   return standIns?.finish() ?? [];
                 }),
+                keepFor: (pid: number) => standIns?.keepFor(pid),
               }
             : {}),
           cmd: helper && standIns
             ? [
                 bwrap, ...sessionArgs, ...gitIdentityArgs, ...networkAndGroup,
-                ...helperArgs(helper, { file: standIns.keep(list.text), list, watched, cwd: realCwd }, effectiveArgv),
+                ...helperArgs(helper, { file: standIns.keep(list.text), list, watched, cwd: realCwd }, [...before, ...effectiveArgv]),
               ]
             : [
                 bwrap,
@@ -1213,7 +1243,7 @@ export function wrapContainedCommand(
                 '--chdir', realCwd,
                 '--cap-drop', 'ALL',
                 '--',
-                ...(options.isDetached ? inOwnSession(effectiveArgv) : effectiveArgv),
+                ...(options.isDetached ? inOwnSession([...before, ...effectiveArgv]) : [...before, ...effectiveArgv]),
               ],
           sandboxedWithBwrap: true,
           sandboxBackend: 'bwrap',
@@ -1225,7 +1255,7 @@ export function wrapContainedCommand(
     const gitIdentity = gitIdentityFolder(realHome, [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? []), ...around], false) ?? undefined;
     const isSessionTmp = Boolean(sessionFolder && options.privateTmpDir === join(sessionFolder, 'tmp'));
     // Git saves which remote branch belongs to a branch in the settings, which are closed. So it gets a copy of them.
-    const writableGitFolders = sessionFolder && !options.noOtherPrograms ? gitFolders.filter((git) => git.writable) : [];
+    const writableGitFolders = isOfSession && !options.noOtherPrograms ? gitFolders.filter((git) => git.writable) : [];
     const gitCopies = writableGitFolders.length > 0 ? StandInFolders.open(rawHome, []) : null;
     const gitCommand = gitCopies?.makeGitCommand(writableGitFolders.map((git) => ({
       real: git.path,
@@ -1233,7 +1263,7 @@ export function wrapContainedCommand(
       never: ['config.worktree', ...[...git.fixed, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path))],
     })));
     gitCopies?.begin([], [], true);
-    const release = gitCopies ? { release: onlyOnce(() => gitCopies.finish()) } : {};
+    const release = gitCopies ? { release: onlyOnce(() => gitCopies.finish()), keepFor: (pid: number) => gitCopies.keepFor(pid) } : {};
     if (seatbelt) {
       const seatbeltRoFiles: string[] = [];
       const firstArg = argv[0];
@@ -1246,7 +1276,7 @@ export function wrapContainedCommand(
         }
       }
       const programFolders: string[] = [];
-      for (const { at, source } of options.noOtherPrograms ? [] : programPlaces(process.env['PATH'], realHome)) {
+      for (const { at, source } of options.noOtherPrograms ? [] : programPlacesOn(process.env['PATH'] ?? '')) {
         (statSync(source).isDirectory() ? programFolders : seatbeltRoFiles).push(at);
       }
       const effectivePrivateTmpDir = options.privateTmpDir?.trim()
@@ -1267,6 +1297,7 @@ export function wrapContainedCommand(
               gitIdentity,
               gitCommand,
               ownFolders,
+              ownHome,
               isSessionTmp,
               readOnlyCwd: options.readOnlyCwd,
             }),
@@ -1274,6 +1305,7 @@ export function wrapContainedCommand(
             // Git gives up when it can't open the person's own settings, so it gets others in their place.
             '/usr/bin/env', `GIT_CONFIG_GLOBAL=${gitIdentity ? join(gitIdentity, '0') : '/dev/null'}`,
             ...(gitCommand ? ['/bin/sh', '-c', 'PATH=$0:$PATH; export PATH; exec "$@"', gitCommand.folder] : []),
+            ...before,
             ...argv,
           ],
           ...release,
@@ -1309,6 +1341,8 @@ export function wrapContainedCommand(
             shared: landlockHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined,
             extraRwBinds: options.extraRwBinds,
             ownFolders,
+            ownHome,
+            before,
             isSessionTmp,
             readOnlyCwd: options.readOnlyCwd,
             homeDir: rawHome,

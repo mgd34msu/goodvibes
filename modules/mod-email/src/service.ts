@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
-import { fileText, unrefTimer } from '@goodvibes/contracts';
+import { fileText, unrefTimer, type PdfQuestion } from '@goodvibes/contracts';
 import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import type { ExposureTracker } from '@goodvibes/policy';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
@@ -875,6 +875,13 @@ export class EmailService {
     this.recordOpened(sessionId, row, bytes);
     const { id, emailId, filename, contentType, createdAt } = row;
     return { id, emailId, filename, contentType, createdAt, sizeBytes: bytes.length, bytes };
+  }
+
+  /** What the viewer in the web app asks about a PDF that came with a mail. */
+  async aboutPdf(attachmentId: string, question: PdfQuestion): Promise<object> {
+    const row = this.attachmentRow(attachmentId);
+    if (!this.transport?.pdfAnswer) throw new Error('The pages of a PDF cannot be drawn here.');
+    return this.transport.pdfAnswer(row.id, () => this.attachmentBytes(row), question);
   }
 
   getThread(threadId: string, sessionId?: string): EmailMessageRecord[] {

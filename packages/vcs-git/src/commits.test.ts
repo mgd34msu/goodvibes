@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runContained } from '@goodvibes/sandbox';
 import { UserCommits } from './commits.ts';
@@ -18,7 +18,7 @@ test('the programs a repository brings along run on commits of the user in a tru
     await git('config', 'user.email', 'test@goodvibes.local');
     await git('config', 'user.name', 'GoodVibes Test');
     for (const name of ['pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'post-index-change', 'reference-transaction', 'post-checkout']) {
-      writeFileSync(join(dir, '.git', 'hooks', name), '#!/bin/sh\ntouch .git/ran\necho "not today"\nexit 1\n');
+      writeFileSync(join(dir, '.git', 'hooks', name), '#!/bin/sh\ntouch .git/ran\necho kept > ~/of-hook\necho "not today"\nexit 1\n');
       chmodSync(join(dir, '.git', 'hooks', name), 0o755);
     }
     let isTrusted = false;
@@ -37,6 +37,7 @@ test('the programs a repository brings along run on commits of the user in a tru
     const refusal = await commits.commit(dir, 'second').then(() => '', (err: Error) => err.message);
     expect(refusal).toBe('The hook pre-commit refused the commit. Nothing was committed.\n\nnot today');
     expect(existsSync(join(dir, '.git', 'ran'))).toBe(true);
+    expect(readFileSync(join(homedir(), 'of-hook'), 'utf8')).toBe('kept\n');
     expect(await git('log', '--format=%s')).toBe('first');
   } finally {
     rmSync(dir, { recursive: true, force: true });

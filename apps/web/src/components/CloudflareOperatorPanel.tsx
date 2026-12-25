@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Cloud, Globe, KeyRound, Lock, Play, RefreshCw, Shield, Square, Trash2, Wrench } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { errMsg } from '../lib/rpc-helpers.ts';
+import { errMsg, previewJson } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -26,17 +26,30 @@ const REMOTE_ACCESS_COMPONENTS = {
   queues: false,
 };
 
+/** How the content of a record is written. */
+const DNS_CONTENT = {
+  CNAME: 'Target name',
+  A: 'IPv4 address',
+  AAAA: 'IPv6 address',
+  TXT: 'Text',
+  MX: 'Priority and server: 10 mail.example.com',
+  NS: 'Name server',
+  CAA: 'Flags, tag, value: 0 issue "letsencrypt.org"',
+  SRV: 'Priority, weight, port, server: 10 5 5060 sip.example.com',
+} as const;
+type DnsType = keyof typeof DNS_CONTENT;
+const isDnsType = (type: string): type is DnsType => Object.hasOwn(DNS_CONTENT, type);
+
+interface DnsRow {
+  readonly id: string;
+  readonly type: string;
+  readonly name: string;
+  readonly content: string;
+}
+
 const DEFAULT_DAEMON_SERVICE = 'http://127.0.0.1:4878';
 const DEFAULT_APP_NAME = 'GoodVibes Daemon';
 const DEFAULT_POLICY_NAME = 'Allow Owner';
-
-function formatJsonPreview(val: unknown): string {
-  try {
-    return JSON.stringify(val, null, 2).slice(0, 4000);
-  } catch {
-    return String(val);
-  }
-}
 
 export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
   const { client, accountId, onChangeAccountId, onNotify } = props;
@@ -61,12 +74,14 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
   const [ingressService, setIngressService] = useState(DEFAULT_DAEMON_SERVICE);
 
   // DNS fields
-  const [dnsType, setDnsType] = useState<'A' | 'AAAA' | 'CNAME' | 'TXT'>('CNAME');
+  const [dnsType, setDnsType] = useState<DnsType>('CNAME');
   const [dnsName, setDnsName] = useState('');
   const [dnsContent, setDnsContent] = useState('');
   // null: not edited. A record that exists keeps its own; a new one is proxied.
   const [dnsProxied, setDnsProxied] = useState<boolean | null>(null);
   const [dnsRecordId, setDnsRecordId] = useState('');
+  /** The records of the zone they were read from. */
+  const [dnsRows, setDnsRows] = useState<{ readonly zoneId: string; readonly rows: readonly DnsRow[] } | null>(null);
 
   // Access Apps, Policies & JWT fields
   const [accessAppId, setAccessAppId] = useState('');
@@ -90,12 +105,14 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
     setOutputJson('');
     setBootstrapToken('');
     setAccessJwt('');
+    setDnsRows(null);
   });
 
   const runOp = async <T,>(
     label: string,
     fn: () => Promise<T>,
     successMsg?: string | ((result: T) => string),
+    onDone?: (result: T) => void,
   ): Promise<void> => {
     if (!client || busy) return;
     const req = hostGuard.capture();
@@ -104,7 +121,8 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
       const res = await fn();
       if (!hostGuard.isCurrent(req)) return;
       setOutputTitle(label);
-      setOutputJson(formatJsonPreview(res));
+      setOutputJson(previewJson(res));
+      onDone?.(res);
       if (successMsg) onNotify(typeof successMsg === 'string' ? successMsg : successMsg(res), 'success');
     } catch (err) {
       if (hostGuard.isCurrent(req) && !isStepUpCancelledError(err)) {
@@ -123,13 +141,19 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
   const trimmedTunnelId = tunnelId.trim();
   const trimmedAppId = accessAppId.trim();
   const trimmedPolicyId = policyId.trim();
+  const isProxiable = dnsType === 'CNAME' || dnsType === 'A' || dnsType === 'AAAA';
   const dnsRecord = {
     zoneId: trimmedZoneId,
     type: dnsType,
     name: dnsName.trim(),
     content: dnsContent.trim(),
-    ...(dnsType !== 'TXT' && dnsProxied !== null ? { proxied: dnsProxied } : {}),
+    ...(isProxiable && dnsProxied !== null ? { proxied: dnsProxied } : {}),
   };
+  const keepDnsRow = (row: DnsRow): void => setDnsRows((old) => {
+    if (old?.zoneId !== trimmedZoneId) return old;
+    const isListed = old.rows.some(({ id }) => id === row.id);
+    return { ...old, rows: isListed ? old.rows.map((other) => (other.id === row.id ? row : other)) : [...old.rows, row] };
+  });
   const newAppName = (accessAppName ?? DEFAULT_APP_NAME).trim();
   const newPolicyName = (policyName ?? DEFAULT_POLICY_NAME).trim();
   const newPolicyEmail = policyEmail.trim();
@@ -489,11 +513,40 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
               type="button"
               className="gv-btn"
               disabled={!client || busy || !trimmedZoneId}
-              onClick={() => void runOp('cloudflare.dns.list', () => callWithStepUp('cloudflare.dns.list', { zoneId: trimmedZoneId }))}
+              onClick={() => void runOp(
+                'cloudflare.dns.list',
+                () => callWithStepUp<{ readonly records: readonly DnsRow[] }>('cloudflare.dns.list', { zoneId: trimmedZoneId }),
+                undefined,
+                ({ records }) => setDnsRows({ zoneId: trimmedZoneId, rows: records }),
+              )}
             >
               List DNS Records
             </button>
           </div>
+          {dnsRows?.zoneId === trimmedZoneId && dnsRows.rows.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 260, overflowY: 'auto' }}>
+              {dnsRows.rows.map((row) => (
+                <div key={row.id} className="gv-row-between">
+                  <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}><strong>{row.type}</strong> {row.name} <span className="gv-muted">{row.content}</span></span>
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    aria-label={`Select ${row.type} ${row.name} ${row.content}`}
+                    aria-pressed={row.id === dnsRecordId}
+                    onClick={() => {
+                      setDnsRecordId(row.id);
+                      setDnsName(row.name);
+                      setDnsContent(row.content);
+                      setDnsProxied(null);
+                      if (isDnsType(row.type)) setDnsType(row.type);
+                    }}
+                  >
+                    {row.id === dnsRecordId ? 'Selected' : 'Select'}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           <div className="gv-row-wrap" style={{ gap: 6 }}>
             <select
               aria-label="DNS record type"
@@ -501,10 +554,7 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
               value={dnsType}
               onChange={(e) => setDnsType(e.target.value as typeof dnsType)}
             >
-              <option value="CNAME">CNAME</option>
-              <option value="A">A</option>
-              <option value="AAAA">AAAA</option>
-              <option value="TXT">TXT</option>
+              {Object.keys(DNS_CONTENT).map((type) => <option key={type} value={type}>{type}</option>)}
             </select>
             <input
               className="gv-input"
@@ -516,11 +566,12 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
             <input
               className="gv-input"
               style={{ flex: 1 }}
-              placeholder="Target content"
+              aria-label="DNS record content"
+              placeholder={DNS_CONTENT[dnsType]}
               value={dnsContent}
               onChange={(e) => setDnsContent(e.target.value)}
             />
-            {dnsType !== 'TXT' && (
+            {isProxiable && (
               <select
                 aria-label="DNS record proxy"
                 className="gv-select"
@@ -538,11 +589,13 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
               disabled={!client || busy || !trimmedZoneId || !dnsName.trim() || !dnsContent.trim()}
               onClick={() => void runOp(
                 'cloudflare.dns.upsert',
-                () => callWithStepUp('cloudflare.dns.upsert', dnsRecord),
-                'Upserted DNS record',
+                () => callWithStepUp<DnsRow>('cloudflare.dns.upsert', dnsRecord),
+                dnsType === 'CNAME' ? 'Saved DNS record' : 'Added DNS record',
+                keepDnsRow,
               )}
+              title={dnsType === 'CNAME' ? 'A name has only one CNAME: if there is one already, it is changed' : 'Leaves the other records of that name as they are'}
             >
-              Upsert Record
+              Add Record
             </button>
           </div>
           <div className="gv-row-wrap" style={{ gap: 6 }}>
@@ -560,8 +613,9 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
               disabled={!client || busy || !trimmedZoneId || !dnsRecordId.trim() || !dnsName.trim() || !dnsContent.trim()}
               onClick={() => void runOp(
                 'cloudflare.dns.upsert',
-                () => callWithStepUp('cloudflare.dns.upsert', { ...dnsRecord, recordId: dnsRecordId.trim() }),
+                () => callWithStepUp<DnsRow>('cloudflare.dns.upsert', { ...dnsRecord, recordId: dnsRecordId.trim() }),
                 'Changed DNS record',
+                keepDnsRow,
               )}
             >
               Change Record
@@ -577,6 +631,10 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
                   recordId: dnsRecordId.trim(),
                 }),
                 'Deleted DNS record',
+                () => {
+                  setDnsRows((old) => old && { ...old, rows: old.rows.filter(({ id }) => id !== dnsRecordId.trim()) });
+                  setDnsRecordId('');
+                },
               )}
             >
               <Trash2 size={12} /> Delete Record

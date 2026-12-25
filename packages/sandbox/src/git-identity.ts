@@ -12,10 +12,10 @@ type Setting =
   | { readonly file: string; readonly condition: string | null };
 
 /** Git's own parser reads the files. It gets no environment that could lead it elsewhere. */
-const askGit = (args: readonly string[]): string | null => {
+const askGit = (args: readonly string[], cwd = '/', env: readonly string[] = ['HOME=/']): string | null => {
   try {
     const res = runBackendSyncProbe(
-      ['env', '-i', `PATH=${process.env['PATH'] ?? '/usr/bin:/bin'}`, 'HOME=/', 'git', '-C', '/', 'config', ...args],
+      ['env', '-i', `PATH=${process.env['PATH'] ?? '/usr/bin:/bin'}`, ...env, 'git', '-C', cwd, 'config', ...args],
       { stdout: 'pipe', stderr: 'ignore' },
     );
     return res.exitCode === 0 ? new TextDecoder().decode(res.stdout) : null;
@@ -129,10 +129,32 @@ export function withoutPersonalHooks(home = process.env['HOME']?.trim() || homed
     }
   };
   gitSettingsFiles(home).forEach(look);
-  return [...names].flatMap((name) => name.includes('=')
-    // With -c, the name would end at the first "=". That variable is always there, as 0.
-    ? [`--config-env=hook.${name}.enabled=GIT_TERMINAL_PROMPT`]
-    : ['-c', `hook.${name}.event=`, '-c', `hook.${name}.enabled=false`]);
+  return [...names].flatMap(withoutHook);
+}
+
+/** Flags that keep Git from running one hook from its settings, in the same environment. */
+export const withoutHook = (name: string): readonly string[] => name.includes('=')
+  // With -c, the name would end at the first "=". That variable is always there, as 0.
+  ? [`--config-env=hook.${name}.enabled=GIT_TERMINAL_PROMPT`]
+  : ['-c', `hook.${name}.event=`, '-c', `hook.${name}.enabled=false`];
+
+/**
+ * Git ends at a hook in its settings that is named like one of its events, whatever it is asked to do that could start a
+ * hook, and no flag takes such a setting back. It says only the name. This says where to change it. `folder` is the top
+ * folder of the worktree.
+ */
+export function explainHookName(stderr: string, folder: string): string {
+  const name = /hook friendly-name '([\w-]+)' collides with a known event name/.exec(stderr)?.[1];
+  if (!name) return stderr;
+  const home = process.env['HOME']?.trim() || homedir();
+  const more = process.env['XDG_CONFIG_HOME']?.trim();
+  const found = askGit(
+    ['--null', '--show-origin', '--get-all', `hook.${name}.event`], folder, [`HOME=${home}`, ...(more ? [`XDG_CONFIG_HOME=${more}`] : [])],
+  )?.split('\0') ?? [];
+  const files = new Set(found.flatMap((origin, i) => (i % 2 === 0 && origin.startsWith('file:') && found[i + 1] ? [resolve(folder, origin.slice(5))] : [])));
+  const where = files.size > 0 ? ` in ${[...files].join(' and ')}` : '';
+  return `Git stops at the setting hook.${name}.event${where}, because a hook can't be named like a Git event. `
+    + `Give it another name there, for example hook.my-${name}.`;
 }
 
 /**

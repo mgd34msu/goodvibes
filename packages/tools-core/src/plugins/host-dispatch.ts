@@ -13,6 +13,7 @@ import {
 import {
   sanitizeHookUpdatedInput,
 } from './confinement.ts';
+import { pluginFolders } from './plugin-folders.ts';
 import {
   isPluginEventEmissionAllowed,
   isPluginEventSubscriptionAllowed,
@@ -52,6 +53,8 @@ import {
 } from './workspace-context.ts';
 
 export interface PluginHostDispatchContext {
+  /** The folder `ecosystem` in GoodVibes' data. */
+  readonly ecosystemDir: string;
   readonly activePlugins: Map<string, ActivePluginRecord>;
   readonly bundleLoader: BundleActivationLoader;
   readonly callbacks: PluginRuntimeHostCallbacks;
@@ -521,6 +524,7 @@ export async function runPluginHooks(
             boundary: requireContainment ? 'required' : 'host-allowed',
             isolateNetwork: true,
             ownFolderOnly: true,
+            ...pluginFolders(ctx.ecosystemDir, params.source, params.sourceId),
             ...(params.readOnlyCwd ? { readOnlyCwd: true } : {}),
             env: {
               GOODVIBES_HOOK_STAGE: stage,

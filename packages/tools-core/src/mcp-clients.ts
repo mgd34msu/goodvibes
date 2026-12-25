@@ -102,6 +102,11 @@ export interface McpServerConfig {
   readonly headers?: Record<string, string> | undefined;
   readonly cwd: string;
   readonly env?: Record<string, string | undefined> | undefined;
+  /**
+   * For a program, see `wrapContainedCommand`: with it, the server sees what the agent's commands see, and what it
+   * writes to the home folder is kept.
+   */
+  readonly sessionFolder?: string | undefined;
   /** OS sandbox containment (bwrap/Seatbelt) for stdio MCP plugins; defaults to true when available. */
   readonly useBubblewrap?: boolean | undefined;
   readonly boundary?: 'host-allowed' | 'required' | undefined;
@@ -1111,8 +1116,14 @@ export class McpStdioPluginClient extends McpClientBase {
     const [bin, ...args] = this.config.command ?? [];
     if (!bin) throw new Error(`MCP server "${this.config.id}" command is empty`);
     assertNotGoodVibesProductHome(resolve(this.config.cwd), `MCP server "${this.config.id}" working directory`);
-    const mcpTmpDir = mkdtempSync(join(tmpdir(), 'gv-mcp-'));
-    let keepHostTmpDir = true;
+    const { sessionFolder } = this.config;
+    const makeTmpDir = (): string => mkdtempSync(join(tmpdir(), 'gv-mcp-'));
+    let mcpTmpDir = sessionFolder ? undefined : makeTmpDir();
+    const removeTmpDir = (): void => {
+      if (!mcpTmpDir) return;
+      try { rmSync(mcpTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      mcpTmpDir = undefined;
+    };
     let release: (() => readonly string[]) | undefined;
     let proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>;
     try {
@@ -1121,27 +1132,23 @@ export class McpStdioPluginClient extends McpClientBase {
         useBubblewrap: this.config.useBubblewrap ?? true,
         boundary: this.config.boundary,
         isolateNetwork: this.config.isolateNetwork,
-        ownFolderOnly: true,
-        privateTmpDir: mcpTmpDir,
+        sessionFolder,
+        privateTmpDir: mcpTmpDir ?? (sessionFolder && join(sessionFolder, 'tmp')),
         isDetached: true,
       });
       release = wrapped.release;
-      // Under Linux bwrap, wrapContainedCommand mounts a fresh empty `--tmpfs /tmp` and does NOT
-      // bind the host privateTmpDir; pointing TMPDIR at the unmounted host path fails with ENOENT.
-      const effectiveTmpDir = wrapped.sandboxedWithBwrap ? '/tmp' : mcpTmpDir;
-      if (wrapped.sandboxedWithBwrap) {
-        keepHostTmpDir = false;
-        try { rmSync(mcpTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
-      }
+      // With Bubblewrap it has a `/tmp` of its own and doesn't see the one of the computer.
+      if (wrapped.sandboxedWithBwrap) removeTmpDir();
+      else if (wrapped.containmentStatus !== 'active') mcpTmpDir ??= makeTmpDir();
+      const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : mcpTmpDir ?? (sessionFolder && join(sessionFolder, 'tmp'));
       this.sandboxedWithBwrap = wrapped.sandboxedWithBwrap;
       proc = Bun.spawn([...wrapped.cmd], {
         cwd: this.config.cwd,
-        env: buildSanitizedEnv(process.env, {
-          ...(this.config.env ?? {}),
-          TMPDIR: effectiveTmpDir,
-          TEMP: effectiveTmpDir,
-          TMP: effectiveTmpDir,
-        }),
+        env: {
+          ...buildSanitizedEnv(process.env, { ...(this.config.env ?? {}), TMPDIR: tmp, TEMP: tmp, TMP: tmp }),
+          // Bun can be what puts it in the sandbox. The server itself doesn't get this.
+          ...(wrapped.sandboxBackend === 'landlock' ? { BUN_BE_BUN: '1' } : {}),
+        },
         stdin: 'pipe',
         stdout: 'pipe',
         stderr: 'pipe',
@@ -1149,9 +1156,7 @@ export class McpStdioPluginClient extends McpClientBase {
       });
     } catch (err) {
       release?.();
-      if (keepHostTmpDir) {
-        try { rmSync(mcpTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
-      }
+      removeTmpDir();
       throw err;
     }
     if (release) {
@@ -1160,13 +1165,12 @@ export class McpStdioPluginClient extends McpClientBase {
         for (const note of putFilesInPlace()) console.warn(`[goodvibes:sandbox] ${note}`);
       });
     }
-    if (keepHostTmpDir) {
-      this.mcpTmpDir = mcpTmpDir;
+    if (mcpTmpDir) {
+      const madeForIt = mcpTmpDir;
+      this.mcpTmpDir = madeForIt;
       void proc.exited.finally(() => {
-        if (this.mcpTmpDir === mcpTmpDir) {
-          this.mcpTmpDir = undefined;
-        }
-        try { rmSync(mcpTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        if (this.mcpTmpDir === madeForIt) this.mcpTmpDir = undefined;
+        removeTmpDir();
       });
     }
     this.proc = proc;

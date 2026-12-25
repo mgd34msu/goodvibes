@@ -24,6 +24,7 @@ import {
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { isSensitiveWorkspaceFilePath } from '../sensitive-files.ts';
 import type { BundleCapabilityGuard } from './bundles.ts';
+import { pluginFolders } from './plugin-folders.ts';
 import {
   ALLOWED_PLUGIN_FETCH_METHODS,
   assertPluginAllowedDomain,
@@ -507,6 +508,8 @@ function extractEmbeddedWrapperScripts(argv: readonly string[]): readonly string
 }
 
 export interface HostConfinementContext {
+  /** The folder `ecosystem` in GoodVibes' data. */
+  readonly ecosystemDir?: string | undefined;
   readonly callbacks: PluginRuntimeHostCallbacks;
   readonly getEffectiveWorkspaceRoot: () => string;
   readonly isOsContainmentRequired: () => boolean;
@@ -845,6 +848,7 @@ export async function defaultHostExec(
     boundary: normalizedOpts.requireOsContainment || normalizedOpts.readOnlyCwd ? 'required' : 'host-allowed',
     isolateNetwork: normalizedOpts.isolateNetwork,
     ownFolderOnly: true,
+    ...pluginFolders(ctx.ecosystemDir, 'plugin', pluginId),
     ...(normalizedOpts.readOnlyCwd ? { readOnlyCwd: true } : {}),
   });
   return {

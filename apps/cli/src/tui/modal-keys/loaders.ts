@@ -250,17 +250,32 @@ export function memoryItem(m: MemoryEntry): ResourceInspectorItem {
   };
 }
 
-export async function loadResourceInspector(
+export interface ResourceInspectorList {
+  readonly title: string;
+  readonly subtitle?: string | undefined;
+  readonly emptyMessage: string;
+  readonly primaryHint?: string | undefined;
+  readonly deleteHint?: string | undefined;
+  readonly items: ResourceInspectorItem[];
+  /** Why it could not be loaded. */
+  readonly problem?: string | undefined;
+}
+
+export async function loadResourceInspector(tui: TuiSessionState, resourceKind: ResourceInspectorModalKind): Promise<ResourceInspectorList> {
+  let problem: string | undefined;
+  const list = await readResourceInspector(tui, resourceKind, (value) => (err) => {
+    problem = err instanceof Error ? err.message : String(err);
+    return value;
+  });
+  return problem === undefined ? list : { ...list, problem, subtitle: 'not loaded', emptyMessage: `This list could not be loaded: ${problem}` };
+}
+
+async function readResourceInspector(
   tui: TuiSessionState,
   resourceKind: ResourceInspectorModalKind,
-): Promise<{
-  title: string;
-  subtitle?: string | undefined;
-  emptyMessage: string;
-  primaryHint?: string | undefined;
-  deleteHint?: string | undefined;
-  items: ResourceInspectorItem[];
-}> {
+  /** What a list goes on with when it could not be loaded. */
+  otherwise: <T>(value: T) => (err: unknown) => T,
+): Promise<ResourceInspectorList> {
   switch (resourceKind) {
     case 'memory': {
       const list = await readWholeList(async (offset) => {
@@ -269,7 +284,7 @@ export async function loadResourceInspector(
         );
         // A daemon up to 4.4.0 gives no total, and always the first 500
         return { items: res.memories, total: res.total ?? 0 };
-      }).catch(() => []);
+      }).catch(otherwise([]));
       return {
         title: 'Persistent Memory',
         emptyMessage: 'No memories saved yet. Use /memory save <title> :: <content>.',
@@ -284,7 +299,7 @@ export async function loadResourceInspector(
           total: number;
         }>(tui, 'mod-knowledge', 'knowledge.list', { limit: 500, offset });
         return { items: res.nodes, total: res.total };
-      }).catch(() => []);
+      }).catch(otherwise([]));
       return {
         title: 'Knowledge Graph',
         emptyMessage: 'No knowledge nodes yet. Use /knowledge save <title> :: <body>.',
@@ -310,7 +325,7 @@ export async function loadResourceInspector(
           reviewState?: 'draft' | 'approved' | 'rejected';
           sourceTier?: string;
         }>;
-      }>(tui, 'mod-skills', 'skills.list', { project: projectFolder(tui) }).catch(() => ({ skills: [] }));
+      }>(tui, 'mod-skills', 'skills.list', { project: projectFolder(tui) }).catch(otherwise({ skills: [] }));
       const list = Array.isArray(res?.skills) ? res.skills : [];
       return {
         title: 'Workspace Skills',
@@ -347,7 +362,7 @@ export async function loadResourceInspector(
       const res = await callAutoEnableRpc<{
         rules?: Array<{ id: string; stage: string; toolPattern: string; action: string }>;
         hooks?: Array<{ id: string; stage: string; toolPattern: string; action: string }>;
-      }>(tui, 'mod-hooks', 'hooks.list', {}).catch(() => ({ rules: [], hooks: [] }));
+      }>(tui, 'mod-hooks', 'hooks.list', {}).catch(otherwise({ rules: [], hooks: [] }));
       const list = Array.isArray(res?.rules) ? res.rules : (Array.isArray(res?.hooks) ? res.hooks : []);
       return {
         title: 'Lifecycle Hooks',
@@ -364,7 +379,7 @@ export async function loadResourceInspector(
       };
     }
     case 'workflows': {
-      const res = await callAutoEnableRpc<{ workflows?: Array<{ id: string; name: string; projectId?: string }> }>(tui, 'mod-workflows', 'workflows.list', {}).catch(() => ({ workflows: [] }));
+      const res = await callAutoEnableRpc<{ workflows?: Array<{ id: string; name: string; projectId?: string }> }>(tui, 'mod-workflows', 'workflows.list', {}).catch(otherwise({ workflows: [] }));
       const list = Array.isArray(res?.workflows) ? res.workflows : [];
       return {
         title: 'DAG Workflows',
@@ -385,7 +400,7 @@ export async function loadResourceInspector(
         schedules?: Array<ListedSchedule & { id: string; name: string; projectId?: string; enabled: boolean }>;
         defaultTimeZone?: string;
         areOn?: boolean;
-      }>(tui, 'mod-schedules', 'schedules.list', {}).catch(() => undefined);
+      }>(tui, 'mod-schedules', 'schedules.list', {}).catch(otherwise(undefined));
       const list = Array.isArray(res?.schedules) ? res.schedules : [];
       const areOff = res?.areOn === false;
       return {
@@ -415,7 +430,7 @@ export async function loadResourceInspector(
       };
     }
     case 'channels': {
-      const res = await callAutoEnableRpc<{ profiles?: ChannelProfileEntry[] }>(tui, 'mod-channels', 'channels.listProfiles', {}).catch(() => ({ profiles: [] }));
+      const res = await callAutoEnableRpc<{ profiles?: ChannelProfileEntry[] }>(tui, 'mod-channels', 'channels.listProfiles', {}).catch(otherwise({ profiles: [] }));
       const list = Array.isArray(res?.profiles) ? res.profiles : [];
       return {
         title: 'Messaging Channels',
@@ -425,7 +440,7 @@ export async function loadResourceInspector(
       };
     }
     case 'templates': {
-      const res = await callAutoEnableRpc<{ templates?: Array<{ id: string; name: string; variables?: readonly string[] }> }>(tui, 'mod-templates', 'templates.list', {}).catch(() => ({ templates: [] }));
+      const res = await callAutoEnableRpc<{ templates?: Array<{ id: string; name: string; variables?: readonly string[] }> }>(tui, 'mod-templates', 'templates.list', {}).catch(otherwise({ templates: [] }));
       const list = Array.isArray(res?.templates) ? res.templates : [];
       return {
         title: 'Prompt Templates',
@@ -450,7 +465,7 @@ export async function loadResourceInspector(
       };
     }
     case 'browser': {
-      const res = await callAutoEnableRpc<{ pages?: Array<{ pageId: string; title: string; url: string }> }>(tui, 'mod-browser', 'browser.list', {}).catch(() => ({ pages: [] }));
+      const res = await callAutoEnableRpc<{ pages?: Array<{ pageId: string; title: string; url: string }> }>(tui, 'mod-browser', 'browser.list', {}).catch(otherwise({ pages: [] }));
       const list = Array.isArray(res?.pages) ? res.pages : [];
       return {
         title: 'Browser Pages',
@@ -466,7 +481,7 @@ export async function loadResourceInspector(
       };
     }
     case 'ssh': {
-      const res = await callAutoEnableRpc<{ hosts?: Array<{ id: string; label: string; username: string; host: string; port: number }> }>(tui, 'mod-ssh', 'ssh.hosts.list', {}).catch(() => ({ hosts: [] }));
+      const res = await callAutoEnableRpc<{ hosts?: Array<{ id: string; label: string; username: string; host: string; port: number }> }>(tui, 'mod-ssh', 'ssh.hosts.list', {}).catch(otherwise({ hosts: [] }));
       const list = Array.isArray(res?.hosts) ? res.hosts : [];
       return {
         title: 'SSH Hosts',
@@ -481,7 +496,7 @@ export async function loadResourceInspector(
       };
     }
     case 'cluster': {
-      const res = await callAutoEnableRpc<{ nodes?: Array<{ id: string; label: string; online: boolean; draining: boolean; loadScore: number }> }>(tui, 'mod-cluster', 'cluster.listNodes', {}).catch(() => ({ nodes: [] }));
+      const res = await callAutoEnableRpc<{ nodes?: Array<{ id: string; label: string; online: boolean; draining: boolean; loadScore: number }> }>(tui, 'mod-cluster', 'cluster.listNodes', {}).catch(otherwise({ nodes: [] }));
       const list = Array.isArray(res?.nodes) ? res.nodes : [];
       return {
         title: 'Cluster Nodes',
@@ -506,8 +521,8 @@ export async function loadResourceInspector(
       }
       let emptyMessage = 'No Git worktrees found.';
       const res = await tui.client.call<{ worktrees?: Array<{ branch: string; path: string; isMain: boolean }> }>('git.worktree.list', { cwd: sessionFolder(tui) }).catch((err: unknown) => {
-        const reason = err instanceof Error ? err.message : String(err);
-        emptyMessage = /not a git repository/i.test(reason) ? 'This folder is not in a Git repository.' : `The worktrees can't be listed: ${reason}`;
+        if (!/not a git repository/i.test(err instanceof Error ? err.message : String(err))) return otherwise({ worktrees: [] })(err);
+        emptyMessage = 'This folder is not in a Git repository.';
         return { worktrees: [] };
       });
       const list = Array.isArray(res?.worktrees) ? res.worktrees : [];
@@ -526,7 +541,7 @@ export async function loadResourceInspector(
       };
     }
     case 'work': {
-      const res = await callAutoEnableRpc<{ contracts?: ChangeableContract[] }>(tui, 'mod-contracts', 'contracts.list', {}).catch(() => ({ contracts: [] }));
+      const res = await callAutoEnableRpc<{ contracts?: ChangeableContract[] }>(tui, 'mod-contracts', 'contracts.list', {}).catch(otherwise({ contracts: [] }));
       const list = Array.isArray(res?.contracts) ? res.contracts : [];
       return {
         title: 'Work Contracts',

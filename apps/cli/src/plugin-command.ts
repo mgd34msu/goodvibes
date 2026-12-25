@@ -26,6 +26,7 @@ import {
   PLUGIN_NAME_RE,
   PluginTrustStore,
   type PluginTrustTier,
+  removePluginFolders,
   signPluginManifest,
   uninstallBundle,
   unpackBundleArchive,
@@ -69,8 +70,8 @@ function splitQualifiedTrustId(rawId: string): { readonly kind?: string | undefi
   return { bareId: rawId };
 }
 
-/** What the service does when it runs: removes a bundle, its trust, its log, and what a plugin has stored with `api.storage`. */
-function uninstallWithoutService(dataDir: string, id: string, trustStore: PluginTrustStore): boolean {
+/** What the service does when it runs: removes a bundle, its trust, its log, its folders, and what a plugin has stored with `api.storage`. */
+async function uninstallWithoutService(dataDir: string, id: string, trustStore: PluginTrustStore): Promise<boolean> {
   const ecosystemDir = join(dataDir, 'ecosystem');
   const homeLock = acquireHomeSingleWriterLock(dataDir);
   try {
@@ -89,6 +90,7 @@ function uninstallWithoutService(dataDir: string, id: string, trustStore: Plugin
         db.close();
       }
     }
+    if (gone) await removePluginFolders(dataDir, gone.kind, gone.id);
     return true;
   } finally {
     homeLock.release();
@@ -794,7 +796,7 @@ export async function handlePluginSubcommand(input: {
       }
       try {
         const byService = await input.callRunningService?.<{ readonly removed: boolean }>('plugins.bundles.uninstall', { id });
-        const removed = byService ? byService.result.removed : uninstallWithoutService(dataDir, id, trustStore);
+        const removed = byService ? byService.result.removed : await uninstallWithoutService(dataDir, id, trustStore);
         if (!removed) {
           return emitError(`Bundle "${sanitizeDisplayText(id)}" is not installed.`, 1, 'not_found');
         }

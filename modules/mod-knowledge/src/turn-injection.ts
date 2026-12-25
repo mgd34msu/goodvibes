@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { contentRankBattery, scopeSelectionBattery } from './batteries.ts';
 import type { KnowledgeEdgeProvenance, KnowledgeGraphStore, KnowledgeNode } from './index.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { shortTitle, textPiece, unrefTimer } from '@goodvibes/contracts';
 
 export interface InjectableMemoryRecord {
   readonly id: string;
@@ -109,13 +109,12 @@ const UNTRUSTED_WRAPPER_TOKENS = Math.ceil(
   / 4,
 );
 
-function sanitizeInlineInjectionText(raw: string, maxChars: number): string {
+function sanitizeInlineInjectionText(raw: string): string {
   return raw
     .replace(/[\r\n\u2028\u2029\t]+/g, ' ')
     .replace(/[\x00-\x1f\x7f]+/g, '')
     .replace(/\s{2,}/g, ' ')
-    .trim()
-    .slice(0, maxChars);
+    .trim();
 }
 
 function sanitizeProvenanceToken(raw: string): string {
@@ -663,8 +662,13 @@ export async function buildTurnKnowledgeInjection(
     const safeCls = sanitizeProvenanceToken(candidate.cls);
     const safeTrust = sanitizeProvenanceToken(candidate.trustTier);
     const safeReview = sanitizeProvenanceToken(candidate.reviewState);
-    const safeTitle = sanitizeInlineInjectionText(candidate.title, MAX_INJECTED_TITLE_CHARS);
-    const excerpt = sanitizeInlineInjectionText(candidate.body, MAX_INJECTED_EXCERPT_CHARS);
+    const safeTitle = shortTitle(sanitizeInlineInjectionText(candidate.title), MAX_INJECTED_TITLE_CHARS);
+    const excerpt = textPiece(
+      sanitizeInlineInjectionText(candidate.body),
+      0,
+      MAX_INJECTED_EXCERPT_CHARS,
+      () => `${candidate.source}_search with this id reads all of it.`,
+    ).replace('\n', ' ');
     const line = `- [${safeId} | ${safeCls} | ${safeTrust} | ${safeReview}] ${safeTitle}: ${excerpt}`;
     const lineTokens = Math.max(1, Math.ceil((line.length + 1) / 4));
     const isUntrustedItem = candidate.trustTier !== 'owner'

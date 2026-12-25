@@ -127,9 +127,10 @@ import {
   autoLoadEnabledOptInModules,
   createContainedOptInModuleFactory,
   createContractWorktreeTools,
-  expectEnabledModulesLoad,
+  expectModulesLoad,
   populateOptInCatalog,
   registerCoreAndBuiltinModules,
+  runningOptInModules,
 } from './daemon-module-loader.ts';
 import {
   cleanupFailedStartup,
@@ -143,6 +144,7 @@ import { hasConversation } from './driver-reopen.ts';
 import { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ModelChoices } from './model-choices.ts';
 import { storedContextEdits } from './model-conversation.ts';
+import { ModuleStartError } from './module-start.ts';
 import { NextMessages } from './next-message.ts';
 import { OwnTurns } from './own-turns.ts';
 import { ProgramActivities } from './program-activity.ts';
@@ -175,6 +177,17 @@ export {
 export type { DaemonOptions, OptInModuleEntry, RunningDaemon };
 
 export async function startDaemon(options: DaemonOptions = {}): Promise<RunningDaemon> {
+  try {
+    return await start(options, true);
+  } catch (err) {
+    if (!(err instanceof ModuleStartError)) throw err;
+    console.warn(`[goodvibes-daemon] ${err.message}. The version before cannot be brought back; continuing without the module`);
+    return start(options, false);
+  }
+}
+
+/** With `mayGoBack`, a module that ran before an update and does not start brings the version before back. */
+async function start(options: DaemonOptions, mayGoBack: boolean): Promise<RunningDaemon> {
   const token = options.token !== undefined
     ? validateExplicitDaemonToken(options.token)
     : randomBytes(24).toString('hex');
@@ -273,7 +286,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   let bootRollbackRef: BootRollbackCoordinator | undefined;
   let bootAttemptRecorded = false;
   const isNonRollbackStartupError = (err: unknown): boolean => {
-    if (err instanceof BootRollbackTriggeredError) return true;
+    if (err instanceof BootRollbackTriggeredError || err instanceof ModuleStartError) return true;
     if (!err || typeof err !== 'object') return false;
     const rec = err as { code?: unknown; name?: unknown; message?: unknown };
     const code = typeof rec.code === 'string' ? rec.code : '';
@@ -291,6 +304,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     return /EADDRINUSE|address already in use|Failed to start server\. Is port \d+ in use/i.test(msg);
   };
 
+  /** Has the next start go back, and says so; not when there is nothing to go back to. */
+  let noteGoingBack: ((err: ModuleStartError) => Promise<string | undefined>) | undefined;
+
   try {
     const bootRollback = new BootRollbackCoordinator({
       dataDir,
@@ -300,23 +316,22 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     });
     bootRollbackRef = bootRollback;
     const checkout = options.checkout ? new CheckoutUpdate(options.checkout) : undefined;
+    noteGoingBack = async (err) => {
+      const versions = checkout ? await checkout.versionsOnTrial(dataDir) : { now: DAEMON_VERSION, before: bootRollback.versionToGoBackTo() };
+      if (versions?.before === undefined) return undefined;
+      const why = err.in(versions.now);
+      bootRollback.noteUndo(why);
+      return `${why.message}. ${versions.before} comes back with the next start.`;
+    };
     let keptDatabases: KeptDatabases | undefined;
     if (dbPath !== ':memory:') {
+      const noted = options.checkStartOnly ? undefined : bootRollback.notedUndo();
       if (!options.checkStartOnly) {
-        const undone = await checkout?.goBackFromCrashes(dataDir, bootRollback).catch((err) => {
+        const undone = await checkout?.goBackFromFailure(dataDir, bootRollback).catch((err) => {
           console.warn(`[goodvibes-daemon] Could not look whether the last update has to be undone; continuing startup: ${err instanceof Error ? err.message : String(err)}`);
           return undefined;
         });
-        if (undone) {
-          const { crashes: failedStarts, plan, told: message } = undone;
-          throw new BootRollbackTriggeredError({
-            rolledBack: true,
-            failedStarts,
-            restored: [plan.old.label],
-            rejectedVersion: plan.newest.label,
-            receipt: { at: Date.now(), kind: 'rollback', message },
-          });
-        }
+        if (undone) throw new BootRollbackTriggeredError(undone.receipt.message);
       }
       // Check BEFORE opening SQLite whether prior rapid crashes already require rollback (restoring
       // binaries AND matching pre-migration DB snapshot) without yet counting this start attempt.
@@ -331,7 +346,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         );
       }
       if (bootAttempt?.rolledBack) {
-        throw new BootRollbackTriggeredError(bootAttempt);
+        throw new BootRollbackTriggeredError(bootAttempt.receipt.message);
+      }
+      if (noted) {
+        console.warn(`[goodvibes-daemon] ${noted.message}. The version before could not be brought back; continuing without the module`);
+        mayGoBack = false;
+        try {
+          bootRollback.dropNotedUndo();
+        } catch {
+          // The next start tries once more
+        }
       }
       // A trial start may be undone, so it leaves them alone.
       if (!options.checkStartOnly) keptDatabases = new KeptDatabases(dbPath);
@@ -1267,11 +1291,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       return !sink.listSessions().some((s) => s.status === 'running' || s.status === 'waiting_approval');
     };
     let stopDaemonRef: (() => Promise<void>) | undefined;
+    const runningModules = (): string[] => runningOptInModules(enabledModules, registry);
     const autoUpdater = createDaemonAutoUpdater({
       options,
       sink,
       live,
       bootRollback,
+      runningModules,
       isDaemonIdle,
       getStopDaemon: () => stopDaemonRef,
     });
@@ -1283,7 +1309,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       updater: autoUpdater,
       bootRollback,
       checkout: restart ? checkout : undefined,
-      brokenModules: () => [...failedBootModules.keys()],
+      runningModules,
       isIdle: isDaemonIdle,
       waitsFor: () => {
         if (sink.listSessions().some((s) => s.status === 'running')) return 'Waiting until the running replies are finished';
@@ -1635,11 +1661,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const enabledModules = { managedPolicy, allowThirdPartyPlugins, optInMap, thirdPartyOptInIds, getEnabledModules };
     if (options.checkStartOnly) {
       // Their setup, plugins and MCP servers may begin work, so a start that only checks goes no further than this.
-      await expectEnabledModulesLoad(enabledModules, options.checkout ? readPlan(options.checkout.root)?.brokenModules ?? [] : []);
+      await expectModulesLoad(enabledModules, options.checkout ? readPlan(options.checkout.root)?.modulesBefore ?? [] : []);
     } else {
-      // None of these can keep the service from coming up.
+      // None of these can keep the service from coming up, except for a module that ran before an update.
       await autoLoadEnabledOptInModules({
         ...enabledModules,
+        modulesBefore: !mayGoBack || dbPath === ':memory:' ? [] : checkout?.modulesBefore(dataDir) ?? bootRollback.modulesBefore(),
         registry,
         failedBootModules,
         createContainedOptInModule,
@@ -1827,15 +1854,18 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       sink,
       secrets,
     });
-    const stopDaemon = (): Promise<void> => {
+    const stopDaemon = async (): Promise<void> => {
+      let hasShownItRuns = false;
       if (dbPath !== ':memory:') {
         try {
-          bootRollback.handleGracefulShutdown();
+          hasShownItRuns = bootRollback.handleGracefulShutdown();
         } catch {
           // Best-effort marker update during graceful shutdown
         }
       }
-      return rawStopDaemon();
+      await rawStopDaemon();
+      // The copy of the database is gone now, so there is no way back from it for a checkout either.
+      if (hasShownItRuns) await checkout?.settle(dataDir).catch(() => {});
     };
     stopDaemonRef = stopDaemon;
 
@@ -1871,6 +1901,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       },
     };
   } catch (startupErr) {
+    // While the data folder is still taken.
+    const goesBack = startupErr instanceof ModuleStartError
+      ? await noteGoingBack?.(startupErr).catch((err) => {
+          console.warn(`[goodvibes-daemon] The update cannot be undone: ${err instanceof Error ? err.message : String(err)}`);
+          return undefined;
+        })
+      : undefined;
     await cleanupFailedStartup({
       live,
       daemonShutdownAbort,
@@ -1878,6 +1915,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       subscriptionFlows,
       clockNow,
     });
+    if (goesBack !== undefined) throw new BootRollbackTriggeredError(goesBack);
     if (dbPath !== ':memory:' && !options.checkStartOnly && bootRollbackRef && !bootAttemptRecorded && !isNonRollbackStartupError(startupErr)) {
       try {
         bootRollbackRef.recordBootAttempt();
@@ -1889,12 +1927,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   }
 }
 
-export { CRASH_LOOP_FAILED_START_THRESHOLD } from './boot-rollback.ts';
+export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './boot-rollback.ts';
 export {
   INHERITED_SUPERVISOR_ENV_KEYS,
   isDaemonSupervised,
   isStartCheck,
   ownCheckout,
+  relaunchWhenUnwatched,
   relaunchDaemonDetached,
   resolveDaemonRelaunchArgs,
   stripInheritedSupervisorEnv,

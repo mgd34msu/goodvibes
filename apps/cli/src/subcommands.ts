@@ -71,17 +71,19 @@ function escapeXml(value: string): string {
     .replace(/'/g, '&apos;');
 }
 
-function escapeSystemdExecArg(value: string): string {
+function escapeSystemdValue(value: string): string {
   if (/[\x00-\x1f\x7f]/.test(value)) {
-    throw new Error('Service binary path contains invalid control characters');
+    throw new Error('A path in the service file contains invalid control characters');
   }
   const escaped = value
     .replace(/\\/g, '\\\\')
     .replace(/"/g, '\\"')
-    .replace(/%/g, '%%')
-    .replace(/\$/g, () => '$$');
+    .replace(/%/g, '%%');
   return /[\s'"]/.test(value) ? `"${escaped}"` : escaped;
 }
+
+/** Only in a command does `$` stand for a variable. */
+const escapeSystemdExecArg = (value: string): string => escapeSystemdValue(value).replace(/\$/g, () => '$$');
 
 function isDedicatedDaemonBinary(binPath: string): boolean {
   const base = basename(binPath).toLowerCase();
@@ -119,8 +121,11 @@ export function resolvePreferredServiceBinary(opts?: {
   return goodvibesBin ?? daemonBin ?? null;
 }
 
-/** Generate a user-level systemd unit or macOS launchd plist for the GoodVibes daemon. */
-export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'goodvibes'): string {
+/**
+ * Generate a user-level systemd unit or macOS launchd plist for the GoodVibes daemon. `home` is the folder it keeps
+ * its data in, when that is not the usual one: a service does not see what is set in the user's shell.
+ */
+export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'goodvibes', home?: string): string {
   if (/[\x00-\x1f\x7f]/.test(binPath) || !binPath.trim()) {
     throw new Error('Invalid service binary path');
   }
@@ -143,6 +148,7 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
       '  <dict>',
       '    <key>GOODVIBES_SUPERVISED</key>',
       '    <string>1</string>',
+      ...(home ? ['    <key>GOODVIBES_HOME</key>', `    <string>${escapeXml(home)}</string>`] : []),
       '  </dict>',
       '  <key>RunAtLoad</key><true/>',
       '  <key>KeepAlive</key><true/>',
@@ -162,6 +168,7 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
     '[Service]',
     'Type=simple',
     'Environment=GOODVIBES_SUPERVISED=1',
+    ...(home ? [`Environment=${escapeSystemdValue(`GOODVIBES_HOME=${home}`)}`] : []),
     `ExecStart=${execStart}`,
     'Restart=on-failure',
     'RestartSec=3',
@@ -317,9 +324,11 @@ export async function handleServiceSubcommand(
   const runContainedFn = opts?.runContainedImpl ?? runContained;
   const resolveBinaryFn = opts?.resolveBinaryImpl ?? (() => resolvePreferredServiceBinary({ which: whichFn }));
   const binPath = resolveBinaryFn() ?? 'goodvibes';
+  const ownHome = process.env['GOODVIBES_HOME']?.trim();
+  const home = ownHome ? resolve(cwd, ownHome) : undefined;
 
   if (action === 'print' || action === 'systemd' || action === 'launchd') {
-    out(generateServiceConfig(kind, binPath));
+    out(generateServiceConfig(kind, binPath, home));
     return 0;
   }
   if (action === 'check') {
@@ -345,7 +354,7 @@ export async function handleServiceSubcommand(
     }
     const tmpPath = `${unitPath}.tmp.${process.pid}.${randomUUID()}`;
     try {
-      writeFileSync(tmpPath, generateServiceConfig(kind, resolvedBin), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      writeFileSync(tmpPath, generateServiceConfig(kind, resolvedBin, home), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
       chmodSync(tmpPath, 0o600);
       renameSync(tmpPath, unitPath);
     } catch (err) {

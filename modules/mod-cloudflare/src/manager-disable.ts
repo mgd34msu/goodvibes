@@ -1,5 +1,5 @@
 import { redactLocalText } from '@goodvibes/redaction';
-import type { CloudflareApiClient } from './client.ts';
+import { withCatchAllRule, type CloudflareApiClient } from './client.ts';
 import {
   ACCESS_APP_NAME,
   CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY,
@@ -19,13 +19,14 @@ import {
   type CloudflareManagerRuntimeContext,
 } from './manager-token-ops.ts';
 import { describeDeployedResources } from './provisioned.ts';
-import { normalizeTunnelIngressForRestore } from './resources.ts';
+import { isOwnIngressRule } from './resources.ts';
 import { collectExtraCloudflareSecrets, extractVaultSecretKey } from './token-resolvers.ts';
 import {
   CloudflareControlPlaneError,
   type CloudflareDisableInput,
   type CloudflareDisableResult,
   type CloudflareProvisionStep,
+  type CloudflareTunnelIngressRule,
 } from './types.ts';
 
 /**
@@ -189,6 +190,22 @@ export async function disableOperation(
     const normalizedDnsHost = normalizeHostname(dnsEntry.name);
     if (normalizedDnsHost) hostsToStrip.add(normalizedDnsHost);
   }
+  /** Hostnames of GoodVibes on which the tunnel also has rules of the user's own. Those stay, and what guards them stays too. */
+  const hostsWithUsersRules = new Set<string>();
+  /** Takes GoodVibes' rules out of a tunnel. All others go back as they came, and are returned. */
+  const removeOwnRules = async (
+    api: CloudflareApiClient,
+    tunnelId: string,
+    onRemoved: (hosts: string) => void,
+  ): Promise<readonly CloudflareTunnelIngressRule[]> => {
+    const current = await api.readTunnelConfiguration(accountId, tunnelId);
+    const others = current.ingress.filter((r) => !isOwnIngressRule(r, hostsToStrip));
+    if (others.length !== current.ingress.length) {
+      await api.updateTunnelConfiguration(accountId, tunnelId, { ...current, ingress: withCatchAllRule(others) }, others);
+      onRemoved([...hostsToStrip].join(', '));
+    }
+    return others;
+  };
 
   if (input.deleteTunnel && accountId && targetTunnelId) {
     const tunnelId = targetTunnelId;
@@ -215,23 +232,19 @@ export async function disableOperation(
       if (hostsToStrip.size > 0) {
         try {
           const api = await ensureClient();
-          const currentCfg = await api.readTunnelConfiguration(accountId, tunnelId);
-          const filteredIngress = currentCfg.ingress.filter(
-            (r) => !hostsToStrip.has(normalizeHostname(r.hostname)),
-          );
-          if (filteredIngress.length !== currentCfg.ingress.length) {
-            await api.updateTunnelConfiguration(accountId, tunnelId, {
-              ...currentCfg,
-              ingress: normalizeTunnelIngressForRestore(filteredIngress),
-            });
+          const usersRules = await removeOwnRules(api, tunnelId, (hosts) => {
             steps.push({
               name: 'delete-tunnel-ingress',
               status: 'ok',
-              message: `Removed GoodVibes ingress rule for ${[...hostsToStrip].join(', ')} from adopted shared Zero Trust Tunnel ${tunnelId}.`,
+              message: `Removed GoodVibes ingress rule for ${hosts} from adopted shared Zero Trust Tunnel ${tunnelId}.`,
               resourceId: tunnelId,
             });
+          });
+          for (const r of usersRules) {
+            const host = normalizeHostname(r.hostname);
+            if (hostsToStrip.has(host)) hostsWithUsersRules.add(host);
           }
-          targetTunnelIngressStillLive = false;
+          targetTunnelIngressStillLive = hostsWithUsersRules.size > 0;
         } catch (err) {
           if (err instanceof CloudflareControlPlaneError && err.status === 404) {
             targetTunnelIngressStillLive = false;
@@ -260,22 +273,14 @@ export async function disableOperation(
       if (hostsToStrip.size > 0) {
         try {
           const api = await ensureClient();
-          const currentCfg = await api.readTunnelConfiguration(accountId, tunnelId);
-          const filteredIngress = currentCfg.ingress.filter(
-            (r) => !hostsToStrip.has(normalizeHostname(r.hostname)),
-          );
-          if (filteredIngress.length !== currentCfg.ingress.length) {
-            await api.updateTunnelConfiguration(accountId, tunnelId, {
-              ...currentCfg,
-              ingress: normalizeTunnelIngressForRestore(filteredIngress),
-            });
+          await removeOwnRules(api, tunnelId, (hosts) => {
             steps.push({
               name: 'delete-tunnel-ingress',
               status: 'ok',
-              message: `Removed GoodVibes ingress rule for ${[...hostsToStrip].join(', ')} from Zero Trust Tunnel ${tunnelId} prior to deletion.`,
+              message: `Removed GoodVibes ingress rule for ${hosts} from Zero Trust Tunnel ${tunnelId} prior to deletion.`,
               resourceId: tunnelId,
             });
-          }
+          });
         } catch (err) {
           if (!(err instanceof CloudflareControlPlaneError && err.status === 404)) {
             steps.push({
@@ -325,22 +330,14 @@ export async function disableOperation(
       if (hostsToStrip.size > 0) {
         try {
           const api = await ensureClient();
-          const currentCfg = await api.readTunnelConfiguration(accountId, retiredTid);
-          const filteredIngress = currentCfg.ingress.filter(
-            (r) => !hostsToStrip.has(normalizeHostname(r.hostname)),
-          );
-          if (filteredIngress.length !== currentCfg.ingress.length) {
-            await api.updateTunnelConfiguration(accountId, retiredTid, {
-              ...currentCfg,
-              ingress: normalizeTunnelIngressForRestore(filteredIngress),
-            });
+          await removeOwnRules(api, retiredTid, (hosts) => {
             steps.push({
               name: 'delete-retired-tunnel-ingress',
               status: 'ok',
-              message: `Removed GoodVibes ingress rule for ${[...hostsToStrip].join(', ')} from retired Zero Trust Tunnel ${retiredTid} prior to deletion.`,
+              message: `Removed GoodVibes ingress rule for ${hosts} from retired Zero Trust Tunnel ${retiredTid} prior to deletion.`,
               resourceId: retiredTid,
             });
-          }
+          });
         } catch (err) {
           if (!(err instanceof CloudflareControlPlaneError && err.status === 404)) {
             steps.push({
@@ -426,9 +423,11 @@ export async function disableOperation(
     if (dnsStillPresent) reasons.push('one or more DNS records could not be deleted');
     if (tunnelIngressStillLive) {
       reasons.push(
-        input.deleteTunnel
-          ? 'Zero Trust Tunnel ingress removal or tunnel deletion did not succeed'
-          : 'Zero Trust Tunnel remains active (deleteTunnel was not requested)',
+        hostsWithUsersRules.size > 0
+          ? `your tunnel still has rules of your own for ${[...hostsWithUsersRules].join(', ')}`
+          : input.deleteTunnel
+            ? 'Zero Trust Tunnel ingress removal or tunnel deletion did not succeed'
+            : 'Zero Trust Tunnel remains active (deleteTunnel was not requested)',
       );
     }
     return reasons.join(' and ');

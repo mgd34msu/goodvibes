@@ -104,7 +104,7 @@ export class CloudflareService {
   ): Promise<CloudflareTunnelConfig> {
     const client = await this.getApiClient({ accountId });
     const current = await client.readTunnelConfiguration(accountId, tunnelId);
-    return client.updateTunnelConfiguration(accountId, tunnelId, { ...current, ...config });
+    return client.updateTunnelConfiguration(accountId, tunnelId, { ...current, ...config }, current.ingress);
   }
 
   async setTunnelIngressRule(
@@ -141,20 +141,16 @@ export class CloudflareService {
     );
     const targetContent = input.content.trim();
     const match =
-      input.type === 'TXT'
-        ? matches.find((r) => r.content.trim() === targetContent) ?? (matches.length === 1 ? matches[0] : undefined)
-        : matches[0];
+      matches.find((r) => r.content.trim() === targetContent)
+      ?? (input.type !== 'TXT' || matches.length === 1 ? matches[0] : undefined);
     if (match?.id) {
-      const preservedProxied = input.proxied ?? (input.type === 'TXT' ? false : match.proxied);
-      const preservedTtl = input.ttl !== undefined ? input.ttl : match.ttl;
-      const preservedComment = input.comment !== undefined ? input.comment : match.comment;
       return client.updateDnsRecord(input.zoneId, match.id, {
         type: input.type,
         name: normalizedName,
         content: input.content,
-        proxied: preservedProxied,
-        ...(preservedTtl !== undefined ? { ttl: preservedTtl } : {}),
-        ...(preservedComment !== undefined ? { comment: preservedComment } : {}),
+        proxied: input.proxied,
+        ttl: input.ttl,
+        comment: input.comment,
       });
     }
     return client.createDnsRecord({
@@ -231,7 +227,8 @@ const TunnelIngressRuleSchema = z
     service: z.string().min(1),
     originRequest: z.record(z.string(), z.unknown()).optional(),
   })
-  .strict();
+  // Cloudflare knows more settings than these; they go through as they are.
+  .passthrough();
 
 export interface CloudflareModuleOptions {
   readonly service?: CloudflareService | undefined;
@@ -711,12 +708,12 @@ export function createCloudflareModule(
       ctx.registerRpc({
         method: 'cloudflare.access.policies.delete',
         riskClass: 'admin',
-        description: 'Delete a Cloudflare Access policy',
+        description:
+          'Delete a Cloudflare Access policy. A reusable one is taken out of the application and deleted unless other applications use it (usedByOtherApps)',
         inputSchema: z.object({ accountId: z.string().min(1), appId: z.string().min(1), policyId: z.string().min(1) }).strict(),
         handler: async (p) => {
           const mgr = await getService().manager.createAccessManager({ accountId: p.accountId });
-          await mgr.deletePolicy(p.accountId, p.appId, p.policyId);
-          return { ok: true };
+          return { ok: true, ...(await mgr.deletePolicy(p.accountId, p.appId, p.policyId)) };
         },
       });
 

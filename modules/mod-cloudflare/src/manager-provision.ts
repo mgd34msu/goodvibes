@@ -449,6 +449,7 @@ export async function provisionOperation(
         allowedEmails: input.accessAllowedEmails,
         allowedDomains: input.accessAllowedDomains,
         policies: input.accessPolicies,
+        ownPolicyIds: sameAccountProvisioned?.access?.policyIds,
         zone,
         skipVaultTokenWrite: true,
         persist,
@@ -493,7 +494,7 @@ export async function provisionOperation(
       let allReverted = true;
       for (const cfg of [...rollbackTracker.updatedTunnelConfigs].reverse()) {
         try {
-          await client.updateTunnelConfiguration(cfg.accountId, cfg.tunnelId, previousTunnelConfig(cfg));
+          await client.updateTunnelConfiguration(cfg.accountId, cfg.tunnelId, previousTunnelConfig(cfg), cfg.previousIngress);
           steps.push({
             name: 'zero-trust-tunnel-config-revert',
             status: 'ok',

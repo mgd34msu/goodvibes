@@ -328,6 +328,8 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly resumeBackgroundWork?: readonly DriverBackgroundWork[] | undefined;
   /** GoodVibes ended the last reply of a reopened conversation; the next prompt says so. */
   readonly resumeStoppedOnFailure?: boolean | undefined;
+  /** Told when the program names its conversation during a turn: a new one, or another in its place. */
+  readonly onConversationNamed?: (() => void) | undefined;
   /** Told when `resumeState().backgroundWork` has changed. */
   readonly onBackgroundWork?: (() => void) | undefined;
   /** Told when the program has ended by itself while no turn ran. */

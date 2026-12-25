@@ -1873,6 +1873,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ? {}
                 : {
                     promptSuggestions: wantsSuggestion === true,
+                    // A daemon that ends in the middle of this reply goes on with it in the same conversation.
+                    onConversationNamed: () => { idleDriverSessions.rememberCurrent(ctx.session.id, driver.id); },
                     onBackgroundWork: () => {
                       idleDriverSessions.rememberCurrent(ctx.session.id, driver.id);
                       void programActivities.refresh(ctx.session.id);

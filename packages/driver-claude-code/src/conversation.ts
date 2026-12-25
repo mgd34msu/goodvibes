@@ -70,6 +70,7 @@ import {
   adoptClaudeTaskList,
   answeredWithin,
   claudeMcpServers,
+  forgetsTotalCost,
   startClaude,
   takesServersAtStart,
   taskListOf,
@@ -153,6 +154,10 @@ interface Running {
   /** It has sent something of the conversation. */
   hasAnswered: boolean;
   isInitSeen: boolean;
+  /** Something it has sent may be in its total cost already. */
+  hasSpent: boolean;
+  /** `/clear` has begun a new conversation, and most versions count its cost from zero. */
+  mayCountFromZero: boolean;
   version: string | undefined;
   /** The model it started with, and which program file it is. */
   readonly startedWith: string | undefined;
@@ -515,6 +520,8 @@ export class ClaudeConversation implements DriverSession {
       heard: false,
       hasAnswered: false,
       isInitSeen: false,
+      hasSpent: false,
+      mayCountFromZero: false,
       version: undefined,
       startedWith: setting.model,
       setting,
@@ -1090,7 +1097,8 @@ export class ClaudeConversation implements DriverSession {
       if (type !== 'result') running.repeatsIdsBeforeResult = true;
     }
     if (isReceipt(frame)) return;
-    const received = { frame, costUsd: type === 'result' ? this.takeCost(frame) : undefined };
+    if (type === 'assistant' || type === 'result') running.hasSpent = true;
+    const received = { frame, costUsd: type === 'result' ? this.takeCost(running, frame) : undefined };
     const { turn } = this;
     if (turn?.running !== running || (running.isInOwnReply && this.isBeforeAnswer(turn, frame))) {
       this.keepOwnReply(running, received, goesOn);
@@ -1260,8 +1268,9 @@ export class ClaudeConversation implements DriverSession {
   private noteSession(running: Running, frame: Frame): void {
     const id = typeof frame['session_id'] === 'string' ? frame['session_id'].trim() : '';
     if (!id || id.startsWith('-')) return;
+    const isNew = this.claudeSessionId !== id;
     // `/clear` begins a new conversation in the same program.
-    if (running.isInitSeen && this.claudeSessionId !== undefined && this.claudeSessionId !== id) {
+    if (running.isInitSeen && this.claudeSessionId !== undefined && isNew) {
       this.turnPoints = this.turn ? [this.turn.point] : [];
       this.resumeAt = undefined;
       this.budget = new ClaudeAttachmentBudget();
@@ -1269,10 +1278,12 @@ export class ClaudeConversation implements DriverSession {
       this.sessionAnswers.clear();
       running.knownUuids.clear();
       running.transcript = undefined;
+      running.mayCountFromZero = true;
     }
     this.claudeSessionId = id;
     // From now on the conversation itself carries what came before it.
     if (running.hasHandoff) this.handoffPrefix = '';
+    if (isNew) isolated(() => { this.setup.session.onConversationNamed?.(); });
   }
 
   private noteMode(running: Running, frame: Frame, isInit: boolean): void {
@@ -1291,6 +1302,7 @@ export class ClaudeConversation implements DriverSession {
     running.version = text(frame['claude_code_version']) ?? running.version;
     running.mustCheckServers = plainRecords(frame['mcp_servers']).some(({ name, status }) =>
       (status === 'pending' || status === 'needs-auth' || status === 'failed') && !String(name).startsWith('claude.ai '));
+    if (!running.isInitSeen && running.isResumed) this.learnTotalCost(running);
     running.isInitSeen = true;
     if (!this.knownCommands && Array.isArray(frame['slash_commands'])) {
       this.knownCommands = claudeCommands(frame['slash_commands'].map((name: unknown) => ({ name })));
@@ -1326,13 +1338,40 @@ export class ClaudeConversation implements DriverSession {
     }
   }
 
+  /**
+   * Which total a reopened conversation goes on counting from. It need not be the one of the last reply:
+   * Claude Code saves it only when it ends normally, and the conversation may have gone back to an earlier
+   * message. Asked once Claude has the prompt, so that the reply does not wait for it.
+   */
+  private learnTotalCost(running: Running): void {
+    if (forgetsTotalCost(running.version)) {
+      this.lastTotalCostUsd = 0;
+      return;
+    }
+    const ask = async (): Promise<void> => {
+      const answer = await running.claude?.query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true });
+      const total = count(asPlainRecord(answer?.session)?.['total_cost_usd']);
+      // The SDK hands over an answer ahead of the messages that came before it.
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+      if (total !== undefined && this.running === running && !running.hasSpent && !running.mayCountFromZero) this.lastTotalCostUsd = total;
+    };
+    // Without an answer the total of the last reply stays.
+    ask().catch(() => {});
+  }
+
   /** Claude reports the cost of the whole conversation with each result; this is what the result adds to it. */
-  private takeCost(frame: Frame): number | undefined {
+  private takeCost(running: Running, frame: Frame): number | undefined {
     const total = count(frame['total_cost_usd']);
-    const before = this.lastTotalCostUsd;
+    const known = this.lastTotalCostUsd;
     if (total === undefined) return undefined;
+    const isLess = known !== undefined && total < known;
+    const isFromZero = isLess && running.mayCountFromZero;
+    // A program that fails says 0, whatever the conversation has cost.
+    if (total === 0 && isLess && !isFromZero) return undefined;
+    running.mayCountFromZero = false;
     this.lastTotalCostUsd = total;
-    return before !== undefined && total >= before ? total - before : undefined;
+    if (isFromZero) return total;
+    return known === undefined || isLess ? undefined : total - known;
   }
 
   private tellRetry(turn: Turn, frame: Frame): void {

@@ -1,0 +1,386 @@
+/**
+ * The conversations outside programs keep themselves. The user looks through them, and those that are
+ * picked become sessions here that go on in the same conversation of the program.
+ */
+import { randomUUID } from 'node:crypto';
+import { stat } from 'node:fs/promises';
+import { basename, resolve } from 'node:path';
+import {
+  acpModel,
+  findAnsweringModel,
+  PROGRAM_NAMES,
+  programKey,
+  titleFrom,
+  unrefTimer,
+  type ConversationImport,
+  type ConversationPage,
+  type ConversationSource,
+  type ListedConversation,
+  type MessageRecord,
+  type ProgramConversation,
+  type ProgramModel,
+  type ProjectRecord,
+  type SessionNote,
+  type SessionRecord,
+} from '@goodvibes/contracts';
+import {
+  CannotListConversationsError,
+  ProgramNotInstalledError,
+  ProgramSignInNeededError,
+  sanitizeDriverErrorText,
+  type StoredConversation,
+  type StoredConversations,
+} from '@goodvibes/driver-core';
+import { mapLimit } from '@goodvibes/judgment';
+import { UNNAMED_SESSION } from '@goodvibes/kernel';
+import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { validateWorkspacePath, withKeyedLock } from './auth-principals.ts';
+import type { DaemonContext } from './daemon-context.ts';
+import { programProfileId } from './turn-driver.ts';
+import { discoverProjectSkills } from './work-project.ts';
+
+const PAGE_ROWS = 50;
+/** The programs do not all search, so with a search the rows are looked through here. */
+const SEARCHED_ROWS = 1_000;
+/** After this a request answers with what it has found; the next one goes on from there. */
+const LOOK_MS = 15_000;
+/** A program that was started for its list is probably asked again: for the next page, or for what was picked. */
+const KEPT_OPEN_MS = 60_000;
+const READS_AT_ONCE = 3;
+
+type Program = Omit<ConversationSource, 'name'>;
+
+interface OpenProgram {
+  readonly conversations: Promise<StoredConversations>;
+  uses: number;
+  closing?: ReturnType<typeof setTimeout> | undefined;
+}
+
+async function isFolder(path: string): Promise<boolean> {
+  return stat(path).then((found) => found.isDirectory(), () => false);
+}
+
+export class ProgramConversations {
+  private readonly open = new Map<string, OpenProgram>();
+  private readonly importing = new Map<string, Promise<void>>();
+
+  constructor(private readonly daemon: DaemonContext) {
+    daemon.daemonShutdownAbort.signal.addEventListener('abort', () => {
+      for (const [key, program] of this.open) this.close(key, program);
+    }, { once: true });
+  }
+
+  /** The programs that can be asked for their conversations. None is started to find out. */
+  programs(): ConversationSource[] {
+    const { drivers, sink, execution } = this.daemon;
+    return drivers.list().flatMap((driver): ConversationSource[] => {
+      if (!driver.openConversations || !this.isAllowed(driver.id)) return [];
+      if (driver.id === 'acp') {
+        execution?.syncAcpRegistryFromSink();
+        return sink.listAcpAgents(true)
+          .filter(({ id }) => execution?.acpRegistry.getAgent(id))
+          .map(({ id, name }) => ({ driverId: 'acp', acpAgentId: id, name }));
+      }
+      const profileId = programProfileId(sink, driver.id);
+      return [{ driverId: driver.id, ...(profileId ? { profileId } : {}), name: PROGRAM_NAMES[driver.id] }];
+    });
+  }
+
+  /** A page of a program's conversations, newest first: those of one folder, or of all. */
+  async list(
+    program: Program,
+    options: { readonly cwd?: string | undefined; readonly search?: string | undefined; readonly cursor?: string | undefined },
+  ): Promise<ConversationPage> {
+    try {
+      this.daemon.assertDriverAllowedByManagedPolicy(program.driverId);
+      return await this.ask(program, options.cwd, async (conversations) => {
+        const until = Date.now() + LOOK_MS;
+        const words = options.search?.trim().toLowerCase();
+        const rows: ListedConversation[] = [];
+        let { cursor } = options;
+        for (;;) {
+          const page = await conversations.list({ cwd: options.cwd, cursor, limit: words ? SEARCHED_ROWS : PAGE_ROWS });
+          for (const conversation of page.conversations) {
+            const row = this.row(program, conversation);
+            if (row && (!words || `${row.title}\n${row.cwd}`.toLowerCase().includes(words))) rows.push(row);
+          }
+          const isEnd = page.cursor === undefined || page.cursor === cursor;
+          cursor = isEnd ? undefined : page.cursor;
+          if (isEnd || rows.length >= PAGE_ROWS || Date.now() >= until) break;
+        }
+        return {
+          conversations: await withMissingFolders(rows),
+          ...(cursor === undefined ? {} : { cursor }),
+          ...(conversations.isWithoutHistory ? { isWithoutHistory: true } : {}),
+          ...(conversations.delete ? { canDelete: true } : {}),
+        };
+      });
+    } catch (err) {
+      return { conversations: [], problem: this.problem(program, err) };
+    }
+  }
+
+  /** Takes over the conversations picked. One that fails does not keep the others from coming. */
+  async import(
+    program: Program,
+    picked: ReadonlyArray<Pick<ProgramConversation, 'id' | 'cwd' | 'lastUsedAt'> & { readonly title?: string | undefined }>,
+  ): Promise<ConversationImport> {
+    this.daemon.assertDriverAllowedByManagedPolicy(program.driverId);
+    const key = programKey(program.driverId, program.acpAgentId);
+    const imported: Array<ConversationImport['imported'][number]> = [];
+    const failed: Array<ConversationImport['failed'][number]> = [];
+    let models: Promise<readonly ProgramModel[]> | undefined;
+    // Agents replay a conversation instead of handing it over, one after the other.
+    await mapLimit(picked, program.driverId === 'acp' ? 1 : READS_AT_ONCE, async (conversation) => {
+      const { id } = conversation;
+      try {
+        const sessionId = await withKeyedLock(this.importing, `${key} ${id}`, async () =>
+          this.sessionOf(program, id) ?? await this.takeOver(program, conversation, () => (models ??= this.modelsOf(program))));
+        imported.push({ id, sessionId });
+      } catch (err) {
+        const reason = err instanceof ProgramSignInNeededError ? `${this.nameOf(program)} is not signed in.` : sanitizeDriverErrorText(err);
+        failed.push({ id, reason: reason || 'The conversation could not be imported.' });
+      }
+    });
+    return { imported, failed };
+  }
+
+  /** Deletes a conversation in the program itself. */
+  async delete(program: Program, id: string): Promise<void> {
+    this.daemon.assertDriverAllowedByManagedPolicy(program.driverId);
+    if (this.sessionOf(program, id)) {
+      throw new Error('A conversation here goes on in this one. Delete that one first.');
+    }
+    await this.ask(program, undefined, async (conversations) => {
+      if (!conversations.delete) throw new Error(`${this.nameOf(program)} does not delete conversations for other programs.`);
+      await conversations.delete({ id });
+    });
+  }
+
+  // --- The programs --------------------------------------------------------------------------------------
+
+  private isAllowed(driverId: ConversationSource['driverId']): boolean {
+    try {
+      this.daemon.assertDriverAllowedByManagedPolicy(driverId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private nameOf({ driverId, acpAgentId }: Program): string {
+    const agent = driverId === 'acp' ? this.daemon.sink.listAcpAgents(true).find(({ id }) => id === acpAgentId) : undefined;
+    return agent?.name ?? PROGRAM_NAMES[driverId];
+  }
+
+  private async ask<T>(
+    program: Program,
+    cwd: string | undefined,
+    request: (conversations: StoredConversations) => Promise<T>,
+  ): Promise<T> {
+    if (this.daemon.live.daemonStopped) throw new Error('GoodVibes is stopping.');
+    const key = `${programKey(program.driverId, program.acpAgentId)} ${program.profileId ?? ''}`;
+    let entry = this.open.get(key);
+    if (!entry) {
+      const driver = this.daemon.drivers.get(program.driverId);
+      if (!driver?.openConversations) throw new CannotListConversationsError(`${this.nameOf(program)} does not list its conversations.`);
+      if (program.driverId === 'acp') this.daemon.execution?.syncAcpRegistryFromSink();
+      const { profileId, acpAgentId } = program;
+      entry = { conversations: driver.openConversations({ profileId, acpAgentId, cwd }), uses: 0 };
+      this.open.set(key, entry);
+    }
+    clearTimeout(entry.closing);
+    entry.uses += 1;
+    let isOver = true;
+    try {
+      const conversations = await entry.conversations;
+      try {
+        return await request(conversations);
+      } finally {
+        isOver = conversations.isOver?.() ?? false;
+      }
+    } finally {
+      entry.uses -= 1;
+      this.release(key, entry, isOver);
+    }
+  }
+
+  private release(key: string, entry: OpenProgram, isOver: boolean): void {
+    if (isOver || this.daemon.live.daemonStopped) {
+      this.close(key, entry);
+      return;
+    }
+    if (entry.uses > 0) return;
+    entry.closing = setTimeout(() => this.close(key, entry), KEPT_OPEN_MS);
+    unrefTimer(entry.closing);
+  }
+
+  private close(key: string, entry: OpenProgram): void {
+    clearTimeout(entry.closing);
+    if (this.open.get(key) === entry) this.open.delete(key);
+    void entry.conversations.then((conversations) => conversations.close()).catch(() => {});
+  }
+
+  private problem(program: Program, err: unknown): NonNullable<ConversationPage['problem']> {
+    const name = this.nameOf(program);
+    if (err instanceof ProgramNotInstalledError) return { reason: 'not-installed', message: `${name} is not installed.` };
+    if (err instanceof ProgramSignInNeededError) return { reason: 'not-signed-in', message: `${name} is not signed in.` };
+    if (err instanceof CannotListConversationsError) return { reason: 'cannot-list', message: err.message };
+    const detail = sanitizeDriverErrorText(err);
+    return { reason: 'no-answer', message: detail ? `${name} gave no list: ${detail}` : `${name} gave no list.` };
+  }
+
+  // --- What the list shows -------------------------------------------------------------------------------
+
+  private sessionOf(program: Program, id: string): string | undefined {
+    return this.daemon.idleDriverSessions.conversations.sessionOf(programKey(program.driverId, program.acpAgentId), id);
+  }
+
+  /** Nothing for a conversation that one of GoodVibes' own agents works in. */
+  private row(program: Program, conversation: ProgramConversation): ListedConversation | undefined {
+    const sessionId = this.sessionOf(program, conversation.id);
+    if (sessionId === undefined) return conversation;
+    const { sink } = this.daemon;
+    if (sink.isAgentSession(sessionId)) return undefined;
+    const title = sink.getSession(sessionId)?.title;
+    return { ...conversation, ...(title && title !== UNNAMED_SESSION ? { title } : {}), sessionId };
+  }
+
+  // --- Taking one over -----------------------------------------------------------------------------------
+
+  private async takeOver(
+    program: Program,
+    picked: Pick<ProgramConversation, 'id' | 'cwd' | 'lastUsedAt'> & { readonly title?: string | undefined },
+    modelsOf: () => Promise<readonly ProgramModel[]>,
+  ): Promise<string> {
+    const { sink, live, idleDriverSessions } = this.daemon;
+    if (!await isFolder(picked.cwd)) throw new Error(`The folder ${picked.cwd} no longer exists.`);
+    const read = await this.ask(program, picked.cwd, (conversations) => conversations.read({ id: picked.id, cwd: picked.cwd }));
+    if (read.messages.length === 0 && !read.isWithoutHistory) throw new Error('Nothing was said in this conversation.');
+    const folder = validateWorkspacePath(read.cwd ?? picked.cwd);
+    if (!await isFolder(folder)) throw new Error(`The folder ${folder} no longer exists.`);
+
+    const title = titleFrom(read.title || picked.title || read.firstRequest) || UNNAMED_SESSION;
+    const { driverId, acpAgentId, profileId } = program;
+    const offered = read.model ? findAnsweringModel(await modelsOf(), read.model)?.id : undefined;
+    const model = acpAgentId ? acpModel(acpAgentId, offered) : offered;
+    const now = Date.now();
+    const added: ProjectRecord = { id: randomUUID(), name: basename(folder) || folder, path: folder, createdAt: now, updatedAt: now };
+    const expected = this.projectAt(folder) ?? added;
+    await this.daemon.runPreSessionHooks({
+      projectId: expected.id,
+      title,
+      cwd: expected.path,
+      driverId,
+      ...(model ? { model } : {}),
+      source: 'import',
+    });
+
+    const sessionId = randomUUID();
+    const { messages, outputs } = asMessages(sessionId, driverId, read);
+    const toolOutputs = await mapLimit(outputs, 8, async ({ text, ...call }) => ({ ...call, body: await Bun.zstdCompress(text) }));
+    if (live.daemonStopped || sink.isClosed()) throw new Error('GoodVibes is stopping.');
+    // Another import may have added the project in the meantime.
+    const known = this.projectAt(folder);
+    const project = known ?? added;
+    const startedAt = messages[0]?.createdAt ?? picked.lastUsedAt ?? now;
+    const session: SessionRecord = {
+      id: sessionId,
+      projectId: project.id,
+      title,
+      driverId,
+      ...(model ? { model } : {}),
+      status: 'idle',
+      activeTurnId: null,
+      createdAt: startedAt,
+      updatedAt: messages.at(-1)?.updatedAt ?? startedAt,
+    };
+    const note = this.whatIsMissing(program, read);
+    sink.importSession(
+      {
+        ...(known ? {} : { project }),
+        session,
+        messages,
+        toolOutputs,
+        ...(note ? { note: { id: randomUUID(), sessionId, tone: 'plain', text: note, createdAt: startedAt } satisfies SessionNote } : {}),
+      },
+      () => {
+        idleDriverSessions.conversations.takeOver(sessionId, programKey(driverId, acpAgentId), {
+          profileId,
+          cwd: project.path,
+          nativeId: picked.id,
+          title,
+          lastMessageId: messages.at(-1)?.id,
+        });
+        if (acpAgentId) sink.setSetting(`session.overrides.${sessionId}`, { acpAgentId });
+      },
+    );
+    if (!known) discoverProjectSkills(this.daemon);
+    return sessionId;
+  }
+
+  private projectAt(folder: string): ProjectRecord | undefined {
+    const projects = this.daemon.sink.listProjects();
+    const real = resolvePathThroughSymlinks(folder);
+    return projects.find((project) => resolve(project.path) === folder)
+      ?? projects.find((project) => resolvePathThroughSymlinks(resolve(project.path)) === real);
+  }
+
+  /** The models last seen, or those the program names now when it was never asked. */
+  private async modelsOf({ driverId, profileId, acpAgentId }: Program): Promise<readonly ProgramModel[]> {
+    const { harnessProviderService } = this.daemon;
+    const account = { profileId, acpAgentId };
+    const { models } = harnessProviderService.savedModels(driverId, account);
+    if (models.length > 0) return models;
+    return harnessProviderService.getModels(driverId, account).then((list) => list.models, () => []);
+  }
+
+  private whatIsMissing(program: Program, read: StoredConversation): string | undefined {
+    const name = this.nameOf(program);
+    if (read.isWithoutHistory) {
+      return `${name} knows this conversation, but does not hand over what was said in it. It goes on from there.`;
+    }
+    if (read.leftOut === 0) return undefined;
+    const count = read.leftOut === 1 ? 'The oldest message is' : `The ${read.leftOut.toLocaleString('en-US')} oldest messages are`;
+    return `${count} not shown here, because the conversation is very long. ${name} still has all of it.`;
+  }
+}
+
+async function withMissingFolders(rows: readonly ListedConversation[]): Promise<readonly ListedConversation[]> {
+  const folders = [...new Set(rows.filter((row) => row.sessionId === undefined).map((row) => row.cwd))];
+  const gone = new Set((await Promise.all(folders.map(async (folder) => (await isFolder(folder) ? [] : [folder])))).flat());
+  return rows.map((row) => (row.sessionId === undefined && gone.has(row.cwd) ? { ...row, isFolderGone: true } : row));
+}
+
+function asMessages(sessionId: string, driverId: ConversationSource['driverId'], read: StoredConversation): {
+  readonly messages: readonly MessageRecord[];
+  readonly outputs: ReadonlyArray<{ readonly turnId: string; readonly callId: string; readonly text: string }>;
+} {
+  const outputs: Array<{ readonly turnId: string; readonly callId: string; readonly text: string }> = [];
+  const messages = read.messages.map((said): MessageRecord => {
+    const { role, content, deliveryState } = said;
+    const times = { createdAt: said.startedAt, updatedAt: said.endedAt };
+    if (role === 'user') {
+      const attachments = said.attachments.length > 0 ? { attachments: [...said.attachments] } : {};
+      return { id: randomUUID(), sessionId, role, content, deliveryState, ...attachments, ...times };
+    }
+    const turnId = randomUUID();
+    outputs.push(...said.outputs.map((output) => ({ turnId, ...output })));
+    return {
+      id: randomUUID(),
+      sessionId,
+      turnId,
+      role,
+      content,
+      ...(said.thinking ? { thinking: said.thinking } : {}),
+      driverId,
+      deliveryState,
+      tools: [...said.tools],
+      parts: [...said.parts],
+      ...(said.model ? { model: said.model } : {}),
+      ...(said.error ? { error: said.error } : {}),
+      ...times,
+    };
+  });
+  return { messages, outputs };
+}

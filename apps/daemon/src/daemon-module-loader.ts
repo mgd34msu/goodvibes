@@ -78,6 +78,7 @@ import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
+import { registerConversationRpcs } from './rpc-conversations.ts';
 import { registerProviderRpcs } from './rpc-providers.ts';
 import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
@@ -1148,6 +1149,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       const monitoredCtx = daemonCtx.rpcBudgetMonitor.wrapModuleContext(ctx);
       registerSessionRpcs(monitoredCtx, daemonCtx);
       registerProviderRpcs(monitoredCtx, daemonCtx);
+      registerConversationRpcs(monitoredCtx, daemonCtx);
       registerSystemRpcs(monitoredCtx, daemonCtx);
       daemonCtx.handoffV2?.registerRpcs(monitoredCtx);
       daemonCtx.shareAndRooms?.registerRpcs(monitoredCtx);

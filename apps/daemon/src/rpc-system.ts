@@ -50,6 +50,7 @@ import type { DaemonContext, PhoneCommandResultRecord } from './daemon-context.t
 import { buildDaemonPerfMetricsSnapshot, buildTransportMetricsSnapshot } from './daemon-perf.ts';
 import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, validateEventRetentionSetting } from './daemon-storage.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
+import { discoverProjectSkills } from './work-project.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
   'owner.',
@@ -253,19 +254,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         ...(p.id !== undefined ? { id: p.id } : {}),
         ...(p.defaultBranch !== undefined ? { defaultBranch: p.defaultBranch } : {}),
       });
-      if (live.skillsRegistry) {
-        try {
-          const sortedRoots = [...new Set(sink.listProjects().map((pr) => resolve(pr.path)))].sort((a, b) =>
-            a.localeCompare(b),
-          );
-          live.skillsRegistry.autoDiscover({
-            projectRoots: sortedRoots,
-            dataDir,
-          });
-        } catch {
-          // Auto-discovery is fail-safe and must not block project registration
-        }
-      }
+      discoverProjectSkills(daemon);
       return upserted;
     },
   });

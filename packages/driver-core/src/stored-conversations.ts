@@ -37,6 +37,8 @@ export interface StoredMessage {
 export interface StoredConversation {
   /** The title the user or the program gave it; empty when there is none. */
   readonly title: string;
+  /** The first line of the first request, for a conversation without a title. */
+  readonly firstRequest: string;
   /** The folder it works in, when the program says it. */
   readonly cwd?: string | undefined;
   /** The model it used last. */
@@ -56,6 +58,8 @@ export interface StoredConversations {
   list(options: { readonly cwd?: string | undefined; readonly cursor?: string | undefined; readonly limit: number }): Promise<StoredConversationPage>;
   read(conversation: { readonly id: string; readonly cwd: string }): Promise<StoredConversation>;
   delete?(conversation: { readonly id: string }): Promise<void>;
+  /** The program has ended or does not answer any more: for the next request it has to be opened again. */
+  isOver?(): boolean;
   /** Ends the program, if one was started. */
   close(): Promise<void>;
 }
@@ -220,7 +224,6 @@ export class StoredMessages {
     this.grow(reply, why.length);
   }
 
-  /** Without a title the conversation goes by the first line of the first request. */
   finish(about: Partial<Pick<StoredConversation, 'title' | 'cwd' | 'model'>>): StoredConversation {
     let before = this.messages.find((m) => m.startedAt !== undefined)?.startedAt ?? Date.now();
     const messages = this.messages.map((m): StoredMessage => {
@@ -244,7 +247,8 @@ export class StoredMessages {
     });
     const model = about.model ?? this.model;
     return {
-      title: about.title || this.firstRequest,
+      title: about.title ?? '',
+      firstRequest: this.firstRequest,
       ...(about.cwd ? { cwd: about.cwd } : {}),
       ...(model ? { model } : {}),
       messages,

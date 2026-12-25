@@ -2240,6 +2240,43 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     })();
   }
 
+  /**
+   * Stores a session that already has messages, in one step: afterwards all of it is there, or nothing.
+   * Clients are told of the session; its messages they read when it is opened. `alongside` writes what
+   * belongs to it elsewhere, and undoes everything when it throws.
+   */
+  importSession(
+    imported: {
+      /** Given when the session's project is new. */
+      readonly project?: ProjectRecord | undefined;
+      readonly session: SessionRecord;
+      readonly messages: readonly MessageRecord[];
+      /** What the tools gave back, compressed with zstd. */
+      readonly toolOutputs: ReadonlyArray<{ readonly turnId: string; readonly callId: string; readonly body: Uint8Array }>;
+      readonly note?: SessionNote | undefined;
+    },
+    alongside: () => void,
+  ): void {
+    if (this.closed) throw new Error('EventSink is closed');
+    this.flushStreamingDeltas();
+    const { project, session, messages, toolOutputs, note } = imported;
+    this.commitRaw(
+      [
+        ...(project ? [{ event: { type: 'project.upserted' as const, project } }] : []),
+        { event: { type: 'session.created', session }, sessionId: session.id },
+      ],
+      [],
+      undefined,
+      () => {
+        for (const message of messages) this.applyProjection({ type: 'message.upserted', message }, message.updatedAt);
+        const insert = this.db.query('INSERT INTO tool_outputs (session_id, turn_id, call_id, body) VALUES (?, ?, ?, ?)');
+        for (const { turnId, callId, body } of toolOutputs) insert.run(session.id, turnId, callId, body);
+        if (note) this.applyProjection({ type: 'session.noted', note }, note.createdAt);
+        alongside();
+      },
+    );
+  }
+
   /** Give a session's copy the tool outputs of the turns it was copied with. */
   copyToolOutputs(fromSessionId: string, toSessionId: string): void {
     this.db.query(`

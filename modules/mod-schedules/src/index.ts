@@ -147,6 +147,11 @@ export function computeNextEveryRun(anchorAt: number, intervalMs: number, afterM
   return anchorAt + periodsElapsed * intervalMs;
 }
 
+/** A moment as the clock in a time zone shows it, for the agent. */
+function clockText(ms: number, timeZone: string): string {
+  return computeCronSlotKey(new Date(ms), timeZone).replace(/@(.*)/, ' [$1]');
+}
+
 /** `userZone` is the time zone of a schedule that has none of its own. */
 export function formatScheduleSpec(schedule: ScheduleRecord, userZone?: string): string {
   const zone = schedule.timezone ?? userZone;
@@ -154,7 +159,7 @@ export function formatScheduleSpec(schedule: ScheduleRecord, userZone?: string):
     if (schedule.runAt === undefined) return 'at (unset)';
     const d = new Date(schedule.runAt);
     if (!Number.isFinite(d.getTime())) return `at ${String(schedule.runAt)}`;
-    return `at ${zone ? computeCronSlotKey(d, zone).replace(/@(.*)/, ' [$1]') : d.toISOString()}`;
+    return `at ${zone ? clockText(schedule.runAt, zone) : d.toISOString()}${schedule.lastRunAt === undefined ? '' : ', has run'}`;
   }
   if (schedule.kind === 'every') {
     if (schedule.intervalMs === undefined) return 'every (unset)';
@@ -1801,7 +1806,7 @@ export function createSchedulesModule(
           const nowMs = currentNow().getTime();
           return {
             schedules: assertActive().list().map((s) => (
-              areOn && s.enabled && s.kind === 'every' && (s.intervalMs ?? 0) > 0
+              areOn && s.enabled && (s.kind === 'at' || (s.kind === 'every' && (s.intervalMs ?? 0) > 0))
                 ? { ...s, nextRunAt: computeNextScheduleRun(s, nowMs) }
                 : s
             )),
@@ -1816,6 +1821,10 @@ export function createSchedulesModule(
         description: 'Enable or disable a schedule',
         inputSchema: z.object({ id: z.string().min(1), enabled: z.boolean() }),
         handler: async (p) => {
+          const schedule = p.enabled ? assertActive().get(p.id) : undefined;
+          if (schedule?.kind === 'at' && schedule.lastRunAt !== undefined) {
+            throw new Error(`"${schedule.name}" was to run once and has run. Create a new schedule to run it again.`);
+          }
           const ok = assertActive().setEnabled(p.id, p.enabled);
           ticker?.reschedule();
           return { ok };
@@ -1848,10 +1857,15 @@ export function createSchedulesModule(
           }
           const list = s.list();
           const zone = userZone();
+          const nowMs = currentNow().getTime();
+          const nextText = (item: ScheduleRecord): string => {
+            const next = isOn() && item.enabled && item.kind === 'every' && (item.intervalMs ?? 0) > 0 ? computeNextScheduleRun(item, nowMs) : undefined;
+            return next === undefined ? '' : `, next ${clockText(next, zone)}`;
+          };
           return {
             output: [
               ...(isOn() || list.length === 0 ? [] : [`The user turned schedules and watchers off (${SCHEDULES_AND_WATCHERS.key}), so none of these runs:`]),
-              ...list.map((item) => `- [${item.enabled ? 'on' : 'off'}] ${item.name} (${formatScheduleSpec(item, zone)}): ${item.prompt}`),
+              ...list.map((item) => `- [${item.enabled ? 'on' : 'off'}] ${item.name} (${formatScheduleSpec(item, zone)}${nextText(item)}): ${item.prompt}`),
             ].join('\n') || '(no schedules)',
             detail: `${list.length} schedules`,
           };

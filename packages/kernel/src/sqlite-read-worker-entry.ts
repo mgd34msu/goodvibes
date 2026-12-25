@@ -572,6 +572,7 @@ if (isWorkerRuntime) {
 
     try {
       if (req.kind === 'syncLog') {
+        // SQLite has its locks on the two other files, so closing this one drops none (see `isGoodVibesDatabaseFile`).
         const log = openSync(`${req.dbPath}-wal`, 'r+');
         try {
           fsyncSync(log);

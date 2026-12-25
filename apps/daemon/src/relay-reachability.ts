@@ -25,6 +25,7 @@ import {
 } from './auth-principals.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
 import { authorizeModuleHttpRouteDeviceScopes } from './http/shared.ts';
+import { readAllowedRemoteOrigins } from './remote-origins.ts';
 
 export interface RelayReachabilityDeps {
   readonly host: string;
@@ -321,10 +322,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
       const rawOrigin = reqHeaders
         ? Object.entries(reqHeaders).find(([k]) => k.toLowerCase() === 'origin')?.[1]?.trim() || null
         : null;
-      const allowedRemoteOrigins = sink.getSetting<unknown>('remote.allowedOrigins', []);
-      const remoteOriginList = Array.isArray(allowedRemoteOrigins)
-        ? allowedRemoteOrigins.filter((o): o is string => typeof o === 'string')
-        : [];
+      const remoteOriginList = readAllowedRemoteOrigins(sink);
       const validatedOrigin = rawOrigin && isAllowedWsOrigin(rawOrigin, {
         boundPort,
         boundHost: host,

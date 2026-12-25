@@ -5,7 +5,7 @@ Every GoodVibes binary (`goodvibes`, `goodvibes-daemon`) uses one consistent exi
 | Exit Code | Meaning |
 | --- | --- |
 | `0` | Success (command or turn completed cleanly) |
-| `1` | Runtime, daemon, provider, policy denial, or turn failure |
+| `1` | Runtime, daemon, provider, policy denial, or turn failure, and a command of `goodvibes ssh exec` that failed (its own exit code is in the output) |
 | `2` | Invalid CLI usage, unknown flag, conflicting flags, bad duration/number, missing prompt, or unknown session |
 | `3` | Unsettled turn (daemon disconnected before final settlement) or `--max-budget-usd` spend budget exceeded |
 | `124` | Turn or wait operation exceeded `--timeout <duration>` deadline |

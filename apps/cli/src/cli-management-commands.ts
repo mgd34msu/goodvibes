@@ -639,6 +639,11 @@ export async function handleDaemonManagementCommand(input: {
 
   if (parsed.command === 'sessions') {
     const sub = parsed.subArgs[0];
+    /** What the service answers about a session, or null when it has no such session. */
+    const askAbout = <T>(answer: Promise<T>): Promise<T | null> => answer.catch((err: unknown) => {
+      if (err instanceof Error && err.message.startsWith('Session not found')) return null;
+      throw err;
+    });
     if (sub === 'resume') {
       const targetId = parsed.subArgs[1];
       if (!targetId) {
@@ -660,7 +665,8 @@ export async function handleDaemonManagementCommand(input: {
       if (!parsed.subArgs[1]) {
         return emitUsageError('Usage: goodvibes sessions show <sessionId>', parsed.output, out, errOut);
       }
-      const detail = await client.call('session.detail', { sessionId: parsed.subArgs[1] });
+      const detail = await askAbout(client.call('session.detail', { sessionId: parsed.subArgs[1] }));
+      if (!detail) return emitUsageError(`Session not found: ${parsed.subArgs[1]}`, parsed.output, out, errOut);
       out(`${JSON.stringify(detail, null, 2)}\n`);
       return 0;
     }
@@ -674,7 +680,8 @@ export async function handleDaemonManagementCommand(input: {
       const format = isExplicitFormat
         ? (arg2 === 'json' ? 'json' : 'markdown')
         : (outFile?.toLowerCase().endsWith('.json') ? 'json' : 'markdown');
-      const res = await client.call<{ content: string }>('session.export', { sessionId: parsed.subArgs[1], format, redactForExport: true });
+      const res = await askAbout(client.call<{ content: string }>('session.export', { sessionId: parsed.subArgs[1], format, redactForExport: true }));
+      if (!res) return emitUsageError(`Session not found: ${parsed.subArgs[1]}`, parsed.output, out, errOut);
       if (outFile) {
         const dest = resolve(cwd, outFile);
         writeRestrictedExportFile(dest, `${res.content}\n`);
@@ -935,7 +942,11 @@ export async function handleDaemonManagementCommand(input: {
 
   if (parsed.command === 'pair' || parsed.command === 'remote') {
     await client.call('modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true }).catch(() => {});
-    const baseUrl = pairOriginOverride ?? wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '');
+    const tunnel = pairOriginOverride
+      ? null
+      : await client.call<{ value?: unknown }>('settings.get', { key: 'remote.cloudflareHostname' }).catch(() => null);
+    const baseUrl = pairOriginOverride
+      ?? (typeof tunnel?.value === 'string' && tunnel.value ? `https://${tunnel.value}` : wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, ''));
     const qr = await client.call<{ code: string; url: string; ascii: string; expiresAt: number }>('remote.pairingQr', {
       baseUrl,
       ttlMs: 300_000,
@@ -958,7 +969,7 @@ export async function handleDaemonManagementCommand(input: {
       }
     };
     const loopbackWarning = isLoopbackPairingUrl(qr.url) || isLoopbackPairingUrl(baseUrl)
-      ? `Warning: Pairing URL (${sanitizeDisplayText(baseUrl)}) points to a loopback address. Phones scanning a loopback QR code will try to reach their own localhost and cannot connect. Restart the daemon on a reachable interface (\`goodvibes daemon --hostname 0.0.0.0\`) or expose it via Tailscale / Cloudflare Tunnel and pass \`-- --origin https://...\` (or generate the QR from WebUI -> Places -> Remote Access).`
+      ? `Warning: Pairing URL (${sanitizeDisplayText(baseUrl)}) points to a loopback address. Phones scanning a loopback QR code will try to reach their own localhost and cannot connect. Restart the daemon on a reachable interface (\`goodvibes daemon --hostname 0.0.0.0\`) or expose it via Tailscale / Cloudflare Tunnel and pass \`--origin https://...\` (or generate the QR from WebUI -> Places -> Remote Access).`
       : undefined;
     if (parsed.output === 'json') {
       out(`${JSON.stringify(loopbackWarning ? { ...qr, warning: loopbackWarning } : qr, null, 2)}\n`);

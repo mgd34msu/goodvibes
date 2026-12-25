@@ -21,6 +21,7 @@ import {
   getSettingsTopics,
   handleHostsModalHit,
   handleWorkspaceModalKey,
+  showSelectedChange,
   switchChangesScope,
   toggleModuleEntry,
 } from './modal-key-handlers.ts';
@@ -499,7 +500,7 @@ export function handleTerminalEvent(
               if (Number.isFinite(idx) && idx >= 0 && idx < tui.activeWorkspaceModal.files.length) {
                 tui.activeWorkspaceModal.selectedIndex = idx;
                 tui.activeWorkspaceModal.diffScrollOffset = 0;
-                actions.renderNow();
+                showSelectedChange(tui, actions, tui.activeWorkspaceModal);
               }
             }
           } else if (hit.id.startsWith('bookmark:') && tui.activeWorkspaceModal?.kind === 'bookmarks') {
@@ -832,7 +833,8 @@ export function handleTerminalEvent(
     tui.pendingApprovalScopeConfirm = null;
     tui.selection.clear();
     tui.kbSelCursor = null;
-    const singleLinePaste = stripAllAnsi(ev.text).replace(/[\r\n]+/g, ' ');
+    // Many terminals send a line break as CR, which the cleaning would drop.
+    const singleLinePaste = stripAllAnsi(ev.text.replace(/[\r\n]+$/, '').replace(/[\r\n]+/g, ' '));
     if (tui.activeWorkspaceModal) {
       const wm = tui.activeWorkspaceModal;
       if (wm.kind === 'changes') {
@@ -916,7 +918,7 @@ export function handleTerminalEvent(
       actions.renderNow();
       return;
     }
-    tui.composer.insertPaste(stripAllAnsi(ev.text));
+    tui.composer.insertPaste(ev.text);
     actions.renderNow();
     return;
   }
@@ -1626,14 +1628,6 @@ export function handleDaemonEvent(
     dropSentPrompt(tui, env.event.itemId);
   } else if (env.event.type === 'turn.started') {
     tui.turnStartedAt = Date.now();
-  } else if (env.event.type === 'turn.tool_call') {
-    const toolName = env.event.tool.toolName;
-    const arg = env.event.tool.label !== toolName ? env.event.tool.label : '';
-    // Track file paths mutated during this session for Changes Modal `scope === 'session'`
-    if (['edit', 'write', 'multi_edit', 'undo_edit'].includes(toolName) && arg) {
-      const pathMatch = /(?:^|\s)([^\s:]+\.[A-Za-z0-9_-]+|[^\s:]+\/[^\s:]+)/.exec(arg);
-      if (pathMatch?.[1]) tui.sessionTouchedPaths.add(pathMatch[1].replace(/^\.\//, ''));
-    }
   } else if (env.event.type === 'turn.completed' || env.event.type === 'turn.cancelled' || env.event.type === 'turn.failed') {
     tui.turnStartedAt = null;
     if (env.event.type === 'turn.completed') actions.refreshGitDirty();

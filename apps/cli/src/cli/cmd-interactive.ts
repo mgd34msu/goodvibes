@@ -36,6 +36,7 @@ import {
   parseSshTarget,
   SshToolShimClient,
 } from '../ssh-remote.ts';
+import { folderOfSession, folderOfSessionHere, projectOfSession } from '../session-folder.ts';
 import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
@@ -65,6 +66,19 @@ export interface RunInteractiveCliSessionInput {
   readonly activeModeOverride: PermissionMode | undefined;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
+}
+
+let isReadyForClosedTerminal = false;
+
+/**
+ * When a terminal is closed, reading and writing fail and the hangup signal comes. A window ends in its own way then:
+ * it keeps what was typed and puts back what it had set for this run. Neither of the two may end the process before that.
+ */
+function getReadyForClosedTerminal(): void {
+  if (isReadyForClosedTerminal) return;
+  isReadyForClosedTerminal = true;
+  for (const stream of [process.stdin, process.stdout, process.stderr]) stream.on('error', () => {});
+  process.on('SIGHUP', () => {});
 }
 
 export async function runInteractiveCliSession(input: RunInteractiveCliSessionInput): Promise<number> {
@@ -98,6 +112,10 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     pendingLineScopeConfirm: null,
   };
 
+  // Over SSH, the project of a session only stands in for the one over there.
+  const folderOf = (sessionId: string): string => (parsed.sshTarget ? cwd : folderOfSession(activeClient, sessionId, cwd));
+  const folderHereOf = (sessionId: string): string => (parsed.sshTarget ? cwd : folderOfSessionHere(activeClient, sessionId, cwd));
+
   if (parsed.resumeSessionId || parsed.continueLast) {
     await activeClient.loadSessionDetail(state.activeSessionId).catch(() => {});
   }
@@ -106,6 +124,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     initialWsUrl: wsUrl,
     dataDir,
     token,
+    renewAccess: lifecycle.renewAccess,
     onClientSwapped: (nextClient) => {
       switchableClient.swap(nextClient);
     },
@@ -377,8 +396,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             };
           })()
         : await runContained(['sh', '-c', rawCmd], {
-            cwd,
-            workspaceRoot: cwd,
+            cwd: folderHereOf(curSid),
+            workspaceRoot: folderHereOf(curSid),
             timeoutMs: 60_000,
             maxOutputBytes: 256 * 1024,
           });
@@ -433,7 +452,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
               cmdName,
               args: rest.join(' '),
               sessionId: curSid,
-              cwd,
+              cwd: folderOf(curSid),
               out: hooks.out,
               errOut: hooks.errOut,
             })
@@ -461,7 +480,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         hooks.errOut('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
       }
     } else if (!isProgramCommand) {
-      const expanded = expandAtFileMentions(trimmed, cwd);
+      const expanded = expandAtFileMentions(trimmed, folderHereOf(curSid));
       for (const w of expanded.warnings) hooks.errOut(`${stripAllAnsi(w)}\n`);
       // With `onSend`, the message shown says which files it came with.
       if (expanded.attachedFiles.length > 0 && !parsed.quiet && !hooks.onSend) {
@@ -517,7 +536,9 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       const inputStream = inputStreamForTrust;
       out(`Trust workspace ${sanitizeDisplayText(cwd)}? [Y/n] `);
       let interrupted = false;
-      const answer = inputStream.readableEnded
+      // Ctrl+D ends the input: that is a No, and no key could reach the app any more.
+      let ended = Boolean(inputStream.readableEnded);
+      const answer = ended
         ? ''
         : await new Promise<string>((resolveAns) => {
             const chunks: Buffer[] = [];
@@ -533,13 +554,18 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
               resolveAns(val);
             };
             const onEnd = (): void => {
-              cleanup(Buffer.concat(chunks).toString('utf8'));
+              ended = true;
+              cleanup('');
             };
             const onData = (rawChunk: Buffer | string): void => {
               const buf = typeof rawChunk === 'string' ? Buffer.from(rawChunk, 'utf8') : rawChunk;
               if (buf.includes(0x03)) {
                 interrupted = true;
                 cleanup('');
+                return;
+              }
+              if (buf.includes(0x04)) {
+                onEnd();
                 return;
               }
               const lfIdx = buf.indexOf(0x0a);
@@ -573,7 +599,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         return 130;
       }
       const normAns = answer.trim().toLowerCase();
-      const trusted = normAns === '' || normAns === 'y' || normAns === 'yes';
+      const trusted = !ended && (normAns === '' || normAns === 'y' || normAns === 'yes');
+      if (ended) out('\n');
       await activeClient.call('workspace.trust.set', { path: cwd, trusted }).catch(() => {});
       if (!parsed.quiet) {
         out(
@@ -582,11 +609,13 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             : `Kept workspace ${sanitizeDisplayText(cwd)} restricted (repo-local skills inactive).\n`,
         );
       }
-      if (inputStream.readableEnded) {
+      if (ended || inputStream.readableEnded) {
         return 0;
       }
     }
   }
+
+  if (isInteractiveTty) getReadyForClosedTerminal();
 
   const useFullScreenCompositor = isInteractiveTty
     && !parsed.noAltScreen
@@ -649,8 +678,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             buildContext: () => ({
               client: activeClient,
               sessionId: io.getSessionId(),
-              projectId: state.activeProjectId,
-              cwd,
+              projectId: projectOfSession(activeClient, io.getSessionId(), state.activeProjectId),
+              cwd: folderOf(io.getSessionId()),
               dataDir,
               sshActive: Boolean(parsed.sshTarget),
               nextCheckpointNum: () => ++state.checkpointCounter,
@@ -785,7 +814,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     return await runInlineReplSession({
       options,
       parsed,
-      cwd,
+      folderOf,
+      folderHereOf,
       dataDir,
       activeClient,
       snapshot,

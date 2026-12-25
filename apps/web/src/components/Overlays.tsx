@@ -3,6 +3,7 @@ import { AlertTriangle, Camera, KeyRound, Keyboard, Play, RefreshCw, Search, Shi
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { SHORTCUT_REGISTRY } from '../lib/shortcut-registry.ts';
 import { ErrorBoundary, ToastStack, type ToastItem } from './AppChromeOverlays.tsx';
+import { OidcSsoLoginButton } from './OidcSsoControls.tsx';
 import { RelayPairForm } from './RelayPairForm.tsx';
 import {
   relayBase64UrlDecode,
@@ -51,9 +52,6 @@ export {
 
 const PairingQrScanner = lazy(() =>
   import('./PairingQrScanner.tsx').then((m) => ({ default: m.PairingQrScanner })),
-);
-const OidcSsoLoginButton = lazy(() =>
-  import('./OidcSsoControls.tsx').then((m) => ({ default: m.OidcSsoLoginButton })),
 );
 
 export { ErrorBoundary, ToastStack, useModalPortalTarget, type ToastItem };
@@ -1053,9 +1051,8 @@ export function ConnectionGate(props: {
               Connect Locally
             </button>
           )}
-          <Suspense fallback={null}>
-            <OidcSsoLoginButton daemonUrl={wsUrl} />
-          </Suspense>
+          {/* Not loaded later: this view opens when the service that would send it is away. */}
+          <OidcSsoLoginButton daemonUrl={wsUrl} />
           <div className="gv-segmented" role="group" aria-label="Connection mode">
             <button type="button" className={`gv-segmented-btn ${mode === 'direct' ? 'active' : ''}`} onClick={() => setMode('direct')}>
               Direct

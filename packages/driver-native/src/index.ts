@@ -203,6 +203,8 @@ export interface NativeDriverOptions {
   readonly credentialPool?: CredentialPoolManager | undefined;
   /** Require OS sandbox containment fail-closed on tool execution (e.g. from ManagedPolicy). */
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
+  /** Whether the user has switched the OS sandbox off for the commands of tools. */
+  readonly isSandboxOff?: (() => boolean) | undefined;
   readonly fetchImpl?: FetchLike | undefined;
   /** Optional DNS lookup override (for offline unit tests; never inferred from custom fetchImpl). */
   readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -2394,7 +2396,7 @@ export class NativeAgentDriver implements AgentDriver {
               maxParallelToolCalls, activeRepairContext, signal: localAbort.signal, callbacks,
               exposure: this.options.exposure, taintLedger: this.options.taintLedger,
               judgmentPort: this.options.judgmentPort,
-              requireOsContainment: this.options.requireOsContainment, history,
+              requireOsContainment: this.options.requireOsContainment, isSandboxOff: this.options.isSandboxOff, history,
               turnMessageId: turnAssistantMessageId, trackedReadFiles, trackedModifiedFiles,
             });
 

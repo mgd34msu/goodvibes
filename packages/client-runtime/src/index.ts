@@ -39,6 +39,7 @@ export {
 
 export type {
   ActiveClientTransport,
+  ClientAccess,
   ClientStateFlushMode,
   ClientTransportMode,
   GoodVibesClientOptions,

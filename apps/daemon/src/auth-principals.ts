@@ -79,6 +79,7 @@ import {
   type RpcAuthDecision,
   type RpcAuthDenialCode,
 } from './principal-isolation.ts';
+import { readAllowedRemoteOrigins } from './remote-origins.ts';
 import {
   isValidWildcardOriginPattern,
   SUPPLEMENTAL_DISALLOWED_WILDCARD_SUFFIXES,
@@ -2158,10 +2159,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     return null;
   };
 
-  const readAllowedRemoteOrigins = (): string[] => {
-    const raw = deps.sink.getSetting<unknown>('remote.allowedOrigins', []);
-    return Array.isArray(raw) ? raw.filter((o): o is string => typeof o === 'string') : [];
-  };
+  const readAllowedOrigins = (): string[] => readAllowedRemoteOrigins(deps.sink);
 
   const extractValidatedHostHeaderHostname = (hostHeader: string | null): string | null => {
     if (!hostHeader) return null;
@@ -2206,7 +2204,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
         // ignore non-http own origin
       }
     }
-    for (const allowed of readAllowedRemoteOrigins()) {
+    for (const allowed of readAllowedOrigins()) {
       const clean = allowed.trim().toLowerCase().replace(/\/+$/, '');
       if (!clean) continue;
       if (clean.includes('*') && isValidWildcardOriginPattern(clean)) {
@@ -2240,7 +2238,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     return isAllowedWsOrigin(originHeader, {
       boundPort,
       boundHost: deps.host,
-      allowedRemoteOrigins: readAllowedRemoteOrigins(),
+      allowedRemoteOrigins: readAllowedOrigins(),
       requireOrigin: false,
     });
   };
@@ -2249,13 +2247,9 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     boundPort: number,
     validatedOrigin: string | null | undefined,
   ): { readonly expectedOrigins: readonly string[]; readonly expectedRpId: string } => {
-    const configuredAllowedOrigins = deps.sink.getSetting<unknown>('remote.allowedOrigins', []);
-    const exactAllowedOrigins = Array.isArray(configuredAllowedOrigins)
-      ? configuredAllowedOrigins
-          .filter((o): o is string => typeof o === 'string')
-          .map((o) => o.trim().replace(/\/+$/, ''))
-          .filter((o) => o.length > 0 && !o.includes('*'))
-      : [];
+    const exactAllowedOrigins = readAllowedOrigins()
+      .map((o) => o.trim().replace(/\/+$/, ''))
+      .filter((o) => o.length > 0 && !o.includes('*'));
     const expectedOrigins = new Set<string>();
     for (const own of ownBrowserOrigins(boundPort, deps.host)) {
       expectedOrigins.add(own);
@@ -2336,7 +2330,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     resolveRequestPrincipal,
     isPresentedRelayCodeActive,
     rejectInvalidPresentedRelayCode,
-    readAllowedRemoteOrigins,
+    readAllowedRemoteOrigins: readAllowedOrigins,
     extractValidatedHostHeaderHostname,
     isAllowedMcpHost,
     isAllowedMcpOrigin,

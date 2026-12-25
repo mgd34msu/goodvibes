@@ -2,6 +2,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   realpathSync,
   rmSync,
@@ -9,6 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { builtinModules } from 'node:module';
+import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import {
   ALLOWED_PLUGIN_EXTENSIONS,
@@ -34,6 +36,7 @@ import {
   type PluginPanelTab,
   type PluginPanelTable,
 } from '@goodvibes/tools-core';
+import { CONFINED_PLUGIN_BUILD_NS, publishPluginBuild } from './plugin-build-output.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
 export const MAX_PLUGIN_SNAPSHOT_FILE_BYTES = MAX_LIMITED_PLUGIN_FILE_BYTES; // 2 MiB
@@ -102,7 +105,6 @@ const PROBE_EXTENSION_ORDER = [
   '.css',
   '.txt',
 ] as const;
-const CONFINED_PLUGIN_BUILD_NS = 'goodvibes-plugin-build-confined';
 const VIRTUAL_PLUGIN_SDK_SPECIFIER = '@goodvibes/plugin-sdk';
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
@@ -122,6 +124,8 @@ export interface PluginBuildResult {
   readonly bundledBytes: number;
   readonly totalCapturedBytes: number;
   readonly bundleNpm: boolean;
+  /** What else lies in `outDir`: not from a build, and left as it is. */
+  readonly otherFiles: readonly string[];
 }
 
 function isPathInsideOrSame(parentAbs: string, candidateAbs: string): boolean {
@@ -771,21 +775,47 @@ function preScanSourceFilesForMacros(srcRoot: string, skipOutDir: string): void 
   walk(srcRoot);
 }
 
-/**
- * Bundle a plugin directory with confined `Bun.build({ target: 'browser', env: 'disable', external: ['@goodvibes/plugin-sdk'] })`
- * into a clean, self-contained output directory with `manifest.json` / `goodvibes-bundle.json`,
- * ZERO `node_modules/`, and ZERO symlinks.
- *
- * Bare npm package imports from `<srcDir>/node_modules/` are OFF by default and require explicit
- * `bundleNpm: true` (`goodvibes plugin build --bundle-npm`).
- */
-export async function buildPluginPackage(input: {
+interface PluginBuildInput {
   readonly srcDir: string;
   readonly outDir: string;
   readonly bundleNpm?: boolean | undefined;
   readonly maxBundledFiles?: number | undefined;
   readonly maxBundledBytes?: number | undefined;
-}): Promise<PluginBuildResult> {
+  /** Where the files of each build are written down, so that the next one replaces only those. */
+  readonly recordFile?: string | undefined;
+}
+
+/**
+ * Bundle a plugin directory with confined `Bun.build({ target: 'browser', env: 'disable', external: ['@goodvibes/plugin-sdk'] })`
+ * into a self-contained output directory with `manifest.json` / `goodvibes-bundle.json`,
+ * ZERO `node_modules/`, and ZERO symlinks.
+ *
+ * The build is made and checked in a folder of its own and then moved to `outDir`, where only files of an
+ * earlier build are replaced.
+ *
+ * Bare npm package imports from `<srcDir>/node_modules/` are OFF by default and require explicit
+ * `bundleNpm: true` (`goodvibes plugin build --bundle-npm`).
+ */
+export async function buildPluginPackage(input: PluginBuildInput): Promise<PluginBuildResult> {
+  const stagedDir = realpathSync(mkdtempSync(join(tmpdir(), 'goodvibes-plugin-build-')));
+  try {
+    const built = await buildPluginInto(stagedDir, input);
+    const { otherFiles } = publishPluginBuild({
+      stagedDir,
+      outDir: built.outDir,
+      srcDir: built.srcDir,
+      recordFile: input.recordFile,
+    });
+    return { ...built, otherFiles };
+  } finally {
+    rmSync(stagedDir, { recursive: true, force: true });
+  }
+}
+
+async function buildPluginInto(
+  stagedDir: string,
+  input: PluginBuildInput,
+): Promise<Omit<PluginBuildResult, 'otherFiles'>> {
   const bundleNpm = input.bundleNpm === true;
   const maxBundledFiles = Math.max(
     1,
@@ -857,15 +887,6 @@ export async function buildPluginPackage(input: {
 
   // Non-code capability bundles (`skill`, `hook-pack`, `policy-pack`) pack directly without demanding a JS/TS entrypoint.
   if (validatedBundleManifest && validatedBundleManifest.kind !== 'plugin') {
-    if (existsSync(outCanonical)) {
-      const preRmStat = lstatSync(outCanonical);
-      if (preRmStat.isSymbolicLink() || !preRmStat.isDirectory()) {
-        throw new Error(`Refused --out "${outCanonical}": output path must be a real directory.`);
-      }
-      rmSync(outCanonical, { recursive: true, force: true });
-    }
-    mkdirSync(outCanonical, { recursive: true });
-
     let totalCopiedBytes = 0;
     const copyNonCodeDir = (dirAbs: string): void => {
       const entries = readdirSync(dirAbs).sort((a, b) => a.localeCompare(b));
@@ -880,7 +901,7 @@ export async function buildPluginPackage(input: {
           throw new Error(`Refused symlink inside bundle source directory: "${relative(srcReal, full)}"`);
         }
         const rel = relative(srcReal, full);
-        const destAbs = join(outCanonical, rel);
+        const destAbs = join(stagedDir, rel);
         if (lst.isDirectory()) {
           mkdirSync(destAbs, { recursive: true });
           copyNonCodeDir(full);
@@ -907,36 +928,36 @@ export async function buildPluginPackage(input: {
     if (effectiveMinRuntimeVersion !== undefined) {
       cleanedBundle['minRuntimeVersion'] = effectiveMinRuntimeVersion;
     }
-    writeFileSync(join(outCanonical, 'goodvibes-bundle.json'), `${JSON.stringify(cleanedBundle, null, 2)}\n`, 'utf8');
+    writeFileSync(join(stagedDir, 'goodvibes-bundle.json'), `${JSON.stringify(cleanedBundle, null, 2)}\n`, 'utf8');
     if (parsedManifestObj) {
       const cleanedManifest: Record<string, unknown> = { ...parsedManifestObj };
       delete cleanedManifest['codeDigests'];
       delete cleanedManifest['signature'];
-      writeFileSync(join(outCanonical, 'manifest.json'), `${JSON.stringify(cleanedManifest, null, 2)}\n`, 'utf8');
+      writeFileSync(join(stagedDir, 'manifest.json'), `${JSON.stringify(cleanedManifest, null, 2)}\n`, 'utf8');
     }
 
-    assertNoSymlinksOrNodeModules(outCanonical);
+    assertNoSymlinksOrNodeModules(stagedDir);
     const effectiveManifest: BundleManifestV1 = effectiveMinRuntimeVersion !== undefined
       ? { ...validatedBundleManifest, minRuntimeVersion: effectiveMinRuntimeVersion }
       : validatedBundleManifest;
     let primaryEntry = 'goodvibes-bundle.json';
     if (effectiveManifest.kind === 'skill') {
-      const skills = parseSkillBundleFromDir(outCanonical, effectiveManifest, cleanedBundle);
+      const skills = parseSkillBundleFromDir(stagedDir, effectiveManifest, cleanedBundle);
       primaryEntry = skills[0]?.path ?? 'SKILL.md';
     } else if (effectiveManifest.kind === 'hook-pack') {
       const plan = planBundleActivation(effectiveManifest, { trustTier: 'trusted' });
       const guard = createBundleCapabilityGuard(effectiveManifest.id, plan.activeCapabilities);
-      parseHookPackBundleFromDir(outCanonical, effectiveManifest, cleanedBundle, guard, 'trusted');
-      primaryEntry = existsSync(join(outCanonical, 'hooks.json')) ? 'hooks.json' : 'goodvibes-bundle.json';
+      parseHookPackBundleFromDir(stagedDir, effectiveManifest, cleanedBundle, guard, 'trusted');
+      primaryEntry = existsSync(join(stagedDir, 'hooks.json')) ? 'hooks.json' : 'goodvibes-bundle.json';
     } else if (effectiveManifest.kind === 'policy-pack') {
-      parsePolicyPackBundleFromDir(outCanonical, effectiveManifest, cleanedBundle);
-      primaryEntry = existsSync(join(outCanonical, 'policy.json'))
+      parsePolicyPackBundleFromDir(stagedDir, effectiveManifest, cleanedBundle);
+      primaryEntry = existsSync(join(stagedDir, 'policy.json'))
         ? 'policy.json'
-        : existsSync(join(outCanonical, 'rules.json'))
+        : existsSync(join(stagedDir, 'rules.json'))
           ? 'rules.json'
           : 'goodvibes-bundle.json';
     }
-    const snapshot = capturePluginDirectorySnapshot(outCanonical, primaryEntry, {
+    const snapshot = capturePluginDirectorySnapshot(stagedDir, primaryEntry, {
       maxFileBytes: MAX_PLUGIN_SNAPSHOT_FILE_BYTES,
       maxTotalBytes: MAX_PLUGIN_SNAPSHOT_TOTAL_BYTES,
     });
@@ -960,15 +981,6 @@ export async function buildPluginPackage(input: {
 
   // AST-check local plugin source files BEFORE Bun.build sees them (blocks compile-time macros & symlinks).
   preScanSourceFilesForMacros(srcReal, outCanonical);
-
-  if (existsSync(outCanonical)) {
-    const preRmStat = lstatSync(outCanonical);
-    if (preRmStat.isSymbolicLink() || !preRmStat.isDirectory()) {
-      throw new Error(`Refused --out "${outCanonical}": output path must be a real directory.`);
-    }
-    rmSync(outCanonical, { recursive: true, force: true });
-  }
-  mkdirSync(outCanonical, { recursive: true });
 
   let pluginRejection: Error | undefined;
   const rejectBuild = (message: string): never => {
@@ -1003,7 +1015,7 @@ export async function buildPluginPackage(input: {
   try {
     built = await Bun.build({
       entrypoints: [entryReal],
-      outdir: outCanonical,
+      outdir: stagedDir,
       target: 'browser',
       format: 'esm',
       packages: 'bundle',
@@ -1152,13 +1164,12 @@ export async function buildPluginPackage(input: {
   }
 
   const builtEntry = 'index.js';
-  const builtEntryPath = join(outCanonical, builtEntry);
+  const builtEntryPath = join(stagedDir, builtEntry);
   if (!existsSync(builtEntryPath)) {
     throw new Error(`Plugin build did not produce expected entrypoint "${builtEntry}".`);
   }
   const builtEntrySize = lstatSync(builtEntryPath).size;
   if (bundleNpm && builtEntrySize > maxBundledBytes) {
-    rmSync(outCanonical, { recursive: true, force: true });
     throw new Error(
       `Plugin build refused: bundled output (${builtEntrySize} bytes) exceeds maximum size (${maxBundledBytes} bytes).`,
     );
@@ -1168,7 +1179,7 @@ export async function buildPluginPackage(input: {
     const cleanedManifest: Record<string, unknown> = { ...parsedManifestObj, main: builtEntry };
     delete cleanedManifest['codeDigests'];
     delete cleanedManifest['signature'];
-    writeFileSync(join(outCanonical, 'manifest.json'), `${JSON.stringify(cleanedManifest, null, 2)}\n`, 'utf8');
+    writeFileSync(join(stagedDir, 'manifest.json'), `${JSON.stringify(cleanedManifest, null, 2)}\n`, 'utf8');
   }
   if (parsedBundleObj) {
     const cleanedBundle: Record<string, unknown> = { ...parsedBundleObj };
@@ -1177,11 +1188,11 @@ export async function buildPluginPackage(input: {
     if (effectiveMinRuntimeVersion !== undefined) {
       cleanedBundle['minRuntimeVersion'] = effectiveMinRuntimeVersion;
     }
-    writeFileSync(join(outCanonical, 'goodvibes-bundle.json'), `${JSON.stringify(cleanedBundle, null, 2)}\n`, 'utf8');
+    writeFileSync(join(stagedDir, 'goodvibes-bundle.json'), `${JSON.stringify(cleanedBundle, null, 2)}\n`, 'utf8');
   }
 
-  assertNoSymlinksOrNodeModules(outCanonical);
-  const validated = await validatePluginDirectoryBundleAndLimits(outCanonical, builtEntry);
+  assertNoSymlinksOrNodeModules(stagedDir);
+  const validated = await validatePluginDirectoryBundleAndLimits(stagedDir, builtEntry);
 
   return {
     srcDir: srcReal,

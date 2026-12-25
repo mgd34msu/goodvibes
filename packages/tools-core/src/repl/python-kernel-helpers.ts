@@ -11,6 +11,7 @@ export interface PythonPtcSecurityPosture {
   readonly backend: 'local-contained';
   readonly requireBoundary: boolean;
   readonly isolateNetwork: boolean;
+  readonly useSandbox: boolean;
   readonly workspaceRoot: string;
   readonly extraRwBindsKey: string;
   readonly extraRoBindsKey: string;
@@ -22,6 +23,7 @@ export function shouldRespawnForPosture(
   desired: PythonPtcSecurityPosture,
 ): boolean {
   if (existing.backend !== desired.backend) return true;
+  if (existing.useSandbox !== desired.useSandbox) return true;
   if (existing.workspaceRoot !== desired.workspaceRoot) return true;
   if (existing.extraRwBindsKey !== desired.extraRwBindsKey) return true;
   if (existing.extraRoBindsKey !== desired.extraRoBindsKey) return true;
@@ -63,6 +65,7 @@ export function resolveDesiredPythonPtcPosture(
     backend: 'local-contained',
     requireBoundary: containment.requireBoundary,
     isolateNetwork: containment.isolateNetwork,
+    useSandbox: containment.useSandbox,
     workspaceRoot: safeWorkspace,
     extraRwBindsKey: JSON.stringify([...binds.extraRwBinds].sort()),
     extraRoBindsKey: JSON.stringify([...binds.extraRoBinds].sort()),

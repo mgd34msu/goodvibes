@@ -36,6 +36,7 @@ import type {
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
 import { programOf } from '../program-models.ts';
 import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
+import { folderOfSession, folderOfSessionHere } from '../session-folder.ts';
 import { attachedFilesNotice, readSentPrompt } from '../tui-helpers.ts';
 import { sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
 import { probeTermCaps, type Line } from './cell-grid.ts';
@@ -138,6 +139,9 @@ export type ActiveWorkspaceModal =
       commitMode: boolean;
       commitDraft: string;
       comments: Array<{ readonly path: string; readonly comment: string }>;
+      isLoading?: boolean | undefined;
+      /** Why the changes could not be read. */
+      problem?: string | undefined;
       statusNotice?: string | undefined;
     }
   | {
@@ -564,7 +568,6 @@ export interface TuiSessionState {
   readonly openedFrom: string[];
   /** What was being written in the sessions that were left. */
   readonly drafts: Map<string, ComposerDraft>;
-  readonly sessionTouchedPaths: Set<string>;
   /** Every tree in the transcript as last painted, one after the other, for keyboard focus. */
   cachedWorkTree: PaintedWorkTree;
   /** The row the mouse button went down on. */
@@ -883,7 +886,6 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     shownNotes: new Set(),
     openedFrom: [],
     drafts: new Map(),
-    sessionTouchedPaths: new Set(),
     cachedWorkTree: { lines: [], blocks: [] },
     pressedTreeRow: undefined,
     compactionHistory: [],
@@ -946,6 +948,16 @@ export function getTuiTheme(s: TuiSessionState): TuiThemePalette {
 
 export function getActiveSession(s: TuiSessionState): SessionRecord {
   return s.client.getState().sessions.find((sess) => sess.id === s.activeSessionId) ?? s.deps.initialSession;
+}
+
+/** The folder the open session works in. Over SSH, its project only stands in for the one over there. */
+export function sessionFolder(s: TuiSessionState): string {
+  return s.deps.sshActive ? s.cwd : folderOfSession(s.client, s.activeSessionId, s.cwd);
+}
+
+/** The folder for what this window itself runs and reads for the open session. */
+export function sessionFolderHere(s: TuiSessionState): string {
+  return s.deps.sshActive ? s.cwd : folderOfSessionHere(s.client, s.activeSessionId, s.cwd);
 }
 
 export function isTurnRunning(s: TuiSessionState): boolean {

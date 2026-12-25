@@ -3,6 +3,7 @@ import {
   GoodVibesClient,
   inferRouteKindFromUrl,
   MultiEnvironmentConnectionPool,
+  type ClientAccess,
   type ClientRoute,
   type ClientRuntimeState,
   type EnvironmentMembershipNode,
@@ -533,6 +534,7 @@ export type CliHostClientFactory = (opts: {
   readonly environmentId: string;
   readonly routes: readonly ClientRoute[];
   readonly token?: string | undefined;
+  readonly renewAccess?: (() => Promise<ClientAccess | null>) | undefined;
 }) => GoodVibesClient;
 
 type HostProvenance =
@@ -556,7 +558,8 @@ export class CliMultiHostController {
   private readonly onClientSwapped?: ((nextClient: GoodVibesClient, prevClient: GoodVibesClient) => void) | undefined;
   private readonly savedProfiles = new Map<string, SavedHostProfile>();
   private initialHostId: string;
-  private readonly initialHostWsUrl: string;
+  private initialHostWsUrl: string;
+  private readonly renewAccess: (() => Promise<ClientAccess | null>) | undefined;
   private activeHostId: string;
   private activeHostLabel: string;
   private activeHostWsUrl: string;
@@ -590,6 +593,8 @@ export class CliMultiHostController {
     readonly initialWsUrl: string;
     readonly dataDir?: string | undefined;
     readonly token?: string | undefined;
+    /** Address and key of the initial host as it runs now. */
+    readonly renewAccess?: (() => Promise<ClientAccess | null>) | undefined;
     readonly peerTokens?: Readonly<Record<string, string | undefined>> | undefined;
     readonly initialHostId?: string | undefined;
     readonly initialLabel?: string | undefined;
@@ -601,10 +606,12 @@ export class CliMultiHostController {
     this.dataDir = options.dataDir;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 10_000;
     this.onClientSwapped = options.onClientSwapped;
+    this.renewAccess = options.renewAccess;
     this.createClient = options.clientFactory ?? ((opts) => new GoodVibesClient({
       environmentId: opts.environmentId,
       routes: opts.routes,
       ...(opts.token ? { token: opts.token } : {}),
+      ...(opts.renewAccess ? { renewAccess: opts.renewAccess } : {}),
       reconnect: true,
       compact: true,
     }));
@@ -793,6 +800,28 @@ export class CliMultiHostController {
   /** Returns true iff the active client is still targeting the original bootstrap daemon host. */
   isOnInitialHost(): boolean {
     return this.activeHostId === this.initialHostId && sameEndpointUrl(this.activeHostWsUrl, this.initialHostWsUrl);
+  }
+
+  /** The local service may have restarted while another host was open: it has another key then, and maybe another port. */
+  private async renewInitialHost(): Promise<void> {
+    const access = await this.renewAccess?.().catch(() => null);
+    const known = this.tokenByEnv.get(this.initialHostId);
+    if (!access || (known?.token === access.token && sameEndpointUrl(access.wsUrl, this.initialHostWsUrl))) return;
+    if (!sameEndpointUrl(access.wsUrl, this.initialHostWsUrl)) {
+      if (this.isOnInitialHost()) this.activeHostWsUrl = access.wsUrl;
+      this.initialHostWsUrl = access.wsUrl;
+      const httpBaseUrl = normalizeDaemonWsUrl(access.wsUrl)?.httpBaseUrl;
+      this.pool.setRoutes(this.initialHostId, [{
+        id: this.initialHostId,
+        kind: inferRouteKindFromUrl(access.wsUrl),
+        url: access.wsUrl,
+        ...(httpBaseUrl ? { httpBaseUrl } : {}),
+        primary: true,
+      }]);
+      this.tokenByEnv.set(this.initialHostId, { token: access.token, wsUrls: [access.wsUrl] });
+      return;
+    }
+    this.tokenByEnv.set(this.initialHostId, { token: access.token, wsUrls: known?.wsUrls ?? [access.wsUrl] });
   }
 
   private async ingestClusterEntries(
@@ -1149,7 +1178,12 @@ export class CliMultiHostController {
   }
 
   private createBoundClient(environmentId: string, routes: readonly ClientRoute[], token: string | undefined): GoodVibesClient {
-    const client = this.createClient({ environmentId, routes, ...(token !== undefined ? { token } : {}) });
+    const client = this.createClient({
+      environmentId,
+      routes,
+      ...(token !== undefined ? { token } : {}),
+      ...(environmentId === this.initialHostId && this.renewAccess ? { renewAccess: this.renewAccess } : {}),
+    });
     const effectiveToken = client.getAuthToken()?.trim() || undefined;
     if (effectiveToken !== token) {
       try { client.dispose(); } catch { /* ignore */ }
@@ -1203,6 +1237,7 @@ export class CliMultiHostController {
     if (!target) {
       throw new Error('Usage: /hosts <nodeId|url>');
     }
+    await this.renewInitialHost();
     await this.refreshFromClusterRoutes().catch(() => undefined);
 
     const envs = this.pool.listEnvironments();

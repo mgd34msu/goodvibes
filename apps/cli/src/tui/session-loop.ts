@@ -58,10 +58,9 @@ import { buildTuiShortcutsHelpLines } from './compositor.ts';
 import { loadConversationTotal } from './conversation-total.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import {
-  loadChangesModalFiles,
-  loadRecentCommits,
   loadResourceInspector,
   mapRpcMcpServerEntry,
+  openChangesModal,
   openHostsWorkspaceModal,
 } from './modal-key-handlers.ts';
 import { loadSetupModels } from './modal-keys/settings-modules.ts';
@@ -102,6 +101,7 @@ import { showProgramSetups } from './program-setups.ts';
 import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts';
 import { renderTuiFrame } from './render-frame.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
+import { isModuleSwitchOn, NO_SIGN_IN_PROVIDER, readSignInProvider, SIGN_IN_PROVIDERS, SIGN_IN_SETTING } from './setting-switches.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import {
@@ -134,6 +134,8 @@ import {
   redrawStreamedReply,
   resetMidStreamBuffers,
   sanitizeTranscriptAnsi,
+  sessionFolder,
+  sessionFolderHere,
   stopActiveSession,
   transcriptTrees,
   type ActiveWorkspaceModal,
@@ -191,7 +193,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       return;
     }
     const hostGen = tui.hostGen;
-    void tui.client.call<{ files?: Array<unknown> }>('git.status', { cwd: tui.cwd })
+    void tui.client.call<{ files?: Array<unknown> }>('git.status', { cwd: sessionFolder(tui) })
       .then((res) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
         const nextDirty = (res?.files?.length ?? 0) > 0;
@@ -1054,13 +1056,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         compactRes,
         maxToolRoundsRes,
         sandboxRes,
-        memoryRes,
-        telemetryRes,
-        voiceRes,
         automationRes,
-        channelsRes,
         cloudflareRes,
-        authProviderRes,
+        signInProvider,
         showThinkingRes,
         showUsageRes,
         modRes,
@@ -1073,13 +1071,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'context.autoCompactThreshold' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'agent.maxToolRounds' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'safety.sandbox' }).catch(() => null),
-        tui.client.call<{ value?: unknown }>('settings.get', { key: 'memory.enabled' }).catch(() => null),
-        tui.client.call<{ value?: unknown }>('settings.get', { key: 'telemetry.enabled' }).catch(() => null),
-        tui.client.call<{ value?: unknown }>('settings.get', { key: 'voice.enabled' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'automation.enabled' }).catch(() => null),
-        tui.client.call<{ value?: unknown }>('settings.get', { key: 'channels.enabled' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'remote.cloudflareHostname' }).catch(() => null),
-        tui.client.call<{ value?: unknown }>('settings.get', { key: 'auth.defaultProvider' }).catch(() => null),
+        readSignInProvider(tui.client),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'display.showThinking' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'display.showUsage' }).catch(() => null),
         tui.client.call<{ modules?: Array<{ id?: string; enabled: boolean; builtIn?: boolean }> }>('modules.list', {}).catch(() => null),
@@ -1121,13 +1115,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const maxToolRoundsChoices = baseMaxToolRoundsChoices.includes(maxToolRoundsVal)
         ? baseMaxToolRoundsChoices
         : [maxToolRoundsVal, ...baseMaxToolRoundsChoices];
-      const sandboxOn = sandboxRes?.value !== undefined && sandboxRes?.value !== null ? Boolean(sandboxRes.value) : true;
-      const memoryOn = memoryRes?.value !== undefined && memoryRes?.value !== null ? Boolean(memoryRes.value) : true;
-      const telemetryOn = telemetryRes?.value === true;
-      const voiceOn = voiceRes?.value === true;
+      const sandboxOn = sandboxRes?.value !== false;
       const automationOn = automationRes?.value === true;
-      const channelsMod = (modRes?.modules ?? []).find((m) => m.id === 'mod-channels');
-      const channelsOn = channelsMod !== undefined ? Boolean(channelsMod.enabled) : channelsRes?.value === true;
+      const switchValue = (settingKey: string): 'on' | 'off' => (isModuleSwitchOn(settingKey, modRes?.modules) ? 'on' : 'off');
       const thinkingOn = showThinkingRes?.value !== undefined && showThinkingRes?.value !== null
         ? Boolean(showThinkingRes.value)
         : tui.showThinking;
@@ -1138,9 +1128,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const cloudflareHost = typeof cloudflareRes?.value === 'string' && cloudflareRes.value.trim()
         ? cloudflareRes.value.trim()
         : 'not configured';
-      const authProvider = typeof authProviderRes?.value === 'string' && authProviderRes.value.trim()
-        ? authProviderRes.value.trim()
-        : 'openai';
       const curAutonomy = getCurrentAutonomyLevel(tui);
       const themeChoices = ['auto', ...getAllTuiThemes(tui.dataDir).map((t) => t.id)];
       const entries: SettingsModalEntry[] = [
@@ -1158,7 +1145,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: 'toggle:sandbox',
           category: 'Autonomy',
           label: 'OS Contained Sandbox',
-          description: 'Contain shell and harness commands within the OS sandbox and workspace boundary.',
+          description: 'Run the commands of GoodVibes\' own agent in the OS sandbox. Off, they run like commands of your own. Plan sessions and read-only folders keep it.',
           kind: 'toggle',
           settingKey: 'safety.sandbox',
           value: sandboxOn ? 'on' : 'off',
@@ -1204,11 +1191,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: 'cycle:authProvider',
           category: 'Models',
           label: 'Default Auth Provider',
-          description: 'Preferred provider used by /login and OAuth sign-in flows.',
+          description: 'The provider /login signs in to when you give it no name. With none, /login shows the list.',
           kind: 'cycle',
-          settingKey: 'auth.defaultProvider',
-          value: authProvider,
-          choices: ['openai', 'anthropic', 'google', 'openrouter', 'ollama'],
+          settingKey: SIGN_IN_SETTING,
+          value: signInProvider ?? NO_SIGN_IN_PROVIDER,
+          choices: [...SIGN_IN_PROVIDERS],
         },
         // 3. Appearance
         {
@@ -1267,7 +1254,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           description: 'Save and recall cross-session facts and project knowledge automatically.',
           kind: 'toggle',
           settingKey: 'memory.enabled',
-          value: memoryOn ? 'on' : 'off',
+          value: switchValue('memory.enabled'),
         },
         {
           id: 'open:context',
@@ -1344,16 +1331,25 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           description: 'Record local token, latency, and cost metrics in the SQLite spine.',
           kind: 'toggle',
           settingKey: 'telemetry.enabled',
-          value: telemetryOn ? 'on' : 'off',
+          value: switchValue('telemetry.enabled'),
         },
         {
           id: 'toggle:voice',
           category: 'Automation',
-          label: 'Voice & Companion Controls',
-          description: 'Enable local voice capture and paired companion device controls.',
+          label: 'Voice',
+          description: 'Speak to GoodVibes and have replies read aloud.',
           kind: 'toggle',
           settingKey: 'voice.enabled',
-          value: voiceOn ? 'on' : 'off',
+          value: switchValue('voice.enabled'),
+        },
+        {
+          id: 'toggle:devices',
+          category: 'Automation',
+          label: 'Paired Devices',
+          description: 'Let the phones and other devices you paired connect to GoodVibes.',
+          kind: 'toggle',
+          settingKey: 'devices.enabled',
+          value: switchValue('devices.enabled'),
         },
         {
           id: 'toggle:channels',
@@ -1362,14 +1358,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           description: 'Allow paired Telegram, Discord, Slack, WhatsApp, ntfy, and Home Assistant channel bridges.',
           kind: 'toggle',
           settingKey: 'channels.enabled',
-          value: channelsOn ? 'on' : 'off',
+          value: switchValue('channels.enabled'),
         },
         // 8. System
         {
           id: 'info:cloudflare',
           category: 'System',
           label: 'Cloudflare Tunnel Hostname',
-          description: 'Remote access tunnel hostname (edit in Onboarding & Setup Wizard under cloudflare).',
+          description: 'Lets GoodVibes be opened at this address of your Cloudflare Tunnel; goodvibes pair uses it too (edit in Onboarding & Setup Wizard under cloudflare).',
           kind: 'info',
           settingKey: 'remote.cloudflareHostname',
           value: cloudflareHost,
@@ -1446,25 +1442,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
 
     if (kind === 'changes') {
-      const [files, recentCommits] = await Promise.all([
-        loadChangesModalFiles(tui, 'working'),
-        loadRecentCommits(tui),
-      ]);
-      if (isStaleOpen()) return;
-      tui.activeWorkspaceModal = {
-        kind: 'changes',
-        scope: 'working',
-        files,
-        recentCommits,
-        selectedIndex: 0,
-        diffScrollOffset: 0,
-        commentMode: false,
-        commentDraft: '',
-        commitMode: false,
-        commitDraft: '',
-        comments: [],
-      };
-      renderNow();
+      await openChangesModal(tui, { renderNow });
       return;
     }
 
@@ -1674,6 +1652,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const res = await tui.client.call<{ value: unknown }>('settings.get', { key }).catch(() => ({ value: undefined }));
       return res.value !== undefined && res.value !== null ? Boolean(res.value) : fallback;
     };
+    const isOn = (settingKey: string): boolean => isModuleSwitchOn(settingKey, setupModulesRes?.modules);
     const readStringSetting = async (key: string, fallback: string): Promise<string> => {
       const res = await tui.client.call<{ value: unknown }>('settings.get', { key }).catch(() => ({ value: undefined }));
       return res.value !== undefined && res.value !== null ? String(res.value) : fallback;
@@ -1681,12 +1660,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const [
       sandboxEnabled,
       reasoningEffort,
-      memoryEnabled,
-      telemetryEnabled,
       cloudflareDomain,
       automationEnabled,
-      voiceEnabled,
-      channelsSettingEnabled,
       setupModulesRes,
       signInProvider,
       advancedCompactPct,
@@ -1694,21 +1669,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     ] = await Promise.all([
       readBoolSetting('safety.sandbox', true),
       readStringSetting('model.reasoningEffort', 'medium'),
-      readBoolSetting('memory.enabled', true),
-      readBoolSetting('telemetry.enabled', false),
       readStringSetting('remote.cloudflareHostname', ''),
       readBoolSetting('automation.enabled', false),
-      readBoolSetting('voice.enabled', false),
-      readBoolSetting('channels.enabled', false),
       tui.client
         .call<{ modules?: Array<{ id?: string; enabled: boolean }> }>('modules.list', {})
         .catch(() => null),
-      readStringSetting('auth.defaultProvider', 'openai'),
+      readSignInProvider(tui.client),
       readStringSetting('context.autoCompactThreshold', '80'),
       readStringSetting('agent.maxToolRounds', '200'),
     ]);
-    const setupChannelsMod = setupModulesRes?.modules?.find((m) => m.id === 'mod-channels');
-    const chatAppsEnabled = setupChannelsMod !== undefined ? Boolean(setupChannelsMod.enabled) : channelsSettingEnabled;
     if (isStaleOpen()) return;
 
     const fieldsByTopic: Record<OnboardingTopic, OnboardingField[]> = {
@@ -1718,29 +1687,30 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         { id: 'theme', label: 'Terminal Theme', kind: 'text', description: 'TUI color theme or auto/system (Space/Enter to cycle)', value: tui.themeId },
       ],
       'sign-in': [
-        { id: 'auth.defaultProvider', label: 'Default Auth Provider', kind: 'text', description: 'Preferred provider for /login & OAuth sign-in', value: signInProvider },
+        { id: SIGN_IN_SETTING, label: 'Default Auth Provider', kind: 'text', description: 'Provider /login signs in to when given no name (Space/Enter to cycle)', value: signInProvider ?? NO_SIGN_IN_PROVIDER },
       ],
       'chat-apps': [
-        { id: 'channels.enabled', label: 'Enable Chat App Bridges', kind: 'checklist', description: 'Allow Telegram/Discord/Slack/WhatsApp/ntfy/Home Assistant channel bridges', value: chatAppsEnabled },
+        { id: 'channels.enabled', label: 'Enable Chat App Bridges', kind: 'checklist', description: 'Allow Telegram/Discord/Slack/WhatsApp/ntfy/Home Assistant channel bridges', value: isOn('channels.enabled') },
       ],
       cloudflare: [
-        { id: 'remote.cloudflareHostname', label: 'Cloudflare Tunnel Host', kind: 'text', description: 'Optional Cloudflare Tunnel hostname for remote access', value: cloudflareDomain },
+        { id: 'remote.cloudflareHostname', label: 'Cloudflare Tunnel Host', kind: 'text', description: 'Lets GoodVibes be opened at this address of your Cloudflare Tunnel; goodvibes pair uses it too', value: cloudflareDomain },
       ],
       safety: [
         { id: 'autonomy', label: 'Autonomy Level', kind: 'text', description: 'Autonomy slider setting (off..yolo, Space/Enter to cycle)', value: getCurrentAutonomyLevel(tui) },
-        { id: 'safety.sandbox', label: 'OS Contained Sandbox', kind: 'checklist', description: 'Run shell & harness tools inside OS sandbox', value: sandboxEnabled },
+        { id: 'safety.sandbox', label: 'OS Contained Sandbox', kind: 'checklist', description: 'Run the commands of GoodVibes\' own agent in the OS sandbox', value: sandboxEnabled },
       ],
       memory: [
-        { id: 'memory.enabled', label: 'Persistent Session Memory', kind: 'checklist', description: 'Save and recall cross-session facts automatically', value: memoryEnabled },
+        { id: 'memory.enabled', label: 'Persistent Session Memory', kind: 'checklist', description: 'Save and recall cross-session facts automatically', value: isOn('memory.enabled') },
       ],
       telemetry: [
-        { id: 'telemetry.enabled', label: 'Local Observability Telemetry', kind: 'checklist', description: 'Record local token/cost/latency metrics', value: telemetryEnabled },
+        { id: 'telemetry.enabled', label: 'Local Observability Telemetry', kind: 'checklist', description: 'Record local token/cost/latency metrics', value: isOn('telemetry.enabled') },
       ],
       automation: [
         { id: 'automation.enabled', label: 'Background Schedules & Watchers', kind: 'checklist', description: 'Enable scheduled jobs, watchers, and triggers', value: automationEnabled },
       ],
       'devices-voice': [
-        { id: 'voice.enabled', label: 'Voice & Companion Devices', kind: 'checklist', description: 'Enable voice input/output and paired device links', value: voiceEnabled },
+        { id: 'voice.enabled', label: 'Voice', kind: 'checklist', description: 'Speak to GoodVibes and have replies read aloud', value: isOn('voice.enabled') },
+        { id: 'devices.enabled', label: 'Paired Devices', kind: 'checklist', description: 'Let the phones and other devices you paired connect', value: isOn('devices.enabled') },
       ],
       'provider-behaviour': [
         { id: 'model.reasoningEffort', label: 'Reasoning Effort', kind: 'text', description: 'Default reasoning effort (low/medium/high)', value: reasoningEffort },
@@ -1776,7 +1746,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         return;
       }
       const partial = atMatch[1] ?? '';
-      const entries = completeAtFileCandidates(partial, tui.cwd, { rejectUnsafe: false });
+      const entries = completeAtFileCandidates(partial, sessionFolderHere(tui), { rejectUnsafe: false });
       if (entries.length === 1) {
         const safeEntry = stripAllAnsi(entries[0]!);
         const suffix = safeEntry.endsWith('/') ? '' : ' ';
@@ -1967,7 +1937,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.selection.clear();
       tui.kbSelCursor = null;
       resetMidStreamBuffers(tui);
-      tui.sessionTouchedPaths.clear();
       hydrateSessionFolds(tui, id);
       hydrateSessionTranscript(tui);
       restoreSessionView(tui);
@@ -2089,7 +2058,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       resetMidStreamBuffers(tui);
       tui.agentRuns.clear();
       tui.openedFrom.length = 0;
-      tui.sessionTouchedPaths.clear();
       syncSpinner();
       refreshAutonomyFallback();
       refreshGitDirty();
@@ -2882,7 +2850,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
               ioHooks.errOut('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
             }
           } else {
-            const expanded = expandAtFileMentions(promptText, tui.cwd);
+            const expanded = expandAtFileMentions(promptText, sessionFolderHere(tui));
             for (const w of expanded.warnings) {
               ioHooks.errOut(`${stripAllAnsi(w)}\n`);
             }

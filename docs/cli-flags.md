@@ -14,7 +14,7 @@ GoodVibes v4.3.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `goodvibes --agent` | Opens the integrated Agent/Autonomy & Fleet cockpit pane on startup (legacy `goodvibes-agent` shim aliases to this) |
 | `goodvibes run\|exec "<prompt>"` | Scriptable headless turn runner (also triggered by `-p` / `--prompt` / `--print`) |
 | `goodvibes daemon\|serve [--hostname <host>] [--port 4878]` | Start the local GoodVibes v4 daemon |
-| `goodvibes web [--hostname <host>] [--port 4878] [--open]` | Start the daemon serving the built React WebUI (optionally open browser) |
+| `goodvibes web [--hostname <host>] [--port 4878] [--open]` | Start the daemon serving the built React WebUI (optionally open browser). When GoodVibes already runs, this uses the running one at its own address |
 | `goodvibes acp` | Run GoodVibes as an ACP JSON-RPC 2.0 stdio host for Zed and compatible IDEs |
 | `goodvibes relay serve [--hostname 127.0.0.1] [--port 4880]` | Run a standalone zero-knowledge E2EE Noise-NK WebSocket relay server |
 
@@ -43,9 +43,9 @@ GoodVibes v4.3.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `goodvibes secrets [list\|set <KEY> [--stdin]\|delete <KEY> [--yes]]` | Manage AES-256-GCM encrypted secrets in `~/.goodvibes/v4/secrets.enc` |
 | `goodvibes config` | Read or update daemon settings |
 | `goodvibes work\|tasks [list\|show\|create]` | Manage workspaces and autonomous work contracts |
-| `goodvibes remote [discover\|pair]` / `goodvibes pair` | Discover remote daemons and generate single-use QR pairing codes |
+| `goodvibes remote [discover\|pair]` / `goodvibes pair [--origin <url>]` | Discover remote daemons and generate single-use QR pairing codes |
 | `goodvibes open goodvibes://...` | Handle validated `goodvibes://` deep links |
-| `goodvibes memory\|knowledge\|skills\|hooks\|schedules\|workflows\|channels\|tailscale\|ssh\|cluster\|browser\|ci` | Inspect and manage opt-in module resources from the CLI |
+| `goodvibes memory\|knowledge\|skills\|hooks\|schedules\|workflows\|channels\|tailscale\|ssh\|cluster\|browser\|ci` | Inspect and manage opt-in module resources from the CLI. `goodvibes ssh exec <hostId> <command>` sends everything after the host to the other computer as it is, so GoodVibes' own flags go before `ssh` |
 | `goodvibes db <salvage\|...>` / `goodvibes backup` | Offline WAL SQLite salvage and encrypted portable `~/.goodvibes/v4/` backup/restore |
 | `goodvibes import-v3 [--source <dir>] [--archive-v3]` | One-way read-only migration from GoodVibes v3 (pass `--archive-v3` to tidy loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/`) |
 | `goodvibes completion <bash\|zsh\|fish>` | Print shell completion scripts |
@@ -77,19 +77,19 @@ GoodVibes v4.3.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | Flag | Description |
 | --- | --- |
 | `--driver <id>` | Driver override (`native`, `claude-code`, `codex`, `opencode`, `muse`, `acp`, `antigravity`) |
-| `--model`, `-m <provider/model>` | Per-invocation model override (does not overwrite the saved model) |
+| `--model`, `-m <provider/model>` | Model for this session, new or continued (does not overwrite the saved model) |
 | `--effort <none\|low\|medium\|high\|max>` | Per-session reasoning effort override |
 | `--autonomy <off\|low\|medium\|high\|max\|yolo>` | Per-session Autonomy Slider stop (cannot be combined with `--mode`, `--just-vibes`, or `--yolo`) |
 | `--mode <ask\|jev-decides\|plan\|just-vibes\|yolo>` | Per-session permission mode override |
 | `--just-vibes` / `--yolo` | Shorthand permission mode flags |
 | `--answer-permissions[=allow\|deny\|stdin]` | Headless policy approval behavior (`goodvibes run` only; bare `--answer-permissions` selects `stdin` NDJSON approval protocol and requires `--output stream-json`) |
-| `--allowed-tools <csv>` / `--disallowed-tools <csv>` | Transient session-scoped tool allow/deny lists (`goodvibes run` only; repeatable) |
+| `--allowed-tools <csv>` / `--disallowed-tools <csv>` | Tools that run without asking, and tools that never run, for this run and the helpers it starts (`goodvibes run` only; repeatable). `--disallowed-tools` counts at every autonomy level, `yolo` included, and wins when a tool is in both lists. `--allowed-tools` doesn't lift the `never-run` list, your deny rules or `off`. Both lists are for GoodVibes' own agent |
 
 ### Sessions, Workspace, Intake, Daemon & TUI
 
 | Flag | Description |
 | --- | --- |
-| `--cwd`, `--working-dir`, `--cd`, `-C <dir>` | Target workspace directory |
+| `--cwd`, `--working-dir`, `--cd`, `-C <dir>` | Target workspace directory (exit `2` if it doesn't exist) |
 | `--continue` | Continue the most recent daemon session (cannot be combined with `--resume`/`--session`) |
 | `-r`, `--resume <id>`, `-s`, `--session <id>` | Resume a specific daemon session |
 | `--fork` | Fork the target session when combined with `--continue` or `--resume` |

@@ -220,9 +220,11 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       const hostIsLoopback = hostHeader !== null && isLoopbackHostName(parseHostHeaderHostname(hostHeader));
       const secFetchDest = req.headers.get('sec-fetch-dest');
       const secFetchMode = req.headers.get('sec-fetch-mode');
-      const isDocNav =
-        (secFetchDest === null || secFetchDest === 'document')
-        && (secFetchMode === null || secFetchMode === 'navigate');
+      // A page load that the page's own service worker hands on says `navigate` with an empty destination.
+      // Only the browser can send `navigate`, no script.
+      const isDocNav = secFetchMode === 'navigate'
+        ? secFetchDest === null || secFetchDest === 'document' || secFetchDest === 'empty'
+        : secFetchMode === null && (secFetchDest === null || secFetchDest === 'document');
       if (!hostIsLoopback || !isDocNav || !canUseLocalSessionBootstrap(host, sink, req, httpCtx, isRelayedContext)) {
         return null;
       }

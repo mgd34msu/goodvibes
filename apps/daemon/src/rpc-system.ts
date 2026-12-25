@@ -52,6 +52,7 @@ import type { DaemonContext, PhoneCommandResultRecord } from './daemon-context.t
 import { buildDaemonPerfMetricsSnapshot, buildTransportMetricsSnapshot } from './daemon-perf.ts';
 import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, validateEventRetentionSetting } from './daemon-storage.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
+import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
   'owner.',
@@ -82,7 +83,7 @@ const ADMIN_ONLY_SETTING_PREFIXES = [
   'plugins.',
   'permissions.neverrun',
   'events.retention.',
-  'sandbox.', 'a2a.', 'kanban.', 'bitbucket.', 'azdo.',
+  'sandbox.', 'safety.', 'a2a.', 'kanban.', 'bitbucket.', 'azdo.',
 ] as const;
 
 function isAdminOnlySettingKey(key: string): boolean {
@@ -469,6 +470,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         ...(p.workspaceRoot ? { workspaceRoot: p.workspaceRoot } : {}),
         ...(p.commandPrefix ? { commandPrefix: p.commandPrefix } : {}),
         ...(p.pathPrefix ? { pathPrefix: p.pathPrefix } : {}),
+        ...(!p.commandPrefix && !p.pathPrefix
+          ? { covers: p.toolName.trim() === '*' ? 'every tool' : `every use of ${p.toolName.trim()}` }
+          : {}),
       });
       return { rules: policy.listRules() };
     },
@@ -1418,6 +1422,18 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             throw new Error(`Overbroad wildcard origin refused: "${entry}"`);
           }
         }
+      }
+      if (p.key === TUNNEL_HOSTNAME_SETTING) {
+        if (p.value !== null && typeof p.value !== 'string') {
+          throw new Error(`${TUNNEL_HOSTNAME_SETTING} must be a string or null`);
+        }
+        valueToStore = p.value?.trim() ? parseTunnelHostname(p.value) : null;
+        if (valueToStore !== null && managedPolicy?.limits?.allowRemoteAccess === false) {
+          throw new Error(`Managed policy (${managedPolicy.organization}) prohibits remote access; cannot open GoodVibes to a tunnel.`);
+        }
+      }
+      if (p.key === 'safety.sandbox' && typeof p.value !== 'boolean') {
+        throw new Error('safety.sandbox must be a boolean');
       }
       if (p.key === 'update.releasesUrl') {
         if (p.value !== null && typeof p.value !== 'string') {

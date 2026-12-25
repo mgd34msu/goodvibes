@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import {
@@ -168,6 +169,9 @@ export async function runCli(options: CliRunOptions): Promise<number> {
 
   try {
     const cwd = resolve(parsed.cwd ?? options.cwd ?? process.cwd());
+    if (parsed.cwd !== undefined && !statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
+      return emitUsageError(`Folder not found: ${cwd}`, parsed.output, out, errOut);
+    }
 
     const earlyResult = await handleEarlyCliCommandsLazy({ parsed, options, cwd, dataDir, out, errOut });
     if (earlyResult.kind === 'exit') return earlyResult.exitCode;

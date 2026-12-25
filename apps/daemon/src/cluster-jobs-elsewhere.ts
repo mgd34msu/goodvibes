@@ -76,6 +76,8 @@ interface StepElsewhere {
   readonly onWaiting: ((waitsOn: string | undefined) => void) | undefined;
   readonly resolve: (text: string) => void;
   readonly reject: (reason: Error) => void;
+  /** When its machine last said that it works on the step, or was still away. */
+  heardAt: number;
 }
 
 export class JobsElsewhere {
@@ -311,8 +313,8 @@ export class JobsElsewhere {
   }
 
   /**
-   * Waits for a step another machine has. It is over there when the workflow is cancelled here, and it is not
-   * run again when that machine is lost while it works on it.
+   * Waits for a step another machine has. It is over there when the workflow is cancelled here. While that machine is
+   * away the step waits for it to come back; when it is back and knows nothing of the step, the step is not run again.
    */
   async awaitStep(
     lease: JobLeaseRecord,
@@ -321,7 +323,7 @@ export class JobsElsewhere {
     mayStop: () => boolean,
   ): Promise<string> {
     const { promise, resolve, reject } = Promise.withResolvers<string>();
-    this.steps.set(lease.jobId, { lease, onWaiting, resolve, reject });
+    this.steps.set(lease.jobId, { lease, onWaiting, resolve, reject, heardAt: this.daemon.clockNow() });
     const onAbort = (): void => {
       if (!this.takeStep(lease)) return;
       reject(new Error('Workflow cancelled'));
@@ -412,8 +414,9 @@ export class JobsElsewhere {
       // What is paused, or is to be paused or resumed once its machine is back, is not given up meanwhile.
       if (agent.isPaused || agent.wanted) this.leases.extendLeases(AFTER_AWAY_MS, agent.jobId);
     }
-    const expired = this.leases.reclaimExpiredLeases().filter((lease) => lease.ownerNodeId === this.me);
     const now = this.daemon.clockNow();
+    for (const step of this.steps.values()) this.waitForStep(step, now);
+    const expired = this.leases.reclaimExpiredLeases().filter((lease) => lease.ownerNodeId === this.me);
     const toTell = new Set([...this.agents.values()].filter((agent) => agent.wanted).map((agent) => agent.nodeId));
     for (const lease of this.leases.listPendingStops(this.me)) {
       const since = this.unansweredSince.get(lease.jobId);
@@ -430,6 +433,16 @@ export class JobsElsewhere {
     for (const nodeId of toTell) this.reached(nodeId);
     this.show();
     return [...new Set(expired.map((lease) => lease.workerNodeId))];
+  }
+
+  /** A step goes on when its machine is back, so it is not given up before that. */
+  private waitForStep(step: StepElsewhere, now: number): void {
+    const { jobId, workerNodeId } = step.lease;
+    if (!this.svc.isPeerReachableOnMesh(workerNodeId) && !this.svc.group.isMemberRevoked(workerNodeId)) {
+      step.heardAt = now;
+      step.onWaiting?.(`${this.labelOf(workerNodeId)} can't be reached. This step goes on there when it is back.`);
+    }
+    if (now - step.heardAt < AFTER_AWAY_MS) this.leases.extendLeases(2 * SWEEP_MS, jobId);
   }
 
   /** Shows for every agent and step what its machine still has to do. */
@@ -564,7 +577,11 @@ export class JobsElsewhere {
   }
 
   private applyHeartbeat(beat: JobHeartbeatFrame): void {
-    this.steps.get(beat.jobId)?.onWaiting?.(beat.waitingForUser ? this.waitNotice(beat.workerNodeId) : undefined);
+    const step = this.steps.get(beat.jobId);
+    if (step) {
+      step.heardAt = this.daemon.clockNow();
+      step.onWaiting?.(beat.waitingForUser ? this.waitNotice(beat.workerNodeId) : undefined);
+    }
     const agent = this.current(beat);
     if (!agent) return;
     this.showWaiting(agent, beat.waitingForUser === true);

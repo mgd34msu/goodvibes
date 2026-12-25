@@ -25,7 +25,7 @@ import type {
   ShellSnapshot,
   TurnUsage,
 } from '@goodvibes/contracts';
-import { addTextPart, addThinkingPart, putPart, settleParts, withToolAttachments } from '@goodvibes/contracts/message-parts';
+import { addTextPart, addThinkingPart, putPart, settleParts, withProgress, withToolAttachments } from '@goodvibes/contracts/message-parts';
 import { nameProgramWork } from '@goodvibes/contracts/programs';
 import { permissionModeToAutonomyLevel } from './runtime-helpers.ts';
 
@@ -1171,7 +1171,7 @@ export function applySessionEvent(
               ? { ...m, usage: ev.usage, ...(ev.usage.model ? { model: ev.usage.model } : {}) }
               : m))),
         } : {}),
-        lastUsageBySession: setOwnRecordEntry(state.lastUsageBySession, ev.sessionId, ev.usage),
+        ...(ev.isOfEarlierTurn ? {} : { lastUsageBySession: setOwnRecordEntry(state.lastUsageBySession, ev.sessionId, ev.usage) }),
       };
     }
     case 'turn.tool_call': {
@@ -1191,6 +1191,23 @@ export function applySessionEvent(
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
       };
     }
+    case 'turn.tool_progress': {
+      const prev = getOwn(state.messagesBySession, ev.sessionId);
+      if (!prev) return state;
+      const touchedIds: string[] = [];
+      const updated = prev.map((m) => {
+        if (m.turnId !== ev.turnId || m.role !== 'assistant' || !m.tools) return m;
+        touchedIds.push(m.id);
+        const tools = m.tools.map((t) => (t.callId === ev.callId && t.status === 'running' ? withProgress(t, ev.progress, ev.since) : t));
+        return { ...m, tools, updatedAt: Math.max(m.updatedAt, effectiveTs) };
+      });
+      const nextMsgCursors = recordMessageCursors(state.messageCursorById, touchedIds, eventSeq);
+      return {
+        ...state,
+        messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, updated),
+        ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
+      };
+    }
     case 'turn.tool_result': {
       const prev = getOwn(state.messagesBySession, ev.sessionId);
       if (!prev) return state;
@@ -1198,18 +1215,17 @@ export function applySessionEvent(
       const updated = prev.map((m) => {
         if (m.turnId !== ev.turnId || m.role !== 'assistant') return m;
         touchedIds.push(m.id);
-        const tools = (m.tools ?? []).map((t) =>
-          t.callId === ev.callId
-            ? {
-                ...t,
-                status: ev.status,
-                ...(ev.detail !== undefined ? { detail: ev.detail } : {}),
-                ...(ev.error !== undefined ? { error: ev.error } : {}),
-                ...(ev.output !== undefined ? { output: ev.output } : {}),
-                finishedAt: ev.finishedAt,
-              }
-            : t,
-        );
+        const tools = (m.tools ?? []).map((t) => {
+          if (t.callId !== ev.callId) return t;
+          return {
+            ...withProgress(t),
+            status: ev.status,
+            ...(ev.detail !== undefined ? { detail: ev.detail } : {}),
+            ...(ev.error !== undefined ? { error: ev.error } : {}),
+            ...(ev.output !== undefined ? { output: ev.output } : {}),
+            finishedAt: ev.finishedAt,
+          };
+        });
         return {
           ...m,
           tools,

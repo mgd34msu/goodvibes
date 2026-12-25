@@ -1,0 +1,303 @@
+Bun 1.3.14 and what is in it
+============================
+
+Every GoodVibes program that is compiled holds Bun, https://github.com/oven-sh/bun/tree/bun-v1.3.14
+Copyright (c) Jarred Sumner and the contributors to Bun. License: MIT (MIT.txt).
+
+What Bun is built with is below, each with its source at the version Bun takes, its copyright and its license. A
+license that is named only by its file has its whole text in that file beside this one; the copyright lines here
+belong to it. Texts that have no file of their own are at the end.
+
+
+JavaScriptCore and other parts of WebKit
+  https://github.com/oven-sh/WebKit/tree/5488984d20e0dbfe4be2c3ba8fb18eb81a5e0e8b
+  Copyright (C) 1999-2001 Harri Porten, 2001 Peter Kelly, 2003-2026 Apple Inc., and the contributors to WebKit
+  LGPL-2.0.txt and LGPL-2.1.txt (or any later version of them), and BSD-2-Clause.txt
+  LIST.txt says how to build GoodVibes with another version of it.
+
+TinyCC
+  https://github.com/oven-sh/tinycc/tree/12882eee073cfe5c7621bcfadf679e1372d4537b
+  Copyright (c) 2001-2004 Fabrice Bellard, and the contributors to TinyCC
+  LGPL-2.1.txt
+
+ICU
+  https://github.com/unicode-org/icu
+  Copyright (c) 2016-2024 Unicode, Inc.
+  Copyright (c) 1995-2016 International Business Machines Corporation and others
+  Unicode-3.0.txt, and ICU.txt for the parts of ICU 57 and older. Its word lists have the licenses under "The word
+  lists in ICU" below. Its time zones come from the Time Zone Database, which is in the public domain.
+  It holds double-conversion, Copyright 2006-2011, the V8 project authors. BSD-3-Clause.txt
+
+BoringSSL
+  https://github.com/oven-sh/boringssl/tree/0c5fce43b7ed5eb6001487ee48ac65766f5ddcd1
+  Copyright (c) The OpenSSL Project Authors, Google LLC and the contributors to BoringSSL
+  Apache-2.0.txt
+
+Brotli
+  https://github.com/google/brotli/tree/v1.1.0
+  Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
+  MIT.txt
+
+c-ares
+  https://github.com/c-ares/c-ares/tree/3ac47ee46edd8ea40370222f91613fc16c434853
+  Copyright (c) 1998 Massachusetts Institute of Technology
+  Copyright (c) 2007 - 2023 Daniel Stenberg with many contributors, see AUTHORS file.
+  MIT.txt
+
+HdrHistogram_c
+  https://github.com/HdrHistogram/HdrHistogram_c/tree/be60a9987ee48d0abf0d7b6a175bad8d6c1585d1
+  Copyright (c) 2012, 2013, 2014 Gil Tene
+  Copyright (c) 2014 Michael Barker
+  Copyright (c) 2014 Matt Warren
+  Copyright (c) 2015 Philip Orwig
+  BSD-2-Clause.txt
+
+Highway
+  https://github.com/google/highway/tree/2607d3b5b0113992fe84d3848859eae13b3b52c1
+  Copyright (c) The Highway Project Authors. All rights reserved.
+  BSD-3-Clause.txt
+
+libarchive
+  https://github.com/libarchive/libarchive/tree/ded82291ab41d5e355831b96b0e1ff49e24d8939
+  Copyright (c) 2003-2018 Tim Kientzle and the other authors of libarchive. All rights reserved.
+  BSD-2-Clause.txt
+  archive_read_support_filter_compress.c: Copyright (c) 1985, 1986, 1992, 1993 The Regents of the University of
+  California. All rights reserved. BSD-3-Clause.txt
+
+libdeflate
+  https://github.com/ebiggers/libdeflate/tree/c8c56a20f8f621e6a966b716b31f1dedab6a41e3
+  Copyright 2016 Eric Biggers
+  Copyright 2024 Google LLC
+  MIT.txt
+
+libjpeg-turbo
+  https://github.com/libjpeg-turbo/libjpeg-turbo/tree/e352b02f794f701407b39af08576035ba3360d60
+  Copyright (C) 2009-2026 D. R. Commander. All Rights Reserved.
+  Copyright (C) 2015 Viktor Szathmáry. All Rights Reserved.
+  This software is copyright (C) 1991-2020, Thomas G. Lane, Guido Vollbeding. All Rights Reserved.
+  BSD-3-Clause.txt, Zlib.txt and IJG.txt. This software is based in part on the work of the Independent JPEG Group.
+
+libspng
+  https://github.com/randy408/libspng/tree/fb768002d4288590083a476af628e51c3f1d47cd
+  Copyright (c) 2018-2023, Randy <randy408@protonmail.com>. All rights reserved.
+  BSD-2-Clause.txt
+
+libwebp
+  https://chromium.googlesource.com/webm/libwebp/+/refs/tags/v1.6.0
+  Copyright (c) 2010, Google Inc. All rights reserved.
+  BSD-3-Clause.txt, with the patent grant under "The patents of libwebp" below
+
+lol-html
+  https://github.com/cloudflare/lol-html/tree/77127cd2b8545998756e8d64e36ee2313c4bb312
+  Copyright (C) 2019, Cloudflare, Inc. All rights reserved.
+  BSD-3-Clause.txt. The Rust crates in it are under "The Rust crates in lol-html" below.
+
+ls-hpack
+  https://github.com/litespeedtech/ls-hpack/tree/8905c024b6d052f083a3d11d0a169b3c2735c8a1
+  Copyright (c) 2018 - 2023 LiteSpeed Technologies Inc
+  MIT.txt
+
+ls-qpack
+  https://github.com/litespeedtech/ls-qpack/tree/1e9c5b8e59f8161c54f168a570c8bfdc59ded0c3
+  Copyright (c) 2018 - 2022 LiteSpeed Technologies Inc
+  MIT.txt
+
+lsquic
+  https://github.com/litespeedtech/lsquic/tree/3181911301b1aa4f54c1ed690901abc674ee08fb
+  Copyright (c) 2017 - 2026 LiteSpeed Technologies Inc
+  MIT.txt
+  Parts of it: Copyright 2015 The Chromium Authors. All rights reserved. BSD-3-Clause.txt
+
+mimalloc
+  https://github.com/oven-sh/mimalloc/tree/f15aecb94fc8096008bf87b90c53ed682026914a
+  Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen
+  MIT.txt
+
+picohttpparser
+  https://github.com/h2o/picohttpparser/tree/066d2b1e9ab820703db0837a7255d92d30f0c9f5
+  Copyright (c) 2009-2014 Kazuho Oku, Tokuhiro Matsuno, Daisuke Murase, Shigeo Mitsunari
+  MIT.txt
+
+zstd
+  https://github.com/facebook/zstd/tree/f8745da6ff1ad1e7bab384bd1f9d742439278e99
+  Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+  BSD-3-Clause.txt
+
+simdutf
+  https://github.com/simdutf/simdutf
+  Copyright 2021 The simdutf authors
+  MIT.txt
+
+zlib-ng
+  https://github.com/zlib-ng/zlib-ng/tree/12731092979c6d07f42da27da673a9f6c7b13586
+  (C) 1995-2024 Jean-loup Gailly and Mark Adler
+  Zlib.txt
+
+base64
+  https://github.com/aklomp/base64
+  Copyright (c) 2005-2007, Nick Galbreath
+  Copyright (c) 2015-2018, Wojciech Muła
+  Copyright (c) 2016-2017, Matthieu Darbois
+  Copyright (c) 2013-2022, Alfred Klomp
+  All rights reserved.
+  BSD-2-Clause.txt
+
+uucode
+  https://github.com/jacobsandlund/uucode
+  Copyright (c) 2026 Jacob Sandlund
+  MIT.txt, with Unicode data: Copyright (c) Unicode, Inc. Unicode-3.0.txt
+
+uSockets and uWebSockets
+  https://github.com/oven-sh/bun/tree/bun-v1.3.14/packages, from https://github.com/uNetworking
+  Copyright (c) Alex Hultman and contributors, with changes by Bun
+  Apache-2.0.txt
+
+SQLite
+  https://www.sqlite.org/. It is in the public domain.
+
+Parts taken over from TigerBeetle, https://github.com/tigerbeetle/tigerbeetle, Apache-2.0.txt, and from LLVM's
+libc++abi, https://github.com/llvm/llvm-project, Apache-2.0.txt with the LLVM exception
+
+Parts ported from esbuild, https://github.com/evanw/esbuild
+  Copyright (c) 2020 Evan Wallace
+  MIT.txt
+
+npm packages that stand in for modules of Node.js, each at https://www.npmjs.com/package/ and its name. All MIT.txt,
+except domain-browser, which is Artistic License 2.0 or MIT, used here under MIT.
+  assert, browserify-zlib, events, querystring-es3, readable-stream, string_decoder, timers-browserify, url, util:
+    Copyright Joyent, Inc. and other Node contributors. Copyright Node.js contributors. All rights reserved.
+  browserify-zlib: Copyright (c) 2014-2015 Devon Govett
+  buffer: Copyright (c) Feross Aboukhadijeh, and other contributors
+  console-browserify: Copyright (c) 2012 Raynos
+  constants-browserify: Copyright (c) Julian Gruber
+  crypto-browserify: Copyright (c) 2013 Dominic Tarr
+  domain-browser: Copyright (c) 2013+ Bevry Pty Ltd
+  https-browserify, path-browserify, tty-browserify, vm-browserify: Copyright (c) 2013 James Halliday
+  os-browserify: Copyright (c) 2017 CoderPuppy
+  process: Copyright (c) 2013 Roman Shtylman
+  punycode: Copyright Mathias Bynens
+  react-refresh: Copyright (c) Meta Platforms, Inc. and affiliates
+  stream-http: Copyright (c) 2015 John Hiesey
+  timers-browserify: Copyright (c) 2012 J. Ryan Stinnett
+
+
+The Rust crates in lol-html
+---------------------------
+
+Each is at https://crates.io/crates/ and its name.
+
+  Under MPL-2.0.txt, whose source is there unchanged:
+    cssparser 0.36.0 (Simon Sapin), dtoa-short 0.3.5 (Xidorn Quan), selectors 0.33.0 (The Servo Project Developers)
+  Under MIT.txt:
+    allocator-api2 0.2.21       Copyright (c) Zakarum
+    bitflags 2.11.0             Copyright (c) 2014 The Rust Project Developers
+    cfg-if 1.0.4                Copyright (c) 2014 Alex Crichton
+    derive_more 2.1.1           Copyright (c) 2016 Jelte Fennema
+    dtoa 1.0.11, itoa 1.0.17, thiserror 2.0.18  Copyright (c) David Tolnay
+    encoding_rs 0.8.35          Copyright (c) Mozilla Foundation; its data is Copyright (c) WHATWG (Apple, Google,
+                                Mozilla, Microsoft), BSD-3-Clause.txt
+    equivalent 1.0.2            Copyright (c) 2016-2023 the contributors to indexmap
+    hashbrown 0.16.1            Copyright (c) 2016 Amanieu d'Antras
+    libc 0.2.182                Copyright (c) The Rust Project Developers
+    log 0.4.29                  Copyright (c) 2014 The Rust Project Developers
+    memchr 2.8.0                Copyright (c) 2015 Andrew Gallant
+    mime 0.3.17                 Copyright (c) 2014 Sean McArthur
+    new_debug_unreachable 1.0.6 Copyright (c) 2015 Jonathan Reem
+    phf, phf_shared 0.13.1      Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi
+    precomputed-hash 0.1.1      Copyright (c) 2017 Emilio Cobos Álvarez
+    rustc-hash 2.1.1            Copyright (c) The Rust Project Developers
+    serde, serde_core 1.0.228   Copyright (c) Erick Tryzelaar, David Tolnay
+    servo_arc 0.4.3             Copyright (c) The Servo Project Developers
+    siphasher 1.0.2             Copyright 2012-2016 The Rust Project Developers. Copyright 2016-2026 Frank Denis.
+    smallvec 1.15.1             Copyright (c) 2018 The Servo Project Developers
+    stable_deref_trait 1.2.1    Copyright (c) 2017 Robert Grosse
+  Under Zlib.txt:
+    foldhash 0.2.0              Copyright (c) 2024 Orson Peters
+
+
+The patents of libwebp
+----------------------
+
+Additional IP Rights Grant (Patents)
+
+"These implementations" means the copyrightable works that implement the WebM codecs distributed by Google as part of
+the WebM Project.
+
+Google hereby grants to you a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable (except as
+stated in this section) patent license to make, have made, use, offer to sell, sell, import, transfer, and otherwise
+run, modify and propagate the contents of these implementations of WebM, where such license applies only to those
+patent claims, both currently owned by Google and acquired in the future, licensable by Google that are necessarily
+infringed by these implementations of WebM. This grant does not include claims that would be infringed only as a
+consequence of further modification of these implementations. If you or your agent or exclusive licensee institute or
+order or agree to the institution of patent litigation or any other patent enforcement activity against any entity
+(including a cross-claim or counterclaim in a lawsuit) alleging that any of these implementations of WebM or any code
+incorporated within any of these implementations of WebM constitute direct or contributory patent infringement, or
+inducement of patent infringement, then any patent rights granted to you under this License for these implementations
+of WebM shall terminate as of the date such litigation is filed.
+
+
+The word lists in ICU
+---------------------
+
+Chinese and Japanese (cjdict.txt), under BSD-3-Clause.txt:
+  Copyright (C) 2006-2008, Google Inc. All rights reserved.
+  Copyright (c) 1999 TaBE Project. Copyright (c) 1999 Pai-Hsiang Hsiao. All rights reserved.
+  Copyright (c) 1999 Computer Systems and Communication Lab, Institute of Information Science, Academia Sinica. All
+  rights reserved.
+  Copyright 1996 Chih-Hao Tsai @ Beckman Institute, University of Illinois
+Lao (laodict.txt), under BSD-2-Clause.txt:
+  Copyright (c) 2015 International Business Machines Corporation and others. All Rights Reserved.
+  Copyright (C) 2013 Brian Eugene Wilson, Robert Martin Campbell. All rights reserved.
+Burmese (burmesedict.txt), under BSD-3-Clause.txt:
+  Copyright (c) 2014 International Business Machines Corporation and others. All Rights Reserved.
+  Copyright (c) 2013, LeRoy Benjamin Sharon. All rights reserved.
+
+The Japanese part of cjdict.txt comes from IPADIC:
+
+  Copyright 2000, 2001, 2002, 2003 Nara Institute of Science and Technology. All Rights Reserved.
+
+  Use, reproduction, and distribution of this software is permitted. Any copy of this software, whether in its
+  original form or modified, must include both the above copyright notice and the following paragraphs.
+
+  Nara Institute of Science and Technology (NAIST), the copyright holders, disclaims all warranties with regard to
+  this software, including all implied warranties of merchantability and fitness, in no event shall NAIST be liable
+  for any special, indirect or consequential damages or any damages whatsoever resulting from loss of use, data or
+  profits, whether in an action of contract, negligence or other tortuous action, arising out of or in connection
+  with the use or performance of this software.
+
+  A large portion of the dictionary entries originate from ICOT Free Software. The following conditions for ICOT Free
+  Software applies to the current dictionary as well.
+
+  Each User may also freely distribute the Program, whether in its original form or modified, to any third party or
+  parties, PROVIDED that the provisions of Section 3 ("NO WARRANTY") will ALWAYS appear on, or be attached to, the
+  Program, which is distributed substantially in the same form as set out herein and that such intended distribution,
+  if actually made, will neither violate or otherwise contravene any of the laws and regulations of the countries
+  having jurisdiction over the User or the intended distribution itself.
+
+  NO WARRANTY
+
+  The program was produced on an experimental basis in the course of the research and development conducted during the
+  project and is provided to users as so produced on an experimental basis. Accordingly, the program is provided
+  without any warranty whatsoever, whether express, implied, statutory or otherwise. The term "warranty" used herein
+  includes, but is not limited to, any warranty of the quality, performance, merchantability and fitness for a
+  particular purpose of the program and the nonexistence of any infringement or violation of any right of any third
+  party.
+
+  Each user of the program will agree and understand, and be deemed to have agreed and understood, that there is no
+  warranty whatsoever for the program and, accordingly, the entire risk arising from or otherwise connected with the
+  program is assumed by the user.
+
+  Therefore, neither ICOT, the copyright holder, or any other organization that participated in or was otherwise
+  related to the development of the program and their respective officials, directors, officers and other employees
+  shall be held liable for any and all damages, including, without limitation, general, special, incidental and
+  consequential damages, arising out of or otherwise in connection with the use or inability to use the program or any
+  product, material or result produced or otherwise obtained by using the program, regardless of whether they have been
+  advised of, or otherwise had knowledge of, the possibility of such damages at any time during the project or
+  thereafter. Each user will be deemed to have agreed to the foregoing by his or her commencement of use of the
+  program. The term "use" as used herein includes, but is not limited to, the use, modification, copying and
+  distribution of the program and the production of secondary products from the program.
+
+  In the case where the program, whether in its original form or modified, was distributed or delivered to or received
+  by a user from any person, organization or entity other than ICOT, unless it makes or grants independently of ICOT
+  any specific warranty to the user in writing, such person, organization or entity, will also be exempted from and
+  not be held liable to the user for any such damages as noted above as far as the program is concerned.

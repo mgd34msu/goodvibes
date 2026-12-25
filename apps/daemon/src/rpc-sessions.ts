@@ -90,7 +90,8 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { withAttachedFiles } from './attachment-files.ts';
+import { pictureToShow, withAttachedFiles } from './attachment-files.ts';
+import { changeLevelOf } from './chat-level.ts';
 import { packTranscript, storeRestored, storeSummary, undoSummary } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-v2.ts';
@@ -319,15 +320,16 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error(`Session "${p.sessionId}" is closed and cannot tighten ceiling`);
         }
         const beforeOverrides = engine.getSessionOverrides(p.sessionId);
-        daemon.narrowSessionCeiling(p.sessionId, undefined, {
-          ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
-          ...(p.turnInputParty !== undefined ? { turnInputParty: p.turnInputParty } : {}),
+        changeLevelOf(daemon, p.sessionId, () => {
+          daemon.narrowSessionCeiling(p.sessionId, undefined, {
+            ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
+            ...(p.turnInputParty !== undefined ? { turnInputParty: p.turnInputParty } : {}),
+          });
         });
         const afterOverrides = engine.getSessionOverrides(p.sessionId);
-        const overridesChanged =
-          JSON.stringify(beforeOverrides ?? null) !== JSON.stringify(afterOverrides ?? null);
-        // An external program is left running: its next turn applies what changed (turn-pipeline.ts).
-        if (overridesChanged) {
+        // A running reply goes on at the new level. Only one that was written by the user ends when somebody else
+        // writes in the session; an external program is left running, and its next turn applies that.
+        if (afterOverrides?.turnInputParty?.party !== beforeOverrides?.turnInputParty?.party) {
           const active = activeDriverSessions.get(p.sessionId);
           if (active?.session.driverId === 'native') {
             activeDriverSessions.delete(p.sessionId);
@@ -365,29 +367,30 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       replace: z.boolean().optional(),
       clear: z.boolean().optional(),
     }),
-    handler: async (p) => {
-      let evictedDriver: { readonly session: { stop: () => Promise<void> } } | undefined;
-      const result = await withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
-        assertSessionScope(p.sessionId);
-        const existing = sink.getSession(p.sessionId);
-        if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
-        if (existing.status === 'closed') {
-          throw new Error(`Session "${p.sessionId}" is closed and cannot modify overrides`);
-        }
-        if (
-          !p.clear
-          && p.permissionMode !== undefined
-          && p.autonomyLevel !== undefined
-          && autonomyLevelToPermissionMode(p.autonomyLevel) !== p.permissionMode
-        ) {
-          throw new Error(
-            `Conflicting session override: permissionMode="${p.permissionMode}" does not match autonomyLevel="${p.autonomyLevel}"`,
-          );
-        }
-        const previous = engine.getSessionOverrides(p.sessionId);
-        const preservedOtherParty =
-          previous?.turnInputParty?.party === 'other' ? previous.turnInputParty : undefined;
-        const isNonOwnerSession = preservedOtherParty !== undefined;
+    // Neither a running reply nor an external program is stopped: a level counts from the agent's next action, the
+    // rest from the next turn (turn-pipeline.ts).
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      assertSessionScope(p.sessionId);
+      const existing = sink.getSession(p.sessionId);
+      if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
+      if (existing.status === 'closed') {
+        throw new Error(`Session "${p.sessionId}" is closed and cannot modify overrides`);
+      }
+      if (
+        !p.clear
+        && p.permissionMode !== undefined
+        && p.autonomyLevel !== undefined
+        && autonomyLevelToPermissionMode(p.autonomyLevel) !== p.permissionMode
+      ) {
+        throw new Error(
+          `Conflicting session override: permissionMode="${p.permissionMode}" does not match autonomyLevel="${p.autonomyLevel}"`,
+        );
+      }
+      const previous = engine.getSessionOverrides(p.sessionId);
+      const preservedOtherParty =
+        previous?.turnInputParty?.party === 'other' ? previous.turnInputParty : undefined;
+      const isNonOwnerSession = preservedOtherParty !== undefined;
+      changeLevelOf(daemon, p.sessionId, () => {
         let deletedCeiling = false;
         if (p.clear) {
           if (isNonOwnerSession) {
@@ -444,22 +447,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         if (!deletedCeiling) {
           reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
         }
-        // Evict any cached DriverSession synchronously inside the lock, then await slow stop() + nativeDriver
-        // eviction outside the lock so concurrent `turn.send` calls see persisted overrides immediately.
-        // An external program is left running: its next turn applies what changed (turn-pipeline.ts).
-        const active = activeDriverSessions.get(p.sessionId);
-        if (active?.session.driverId === 'native') {
-          activeDriverSessions.delete(p.sessionId);
-          evictedDriver = active;
-        }
-        return { ok: true, previous: previous ?? null };
       });
-      if (evictedDriver) {
-        await evictedDriver.session.stop().catch(() => {});
-      }
-      await nativeDriver?.evictSession(p.sessionId).catch(() => {});
-      return result;
-    },
+      return { ok: true, previous: previous ?? null };
+    }),
   });
 
   ctx.registerRpc({
@@ -957,6 +947,25 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         requestPrincipalStorage.getStore(),
         buildExportRedactionContext(),
       );
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.attachedPicture',
+    riskClass: 'read',
+    description: 'Fetch one page of a picture attached to a message as PNG or JPEG, for clients that cannot show its kind',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      messageId: z.string().min(1),
+      attachmentId: z.string().min(1),
+      page: z.number().int().positive().optional(),
+    }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      const message = sink.getMessage(p.messageId);
+      const file = message?.sessionId === p.sessionId ? message.attachments?.find(({ id }) => id === p.attachmentId) : undefined;
+      if (!file?.dataBase64) throw new Error('This file is no longer attached to the message.');
+      return pictureToShow(dataDir, p.sessionId, file, p.page ?? 1);
     },
   });
 

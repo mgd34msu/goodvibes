@@ -7,9 +7,8 @@ const seconds = (ms: number): number => Math.max(1, Math.ceil(ms / 1000));
 export const missedDeadlineNotice = (deadlineMs: number | undefined): string =>
   deadlineMs === undefined ? 'The decision model did not answer within the deadline.' : `The decision model did not answer within ${deadlineMs} ms.`;
 
-/** Every target is being skipped, at least one after missing its deadline repeatedly. */
-export const slowTargetsNotice = (retryAfterMs: number): string =>
-  `The decision models missed their deadline repeatedly and are skipped for about ${seconds(retryAfterMs)} s.`;
+/** Nothing was asked, because the models did not answer before and no test was answered since. */
+export const SILENT_MODELS_NOTICE = 'The decision model does not answer. GoodVibes keeps testing whether it does again.';
 
 /** Advice when every configured target is cooling down after a rate-limit (429) response. */
 export const rateLimitedNotice = (retryAfterMs: number): string =>

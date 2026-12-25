@@ -215,6 +215,8 @@ export interface DriverTurnCallbacks {
   readonly onDelta: (delta: string) => void;
   readonly onThinkingDelta?: ((delta: string) => void) | undefined;
   readonly onToolCall: (tool: ToolActivitySummary) => void;
+  /** How far a call that still runs is, in one line, and since when, where the time matters; empty when there is nothing to say any more. */
+  readonly onToolProgress?: ((callId: string, progress: string, since?: number) => void) | undefined;
   readonly onToolResult:
     | ((
         callId: string,
@@ -233,6 +235,8 @@ export interface DriverTurnCallbacks {
   readonly onApproval: (req: DriverApprovalRequest, signal?: AbortSignal) => Promise<boolean>;
   readonly onApprovalDetailed?: ((req: DriverApprovalRequest, signal?: AbortSignal) => Promise<DriverApprovalOutcome>) | undefined;
   readonly onUsage?: ((usage: DriverTurnUsage) => void) | undefined;
+  /** What the reply has cost, when the program says it only after its usage, which can be after the turn. */
+  readonly onLateCost?: ((costUsd: number) => void) | undefined;
   readonly onUsageLimitsUpdate?: ((limits: DriverUsageLimits) => void) | undefined;
   /** The answer still comes in, though none of it can be shown yet. */
   readonly onSignOfLife?: (() => void) | undefined;
@@ -328,6 +332,8 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly resumeBackgroundWork?: readonly DriverBackgroundWork[] | undefined;
   /** GoodVibes ended the last reply of a reopened conversation; the next prompt says so. */
   readonly resumeStoppedOnFailure?: boolean | undefined;
+  /** Told when the program names its conversation during a turn: a new one, or another in its place. */
+  readonly onConversationNamed?: (() => void) | undefined;
   /** Told when `resumeState().backgroundWork` has changed. */
   readonly onBackgroundWork?: (() => void) | undefined;
   /** Told when the program has ended by itself while no turn ran. */

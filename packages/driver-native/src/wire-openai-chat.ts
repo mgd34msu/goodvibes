@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
-import { redactKnownValues } from '@goodvibes/redaction';
+import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { signAwsSigV4Request } from './cloud-auth.ts';
 import { computeStablePromptCacheKey } from './prompt-cache.ts';
@@ -22,10 +22,11 @@ import {
   readWireJsonResponse,
   setHeaderCaseInsensitive,
   stripProviderPrefix,
-  type ConversationMessage,
   type FetchLike,
   type NativeProviderEndpoint,
   type ParsedLlmResponse,
+  type WireMessage,
+  type WirePart,
 } from './wire-shared.ts';
 
 export function openAiToolSchemas(tools: readonly CoreToolDefinition[]): unknown[] {
@@ -39,10 +40,19 @@ export function openAiToolSchemas(tools: readonly CoreToolDefinition[]): unknown
   }));
 }
 
+function chatPart(part: WirePart, providerId: string | undefined): Record<string, unknown> {
+  if (part.type === 'text') return { ...part };
+  if (part.type === 'picture') return { type: 'image_url', image_url: { url: `data:${part.mimeType};base64,${part.dataBase64}` } };
+  const data = `data:application/pdf;base64,${part.dataBase64}`;
+  return providerId === 'mistral'
+    ? { type: 'document_url', document_url: data, document_name: part.name }
+    : { type: 'file', file: { filename: part.name, file_data: data } };
+}
+
 export async function callOpenAiCompatible(
   endpoint: NativeProviderEndpoint,
   model: string,
-  messages: readonly ConversationMessage[],
+  messages: readonly WireMessage[],
   tools: readonly CoreToolDefinition[],
   callbacks: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
   signal: AbortSignal,
@@ -63,6 +73,7 @@ export async function callOpenAiCompatible(
   if (cacheOpts?.providerId === 'fireworks' && cacheOpts.sessionId) {
     headers['x-session-affinity'] = cacheOpts.sessionId;
   }
+  const partsOf = (m: WireMessage): Array<Record<string, unknown>> => (m.parts ?? []).map((part) => chatPart(part, cacheOpts?.providerId));
   const wireMessages: Array<Record<string, unknown>> = [];
   let pendingToolVisionParts: Array<Record<string, unknown>> = [];
   const flushToolVision = (): void => {
@@ -74,21 +85,8 @@ export async function callOpenAiCompatible(
   for (const m of messages) {
     if (m.role === 'tool') {
       wireMessages.push({ role: 'tool', tool_call_id: m.toolCallId ?? 'call', content: m.content });
-      if (m.images && m.images.length > 0) {
-        const imgs = m.images.filter((img) => img.mimeType.startsWith('image/'));
-        const pdfs = m.images.filter((img) => img.mimeType === 'application/pdf');
-        if (imgs.length > 0) {
-          pendingToolVisionParts.push({ type: 'text', text: `[Visual content from ${m.toolName ?? 'tool'}]` });
-          for (const img of imgs) {
-            pendingToolVisionParts.push({ type: 'image_url', image_url: { url: `data:${img.mimeType};base64,${img.dataBase64}` } });
-          }
-        }
-        for (const pdf of pdfs) {
-          pendingToolVisionParts.push({
-            type: 'text',
-            text: `[PDF document "${pdf.path ?? 'attachment'}" omitted by OpenAI chat/completions — switch to an Anthropic or Gemini model for native PDF reading]`,
-          });
-        }
+      if (m.parts?.length) {
+        pendingToolVisionParts.push({ type: 'text', text: `[Visual content from ${m.toolName ?? 'tool'}]` }, ...partsOf(m));
       }
       continue;
     }
@@ -105,24 +103,8 @@ export async function callOpenAiCompatible(
       });
       continue;
     }
-    if (m.role === 'user' && m.attachments && m.attachments.length > 0) {
-      const parts: Array<Record<string, unknown>> = [];
-      if (m.content.length > 0) {
-        parts.push({ type: 'text', text: m.content });
-      }
-      for (const att of m.attachments) {
-        if (att.mimeType.startsWith('image/') && att.dataBase64) {
-          parts.push({ type: 'image_url', image_url: { url: `data:${att.mimeType};base64,${att.dataBase64}` } });
-        } else if (att.mimeType === 'application/pdf') {
-          parts.push({
-            type: 'text',
-            text: `[Attached PDF: ${att.name} (${att.sizeBytes ?? 0} bytes) — native PDF reading requires an Anthropic or Gemini model]`,
-          });
-        } else if (att.path) {
-          parts.push({ type: 'text', text: `[Attached file: ${att.name} (${att.mimeType}) at ${att.path}]` });
-        }
-      }
-      wireMessages.push({ role: 'user', content: parts.length > 0 ? parts : m.content });
+    if (m.role === 'user' && m.parts?.length) {
+      wireMessages.push({ role: 'user', content: [...(m.content ? [{ type: 'text', text: m.content }] : []), ...partsOf(m)] });
       continue;
     }
     wireMessages.push({ role: m.role, content: m.content });
@@ -153,11 +135,13 @@ export async function callOpenAiCompatible(
     bodyObj['reasoning_effort'] = reasoningEffort === 'max' ? 'high' : reasoningEffort;
   }
 
+  if (endpoint.kind === 'openrouter' && messages.some((m) => m.parts?.some((part) => part.type === 'pdf'))) {
+    // The model reads the file itself. Otherwise it goes through a reader that costs money for each page.
+    bodyObj['plugins'] = [{ id: 'file-parser', pdf: { engine: 'native' } }];
+  }
+
   // Copilot vision header & dynamic X-Initiator when images/agent turns are present
-  const hasVision = messages.some((m) =>
-    Boolean(m.attachments?.some((a) => a.mimeType.startsWith('image/')))
-    || Boolean(m.images?.some((i) => i.mimeType.startsWith('image/'))),
-  );
+  const hasVision = messages.some((m) => m.parts?.some((part) => part.type !== 'text'));
   if (hasHeaderCaseInsensitive(headers, 'editor-version')) {
     const lastRole = messages[messages.length - 1]?.role;
     headers['X-Initiator'] = lastRole && lastRole !== 'user' ? 'agent' : 'user';
@@ -300,7 +284,7 @@ export async function callOpenAiCompatible(
           if (rawArgs !== undefined && rawArgs !== null) {
             if (typeof rawArgs === 'string') {
               try {
-                const parsed = JSON.parse(rawArgs || '{}') as unknown;
+                const parsed = parseJsonExactly(rawArgs || '{}');
                 const parsedRec = asRecord(parsed);
                 if (parsedRec) args = parsedRec;
                 else malformedArgs = true;
@@ -486,7 +470,7 @@ export async function callOpenAiCompatible(
         let malformedArgs = Boolean(tc.malformedArgs);
         if (!malformedArgs) {
           try {
-            const parsed = JSON.parse(tc.args || '{}') as unknown;
+            const parsed = parseJsonExactly(tc.args || '{}');
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
             else malformedArgs = true;
           } catch {

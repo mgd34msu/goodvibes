@@ -383,6 +383,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       decisionLog,
       live,
       secretValuesProvider,
+      isNeeded: () => cleanupRefs.engine?.hasRunningTurns() ?? false,
+      onAnswering: (answers) => { cleanupRefs.engine?.noteModelAnswers(answers); },
       onCalibrationApplied: (records, endpoint) => {
         latestCalibrationRecords = records;
         latestCalibrationEndpoint = endpoint;
@@ -1030,6 +1032,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       secretValuesProvider,
       resolveSessionCwd,
       getActiveTurnSignal: (sid) => getActiveTurnSignalRef(sid),
+      permissionModeOf: (sid) => engine.permissionModeOf(sid),
     });
     const { drivers, harnessProviderService, nativeDriver, claudeDriver, updatePromptCacheWarming, updateTierModels } = driversBundle;
     cleanupRefs.drivers = drivers;
@@ -1239,7 +1242,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       optInMap,
       moduleLifecycleLocks,
       failedBootModules,
-      activeDriverSessions,
       secretValuesProvider,
       notifySettingChanged,
       assertDriverAllowedByManagedPolicy,

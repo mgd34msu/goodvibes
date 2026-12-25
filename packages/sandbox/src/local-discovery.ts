@@ -79,6 +79,15 @@ export interface DiscoverOpenAiModelsOptions {
   readonly fetchImpl?: LocalDiscoveryFetchLike | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly signal?: AbortSignal | undefined;
+  /** Gets everything the server says of each model. */
+  readonly onEntry?: ((id: string, entry: Record<string, unknown>) => void) | undefined;
+}
+
+/** The name a server lists a model under. */
+function listedName(entry: unknown): string {
+  if (!entry || typeof entry !== 'object') return '';
+  const { id, name } = entry as { id?: unknown; name?: unknown };
+  return (typeof id === 'string' ? id : typeof name === 'string' ? name : '').trim();
 }
 
 /**
@@ -156,18 +165,19 @@ export async function discoverOpenAiModels(
       const rawList = Array.isArray(record.data)
         ? record.data.map((m) => (m && typeof m === 'object' && typeof (m as { id?: unknown }).id === 'string' ? (m as { id: string }).id.trim() : ''))
         : Array.isArray(record.models)
-          ? record.models.map((m) => {
-              if (!m || typeof m !== 'object') return '';
-              const item = m as { id?: unknown; name?: unknown };
-              return typeof item.id === 'string'
-                ? item.id.trim()
-                : typeof item.name === 'string'
-                  ? item.name.trim()
-                  : '';
-            })
+          ? record.models.map(listedName)
           : [];
       const filtered = rawList.filter(Boolean).slice(0, maxModels);
-      if (filtered.length > 0) return filtered;
+      if (filtered.length > 0) {
+        // llama.cpp says in one of its two lists what the other leaves out.
+        for (const list of options.onEntry ? [record.models, record.data] : []) {
+          for (const entry of Array.isArray(list) ? list : []) {
+            const name = listedName(entry);
+            if (filtered.includes(name)) options.onEntry?.(name, entry);
+          }
+        }
+        return filtered;
+      }
     }
     return [];
   } catch {

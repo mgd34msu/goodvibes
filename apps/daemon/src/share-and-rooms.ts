@@ -33,6 +33,7 @@ import {
   toPrincipalKey,
   type AuthPrincipal,
 } from './auth-principals.ts';
+import { changeLevelOf } from './chat-level.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import {
   BodyTooLargeError,
@@ -1120,7 +1121,6 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
             if (targetSess?.status === 'suspended') {
               throw new Error(`Session "${targetSessionId}" is suspended and cannot accept room messages`);
             }
-            const reusedExisting = Boolean(targetSessionId && targetSess && targetSess.status !== 'closed');
             if (!targetSessionId || !targetSess || targetSess.status === 'closed') {
               const project = daemon.resolveTargetProject(loaded.room.projectId, 'room agent mention');
               const created = daemon.engine.createSession({
@@ -1134,21 +1134,13 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
                 .run(targetSessionId, now, agent.id);
             }
 
-            const prevOv = reusedExisting ? daemon.engine.getSessionOverrides(targetSessionId) : undefined;
-            daemon.narrowSessionCeiling(targetSessionId, undefined, { permissionMode: effectiveCeiling });
-            reclampSessionCeilingForLiveGlobal(daemon.sink, daemon.engine, daemon.policy, targetSessionId);
-            if (reusedExisting) {
-              const nextOv = daemon.engine.getSessionOverrides(targetSessionId);
-              if (prevOv?.permissionMode !== nextOv?.permissionMode) {
-                const active = daemon.activeDriverSessions.get(targetSessionId);
-                // Another program takes a narrower mode at its next turn; it is not closed for it.
-                if (active?.session.driverId === 'native') {
-                  daemon.activeDriverSessions.delete(targetSessionId);
-                  await active.session.stop().catch(() => {});
-                }
-                await daemon.nativeDriver?.evictSession(targetSessionId).catch(() => {});
-              }
-            }
+            // A reply that runs goes on: GoodVibes' own agent has a narrower mode from its next action, another program
+            // from its next turn.
+            const agentSessionId = targetSessionId;
+            changeLevelOf(daemon, agentSessionId, () => {
+              daemon.narrowSessionCeiling(agentSessionId, undefined, { permissionMode: effectiveCeiling });
+              reclampSessionCeilingForLiveGlobal(daemon.sink, daemon.engine, daemon.policy, agentSessionId);
+            });
 
             daemon.sink.commit([{
               sessionId: targetSessionId,

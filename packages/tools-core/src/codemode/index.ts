@@ -4,13 +4,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
+import { fromScriptValue, toScriptValue } from '@goodvibes/redaction';
 import { codemodeClassifyBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
 import { toolFailureText } from '../exec-format.ts';
 import type { CoreToolDefinition, ToolExecutionContext, ToolRegistry } from '../index.ts';
 import { getToolJsonSchema } from '../index.ts';
 import { assertNoPluginImportMacros } from '../plugins/sandbox-worker.ts';
+import { ScriptClock } from '../script-clock.ts';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { keepScriptFiles } from '../tool-files.ts';
+import { readToolInput } from '../tool-input.ts';
 import {
   canonicalJsonStringify,
   CodemodeReplayDivergenceError,
@@ -292,7 +295,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
     const finish = (result: CodemodeExecutionResult): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(hardTimer);
+      hardLimit.stop();
       if (graceTimer !== undefined) {
         clearTimeout(graceTimer);
         graceTimer = undefined;
@@ -322,10 +325,9 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
       if (typeof graceTimer.unref === 'function') graceTimer.unref();
     };
 
-    const hardTimer = setTimeout(() => {
+    const hardLimit = new ScriptClock(timeoutMs + 250, () => {
       forceStop(CODEMODE_INTERRUPT_TIMEOUT, `codemode execution timed out after ${timeoutMs}ms`, true, false);
-    }, timeoutMs + 250);
-    if (typeof hardTimer.unref === 'function') hardTimer.unref();
+    });
 
     const onAbort = (): void => {
       forceStop(CODEMODE_INTERRUPT_ABORTED, 'codemode execution aborted', false, true);
@@ -362,7 +364,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
     let totalWorkerToolCalls = 0;
 
     worker.onmessage = (ev: MessageEvent) => {
-      const msg = ev.data as
+      const msg = fromScriptValue(ev.data) as
         | { type: 'done'; result: CodemodeExecutionResult }
         | { type: 'tool-call'; callId: number; name: string; args: Record<string, unknown> };
 
@@ -392,13 +394,14 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         }
         inFlightToolCalls += 1;
         totalWorkerToolCalls += 1;
+        hardLimit.callStarted(msg.name);
         void Promise.resolve()
           .then(() => effectiveCallTool(msg.name, msg.args))
           .then(
             (value) => {
               if (settled) return;
               try {
-                worker.postMessage({ type: 'tool-result', callId: msg.callId, ok: true, value });
+                worker.postMessage({ type: 'tool-result', callId: msg.callId, ok: true, value: toScriptValue(value) });
               } catch (postErr: unknown) {
                 if (settled) return;
                 try {
@@ -429,6 +432,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
           )
           .finally(() => {
             inFlightToolCalls = Math.max(0, inFlightToolCalls - 1);
+            hardLimit.callEnded(msg.name);
           });
       }
     };
@@ -438,7 +442,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         type: 'run',
         jsCode,
         toolDescriptors: options.toolDescriptors,
-        initialStore,
+        initialStore: toScriptValue(initialStore),
         timeoutMs,
         maxMemoryMb,
         interruptBuf,
@@ -596,8 +600,8 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
     riskClass: 'exec',
     description: 'Execute TypeScript/JavaScript orchestration code inside an isolated QuickJS-WASM sandbox with access to workspace tools, BM25 searchTools, and branch-scoped KV store.',
     inputSchema: z.object({
-      code: z.string().min(1).describe('TypeScript/JavaScript body executed inside async QuickJS sandbox (no imports/exports)'),
-      timeout_ms: z.number().int().positive().optional().describe('Execution timeout in ms (clamped to [1000, settings.timeoutMs])'),
+      code: z.string().min(1).describe('TypeScript/JavaScript body executed inside async QuickJS sandbox (no imports/exports). Whole numbers above 2^53 from tools are BigInts; pass them the same way (123n)'),
+      timeout_ms: z.number().int().positive().optional().describe('Execution timeout in ms, not counting the time calls to MCP servers take (clamped to [1000, settings.timeoutMs])'),
       max_output_tokens: z.number().int().positive().optional().describe('Output token budget (clamped to [500, settings.maxOutputTokens])'),
       replay_run_id: z.string().optional().describe('Only to replay an earlier run: its run ID (cm_...). Omit for a new run.'),
     }),
@@ -661,8 +665,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         }
         const tool = host.registry.get(name, ctx.sessionId);
         if (!tool) throw new Error(`Unknown tool "${name}"`);
-        const parsed = tool.inputSchema.parse(args);
-        const res = await tool.execute(parsed, subCtx);
+        const res = await tool.execute(readToolInput(tool.inputSchema, args), subCtx);
         if (!res.ok) throw new Error(toolFailureText(name, res));
         return res.output;
       };

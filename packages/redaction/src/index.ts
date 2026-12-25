@@ -3,6 +3,7 @@ import { collectAssignmentSpans } from './assignments.ts';
 import { collectPaymentCardSpans } from './card-numbers.ts';
 import { collectCommandSpans } from './commands.ts';
 import { isSecretContent, nameStrength } from './credential-names.ts';
+import { isLongNumber, parseJsonExactly } from './exact-json.ts';
 import { collectFieldSpans } from './fields.ts';
 import { collectIssuedTokenSpans, collectSecurityCodeSpans, collectUrlLoginSpans, isAsciiAlphaNum } from './fixed-forms.ts';
 import { headerReferenceEnd, isEmptyContent } from './references.ts';
@@ -842,7 +843,7 @@ function redactValueInternal(
     const trimmed = value.trim();
     if (depth < 4 && value.length <= 65_536 && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
       try {
-        const parsed: unknown = JSON.parse(trimmed);
+        const parsed = parseJsonExactly(trimmed);
         const cleaned = JSON.stringify(redactValueInternal(parsed, tier, ctx, depth + 1, pathPrefix, budget));
         // With nothing to take out, the text goes on as it was written.
         if (tier !== 'export' || cleaned !== JSON.stringify(parsed)) return cleaned;
@@ -852,7 +853,7 @@ function redactValueInternal(
     }
     return redactTextOfTier(value, tier, ctx);
   }
-  if (value === null || typeof value === 'boolean' || typeof value === 'number') return value;
+  if (value === null || typeof value === 'boolean' || typeof value === 'number' || isLongNumber(value)) return value;
   if (typeof value === 'undefined') return undefined;
   if (depth >= 8) return '[...]';
   if (typeof value !== 'object') return '[REDACTED]';
@@ -1103,6 +1104,17 @@ export function redactValue(
   });
 }
 
+export {
+  copyExactly,
+  fromScriptValue,
+  isLongNumber,
+  longNumbersAsText,
+  parseJsonExactly,
+  roundLongNumbers,
+  stringifyExactly,
+  toScriptValue,
+  type LongNumber,
+} from './exact-json.ts';
 export { dropLinkTracking, readHistoryUrl } from './links.ts';
 export { cleanLogOutput, hideInLogs } from './log-output.ts';
 export {

@@ -6,7 +6,7 @@ import {
   type DriverSession,
   type DriverTurnUsage,
 } from '@goodvibes/driver-core';
-import { redactKnownValues } from '@goodvibes/redaction';
+import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import {
   pinnedHttpRequestAnyAddress,
   readBoundedTextStrict,
@@ -14,7 +14,7 @@ import {
   resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
-import type { ReadImage } from '@goodvibes/tools-core';
+import type { PagePart, ReadImage } from '@goodvibes/tools-core';
 import { BUILTIN_PROVIDER_MAP } from './provider-catalog.ts';
 import { BARE_MODEL_TAG_SUFFIX_RE, KNOWN_COLON_PROVIDER_PREFIXES } from './catalog.ts';
 import type { AwsCredentials } from './cloud-auth.ts';
@@ -76,6 +76,14 @@ export interface ConversationMessage {
   images?: readonly ReadImage[] | undefined;
 }
 
+/** What goes to a model with the text of a message, in this order. */
+export type WirePart = PagePart;
+
+/** A message as it goes to a provider: its files in the form the model gets them. */
+export interface WireMessage extends Omit<ConversationMessage, 'attachments' | 'images'> {
+  parts?: readonly WirePart[] | undefined;
+}
+
 export interface TruncatedToolCallResult {
   readonly id: string;
   readonly role: 'tool';
@@ -85,11 +93,11 @@ export interface TruncatedToolCallResult {
   readonly isError: true;
 }
 
-/** True when a provider stop/finish reason indicates the assistant output hit the token length limit. */
+/** How a provider says that an answer breaks off because it reached its longest length, or the end of the model's window. */
+const CUT_OFF_REASONS: ReadonlySet<string> = new Set(['max_tokens', 'length', 'max_output_tokens', 'model_context_window_exceeded']);
+
 export function isTruncatedStopReason(finishReason: string | undefined): boolean {
-  if (!finishReason) return false;
-  const normalized = finishReason.trim().toLowerCase();
-  return normalized === 'max_tokens' || normalized === 'length' || normalized === 'max_output_tokens';
+  return finishReason !== undefined && CUT_OFF_REASONS.has(finishReason.trim().toLowerCase());
 }
 
 /**
@@ -959,7 +967,7 @@ export async function readWireJsonResponse(
     throw new ProviderHttpError(`${label} returned an empty response body`, { statusCode: 502 });
   }
   try {
-    return JSON.parse(text) as unknown;
+    return parseJsonExactly(text);
   } catch {
     throw new ProviderHttpError(`${label} returned invalid JSON`, { statusCode: 502 });
   }

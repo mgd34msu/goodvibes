@@ -80,13 +80,23 @@ export function waitsForMcpAsTheUserSays(...envs: readonly ClaudeEnv[]): boolean
 
 /** Claude Code from this version on takes servers without waiting for them. */
 const TAKES_SERVERS_AT_START = '2.1.326';
+/** Before this version every conversation that was opened again began to count its cost at zero. */
+const KEEPS_TOTAL_COST = '2.1.277';
+
+function isOlder(version: string, than: string): boolean | undefined {
+  try {
+    return Bun.semver.order(version, than) < 0;
+  } catch {
+    return undefined;
+  }
+}
 
 export function takesServersAtStart(version: string | undefined): boolean {
-  try {
-    return version !== undefined && Bun.semver.order(version, TAKES_SERVERS_AT_START) >= 0;
-  } catch {
-    return false;
-  }
+  return version !== undefined && isOlder(version, TAKES_SERVERS_AT_START) === false;
+}
+
+export function forgetsTotalCost(version: string | undefined): boolean {
+  return version !== undefined && isOlder(version, KEEPS_TOTAL_COST) === true;
 }
 
 /** Failed only for having taken too long: a refusal or a missing sign-in says nothing about that. */

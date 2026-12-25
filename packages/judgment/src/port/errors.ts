@@ -1,4 +1,5 @@
 import type { JudgmentLineage } from './types.ts';
+import { SILENT_MODELS_NOTICE } from './availability-notice.ts';
 import { LIMITS } from './limits-table.ts';
 
 /**
@@ -56,7 +57,7 @@ export const JUDGMENT_FAILURE_REASONS = {
   unreachable: 'The decision endpoint could not be reached; check that it is running and its address is right, then retry.',
   'endpoint-timeout': 'The decision endpoint did not answer in time; retry in a moment.',
   'deadline-missed': 'The decision model did not answer within the time the caller allowed; retry in a moment.',
-  'targets-slow': 'The decision models missed their deadline repeatedly and are skipped for a minute; retry after that.',
+  'targets-slow': SILENT_MODELS_NOTICE,
   'rate-limited': 'The decision models are rate limited; retry after the wait they asked for.',
 } as const;
 

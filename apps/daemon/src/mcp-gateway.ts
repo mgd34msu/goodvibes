@@ -1,12 +1,17 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import type { PermissionMode, RiskClass } from '@goodvibes/contracts';
+import type { PermissionMode, RiskClass, ToolActivitySummary } from '@goodvibes/contracts';
 import type { DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import {
   assertNoUnconsumedSecretRefs,
+  mcpFiles,
+  parseToolInput,
+  toolFailureText,
   type McpReadResourceResult,
   type McpResourceContentItem,
 } from '@goodvibes/tools-core';
+import { keepForProgram } from './attachment-files.ts';
 import {
   assertPrincipalCanAccessSession,
   FORWARDING_HEADERS,
@@ -21,6 +26,7 @@ import {
   reclampSessionCeilingForLiveGlobal,
 } from './auth-principals.ts';
 import type { DaemonContext, McpClientEntry } from './daemon-context.ts';
+import { GatewayCalls, type GatewayCallContext } from './mcp-gateway-calls.ts';
 import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers } from './http/shared.ts';
@@ -229,6 +235,24 @@ function extractBearerGatewayToken(req: Request): string | null {
   return tok.startsWith(MCP_GATEWAY_TOKEN_PREFIX) ? tok : null;
 }
 
+/** What the program itself calls the call: Codex says it as `callId`, Claude Code as the ID of its tool use. */
+function callIdOfProgram(meta: unknown): string | undefined {
+  if (!meta || typeof meta !== 'object') return undefined;
+  const { callId, 'claudecode/toolUseId': toolUseId, tool_use_id: otherToolUseId } = meta as Record<string, unknown>;
+  return [callId, toolUseId, otherToolUseId].find((id): id is string => typeof id === 'string' && id !== '');
+}
+
+/**
+ * The call in the chat, for a program that doesn't say which of its calls it is: the only running one that has the
+ * tool's name. OpenCode 2 uses the tools of servers from code, which it shows as one call named `execute`.
+ */
+function callWithTool(running: readonly ToolActivitySummary[], tool: string): string | undefined {
+  const spelled = tool.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const named = running.filter(({ toolName, label }) => [toolName, label].some((name) => name.includes(tool) || name.includes(spelled)));
+  if (named.length > 0) return named.length === 1 ? named[0]!.callId : undefined;
+  return running.length === 1 && running[0]!.toolName === 'execute' ? running[0]!.callId : undefined;
+}
+
 function readToolNameSuffix(registeredToolName: string, serverName: string): string {
   const colonPrefix = `mcp:${serverName}:`;
   if (registeredToolName.startsWith(colonPrefix)) {
@@ -245,6 +269,7 @@ export class McpUpstreamGateway {
   private readonly tokensByDigestHex = new Map<string, GatewayTokenRecord>();
   private readonly serverSecretEpochs = new Map<string, number>();
   private readonly activeSseStreams = new Map<string, GatewaySseStream>();
+  private readonly calls = new GatewayCalls();
   private globalSecretEpoch = 0;
 
   constructor(private readonly daemon: DaemonContext) {}
@@ -478,7 +503,7 @@ export class McpUpstreamGateway {
   private async handleGatewayJsonRpc(
     record: GatewayTokenRecord,
     rpcReq: JsonRpcRequest,
-    signal: AbortSignal,
+    { signal, onProgress }: GatewayCallContext,
   ): Promise<Response> {
     const id = rpcReq.id ?? null;
     const method = typeof rpcReq.method === 'string' ? rpcReq.method : '';
@@ -594,16 +619,25 @@ export class McpUpstreamGateway {
       } catch (err) {
         return jsonRpcError(id, -32602, err instanceof Error ? err.message : String(err));
       }
-      const parsedArgs = tool.inputSchema.safeParse(effectiveArgs);
+      const parsedArgs = parseToolInput(tool.inputSchema, effectiveArgs);
       if (!parsedArgs.success) {
         return jsonRpcError(id, -32602, `Invalid arguments: ${parsedArgs.error.message}`);
       }
+      const { activeTurnId } = sess;
+      let shownCallId = callIdOfProgram(params['_meta']);
+      const tellProgress = (said: string, since?: number): void => {
+        onProgress?.(said, since);
+        if (activeTurnId === null) return;
+        shownCallId ??= callWithTool(this.daemon.sink.runningCalls(record.sessionId, activeTurnId), requestedName);
+        if (shownCallId !== undefined) this.daemon.engine.emitToolProgress(record.sessionId, activeTurnId, shownCallId, said, since);
+      };
       const res = await tool.execute(parsedArgs.data, {
         sessionId: record.sessionId,
         workspaceRoot,
         ...(wsCtx?.additionalWorkspaceRoots ? { additionalWorkspaceRoots: wsCtx.additionalWorkspaceRoots } : {}),
         ...(wsCtx?.readOnlyWorkspaceRoots ? { readOnlyWorkspaceRoots: wsCtx.readOnlyWorkspaceRoots } : {}),
         signal,
+        ...(onProgress || activeTurnId !== null ? { onProgress: tellProgress } : {}),
         exposure: this.daemon.exposure,
         taintLedger: this.daemon.policy.taintLedger,
         requireOsContainment: this.daemon.policy.requiresOsContainment(),
@@ -611,9 +645,8 @@ export class McpUpstreamGateway {
       });
       return jsonRpcResult(id, {
         content: [
-          { type: 'text', text: res.ok ? res.output : (res.error || res.output || 'MCP tool call failed') },
-          ...(res.images ?? []).filter((image) => image.mimeType.startsWith('image/'))
-            .map((image) => ({ type: 'image', data: image.dataBase64, mimeType: image.mimeType })),
+          { type: 'text', text: res.ok ? res.output : toolFailureText(requestedName, res) },
+          ...await mcpFiles(res, signal, (file) => keepForProgram(this.daemon.dataDir, record.sessionId, file)),
         ],
         isError: !res.ok,
       });
@@ -887,7 +920,7 @@ export class McpUpstreamGateway {
     }
     let rpcBody: unknown;
     try {
-      rpcBody = JSON.parse(rawBody);
+      rpcBody = parseJsonExactly(rawBody);
     } catch {
       return jsonRpcError(null, -32700, 'Parse error');
     }
@@ -901,7 +934,15 @@ export class McpUpstreamGateway {
       return Response.json({ ok: false, code: 'UNAUTHORIZED', message: rechecked.reason }, { status: 401 });
     }
 
-    const rpcResp = await this.handleGatewayJsonRpc(rechecked.record, rpcBody as JsonRpcRequest, req.signal);
+    const asked = rpcBody as JsonRpcRequest;
+    const program = rechecked.record.tokenDigest.toString('hex');
+    if (asked.method === 'notifications/cancelled') {
+      this.calls.cancel(program, asked.params);
+      return new Response(null, { status: 202 });
+    }
+    const rpcResp = asked.method === 'tools/call'
+      ? await this.calls.run(program, asked, req, parsed.suffix === '', (ctx) => this.handleGatewayJsonRpc(rechecked.record, asked, ctx))
+      : await this.handleGatewayJsonRpc(rechecked.record, asked, { signal: req.signal });
     if (parsed.suffix === '/messages') {
       const streamId = helpers.url.searchParams.get('sessionId')?.trim();
       if (streamId) {

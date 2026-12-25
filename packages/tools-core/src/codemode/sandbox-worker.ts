@@ -1,5 +1,6 @@
 import type { QuickJSContext, QuickJSDeferredPromise, QuickJSHandle } from 'quickjs-emscripten-core';
 import { unrefTimer } from '@goodvibes/contracts';
+import { fromScriptValue, parseJsonExactly, toScriptValue } from '@goodvibes/redaction';
 import { createIsolatedQuickJsModule } from '../quickjs-module.ts';
 import {
   captureQuickJsIntrinsics,
@@ -9,6 +10,8 @@ import {
   type QuickJsIntrinsics,
   type QuickJsReadOptions,
 } from '../quickjs-values.ts';
+import { stopsScriptClock } from '../script-clock.ts';
+import { nameForModels, ownToolName } from '../tool-names.ts';
 
 /**
  * Isolated QuickJS-WASM Worker for `codemode` execution,
@@ -45,7 +48,8 @@ export const CODEMODE_JOBS_PER_POLL = 50;
 export const CODEMODE_MAX_CONCURRENT_TOOL_CALLS = 16;
 export const CODEMODE_MAX_TOTAL_TOOL_CALLS = 256;
 
-const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const IMAGE_KINDS = ['png', 'jpeg', 'gif', 'webp', 'bmp', 'tiff', 'heic', 'heif', 'avif', 'x-icon'] as const;
+const ALLOWED_IMAGE_MIMES: ReadonlySet<string> = new Set(IMAGE_KINDS.map((kind) => `image/${kind}`));
 
 export interface CodemodeToolDescriptor {
   readonly name: string;
@@ -234,7 +238,9 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
   runtime.setMaxStackSize(256 * 1024);
 
   const interruptView = params.interruptBuf ? new Int32Array(params.interruptBuf) : undefined;
-  const deadline = Date.now() + Math.max(50, params.timeoutMs);
+  let deadline = Date.now() + Math.max(50, params.timeoutMs);
+  let clockStoppingCalls = 0;
+  let isClockStopped = false;
   let timedOut = false;
   let aborted = false;
   let hostOom = false;
@@ -248,7 +254,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
       if (code === CODEMODE_INTERRUPT_ABORTED) { aborted = true; return true; }
       if (code === CODEMODE_INTERRUPT_TIMEOUT) { timedOut = true; return true; }
     }
-    if (Date.now() >= deadline) {
+    if (!isClockStopped && Date.now() >= deadline) {
       timedOut = true;
       return true;
     }
@@ -756,7 +762,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         }
       }
       let base64 = rawData;
-      const dataUrlMatch = /^data:(image\/[a-z]+);base64,([\s\S]+)$/i.exec(rawData);
+      const dataUrlMatch = /^data:(image\/[a-z-]+);base64,([\s\S]+)$/i.exec(rawData);
       if (dataUrlMatch) {
         mime = dataUrlMatch[1]!.toLowerCase();
         base64 = dataUrlMatch[2]!;
@@ -765,7 +771,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       }
       base64 = base64.replace(/\s+/g, '');
       if (!ALLOWED_IMAGE_MIMES.has(mime)) {
-        return returnSafeError(`Unsupported image mimeType "${mime}" (allowed: png, jpeg, gif, webp)`);
+        return returnSafeError(`Unsupported image mimeType "${mime}" (allowed: ${IMAGE_KINDS.join(', ')})`);
       }
       if (base64.length === 0 || base64.length % 4 !== 0 || !BASE64_RE.test(base64)) {
         return returnSafeError('image() requires valid non-empty base64 image data');
@@ -889,9 +895,12 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       searchToolsFn.dispose();
     }
 
+    const ownNames = new Set(params.toolDescriptors.map((d) => d.name));
+    /** The tool a script names, by its own name or the one the model has for it. */
+    const namedTool = (name: string): string => (ownNames.has(name) ? name : ownToolName(name, ownNames));
     const describeToolFn = ctx.newFunction('describeTool', (nameHandle) => {
       if (hostCallbacksLocked || checkStopped()) return ctx.undefined;
-      const name = safeCoerceToString(dumpQjs(nameHandle));
+      const name = namedTool(safeCoerceToString(dumpQjs(nameHandle)));
       const found = params.toolDescriptors.find((d) => d.name === name);
       return found ? toQuickJSValueNoThrow(found) : ctx.undefined;
     });
@@ -904,9 +913,9 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
     const describeNsFn = ctx.newFunction('describeNamespace', (prefixHandle) => {
       if (hostCallbacksLocked || checkStopped()) return ctx.undefined;
       const prefix = safeCoerceToString(dumpQjs(prefixHandle));
-      const matches = params.toolDescriptors.filter(
-        (d) => d.name.startsWith(`${prefix}.`) || d.name.startsWith(`${prefix}:`) || d.name.startsWith(`${prefix}_`),
-      );
+      const matches = params.toolDescriptors.filter((d) => [d.name, nameForModels(d.name)].some(
+        (name) => name.startsWith(`${prefix}.`) || name.startsWith(`${prefix}:`) || name.startsWith(`${prefix}_`),
+      ));
       return toQuickJSValueNoThrow(matches);
     });
     try {
@@ -940,7 +949,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       if (hostCallbacksLocked || disposed || checkStopped() || timedOut || aborted || hostOom) {
         return rejectDeferredImmediate('codemode execution stopped');
       }
-      const name = safeCoerceToString(dumpQjs(nameHandle));
+      const name = namedTool(safeCoerceToString(dumpQjs(nameHandle)));
       if (hostCallbacksLocked || disposed || checkStopped() || timedOut || aborted || hostOom) {
         return rejectDeferredImmediate('codemode execution stopped');
       }
@@ -991,6 +1000,8 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
           try { deferred.dispose(); } catch { /* disposed or OOM */ }
         }
       };
+      const stopsClock = stopsScriptClock(name);
+      if (stopsClock) clockStoppingCalls += 1;
       const p = Promise.resolve()
         .then(() => params.callTool(name, argsObj))
         .then((res) => {
@@ -999,7 +1010,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
           if (typeof res === 'string') {
             const trimmed = res.trim();
             if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
-              try { unwrapped = JSON.parse(trimmed); } catch { /* keep string */ }
+              try { unwrapped = parseJsonExactly(trimmed); } catch { /* keep string */ }
             }
           }
           try {
@@ -1019,6 +1030,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         })
         .finally(() => {
           pendingHostPromises.delete(p);
+          if (stopsClock) clockStoppingCalls -= 1;
         });
       pendingHostPromises.add(p);
       return deferred.handle;
@@ -1150,18 +1162,22 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         }
         if (checkStopped() || timedOut || aborted) break;
         if (pendingHostPromises.size === 0) break;
-        const remainingMs = Math.max(1, deadline - Date.now());
+        const waitsSince = Date.now();
+        const remainingMs = Math.max(1, deadline - waitsSince);
+        isClockStopped = clockStoppingCalls > 0;
         let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
         let pollTimer: ReturnType<typeof setInterval> | undefined;
         try {
           await Promise.race([
             ...pendingHostPromises,
             new Promise<void>((resolveStop) => {
-              deadlineTimer = setTimeout(() => {
-                timedOut = true;
-                resolveStop();
-              }, remainingMs);
-              unrefTimer(deadlineTimer);
+              if (!isClockStopped) {
+                deadlineTimer = setTimeout(() => {
+                  timedOut = true;
+                  resolveStop();
+                }, remainingMs);
+                unrefTimer(deadlineTimer);
+              }
               if (interruptView) {
                 pollTimer = setInterval(() => {
                   if (checkStopped()) resolveStop();
@@ -1173,6 +1189,8 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         } finally {
           if (deadlineTimer) clearTimeout(deadlineTimer);
           if (pollTimer) clearInterval(pollTimer);
+          if (isClockStopped) deadline += Date.now() - waitsSince;
+          isClockStopped = false;
         }
         checkStopped();
       }
@@ -1251,9 +1269,10 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
 
 // Worker thread message bridge (when spawned via `new Worker(new URL('./sandbox-worker.ts', import.meta.url))`)
 const rawWorkerPostMessage: unknown = Reflect.get(globalThis, 'postMessage');
-const workerPostMessage = typeof rawWorkerPostMessage === 'function'
+const postToMain = typeof rawWorkerPostMessage === 'function'
   ? (rawWorkerPostMessage as (msg: unknown) => void).bind(globalThis)
   : undefined;
+const workerPostMessage = postToMain && ((msg: unknown): void => postToMain(toScriptValue(msg)));
 const isWorkerRuntime = typeof Bun !== 'undefined' && !Bun.isMainThread && workerPostMessage !== undefined;
 
 if (isWorkerRuntime) {
@@ -1261,7 +1280,7 @@ if (isWorkerRuntime) {
   let nextCallId = 1;
 
   Reflect.set(globalThis, 'onmessage', (ev: MessageEvent) => {
-    const msg = ev.data as
+    const msg = fromScriptValue(ev.data) as
       | {
           type: 'run';
           jsCode: string;

@@ -8,6 +8,7 @@ import {
   JudgmentError,
   truthOf,
   withDecisionLog,
+  type AnswerWatches,
   type JudgmentAdapterKind,
   type JudgmentConfig,
   type JudgmentFallback,
@@ -35,6 +36,10 @@ export interface DaemonJudgmentDeps {
   readonly secretValuesProvider: () => readonly string[];
   readonly getCalibrationRecords?: (() => readonly GateCalibrationRecord[]) | undefined;
   readonly onCalibrationApplied?: ((records: readonly GateCalibrationRecord[], endpoint: string | undefined) => void) | undefined;
+  /** Whether a reply is running, so that the decision model may be needed soon. */
+  readonly isNeeded: () => boolean;
+  /** Told when the decision model stops answering and when it answers again. */
+  readonly onAnswering: (answers: boolean) => void;
 }
 
 export interface DaemonJudgmentTools {
@@ -100,6 +105,9 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
   let reloadGeneration = 0;
   let reloadChain: Promise<void> = Promise.resolve();
   let lastBuiltEvaluator: ReturnType<typeof createJudgmentPolicyEvaluator> | undefined;
+  // A changed setting or key builds the ports again; that a model does not answer stays known.
+  const watches: AnswerWatches = new Map();
+  const lowStakesWatches: AnswerWatches = new Map();
 
   const commitJudgmentState = (
     nextPort: JudgmentPort | undefined,
@@ -109,6 +117,10 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
   ): void => {
     live.currentJudgmentPort = nextPort;
     live.currentDecisionTarget = nextTarget;
+    if (nextPort === undefined) {
+      watches.clear();
+      deps.onAnswering(true);
+    }
     deps.onCalibrationApplied?.(records, endpoint);
   };
 
@@ -199,6 +211,9 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
         timeoutMs,
         retry: {},
         ...(fallbacks.length > 0 ? { fallbacks } : {}),
+        isNeeded: deps.isNeeded,
+        onAnswering: deps.onAnswering,
+        watches,
       };
       const rawHighPort = withDecisionLog(createSystemOnePort(cfg), decisionLog);
       const highPort = activeCalibrationRecords.length > 0
@@ -234,6 +249,8 @@ export function createDaemonJudgmentTools(deps: DaemonJudgmentDeps): DaemonJudgm
                 model: lowModel,
                 timeoutMs,
                 retry: {},
+                isNeeded: deps.isNeeded,
+                watches: lowStakesWatches,
               }),
               decisionLog,
             );

@@ -388,21 +388,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     }),
   });
 
-  // An external program is left running: it takes the new level at its next turn (turn-pipeline.ts).
-  const reclampAndEvictForGlobalPermissionChange = async (): Promise<void> => {
-    const reclampedSessions = reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
-    const toStop: Array<{ readonly session: DriverSession }> = [];
-    for (const [sid, active] of [...activeDriverSessions.entries()]) {
-      if (active.session.driverId === 'native' && reclampedSessions.has(sid)) {
-        if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
-        toStop.push(active);
-      }
-    }
-    for (const active of toStop) {
-      await active.session.stop().catch(() => {});
-    }
-  };
-
   ctx.registerRpc({
     method: 'permissions.setMode',
     riskClass: 'admin',
@@ -413,8 +398,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       const clampedAutonomy = policy.clampAutonomyLevel(permissionModeToAutonomyLevel(clampedMode));
       sink.setSetting('autonomy.level', clampedAutonomy);
       const mode = engine.setPermissionMode(clampedMode, clampedAutonomy);
-      // Re-clamp dynamic session ceilings and evict affected native driver sessions
-      await reclampAndEvictForGlobalPermissionChange();
+      // Replies that run go on: GoodVibes' own agent has the new level from its next action, another program from its
+      // next turn (turn-pipeline.ts).
+      reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
       notifySettingChanged('permissions.mode', clampedMode);
       notifySettingChanged('autonomy.level', clampedAutonomy);
       syncClusterSetting('permissions.mode', clampedMode);
@@ -660,7 +646,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       const spec = getAutonomyLevelSpec(clampedLevel);
       const clampedMode = policy.clampPermissionMode(spec.permissionMode);
       engine.setPermissionMode(clampedMode, clampedLevel);
-      await reclampAndEvictForGlobalPermissionChange();
+      reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
       notifySettingChanged('autonomy.level', clampedLevel);
       notifySettingChanged('permissions.mode', clampedMode);
       syncClusterSetting('autonomy.level', clampedLevel);
@@ -1068,7 +1054,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         sink.deleteSetting('permissions.mode');
       }
       if (p.key === 'permissions.mode' || p.key === 'autonomy.level') {
-        await reclampAndEvictForGlobalPermissionChange();
+        reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
       }
       if (p.key === 'update.releasesUrl') {
         if (autoUpdater.isEnabled()) {
@@ -1232,7 +1218,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         const clampedLevel = policy.clampAutonomyLevel(parsed);
         const clampedMode = policy.clampPermissionMode(autonomyLevelToPermissionMode(clampedLevel));
         engine.setPermissionMode(clampedMode, clampedLevel);
-        await reclampAndEvictForGlobalPermissionChange();
+        reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
         notifySettingChanged(p.key, clampedLevel);
         notifySettingChanged('permissions.mode', clampedMode);
         syncClusterSetting(p.key, clampedLevel);
@@ -1246,7 +1232,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         const clampedAutonomy = policy.clampAutonomyLevel(permissionModeToAutonomyLevel(clampedMode));
         sink.setSetting('autonomy.level', clampedAutonomy);
         engine.setPermissionMode(clampedMode, clampedAutonomy);
-        await reclampAndEvictForGlobalPermissionChange();
+        reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
         notifySettingChanged(p.key, clampedMode);
         notifySettingChanged('autonomy.level', clampedAutonomy);
         syncClusterSetting(p.key, clampedMode);

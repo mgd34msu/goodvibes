@@ -40,6 +40,7 @@ export function ArtifactsPanelBridge(props: {
     <Suspense fallback={null}>
       <ArtifactsPanel
         open
+        client={props.store.getClient()}
         messages={messages}
         isLoading={isLoading}
         activeCwd={props.activeCwd}

@@ -735,6 +735,7 @@ export function createDaemonDrivers(deps: {
   readonly secretValuesProvider: () => readonly string[];
   readonly resolveSessionCwd: (sessionId: string) => string | undefined;
   readonly getActiveTurnSignal: (sessionId: string) => AbortSignal | undefined;
+  readonly permissionModeOf: (sessionId: string) => PermissionMode;
 }): DaemonDriversBundle {
   const {
     programAccounts,
@@ -755,6 +756,7 @@ export function createDaemonDrivers(deps: {
     secretValuesProvider,
     resolveSessionCwd,
     getActiveTurnSignal,
+    permissionModeOf,
   } = deps;
 
   const readTierModelsFromSettings = (): Partial<Record<DecisionRouterTier, string>> => {
@@ -857,6 +859,7 @@ export function createDaemonDrivers(deps: {
       secretValuesProvider,
       requireOsContainment: () => policy.requiresOsContainment(),
       isSandboxOff: () => sink.getSetting<unknown>('safety.sandbox', true) === false,
+      permissionModeOf,
       customProvidersPath: join(dataDir, 'providers.json'),
       compactionSnapshotDir: dbPath !== ':memory:' ? join(dataDir, 'compaction-snapshots') : undefined,
       contextWindowOverridesPath: dbPath !== ':memory:' ? join(dataDir, 'context-window-overrides.json') : undefined,

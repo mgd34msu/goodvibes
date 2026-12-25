@@ -319,8 +319,10 @@ export class SessionEngine {
   private readonly interactiveOwnerSessions = new Set<string>();
   /** Sessions another session's reply started as an agent. */
   private readonly agentSessions = new Set<string>();
-  /** The failure of the decision model that lasts now has been shown. */
-  private modelFailureShown = false;
+  /** The sessions that show the failure of the decision model that lasts now. */
+  private readonly modelFailureShown = new Set<string>();
+  /** The decision model that is set answers nothing any more. */
+  private isModelSilent = false;
   private maxConcurrentEffects = 8;
   private outboxRetryBaseMs = 250;
   private outboxRetryMaxMs = 15_000;
@@ -355,6 +357,25 @@ export class SessionEngine {
   /** Whether the session's turn is being worked on; one that waits for a free place isn't yet. */
   isTurnRunning(sessionId: string): boolean {
     return this.activeAbortControllers.has(sessionId);
+  }
+
+  hasRunningTurns(): boolean {
+    return this.activeAbortControllers.size > 0;
+  }
+
+  /** The decision model stopped answering, or answers again. Every session at work shows it once, whatever it asked for. */
+  noteModelAnswers(answers: boolean): void {
+    this.isModelSilent = !answers;
+    this.policy.noteModelAnswers(answers);
+    if (answers) this.modelFailureShown.clear();
+    else for (const sessionId of this.activeAbortControllers.keys()) this.showModelFailure(sessionId, 'targets-slow');
+  }
+
+  private showModelFailure(sessionId: string, reason: string): void {
+    const shownIn = this.userSessionOf(sessionId);
+    if (this.modelFailureShown.has(shownIn)) return;
+    this.modelFailureShown.add(shownIn);
+    this.addNote({ sessionId: shownIn, id: `decision_model_${Date.now()}`, text: modelFailureText(reason), tone: 'error' });
   }
 
   /** Dynamically wire or clear the predicate indicating whether a session is terminated (e.g. via `fleet.kill` / `fleet.interrupt` / `fleet.stop`). */
@@ -744,6 +765,17 @@ export class SessionEngine {
     return session;
   }
 
+  /** The agents a session's replies started, and those these started in turn. */
+  agentsOf(sessionId: string): string[] {
+    const found = [sessionId];
+    for (const id of this.agentSessions) {
+      const parent = this.sink.getSession(id)?.parentSessionId;
+      // An agent is always younger than what started it, so its parent has come up before it.
+      if (parent && found.includes(parent)) found.push(id);
+    }
+    return found.slice(1);
+  }
+
   /** The session the user writes in: for an agent the one that started it, for any other session itself. */
   private userSessionOf(sessionId: string): string {
     let id = sessionId;
@@ -1126,6 +1158,20 @@ export class SessionEngine {
     ]);
   }
 
+  /** What a reply has cost, known only after it has ended. Nothing happens when the reply is not there any more. */
+  addLateCost(sessionId: string, turnId: string, costUsd: number): void {
+    if (this.disposed || this.sink.isClosed()) return;
+    const known = this.sink.usageOfTurn(sessionId, turnId);
+    if (!known) return;
+    this.sink.commit([{
+      event: {
+        type: 'turn.usage', sessionId, turnId, usage: { ...known.usage, costUsd },
+        ...(known.isOfEarlierTurn ? { isOfEarlierTurn: true as const } : {}),
+      },
+      sessionId,
+    }]);
+  }
+
   private static turnKey(sessionId: string, turnId: string): string {
     return `${sessionId}\0${turnId}`;
   }
@@ -1181,6 +1227,15 @@ export class SessionEngine {
     }
     this.sink.commit([{
       event: { type: 'turn.tool_call', sessionId, turnId, tool: { ...tool, label: withDeletedPaths(tool.label, prev?.deletes) } },
+      sessionId,
+    }]);
+  }
+
+  /** Shown at the call as long as it runs. */
+  emitToolProgress(sessionId: string, turnId: string, callId: string, progress: string, since?: number): void {
+    if (this.disposed || this.sink.isClosed()) return;
+    this.sink.commit([{
+      event: { type: 'turn.tool_progress', sessionId, turnId, callId, progress, ...(since !== undefined ? { since } : {}) },
       sessionId,
     }]);
   }
@@ -1741,15 +1796,9 @@ export class SessionEngine {
     }
     const runsLikeMax = decision.action === 'allow' && decision.modelUnavailableReason !== undefined;
     if (!this.policy.isModelFailing()) {
-      this.modelFailureShown = false;
-    } else if (!this.modelFailureShown && decision.action === 'allow' && decision.modelUnavailableReason !== undefined) {
-      this.modelFailureShown = true;
-      this.addNote({
-        sessionId: this.userSessionOf(input.sessionId),
-        id: `decision_model_${Date.now()}`,
-        text: modelFailureText(decision.modelUnavailableReason),
-        tone: 'error',
-      });
+      this.modelFailureShown.clear();
+    } else if (decision.action === 'allow' && decision.modelUnavailableReason !== undefined) {
+      this.showModelFailure(input.sessionId, decision.modelUnavailableReason);
     }
     if (decision.action === 'deny') return { allowed: false, scope: 'once', reason: decision.reason, ...hookExtras };
     // Once for a turn, however many calls a rule is about.
@@ -2483,6 +2532,7 @@ export class SessionEngine {
     const turnKey = SessionEngine.turnKey(sessionId, turnId);
     this.activeAbortControllers.set(sessionId, { turnId, controller });
     this.activeTurnEffectIds.set(turnKey, row.id);
+    if (this.isModelSilent) this.showModelFailure(sessionId, 'targets-slow');
     try {
       let effectivePrompt = prompt;
       // A hook changes or refuses what is sent, and a turn the program already does is sent nothing.

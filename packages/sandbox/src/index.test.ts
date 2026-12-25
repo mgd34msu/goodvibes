@@ -213,6 +213,25 @@ describe('@goodvibes/sandbox', () => {
     }
   });
 
+  test('a request that could do something twice does not go to the next address once it may have arrived', async () => {
+    const arrived: string[] = [];
+    const server = createServer((req) => {
+      arrived.push(req.method ?? '');
+      req.socket.destroy();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = server.address() as { port: number };
+    const send = (method: string): Promise<Response> =>
+      pinnedHttpRequestAnyAddress(new URL(`http://localhost:${port}/orders`), ['127.0.0.1', '127.0.0.1'], { method });
+    try {
+      await expect(send('POST')).rejects.toThrow();
+      await expect(send('GET')).rejects.toThrow();
+      expect(arrived).toEqual(['POST', 'GET', 'GET']);
+    } finally {
+      server.close();
+    }
+  });
+
   test('verifyHomeCustody, writeFileAtomic, BASH_FUNC env stripping, GOODVIBES_HOME discovery, and pinnedHttpRequest mid-body abort & multi-IP fallback', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-sandbox-custody-'));
     try {

@@ -1,5 +1,6 @@
 import { posix } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import { isBundlePrivilegeDowngraded } from './bundle-activation.ts';
 import {
   createBundleCapabilityGuard,
@@ -764,7 +765,7 @@ export async function performPluginReload(
             }
             const bucket = ctx.fallbackPluginKv.get(manifest.id);
             const hit = bucket?.get(key);
-            return hit ? (JSON.parse(hit.json) as unknown) : undefined;
+            return hit ? parseJsonExactly(hit.json) : undefined;
           },
           hostStorageSet: async (_pluginId, key, value) => {
             if (unloadState.unloaded) {

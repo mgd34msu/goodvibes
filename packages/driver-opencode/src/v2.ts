@@ -38,6 +38,7 @@ import { openOpenCodeEvents, type OpenCodeEvent } from './event-stream.ts';
 import { openCodeFormCard } from './form-card.ts';
 import type { OpenCodeHelperSessions } from './helper-sessions.ts';
 import type { OpenCodeChoices } from './model-options.ts';
+import { watchReply } from './reply-watch.ts';
 import {
   addOpenCodeStepUsage,
   answerOpenCodeRequest,
@@ -46,7 +47,6 @@ import {
   OPENCODE_STOP_CHECK_MS,
   OPENCODE_STOP_LIMIT_MS,
   openCodeFiles,
-  openCodeTimeLimitError,
   openCodeTurnFailure,
   pause,
   refusalOf,
@@ -60,7 +60,6 @@ import {
   type OpenCodeServer,
 } from './session-controls.ts';
 import { openCodeToolOutput } from './tool-display.ts';
-import type { OpenCodeTurnClock } from './turn-clock.ts';
 
 type Fields = Readonly<Record<string, unknown>>;
 
@@ -155,6 +154,8 @@ async function ask(server: OpenCodeServer, method: Method, path: string, refused
   return record(await readBoundedJsonStrict(response, MAX_ANSWER_BYTES, 'OpenCode answer'))['data'];
 }
 
+const asError = (err: unknown): Error => (err instanceof Error ? err : new Error(String(err)));
+
 const sessionPath = (sessionId: string, rest = ''): string =>
   `/api/session/${encodeSafePathSegment(sessionId, 'sessionId')}${rest}`;
 
@@ -247,7 +248,6 @@ export interface OpenCodeV2SessionInput {
   /** An earlier conversation could not be reopened. */
   readonly startedAnew: boolean;
   readonly helpers: OpenCodeHelperSessions;
-  readonly turnClock: OpenCodeTurnClock;
   readonly askUser: (
     requestId: string,
     questions: readonly ApprovalQuestion[],
@@ -257,7 +257,6 @@ export interface OpenCodeV2SessionInput {
     reason?: string,
   ) => Promise<readonly ApprovalAnswer[] | 'declined' | 'closed' | undefined>;
   readonly closeQuestion: (requestId: string) => void;
-  readonly turnTimeoutMs: number;
   /** Judges and answers a permission request in the form OpenCode 1 has for it. */
   readonly answerPermission: (
     properties: Fields,
@@ -306,6 +305,7 @@ interface Turn {
   content: string;
   usage?: DriverTurnUsage;
   stopping?: Promise<void>;
+  endWatch?: () => void;
 }
 
 /** What OpenCode has done by itself since the last turn: it answers the reports of its helpers and commands. */
@@ -429,11 +429,18 @@ class OpenCodeV2Conversation implements DriverSession {
       content: '',
     };
     this.turn = turn;
-    const { turnTimeoutMs, turnClock } = this.input;
-    turnClock.start(turnTimeoutMs, () => { void this.endReply(turn, openCodeTimeLimitError(turnTimeoutMs)); });
+    turn.endWatch = watchReply({
+      isAtWork: (asking) => this.hasReplyAtWork(asking),
+      hasBegun: () => turn.hasBegun && turn.messageId !== undefined,
+      onDone: () => {
+        this.isAtWork = false;
+        void this.onExecutionEnd(turn, 'done').catch((err: unknown) => this.endReply(turn, asError(err)));
+      },
+      onSilent: (error) => { void this.endReply(turn, error); },
+    });
     const onStop = (): void => { void this.endReply(turn, 'cancelled'); };
     signal.addEventListener('abort', onStop, { once: true });
-    begin(turn).catch((err: unknown) => this.endReply(turn, err instanceof Error ? err : new Error(String(err))));
+    begin(turn).catch((err: unknown) => this.endReply(turn, asError(err)));
     try {
       return await turn.result.promise;
     } finally {
@@ -574,7 +581,7 @@ class OpenCodeV2Conversation implements DriverSession {
   private settle(turn: Turn, end: TurnEnd): void {
     if (this.turn !== turn) return;
     this.turn = undefined;
-    this.input.turnClock.stop();
+    turn.endWatch?.();
     turn.over.abort();
     turn.taken.resolve(false);
     this.input.helpers.clear();
@@ -911,6 +918,17 @@ class OpenCodeV2Conversation implements DriverSession {
     if (turn) await this.endReply(turn, reason);
   }
 
+  /** Rejects only when there is no answer at all. */
+  private async hasReplyAtWork(signal: AbortSignal): Promise<boolean | undefined> {
+    const response = await requestOpenCode(this.server, 'GET', '/api/session/active', { signal });
+    if (!response.ok) {
+      await discardBody(response);
+      return undefined;
+    }
+    const answer = await readBoundedJsonStrict(response, MAX_ANSWER_BYTES, 'OpenCode answer').catch(() => undefined);
+    return answer === undefined ? undefined : Object.hasOwn(record(record(answer)['data']), this.ownId);
+  }
+
   private async isActive(signal: AbortSignal): Promise<boolean> {
     const active = await ask(this.server, 'GET', '/api/session/active', 'OpenCode did not say what it works on', { signal });
     return Object.hasOwn(record(active), this.ownId);
@@ -996,7 +1014,7 @@ class OpenCodeV2Conversation implements DriverSession {
         this.isSkipping = false;
         this.onWorkChanged();
         if (!turn?.sending) return;
-        void this.onExecutionEnd(turn, executionEnd(type, data)).catch((err: unknown) => this.endReply(turn, err instanceof Error ? err : new Error(String(err))));
+        void this.onExecutionEnd(turn, executionEnd(type, data)).catch((err: unknown) => this.endReply(turn, asError(err)));
         return;
       }
       case 'session.inbox.enqueued': {

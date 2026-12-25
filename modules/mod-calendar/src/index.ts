@@ -41,6 +41,7 @@ import {
   inSlices,
   MAX_CALENDAR_BYTES,
   MAX_CALENDAR_EVENTS,
+  NO_TITLE,
   surveyIcs,
   tooLargeError,
   tooManyEventsError,
@@ -397,7 +398,7 @@ function icsUids(icsText: string): ReadonlySet<string> {
   return new Set([...icsText.replace(/\r?\n[ \t]/g, '').matchAll(/^UID[^:\r\n]*:(.*)$/gim)].map((m) => m[1]!.trim()));
 }
 
-/** An event the source still has, in a form that could not be read this time (without a title, for example). A date that was moved back is not. */
+/** An event the source still has, in a form that could not be read this time (without a start, for example). A date that was moved back is not. */
 function isUnreadEvent(row: SyncedRow, uids: ReadonlySet<string>): boolean {
   return row.recurrence_id === null && row.remote_uid !== null && uids.has(row.remote_uid);
 }
@@ -484,8 +485,7 @@ function createIcsEventReader(
       inEvent = false;
       childDepth = 0;
       const startParsed = times.read(dtStartRaw, dtStartTzid);
-      const trimmedSummary = unescapeIcs(summary).trim();
-      if (trimmedSummary && startParsed) {
+      if (startParsed) {
         const startMs = Date.parse(startParsed.iso);
         if (Number.isNaN(startMs)) return undefined;
         const endParsed = times.read(dtEndRaw, dtEndTzid ?? dtStartTzid);
@@ -538,7 +538,7 @@ function createIcsEventReader(
           ...(id ? { id } : {}),
           ...(formerIds.length > 0 ? { formerIds } : {}),
           calendarId,
-          title: trimmedSummary,
+          title: unescapeIcs(summary).trim() || NO_TITLE,
           startIso: startParsed.iso,
           endIso,
           ...(startParsed.dateOnly ? { allDay: true } : {}),
@@ -2733,7 +2733,7 @@ export class CalendarStore {
             }
           }
           const endMs = endIso ? Date.parse(endIso) : Number.NaN;
-          if (!item.summary?.trim() || !startIso || !endIso || Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs) return;
+          if (!startIso || !endIso || Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs) return;
           const mapGcalStatus = (s?: string): RsvpStatus =>
             s === 'accepted' ? 'ACCEPTED' : s === 'declined' ? 'DECLINED' : s === 'tentative' ? 'TENTATIVE' : 'NEEDS-ACTION';
           const attendees: CalendarAttendee[] = (item.attendees ?? [])
@@ -2749,7 +2749,7 @@ export class CalendarStore {
           this.upsert({
             ...(id && cleanItemId ? { id, remoteUid: cleanItemId } : {}),
             calendarId: safeCalendarId,
-            title: item.summary,
+            title: item.summary?.trim() || NO_TITLE,
             startIso,
             endIso,
             ...(item.start?.dateTime ? {} : { allDay: true }),

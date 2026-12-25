@@ -4,6 +4,9 @@ import { CALENDAR_ZONE_LINE_RE } from './ics-times.ts';
 export const MAX_CALENDAR_BYTES = 32 * 1024 * 1024;
 export const MAX_CALENDAR_EVENTS = 100_000;
 
+/** What stands for the title of an event that has none. */
+export const NO_TITLE = '(no title)';
+
 /** How long the service is kept busy at a stretch by a large calendar. */
 const SLICE_MS = 8;
 /** An attached file can be folded over a great many lines. */

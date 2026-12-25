@@ -10,7 +10,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { assertSafeAttendeeEmail, assertSafeCaldavBaseUrl, isSafeAttendeeEmail, type RsvpStatus } from './caldav.ts';
-import { MAX_CALENDAR_BYTES, tooLargeError } from './ics-parts.ts';
+import { MAX_CALENDAR_BYTES, NO_TITLE, tooLargeError } from './ics-parts.ts';
 import { hasTable } from './migrations.ts';
 import { isValidCalendarDate, zonedWallClockToUtcMs } from './timezone.ts';
 import { resolveTimeZoneName } from './zone-names.ts';
@@ -1052,7 +1052,6 @@ export class CalendarAccountRegistry {
       const endIso = normalizeGraphDt(ev.end?.dateTime, ev.end?.timeZone);
       if (
         !isSafeCalendarPathSegment(ev.id)
-        || !ev.subject?.trim()
         || !startIso
         || !endIso
         || Date.parse(endIso) < Date.parse(startIso)
@@ -1066,7 +1065,7 @@ export class CalendarAccountRegistry {
         }));
       events.push({
         id: ev.id,
-        title: ev.subject,
+        title: ev.subject?.trim() || NO_TITLE,
         startIso,
         endIso,
         ...(ev.isAllDay === true ? { allDay: true } : {}),

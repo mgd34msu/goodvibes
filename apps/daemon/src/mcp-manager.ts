@@ -1133,7 +1133,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         });
         dropSignInsForOldAddress();
         const referencedSecretKeys = extractReferencedVaultSecretKeys(effectiveHeaders, effectiveEnv);
-        if (prevEntry?.referencedSecretKeys && (headersInheritedFromPrev || envInheritedFromPrev)) {
+        // What a saved server names is all there; of one that isn't saved only the values are left.
+        if (!existingRow && prevEntry?.referencedSecretKeys && (headersInheritedFromPrev || envInheritedFromPrev)) {
           for (const k of prevEntry.referencedSecretKeys) referencedSecretKeys.add(k);
         }
         mcpClients.set(cfg.id, {

@@ -276,13 +276,15 @@ export class CheckoutUpdate {
 
   /** Taken while the checkout is changed. The system lets go of it when the process ends, however it ends. */
   private lock(): (() => void) | undefined {
-    const db = new Database(join(this.workFolder, 'lock'));
+    let db: Database | undefined;
     try {
-      db.exec('BEGIN IMMEDIATE');
-      return () => db.close();
+      const held = db = new Database(join(this.workFolder, 'lock'));
+      held.exec('BEGIN IMMEDIATE');
+      return () => held.close();
     } catch (err) {
-      db.close();
-      if (/locked|busy/i.test(messageOf(err))) return undefined;
+      db?.close();
+      // Whoever had it may have ended the update meanwhile, and removed the folder.
+      if (/locked|busy/i.test(messageOf(err)) || !existsSync(this.workFolder)) return undefined;
       throw err;
     }
   }

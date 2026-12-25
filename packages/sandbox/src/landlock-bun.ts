@@ -83,6 +83,17 @@ const allow = (set, path, which) => {
   call("close", open);
   return isGiven;
 };
+// Whether a folder on PATH is of use to the command. A shell gives up at a program that it finds in a closed one, and doesn't
+// go on to the next folder.
+const isOfUse = (folder, has, holds) => {
+  const open = folder.startsWith("/") ? call("openat", -100, folder, 0x280000, 0) : -1;
+  if (open < 0) return true;
+  let path = readlink("/proc/self/fd/" + open) ?? "";
+  call("close", open);
+  if (holds.has(path)) return true;
+  while (path && !has.has(path)) path = path.slice(0, path.lastIndexOf("/"));
+  return path !== "";
+};
 /** A message with something open. */
 const messageWith = (text, control) => {
   const parts = new BigUint64Array([BigInt(ptr(text)), BigInt(text.length)]);
@@ -105,28 +116,35 @@ const become = (sayTo) => {
   const [stores, own] = text ? JSON.parse(text) : [[], []];
   const set = call("landlock_create_ruleset", new BigUint64Array([BigInt(every)]), 8, 0);
   if (set < 0) failed("landlock");
+  // What the command can run something from, and the folders that hold a file it can run.
+  const has = new Set();
+  const holds = new Set();
   for (const [kind, path] of rules) {
     const s = lstat(path);
-    if (s && !s.isLink) allow(set, path, RIGHTS[kind][s.isFolder ? 0 : 1]);
+    if (!s || s.isLink || !allow(set, path, RIGHTS[kind][s.isFolder ? 0 : 1]) || (kind !== "ro" && kind !== "rw")) continue;
+    has.add(path);
+    if (!s.isFolder) holds.add(path.slice(0, path.lastIndexOf("/")));
   }
   // Another command of the session may just be taking something.
   const taken = stores.flatMap(([path, names]) => names.filter((name) => !allow(set, path + "/" + name, RIGHTS.rw[/^(r\d+-)?d/.test(name) ? 0 : 1])));
   // What other commands have made since the list was. Everything that is closed is there by its name.
-  const has = new Set(rules.map(([, path]) => path));
   for (const f of sayTo ? held : []) {
     for (const name of f.own ? [] : namesIn(f.path)) {
       const path = f.path + "/" + name;
       const s = f.never.has(name) || has.has(path) ? null : lstat(path);
-      if (s && !s.isLink) allow(set, path, RIGHTS.rw[s.isFolder ? 0 : 1]);
+      if (!s || s.isLink || !allow(set, path, RIGHTS.rw[s.isFolder ? 0 : 1])) continue;
+      has.add(path);
+      if (!s.isFolder) holds.add(f.path);
     }
   }
   for (const [name, id] of own) {
     const open = call("openat", -100, shared.path + "/" + name, 0x280000 | n.nofollow, 0);
     if (open < 0) continue;
     const now = idOf(open);
-    if (now?.id === id && now.kind !== 0o120000) give(set, open, RIGHTS.rw[now.kind === 0o040000 ? 0 : 1]);
+    if (now?.id === id && now.kind !== 0o120000 && give(set, open, RIGHTS.rw[now.kind === 0o040000 ? 0 : 1])) has.add(shared.path + "/" + name);
     call("close", open);
   }
+  if (env.has("PATH")) env.set("PATH", env.get("PATH").split(":").filter((folder) => isOfUse(folder, has, holds)).join(":"));
   if (!does("prctl", 38, 1, 0, 0, 0)) failed("prctl");
   const listener = sayTo ? setFilter(filter) : -1;
   if (!does("landlock_restrict_self", set, 0)) failed("landlock");

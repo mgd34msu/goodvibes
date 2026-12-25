@@ -42,7 +42,7 @@ import {
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
-import { buildSeatbeltProfile } from './seatbelt.ts';
+import { buildSeatbeltProfile, seatbeltStart } from './seatbelt.ts';
 import {
   hasActiveResourceLimits,
   normalizeContainmentResourceLimits,
@@ -1299,9 +1299,7 @@ export function wrapContainedCommand(
               readOnlyCwd: options.readOnlyCwd,
             }),
             '--',
-            // Git gives up when it can't open the person's own settings, so it gets others in their place.
-            '/usr/bin/env', `GIT_CONFIG_GLOBAL=${gitIdentity ? join(gitIdentity, '0') : '/dev/null'}`,
-            ...(gitCommand ? ['/bin/sh', '-c', 'PATH=$0:$PATH; export PATH; exec "$@"', gitCommand.folder] : []),
+            ...seatbeltStart(gitIdentity ? join(gitIdentity, '0') : '/dev/null', gitCommand?.folder, seatbeltRoFiles),
             ...before,
             ...argv,
           ],

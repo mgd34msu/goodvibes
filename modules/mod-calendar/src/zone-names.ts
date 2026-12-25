@@ -169,9 +169,3 @@ export function resolveTimeZoneName(rawName: string | undefined): string | undef
   }
   return undefined;
 }
-
-/** The zone this computer's clock is in. */
-export function systemTimeZone(): string {
-  const zone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
-  return isValidIanaTimeZone(zone) ? zone : 'UTC';
-}

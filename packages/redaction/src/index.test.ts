@@ -1040,4 +1040,43 @@ describe('@goodvibes/redaction tiers', () => {
     const plain = 'PWD=/home/me/app2\nTOKEN_LIMIT=4096\n12 pass: ok\ncacheKey: "user:42:profile"\nPASSWORD_FILE=/run/secrets/db\ncompass=north99\n';
     expect(redactLocalText(plain)).toBe(plain);
   });
+
+  test('a log hides a password behind the option of a program and in a field named for it, and leaves a sentence whole', () => {
+    const password = ['Xq7v', 'Lm2p'].join('');
+    for (const [before, after] of [
+      ['mysql -u root -p', ' shop'], ['curl -sSu dan:', ' https://example.com'], ['{"command":"sshpass -p ', ' ssh dan@host"}'],
+      ['["curl","-u","dan:', '","https://example.com"]'], ['svn co --password ', ' https://example.com/x'], ['docker login -u dan -p ', ' example.com'],
+      ['<db:password type="plain">', '</db:password>'], ['<add key="ApiKey" value="', '" />'], ['- name: DB_PASSWORD\n  value: ', '\n'],
+      ['login failed, password: ', ' from 10.0.0.1'],
+    ]) {
+      expect(redactLogText(`${before}${password}${after}`)).toBe(`${before}[REDACTED]${after}`);
+    }
+    for (const plain of [
+      'Missing token: check your settings', 'Invalid password: must be at least 8 characters', 'docker run -p 8080:80 nginx', 'mysql -u root -p shop',
+      'curl -u "$USER:$PASS" https://example.com', 'Usage: login <user> <password> [options]', '--token string   the token of the account',
+    ]) {
+      expect(redactLogText(plain)).toBe(plain);
+    }
+    // Each on its own is a value, an ordinary word too
+    expect(redactLogText('password: swordfish\ntoken: check\n')).toBe('password: [REDACTED]\ntoken: [REDACTED]\n');
+    // Only logs: a command that is judged is not one that holds more secrets than before
+    for (const command of [`mysql -u root -p${password} shop`, `curl -u dan:${password} x`]) expect(redactLocalText(command)).toBe(command);
+  });
+
+  test('a command that is judged holds no secret for a sentence in it, and still holds the password that stands in one', () => {
+    const password = ['Xq7v', 'Lm2p'].join('');
+    for (const plain of ['echo "Missing token: check the settings"', 'git commit -m "Invalid password: must be at least 8 characters"']) {
+      expect(redactLocalText(plain)).toBe(plain);
+      expect(redactLocalText(JSON.stringify({ command: plain }))).toBe(JSON.stringify({ command: plain }));
+    }
+    for (const [before, after] of [
+      ['echo "Missing token: check the settings, or use ', '"'], ['echo "New password: set it to ', ' now"'], ['{"command":"echo \\"Your token: is the following:\\n', '\\""}'],
+    ]) {
+      expect(redactLocalText(`${before}${password}${after}`)).toBe(`${before}[REDACTED]${after}`);
+    }
+    // A password may be made of ordinary words
+    for (const words of ['the quick brown fox', 'open sesame now', 'use swordfish in the settings']) {
+      expect(redactLocalText(`echo "password: ${words}"`)).not.toBe(`echo "password: ${words}"`);
+    }
+  });
 });

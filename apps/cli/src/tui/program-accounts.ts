@@ -48,7 +48,7 @@ import {
   type ProgramModels,
   type PublicAgent,
 } from '@goodvibes/contracts';
-import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
+import { listStep, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
 import type { AccountsEditorView, AccountsLine, AccountsRow, AccountsView } from './modals/program-accounts.ts';
 import { getActiveSession, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
 import { deleteLastCodePoint } from './width.ts';
@@ -880,9 +880,9 @@ export function handleProgramAccountsKey(
   const last = Math.max(0, rows.length - 1);
   const selected = Math.min(last, screen.selectedIndex);
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
-    screen.selectedIndex = Math.max(0, selected - (ev.name === 'home' ? last : ev.name === 'pageup' ? 5 : 1));
+    screen.selectedIndex = Math.max(0, selected - listStep(ev));
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
-    screen.selectedIndex = Math.min(last, selected + (ev.name === 'end' ? last : ev.name === 'pagedown' ? 5 : 1));
+    screen.selectedIndex = Math.min(last, selected + listStep(ev));
   } else if (nav === 'choose' || ev.name === 'return') {
     screen.selectedIndex = selected;
     screen.statusNotice = undefined;

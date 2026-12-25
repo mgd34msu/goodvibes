@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { z } from 'zod';
 import {
   PermissionModeSchema,
+  SPEECH_LANGUAGE_SETTING,
   type GoodVibesModule,
   type ModuleContext,
   type ModuleManifest,
@@ -1188,7 +1189,9 @@ export function createDefaultOptInCatalog(deps: {
     // Personal Ops & Channels
     entry('mod-email', async () => {
       const { createEmailModule } = await import('@goodvibes/mod-email');
+      const { officeTextIn } = await import('@goodvibes/documents/text-file');
       return wrapModuleWithWarmSecrets(createEmailModule(deps.db, deps.exposure, undefined, {
+        officeText: officeTextIn,
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
@@ -1236,6 +1239,7 @@ export function createDefaultOptInCatalog(deps: {
           resolveSecretAsync,
           vaultSecretResolverAsync,
           hasVaultKey,
+          () => deps.readSetting?.(SPEECH_LANGUAGE_SETTING),
         ),
       ));
     }),
@@ -1252,6 +1256,7 @@ export function createDefaultOptInCatalog(deps: {
         browserEngine: () => activeBrowser ?? undefined,
         resolveEntryTransport: deps.resolveEntryTransport ?? (() => 'remote-unpaired'),
         purchaseHost: deps.purchaseHost,
+        getTimeZone: deps.getTimeZone,
         onReady: (handle) => {
           activePayments = handle;
           deps.onPaymentsReady?.(handle);

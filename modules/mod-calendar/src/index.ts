@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, userTimeZone, type GoodVibesModule } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CALENDAR_MIGRATIONS } from './migrations.ts';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
@@ -41,6 +41,7 @@ import {
   inSlices,
   MAX_CALENDAR_BYTES,
   MAX_CALENDAR_EVENTS,
+  NO_TITLE,
   surveyIcs,
   tooLargeError,
   tooManyEventsError,
@@ -56,7 +57,6 @@ import {
   utcToZonedWallClock,
   zonedWallClockToUtcMs,
 } from './timezone.ts';
-import { systemTimeZone } from './zone-names.ts';
 
 export * from './accounts.ts';
 export * from './caldav.ts';
@@ -398,7 +398,7 @@ function icsUids(icsText: string): ReadonlySet<string> {
   return new Set([...icsText.replace(/\r?\n[ \t]/g, '').matchAll(/^UID[^:\r\n]*:(.*)$/gim)].map((m) => m[1]!.trim()));
 }
 
-/** An event the source still has, in a form that could not be read this time (without a title, for example). A date that was moved back is not. */
+/** An event the source still has, in a form that could not be read this time (without a start, for example). A date that was moved back is not. */
 function isUnreadEvent(row: SyncedRow, uids: ReadonlySet<string>): boolean {
   return row.recurrence_id === null && row.remote_uid !== null && uids.has(row.remote_uid);
 }
@@ -411,8 +411,8 @@ interface RawIcsTime {
 
 export interface ParsedIcsEvent {
   readonly id?: string | undefined;
-  /** The id 4.3.0 gave a moved date when it read the file's times as UTC. */
-  readonly formerId?: string | undefined;
+  /** The ids older versions gave a moved date whose time they took for another one. */
+  readonly formerIds?: readonly string[] | undefined;
   readonly calendarId: string;
   readonly title: string;
   readonly startIso: string;
@@ -485,8 +485,7 @@ function createIcsEventReader(
       inEvent = false;
       childDepth = 0;
       const startParsed = times.read(dtStartRaw, dtStartTzid);
-      const trimmedSummary = unescapeIcs(summary).trim();
-      if (trimmedSummary && startParsed) {
+      if (startParsed) {
         const startMs = Date.parse(startParsed.iso);
         if (Number.isNaN(startMs)) return undefined;
         const endParsed = times.read(dtEndRaw, dtEndTzid ?? dtStartTzid);
@@ -530,13 +529,16 @@ function createIcsEventReader(
         const safeRrule = rrule && rrule.length <= MAX_RRULE_LENGTH && !/[\r\n\0]/.test(rrule) && hasValidRruleInterval(rrule) ? rrule : '';
         const baseId = uid ? icsEventId(calendarId, uid, accountId) : undefined;
         const id = baseId && recurrenceId ? `${baseId}@${Date.parse(recurrenceId)}` : baseId;
-        const recurrenceAsUtc = recurrenceRaw ? parseIcsZonedDateTime(recurrenceRaw.value, recurrenceRaw.tzid)?.iso : undefined;
-        const formerId = baseId && recurrenceAsUtc ? `${baseId}@${Date.parse(recurrenceAsUtc)}` : undefined;
+        const formerIds = baseId && recurrenceRaw
+          ? times.formerRecurrenceIds(recurrenceRaw.value, recurrenceRaw.tzid)
+              .map((iso) => `${baseId}@${Date.parse(iso)}`)
+              .filter((former) => former !== id)
+          : [];
         return {
           ...(id ? { id } : {}),
-          ...(formerId && formerId !== id ? { formerId } : {}),
+          ...(formerIds.length > 0 ? { formerIds } : {}),
           calendarId,
-          title: trimmedSummary,
+          title: unescapeIcs(summary).trim() || NO_TITLE,
           startIso: startParsed.iso,
           endIso,
           ...(startParsed.dateOnly ? { allDay: true } : {}),
@@ -1467,8 +1469,7 @@ export class CalendarStore {
 
   /** The owner's time zone: the one in their profile, else that of this computer. */
   localTimeZone(): string {
-    const zone = this.options?.getTimeZone?.()?.trim();
-    return zone && isValidIanaTimeZone(zone) ? zone : systemTimeZone();
+    return userTimeZone(this.options?.getTimeZone?.());
   }
 
   private mapRow(r: CalendarEventRow): CalendarEventRecord {
@@ -2036,13 +2037,16 @@ export class CalendarStore {
     await inSlices(() => {
       const next = lines.next();
       if (next.done) return false;
-      const ev = read(next.value);
+      const inFile = read(next.value);
+      const ev = inFile && subscriptionId ? this.withoutDeleted(inFile) : inFile;
       if (!ev) return true;
       if (ev.id) storedIds.add(ev.id);
       try {
         storedIds.add(this.upsert({ ...ev, untrustedExternal, ...(subscriptionId ? { subscriptionId } : {}) }).id);
-        // The same moved date as 4.3.0 stored it, for a time it did not work out: without this it would show twice.
-        if (ev.formerId) this.db.query('DELETE FROM mod_calendar_events WHERE id = ? AND untrusted_external = 1').run(ev.formerId);
+        // The same moved date as an older version stored it, for a time it did not work out: without this it would show twice.
+        for (const formerId of ev.formerIds ?? []) {
+          this.db.query('DELETE FROM mod_calendar_events WHERE id = ? AND untrusted_external = 1').run(formerId);
+        }
         imported += 1;
       } catch {
         // Isolate malformed VEVENT (e.g. invalid RRULE/control characters/ownership collision)
@@ -2051,6 +2055,50 @@ export class CalendarStore {
       return true;
     }, (run) => this.storeSlice(run, subscriptionId));
     return { imported, storedIds };
+  }
+
+  /** The id of the series a changed date belongs to; any other event has its own. */
+  private static seriesIdOf(ev: { readonly id: string; readonly recurrenceId?: string | undefined }): string {
+    const mark = ev.recurrenceId ? ev.id.lastIndexOf('@') : -1;
+    return mark > 0 ? ev.id.slice(0, mark) : ev.id;
+  }
+
+  /** Whether an event comes from Google or a CalDAV server without an account here: with the values in the environment. */
+  private static isFromEnvironment(ev: CalendarEventRecord): boolean {
+    return !ev.accountId && !ev.subscriptionId && (Boolean(ev.remoteHref) || ev.id.startsWith('gcal_'));
+  }
+
+  /** The id a deleted event is remembered by. The dates of a Google series are events of their own; `seriesUid` stands for all of them. */
+  private static deletedId(ev: CalendarEventRecord, seriesUid?: string): string {
+    return seriesUid ? gcalEventId(ev.calendarId, seriesUid) : CalendarStore.seriesIdOf(ev);
+  }
+
+  /** Remember that the user deleted an event, or with `dateIso` one date of it, that was only deleted here: its calendar still has it. */
+  private rememberDeleted(ev: CalendarEventRecord, what: { readonly dateIso?: string; readonly seriesUid?: string | undefined } = {}): void {
+    if (!ev.subscriptionId && !CalendarStore.isFromEnvironment(ev)) return;
+    this.db.query(
+      `INSERT INTO mod_calendar_deleted (event_id, calendar_id, dates_json) VALUES (?1, ?2, CASE WHEN ?3 IS NULL THEN NULL ELSE json_array(?3) END)
+       ON CONFLICT(event_id) DO UPDATE SET
+         dates_json = CASE WHEN ?3 IS NULL OR dates_json IS NULL THEN NULL ELSE json_insert(dates_json, '$[#]', ?3) END`,
+    ).run(CalendarStore.deletedId(ev, what.seriesUid), ev.calendarId, what.dateIso ?? null);
+  }
+
+  /** What the user deleted of an event: `dates_json` lists the dates of a series, without it the whole event. */
+  private deletedOf(id: string): { readonly dates_json: string | null } | null {
+    return this.db.query<{ dates_json: string | null }, [string]>('SELECT dates_json FROM mod_calendar_deleted WHERE event_id = ?').get(id);
+  }
+
+  /** An event of a feed or a CalDAV calendar without what the user deleted of it. Undefined when nothing is left. */
+  private withoutDeleted(inFile: ParsedIcsEvent): ParsedIcsEvent | undefined {
+    // An event without a UID is known by what it says, so that it can be told apart at the next sync.
+    const ev = { ...inFile, id: inFile.id ?? icsEventId(inFile.calendarId, JSON.stringify(inFile)) };
+    const deleted = this.deletedOf(CalendarStore.seriesIdOf(ev));
+    if (!deleted) return ev;
+    if (deleted.dates_json === null) return undefined;
+    const dates = JSON.parse(deleted.dates_json) as string[];
+    if (!ev.recurrenceId && (ev.rrule || ev.rdates)) return { ...ev, exdates: [...(ev.exdates ?? []), ...dates] };
+    const dateMs = Date.parse(ev.recurrenceId ?? ev.startIso);
+    return dates.some((iso) => Date.parse(iso) === dateMs) ? undefined : ev;
   }
 
   /** One stretch of a long store: all of it or nothing, and not into a calendar that is gone by now. */
@@ -2500,7 +2548,9 @@ export class CalendarStore {
         if (resolvedHref === null) continue;
         uidsByHref.set(resolvedHref, icsUids(res.icsData));
         const parsed = parseIcsEvents(res.icsData, calendarId, acc?.id, localZone);
-        for (const ev of parsed) {
+        for (const inFile of parsed) {
+          const ev = acc ? inFile : this.withoutDeleted(inFile);
+          if (!ev) continue;
           if (ev.id) storedIds.add(ev.id);
           try {
             storedIds.add(this.upsert({
@@ -2730,7 +2780,7 @@ export class CalendarStore {
             }
           }
           const endMs = endIso ? Date.parse(endIso) : Number.NaN;
-          if (!item.summary?.trim() || !startIso || !endIso || Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs) return;
+          if (!startIso || !endIso || Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs) return;
           const mapGcalStatus = (s?: string): RsvpStatus =>
             s === 'accepted' ? 'ACCEPTED' : s === 'declined' ? 'DECLINED' : s === 'tentative' ? 'TENTATIVE' : 'NEEDS-ACTION';
           const attendees: CalendarAttendee[] = (item.attendees ?? [])
@@ -2743,10 +2793,14 @@ export class CalendarStore {
           const id = cleanItemId ? gcalEventId(safeCalendarId, cleanItemId, accountId) : undefined;
           const isOver = endMs + (item.start?.dateTime ? 0 : DAY_MS) <= nowMs;
           if (isOver && !(id && this.get(id))) return;
+          if (id && !accountId) {
+            if (this.deletedOf(id)) return;
+            if (item.recurringEventId && this.deletedOf(gcalEventId(safeCalendarId, item.recurringEventId))) return;
+          }
           this.upsert({
             ...(id && cleanItemId ? { id, remoteUid: cleanItemId } : {}),
             calendarId: safeCalendarId,
-            title: item.summary,
+            title: item.summary?.trim() || NO_TITLE,
             startIso,
             endIso,
             ...(item.start?.dateTime ? {} : { allDay: true }),
@@ -2914,6 +2968,7 @@ export class CalendarStore {
       }
     }
     this.db.transaction(() => {
+      this.rememberDeleted(stored, { dateIso });
       if (changed) this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(changed.id);
       const current = series ? this.get(series.id) : null;
       if (!current) return;
@@ -2944,16 +2999,19 @@ export class CalendarStore {
       await this.accounts.deleteGoogleEvent(acc.id, seriesUid ?? CalendarStore.extractGoogleRemoteEventId(stored), stored.calendarId || 'primary');
     }
     this.assertNotDisposed();
-    if (seriesUid) {
-      this.db.query('DELETE FROM mod_calendar_events WHERE series_uid = ? AND calendar_id = ? AND account_id IS ?')
-        .run(seriesUid, stored.calendarId, stored.accountId ?? null);
-    }
-    if (withItsSeries) {
-      for (const changed of this.changedDatesOf(stored)) {
-        this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(changed.id);
+    return this.db.transaction(() => {
+      this.rememberDeleted(stored, { seriesUid });
+      if (seriesUid) {
+        this.db.query('DELETE FROM mod_calendar_events WHERE series_uid = ? AND calendar_id = ? AND account_id IS ?')
+          .run(seriesUid, stored.calendarId, stored.accountId ?? null);
       }
-    }
-    return this.delete(stored.id) || seriesUid !== undefined;
+      if (withItsSeries) {
+        for (const changed of this.changedDatesOf(stored)) {
+          this.db.query('DELETE FROM mod_calendar_events WHERE id = ?').run(changed.id);
+        }
+      }
+      return this.delete(stored.id) || seriesUid !== undefined;
+    })();
   }
 
   /** The other calendar an event is kept in, when it is not kept here: only there can it be changed. */
@@ -3183,6 +3241,7 @@ export function createCalendarModule(
         'mod_calendar_events',
         'mod_calendar_accounts',
         'mod_calendar_subscriptions',
+        'mod_calendar_deleted',
       ]);
       disposed = false;
       generation += 1;

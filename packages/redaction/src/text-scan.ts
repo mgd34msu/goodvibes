@@ -8,6 +8,10 @@ const SPACE_RE = /\s/g;
 /** Values are short nearly always. Only for longer ones it pays to work out all ends in a stretch at once. */
 const MAX_WALK_CHARS = 1_000;
 
+export function isLetter(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z]/.test(ch);
+}
+
 /**
  * A text that is looked through from front to back, one name after the other. What was found far ahead or far behind is
  * remembered, so that a long line or a long value is not read again for each name in it: the time grows with the text and
@@ -30,18 +34,22 @@ export class TextScan {
     return to;
   }
 
-  /** How often `quote` stands on its line in front of `at`, without those that `isQuote` says are none. */
-  quotesBefore(quote: string, at: number, isQuote: (at: number) => boolean): number {
+  /** Whether an odd number of these quotes (`"`, `'` or, escaped, `\"`) stands on its line in front of `at`, so that it stands in them. */
+  isInQuotes(quote: string, at: number): boolean {
     const { text } = this;
+    const isQuote = (i: number): boolean =>
+      !(quote.length === 1 && text[i - 1] === '\\') && !(quote === "'" && isLetter(text[i - 1]) && isLetter(text[i + 1]));
     const last = this.quotes?.get(quote);
     const goesOn = last !== undefined && last.at <= at;
-    let count = goesOn ? last.count : 0;
-    for (let i = goesOn ? last.at : text.lastIndexOf('\n', at - 1) + 1; i < at; i += 1) {
-      if (text[i] === '\n') count = 0;
-      else if (text.startsWith(quote, i) && isQuote(i)) count += 1;
+    const from = goesOn ? last.at : text.lastIndexOf('\n', at - 1) + 1;
+    const part = text.slice(from, at);
+    const lineBreak = part.lastIndexOf('\n');
+    let count = goesOn && lineBreak === -1 ? last.count : 0;
+    for (let i = part.indexOf(quote, lineBreak + 1); i !== -1; i = part.indexOf(quote, i + 1)) {
+      if (isQuote(from + i)) count += 1;
     }
     (this.quotes ??= new Map()).set(quote, { at, count });
-    return count;
+    return count % 2 === 1;
   }
 
   /** From `at` on, the first space, or the first comma, semicolon or closing bracket that is not inside brackets opened after `at`. */

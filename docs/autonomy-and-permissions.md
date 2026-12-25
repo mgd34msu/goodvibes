@@ -44,7 +44,7 @@ With `mod-payments` and a stored card, the agent buys in the browser by itself, 
 | `max`, `yolo` | Confirmed: bought at once. Declined: not bought. No answer in time: the agent buys it by itself |
 
 - `max` and `yolo` wait 10 minutes for your answer. You change that under **Personal → Payments**, or with the setting `payments.waitMinutes`. The card says at what time it is bought.
-- The spending limit of the payment card counts at every stop, per purchase and per day, together with other open purchases. Above it nothing is bought.
+- The spending limit of the payment card counts at every stop, per purchase and per day, together with other open purchases. Above it nothing is bought. A day begins at midnight in the time zone of your profile, or in that of the computer when the profile has none.
 - A rule for a shop, such as up to $50 at `shop.example.com`, limits what `max` and `yolo` buy there without an answer. Above the amount only what you confirm is bought. At the other stops you confirm every purchase, whatever the rules say.
 - The stop that is set when the time is up decides. After an answer that neither confirms nor declines, only a clear one counts.
 - When the shop asks for more in the end than you were asked about, you are asked again.

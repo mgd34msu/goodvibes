@@ -327,7 +327,7 @@ export function InfraView(props: {
   const [voiceProviders, setVoiceProviders] = useState<Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }>>([]);
   const [ttsText, setTtsText] = useState('');
   const [ttsProvider, setTtsProvider] = useState('');
-  const [ttsVoice, setTtsVoice] = useState('alloy');
+  const [ttsVoice, setTtsVoice] = useState('');
 
   // Tailscale
   const [tsStatus, setTsStatus] = useState<{
@@ -744,7 +744,7 @@ export function InfraView(props: {
                       <option key={v.id} value={v.id}>{v.id}</option>
                     ))}
                   </select>
-                  <input className="gv-input" style={{ width: 130 }} placeholder="Voice (alloy)" value={ttsVoice} onChange={(e) => setTtsVoice(e.target.value)} />
+                  <input className="gv-input" style={{ width: 130 }} placeholder="Voice (optional)" value={ttsVoice} onChange={(e) => setTtsVoice(e.target.value)} />
                 </div>
                 <input className="gv-input" placeholder="Text to synthesize..." value={ttsText} onChange={(e) => setTtsText(e.target.value)} />
                 <button
@@ -760,6 +760,7 @@ export function InfraView(props: {
                     try {
                       const res = await reqClient.call<{ mimeType: string; audioBase64: string }>('voice.synthesize', {
                         text: ttsText.trim(),
+                        language: navigator.language,
                         ...(ttsProvider ? { provider: ttsProvider } : {}),
                         ...(ttsVoice.trim() ? { voice: ttsVoice.trim() } : {}),
                       });

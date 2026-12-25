@@ -88,6 +88,7 @@ import type {
   SubscriptionAuthKind,
 } from './modals.ts';
 import type { ImportScreen } from './modals/import-conversations.ts';
+import type { MailScreen } from './modals/mail.ts';
 import type { UsageScreen } from './modals/usage.ts';
 import type { PickerItem } from './palette.ts';
 import {
@@ -249,7 +250,11 @@ export type ActiveWorkspaceModal =
       deleteHint?: string | undefined;
       items: ResourceInspectorItem[];
       query: string;
+      /** What the daemon found for a query, best match first, as far as it is read. */
+      found?: { readonly query: string; readonly items: readonly ResourceInspectorItem[]; readonly total: number } | undefined;
       selectedIndex: number;
+      /** The selected item is open to be read whole, from this row on. */
+      readFrom?: number | undefined;
       statusNotice?: string | undefined;
     }
   | {
@@ -348,6 +353,14 @@ export type ActiveWorkspaceModal =
         isDefault: boolean;
       };
     }
+  | (MailScreen & {
+      readonly kind: 'mail';
+      /** Goes up when something on it changes, which draws it again. */
+      change: number;
+      /** New mail is being fetched from the accounts. */
+      isSyncing: boolean;
+      readonly filesOnTheWay: Set<string>;
+    })
   | (UsageScreen & {
       readonly kind: 'usage';
       /** Goes up when something on it changes, which draws it again. */

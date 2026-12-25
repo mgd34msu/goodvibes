@@ -25,6 +25,12 @@ import { sessionFolder, type ActiveWorkspaceModal, type TuiSessionState } from '
 export type ModalKeyEvent = Extract<TerminalEvent, { kind: 'key' }>;
 export type ModalNav = ReturnType<KeybindingsManager['translateNavigation']>;
 
+/** How far a key goes through a list: Home and End to its first and last entry, however many there are. */
+export function listStep(ev: ModalKeyEvent): number {
+  if (ev.name === 'home' || ev.name === 'end') return Number.POSITIVE_INFINITY;
+  return ev.name === 'pageup' || ev.name === 'pagedown' ? 5 : 1;
+}
+
 function safeFormatIsoTime(ts: unknown): string {
   const d = new Date(typeof ts === 'number' || typeof ts === 'string' ? ts : NaN);
   if (Number.isNaN(d.getTime())) return '--:--:--';
@@ -206,6 +212,22 @@ function channelItem(c: ChannelProfileEntry): ResourceInspectorItem {
   };
 }
 
+export interface MemoryEntry {
+  readonly id: string;
+  readonly title: string;
+  readonly content: string;
+}
+
+export function memoryItem(m: MemoryEntry): ResourceInspectorItem {
+  return {
+    id: m.id,
+    label: m.title,
+    desc: m.id,
+    status: 'ok',
+    detailLines: [m.content, '', `ID: ${m.id}`, 'Press Ctrl+D to delete this memory.'],
+  };
+}
+
 export async function loadResourceInspector(
   tui: TuiSessionState,
   resourceKind: ResourceInspectorModalKind,
@@ -219,19 +241,18 @@ export async function loadResourceInspector(
 }> {
   switch (resourceKind) {
     case 'memory': {
-      const res = await callAutoEnableRpc<{ memories?: Array<{ id: string; title: string; content: string }> }>(tui, 'mod-memory', 'memory.list', {}).catch(() => ({ memories: [] }));
-      const list = Array.isArray(res?.memories) ? res.memories : [];
+      const list = await readWholeList(async (offset) => {
+        const res = await callAutoEnableRpc<{ memories: MemoryEntry[]; total?: number }>(
+          tui, 'mod-memory', 'memory.list', { limit: 500, offset },
+        );
+        // A daemon up to 4.4.0 gives no total, and always the first 500
+        return { items: res.memories, total: res.total ?? 0 };
+      }).catch(() => []);
       return {
         title: 'Persistent Memory',
         emptyMessage: 'No memories saved yet. Use /memory save <title> :: <content>.',
         deleteHint: 'delete',
-        items: list.map((m) => ({
-          id: m.id,
-          label: m.title,
-          desc: m.id,
-          status: 'ok' as const,
-          detailLines: [m.content, '', `ID: ${m.id}`, 'Press Ctrl+D to delete this memory.'],
-        })),
+        items: list.map(memoryItem),
       };
     }
     case 'knowledge': {
@@ -338,8 +359,12 @@ export async function loadResourceInspector(
       };
     }
     case 'schedules': {
-      const res = await callAutoEnableRpc<{ schedules?: Array<{ id: string; name: string; projectId?: string; cron: string; enabled: boolean }> }>(tui, 'mod-schedules', 'schedules.list', {}).catch(() => ({ schedules: [] }));
+      const res = await callAutoEnableRpc<{
+        schedules?: Array<{ id: string; name: string; projectId?: string; cron: string; timezone?: string; enabled: boolean }>;
+        defaultTimeZone?: string;
+      }>(tui, 'mod-schedules', 'schedules.list', {}).catch(() => ({ schedules: [], defaultTimeZone: '' }));
       const list = Array.isArray(res?.schedules) ? res.schedules : [];
+      const zoneOf = (s: { readonly cron: string; readonly timezone?: string }): string => (s.cron ? ` ${s.timezone ?? res.defaultTimeZone ?? ''}` : '');
       return {
         title: 'Cron Schedules',
         emptyMessage: 'No cron schedules configured.',
@@ -351,7 +376,7 @@ export async function loadResourceInspector(
           desc: `${s.cron} · ${projectName(tui, s.projectId) ?? 'project used last'}`,
           right: s.enabled ? 'on' : 'off',
           status: s.enabled ? ('ok' as const) : ('off' as const),
-          detailLines: [`Cron: ${s.cron}`, `Runs in: ${projectName(tui, s.projectId) ?? 'the project used last'}`, `Status: ${s.enabled ? 'enabled' : 'disabled'}`, `ID: ${s.id}`, '', 'Press Enter to toggle enabled state, or Ctrl+D to delete.'],
+          detailLines: [`Cron: ${s.cron}${zoneOf(s)}`, `Runs in: ${projectName(tui, s.projectId) ?? 'the project used last'}`, `Status: ${s.enabled ? 'enabled' : 'disabled'}`, `ID: ${s.id}`, '', 'Press Enter to toggle enabled state, or Ctrl+D to delete.'],
         })),
       };
     }

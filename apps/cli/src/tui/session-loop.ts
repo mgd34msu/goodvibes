@@ -14,6 +14,10 @@ import {
   permissionModeToAutonomyLevel,
   PROGRAM_SWITCHES,
   REASONING_EFFORTS,
+  SPEECH_LANGUAGE_SETTING,
+  speechLanguage,
+  speechLanguageChoices,
+  speechLanguageName,
   type ApprovalRecord,
   type AttachmentRecord,
   type AutonomyLevel,
@@ -76,6 +80,7 @@ import {
   refreshPluginCommandsLive,
 } from './modal-keys/plugins-panels.ts';
 import { followAccountCodes } from './modal-keys/channel-account-code.ts';
+import { searchMemories } from './modal-keys/inspector-items.ts';
 import {
   filterProviderModalEntries,
   resolveModelWorkspaceView,
@@ -152,12 +157,15 @@ import {
 } from './tui-state.ts';
 import { openSearchedRow } from './closed-matches.ts';
 import { loadContextUse } from './context-use.ts';
+import { openMailScreen } from './mail-screen.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
 import { openUsageScreen } from './usage-screen.ts';
 import { invalidateTreeProse } from './turn-tree.ts';
 
 export type { FullScreenTuiController, FullScreenTuiDeps, WorkspaceModalKind };
 export { readSafeSavedBookmarkFile, sanitizeTranscriptAnsi };
+
+const AUTOMATIC_LANGUAGE = 'Automatic';
 
 /** Run the full-screen double-buffered 2D Cell-grid TUI compositor on an interactive TTY. */
 export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<void> {
@@ -407,6 +415,31 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       setTransientStatus(`Reasoning effort set to "${picked.id}"`);
     } catch (err) {
       setTransientStatus(`Reasoning effort error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const pickSpeechLanguage = async (): Promise<void> => {
+    const hostGen = tui.hostGen;
+    const stored = await tui.client.call<{ value?: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING }).catch(() => null);
+    if (tui.closed || tui.hostGen !== hostGen) return;
+    const chosen = speechLanguage(stored?.value) ?? '';
+    const items: PickerItem[] = [{ tag: '', name: AUTOMATIC_LANGUAGE }, ...speechLanguageChoices()].map(({ tag, name }) => ({
+      id: tag,
+      label: tag === chosen ? `${name} ✓` : name,
+      category: 'Language',
+    }));
+    const picked = await openModalPicker({
+      title: 'Language You Speak',
+      items,
+      placeholder: 'Filter languages...',
+      selectedIndex: Math.max(0, items.findIndex(({ id }) => id === chosen)),
+    });
+    if (!picked || tui.closed || tui.hostGen !== hostGen) return;
+    try {
+      await tui.client.call('settings.set', { key: SPEECH_LANGUAGE_SETTING, value: picked.id });
+      setTransientStatus(`Language you speak: ${picked.id ? speechLanguageName(picked.id) : AUTOMATIC_LANGUAGE}`);
+    } catch (err) {
+      setTransientStatus(`Language error: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -929,6 +962,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'ssh',
     'cluster',
     'work',
+    'mail',
     'import',
   ]);
 
@@ -1070,6 +1104,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       return;
     }
     if (kind === 'hosts') { await openHostsWorkspaceModal(tui, actions, opts, isStaleOpen); return; }
+    if (kind === 'mail') { openMailScreen(tui, actions); return; }
     if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
 
     if (kind === 'settings') {
@@ -1090,6 +1125,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         mcpRes,
         programSwitches,
         historyRes,
+        languageRes,
       ] = await Promise.all([
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'model.reasoningEffort' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'context.autoCompactThreshold' }).catch(() => null),
@@ -1117,6 +1153,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           };
         })),
         tui.client.call<{ value?: unknown }>('settings.get', { key: HISTORY_AS_TEXT.key }).catch(() => null),
+        tui.client.call<{ value?: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING }).catch(() => null),
       ]);
       if (isStaleOpen()) return;
       tui.autonomyFallbackActive = Boolean(autonomyRes?.fallbackActive);
@@ -1153,6 +1190,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const cloudflareHost = typeof cloudflareRes?.value === 'string' && cloudflareRes.value.trim()
         ? cloudflareRes.value.trim()
         : 'not configured';
+      const spokenLanguage = speechLanguage(languageRes?.value);
       const historyTokens = isHistoryTokens(historyRes?.value) ? historyRes.value : HISTORY_AS_TEXT.initial;
       const curAutonomy = getCurrentAutonomyLevel(tui);
       const themeChoices = ['auto', ...getAllTuiThemes(tui.dataDir).map((t) => t.id)];
@@ -1342,6 +1380,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           kind: 'action',
           value: `${tui.bookmarks.list().length} saved`,
         },
+        {
+          id: 'open:mail',
+          category: 'Workspace',
+          label: 'Mail',
+          description: 'Read the mail of your email accounts, and open or save the files that came with it.',
+          kind: 'action',
+          value: 'Open',
+        },
         // 6. Extensions
         {
           id: 'open:mcp',
@@ -1386,6 +1432,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           kind: 'toggle',
           settingKey: 'voice.enabled',
           value: switchValue('voice.enabled'),
+        },
+        {
+          id: 'open:speech-language',
+          category: 'Automation',
+          label: 'Language You Speak',
+          description: 'For the microphone and the wake word of the web app. Automatic takes the language of the browser you speak to.',
+          kind: 'action',
+          value: spokenLanguage ? speechLanguageName(spokenLanguage) : AUTOMATIC_LANGUAGE,
         },
         {
           id: 'toggle:devices',
@@ -1665,6 +1719,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       return;
     }
 
+    if (kind === 'speech-language') {
+      await pickSpeechLanguage();
+      return;
+    }
+
     if (kind !== 'setup') {
       const data = await loadResourceInspector(tui, kind);
       if (isStaleOpen()) return;
@@ -1683,6 +1742,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       };
       renderNow();
       followAccountCodes(tui, { renderNow }, tui.activeWorkspaceModal);
+      if (kind === 'memory') void searchMemories(tui, { renderNow }, tui.activeWorkspaceModal);
       return;
     }
 
@@ -2172,6 +2232,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:diff', label: 'Changes & Diff Review (/diff)', category: 'Modal', detail: 'Working tree diff, semantic symbols, and review comments' },
       { id: '__modal:blocks', label: 'Transcript Block Actions (Copy/Save/Bookmark)', category: 'Modal', detail: 'Copy, save, or bookmark any assistant reply or code block' },
       { id: '__modal:bookmarks', label: 'Bookmarks & Saved Blocks (/bookmarks)', category: 'Modal', detail: 'Search and manage saved transcript excerpts' },
+      { id: '__modal:mail', label: 'Mail', category: 'Modal', detail: 'Read your mail, and open or save the files that came with it' },
       { id: '__modal:mcp', label: 'MCP Workspace (/mcp)', category: 'Modal', detail: 'Configured MCP servers, tools, OAuth, and health' },
       { id: '__modal:sessions', label: 'Switch Session (/sessions)', category: 'Modal', detail: 'Resume or switch active chat' },
       { id: '__modal:import', label: 'Import Conversations', category: 'Modal', detail: 'Go on in a conversation of Claude Code, Codex, OpenCode, Muse or an ACP agent' },
@@ -2211,6 +2272,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:panels') { await openWorkspaceModal('panels'); return; }
     if (picked.id === '__modal:hosts') { await openWorkspaceModal('hosts'); return; }
     if (picked.id === '__modal:context') { await openWorkspaceModal('context'); return; }
+    if (picked.id === '__modal:mail') { await openWorkspaceModal('mail'); return; }
     if (picked.id === '__modal:usage') { await openWorkspaceModal('usage'); return; }
     if (picked.id === '__modal:compaction') { await openWorkspaceModal('compaction'); return; }
     if (picked.id === '__modal:bookmarks') { await openWorkspaceModal('bookmarks'); return; }

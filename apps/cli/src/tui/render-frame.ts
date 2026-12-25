@@ -37,7 +37,9 @@ import {
 import { programOf } from '../program-models.ts';
 import { buildImportModal } from './modals/import-conversations.ts';
 import { buildProgramAccountsModal } from './modals/program-accounts.ts';
+import { buildMailModal } from './modals/mail.ts';
 import { buildUsageModal } from './modals/usage.ts';
+import { foundItems, shownItems } from './modal-keys/inspector-items.ts';
 import { programAccountsOnScreen } from './program-accounts.ts';
 import { programServerOnScreen } from './program-sign-in.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
@@ -229,7 +231,7 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.tab}|${permMode}|${wm.rules.length}|${wm.neverRun.length}|${wm.exposures.length}|${wm.selectedIndex}|${wm.addingNeverRun ? 1 : 0}|${wm.neverRunDraft}|${wm.statusNotice ?? ''}`;
     }
     case 'inspector':
-      return `${base}|${wm.resourceKind}|${wm.title}|${wm.query}|${wm.selectedIndex}|${wm.items.length}|${wm.items[wm.selectedIndex]?.id ?? ''}:${wm.items[wm.selectedIndex]?.status ?? ''}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.resourceKind}|${wm.title}|${wm.query}|${wm.selectedIndex}|${wm.readFrom ?? ''}|${keyOf(wm.items)}|${wm.found ? keyOf(wm.found.items) : ''}|${wm.statusNotice ?? ''}`;
     case 'settings': {
       const lvl = getCurrentAutonomyLevel(s);
       const st = s.client.getState();
@@ -257,6 +259,7 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.panels.length}|${wm.selectedPanelIndex}|${wm.loading ? 1 : 0}|${wm.error ?? ''}|${wm.scrollOffset}|${wm.selectedActionIndex}|${wm.activeTabId ?? ''}|${wm.formEditing ? 1 : 0}|${JSON.stringify(wm.formValues)}|${wm.renderedPanel?.id ?? ''}:${wm.renderedPanel?.content?.length ?? 0}:${wm.renderedPanel?.structured?.text ?? ''}|${wm.statusNotice ?? ''}`;
     case 'hosts':
       return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.hosts.map((h) => `${h.id}:${h.active ? 1 : 0}:${h.routeTier}:${h.powerState}:${h.status}:${h.isDefault ? 1 : 0}`).join(',')}|${wm.confirmRemoveId ?? ''}|${wm.statusNotice ?? ''}|${wm.powerSummary ?? ''}|${wm.formField}|${wm.form.label}|${wm.form.url}|${wm.form.relayUrl}|${wm.form.routeTier}|${wm.form.isDefault ? 1 : 0}`;
+    case 'mail':
     case 'usage':
       return `${base}|${wm.change}`;
     case 'setup': {
@@ -488,7 +491,10 @@ function buildWorkspaceModalLayerUncached(
       deleteHint: wm.deleteHint,
       items: wm.items,
       query: wm.query,
+      shown: shownItems(wm),
+      foundCount: foundItems(wm)?.total,
       selectedIndex: wm.selectedIndex,
+      readFrom: wm.readFrom,
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       isLight,
       tokens,
@@ -643,6 +649,10 @@ function buildWorkspaceModalLayerUncached(
       tokens,
     });
     return { kind: 'surface', title: 'Hosts & Remote Daemons', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+  }
+  if (wm.kind === 'mail') {
+    const layer = buildMailModal(wm, { cols, rows, isLight, tokens });
+    return { kind: 'surface', title: 'Mail', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'usage') {
     const layer = buildUsageModal(wm, { cols, rows, isLight, tokens });

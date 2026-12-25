@@ -254,6 +254,7 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     title: 'Resource Inspector',
     actions: [
       { id: 'resource.primary', label: 'Run primary item action', defaultBindings: ['enter'] },
+      { id: 'resource.open', label: 'Open the item with its whole text', defaultBindings: ['right'] },
       { id: 'resource.delete', label: 'Delete selected item', defaultBindings: ['ctrl+d', 'delete'] },
       { id: 'resource.refresh', label: 'Refresh items', defaultBindings: ['ctrl+r'] },
       { id: 'resource.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },
@@ -284,6 +285,19 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
       { id: 'hosts.confirm-delete', label: 'Confirm host removal', defaultBindings: ['y', 'enter'], scope: 'confirm' },
       { id: 'hosts.cancel-delete', label: 'Cancel host removal', defaultBindings: ['n', 'escape'], scope: 'confirm' },
       { id: 'hosts.form-save', label: 'Save host profile form', defaultBindings: ['enter', 'ctrl+s'], scope: 'form' },
+    ],
+  },
+  {
+    id: 'modal.mail',
+    title: 'Mail',
+    actions: [
+      { id: 'mail.open', label: 'Open a mail or a file', defaultBindings: ['enter'] },
+      { id: 'mail.save', label: 'Save a file', defaultBindings: ['s'], scope: 'opened' },
+      { id: 'mail.folder-next', label: 'Next folder', defaultBindings: ['tab'] },
+      { id: 'mail.folder-prev', label: 'Previous folder', defaultBindings: ['shift+tab'] },
+      { id: 'mail.sync', label: 'Get new mail', defaultBindings: ['ctrl+r'] },
+      { id: 'mail.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },
+      { id: 'mail.close', label: 'Back / close', defaultBindings: ['escape'] },
     ],
   },
   {

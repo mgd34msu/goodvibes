@@ -1,6 +1,7 @@
 import type { TerminalEvent } from './compositor.ts';
 import { backInImport, handleImportKey } from './import-screen.ts';
 import type { KeybindingsManager } from './keybindings.ts';
+import { handleMailKey, leaveMailPart } from './mail-screen.ts';
 import {
   handleBookmarksModalKey,
   handleChangesModalKey,
@@ -187,7 +188,14 @@ export function handleWorkspaceModalKey(
       actions.renderNow();
       return;
     }
+    if (wm.kind === 'inspector' && wm.readFrom !== undefined && !(ev.ctrl && ev.name === 'c')) {
+      wm.readFrom = undefined;
+      wm.statusNotice = undefined;
+      actions.renderNow();
+      return;
+    }
     if (wm.kind === 'import' && !(ev.ctrl && ev.name === 'c') && backInImport(actions, wm)) return;
+    if (wm.kind === 'mail' && !(ev.ctrl && ev.name === 'c') && leaveMailPart(actions, wm)) return;
     if (wm.kind === 'usage' && !(ev.ctrl && ev.name === 'c') && leaveUsagePart(actions, wm)) return;
     if (wm.kind === 'theme') {
       actions.setThemeId(wm.originalThemeId);
@@ -262,6 +270,9 @@ export function handleWorkspaceModalKey(
       return;
     case 'setup':
       handleOnboardingModalKey(tui, actions, wm, ev, nav);
+      return;
+    case 'mail':
+      handleMailKey(tui, actions, wm, ev, nav);
       return;
     case 'usage':
       handleUsageKey(tui, actions, wm, ev, nav);

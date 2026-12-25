@@ -37,6 +37,7 @@ export {
   type ResourceInspectorItem,
   filterInspectorItems,
   buildResourceInspectorModal,
+  maxOpenItemScroll,
 } from './modals/inspectors.ts';
 
 export {

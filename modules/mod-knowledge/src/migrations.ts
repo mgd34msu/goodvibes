@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { MOD_KNOWLEDGE_EDGES_DDL, MOD_KNOWLEDGE_NODES_DDL } from '@goodvibes/contracts';
 import type { SchemaMigrationSpec } from '@goodvibes/kernel';
+import { normalizeAlias } from './alias.ts';
 
 const MOD_KNOWLEDGE_V1_DDL = `
   ${MOD_KNOWLEDGE_NODES_DDL}
@@ -80,7 +81,19 @@ const MOD_KNOWLEDGE_V2_OWN_DEVICE_WRITERS_SQL = `
   UPDATE mod_knowledge_work_plan_tasks SET written_by = 'owner' WHERE written_by GLOB 'device:*';
 `;
 
-export const MOD_KNOWLEDGE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
+const ALIAS_ROWS_SQL = 'SELECT alias_norm, space, alias_display FROM mod_knowledge_aliases ORDER BY created_at, rowid';
+const RENAME_ALIAS_SQL = 'UPDATE OR REPLACE mod_knowledge_aliases SET alias_norm = ? WHERE space = ? AND alias_norm = ?';
+
+/** The aliases as they were typed stay; what they are found by is worked out anew. */
+function findAliasesByTheirName(db: Database): void {
+  const rename = db.query<undefined, [string, string, string]>(RENAME_ALIAS_SQL);
+  for (const row of db.query<{ alias_norm: string; space: string; alias_display: string }, []>(ALIAS_ROWS_SQL).all()) {
+    const norm = normalizeAlias(row.alias_display);
+    if (norm && norm !== row.alias_norm) rename.run(norm, row.space, row.alias_norm);
+  }
+}
+
+export const MOD_KNOWLEDGE_MIGRATIONS:readonly SchemaMigrationSpec[] = [
   {
     version: 1,
     name: 'mod_knowledge_v1_baseline',
@@ -107,5 +120,19 @@ export const MOD_KNOWLEDGE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up(db: Database): void {
       db.exec(MOD_KNOWLEDGE_V2_OWN_DEVICE_WRITERS_SQL);
     },
+  },
+  {
+    // Up to 4.4.0 only a to z and the digits 0 to 9 of an alias counted: "Café Müller" was stored as "caf m ller".
+    version: 3,
+    name: 'mod_knowledge_v3_aliases_in_every_language',
+    checksumSource: `alias_norm := letters and digits of any language in alias_display; newest wins\n${ALIAS_ROWS_SQL}\n${RENAME_ALIAS_SQL}`,
+    up: findAliasesByTheirName,
+  },
+  {
+    // "C++" and "C#" were stored as "c".
+    version: 4,
+    name: 'mod_knowledge_v4_signs_in_aliases',
+    checksumSource: `alias_norm := the words of alias_display with their signs; newest wins\n${ALIAS_ROWS_SQL}\n${RENAME_ALIAS_SQL}`,
+    up: findAliasesByTheirName,
   },
 ];

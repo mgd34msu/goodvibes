@@ -1,4 +1,6 @@
 import { randomBytes } from 'node:crypto';
+import { readCharacters } from '@goodvibes/contracts';
+import type { MailPart } from './mail-content.ts';
 
 /**
  * Full MIME, RFC 3501 BODYSTRUCTURE, RFC 2047 header decoding, transfer-encoding decoding,
@@ -8,16 +10,12 @@ import { randomBytes } from 'node:crypto';
 const MAX_BODYSTRUCTURE_BYTES = 200 * 1024;
 const MAX_BODYSTRUCTURE_DEPTH = 24;
 
-export interface MimePartDescriptor {
+/** A part of a mail on an IMAP server. */
+export interface ImapPart extends MailPart {
+  /** The number it is fetched by. */
   readonly section: string;
-  readonly type: string;
-  readonly subtype: string;
-  readonly params: Readonly<Record<string, string>>;
   readonly encoding: string;
   readonly size: number;
-  readonly disposition?: string | undefined;
-  readonly filename?: string | undefined;
-  readonly contentId?: string | undefined;
   readonly charset?: string | undefined;
 }
 
@@ -131,31 +129,59 @@ function parseSExpr(input: string): SExpr | null {
   }
 }
 
+interface ParamPiece {
+  readonly at: number;
+  readonly text: string;
+  readonly isEncoded: boolean;
+}
+
+/** A value written as RFC 2231 says: `filename*=UTF-8''r%C3%A9sum%C3%A9.pdf`, or in pieces, `filename*0*=`, `filename*1=`. */
+function joinParamPieces(pieces: readonly ParamPiece[]): string {
+  let charset = '';
+  const bytes = [...pieces].sort((a, b) => a.at - b.at).map(({ text, isEncoded }, i) => {
+    if (!isEncoded) return Buffer.from(text, 'utf8');
+    const head = i === 0 ? /^([^']*)'[^']*'/.exec(text) : null;
+    if (head?.[1]) charset = head[1];
+    const value = text.slice(head?.[0].length ?? 0);
+    return Buffer.from(value.replace(/%([0-9a-f]{2})/gi, (_all, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))), 'latin1');
+  });
+  return readCharacters(Buffer.concat(bytes), charset);
+}
+
 function parseParamList(node: SExpr | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   if (!Array.isArray(node)) return out;
+  const clean = (value: string): string => value.replace(/[\r\n\0\x00-\x1f\x7f]+/g, ' ').trim();
+  const pieces = new Map<string, ParamPiece[]>();
   for (let i = 0; i + 1 < node.length; i += 2) {
     const k = node[i];
     const v = node[i + 1];
-    if (typeof k === 'string' && typeof v === 'string') {
-      out[k.toLowerCase()] = decodeRfc2047(v).replace(/[\r\n\0\x00-\x1f\x7f]+/g, ' ').trim();
+    if (typeof k !== 'string' || typeof v !== 'string') continue;
+    const piece = /^([^*]+)\*(?:(\d{1,4})(\*)?)?$/.exec(k.toLowerCase());
+    if (!piece) {
+      out[k.toLowerCase()] = clean(decodeRfc2047(v));
+      continue;
     }
+    const name = piece[1]!;
+    const known = pieces.get(name) ?? [];
+    known.push({ at: Number(piece[2] ?? 0), text: v, isEncoded: piece[2] === undefined || piece[3] !== undefined });
+    pieces.set(name, known);
   }
+  for (const [name, list] of pieces) out[name] = clean(joinParamPieces(list));
   return out;
 }
 
-function flattenBodyStructure(node: SExpr, prefix: string, depth: number, out: MimePartDescriptor[]): void {
-  if (!Array.isArray(node) || node.length === 0 || depth > MAX_BODYSTRUCTURE_DEPTH) return;
+function readBodyStructure(node: SExpr | undefined, prefix: string, depth: number): ImapPart | undefined {
+  if (!Array.isArray(node) || node.length === 0 || depth > MAX_BODYSTRUCTURE_DEPTH) return undefined;
 
   // Multipart: starts with one or more nested arrays followed by subtype string
   if (Array.isArray(node[0])) {
-    let idx = 0;
-    while (idx < node.length && Array.isArray(node[idx])) {
-      const childSection = prefix ? `${prefix}.${idx + 1}` : `${idx + 1}`;
-      flattenBodyStructure(node[idx]!, childSection, depth + 1, out);
-      idx += 1;
-    }
-    return;
+    const end = node.findIndex((item) => !Array.isArray(item));
+    const kind = node[end];
+    const parts = node.slice(0, end === -1 ? node.length : end).flatMap((child, i) => (
+      readBodyStructure(child, prefix ? `${prefix}.${i + 1}` : `${i + 1}`, depth + 1) ?? []
+    ));
+    return { type: `multipart/${typeof kind === 'string' ? kind.toLowerCase() : 'mixed'}`, section: prefix, encoding: '7bit', size: 0, parts };
   }
 
   // Single-part body: [type, subtype, params, id, desc, encoding, size, ...]
@@ -193,101 +219,50 @@ function flattenBodyStructure(node: SExpr, prefix: string, depth: number, out: M
   const rawFilename = dispParams['filename'] ?? params['name'];
   const filename = rawFilename ? sanitizeMimeFilename(rawFilename) : undefined;
 
-  // Embedded message/rfc822 carries nested body structure at index 8:
-  // - If explicitly attached (`disposition === 'attachment'` or carrying a `filename`), record it as an attachment
-  //   without hoisting its inner subparts as primary message body.
-  // - Otherwise (inline embedded message), recurse using RFC 3501 §6.4.5 section numbering:
-  //   embedded multipart children are `<prefix>.1`, `<prefix>.2`, ...; embedded single-part body is `<prefix>.1`.
-  if (isEmbeddedMessage && Array.isArray(node[8])) {
-    if (disposition === 'attachment' || Boolean(filename)) {
-      out.push({
-        section: prefix || '1',
-        type,
-        subtype,
-        params,
-        encoding,
-        size,
-        disposition: disposition ?? 'attachment',
-        ...(filename ? { filename } : {}),
-        ...(contentId ? { contentId } : {}),
-        ...(params['charset'] ? { charset: params['charset'] } : {}),
-      });
-      return;
-    }
-    const baseSection = prefix || '1';
-    const childPrefix = Array.isArray(node[8][0]) ? baseSection : `${baseSection}.1`;
-    flattenBodyStructure(node[8], childPrefix, depth + 1, out);
-    return;
+  const section = prefix || '1';
+  // A mail within the mail is one file when it was attached. Otherwise what is in it belongs to this one; RFC 3501
+  // §6.4.5 numbers its parts `<section>.1`, `<section>.2`, and its text, when that is all, `<section>.1`.
+  if (isEmbeddedMessage && Array.isArray(node[8]) && disposition !== 'attachment' && !filename) {
+    const inner = readBodyStructure(node[8], Array.isArray(node[8][0]) ? section : `${section}.1`, depth + 1);
+    return { type: 'message/rfc822', section, encoding, size, parts: inner ? [inner] : [] };
   }
 
-  out.push({
-    section: prefix || '1',
-    type,
-    subtype,
-    params,
+  return {
+    type: `${type}/${subtype}`,
+    section,
     encoding,
     size,
-    ...(disposition ? { disposition } : {}),
+    ...(disposition === 'attachment' ? { isAttached: true } : {}),
     ...(filename ? { filename } : {}),
     ...(contentId ? { contentId } : {}),
     ...(params['charset'] ? { charset: params['charset'] } : {}),
-  });
-}
-
-/**
- * Parse an IMAP RFC 3501 BODYSTRUCTURE string into a flat list of addressable MIME sections.
- * Never throws on malformed/adversarial server responses.
- */
-export function parseBodyStructure(raw: string): MimePartDescriptor[] {
-  const trimmed = raw.trim();
-  if (!trimmed) return [];
-  const start = trimmed.indexOf('(');
-  if (start === -1) return [];
-  const parsed = parseSExpr(trimmed.slice(start));
-  if (!parsed) return [];
-  const out: MimePartDescriptor[] = [];
-  flattenBodyStructure(parsed, '', 0, out);
-  return out;
-}
-
-/**
- * Select preferred readable body parts (`text/plain` first, `text/html` fallback), skipping attachments.
- */
-export function selectBodyParts(parts: readonly MimePartDescriptor[]): {
-  readonly plain?: MimePartDescriptor | undefined;
-  readonly html?: MimePartDescriptor | undefined;
-} {
-  const nonAttach = parts.filter((p) => p.disposition !== 'attachment' && !p.filename);
-  const plain = nonAttach.find((p) => p.type === 'text' && p.subtype === 'plain');
-  const html = nonAttach.find((p) => p.type === 'text' && p.subtype === 'html');
-  return {
-    ...(plain ? { plain } : {}),
-    ...(html ? { html } : {}),
   };
 }
 
-export function listAttachments(parts: readonly MimePartDescriptor[]): MimePartDescriptor[] {
-  return parts.filter(
-    (p) => p.disposition === 'attachment' || Boolean(p.filename) || (p.type !== 'text' && p.type !== 'multipart'),
-  );
+/** The parts of a mail, from the BODYSTRUCTURE of RFC 3501. Undefined when the server answered something else. */
+export function parseBodyStructure(raw: string): ImapPart | undefined {
+  const start = raw.indexOf('(');
+  return start === -1 ? undefined : readBodyStructure(parseSExpr(raw.slice(start)), '', 0);
 }
 
 /**
- * Decode RFC 2047 encoded-words (`=?UTF-8?B?...?=` and `=?ISO-8859-1?Q?...?=`).
+ * Decode RFC 2047 encoded-words (`=?UTF-8?B?...?=` and `=?ISO-8859-1?Q?...?=`). Words that follow each other are read
+ * as one, without the space between them: some programs part a letter between two words.
  */
 export function decodeRfc2047(headerValue: string): string {
   if (!headerValue.includes('=?')) return headerValue;
-  // Collapse whitespace solely between adjacent encoded words per RFC 2047 §6.2
-  const collapsed = headerValue.replace(/\?=\s+=\?/g, '?==?');
-  return collapsed.replace(/=\?([^?\s]+)\?([bBqQ])\?([^?]*)\?=/g, (_full, charset: string, enc: string, payload: string) => {
-    try {
-      const bytes = enc.toUpperCase() === 'B'
-        ? Buffer.from(payload, 'base64')
-        : decodeQuotedPrintableToBytes(payload.replace(/_/g, ' '));
-      return decodeBytesWithCharset(bytes, charset);
-    } catch {
-      return payload;
+  return headerValue.replace(/=\?[^?\s]+\?[bq]\?[^?]*\?=(?:\s*=\?[^?\s]+\?[bq]\?[^?]*\?=)*/gi, (words) => {
+    const runs: Array<{ readonly charset: string; readonly bytes: Buffer[] }> = [];
+    // A language can stand behind the character set: `=?iso-8859-1*en?…`
+    for (const [, charset, enc, payload] of words.matchAll(/=\?([^?\s*]+)(?:\*[^?\s]*)?\?([bq])\?([^?]*)\?=/gi)) {
+      const bytes = enc!.toUpperCase() === 'B'
+        ? Buffer.from(payload!, 'base64')
+        : decodeQuotedPrintableToBytes(payload!.replace(/_/g, ' '));
+      const last = runs.at(-1);
+      if (last?.charset === charset!.toLowerCase()) last.bytes.push(bytes);
+      else runs.push({ charset: charset!.toLowerCase(), bytes: [bytes] });
     }
+    return runs.map(({ charset, bytes }) => readCharacters(Buffer.concat(bytes), charset)).join('');
   });
 }
 
@@ -309,39 +284,17 @@ export function decodeQuotedPrintableToBytes(input: string): Buffer {
   return Buffer.from(bytes);
 }
 
-export function decodeBytesWithCharset(bytes: Uint8Array, charset = 'utf-8'): string {
-  const normalized = charset.trim().toLowerCase().replace(/^["']|["']$/g, '') || 'utf-8';
-  try {
-    return new TextDecoder(normalized, { fatal: false }).decode(bytes);
-  } catch {
-    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-  }
+/** The bytes of a part, from the form it travels in. */
+export function decodeTransferEncoding(raw: Uint8Array, encoding: string): Buffer {
+  const enc = encoding.trim().toLowerCase();
+  const bytes = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+  if (enc === 'base64') return Buffer.from(bytes.toString('latin1').replace(/\s+/g, ''), 'base64');
+  return enc === 'quoted-printable' ? decodeQuotedPrintableToBytes(bytes.toString('latin1')) : bytes;
 }
 
-export function decodeMimeBody(raw: string | Uint8Array, encoding = '7bit', charset = 'utf-8'): string {
-  const enc = encoding.trim().toLowerCase();
-  if (typeof raw !== 'string') {
-    if (enc === 'base64') {
-      const cleaned = Buffer.from(raw).toString('ascii').replace(/\s+/g, '');
-      return decodeBytesWithCharset(Buffer.from(cleaned, 'base64'), charset);
-    }
-    if (enc === 'quoted-printable') {
-      return decodeBytesWithCharset(decodeQuotedPrintableToBytes(Buffer.from(raw).toString('latin1')), charset);
-    }
-    return decodeBytesWithCharset(raw, charset);
-  }
-  if (enc === 'base64') {
-    const cleaned = raw.replace(/\s+/g, '');
-    return decodeBytesWithCharset(Buffer.from(cleaned, 'base64'), charset);
-  }
-  if (enc === 'quoted-printable') {
-    return decodeBytesWithCharset(decodeQuotedPrintableToBytes(raw), charset);
-  }
-  const normalizedCharset = charset.trim().toLowerCase();
-  if (normalizedCharset === 'utf-8' || normalizedCharset === 'utf8' || normalizedCharset === 'us-ascii') {
-    return raw;
-  }
-  return decodeBytesWithCharset(Buffer.from(raw, 'latin1'), charset);
+export function decodeMimeBody(raw: string | Uint8Array, encoding = '7bit', charset?: string): string {
+  if (typeof raw === 'string' && !/^\s*(?:base64|quoted-printable)\s*$/i.test(encoding)) return raw;
+  return readCharacters(decodeTransferEncoding(typeof raw === 'string' ? Buffer.from(raw) : raw, encoding), charset);
 }
 
 function asciiLower(input: string): string {
@@ -554,7 +507,9 @@ export function encodeHeaderText(value: string): string {
 
 /** Encode the names in front of addresses (`Zoë <zoe@example.com>`); an address itself is never encoded. */
 export function encodeAddressHeader(value: string): string {
-  if (isPlainHeaderText(value)) return value;
+  // A line of a mail holds less than 1000 characters.
+  const isLong = value.length > 900;
+  if (isPlainHeaderText(value) && !isLong) return value;
   // One entry per comma that is not inside a quoted name.
   const entries = value.match(/(?:"(?:\\.|[^"\\])*"?|[^",])+/g) ?? [value];
   return entries.map((entry) => {
@@ -566,7 +521,7 @@ export function encodeAddressHeader(value: string): string {
     const quoted = /^"(.*)"$/.exec(m[1]);
     const name = quoted ? quoted[1]!.replace(/\\(.)/g, '$1') : m[1];
     return `${encodeHeaderWords(name)}\r\n <${m[2]!}>`;
-  }).join(', ');
+  }).join(isLong ? ',\r\n ' : ', ');
 }
 
 /** A MIME parameter holding a file name: quoted when it is ASCII, else as RFC 2231 says (`filename*=UTF-8''…`). */
@@ -653,6 +608,11 @@ function wrapBase64(b64: string): string {
   return chunks.join('\r\n');
 }
 
+/** Whether a Message-ID was made up here. Gmail and Outlook give a mail that is sent through them another one. */
+export function isComposedMessageId(messageId: string | undefined): boolean {
+  return /^<gv-[0-9a-f]{24}@goodvibes\.local>$/.test(messageId ?? '');
+}
+
 /**
  * Compose a complete RFC 5322 message supporting threading (`In-Reply-To`, `References`),
  * `Cc`, optional `multipart/mixed` base64 attachments, and 76-char quoted-printable bodies.
@@ -688,7 +648,16 @@ export function composeRfc5322Message(input: {
     headers.push(`In-Reply-To: ${assertSafeHeader(input.inReplyTo, 'In-Reply-To')}`);
   }
   if (input.references && input.references.length > 0) {
-    headers.push(`References: ${input.references.map((r) => assertSafeHeader(r, 'References')).join(' ')}`);
+    // A long conversation has more of them than fit on one line.
+    let line = 'References:';
+    for (const id of input.references.map((r) => assertSafeHeader(r, 'References'))) {
+      if (line.length + id.length >= 78 && line !== 'References:') {
+        headers.push(line);
+        line = '';
+      }
+      line += ` ${id}`;
+    }
+    headers.push(line);
   }
   headers.push('MIME-Version: 1.0');
 

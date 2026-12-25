@@ -6,6 +6,7 @@ import {
   projectAskedOrFrom,
   StartedFromSchema,
   unrefTimer,
+  userTimeZone,
   type GoodVibesModule,
   type ProjectResolver,
 } from '@goodvibes/contracts';
@@ -159,7 +160,8 @@ export function computeNextEveryRun(anchorAt: number, intervalMs: number, afterM
   return anchorAt + periodsElapsed * intervalMs;
 }
 
-export function formatScheduleSpec(schedule: ScheduleRecord): string {
+/** `userZone` is the time zone of a cron schedule that has none of its own. */
+export function formatScheduleSpec(schedule: ScheduleRecord, userZone?: string): string {
   if (schedule.kind === 'at') {
     if (schedule.runAt === undefined) return 'at (unset)';
     const d = new Date(schedule.runAt);
@@ -171,7 +173,8 @@ export function formatScheduleSpec(schedule: ScheduleRecord): string {
       ? `every ${formatEveryInterval(schedule.intervalMs)}`
       : `every ${String(schedule.intervalMs)}ms`;
   }
-  return schedule.timezone ? `${schedule.cron} [${schedule.timezone}]` : schedule.cron;
+  const zone = schedule.timezone ?? userZone;
+  return zone ? `${schedule.cron} [${zone}]` : schedule.cron;
 }
 
 type CronField =
@@ -1664,6 +1667,8 @@ export function createSchedulesModule(
   let disposed = false;
   let setupGeneration = 0;
   const currentNow = (): Date => (options?.now ? options.now() : new Date());
+  /** What a cron schedule without a time zone of its own goes by. */
+  const userZone = (): string => userTimeZone(options?.getTimeZone?.());
   const getStore = (): ScheduleStore => {
     if (!store) store = new ScheduleStore(db);
     return store;
@@ -1703,7 +1708,7 @@ export function createSchedulesModule(
               throw err;
             }
           },
-          getTimeZone: options.getTimeZone,
+          getTimeZone: userZone,
           maxTickIntervalMs: options.tickIntervalMs,
           maxConcurrentRuns: options.maxConcurrentRuns,
           maxConcurrentPerSchedule: options.maxConcurrentPerSchedule,
@@ -1733,8 +1738,7 @@ export function createSchedulesModule(
         inputSchema: z.object({}).optional(),
         handler: async () => ({
           schedules: assertActive().list(),
-          // What a cron schedule without a time zone of its own goes by.
-          defaultTimeZone: options?.getTimeZone?.() ?? 'UTC',
+          defaultTimeZone: userZone(),
         }),
       });
       ctx.registerRpc({
@@ -1774,15 +1778,16 @@ export function createSchedulesModule(
             };
           }
           const list = s.list();
+          const zone = userZone();
           return {
-            output: list.map((item) => `- [${item.enabled ? 'on' : 'off'}] ${item.name} (${formatScheduleSpec(item)}): ${item.prompt}`).join('\n') || '(no schedules)',
+            output: list.map((item) => `- [${item.enabled ? 'on' : 'off'}] ${item.name} (${formatScheduleSpec(item, zone)}): ${item.prompt}`).join('\n') || '(no schedules)',
             detail: `${list.length} schedules`,
           };
         },
       });
       ctx.registerTool?.({
         name: 'schedules_create',
-        description: 'Create a cron, one-shot (at), or interval (every) schedule with optional IANA timezone.',
+        description: 'Create a cron, one-shot (at), or interval (every) schedule. Cron times are in the user\'s time zone; pass an IANA timezone only for another one.',
         riskClass: 'admin',
         inputSchema: createScheduleInputSchema,
         activityLabel: (i) => `Creating schedule: ${(i as { name?: string }).name ?? ''}`.slice(0, 120),
@@ -1805,7 +1810,7 @@ export function createSchedulesModule(
           });
           ticker?.reschedule();
           return {
-            output: `Created schedule ${created.id}: ${created.name} (${formatScheduleSpec(created)})`,
+            output: `Created schedule ${created.id}: ${created.name} (${formatScheduleSpec(created, userZone())})`,
             detail: created.id,
           };
         },
@@ -1818,7 +1823,7 @@ export function createSchedulesModule(
         handler: async (p) => {
           const s = assertActive();
           const d = p?.atIso !== undefined ? new Date(p.atIso) : currentNow();
-          return { due: s.findDue(d, options?.getTimeZone?.()) };
+          return { due: s.findDue(d, userZone()) };
         },
       });
       ctx.registerRpc({
@@ -1835,7 +1840,7 @@ export function createSchedulesModule(
         inputSchema: z.object({ id: z.string().min(1), atMs: z.number().int().positive().max(MAX_SCHEDULE_EPOCH_MS).optional() }),
         handler: async (p) => {
           const s = assertActive();
-          const updated = s.markRun(p.id, p.atMs, 'dispatched', undefined, options?.getTimeZone?.());
+          const updated = s.markRun(p.id, p.atMs, 'dispatched', undefined, userZone());
           if (updated && !disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, { id: p.id, name: p.id }, 'done');
           return { updated };
         },

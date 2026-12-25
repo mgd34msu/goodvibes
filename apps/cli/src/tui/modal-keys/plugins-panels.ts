@@ -30,7 +30,7 @@ import {
   type TuiSessionState,
 } from '../tui-state.ts';
 import { deleteLastCodePoint } from '../width.ts';
-import type { ModalKeyEvent, ModalNav } from './loaders.ts';
+import { listStep, type ModalKeyEvent, type ModalNav } from './loaders.ts';
 
 const MAX_PLUGIN_STATUS_SLOTS = 16;
 const MAX_PLUGIN_WIDGET_SLOTS = 8;
@@ -449,6 +449,16 @@ export function handlePluginsModalKey(
     return;
   }
 
+  if (ev.name === 'pageup' || ev.name === 'home') {
+    wm.selectedIndex = Math.max(0, clamped - listStep(ev));
+    actions.renderNow();
+    return;
+  }
+  if (ev.name === 'pagedown' || ev.name === 'end') {
+    wm.selectedIndex = Math.min(Math.max(0, items.length - 1), clamped + listStep(ev));
+    actions.renderNow();
+    return;
+  }
   if (nav === 'move-up' || ev.name === 'up') {
     if (items.length > 0) wm.selectedIndex = (clamped - 1 + items.length) % items.length;
     actions.renderNow();
@@ -608,6 +618,11 @@ export function handlePanelsModalKey(
     return;
   }
 
+  if ((ev.name === 'home' || ev.name === 'end') && wm.panels.length > 1) {
+    wm.selectedPanelIndex = ev.name === 'home' ? 0 : wm.panels.length - 1;
+    renderSelectedPluginPanel(tui, actions, wm);
+    return;
+  }
   if (nav === 'move-up' || ev.name === 'up') {
     if (wm.panels.length > 1) {
       wm.selectedPanelIndex = (wm.selectedPanelIndex - 1 + wm.panels.length) % wm.panels.length;

@@ -1697,7 +1697,14 @@ fn validates_speech_timeout_bounds_and_backend_selection() {
     assert!(unavailable.contains("No local OS speech-to-text backend"));
 
     // Model candidates prioritize explicit env override
-    let cands = resolve_whisper_model_candidates(Path::new("/home/dev/.goodvibes/v4"), Some("/custom/model.bin"));
+    let data_dir = Path::new("/home/dev/.goodvibes/v4");
+    let cands = resolve_whisper_model_candidates(data_dir, Some("/custom/model.bin"), "en-US");
     assert_eq!(cands[0], PathBuf::from("/custom/model.bin"));
-    assert!(cands.iter().any(|p| p.ends_with("models/ggml-base.en.bin")));
+    assert!(cands[1].ends_with("models/ggml-base.en.bin"));
+
+    // A model for English alone hears another language only when there is no other
+    let german = resolve_whisper_model_candidates(data_dir, Some("/custom/model.bin"), "de-DE");
+    assert_eq!(german[0], PathBuf::from("/custom/model.bin"));
+    assert!(german[1].ends_with("models/ggml-base.bin"));
+    assert!(german[german.len() - 1].ends_with("ggml-tiny.en.bin"));
 }

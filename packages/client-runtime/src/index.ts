@@ -12,6 +12,7 @@ export * from './commits.ts';
 export * from './conversation-list.ts';
 export * from './approval-choices.ts';
 export * from './mobile-adapter.ts';
+export * from './mail-file.ts';
 export * from './whole-list.ts';
 export * from './left-alone.ts';
 

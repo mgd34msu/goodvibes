@@ -1101,8 +1101,8 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       await flushMicrotasks();
 
       ctrl!.feedInput('/memory\r');
-      await flushMicrotasks();
-      await flushMicrotasks();
+      // The list is read page by page
+      for (let i = 0; i < 20 && !gridText(ctrl!).includes('Persistent Memory'); i += 1) await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('Persistent Memory');
       expect(gridText(ctrl!)).toContain('Repo Rule');
       ctrl!.feedInput('\x1b');

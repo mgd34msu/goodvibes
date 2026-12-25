@@ -9,6 +9,7 @@ import { collectIssuedTokenSpans, collectSecurityCodeSpans, collectUrlLoginSpans
 import { headerReferenceEnd, isEmptyContent } from './references.ts';
 import { readSentence } from './sentences.ts';
 import { applySpans, mergeSpanIntervals, mergeSpans, overlapsMergedIntervals, type Interval, type RedactionSpan } from './spans.ts';
+import { collectStatementSpans } from './statements.ts';
 import { HEADER_END_RE, TextScan } from './text-scan.ts';
 
 /**
@@ -504,16 +505,17 @@ function findSecretSpans(text: string, secretValues: readonly string[], reading:
   const preKeyIntervals = mergeSpanIntervals(patternSpans);
 
   // 4. Authorization / Cookie headers
-  const scan = new TextScan(text);
+  const scan = new TextScan(text, reading === 'log');
   collectHeaderSpans(scan, AUTH_HEADER_RE, '[REDACTED_AUTH]', preKeyIntervals, patternSpans);
   collectHeaderSpans(scan, COOKIE_HEADER_RE, '[REDACTED_COOKIE]', preKeyIntervals, patternSpans);
 
   // 5. Explicit credential-named inline assignments (linear O(N), uncapped closed & truncated multiline quotes)
   collectAssignmentSpans(scan, preKeyIntervals, patternSpans);
-  // Fields and program options, where the name is not joined to the value: `<password>...</password>`, `mysql -p...`
+  // Where the name is not joined to the value: `<password>...</password>`, `mysql -p...`, `IDENTIFIED BY '...'`
   if (reading === 'log') {
     collectFieldSpans(scan, patternSpans);
     collectCommandSpans(scan, patternSpans);
+    collectStatementSpans(scan, patternSpans);
   }
 
   // 6. Inline payment card security codes (CVV/CVC/CSC/security code)
@@ -544,7 +546,8 @@ function collectHeaderSpans(
     const prefix = match[0];
     const keyStart = match.index;
     const start = keyStart + prefix.length;
-    const end = scan.next(HEADER_END_RE, start);
+    const lineEnd = scan.next(HEADER_END_RE, start);
+    const end = scan.isLog ? quotedHeaderEnd(text, keyStart, start, lineEnd) : lineEnd;
     headerRe.lastIndex = end;
     if (overlapsMergedIntervals(keyStart, start, preKeyIntervals)) continue;
     const name = /^[A-Za-z-]+/.exec(prefix)![0];
@@ -557,6 +560,17 @@ function collectHeaderSpans(
     }
     outSpans.push({ start, end, replacement, priority: 65 });
   }
+}
+
+/** `curl -H "Cookie: sid=1; theme=dark" https://...`: with a quote right in front of its name, a header ends where that is closed. */
+function quotedHeaderEnd(text: string, keyStart: number, start: number, lineEnd: number): number {
+  const quote = /\\?["'`]$/.exec(text.slice(Math.max(0, keyStart - 2), keyStart))?.[0];
+  if (quote === undefined) return lineEnd;
+  let at = text.indexOf(quote, start);
+  while (at !== -1 && at < lineEnd && text[at - 1] === '\\') at = text.indexOf(quote, at + 1);
+  // `"Authorization: Digest username="dan", response="..."` has quotes of its own
+  if (at <= start || at >= lineEnd || text[at - 1] === '=') return lineEnd;
+  return /^(?:[\s,;)\]}>"'`\\]|$)/.test(text.slice(at + quote.length, at + quote.length + 1)) ? at : lineEnd;
 }
 
 /** `Authorization: "Bearer " + token`: a value in quotes that ends as code does is looked at as an assignment. */

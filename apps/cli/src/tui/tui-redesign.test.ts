@@ -1097,6 +1097,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       ctrl!.feedInput('\r'); // read SKILL.md into detail pane
       await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('Run bun run validate first');
+      ctrl!.feedInput('\x1b'); // back to the list
       ctrl!.feedInput('\x1b');
       await flushMicrotasks();
 

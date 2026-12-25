@@ -36,7 +36,7 @@ GoodVibes v4.3.0 enforces defense in depth across its spine, drivers, tools, dae
   - `log`: `local` + `export` (used for traces and `support-bundle`).
   - `telemetry`: Metadata and counters only (withholds free-text content).
 - **GoodVibes' own keys**: Error texts of services GoodVibes calls with a stored key never show that key, and the vault never hands a stored value to the agent.
-- **Tokenized Payments (`mod-payments`)**: Stores tokenized payment references only — never raw PAN or CVV values.
+- **Payment Cards (`mod-payments`)**: The number of a card you store is kept only in the encrypted vault, and is never shown to the agent or a decision model. The CVV is held in memory for one purchase and never stored. Lists show the last four digits.
 
 ### Write-Only Encrypted Vault & OS Keychain Custody (`@goodvibes/secrets`)
 

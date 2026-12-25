@@ -4,13 +4,13 @@
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import { readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AttachmentRecord, MessageRecord, SessionRecord } from '@goodvibes/contracts';
 import { pictureFiles, picturePage } from '@goodvibes/documents/picture-files';
 import { picturesWithin } from '@goodvibes/documents/pictures';
 import { COMMON_PICTURES, mediaTypeOf, orientationOf, pictureTypeOf } from '@goodvibes/documents/picture-types';
-import { officeTextFile } from '@goodvibes/documents/text-file';
+import { officeTextFile, renewOfficeTexts } from '@goodvibes/documents/text-file';
 import { attachedText, newestWithin, whoAttached, withAttachmentPaths, type DriverSessionOptions } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
@@ -51,18 +51,39 @@ async function keep(dataDir: string, sessionId: string, name: string, bytes: Buf
 }
 
 /** The files of what was looked at, so that not every page takes the whole message out of the store. */
-const shownFiles = new Map<string, string>();
+const shownFiles = new Map<string, Promise<string>>();
 
-/** The file an attachment is kept in, for a viewer that asks for one part of it after the other. */
-export async function shownFile(dataDir: string, sessionId: string, id: string, find: () => AttachmentRecord): Promise<string> {
-  const key = `${dataDir}\n${sessionId}\n${id}`;
+/** The file with this name for a viewer that asks for one part of it after the other; it is made when it is not there. */
+async function shown(key: string, make: () => Promise<string>): Promise<string> {
   const known = shownFiles.get(key);
-  if (known && await stat(known).then((file) => file.size > 0, () => false)) return known;
-  const { name, dataBase64 = '' } = find();
-  const path = await keep(dataDir, sessionId, name, Buffer.from(dataBase64, 'base64'));
-  shownFiles.set(key, path);
-  return path;
+  if (known && await known.then(stat).then((file) => file.size > 0, () => false)) return known;
+  // Somebody else can be making it by now.
+  if (shownFiles.get(key) !== known) return shown(key, make);
+  const made = make();
+  shownFiles.set(key, made);
+  return made;
 }
+
+/** The file an attachment is kept in, for a viewer. */
+export const shownFile = (dataDir: string, sessionId: string, id: string, find: () => AttachmentRecord): Promise<string> =>
+  shown(`${dataDir}\n${sessionId}\n${id}`, async () => {
+    const { name, dataBase64 = '' } = find();
+    return keep(dataDir, sessionId, name, Buffer.from(dataBase64, 'base64'));
+  });
+
+const mailFilesDir = (dataDir: string): string => join(dataDir, 'attachments', 'mail');
+
+/** The same for a file that came with a mail. It is fetched once and stays here until the service starts again. */
+export const shownMailFile = (dataDir: string, id: string, fetchFile: () => Promise<Uint8Array>): Promise<string> =>
+  shown(`${dataDir}\nmail\n${id}`, async () => {
+    const path = join(mailFilesDir(dataDir), fileSafe(id));
+    const bytes = await fetchFile();
+    await mkdir(mailFilesDir(dataDir), { recursive: true, mode: 0o700 });
+    await writeFile(path, bytes, { mode: 0o600 });
+    return path;
+  });
+
+export const removeShownMailFiles = (dataDir: string): Promise<void> => rm(mailFilesDir(dataDir), { recursive: true, force: true });
 
 /**
  * The attachments, each with the file it is kept in. The same content is kept once. A picture of a kind that not every
@@ -97,6 +118,8 @@ async function saveAttachmentFiles(
     }));
   }))).flat();
 }
+
+export const renewAttachedTexts = (dataDir: string): Promise<void> => renewOfficeTexts(join(dataDir, 'attachments'));
 
 /** Puts a file a tool brought beside the attachments of the session, where an outside program can open it, and gives its path. */
 export async function keepForProgram(dataDir: string, sessionId: string, { name, mimeType, dataBase64 }: ToolFile): Promise<string | undefined> {

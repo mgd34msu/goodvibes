@@ -25,11 +25,11 @@ export {
   accountEnv,
   AccountUnavailableError,
   expandHome,
-  withAccounts,
+  withAccount,
   type AccountDriverOptions,
   type AccountStart,
 } from './program-accounts.ts';
-export { runCommand, type CommandResult, type CommandRunner } from './run-command.ts';
+export { runCommand, type CommandOptions, type CommandResult, type CommandRunner } from './run-command.ts';
 export { saveJsonFile } from './json-file.ts';
 export {
   isListedModel,
@@ -107,7 +107,6 @@ export {
   resolvePathPreservingSymlinksBeforeDotDot,
   resolveHarnessSandboxBinds,
   codexHomeDir,
-  foldersIn,
   openCodeDirs,
   resolveIsolatedHarnessProfileDir,
   resolveSafeProbeCwd,
@@ -215,6 +214,8 @@ export interface DriverTurnCallbacks {
   readonly onDelta: (delta: string) => void;
   readonly onThinkingDelta?: ((delta: string) => void) | undefined;
   readonly onToolCall: (tool: ToolActivitySummary) => void;
+  /** How far a call that still runs is, in one line, and since when, where the time matters; empty when there is nothing to say any more. */
+  readonly onToolProgress?: ((callId: string, progress: string, since?: number) => void) | undefined;
   readonly onToolResult:
     | ((
         callId: string,
@@ -233,6 +234,8 @@ export interface DriverTurnCallbacks {
   readonly onApproval: (req: DriverApprovalRequest, signal?: AbortSignal) => Promise<boolean>;
   readonly onApprovalDetailed?: ((req: DriverApprovalRequest, signal?: AbortSignal) => Promise<DriverApprovalOutcome>) | undefined;
   readonly onUsage?: ((usage: DriverTurnUsage) => void) | undefined;
+  /** What the reply has cost, when the program says it only after its usage, which can be after the turn. */
+  readonly onLateCost?: ((costUsd: number) => void) | undefined;
   readonly onUsageLimitsUpdate?: ((limits: DriverUsageLimits) => void) | undefined;
   /** The answer still comes in, though none of it can be shown yet. */
   readonly onSignOfLife?: (() => void) | undefined;
@@ -328,6 +331,8 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly resumeBackgroundWork?: readonly DriverBackgroundWork[] | undefined;
   /** GoodVibes ended the last reply of a reopened conversation; the next prompt says so. */
   readonly resumeStoppedOnFailure?: boolean | undefined;
+  /** Told when the program names its conversation during a turn: a new one, or another in its place. */
+  readonly onConversationNamed?: (() => void) | undefined;
   /** Told when `resumeState().backgroundWork` has changed. */
   readonly onBackgroundWork?: (() => void) | undefined;
   /** Told when the program has ended by itself while no turn ran. */
@@ -338,7 +343,6 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly onUsageOutsideTurn?: ((usage: DriverTurnUsage) => void) | undefined;
   /** For a program that is told once, when it starts, whether it may suggest what to say next. */
   readonly promptSuggestions?: boolean | undefined;
-  readonly profileId?: string | undefined;
   readonly claudeConfigDir?: string | undefined;
   readonly maxTurns?: number | undefined;
   readonly approvalMode?: 'interactive' | 'autonomous' | undefined;
@@ -562,9 +566,9 @@ export interface DriverSignInOptions extends ProgramAccount {
 
 /** Where a program keeps its conversations. Some of the folders may not be there. */
 export interface ProgramRecordFolders {
-  /** The folder of the account that was asked for. */
+  /** The folder GoodVibes runs it with. */
   readonly account: string;
-  /** Those of the other accounts, and of the program when the user starts it. */
+  /** Those it has when the user starts it. */
   readonly others: readonly string[];
 }
 
@@ -581,7 +585,7 @@ export interface AgentDriver {
   probeAllAgents?(): Promise<DriverStatusRecord>;
   /** Asks the program for what `probeStatus` tells from its last answer. */
   refreshStatus?(account?: ProgramAccount): Promise<void>;
-  probeUsage?(options?: { readonly profileId?: string | undefined; readonly providerId?: string | undefined }): Promise<DriverUsageLimits>;
+  probeUsage?(options?: { readonly providerId?: string | undefined }): Promise<DriverUsageLimits>;
   /**
    * Asks the program for the models of its signed-in account. Throws when it does not answer. With
    * `forceRefresh` the user asked for it.
@@ -589,7 +593,7 @@ export interface AgentDriver {
   probeModels?(options?: ProgramAccount & { readonly forceRefresh?: boolean | undefined }): Promise<DriverModelList>;
   authStatus?(options?: ProgramAccount): Promise<DriverAuthStatus>;
   /** Answered without starting the program. */
-  recordFolders?(account?: ProgramAccount): ProgramRecordFolders;
+  recordFolders?(): ProgramRecordFolders;
   /** The ways to sign in, the usual one first. */
   signInMethods?(account?: ProgramAccount): Promise<readonly SignInMethod[]>;
   startAuthLogin?(options?: DriverSignInOptions): Promise<DriverAuthFlowSnapshot>;

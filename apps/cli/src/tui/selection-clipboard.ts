@@ -4,6 +4,7 @@ import { spawnContainedProcess } from '@goodvibes/sandbox';
 import { readRegularPrivateFile, writePrivateJsonAtomic, writePrivateTextAtomic } from '../private-state-file.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import type { CopySource, Line, TerminalBuffer } from './cell-grid.ts';
+import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './typed-ahead.ts';
 import { getDisplayWidth } from './width.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
@@ -560,8 +561,6 @@ export const TERM_MOUSE_ENABLE = '\x1b[?1000h\x1b[?1002h\x1b[?1006h';
 export const TERM_MOUSE_DISABLE = '\x1b[?1006l\x1b[?1002l\x1b[?1000l';
 export const TERM_KEYBOARD_EXT_ENABLE = '\x1b[>4;2m\x1b[>1u';
 export const TERM_KEYBOARD_EXT_DISABLE = '\x1b[>4;0m\x1b[<u';
-export const TERM_PASTE_ENABLE = '\x1b[?2004h';
-export const TERM_PASTE_DISABLE = '\x1b[?2004l';
 export const TERM_FOCUS_ENABLE = '\x1b[?1004h';
 export const TERM_FOCUS_DISABLE = '\x1b[?1004l';
 export const TERM_CURSOR_SHOW = '\x1b[?25h';

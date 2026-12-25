@@ -3,15 +3,11 @@ import type { ClusterNodeRecord } from '@goodvibes/mod-cluster';
 import {
   isCloudMetadataHost,
   isRestrictedHost,
-  pinnedHttpRequest,
+  pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
+  wasNeverSent,
 } from '@goodvibes/sandbox';
-
-/** The errors of a request that never got through. */
-const UNSENT_CODES: ReadonlySet<unknown> = new Set([
-  'ECONNREFUSED', 'ConnectionRefused', 'FailedToOpenSocket', 'EHOSTUNREACH', 'ENETUNREACH', 'EHOSTDOWN', 'EADDRNOTAVAIL',
-]);
 
 /** Calls a method there and returns its result. */
 export async function postToWorker(request: {
@@ -45,24 +41,16 @@ export async function postToWorker(request: {
   } catch (err) {
     throw unreached(err);
   }
-  let resp: Response | undefined;
-  let unsent: unknown = new Error(`No address is known for "${node.label}"`);
-  for (const address of addresses) {
-    try {
-      resp = await pinnedHttpRequest(url, address, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-        body: JSON.stringify({ method, params }),
-        signal,
-      });
-      break;
-    } catch (err) {
-      // Only a request that never got through may go to the next address, or the work would be done twice.
-      if (!UNSENT_CODES.has((err as { readonly code?: unknown } | undefined)?.code)) throw lost();
-      unsent = err;
-    }
-  }
-  if (!resp) throw unreached(unsent);
+  if (addresses.length === 0) throw unreached(new Error(`No address is known for "${node.label}"`));
+  const resp = await pinnedHttpRequestAnyAddress(url, addresses, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+    body: JSON.stringify({ method, params }),
+    signal,
+  }).catch((err: unknown) => {
+    // Another machine may only take the work over when this one never got it, or it would be done twice.
+    throw wasNeverSent(err) ? unreached(err) : lost();
+  });
   if (resp.status === 401) throw unreached(new Error(`Cluster worker "${node.id}" returned HTTP 401`));
   if (!resp.ok) throw new Error(`Cluster worker "${node.id}" returned HTTP ${resp.status}`);
   let answer: unknown;

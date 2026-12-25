@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, Download, RefreshCw, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
+import { CheckCircle2, Download, RefreshCw, ScrollText, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
+import { PluginLogView } from './PluginLogView.tsx';
 
 export type PluginTrustTierValue = 'untrusted' | 'limited' | 'trusted';
 export type BundleSourceKind = 'file' | 'url' | 'git';
@@ -38,7 +39,6 @@ export interface PluginStatusResponse {
   readonly allowThirdPartyPlugins?: boolean | undefined;
   readonly activeVmCount?: number | undefined;
   readonly plugins?: readonly PluginRuntimeStatusEntry[] | undefined;
-  readonly logs?: readonly { readonly pluginId?: string; readonly level?: string; readonly message?: string; readonly at?: number }[] | undefined;
 }
 
 export interface InstalledBundleEntry {
@@ -321,6 +321,9 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
   const [verifyPubkeyPem, setVerifyPubkeyPem] = useState('');
   const [verifyResults, setVerifyResults] = useState<Readonly<Record<string, PluginVerifyResult>>>({});
 
+  // The rows whose log is open
+  const [openLogs, setOpenLogs] = useState<ReadonlySet<string>>(new Set());
+
   // Confirmations (trusted elevation, uninstall, revoke, unload all)
   const [confirmAction, setConfirmAction] = useState<PendingConfirmAction | null>(null);
 
@@ -372,7 +375,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     setError(null);
     try {
       const [statusRes, bundlesRes, trustRes] = await Promise.allSettled([
-        invokeAdminRpcRef.current<PluginStatusResponse>('plugins.status', { includeLogs: true }),
+        invokeAdminRpcRef.current<PluginStatusResponse>('plugins.status', {}),
         invokeAdminRpcRef.current<{ readonly bundles?: readonly InstalledBundleEntry[] | undefined }>('plugins.bundles.list', {}),
         invokeAdminRpcRef.current<{
           readonly records?: readonly PluginTrustRecordEntry[] | undefined;
@@ -760,9 +763,11 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {plugins.map((p) => {
               const verification = verifyResults[p.id];
+              const key = `${p.kind ?? 'plugin'}:${p.id}`;
+              const isLogOpen = openLogs.has(key);
               return (
                 <div
-                  key={`${p.kind ?? 'plugin'}:${p.id}`}
+                  key={key}
                   data-plugin-status-row={p.id}
                   style={{
                     padding: 8,
@@ -786,6 +791,15 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                       <button
                         type="button"
                         className="gv-btn"
+                        aria-expanded={isLogOpen}
+                        disabled={!client}
+                        onClick={() => setOpenLogs((open) => new Set(isLogOpen ? [...open].filter((k) => k !== key) : [...open, key]))}
+                      >
+                        <ScrollText size={12} /> Log
+                      </button>
+                      <button
+                        type="button"
+                        className="gv-btn"
                         data-plugin-verify={p.id}
                         disabled={!connected || busyKey !== null}
                         onClick={() => void handleVerifyPlugin(p.id, p.kind)}
@@ -804,6 +818,9 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
                     </div>
                   </div>
                   {p.reason && <div className="gv-muted" style={{ fontSize: 12 }}>{p.reason}</div>}
+                  {isLogOpen && client && (
+                    <PluginLogView client={client} call={invokeAdminRpc} pluginId={p.id} name={p.displayName || p.name || p.id} />
+                  )}
                   {verification && (
                     <div
                       data-plugin-verify-result={p.id}

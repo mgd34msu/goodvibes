@@ -8,6 +8,7 @@
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { relative } from 'node:path';
+import { isLongNumber } from '@goodvibes/redaction';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { isSafeRememberedCommandPrefix } from './command-expansion.ts';
 import { extractInlineCodeForTool } from './inline-code-inspection.ts';
@@ -86,7 +87,7 @@ function targetOf(value: unknown, paths: ReadonlySet<string>, depth = 0): unknow
     const text = value.trim();
     return text && !paths.has(text) ? text : undefined;
   }
-  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (typeof value === 'number' || typeof value === 'boolean' || isLongNumber(value)) return value;
   if (Array.isArray(value)) {
     const items = value.map((item) => targetOf(item, paths, depth + 1)).filter((item) => item !== undefined);
     return items.length > 0 ? items : undefined;

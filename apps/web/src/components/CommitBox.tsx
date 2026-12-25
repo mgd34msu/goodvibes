@@ -1,0 +1,119 @@
+import { useEffect, useRef, useSyncExternalStore, type Dispatch, type SetStateAction } from 'react';
+import { GitCommitHorizontal, X } from 'lucide-react';
+import { commitDoneLine, commitHooksLine, commitRunLine, splitCommitError, type GoodVibesClient } from '@goodvibes/client-runtime';
+import type { CommitOutcome } from '@goodvibes/contracts';
+import { folderCommits } from '../lib/folder-commits.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
+
+/** Makes a commit in `cwd`, shows which hook runs, and can stop it. */
+export function CommitBox({ client, cwd, message, onMessage, stageAll, onStageAll, trustChanges, onTrustFolder, onChanged, onNotify }: {
+  readonly client: GoodVibesClient;
+  readonly cwd: string;
+  readonly message: string;
+  readonly onMessage: Dispatch<SetStateAction<string>>;
+  readonly stageAll: boolean;
+  readonly onStageAll: (stageAll: boolean) => void;
+  /** Goes up when the user has decided about a folder. */
+  readonly trustChanges: number;
+  readonly onTrustFolder?: ((folder: string) => Promise<void>) | undefined;
+  /** Something was committed, or a hook may have changed files. */
+  readonly onChanged: () => void;
+  readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+}) {
+  const commits = folderCommits(client, cwd);
+  const { state, isCommitting, run, outcome, refusedMessage } = useSyncExternalStore(commits.subscribe, commits.read);
+  const isShown = useRef(true);
+  const latest = useRef({ message, onMessage, onChanged, refusedMessage });
+  latest.current = { message, onMessage, onChanged, refusedMessage };
+
+  useEffect(() => {
+    isShown.current = true;
+    return () => { isShown.current = false; };
+  }, []);
+
+  useEffect(() => { if (trustChanges > 0) void commits.load(); }, [commits, trustChanges]);
+
+  // The commit was refused while the panel was closed.
+  useEffect(() => {
+    if (!latest.current.message && latest.current.refusedMessage) latest.current.onMessage(latest.current.refusedMessage);
+  }, [commits]);
+
+  const wasCommitting = useRef(isCommitting);
+  useEffect(() => {
+    if (wasCommitting.current && !isCommitting) latest.current.onChanged();
+    wasCommitting.current = isCommitting;
+  }, [isCommitting]);
+
+  const commit = async (): Promise<void> => {
+    const text = message.trim();
+    const ended = text ? await commits.commit(text, stageAll) : null;
+    // The page has moved on to another computer.
+    if (!ended || (!isShown.current && client.getState().connection !== 'connected')) return;
+    if ('error' in ended) {
+      onNotify(splitCommitError(ended.error).head, 'error');
+      return;
+    }
+    onMessage((now) => (now.trim() === text ? '' : now));
+    onNotify(commitDoneLine(stageAll ? 'Staged all & committed' : 'Committed staged changes', ended.result), ended.result.afterwards ? 'info' : 'success');
+  };
+
+  const hooksNote = state ? commitHooksLine(state) : '';
+  return (
+    <>
+      <div className="gv-row-between">
+        <label className="gv-check-label" style={{ fontSize: 12 }}>
+          <input type="checkbox" checked={stageAll} onChange={(e) => onStageAll(e.target.checked)} />
+          Stage all modified files on commit
+        </label>
+      </div>
+      <div className="gv-row">
+        <input
+          className="gv-input"
+          style={{ flex: 1 }}
+          placeholder="Commit message..."
+          value={message}
+          onChange={(e) => onMessage(e.target.value)}
+        />
+        <button type="button" className="gv-btn gv-btn-accent" disabled={isCommitting || !message.trim()} onClick={() => void commit()}>
+          <GitCommitHorizontal size={13} /> {isCommitting ? 'Committing…' : 'Commit'}
+        </button>
+      </div>
+      {isCommitting && run && (run.hook || run.isStopping) && (
+        <div className="gv-row-between gv-commit-run">
+          <span role="status">{commitRunLine(run)}</span>
+          {run.hook && (
+            <button type="button" className="gv-btn" onClick={() => void commits.stop().catch((err: unknown) => onNotify(errMsg(err), 'error'))}>
+              {run.isStopping ? 'Stop Now' : 'Stop'}
+            </button>
+          )}
+        </div>
+      )}
+      {outcome && <CommitReport outcome={outcome} onDismiss={commits.dismiss} />}
+      {state && hooksNote && (
+        <div className="gv-row-between gv-commit-note">
+          <span className="gv-muted">{hooksNote}</span>
+          {onTrustFolder && state.hooks.length > 0 && !state.isTrusted && (
+            <button type="button" className="gv-btn" onClick={() => void onTrustFolder(state.trustFolder)}>Trust Folder</button>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
+function CommitReport({ outcome, onDismiss }: { readonly outcome: CommitOutcome; readonly onDismiss: () => void }) {
+  const isRefused = 'error' in outcome;
+  const { head, output } = isRefused
+    ? splitCommitError(outcome.error)
+    : { head: outcome.result.afterwards ?? '', output: outcome.result.hookOutput ?? '' };
+  if (!head && !output) return null;
+  return (
+    <div className="gv-commit-report">
+      <div className="gv-row-between">
+        <strong role={isRefused ? 'alert' : undefined} className={head ? 'gv-text-danger' : undefined}>{head || 'The hooks printed:'}</strong>
+        <button type="button" className="gv-icon-btn" aria-label="Dismiss" onClick={onDismiss}><X size={13} /></button>
+      </div>
+      {output && <pre className="gv-commit-output" tabIndex={0}>{output}</pre>}
+    </div>
+  );
+}

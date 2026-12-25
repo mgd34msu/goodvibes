@@ -5,15 +5,13 @@ import {
   followProgramSignIn,
   loadProgramAccount,
   loadProgramAccounts,
-  signInRef,
   startProgramSignIn,
   type GoodVibesClient,
-  type ProgramAccountRef,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import {
-  FIRST_ACCOUNT,
   isSignInOver,
+  type ProgramRef,
   type ProgramSignIn,
   type SignInAnswer,
   type SignInField,
@@ -64,23 +62,18 @@ export function programLoginName(typed: string): string {
   return OTHER_NAMES[typed] ?? typed;
 }
 
-/** What to type for one account; the name of a further one can hold blanks, which end a word there. */
-export function accountLoginName({ driverId, acpAgentId, profileId = FIRST_ACCOUNT }: ProgramAccountRef): string {
-  const program = acpAgentId ?? driverId;
-  return profileId === FIRST_ACCOUNT ? program : `${program}:${profileId}`;
-}
-
 /** This terminal is used from another machine, and that one has the browser. */
 export function isReachedOverSsh(): boolean {
   return Boolean(process.env['SSH_CONNECTION'] || process.env['SSH_TTY']);
 }
 
-export async function namedProgram(client: Client, name: string): Promise<ProgramAccountRef | undefined> {
+/** The program somebody typed, by the name it has here or the one they gave it. */
+export async function namedProgram(client: Client, name: string): Promise<ProgramRef | undefined> {
   const call: ProgramRpcCall = (method, params, options) => client.call(method, params, options);
   const { accounts } = await loadProgramAccounts(call);
-  const named = accounts.find((account) => accountLoginName(signInRef(account)) === name)
+  const named = accounts.find(({ driverId, acpAgentId }) => (acpAgentId ?? driverId) === name)
     ?? accounts.find((account) => account.name.toLowerCase() === name);
-  return named?.isOn ? signInRef(named) : undefined;
+  return named?.isOn ? { driverId: named.driverId, acpAgentId: named.acpAgentId } : undefined;
 }
 
 function oneLine(text: string): string {
@@ -182,11 +175,11 @@ async function chosenMethod(terminal: LineTerminal, name: string, methods: reado
   return methods.find((method) => method.id === id);
 }
 
-export async function signInToProgramInLines(client: Client, account: ProgramAccountRef, terminal: LineTerminal, remote: boolean): Promise<void> {
+export async function signInToProgramInLines(client: Client, program: ProgramRef, terminal: LineTerminal, remote: boolean): Promise<void> {
   const call: ProgramRpcCall = (method, params, callOptions) => client.call(method, params, callOptions);
   const say = (text: string): void => terminal.write(`${sanitizeDisplayText(text)}\n`);
   await terminal.untilStopped(async (stopped) => {
-    const known = await unlessStopped(loadProgramAccount(call, account), stopped);
+    const known = await unlessStopped(loadProgramAccount(call, program), stopped);
     if (!known) return;
     const { methods, name, help, signIn } = known;
     let running = signIn && !isSignInOver(signIn) ? signIn : undefined;
@@ -202,7 +195,7 @@ export async function signInToProgramInLines(client: Client, account: ProgramAcc
         return;
       }
       running = await unlessStopped(
-        startProgramSignIn(call, account, { method: method.id, remote }),
+        startProgramSignIn(call, program, { method: method.id, remote }),
         stopped,
         ({ id }) => { void cancelProgramSignIn(call, id).catch((err: unknown) => say(errorText(err))); },
       );

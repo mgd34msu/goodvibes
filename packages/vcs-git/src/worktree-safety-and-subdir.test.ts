@@ -7,6 +7,7 @@ import {
   commitStaged,
   createHiddenCheckpoint,
   createWorktree,
+  describeUnsavedWork,
   getGitStatus,
   inspectWorktreeSafety,
   mergeWorktreeBranch,
@@ -169,6 +170,51 @@ describe('resolveGitRepoRoot & inspectWorktreeSafety', () => {
       const detachedReport = await inspectWorktreeSafety(repo, detachedWt);
       expect(detachedReport.safeToDelete).toBe(false);
       expect(detachedReport.unmergedCommitsCount).toBe(1);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test('a worktree stays while something is only in one of its submodules, and goes when nothing is', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'gv-vcs-submodule-'));
+    const lib = join(base, 'lib');
+    const repo = join(base, 'repo');
+    const worktree = join(base, 'worktree');
+    const inLib = join(worktree, 'lib');
+    const git = async (cwd: string, ...args: string[]): Promise<void> => {
+      const res = await runContained(['git', '-c', 'protocol.file.allow=always', '-c', 'user.name=T', '-c', 'user.email=t@goodvibes.local', ...args], { cwd, workspaceRoot: cwd });
+      if (res.exitCode !== 0) throw new Error(res.stderr);
+    };
+    const cleanUp = async (): Promise<string | undefined> => {
+      await pruneOrphanManagedWorktrees(repo, new Set(), { minAgeMs: 0 });
+      return existsSync(worktree) ? describeUnsavedWork(await inspectWorktreeSafety(repo, worktree)) : undefined;
+    };
+    try {
+      for (const dir of [lib, repo]) {
+        mkdirSync(dir);
+        await initRepo(dir);
+      }
+      await git(repo, 'submodule', 'add', lib, 'lib');
+      await git(repo, 'commit', '-m', 'with lib');
+      await createWorktree({ repoRoot: repo, branchName: 'gv/subagent-lib', worktreePath: worktree, ownership: 'subagent' });
+      await git(worktree, 'submodule', 'update', '--init');
+
+      writeFileSync(join(inLib, 'new.txt'), 'new\n');
+      expect(await cleanUp()).toBe('1 uncommitted/untracked file(s) in the submodule "lib"');
+      await expect(removeManagedWorktree(repo, worktree)).rejects.toThrow('in the submodule "lib"');
+
+      await git(inLib, 'add', '-A');
+      await git(inLib, 'stash');
+      expect(await cleanUp()).toBe('stashed changes in the submodule "lib"');
+
+      await git(inLib, 'stash', 'pop');
+      await git(inLib, 'checkout', '-b', 'mine');
+      await git(inLib, 'commit', '-m', 'mine');
+      await git(inLib, 'checkout', '--detach', 'HEAD~1');
+      expect(await cleanUp()).toBe('1 commit(s) that were never pushed in the submodule "lib"');
+
+      await git(inLib, 'push', 'origin', 'mine');
+      expect(await cleanUp()).toBeUndefined();
     } finally {
       rmSync(base, { recursive: true, force: true });
     }

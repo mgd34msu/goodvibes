@@ -1,5 +1,6 @@
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import type { QuickJSDeferredPromise, QuickJSHandle } from 'quickjs-emscripten-core';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import { assertSafePublicHttpUrl } from '@goodvibes/sandbox';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import {
@@ -514,7 +515,7 @@ export function attachPluginHostApis(
       }
       return async () => {
         const hit = fallbackKv.get(key);
-        return hit ? (JSON.parse(hit.json) as unknown) : undefined;
+        return hit ? parseJsonExactly(hit.json) : undefined;
       };
     });
 
@@ -538,7 +539,7 @@ export function attachPluginHostApis(
       if (valueBytes > MAX_PLUGIN_STORAGE_VALUE_BYTES) {
         throw new Error(`api.storage.set value for "${key}" exceeds ${MAX_PLUGIN_STORAGE_VALUE_BYTES} byte limit`);
       }
-      const parsedValue = JSON.parse(serialized) as unknown;
+      const parsedValue = parseJsonExactly(serialized);
       const handler = options.host?.hostStorageSet;
       if (handler) {
         return async () => {

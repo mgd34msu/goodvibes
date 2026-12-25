@@ -15,7 +15,9 @@ import {
 import type { DriverId } from '@goodvibes/contracts';
 import { inspectorRefreshTicketMap, loadResourceInspector, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
 import { filterInspectorItems } from './modals.ts';
-import type { AccountsEditorView, AccountsRow, AccountsView } from './modals/program-accounts.ts';
+import { doneNotice, failedNotice, failure } from './modals/notice.ts';
+import type { PageRow } from './modals/pages.ts';
+import { rowOfHit, type PagesOnScreen } from './pages.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
 import { deleteLastCodePoint } from './width.ts';
 
@@ -47,12 +49,12 @@ function hasChanges({ before, draft }: ContractChangeScreen): boolean {
   return before !== undefined && !contractChange(before, draft).isEmpty;
 }
 
-function runRows(screen: ContractChangeScreen): AccountsRow[] {
+function runRows(screen: ContractChangeScreen): PageRow[] {
   const { contract, candidates, isLaunching } = screen;
   if (!contract || contract.status === 'completed' || contract.status === 'cancelled') return [];
   return [
     { id: 'candidates', label: 'Candidates', right: `${candidates}` },
-    ...contractCandidates(candidates, screen.drivers).map(({ driverId }, idx): AccountsRow => ({ id: `driver:${idx}`, label: `Candidate ${idx + 1}`, right: driverId })),
+    ...contractCandidates(candidates, screen.drivers).map(({ driverId }, idx): PageRow => ({ id: `driver:${idx}`, label: `Candidate ${idx + 1}`, right: driverId })),
     {
       id: 'run',
       label: isLaunching ? 'Launching…' : `Run Best-of-${candidates}`,
@@ -62,11 +64,11 @@ function runRows(screen: ContractChangeScreen): AccountsRow[] {
   ];
 }
 
-function rowsOf(screen: ContractChangeScreen): AccountsRow[] {
+function rowsOf(screen: ContractChangeScreen): PageRow[] {
   const { contract, before, attempts, draft, isSaving } = screen;
   const moreRows = [
     ...runRows(screen),
-    ...attempts.map((attempt): AccountsRow => ({
+    ...attempts.map((attempt): PageRow => ({
       id: `attempt:${attempt.id}`,
       label: `${attempt.label} (${attempt.driverId})`,
       detail: attempt.summary.replace(/\s+/g, ' ').trim(),
@@ -76,7 +78,7 @@ function rowsOf(screen: ContractChangeScreen): AccountsRow[] {
   if (!contract || !before || unchangeableReason(contract)) return moreRows;
   const change = contractChange(before, draft);
   return [
-    ...draft.map((criterion, idx): AccountsRow => {
+    ...draft.map((criterion, idx): PageRow => {
       const mark = criterion.isDropped ? 'dropped' : !criterion.id ? 'new' : change.reword[criterion.id] !== undefined ? 'reworded' : undefined;
       return { id: `criterion:${idx}`, label: criterion.text, ...(mark ? { right: mark } : {}), isMuted: criterion.isDropped };
     }),
@@ -92,13 +94,7 @@ function rowsOf(screen: ContractChangeScreen): AccountsRow[] {
 }
 
 /** What is drawn; everything that can change on the screen is in it. */
-export function contractChangeOnScreen(screen: ContractChangeScreen): {
-  readonly view: AccountsView;
-  readonly machine: undefined;
-  readonly selectedIndex: number;
-  readonly editor: AccountsEditorView | undefined;
-  readonly notice: string | undefined;
-} {
+export function contractChangeOnScreen(screen: ContractChangeScreen): PagesOnScreen {
   const { contract, editor } = screen;
   const reason = contract && unchangeableReason(contract);
   return {
@@ -114,7 +110,6 @@ export function contractChangeOnScreen(screen: ContractChangeScreen): {
       rows: rowsOf(screen),
       keys: [['ctrl+d', 'drop or keep']],
     },
-    machine: undefined,
     selectedIndex: screen.selectedIndex,
     editor: editor && {
       label: editor.at < screen.draft.length ? 'Criterion' : 'New criterion',
@@ -131,8 +126,6 @@ function whileShown(tui: TuiSessionState, screen: ContractChangeScreen): () => b
   const { hostGen } = tui;
   return () => !tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === screen;
 }
-
-const words = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 export function openContractChange(
   tui: TuiSessionState,
@@ -171,7 +164,7 @@ function load(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
       if (isShown()) actions.renderNow();
     },
     (err: unknown) => {
-      screen.statusNotice = words(err);
+      screen.statusNotice = failure(err);
       if (isShown()) actions.renderNow();
     },
   );
@@ -215,7 +208,7 @@ function save(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
   if (!before || screen.isSaving) return;
   const { instruction, add, reword, dropIds, problem } = contractChange(before, screen.draft);
   if (problem) {
-    screen.statusNotice = problem;
+    screen.statusNotice = failedNotice(problem);
     return;
   }
   screen.isSaving = true;
@@ -223,10 +216,10 @@ function save(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
   void tui.client.call('contracts.amend', { contractId, instruction, add, reword, dropIds }).then(async () => {
     const fresh = await loadResourceInspector(tui, 'work');
     list.items = fresh.items;
-    if (isShown()) backToList(tui, actions, screen, 'Changed the contract. It has new rounds.');
+    if (isShown()) backToList(tui, actions, screen, doneNotice('Changed the contract. It has new rounds.'));
   }).catch((err: unknown) => {
     screen.isSaving = false;
-    screen.statusNotice = words(err);
+    screen.statusNotice = failure(err);
     if (isShown()) actions.renderNow();
   });
 }
@@ -242,8 +235,8 @@ function run(tui: TuiSessionState, actions: Actions, screen: ContractChangeScree
     if (isShown()) actions.renderNow();
   };
   void tui.client.call('contracts.run', { contractId, candidates: contractCandidates(candidates, drivers) }).then(
-    () => end(`Launched Best-of-${candidates} contract run`),
-    (err: unknown) => end(words(err)),
+    () => end(doneNotice(`Launched Best-of-${candidates} contract run`)),
+    (err: unknown) => end(failure(err)),
   );
 }
 
@@ -348,8 +341,8 @@ export function handleContractChangeKey(
 }
 
 export function clickContractChange(tui: TuiSessionState, actions: Actions, screen: ContractChangeScreen, hitId: string): void {
-  const at = hitId.startsWith('paccount:') ? Number.parseInt(hitId.slice('paccount:'.length), 10) : Number.NaN;
-  if (screen.editor || !Number.isInteger(at)) return;
+  const at = rowOfHit(hitId);
+  if (screen.editor || at === undefined) return;
   screen.selectedIndex = at;
   handleContractChangeKey(tui, actions, screen, { kind: 'key', name: 'return' }, 'choose');
 }

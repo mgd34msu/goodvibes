@@ -18,6 +18,8 @@ export interface PagedList<T> extends ListPage<T> {
   readonly shownQuery: string;
   readonly hasMore: boolean;
   readonly setQuery: (query: string) => void;
+  /** Searches at once, for a search that is started with a button. Rejects when that fails. */
+  readonly search: (query: string) => Promise<void>;
   readonly loadMore: () => void;
   /** Reads the list again, as far as it was shown. Rejects when that fails. */
   readonly reload: () => Promise<void>;
@@ -71,6 +73,12 @@ export function usePagedList<T extends { readonly id: string }>(
     [readFromStart],
   );
 
+  const search = useCallback((next: string): Promise<void> => {
+    queryRef.current = next;
+    setQueryText(next);
+    return readFromStart(LIST_PAGE_ROWS);
+  }, [readFromStart]);
+
   const setQuery = useCallback((next: string): void => {
     dropPending();
     queryRef.current = next;
@@ -117,6 +125,7 @@ export function usePagedList<T extends { readonly id: string }>(
     shownQuery: shown.query,
     hasMore: shown.read < shown.total,
     setQuery,
+    search,
     loadMore,
     reload,
   };

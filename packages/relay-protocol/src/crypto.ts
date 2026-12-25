@@ -70,7 +70,14 @@ const SAS_WORDLIST: readonly string[] = [
 
 // ─── Pure Binary & Encoding Utilities ────────────────────────────────────────
 
+/** Not there in older browsers. It is much faster, and the service answers nobody else while it writes out a large answer. */
+type WithToBase64 = Uint8Array & {
+  readonly toBase64?: ((options: { readonly alphabet: 'base64url'; readonly omitPadding: true }) => string) | undefined;
+};
+
 export function base64UrlEncode(bytes: Uint8Array): string {
+  const { toBase64 } = bytes as WithToBase64;
+  if (toBase64) return toBase64.call(bytes, { alphabet: 'base64url', omitPadding: true });
   const chunkSize = 0x8000;
   let binary = '';
   for (let i = 0; i < bytes.byteLength; i += chunkSize) {

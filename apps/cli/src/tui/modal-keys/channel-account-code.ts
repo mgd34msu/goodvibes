@@ -1,17 +1,12 @@
 import { unrefTimer } from '@goodvibes/contracts';
-import { filterInspectorItems, type ResourceInspectorItem } from '../modals.ts';
-import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
+import type { ResourceInspectorItem } from '../modals.ts';
+import { doneNotice, failure } from '../modals/notice.ts';
+import type { TuiSessionActions, TuiSessionState } from '../tui-state.ts';
+import { showItems, type InspectorModal } from './inspector-items.ts';
 import { callAutoEnableRpc, inspectorRefreshTicketMap, isModalInFlight, loadResourceInspector, setModalInFlight } from './loaders.ts';
-
-type InspectorModal = Extract<ActiveWorkspaceModal, { kind: 'inspector' }>;
 
 const LOOK_EVERY_MS = 3_000;
 const looking = new WeakSet<InspectorModal>();
-
-function showItems(wm: InspectorModal, items: ResourceInspectorItem[]): void {
-  wm.items = items;
-  wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, filterInspectorItems(items, wm.query).length - 1));
-}
 
 /** While a one-time code waits to be sent and the channel list is open, look whether it has arrived. */
 export function followAccountCodes(tui: TuiSessionState, actions: Pick<TuiSessionActions, 'renderNow'>, wm: InspectorModal): void {
@@ -33,7 +28,7 @@ export function followAccountCodes(tui: TuiSessionState, actions: Pick<TuiSessio
           return now !== undefined && now.status === 'ok' && !now.accountCode;
         });
         showItems(wm, fresh.items);
-        if (added) wm.statusNotice = `Your account was added to ${added.label}`;
+        if (added) wm.statusNotice = doneNotice(`Your account was added to ${added.label}`);
         actions.renderNow();
       }
       followAccountCodes(tui, actions, wm);
@@ -61,7 +56,7 @@ export function createAccountCode(tui: TuiSessionState, actions: TuiSessionActio
     })
     .catch((err) => {
       if (!isOpen()) return;
-      wm.statusNotice = err instanceof Error ? err.message : String(err);
+      wm.statusNotice = failure(err);
       actions.renderNow();
     })
     .finally(() => {

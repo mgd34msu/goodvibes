@@ -8,19 +8,11 @@ import type { DriverId } from './programs.ts';
 /** The programs GoodVibes can ask for their conversations, beside the ACP agents. */
 export const KEEPS_CONVERSATIONS: readonly DriverId[] = ['claude-code', 'codex', 'opencode', 'muse'];
 
-/** A program that can be asked for its conversations, with the account they belong to. */
+/** A program that can be asked for its conversations. */
 export interface ConversationSource {
   readonly driverId: DriverId;
   readonly acpAgentId?: string | undefined;
-  readonly profileId?: string | undefined;
   readonly name: string;
-  /** The name of the account, when the program has more than one. Accounts that share their conversations are one source. */
-  readonly account?: string | undefined;
-}
-
-/** What the user reads for a source. */
-export function conversationSourceName({ name, account }: Pick<ConversationSource, 'name' | 'account'>): string {
-  return account === undefined || account === name ? name : `${name} · ${account}`;
 }
 
 /** A conversation as its program lists it. */

@@ -89,7 +89,11 @@ describe('vcs-git handoff-bundle', () => {
     const headSha = await runGit(here, ['rev-parse', 'HEAD']);
 
     writeFileSync(join(here, 'feature.ts'), 'export const feature = 2;\n', 'utf8');
-    await runGit(here, ['add', 'feature.ts']);
+    // An ignored file that was staged all the same, and changed since
+    writeFileSync(join(here, '.git', 'info', 'exclude'), '*.cfg\n', 'utf8');
+    writeFileSync(join(here, 'local.cfg'), 'staged\n', 'utf8');
+    await runGit(here, ['add', '-f', 'feature.ts', 'local.cfg']);
+    writeFileSync(join(here, 'local.cfg'), 'changed since\n', 'utf8');
     writeFileSync(join(here, 'README.md'), 'hello\nnot staged\n', 'utf8');
     writeFileSync(join(here, 'logo.png'), picture(2));
     writeFileSync(join(here, 'tracked', '.goodvibes', 'rules.md'), 'ours, changed\n', 'utf8');
@@ -125,7 +129,9 @@ describe('vcs-git handoff-bundle', () => {
     expect(readlinkSync(join(arrived.worktreePath, 'link.txt'))).toBe('README.md');
     expect(existsSync(join(arrived.worktreePath, 'old.txt'))).toBe(false);
     expect(await runGit(arrived.worktreePath, ['rev-parse', 'HEAD'])).toBe(headSha);
-    expect(await runGit(arrived.worktreePath, ['diff', '--cached', '--name-only'])).toBe('feature.ts');
+    expect(await runGit(arrived.worktreePath, ['diff', '--cached', '--name-only'])).toBe('feature.ts\nlocal.cfg');
+    expect(await runGit(arrived.worktreePath, ['show', ':local.cfg'])).toBe('staged');
+    expect(read('local.cfg')).toBe('changed since\n');
     expect(existsSync(hookSentinel)).toBe(false);
 
     const prune = () => pruneOrphanManagedWorktrees(there, new Set(), { minAgeMs: 0, deleteBranches: true });

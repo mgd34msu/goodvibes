@@ -1,6 +1,6 @@
 import { shownMessage, type ApprovalRecord, type AutonomyLevel, type FleetNodeRecord, type PermissionMode, type QueuedMessageRecord } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { approvalChoices, approvalDetailLabel } from '@goodvibes/client-runtime';
+import { approvalChoices, approvalDetailLabel, formatElapsed } from '@goodvibes/client-runtime';
 import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import {
@@ -36,8 +36,6 @@ import {
   TERM_KEYBOARD_EXT_ENABLE,
   TERM_MOUSE_DISABLE,
   TERM_MOUSE_ENABLE,
-  TERM_PASTE_DISABLE,
-  TERM_PASTE_ENABLE,
   type TerminalLifecycleController,
 } from './selection-clipboard.ts';
 import { renderSplashAnsi, type SplashOptions } from './splash.ts';
@@ -49,7 +47,7 @@ import {
   type TuiThemePalette,
   type TuiThemeTokens,
 } from './themes.ts';
-import { formatElapsed } from './tool-words.ts';
+import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './typed-ahead.ts';
 import { fitDisplayWidth, getDisplayWidth, segmentGraphemes, stripAnsi, truncateDisplay, wrapAnsiLine, wrapAnsiLineDetailed } from './width.ts';
 import { computeWrappedTranscriptRows, TranscriptWrapCache, type TranscriptRow, type WrapCacheStats, type WrappedTranscriptRow } from './wrap-cache.ts';
 
@@ -1657,8 +1655,8 @@ export function buildScreenFrame(
   const asked = state.pendingApproval?.questions?.[state.questionIndex ?? 0];
   const visibleComposerLines = wrappedComposer.lines
     .slice(visibleStart, visibleStart + maxComposerLines)
-    // A secret answer is typed hidden; a slash command stays readable.
-    .map((line) => (asked?.secret && !state.composer.getDisplayText().startsWith('/') ? '•'.repeat(stripAllAnsi(line).length) : line));
+    // A secret answer is typed hidden.
+    .map((line) => (asked?.secret ? '•'.repeat(stripAllAnsi(line).length) : line));
   const modeBarHex = autonomyBarColor(state.header.autonomyLevel, tokens, spinnerTick);
   const barFg = fg(modeBarHex);
   const fillBg = bg(tokens.backgroundElement);

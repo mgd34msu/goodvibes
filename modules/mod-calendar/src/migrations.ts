@@ -42,7 +42,7 @@ const MOD_CALENDAR_V2_MARK_ALL_DAY = `
 `;
 
 // Feeds that did not change since would answer "not modified" and keep the wrong times they were read with.
-const MOD_CALENDAR_V2_READ_FEEDS_AGAIN = 'UPDATE mod_calendar_subscriptions SET etag = NULL';
+const MOD_CALENDAR_READ_FEEDS_AGAIN ='UPDATE mod_calendar_subscriptions SET etag = NULL';
 
 // 4.3.0 kept the events of a feed or an account that was removed. A feed's events were all in the calendar "sub_<feed>".
 const MOD_CALENDAR_V2_FEED_EVENTS = `
@@ -55,6 +55,15 @@ const MOD_CALENDAR_V2_FEED_EVENTS = `
 const MOD_CALENDAR_V2_ACCOUNT_EVENTS = `
   DELETE FROM mod_calendar_events
    WHERE account_id IS NOT NULL AND account_id NOT IN (SELECT id FROM mod_calendar_accounts);
+`;
+
+// The events the user deleted here that their feed or calendar still has: `dates_json` lists the deleted dates of a series, NULL is the whole event.
+const MOD_CALENDAR_V4_DELETED_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_calendar_deleted (
+    event_id TEXT PRIMARY KEY,
+    calendar_id TEXT NOT NULL,
+    dates_json TEXT
+  );
 `;
 
 export function hasTable(db: Database, name: string): boolean {
@@ -79,7 +88,7 @@ export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 2,
     name: 'mod_calendar_v2_dates_and_sources',
-    checksumSource: `additive-v2:${MOD_CALENDAR_V2_COLUMNS.map(([c]) => c).join(',')}\n${MOD_CALENDAR_V2_MARK_ALL_DAY}\n${MOD_CALENDAR_V2_READ_FEEDS_AGAIN}\n${MOD_CALENDAR_V2_FEED_EVENTS}\n${MOD_CALENDAR_V2_ACCOUNT_EVENTS}`,
+    checksumSource: `additive-v2:${MOD_CALENDAR_V2_COLUMNS.map(([c]) => c).join(',')}\n${MOD_CALENDAR_V2_MARK_ALL_DAY}\n${MOD_CALENDAR_READ_FEEDS_AGAIN}\n${MOD_CALENDAR_V2_FEED_EVENTS}\n${MOD_CALENDAR_V2_ACCOUNT_EVENTS}`,
     up(db: Database): void {
       const cols = new Set(
         db.query<{ name: string }, []>('PRAGMA table_info(mod_calendar_events)').all().map((c) => c.name),
@@ -89,10 +98,27 @@ export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       }
       db.exec(MOD_CALENDAR_V2_MARK_ALL_DAY);
       if (hasTable(db, 'mod_calendar_subscriptions')) {
-        db.exec(MOD_CALENDAR_V2_READ_FEEDS_AGAIN);
+        db.exec(MOD_CALENDAR_READ_FEEDS_AGAIN);
         db.exec(MOD_CALENDAR_V2_FEED_EVENTS);
       }
       if (hasTable(db, 'mod_calendar_accounts')) db.exec(MOD_CALENDAR_V2_ACCOUNT_EVENTS);
+    },
+  },
+  {
+    // 4.4.0 did not read the time zone a calendar names for itself.
+    version: 3,
+    name: 'mod_calendar_v3_read_feeds_again',
+    checksumSource: MOD_CALENDAR_READ_FEEDS_AGAIN,
+    up(db: Database): void {
+      if (hasTable(db, 'mod_calendar_subscriptions')) db.exec(MOD_CALENDAR_READ_FEEDS_AGAIN);
+    },
+  },
+  {
+    version: 4,
+    name: 'mod_calendar_v4_deleted_feed_events',
+    checksumSource: MOD_CALENDAR_V4_DELETED_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CALENDAR_V4_DELETED_DDL);
     },
   },
 ];

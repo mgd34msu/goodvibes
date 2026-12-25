@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Calendar, CreditCard, Gift, Heart, Home, Mail, Send, Trash2, User } from 'lucide-react';
+import { Calendar, CreditCard, Gift, Heart, Home, Mail, Send, Trash2, User, X } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { isPurchaseWait, PURCHASE_TOOL, PURCHASE_WAIT } from '@goodvibes/contracts';
 import { eventDaysInMonth, eventWhen, localDateTimeInput } from '../lib/calendar-dates.ts';
@@ -9,6 +9,7 @@ import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { CardCvvField } from './CardCvvField.tsx';
 import { CardExpiryFields, formatExpiry, isCurrentExpiry, NO_EXPIRY } from './CardExpiryFields.tsx';
 import { HaEntityList, type HaEntity } from './HaEntityList.tsx';
+import { MailAttachments, MailContent, type MailAttachment } from './MailAttachments.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 
 type MailFolder = 'inbox' | 'sent' | 'drafts' | 'archive';
@@ -46,7 +47,7 @@ export function PersonalView(props: {
   const [tab, setTab] = useState<PersonalTab>('calendar');
   const [disabledMod, setDisabledMod] = useState<string | null>(null);
 
-  const [emails, setEmails] = useState<Array<{ id: string; fromAddr: string; toAddr: string; subject: string; body: string }>>([]);
+  const [emails, setEmails] = useState<Array<{ id: string; fromAddr: string; toAddr: string; subject: string; body: string; attachments?: readonly MailAttachment[] }>>([]);
   /** The folder the listed mail is from; the ref is the one asked for last, which may still be loading. */
   const [mailFolder, setMailFolder] = useState<MailFolder>('inbox');
   const mailFolderRef = useRef<MailFolder>('inbox');
@@ -67,7 +68,7 @@ export function PersonalView(props: {
   const [expFromPattern, setExpFromPattern] = useState('');
   const [expSubjectPattern, setExpSubjectPattern] = useState('');
   const [expTtlHours, setExpTtlHours] = useState('72');
-  const [selectedEmail, setSelectedEmail] = useState<{ id: string; folder: MailFolder; fromAddr: string; toAddr?: string; subject: string; body: string; accountId?: string; createdAt?: number } | null>(null);
+  const [selectedEmail, setSelectedEmail] = useState<{ id: string; folder: MailFolder; fromAddr: string; toAddr?: string; replyTo?: string; subject: string; body: string; accountId?: string; createdAt?: number; attachments?: readonly MailAttachment[] } | null>(null);
   const [events, setEvents] = useState<Array<{
     readonly id: string;
     readonly title: string;
@@ -199,6 +200,8 @@ export function PersonalView(props: {
   const [ownerTz, setOwnerTz] = useState('');
   /** The profile as stored, so that saving sends only what was changed in the fields. */
   const [storedOwner, setStoredOwner] = useState<{ displayName?: string; email?: string; timezone?: string }>({});
+  const storedOwnerRef = useRef(storedOwner);
+  storedOwnerRef.current = storedOwner;
   const [ownerNotes, setOwnerNotes] = useState<Array<{
     readonly id: string;
     readonly section: 'preferences' | 'relationships' | 'routines' | 'work' | 'addresses' | 'general';
@@ -215,6 +218,8 @@ export function PersonalView(props: {
   const [mailBody, setMailBody] = useState('');
   /** The account chosen to send from; '' is the mailbox from the settings, null the first in the list. */
   const [mailFrom, setMailFrom] = useState<string | null>(null);
+  /** The mail that the one being written answers. */
+  const [answeredMail, setAnsweredMail] = useState<{ readonly id: string; readonly subject: string } | null>(null);
   const [syncingMail, setSyncingMail] = useState(false);
   const mailSenders = [
     ...(configuredMailSender ? [{ id: '', name: configuredMailSender.address ?? 'The mailbox set up in the settings' }] : []),
@@ -263,6 +268,7 @@ export function PersonalView(props: {
   const payCheckGenRef = useRef(0);
   const budgetGenRef = useRef(0);
   const giftsGenRef = useRef(0);
+  const notesGenRef = useRef(0);
   const sendingEmailRef = useRef(false);
   const callingHaServiceRef = useRef(false);
   const mountedRef = useRef(true);
@@ -330,6 +336,7 @@ export function PersonalView(props: {
       setEmailAccounts([]);
       setConfiguredMailSender(null);
       setMailFrom(null);
+      setAnsweredMail(null);
       setSyncingMail(false);
       setEmailExpectations([]);
       setExpLabel('');
@@ -455,16 +462,20 @@ export function PersonalView(props: {
         setStoredPurchaseWait(waitRes ? String(isPurchaseWait(waitRes.value) ? waitRes.value : PURCHASE_WAIT.default) : '');
         setRuleProfileId((prev) => (prev && profiles.some((p) => p.id === prev) ? prev : (profiles[0]?.id ?? '')));
       } else if (targetTab === 'profile') {
+        const notesGen = ++notesGenRef.current;
         const [res, notesRes] = await Promise.all([
           reqClient.call<{ profile: { displayName?: string; email?: string; timezone?: string } | null }>('owner.get', {}),
           reqClient.call<{ notes?: typeof ownerNotes }>('owner.notes.list', {}).catch(() => ({ notes: [] })),
         ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setOwnerName(res.profile?.displayName ?? '');
-        setOwnerEmail(res.profile?.email ?? '');
-        setOwnerTz(res.profile?.timezone ?? '');
-        setStoredOwner(res.profile ?? {});
-        setOwnerNotes(notesRes.notes ?? []);
+        // A field with unsaved text in it keeps that text, for example when the connection comes back.
+        const known = storedOwnerRef.current;
+        const next = res.profile ?? {};
+        setOwnerName((typed) => (typed.trim() === (known.displayName ?? '') ? (next.displayName ?? '') : typed));
+        setOwnerEmail((typed) => (typed.trim() === (known.email ?? '') ? (next.email ?? '') : typed));
+        setOwnerTz((typed) => (typed.trim() === (known.timezone ?? '') ? (next.timezone ?? '') : typed));
+        setStoredOwner(next);
+        if (notesGen === notesGenRef.current) setOwnerNotes(notesRes.notes ?? []);
       } else if (targetTab === 'home') {
         try {
           const res = await reqClient.call<{ states: typeof haStates }>('ha.states', {});
@@ -523,6 +534,16 @@ export function PersonalView(props: {
     listedPurchasesRef.current = openPurchases;
     if (tab === 'payments' && state.connection === 'connected') void loadTab('payments');
   }, [openPurchases]);
+
+  /** Only the notes, after one of them changed; the profile's fields may hold text that isn't saved yet. */
+  const reloadOwnerNotes = async (): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
+    const reqGen = ++notesGenRef.current;
+    const res = await reqClient.call<{ notes?: typeof ownerNotes }>('owner.notes.list', {});
+    if (reqGen === notesGenRef.current && isCurrentHost(reqClient, reqHostGen)) setOwnerNotes(res.notes ?? []);
+  };
 
   const enableMod = async (modId: string): Promise<void> => {
     const reqClient = client;
@@ -1095,6 +1116,14 @@ export function PersonalView(props: {
                 ) : (
                   <div className="gv-muted" style={{ fontSize: 12 }}>From: {mailSender.name}</div>
                 ))}
+                {answeredMail && (
+                  <div className="gv-row-between gv-muted" style={{ fontSize: 12 }}>
+                    <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>In reply to: {answeredMail.subject}</span>
+                    <button type="button" className="gv-btn" aria-label="Not a reply" title="Not a reply" onClick={() => setAnsweredMail(null)}>
+                      <X size={13} />
+                    </button>
+                  </div>
+                )}
                 <input className="gv-input" placeholder="To (recipient@example.com)" value={mailTo} onChange={(e) => setMailTo(e.target.value)} />
                 <input className="gv-input" placeholder="Subject" value={mailSubject} onChange={(e) => setMailSubject(e.target.value)} />
                 <textarea className="gv-input" rows={4} placeholder="Message body..." value={mailBody} onChange={(e) => setMailBody(e.target.value)} />
@@ -1114,9 +1143,10 @@ export function PersonalView(props: {
                         subject: mailSubject.trim(),
                         body: mailBody,
                         ...(mailSender?.id ? { accountId: mailSender.id } : {}),
-                      });
+                        ...(answeredMail ? { repliesTo: answeredMail.id } : {}),
+                      }, { timeoutMs: 0 });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setMailTo(''); setMailSubject(''); setMailBody(''); setMailFrom(null);
+                      setMailTo(''); setMailSubject(''); setMailBody(''); setMailFrom(null); setAnsweredMail(null);
                       await loadTab();
                       if (isCurrentHost(reqClient, reqHostGen)) onNotify('Sent email', 'success');
                     } catch (err) {
@@ -1334,6 +1364,7 @@ export function PersonalView(props: {
                         {listsOwnMail ? `To: ${em.toAddr}` : `From: ${em.fromAddr}`}
                       </div>
                       <div>{em.body}</div>
+                      <MailAttachments client={client} attachments={em.attachments} onNotify={onNotify} />
                     </div>
                   ))
                 )}
@@ -1347,8 +1378,9 @@ export function PersonalView(props: {
                             type="button"
                             className="gv-btn"
                             onClick={() => {
-                              setMailTo(selectedEmail.folder === 'sent' ? selectedEmail.toAddr ?? '' : selectedEmail.fromAddr);
-                              setMailSubject(selectedEmail.subject.startsWith('Re:') ? selectedEmail.subject : `Re: ${selectedEmail.subject}`);
+                              setMailTo(selectedEmail.folder === 'sent' ? selectedEmail.toAddr ?? '' : selectedEmail.replyTo ?? selectedEmail.fromAddr);
+                              setMailSubject(/^re:/i.test(selectedEmail.subject) ? selectedEmail.subject : `Re: ${selectedEmail.subject}`);
+                              setAnsweredMail({ id: selectedEmail.id, subject: selectedEmail.subject });
                               const cameTo = mailSenders.find((s) => s.id === (selectedEmail.accountId === 'default' ? '' : selectedEmail.accountId ?? ''));
                               setMailFrom(cameTo?.id ?? null);
                               onNotify(
@@ -1365,10 +1397,11 @@ export function PersonalView(props: {
                         <button type="button" className="gv-btn" onClick={() => setSelectedEmail(null)}>Close</button>
                       </div>
                     </div>
-                    <div className="gv-muted" style={{ fontSize: 12 }}>
+                    <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>
                       From: {selectedEmail.fromAddr}{selectedEmail.toAddr ? ` · To: ${selectedEmail.toAddr}` : ''}
+                      {selectedEmail.replyTo ? ` · Reply to: ${selectedEmail.replyTo}` : ''}
                     </div>
-                    <pre className="gv-code" style={{ whiteSpace: 'pre-wrap', maxHeight: 240, overflowY: 'auto' }}>{selectedEmail.body}</pre>
+                    <MailContent key={selectedEmail.id} client={client} body={selectedEmail.body} attachments={selectedEmail.attachments} onNotify={onNotify} />
                   </div>
                 )}
               </div>
@@ -2399,7 +2432,7 @@ export function PersonalView(props: {
                     onClick={() => void runGuardedMutation(
                       (c) => c.call<{ undoneId?: string | null }>('owner.undo', {}),
                       async (res) => {
-                        await loadTab('profile');
+                        await reloadOwnerNotes();
                         onNotify(
                           res?.undoneId ? `Undid owner note ${res.undoneId}` : 'No owner notes to undo',
                           res?.undoneId ? 'info' : 'info',
@@ -2455,8 +2488,8 @@ export function PersonalView(props: {
                         ...(ownerNoteDisclosure !== 'auto' ? { disclosure: ownerNoteDisclosure } : {}),
                       }),
                       async () => {
-                        setOwnerNoteText('');
-                        await loadTab('profile');
+                        setOwnerNoteText((typed) => (typed === ownerNoteText ? '' : typed));
+                        await reloadOwnerNotes();
                         onNotify('Added owner note', 'success');
                       },
                     )}
@@ -2481,7 +2514,7 @@ export function PersonalView(props: {
                         onClick={() => void runGuardedMutation(
                           (c) => c.call('owner.undo', { noteId: n.id }),
                           async () => {
-                            await loadTab('profile');
+                            await reloadOwnerNotes();
                             onNotify('Removed owner note', 'info');
                           },
                         )}

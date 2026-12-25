@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
-import { redactKnownValues } from '@goodvibes/redaction';
+import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { REASONING_BUDGET_TOKENS } from './provider-catalog.ts';
 import { documentedMaxOutput, normalizedAnthropicCapKey } from './catalog.ts';
@@ -24,6 +24,7 @@ import {
   collectEndpointSecrets,
   deduplicateToolCallIds,
   deleteHeaderCaseInsensitive,
+  errorInAnswer,
   fetchProviderOnce,
   finiteNumber,
   nonNegativeFiniteNumber,
@@ -34,18 +35,28 @@ import {
   MAX_SSE_TOTAL_STREAM_BYTES,
   MAX_STREAM_THINKING_BLOCKS,
   MAX_STREAM_TOOL_CALLS,
+  mayLackFinalEvent,
   nonEmptyString,
   notePieceOfAnswer,
   readSseLines,
   readWireJsonResponse,
   setHeaderCaseInsensitive,
   stripProviderPrefix,
-  type ConversationMessage,
   type FetchLike,
   type NativeProviderEndpoint,
   type ParsedLlmResponse,
   type ThinkingBlockRecord,
+  type WireMessage,
+  type WirePart,
 } from './wire-shared.ts';
+
+/** The connections that take their key as `Authorization: Bearer`, as was found out by asking. */
+const BEARER_ADDRESSES = new Set<string>();
+
+function setKeyHeader(headers: Record<string, string>, key: string, isBearer: boolean): void {
+  deleteHeaderCaseInsensitive(headers, isBearer ? 'x-api-key' : 'authorization');
+  setHeaderCaseInsensitive(headers, isBearer ? 'authorization' : 'x-api-key', isBearer ? `Bearer ${key}` : key);
+}
 
 function decodeBedrockEventStreamHeaders(headerBytes: Uint8Array, decoder: TextDecoder): Map<string, string> {
   const headers = new Map<string, string>();
@@ -344,10 +355,17 @@ export function resolveAnthropicReasoningParams(
   return { mode, maxTokens, thinkingBudget, ...(outputEffort ? { outputEffort } : {}) };
 }
 
+function anthropicPart(part: WirePart): Record<string, unknown> {
+  if (part.type === 'text') return { ...part };
+  return part.type === 'picture'
+    ? { type: 'image', source: { type: 'base64', media_type: part.mimeType, data: part.dataBase64 } }
+    : { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: part.dataBase64 } };
+}
+
 export async function callAnthropic(
   endpoint: NativeProviderEndpoint,
   model: string,
-  messages: readonly ConversationMessage[],
+  messages: readonly WireMessage[],
   tools: readonly CoreToolDefinition[],
   callbacks: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
   signal: AbortSignal,
@@ -371,15 +389,8 @@ export async function callAnthropic(
     if (m.role === 'system') continue;
     if (m.role === 'tool') {
       const toolContent: string | Array<Record<string, unknown>> =
-        m.images && m.images.length > 0
-          ? [
-              ...(m.content ? [{ type: 'text', text: m.content }] : []),
-              ...m.images.map((img) =>
-                img.mimeType === 'application/pdf'
-                  ? { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: img.dataBase64 } }
-                  : { type: 'image', source: { type: 'base64', media_type: img.mimeType, data: img.dataBase64 } },
-              ),
-            ]
+        m.parts?.length
+          ? [...(m.content ? [{ type: 'text', text: m.content }] : []), ...m.parts.map(anthropicPart)]
           : m.content;
       const block: Record<string, unknown> = {
         type: 'tool_result',
@@ -418,7 +429,7 @@ export async function callAnthropic(
         if (m.content) blocks.push({ type: 'text', text: m.content });
         for (const tc of m.toolCalls ?? []) {
           let input: Record<string, unknown> = {};
-          try { input = asRecord(JSON.parse(tc.arguments || '{}')) ?? {}; } catch { /* ignore */ }
+          try { input = asRecord(parseJsonExactly(tc.arguments || '{}')) ?? {}; } catch { /* ignore */ }
           blocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input });
         }
         if (blocks.length > 0) {
@@ -461,21 +472,7 @@ export async function callAnthropic(
       if (m.content.length > 0) {
         userBlocks.push({ type: 'text', text: m.content });
       }
-      for (const att of m.attachments ?? []) {
-        if (att.mimeType.startsWith('image/') && att.dataBase64) {
-          userBlocks.push({
-            type: 'image',
-            source: { type: 'base64', media_type: att.mimeType, data: att.dataBase64 },
-          });
-        } else if (att.mimeType === 'application/pdf' && att.dataBase64) {
-          userBlocks.push({
-            type: 'document',
-            source: { type: 'base64', media_type: 'application/pdf', data: att.dataBase64 },
-          });
-        } else if (att.path) {
-          userBlocks.push({ type: 'text', text: `[Attached file: ${att.name} (${att.mimeType}) at ${att.path}]` });
-        }
-      }
+      userBlocks.push(...(m.parts ?? []).map(anthropicPart));
       if (userBlocks.length === 0) {
         userBlocks.push({ type: 'text', text: '[Attached content]' });
       }
@@ -515,11 +512,7 @@ export async function callAnthropic(
   if (endpoint.apiKey && !hasHeaderCaseInsensitive(headers, 'authorization')) {
     setHeaderCaseInsensitive(headers, 'x-api-key', endpoint.apiKey);
   }
-  const hasImages = messages.some(
-    (m) =>
-      (m.attachments ?? []).some((a) => a.mimeType.startsWith('image/') && Boolean(a.dataBase64))
-      || (m.images ?? []).some((img) => img.mimeType.startsWith('image/')),
-  );
+  const hasImages = messages.some((m) => m.parts?.some((part) => part.type !== 'text'));
   if (hasHeaderCaseInsensitive(headers, 'editor-version')) {
     const lastRole = messages[messages.length - 1]?.role;
     headers['X-Initiator'] = lastRole && lastRole !== 'user' ? 'agent' : 'user';
@@ -649,6 +642,9 @@ export async function callAnthropic(
   } else {
     const v1Base = /\/v1$/i.test(base) ? base : `${base}/v1`;
     anthropicUrl = `${v1Base}/messages`;
+    if (endpoint.isConnection && endpoint.apiKey && BEARER_ADDRESSES.has(base) && !hasHeaderCaseInsensitive(headers, 'authorization')) {
+      setKeyHeader(headers, endpoint.apiKey, true);
+    }
   }
 
   const allSecrets = collectEndpointSecrets(endpoint, secretValues);
@@ -690,7 +686,7 @@ export async function callAnthropic(
 
   return withRetry(
     async (): Promise<ParsedLlmResponse> => {
-      const resp = await fetchProviderOnce(
+      const request = (): Promise<Response> => fetchProviderOnce(
         fetchImpl,
         anthropicUrl,
         buildAnthropicInit,
@@ -700,6 +696,24 @@ export async function callAnthropic(
           ...(endpoint.resolvedAddresses ? { resolvedAddresses: endpoint.resolvedAddresses } : {}),
         },
       );
+      let resp: Response;
+      try {
+        resp = await request();
+      } catch (error) {
+        const isRefused = error instanceof ProviderHttpError && (error.statusCode === 401 || error.statusCode === 403);
+        if (!isRefused || !endpoint.isConnection || !endpoint.apiKey || hasHeaderCaseInsensitive(endpoint.headers ?? {}, 'authorization')) throw error;
+        // Not every proxy for this format takes the key the way Anthropic does.
+        const isBearer = BEARER_ADDRESSES.has(base);
+        setKeyHeader(headers, endpoint.apiKey, !isBearer);
+        try {
+          resp = await request();
+        } catch {
+          setKeyHeader(headers, endpoint.apiKey, isBearer);
+          throw error;
+        }
+        if (isBearer) BEARER_ADDRESSES.delete(base);
+        else BEARER_ADDRESSES.add(base);
+      }
 
       let text = '';
       let accumulatedChars = 0;
@@ -780,7 +794,7 @@ export async function callAnthropic(
           let malformedArgs = false;
           if (block.json.length > 0) {
             try {
-              const parsed = JSON.parse(block.json) as unknown;
+              const parsed = parseJsonExactly(block.json);
               if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
               else malformedArgs = true;
             } catch {
@@ -833,7 +847,7 @@ export async function callAnthropic(
       const handleAnthropicEvent = (data: string): void => {
         let rawEv: unknown;
         try {
-          rawEv = JSON.parse(data);
+          rawEv = parseJsonExactly(data);
         } catch {
           return;
         }
@@ -912,7 +926,7 @@ export async function callAnthropic(
               if (rawInitialInput.trim().length > 0) {
                 chargeAccumulatedChars(rawInitialInput.length);
                 try {
-                  const parsed = JSON.parse(rawInitialInput) as unknown;
+                  const parsed = parseJsonExactly(rawInitialInput);
                   if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
                     initialInput = parsed as Record<string, unknown>;
                   } else {
@@ -981,8 +995,9 @@ export async function callAnthropic(
 
       const classified = await classifyResponseStream(resp);
       if (classified.kind === 'sse' && classified.stream) {
-        await readSseLines(classified.stream, handleAnthropicEvent);
-        if (!sawMessageStop && finishReason === undefined) {
+        await readSseLines(classified.stream, handleAnthropicEvent, { isFinished: () => sawMessageStop });
+        const hasAnswer = text !== '' || toolCalls.length > 0 || [...activeBlocks.values()].some((block) => block.kind === 'tool_use');
+        if (!sawMessageStop && finishReason === undefined && !(hasAnswer && mayLackFinalEvent(endpoint))) {
           throw new ProviderHttpError(`${anthropicLabel} stream ended prematurely before completion`, { statusCode: 502 });
         }
         for (const remaining of activeBlocks.values()) finalizeBlock(remaining);
@@ -1023,7 +1038,8 @@ export async function callAnthropic(
         }
         finishReason = typeof json.stop_reason === 'string' ? json.stop_reason : undefined;
         if (!Array.isArray(json.content)) {
-          throw new ProviderHttpError(`${anthropicLabel} returned missing or malformed content array`, { statusCode: 502 });
+          const said = errorInAnswer(asRecord(rawJson) ?? {}, allSecrets);
+          throw new ProviderHttpError(said ? `${anthropicLabel} error: ${said}` : `${anthropicLabel} returned missing or malformed content array`, { statusCode: 502 });
         }
         for (const rawBlock of Array.isArray(json.content) ? json.content : []) {
           const blockRec = asRecord(rawBlock);
@@ -1064,7 +1080,7 @@ export async function callAnthropic(
               } else if (typeof rawInput === 'string') {
                 if (rawInput.trim().length > 0) {
                   try {
-                    const parsed = JSON.parse(rawInput) as unknown;
+                    const parsed = parseJsonExactly(rawInput);
                     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
                       args = parsed as Record<string, unknown>;
                     } else {

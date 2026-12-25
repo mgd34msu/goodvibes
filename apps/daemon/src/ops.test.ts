@@ -161,7 +161,8 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       const binPath = join(dir, 'goodvibes');
       writeFileSync(binPath, 'v4.0.0-binary', 'utf8');
 
-      const newBytes = new TextEncoder().encode('v4.1.0-verified-binary');
+      const newProgram = '#!/bin/sh\necho goodvibes 4.1.0\n';
+      const newBytes = new TextEncoder().encode(newProgram);
       const goodSha = createHash('sha256').update(newBytes).digest('hex');
 
       let now = 1_700_000_000_000;
@@ -279,7 +280,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       expect(incompleteHandoverReason).toBe('systemd unavailable');
       expect(incompleteHandoverStopStarted).toBe(true);
       expect(stopGracefullyCalls).toBe(1);
-      expect(readFileSync(binPath, 'utf8')).toBe('v4.1.0-verified-binary');
+      expect(readFileSync(binPath, 'utf8')).toBe(newProgram);
       expect(readFileSync(`${binPath}.previous`, 'utf8')).toBe('v4.0.0-binary');
       expect(readFileSync(`${binPath}.previous.version`, 'utf8').trim()).toBe('4.0.0');
       expect(updater.getStatus().paused).toBe(true);
@@ -327,7 +328,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
 
       const ghBinPath = join(dir, 'gh-goodvibes');
       writeFileSync(ghBinPath, 'v4.0.0-gh', 'utf8');
-      const ghBytes = new TextEncoder().encode('v4.4.0-gh-binary');
+      const ghBytes = new TextEncoder().encode('#!/bin/sh\necho goodvibes-daemon 4.4.0\n');
       const ghSha = createHash('sha256').update(ghBytes).digest('hex');
       const ghUpdater = new DaemonAutoUpdater({
         enabled: true,
@@ -355,7 +356,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
         requestRestart: () => ({ ok: true }),
       });
       expect(await ghUpdater.checkNow()).toMatchObject({ status: 'updated', fromVersion: '4.0.0', toVersion: '4.4.0' });
-      expect(readFileSync(ghBinPath, 'utf8')).toBe('v4.4.0-gh-binary');
+      expect(readFileSync(ghBinPath, 'utf8')).toBe('#!/bin/sh\necho goodvibes-daemon 4.4.0\n');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -995,7 +996,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       //    and stopStarted=true when stopGracefully() or requestRestart() fails after orderly shutdown begins
       const noRestartBin = join(dir, 'no-restart-bin');
       writeFileSync(noRestartBin, 'v4.0.0', 'utf8');
-      const nrBytes = new TextEncoder().encode('v4.4.0-bin');
+      const nrBytes = new TextEncoder().encode('#!/bin/sh\necho goodvibes-daemon 4.4.0\n');
       const nrSha = createHash('sha256').update(nrBytes).digest('hex');
       let nrStopCalled = 0;
       let nrHandoverArgs: { reason: string; stopStarted: boolean } | undefined;

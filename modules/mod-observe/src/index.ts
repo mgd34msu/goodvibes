@@ -310,6 +310,14 @@ export class ObserveService {
     return { id };
   }
 
+  recordCost(id: string, costUsd: number): void {
+    if (this.disposed) return;
+    this.ledger.recordCost(id, costUsd);
+    if (!this.otlp.getConfig().enabled) return;
+    const now = Date.now();
+    this.otlp.enqueue('metrics', this.buildOtlpDeltaMetricsPayload({ startMs: now, endMs: now, inputTokens: 0, outputTokens: 0, costUsd: recordedCost(costUsd) }));
+  }
+
   private buildLogRedactionContext(): ExportRedactionContext {
     let currentUser: string | undefined;
     try { currentUser = userInfo().username; } catch { /* ignore */ }

@@ -1,5 +1,5 @@
 import type { ModuleHttpRequest } from '@goodvibes/contracts';
-import { parseGitHubWebhookEvent } from '@goodvibes/forge-github';
+import { GITHUB_ACTIONS_APP, parseGitHubWebhookEvent } from '@goodvibes/forge-github';
 import type { CiCheckRun } from '@goodvibes/mod-ci-watch';
 import { isMutatingMethod, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
 import { PLUGIN_CHANNEL_WEBHOOK_PREFIX } from '@goodvibes/tools-core';
@@ -219,6 +219,7 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
         const payload = event.payload;
         let ref: string | undefined;
         let prNumber: number | undefined = event.number;
+        let suiteId: number | undefined;
         const checks: CiCheckRun[] = [];
         if (event.event === 'check_run' && payload['check_run'] && typeof payload['check_run'] === 'object') {
           const cr = payload['check_run'] as Record<string, unknown>;
@@ -228,6 +229,8 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
           ref = (typeof cs?.['head_branch'] === 'string' && cs['head_branch'])
             || (typeof cr['head_sha'] === 'string' && cr['head_sha'])
             || undefined;
+          const app = cr['app'] && typeof cr['app'] === 'object' ? (cr['app'] as Record<string, unknown>) : undefined;
+          if (app?.['slug'] === GITHUB_ACTIONS_APP && typeof cs?.['id'] === 'number') suiteId = cs['id'];
           const prs = Array.isArray(cr['pull_requests']) ? cr['pull_requests'] : [];
           const firstPr = prs[0] && typeof prs[0] === 'object' ? (prs[0] as Record<string, unknown>) : undefined;
           if (prNumber === undefined && typeof firstPr?.['number'] === 'number') {
@@ -316,14 +319,15 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
         }
         if (ref && checks.length > 0) {
           const suiteIsOver = event.event === 'check_suite' && checks.every((c) => c.status === 'completed');
-          const ingested = live.ciWatchService.ingestWebhookCheckEvent({
+          const ciEvent = await live.ciWatchService.weighFailures({
             forge: 'github',
             owner: repo.owner,
             repo: repo.name,
             ref,
             ...(prNumber !== undefined ? { prNumber } : {}),
             checks,
-          });
+          }, suiteId);
+          const ingested = live.ciWatchService.ingestWebhookCheckEvent(ciEvent);
           matchedCount = ingested.matched.length;
           newlyFailingCount = ingested.newlyFailing.length;
           // Fail closed: never launch an autonomous model repair turn with a held/quarantined webhook excerpt

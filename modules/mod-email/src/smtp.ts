@@ -5,6 +5,7 @@ import { unrefTimer } from '@goodvibes/contracts';
 import type { DnsLookupFn } from '@goodvibes/sandbox';
 import {
   assertNoHeaderInjection,
+  parseRecipients,
   SINGLE_EMAIL_RE,
   UNRESOLVED_MAIL_SECRET_REF_RE,
 } from './headers-and-attachments.ts';
@@ -22,6 +23,7 @@ export async function sendViaSmtp(config: {
   readonly user: string;
   readonly pass: string;
   readonly from: string;
+  /** One or several addresses, with or without names. */
   readonly to: string;
   readonly subject: string;
   readonly body: string;
@@ -36,7 +38,7 @@ export async function sendViaSmtp(config: {
     : { host: config.host.trim(), addresses: [] as readonly string[] };
   const host = resolved.host;
   const fromAddr = assertNoHeaderInjection(config.from, 'from');
-  const toAddr = assertNoHeaderInjection(config.to, 'to');
+  const { mailboxes, header: to } = parseRecipients(assertNoHeaderInjection(config.to, 'to'));
   const subject = assertNoHeaderInjection(config.subject, 'subject');
   const msgId = config.messageId !== undefined
     ? assertNoHeaderInjection(config.messageId, 'messageId')
@@ -48,7 +50,6 @@ export async function sendViaSmtp(config: {
     throw new Error('Refused SMTP send: credentials contain an unresolved secret reference');
   }
   if (!SINGLE_EMAIL_RE.test(fromAddr)) throw new Error('Invalid SMTP sender address');
-  if (!SINGLE_EMAIL_RE.test(toAddr)) throw new Error('Invalid SMTP recipient address');
   const port = Math.max(1, Math.min(65535, Math.floor(config.port)));
   const useImplicitTls = port === 465;
 
@@ -139,9 +140,14 @@ export async function sendViaSmtp(config: {
     const mailRes = await io.readSmtpResponse();
     if (mailRes.code !== 250) throw new Error(`SMTP MAIL FROM failed (${mailRes.code})`);
 
-    io.sendLine(`RCPT TO:<${toAddr}>`);
-    const rcptRes = await io.readSmtpResponse();
-    if (rcptRes.code !== 250 && rcptRes.code !== 251) throw new Error(`SMTP RCPT TO failed (${rcptRes.code})`);
+    // Nothing is sent when one of them is refused, so that a second try reaches nobody twice.
+    for (const { address } of mailboxes) {
+      io.sendLine(`RCPT TO:<${address}>`);
+      const rcptRes = await io.readSmtpResponse();
+      if (rcptRes.code !== 250 && rcptRes.code !== 251) {
+        throw new Error(`The mail was not sent: the mail server does not take the address ${address} (${rcptRes.code})`);
+      }
+    }
 
     io.sendLine('DATA');
     const dataRes = await io.readSmtpResponse();
@@ -149,7 +155,7 @@ export async function sendViaSmtp(config: {
 
     // RFC 5321 dot-stuffing (use full composed RFC 5322 message when provided so threading + attachments travel intact)
     const rawMsg = (config.rawRfc5322
-      ?? composeRfc5322Message({ messageId: msgId, from: fromAddr, to: toAddr, subject, body: config.body }).raw)
+      ?? composeRfc5322Message({ messageId: msgId, from: fromAddr, to, subject, body: config.body }).raw)
       .replace(/\r\n|\r|\n/g, '\r\n')
       .replace(/^\./gm, '..');
     sock.write(`${rawMsg}\r\n.\r\n`);

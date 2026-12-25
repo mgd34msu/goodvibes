@@ -24,13 +24,12 @@ import {
   ProgramSignInNeededError,
   SteerNotPossibleError,
   SteerNotSentError,
-  withAccounts,
+  withAccount,
   type AgentDriver,
   type DriverModelList,
   type ProgramAccount,
 } from '@goodvibes/driver-core';
 import {
-  CredentialPoolManager,
   NativeAgentDriver,
   type DecisionRouterTier,
 } from '@goodvibes/driver-native';
@@ -78,10 +77,8 @@ export { isExecutionReservedHttpPath };
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { ProgramAccounts } from './program-accounts.ts';
 import { createDaemonShareAndRoomsService } from './share-and-rooms.ts';
-import { programProfileId } from './turn-driver.ts';
 import { ownPrices } from './usage-history.ts';
 
-const credentialPoolByRegistry = new WeakMap<DriverRegistry, CredentialPoolManager>();
 const acpRegistryByDriverRegistry = new WeakMap<DriverRegistry, DynamicAcpRegistry>();
 
 export function registerAcpRegistryForDriverRegistry(
@@ -715,7 +712,7 @@ export interface DaemonDriversBundle {
 }
 
 export function createDaemonDrivers(deps: {
-  readonly programAccounts: Pick<ProgramAccounts, 'start' | 'startNow' | 'noteWarnings'>;
+  readonly programAccounts: Pick<ProgramAccounts, 'start' | 'startNow'>;
   readonly options: DaemonOptions;
   readonly dataDir: string;
   readonly dbPath: string;
@@ -736,6 +733,7 @@ export function createDaemonDrivers(deps: {
   readonly secretValuesProvider: () => readonly string[];
   readonly resolveSessionCwd: (sessionId: string) => string | undefined;
   readonly getActiveTurnSignal: (sessionId: string) => AbortSignal | undefined;
+  readonly permissionModeOf: (sessionId: string) => PermissionMode;
 }): DaemonDriversBundle {
   const {
     programAccounts,
@@ -756,6 +754,7 @@ export function createDaemonDrivers(deps: {
     secretValuesProvider,
     resolveSessionCwd,
     getActiveTurnSignal,
+    permissionModeOf,
   } = deps;
 
   const readTierModelsFromSettings = (): Partial<Record<DecisionRouterTier, string>> => {
@@ -819,11 +818,6 @@ export function createDaemonDrivers(deps: {
   const harnessProviderService = new HarnessProviderService((id) => drivers.get(id), {
     ...(dbPath !== ':memory:' ? { modelsFile: join(dataDir, 'program-models.json') } : {}),
   });
-  const credentialPool = new CredentialPoolManager({
-    secretStore: secrets,
-    ...(dbPath !== ':memory:' ? { metadataPath: join(dataDir, 'credential-pool.json') } : {}),
-  });
-  credentialPoolByRegistry.set(drivers, credentialPool);
 
   if (options.customDrivers && options.customDrivers.length > 0) {
     for (const d of options.customDrivers) drivers.register(d);
@@ -849,7 +843,6 @@ export function createDaemonDrivers(deps: {
       tools: directToolsRegistry,
       exposure,
       taintLedger: policy.taintLedger,
-      credentialPool,
       judgmentPort: () => live.currentJudgmentPort,
       resolveEndpoint: (model) => pluginHost.resolveProviderEndpoint(model),
       secretResolver: (k) => secrets.resolveRef(k),
@@ -858,6 +851,7 @@ export function createDaemonDrivers(deps: {
       secretValuesProvider,
       requireOsContainment: () => policy.requiresOsContainment(),
       isSandboxOff: () => sink.getSetting<unknown>('safety.sandbox', true) === false,
+      permissionModeOf,
       customProvidersPath: join(dataDir, 'providers.json'),
       compactionSnapshotDir: dbPath !== ':memory:' ? join(dataDir, 'compaction-snapshots') : undefined,
       contextWindowOverridesPath: dbPath !== ':memory:' ? join(dataDir, 'context-window-overrides.json') : undefined,
@@ -973,12 +967,12 @@ export function createDaemonDrivers(deps: {
     claudeDriver = new ClaudeCodeAgentDriver({
       stateDir: dataDir,
       requireOsContainment: requireOsContainmentFn,
-      onAuthChanged: (profileId) => harnessProviderService.accountChanged('claude-code', { profileId }),
+      onAuthChanged: () => harnessProviderService.accountChanged('claude-code', {}),
     });
     // Built per session, so the permission mode is clamped live and a session started from a channel gets a read-only ceiling.
     const baseAcpDriver = new AcpAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn });
-    const asSetUp = (account: ProgramAccount): Pick<DynamicAcpLaunchOptions, 'program' | 'arguments' | 'env'> => {
-      const set = programAccounts.startNow(account, 'acp');
+    const asSetUp = ({ acpAgentId }: ProgramAccount): Pick<DynamicAcpLaunchOptions, 'program' | 'arguments' | 'env'> => {
+      const set = programAccounts.startNow({ driverId: 'acp', acpAgentId });
       return set ? { program: set.path, arguments: set.arguments, env: accountEnv(process.env, set.variables) } : {};
     };
     const acpAgentDriver = (account: ProgramAccount, extraEnv: Record<string, string> = {}): AcpAgentDriver => {
@@ -996,7 +990,7 @@ export function createDaemonDrivers(deps: {
     const acpAccounts = new AcpAccounts({
       ...(dbPath !== ':memory:' ? { file: join(dataDir, 'acp-accounts.json') } : {}),
       driverFor: acpAgentDriver,
-      firstMethod: (account) => programAccounts.startNow(account, 'acp')?.fields[METHOD_FIELD],
+      firstMethod: ({ acpAgentId }) => programAccounts.startNow({ driverId: 'acp', acpAgentId })?.fields[METHOD_FIELD],
       secrets: {
         get: (key) => secrets.get(key),
         set: (key, value) => secrets.set(key, value, 'daemon-needed'),
@@ -1016,7 +1010,7 @@ export function createDaemonDrivers(deps: {
       probeAllAgents: async () => {
         const listed = acpRegistryByDriverRegistry.get(drivers)?.listAgents() ?? [];
         const agents = [...(isBareAcpAllowed() ? [undefined] : []), ...listed.map(({ acpAgentId }) => acpAgentId)]
-          .map((acpAgentId): ProgramAccount => ({ acpAgentId, profileId: programProfileId(sink, 'acp', acpAgentId) }));
+          .map((acpAgentId): ProgramAccount => ({ acpAgentId }));
         const statuses = await Promise.all(agents.map((account) => acpAgentDriver(account).probeStatus()));
         const seen = agents.flatMap((account, at) => (statuses[at]?.installed ? [acpAccounts.seenSignIn(account)] : []));
         const isSignedIn = seen.includes(true);
@@ -1051,7 +1045,7 @@ export function createDaemonDrivers(deps: {
       forgetAccount: (account) => { acpAccounts.remove(account); },
       dispose: () => { acpAccounts.dispose(); },
       startSession: async (sessionOpts) => {
-        const account: ProgramAccount = { acpAgentId: sessionOpts.acpAgentId, profileId: sessionOpts.profileId };
+        const account: ProgramAccount = { acpAgentId: sessionOpts.acpAgentId };
         const forAccount = {
           extraEnv: { ...acpAccounts.driver(account).ownVariables() },
           onModels: (list: DriverModelList) => harnessProviderService.noteModels('acp', list, account),
@@ -1113,7 +1107,7 @@ export function createDaemonDrivers(deps: {
     drivers.register(codex(accountDeps));
     drivers.register(openCode(accountDeps));
     drivers.register(muse(accountDeps));
-    drivers.register(withAccounts(dynamicAcpDriver, { accounts: programAccounts, create: () => dynamicAcpDriver }));
+    drivers.register(withAccount(dynamicAcpDriver, { accounts: programAccounts, create: () => dynamicAcpDriver }));
     drivers.register(antigravity(accountDeps));
   }
 
@@ -1163,7 +1157,6 @@ export function createDaemonFleetCoordinator(deps: {
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
   readonly idleDriverSessions: IdleDriverSessions;
   readonly programActivities: ProgramActivities;
-  readonly delegatedChildSessions: Set<string>;
   readonly sessionMutationLocks: Map<string, Promise<void>>;
   readonly releaseDelegatedChild: (sessionId: string) => void;
   readonly resolveSessionCwd: (sessionId: string) => string | undefined;
@@ -1186,7 +1179,6 @@ export function createDaemonFleetCoordinator(deps: {
     activeDriverSessions,
     idleDriverSessions,
     programActivities,
-    delegatedChildSessions,
     sessionMutationLocks,
     releaseDelegatedChild,
     resolveSessionCwd,
@@ -1439,8 +1431,7 @@ export function attachDistributedAndExecutionServices(
   daemonCtx.handoffV2 = createDaemonHandoffV2Service(daemonCtx);
   daemonCtx.shareAndRooms = createDaemonShareAndRoomsService(daemonCtx);
   daemonCtx.oidcAuth = createDaemonOidcAuthService(daemonCtx);
-  const pool = credentialPoolByRegistry.get(daemonCtx.drivers);
-  daemonCtx.execution = createDaemonExecutionRuntime(daemonCtx, pool);
+  daemonCtx.execution = createDaemonExecutionRuntime(daemonCtx);
   if (cleanupRefs) cleanupRefs.execution = daemonCtx.execution;
   acpRegistryByDriverRegistry.set(daemonCtx.drivers, daemonCtx.execution.acpRegistry);
   daemonCtx.externalProtocols = new ExternalProtocolsHandler(daemonCtx);

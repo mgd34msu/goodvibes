@@ -1,3 +1,4 @@
+import { progressText } from '@goodvibes/client-runtime';
 import {
   describeToolOutput,
   diffOutput,
@@ -152,7 +153,7 @@ export function toolBead(
     : group === 'read' && info.kind === 'code' ? info.lines : resultCount(group, detail);
   const isLeftRunning = tool.status === 'done' && startsInBackground(tool.label);
   const changed = changeParts(info.added ?? 0, info.removed ?? 0);
-  const result = tool.status === 'running' ? undefined
+  const result = tool.status === 'running' ? (tool.progress ? [{ text: progressText(tool), tone: 'live' } as const] : undefined)
     : isLeftRunning ? [{ text: 'in the background', tone: 'plain' } as const]
       : tool.status === 'done' && changed.length > 0 ? changed
         : describeResult(tool.toolName, words.arg, tool.status, detail, error, tool.output);

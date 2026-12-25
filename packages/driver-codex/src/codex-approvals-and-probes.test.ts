@@ -97,7 +97,7 @@ describe('Codex CLI approvalPolicy, requestUserInput, acceptForSession & live pr
     expect(sawThreadStartParams?.['approvalPolicy']).toBe('untrusted');
     expect(String(sawThreadStartParams?.['developerInstructions'] ?? '')).toContain('Workspace directory: /tmp');
     const mcpCfg = (sawThreadStartParams?.['config'] as { mcp_servers?: Record<string, unknown> })?.mcp_servers;
-    expect(mcpCfg?.['docs']).toEqual({ url: 'https://mcp.example', http_headers: { Authorization: 'Bearer tok' } });
+    expect(mcpCfg?.['docs']).toEqual({ url: 'https://mcp.example', http_headers: { Authorization: 'Bearer tok' }, tool_timeout_sec: 31_536_000 });
 
     const res = await sess.sendTurn(
       'run tests',

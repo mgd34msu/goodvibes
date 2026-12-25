@@ -503,6 +503,19 @@ describe('MCP OAuth 2.1, Elicitation, Tool Pinning & Transports', () => {
     const prm = await discoverProtectedResourceMetadata('http://127.0.0.1:9999/mcp', opts);
     expect(prm.authorization_servers).toEqual(['http://127.0.0.1:9999/auth']);
 
+    // The address a server names in its refusal is asked only when it is allowed like the usual ones.
+    const asked: string[] = [];
+    const noting = (async (input: string, init?: RequestInit) => {
+      asked.push(input);
+      return mockFetch(input, init);
+    }) as typeof fetch;
+    for (const named of ['http://169.254.169.254/details', 'https://10.0.0.7/details', 'http://127.0.0.1:9999/details']) {
+      const found = await discoverProtectedResourceMetadata('http://127.0.0.1:9999/mcp', { ...opts, fetchImpl: noting, challenge: { resourceMetadata: named } });
+      expect(found).toEqual(prm);
+    }
+    const usual = 'http://127.0.0.1:9999/.well-known/oauth-protected-resource/mcp';
+    expect(asked).toEqual([usual, usual, 'http://127.0.0.1:9999/details', usual]);
+
     const asMeta = await discoverAuthorizationServerMetadata('http://127.0.0.1:9999/auth', opts);
     expect(asMeta.pkceSupported).toBe(true);
 
@@ -1796,6 +1809,13 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
         hints: { in_function: 'a' },
       });
       expect(quoteEdit.status).toBe('not_found');
+    }
+
+    // A missing closing brace must not carry the end of `a` into the next function either, and can be added.
+    for (const path of ['open.ts', 'open.vue']) {
+      const open = (body: string) => `class C {\n  a() {\n    return x;\n${body}\n  b() {\n    return x;\n  }\n}\n`;
+      const braceEdit = await computeSingleEdit(open(''), { path, find: 'return x;', replace: 'return x;\n  }', hints: { in_function: 'a' } });
+      expect(braceEdit.updatedContent).toBe(open('  }\n'));
     }
 
     // Finding #14: auto-repair collectUnknownParameters catches Object.prototype keys (`toString`, `valueOf`)

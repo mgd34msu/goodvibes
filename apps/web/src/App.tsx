@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, PermissionMode, ReasoningEffort, SessionRecord } from '@goodvibes/contracts';
+import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import { ErrorBoundary, ToastStack, type ToastItem } from './components/AppChromeOverlays.tsx';
 import { OpenImport } from './components/ImportButton.tsx';
 import type { ImportStart } from './components/ImportConversations.tsx';
@@ -21,7 +22,9 @@ import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui
 import { resolvePushHostScope } from './lib/push-scope.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
 import { isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
+import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
 import { isStepUpCancelledError, submitConnectionStepUpAssertion } from './lib/step-up-rpc.ts';
+import { useBegunUpdate } from './lib/update-watch.ts';
 import { normalizeDeepLinkPath, type TabDeepLinkRequest, type WorkSubTab } from './lib/work-deeplink.ts';
 import { AppTopbar } from './app/AppTopbar.tsx';
 import { ArtifactsPanelBridge, ClientStateBridge } from './app/ClientStoreBridge.tsx';
@@ -235,7 +238,6 @@ const LazyCommandPaletteHost = lazy(() => import('./app/LazyCommandPaletteHost.t
 const ConfirmDialog = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })));
 const ConnectionGate = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConnectionGate })));
 const PluginPromptModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.PluginPromptModal })));
-const SecretPromptModal = lazy(() => import('./components/SecretPromptModal.tsx').then((m) => ({ default: m.SecretPromptModal })));
 const ShortcutsModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ShortcutsModal })));
 const StepUpVerificationModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.StepUpVerificationModal })));
 const LazySignedOutGate = lazy(() => import('./app/SignedOutGate.tsx').then((m) => ({ default: m.SignedOutGate })));
@@ -275,6 +277,10 @@ export function App() {
   const [pendingApprovalAction, setPendingApprovalAction] = useState<PendingApprovalActionState | null>(null);
   const [confirmDenyApproval, setConfirmDenyApproval] = useState<ConfirmDenyApprovalState | null>(null);
   const [activeSessionId, setActiveSessionId] = useState<string | undefined>(undefined);
+  /** The session made here last, until the service was asked for it once. */
+  const [freshSessionId, setFreshSessionId] = useState<string | undefined>(undefined);
+  const [chatLoadError, setChatLoadError] = useState<string | null>(null);
+  const [chatLoadAttempt, setChatLoadAttempt] = useState(0);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => !isMobileViewport(900));
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() => isMobileViewport(900));
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(false);
@@ -354,6 +360,7 @@ export function App() {
     readonly status: 'unknown' | 'untrusted';
   } | null>(null);
   const [workspaceTrustBusy, setWorkspaceTrustBusy] = useState(false);
+  const [workspaceTrustChanges, setWorkspaceTrustChanges] = useState(0);
   const [dismissedUntrustedPaths, setDismissedUntrustedPaths] = useState<readonly string[]>(() => {
     try {
       const raw = JSON.parse(safeGetLocalStorage('gv_dismissed_untrusted_workspaces') ?? '[]') as unknown;
@@ -536,6 +543,7 @@ export function App() {
     onSignOutResetUi,
   });
 
+  useBegunUpdate(activeClientState, notify);
   usePersistPluginUiState(activeEnvId, signedOut, {
     inspectorTab,
     selectedPluginPanelKey,
@@ -549,6 +557,7 @@ export function App() {
   const projects = useProjectList(clientStore);
   const approvals = usePendingApprovals(clientStore);
   const pendingSecretPrompts = usePendingSecretPrompts(clientStore);
+  useEffect(() => forgetEndedSecretDrafts(activeEnvId, pendingSecretPrompts), [activeEnvId, pendingSecretPrompts]);
   const fleet = useFleet(clientStore);
   const { permissionMode, autonomyLevel } = usePermissionState(clientStore);
   const { defaultDriver, drivers } = useDriverState(clientStore);
@@ -912,19 +921,25 @@ export function App() {
 
   useEffect(() => {
     const activeClient = activeClientState ?? clientRef.current;
+    setChatLoadError(null);
     if (activeSessionId && connection === 'connected' && activeClient) {
       const reqEpoch = hostEpochRef.current;
       const targetSid = activeSessionId;
-      void activeClient.loadSessionDetail(targetSid).catch((err) => {
-        if (
-          hostEpochRef.current === reqEpoch
-          && /not found|unknown session|does not exist/i.test(errMsg(err))
-        ) {
+      let cancelled = false;
+      void activeClient.loadSessionDetail(targetSid).then(() => {
+        setFreshSessionId((prev) => (prev === targetSid ? undefined : prev));
+      }).catch((err) => {
+        if (hostEpochRef.current !== reqEpoch) return;
+        if (/not found|unknown session|does not exist/i.test(errMsg(err))) {
           setActiveSessionId((prev) => (prev === targetSid ? undefined : prev));
+        } else if (!cancelled) {
+          setChatLoadError(errMsg(err));
         }
       });
+      return () => { cancelled = true; };
     }
-  }, [activeClientState, activeEnvId, activeSessionId, connection, resyncEpoch]);
+    return undefined;
+  }, [activeClientState, activeEnvId, activeSessionId, chatLoadAttempt, connection, resyncEpoch]);
 
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId),
@@ -976,29 +991,26 @@ export function App() {
     };
   }, [activeClientState, activeEnvId, activeProject?.path, connection, dismissedUntrustedPaths]);
 
-  const handleWorkspaceTrustDecision = useCallback(async (trusted: boolean): Promise<void> => {
-    const currentPrompt = workspaceTrustPrompt;
-    if (!currentPrompt || !clientRef.current) return;
+  const decideWorkspaceTrust = useCallback(async (path: string, trusted: boolean): Promise<void> => {
+    if (!clientRef.current) return;
     const reqEpoch = hostEpochRef.current;
     setWorkspaceTrustBusy(true);
     try {
-      await callWithStepUp('workspace.trust.set', {
-        path: currentPrompt.path,
-        trusted,
-      });
+      await callWithStepUp('workspace.trust.set', { path, trusted });
       if (hostEpochRef.current !== reqEpoch) return;
       if (!trusted) {
         setDismissedUntrustedPaths((prev) => {
-          const next = prev.includes(currentPrompt.path) ? prev : [...prev.slice(-63), currentPrompt.path];
+          const next = prev.includes(path) ? prev : [...prev.slice(-63), path];
           safeSetLocalStorage('gv_dismissed_untrusted_workspaces', JSON.stringify(next));
           return next;
         });
       }
-      setWorkspaceTrustPrompt(null);
+      setWorkspaceTrustPrompt((prompt) => (prompt?.path === path ? null : prompt));
+      setWorkspaceTrustChanges((count) => count + 1);
       notify(
         trusted
-          ? `Trusted workspace ${currentPrompt.path} — repo-local skills activated`
-          : `Kept workspace ${currentPrompt.path} restricted — repo-local skills remain inactive`,
+          ? `Trusted workspace ${path} — repo-local skills activated, Git hooks run on commits`
+          : `Kept workspace ${path} restricted — repo-local skills and Git hooks remain inactive`,
         trusted ? 'success' : 'info',
       );
     } catch (err) {
@@ -1010,7 +1022,8 @@ export function App() {
         setWorkspaceTrustBusy(false);
       }
     }
-  }, [callWithStepUp, notify, workspaceTrustPrompt]);
+  }, [callWithStepUp, notify]);
+  const trustFolder = useCallback((folder: string): Promise<void> => decideWorkspaceTrust(folder, true), [decideWorkspaceTrust]);
 
   const ensureSession = useCallback(async (): Promise<string | undefined> => {
     const client = clientRef.current;
@@ -1046,6 +1059,7 @@ export function App() {
       }, { idempotencyKey: newIdempotencyKey() });
       if (hostEpochRef.current !== reqEpoch || clientRef.current !== client) return undefined;
       recentlyCreatedSessionRef.current = { id: created.id, hostEpoch: reqEpoch };
+      setFreshSessionId(created.id);
       setActiveSessionId(created.id);
       return created.id;
     } catch (err) {
@@ -1072,6 +1086,7 @@ export function App() {
       });
       if (hostEpochRef.current !== reqEpoch || clientRef.current !== client) return;
       recentlyCreatedSessionRef.current = { id: created.id, hostEpoch: reqEpoch };
+      setFreshSessionId(created.id);
       setActiveSessionId(created.id);
       navigate('chat');
     } catch (err) {
@@ -1344,10 +1359,11 @@ export function App() {
   const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
   const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
   const filteredSessions = useMemo(() => {
+    const words = foldedSearchTerms(filterText);
     return sessions
       .filter((s) => selectedProjectId === 'all' || s.projectId === selectedProjectId)
       .filter((s) => (showArchived ? archivedSet.has(s.id) : !archivedSet.has(s.id)))
-      .filter((s) => !filterText.trim() || s.title.toLowerCase().includes(filterText.trim().toLowerCase()))
+      .filter((s) => words.length === 0 || holdsEveryTerm(foldSearchText(s.title), words))
       .sort((a, b) => Number(pinnedSet.has(b.id)) - Number(pinnedSet.has(a.id)) || b.updatedAt - a.updatedAt);
   }, [sessions, selectedProjectId, showArchived, archivedSet, filterText, pinnedSet]);
   const recentSessions = useMemo(() => filteredSessions.slice(0, 5), [filteredSessions]);
@@ -1495,6 +1511,7 @@ export function App() {
             filterText={filterText}
             onChangeFilterText={setFilterText}
             filteredSessions={filteredSessions}
+            secretPrompts={pendingSecretPrompts}
             activeSessionId={activeSessionId}
             renamingSessionId={renamingSessionId}
             renameText={renameText}
@@ -1557,12 +1574,6 @@ export function App() {
 
           {shareBanners}
 
-          {pendingSecretPrompts[0] && (
-            <Suspense fallback={null}>
-              <SecretPromptModal key={pendingSecretPrompts[0].id} prompt={pendingSecretPrompts[0]} client={activeClientState} onNotify={notify} />
-            </Suspense>
-          )}
-
           {workspaceTrustPrompt && connection === 'connected' && (
             <div
               className="gv-banner"
@@ -1572,14 +1583,14 @@ export function App() {
             >
               <span>
                 <strong>Trust workspace {workspaceTrustPrompt.path}?</strong>{' '}
-                Repo-local skills stay inactive until you trust this folder once.
+                Its repo-local skills and Git hooks stay inactive until you trust this folder once.
               </span>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={workspaceTrustBusy}
-                  onClick={() => void handleWorkspaceTrustDecision(true)}
+                  onClick={() => void decideWorkspaceTrust(workspaceTrustPrompt.path, true)}
                 >
                   {workspaceTrustBusy ? 'Saving…' : 'Trust Folder'}
                 </button>
@@ -1587,7 +1598,7 @@ export function App() {
                   type="button"
                   className="gv-btn"
                   disabled={workspaceTrustBusy}
-                  onClick={() => void handleWorkspaceTrustDecision(false)}
+                  onClick={() => void decideWorkspaceTrust(workspaceTrustPrompt.path, false)}
                 >
                   Keep Restricted
                 </button>
@@ -1648,6 +1659,9 @@ export function App() {
                 clientStore={clientStore}
                 hostId={activeEnvId}
                 activeSession={activeSession}
+                isFresh={activeSessionId !== undefined && activeSessionId === freshSessionId}
+                loadError={chatLoadError ?? undefined}
+                onLoadAgain={() => setChatLoadAttempt((n) => n + 1)}
                 activeProjectName={activeProject?.name}
                 activeCwd={activeCwd}
                 reasoningEffort={reasoningEffort}
@@ -1799,6 +1813,8 @@ export function App() {
                   activeSessionId={activeSessionId}
                   onClose={() => setInspectorOpen(false)}
                   onNotify={notify}
+                  trustChanges={workspaceTrustChanges}
+                  onTrustFolder={trustFolder}
                   onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
                   onSendToChat={(text) => {
                     const reqEpoch = hostEpochRef.current;

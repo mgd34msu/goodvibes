@@ -308,6 +308,20 @@ function extractCreatedTableNames(ddl: string): string[] {
   return [...names];
 }
 
+/** What `runSchemaMigrations` was called with, and what came of it. */
+export interface SchemaMigrated {
+  readonly migrations: readonly SchemaMigrationSpec[];
+  readonly options: RunSchemaMigrationsOptions | undefined;
+  readonly result: SchemaMigrationResult;
+}
+
+const migratedListeners = new WeakMap<Database, (migrated: SchemaMigrated) => void>();
+
+/** Has `listener` run each time a namespace has its tables up to date, before whoever owns them reads them. */
+export function onSchemaMigrated(db: Database, listener: (migrated: SchemaMigrated) => void): void {
+  migratedListeners.set(db, listener);
+}
+
 export function runSchemaMigrations(
   db: Database,
   rawNamespace: string,
@@ -465,13 +479,15 @@ export function runSchemaMigrations(
     }
   }
 
-  return {
+  const result = {
     namespace,
     previousVersion,
     currentVersion: appliedVersions.length > 0 ? appliedVersions[appliedVersions.length - 1]! : previousVersion,
     appliedVersions,
     adoptedBaseline,
   };
+  migratedListeners.get(db)?.({ migrations, options: opts, result });
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -1018,6 +1034,14 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: '-- additive:sessions(account_id)',
     up(db) {
       ensureColumn(db, 'sessions', 'account_id', 'TEXT');
+    },
+  },
+  {
+    version: 16,
+    name: 'core_v4_one_account',
+    checksumSource: '-- dropped:sessions(account_id)',
+    up(db) {
+      db.exec('ALTER TABLE sessions DROP COLUMN account_id');
     },
   },
 ];

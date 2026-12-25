@@ -1,8 +1,8 @@
-import type { ToolOutput } from '@goodvibes/contracts';
+import { MAX_ATTACHMENT_BASE64_CHARS, type ToolOutput } from '@goodvibes/contracts';
 import type { DriverTurnCallbacks } from '@goodvibes/driver-core';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
-import { toolAttachments, withFileIds, type CoreToolDefinition, type ReadImage, type ToolRegistry } from '@goodvibes/tools-core';
+import { parseToolInput, toolAttachments, toolFailureText, withFileIds, type CoreToolDefinition, type ReadImage, type ToolRegistry } from '@goodvibes/tools-core';
 import { withCompletionRepairContext } from './retry.ts';
 import { AdmittedLanes, planToolBatch, runBounded, toolCallLane } from './tool-batch.ts';
 import type { ConversationMessage, ParsedLlmResponse } from './wire-shared.ts';
@@ -12,8 +12,9 @@ export const MAX_TOOL_ERROR_CHARS = 32 * 1024;
 export const MAX_HOOK_CONTEXT_CHARS = 32 * 1024;
 export const MAX_TOOL_DETAIL_CHARS = 4 * 1024;
 export const MAX_TOOL_RESULT_IMAGES = 16;
-export const MAX_TOOL_RESULT_IMAGE_BASE64_CHARS = 8 * 1024 * 1024;
-export const MAX_TOOL_RESULT_TOTAL_IMAGE_BASE64_CHARS = 16 * 1024 * 1024;
+/** As much as the conversation keeps of a file. */
+export const MAX_TOOL_RESULT_IMAGE_BASE64_CHARS = MAX_ATTACHMENT_BASE64_CHARS;
+export const MAX_TOOL_RESULT_TOTAL_IMAGE_BASE64_CHARS = 2 * MAX_ATTACHMENT_BASE64_CHARS;
 
 function boundTextHeadTail(raw: string, maxChars: number, label: string): string {
   if (raw.length <= maxChars) return raw;
@@ -83,7 +84,8 @@ export interface ExecuteToolCallRoundInput {
   readonly cwd: string;
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
-  readonly isReadOnlySession?: boolean | undefined;
+  /** Read for each call, as the user can change the level while the reply runs. */
+  readonly isReadOnlySession?: (() => boolean) | undefined;
   readonly maxParallelToolCalls: number;
   readonly activeRepairContext: string | undefined;
   readonly signal: AbortSignal;
@@ -263,7 +265,7 @@ export async function executeToolCallRound(
         continue;
       }
       if (!repaired || signal.aborted) break;
-      const parsed = tool.inputSchema.safeParse(repaired.args);
+      const parsed = parseToolInput(tool.inputSchema, repaired.args);
       if (!parsed.success) {
         const hintSuffix =
           repaired.unknownParamHints.length > 0
@@ -469,7 +471,7 @@ export async function executeToolCallRound(
               let effectiveDesc = desc;
               let effectiveLane = lane;
               if (approvalOutcome.updatedInput !== undefined) {
-                const parsedUpdated = tool.inputSchema.safeParse(approvalOutcome.updatedInput);
+                const parsedUpdated = parseToolInput(tool.inputSchema, approvalOutcome.updatedInput);
                 if (!parsedUpdated.success) {
                   const msg = `Invalid updated arguments for ${tool.name}: ${parsedUpdated.error.message}`;
                   safeOnToolResult(item.callId, 'error', desc.detail || undefined, msg);
@@ -551,8 +553,9 @@ export async function executeToolCallRound(
                   workspaceRoot: cwd,
                   ...(additionalWorkspaceRoots && additionalWorkspaceRoots.length > 0 ? { additionalWorkspaceRoots } : {}),
                   ...(readOnlyWorkspaceRoots && readOnlyWorkspaceRoots.length > 0 ? { readOnlyWorkspaceRoots } : {}),
-                  ...(isReadOnlySession ? { isReadOnlySession: true } : {}),
+                  ...(isReadOnlySession?.() ? { isReadOnlySession: true } : {}),
                   signal,
+                  onProgress: (said, since) => callbacks.onToolProgress?.(item.callId, said, since),
                   exposure,
                   taintLedger,
                   judgmentPort: typeof judgmentPort === 'function' ? judgmentPort() : judgmentPort,
@@ -574,7 +577,11 @@ export async function executeToolCallRound(
                   ? `\n[Omitted ${boundedImages.droppedCount} tool image(s) exceeding image count/size cap]`
                   : '';
                 const shown: ToolOutput = { ...(toolOut.shown ?? { kind: 'text', text: toolOut.output }), files };
-                const boundedOutput = boundTextHeadTail(toolOut.output, MAX_TOOL_OUTPUT_CHARS, 'tool output');
+                const boundedOutput = boundTextHeadTail(
+                  toolOut.ok ? toolOut.output : `Error: ${toolFailureText(tool.name, toolOut)}`,
+                  MAX_TOOL_OUTPUT_CHARS,
+                  'tool output',
+                );
                 if (signal.aborted) {
                   safeOnToolResult(item.callId, 'cancelled', detail, 'Turn aborted', shown);
                   const boundedAbortedOutput = toolOut.ok
@@ -598,9 +605,7 @@ export async function executeToolCallRound(
                   error,
                   shown,
                 );
-                const baseToolContent = toolOut.ok
-                  ? `${boundedOutput}${imageDropNotice}`
-                  : `Error: ${error ?? 'failed'}\n${boundedOutput}${imageDropNotice}`;
+                const baseToolContent = `${boundedOutput}${imageDropNotice}`;
                 const withParamHints =
                   item.unknownParamHints.length > 0
                     ? `${baseToolContent}\n[Parameter hints: ${item.unknownParamHints.join(' ')}]`

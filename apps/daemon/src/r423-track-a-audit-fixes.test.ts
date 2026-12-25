@@ -691,6 +691,23 @@ describe('Track A R423 audit fixes', () => {
       expect(restoreRes.result?.restoredRepos?.length).toBe(2);
       expect(readFileSync(join(subApp, 'index.ts'), 'utf8')).toBe('export const app = "v1";\n');
       expect(readFileSync(join(secondRepo, 'lib.ts'), 'utf8')).toBe('export const lib = "v1";\n');
+
+      // A restore is undone with what was saved before it, which takes nothing more out of the conversation
+      for (const content of ['first', 'second']) {
+        const turn = createTurnCompletionTracker(daemon);
+        expect((await callRpc(daemon.url, ownerAuth, 'turn.send', { sessionId: multiSess.id, content })).ok).toBe(true);
+        await turn.waitForCompletion(multiSess.id);
+        turn.dispose();
+      }
+      writeFileSync(join(secondRepo, 'lib.ts'), 'export const lib = "v3";\n', 'utf8');
+      const known = daemon.sink.listCheckpoints(multiSess.id);
+      const restore = (checkpointId: string) => callRpc(daemon.url, ownerAuth, 'session.restoreCheckpoint', { sessionId: multiSess.id, checkpointId });
+      expect(await restore(known.find((cp) => cp.turnId)!.id)).toMatchObject({ ok: true });
+      const kept = daemon.sink.listMessages(multiSess.id).map((message) => message.id);
+      expect(kept.length).toBeGreaterThan(0);
+      expect((await restore(daemon.sink.listCheckpoints(multiSess.id).find((cp) => !known.some(({ id }) => id === cp.id))!.id)).ok).toBe(true);
+      expect(readFileSync(join(secondRepo, 'lib.ts'), 'utf8')).toBe('export const lib = "v3";\n');
+      expect(daemon.sink.listMessages(multiSess.id).map((message) => message.id)).toEqual(kept);
     } finally {
       tracker.dispose();
     }

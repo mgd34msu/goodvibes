@@ -1,4 +1,5 @@
-import { splitCommandLine } from '@goodvibes/contracts';
+import { commitAndWatch, commitDoneLine, commitRunLine, followCommit, splitCommitError } from '@goodvibes/client-runtime';
+import { splitCommandLine, type CommitOutcome, type CommitRun, type CommitState } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { folderOfSession, isOnThisComputer } from '../../session-folder.ts';
 import { formatLeftAlone, type RollbackAnswer } from '../../tree-and-checkpoints.ts';
@@ -6,14 +7,18 @@ import { stripAllAnsi } from '../ansi-sanitize.ts';
 import { describeChangesError, loadCutFile } from '../git-changes.ts';
 import {
   buildSteerMessageFromReviewComments,
+  canStopCommit,
+  commitViewOf,
   filterBookmarks,
-  filterInspectorItems,
   isUnstaging,
   measureChangesDiffMaxScroll,
+  maxOpenItemScroll,
   measureContextInspectorScroll,
   type ChangedFileEntry,
   type ChangesViewScope,
+  type ResourceInspectorItem,
 } from '../modals.ts';
+import { doneNotice, failedNotice, failure } from '../modals/notice.ts';
 import { getContextInspectorData } from '../render-frame.ts';
 import { openContractChange } from '../contract-change.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
@@ -24,6 +29,7 @@ import {
   hydrateSessionTranscript,
   readSafeSavedBookmarkFile,
   sessionFolder,
+  showNote,
   type ActiveWorkspaceModal,
   type TuiSessionActions,
   type TuiSessionState,
@@ -31,6 +37,7 @@ import {
 import {
   type ModalKeyEvent,
   type ModalNav,
+  listStep,
   callAutoEnableRpc,
   projectFolder,
   loadResourceInspector,
@@ -44,11 +51,13 @@ import {
   clearModalConfirm,
 } from './loaders.ts';
 import { createAccountCode, followAccountCodes } from './channel-account-code.ts';
+import { foundItems, searchMemories, showItems, shownItems } from './inspector-items.ts';
 
 type ChangesModal = Extract<ActiveWorkspaceModal, { kind: 'changes' }>;
 type Screen = Pick<TuiSessionActions, 'renderNow'>;
+type ChangesActions = Pick<TuiSessionActions, 'renderNow' | 'setTransientStatus' | 'refreshGitDirty'>;
 
-export async function openChangesModal(tui: TuiSessionState, actions: Screen): Promise<void> {
+export async function openChangesModal(tui: TuiSessionState, actions: ChangesActions): Promise<void> {
   const wm: ChangesModal = {
     kind: 'changes',
     scope: 'working',
@@ -71,7 +80,111 @@ export async function openChangesModal(tui: TuiSessionState, actions: Screen): P
       wm.recentCommits = commits;
       if (!tui.closed && tui.activeWorkspaceModal === wm) actions.renderNow();
     }),
+    readCommitState(tui, actions, wm),
   ]);
+}
+
+/** Asks which hooks there are, and shows a commit that is being made already. */
+async function readCommitState(tui: TuiSessionState, actions: ChangesActions, wm: ChangesModal): Promise<void> {
+  if (tui.deps.sshActive) return;
+  const hostGen = tui.hostGen;
+  const cwd = sessionFolder(tui);
+  const isOpen = (): boolean => !tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm;
+  const state = await tui.client.call<CommitState>('git.commit.state', { cwd }).catch(() => undefined);
+  if (!state?.hooks || !isOpen()) return;
+  wm.commitState = state;
+  if (state.run && !isModalInFlight(wm, 'changes:commit')) {
+    wm.commitRun = state.run;
+    setModalInFlight(wm, 'changes:commit', true);
+    const closed = new AbortController();
+    void followCommit(tui.client, cwd, state.run.id, (run) => {
+      if (!isOpen()) return closed.abort();
+      showCommitRun(tui, actions, wm, run);
+    }, closed.signal).then((outcome) => {
+      if (isOpen()) return showCommitEnd(tui, actions, wm, outcome);
+    }).finally(() => setModalInFlight(wm, 'changes:commit', false));
+  }
+  actions.renderNow();
+}
+
+function showCommitRun(tui: TuiSessionState, actions: ChangesActions, wm: ChangesModal, run: CommitRun | null): void {
+  wm.commitRun = run ?? undefined;
+  if (tui.activeWorkspaceModal === wm) actions.renderNow();
+  // A hook may take long, and the window can be closed meanwhile.
+  else if (run?.hook) actions.setTransientStatus(commitRunLine(run));
+}
+
+/** Shows how a commit ended. What the hooks have printed takes the place of the lines of a file. */
+async function showCommitEnd(tui: TuiSessionState, actions: ChangesActions, wm: ChangesModal, outcome: CommitOutcome | null, message?: string): Promise<void> {
+  wm.commitRun = undefined;
+  wm.diffScrollOffset = 0;
+  if (outcome && 'error' in outcome) {
+    const { head, output } = splitCommitError(stripAllAnsi(outcome.error));
+    wm.statusNotice = failedNotice(head);
+    wm.commitReport = output ? output.split('\n') : undefined;
+    // The window may be closed by now, or opened again.
+    const open = tui.activeWorkspaceModal?.kind === 'changes' ? tui.activeWorkspaceModal : undefined;
+    if (!open) showNote(tui, [head, message && `Commit message: ${message}`, output].filter(Boolean).join('\n\n'), true);
+    else if (message && !open.commitDraft) open.commitDraft = message;
+    actions.setTransientStatus(head);
+    actions.renderNow();
+    // The hook may have changed files.
+    if (open === wm) await refreshChanges(tui, actions, wm);
+    return;
+  }
+  const hostGen = tui.hostGen;
+  let isShown = false;
+  if (tui.activeWorkspaceModal === wm) {
+    const [isRead, commits] = await Promise.all([refreshChanges(tui, actions, wm), loadRecentCommits(tui), readCommitState(tui, actions, wm)]);
+    if (isRead) wm.recentCommits = commits;
+    isShown = isRead;
+  }
+  if (tui.closed || tui.hostGen !== hostGen || !outcome) return;
+  const { result } = outcome;
+  const done = commitDoneLine(`Committed: ${(message ?? result.summary).slice(0, 60)}`, result);
+  if (isShown) {
+    wm.statusNotice = doneNotice(done);
+    wm.commitReport = result.hookOutput ? stripAllAnsi(result.hookOutput).split('\n') : undefined;
+  }
+  actions.refreshGitDirty();
+  actions.setTransientStatus(done);
+}
+
+function startCommit(tui: TuiSessionState, actions: ChangesActions, wm: ChangesModal, message: string): void {
+  const hostGen = tui.hostGen;
+  const isHere = (): boolean => !tui.closed && tui.hostGen === hostGen;
+  setModalInFlight(wm, 'changes:commit', true);
+  wm.statusNotice = undefined;
+  wm.commitReport = undefined;
+  void commitAndWatch(tui.client, sessionFolder(tui), message, (run) => {
+    if (isHere()) showCommitRun(tui, actions, wm, run);
+  })
+    .then(
+      (result): CommitOutcome => ({ id: '', result }),
+      (err: unknown): CommitOutcome => ({ id: '', error: err instanceof Error ? err.message : String(err) }),
+    )
+    .then((outcome) => (isHere() ? showCommitEnd(tui, actions, wm, outcome, message) : undefined))
+    .finally(() => setModalInFlight(wm, 'changes:commit', false));
+}
+
+/** Ends the hook that the commit waits for: first like Ctrl+C, the second time at once. */
+function stopCommit(tui: TuiSessionState, actions: ChangesActions, wm: ChangesModal, run: CommitRun): void {
+  void tui.client.call('git.commit.stop', { cwd: sessionFolder(tui), force: run.isStopping })
+    .catch((err: unknown) => actions.setTransientStatus(err instanceof Error ? err.message : String(err)));
+  wm.commitRun = { ...run, isStopping: true };
+  actions.renderNow();
+}
+
+function trustFolder(tui: TuiSessionState, actions: ChangesActions, wm: ChangesModal, state: CommitState): void {
+  void tui.client.call('workspace.trust.set', { path: state.trustFolder, trusted: true })
+    .then(() => {
+      if (tui.activeWorkspaceModal === wm) wm.statusNotice = doneNotice(`Trusted ${state.trustFolder}. Git hooks run on commits, and its skills are active.`);
+      return readCommitState(tui, actions, wm);
+    })
+    .catch((err: unknown) => {
+      if (tui.activeWorkspaceModal === wm) wm.statusNotice = failure(err);
+      actions.renderNow();
+    });
 }
 
 /** Reads the changes again and shows them, unless another reading began in the meantime. Says whether they are shown. */
@@ -133,6 +246,7 @@ export function switchChangesScope(
   wm.selectedIndex = 0;
   wm.diffScrollOffset = 0;
   wm.statusNotice = undefined;
+  wm.commitReport = undefined;
   actions.renderNow();
   void refreshChanges(tui, actions, wm);
 }
@@ -182,13 +296,11 @@ export function handleCompactionModalKey(
 ): void {
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
     clearModalConfirm(wm);
-    const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
+    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
     actions.renderNow();
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
     clearModalConfirm(wm);
-    const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
-    wm.selectedIndex = Math.min(Math.max(0, wm.entries.length - 1), wm.selectedIndex + step);
+    wm.selectedIndex = Math.min(Math.max(0, wm.entries.length - 1), wm.selectedIndex + listStep(ev));
     actions.renderNow();
   } else if (nav === 'choose' || ev.name === 'return') {
     const snap = wm.entries[wm.selectedIndex];
@@ -267,40 +379,21 @@ export function handleChangesModalKey(
   if (wm.commitMode) {
     if (ev.name === 'return') {
       const msg = wm.commitDraft.trim();
+      // One made elsewhere may have been found while the message was typed.
+      if (msg && isModalInFlight(wm, 'changes:commit')) {
+        actions.setTransientStatus('The last commit is still being made.');
+        return;
+      }
       wm.commitMode = false;
       wm.commitDraft = '';
       if (tui.deps.sshActive) {
         const notice = 'Local Git commit is disabled while --ssh is active.';
-        wm.statusNotice = notice;
+        wm.statusNotice = failedNotice(notice);
         actions.setTransientStatus(notice);
         actions.renderNow();
         return;
       }
-      if (msg && !isModalInFlight(wm, 'changes:commit')) {
-        const hostGen = tui.hostGen;
-        setModalInFlight(wm, 'changes:commit', true);
-        void tui.client.call('git.commit', { cwd: sessionFolder(tui), message: msg })
-          .then(async () => {
-            if (tui.closed || tui.hostGen !== hostGen) return;
-            const [isShown, commits] = await Promise.all([refreshChanges(tui, actions, wm), loadRecentCommits(tui)]);
-            if (tui.closed || tui.hostGen !== hostGen) return;
-            if (isShown) {
-              wm.recentCommits = commits;
-              wm.statusNotice = `Committed: ${msg.slice(0, 60)}`;
-            }
-            actions.refreshGitDirty();
-            actions.setTransientStatus(`Committed: ${msg.slice(0, 60)}`);
-          })
-          .catch((err) => {
-            if (tui.closed || tui.hostGen !== hostGen) return;
-            const m = `Git commit error: ${err instanceof Error ? err.message : String(err)}`;
-            if (tui.activeWorkspaceModal === wm) wm.statusNotice = m;
-            actions.setTransientStatus(m);
-          })
-          .finally(() => {
-            setModalInFlight(wm, 'changes:commit', false);
-          });
-      }
+      if (msg) startCommit(tui, actions, wm, msg);
       actions.renderNow();
     } else if (ev.name === 'backspace') {
       wm.commitDraft = deleteLastCodePoint(wm.commitDraft);
@@ -313,17 +406,17 @@ export function handleChangesModalKey(
   }
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
     clearModalConfirm(wm);
-    const step = ev.name === 'home' ? wm.files.length : ev.name === 'pageup' ? 5 : 1;
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
+    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
     wm.diffScrollOffset = 0;
     wm.statusNotice = undefined;
+    wm.commitReport = undefined;
     showSelectedChange(tui, actions, wm);
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
     clearModalConfirm(wm);
-    const step = ev.name === 'end' ? wm.files.length : ev.name === 'pagedown' ? 5 : 1;
-    wm.selectedIndex = Math.min(Math.max(0, wm.files.length - 1), wm.selectedIndex + step);
+    wm.selectedIndex = Math.min(Math.max(0, wm.files.length - 1), wm.selectedIndex + listStep(ev));
     wm.diffScrollOffset = 0;
     wm.statusNotice = undefined;
+    wm.commitReport = undefined;
     showSelectedChange(tui, actions, wm);
   } else if (nav === 'move-left' || ev.name === 'left' || nav === 'move-right' || ev.name === 'right') {
     clearModalConfirm(wm);
@@ -336,6 +429,7 @@ export function handleChangesModalKey(
       commentDraft: wm.commentMode ? wm.commentDraft : undefined,
       commitDraft: wm.commitMode ? wm.commitDraft : undefined,
       statusNotice: wm.statusNotice,
+      commit: commitViewOf(wm),
       cols,
       rows,
     });
@@ -353,7 +447,7 @@ export function handleChangesModalKey(
     clearModalConfirm(wm);
     if (tui.deps.sshActive) {
       const notice = 'Local Git staging is disabled while --ssh is active.';
-      wm.statusNotice = notice;
+      wm.statusNotice = failedNotice(notice);
       actions.setTransientStatus(notice);
       actions.renderNow();
       return;
@@ -370,13 +464,13 @@ export function handleChangesModalKey(
         .then(async () => {
           if (tui.closed || tui.hostGen !== hostGen) return;
           const msg = `${unstages ? 'Unstaged' : 'Staged'} ${cur.path}`;
-          if (await refreshChanges(tui, actions, wm)) wm.statusNotice = msg;
+          if (await refreshChanges(tui, actions, wm)) wm.statusNotice = doneNotice(msg);
           actions.setTransientStatus(msg);
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
           const m = `Git stage error: ${err instanceof Error ? err.message : String(err)}`;
-          if (tui.activeWorkspaceModal === wm) wm.statusNotice = m;
+          if (tui.activeWorkspaceModal === wm) wm.statusNotice = failedNotice(m);
           actions.setTransientStatus(m);
         })
         .finally(() => {
@@ -386,16 +480,14 @@ export function handleChangesModalKey(
   } else if (ev.char === 'r' && !ev.ctrl && !ev.alt) {
     if (tui.deps.sshActive) {
       const notice = 'Local Git revert is disabled while --ssh is active.';
-      wm.statusNotice = notice;
+      wm.statusNotice = failedNotice(notice);
       actions.setTransientStatus(notice);
       actions.renderNow();
       return;
     }
     const cur = wm.files[wm.selectedIndex];
-    if (cur?.isUnknownToGit || (cur?.oldPath && !cur.firstHunkPatch)) {
-      wm.statusNotice = cur.isUnknownToGit
-        ? `${cur.path} is new, so Git has no copy to go back to. Delete the file yourself if you don't want it.`
-        : `${cur.path} was only renamed, there is no changed text to revert.`;
+    if (cur?.isUnknownToGit) {
+      wm.statusNotice = failedNotice(`${cur.path} is new, so Git has no copy to go back to. Delete the file yourself if you don't want it.`);
       actions.renderNow();
       return;
     }
@@ -404,7 +496,7 @@ export function handleChangesModalKey(
       const opKey = `changes:revert:${wm.scope}:${cur.path}:${revertingHunk ? 'hunk' : 'file'}`;
       if (isModalInFlight(wm, opKey)) return;
       if (!checkOrArmModalConfirm(wm, opKey)) {
-        wm.statusNotice = `Press "r" again within 5s to confirm reverting ${revertingHunk ? 'first hunk in' : 'ALL changes to'} ${cur.path} (Esc to cancel)`;
+        wm.statusNotice = `Press "r" again within 5s to confirm reverting ${revertingHunk ? 'first hunk in' : 'ALL changes to'} ${cur.path}${cur.oldPath && !revertingHunk ? `, back to its old name ${cur.oldPath}` : ''} (Esc to cancel)`;
         actions.renderNow();
         return;
       }
@@ -414,21 +506,20 @@ export function handleChangesModalKey(
       actions.renderNow();
       const revertPromise = revertingHunk
         ? tui.client.call('git.revertHunk', { cwd: sessionFolder(tui), patch: cur.firstHunkPatch })
-        : tui.client.call('git.revertFile', { cwd: sessionFolder(tui), filePath: cur.path });
+        : tui.client.call('git.revertFile', { cwd: sessionFolder(tui), filePath: cur.path, ...(cur.oldPath ? { oldPath: cur.oldPath } : {}) });
       void revertPromise
         .then(async () => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          if (await refreshChanges(tui, actions, wm)) {
-            wm.statusNotice = `Reverted ${revertingHunk ? 'hunk in ' : ''}${cur.path}`;
-          }
+          const msg = `Reverted ${revertingHunk ? 'hunk in ' : ''}${cur.path}`;
+          if (await refreshChanges(tui, actions, wm)) wm.statusNotice = doneNotice(msg);
           if (tui.closed || tui.hostGen !== hostGen) return;
           actions.refreshGitDirty();
-          actions.setTransientStatus(`Reverted ${revertingHunk ? 'hunk in ' : ''}${cur.path}`);
+          actions.setTransientStatus(msg);
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
           const m = `Git revert error: ${err instanceof Error ? err.message : String(err)}`;
-          if (tui.activeWorkspaceModal === wm) wm.statusNotice = m;
+          if (tui.activeWorkspaceModal === wm) wm.statusNotice = failedNotice(m);
           actions.setTransientStatus(m);
         })
         .finally(() => {
@@ -439,14 +530,14 @@ export function handleChangesModalKey(
     clearModalConfirm(wm);
     if (tui.deps.sshActive) {
       const notice = 'Opening local $EDITOR is disabled while --ssh is active.';
-      wm.statusNotice = notice;
+      wm.statusNotice = failedNotice(notice);
       actions.setTransientStatus(notice);
       actions.renderNow();
       return;
     }
     const cur = wm.files[wm.selectedIndex];
     if (cur && !isOnThisComputer(tui.client)) {
-      wm.statusNotice = 'This file is on another computer, so it cannot be opened here.';
+      wm.statusNotice = failedNotice('This file is on another computer, so it cannot be opened here.');
       actions.renderNow();
     } else if (cur) {
       try {
@@ -472,14 +563,22 @@ export function handleChangesModalKey(
     if (cur) {
       const nextRev = !cur.reviewed;
       wm.files[wm.selectedIndex] = { ...cur, reviewed: nextRev };
-      wm.statusNotice = `${nextRev ? 'Marked reviewed' : 'Cleared reviewed'}: ${cur.path}`;
+      wm.statusNotice = doneNotice(`${nextRev ? 'Marked reviewed' : 'Cleared reviewed'}: ${cur.path}`);
       actions.renderNow();
     }
   } else if (ev.char === 'g') {
     clearModalConfirm(wm);
+    if (isModalInFlight(wm, 'changes:commit')) {
+      actions.setTransientStatus('The last commit is still being made.');
+      return;
+    }
+    // The message of a commit that was refused is still there.
     wm.commitMode = true;
-    wm.commitDraft = '';
     actions.renderNow();
+  } else if (ev.char === 'x' && wm.commitRun && canStopCommit(wm.commitRun)) {
+    stopCommit(tui, actions, wm, wm.commitRun);
+  } else if (ev.char === 't' && wm.commitState && commitViewOf(wm).canTrust) {
+    trustFolder(tui, actions, wm, wm.commitState);
   } else if (ev.char === 'c') {
     clearModalConfirm(wm);
     wm.commentMode = true;
@@ -509,13 +608,11 @@ export function handleBookmarksModalKey(
   }
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
     clearModalConfirm(wm);
-    const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
+    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
     actions.renderNow();
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
     clearModalConfirm(wm);
-    const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
-    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + step);
+    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + listStep(ev));
     actions.renderNow();
   } else if (nav === 'choose' || ev.name === 'return') {
     clearModalConfirm(wm);
@@ -569,6 +666,30 @@ export function handleBookmarksModalKey(
   return;
 }
 
+/** The keys of an open item that go through its text or leave it. False for those that do something with the item. */
+function handleOpenItemKey(
+  tui: TuiSessionState,
+  wm: Extract<ActiveWorkspaceModal, { kind: 'inspector' }>,
+  item: ResourceInspectorItem,
+  readFrom: number,
+  ev: ModalKeyEvent,
+  nav: ModalNav,
+): boolean {
+  if (nav === 'choose' || ev.name === 'return' || ev.name === 'delete' || (ev.ctrl && ev.name !== 'u')) return false;
+  clearModalConfirm(wm);
+  wm.statusNotice = undefined;
+  const maxScroll = maxOpenItemScroll(item, { ...wm, ...tui.getSize() });
+  const from = Math.min(readFrom, maxScroll);
+  if (ev.name === 'home') wm.readFrom = 0;
+  else if (ev.name === 'end') wm.readFrom = maxScroll;
+  else if (ev.name === 'pageup') wm.readFrom = Math.max(0, from - 10);
+  else if (ev.name === 'pagedown') wm.readFrom = Math.min(maxScroll, from + 10);
+  else if (nav === 'move-up' || ev.name === 'up') wm.readFrom = Math.max(0, from - 1);
+  else if (nav === 'move-down' || ev.name === 'down') wm.readFrom = Math.min(maxScroll, from + 1);
+  else if (nav === 'move-left' || ev.name === 'left') wm.readFrom = undefined;
+  return true;
+}
+
 export function handleInspectorModalKey(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -576,8 +697,25 @@ export function handleInspectorModalKey(
   ev: ModalKeyEvent,
   nav: ModalNav,
 ): void {
-  const filtered = filterInspectorItems(wm.items, wm.query);
-  const focused = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
+  const filtered = shownItems(wm);
+  const selected = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
+  if (selected?.isSearch && (nav === 'choose' || ev.name === 'return')) {
+    void searchMemories(tui, actions, wm);
+    return;
+  }
+  const focused = selected?.isSearch ? undefined : selected;
+  if (focused && wm.readFrom !== undefined) {
+    if (handleOpenItemKey(tui, wm, focused, wm.readFrom, ev, nav)) {
+      actions.renderNow();
+      return;
+    }
+  } else if (focused && (nav === 'move-right' || ev.name === 'right')) {
+    clearModalConfirm(wm);
+    wm.readFrom = 0;
+    wm.statusNotice = undefined;
+    actions.renderNow();
+    return;
+  }
   if (ev.ctrl && ev.name === 'u') {
     clearModalConfirm(wm);
     wm.query = '';
@@ -598,17 +736,16 @@ export function handleInspectorModalKey(
     void refreshTask
       .then((fresh) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || inspectorRefreshTicketMap.get(wm) !== ticket) return;
-        wm.items = fresh.items;
-        const nextFiltered = filterInspectorItems(wm.items, wm.query);
-        wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
+        showItems(wm, fresh.items);
         wm.primaryHint = fresh.primaryHint;
-        wm.statusNotice = `✓ Refreshed (${fresh.items.length} items)`;
+        wm.statusNotice = doneNotice(`Refreshed (${fresh.items.length} items)`);
         actions.renderNow();
         followAccountCodes(tui, actions, wm);
+        if (foundItems(wm)) void searchMemories(tui, actions, wm);
       })
       .catch((err) => {
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && inspectorRefreshTicketMap.get(wm) === ticket) {
-          wm.statusNotice = `Refresh failed: ${err instanceof Error ? err.message : String(err)}`;
+          wm.statusNotice = failure(err, 'Refresh failed');
           actions.renderNow();
         }
       });
@@ -640,16 +777,14 @@ export function handleInspectorModalKey(
         if (tui.closed || tui.hostGen !== hostGen) return;
         const fresh = await loadResourceInspector(tui, 'skills');
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && inspectorRefreshTicketMap.get(wm) === ticket) {
-          wm.items = fresh.items;
-          const nextFiltered = filterInspectorItems(wm.items, wm.query);
-          wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
-          wm.statusNotice = `${focused.label}: ${actionLabel}`;
+          showItems(wm, fresh.items);
+          wm.statusNotice = doneNotice(`${focused.label}: ${actionLabel}`);
           actions.renderNow();
         }
       })
       .catch((err) => {
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-          wm.statusNotice = `Governance update failed: ${err instanceof Error ? err.message : String(err)}`;
+          wm.statusNotice = failure(err, 'Governance update failed');
           actions.renderNow();
         }
       })
@@ -660,14 +795,12 @@ export function handleInspectorModalKey(
   }
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
     clearModalConfirm(wm);
-    const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
+    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
     wm.statusNotice = undefined;
     actions.renderNow();
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
     clearModalConfirm(wm);
-    const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
-    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + step);
+    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + listStep(ev));
     wm.statusNotice = undefined;
     actions.renderNow();
   } else if ((nav === 'choose' || ev.name === 'return') && focused) {
@@ -684,21 +817,19 @@ export function handleInspectorModalKey(
           if (tui.closed || tui.hostGen !== hostGen) return;
           const fresh = await loadResourceInspector(tui, 'schedules');
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && inspectorRefreshTicketMap.get(wm) === ticket) {
-            wm.items = fresh.items;
-            const nextFiltered = filterInspectorItems(wm.items, wm.query);
-            wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
-            wm.statusNotice = `${focused.label}: ${nextEnabled ? 'enabled' : 'disabled'}`;
+            showItems(wm, fresh.items);
+            wm.statusNotice = doneNotice(`${focused.label}: ${nextEnabled ? 'enabled' : 'disabled'}`);
             actions.renderNow();
           }
         })
         .catch((err) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = `Toggle failed: ${err instanceof Error ? err.message : String(err)}`;
+            wm.statusNotice = failure(err, 'Toggle failed');
             actions.renderNow();
           }
         });
-    } else if (wm.resourceKind === 'channels') {
-      if (wm.primaryHint) createAccountCode(tui, actions, wm, focused);
+    } else if (wm.resourceKind === 'channels' && wm.primaryHint) {
+      createAccountCode(tui, actions, wm, focused);
     } else if (wm.resourceKind === 'work') {
       openContractChange(tui, actions, wm, focused.id);
     } else if (wm.resourceKind === 'workflows') {
@@ -710,13 +841,13 @@ export function handleInspectorModalKey(
       void callAutoEnableRpc<{ runId: string; status: string }>(tui, 'mod-workflows', 'workflows.start', { workflowId: focused.id, from: { sessionId: tui.activeSessionId } })
         .then((run) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = `Started run ${run.runId} [${run.status}]`;
+            wm.statusNotice = doneNotice(`Started run ${run.runId} [${run.status}]`);
             actions.renderNow();
           }
         })
         .catch((err) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = `Run failed: ${err instanceof Error ? err.message : String(err)}`;
+            wm.statusNotice = failure(err, 'Run failed');
             actions.renderNow();
           }
         })
@@ -727,22 +858,24 @@ export function handleInspectorModalKey(
       void callAutoEnableRpc<{ content: string }>(tui, 'mod-skills', 'skills.read', { id: focused.id, project: focused.project, allowUnapproved: true })
         .then((res) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-            const lines = stripAllAnsi(res.content).split(/\r?\n/).slice(0, 14);
+            const lines = stripAllAnsi(res.content).split(/\r?\n/);
             wm.items = wm.items.map((item) => item.id === focused.id && item.project === focused.project ? { ...item, detailLines: lines } : item);
-            wm.statusNotice = `Loaded ${focused.label}`;
+            const shown = shownItems(wm)[wm.selectedIndex];
+            if (shown?.id === focused.id && shown.project === focused.project) wm.readFrom = 0;
+            wm.statusNotice = undefined;
             actions.renderNow();
           }
         })
         .catch((err) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = `Read failed: ${err instanceof Error ? err.message : String(err)}`;
+            wm.statusNotice = failure(err, 'Read failed');
             actions.renderNow();
           }
         });
     } else if (wm.resourceKind === 'checkpoints') {
       if (tui.deps.sshActive) {
         const msg = 'Restoring local Git checkpoints is disabled while --ssh is active.';
-        wm.statusNotice = msg;
+        wm.statusNotice = failedNotice(msg);
         actions.setTransientStatus(msg);
         actions.renderNow();
         return;
@@ -773,9 +906,13 @@ export function handleInspectorModalKey(
             setModalInFlight(wm, opKey, false);
           });
       }
+    } else {
+      wm.readFrom ??= 0;
+      wm.statusNotice = undefined;
+      actions.renderNow();
     }
   } else if (((ev.ctrl && ev.name === 'd') || ev.name === 'delete') && focused) {
-    if (wm.query.length > 0 && ev.name === 'delete') {
+    if (wm.query.length > 0 && wm.readFrom === undefined && ev.name === 'delete') {
       wm.statusNotice = 'Clear search (Ctrl+U) before pressing Delete, or press Ctrl+D twice to remove';
       actions.renderNow();
       return;
@@ -812,17 +949,15 @@ export function handleInspectorModalKey(
       if (tui.closed || tui.hostGen !== hostGen) return;
       const fresh = await loadResourceInspector(tui, wm.resourceKind);
       if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && inspectorRefreshTicketMap.get(wm) === ticket) {
-        wm.items = fresh.items;
-        const nextFiltered = filterInspectorItems(wm.items, wm.query);
-        wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
-        wm.statusNotice = `Removed "${focused.label}"`;
+        showItems(wm, fresh.items);
+        wm.statusNotice = doneNotice(`Removed "${focused.label}"`);
         actions.renderNow();
       }
     };
     void doDelete()
       .catch((err) => {
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-          wm.statusNotice = `Remove failed: ${err instanceof Error ? err.message : String(err)}`;
+          wm.statusNotice = failure(err, 'Remove failed');
           actions.renderNow();
         }
       })

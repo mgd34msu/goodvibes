@@ -12,6 +12,7 @@ import {
   DEFAULT_ACCESS_JWKS_MIN_REFRESH_INTERVAL_MS,
   DEFAULT_ACCESS_JWKS_TTL_MS,
   DEFAULT_ACCESS_JWT_CLOCK_SKEW_SECONDS,
+  GOODVIBES_POLICY_NAMES,
   MAX_ACCESS_JWKS_BYTES,
 } from './constants.ts';
 import type { CloudflareApiClient } from './client.ts';
@@ -327,6 +328,14 @@ function withAllowedEmail(
   return emails.length === 1 ? rules.map((r) => (r.email !== undefined ? wanted : r)) : [wanted, ...rules];
 }
 
+/** A policy as it was read, to be sent back. */
+function policyInputOf(record: CloudflareAccessPolicyRecord): CloudflareAccessPolicyInput {
+  const { id: _id, reusable: _reusable, ...input } = record;
+  void _id;
+  void _reusable;
+  return input;
+}
+
 /** The policy as it is at Cloudflare with `changes` made to it. Only what `changes` names is checked and touched. */
 export function applyAccessPolicyChanges(
   current: CloudflareAccessPolicyRecord,
@@ -342,8 +351,7 @@ export function applyAccessPolicyChanges(
     require: changes.require,
     sessionDuration: changes.sessionDuration,
   });
-  const { id: _id, ...kept } = current;
-  void _id;
+  const kept = policyInputOf(current);
   const include = changes.include !== undefined ? checked.include : current.include;
   return {
     ...kept,
@@ -412,11 +420,11 @@ export class CloudflareAccessManager {
     changes: CloudflareAccessPolicyChanges,
   ): Promise<CloudflareAccessPolicyRecord> {
     const current = await this.client.readAccessPolicy(accountId, appId, policyId);
-    return this.client.updateAccessPolicy(accountId, appId, policyId, applyAccessPolicyChanges(current, changes));
+    return this.client.updateAccessPolicy(accountId, appId, policyId, applyAccessPolicyChanges(current, changes), current);
   }
 
-  async deletePolicy(accountId: string, appId: string, policyId: string): Promise<void> {
-    await this.client.deleteAccessPolicy(accountId, appId, policyId);
+  async deletePolicy(accountId: string, appId: string, policyId: string): Promise<{ readonly usedByOtherApps: number }> {
+    return this.client.deleteAccessPolicy(accountId, appId, policyId);
   }
 
   /**
@@ -424,6 +432,8 @@ export class CloudflareAccessManager {
    * Foreign Access Applications (whose `name !== appName`) and applications protecting a
    * different domain are NEVER mutated in place so we never lock out existing operators or
    * strip Zero Trust Access from another live hostname.
+   *
+   * Of the policies of the app only those GoodVibes made are changed or deleted. Every other one belongs to the user.
    */
   async ensureManagedApp(
     accountId: string,
@@ -432,17 +442,22 @@ export class CloudflareAccessManager {
       readonly appId?: string | undefined;
       readonly appName?: string | undefined;
       readonly policies?: readonly CloudflareAccessPolicyInput[] | undefined;
+      /** The policies GoodVibes made for this app earlier. */
+      readonly ownPolicyIds?: readonly string[] | undefined;
+      /** Whether one of GoodVibes' own policies that `policies` doesn't name anymore goes. */
+      readonly dropsPolicy?: ((policy: CloudflareAccessPolicyRecord) => boolean) | undefined;
       readonly prefetchedApp?: CloudflareAccessAppRecord | null | undefined;
       readonly onAppCreated?: ((app: CloudflareAccessAppRecord) => void) | undefined;
     },
   ): Promise<{
     readonly app?: CloudflareAccessAppRecord | undefined;
+    /** GoodVibes' own policies of the app. */
     readonly policies: readonly CloudflareAccessPolicyRecord[];
     readonly skippedForeignApp?: CloudflareAccessAppRecord | undefined;
     readonly created: boolean;
     readonly appMutated?: boolean | undefined;
     readonly previousApp?: CloudflareAccessAppRecord | undefined;
-    readonly previousPolicies?: readonly CloudflareAccessPolicyRecord[] | undefined;
+    readonly previousPolicies?: CloudflareAccessPoliciesBefore | undefined;
   }> {
     const domain = assertValidHostname(input.domain, 'Access application domain');
     const appName = cleanString(input.appName) || ACCESS_APP_NAME;
@@ -527,35 +542,56 @@ export class CloudflareAccessManager {
       }
     }
 
+    const existingPolicies = previousPolicies ?? [];
+    const changedIds = new Set<string>();
+    const before: CloudflareAccessPoliciesBefore = {
+      policies: existingPolicies,
+      changedIds,
+      madeNames: new Set(validatedPolicies.map((p) => p.name)),
+    };
     try {
-      const existingPolicies = previousPolicies ?? (await this.client.readAccessPolicies(accountId, app.id));
+      const ownIds = new Set(input.ownPolicyIds ?? []);
+      const isOwn = (p: CloudflareAccessPolicyRecord): boolean => ownIds.has(p.id) || GOODVIBES_POLICY_NAMES.has(p.name);
       const ensuredPolicies: CloudflareAccessPolicyRecord[] = [];
-      const keptPolicyIds = new Set<string>();
+      const places = new Set(existingPolicies.map((p) => p.precedence));
       for (const desired of validatedPolicies) {
-        const matchPolicy = existingPolicies.find((p) => !keptPolicyIds.has(p.id) && p.name === desired.name);
+        const matchPolicy = existingPolicies.find((p) => isOwn(p) && !changedIds.has(p.id) && p.name === desired.name);
+        // Every policy of an app has a place of its own, so one that is taken is left to the policy that has it.
+        const { precedence, ...settings } = desired;
+        const wanted = matchPolicy && GOODVIBES_POLICY_NAMES.has(desired.name) ? undefined : precedence;
+        const isFree = wanted !== undefined && (!places.has(wanted) || matchPolicy?.precedence === wanted);
         if (matchPolicy) {
-          const { id: _id, ...kept } = matchPolicy;
-          void _id;
-          const updated = await this.client.updateAccessPolicy(accountId, app.id, matchPolicy.id, { ...kept, ...desired });
-          ensuredPolicies.push(updated);
-          keptPolicyIds.add(matchPolicy.id);
-          if (updated.id) keptPolicyIds.add(updated.id);
+          changedIds.add(matchPolicy.id);
+          ensuredPolicies.push(
+            await this.client.updateAccessPolicy(
+              accountId,
+              app.id,
+              matchPolicy.id,
+              { ...policyInputOf(matchPolicy), ...settings, ...(isFree ? { precedence: wanted } : {}) },
+              matchPolicy,
+            ),
+          );
+          if (isFree) places.add(wanted);
         } else {
-          const createdPolicy = await this.client.createAccessPolicy(accountId, app.id, desired);
-          ensuredPolicies.push(createdPolicy);
-          if (createdPolicy.id) keptPolicyIds.add(createdPolicy.id);
+          const place = wanted === undefined || isFree ? wanted : Math.max(...[...places].map((p) => p ?? 0)) + 1;
+          ensuredPolicies.push(
+            await this.client.createAccessPolicy(accountId, app.id, { ...settings, ...(place !== undefined ? { precedence: place } : {}) }),
+          );
+          places.add(place);
         }
       }
-      if (input.policies !== undefined) {
-        for (const stale of existingPolicies) {
-          if (stale.id && !keptPolicyIds.has(stale.id)) {
-            try {
-              await this.client.deleteAccessPolicy(accountId, app.id, stale.id);
-            } catch (delErr) {
-              if (!(delErr instanceof CloudflareControlPlaneError && delErr.status === 404)) {
-                throw delErr;
-              }
-            }
+      for (const other of existingPolicies) {
+        if (!other.id || changedIds.has(other.id) || !isOwn(other)) continue;
+        if (!input.dropsPolicy?.(other)) {
+          ensuredPolicies.push(other);
+          continue;
+        }
+        changedIds.add(other.id);
+        try {
+          await this.client.deleteAccessPolicy(accountId, app.id, other.id, other);
+        } catch (delErr) {
+          if (!(delErr instanceof CloudflareControlPlaneError && delErr.status === 404)) {
+            throw delErr;
           }
         }
       }
@@ -567,14 +603,13 @@ export class CloudflareAccessManager {
         policies: ensuredPolicies,
         created,
         appMutated,
-        ...(!created && previousApp ? { previousApp } : {}),
-        ...(!created && previousPolicies ? { previousPolicies } : {}),
+        ...(!created && previousApp ? { previousApp, previousPolicies: before } : {}),
       };
     } catch (err) {
       if (created && app.id) {
         await this.client.deleteAccessApplication(accountId, app.id).catch(() => {});
-      } else if (!created && previousApp && previousPolicies) {
-        await restoreAccessApplicationState(this.client, accountId, previousApp, previousPolicies, {
+      } else if (!created && previousApp) {
+        await restoreAccessApplicationState(this.client, accountId, previousApp, before, {
           restoreApp: appMutated,
         }).catch(() => {});
       }
@@ -583,12 +618,24 @@ export class CloudflareAccessManager {
   }
 }
 
-/** Restore a previously mutated Cloudflare Access application and its policies to their prior state. */
+/** The policies of an Access app before GoodVibes changed some of them, and which ones those are. */
+export interface CloudflareAccessPoliciesBefore {
+  readonly policies: readonly CloudflareAccessPolicyRecord[];
+  /** The ones GoodVibes changed or deleted. Only these are put back. */
+  readonly changedIds: ReadonlySet<string>;
+  /** The names GoodVibes gave: a policy with one of them that wasn't there before was made by GoodVibes. */
+  readonly madeNames: ReadonlySet<string>;
+}
+
+/**
+ * Restore a previously mutated Cloudflare Access application and the policies GoodVibes changed in it to their prior
+ * state. A policy of the user's own is not touched, also not one that was made in the meantime.
+ */
 export async function restoreAccessApplicationState(
   client: CloudflareApiClient,
   accountId: string,
   previousApp: CloudflareAccessAppRecord,
-  previousPolicies: readonly CloudflareAccessPolicyRecord[],
+  before: CloudflareAccessPoliciesBefore,
   options?: { readonly restoreApp?: boolean | undefined },
 ): Promise<void> {
   const errors: string[] = [];
@@ -612,51 +659,34 @@ export async function restoreAccessApplicationState(
   }
 
   const currentPolicies = await client.listAccessPolicies(accountId, previousApp.id);
-  const keptPolicyIds = new Set<string>();
-
-  for (const prev of previousPolicies) {
-    const policyInput: CloudflareAccessPolicyInput = {
-      name: prev.name,
-      decision: prev.decision,
-      ...(prev.precedence !== undefined ? { precedence: prev.precedence } : {}),
-      include: prev.include,
-      ...(prev.exclude && prev.exclude.length > 0 ? { exclude: prev.exclude } : {}),
-      ...(prev.require && prev.require.length > 0 ? { require: prev.require } : {}),
-      ...(prev.sessionDuration ? { sessionDuration: prev.sessionDuration } : {}),
-      ...(prev.otherSettings ? { otherSettings: prev.otherSettings } : {}),
-    };
-    const existing = currentPolicies.find((p) => p.id === prev.id && !keptPolicyIds.has(p.id));
-    if (existing) {
-      // Reserve prior policy ID before updating so a transient PUT failure never causes
-      // the cleanup pass below to delete a legitimate pre-existing policy.
-      keptPolicyIds.add(existing.id);
-      try {
-        const updated = await client.updateAccessPolicy(accountId, previousApp.id, existing.id, policyInput);
-        if (updated.id) keptPolicyIds.add(updated.id);
-      } catch (err) {
-        errors.push(`restore policy "${prev.name}" (${existing.id}): ${err instanceof Error ? err.message : String(err)}`);
-      }
-    } else {
-      try {
-        const recreated = await client.createAccessPolicy(accountId, previousApp.id, policyInput);
-        if (recreated.id) keptPolicyIds.add(recreated.id);
-      } catch (err) {
-        errors.push(`recreate policy "${prev.name}": ${err instanceof Error ? err.message : String(err)}`);
+  // First what GoodVibes made goes, so that the places of the policies that come back are free.
+  for (const current of currentPolicies) {
+    if (!current.id || !before.madeNames.has(current.name) || before.policies.some((p) => p.id === current.id)) continue;
+    try {
+      await client.deleteAccessPolicy(accountId, previousApp.id, current.id, current);
+    } catch (delErr) {
+      if (!(delErr instanceof CloudflareControlPlaneError && delErr.status === 404)) {
+        errors.push(
+          `delete unwanted policy "${current.name || current.id}" (${current.id}): ${delErr instanceof Error ? delErr.message : String(delErr)}`,
+        );
       }
     }
   }
 
-  for (const current of currentPolicies) {
-    if (current.id && !keptPolicyIds.has(current.id)) {
-      try {
-        await client.deleteAccessPolicy(accountId, previousApp.id, current.id);
-      } catch (delErr) {
-        if (!(delErr instanceof CloudflareControlPlaneError && delErr.status === 404)) {
-          errors.push(
-            `delete unwanted policy "${current.name || current.id}" (${current.id}): ${delErr instanceof Error ? delErr.message : String(delErr)}`,
-          );
-        }
+  for (const prev of before.policies) {
+    if (!before.changedIds.has(prev.id)) continue;
+    const current = currentPolicies.find((p) => p.id === prev.id);
+    try {
+      if (current) {
+        await client.updateAccessPolicy(accountId, previousApp.id, prev.id, policyInputOf(prev), {
+          ...(prev.reusable !== undefined ? { reusable: prev.reusable } : {}),
+          precedence: current.precedence,
+        });
+      } else {
+        await client.createAccessPolicy(accountId, previousApp.id, policyInputOf(prev));
       }
+    } catch (err) {
+      errors.push(`${current ? 'restore' : 'recreate'} policy "${prev.name}" (${prev.id}): ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 

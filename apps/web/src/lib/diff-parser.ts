@@ -14,6 +14,8 @@ export interface ParsedDiffHunk {
 
 export interface ParsedDiffFile {
   readonly path: string;
+  /** Where a renamed file was before. */
+  readonly oldPath?: string | undefined;
   readonly additions: number;
   readonly deletions: number;
   readonly lines: readonly ParsedDiffLine[];
@@ -55,6 +57,9 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
   if (!diffText.trim()) return [];
   const files: ParsedDiffFile[] = [];
   let currentPath = '';
+  let oldPath = '';
+  /** In a merge conflict every line has two marks, and none of its parts can be staged or reverted alone. */
+  let isConflict = false;
   let oldHeader = '';
   let newHeader = '';
   let currentLines: ParsedDiffLine[] = [];
@@ -93,6 +98,7 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
     if (currentPath || currentLines.length > 0) {
       files.push({
         path: currentPath || 'Working tree changes',
+        ...(oldPath ? { oldPath } : {}),
         additions,
         deletions,
         lines: currentLines,
@@ -100,6 +106,8 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
       });
     }
     currentPath = '';
+    oldPath = '';
+    isConflict = false;
     oldHeader = '';
     newHeader = '';
     currentLines = [];
@@ -114,6 +122,22 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
       currentPath = readFileOfHeader(rawLine);
       continue;
     }
+    if (rawLine.startsWith('diff --cc ') || rawLine.startsWith('diff --combined ')) {
+      flush();
+      currentPath = readGitName(rawLine.slice(rawLine.indexOf(' ', 'diff --'.length) + 1));
+      isConflict = true;
+      continue;
+    }
+    if (isConflict) {
+      const marks = rawLine.slice(0, 2);
+      const kind = rawLine.startsWith('@@@') ? 'hunk' : !/^[ +-]{2}/.test(marks) ? 'context' : marks.includes('+') ? 'add' : marks.includes('-') ? 'del' : 'context';
+      // `--- a/x` and `+++ b/x` only name the file again.
+      if (/^(?:---|\+\+\+) /.test(rawLine) && !currentLines.some((line) => line.kind === 'hunk')) continue;
+      if (kind === 'add') additions += 1;
+      if (kind === 'del') deletions += 1;
+      currentLines.push({ kind, text: rawLine });
+      continue;
+    }
     if (!activeHunkHeader && rawLine.startsWith('--- ')) {
       oldHeader = rawLine;
       currentLines.push({ kind: 'meta', text: rawLine });
@@ -126,6 +150,7 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
       else currentLines.push({ kind: 'meta', text: rawLine });
       continue;
     }
+    if (!activeHunkHeader && rawLine.startsWith('rename from ')) oldPath = readGitName(rawLine.slice('rename from '.length));
     if (!activeHunkHeader && (rawLine.startsWith('rename to ') || rawLine.startsWith('copy to '))) {
       currentPath = readGitName(rawLine.slice(rawLine.indexOf(' to ') + 4));
     }

@@ -75,6 +75,8 @@ export interface GoodVibesClientOptions {
    * Unset, and on the daemon's own computer, a session comes whole.
    */
   readonly sessionPartChars?: number | undefined;
+  /** Whether the files in messages are shown. Large ones that come without their contents are then loaded. */
+  readonly showsFiles?: boolean | undefined;
   readonly heartbeatIntervalMs?: number | undefined;
   readonly stateFlushMode?: ClientStateFlushMode | undefined;
   readonly trackPtyOutputInState?: boolean | undefined;
@@ -253,8 +255,8 @@ export function buildRelativeSsePath(
   if (options.compact) {
     params.set('compact', '1');
   }
-  const qs = params.toString();
-  return `/api/events${qs ? `?${qs}` : ''}`;
+  params.set('files', 'later');
+  return `/api/events?${params.toString()}`;
 }
 
 export interface ClientTransportContext {

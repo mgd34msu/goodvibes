@@ -49,6 +49,20 @@ Ensure `~/.local/bin` is on your `PATH`.
 
 ---
 
+## Updating
+
+Both kinds of installation are updated from GoodVibes itself:
+
+- **Terminal app:** `/settings`, part **System**, shows the installed and the newest version. **Update to the Newest Version** installs it, and so does `/update`. `/update check` only looks.
+- **Web app:** **Settings → Diagnostics & Health → Daemon Ops & Power** shows the version. **Check Updates** looks for a new one, and **Update** installs it.
+
+The update waits until the running replies are finished. Then the service installs the new version and starts again, and each app says how far it is and how it ended. If the new version doesn't start, or crashes three times in a row soon after its start, the previous one comes back. Everything you did since the update is still there then. What the previous version has no place for, such as a setting that only the new one has, stays in a file named `goodvibes.db.from-…` in the data folder. The next version that works takes it over and removes the file. A terminal window that is open keeps its own version until you open it again.
+
+- **A release** is replaced by the newest release, after its checksum was verified and each of its programs was started once with `--version`. If one doesn't run on this computer or is another version, the installed release stays, and the message says why. This works while automatic updates are off, too.
+- **A Git checkout** gets the newest commit of its branch, as with `git pull --ff-only`, with its packages, its commands and, when you have built it, its web app. If you changed files in the checkout or it has commits of its own, nothing there is touched, and GoodVibes tells you so. The previous version also comes back when the new one can't load a module you have enabled. When an update is cut off, by a power cut for example, the next start of GoodVibes finishes it first, or brings the previous version back. The service must have been started with the `goodvibes` command or as a [background service](#background-daemon-service-management).
+
+---
+
 ## First-Time Launch & Onboarding
 
 1. **Start the daemon** (or let `goodvibes` auto-start a local daemon):
@@ -69,7 +83,7 @@ Ensure `~/.local/bin` is on your `PATH`.
    ```
    Opening `http://localhost:4878/` from a local browser connects automatically via loopback same-origin bootstrap without manually copying bearer tokens.
 4. **Authenticate a provider or subscription:**
-   - Run `/login` (or `/providers`) inside the TUI to sign in via **OpenAI ChatGPT / Codex OAuth**, **GitHub Copilot Device Flow**, **Claude Code**, **Codex** or another agent program, or to store an encrypted API key for any of the **54 built-in providers** (or custom providers in `~/.goodvibes/v4/providers.json`).
+   - Run `/login` (or `/providers`) inside the TUI to sign in via **OpenAI ChatGPT / Codex OAuth**, **GitHub Copilot Device Flow**, **Claude Code**, **Codex** or another agent program, or to store an encrypted API key for any of the **54 built-in providers** (or a connection to a proxy or model server of your own).
    - Run `/model` to pick your default model (automatically persisted in `model.default` across restarts).
    - Run `/setup` (or `goodvibes setup`) for the guided multi-topic Onboarding Wizard.
 

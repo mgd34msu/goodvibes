@@ -233,8 +233,9 @@ async fn capture_desktop_screenshot(
 #[tauri::command]
 async fn transcribe_desktop_speech(
     timeout_secs: Option<u32>,
+    language: Option<String>,
 ) -> Result<DesktopSpeechResult, String> {
-    tauri::async_runtime::spawn_blocking(move || transcribe_desktop_speech_blocking(timeout_secs))
+    tauri::async_runtime::spawn_blocking(move || transcribe_desktop_speech_blocking(timeout_secs, language.as_deref()))
         .await
         .map_err(|e| format!("Failed to join speech transcription task: {e}"))
 }

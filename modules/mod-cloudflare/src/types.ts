@@ -204,6 +204,8 @@ export interface CloudflareAccessPolicyRecord {
   readonly require?: readonly CloudflareAccessPolicyRule[] | undefined;
   readonly sessionDuration?: string | undefined;
   readonly otherSettings?: CloudflareOtherSettings | undefined;
+  /** True: the policy belongs to the account and other apps can use it too. Missing: Cloudflare didn't say. */
+  readonly reusable?: boolean | undefined;
 }
 
 export interface CloudflareAccessAppInput {

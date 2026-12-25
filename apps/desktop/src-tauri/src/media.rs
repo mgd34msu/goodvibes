@@ -484,7 +484,40 @@ pub fn clamp_speech_timeout_secs(timeout_secs: Option<u32>) -> u32 {
         .clamp(MIN_SPEECH_TIMEOUT_SECS, MAX_SPEECH_TIMEOUT_SECS)
 }
 
-pub fn resolve_whisper_model_candidates(data_dir: &Path, explicit_env: Option<&str>) -> Vec<PathBuf> {
+/// The language somebody speaks, such as "de-DE", or English for anything that is not one.
+pub fn spoken_language(language: Option<&str>) -> &str {
+    language
+        .filter(|tag| {
+            tag.len() <= 16
+                && tag.starts_with(|first: char| first.is_ascii_lowercase())
+                && tag.chars().all(|sign| sign.is_ascii_alphanumeric() || sign == '-')
+        })
+        .unwrap_or("en-US")
+}
+
+const WHISPER_LANGUAGES: &str = "en zh de es ru ko fr ja pt tr pl ca nl ar sv it id hi fi vi he uk el ms cs ro da hu ta no th ur hr bg lt la mi ml cy sk te fa lv bn sr az sl kn et mk br eu is hy ne mn bs kk sq sw gl mr pa si km sn yo so af oc ka be tg sd gu am yi lo uz fo ht ps tk nn mt sa lb my bo tl mg as tt haw ln ha ba jw su yue";
+
+/// The same without its country, as Whisper names it. It finds out for itself when it does not know the language.
+pub fn whisper_language(language: &str) -> &str {
+    let name = match language.split('-').next().unwrap_or("en") {
+        "nb" => "no",
+        "fil" => "tl",
+        "jv" => "jw",
+        other => other,
+    };
+    if WHISPER_LANGUAGES.split(' ').any(|known| known == name) {
+        name
+    } else {
+        "auto"
+    }
+}
+
+/// The models for English alone come last for any other language.
+pub fn resolve_whisper_model_candidates(
+    data_dir: &Path,
+    explicit_env: Option<&str>,
+    language: &str,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(raw) = explicit_env {
         let trimmed = raw.trim();
@@ -492,12 +525,14 @@ pub fn resolve_whisper_model_candidates(data_dir: &Path, explicit_env: Option<&s
             out.push(PathBuf::from(trimmed));
         }
     }
+    let own = out.len();
     let models_dir = data_dir.join("models");
     for name in [
         "ggml-base.en.bin",
         "ggml-small.en.bin",
         "ggml-tiny.en.bin",
         "ggml-base.bin",
+        "ggml-small.bin",
         "ggml-tiny.bin",
     ] {
         out.push(models_dir.join(name));
@@ -506,6 +541,9 @@ pub fn resolve_whisper_model_candidates(data_dir: &Path, explicit_env: Option<&s
         for name in ["ggml-base.en.bin", "ggml-tiny.en.bin", "ggml-base.bin"] {
             out.push(Path::new(sys_dir).join(name));
         }
+    }
+    if whisper_language(language) != "en" {
+        out[own..].sort_by_key(|path| path.to_string_lossy().ends_with(".en.bin"));
     }
     out
 }
@@ -588,8 +626,12 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<std::
     }
 }
 
-pub(crate) fn transcribe_desktop_speech_blocking(timeout_secs: Option<u32>) -> DesktopSpeechResult {
+pub(crate) fn transcribe_desktop_speech_blocking(
+    timeout_secs: Option<u32>,
+    language: Option<&str>,
+) -> DesktopSpeechResult {
     let secs = clamp_speech_timeout_secs(timeout_secs);
+    let language = spoken_language(language);
     let data_dir = resolve_v4_home();
     let explicit_model = std::env::var("GOODVIBES_WHISPER_MODEL").ok();
 
@@ -597,7 +639,7 @@ pub(crate) fn transcribe_desktop_speech_blocking(timeout_secs: Option<u32>) -> D
         std::env::consts::OS,
         command_exists_in_path,
         || {
-            resolve_whisper_model_candidates(&data_dir, explicit_model.as_deref())
+            resolve_whisper_model_candidates(&data_dir, explicit_model.as_deref(), language)
                 .into_iter()
                 .find(|p| fs::metadata(p).map(|m| m.is_file()).unwrap_or(false))
         },
@@ -616,7 +658,7 @@ pub(crate) fn transcribe_desktop_speech_blocking(timeout_secs: Option<u32>) -> D
     match plan {
         SpeechBackendPlan::MacOsHear => {
             let mut cmd = Command::new("hear");
-            cmd.args(["-p", "-d"]);
+            cmd.args(["-p", "-d", "-l", language]);
             match run_command_with_timeout(cmd, Duration::from_secs(u64::from(secs) + 2)) {
                 Ok(out) if out.status.success() => {
                     let text = sanitize_notification_text(
@@ -725,7 +767,7 @@ pub(crate) fn transcribe_desktop_speech_blocking(timeout_secs: Option<u32>) -> D
                 .arg(&model_path)
                 .arg("-f")
                 .arg(&wav_path)
-                .args(["--no-timestamps", "-nt"]);
+                .args(["--no-timestamps", "-nt", "-l", whisper_language(language)]);
 
             match run_command_with_timeout(whisper_cmd, Duration::from_secs(30)) {
                 Ok(out) if out.status.success() => {

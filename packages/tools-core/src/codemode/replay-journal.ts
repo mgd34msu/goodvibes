@@ -5,6 +5,7 @@ import type {
   CodemodeRunStatus,
 } from '@goodvibes/contracts';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
+import { isLongNumber, parseJsonExactly } from '@goodvibes/redaction';
 import type { CodemodeToolCaller } from './sandbox-worker.ts';
 
 // ---------------------------------------------------------------------------
@@ -102,6 +103,7 @@ export function canonicalJsonStringify(value: unknown): string {
       return Number.isFinite(node) || typeof node === 'boolean' ? JSON.stringify(node) : 'null';
     }
     if (typeof node === 'bigint') return JSON.stringify(node.toString());
+    if (isLongNumber(node)) return JSON.stringify(node.rawJSON);
     if (typeof node === 'string') return JSON.stringify(node);
     if (typeof node !== 'object') return 'null';
     if (seen.has(node)) {
@@ -201,7 +203,7 @@ function parseTaintEntries(json: string | undefined): readonly RecordedTaintEntr
 function parseJournalEnvelope(runId: string, seq: number, rawJson: string): JournalResultEnvelope {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawJson);
+    parsed = parseJsonExactly(rawJson);
   } catch {
     throw new CodemodeReplayDivergenceError({
       kind: 'corrupt-entry',

@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useSyncExternalStore, type Dispatch, type SetStateAction } from 'react';
-import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
+import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage, withBrowserStore } from './safe-browser.ts';
 
 export interface DraftFile {
   readonly id: string;
@@ -24,8 +24,6 @@ interface Draft {
 }
 
 const TEXT_PREFIX = 'gv_draft:';
-const FILES_DB = 'goodvibes-drafts';
-const FILES_STORE = 'files';
 const NOTHING: Draft = { text: '', files: [] };
 
 const drafts = new Map<string, Draft>();
@@ -33,24 +31,9 @@ const drafts = new Map<string, Draft>();
 const loads = new Map<string, Promise<void>>();
 const listeners = new Set<() => void>();
 
-/** Runs one request on the kept files. Undefined where the browser keeps none, as in some private windows. */
+/** Runs one request on the kept files. Undefined where the browser keeps none. */
 function withFiles<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | undefined> {
-  return new Promise((resolve) => {
-    try {
-      const opening = indexedDB.open(FILES_DB, 1);
-      opening.onupgradeneeded = () => opening.result.createObjectStore(FILES_STORE);
-      opening.onerror = () => resolve(undefined);
-      opening.onsuccess = () => {
-        const db = opening.result;
-        const transaction = db.transaction(FILES_STORE, mode);
-        const request = run(transaction.objectStore(FILES_STORE));
-        transaction.oncomplete = () => { db.close(); resolve(request.result); };
-        transaction.onabort = () => { db.close(); resolve(undefined); };
-      };
-    } catch {
-      resolve(undefined);
-    }
-  });
+  return withBrowserStore('goodvibes-drafts', 'files', mode, run);
 }
 
 function put(key: string, draft: Draft): void {

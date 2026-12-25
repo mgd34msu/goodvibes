@@ -2640,6 +2640,13 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
       expect(adminTop2.memories).toHaveLength(2);
       expect(adminTop2.memories.some((m) => m.scope === 'session' && m.scopeId === 'sess-b')).toBe(true);
 
+      // The pages after the first follow the order of the same search, never that of one that may see more
+      const laterPage = await searchTool({ query: 'zirconbeacon', limit: 1, offset: 1 }, { sessionId: 'sess-a' });
+      expect(laterPage.output).toContain('Memories 2-2 of 2');
+      expect(laterPage.output).not.toContain('foreign-token-');
+      const laterPageNoSession = await searchTool({ query: 'zirconbeacon', offset: 2 }, { sessionId: '' });
+      expect(laterPageNoSession.output).toBe('No more memories, there are 2.');
+
       const adminSessions = (await rpcs.get('memory.search')!({
         query: 'zirconbeacon',
         scope: 'session',

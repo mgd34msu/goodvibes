@@ -233,6 +233,8 @@ export async function readHiddenSecretFromTty(
   out: (s: string) => void,
   stdinStream?: NodeJS.ReadableStream,
   signal?: AbortSignal,
+  /** Keeps spaces at the beginning and the end. */
+  isExact = false,
 ): Promise<string | null> {
   const inputStream = (stdinStream ?? process.stdin) as NodeJS.ReadableStream & {
     isTTY?: boolean;
@@ -269,7 +271,7 @@ export async function readHiddenSecretFromTty(
             return;
           }
           if (ch === '\r' || ch === '\n') {
-            cleanup(buf.trim());
+            cleanup(isExact ? buf : buf.trim());
             return;
           }
           if (ch === '\x7f' || ch === '\x08') {
@@ -299,7 +301,7 @@ export async function readHiddenSecretFromTty(
       resolveSecret(val);
     };
     const onError = (): void => finish(null);
-    rl.once('line', (line) => finish(line.trim()));
+    rl.once('line', (line) => finish(isExact ? line : line.trim()));
     rl.once('close', () => finish(null));
     inputStream.once('error', onError);
   });
@@ -1089,13 +1091,28 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1]) {
         return emitUsageError('Usage: goodvibes memory search <query>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-memory', 'memory.search', { query: subArgs.slice(1).join(' ') }, { autoEnable: false }));
+      const found = await readWholeList(async (offset) => {
+        const page = await ensureModuleRpc<{ hits: Array<{ record: { id: string } }>; total?: number }>(
+          client, 'mod-memory', 'memory.search', { query: subArgs.slice(1).join(' '), limit: 100, offset }, { autoEnable: false },
+        );
+        // A daemon up to 4.4.0 gives no total, and only the first ones
+        return { items: page.hits.map((hit) => ({ id: hit.record.id, hit })), total: page.total ?? 0 };
+      });
+      printVal({ memories: found.map(({ hit }) => hit.record), hits: found.map(({ hit }) => hit), total: found.length });
       return 0;
     }
     if (act !== 'list') {
       return emitUsageError(`Unknown memory subcommand "${act}". Usage: goodvibes memory [list|save <title> <content>|delete <id>|search <query>]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-memory', 'memory.list', {}, { autoEnable: false }));
+    printVal({
+      memories: await readWholeList(async (offset) => {
+        const page = await ensureModuleRpc<{ memories: Array<{ id: string }>; total?: number }>(
+          client, 'mod-memory', 'memory.list', { limit: 500, offset }, { autoEnable: false },
+        );
+        // A daemon up to 4.4.0 gives no total, and always the first 500
+        return { items: page.memories, total: page.total ?? 0 };
+      }),
+    });
     return 0;
   }
 

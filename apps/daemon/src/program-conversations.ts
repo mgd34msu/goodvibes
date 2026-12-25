@@ -7,7 +7,6 @@ import { stat } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
 import {
   acpModel,
-  conversationSourceName,
   findAnsweringModel,
   importNoteId,
   PROGRAM_NAMES,
@@ -39,7 +38,6 @@ import { UNNAMED_SESSION } from '@goodvibes/kernel';
 import { Pace, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { validateWorkspacePath, withKeyedLock } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { programProfileId } from './turn-driver.ts';
 import { discoverProjectSkills } from './work-project.ts';
 
 const PAGE_ROWS = 50;
@@ -51,7 +49,7 @@ const LOOK_MS = 15_000;
 const KEPT_OPEN_MS = 60_000;
 const READS_AT_ONCE = 3;
 
-type Program = Omit<ConversationSource, 'name' | 'account'>;
+type Program = Omit<ConversationSource, 'name'>;
 
 interface OpenProgram {
   readonly conversations: Promise<StoredConversations>;
@@ -83,33 +81,15 @@ export class ProgramConversations {
 
   /** The programs that can be asked for their conversations. None is started to find out. */
   programs(): ConversationSource[] {
-    const { drivers, sink, execution } = this.daemon;
+    const { drivers, sink, execution, programAccounts } = this.daemon;
     return drivers.list().flatMap((driver): ConversationSource[] => {
       if (!driver.openConversations || !this.isAllowed(driver.id)) return [];
-      if (driver.id !== 'acp') return this.sourcesOf({ driverId: driver.id, name: PROGRAM_NAMES[driver.id] });
+      if (driver.id !== 'acp') return [{ driverId: driver.id, name: PROGRAM_NAMES[driver.id] }];
       execution?.syncAcpRegistryFromSink();
       return sink.listAcpAgents(true)
         .filter(({ id }) => execution?.acpRegistry.getAgent(id))
-        .flatMap(({ id, name }) => this.sourcesOf({ driverId: 'acp', acpAgentId: id, name }));
-    });
-  }
-
-  /** A program once for every place its accounts have conversations in; the account in use stands for those that share one. */
-  private sourcesOf(program: Pick<ConversationSource, 'driverId' | 'acpAgentId' | 'name'>): ConversationSource[] {
-    const { driverId, acpAgentId } = program;
-    const { drivers, programAccounts, sink } = this.daemon;
-    const accounts = programAccounts.of(driverId, acpAgentId);
-    const inUse = programProfileId(sink, driverId, acpAgentId);
-    const sources = new Map<string, ConversationSource>();
-    for (const { profileId, name, isOn, server } of accounts) {
-      if (!isOn) continue;
-      const folder = drivers.get(driverId)?.recordFolders?.({ profileId }).account;
-      // Nobody knows where the agents keep theirs, so each account is asked.
-      const place = server ?? (folder === undefined ? JSON.stringify([profileId]) : resolvePathThroughSymlinks(folder));
-      if (sources.has(place) && profileId !== inUse) continue;
-      sources.set(place, { ...program, ...(profileId ? { profileId } : {}), ...(accounts.length > 1 ? { account: name } : {}) });
-    }
-    return [...sources.values()];
+        .map(({ id, name }) => ({ driverId: 'acp', acpAgentId: id, name }));
+    }).filter((program) => programAccounts.isOn(program));
   }
 
   /** A page of a program's conversations, newest first: those of one folder, or of all. */
@@ -161,7 +141,7 @@ export class ProgramConversations {
           this.sessionOf(program, id) ?? await this.takeOver(program, conversation, () => (models ??= this.modelsOf(program))));
         imported.push({ id, sessionId });
       } catch (err) {
-        const reason = err instanceof ProgramSignInNeededError ? `${this.sourceName(program)} is not signed in.` : sanitizeDriverErrorText(err);
+        const reason = err instanceof ProgramSignInNeededError ? `${this.nameOf(program)} is not signed in.` : sanitizeDriverErrorText(err);
         failed.push({ id, reason: reason || 'The conversation could not be imported.' });
       }
     });
@@ -198,17 +178,10 @@ export class ProgramConversations {
     return agent?.name ?? PROGRAM_NAMES[driverId];
   }
 
-  /** With the account, when the program has more than one. */
-  private sourceName(program: Program): string {
-    const accounts = this.daemon.programAccounts.of(program.driverId, program.acpAgentId);
-    const account = accounts.length > 1 ? accounts.find(({ profileId }) => profileId === program.profileId)?.name : undefined;
-    return conversationSourceName({ name: this.nameOf(program), account });
-  }
-
   /** A program that runs with the settings its account had before is not asked again. */
-  private openKey({ driverId, acpAgentId, profileId }: Program): string {
-    const set = this.daemon.programAccounts.startNow({ profileId, acpAgentId }, driverId);
-    return JSON.stringify([programKey(driverId, acpAgentId), profileId, set?.fingerprint]);
+  private openKey(program: Program): string {
+    const set = this.daemon.programAccounts.startNow(program);
+    return JSON.stringify([programKey(program.driverId, program.acpAgentId), set?.fingerprint]);
   }
 
   private async ask<T>(
@@ -217,16 +190,15 @@ export class ProgramConversations {
     request: (conversations: StoredConversations) => Promise<T>,
   ): Promise<T> {
     if (this.daemon.live.daemonStopped) throw new Error('GoodVibes is stopping.');
-    const { profileId, acpAgentId } = program;
     if (program.driverId === 'acp') this.daemon.execution?.syncAcpRegistryFromSink();
-    const refusal = this.daemon.programAccounts.refusal(program.driverId, { profileId, acpAgentId }, undefined);
+    const refusal = this.daemon.programAccounts.refusal(program, undefined);
     if (refusal) throw new CannotListConversationsError(refusal);
     const key = this.openKey(program);
     let entry = this.open.get(key);
     if (!entry) {
       const driver = this.daemon.drivers.get(program.driverId);
       if (!driver?.openConversations) throw new CannotListConversationsError(`${this.nameOf(program)} does not list its conversations.`);
-      entry = { conversations: driver.openConversations({ profileId, acpAgentId, cwd }), uses: 0 };
+      entry = { conversations: driver.openConversations({ acpAgentId: program.acpAgentId, cwd }), uses: 0 };
       this.open.set(key, entry);
     }
     clearTimeout(entry.closing);
@@ -274,7 +246,7 @@ export class ProgramConversations {
   }
 
   private problem(program: Program, err: unknown): NonNullable<ConversationPage['problem']> {
-    const name = this.sourceName(program);
+    const name = this.nameOf(program);
     if (err instanceof ProgramNotInstalledError) return { reason: 'not-installed', message: `${name} is not installed.` };
     if (err instanceof ProgramSignInNeededError) return { reason: 'not-signed-in', message: `${name} is not signed in.` };
     if (err instanceof CannotListConversationsError || err instanceof AccountUnavailableError) return { reason: 'cannot-list', message: err.message };
@@ -311,13 +283,13 @@ export class ProgramConversations {
     if (!await isFolder(folder)) throw new Error(`The folder ${folder} no longer exists.`);
 
     const title = titleFrom(read.title || picked.title || read.firstRequest) || UNNAMED_SESSION;
-    const { driverId, acpAgentId, profileId } = program;
+    const { driverId, acpAgentId } = program;
     const offered = read.model ? findAnsweringModel(await modelsOf(), read.model)?.id : undefined;
     const model = acpAgentId ? acpModel(acpAgentId, offered) : offered;
     const now = Date.now();
     const added: ProjectRecord = { id: randomUUID(), name: basename(folder) || folder, path: folder, createdAt: now, updatedAt: now };
     const expected = this.projectAt(folder) ?? added;
-    await this.daemon.runPreSessionHooks({
+    const tellWarnings = await this.daemon.runPreSessionHooks({
       projectId: expected.id,
       title,
       cwd: expected.path,
@@ -349,7 +321,6 @@ export class ProgramConversations {
         title,
         driverId,
         ...(model ? { model } : {}),
-        ...(profileId ? { accountId: profileId } : {}),
         workspaceRoots: additionalFolders.filter((path) => path !== folder).map((path) => {
           const projectId = this.projectAt(path)?.id;
           return { path, ...(projectId ? { projectId } : {}), role: 'attached', attachedAt: now };
@@ -368,8 +339,7 @@ export class ProgramConversations {
         },
         () => {
           conversations.takeOver(sessionId, key, {
-            profileId,
-            place: programAccounts.conversationPlace(driverId, { profileId, acpAgentId }),
+            place: programAccounts.conversationPlace(program),
             cwd: project.path,
             nativeId: picked.id,
             title,
@@ -383,6 +353,7 @@ export class ProgramConversations {
       await this.clearImport(sessionId).catch(() => {});
       throw err;
     }
+    tellWarnings(sessionId);
     if (isNewProject) discoverProjectSkills(this.daemon);
     return sessionId;
   }
@@ -401,12 +372,11 @@ export class ProgramConversations {
   }
 
   /** The models last seen, or those the program names now when it was never asked. */
-  private async modelsOf({ driverId, profileId, acpAgentId }: Program): Promise<readonly ProgramModel[]> {
+  private async modelsOf({ driverId, acpAgentId }: Program): Promise<readonly ProgramModel[]> {
     const { harnessProviderService } = this.daemon;
-    const account = { profileId, acpAgentId };
-    const { models } = harnessProviderService.savedModels(driverId, account);
+    const { models } = harnessProviderService.savedModels(driverId, { acpAgentId });
     if (models.length > 0) return models;
-    return harnessProviderService.getModels(driverId, account).then((list) => list.models, () => []);
+    return harnessProviderService.getModels(driverId, { acpAgentId }).then((list) => list.models, () => []);
   }
 
   private whatIsMissing(program: Program, read: StoredConversation, folders: readonly string[]): string | undefined {

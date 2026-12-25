@@ -1,10 +1,11 @@
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, type ListPage, readListPage, sayMorePages } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
   isRestrictedHost,
+  MAX_LIST_CURSOR_CHARS,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStrict,
   resolveSafeServiceDestination,
@@ -193,31 +194,47 @@ export class LinearTrackerService {
   }
 
   async listIssues(input: { readonly teamKey?: string | undefined; readonly limit?: number | undefined } = {}): Promise<LinearIssueRecord[]> {
-    const first = Math.max(1, Math.min(100, Math.floor(Number.isFinite(input.limit) ? input.limit! : 25)));
+    return [...(await this.pageOfIssues(input)).items];
+  }
+
+  /** One page of the issues, `limit` of them. Without a limit and a cursor, all of them. */
+  async pageOfIssues(input: {
+    readonly teamKey?: string | undefined;
+    readonly limit?: number | undefined;
+    readonly cursor?: string | undefined;
+  }): Promise<ListPage<LinearIssueRecord>> {
+    const first = Math.max(1, Math.min(100, Math.floor(Number.isFinite(input.limit) ? input.limit! : 100)));
     let filter: Record<string, unknown> | undefined;
     if (input.teamKey !== undefined) {
       const key = input.teamKey.trim().toUpperCase();
       if (!TEAM_KEY_RE.test(key)) throw new Error(`Invalid Linear teamKey: "${input.teamKey}"`);
       filter = { team: { key: { eq: key } } };
     }
-    const query = `query ListIssues($first: Int!, $filter: IssueFilter) {
-      issues(first: $first, filter: $filter) {
+    const query = `query ListIssues($first: Int!, $after: String, $filter: IssueFilter) {
+      issues(first: $first, after: $after, filter: $filter) {
         nodes { id identifier title url state { name } }
+        pageInfo { hasNextPage endCursor }
       }
     }`;
-    const data = await this.graphql<unknown>(query, { first, filter });
-    const issuesObj = isRecord(data) && isRecord(data['issues']) ? data['issues'] : undefined;
-    const nodes = Array.isArray(issuesObj?.['nodes']) ? issuesObj['nodes'].filter(isRecord) : [];
-    return nodes.map((n) => {
-      const stateObj = isRecord(n['state']) ? n['state'] : {};
+    return readListPage(input.cursor ?? (input.limit === undefined ? undefined : ''), async (cursor) => {
+      const data = await this.graphql<unknown>(query, { first, ...(cursor ? { after: cursor } : {}), filter });
+      const issuesObj = isRecord(data) && isRecord(data['issues']) ? data['issues'] : {};
+      const nodes = Array.isArray(issuesObj['nodes']) ? issuesObj['nodes'].filter(isRecord) : [];
+      const pageInfo = isRecord(issuesObj['pageInfo']) ? issuesObj['pageInfo'] : {};
       return {
-        id: String(n['id'] ?? ''),
-        identifier: String(n['identifier'] ?? ''),
-        title: String(n['title'] ?? ''),
-        state: String(stateObj['name'] ?? ''),
-        url: String(n['url'] ?? ''),
+        items: nodes.map((n) => {
+          const stateObj = isRecord(n['state']) ? n['state'] : {};
+          return {
+            id: String(n['id'] ?? ''),
+            identifier: String(n['identifier'] ?? ''),
+            title: String(n['title'] ?? ''),
+            state: String(stateObj['name'] ?? ''),
+            url: String(n['url'] ?? ''),
+          };
+        }),
+        nextCursor: pageInfo['hasNextPage'] === true && typeof pageInfo['endCursor'] === 'string' ? pageInfo['endCursor'] : undefined,
       };
-    });
+    }, (issue) => issue.id);
   }
 
   async createIssue(input: {
@@ -349,22 +366,23 @@ export function createLinearTrackerModule(
       ctx.registerRpc({
         method: 'linear.issues.list',
         riskClass: 'network',
-        description: 'List Linear issues optionally filtered by team key',
+        description: 'List Linear issues optionally filtered by team key: all of them, or limit at a time with cursor (empty for the first page, then nextCursor)',
         inputSchema: z.object({
           teamKey: z.string().max(20).optional(),
           limit: z.number().int().min(1).max(100).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }).optional(),
         handler: async (p) => {
           const sid = assertOwnerSession('linear.issues.list', p?.sessionId);
-          const issues = await service.listIssues(p ?? {});
+          const { items: issues, nextCursor } = await service.pageOfIssues(p ?? {});
           if (issues.length > 0) {
             const summary = issues
               .map((iss) => `${iss.identifier} [${iss.state}] ${iss.title} ${iss.url}`)
               .join('\n');
             recordRead(sid, `linear:${p?.teamKey?.trim() || 'all'}`, summary);
           }
-          return { issues };
+          return { issues, nextCursor };
         },
       });
       ctx.registerRpc({
@@ -404,9 +422,13 @@ export function createLinearTrackerModule(
       });
       ctx.registerTool?.({
         name: 'linear_issues',
-        description: 'List or search Linear issues.',
+        description: 'List or search Linear issues, limit (default 25) at a time.',
         riskClass: 'network',
-        inputSchema: z.object({ teamKey: z.string().max(20).optional(), limit: z.number().int().min(1).max(50).optional() }),
+        inputSchema: z.object({
+          teamKey: z.string().max(20).optional(),
+          limit: z.number().int().min(1).max(50).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
+        }),
         activityLabel: () => 'Querying Linear issues',
         execute: async (i, toolCtx) => {
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
@@ -430,9 +452,10 @@ export function createLinearTrackerModule(
               isError: true,
             };
           }
-          const p = i as { teamKey?: string; limit?: number };
-          const issues = await service.listIssues(p);
-          const output = issues.map((x) => `- ${x.identifier} [${x.state}]: ${x.title}`).join('\n') || '(no issues)';
+          const p = i as { teamKey?: string; limit?: number; cursor?: string };
+          const page = await service.pageOfIssues({ ...p, limit: p.limit ?? 25 });
+          const issues = page.items;
+          const output = (issues.map((x) => `- ${x.identifier} [${x.state}]: ${x.title}`).join('\n') || '(no issues)') + sayMorePages(page);
           if (effectiveSessionId) {
             recordRead(effectiveSessionId, `linear:${p.teamKey?.trim() || 'all'}`, output);
           }

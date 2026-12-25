@@ -27,6 +27,7 @@ import {
   RoomParticipantUpdatedEventSchema,
 } from './handoff-and-rooms.ts';
 import {
+  OneUseSecretPromptRecordSchema,
   SecretPromptRequestedEventSchema,
   SecretPromptResolvedEventSchema,
   SignalDeliveredEventSchema,
@@ -37,17 +38,29 @@ import { ToolOutputInfoSchema } from './tool-output.ts';
 import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
 export * from './command-line.ts';
+export * from './connections.ts';
+export * from './key-hold.ts';
+export * from './plugin-log.ts';
 export * from './programs.ts';
 export * from './schedules.ts';
 export * from './program-conversations.ts';
+export * from './updates.ts';
 export * from './purchases.ts';
 export * from './usage.ts';
 export * from './core-records.ts';
 export * from './tool-output.ts';
+export * from './paged-list.ts';
+export * from './rpc-parts.ts';
+export type * from './commits.ts';
 export * from './message-parts.ts';
 export * from './own-turn.ts';
 export * from './search-text.ts';
+export * from './speech-language.ts';
+export * from './spoken-text.ts';
+export * from './character-sets.ts';
 export * from './file-text.ts';
+export * from './mail-pieces.ts';
+export * from './time-zone.ts';
 export * from './transcript.ts';
 export * from './handoff-and-rooms.ts';
 export * from './execution-schemas.ts';
@@ -264,12 +277,24 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     sessionId: z.string(),
     turnId: z.string(),
     usage: TurnUsageSchema,
+    /** A later turn has said what it used, so this is not the last of the session. */
+    isOfEarlierTurn: z.literal(true).optional(),
   }),
   z.object({
     type: z.literal('turn.tool_call'),
     sessionId: z.string(),
     turnId: z.string(),
     tool: ToolActivitySummarySchema,
+  }),
+  /** A call that still runs says how far it is. */
+  z.object({
+    type: z.literal('turn.tool_progress'),
+    sessionId: z.string(),
+    turnId: z.string(),
+    callId: z.string(),
+    /** Empty when there is nothing to say any more. */
+    progress: z.string(),
+    since: z.number().int().optional(),
   }),
   z.object({
     type: z.literal('turn.tool_result'),
@@ -365,6 +390,8 @@ export const ShellSnapshotSchema = z.object({
   projects: z.array(ProjectRecordSchema),
   sessions: z.array(SessionRecordSchema),
   approvals: z.array(ApprovalRecordSchema),
+  /** The secrets agents wait for now. Only the owner gets them. */
+  secretPrompts: z.array(OneUseSecretPromptRecordSchema).optional(),
   fleet: z.array(FleetNodeRecordSchema),
   previews: z.array(PreviewTargetRecordSchema),
 });
@@ -438,6 +465,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'queue.dequeued':
       return 'queue';
     case 'turn.tool_call':
+    case 'turn.tool_progress':
     case 'turn.tool_result':
     case 'workflow.updated':
       return 'tools';
@@ -615,6 +643,8 @@ export interface ModuleToolRegistration {
   readonly riskClass: RiskClass;
   readonly inputSchema: z.ZodTypeAny;
   readonly activityLabel?: ((input: unknown) => string) | undefined;
+  /** The tool puts a file into the project, under the name its input has in `path`. */
+  readonly writesPath?: boolean | undefined;
   /**
    * Why a session doesn't get the tool, or with an input why not this call. The tool isn't offered then, and a call
    * is turned away before the user would be asked about it.
@@ -627,8 +657,16 @@ export interface ModuleToolRegistration {
       readonly workspaceRoot: string;
       readonly sessionId: string;
       readonly signal?: AbortSignal | undefined;
+      /** Puts a new file into the project, wherever the session may write. */
+      readonly saveFile?: ((path: string, bytes: Uint8Array) => { readonly ok: true } | { readonly ok: false; readonly error: string }) | undefined;
     },
-  ) => Promise<{ readonly output: string; readonly isError?: boolean; readonly detail?: string }>;
+  ) => Promise<{
+    readonly output: string;
+    readonly isError?: boolean;
+    readonly detail?: string;
+    /** Pictures and PDFs for the model to look at. */
+    readonly images?: ReadonlyArray<{ readonly mimeType: string; readonly dataBase64: string; readonly path?: string | undefined }> | undefined;
+  }>;
 }
 
 export interface ModuleEventFilter {

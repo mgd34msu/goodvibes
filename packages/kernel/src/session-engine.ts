@@ -1,7 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import {
-  accountSettingKey,
   acpModel,
   acpSelection,
   APPROVAL_SCOPES,
@@ -36,6 +35,7 @@ import {
   type TurnUsage,
   unrefTimer,
   answerProblem,
+  modelFailureNoteId,
   ruleNoteId,
 } from '@goodvibes/contracts';
 import {
@@ -76,7 +76,7 @@ function cutCardDetail(detail: string): string {
 
 /**
  * The answers as the program gets them: only choices the question offers, one unless it takes
- * several, and typed text where it is allowed. A required question without either fails.
+ * several, and typed text, as it was typed, where it is allowed. A required question without either fails.
  */
 function answeredQuestions(
   questions: readonly ApprovalQuestion[],
@@ -86,8 +86,8 @@ function answeredQuestions(
     const answer = answers[index];
     const chosen = [...new Set(answer?.options ?? [])].filter((option) => option < question.options.length);
     const options = question.multiSelect ? chosen : chosen.slice(0, 1);
-    const typed = question.allowText || question.options.length === 0 ? answer?.text?.trim() : undefined;
-    const taken = { options, ...(typed ? { text: typed } : {}) };
+    const text = question.allowText || question.options.length === 0 ? answer?.text : undefined;
+    const taken = { options, ...(text?.trim() ? { text } : {}) };
     const problem = answerProblem(question, taken);
     if (problem) throw new Error(problem);
     return taken;
@@ -104,7 +104,6 @@ type NewSessionOptions = (session: {
   readonly driverId: DriverId;
   readonly model: string | undefined;
   readonly acpAgentId: string | undefined;
-  readonly accountId: string | undefined;
 }) => readonly OptionValue[];
 
 /** A message that waits keeps the options it was written with. */
@@ -333,8 +332,10 @@ export class SessionEngine {
   private readonly interactiveOwnerSessions = new Set<string>();
   /** Sessions another session's reply started as an agent. */
   private readonly agentSessions = new Set<string>();
-  /** The failure of the decision model that lasts now has been shown. */
-  private modelFailureShown = false;
+  /** The sessions that show the failure of the decision model that lasts now. */
+  private readonly modelFailureShown = new Set<string>();
+  /** The decision model that is set answers nothing any more. */
+  private isModelSilent = false;
   private maxConcurrentEffects = 8;
   private outboxRetryBaseMs = 250;
   private outboxRetryMaxMs = 15_000;
@@ -370,6 +371,25 @@ export class SessionEngine {
   /** Whether the session's turn is being worked on; one that waits for a free place isn't yet. */
   isTurnRunning(sessionId: string): boolean {
     return this.activeAbortControllers.has(sessionId);
+  }
+
+  hasRunningTurns(): boolean {
+    return this.activeAbortControllers.size > 0;
+  }
+
+  /** The decision model stopped answering, or answers again. Every session at work shows it once, whatever it asked for. */
+  noteModelAnswers(answers: boolean): void {
+    this.isModelSilent = !answers;
+    this.policy.noteModelAnswers(answers);
+    if (answers) this.modelFailureShown.clear();
+    else for (const sessionId of this.activeAbortControllers.keys()) this.showModelFailure(sessionId, 'targets-slow');
+  }
+
+  private showModelFailure(sessionId: string, reason: string): void {
+    const shownIn = this.userSessionOf(sessionId);
+    if (this.modelFailureShown.has(shownIn)) return;
+    this.modelFailureShown.add(shownIn);
+    this.addNote({ sessionId: shownIn, id: modelFailureNoteId(Date.now()), text: modelFailureText(reason), tone: 'error' });
   }
 
   /** Dynamically wire or clear the predicate indicating whether a session is terminated (e.g. via `fleet.kill` / `fleet.interrupt` / `fleet.stop`). */
@@ -669,9 +689,9 @@ export class SessionEngine {
     return cleaned;
   }
 
-  /** The model last picked for an account of a program, or the default model of GoodVibes' own agent. */
-  rememberedModel(driverId: DriverId, acpAgentId?: string, accountId?: string): string | undefined {
-    const raw = this.sink.getSetting<unknown>(modelSettingKey(driverId, acpAgentId, accountId), null);
+  /** The model last picked for a program, or the default model of GoodVibes' own agent. */
+  rememberedModel(driverId: DriverId, acpAgentId?: string): string | undefined {
+    const raw = this.sink.getSetting<unknown>(modelSettingKey(driverId, acpAgentId), null);
     const model = typeof raw === 'string' && raw.trim().length > 0 && raw.trim().toLowerCase() !== 'auto'
       ? raw.trim()
       : undefined;
@@ -708,12 +728,6 @@ export class SessionEngine {
   // Sessions
   // -------------------------------------------------------------------------
 
-  /** The account last picked for a program. */
-  accountInUse(driverId: DriverId, acpAgentId?: string): string | undefined {
-    const picked = driverId === 'native' ? undefined : this.sink.getSetting<unknown>(accountSettingKey(driverId, acpAgentId), undefined);
-    return typeof picked === 'string' && picked.trim() ? picked.trim() : undefined;
-  }
-
   createSession(input: {
     readonly projectId: string;
     readonly parentSessionId?: string | undefined;
@@ -724,20 +738,14 @@ export class SessionEngine {
     readonly worktreePath?: string | undefined;
     readonly branchName?: string | undefined;
     readonly acpAgentId?: string | undefined;
-    /** Without it, the account last picked for the program; `null` for the one a program has by itself. */
-    readonly accountId?: string | null | undefined;
     /** A reply of the parent session starts it, as an agent. */
     readonly agent?: boolean | undefined;
   }): SessionRecord {
     const now = Date.now();
     const driverId = input.driverId ?? this.sink.getSetting<DriverId>('drivers.default', 'native');
     const acpAgentId = input.acpAgentId ?? (driverId === 'acp' ? acpSelection(input.model).acpAgentId : undefined);
-    // An agent works on the account of the conversation that started it.
-    const starter = input.agent && input.parentSessionId ? this.sink.getSession(input.parentSessionId) : undefined;
-    const picked = starter?.driverId === driverId && driverId !== 'acp' ? starter.accountId : this.accountInUse(driverId, acpAgentId);
-    const accountId = input.accountId === undefined ? picked : input.accountId ?? undefined;
-    const resolvedModel = input.model?.trim() || this.rememberedModel(driverId, acpAgentId, accountId);
-    const options = input.options ?? this.newSessionOptions?.({ driverId, model: resolvedModel, acpAgentId, accountId }) ?? [];
+    const resolvedModel = input.model?.trim() || this.rememberedModel(driverId, acpAgentId);
+    const options = input.options ?? this.newSessionOptions?.({ driverId, model: resolvedModel, acpAgentId }) ?? [];
     const session: SessionRecord = {
       id: randomUUID(),
       projectId: input.projectId,
@@ -746,7 +754,6 @@ export class SessionEngine {
       driverId,
       ...(resolvedModel ? { model: resolvedModel } : {}),
       ...(options.length > 0 ? { options: [...options] } : {}),
-      ...(accountId ? { accountId } : {}),
       ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
       ...(input.branchName ? { branchName: input.branchName } : {}),
       status: 'idle',
@@ -759,8 +766,19 @@ export class SessionEngine {
     return session;
   }
 
+  /** The agents a session's replies started, and those these started in turn. */
+  agentsOf(sessionId: string): string[] {
+    const found = [sessionId];
+    for (const id of this.agentSessions) {
+      const parent = this.sink.getSession(id)?.parentSessionId;
+      // An agent is always younger than what started it, so its parent has come up before it.
+      if (parent && found.includes(parent)) found.push(id);
+    }
+    return found.slice(1);
+  }
+
   /** The session the user writes in: for an agent the one that started it, for any other session itself. */
-  private userSessionOf(sessionId: string): string {
+  userSessionOf(sessionId: string): string {
     let id = sessionId;
     for (let depth = 0; depth < 16 && this.agentSessions.has(id); depth += 1) {
       const parent = this.sink.getSession(id)?.parentSessionId;
@@ -785,7 +803,6 @@ export class SessionEngine {
       readonly driverId?: DriverId | undefined;
       readonly model?: string | null | undefined;
       readonly options?: readonly OptionValue[] | undefined;
-      readonly accountId?: string | null | undefined;
       readonly worktreePath?: string | undefined;
       readonly branchName?: string | undefined;
     },
@@ -798,7 +815,6 @@ export class SessionEngine {
       ...(patch.title !== undefined ? { title: patch.title } : {}),
       ...(patch.driverId !== undefined ? { driverId: patch.driverId } : {}),
       ...(patch.options !== undefined ? { options: [...patch.options] } : {}),
-      ...(patch.accountId !== undefined ? { accountId: patch.accountId ?? undefined } : {}),
       ...(patch.worktreePath !== undefined ? { worktreePath: patch.worktreePath } : {}),
       ...(patch.branchName !== undefined ? { branchName: patch.branchName } : {}),
       updatedAt: Date.now(),
@@ -1185,6 +1201,20 @@ export class SessionEngine {
     ]);
   }
 
+  /** What a reply has cost, known only after it has ended. Nothing happens when the reply is not there any more. */
+  addLateCost(sessionId: string, turnId: string, costUsd: number): void {
+    if (this.disposed || this.sink.isClosed()) return;
+    const known = this.sink.usageOfTurn(sessionId, turnId);
+    if (!known) return;
+    this.sink.commit([{
+      event: {
+        type: 'turn.usage', sessionId, turnId, usage: { ...known.usage, costUsd },
+        ...(known.isOfEarlierTurn ? { isOfEarlierTurn: true as const } : {}),
+      },
+      sessionId,
+    }]);
+  }
+
   private static turnKey(sessionId: string, turnId: string): string {
     return `${sessionId}\0${turnId}`;
   }
@@ -1240,6 +1270,15 @@ export class SessionEngine {
     }
     this.sink.commit([{
       event: { type: 'turn.tool_call', sessionId, turnId, tool: { ...tool, label: withDeletedPaths(tool.label, prev?.deletes) } },
+      sessionId,
+    }]);
+  }
+
+  /** Shown at the call as long as it runs. */
+  emitToolProgress(sessionId: string, turnId: string, callId: string, progress: string, since?: number): void {
+    if (this.disposed || this.sink.isClosed()) return;
+    this.sink.commit([{
+      event: { type: 'turn.tool_progress', sessionId, turnId, callId, progress, ...(since !== undefined ? { since } : {}) },
       sessionId,
     }]);
   }
@@ -1830,21 +1869,12 @@ export class SessionEngine {
     }
     const runsLikeMax = decision.action === 'allow' && decision.modelUnavailableReason !== undefined;
     if (!this.policy.isModelFailing()) {
-      this.modelFailureShown = false;
-    } else if (!this.modelFailureShown && decision.action === 'allow' && decision.modelUnavailableReason !== undefined) {
-      this.modelFailureShown = true;
-      this.addNote({
-        sessionId: this.userSessionOf(input.sessionId),
-        id: `decision_model_${Date.now()}`,
-        text: modelFailureText(decision.modelUnavailableReason),
-        tone: 'error',
-      });
+      this.modelFailureShown.clear();
+    } else if (decision.action === 'allow' && decision.modelUnavailableReason !== undefined) {
+      this.showModelFailure(input.sessionId, decision.modelUnavailableReason);
     }
     if (decision.action === 'deny') return { allowed: false, scope: 'once', reason: decision.reason, ...hookExtras };
-    // Once for a turn, however many calls a rule is about.
-    for (const { id, text } of [...hookWarnings, ...(decision.warnings ?? [])]) {
-      this.addNote({ sessionId: this.userSessionOf(input.sessionId), id: ruleNoteId(input.turnId, id), text, tone: 'plain' });
-    }
+    for (const warning of [...hookWarnings, ...(decision.warnings ?? [])]) this.addRuleNote(input.sessionId, warning, input.turnId);
     const meta = this.activeToolMeta.get(metaKey);
     if (decision.deletes && meta) {
       this.activeToolMeta.set(metaKey, { ...meta, deletes: decision.deletes });
@@ -2238,7 +2268,6 @@ export class SessionEngine {
       driverId: src.driverId,
       ...(src.model !== undefined ? { model: src.model } : {}),
       options: src.options ?? [],
-      accountId: src.accountId ?? null,
       ...(resolvedWorktreePath ? { worktreePath: resolvedWorktreePath } : {}),
       ...(resolvedBranchName ? { branchName: resolvedBranchName } : {}),
     });
@@ -2292,6 +2321,11 @@ export class SessionEngine {
       tone: note.tone,
       text: left > 0 ? `${text.slice(0, MAX_SESSION_NOTE_CHARS)}\n… ${left.toLocaleString('en-US')} characters not kept …` : text,
     });
+  }
+
+  /** Tell the user what a rule or a hook has to say in a session: once for a turn, however many calls it is about. */
+  addRuleNote(sessionId: string, { id, text }: RuleWarning, turnId = this.sink.getSession(sessionId)?.activeTurnId ?? randomUUID()): void {
+    this.addNote({ sessionId: this.userSessionOf(sessionId), id: ruleNoteId(turnId, id), text, tone: 'plain' });
   }
 
   recordCheckpoint(checkpoint: CheckpointRecord): void {
@@ -2572,6 +2606,7 @@ export class SessionEngine {
     const turnKey = SessionEngine.turnKey(sessionId, turnId);
     this.activeAbortControllers.set(sessionId, { turnId, controller, explicitOwnerTurn });
     this.activeTurnEffectIds.set(turnKey, row.id);
+    if (this.isModelSilent) this.showModelFailure(sessionId, 'targets-slow');
     try {
       let effectivePrompt = prompt;
       // A hook changes or refuses what is sent, and a turn the program already does is sent nothing.

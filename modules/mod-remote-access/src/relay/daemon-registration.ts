@@ -28,58 +28,11 @@ import {
   tunnelFrameLimit,
   type RelayTunnelMessage,
 } from '../relay-tunnel.ts';
+import { ClientPace } from './client-pace.ts';
 import {
   DEFAULT_DAEMON_OUTBOUND_BACKPRESSURE_BYTES,
   type RelaySocket,
 } from './rate-limiter.ts';
-
-export const MAX_STREAM_PUMP_CHUNKS = 256;
-
-/**
- * Backpressure-bounded SSE/chunked response stream pump for tunneled daemon responses.
- * Caps queued chunks at 256 and emits explicit `stream-overflow` frames when exceeded.
- */
-export class DaemonStreamPump {
-  private readonly queue: Uint8Array[] = [];
-  private droppedChunks = 0;
-  private closed = false;
-
-  constructor(private readonly maxChunks = MAX_STREAM_PUMP_CHUNKS) {}
-
-  get pendingChunks(): number {
-    return this.queue.length;
-  }
-
-  get pendingDropped(): number {
-    return this.droppedChunks;
-  }
-
-  get isClosed(): boolean {
-    return this.closed;
-  }
-
-  enqueue(chunk: Uint8Array): boolean {
-    if (this.closed) return false;
-    if (this.queue.length >= this.maxChunks) {
-      this.droppedChunks += 1;
-      return false;
-    }
-    this.queue.push(chunk);
-    return true;
-  }
-
-  drain(limit = 32): { readonly chunks: readonly Uint8Array[]; readonly droppedChunks: number } {
-    const chunks = this.queue.splice(0, limit);
-    const dropped = this.droppedChunks;
-    this.droppedChunks = 0;
-    return { chunks, droppedChunks: dropped };
-  }
-
-  close(): void {
-    this.closed = true;
-    this.queue.length = 0;
-  }
-}
 
 export type RelayRegistrationState = 'idle' | 'connecting' | 'registered' | 'reconnecting' | 'refused' | 'stopped';
 
@@ -87,9 +40,8 @@ export interface DaemonLocalResponse {
   readonly status: number;
   readonly headers: Record<string, string>;
   readonly body?: Uint8Array | undefined;
-  /** Optional streaming response source; when supplied, daemon emits `stream-open`/`stream-data`/`stream-overflow`/`stream-close`. */
+  /** Optional streaming response source, read no faster than the client reads; when supplied, daemon emits `stream-open`/`stream-data`/`stream-close`. */
   readonly stream?: AsyncIterable<Uint8Array> | undefined;
-  readonly streamMaxChunks?: number | undefined;
 }
 
 const DEFAULT_PRE_AUTH_PIPE_FRAGMENT_BYTES = 16 * 1024;
@@ -127,6 +79,9 @@ interface DaemonPipeRuntime {
   authTimer: ReturnType<typeof setTimeout> | null;
   idleTimer: ReturnType<typeof setTimeout> | null;
   readonly presentedRelayCodes: Set<string>;
+  readonly pace: ClientPace;
+  /** Has the waiting frame look again whether it may go. */
+  wake: (() => void) | null;
 }
 
 /**
@@ -134,7 +89,7 @@ interface DaemonPipeRuntime {
  * - Performs `register` -> `challenge` -> `prove` -> `registered`
  * - Performs per-pipe Noise-NK `respondRelayHandshake` on first binary message
  * - Decrypts ordered tunnel requests, verifies per-device relay code, injects `x-goodvibes-via-relay: 1`,
- *   dispatches locally (single response or backpressure-bounded stream), fragments large responses,
+ *   dispatches locally (single response or stream), sends each client no more than it has read (`ClientPace`), fragments large responses,
  *   supports `request-cancel` & `ping`/`pong`, and encrypts back over the pipe
  * - Supports instant `closePipesPresenting(predicate, reason)` when a relay code or device is revoked!
  */
@@ -146,7 +101,6 @@ export class RelayDaemonRegistration {
   private readonly pipes = new Map<string, DaemonPipeRuntime>();
   private readonly stateWaiters: Array<(s: RelayRegistrationState) => void> = [];
   private readonly pongWaiters = new Map<number, Array<{ readonly resolve: () => void; readonly reject: (err: Error) => void }>>();
-  private readonly drainWaiters = new Set<() => void>();
   private nextPingSeq = 1;
   private activeInFlightRequests = 0;
   private maxMessageBytes = DEFAULT_MAX_RELAY_MESSAGE_BYTES;
@@ -213,23 +167,21 @@ export class RelayDaemonRegistration {
       : DEFAULT_DAEMON_OUTBOUND_BACKPRESSURE_BYTES;
   }
 
-  private wakeDrainWaiters(): void {
-    if (this.drainWaiters.size === 0) return;
-    const waiters = [...this.drainWaiters];
-    this.drainWaiters.clear();
-    for (const wake of waiters) {
-      try { wake(); } catch { /* isolate */ }
+  /** How long the next frame of a pipe has to wait, `null` until something happens on it or on the line to the relay. */
+  private waitMsForTurn(socket: RelaySocket, pipe: DaemonPipeRuntime): number | null {
+    if ((socket.getBufferedAmount?.() ?? 0) >= this.maxOutboundBufferedBytes) {
+      // Not every socket tells when it has room again
+      return socket.onDrain ? null : 25;
     }
+    return pipe.pace.waitMs(this.maxMessageBytes);
   }
 
-  private async waitForOutboundCapacity(
+  /** Waits until a pipe may send its next frame. False when it may send none any more. */
+  private async waitForTurn(
     expectedSocket: RelaySocket,
     pipe: DaemonPipeRuntime,
     signal?: AbortSignal | undefined,
   ): Promise<boolean> {
-    const getBuffered = expectedSocket.getBufferedAmount;
-    if (!getBuffered) return true;
-    const limit = this.maxOutboundBufferedBytes;
     while (
       this.socket === expectedSocket
       && this.state === 'registered'
@@ -237,43 +189,23 @@ export class RelayDaemonRegistration {
       && !pipe.channel?.closed
       && !signal?.aborted
     ) {
-      if (getBuffered() < limit) return true;
+      const waitMs = this.waitMsForTurn(expectedSocket, pipe);
+      if (waitMs !== null && waitMs <= 0) return true;
       await new Promise<void>((resolve) => {
-        let done = false;
-        let pollTimer: ReturnType<typeof setTimeout> | null = null;
-        const finish = (): void => {
-          if (done) return;
-          done = true;
-          this.drainWaiters.delete(finish);
-          if (pollTimer !== null) {
-            clearTimeout(pollTimer);
-            pollTimer = null;
-          }
-          signal?.removeEventListener('abort', finish);
+        const timer = waitMs === null ? null : setTimeout(() => pipe.wake?.(), waitMs);
+        unrefTimer(timer);
+        // Only one frame of a pipe waits at a time (`sendQueue`)
+        pipe.wake = () => {
+          pipe.wake = null;
+          if (timer !== null) clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
           resolve();
         };
-        this.drainWaiters.add(finish);
-        if (signal) {
-          if (signal.aborted) {
-            finish();
-            return;
-          }
-          signal.addEventListener('abort', finish, { once: true });
-        }
-        if (typeof expectedSocket.onDrain !== 'function') {
-          // Fallback for sockets exposing bufferedAmount without an onDrain event (e.g. ws:// WebSocket).
-          pollTimer = setTimeout(finish, 25);
-          unrefTimer(pollTimer);
-        }
+        const onAbort = (): void => { pipe.wake?.(); };
+        signal?.addEventListener('abort', onAbort, { once: true });
       });
     }
-    return (
-      this.socket === expectedSocket
-      && this.state === 'registered'
-      && this.pipes.get(pipe.pipeId) === pipe
-      && !pipe.channel?.closed
-      && !signal?.aborted
-    );
+    return false;
   }
 
   private get maxInFlightRequests(): number {
@@ -350,7 +282,7 @@ export class RelayDaemonRegistration {
     pipe.inflightControllers.clear();
     pipe.pendingRecvCount = 0;
     pipe.pendingRecvBytes = 0;
-    this.wakeDrainWaiters();
+    pipe.wake?.();
   }
 
   getStatus(): {
@@ -402,7 +334,7 @@ export class RelayDaemonRegistration {
 
     socket.onDrain?.(() => {
       if (this.socket === socket) {
-        this.wakeDrainWaiters();
+        for (const pipe of this.pipes.values()) pipe.wake?.();
       }
     });
 
@@ -470,7 +402,6 @@ export class RelayDaemonRegistration {
       const safeReason = reason
         ? redactLocalText(reason, this.options.getExtraSecrets?.())
         : undefined;
-      this.wakeDrainWaiters();
       this.rejectAllPongWaiters(new Error(`Relay socket closed: ${safeReason ?? 'disconnected'}`));
       if (this.state !== 'stopped' && this.state !== 'refused') {
         if (safeReason) this.lastError = safeReason;
@@ -595,6 +526,8 @@ export class RelayDaemonRegistration {
         authTimer: null,
         idleTimer: null,
         presentedRelayCodes: new Set(),
+        pace: new ClientPace(),
+        wake: null,
       };
       const authTimeoutMs = this.pipeAuthTimeoutMs;
       if (authTimeoutMs > 0) {
@@ -637,7 +570,6 @@ export class RelayDaemonRegistration {
         for (const p of activePipes) {
           this.teardownPipeRuntime(p);
         }
-        this.wakeDrainWaiters();
         this.rejectAllPongWaiters(new Error(`Relay registration refused (${redactedMsg})`));
         try { activeSocket.close(1000, frame.code); } catch { /* ignore */ }
         this.setState('refused');
@@ -729,7 +661,13 @@ export class RelayDaemonRegistration {
       pipe.joiner.interrupt(msg.id);
       return;
     }
+    if (msg.kind === 'read') {
+      pipe.pace.clientHasRead(msg.total);
+      pipe.wake?.();
+      return;
+    }
     if (msg.kind !== 'request') return;
+    if (msg.readReports) pipe.pace.clientCanReport();
 
     // Reject duplicate active msg.id cleanly without overwriting/leaking the in-flight AbortController
     if (pipe.inflightControllers.has(msg.id)) {
@@ -777,8 +715,9 @@ export class RelayDaemonRegistration {
     if (presentedCode) pipe.presentedRelayCodes.add(presentedCode);
     headers[RELAY_VIA_HEADER] = '1';
 
-    // Enforce global maxInFlightRequests cap (default 64) using actual active execution count
-    if (this.activeInFlightRequests >= this.maxInFlightRequests) {
+    // Enforce global maxInFlightRequests cap (default 64) using actual active execution count, and the same for one
+    // client whose answers wait until it has read others
+    if (this.activeInFlightRequests >= this.maxInFlightRequests || pipe.inflightControllers.size >= this.maxInFlightRequests) {
       void this.sendTunnelResponse(pipe, {
         kind: 'response',
         id: msg.id,
@@ -808,6 +747,12 @@ export class RelayDaemonRegistration {
     headers: Record<string, string>,
     ac: AbortController,
   ): Promise<void> {
+    let isWorking = true;
+    /** Lets other requests in: an answer that waits for a slow client keeps nobody else from being served. */
+    const workIsDone = (): void => {
+      if (isWorking) this.activeInFlightRequests -= 1;
+      isWorking = false;
+    };
     try {
       const bodyBytes = msg.bodyBase64 !== undefined ? base64UrlDecode(msg.bodyBase64) : undefined;
       if (bodyBytes !== undefined) {
@@ -823,6 +768,7 @@ export class RelayDaemonRegistration {
           ...(bodyBytes ? { body: bodyBytes } : {}),
         });
       } catch (err) {
+        workIsDone();
         if (!ac.signal.aborted && this.pipes.get(pipe.pipeId) === pipe) {
           await this.sendTunnelResponse(pipe, {
             kind: 'response',
@@ -847,72 +793,12 @@ export class RelayDaemonRegistration {
           headers: resp.headers,
         });
         if (ac.signal.aborted || this.pipes.get(pipe.pipeId) !== pipe) return;
-        const pump = new DaemonStreamPump(resp.streamMaxChunks ?? MAX_STREAM_PUMP_CHUNKS);
-        let drainPromise: Promise<void> | null = null;
-        let drainError: unknown = null;
-
-        const runDrainLoop = async (): Promise<void> => {
-          try {
-            while (!ac.signal.aborted && !pump.isClosed && this.pipes.get(pipe.pipeId) === pipe && (pump.pendingChunks > 0 || pump.pendingDropped > 0)) {
-              const { chunks, droppedChunks } = pump.drain(1);
-              for (const c of chunks) {
-                if (ac.signal.aborted || pump.isClosed || this.pipes.get(pipe.pipeId) !== pipe) return;
-                await this.sendTunnelResponse(pipe, { kind: 'stream-data', id: msg.id, chunkBase64: base64UrlEncode(c) }, ac.signal);
-              }
-              if (droppedChunks > 0 && !ac.signal.aborted && !pump.isClosed && this.pipes.get(pipe.pipeId) === pipe) {
-                await this.sendTunnelResponse(pipe, { kind: 'stream-overflow', id: msg.id, droppedChunks }, ac.signal);
-              }
-            }
-          } catch (err) {
-            drainError = err;
-          }
-        };
-
-        const scheduleDrain = (): void => {
-          if (drainPromise || drainError) return;
-          const p = runDrainLoop().finally(() => {
-            if (drainPromise === p) drainPromise = null;
-            if (!ac.signal.aborted && !pump.isClosed && !drainError && this.pipes.get(pipe.pipeId) === pipe && (pump.pendingChunks > 0 || pump.pendingDropped > 0)) {
-              scheduleDrain();
-            }
-          });
-          drainPromise = p;
-        };
-
-        const onAbort = (): void => {
-          pump.close();
-        };
-        ac.signal.addEventListener('abort', onAbort, { once: true });
-
         try {
-          for await (const chunk of resp.stream) {
-            if (ac.signal.aborted || drainError || this.pipes.get(pipe.pipeId) !== pipe) break;
-            pump.enqueue(chunk);
-            scheduleDrain();
-          }
-          while (drainPromise) {
-            await drainPromise;
-          }
-          if (drainError) throw drainError;
-          // Final sweep for any remaining queued chunks or overflow counters
-          while (!ac.signal.aborted && this.pipes.get(pipe.pipeId) === pipe && (pump.pendingChunks > 0 || pump.pendingDropped > 0)) {
-            const finalDrain = pump.drain(MAX_STREAM_PUMP_CHUNKS);
-            for (const c of finalDrain.chunks) {
-              if (ac.signal.aborted || this.pipes.get(pipe.pipeId) !== pipe) break;
-              await this.sendTunnelResponse(pipe, { kind: 'stream-data', id: msg.id, chunkBase64: base64UrlEncode(c) }, ac.signal);
-            }
-            if (finalDrain.droppedChunks > 0 && !ac.signal.aborted && this.pipes.get(pipe.pipeId) === pipe) {
-              await this.sendTunnelResponse(pipe, { kind: 'stream-overflow', id: msg.id, droppedChunks: finalDrain.droppedChunks }, ac.signal);
-            }
-          }
+          await this.sendStream(pipe, msg.id, resp.stream, ac.signal);
           if (!ac.signal.aborted && this.pipes.get(pipe.pipeId) === pipe) {
             await this.sendTunnelResponse(pipe, { kind: 'stream-close', id: msg.id });
           }
         } catch (err) {
-          pump.close();
-          while (drainPromise) {
-            await drainPromise;
-          }
           if (!ac.signal.aborted && this.pipes.get(pipe.pipeId) === pipe) {
             await this.sendTunnelResponse(pipe, {
               kind: 'stream-close',
@@ -920,27 +806,85 @@ export class RelayDaemonRegistration {
               error: redactLocalText(err instanceof Error ? err.message : String(err), this.options.getExtraSecrets?.()),
             });
           }
-        } finally {
-          ac.signal.removeEventListener('abort', onAbort);
-          pump.close();
         }
         return;
       }
 
+      workIsDone();
       await this.sendTunnelResponse(pipe, {
         kind: 'response',
         id: msg.id,
         status: resp.status,
         headers: resp.headers,
         bodyBase64: base64UrlEncode(resp.body ?? new Uint8Array(0)),
-      });
+      }, ac.signal);
     } catch {
       this.closePipeInstance(pipe, 'tunnel-request-error');
     } finally {
-      this.activeInFlightRequests = Math.max(0, this.activeInFlightRequests - 1);
+      workIsDone();
       if (pipe.inflightControllers.get(msg.id) === ac) {
         pipe.inflightControllers.delete(msg.id);
       }
+    }
+  }
+
+  /** Passes a stream on no faster than the client reads. What comes in the meantime goes out together, and once a frame is full nothing more is read. */
+  private async sendStream(
+    pipe: DaemonPipeRuntime,
+    id: string,
+    stream: AsyncIterable<Uint8Array>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const fullFrameBytes = tunnelFragmentRawChunkBytes(this.maxMessageBytes);
+    const waiting: Uint8Array[] = [];
+    let waitingBytes = 0;
+    let hasEnded = false;
+    // Reading waits only while something is there to be sent, and sending only while nothing is
+    let goOn = (): void => {};
+    const change = (): Promise<void> => new Promise((resolve) => { goOn = resolve; });
+    const onAbort = (): void => { goOn(); };
+    signal.addEventListener('abort', onAbort, { once: true });
+    const reading = (async () => {
+      try {
+        for await (const chunk of stream) {
+          if (signal.aborted) return;
+          if (chunk.byteLength === 0) continue;
+          waiting.push(chunk);
+          waitingBytes += chunk.byteLength;
+          goOn();
+          while (waitingBytes >= fullFrameBytes) {
+            await change();
+            if (signal.aborted) return;
+          }
+        }
+      } finally {
+        hasEnded = true;
+        goOn();
+      }
+    })();
+    reading.catch(() => {});
+    try {
+      while (!signal.aborted) {
+        const chunk = waiting.shift();
+        if (!chunk) {
+          if (hasEnded) return await reading;
+          await change();
+          continue;
+        }
+        const together = [chunk];
+        let bytes = chunk.byteLength;
+        for (let next = waiting[0]; next && bytes + next.byteLength <= fullFrameBytes; next = waiting[0]) {
+          together.push(next);
+          bytes += next.byteLength;
+          waiting.shift();
+        }
+        waitingBytes -= bytes;
+        goOn();
+        await this.sendTunnelResponse(pipe, { kind: 'stream-data', id, chunkBase64: base64UrlEncode(together.length > 1 ? Buffer.concat(together) : chunk) }, signal);
+      }
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+      goOn();
     }
   }
 
@@ -977,7 +921,7 @@ export class RelayDaemonRegistration {
         } else if (effectiveResp.kind === 'stream-data' || effectiveResp.kind === 'stream-open') {
           pipe.inflightControllers.get(effectiveResp.id)?.abort();
           // Clear sendSignal so the terminal stream-close error frame is still delivered
-          // instead of being dropped by waitForOutboundCapacity() observing the self-aborted signal.
+          // instead of being dropped by waitForTurn() observing the self-aborted signal.
           sendSignal = undefined;
           effectiveResp = {
             kind: 'stream-close',
@@ -989,44 +933,49 @@ export class RelayDaemonRegistration {
           throw new Error(`Tunneled message exceeds maximum size (${DEFAULT_MAX_TUNNEL_MESSAGE_BYTES} bytes)`);
         }
       }
-      this.touchPipeIdleTimer(pipe);
       const limit = Math.min(DEFAULT_TUNNEL_FRAGMENT_CHUNK_BYTES, tunnelFrameLimit(this.maxMessageBytes));
-      if (encoded.byteLength > limit) {
-        const chunkBytes = tunnelFragmentRawChunkBytes(this.maxMessageBytes);
-        const frags = fragmentTunnelBytes(effectiveResp.id, encoded, chunkBytes);
-        for (let i = 0; i < frags.length; i += 1) {
-          const f = frags[i]!;
-          const sock = this.socket;
-          const ch = pipe.channel;
-          if (!sock || !ch || ch.closed || this.pipes.get(pipe.pipeId) !== pipe) return;
-          // Respect outbound socket backpressure before sealing each fragment.
-          // Abort signal may cancel before fragment 0 (no AEAD counter consumed yet).
-          const canSend = await this.waitForOutboundCapacity(sock, pipe, i === 0 ? sendSignal : undefined);
-          if (!canSend || this.socket !== sock || pipe.channel !== ch || ch.closed || this.pipes.get(pipe.pipeId) !== pipe) return;
-          const sealed = await ch.seal(encodeTunnelMessage(f));
-          if (this.socket !== sock || pipe.channel !== ch || ch.closed || this.pipes.get(pipe.pipeId) !== pipe) return;
-          try {
-            sock.sendBinary(encodeDaemonPipeFrame(pipe.pipeId, sealed));
-          } catch (err) {
-            this.closePipeInstance(pipe, 'send-failed');
-            throw err;
-          }
-        }
+      if (encoded.byteLength <= limit) {
+        await this.sendFrame(pipe, effectiveResp, encoded, sendSignal);
         return;
       }
-      const canSend = await this.waitForOutboundCapacity(initialSock, pipe, sendSignal);
-      if (!canSend || this.socket !== initialSock || pipe.channel !== initialCh || initialCh.closed || this.pipes.get(pipe.pipeId) !== pipe) return;
-      const sealed = await initialCh.seal(encoded);
-      if (this.socket !== initialSock || pipe.channel !== initialCh || initialCh.closed || this.pipes.get(pipe.pipeId) !== pipe) return;
-      try {
-        initialSock.sendBinary(encodeDaemonPipeFrame(pipe.pipeId, sealed));
-      } catch (err) {
-        this.closePipeInstance(pipe, 'send-failed');
-        throw err;
+      const chunkBytes = tunnelFragmentRawChunkBytes(this.maxMessageBytes);
+      for (const [index, fragment] of fragmentTunnelBytes(effectiveResp.id, encoded, chunkBytes).entries()) {
+        // Once the first fragment is out the others have to follow, or the client keeps waiting for them
+        if (!await this.sendFrame(pipe, fragment, undefined, index === 0 ? sendSignal : undefined)) return;
       }
     });
     pipe.sendQueue = task.catch(() => {});
     return task;
+  }
+
+  /** Sends one frame when it is its turn. False when the pipe is gone or the request was cancelled before. */
+  private async sendFrame(
+    pipe: DaemonPipeRuntime,
+    message: RelayTunnelMessage,
+    encoded: Uint8Array | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<boolean> {
+    const { socket } = this;
+    const { channel } = pipe;
+    const isGone = (): boolean =>
+      this.socket !== socket || pipe.channel !== channel || channel?.closed !== false || this.pipes.get(pipe.pipeId) !== pipe;
+    if (!socket || !channel || isGone()) return false;
+    if (!await this.waitForTurn(socket, pipe, signal) || isGone()) return false;
+    this.touchPipeIdleTimer(pipe);
+    const asks = pipe.pace.hasToAsk;
+    const plain = asks
+      ? encodeTunnelMessage({ ...message, readReports: true })
+      : encoded ?? encodeTunnelMessage(message);
+    const sealed = await channel.seal(plain);
+    if (isGone()) return false;
+    pipe.pace.sent(sealed.byteLength, asks);
+    try {
+      socket.sendBinary(encodeDaemonPipeFrame(pipe.pipeId, sealed));
+    } catch (err) {
+      this.closePipeInstance(pipe, 'send-failed');
+      throw err;
+    }
+    return true;
   }
 
   closePipe(pipeId: string, reason = 'closed'): void {
@@ -1076,7 +1025,6 @@ export class RelayDaemonRegistration {
     for (const p of activePipes) {
       this.teardownPipeRuntime(p);
     }
-    this.wakeDrainWaiters();
     this.rejectAllPongWaiters(new Error('RelayDaemonRegistration stopped'));
     try { sock?.close(1000, 'daemon-stopped'); } catch { /* ignore */ }
   }
@@ -1098,7 +1046,6 @@ export class RelayDaemonRegistration {
     for (const p of activePipes) {
       this.teardownPipeRuntime(p);
     }
-    this.wakeDrainWaiters();
     this.rejectAllPongWaiters(new Error(`Relay connection dropped: ${safeError}`));
     try { sock?.close(closeCode, safeReason); } catch { /* ignore */ }
     this.setState('reconnecting');

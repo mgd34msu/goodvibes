@@ -12,7 +12,8 @@ import {
   ModelCatalogService,
   parseModelsDevApiJson,
 } from './model-catalog-service.ts';
-import { discoverProviderModelsLive, loadCustomProviders } from './provider-discovery.ts';
+import { loadCustomProviders } from './connection-file.ts';
+import { discoverProviderModelsLive } from './provider-discovery.ts';
 import { parseRetryAfterMs } from './retry.ts';
 import { evaluateModelLimits, routeDecisionWithBattery } from './routing-batteries.ts';
 import { callAnthropic } from './wire-anthropic.ts';

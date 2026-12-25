@@ -10,6 +10,7 @@ import {
   realpathSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   assertSafePublicHttpUrl,
   assertSafeWorkspaceDir,
@@ -105,7 +106,7 @@ export function extractManifestAllowedDomains(
 
 export function sanitizePluginFetchHeaders(headers?: Readonly<Record<string, string>>): Record<string, string> {
   const out: Record<string, string> = {
-    'user-agent': 'GoodVibes-Plugin/4.0',
+    'user-agent': `GoodVibes-Plugin/${GOODVIBES_VERSION}`,
   };
   if (!headers) return out;
   for (const [k, v] of Object.entries(headers)) {

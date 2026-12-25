@@ -142,9 +142,10 @@ function partsInOrder(files: Files, listed: readonly (string | undefined)[], num
 
 // --- Word ------------------------------------------------------------------------------------------
 
+/** The text of a paragraph. Japanese ones can hold, in `w:rt`, how a word is read, which Word shows only as a small aid. */
 function docxText(xml: string): string {
   let text = '';
-  for (const m of xml.matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>|<w:(tab|br|cr|noBreakHyphen)\b[^>]*\/>|<w:(footnote|endnote|comment)Reference\b[^>]*>/gi)) {
+  for (const m of xml.matchAll(/<w:rt\b[^>]*?(?:\/>|>[\s\S]*?<\/w:rt>)|<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>|<w:(tab|br|cr|noBreakHyphen)\b[^>]*\/>|<w:(footnote|endnote|comment)Reference\b[^>]*>/gi)) {
     if (m[1] !== undefined) text += decodeXmlEntities(m[1]);
     else if (m[2]) text += m[2].toLowerCase() === 'tab' ? '\t' : m[2].toLowerCase() === 'nobreakhyphen' ? '-' : '\n';
     else if (m[3]) text += noteMark(m[3].toLowerCase(), attribute(m[0], 'w:id') ?? '');
@@ -284,12 +285,17 @@ function shownDate(serial: number, style: DateStyle, startsIn1904: boolean): str
   return style === 'both' ? `${day} ${time}` : day ?? '';
 }
 
+/** The text of a cell. Japanese ones can hold, in `rPh`, how it is read, which Excel shows only as a small aid. */
+function cellText(xml: string): string {
+  return extractXmlTagTexts(xml.replace(/<rPh\b[^>]*?(?:\/>|>[\s\S]*?<\/rPh>)/gi, ''), 't');
+}
+
 export async function parseXlsxDocument(bytes: Uint8Array, limits: OfficeLimits = {}): Promise<ParsedXlsxDocument> {
   const { maxRows = Infinity, maxColumns = Infinity, maxCells = Infinity, keepsEmptyRows = false } = limits;
   const files = await parseSafeZipArchive(bytes, limits.archive);
   const sharedStrings: string[] = [];
   for (const siMatch of sheetXml(files, 'xl/sharedStrings.xml').matchAll(/<si\b[^>]*?(?:\/>|>([\s\S]*?)<\/si>)/gi)) {
-    sharedStrings.push(extractXmlTagTexts(siMatch[1] ?? '', 't'));
+    sharedStrings.push(cellText(siMatch[1] ?? ''));
   }
 
   const main = mainPart(files, 'xl/workbook.xml');
@@ -339,7 +345,7 @@ export async function parseXlsxDocument(bytes: Uint8Array, limits: OfficeLimits 
           const strIdx = Number.parseInt(raw, 10);
           value = Number.isFinite(strIdx) && strIdx >= 0 ? (sharedStrings[strIdx] ?? '') : '';
         } else if (cellType === 'inlinestr') {
-          value = extractXmlTagTexts(inner, 't');
+          value = cellText(inner);
         } else if (cellType === 'b') {
           value = raw === '1' ? 'TRUE' : 'FALSE';
         } else if (style && raw !== '' && (cellType === '' || cellType === 'n')) {

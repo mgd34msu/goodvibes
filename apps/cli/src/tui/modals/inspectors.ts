@@ -20,6 +20,9 @@ import {
   type KitRow,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
+import { wrapAnsiLine } from '../width.ts';
+import { sanitizeModalInput, textRows } from './layout.ts';
+import { noticeLine } from './notice.ts';
 
 // ---------------------------------------------------------------------------
 // 1. Context Inspector Modal
@@ -394,6 +397,8 @@ export interface ResourceInspectorItem {
   readonly status?: 'ok' | 'off' | 'warn' | undefined;
   /** A channel's one-time code while it waits to be sent. */
   readonly accountCode?: string | undefined;
+  /** Not an entry, but the way to search for the typed text. */
+  readonly isSearch?: boolean | undefined;
   readonly detailLines: readonly string[];
 }
 
@@ -421,13 +426,19 @@ export function filterInspectorItems(
     .map((x) => x.item);
 }
 
-export function buildResourceInspectorModal(input: {
+export interface ResourceInspectorView {
   readonly title: string;
   readonly subtitle?: string | undefined;
   readonly emptyMessage: string;
   readonly items: readonly ResourceInspectorItem[];
   readonly query: string;
+  /** What stands in the list, when it is more than the items filtered by the typed text. */
+  readonly shown?: readonly ResourceInspectorItem[] | undefined;
+  /** How many a search found. */
+  readonly foundCount?: number | undefined;
   readonly selectedIndex: number;
+  /** The selected item is open to be read whole, from this row on. */
+  readonly readFrom?: number | undefined;
   readonly primaryHint?: string | undefined;
   readonly deleteHint?: string | undefined;
   readonly statusNotice?: string | undefined;
@@ -435,11 +446,68 @@ export function buildResourceInspectorModal(input: {
   readonly rows: number;
   readonly isLight?: boolean | undefined;
   readonly tokens?: TuiThemeTokens | undefined;
-}): SurfaceLayer {
+}
+
+type OpenItemView = Pick<ResourceInspectorView, 'primaryHint' | 'deleteHint' | 'statusNotice' | 'cols' | 'rows'>;
+
+const openItemHints = (view: OpenItemView): readonly KitHint[] => [
+  ['↑↓', 'scroll'],
+  ...(view.primaryHint ? [['⏎', view.primaryHint] as KitHint] : []),
+  ...(view.deleteHint ? [['ctrl+d', view.deleteHint] as KitHint] : []),
+  ['esc', 'back'],
+];
+
+/** The rows of an open item, and how many of them there is room for. */
+function openItemParts(item: ResourceInspectorItem, view: OpenItemView) {
+  const layout = computeModalFrameLayout(view.cols, view.rows, { hints: openItemHints(view), height: fitModalPresetHeight(view.rows, 'tall'), center: true });
+  const width = layout.innerWidth;
+  const notices = view.statusNotice ? wrapAnsiLine(sanitizeModalInput(view.statusNotice), width).slice(0, 5) : [];
+  const name = wrapAnsiLine(sanitizeModalInput(item.label), width);
+  const desc = item.desc ? wrapAnsiLine(sanitizeModalInput(item.desc), width) : [];
+  const lines = [...name, ...desc, '', ...textRows(item, item.detailLines.join('\n'), width)];
+  const room = Math.max(1, layout.bottom - layout.top + 1 - (notices.length > 0 ? notices.length + 1 : 0));
+  return { notices, lines, nameRows: name.length, descRows: desc.length, room, maxScroll: Math.max(0, lines.length - room) };
+}
+
+export function maxOpenItemScroll(item: ResourceInspectorItem, view: OpenItemView): number {
+  return openItemParts(item, view).maxScroll;
+}
+
+function buildOpenItem(item: ResourceInspectorItem, view: ResourceInspectorView, readFrom: number): SurfaceLayer {
+  const tokens = resolveKitTokens(view.tokens, view.isLight);
+  const { notices, lines, nameRows, descRows, room, maxScroll } = openItemParts(item, view);
+  const frame = beginModal(view.cols, view.rows, {
+    title: view.title,
+    hints: openItemHints(view),
+    height: fitModalPresetHeight(view.rows, 'tall'),
+    center: true,
+    tokens,
+    isLight: view.isLight,
+  });
+  let y = frame.top;
+  const { style: noticeStyle } = noticeLine(view.statusNotice ?? '', tokens);
+  for (const line of notices) {
+    frame.canvas.put(frame.l, y, line, noticeStyle);
+    y += 1;
+  }
+  if (notices.length > 0) y += 1;
+  const from = Math.max(0, Math.min(readFrom, maxScroll));
+  lines.slice(from, from + room).forEach((line, index) => {
+    const row = from + index;
+    const style = row < nameRows ? { fg: tokens.text, bold: true } : { fg: row < nameRows + descRows ? tokens.brand : tokens.text };
+    frame.canvas.put(frame.l, y + index, line, style);
+  });
+  frame.hintRight = scrollCountText(from, maxScroll - from);
+  return finishModal(frame);
+}
+
+export function buildResourceInspectorModal(input: ResourceInspectorView): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
-  const filtered = filterInspectorItems(input.items, input.query);
+  const filtered = input.shown ?? filterInspectorItems(input.items, input.query);
+  const entries = filtered.filter((item) => !item.isSearch).length;
   const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
   const focused = filtered[clamped];
+  if (focused && input.readFrom !== undefined) return buildOpenItem(focused, input, input.readFrom);
 
   const rows: KitRow[] = filtered.map((item, idx) => ({
     mark: item.status === 'ok' ? '●' : item.status === 'warn' ? '!' : item.status === 'off' ? '○' : '·',
@@ -457,8 +525,11 @@ export function buildResourceInspectorModal(input: {
 
   const hints: KitHint[] = [
     ['↑↓', 'move'],
-    ...(input.primaryHint ? [['⏎', input.primaryHint] as KitHint] : []),
-    ...(input.deleteHint ? [['ctrl+d', input.deleteHint] as KitHint] : []),
+    ...(focused?.isSearch ? [['⏎', 'search'] as KitHint] : [
+      ...(input.primaryHint ? [['⏎', input.primaryHint] as KitHint] : []),
+      ...(focused ? [[input.primaryHint ? '→' : '⏎', 'open'] as KitHint] : []),
+      ...(input.deleteHint ? [['ctrl+d', input.deleteHint] as KitHint] : []),
+    ]),
     ['ctrl+r', 'refresh'],
     ['esc', 'close'],
   ];
@@ -473,7 +544,7 @@ export function buildResourceInspectorModal(input: {
     isLight: input.isLight,
   });
 
-  searchRow(frame, frame.top, input.query, `Filter ${input.title.toLowerCase()}`, `${filtered.length} shown`);
+  searchRow(frame, frame.top, input.query, `Filter ${input.title.toLowerCase()}`, input.foundCount === undefined ? `${entries} shown` : `${input.foundCount} found`);
   const bodyTop = frame.top + 2;
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   if (twoCol) {
@@ -482,7 +553,7 @@ export function buildResourceInspectorModal(input: {
     frame.hintRight = scrollCountText(res.above, res.below);
     const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(3, frame.bottom - bodyTop + 1));
     const lines: InsetLine[] = [
-      ...(input.statusNotice ? [{ text: input.statusNotice, style: { fg: tokens.success, bold: true } }, { text: '' }] : []),
+      ...(input.statusNotice ? [noticeLine(input.statusNotice, tokens), { text: '' }] : []),
       ...(focused
         ? [
             { text: focused.label, style: { fg: tokens.text, bold: true } },
@@ -493,11 +564,13 @@ export function buildResourceInspectorModal(input: {
         : [{ text: input.emptyMessage, style: { fg: tokens.textFaint } }]),
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
+    if (focused && !focused.isSearch) frame.canvas.hitTargets.push({ id: 'insp-open', x: p.x, y: p.y, width: p.w, height: p.h });
   } else {
     let curTop = bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);
     if (input.statusNotice && curTop <= frame.bottom) {
-      frame.canvas.put(frame.l, curTop, clipText(input.statusNotice, innerW), { fg: tokens.success, bold: true });
+      const notice = noticeLine(input.statusNotice, tokens);
+      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
       curTop += 1;
     }
     const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });

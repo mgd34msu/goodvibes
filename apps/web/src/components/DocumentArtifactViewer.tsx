@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, FileText, ZoomIn, ZoomOut } from 'lucide-react';
 import {
   decodeBase64Bytes,
+  MAX_DOCUMENT_BYTES,
   MAX_SHEET_COLUMNS,
   parseDocumentArtifact,
   type DocumentArtifactKind,
@@ -13,6 +14,8 @@ export interface DocumentArtifactViewerProps {
   readonly kind: DocumentArtifactKind;
   readonly title: string;
   readonly dataBase64OrUri?: string | undefined;
+  /** The file itself, where it is not at hand as base64. */
+  readonly file?: Uint8Array | undefined;
   readonly preParsed?: ParsedDocumentArtifact | undefined;
   readonly onDownload?: (() => void) | undefined;
 }
@@ -22,10 +25,10 @@ export interface DocumentArtifactViewerProps {
  * Renders strictly structured React elements (zero external CDNs, zero raw HTML injection).
  */
 export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
-  const { kind, title, dataBase64OrUri, preParsed, onDownload } = props;
+  const { kind, title, dataBase64OrUri, file, preParsed, onDownload } = props;
   const [parsed, setParsed] = useState<ParsedDocumentArtifact | null>(preParsed ?? null);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(!preParsed && Boolean(dataBase64OrUri));
+  const [loading, setLoading] = useState(!preParsed && Boolean(dataBase64OrUri || file));
   const [pageIdx, setPageIdx] = useState(0);
   const [zoomPct, setZoomPct] = useState(100);
   const [sheetIdx, setSheetIdx] = useState(0);
@@ -38,7 +41,7 @@ export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
       setLoading(false);
       return undefined;
     }
-    if (!dataBase64OrUri) {
+    if (!dataBase64OrUri && !file) {
       setParsed(null);
       setError('the file itself was not kept.');
       setLoading(false);
@@ -51,8 +54,8 @@ export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
     setSheetIdx(0);
     setSlideIdx(0);
 
-    const bytes = decodeBase64Bytes(dataBase64OrUri);
-    if (!bytes) {
+    const bytes = file ?? decodeBase64Bytes(dataBase64OrUri ?? '');
+    if (!bytes || bytes.length > MAX_DOCUMENT_BYTES) {
       setError('it is damaged or larger than 16 MB.');
       setLoading(false);
       return undefined;
@@ -75,7 +78,7 @@ export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
     return () => {
       cancelled = true;
     };
-  }, [dataBase64OrUri, kind, preParsed]);
+  }, [dataBase64OrUri, file, kind, preParsed]);
 
   const pageCount = parsed?.kind === 'pdf' ? parsed.pageCount ?? parsed.pages.length : 0;
 

@@ -53,7 +53,10 @@ const MOD_CI_WATCH_V2_DDL = `
 /** It failed again while an agent still repaired the branch. */
 const MOD_CI_WATCH_V3_DDL = 'ALTER TABLE mod_ci_watch_targets ADD COLUMN failure_waits INTEGER NOT NULL DEFAULT 0';
 
-const CI_WATCH_ADDITIVE_COLS:readonly (readonly [string, string])[] = [
+/** The newest GitLab pipeline of the branch and of each merge request. Watches from before learn it with the next answer. */
+const MOD_CI_WATCH_V4_DDL = 'ALTER TABLE mod_ci_watch_targets ADD COLUMN newest_pipelines_json TEXT;';
+
+const CI_WATCH_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
   ['forge', "TEXT NOT NULL DEFAULT 'github'"],
   ['project_id', 'TEXT'],
   ['last_job_log_excerpt', 'TEXT'],
@@ -97,6 +100,14 @@ export const MOD_CI_WATCH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up(db: Database): void {
       const cols = db.query<{ name: string }, []>('PRAGMA table_info(mod_ci_watch_targets)').all();
       if (!cols.some((c) => c.name === 'failure_waits')) db.exec(MOD_CI_WATCH_V3_DDL);
+    },
+  },
+  {
+    version: 4,
+    name: 'mod_ci_watch_v4_newest_pipelines',
+    checksumSource: MOD_CI_WATCH_V4_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CI_WATCH_V4_DDL);
     },
   },
 ];

@@ -157,6 +157,59 @@ CREATE TABLE IF NOT EXISTS daemon_program_accounts (
 );
 `;
 
+/**
+ * Each outside program has one account from now on: the one it had first, named `default` until then. What
+ * is left to do for its others is done after the start, from `daemon_former_accounts`. A conversation from
+ * before there were places is only known to be with another account by the account it names.
+ */
+const DAEMON_ONE_ACCOUNT_EACH_SQL = `
+CREATE TABLE daemon_former_accounts (
+  driver_id TEXT NOT NULL,
+  acp_agent_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  account_json TEXT NOT NULL,
+  PRIMARY KEY (driver_id, acp_agent_id, account_id)
+);
+INSERT INTO daemon_former_accounts (driver_id, acp_agent_id, account_id, account_json)
+SELECT driver_id, acp_agent_id, account_id, account_json FROM daemon_program_accounts WHERE account_id <> 'default';
+CREATE TABLE daemon_one_account_each (
+  driver_id TEXT NOT NULL,
+  acp_agent_id TEXT NOT NULL,
+  account_json TEXT NOT NULL,
+  PRIMARY KEY (driver_id, acp_agent_id)
+);
+INSERT INTO daemon_one_account_each (driver_id, acp_agent_id, account_json)
+SELECT driver_id, acp_agent_id, CASE WHEN json_valid(account_json) THEN json_remove(account_json, '$.color') ELSE account_json END
+FROM daemon_program_accounts WHERE account_id = 'default';
+DROP TABLE daemon_program_accounts;
+ALTER TABLE daemon_one_account_each RENAME TO daemon_program_accounts;
+DELETE FROM settings WHERE key GLOB 'drivers.*.account';
+DELETE FROM settings WHERE key IN (
+  SELECT 'drivers.' || CASE WHEN acp_agent_id = '' THEN driver_id ELSE driver_id || ':' || acp_agent_id END || kind.column1 || account_id
+  FROM daemon_former_accounts, (VALUES ('.model.'), ('.options.')) AS kind
+);
+UPDATE OR REPLACE settings SET key = substr(key, 1, length(key) - length('.default')) WHERE key GLOB 'drivers.*.options.default';
+DELETE FROM daemon_driver_conversations
+WHERE json_valid(conversation_json)
+  AND json_extract(conversation_json, '$.profileId') IS NOT NULL AND json_extract(conversation_json, '$.place') IS NULL;
+`;
+
+/** What the user wanted of an MCP server in a program's own settings was kept for each account. */
+function leaveOutServersOfFormerAccounts(db: Database): void {
+  const row = db.query<{ value_json: string }, []>("SELECT value_json FROM settings WHERE key = 'drivers.mcpServers'").get();
+  let servers: unknown;
+  try {
+    servers = row ? JSON.parse(row.value_json) : undefined;
+  } catch {
+    // Not readable, and read as nothing.
+  }
+  if (!Array.isArray(servers)) return;
+  const left = servers.filter((server: unknown) => !(server && typeof server === 'object' && 'profileId' in server));
+  if (left.length < servers.length) {
+    db.query("UPDATE settings SET value_json = ? WHERE key = 'drivers.mcpServers'").run(JSON.stringify(left));
+  }
+}
+
 /** The chat each reply is said in, by the message it replies to. An empty `message_id` stands for what the agent says later by itself. */
 const DAEMON_CHANNEL_REPLIES_DDL = `
 CREATE TABLE IF NOT EXISTS daemon_channel_replies (
@@ -217,6 +270,9 @@ export function ensureMcpServersSchema(db: Database): void {
   if (!mcpCols.has('isolate_network')) db.exec('ALTER TABLE mcp_servers ADD COLUMN isolate_network INTEGER NOT NULL DEFAULT 0');
   if (!mcpCols.has('explicit_tools_pin')) db.exec('ALTER TABLE mcp_servers ADD COLUMN explicit_tools_pin INTEGER NOT NULL DEFAULT 0');
   if (!mcpCols.has('project')) db.transaction(() => giveMcpServersTheirProject(db))();
+  // The header the user gave the key in, and the variables that are no secret; without them the names decide, and all are secret.
+  if (!mcpCols.has('key_header')) db.exec('ALTER TABLE mcp_servers ADD COLUMN key_header TEXT');
+  if (!mcpCols.has('shown_variables_json')) db.exec('ALTER TABLE mcp_servers ADD COLUMN shown_variables_json TEXT');
 }
 
 /** The folder a server was saved with; GoodVibes 4.3.0 and older saved a temporary one when the user had named none. */
@@ -593,7 +649,16 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   },
   {
     version: 9,
-    name: 'daemon_channel_replies_v9',
+    name: 'daemon_one_account_each_v9',
+    checksumSource: DAEMON_ONE_ACCOUNT_EACH_SQL,
+    up(db) {
+      db.exec(DAEMON_ONE_ACCOUNT_EACH_SQL);
+      leaveOutServersOfFormerAccounts(db);
+    },
+  },
+  {
+    version: 10,
+    name: 'daemon_channel_replies_v10',
     checksumSource: `${DAEMON_CHANNEL_REPLIES_DDL}\nSessions whose last message came from a chat channel go on there.`,
     up(db) {
       db.exec(DAEMON_CHANNEL_REPLIES_DDL);

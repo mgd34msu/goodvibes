@@ -229,6 +229,12 @@
   flex: none;
 }
 
+.gv-session-waiting {
+  display: inline-flex;
+  flex: none;
+  color: var(--warn);
+}
+
 .gv-session-hover-actions {
   display: none;
   flex: none;
@@ -237,9 +243,12 @@
   padding-right: 2px;
 }
 
-.gv-session-row:hover .gv-session-hover-actions,
-.gv-session-row:focus-within .gv-session-hover-actions {
-  display: flex;
+/* Not on a touch screen: there a finger would first meet these buttons with the tap that is to open the chat. */
+@media (any-hover: hover), (any-pointer: none) {
+  .gv-session-row:hover .gv-session-hover-actions,
+  .gv-session-row:focus-within .gv-session-hover-actions {
+    display: flex;
+  }
 }
 
 .gv-session-hover-actions .gv-icon-btn {

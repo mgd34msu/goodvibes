@@ -74,8 +74,6 @@ const STEER_SPEED_TIMEOUT_MS = 5_000;
 
 export interface CodexConversationInput {
   readonly program: CodexSubprocessLike;
-  /** Throws when the account cannot be used with the user's settings of Codex. */
-  readonly checkConfig?: ((config: Fields | undefined) => void) | undefined;
   readonly sessionOpts: DriverSessionOptions;
   readonly level: AutonomyLevel;
   /** Someone other than the user writes in this session. */
@@ -169,7 +167,6 @@ export class CodexConversation implements DriverSession {
     const about = await this.server.initialize(startTimeoutMs);
     const request: CodexRequest = (method, params, timeoutMs = MODEL_LIST_TIMEOUT_MS) => this.server.request(method, params, { timeoutMs });
     const userConfig = readCodexConfig(request, sessionOpts.cwd);
-    if (this.input.checkConfig) this.input.checkConfig(await userConfig);
     this.offer = readCodexModels(request, userConfig).catch(() => undefined);
     const shortening = canShortenInBackground(about?.['userAgent']) ? shorteningSettings(await userConfig) : {};
     const { resumeSessionId } = sessionOpts;
@@ -733,12 +730,15 @@ function codexInput(text: string, attachments: readonly AttachmentRecord[] | und
   ];
 }
 
+/** A year: Codex stops a call after a minute unless told otherwise, and has no word for "never". */
+const NO_CALL_LIMIT = { tool_timeout_sec: 31_536_000 };
+
 /** The session's MCP servers in the form of Codex's own settings. */
 function serverSettings(servers: DriverSessionOptions['mcpServers']): Fields {
   return Object.fromEntries(sanitizeMcpServers(servers).flatMap(({ id, command, env, url, headers }): Array<[string, Fields]> => {
     const [program, ...args] = command ?? [];
-    if (program) return [[id, { command: program, args, ...(env && Object.keys(env).length > 0 ? { env } : {}) }]];
-    if (url) return [[id, { url, ...(headers && Object.keys(headers).length > 0 ? { http_headers: headers } : {}) }]];
+    if (program) return [[id, { command: program, args, ...(env && Object.keys(env).length > 0 ? { env } : {}), ...NO_CALL_LIMIT }]];
+    if (url) return [[id, { url, ...(headers && Object.keys(headers).length > 0 ? { http_headers: headers } : {}), ...NO_CALL_LIMIT }]];
     return [];
   }));
 }

@@ -14,6 +14,7 @@ import {
   sanitizeMimeFilename,
   type MimeAttachmentSpec,
 } from './mime.ts';
+import type { ListedAttachment } from './received-attachments.ts';
 
 /** `archive` is received mail that Gmail does not have in the inbox (any more). */
 export const EMAIL_FOLDERS = ['inbox', 'sent', 'drafts', 'archive'] as const;
@@ -29,6 +30,8 @@ export interface EmailMessageRecord {
   readonly folder: EmailFolder;
   readonly fromAddr: string;
   readonly toAddr: string;
+  /** Where answers go when the mail wants them somewhere else than at its sender. */
+  readonly replyTo?: string | undefined;
   readonly subject: string;
   readonly body: string;
   readonly receivedAt: number;
@@ -41,16 +44,17 @@ export interface EmailMessageRecord {
   readonly uid?: number | undefined;
   readonly flags?: readonly string[] | undefined;
   readonly triageStatus?: string | undefined;
+  readonly attachments?: readonly ListedAttachment[] | undefined;
 }
 
-export interface StoredEmailAttachment {
-  readonly id: string;
-  readonly emailId: string;
-  readonly filename: string;
-  readonly contentType: string;
-  readonly sizeBytes: number;
+export interface StoredEmailAttachment extends ListedAttachment {
   readonly contentBase64: string;
-  readonly createdAt: number;
+}
+
+/** An attachment with the file itself, or one piece of it. */
+export interface AttachmentPiece extends StoredEmailAttachment {
+  /** Where the next piece begins, when this is not the last. */
+  readonly nextOffset?: number | undefined;
 }
 
 export type EmailSenderFn = (msg: {
@@ -82,6 +86,8 @@ export interface EmailTransportOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
+  /** Reads the text in an Office file. */
+  readonly officeText?: ((filename: string, bytes: Uint8Array) => Promise<string | undefined>) | undefined;
 }
 
 export const VALID_FOLDERS: ReadonlySet<EmailFolder> = new Set(EMAIL_FOLDERS);
@@ -163,21 +169,99 @@ function formatMailbox(name: string, address: string): string {
     : `${name} <${address}>`;
 }
 
-/** The one person a mail goes to, given as `name@host` or `Name <name@host>`; undefined for anything else. */
-export function parseMailbox(raw: string): { readonly address: string; readonly name: string; readonly header: string } | undefined {
-  const text = raw.trim();
-  if (SINGLE_EMAIL_RE.test(text)) return { address: text, name: '', header: text };
-  const canonical = extractCanonicalEmailAddress(text);
+/** A person or a list a mail goes to. */
+export interface Mailbox {
+  readonly address: string;
+  readonly name: string;
+  /** Both as they are written in a mail. */
+  readonly header: string;
+}
+
+/** Names in quotes and names written in other letters: no sign in them means anything for the header around them. */
+const WRITTEN_NAME = /"(?:\\.|[^"\\])*"|=\?[^?\s]+\?[bq]\?[^?\s]*\?=/;
+const WRITTEN_NAMES = new RegExp(WRITTEN_NAME, 'gi');
+const HEADER_PIECES = new RegExp(`${WRITTEN_NAME.source}|\\\\.|[^]`, 'gi');
+
+/**
+ * The entries of an address header, one per person. `Example, Ann <ann@x.example>` is one, for the comma belongs to the
+ * name, and of a group (`Team: a@x.example, b@y.example;`) there is one per member.
+ */
+function splitAddresses(header: string): string[] {
+  const entries: string[] = [];
+  let entry = '';
+  let isInAngles = false;
+  let commentDepth = 0;
+  const end = (separator: string): void => {
+    if (!entry.replace(WRITTEN_NAMES, '').includes('@') && separator === ',' && entry.trim()) {
+      entry += separator;
+      return;
+    }
+    if (entry.trim()) entries.push(entry.trim());
+    entry = '';
+  };
+  for (const piece of header.match(HEADER_PIECES) ?? []) {
+    if (piece === '(') commentDepth += 1;
+    else if (commentDepth > 0) commentDepth -= piece === ')' ? 1 : 0;
+    else if (piece === '<' || piece === '>') isInAngles = piece === '<';
+    else if (!isInAngles && (piece === ',' || piece === ';')) {
+      end(piece);
+      continue;
+    } else if (!isInAngles && piece === ':') {
+      entry = '';
+      continue;
+    }
+    entry += piece;
+  }
+  end('');
+  return entries;
+}
+
+/** One person, given as `name@host` or `Name <name@host>`; undefined for anything else. */
+function parseMailbox(entry: string): Mailbox | undefined {
+  if (SINGLE_EMAIL_RE.test(entry)) return { address: entry, name: '', header: entry };
+  const canonical = extractCanonicalEmailAddress(entry);
   if (!canonical) return undefined;
-  const open = findTopLevelAngleOpen(text);
+  const open = findTopLevelAngleOpen(entry);
   if (open === -1) return { address: canonical, name: '', header: canonical };
-  const address = text.slice(open + 1, text.indexOf('>', open)).trim();
-  const prefix = text.slice(0, open).trim();
-  // `a@x.example, Ann <ann@y.example>` names two people
-  const unquoted = prefix.replace(/"(?:\\.|[^"\\])*"/g, '');
-  if (address.toLowerCase() !== canonical || (/[,;]/.test(unquoted) && unquoted.includes('@'))) return undefined;
-  const name = unquoteDisplayPrefix(prefix);
+  const address = entry.slice(open + 1, entry.indexOf('>', open)).trim();
+  if (address.toLowerCase() !== canonical) return undefined;
+  const name = unquoteDisplayPrefix(entry.slice(0, open));
   return { address, name, header: formatMailbox(name, address) };
+}
+
+/** Each address once. */
+function eachOnce(mailboxes: readonly Mailbox[]): Mailbox[] {
+  const known = new Set<string>();
+  return mailboxes.filter((m) => known.size < known.add(m.address.toLowerCase()).size);
+}
+
+const headerOf = (mailboxes: readonly Mailbox[]): string => mailboxes.map((m) => m.header).join(', ');
+
+/** Everyone a mail goes to, given as one or several addresses with commas between them. */
+export function parseRecipients(raw: string): { readonly mailboxes: readonly Mailbox[]; readonly header: string } {
+  const mailboxes = splitAddresses(raw).map((entry) => {
+    const mailbox = parseMailbox(entry);
+    if (!mailbox) throw new Error(`Invalid recipient email: "${entry}"`);
+    return mailbox;
+  });
+  if (mailboxes.length === 0) throw new Error(`Invalid recipient email: "${raw}"`);
+  const each = eachOnce(mailboxes);
+  return { mailboxes: each, header: headerOf(each) };
+}
+
+/** Where a mail wants its answers to go, by its `Reply-To`; undefined when it doesn't say, or names only its sender. */
+export function replyAddresses(replyTo: string | undefined, from: string): string | undefined {
+  const mailboxes = eachOnce(splitAddresses(sanitizeInboundHeader(replyTo ?? ''))
+    .flatMap((entry) => parseMailbox(formatDecodedAddressHeader(entry)) ?? []));
+  const isSender = mailboxes.length === 1 && mailboxes[0]!.address.toLowerCase() === extractCanonicalEmailAddress(from);
+  return mailboxes.length > 0 && !isSender ? headerOf(mailboxes) : undefined;
+}
+
+/** An address header from the names and addresses a mail service gives one by one. */
+export function addressHeader(people: ReadonlyArray<{ readonly name?: string | undefined; readonly address?: string | undefined }>): string {
+  return people.flatMap(({ name = '', address = '' }) => (
+    address ? [formatMailbox(name.trim() === address ? '' : name.trim(), address)] : []
+  )).join(', ');
 }
 
 /**
@@ -192,6 +276,8 @@ export function formatDecodedAddressHeader(rawHeader: string): string {
   if (!cleanRaw.includes('=?')) {
     return cleanRaw;
   }
+  const entries = splitAddresses(cleanRaw);
+  if (entries.length > 1) return entries.map(formatDecodedAddressHeader).join(', ');
   const canonical = extractCanonicalEmailAddress(cleanRaw);
   if (canonical) {
     const ltIdx = findTopLevelAngleOpen(cleanRaw);

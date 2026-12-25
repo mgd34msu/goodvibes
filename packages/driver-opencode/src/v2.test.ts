@@ -2,7 +2,6 @@ import { describe, expect, test } from 'bun:test';
 import type { DriverOwnTurn, DriverSession, DriverTurnCallbacks } from '@goodvibes/driver-core';
 import { OpenCodeHelperSessions } from './helper-sessions.ts';
 import { OpenCodeChoices } from './model-options.ts';
-import { OpenCodeTurnClock } from './turn-clock.ts';
 import { openCodeV2Session } from './v2.ts';
 
 /** The server's side of one conversation: `requests` it got, the events it sends, and what is active. */
@@ -49,10 +48,8 @@ function openStandIn(answers: {
     handoffPrefix: '',
     startedAnew: false,
     helpers: new OpenCodeHelperSessions(() => 'ses_own', async () => undefined),
-    turnClock: new OpenCodeTurnClock(),
     askUser: async () => undefined,
     closeQuestion: () => {},
-    turnTimeoutMs: 60_000,
     answerPermission: async () => {},
   });
   const emit = (type: string, data: Record<string, unknown> = {}): void => {

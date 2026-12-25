@@ -399,8 +399,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       if (!detail) {
         throw new Error(`Session not found during handoff export: ${sessionId}`);
       }
-      // The other machine has accounts of its own.
-      const { worktreePath: _wt, accountId: _account, ...sessionNoHostPath } = detail.session;
+      const { worktreePath: _wt, ...sessionNoHostPath } = detail.session;
       const attachedWorkspaces = daemon.sink.listSessionWorkspaces(sessionId);
       const safeWorkspaceRoots = attachedWorkspaces.length > 0
         ? attachedWorkspaces.map((r) => {
@@ -828,10 +827,11 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       return created.id;
     };
 
+    const hookWarnings: Array<() => void> = [];
     try {
       for (const { node, depth } of nodes) {
         const { projectId, path } = placeOf(node.session.id);
-        await daemon.runPreSessionHooks({
+        const tellWarnings = await daemon.runPreSessionHooks({
           projectId: projectId!,
           title: titleOf(node, depth),
           cwd: path,
@@ -839,10 +839,12 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
           ...(node.session.model ? { model: node.session.model } : {}),
           source: 'handoff-v2',
         });
+        hookWarnings.push(() => tellWarnings(arrivedSessionIds.get(node.session.id)!));
       }
       if (daemon.live.daemonStopped || daemon.sink.isClosed()) throw new Error('GoodVibes is stopping there.');
 
       const rootSessionId = importTreeNode(bundle, 0, undefined);
+      for (const tell of hookWarnings) tell();
       const leftBehind = [...new Set([...(validated.warnings ?? []), ...commitWarnings])];
       if (leftBehind.length > 0) {
         daemon.engine.addNote({

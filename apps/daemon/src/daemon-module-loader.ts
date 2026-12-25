@@ -28,7 +28,6 @@ import { createSecretsModule, type EncryptedSecretsStore } from '@goodvibes/secr
 import {
   createVcsGitModule,
   createWorktree,
-  DEFAULT_CHECKPOINT_ROLLBACK_TURNS,
   diffWorktree,
   execHardenedGit,
   folderInRepository,
@@ -62,6 +61,7 @@ import {
   type SessionScopeLookup,
   type WorkspaceContainmentTools,
 } from './auth-principals.ts';
+import { commandFolder } from './command-folder.ts';
 import type { DaemonAuthoritySync } from './daemon-authority-sync.ts';
 import { canonicalizeWorktreePath } from './daemon-boot.ts';
 import type { ChannelReplies } from './channel-replies.ts';
@@ -81,6 +81,7 @@ import type { DaemonPluginHost } from './plugin-loader.ts';
 import { createPurchaseHost } from './purchase-host.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
+import { registerConnectionRpcs } from './rpc-connections.ts';
 import { registerConversationRpcs } from './rpc-conversations.ts';
 import { registerProgramAccountRpcs } from './rpc-program-accounts.ts';
 import { registerProgramSignInRpcs } from './rpc-program-sign-ins.ts';
@@ -88,6 +89,7 @@ import { registerProviderRpcs } from './rpc-providers.ts';
 import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
 import { registerUsageRpcs } from './rpc-usage.ts';
+import { keepInSession } from './safety-checkpoints.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver, projectFolderFor, projectFolderOf } from './work-project.ts';
 
@@ -526,6 +528,7 @@ export function populateOptInCatalog(deps: {
     dataDir,
     exposure,
     requireOsContainment: () => policy.requiresOsContainment(),
+    commandFolder: (sid) => commandFolder({ engine, sink, policy, dataDir }, sid),
     isNonOwnerSession: (sid) => engine.getSessionOverrides(sid)?.turnInputParty?.party === 'other',
     isKnownSession: (sid) => {
       const s = sink.getSession(sid);
@@ -718,6 +721,9 @@ export function populateOptInCatalog(deps: {
     onChannelsReady: (mgr) => { live.channelManager = mgr; },
     onWatchersReady: (reg) => { live.watchersRegistry = reg; },
     onHooksReady: (eng) => { live.hooksEngine = eng; },
+    onHookWarning: (sessionId, warning) => {
+      if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.addRuleNote(sessionId, warning);
+    },
     onMemoryReady: (h) => {
       live.memoryHandle = h;
       daemonCtx.clusterBridges?.onMemoryReady(h);
@@ -1176,6 +1182,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       const monitoredCtx = daemonCtx.rpcBudgetMonitor.wrapModuleContext(ctx);
       registerSessionRpcs(monitoredCtx, daemonCtx);
       registerProviderRpcs(monitoredCtx, daemonCtx);
+      registerConnectionRpcs(monitoredCtx, daemonCtx.connections);
       registerConversationRpcs(monitoredCtx, daemonCtx);
       registerProgramSignInRpcs(monitoredCtx, daemonCtx);
       registerProgramAccountRpcs(monitoredCtx, daemonCtx);
@@ -1212,7 +1219,15 @@ export async function registerCoreAndBuiltinModules(deps: {
     if (!ds?.session.rollback) return false;
     return ds.session.rollback(turns, firstPromptOfLastTurns(sink.listMessages(sessionId), turns));
   };
-  const rawVcsGitModule = createVcsGitModule({ requireOsContainment: requireGitOsContainment, rollbackDriverForSession });
+  const rawVcsGitModule = createVcsGitModule({
+    requireOsContainment: requireGitOsContainment,
+    rollbackDriverForSession,
+    trustOf: (cwd) => {
+      const folder = sink.getWorkspaceTrust(cwd) === 'unknown' ? projectFolderFor(sink, cwd) : cwd;
+      return { folder, isTrusted: sink.isWorkspaceTrusted(folder) };
+    },
+    isSandboxOff: daemonCtx.isSandboxOff,
+  });
   await registry.register(
     containment.wrapModuleWithWorkspaceContainment(
       {
@@ -1306,16 +1321,15 @@ export async function registerCoreAndBuiltinModules(deps: {
                         : undefined;
                     const takenBack = forceFsOnly
                       ? undefined
-                      : turnsToTakeBack(sink.listMessages(sessionId), {
-                          ...(explicitRollbackTurns === undefined && trackedCp.turnId ? { turnId: trackedCp.turnId } : {}),
-                          turns: explicitRollbackTurns ?? DEFAULT_CHECKPOINT_ROLLBACK_TURNS,
-                        });
-                    const effectiveRollbackTurns = Math.min(100, takenBack?.turns ?? explicitRollbackTurns ?? DEFAULT_CHECKPOINT_ROLLBACK_TURNS);
+                      : turnsToTakeBack(sink.listMessages(sessionId), explicitRollbackTurns === undefined ? trackedCp : { turns: explicitRollbackTurns });
+                    const foundTurns = takenBack?.turns ?? explicitRollbackTurns;
+                    // Undefined when only the files go back.
+                    const rollbackTurns = forceFsOnly || foundTurns === undefined ? undefined : Math.min(100, foundTurns);
                     const forwardedInput = rec
                       ? {
                           ...rec,
                           cwd: restoreDirs[0]!,
-                          ...(!forceFsOnly ? { rollbackTurns: effectiveRollbackTurns } : {}),
+                          ...(rollbackTurns === undefined ? { forceFilesystemOnly: true } : { rollbackTurns }),
                         }
                       : input;
                     // A checkpoint of 4.3.0 can cover several folders of the session: they are put back together or not at all.
@@ -1324,13 +1338,11 @@ export async function registerCoreAndBuiltinModules(deps: {
                         ...gitOptions,
                         groupId: trackedCp.groupId ?? trackedCp.id,
                         entries: restoreDirs.map((cwd) => ({ cwd, checkpoint: trackedCp })),
-                        ...(forceFsOnly
+                        ...(rollbackTurns === undefined
                           ? {}
-                          : { rollbackDriver: () => rollbackDriverForSession(sessionId, effectiveRollbackTurns) }),
+                          : { rollbackDriver: () => rollbackDriverForSession(sessionId, rollbackTurns) }),
+                        keepSafetyCheckpoints: keepInSession({ sink, live }, sessionId),
                       });
-                      for (const checkpoint of group.safetyCheckpoints) {
-                        ctx.publishEvent({ type: 'checkpoint.created', checkpoint }, sessionId);
-                      }
                       const safetyCheckpoint = group.safetyCheckpoints[0];
                       return {
                         checkpointId,
@@ -1353,7 +1365,7 @@ export async function registerCoreAndBuiltinModules(deps: {
                     if (liveSess.status !== 'idle' || Boolean(liveSess.activeTurnId)) {
                       throw new Error(`Cannot commit checkpoint restore for session "${sessionId}": status changed to "${liveSess.status}"`);
                     }
-                    const shouldEvictDriverSession = !forceFsOnly && !res?.driverRolledBack;
+                    const shouldEvictDriverSession = rollbackTurns !== undefined && !res?.driverRolledBack;
                     const liveDs = activeDriverSessions.get(sessionId);
                     const closing = shouldEvictDriverSession
                       ? deps.daemonCtx.idleDriverSessions.closeOf(sessionId)
@@ -1499,39 +1511,53 @@ export async function registerCoreAndBuiltinModules(deps: {
   });
 }
 
-export async function autoLoadEnabledOptInModules(deps: {
-  readonly registry: ModuleRegistry;
+interface EnabledModulesDeps {
   readonly managedPolicy: ManagedPolicy | null;
   readonly allowThirdPartyPlugins: boolean;
   readonly optInMap: Map<string, OptInModuleEntry>;
   readonly thirdPartyOptInIds: ReadonlySet<string>;
-  readonly failedBootModules: Map<string, string>;
   readonly getEnabledModules: () => string[];
+}
+
+/** The modules the user has enabled, without those an active OS-native ManagedPolicy prohibits. */
+function enabledOptInEntries(deps: EnabledModulesDeps): OptInModuleEntry[] {
+  const { managedPolicy, allowThirdPartyPlugins, optInMap, thirdPartyOptInIds, getEnabledModules } = deps;
+  const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
+  return getEnabledModules().flatMap((modId) => {
+    if (modId === 'mod-browser' && managedPolicy?.limits?.allowLocalBrowser === false) return [];
+    if (REMOTE_ACCESS_OPT_IN_MODULES.has(modId) && managedPolicy?.limits?.allowRemoteAccess === false) return [];
+    if (thirdPartyOptInIds.has(modId) && (!allowThirdPartyPlugins || !isPluginAllowedByAllowlist(modId, allowedPlugins))) return [];
+    return optInMap.get(modId) ?? [];
+  });
+}
+
+/** Throws when an enabled module cannot be loaded, except for those that did not run before either. Starts none of them. */
+export async function expectEnabledModulesLoad(deps: EnabledModulesDeps, except: readonly string[]): Promise<void> {
+  for (const { manifest, load } of enabledOptInEntries(deps)) {
+    if (except.includes(manifest.id)) continue;
+    try {
+      await load?.();
+    } catch (err) {
+      // What Bun throws for a missing package has a message and is no `Error`.
+      const reason = err !== null && typeof err === 'object' && 'message' in err ? err.message : err;
+      throw new Error(`the module "${manifest.name}" cannot be loaded: ${String(reason)}`);
+    }
+  }
+}
+
+export async function autoLoadEnabledOptInModules(deps: EnabledModulesDeps & {
+  readonly registry: ModuleRegistry;
+  readonly failedBootModules: Map<string, string>;
   readonly createContainedOptInModule: (entry: OptInModuleEntry) => GoodVibesModule;
   readonly secretValuesProvider: () => readonly string[];
 }): Promise<void> {
-  const {
-    registry,
-    managedPolicy,
-    allowThirdPartyPlugins,
-    optInMap,
-    thirdPartyOptInIds,
-    failedBootModules,
-    getEnabledModules,
-    createContainedOptInModule,
-    secretValuesProvider,
-  } = deps;
+  const { registry, failedBootModules, createContainedOptInModule, secretValuesProvider } = deps;
 
-  const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
-  // Auto-load previously enabled opt-in modules (wrapped with workspace containment for non-admin devices,
-  // skipping any module prohibited by active OS-native ManagedPolicy; per-module fault boundary prevents a
-  // single broken module from aborting daemon boot or blocking sibling modules)
-  for (const modId of getEnabledModules()) {
-    if (modId === 'mod-browser' && managedPolicy?.limits?.allowLocalBrowser === false) continue;
-    if (REMOTE_ACCESS_OPT_IN_MODULES.has(modId) && managedPolicy?.limits?.allowRemoteAccess === false) continue;
-    if (thirdPartyOptInIds.has(modId) && (!allowThirdPartyPlugins || !isPluginAllowedByAllowlist(modId, allowedPlugins))) continue;
-    const entry = optInMap.get(modId);
-    if (entry && !registry.has(modId)) {
+  // Auto-load previously enabled opt-in modules (wrapped with workspace containment for non-admin devices;
+  // per-module fault boundary prevents a single broken module from aborting daemon boot or blocking sibling modules)
+  for (const entry of enabledOptInEntries(deps)) {
+    const modId = entry.manifest.id;
+    if (!registry.has(modId)) {
       const mod = createContainedOptInModule(entry);
       try {
         await registry.register(mod);

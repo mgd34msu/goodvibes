@@ -315,6 +315,7 @@ export class ContractAttemptStore {
           project_folder = COALESCE(?, project_folder),
           branch_name = COALESCE(?, branch_name),
           verification_status = COALESCE(?, verification_status),
+          failure_reason = CASE WHEN ? THEN NULL ELSE failure_reason END,
           verified_head_sha = CASE WHEN ? = 1 THEN NULL ELSE verified_head_sha END
       WHERE id = ?
     `).run(
@@ -326,6 +327,7 @@ export class ContractAttemptStore {
       patch.projectFolder ?? null,
       patch.branchName ?? null,
       patch.verificationStatus ?? null,
+      patch.verificationStatus !== undefined,
       clearHeadSha,
       attemptId,
     ).changes > 0;
@@ -380,6 +382,7 @@ export class ContractAttemptStore {
           worktree_path = COALESCE(?, worktree_path),
           branch_name = COALESCE(?, branch_name),
           verification_status = COALESCE(?, verification_status),
+          failure_reason = CASE WHEN ? THEN NULL ELSE failure_reason END,
           verified_head_sha = CASE WHEN ? = 1 THEN NULL ELSE verified_head_sha END
       WHERE id = ?
     `).run(
@@ -390,6 +393,7 @@ export class ContractAttemptStore {
       patch.worktreePath ?? null,
       patch.branchName ?? null,
       patch.verificationStatus ?? null,
+      patch.verificationStatus !== undefined,
       clearHeadSha,
       existing.id,
     );

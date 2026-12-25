@@ -7,11 +7,9 @@ import {
   chooseForProgramServer,
   followProgramSignIn,
   loadProgramAccount,
-  programAccountKey,
   signOutOfProgram,
   startProgramSignIn,
   type GoodVibesClient,
-  type ProgramAccountRef,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import {
@@ -19,7 +17,9 @@ import {
   isSignInLink,
   isSignInOver,
   programAccountLine,
+  programKey,
   type ProgramAccountStatus,
+  type ProgramRef,
   type ProgramSignIn,
   type SignInAnswer,
   type SignInField,
@@ -93,6 +93,8 @@ export function useSignInFlow(client: GoodVibesClient | null, onOver: (signIn: P
     }, isGone);
     if (isGone()) return;
     at.followed = undefined;
+    // An answer that came after the end was refused; how the sign-in ended is what counts.
+    setProblem(undefined);
     if (ended) latestOnOver.current(ended);
     else setSignIn(undefined);
   };
@@ -332,7 +334,7 @@ export function SignInSteps(props: {
 /** The account of one program: how it stands, the ways to sign in, and the sign-in that runs. */
 export function ProgramAccountCard(props: {
   readonly client: GoodVibesClient;
-  readonly account: ProgramAccountRef;
+  readonly program: ProgramRef;
   readonly onNotify: Notify;
   /** Without it a program that is not installed is left out. */
   readonly showsAbsent?: boolean | undefined;
@@ -340,13 +342,11 @@ export function ProgramAccountCard(props: {
   readonly beginsWithSignIn?: boolean | undefined;
   readonly onSignedIn?: (() => void) | undefined;
   readonly onStatus?: ((status: ProgramAccountStatus) => void) | undefined;
-  /** What tells the account from others of the program. */
-  readonly mark?: ReactNode;
   readonly controls?: ReactNode;
   /** Below the account: what else there is to say about it. */
   readonly children?: ReactNode;
 }) {
-  const { client, account, onNotify } = props;
+  const { client, program, onNotify } = props;
   const [status, setStatus] = useState<ProgramAccountStatus>();
   const [loadProblem, setLoadProblem] = useState<string>();
   const [showsMethods, setShowsMethods] = useState(props.beginsWithSignIn === true);
@@ -357,7 +357,7 @@ export function ProgramAccountCard(props: {
 
   const load = async (): Promise<ProgramAccountStatus | undefined> => {
     try {
-      const read = await loadProgramAccount(call, account);
+      const read = await loadProgramAccount(call, program);
       if (shownClient.current !== client) return undefined;
       setStatus(read);
       setLoadProblem(undefined);
@@ -385,7 +385,7 @@ export function ProgramAccountCard(props: {
     shownClient.current = client;
     void loadAndFollow();
     return () => { shownClient.current = null; };
-  }, [client, programAccountKey(account)]);
+  }, [client, programKey(program.driverId, program.acpAgentId)]);
 
   if (!status) {
     if (!loadProblem && !props.showsAbsent) return null;
@@ -402,12 +402,12 @@ export function ProgramAccountCard(props: {
   const failure = !isRunning && ended?.state === 'failed' && !ended.isElsewhere ? ended : undefined;
   const start = (method: string): void => {
     setShowsMethods(false);
-    flow.begin(() => startProgramSignIn(call, account, { method, remote: isRemoteClient(client) }));
+    flow.begin(() => startProgramSignIn(call, program, { method, remote: isRemoteClient(client) }));
   };
   const signOut = async (): Promise<void> => {
     setAsksSignOut(false);
     try {
-      await signOutOfProgram(call, account);
+      await signOutOfProgram(call, program);
       onNotify(`Signed out of ${name}.`, 'info');
       await load();
       await client.refreshDrivers();
@@ -417,7 +417,7 @@ export function ProgramAccountCard(props: {
   };
   const allowServer = async (server: string): Promise<void> => {
     try {
-      await chooseForProgramServer(call, { driverId: status.driverId, profileId: status.profileId, name: server }, 'use');
+      await chooseForProgramServer(call, { driverId: status.driverId, name: server }, 'use');
       await load();
     } catch (err) {
       if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
@@ -428,7 +428,7 @@ export function ProgramAccountCard(props: {
     <div className="gv-card">
       <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
         <div style={{ minWidth: 0 }}>
-          <span className="gv-row">{props.mark}<strong>{name}</strong></span>
+          <strong>{name}</strong>
           <div className="gv-muted" style={{ fontSize: 11 }}>
             {[saysMore ? line : '', status.version ?? ''].filter(Boolean).join(' · ')}
             {status.email && (
@@ -536,13 +536,13 @@ export function SignInDialogFrame(props: { readonly title: string; readonly onCl
 /** The sign-in to the program of a conversation, over that conversation. */
 export function ProgramSignInDialog(props: {
   readonly client: GoodVibesClient;
-  readonly account: ProgramAccountRef;
+  readonly program: ProgramRef;
   readonly onNotify: Notify;
   readonly onClose: () => void;
 }) {
   return (
     <SignInDialogFrame title="Sign in" onClose={props.onClose}>
-      <ProgramAccountCard client={props.client} account={props.account} onNotify={props.onNotify} showsAbsent onSignedIn={props.onClose} />
+      <ProgramAccountCard client={props.client} program={props.program} onNotify={props.onNotify} showsAbsent onSignedIn={props.onClose} />
     </SignInDialogFrame>
   );
 }

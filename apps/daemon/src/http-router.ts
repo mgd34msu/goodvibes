@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
-import { MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION } from '@goodvibes/contracts';
+import { MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION, RPC_PARTS_PATH } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import type { createUniversalHttpMcpHandler } from '@goodvibes/tools-core';
@@ -32,6 +32,7 @@ import {
   type HttpRouterState,
 } from './http/shared.ts';
 import { createWebhookRouteHandlers } from './http/webhooks.ts';
+import { refusalText } from './mcp-sign-ins.ts';
 
 /** How long a connection may be silent while nobody works on an answer for it. */
 const IDLE_SECONDS = 10;
@@ -420,10 +421,11 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         const rawState = url.searchParams.get('state')?.trim() ?? '';
         if (rawError) {
           const matchedForCleanup = findPendingByState(rawState);
+          const rawDesc = url.searchParams.get('error_description')?.trim();
           if (matchedForCleanup) {
             daemon.pendingMcpOAuthFlows.delete(matchedForCleanup.key);
+            matchedForCleanup.flow.onEnd?.(refusalText(rawError, rawDesc));
           }
-          const rawDesc = url.searchParams.get('error_description')?.trim();
           const detail = redactLocalText(
             rawDesc ? `${rawError}: ${rawDesc}` : rawError,
             daemon.secretValuesProvider(),
@@ -559,6 +561,9 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     }
     if (url.pathname === '/api/rpc' && req.method === 'POST') {
       return rpcSseWs.handleRpcPost(req, httpCtx, helpers);
+    }
+    if (url.pathname === RPC_PARTS_PATH) {
+      return rpcSseWs.handleRpcParts(req, helpers);
     }
     if (url.pathname === '/api/backup/export') {
       if (req.method !== 'POST') {

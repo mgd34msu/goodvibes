@@ -4,14 +4,20 @@ export * from './wire-compact.ts';
 export * from './pool.ts';
 export * from './ranking.ts';
 export * from './model-options.ts';
+export * from './connections.ts';
+export * from './plugin-log.ts';
 export * from './program-accounts.ts';
 export * from './program-models.ts';
 export * from './program-setups.ts';
+export * from './updates.ts';
 export * from './program-sign-ins.ts';
+export * from './commits.ts';
+export * from './call-times.ts';
 export * from './contract-change.ts';
 export * from './conversation-list.ts';
 export * from './approval-choices.ts';
 export * from './mobile-adapter.ts';
+export * from './mail-file.ts';
 export * from './whole-list.ts';
 export * from './left-alone.ts';
 
@@ -25,6 +31,9 @@ export {
   elsewhereLine,
   fleetNodeStatus,
   isStopping,
+  SECRET_WANTED,
+  secretEndText,
+  secretPromptIn,
   suggestedNextMessage,
   type ApplyEventOptions,
   type ClientRuntimeState,
@@ -41,6 +50,7 @@ export {
   type GoodVibesRpcCallOptions,
   type GoodVibesRpcErrorFields,
 } from './rpc-error.ts';
+export { postRpc, type SendRequest } from './rpc-post.ts';
 
 export type {
   ActiveClientTransport,

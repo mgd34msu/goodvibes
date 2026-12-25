@@ -13,6 +13,7 @@ import {
   ContainmentUnavailableError,
   hasOsContainmentBackend,
   runContained,
+  sessionFolder,
 } from '@goodvibes/sandbox';
 import { resolveToolContainment, type CoreToolDefinition } from '../index.ts';
 import { resolveContainedWorkspaceBinds, resolveWorkspaceRoots } from '../multi-workspace.ts';
@@ -327,6 +328,9 @@ function isAstGrepModLike(mod: unknown): mod is AstGrepModLike {
   return typeof Reflect.get(mod, 'parse') === 'function' && Boolean(lang) && typeof lang === 'object';
 }
 
+/** Source of a reviver for `JSON.parse`: a whole number with more digits than a JavaScript number has becomes a BigInt. */
+const LONG_AS_BIGINT = String.raw`(k, v, c) => (typeof v === 'number' && !Number.isSafeInteger(v) && /^-?\d+$/.test(c.source) ? BigInt(c.source) : v)`;
+
 /**
  * Instrument top-level JS/TS statements via `@ast-grep/napi` so the completion value of the
  * last top-level expression statement (including inside `catch`/`finally` and resetting on control-flow)
@@ -413,7 +417,7 @@ async function instrumentJsTsScript(
   const lines = [
     `import { log as ${logFn} } from 'node:console';`,
     `{`,
-    `  const __b = JSON.parse(${JSON.stringify(bindingsJson)});`,
+    `  const __b = JSON.parse(${JSON.stringify(bindingsJson)}, ${LONG_AS_BIGINT});`,
     `  const __defs = Object.create(null);`,
     `  for (const [__k, __v] of Object.entries(__b)) {`,
     `    __defs[__k] = { value: __v, writable: true, enumerable: true, configurable: true };`,
@@ -624,7 +628,9 @@ function buildSqlReplScript(sql: string, bindings: Record<string, unknown>): str
     `const db = new Database(':memory:', { strict: true, safeIntegers: true });`,
     `db.run('PRAGMA trusted_schema = OFF');`,
     `const stmts = JSON.parse(${JSON.stringify(stmtsJson)});`,
-    `const rawBindings = Object.assign(Object.create(null), JSON.parse(${JSON.stringify(bindingsJson)}));`,
+    `const whole = ${LONG_AS_BIGINT};`,
+    `const fits = (k, v, c) => { const n = whole(k, v, c); return typeof n === 'bigint' && BigInt.asIntN(64, n) !== n ? v : n; };`,
+    `const rawBindings = Object.assign(Object.create(null), JSON.parse(${JSON.stringify(bindingsJson)}, fits));`,
     `const replacer = (_k, v) => (typeof v === 'bigint' ? JSON.rawJSON(v.toString()) : v);`,
     `let lastOutput = { rows: [] };`,
     `for (const sql of stmts) {`,
@@ -792,6 +798,7 @@ export interface ReplEvalRequest {
   readonly extraRwBinds?: readonly string[] | undefined;
   readonly extraRoBinds?: readonly string[] | undefined;
   readonly readOnlyCwd?: boolean | undefined;
+  readonly sessionFolder?: string | undefined;
   readonly requireSandbox?: boolean | undefined;
   readonly isolateNetwork?: boolean | undefined;
   readonly hasOsContainment?: (() => boolean) | undefined;
@@ -868,6 +875,7 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
       ...(req.extraRwBinds && req.extraRwBinds.length > 0 ? { extraRwBinds: req.extraRwBinds } : {}),
       ...(req.extraRoBinds && req.extraRoBinds.length > 0 ? { extraRoBinds: req.extraRoBinds } : {}),
       ...(req.readOnlyCwd ? { readOnlyCwd: true } : {}),
+      ...(req.sessionFolder ? { sessionFolder: req.sessionFolder } : {}),
       useBubblewrap: true,
       ...(req.requireSandbox ? { boundary: 'required' as const } : {}),
       ...(req.isolateNetwork ? { isolateNetwork: true } : {}),
@@ -881,7 +889,7 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
     throw err;
   }
 
-  const out = res.stdout.trimEnd();
+  const out = [res.stdout.trimEnd(), ...(res.newFileNotes ?? [])].filter(Boolean).join('\n');
   const err = res.stderr.trimEnd();
   if (res.timedOut) {
     return { ok: false, output: out, error: `REPL ${req.runtime} timed out after ${timeoutMs}ms` };
@@ -893,7 +901,10 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
   return { ok: true, output: combined || '(no output)' };
 }
 
-export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolDefinition<{
+export function createReplTool(
+  historyStore = new ReplHistoryStore(),
+  folderOf: (sessionId: string) => string | undefined = (sessionId) => sessionFolder(sessionId),
+): CoreToolDefinition<{
   mode: 'eval' | 'history';
   runtime?: ReplRuntime | undefined;
   expression?: string | undefined;
@@ -990,6 +1001,7 @@ export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolD
         ...(binds.extraRwBinds.length > 0 ? { extraRwBinds: binds.extraRwBinds } : {}),
         ...(binds.extraRoBinds.length > 0 ? { extraRoBinds: binds.extraRoBinds } : {}),
         ...(binds.readOnlyCwd ? { readOnlyCwd: true } : {}),
+        sessionFolder: folderOf(ctx.sessionId),
         requireSandbox: containment.requireBoundary,
         isolateNetwork: containment.isolateNetwork,
         hasOsContainment: ctx.hasOsContainment,

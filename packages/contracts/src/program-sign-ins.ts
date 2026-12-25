@@ -161,7 +161,7 @@ export function isSignInOver(signIn: Pick<ProgramSignIn, 'state'>): boolean {
 export function programAccountLine(account: ProgramAccountStatus): string {
   switch (account.state) {
     case 'signed-in':
-      return `Signed in${account.plan ? ` with ${account.plan}` : ''}${account.detail ? `, ${account.detail}` : ''}`;
+      return ['Signed in', account.plan ? `with ${account.plan}` : '', account.detail].filter(Boolean).join(' ');
     case 'signed-out':
       return account.detail ? `Not signed in. ${account.detail}` : 'Not signed in';
     case 'not-needed':

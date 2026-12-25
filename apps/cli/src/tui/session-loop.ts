@@ -1539,7 +1539,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         loadTicket: ++tui.modelCatalogLoadSeq,
       };
       tui.activeWorkspaceModal = nextProvModal;
-      showProgramAccounts(tui, actions, nextProvModal, opts?.autoConfigure ? initialQuery : undefined);
+      showProgramAccounts(tui, actions, nextProvModal, opts?.signInTo);
       if (opts?.autoConfigure && initialQuery) {
         const matched = filterProviderModalEntries(providers, initialQuery, initialFilter)[0]
           ?? filterProviderModalEntries(providers, initialQuery, 'all')[0];

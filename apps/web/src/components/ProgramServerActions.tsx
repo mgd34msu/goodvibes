@@ -49,7 +49,8 @@ export function ProgramServerActions(props: {
   const note = programServerNote(known, program);
   const isRunning = flow.signIn !== undefined && !isSignInOver(flow.signIn);
   const actions = isRunning ? [] : programServerActions(server, known);
-  const failure = actions.length > 0 && flow.signIn?.state === 'failed' ? flow.signIn.error ?? 'The sign-in did not succeed.' : undefined;
+  const canSignIn = actions.some(({ id }) => id === 'sign-in');
+  const failure = canSignIn && flow.signIn?.state === 'failed' ? flow.signIn.error ?? 'The sign-in did not succeed.' : undefined;
   return (
     <div className="gv-tool-detail" style={{ fontSize: 12 }}>
       {note && <span className="gv-muted" role="status">{note}</span>}
@@ -69,7 +70,7 @@ export function ProgramServerActions(props: {
           ))}
         </div>
       )}
-      <SignInSteps client={client} name={program} flow={flow} onNotify={onNotify} />
+      {(isRunning || canSignIn) && <SignInSteps client={client} name={program} flow={flow} onNotify={onNotify} />}
     </div>
   );
 }

@@ -20,6 +20,7 @@ import {
   isSameServer,
   isSignInLink,
   isSignInOver,
+  programAccountLine,
   programServerActions,
   type DriverId,
   type ProgramAccountStatus,
@@ -27,6 +28,7 @@ import {
   type ProgramSignIn,
   type SignInAnswer,
 } from '@goodvibes/contracts';
+import { isReachedOverSsh } from '../program-login.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import { reconcileProviderSelection, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
 import { fieldToFill, filterProviderModalEntries, type ProviderModalEntry } from './modals.ts';
@@ -74,7 +76,7 @@ class SignInVisit {
 
   /** The page a program opens can only return to it from a browser on its own machine. */
   get isRemote(): boolean {
-    return this.tui.deps.sshActive === true || this.client.getActiveRoute()?.kind !== 'loopback';
+    return this.tui.deps.sshActive === true || this.client.getActiveRoute()?.kind !== 'loopback' || isReachedOverSsh();
   }
 
   readonly isOver = (): boolean =>
@@ -87,6 +89,11 @@ class SignInVisit {
   }
 
   readonly sayError = (err: unknown): void => this.say(err instanceof Error ? err.message : String(err));
+
+  /** Over SSH it would open on the wrong machine; the link can be copied there. */
+  openPage(url: string): void {
+    if (!isReachedOverSsh()) this.actions.openInBrowser(url);
+  }
 
   /** Shows a sign-in until it is over. */
   async follow(name: string, begun: ProgramSignIn, opensPages: boolean): Promise<void> {
@@ -109,7 +116,7 @@ class SignInVisit {
       screen.programSignIn = { name, signIn, filled };
       if (opensPages && step?.kind === 'page' && !step.needsConsent && !opened.has(step.url)) {
         opened.add(step.url);
-        this.actions.openInBrowser(step.url);
+        this.openPage(step.url);
       }
       if (step?.kind === 'terminal' && terminal !== step.ptyId) {
         terminal = step.ptyId;
@@ -176,7 +183,6 @@ class SignInVisit {
       for (const { chunk, offset } of waiting) write(chunk, offset);
     }).catch(() => giveBack());
   }
-
 
   answer(given: SignInAnswer): void {
     const shown = this.screen.programSignIn;
@@ -266,16 +272,16 @@ export function knownProgramAccounts(tui: TuiSessionState): readonly ProviderMod
 }
 
 /** Asks the programs how their accounts stand. `wanted` is signed in to as soon as its program has answered. */
-export function showProgramAccounts(tui: TuiSessionState, actions: Actions, screen: LoginScreen, wanted?: string): void {
+export function showProgramAccounts(tui: TuiSessionState, actions: Actions, screen: LoginScreen, wanted?: ProgramAccountRef): void {
   const visit = new LoginVisit(tui, actions, screen);
-  let isWanted = wanted !== undefined;
   void visit.readAll((status, account) => {
-    if (isWanted && screen.mode === 'browse' && (account.acpAgentId ?? account.driverId) === wanted) {
-      isWanted = false;
-      if (status.methods[0]) {
-        visit.begin(status.name, account, status.methods[0].id);
+    if (wanted && screen.mode === 'browse' && programAccountKey(account) === programAccountKey(wanted)) {
+      const [method] = status.methods;
+      if (method) {
+        visit.begin(status.name, account, method.id);
         return;
       }
+      if (!status.signIn) visit.say(status.help ?? `${status.name}: ${programAccountLine(status)}`);
     }
     // One that was started here earlier goes on.
     if (status.signIn && !status.signIn.isElsewhere && !isSignInOver(status.signIn) && screen.mode === 'browse') {
@@ -393,7 +399,7 @@ export function handleSignInKey(tui: TuiSessionState, actions: Actions, screen: 
   if (step.kind === 'code') return;
   if (step.kind === 'page' && step.needsConsent) {
     if (ev.name === 'return') {
-      actions.openInBrowser(step.url);
+      visit.openPage(step.url);
       agree();
     } else if (ev.char === 'n' && !ev.ctrl && !ev.alt) {
       visit.answer({ kind: 'consent', agrees: false });

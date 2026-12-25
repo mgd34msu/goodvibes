@@ -34,8 +34,14 @@ export function codexAuthStatus(answer: Fields): DriverAuthStatus {
     ...(!account && answer['requiresOpenaiAuth'] === false ? { isNotNeeded: true } : {}),
     ...(typeof email === 'string' && email ? { email } : {}),
     ...(typeof planType === 'string' && planType ? { subscriptionType: planType } : {}),
+    ...(type === 'chatgpt' ? { planLabel: chatGptPlan(planType) } : {}),
     ...(detail ? { detail } : {}),
   };
+}
+
+function chatGptPlan(planType: unknown): string {
+  const isNamed = typeof planType === 'string' && planType !== '' && planType !== 'unknown';
+  return isNamed ? `ChatGPT ${planType.charAt(0).toUpperCase()}${planType.slice(1).replaceAll('_', ' ')}` : 'ChatGPT';
 }
 
 /** Whether Codex does not know a request at all, which an earlier version does not. */
@@ -100,7 +106,7 @@ async function signInWithChatGpt(server: CodexAppServer, ends: LoginEnds, remote
       stage.show({ kind: 'code', url: verificationUrl, code: userCode }, 'Open the page and enter this code.');
     } else {
       if (typeof authUrl !== 'string') throw new Error('Codex gave no page for the sign-in.');
-      stage.show({ kind: 'page', url: authUrl }, 'Sign in on the page of ChatGPT. This goes on by itself then.');
+      stage.show({ kind: 'page', url: authUrl }, 'Sign in on the page of ChatGPT. The rest happens by itself.');
     }
     const end = await orAborted(ends.of(loginId), signal);
     loginId = undefined;

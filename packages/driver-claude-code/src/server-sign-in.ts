@@ -41,7 +41,7 @@ export function claudeServerSignIn({ query, name, remote, over }: ClaudeServerSi
           { kind: 'page', url: page, ...(back ? { bringsBack: 'address' } : {}) },
           back
             ? 'Sign in on this page. The browser then ends on an address that does not load. Copy that address and paste it here.'
-            : 'Sign in on this page. This goes on by itself then.',
+            : 'Sign in on this page. The rest happens by itself.',
         );
         const bringBack = async (expected: NonNullable<typeof back>): Promise<void> => {
           const address = await stage.answer((answer) => checkedReturnAddress(expected, answer.kind === 'text' ? answer.text : ''));

@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient, type ProgramAccountRef } from '@goodvibes/client-runtime';
 import {
   type ApprovalRecord,
   type ApprovalScope,
@@ -32,7 +32,7 @@ import {
   summarizePluginsReloadResponse,
 } from './plugin-command.ts';
 import { runPanelsSlashCommand } from './plugin-ui-events.ts';
-import { namedProgram, programLoginName, signInOnCommandLine } from './program-login.ts';
+import { isReachedOverSsh, namedProgram, programLoginName, signInOnCommandLine } from './program-login.ts';
 import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -131,6 +131,8 @@ export interface WorkspaceModalOptions {
   readonly initialQuery?: string | undefined;
   readonly initialTab?: string | undefined;
   readonly autoConfigure?: boolean | undefined;
+  /** A program whose sign-in starts with the screen. */
+  readonly signInTo?: ProgramAccountRef | undefined;
 }
 
 export interface SlashCommandContext {
@@ -1994,14 +1996,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             copilot: 'github-copilot',
             'github-copilot': 'github-copilot',
           };
-          const program = programLoginName(lower);
-          const isProgram = program !== 'native' && DRIVER_IDS.some((id) => id === program);
-          const resolved = aliasMap[lower] ?? (isProgram ? program : target);
-          const isSub = isProgram || resolved === 'openai-codex' || resolved === 'github-copilot';
+          const subscription = aliasMap[lower];
+          const program = subscription ? undefined : await namedProgram(ctx.client, programLoginName(lower)).catch(() => undefined);
           await ctx.openWorkspaceModal('providers', {
-            initialQuery: resolved,
-            ...(isSub ? { initialTab: 'subscriptions' } : {}),
-            autoConfigure: true,
+            initialQuery: subscription ?? program?.acpAgentId ?? program?.driverId ?? target,
+            ...(subscription || program ? { initialTab: 'subscriptions' } : {}),
+            ...(program ? { signInTo: program } : { autoConfigure: true }),
           });
           return;
         }
@@ -2026,7 +2026,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const account = await namedProgram(ctx.client, name);
         if (account) {
           await signInOnCommandLine(ctx.client, account.acpAgentId ?? PROGRAM_NAMES[account.driverId], account, {
-            remote: ctx.sshActive === true,
+            remote: ctx.sshActive === true || isReachedOverSsh(),
             write: ctx.write,
           });
           return;

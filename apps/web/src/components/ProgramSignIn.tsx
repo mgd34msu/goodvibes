@@ -137,7 +137,12 @@ export function useSignInFlow(client: GoodVibesClient | null, onOver: (signIn: P
   };
 }
 
-function PasteField(props: { readonly label: string; readonly isBusy: boolean; readonly onSend: (text: string) => Promise<boolean> }) {
+function PasteField(props: {
+  readonly label: string;
+  readonly isBusy: boolean;
+  readonly isHidden?: boolean | undefined;
+  readonly onSend: (text: string) => Promise<boolean>;
+}) {
   const [text, setText] = useState('');
   const send = async (event: FormEvent): Promise<void> => {
     event.preventDefault();
@@ -148,6 +153,7 @@ function PasteField(props: { readonly label: string; readonly isBusy: boolean; r
       <input
         className="gv-input gv-mono"
         style={{ flex: 1, minWidth: 0 }}
+        type={props.isHidden ? 'password' : 'text'}
         aria-label={props.label}
         placeholder={props.label}
         autoComplete="off"
@@ -311,7 +317,7 @@ export function SignInSteps(props: {
         <Suspense fallback={<span className="gv-muted">Opening the terminal…</span>}>
           <XtermTerminal client={client} ptyId={step.ptyId} onNotify={onNotify} onKill={flow.cancel} />
         </Suspense>
-        <PasteField label="Answer" isBusy={isAnswering} onSend={(text) => answer({ kind: 'text', text })} />
+        <PasteField label="Answer" isBusy={isAnswering} isHidden={isRemoteClient(client)} onSend={(text) => answer({ kind: 'text', text })} />
         <div className="gv-row">{cancel}</div>
       </>
     );
@@ -358,15 +364,19 @@ export function ProgramAccountCard(props: {
 
   const flow = useSignInFlow(client, (ended) => {
     if (ended.state === 'signed-in') onNotify(`Signed in to ${status?.name ?? 'the program'}.`, 'success');
-    void load().then((read) => { if (read && ended.state === 'signed-in') props.onSignedIn?.(); });
+    void loadAndFollow().then((read) => { if (read && ended.state === 'signed-in') props.onSignedIn?.(); });
     void client.refreshDrivers().catch(() => {});
   });
+  /** One that was begun in another window can run already. */
+  const loadAndFollow = async (): Promise<ProgramAccountStatus | undefined> => {
+    const read = await load();
+    if (read?.signIn && !isSignInOver(read.signIn)) flow.resume(read.signIn);
+    return read;
+  };
 
   useEffect(() => {
     shownClient.current = client;
-    void load().then((read) => {
-      if (read?.signIn && !isSignInOver(read.signIn)) flow.resume(read.signIn);
-    });
+    void loadAndFollow();
     return () => { shownClient.current = null; };
   }, [client, programAccountKey(account), account.profileId]);
 
@@ -377,8 +387,10 @@ export function ProgramAccountCard(props: {
   if (status.state === 'not-installed' && !props.showsAbsent) return null;
 
   const { methods, name } = status;
+  const line = programAccountLine(status);
   const isSignedIn = status.state === 'signed-in';
   const isRunning = flow.signIn !== undefined && !isSignInOver(flow.signIn);
+  const saysMore = !isRunning && line.toLowerCase() !== ACCOUNT_STATE_LABELS[status.state];
   const ended = flow.signIn ?? status.signIn;
   const failure = !isRunning && !isSignedIn && ended?.state === 'failed' && !ended.isElsewhere ? ended : undefined;
   const start = (method: string): void => {
@@ -411,10 +423,10 @@ export function ProgramAccountCard(props: {
         <div style={{ minWidth: 0 }}>
           <strong>{name}</strong>
           <div className="gv-muted" style={{ fontSize: 11 }}>
-            {programAccountLine(status)}
+            {saysMore && line}
             {status.email && (
               <>
-                {' · '}
+                {saysMore && ' · '}
                 <button
                   type="button"
                   aria-expanded={showsEmail}
@@ -428,7 +440,7 @@ export function ProgramAccountCard(props: {
           </div>
         </div>
         <div className="gv-row-wrap">
-          <span className={`gv-pill ${isSignedIn ? 'gv-pill-ok' : ''}`}>{ACCOUNT_STATE_LABELS[status.state]}</span>
+          <span className={`gv-pill ${isSignedIn && !isRunning ? 'gv-pill-ok' : ''}`}>{isRunning ? 'signing in' : ACCOUNT_STATE_LABELS[status.state]}</span>
           {status.canSignOut && !isRunning && (
             <button type="button" className="gv-btn" onClick={() => setAsksSignOut(true)}>Sign out</button>
           )}

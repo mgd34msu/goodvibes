@@ -20,6 +20,11 @@ export function programLoginName(typed: string): string {
   return OTHER_NAMES[typed] ?? typed;
 }
 
+/** This terminal is used from another machine, and that one has the browser. */
+export function isReachedOverSsh(): boolean {
+  return Boolean(process.env['SSH_CONNECTION'] || process.env['SSH_TTY']);
+}
+
 export async function namedProgram(client: Client, name: string): Promise<ProgramAccountRef | undefined> {
   const call: ProgramRpcCall = (method, params, options) => client.call(method, params, options);
   const accounts = await listProgramAccounts(call, DRIVER_IDS.map((id) => ({ id })));

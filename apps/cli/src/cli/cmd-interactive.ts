@@ -516,7 +516,9 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       const inputStream = inputStreamForTrust;
       out(`Trust workspace ${sanitizeDisplayText(cwd)}? [Y/n] `);
       let interrupted = false;
-      const answer = inputStream.readableEnded
+      // Ctrl+D ends the input: that is a No, and no key could reach the app any more.
+      let ended = Boolean(inputStream.readableEnded);
+      const answer = ended
         ? ''
         : await new Promise<string>((resolveAns) => {
             const chunks: Buffer[] = [];
@@ -532,13 +534,18 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
               resolveAns(val);
             };
             const onEnd = (): void => {
-              cleanup(Buffer.concat(chunks).toString('utf8'));
+              ended = true;
+              cleanup('');
             };
             const onData = (rawChunk: Buffer | string): void => {
               const buf = typeof rawChunk === 'string' ? Buffer.from(rawChunk, 'utf8') : rawChunk;
               if (buf.includes(0x03)) {
                 interrupted = true;
                 cleanup('');
+                return;
+              }
+              if (buf.includes(0x04)) {
+                onEnd();
                 return;
               }
               const lfIdx = buf.indexOf(0x0a);
@@ -572,7 +579,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         return 130;
       }
       const normAns = answer.trim().toLowerCase();
-      const trusted = normAns === '' || normAns === 'y' || normAns === 'yes';
+      const trusted = !ended && (normAns === '' || normAns === 'y' || normAns === 'yes');
+      if (ended) out('\n');
       await activeClient.call('workspace.trust.set', { path: cwd, trusted }).catch(() => {});
       if (!parsed.quiet) {
         out(
@@ -581,7 +589,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             : `Kept workspace ${sanitizeDisplayText(cwd)} restricted (repo-local skills inactive).\n`,
         );
       }
-      if (inputStream.readableEnded) {
+      if (ended || inputStream.readableEnded) {
         return 0;
       }
     }

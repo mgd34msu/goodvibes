@@ -976,7 +976,7 @@ fn verifies_desktop_bridge_and_tauri_csp_conformance() {
     assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval'"), "CSP must lock script-src to 'self' 'wasm-unsafe-eval'");
     assert!(csp.contains("worker-src 'self' blob:"), "CSP must allow self-hosted blob: workers for document viewers");
     assert!(csp.contains("object-src 'none'"), "CSP must forbid plugins via object-src 'none'");
-    assert!(csp.contains("font-src 'self'"), "CSP must lock font-src to 'self'");
+    assert!(csp.contains("font-src 'self' data:;"), "CSP must lock font-src to 'self' and fonts written into a page");
     assert!(csp.contains("base-uri 'self'"), "CSP must lock base-uri to 'self'");
     assert!(csp.contains("form-action 'self'"), "CSP must lock form-action to 'self'");
     assert!(

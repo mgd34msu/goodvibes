@@ -88,7 +88,7 @@ import {
   readBundleManifestFromSnapshot,
   resolvePluginEntryFileFromSnapshot,
 } from './status-mappers.ts';
-import { pageWithStyleSheet } from './style-sheets.ts';
+import { leftOutLines, pageWithStyleSheet } from './style-sheets.ts';
 import {
   capturePluginDirectorySnapshot,
   checkMinRuntimeVersion,
@@ -633,7 +633,8 @@ export async function performPluginReload(
       };
 
       const manifestAllowedDomains = extractManifestAllowedDomains(manifestRead.raw);
-      const { code, css } = await bundleLimitedPluginSource(installDir, entryFile, { snapshot });
+      const { code, css, leftOut } = await bundleLimitedPluginSource(installDir, entryFile, { snapshot });
+      for (const line of leftOutLines(leftOut)) ctx.callbacks.log?.(manifest.id, 'warn', line);
       newInstance = await loadLimitedPluginInWorker({
         pluginId: manifest.id,
         pluginDir: installDir,

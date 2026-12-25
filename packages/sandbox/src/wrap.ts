@@ -42,7 +42,7 @@ import {
   hasActiveResourceLimits,
   normalizeContainmentResourceLimits,
 } from './resource-limits.ts';
-import { gitFoldersForWorktrees } from './worktree-git.ts';
+import { gitAccessFor, removePlanted } from './worktree-git.ts';
 
 export interface WrappedCommand {
   readonly cmd: string[];
@@ -102,6 +102,8 @@ export function wrapContainedCommand(
     readonly extraRoBinds?: readonly string[] | undefined;
     readonly extraRwBinds?: readonly string[] | undefined;
     readonly readOnlyCwd?: boolean | undefined;
+    /** For programs of others, such as plugins: nothing of the repository around their folder is shown to them. */
+    readonly ownFolderOnly?: boolean | undefined;
     readonly resourceLimits?: ContainmentResourceLimits | undefined;
   },
 ): WrappedCommand {
@@ -139,19 +141,6 @@ export function wrapContainedCommand(
     const relocatedEnvEntries = collectRelocatedSensitiveEnvPaths(realHome || rawHome);
     const relocatedWriteDeniedEntries = collectRelocatedWriteDeniedEnvPaths(realHome || rawHome);
     const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
-    // No Git command works in a worktree without the Git folder of its project.
-    const attached = (options.extraRwBinds ?? []).filter((path) => !isV4GoodVibesWorktreePath(path, realHome));
-    const gitFolders = gitFoldersForWorktrees(
-      options.readOnlyCwd ? attached : [realCwd, ...attached],
-      options.readOnlyCwd ? [realCwd, ...(options.extraRoBinds ?? [])] : (options.extraRoBinds ?? []),
-    );
-    if (gitFolders.length > 0) {
-      options = {
-        ...options,
-        extraRwBinds: [...(options.extraRwBinds ?? []), ...gitFolders.filter((git) => git.writable).map((git) => git.path)],
-        extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.filter((git) => !git.writable).map((git) => git.path)],
-      };
-    }
     const deniedHomeTargets = [
       ...(realHome ? SEATBELT_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
       ...productHomes,
@@ -191,6 +180,36 @@ export function wrapContainedCommand(
       )
     ) {
       throw new Error(`Refused to sandbox command with working directory inside sensitive path (${realCwd}).`);
+    }
+    // No Git command works in a worktree without the Git folder of its project, or in a folder of a repository without
+    // the rest of it. The home folder and what lies above it are never shown for that.
+    const mayShowRepository = (top: string): boolean => {
+      if (
+        isProtectedCoverRoot(top)
+        || matchesForbiddenSystemPath(top)
+        || /^(?:(?:\/private)?\/var\/tmp|\/dev\/shm)\//.test(top)
+        || (realHome !== '' && isPathAtOrInside(realHome, top))
+        || (/^\/(?:home|Users)\//.test(top) && !(realHome !== '' && isPathAtOrInside(top, realHome)))
+      ) {
+        return false;
+      }
+      const above = expandedDeniedTargets.filter((d) => isPathAtOrInside(top, d));
+      return above.length === 0
+        || (isV4GoodVibesWorktreePath(top, realHome) && above.every((d) => isWorktreeExemptProductHome(d, top, true)));
+    };
+    const attached = (options.extraRwBinds ?? []).filter((path) => !isV4GoodVibesWorktreePath(path, realHome));
+    const { folders: gitFolders, around } = gitAccessFor({
+      writable: options.readOnlyCwd ? attached : [realCwd, ...attached],
+      readOnly: options.readOnlyCwd ? [realCwd, ...(options.extraRoBinds ?? [])] : (options.extraRoBinds ?? []),
+      mayShow: options.ownFolderOnly ? undefined : mayShowRepository,
+      hidden: expandedDeniedTargets,
+    });
+    if (gitFolders.length > 0) {
+      options = {
+        ...options,
+        extraRwBinds: [...(options.extraRwBinds ?? []), ...gitFolders.filter((git) => git.writable).map((git) => git.path)],
+        extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.filter((git) => !git.writable).map((git) => git.path)],
+      };
     }
 
     if (bwrap) {
@@ -448,7 +467,7 @@ export function wrapContainedCommand(
         '.cargo/credentials', '.cargo/credentials.toml',
         '.config/git/config', '.config/git/credentials', '.config/hub',
       ]);
-      const hostBoundRoots = [...new Set([realCwd, ...addedRoBinds, ...addedRwBinds])];
+      const hostBoundRoots = [...new Set([realCwd, ...addedRoBinds, ...addedRwBinds, ...around])];
       const writableBoundRoots = cwdIsReadOnly
         ? [...new Set(addedRwBinds)]
         : [...new Set([realCwd, ...addedRwBinds])];
@@ -462,7 +481,7 @@ export function wrapContainedCommand(
       // including a read-only cwd nested inside an extraRwBinds ancestor — is emitted AFTER
       // `--bind realCwd realCwd` / `extraRwBindsArgs` (and overlay mounts) and BEFORE `sensitiveCovers`,
       // preventing writable root binds or intermediate overlays from overmounting nested RO binds.
-      const preRwRoBinds: string[] = [];
+      const preRwRoBinds: string[] = around.flatMap((top) => ['--ro-bind', top, top]);
       const postRwRoBindPaths: string[] = [];
       for (const roPath of addedRoBinds) {
         if (isStrictlyInsideAnyRoot(roPath, writableBoundRoots)) {
@@ -1023,7 +1042,7 @@ export function wrapContainedCommand(
       // In place of the settings of the computer, so that every other setting still comes before it. Only where the
       // person's own settings files are covered it takes their place: Git gives up when it can't open them.
       const settingsAreCovered = realHome !== '' && gitSettingsFiles(realHome).some((file) => isStrictlyInsideAnyRoot(file, hostBoundRoots));
-      const gitIdentity = gitIdentityFolder(realHome, [realCwd, ...addedRwBinds, ...safeExtraRoPaths], !settingsAreCovered);
+      const gitIdentity = gitIdentityFolder(realHome, [realCwd, ...addedRwBinds, ...safeExtraRoPaths, ...around], !settingsAreCovered);
       const gitIdentityArgs = [
         ...(gitIdentity ? ['--ro-bind', gitIdentity, '/run/goodvibes-git'] : []),
         ...(settingsAreCovered
@@ -1033,7 +1052,14 @@ export function wrapContainedCommand(
 
       return applyPostWrapResourceLimits(
         {
-          ...(standIns ? { release: () => standIns.finish() } : {}),
+          ...(standIns || gitFolders.length > 0
+            ? {
+                release: () => {
+                  removePlanted(gitFolders);
+                  return standIns?.finish() ?? [];
+                },
+              }
+            : {}),
           cmd: [
             bwrap,
             '--ro-bind', '/usr', '/usr',
@@ -1073,7 +1099,7 @@ export function wrapContainedCommand(
         options.resourceLimits,
       );
     }
-    const gitIdentity = gitIdentityFolder(realHome, [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? [])], false) ?? undefined;
+    const gitIdentity = gitIdentityFolder(realHome, [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? []), ...around], false) ?? undefined;
     if (seatbelt) {
       const seatbeltRoFiles: string[] = [];
       const firstArg = argv[0];
@@ -1098,8 +1124,9 @@ export function wrapContainedCommand(
             seatbelt,
             '-p',
             buildSeatbeltProfile(realCwd, Boolean(options.isolateNetwork), rawHome, effectivePrivateTmpDir, {
-              extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.flatMap((git) => git.fixed)],
+              extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.flatMap((git) => (git.writable ? [...git.fixed, ...git.missing] : []))],
               extraRwBinds: options.extraRwBinds,
+              around,
               extraRoFiles: seatbeltRoFiles,
               programFolders,
               gitIdentity,
@@ -1129,8 +1156,9 @@ export function wrapContainedCommand(
             cwd: realCwd,
             isolateNetwork: options.isolateNetwork,
             privateTmpDir: effectivePrivateTmpDir,
+            around,
             // With Landlock no new file can be made in a folder that holds something fixed, and Git has to make some in
-            // the folder of the worktree.
+            // the folder of the worktree. A repository without one can be read but not committed to.
             extraRoBinds: [
               ...(options.extraRoBinds ?? []),
               ...gitFolders.flatMap((git) => git.fixed.filter((path) => dirname(path) === git.path)),

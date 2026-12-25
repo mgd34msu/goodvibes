@@ -55,6 +55,8 @@ export interface ContainedRunOptions {
   readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
   readonly readOnlyCwd?: boolean | undefined;
+  /** For programs of others, such as plugins: nothing of the repository around their folder is shown to them. */
+  readonly ownFolderOnly?: boolean | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
   /** When true, use `options.env` as the complete environment (after dynamic-linker stripping) instead of merging over `process.env`. */
   readonly replaceEnv?: boolean | undefined;
@@ -194,6 +196,7 @@ export async function runContained(
       extraRoBinds: options.extraRoBinds,
       extraRwBinds: options.extraRwBinds,
       readOnlyCwd: options.readOnlyCwd,
+      ownFolderOnly: options.ownFolderOnly,
       resourceLimits: options.resourceLimits,
     });
     const { cmd, sandboxedWithBwrap, sandboxBackend, containmentStatus, containmentWarning } = wrapped;

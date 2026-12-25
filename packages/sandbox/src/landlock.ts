@@ -147,6 +147,8 @@ export function buildLandlockWrappedCommand(
     readonly extraRwBinds?: readonly string[] | undefined;
     readonly readOnlyCwd?: boolean | undefined;
     readonly homeDir?: string | undefined;
+    /** Repositories around the shown folders (`gitAccessFor`): readable, and no more writable than without them. */
+    readonly around?: readonly string[] | undefined;
     /** The folder of `gitIdentityFolder`. */
     readonly gitIdentity?: string | undefined;
   },
@@ -472,38 +474,40 @@ export function buildLandlockWrappedCommand(
     }
   };
 
-  if (cwdIsReadOnly) {
-    // Never add a read-only cwd to rwSet; grant RO access to realCwd (or its non-sensitive children if cwd contains denied targets).
-    const deniedStrictlyInsideCwd = expandedDenied.some(
-      (d) => !isWorktreeExemptProductHome(d, realCwd, isRealCwdGoodVibesWorktree) && isPathStrictlyInside(d, realCwd),
+  // Grant RO access to a folder, or to its non-sensitive children if it contains denied targets.
+  const grantRo = (root: string, isV4Wt: boolean): void => {
+    const deniedStrictlyInside = expandedDenied.some(
+      (d) => !isWorktreeExemptProductHome(d, root, isV4Wt) && isPathStrictlyInside(d, root),
     );
-    if (!deniedStrictlyInsideCwd) {
-      roSet.add(realCwd);
-    } else {
-      let entries: string[] = [];
+    if (!deniedStrictlyInside) {
+      roSet.add(root);
+      return;
+    }
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(root);
+    } catch {
+      entries = [];
+    }
+    for (const entry of entries) {
+      const child = join(root, entry);
+      let childReal: string;
       try {
-        entries = readdirSync(realCwd);
+        childReal = resolveRealOrParent(child);
       } catch {
-        entries = [];
+        continue;
       }
-      for (const entry of entries) {
-        const child = join(realCwd, entry);
-        let childReal: string;
-        try {
-          childReal = resolveRealOrParent(child);
-        } catch {
-          continue;
-        }
-        const relToCwd = relative(realCwd, childReal);
-        if (!relToCwd || escapesRelative(relToCwd)) continue;
-        if (
-          !overlapsDenied(child, isRealCwdGoodVibesWorktree)
-          && !overlapsDenied(childReal, isRealCwdGoodVibesWorktree)
-        ) {
-          roSet.add(childReal);
-        }
+      const relToRoot = relative(root, childReal);
+      if (!relToRoot || escapesRelative(relToRoot)) continue;
+      if (!overlapsDenied(child, isV4Wt) && !overlapsDenied(childReal, isV4Wt)) {
+        roSet.add(childReal);
       }
     }
+  };
+  for (const top of options.around ?? []) grantRo(top, isV4GoodVibesWorktreePath(top, realHome));
+  if (cwdIsReadOnly) {
+    // Never add a read-only cwd to rwSet.
+    grantRo(realCwd, isRealCwdGoodVibesWorktree);
   } else {
     grantRwExcludingSubtrees(realCwd, isRealCwdGoodVibesWorktree);
     // When realCwd had only nested extraRoBinds excluded (no sensitive read-denied subtrees),

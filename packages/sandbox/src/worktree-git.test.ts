@@ -4,6 +4,48 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { detectBubblewrapPath, runContained, wrapContainedCommand } from './index.ts';
 
+test('Git works in a subfolder of a repository, whose other files can not be changed, and never opens the home folder', async () => {
+  if (detectBubblewrapPath() === null) return;
+  const before = process.env['HOME'];
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'gv-subfolder-')));
+  const git = (cwd: string, ...args: string[]): string =>
+    Bun.spawnSync(['git', '-c', 'user.name=x', '-c', 'user.email=x@example.invalid', ...args], { cwd }).stdout.toString().trim();
+  const run = async (cwd: string, command: string): Promise<string> => (await runContained(['sh', '-c', command], { cwd, useBubblewrap: true })).stdout;
+  try {
+    process.env['HOME'] = home;
+    const top = join(home, '.config');
+    mkdirSync(join(top, 'app'), { recursive: true });
+    mkdirSync(join(top, 'gh'));
+    writeFileSync(join(top, 'gh', 'hosts.yml'), 'secret');
+    writeFileSync(join(top, 'other'), 'one');
+    git(top, 'init', '-q');
+    git(top, 'add', 'other');
+    git(top, 'commit', '-qm', 'one');
+    writeFileSync(join(top, 'other'), 'changed by the person');
+
+    expect(await run(join(top, 'app'), 'echo evil > ../other; echo evil > ../.git/hooks/post-commit; echo ../../app > ../.git/commondir; echo a > a; cat ../gh/hosts.yml')).toBe('');
+    expect(await run(join(top, 'app'), 'git status --short; git add a && git -c user.name=x -c user.email=x@example.invalid commit -qm two && git log --format=%s')).toBe(' M ../other\n?? ./\ntwo\none\n');
+    expect(readFileSync(join(top, 'other'), 'utf8')).toBe('changed by the person');
+    expect(existsSync(join(top, '.git', 'hooks', 'post-commit'))).toBe(false);
+
+    // Its history would show what is covered.
+    git(top, 'add', '-A');
+    git(top, 'commit', '-qm', 'three');
+    expect(await run(join(top, 'app'), 'git show HEAD:gh/hosts.yml; cat ../other')).toBe('');
+
+    git(home, 'init', '-q');
+    git(home, 'add', '.config/app');
+    git(home, 'commit', '-qm', 'home');
+    mkdirSync(join(home, 'project', 'sub'), { recursive: true });
+    writeFileSync(join(home, 'note'), 'private');
+    expect(await run(join(home, 'project', 'sub'), 'git log; cat ../../note; ls ../..')).toBe('project\n');
+  } finally {
+    if (before === undefined) delete process.env['HOME'];
+    else process.env['HOME'] = before;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('Git works in a worktree without a way to the hooks and settings of the project or to another project', async () => {
   if (detectBubblewrapPath() === null) return;
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'gv-worktree-')));

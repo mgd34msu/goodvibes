@@ -759,6 +759,7 @@ export class McpStdioPluginClient {
         useBubblewrap: this.config.useBubblewrap ?? true,
         boundary: this.config.boundary,
         isolateNetwork: this.config.isolateNetwork,
+        ownFolderOnly: true,
         privateTmpDir: mcpTmpDir,
       });
       release = wrapped.release;

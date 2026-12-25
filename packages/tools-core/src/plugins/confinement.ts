@@ -967,6 +967,7 @@ export async function defaultHostExec(
     useBubblewrap: true,
     boundary: normalizedOpts.requireOsContainment || normalizedOpts.readOnlyCwd ? 'required' : 'host-allowed',
     isolateNetwork: normalizedOpts.isolateNetwork,
+    ownFolderOnly: true,
     ...(normalizedOpts.readOnlyCwd ? { readOnlyCwd: true } : {}),
   });
   const extraSecrets = ctx.callbacks.secretValuesProvider?.();

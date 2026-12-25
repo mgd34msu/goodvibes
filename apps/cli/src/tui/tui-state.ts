@@ -466,6 +466,8 @@ export interface FullScreenTuiDeps {
   /** Replaces the desktop as what opens a file; false when nothing could. */
   readonly openFile?: ((path: string) => boolean) | undefined;
   readonly initialPrompt?: string | undefined;
+  /** What was typed while the program started. */
+  readonly typedAhead?: string | undefined;
   /** Said once in the open chat; it isn't kept with the session. */
   readonly startNote?: string | undefined;
   readonly onSessionChanged?: ((id: string) => void) | undefined;

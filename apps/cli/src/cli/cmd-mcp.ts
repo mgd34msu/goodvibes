@@ -15,6 +15,7 @@ import {
 import { handlePluginSubcommand } from '../plugin-command.ts';
 import { sanitizeDisplayText, stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import type { runInteractivePicker } from '../tui/palette.ts';
+import type { TypedAhead } from '../tui/typed-ahead.ts';
 
 export interface CliRunOptions {
   readonly argv: readonly string[];
@@ -25,6 +26,8 @@ export interface CliRunOptions {
   readonly stdin?: NodeJS.ReadableStream | undefined;
   readonly stdinText?: string | undefined;
   readonly isTty?: boolean | undefined;
+  /** Has the keyboard since the program began. */
+  readonly typedAhead?: TypedAhead | undefined;
   readonly pickerImpl?: typeof runInteractivePicker | undefined;
   readonly standaloneDaemonOptions?: DaemonOptions | undefined;
   readonly sshSpawnImpl?: ((argv: readonly string[]) => ContainedProcessHandle) | undefined;

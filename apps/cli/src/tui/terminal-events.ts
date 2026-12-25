@@ -256,7 +256,11 @@ export function handleTerminalEvent(
   tui: TuiSessionState,
   actions: TuiSessionActions,
   ev: TerminalEvent,
-  opts?: { readonly isBurstBatch?: boolean | undefined },
+  opts?: {
+    readonly isBurstBatch?: boolean | undefined;
+    /** Typed before the chat was open. It comes all at once, so its speed says nothing about a paste. */
+    readonly isTypedAhead?: boolean | undefined;
+  },
 ): void {
   if (tui.closed) return;
 
@@ -1509,7 +1513,7 @@ export function handleTerminalEvent(
     return;
   }
   if (ev.name === 'return') {
-    const guardRes = trackPasteFloodGuard(tui.pasteGuard, Date.now());
+    const guardRes = opts?.isTypedAhead ? { dispatch: true, showHintNow: false } : trackPasteFloodGuard(tui.pasteGuard, Date.now());
     if (!guardRes.dispatch) {
       tui.composer.insertNewline();
       if (guardRes.showHintNow) {

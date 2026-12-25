@@ -39,6 +39,7 @@ import { folderOfSession, folderOfSessionHere, projectOfSession } from '../sessi
 import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
+import type { TypedAhead } from '../tui/typed-ahead.ts';
 import { attachedFilesNotice, expandAtFileMentions, loadCliHistory } from '../tui-helpers.ts';
 import { TerminalUsageMachines } from '../usage-machines.ts';
 import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
@@ -64,6 +65,7 @@ export interface RunInteractiveCliSessionInput {
   readonly activeAutonomyLevel: AutonomyLevel | undefined;
   readonly activeModeOverride: PermissionMode | undefined;
   readonly startNote?: string | undefined;
+  readonly typedAhead?: TypedAhead | undefined;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
 }
@@ -673,6 +675,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         ? { initialPrompt: parsed.prompt.trim() }
         : {}),
       startNote: input.startNote,
+      typedAhead: input.typedAhead?.handOver(),
       onSessionChanged: (id) => {
         state.activeSessionId = id;
         state.activeModeOverride = undefined;
@@ -701,6 +704,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     });
     return 0;
   }
+    const typedAhead = input.typedAhead?.handOver();
+    if (typedAhead) process.stdin.unshift(Buffer.from(typedAhead));
     return await runInlineReplSession({
       options,
       parsed,

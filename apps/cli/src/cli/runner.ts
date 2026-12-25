@@ -1,6 +1,7 @@
 import { statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { stripAllAnsi } from '../tui/ansi-sanitize.ts';
+import { takeKeyboard } from '../tui/typed-ahead.ts';
 import {
   CLI_VERSION,
   emitUsageError,
@@ -167,6 +168,9 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     return emitUsageError(parsed.parseError, parsed.output, out, errOut);
   }
 
+  let { typedAhead } = options;
+  // `--accessible` leaves the keyboard to the terminal, which shows and edits a line itself.
+  const canTypeAhead = options.isTty !== false && !options.stdin && !options.stdout && !parsed.accessible;
   try {
     const cwd = resolve(parsed.cwd ?? options.cwd ?? process.cwd());
     if (parsed.cwd !== undefined && !statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
@@ -176,6 +180,8 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     const earlyResult = await handleEarlyCliCommandsLazy({ parsed, options, cwd, dataDir, out, errOut });
     if (earlyResult.kind === 'exit') return earlyResult.exitCode;
     parsed = earlyResult.parsed;
+    if (parsed.command !== 'tui') typedAhead?.giveBack();
+    else if (canTypeAhead) typedAhead ??= takeKeyboard(!parsed.noAltScreen);
 
     const { isHomeReplacementReady } = await import('@goodvibes/sandbox');
     if (isHomeReplacementReady(dataDir)) {
@@ -281,6 +287,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       if (mgmtResult.kind === 'handled') return mgmtResult.exitCode;
       if (mgmtResult.kind === 'resume-tui') {
         parsed = { ...parsed, command: 'tui', resumeSessionId: mgmtResult.resumeSessionId, prompt: undefined };
+        if (canTypeAhead) typedAhead = takeKeyboard(!parsed.noAltScreen);
       }
 
       // Extended subcommands (`setup`, `auth`, `ps`/`fleet`, `memory`, `knowledge`, `skills`, `hooks`, `schedules`, `workflows`, `channels`, `tailscale`, `ssh`, `cluster`, `browser`, `ci`)
@@ -322,6 +329,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         snapshot,
         lifecycle,
         intakePrep,
+        typedAhead,
         out,
         errOut,
       });
@@ -344,6 +352,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         activeAutonomyLevel: sessionResult.activeAutonomyLevel,
         activeModeOverride: sessionResult.activeModeOverride,
         startNote: sessionResult.startNote,
+        typedAhead,
         out,
         errOut,
       });
@@ -351,6 +360,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       await cleanupCliDaemonSession(lifecycle, errOut);
     }
   } catch (err) {
+    typedAhead?.giveBack();
     const rawMsg = err instanceof Error ? err.message : String(err);
     const { redactLocalText } = await import('@goodvibes/redaction');
     const msg = redactLocalText(rawMsg);

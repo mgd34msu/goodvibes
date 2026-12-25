@@ -21,6 +21,7 @@ import { handleAcpCommand } from '../cli-management-commands.ts';
 import type { IntakeBinding } from '../intake-journal.ts';
 import { folderOfSession } from '../session-folder.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
+import type { TypedAhead } from '../tui/typed-ahead.ts';
 import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 import { askWorkspaceTrust, isFolderRefused, withoutYoloText } from './workspace-trust-question.ts';
@@ -95,6 +96,8 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
   readonly snapshot: ShellSnapshot;
   readonly lifecycle: DaemonSessionLifecycleState;
   readonly intakePrep: HeadlessIntakePrepContinue;
+  /** What was typed since the program started. */
+  readonly typedAhead?: TypedAhead | undefined;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
 }): Promise<SessionPrepOrRunResult> {
@@ -124,7 +127,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
 
   let isWithoutYolo = false;
   if (parsed.command !== 'run' && parsed.command !== 'acp') {
-    const answer = await askWorkspaceTrust({ options, parsed, cwd, client: activeClient, out });
+    const answer = await askWorkspaceTrust({ options, parsed, cwd, client: activeClient, typedAhead: input.typedAhead, out });
     if ('exitCode' in answer) return { kind: 'exit', exitCode: answer.exitCode };
     const wantsYolo = parsed.mode === 'yolo' || parsed.autonomy === 'yolo' || (parsed.configOverrides ?? []).some(setsYolo);
     if (wantsYolo && !parsed.trust && !parsed.sshTarget) {

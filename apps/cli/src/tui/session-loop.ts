@@ -2718,7 +2718,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     unrefTimer(tui.escapeFlushTimer);
   };
 
-  const feedDecoded = (chunk: string, syncFlushStandaloneEsc = false): void => {
+  const feedDecoded = (chunk: string, syncFlushStandaloneEsc = false, isTypedAhead = false): void => {
     if (tui.escapeFlushTimer) {
       clearTimeout(tui.escapeFlushTimer);
       tui.escapeFlushTimer = null;
@@ -2735,7 +2735,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     const isBurstBatch = keyEventCount > 1;
     frameScheduler.batch(() => {
-      for (const ev of decodedEvents) handleTerminalEvent(tui, actions, ev, { isBurstBatch });
+      for (const ev of decodedEvents) handleTerminalEvent(tui, actions, ev, { isBurstBatch, isTypedAhead });
     });
     if (wasInPaste && !tui.decoder.isInPaste()) {
       tui.pasteTrackerState.inPaste = false;
@@ -2920,6 +2920,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           renderNow();
         });
     }
+    if (deps.typedAhead) feedDecoded(deps.typedAhead, false, true);
   }).finally(async () => {
     tui.closed = true;
     frameScheduler.dispose();

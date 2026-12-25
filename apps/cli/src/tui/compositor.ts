@@ -36,8 +36,6 @@ import {
   TERM_KEYBOARD_EXT_ENABLE,
   TERM_MOUSE_DISABLE,
   TERM_MOUSE_ENABLE,
-  TERM_PASTE_DISABLE,
-  TERM_PASTE_ENABLE,
   type TerminalLifecycleController,
 } from './selection-clipboard.ts';
 import { renderSplashAnsi, type SplashOptions } from './splash.ts';
@@ -50,6 +48,7 @@ import {
   type TuiThemeTokens,
 } from './themes.ts';
 import { formatElapsed } from './tool-words.ts';
+import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './typed-ahead.ts';
 import { fitDisplayWidth, getDisplayWidth, segmentGraphemes, stripAnsi, truncateDisplay, wrapAnsiLine, wrapAnsiLineDetailed } from './width.ts';
 import { computeWrappedTranscriptRows, TranscriptWrapCache, type TranscriptRow, type WrapCacheStats, type WrappedTranscriptRow } from './wrap-cache.ts';
 

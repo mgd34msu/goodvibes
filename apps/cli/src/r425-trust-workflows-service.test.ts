@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,6 +15,7 @@ import { createDaemonSessionLifecycleState } from './cli/cmd-daemon-relay.ts';
 import { prepareSessionAndMaybeRunHeadless } from './cli/cmd-run.ts';
 import { NativeConversationIntakeJournal } from './intake-journal.ts';
 import { generateServiceConfig, handleExtendedSubcommand } from './subcommands.ts';
+import { TypedAhead } from './tui/typed-ahead.ts';
 
 class StubCliClient extends GoodVibesClient {
   readonly calls: Array<{ readonly method: string; readonly params: Record<string, unknown> }> = [];
@@ -245,7 +247,7 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
     };
 
     // A start on a terminal in a folder nobody has decided about yet
-    const startAtQuestion = async (argv: string[], typed: string) => {
+    const startAtQuestion = async (argv: string[], typed: string, typedEarlier?: string) => {
       const parsed = parseCliArgs(argv);
       const client = new StubCliClient((method) => {
         if (method === 'workspace.trust.status') return { path: '/tmp/proj', status: 'unknown', trusted: false };
@@ -254,7 +256,15 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
         return {};
       });
       const stdin = Object.assign(new PassThrough(), { isTTY: true });
-      stdin.write(typed);
+      let typedAhead: TypedAhead | undefined;
+      if (typedEarlier === undefined) {
+        stdin.write(typed);
+      } else {
+        typedAhead = new TypedAhead(stdin, () => {}, true);
+        const arrives = once(stdin, 'data');
+        stdin.write(typedEarlier);
+        await arrives;
+      }
       let printed = '';
       const result = await prepareSessionAndMaybeRunHeadless({
         parsed,
@@ -266,10 +276,14 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
         snapshot,
         lifecycle: createDaemonSessionLifecycleState(),
         intakePrep: { ...baseIntakePrep, parsed },
-        out: (s) => { printed += s; },
+        typedAhead,
+        out: (s) => {
+          printed += s;
+          if (typedAhead && s.endsWith('? [Y/n] ')) stdin.write(typed);
+        },
         errOut: () => {},
       });
-      return { result, printed, calls: client.calls };
+      return { result, printed, calls: client.calls, forTheChat: typedAhead?.handOver() };
     };
 
     try {
@@ -297,6 +311,11 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
       const refusedAtMax = await startAtQuestion(['--autonomy', 'max'], 'n\n');
       expect(levelsSet(refusedAtMax)).toEqual([{ sessionId: sess.id, autonomyLevel: 'max' }]);
       expect(refusedAtMax.result).not.toHaveProperty('startNote');
+
+      // A message typed or pasted during the start is no answer: it reaches the chat, in the order in which it was typed.
+      const early = await startAtQuestion([], 'y\rthird', 'first\r\x1b[200~two\rlines\x1b[201~');
+      expect(early.calls).toContainEqual({ method: 'workspace.trust.set', params: { path: '/tmp/proj', trusted: true } });
+      expect(early.forTheChat).toBe('first\r\x1b[200~two\rlines\x1b[201~third');
 
       const trusted = await startAtQuestion(['--trust'], '');
       expect(trusted.printed).not.toContain('Trust workspace');

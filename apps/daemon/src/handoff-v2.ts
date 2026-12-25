@@ -6,6 +6,7 @@ import {
   boundToolOutput,
   DriverIdSchema,
   endRunsInCopy,
+  MAX_HANDOFF_ORIGIN_CHARS,
   MAX_HANDOFF_SUBAGENT_DEPTH,
   MAX_SESSION_NOTE_CHARS,
   MAX_SESSION_NOTES,
@@ -258,7 +259,7 @@ export function applyArrivedSecurity(
 ): void {
   for (const prior of security?.exposure ?? []) {
     if (isOwnWordsExposure(prior.surface, prior.origin)) continue;
-    daemon.exposure.record(sessionId, 'mcp', `handoff-v2-prior:${prior.origin}`);
+    daemon.exposure.record(sessionId, 'mcp', `handoff-v2-prior:${prior.wholeOrigin ?? prior.origin}`);
   }
   const mode = security?.permissionCeiling;
   const level = security?.autonomyCeiling;
@@ -273,11 +274,10 @@ export function collectSecurityStateForSession(
   daemon: DaemonContext,
   sessionId: string,
 ): HandoffSecurityState {
-  const exposures = daemon.exposure.get(sessionId).map((e) => ({
-    surface: e.surface,
-    origin: e.origin,
-    at: e.at,
-  }));
+  const exposures = daemon.exposure.get(sessionId).map(({ surface, origin, at }) => {
+    const sent = origin.slice(0, MAX_HANDOFF_ORIGIN_CHARS) || 'unknown';
+    return { surface, origin: sent, ...(sent === origin ? {} : { wholeOrigin: origin }), at };
+  });
   const hasTaint = daemon.policy.taintLedger.hasSources(sessionId);
   const taintIncomplete = daemon.policy.taintLedger.isIncomplete(sessionId);
   const ceiling = readSessionCeiling(daemon.sink, sessionId);

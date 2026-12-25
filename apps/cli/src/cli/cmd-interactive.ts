@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   permissionModeToAutonomyLevel,
@@ -36,7 +36,14 @@ import {
   parseSshTarget,
   SshToolShimClient,
 } from '../ssh-remote.ts';
-import { folderOfSession, folderOfSessionHere, projectOfSession } from '../session-folder.ts';
+import {
+  folderOfSession,
+  folderOfSessionHere,
+  inStartFolder,
+  placeOfSession,
+  projectToStartIn,
+  type StartedIn,
+} from '../session-folder.ts';
 import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
@@ -60,7 +67,7 @@ export interface RunInteractiveCliSessionInput {
   readonly activeClient: GoodVibesClient;
   readonly snapshot: ShellSnapshot;
   readonly lifecycle: DaemonSessionLifecycleState;
-  readonly project: { readonly id: string };
+  readonly project: StartedIn;
   readonly session: SessionRecord;
   readonly activeAutonomyLevel: AutonomyLevel | undefined;
   readonly activeModeOverride: PermissionMode | undefined;
@@ -101,7 +108,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
   const embeddedDaemon = lifecycle.embeddedDaemon;
 
   const state: InteractiveMutableState = {
-    activeProjectId: project.id,
+    startedIn: project,
     activeSessionId: session.id,
     activeAutonomyLevel: input.activeAutonomyLevel,
     activeModeOverride: input.activeModeOverride,
@@ -144,16 +151,13 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     const stillExists = peerSessions.some((s) => s.id === state.activeSessionId);
     let nextSid: string | undefined = stillExists ? state.activeSessionId : undefined;
     if (!stillExists) {
-      const peerProj = await activeClient.call<{ id: string }>('project.upsert', {
-        name: basename(cwd) || 'workspace',
-        path: cwd,
-      }).catch(() => null);
+      const peerProj = await projectToStartIn(activeClient, cwd).catch(() => null);
       if (peerProj?.id) {
-        state.activeProjectId = peerProj.id;
+        state.startedIn = peerProj;
       }
       const candidateSession = peerSessions[0]
         ?? (await activeClient.call<SessionRecord>('session.create', {
-          projectId: state.activeProjectId,
+          ...inStartFolder(state.startedIn),
           title: 'Terminal session',
         }).catch(() => null));
       if (candidateSession?.id) {
@@ -162,8 +166,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       }
     } else {
       const matchedPeerSession = peerSessions.find((s) => s.id === state.activeSessionId);
-      if (matchedPeerSession?.projectId) {
-        state.activeProjectId = matchedPeerSession.projectId;
+      if (matchedPeerSession?.projectId && matchedPeerSession.projectId !== state.startedIn.id) {
+        state.startedIn = { id: matchedPeerSession.projectId, path: folderOfSession(activeClient, matchedPeerSession.id, cwd) };
       }
     }
     if (nextSid) {
@@ -514,9 +518,10 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
   const isRealTtyInput = options.stdin === undefined
     ? Boolean(process.stdin.isTTY && process.stdout.isTTY)
     : Boolean(inputStreamForTrust.isTTY);
+  // What is trusted is the project, whichever folder in it the window was started in.
   const hasRepoLocalSkills =
-    existsSync(join(cwd, '.goodvibes', 'skills'))
-    || existsSync(join(cwd, '.agents', 'skills'));
+    existsSync(join(project.path, '.goodvibes', 'skills'))
+    || existsSync(join(project.path, '.agents', 'skills'));
 
   // One-time interactive workspace folder trust prompt for unseen directories on real TTYs
   // (or whenever repo-local skills exist). Never blocks `--resume`, `--continue`, `--trust`,
@@ -530,11 +535,11 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     && (isRealTtyInput || hasRepoLocalSkills)
   ) {
     const trustCheck = await activeClient
-      .call<{ status?: 'trusted' | 'untrusted' | 'unknown'; trusted?: boolean }>('workspace.trust.status', { path: cwd })
+      .call<{ status?: 'trusted' | 'untrusted' | 'unknown'; trusted?: boolean }>('workspace.trust.status', { path: project.path })
       .catch(() => null);
     if (trustCheck?.status === 'unknown') {
       const inputStream = inputStreamForTrust;
-      out(`Trust workspace ${sanitizeDisplayText(cwd)}? [Y/n] `);
+      out(`Trust workspace ${sanitizeDisplayText(project.path)}? [Y/n] `);
       let interrupted = false;
       // Ctrl+D ends the input: that is a No, and no key could reach the app any more.
       let ended = Boolean(inputStream.readableEnded);
@@ -601,12 +606,12 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       const normAns = answer.trim().toLowerCase();
       const trusted = !ended && (normAns === '' || normAns === 'y' || normAns === 'yes');
       if (ended) out('\n');
-      await activeClient.call('workspace.trust.set', { path: cwd, trusted }).catch(() => {});
+      await activeClient.call('workspace.trust.set', { path: project.path, trusted }).catch(() => {});
       if (!parsed.quiet) {
         out(
           trusted
-            ? `Trusted workspace ${sanitizeDisplayText(cwd)} (repo-local skills enabled).\n`
-            : `Kept workspace ${sanitizeDisplayText(cwd)} restricted (repo-local skills inactive).\n`,
+            ? `Trusted workspace ${sanitizeDisplayText(project.path)} (repo-local skills enabled).\n`
+            : `Kept workspace ${sanitizeDisplayText(project.path)} restricted (repo-local skills inactive).\n`,
         );
       }
       if (ended || inputStream.readableEnded) {
@@ -678,7 +683,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             buildContext: () => ({
               client: activeClient,
               sessionId: io.getSessionId(),
-              projectId: projectOfSession(activeClient, io.getSessionId(), state.activeProjectId),
+              ...placeOfSession(activeClient, io.getSessionId(), state.startedIn),
               cwd: folderOf(io.getSessionId()),
               dataDir,
               sshActive: Boolean(parsed.sshTarget),

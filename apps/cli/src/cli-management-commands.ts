@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { closeSync, constants, existsSync, fchmodSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 
 function writeRestrictedExportFile(dest: string, content: string): void {
   const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0);
@@ -57,6 +57,7 @@ import {
   DEFAULT_MAX_STDIO_LINE_CHARS,
 } from './cli-mcp-commands.ts';
 import { loadPrograms } from './program-models.ts';
+import { inStartFolder, projectToStartIn } from './session-folder.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
 import { confirmDestructiveCliAction, readHiddenSecretFromTty } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -836,7 +837,7 @@ export async function handleDaemonManagementCommand(input: {
         return emitUsageError('Usage: goodvibes work create <title> <goal>', parsed.output, out, errOut);
       }
       await client.call('modules.setEnabled', { moduleId: 'mod-contracts', enabled: true }).catch(() => {});
-      const proj = await client.call<{ id: string }>('project.upsert', { name: basename(cwd) || 'workspace', path: cwd });
+      const proj = await projectToStartIn(client, cwd);
       const res = await client.call('contracts.create', { projectId: proj.id, title: parsed.subArgs[1], goal: parsed.subArgs.slice(2).join(' ') });
       out(`${JSON.stringify(res, null, 2)}\n`);
       return 0;
@@ -1132,13 +1133,13 @@ export async function handleAcpCommand(input: {
             `Per-session ACP MCP servers (${safeIds}) are not yet supported by the GoodVibes daemon; configure MCP servers via 'goodvibes mcp'.`,
           );
         }
-        const p = await client!.call<{ id: string }>('project.upsert', { name: basename(sessionCwd) || 'workspace', path: sessionCwd });
+        const p = await projectToStartIn(client!, sessionCwd);
         // Non-owner ACP invocations always tighten to read-only plan ceiling;
         // owner invocations apply explicit CLI --mode / --autonomy / --effort / --system-prompt overrides.
         const createPermissionMode: PermissionMode | undefined =
           acpParty.party === 'other' ? 'plan' : requestedMode;
         const s = await client!.call<SessionRecord>('session.create', {
-          projectId: p.id,
+          ...inStartFolder(p),
           title: acpParty.party === 'other' ? `ACP session (${acpParty.who ?? 'external'})` : 'ACP session',
           ...(parsed.driver ? { driverId: parsed.driver } : {}),
           ...(parsed.model ? { model: parsed.model } : {}),

@@ -1,5 +1,5 @@
 import { mkdirSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
@@ -18,7 +18,7 @@ import {
 } from '../cli-headless.ts';
 import { handleAcpCommand } from '../cli-management-commands.ts';
 import type { IntakeBinding } from '../intake-journal.ts';
-import { folderOfSession } from '../session-folder.ts';
+import { inStartFolder, projectToStartIn, type StartedIn } from '../session-folder.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
@@ -68,7 +68,7 @@ export type SessionPrepOrRunResult =
   | { readonly kind: 'exit'; readonly exitCode: number }
   | {
       readonly kind: 'interactive';
-      readonly project: { readonly id: string };
+      readonly project: StartedIn;
       readonly session: SessionRecord;
       readonly activeAutonomyLevel: AutonomyLevel | undefined;
       readonly activeModeOverride: PermissionMode | undefined;
@@ -188,22 +188,20 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
   // In `--ssh` mode, bind the session's project to an empty non-Git directory inside the
   // ephemeral standalone home so turn auto-checkpointing and `/undo`/`/retry` NEVER create,
   // prune, or restore Git checkpoints against the operator's local working tree.
-  const projectPathForUpsert = parsed.sshTarget
-    ? (() => {
-        const sshWorkspaceDir = join(lifecycle.ephemeralStandaloneDir ?? dataDir, 'ssh-workspace');
-        mkdirSync(sshWorkspaceDir, { recursive: true, mode: 0o700 });
-        return sshWorkspaceDir;
-      })()
-    : cwd;
-  const project = await activeClient.call<{ id: string }>('project.upsert', {
-    name: parsed.sshTarget ? `ssh:${parsed.sshTarget}` : (basename(cwd) || 'workspace'),
-    path: projectPathForUpsert,
-  });
+  let project: StartedIn;
+  if (parsed.sshTarget) {
+    const sshWorkspaceDir = join(lifecycle.ephemeralStandaloneDir ?? dataDir, 'ssh-workspace');
+    mkdirSync(sshWorkspaceDir, { recursive: true, mode: 0o700 });
+    project = await activeClient.call<StartedIn>('project.upsert', { name: `ssh:${parsed.sshTarget}`, path: sshWorkspaceDir });
+  } else {
+    project = await projectToStartIn(activeClient, cwd);
+  }
 
   if (parsed.trust && !parsed.sshTarget) {
     const continuedId = parsed.resumeSessionId ?? (parsed.continueLast ? snapshot.sessions[0]?.id : undefined);
+    const continued = snapshot.sessions.find((s) => s.id === continuedId);
     await activeClient.call('workspace.trust.set', {
-      path: continuedId ? folderOfSession(activeClient, continuedId, cwd) : cwd,
+      path: snapshot.projects.find((p) => p.id === continued?.projectId)?.path ?? project.path,
       trusted: true,
     });
   }
@@ -218,7 +216,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     if (!target) {
       if ((parsed.intakeRetry || parsed.intakeResume) && !explicitResumeSessionId && resumedIntakeRecord?.sessionId === parsed.resumeSessionId) {
         session = await activeClient.call<SessionRecord>('session.create', {
-          projectId: project.id,
+          ...inStartFolder(project),
           title,
           ...(effectiveDriverForCreate ? { driverId: effectiveDriverForCreate } : {}),
           ...(parsed.model ? { model: parsed.model } : {}),
@@ -268,7 +266,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
       : existingSessions[0];
   } else {
     session = await activeClient.call<SessionRecord>('session.create', {
-      projectId: project.id,
+      ...inStartFolder(project),
       title,
       ...(effectiveDriverForCreate ? { driverId: effectiveDriverForCreate } : {}),
       ...(parsed.model ? { model: parsed.model } : {}),

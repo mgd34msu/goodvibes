@@ -58,7 +58,7 @@ import { buildDaemonPerfMetricsSnapshot, buildTransportMetricsSnapshot } from '.
 import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, validateEventRetentionSetting } from './daemon-storage.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
 import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
-import { discoverProjectSkills, projectFolderFor } from './work-project.ts';
+import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './work-project.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
   'owner.',
@@ -260,16 +260,20 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       name: z.string().min(1),
       path: z.string().min(1),
       defaultBranch: z.string().optional(),
+      /** Work starts in this folder: the project there already is for it, or for a folder above it, is used as it is. */
+      orProjectAbove: z.boolean().optional(),
     }),
     handler: async (p) => {
-      const upserted = engine.upsertProject({
+      const path = validateWorkspacePath(p.path);
+      const existing = p.orProjectAbove ? projectToStartIn(path, sink) : undefined;
+      const upserted = engine.upsertProject(existing ?? {
         name: p.name,
-        path: validateWorkspacePath(p.path),
+        path,
         ...(p.id !== undefined ? { id: p.id } : {}),
         ...(p.defaultBranch !== undefined ? { defaultBranch: p.defaultBranch } : {}),
       });
       discoverProjectSkills(daemon);
-      return upserted;
+      return { ...upserted, ...(existing && !isSameFolder(existing.path, path) ? { startIn: path } : {}) };
     },
   });
 

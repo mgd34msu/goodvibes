@@ -15,6 +15,7 @@ import {
 } from '@goodvibes/contracts';
 import { runContained } from '@goodvibes/sandbox';
 import { emitUsageError } from './cli-args.ts';
+import { projectToStartIn } from './session-folder.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { runInteractivePicker } from './tui/palette.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
@@ -472,7 +473,7 @@ async function startFromFolder<T>(
     return await ensureModuleRpc<T>(client, moduleId, method, { ...params, from: { cwd } });
   } catch (err) {
     if (!(err instanceof Error ? err.message : String(err)).includes(FOLDER_WITHOUT_PROJECT)) throw err;
-    const project = await client.call<{ id: string }>('project.upsert', { name: basename(cwd) || 'workspace', path: cwd });
+    const project = await projectToStartIn(client, cwd);
     return ensureModuleRpc<T>(client, moduleId, method, { ...params, projectId: project.id });
   }
 }

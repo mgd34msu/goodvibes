@@ -15,6 +15,8 @@ goodvibes --ssh user@host    # Remote SSH workspace session (native driver, remo
 goodvibes --standalone       # Isolated ephemeral in-process daemon (no shared state)
 ```
 
+The folder you start in becomes a project. In a folder below a project you already have, GoodVibes uses that project (the nearest one above) and works in the folder you are in. A project in your home folder counts only for the home folder itself.
+
 ---
 
 ## Screen Layout & Chat Ergonomics

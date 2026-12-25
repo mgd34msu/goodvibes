@@ -46,7 +46,7 @@ import {
   type LineTerminal,
 } from './program-login.ts';
 import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
-import { isOnThisComputer } from './session-folder.ts';
+import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { listChangedFiles } from './tui/git-changes.ts';
@@ -160,6 +160,8 @@ export interface SlashCommandContext {
   /** The project and the folder of the session, which can be others than those the window was started in. */
   readonly projectId: string;
   readonly cwd: string;
+  /** The folder in the project that a new session starts in, when it is not the project's own. */
+  readonly startIn?: string | undefined;
   readonly dataDir?: string | undefined;
   readonly sshActive?: boolean | undefined;
   readonly nextCheckpointNum: () => number;
@@ -350,7 +352,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         const title = args.join(' ').trim() || 'New terminal chat';
         const created = await ctx.client.call<SessionRecord>('session.create', {
-          projectId: ctx.projectId,
+          ...inStartFolder({ id: ctx.projectId, startIn: ctx.startIn }),
           title,
           ...(ctx.sshActive ? { driverId: 'native' } : {}),
         });
@@ -441,7 +443,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         });
         if (targetId === ctx.sessionId) {
           const fresh = await ctx.client.call<SessionRecord>('session.create', {
-            projectId: ctx.projectId,
+            ...inStartFolder({ id: ctx.projectId, startIn: ctx.startIn }),
             title: 'New terminal chat',
             ...(ctx.sshActive ? { driverId: 'native' } : {}),
           });
@@ -708,7 +710,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/clear',
       async run(_args, ctx) {
         const fresh = await ctx.client.call<SessionRecord>('session.create', {
-          projectId: ctx.projectId,
+          ...inStartFolder({ id: ctx.projectId, startIn: ctx.startIn }),
           title: 'New terminal chat',
           ...(ctx.sshActive ? { driverId: 'native' } : {}),
         });

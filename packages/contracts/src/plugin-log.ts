@@ -5,7 +5,7 @@ export interface PluginLogLine {
   readonly timestamp: number;
 }
 
-/** What a plugin wrote to its log since the service was started, with what the service noted about it. */
+/** The last lines a plugin wrote to its log, with what the service noted about it. */
 export interface PluginLog {
   /** The oldest first. */
   readonly lines: readonly PluginLogLine[];

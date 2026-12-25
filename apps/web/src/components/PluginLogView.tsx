@@ -61,7 +61,7 @@ export function PluginLogView({ client, call, pluginId, name }: {
           {log.dropped > 0 && (
             <div className="gv-muted">{log.dropped === 1 ? '1 older line is' : `${log.dropped} older lines are`} not kept.</div>
           )}
-          {log.lines.length === 0 && <div className="gv-muted">Nothing has been written since the service was started.</div>}
+          {log.lines.length === 0 && <div className="gv-muted">Nothing has been written yet.</div>}
           {log.lines.map(({ level, message, timestamp }, index) => (
             <div key={log.dropped + index}>
               <span className="gv-muted">{writtenAt(timestamp)}</span>{' '}

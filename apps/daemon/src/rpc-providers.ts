@@ -946,7 +946,7 @@ export function registerProviderRpcs(
   ctx.registerRpc({
     method: 'plugins.logs',
     riskClass: 'admin',
-    description: 'Read what one plugin wrote to its log since the service was started, with what the service noted about it',
+    description: 'Read the last lines one plugin wrote to its log, with what the service noted about it',
     inputSchema: z.object({ id: z.string().trim().min(1) }),
     handler: async ({ id }) => pluginHost.logOf(id),
   });

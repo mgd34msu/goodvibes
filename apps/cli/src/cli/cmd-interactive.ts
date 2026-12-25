@@ -36,6 +36,7 @@ import {
   parseSshTarget,
   SshToolShimClient,
 } from '../ssh-remote.ts';
+import { folderOfSession, folderOfSessionHere, projectOfSession } from '../session-folder.ts';
 import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
@@ -96,6 +97,10 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     activeConfirmDirectSshExec: null,
     pendingLineScopeConfirm: null,
   };
+
+  // Over SSH, the project of a session only stands in for the one over there.
+  const folderOf = (sessionId: string): string => (parsed.sshTarget ? cwd : folderOfSession(activeClient, sessionId, cwd));
+  const folderHereOf = (sessionId: string): string => (parsed.sshTarget ? cwd : folderOfSessionHere(activeClient, sessionId, cwd));
 
   if (parsed.resumeSessionId || parsed.continueLast) {
     await activeClient.loadSessionDetail(state.activeSessionId).catch(() => {});
@@ -376,8 +381,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             };
           })()
         : await runContained(['sh', '-c', rawCmd], {
-            cwd,
-            workspaceRoot: cwd,
+            cwd: folderHereOf(curSid),
+            workspaceRoot: folderHereOf(curSid),
             timeoutMs: 60_000,
             maxOutputBytes: 256 * 1024,
           });
@@ -432,7 +437,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
               cmdName,
               args: rest.join(' '),
               sessionId: curSid,
-              cwd,
+              cwd: folderOf(curSid),
               out: hooks.out,
               errOut: hooks.errOut,
             })
@@ -460,7 +465,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
         hooks.errOut('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
       }
     } else if (!isProgramCommand) {
-      const expanded = expandAtFileMentions(trimmed, cwd);
+      const expanded = expandAtFileMentions(trimmed, folderHereOf(curSid));
       for (const w of expanded.warnings) hooks.errOut(`${stripAllAnsi(w)}\n`);
       // With `onSend`, the message shown says which files it came with.
       if (expanded.attachedFiles.length > 0 && !parsed.quiet && !hooks.onSend) {
@@ -656,8 +661,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             buildContext: () => ({
               client: activeClient,
               sessionId: io.getSessionId(),
-              projectId: state.activeProjectId,
-              cwd,
+              projectId: projectOfSession(activeClient, io.getSessionId(), state.activeProjectId),
+              cwd: folderOf(io.getSessionId()),
               dataDir,
               sshActive: Boolean(parsed.sshTarget),
               nextCheckpointNum: () => ++state.checkpointCounter,
@@ -791,7 +796,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     return await runInlineReplSession({
       options,
       parsed,
-      cwd,
+      folderOf,
+      folderHereOf,
       dataDir,
       activeClient,
       snapshot,

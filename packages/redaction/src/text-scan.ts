@@ -22,7 +22,8 @@ export class TextScan {
   private quotes: Map<string, { readonly at: number; readonly count: number }> | undefined;
   private levels: (Stretch & { readonly ends: Int32Array }) | undefined;
 
-  constructor(readonly text: string) {}
+  /** In a log, a closing quote behind a hidden value stays. */
+  constructor(readonly text: string, readonly isLog = false) {}
 
   /** Where `re` (with the flag `g`) is found next from `at` on, or the length of the text. */
   next(re: RegExp, at: number): number {
@@ -50,6 +51,20 @@ export class TextScan {
     }
     (this.quotes ??= new Map()).set(quote, { at, count });
     return count % 2 === 1;
+  }
+
+  /** The value from `at` to `end`, without the quote behind it that closes the text its name stands in (`"password: secret"`). */
+  endInQuotes(nameStart: number, at: number, end: number): number {
+    const { text } = this;
+    let from = end;
+    while (from > at + 1 && /[)\]},;.:!?>"'`\\]/.test(text[from - 1]!)) from -= 1;
+    for (let i = from; i < end; i += 1) {
+      const quote = /^\\?["'`]/.exec(text.slice(i, i + 2))?.[0];
+      if (quote === undefined) continue;
+      if (this.isInQuotes(quote, nameStart)) return i;
+      i += quote.length - 1;
+    }
+    return end;
   }
 
   /** From `at` on, the first space, or the first comma, semicolon or closing bracket that is not inside brackets opened after `at`. */

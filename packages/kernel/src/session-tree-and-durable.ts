@@ -44,6 +44,7 @@ export interface RawMessageRowWithTree {
   readonly usage_json?: string | null;
   readonly model?: string | null;
   readonly error?: string | null;
+  readonly own_turn_json?: string | null;
   readonly created_at: number;
   readonly updated_at: number;
 }
@@ -79,6 +80,7 @@ export function rowToMessageWithTree(r: RawMessageRowWithTree): MessageRecord {
     ...(r.usage_json ? { usage: JSON.parse(r.usage_json) as TurnUsage } : {}),
     ...(r.model ? { model: r.model } : {}),
     ...(r.error ? { error: r.error } : {}),
+    ...(r.own_turn_json ? { ownTurn: JSON.parse(r.own_turn_json) as MessageRecord['ownTurn'] } : {}),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };

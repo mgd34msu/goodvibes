@@ -11,6 +11,10 @@
       "types": "./src/message-parts.ts",
       "default": "./src/message-parts.ts"
     },
+    "./own-turn": {
+      "types": "./src/own-turn.ts",
+      "default": "./src/own-turn.ts"
+    },
     "./programs": {
       "types": "./src/programs.ts",
       "default": "./src/programs.ts"

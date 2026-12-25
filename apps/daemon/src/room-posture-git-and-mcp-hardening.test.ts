@@ -710,7 +710,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
         {
           candidateNodeId: 'worker-gpu-posture-1',
           candidateLabel: 'GPU Worker',
-          candidateVersion: '4.3.0',
+          candidateVersion: '4.4.0',
           candidatePublicKeys: {
             identityPublicPem: workerKeys.identityPublicPem,
             agreementPublicPem: workerKeys.agreementPublicPem,

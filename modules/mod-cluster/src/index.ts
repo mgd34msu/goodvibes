@@ -891,7 +891,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
     manifest: {
       id: 'mod-cluster',
       name: 'Multi-Node Cluster',
-      version: '4.3.0',
+      version: '4.4.0',
       kind: 'tool-pack',
       description: 'Encrypted multi-node cluster mesh, group key rotation, CRDT authority sync, fail-closed config replication, per-surface elections, and worker job routing',
       capabilities: CLUSTER_CAPABILITIES,

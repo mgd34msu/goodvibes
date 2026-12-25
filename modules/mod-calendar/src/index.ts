@@ -3166,7 +3166,7 @@ export function createCalendarModule(
     manifest: {
       id: 'mod-calendar',
       name: 'Calendar (CalDAV / Google / ICS)',
-      version: '4.3.0',
+      version: '4.4.0',
       kind: 'tool-pack',
       description: 'Multi-account calendar (Google OAuth / Graph / CalDAV), DST-accurate TZID RRULE recurrences, attendee RSVP, ICS subscriptions, and read-time exposure tainting',
       capabilities: [

@@ -115,7 +115,7 @@ export function createContractsModule(
     manifest: {
       id: 'mod-contracts',
       name: 'Work Contracts & Best-of-N',
-      version: '4.3.0',
+      version: '4.4.0',
       kind: 'tool-pack',
       description: 'Durable goal contracts, stakes-tiered autonomous acceptance, Best-of-N selector judging, citation verification, amendments, execution-proof attestation, and CAS Kanban triage',
       capabilities: [

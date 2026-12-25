@@ -523,7 +523,7 @@ export function createPeerLinksModule(
     manifest: {
       id: 'mod-peer-links',
       name: 'Peer Daemon Links',
-      version: '4.3.0',
+      version: '4.4.0',
       kind: 'tool-pack',
       description: 'Authenticated peer daemon links with linkOrigin tracking, narrowed permission ceilings, and outbound RPC forwarding',
       capabilities: ['peers.createLink', 'peers.listLinks', 'peers.verifyToken', 'peers.rpc', 'peers.revokeLink'],

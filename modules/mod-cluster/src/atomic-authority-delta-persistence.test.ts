@@ -248,7 +248,7 @@ describe('single atomic persistence in applySignedAuthorityDelta', () => {
       const admitCharlie = await alice.admitMember({
         candidateNodeId: 'charlie',
         candidateLabel: 'Charlie',
-        candidateVersion: '4.3.0',
+        candidateVersion: '4.4.0',
         candidatePublicKeys: {
           identityPublicPem: keysCharlie.identityPublicPem,
           agreementPublicPem: keysCharlie.agreementPublicPem,
@@ -276,7 +276,7 @@ describe('single atomic persistence in applySignedAuthorityDelta', () => {
       const admitBob1 = await alice.admitMember({
         candidateNodeId: 'bob',
         candidateLabel: 'Bob-K1',
-        candidateVersion: '4.3.0',
+        candidateVersion: '4.4.0',
         candidatePublicKeys: {
           identityPublicPem: bobK1.identityPublicPem,
           agreementPublicPem: bobK1.agreementPublicPem,
@@ -286,7 +286,7 @@ describe('single atomic persistence in applySignedAuthorityDelta', () => {
       const admitBob2 = await charlie.admitMember({
         candidateNodeId: 'bob',
         candidateLabel: 'Bob-K2',
-        candidateVersion: '4.3.0',
+        candidateVersion: '4.4.0',
         candidatePublicKeys: {
           identityPublicPem: bobK2.identityPublicPem,
           agreementPublicPem: bobK2.agreementPublicPem,
@@ -497,7 +497,7 @@ describe('single atomic persistence in applySignedAuthorityDelta', () => {
       const admitCharlie = await aliceInit.admitMember({
         candidateNodeId: 'charlie',
         candidateLabel: 'Charlie',
-        candidateVersion: '4.3.0',
+        candidateVersion: '4.4.0',
         candidatePublicKeys: {
           identityPublicPem: keysCharlie.identityPublicPem,
           agreementPublicPem: keysCharlie.agreementPublicPem,
@@ -595,7 +595,7 @@ describe('single atomic persistence in applySignedAuthorityDelta', () => {
       const admitBob1 = await aliceMax.admitMember({
         candidateNodeId: 'bob',
         candidateLabel: 'Bob-K1',
-        candidateVersion: '4.3.0',
+        candidateVersion: '4.4.0',
         candidatePublicKeys: {
           identityPublicPem: bobK1.identityPublicPem,
           agreementPublicPem: bobK1.agreementPublicPem,
@@ -605,7 +605,7 @@ describe('single atomic persistence in applySignedAuthorityDelta', () => {
       const admitBob2 = await charlieMax.admitMember({
         candidateNodeId: 'bob',
         candidateLabel: 'Bob-K2',
-        candidateVersion: '4.3.0',
+        candidateVersion: '4.4.0',
         candidatePublicKeys: {
           identityPublicPem: bobK2.identityPublicPem,
           agreementPublicPem: bobK2.agreementPublicPem,
@@ -697,7 +697,7 @@ describe('single atomic persistence in applySignedAuthorityDelta', () => {
         const admitCharlie = await alice.admitMember({
           candidateNodeId: 'charlie',
           candidateLabel: 'Charlie',
-          candidateVersion: '4.3.0',
+          candidateVersion: '4.4.0',
           candidatePublicKeys: {
             identityPublicPem: keysCharlie.identityPublicPem,
             agreementPublicPem: keysCharlie.agreementPublicPem,
@@ -714,7 +714,7 @@ describe('single atomic persistence in applySignedAuthorityDelta', () => {
         const admitBob1 = await alice.admitMember({
           candidateNodeId: 'bob',
           candidateLabel: 'Bob-K1',
-          candidateVersion: '4.3.0',
+          candidateVersion: '4.4.0',
           candidatePublicKeys: {
             identityPublicPem: bobK1.identityPublicPem,
             agreementPublicPem: bobK1.agreementPublicPem,
@@ -724,7 +724,7 @@ describe('single atomic persistence in applySignedAuthorityDelta', () => {
         const admitBob2 = await charlie.admitMember({
           candidateNodeId: 'bob',
           candidateLabel: 'Bob-K2',
-          candidateVersion: '4.3.0',
+          candidateVersion: '4.4.0',
           candidatePublicKeys: {
             identityPublicPem: bobK2.identityPublicPem,
             agreementPublicPem: bobK2.agreementPublicPem,
@@ -831,7 +831,7 @@ describe('single atomic persistence in applySignedAuthorityDelta', () => {
         const admitCarol = await zAlice.admitMember({
           candidateNodeId: 'carol',
           candidateLabel: 'Carol',
-          candidateVersion: '4.3.0',
+          candidateVersion: '4.4.0',
           candidatePublicKeys: {
             identityPublicPem: keysCarol.identityPublicPem,
             agreementPublicPem: keysCarol.agreementPublicPem,
@@ -845,7 +845,7 @@ describe('single atomic persistence in applySignedAuthorityDelta', () => {
         const admitBob = await zAlice.admitMember({
           candidateNodeId: 'bob',
           candidateLabel: 'Bob',
-          candidateVersion: '4.3.0',
+          candidateVersion: '4.4.0',
           candidatePublicKeys: {
             identityPublicPem: keysBob.identityPublicPem,
             agreementPublicPem: keysBob.agreementPublicPem,

@@ -13,7 +13,7 @@
     },
     "apps/cli": {
       "name": "@goodvibes/cli",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "bin": {
         "goodvibes": "./src/index.ts",
         "goodvibes-agent": "./src/agent-alias.ts",
@@ -42,7 +42,7 @@
     },
     "apps/daemon": {
       "name": "@goodvibes/daemon",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/client-runtime": "workspace:*",
         "@goodvibes/contracts": "workspace:*",
@@ -112,11 +112,11 @@
     },
     "apps/desktop": {
       "name": "@goodvibes/desktop",
-      "version": "4.3.0",
+      "version": "4.4.0",
     },
     "apps/web": {
       "name": "@goodvibes/web",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@fontsource/geist-mono": "^5.3.1",
         "@fontsource/geist-sans": "^5.3.1",
@@ -143,7 +143,7 @@
     },
     "modules/forge-azure-devops": {
       "name": "@goodvibes/forge-azure-devops",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
@@ -153,7 +153,7 @@
     },
     "modules/forge-bitbucket": {
       "name": "@goodvibes/forge-bitbucket",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
@@ -163,7 +163,7 @@
     },
     "modules/forge-forgejo": {
       "name": "@goodvibes/forge-forgejo",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
@@ -173,7 +173,7 @@
     },
     "modules/forge-gitlab": {
       "name": "@goodvibes/forge-gitlab",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
@@ -183,7 +183,7 @@
     },
     "modules/mod-bookmarks": {
       "name": "@goodvibes/mod-bookmarks",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
@@ -192,7 +192,7 @@
     },
     "modules/mod-browser": {
       "name": "@goodvibes/mod-browser",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/judgment": "workspace:*",
@@ -204,7 +204,7 @@
     },
     "modules/mod-calendar": {
       "name": "@goodvibes/mod-calendar",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
@@ -216,7 +216,7 @@
     },
     "modules/mod-channels": {
       "name": "@goodvibes/mod-channels",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
@@ -228,7 +228,7 @@
     },
     "modules/mod-checkins": {
       "name": "@goodvibes/mod-checkins",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "zod": "^3.24.2",
@@ -236,7 +236,7 @@
     },
     "modules/mod-ci-watch": {
       "name": "@goodvibes/mod-ci-watch",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/forge-github": "workspace:*",
@@ -247,7 +247,7 @@
     },
     "modules/mod-cloudflare": {
       "name": "@goodvibes/mod-cloudflare",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
@@ -257,7 +257,7 @@
     },
     "modules/mod-cluster": {
       "name": "@goodvibes/mod-cluster",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
@@ -268,7 +268,7 @@
     },
     "modules/mod-contracts": {
       "name": "@goodvibes/mod-contracts",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/judgment": "workspace:*",
@@ -282,7 +282,7 @@
     },
     "modules/mod-email": {
       "name": "@goodvibes/mod-email",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/judgment": "workspace:*",
@@ -295,7 +295,7 @@
     },
     "modules/mod-homeassistant": {
       "name": "@goodvibes/mod-homeassistant",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
@@ -305,7 +305,7 @@
     },
     "modules/mod-hooks": {
       "name": "@goodvibes/mod-hooks",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/judgment": "workspace:*",
@@ -318,7 +318,7 @@
     },
     "modules/mod-knowledge": {
       "name": "@goodvibes/mod-knowledge",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/judgment": "workspace:*",
@@ -331,7 +331,7 @@
     },
     "modules/mod-memory": {
       "name": "@goodvibes/mod-memory",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/judgment": "workspace:*",
@@ -344,7 +344,7 @@
     },
     "modules/mod-observe": {
       "name": "@goodvibes/mod-observe",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/judgment": "workspace:*",
@@ -358,7 +358,7 @@
     },
     "modules/mod-occasions": {
       "name": "@goodvibes/mod-occasions",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/judgment": "workspace:*",
@@ -369,7 +369,7 @@
     },
     "modules/mod-owner-profile": {
       "name": "@goodvibes/mod-owner-profile",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/judgment": "workspace:*",
@@ -380,7 +380,7 @@
     },
     "modules/mod-payments": {
       "name": "@goodvibes/mod-payments",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/judgment": "workspace:*",
@@ -392,7 +392,7 @@
     },
     "modules/mod-peer-links": {
       "name": "@goodvibes/mod-peer-links",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
@@ -403,7 +403,7 @@
     },
     "modules/mod-power": {
       "name": "@goodvibes/mod-power",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
@@ -413,7 +413,7 @@
     },
     "modules/mod-remote-access": {
       "name": "@goodvibes/mod-remote-access",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
@@ -425,7 +425,7 @@
     },
     "modules/mod-schedules": {
       "name": "@goodvibes/mod-schedules",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
@@ -434,7 +434,7 @@
     },
     "modules/mod-skills": {
       "name": "@goodvibes/mod-skills",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
@@ -445,7 +445,7 @@
     },
     "modules/mod-ssh": {
       "name": "@goodvibes/mod-ssh",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
@@ -454,7 +454,7 @@
     },
     "modules/mod-tailscale": {
       "name": "@goodvibes/mod-tailscale",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
@@ -464,7 +464,7 @@
     },
     "modules/mod-templates": {
       "name": "@goodvibes/mod-templates",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
@@ -473,7 +473,7 @@
     },
     "modules/mod-triggers": {
       "name": "@goodvibes/mod-triggers",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
@@ -483,7 +483,7 @@
     },
     "modules/mod-voice": {
       "name": "@goodvibes/mod-voice",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
@@ -493,7 +493,7 @@
     },
     "modules/mod-watchers": {
       "name": "@goodvibes/mod-watchers",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
@@ -503,7 +503,7 @@
     },
     "modules/mod-workflows": {
       "name": "@goodvibes/mod-workflows",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
@@ -513,7 +513,7 @@
     },
     "modules/secrets-1password": {
       "name": "@goodvibes/secrets-1password",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
@@ -523,7 +523,7 @@
     },
     "modules/tracker-jira": {
       "name": "@goodvibes/tracker-jira",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
@@ -533,7 +533,7 @@
     },
     "modules/tracker-linear": {
       "name": "@goodvibes/tracker-linear",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
@@ -543,7 +543,7 @@
     },
     "packages/client-runtime": {
       "name": "@goodvibes/client-runtime",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/relay-protocol": "workspace:*",
@@ -552,18 +552,18 @@
     },
     "packages/contracts": {
       "name": "@goodvibes/contracts",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "zod": "^3.24.2",
       },
     },
     "packages/documents": {
       "name": "@goodvibes/documents",
-      "version": "4.3.0",
+      "version": "4.4.0",
     },
     "packages/driver-acp": {
       "name": "@goodvibes/driver-acp",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/driver-core": "workspace:*",
@@ -573,7 +573,7 @@
     },
     "packages/driver-antigravity": {
       "name": "@goodvibes/driver-antigravity",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/driver-acp": "workspace:*",
@@ -582,7 +582,7 @@
     },
     "packages/driver-claude-code": {
       "name": "@goodvibes/driver-claude-code",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@anthropic-ai/claude-agent-sdk": "0.3.326",
         "@goodvibes/contracts": "workspace:*",
@@ -592,7 +592,7 @@
     },
     "packages/driver-codex": {
       "name": "@goodvibes/driver-codex",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/driver-core": "workspace:*",
@@ -601,7 +601,7 @@
     },
     "packages/driver-core": {
       "name": "@goodvibes/driver-core",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/policy": "workspace:*",
@@ -610,7 +610,7 @@
     },
     "packages/driver-muse": {
       "name": "@goodvibes/driver-muse",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/driver-core": "workspace:*",
@@ -619,7 +619,7 @@
     },
     "packages/driver-native": {
       "name": "@goodvibes/driver-native",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/driver-core": "workspace:*",
@@ -633,7 +633,7 @@
     },
     "packages/driver-opencode": {
       "name": "@goodvibes/driver-opencode",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/driver-core": "workspace:*",
@@ -642,7 +642,7 @@
     },
     "packages/fleet": {
       "name": "@goodvibes/fleet",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
@@ -651,7 +651,7 @@
     },
     "packages/forge-github": {
       "name": "@goodvibes/forge-github",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
@@ -662,7 +662,7 @@
     },
     "packages/import-v3": {
       "name": "@goodvibes/import-v3",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
@@ -672,14 +672,14 @@
     },
     "packages/judgment": {
       "name": "@goodvibes/judgment",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/sandbox": "workspace:*",
       },
     },
     "packages/kernel": {
       "name": "@goodvibes/kernel",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/policy": "workspace:*",
@@ -690,11 +690,11 @@
     },
     "packages/plugin-sdk": {
       "name": "@goodvibes/plugin-sdk",
-      "version": "4.3.0",
+      "version": "4.4.0",
     },
     "packages/policy": {
       "name": "@goodvibes/policy",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/judgment": "workspace:*",
@@ -705,7 +705,7 @@
     },
     "packages/preview": {
       "name": "@goodvibes/preview",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
@@ -714,7 +714,7 @@
     },
     "packages/pty": {
       "name": "@goodvibes/pty",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
@@ -724,22 +724,22 @@
     },
     "packages/redaction": {
       "name": "@goodvibes/redaction",
-      "version": "4.3.0",
+      "version": "4.4.0",
     },
     "packages/relay-protocol": {
       "name": "@goodvibes/relay-protocol",
-      "version": "4.3.0",
+      "version": "4.4.0",
     },
     "packages/sandbox": {
       "name": "@goodvibes/sandbox",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
       },
     },
     "packages/secrets": {
       "name": "@goodvibes/secrets",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/policy": "workspace:*",
@@ -750,7 +750,7 @@
     },
     "packages/tools-core": {
       "name": "@goodvibes/tools-core",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@ast-grep/napi": "0.42.1",
         "@goodvibes/contracts": "workspace:*",
@@ -768,7 +768,7 @@
     },
     "packages/usage-history": {
       "name": "@goodvibes/usage-history",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/driver-core": "workspace:*",
@@ -777,7 +777,7 @@
     },
     "packages/vcs-git": {
       "name": "@goodvibes/vcs-git",
-      "version": "4.3.0",
+      "version": "4.4.0",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",

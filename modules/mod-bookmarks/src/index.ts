@@ -247,7 +247,7 @@ export function createBookmarksModule(
     manifest: {
       id: 'mod-bookmarks',
       name: 'Bookmarks',
-      version: '4.3.0',
+      version: '4.4.0',
       kind: 'tool-pack',
       description: 'Tagged research & reference bookmarks',
       capabilities: ['bookmarks.save', 'bookmarks.list', 'bookmarks.search', 'bookmarks.delete'],

@@ -947,7 +947,7 @@ describe('multi-binary archive extraction and unified DaemonAutoUpdater', () => 
             const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
             if (url.endsWith('/latest')) {
               return Response.json({
-                version: '4.3.0',
+                version: '4.4.0',
                 assetUrl: 'https://releases.example.test/goodvibes-v4-linux-x64.tar.gz',
                 sha256: sha,
               });

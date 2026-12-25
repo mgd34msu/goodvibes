@@ -395,7 +395,7 @@ describe('mod-cluster regression suite', () => {
 
     const nodeA = new ClusterGroupRuntime({ db: dbA, nodeId: 'node-a', label: 'A', version: '4.0.0', secretStore: storeA, clock, transport: txA });
     const nodeB = new ClusterGroupRuntime({ db: dbB, nodeId: 'node-b', label: 'B', version: '4.0.0', secretStore: storeB, clock, transport: txB });
-    const nodeC = new ClusterGroupRuntime({ db: dbC, nodeId: 'node-c', label: 'C', version: '4.3.0', secretStore: storeC, clock, transport: txC });
+    const nodeC = new ClusterGroupRuntime({ db: dbC, nodeId: 'node-c', label: 'C', version: '4.4.0', secretStore: storeC, clock, transport: txC });
 
     try {
       const created = await nodeA.createGroup({ name: 'Initial Name' });
@@ -416,7 +416,7 @@ describe('mod-cluster regression suite', () => {
       const admitC = await nodeA.admitMember({
         candidateNodeId: 'node-c',
         candidateLabel: 'C',
-        candidateVersion: '4.3.0',
+        candidateVersion: '4.4.0',
         candidatePublicKeys: { identityPublicPem: keysC.identityPublicPem, agreementPublicPem: keysC.agreementPublicPem },
         joinKey: created.joinKey,
       });
@@ -482,7 +482,7 @@ describe('mod-cluster regression suite', () => {
       });
       expect(badCommitJoin.ok).toBe(false);
 
-      // Valid join succeeds for C (C has version 4.3.0 > 4.0.0 so it wins singleton roles)
+      // Valid join succeeds for C (C has version 4.4.0 > 4.0.0 so it wins singleton roles)
       expect(nodeC.joinFromAdmissionBundle({ nodeKeys: keysC, bundle: admitC.bundle }).ok).toBe(true);
       clock.advance(20_000);
       await Promise.all([nodeA.waitUntilSettled(), nodeB.waitUntilSettled(), nodeC.waitUntilSettled()]);
@@ -543,7 +543,7 @@ describe('mod-cluster regression suite', () => {
       const rejoinAdmit = await nodeA.admitMember({
         candidateNodeId: 'node-c',
         candidateLabel: 'C Rejoined',
-        candidateVersion: '4.3.0',
+        candidateVersion: '4.4.0',
         candidatePublicKeys: {
           identityPublicPem: keysCRejoined.identityPublicPem,
           agreementPublicPem: keysCRejoined.agreementPublicPem,

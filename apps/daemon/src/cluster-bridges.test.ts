@@ -125,7 +125,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         joinKey: created.joinKey,
         candidateNodeId: 'worker-node-1',
         candidateLabel: 'Worker 1',
-        candidateVersion: '4.3.0',
+        candidateVersion: '4.4.0',
         candidatePublicKeys: {
           identityPublicPem: workerKeys.identityPublicPem,
           agreementPublicPem: workerKeys.agreementPublicPem,
@@ -408,7 +408,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         joinKey: created.joinKey,
         candidateNodeId: 'worker-node-life',
         candidateLabel: 'GPU Worker',
-        candidateVersion: '4.3.0',
+        candidateVersion: '4.4.0',
         candidatePublicKeys: {
           identityPublicPem: workerKeys.identityPublicPem,
           agreementPublicPem: workerKeys.agreementPublicPem,
@@ -512,7 +512,7 @@ test('a machine that joins a group keeps its never-run rules and gets those of t
     const { bundle } = await call(first, 'cluster.group.admit', {
       candidateNodeId: nodeId,
       candidateLabel: 'Second',
-      candidateVersion: '4.3.0',
+      candidateVersion: '4.4.0',
       candidatePublicKeys: { identityPublicPem: nodeKeys.identityPublicPem, agreementPublicPem: nodeKeys.agreementPublicPem },
       joinKey,
     });
@@ -644,7 +644,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
         joinKey: created.joinKey,
         candidateNodeId: 'worker-proj-node',
         candidateLabel: 'Multi-Project Worker',
-        candidateVersion: '4.3.0',
+        candidateVersion: '4.4.0',
         candidatePublicKeys: {
           identityPublicPem: workerKeys.identityPublicPem,
           agreementPublicPem: workerKeys.agreementPublicPem,

@@ -192,7 +192,7 @@ describe('authority member smuggling defense', () => {
         const admitMal = await host.admitMember({
           candidateNodeId: 'mal',
           candidateLabel: 'Mal',
-          candidateVersion: '4.3.0',
+          candidateVersion: '4.4.0',
           candidatePublicKeys: {
             identityPublicPem: keysMal.identityPublicPem,
             agreementPublicPem: keysMal.agreementPublicPem,
@@ -363,7 +363,7 @@ describe('authority member smuggling defense', () => {
         const admitMal = await host.admitMember({
           candidateNodeId: 'mal',
           candidateLabel: 'Mal',
-          candidateVersion: '4.3.0',
+          candidateVersion: '4.4.0',
           candidatePublicKeys: {
             identityPublicPem: keysMal.identityPublicPem,
             agreementPublicPem: keysMal.agreementPublicPem,
@@ -531,7 +531,7 @@ describe('authority member smuggling defense', () => {
         const admitMal = await host.admitMember({
           candidateNodeId: 'mal',
           candidateLabel: 'Mal',
-          candidateVersion: '4.3.0',
+          candidateVersion: '4.4.0',
           candidatePublicKeys: {
             identityPublicPem: keysMal.identityPublicPem,
             agreementPublicPem: keysMal.agreementPublicPem,
@@ -661,7 +661,7 @@ describe('authority member smuggling defense', () => {
         const admitMal = await nearMaxInit.admitMember({
           candidateNodeId: 'mal',
           candidateLabel: 'Mal',
-          candidateVersion: '4.3.0',
+          candidateVersion: '4.4.0',
           candidatePublicKeys: {
             identityPublicPem: keysMal.identityPublicPem,
             agreementPublicPem: keysMal.agreementPublicPem,

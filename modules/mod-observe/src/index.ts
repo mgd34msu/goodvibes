@@ -704,7 +704,7 @@ export function createObserveModule(
     manifest: {
       id: 'mod-observe',
       name: 'Observability, OTLP & Judgment Monitors',
-      version: '4.3.0',
+      version: '4.4.0',
       kind: 'tool-pack',
       description: 'Usage/cost ledger, live OTLP metrics/traces exporter, diagnostic support bundles, and System One accuracy/drift/volume monitors',
       capabilities: [

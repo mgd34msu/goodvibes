@@ -1,6 +1,6 @@
 # Autonomy Slider, Permissions & System One / Jev
 
-GoodVibes v4.3.0 governs every tool call, shell command, file edit, network request, browser action, MCP tool/elicitation call, payment action, and memory promotion of its own agent through a unified policy evaluator backed by a 6-stop **Autonomy Slider**, a bounded **Shell AST Walker & `ProductReachProbe`**, and a model-agnostic **System One / Jev** decision engine. Other agent programs (Claude Code, Codex, OpenCode, Muse, ACP agents, Antigravity) decide themselves what to ask, and their requests are shown to you.
+GoodVibes v4.4.0 governs every tool call, shell command, file edit, network request, browser action, MCP tool/elicitation call, payment action, and memory promotion of its own agent through a unified policy evaluator backed by a 6-stop **Autonomy Slider**, a bounded **Shell AST Walker & `ProductReachProbe`**, and a model-agnostic **System One / Jev** decision engine. Other agent programs (Claude Code, Codex, OpenCode, Muse, ACP agents, Antigravity) decide themselves what to ask, and their requests are shown to you.
 
 ---
 
@@ -77,7 +77,7 @@ The table above is for GoodVibes' own agent. Another program gets its own mode f
 - Antigravity and ACP agents may read and search without a card at every level.
 - At `off` these programs keep your MCP servers and may ask to use them.
 - A new level applies from the next message. A reply that is running keeps the level it started with.
-- A message from a channel stays read-only, whatever the level.
+- What you write from a chat channel runs at your level. Read-only stay a Telegram message from an account you have not added that you let through from the review, and messages of a plugin's channel.
 - When Claude Code cannot have the mode for your level, the turn says so.
 
 ---

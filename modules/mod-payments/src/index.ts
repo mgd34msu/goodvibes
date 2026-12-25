@@ -685,7 +685,7 @@ export function createPaymentsModule(
     manifest: {
       id: 'mod-payments',
       name: 'Payment Containment',
-      version: '4.3.0',
+      version: '4.4.0',
       kind: 'tool-pack',
       description: 'Payment cards with their CVV, stored encrypted, and purchases by the agent in the browser within the limit set per card',
       capabilities: [

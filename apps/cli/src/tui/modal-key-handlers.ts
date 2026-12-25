@@ -188,6 +188,12 @@ export function handleWorkspaceModalKey(
       actions.renderNow();
       return;
     }
+    if (wm.kind === 'inspector' && wm.readFrom !== undefined && !(ev.ctrl && ev.name === 'c')) {
+      wm.readFrom = undefined;
+      wm.statusNotice = undefined;
+      actions.renderNow();
+      return;
+    }
     if (wm.kind === 'import' && !(ev.ctrl && ev.name === 'c') && backInImport(actions, wm)) return;
     if (wm.kind === 'mail' && !(ev.ctrl && ev.name === 'c') && leaveMailPart(actions, wm)) return;
     if (wm.kind === 'usage' && !(ev.ctrl && ev.name === 'c') && leaveUsagePart(actions, wm)) return;

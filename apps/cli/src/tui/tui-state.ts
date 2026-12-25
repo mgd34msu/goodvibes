@@ -243,6 +243,8 @@ export type ActiveWorkspaceModal =
       items: ResourceInspectorItem[];
       query: string;
       selectedIndex: number;
+      /** The selected item is open to be read whole, from this row on. */
+      readFrom?: number | undefined;
       statusNotice?: string | undefined;
     }
   | {

@@ -1,6 +1,5 @@
 /** The mail in the terminal: the mails of a folder, and one of them with its files and its text. */
 import { fileSizeText, mailTextWithFiles } from '@goodvibes/contracts';
-import { stripAllAnsi } from '../ansi-sanitize.ts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
   beginModal,
@@ -18,6 +17,7 @@ import {
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { wrapAnsiLine } from '../width.ts';
+import { textRows } from './layout.ts';
 
 export const MAIL_FOLDERS = [
   { id: 'inbox', name: 'Inbox', whenEmpty: 'No received mail yet. Email accounts are connected in the web app under Personal, Mail.' },
@@ -96,22 +96,6 @@ function dayOrTime(at: number): string {
   const now = new Date();
   if (date.toDateString() === now.toDateString()) return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   return date.toLocaleDateString([], { day: 'numeric', month: 'short', ...(date.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }) });
-}
-
-const wrapped = new WeakMap<object, { readonly width: number; readonly lines: readonly string[] }>();
-
-/** The rows a text takes. They are kept, for scrolling asks for them with every step. */
-function textRows(owner: Mail | NonNullable<OpenedMail['shownFile']>, text: string, width: number): readonly string[] {
-  const known = wrapped.get(owner);
-  if (known?.width === width) return known.lines;
-  const plain = stripAllAnsi(text)
-    .replace(/\r\n?/g, '\n')
-    .replace(/\t/g, '  ')
-    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '')
-    .trimEnd();
-  const lines = plain.split('\n').flatMap((line) => wrapAnsiLine(line, width));
-  wrapped.set(owner, { width, lines });
-  return lines;
 }
 
 const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim();

@@ -605,7 +605,9 @@ export function handleTerminalEvent(
               }
             }
           } else if (tui.activeWorkspaceModal?.kind === 'inspector') {
-            if (hit.id.startsWith('insp:')) {
+            if (hit.id === 'insp-open') {
+              handleWorkspaceModalKey(tui, actions, { kind: 'key', name: 'right' }, 'move-right');
+            } else if (hit.id.startsWith('insp:')) {
               const idx = Number.parseInt(hit.id.slice('insp:'.length), 10);
               if (Number.isFinite(idx) && idx >= 0) {
                 if (tui.activeWorkspaceModal.selectedIndex === idx) {
@@ -895,6 +897,7 @@ export function handleTerminalEvent(
           actions.renderNow();
         }
       } else if (wm.kind === 'inspector') {
+        if (wm.readFrom !== undefined) return;
         wm.query += singleLinePaste;
         wm.selectedIndex = 0;
         actions.renderNow();

@@ -254,6 +254,7 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     title: 'Resource Inspector',
     actions: [
       { id: 'resource.primary', label: 'Run primary item action', defaultBindings: ['enter'] },
+      { id: 'resource.open', label: 'Open the item with its whole text', defaultBindings: ['right'] },
       { id: 'resource.delete', label: 'Delete selected item', defaultBindings: ['ctrl+d', 'delete'] },
       { id: 'resource.refresh', label: 'Refresh items', defaultBindings: ['ctrl+r'] },
       { id: 'resource.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },

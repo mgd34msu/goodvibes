@@ -10,9 +10,11 @@ import {
   filterInspectorItems,
   isUnstaging,
   measureChangesDiffMaxScroll,
+  maxOpenItemScroll,
   measureContextInspectorScroll,
   type ChangedFileEntry,
   type ChangesViewScope,
+  type ResourceInspectorItem,
 } from '../modals.ts';
 import { getContextInspectorData } from '../render-frame.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
@@ -43,7 +45,7 @@ import {
   checkOrArmModalConfirm,
   clearModalConfirm,
 } from './loaders.ts';
-import { createAccountCode, followAccountCodes } from './channel-account-code.ts';
+import { createAccountCode, followAccountCodes, showItems } from './channel-account-code.ts';
 
 type ChangesModal = Extract<ActiveWorkspaceModal, { kind: 'changes' }>;
 type Screen = Pick<TuiSessionActions, 'renderNow'>;
@@ -563,6 +565,30 @@ export function handleBookmarksModalKey(
   return;
 }
 
+/** The keys of an open item that go through its text or leave it. False for those that do something with the item. */
+function handleOpenItemKey(
+  tui: TuiSessionState,
+  wm: Extract<ActiveWorkspaceModal, { kind: 'inspector' }>,
+  item: ResourceInspectorItem,
+  readFrom: number,
+  ev: ModalKeyEvent,
+  nav: ModalNav,
+): boolean {
+  if (nav === 'choose' || ev.name === 'return' || ev.name === 'delete' || (ev.ctrl && ev.name !== 'u')) return false;
+  clearModalConfirm(wm);
+  wm.statusNotice = undefined;
+  const maxScroll = maxOpenItemScroll(item, { ...wm, ...tui.getSize() });
+  const from = Math.min(readFrom, maxScroll);
+  if (ev.name === 'home') wm.readFrom = 0;
+  else if (ev.name === 'end') wm.readFrom = maxScroll;
+  else if (ev.name === 'pageup') wm.readFrom = Math.max(0, from - 10);
+  else if (ev.name === 'pagedown') wm.readFrom = Math.min(maxScroll, from + 10);
+  else if (nav === 'move-up' || ev.name === 'up') wm.readFrom = Math.max(0, from - 1);
+  else if (nav === 'move-down' || ev.name === 'down') wm.readFrom = Math.min(maxScroll, from + 1);
+  else if (nav === 'move-left' || ev.name === 'left') wm.readFrom = undefined;
+  return true;
+}
+
 export function handleInspectorModalKey(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -572,6 +598,18 @@ export function handleInspectorModalKey(
 ): void {
   const filtered = filterInspectorItems(wm.items, wm.query);
   const focused = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
+  if (focused && wm.readFrom !== undefined) {
+    if (handleOpenItemKey(tui, wm, focused, wm.readFrom, ev, nav)) {
+      actions.renderNow();
+      return;
+    }
+  } else if (focused && (nav === 'move-right' || ev.name === 'right')) {
+    clearModalConfirm(wm);
+    wm.readFrom = 0;
+    wm.statusNotice = undefined;
+    actions.renderNow();
+    return;
+  }
   if (ev.ctrl && ev.name === 'u') {
     clearModalConfirm(wm);
     wm.query = '';
@@ -592,9 +630,7 @@ export function handleInspectorModalKey(
     void refreshTask
       .then((fresh) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || inspectorRefreshTicketMap.get(wm) !== ticket) return;
-        wm.items = fresh.items;
-        const nextFiltered = filterInspectorItems(wm.items, wm.query);
-        wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
+        showItems(wm, fresh.items);
         wm.primaryHint = fresh.primaryHint;
         wm.statusNotice = `✓ Refreshed (${fresh.items.length} items)`;
         actions.renderNow();
@@ -634,9 +670,7 @@ export function handleInspectorModalKey(
         if (tui.closed || tui.hostGen !== hostGen) return;
         const fresh = await loadResourceInspector(tui, 'skills');
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && inspectorRefreshTicketMap.get(wm) === ticket) {
-          wm.items = fresh.items;
-          const nextFiltered = filterInspectorItems(wm.items, wm.query);
-          wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
+          showItems(wm, fresh.items);
           wm.statusNotice = `${focused.label}: ${actionLabel}`;
           actions.renderNow();
         }
@@ -676,9 +710,7 @@ export function handleInspectorModalKey(
           if (tui.closed || tui.hostGen !== hostGen) return;
           const fresh = await loadResourceInspector(tui, 'schedules');
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && inspectorRefreshTicketMap.get(wm) === ticket) {
-            wm.items = fresh.items;
-            const nextFiltered = filterInspectorItems(wm.items, wm.query);
-            wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
+            showItems(wm, fresh.items);
             wm.statusNotice = `${focused.label}: ${nextEnabled ? 'enabled' : 'disabled'}`;
             actions.renderNow();
           }
@@ -689,8 +721,8 @@ export function handleInspectorModalKey(
             actions.renderNow();
           }
         });
-    } else if (wm.resourceKind === 'channels') {
-      if (wm.primaryHint) createAccountCode(tui, actions, wm, focused);
+    } else if (wm.resourceKind === 'channels' && wm.primaryHint) {
+      createAccountCode(tui, actions, wm, focused);
     } else if (wm.resourceKind === 'workflows') {
       const wfOpKey = `wf:run:${focused.id}`;
       if (isModalInFlight(wm, wfOpKey)) return;
@@ -717,9 +749,11 @@ export function handleInspectorModalKey(
       void callAutoEnableRpc<{ content: string }>(tui, 'mod-skills', 'skills.read', { id: focused.id, project: focused.project, allowUnapproved: true })
         .then((res) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-            const lines = stripAllAnsi(res.content).split(/\r?\n/).slice(0, 14);
+            const lines = stripAllAnsi(res.content).split(/\r?\n/);
             wm.items = wm.items.map((item) => item.id === focused.id && item.project === focused.project ? { ...item, detailLines: lines } : item);
-            wm.statusNotice = `Loaded ${focused.label}`;
+            const shown = filterInspectorItems(wm.items, wm.query)[wm.selectedIndex];
+            if (shown?.id === focused.id && shown.project === focused.project) wm.readFrom = 0;
+            wm.statusNotice = undefined;
             actions.renderNow();
           }
         })
@@ -763,9 +797,13 @@ export function handleInspectorModalKey(
             setModalInFlight(wm, opKey, false);
           });
       }
+    } else {
+      wm.readFrom ??= 0;
+      wm.statusNotice = undefined;
+      actions.renderNow();
     }
   } else if (((ev.ctrl && ev.name === 'd') || ev.name === 'delete') && focused) {
-    if (wm.query.length > 0 && ev.name === 'delete') {
+    if (wm.query.length > 0 && wm.readFrom === undefined && ev.name === 'delete') {
       wm.statusNotice = 'Clear search (Ctrl+U) before pressing Delete, or press Ctrl+D twice to remove';
       actions.renderNow();
       return;
@@ -802,9 +840,7 @@ export function handleInspectorModalKey(
       if (tui.closed || tui.hostGen !== hostGen) return;
       const fresh = await loadResourceInspector(tui, wm.resourceKind);
       if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && inspectorRefreshTicketMap.get(wm) === ticket) {
-        wm.items = fresh.items;
-        const nextFiltered = filterInspectorItems(wm.items, wm.query);
-        wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
+        showItems(wm, fresh.items);
         wm.statusNotice = `Removed "${focused.label}"`;
         actions.renderNow();
       }

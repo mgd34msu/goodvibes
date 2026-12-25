@@ -38,7 +38,7 @@ export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
     }
     if (!dataBase64OrUri) {
       setParsed(null);
-      setError('Document binary payload is not attached in memory.');
+      setError('the file itself was not kept.');
       setLoading(false);
       return undefined;
     }
@@ -51,7 +51,7 @@ export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
 
     const bytes = decodeBase64Bytes(dataBase64OrUri);
     if (!bytes) {
-      setError('Could not decode base64 document payload.');
+      setError('it is damaged or larger than 16 MB.');
       setLoading(false);
       return undefined;
     }
@@ -75,6 +75,8 @@ export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
     };
   }, [dataBase64OrUri, kind, preParsed]);
 
+  const pageCount = parsed?.kind === 'pdf' ? parsed.pageCount ?? parsed.pages.length : 0;
+
   return (
     <div
       className="gv-card"
@@ -88,7 +90,7 @@ export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
           <strong>{title}</strong>
           <span className="gv-pill">{kind.toUpperCase()}</span>
           {parsed?.kind === 'pdf' && (
-            <span className="gv-pill gv-mono">PDF {parsed.version} · {parsed.pages.length} page{parsed.pages.length === 1 ? '' : 's'}</span>
+            <span className="gv-pill gv-mono">PDF {parsed.version} · {pageCount} page{pageCount === 1 ? '' : 's'}</span>
           )}
         </div>
         {onDownload && (
@@ -101,7 +103,7 @@ export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
       {loading && <div className="gv-muted" style={{ fontSize: 12 }}>Parsing {kind.toUpperCase()} locally…</div>}
       {error && (
         <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
-          Could not render {kind.toUpperCase()} inline: {error}
+          This {kind.toUpperCase()} can't be shown here: {error}
         </div>
       )}
 
@@ -122,7 +124,7 @@ export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
                   <ChevronLeft size={12} /> Prev
                 </button>
                 <span className="gv-pill gv-mono">
-                  Page {clampedIdx + 1} of {parsed.pages.length}
+                  Page {clampedIdx + 1} of {pageCount}
                 </span>
                 <button
                   type="button"
@@ -171,14 +173,23 @@ export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
             >
               {page && page.lines.length > 0 ? (
                 page.lines.map((line, i) => (
-                  <p key={i} style={{ margin: '0 0 6px 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                  <p key={i} dir="auto" style={{ margin: '0 0 6px 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
                     {line}
                   </p>
                 ))
               ) : (
-                <div className="gv-muted">No extractable text layer found on page {clampedIdx + 1}.</div>
+                <div className="gv-muted">
+                  {page?.isUnreadable
+                    ? "The text of this page can't be read here. Open the file in another program to see it."
+                    : 'This page has no text. Open the file in another program to see it.'}
+                </div>
               )}
             </div>
+            {pageCount > parsed.pages.length && clampedIdx === parsed.pages.length - 1 && (
+              <div className="gv-muted" style={{ fontSize: 12 }}>
+                The file is too large to show all of it here. The other {pageCount - parsed.pages.length} pages are left out.
+              </div>
+            )}
           </div>
         );
       })()}

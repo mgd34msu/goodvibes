@@ -10,7 +10,8 @@ import {
   type RelayTunnelConnection,
 } from '@goodvibes/client-runtime';
 import type { OneUseSecretPromptRecord, SessionRecord } from '@goodvibes/contracts';
-import { DocumentSafetyLimitError, parsePdfDocument } from '../lib/document-parsers.ts';
+import { DocumentSafetyLimitError } from '../lib/document-parsers.ts';
+import { parsePdfDocument } from '../lib/pdf-text.ts';
 import { createGhosttyWasmTerminalBackend, isSafeSelfHostedWasmUrl } from '../lib/ghostty-terminal-backend.ts';
 import { fetchRelayedPreviewDocument } from '../lib/preview-tunnel-client.ts';
 import { readTerminalTheme, type TerminalBackend, type TerminalBackendSelection } from '../lib/terminal-backend.ts';

@@ -7,11 +7,11 @@ import type { MessageRecord } from '@goodvibes/contracts';
 import {
   detectDocumentKind,
   parseDocxDocument,
-  parsePdfDocument,
   parsePptxDocument,
   parseSafeZipArchive,
   parseXlsxDocument,
 } from '../lib/document-parsers.ts';
+import { parsePdfDocument } from '../lib/pdf-text.ts';
 import { subscribeDesktopMenuEvents } from '../lib/desktop-bridge.ts';
 import {
   createTerminalBackend,

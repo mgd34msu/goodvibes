@@ -2333,7 +2333,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   listDueSuspensions(now = Date.now()): TurnSuspensionRecord[] { return treeDurable.listDueSuspensionsInDb(this.db, now); }
   resumeSuspension(suspensionId: string, opts?: { readonly resumedAt?: number | undefined; readonly resumedBy?: 'timer' | 'signal' | 'manual' | undefined; readonly signalName?: string | undefined }): TurnSuspensionRecord | undefined { return treeDurable.resumeSuspensionWithBridge(this.treeDurableBridge, suspensionId, opts); }
   recordTurnSignal(input: treeDurable.RecordTurnSignalInput): { readonly signal: TurnSignalRecord; readonly deduplicated: boolean } { return treeDurable.recordTurnSignalWithBridge(this.treeDurableBridge, input); }
-  consumeTurnSignal(sessionId: string, signalName: string, deliveredAt?: number): TurnSignalRecord | undefined { return treeDurable.consumeTurnSignalInDb(this.db, sessionId, signalName, deliveredAt); }
+  markTurnSignalDelivered(signalId: string, deliveredAt?: number): boolean { return treeDurable.markTurnSignalDeliveredInDb(this.db, signalId, deliveredAt); }
   createCodemodeRun(input: treeDurable.CreateCodemodeRunInput): CodemodeRunRecord { return treeDurable.createCodemodeRunInDb(this.db, input); }
   getCodemodeRun(runId: string): CodemodeRunRecord | undefined { return treeDurable.getCodemodeRunInDb(this.db, runId); }
   appendCodemodeJournalEntry(input: treeDurable.AppendCodemodeJournalEntryInput): CodemodeJournalEntry { return treeDurable.appendCodemodeJournalEntryInDb(this.db, input); }

@@ -299,13 +299,15 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
 
       let resumed = false;
       let resumedSuspensionId: string | undefined;
-      const activeSusp = sink.getActiveSuspension(p.sessionId);
+      // A signal that has woken a wait already is not for the next one: its sender only repeats it.
+      const isRepeated = recorded.signal.deliveredAt !== undefined;
+      const activeSusp = isRepeated ? undefined : sink.getActiveSuspension(p.sessionId);
       if (
         activeSusp
         && activeSusp.status === 'suspended'
         && (!activeSusp.signalName || activeSusp.signalName === p.signalName)
       ) {
-        sink.consumeTurnSignal(p.sessionId, p.signalName, daemon.clockNow());
+        sink.markTurnSignalDelivered(recorded.signal.id, daemon.clockNow());
         const execution = requireExecution();
         const resumeRes = await execution.resumeSuspendedTurn(activeSusp, {
           resumedBy: 'signal',
@@ -314,6 +316,9 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         });
         resumed = resumeRes.resumed;
         if (resumed) resumedSuspensionId = activeSusp.id;
+      } else if (!isRepeated && daemon.externalProtocols?.signalBeforeWait(p.sessionId, p.signalName, payload)) {
+        sink.markTurnSignalDelivered(recorded.signal.id, daemon.clockNow());
+        resumed = true;
       }
 
       return {

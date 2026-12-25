@@ -198,6 +198,11 @@ describe('BootRollbackCoordinator hardening', () => {
       writeFileSync(`${daemonPath}.previous`, 'daemon-good-4.0.0', 'utf8');
       writeFileSync(`${cliPath}.previous`, 'cli-good-4.0.0', 'utf8');
       writeFileSync(`${agentPath}.previous`, 'agent-good-4.0.0', 'utf8');
+      const webApp = join(runtimeDir, 'web-dist');
+      mkdirSync(webApp);
+      mkdirSync(`${webApp}.previous`);
+      writeFileSync(join(webApp, 'index.html'), 'web-bad-4.1.0', 'utf8');
+      writeFileSync(join(`${webApp}.previous`, 'index.html'), 'web-good-4.0.0', 'utf8');
       writePreviousVersionSidecar(daemonPath, '4.0.0');
       writePreviousVersionSidecar(cliPath, '4.0.0');
       writePreviousVersionSidecar(agentPath, '4.0.0');
@@ -247,6 +252,7 @@ describe('BootRollbackCoordinator hardening', () => {
       expect(readFileSync(daemonPath, 'utf8')).toBe('daemon-good-4.0.0');
       expect(readFileSync(cliPath, 'utf8')).toBe('cli-good-4.0.0');
       expect(readFileSync(agentPath, 'utf8')).toBe('agent-good-4.0.0');
+      expect(readFileSync(join(webApp, 'index.html'), 'utf8')).toBe('web-good-4.0.0');
 
       expect(readFileSync(`${daemonPath}.previous`, 'utf8')).toBe('daemon-bad-4.1.0');
       expect(readFileSync(`${cliPath}.previous`, 'utf8')).toBe('cli-bad-4.1.0');

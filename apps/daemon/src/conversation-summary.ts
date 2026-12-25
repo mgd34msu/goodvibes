@@ -68,9 +68,9 @@ export function undoSummary(sink: EventSink, sessionId: string, summary: Compact
 }
 
 /** Make `messages` what the model has up to `last`, the newest stored message. */
-function keepWhole(sink: EventSink, last: MessageRecord, messages: readonly CompactableMessage[], summaryId: string): void {
+function keepWhole(sink: EventSink, dataDir: string, last: MessageRecord, messages: readonly CompactableMessage[], summaryId: string): void {
   if (last.turnId === undefined) throw new Error(`Message ${last.id} belongs to no turn`);
-  keepConversation(sink, { sessionId: last.sessionId, turnId: last.turnId }, messages as ConversationMessage[], { startsTurn: false, summaryId });
+  keepConversation(sink, dataDir, { sessionId: last.sessionId, turnId: last.turnId }, messages as ConversationMessage[], { startsTurn: false, summaryId });
 }
 
 /** The newest message holds the conversation of the model, by its turn. */
@@ -80,6 +80,7 @@ const withTurn = (messages: readonly MessageRecord[], summaryId: string): Messag
 /** Store a transcript under messages of its own, for which the model has `conversation`. */
 export function storeRestored(
   sink: EventSink,
+  dataDir: string,
   sessionId: string,
   messages: readonly MessageRecord[],
   conversation: readonly CompactableMessage[],
@@ -88,7 +89,7 @@ export function storeRestored(
   const stored = withTurn(messages, summaryId);
   const last = stored.at(-1);
   replaceTranscript(sink, sessionId, stored, undefined, () => {
-    if (last) keepWhole(sink, last, conversation, summaryId);
+    if (last) keepWhole(sink, dataDir, last, conversation, summaryId);
   });
 }
 
@@ -98,6 +99,7 @@ export function storeRestored(
  */
 export function storeSummary(
   sink: EventSink,
+  dataDir: string,
   sessionId: string,
   before: readonly MessageRecord[],
   compacted: readonly CompactableMessage[],
@@ -139,6 +141,6 @@ export function storeSummary(
   const beside = readKeptBesideMessages(sink.db, sessionId);
   replaceTranscript(sink, sessionId, rows, sink.getSession(sessionId)?.activeLeafId ? last.id : undefined, () => {
     putBackBesideMessages(sink.db, sessionId, beside);
-    keepWhole(sink, last, conversation, summaryId);
+    keepWhole(sink, dataDir, last, conversation, summaryId);
   });
 }

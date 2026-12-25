@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import type { AgentDriver } from '@goodvibes/driver-core';
-import { extractReleaseArchive } from './archive-extract.ts';
 import { DaemonAutoUpdater, defaultReleaseAssetName } from './auto-updater.ts';
 import { startDaemon } from './server.ts';
 
@@ -871,7 +870,7 @@ describe('multi-binary archive extraction and unified DaemonAutoUpdater', () => 
     }
   });
 
-  test('rejects adversarial .tar.gz archives (tar-slip, PAX traversal, symlink, hardlink, FIFO, unexpected executable, gzip bomb) without touching live binaries', async () => {
+  test('refuses unsafe archives, one there is no room for and programs that do not run, without touching live binaries', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-archive-adv-'));
     try {
       const binDir = join(dir, 'runtime');
@@ -883,51 +882,39 @@ describe('multi-binary archive extraction and unified DaemonAutoUpdater', () => 
       writeFileSync(cliPath, 'cli-v4.0.0', 'utf8');
       writeFileSync(agentPath, 'agent-v4.0.0', 'utf8');
 
-      // Direct extractor checks for every adversarial class
       const tarSlip = buildTarGz([
         { name: 'goodvibes-daemon', content: 'ok' },
         { name: '../escape', content: 'pwn' },
       ]);
-      expect(() => extractReleaseArchive(tarSlip, { format: 'tar.gz', platform: 'posix' })).toThrow(/unsafe archive entry path/i);
 
       const paxSlip = buildTarGz([
         { name: 'goodvibes-daemon', content: 'ok' },
         { name: 'web-dist/placeholder', paxPath: 'web-dist/../../escape.txt', content: 'pwn' },
       ]);
-      expect(() => extractReleaseArchive(paxSlip, { format: 'tar.gz', platform: 'posix' })).toThrow(/unsafe archive entry path/i);
 
       const symlinkTar = buildTarGz([
         { name: 'goodvibes-daemon', content: 'ok' },
         { name: 'web-dist/evil-link', typeFlag: '2', linkName: '/etc/shadow' },
       ]);
-      expect(() => extractReleaseArchive(symlinkTar, { format: 'tar.gz', platform: 'posix' })).toThrow(/symlink|link target/i);
 
       const hardlinkTar = buildTarGz([
         { name: 'goodvibes-daemon', content: 'ok' },
         { name: 'web-dist/evil-hardlink', typeFlag: '1', linkName: 'goodvibes-daemon' },
       ]);
-      expect(() => extractReleaseArchive(hardlinkTar, { format: 'tar.gz', platform: 'posix' })).toThrow(/hardlink|link target/i);
 
       const fifoTar = buildTarGz([
         { name: 'goodvibes-daemon', content: 'ok' },
         { name: 'web-dist/pipe', typeFlag: '6' },
       ]);
-      expect(() => extractReleaseArchive(fifoTar, { format: 'tar.gz', platform: 'posix' })).toThrow(/unsafe tar entry type/i);
 
       const unexpectedExeTar = buildTarGz([
         { name: 'goodvibes-daemon', content: 'ok' },
         { name: 'evil-helper', content: '#!/bin/sh\necho pwn\n' },
       ]);
-      expect(() => extractReleaseArchive(unexpectedExeTar, { format: 'tar.gz', platform: 'posix' })).toThrow(/unexpected file entry/i);
 
-      // Gzip bomb: 2 MiB of zeroes compresses to ~2 KiB, fails maxTotalBytes = 32 KiB inside zlib
-      const bombRaw = new Uint8Array(2 * 1024 * 1024);
-      const bombGz = gzipSync(bombRaw);
-      const bombBytes = Uint8Array.from(bombGz);
-      expect(bombBytes.byteLength).toBeLessThan(8 * 1024);
-      expect(() =>
-        extractReleaseArchive(bombBytes, { format: 'tar.gz', platform: 'posix', maxTotalBytes: 32 * 1024 }),
-      ).toThrow(/exceeded maximum limit/i);
+      // Small to download, and bigger than what is free once it is unpacked
+      const big = buildTarGz([{ name: 'goodvibes-daemon', content: new Uint8Array(3_000_000) }]);
+      expect(big.byteLength).toBeLessThan(100_000);
 
       // Programs that would leave nothing that runs, or an older version, in place of the one that works
       const notRunning = buildTarGz([
@@ -938,12 +925,14 @@ describe('multi-binary archive extraction and unified DaemonAutoUpdater', () => 
         { name: 'goodvibes', content: standIn('goodvibes', '4.3.0') },
       ]);
 
-      // End-to-end through DaemonAutoUpdater for tar-slip, symlink, unexpected binary, and gzip bomb
-      const cases: ReadonlyArray<{ readonly label: string; readonly bytes: Uint8Array<ArrayBuffer>; readonly pattern: RegExp; readonly maxAssetBytes?: number }> = [
+      const cases: ReadonlyArray<{ readonly label: string; readonly bytes: Uint8Array<ArrayBuffer>; readonly pattern: RegExp; readonly free?: number }> = [
         { label: 'tar-slip', bytes: tarSlip, pattern: /unsafe archive entry path/i },
+        { label: 'pax-slip', bytes: paxSlip, pattern: /unsafe archive entry path/i },
         { label: 'symlink', bytes: symlinkTar, pattern: /symlink|link target/i },
+        { label: 'hardlink', bytes: hardlinkTar, pattern: /hardlink|link target/i },
+        { label: 'fifo', bytes: fifoTar, pattern: /unsafe tar entry type/i },
         { label: 'unexpected-exe', bytes: unexpectedExeTar, pattern: /unexpected file entry/i },
-        { label: 'gzip-bomb', bytes: bombBytes, pattern: /exceeded maximum limit/i, maxAssetBytes: 32 * 1024 },
+        { label: 'no room', bytes: big, pattern: /not enough space on the disk: 4\.4\.0 needs 4 MB in .*, and 2 MB are free\. 4\.0\.0 stays/, free: 2_000_000 },
         { label: 'does not run', bytes: notRunning, pattern: /goodvibes-daemon does not run on this computer: cannot open shared object file\. 4\.0\.0 stays/ },
         { label: 'another version', bytes: otherVersion, pattern: /goodvibes is not 4\.4\.0: it says "goodvibes 4\.3\.0"\. 4\.0\.0 stays/ },
       ];
@@ -956,7 +945,7 @@ describe('multi-binary archive extraction and unified DaemonAutoUpdater', () => 
           binaryPath: daemonPath,
           assetName: 'goodvibes-v4-linux-x64.tar.gz',
           releasesLatestUrl: 'https://releases.example.test/latest',
-          ...(c.maxAssetBytes !== undefined ? { maxAssetBytes: c.maxAssetBytes } : {}),
+          freeSpaceIn: () => c.free,
           isIdle: () => true,
           requestRestart: () => ({ ok: true }),
           fetchImpl: async (input) => {

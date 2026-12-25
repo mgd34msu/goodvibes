@@ -4,10 +4,11 @@ import { pause } from './imap-reread.ts';
 import { keepReceivedAttachments, type ReceivedAttachment } from './received-attachments.ts';
 
 /**
- * 4.4.0 and before kept only one text of a fetched mail and neither what it has attached nor where its answers go, did
- * not know every character set, and from an IMAP server showed the raw files where there was no text. Each of those mails carries in
- * `attachment_tries` how often it may still be looked at in its account; the mark goes away once that is done, so a job
- * that was interrupted goes on where it stopped.
+ * 4.4.0 and before kept only one text of a fetched mail, without the addresses its links go to, and neither what it has
+ * attached nor where its answers go. They kept one of several receivers and an Outlook sender without the name, did not
+ * know every character set, and from an IMAP server showed the raw files where there was no text. Each of those mails
+ * carries in `attachment_tries` how often it may still be looked at in its account; the mark goes away once that is
+ * done, so a job that was interrupted goes on where it stopped.
  */
 export const LOOK_AGAIN_TRIES = 3;
 
@@ -58,11 +59,8 @@ function nextOldMails(db: Database, accountId: string, { isImap, atOnce }: OldMa
   return mails.filter((m) => m.tries === LOOK_AGAIN_TRIES);
 }
 
-/** Letters that could not be read, or a name still written the way it travels. */
-const UNREADABLE = /\ufffd|=\?[^?\s]+\?[bq]\?/i;
-
 /** Put a stored mail right. No mail counts as new through it or is matched to a wait. */
-function takeOver(db: Database, id: string, now: FoundMail): void {
+function takeOver(db: Database, id: string, found: FoundMail): void {
   const stored = db.query<{
     folder: string; from: string; to: string; subject: string; flags: string | null; thread: string | null; account: string; inReplyTo: string | null;
   }, [string]>(
@@ -73,21 +71,18 @@ function takeOver(db: Database, id: string, now: FoundMail): void {
   if (!stored) return;
   // A draft that was changed here says something else than the one in the account.
   const isOwnVersion = stored.folder === 'drafts' && (stored.flags?.includes('\\\\Draft') ?? false);
-  const text = isOwnVersion ? undefined : now.text;
-  keepReceivedAttachments(db, id, text === undefined ? now.attachments.map(({ textAt: _, ...attachment }) => attachment) : now.attachments);
-  const readable = (before: string, after: string | undefined): string => (
-    after && !isOwnVersion && UNREADABLE.test(before) && !UNREADABLE.test(after) ? after : before
-  );
-  const subject = readable(stored.subject, now.subject);
+  const now: Partial<FoundMail> = isOwnVersion ? {} : found;
+  const { text } = now;
+  keepReceivedAttachments(db, id, text === undefined ? found.attachments.map(({ textAt: _, ...attachment }) => attachment) : found.attachments);
+  const subject = now.subject || stored.subject || '(no subject)';
   const isThreadOfSubject = !stored.inReplyTo && (stored.thread?.startsWith(LOCAL_THREAD) ?? false);
   db.query('UPDATE mod_emails SET body = COALESCE(?, body), from_addr = ?, to_addr = ?, reply_to = ?, subject = ?, thread_id = ? WHERE id = ?').run(
     text ?? null,
-    readable(stored.from, now.from),
-    // Of several receivers only the first was kept, or all of them as one name.
-    now.to && !isOwnVersion && !UNREADABLE.test(now.to) ? now.to : stored.to,
-    now.replyTo ?? null,
+    now.from || stored.from,
+    now.to || stored.to,
+    found.replyTo ?? null,
     subject,
-    subject !== stored.subject && isThreadOfSubject ? localThread(stored.account, bareSubject(subject) || id) : stored.thread,
+    isThreadOfSubject ? localThread(stored.account, bareSubject(subject) || id) : stored.thread,
     id,
   );
 }

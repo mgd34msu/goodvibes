@@ -41,6 +41,7 @@ import { JobsHere } from './cluster-jobs-here.ts';
 import { FoundProjectSchema, ProjectSearch } from './cluster-project-search.ts';
 import { keepReadTexts, startedFrom } from './cluster-started-from.ts';
 import { postToWorker } from './cluster-worker-http.ts';
+import type { CutOffWork, JobSessions } from './cut-off-work.ts';
 import type {
   DaemonContext,
   SpawnDelegatedSessionRequest,
@@ -78,8 +79,10 @@ export interface DaemonClusterBridges {
   readonly worksElsewhere: (sessionId: string) => boolean;
   /** Stops the agent of a session on the machine it works on; false when it works on none. */
   readonly stopElsewhere: (sessionId: string) => boolean;
-  /** Whether a session here works, or worked, on a job of another machine. */
-  readonly isJobOfAnother: (sessionId: string) => boolean;
+  /** Whether a session here works (`open`) or has worked on a job of another machine. */
+  readonly jobStateOf: JobSessions['stateOf'];
+  /** Goes on with the jobs of other machines that a restart cut off. */
+  readonly goOnWithJobs: () => void;
   readonly trySpawnRemoteDelegatedSession: (
     req: SpawnDelegatedSessionRequest & { readonly onSessionCreated?: ((sessionId: string) => void) | undefined },
   ) => Promise<SpawnDelegatedSessionResult | null>;
@@ -172,6 +175,8 @@ export type ClusterBridgeDaemonPort = Pick<
 > & {
   readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore' | 'ciWatchService'>;
   readonly programActivities: Pick<DaemonContext['programActivities'], 'showElsewhere'>;
+  readonly pausedFleetSessions: ReadonlySet<string>;
+  readonly cutOffWork: Pick<CutOffWork, 'hasStarted' | 'goOnWithJob'>;
 };
 
 function toClusterManagedPolicy(daemon: Pick<DaemonContext, 'managedPolicy'>): ClusterManagedPolicy | null {
@@ -536,7 +541,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     }
     const where = onlyIn ? ` Without Git it is the same project only in ${onlyIn}, and without Git there too.` : '';
     if (!job.isNamed) {
-      throw new Error(`Nothing was started: no machine that can take this says it has ${what}. Open it on one of them first: ${labels(nodeIds)}.${where}`);
+      const noAnswer = silent.length > 0 ? ` No answer came from ${labels(silent)}: check that it is awake and runs the same version of GoodVibes.` : '';
+      throw new Error(`Nothing was started: no machine that can take this says it has ${what}. Open it on one of them first: ${labels(nodeIds)}.${where}${noAnswer}`);
     }
     if (silent.length > 0) {
       throw new Error(`Nothing was started: ${labels(nodeIds)} did not say whether it has ${what}. Check that it is awake and runs the same version of GoodVibes.`);
@@ -1012,7 +1018,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     handleRemoteFleetControl,
     worksElsewhere: (sessionId) => jobsElsewhere?.has(sessionId) === true,
     stopElsewhere: (sessionId) => jobsElsewhere?.stop(sessionId) === true,
-    isJobOfAnother: (sessionId) => jobLeaseManager?.isWorkerSession(sessionId) === true,
+    jobStateOf: (sessionId) => (jobs?.here.has(sessionId) ? 'open' : jobLeaseManager?.isWorkerSession(sessionId) ? 'over' : undefined),
+    goOnWithJobs: () => jobs?.here.goOn(),
     trySpawnRemoteDelegatedSession,
     startOnLeader,
     takeCiFailure: async (failure, mayRepair, lookUp) => {

@@ -875,6 +875,8 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   private masterKey: Buffer | null = null;
   private lastStoreIdentity: string | null = null;
   private entries: Record<string, StoredSecretEntry> = Object.create(null) as Record<string, StoredSecretEntry>;
+  /** Keys that are answered with the entry of another one. */
+  private readonly standIns = new Map<string, { readonly from: string; readonly onEnded: () => void }>();
   private readonly externalRefResolvers = new Map<string, ExternalSecretRefResolver>();
   private readonly asyncExternalRefResolvers = new WeakSet<ExternalSecretRefResolver>();
   private readonly externalRefCache = new Map<string, { readonly scheme: string; readonly value: string; readonly expiresAt: number }>();
@@ -1958,28 +1960,53 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       this.cacheGeneration += 1;
       this.invalidateExternalRefCacheForValue(previous?.value);
       this.invalidateExternalRefCacheForValue(value);
+      this.endStandIn(key);
       return { key, scope: effectiveScope, updatedAt };
     });
+  }
+
+  /**
+   * From now on `keyRaw` is answered with what is stored under `from`. The file stays as it is, so a version of
+   * GoodVibes that comes back finds there what it left. Ends when somebody writes or deletes `keyRaw`.
+   */
+  answerWith(keyRaw: string, from: string, onEnded: () => void): void {
+    this.standIns.set(validateSecretKey(keyRaw), { from: validateSecretKey(from), onEnded });
+    this.cacheGeneration += 1;
+  }
+
+  private endStandIn(key: string): boolean {
+    const standIn = this.standIns.get(key);
+    this.standIns.delete(key);
+    standIn?.onEnded();
+    return standIn !== undefined;
+  }
+
+  private entryOf(key: string): StoredSecretEntry | undefined {
+    const standIn = this.standIns.get(key);
+    return (standIn && this.entries[standIn.from]) ?? this.entries[key];
   }
 
   /** Server-side secret read (NEVER exposed directly over operator RPCs). */
   get(keyRaw: string): string | undefined {
     const key = validateSecretKey(keyRaw);
     this.syncFromDiskIfChanged();
-    return this.entries[key]?.value;
+    return this.entryOf(key)?.value;
   }
 
   has(keyRaw: string): boolean {
     const key = validateSecretKey(keyRaw);
     this.syncFromDiskIfChanged();
-    return Object.prototype.hasOwnProperty.call(this.entries, key);
+    return this.entryOf(key) !== undefined;
   }
 
   /** List stored secret keys and scope metadata ONLY — never returns plaintext values. */
   list(): SecretMetadataRecord[] {
     this.syncFromDiskIfChanged();
-    return Object.entries(this.entries)
-      .map(([key, entry]) => ({ key, scope: entry.scope, updatedAt: entry.updatedAt }))
+    return [...new Set([...Object.keys(this.entries), ...this.standIns.keys()])]
+      .flatMap((key) => {
+        const entry = this.entryOf(key);
+        return entry ? [{ key, scope: entry.scope, updatedAt: entry.updatedAt }] : [];
+      })
       .sort((a, b) => a.key.localeCompare(b.key));
   }
 
@@ -1987,7 +2014,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     const key = validateSecretKey(keyRaw);
     return this.withWriteLock(() => {
       this.syncFromDiskIfChanged(true);
-      if (!Object.prototype.hasOwnProperty.call(this.entries, key)) return false;
+      if (!Object.prototype.hasOwnProperty.call(this.entries, key)) return this.endStandIn(key);
       const previous = this.entries[key]!;
       delete this.entries[key];
       try {
@@ -1998,6 +2025,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       }
       this.cacheGeneration += 1;
       this.invalidateExternalRefCacheForValue(previous.value);
+      this.endStandIn(key);
       return true;
     });
   }
@@ -2159,7 +2187,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       return undefined;
     }
     this.syncFromDiskIfChanged();
-    return this.entries[key]?.value;
+    return this.entryOf(key)?.value;
   }
 
   private parseAuthPrefixedSecretRef(value: string): { readonly prefix: string; readonly ref: string } | null {

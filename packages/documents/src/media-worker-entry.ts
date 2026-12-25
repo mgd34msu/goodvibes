@@ -1,6 +1,7 @@
 /** Reads pictures and PDFs in a thread of its own, which can be ended in the middle of the work. */
-import type { PagePictures, PdfPage } from './pdf.ts';
+import type { PagePictures, PdfPage, PdfPagePart, PdfWords } from './pdf.ts';
 import { pagesOfPdf, partOfPdf, picturesOfPdf } from './pdf-reader.ts';
+import { pageSizesOfPdf, pictureOfPart, wordsOfPdf } from './pdf-view-reader.ts';
 import { decodePictures } from './picture-decoders.ts';
 import type { Picture } from './pictures.ts';
 
@@ -9,7 +10,10 @@ export interface MediaTasks {
   readonly pictures: { readonly given: { readonly mimeType: string; readonly bytes: Uint8Array }; readonly result: readonly Picture[] };
   readonly pdfPages: { readonly given: { readonly bytes: Uint8Array }; readonly result: readonly PdfPage[] };
   readonly pdfPictures: { readonly given: PagePictures & { readonly bytes: Uint8Array }; readonly result: ReadonlyMap<number, Picture> };
-  readonly pdfPart: { readonly given: { readonly bytes: Uint8Array; readonly first: number; readonly last: number }; readonly result: Uint8Array };
+  readonly pdfCut: { readonly given: { readonly bytes: Uint8Array; readonly first: number; readonly last: number }; readonly result: Uint8Array };
+  readonly pdfSizes: { readonly given: { readonly path: string }; readonly result: ReadonlyArray<readonly [number, number]> };
+  readonly pdfPart: { readonly given: PdfPagePart & { readonly path: string }; readonly result: Picture };
+  readonly pdfWords: { readonly given: { readonly path: string; readonly first: number; readonly last: number }; readonly result: ReadonlyArray<readonly PdfWords[]> };
 }
 
 export type MediaTask = keyof MediaTasks;
@@ -21,12 +25,16 @@ declare const self: {
   postMessage(answer: MediaAnswer): void;
 };
 
-function done(request: MediaRequest): Promise<MediaTasks[MediaTask]['result']> {
+async function done(request: MediaRequest): Promise<MediaTasks[MediaTask]['result']> {
+  const fileAt = (path: string): Promise<Uint8Array> => Bun.file(path).bytes();
   switch (request.task) {
     case 'pictures': return decodePictures(request.given.mimeType, request.given.bytes);
     case 'pdfPages': return pagesOfPdf(request.given.bytes);
     case 'pdfPictures': return picturesOfPdf(request.given.bytes, request.given);
-    case 'pdfPart': return partOfPdf(request.given.bytes, request.given.first, request.given.last);
+    case 'pdfCut': return partOfPdf(request.given.bytes, request.given.first, request.given.last);
+    case 'pdfSizes': return pageSizesOfPdf(await fileAt(request.given.path));
+    case 'pdfPart': return pictureOfPart(await fileAt(request.given.path), request.given);
+    case 'pdfWords': return wordsOfPdf(await fileAt(request.given.path), request.given.first, request.given.last);
   }
 }
 

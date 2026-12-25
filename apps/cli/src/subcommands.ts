@@ -435,7 +435,7 @@ export async function handleServiceSubcommand(
     if (res.stderr) errOut(res.stderr);
     return res.exitCode;
   }
-  errOut(`Unknown service action "${sanitizeDisplayText(action)}" (expected print|status|check|install|start|stop|restart|uninstall)\n`);
+  errOut(`Unknown service action "${sanitizeDisplayText(action)}" (expected print|status|check|install|start|stop|restart|refresh|uninstall)\n`);
   return 2;
 }
 

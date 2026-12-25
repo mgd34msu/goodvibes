@@ -1,7 +1,7 @@
 import { accessSync, closeSync, constants as fsConstants, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
-import { withoutPersonalHooks } from '@goodvibes/sandbox';
+import { isOwnWorktreeSetting, withoutPersonalHooks } from '@goodvibes/sandbox';
 
 const MAX_GIT_CONFIG_BYTES = 512 * 1024;
 const MAX_GITFILE_BYTES = 8 * 1024;
@@ -762,8 +762,6 @@ export interface DiscoveredRepoLayout {
   readonly gitDir?: string | undefined;
   readonly commonDir?: string | undefined;
   readonly worktreeRoot?: string | undefined;
-  /** True when the repository was discovered via a `.git` file (e.g. linked worktree or Git submodule). */
-  readonly discoveredViaGitFile?: boolean | undefined;
 }
 
 export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
@@ -835,7 +833,6 @@ export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
           gitDir,
           ...(commonDir !== undefined ? { commonDir } : {}),
           worktreeRoot: cur,
-          discoveredViaGitFile: true,
         };
       } else {
         throw new GitHardeningError(`Refusing unsupported .git file type at "${dotGit}"`);
@@ -1373,6 +1370,8 @@ interface ConfigNeutralizationFindings {
   readonly httpExtraHeaders: Set<string>;
   readonly httpFollowRedirects: Set<string>;
   readonly pagerCommands: Set<string>;
+  /** Folders that `core.worktree` names, where Git has set it itself. */
+  readonly ownFolders: Set<string>;
   lfsPrograms: boolean;
   diffExternal: boolean;
   gpgProgram: boolean;
@@ -1434,48 +1433,39 @@ function assertSafeSubmoduleCoreWorktree(
   }
 }
 
-function assertSafeExactCoreWorktree(
+function assertOwnCoreWorktree(
   configPath: string,
   rawValue: string,
-  expectedWorktreeRoot: string,
-): void {
+  separateSettings: boolean,
+  opened: OpenedRepository,
+): string {
   const trimmed = rawValue.trim();
-  if (
-    !trimmed
-    || trimmed.includes('\0')
-    || isAbsolute(trimmed)
-    || trimmed.startsWith('~')
-    || (process.platform !== 'win32' && trimmed.includes('\\'))
-  ) {
-    throw new GitHardeningError(
-      `Refusing repo-local "core.worktree" override in "${configPath}"`,
-    );
-  }
-  let realConfigDir: string;
-  let realExpectedRoot: string;
+  let named: string;
   try {
-    realConfigDir = realpathSync(dirname(configPath));
-    realExpectedRoot = realpathSync(expectedWorktreeRoot);
+    const realConfigDir = realpathSync(dirname(configPath));
+    if (trimmed.startsWith('~')) throw new Error('not a path Git writes');
+    named = resolvePathPosixStrict(realConfigDir, trimmed, 'core.worktree', { allowMissingLeaf: true, rejectSymlinkLeaf: true })
+      ?? resolve(realConfigDir, trimmed);
   } catch {
-    throw new GitHardeningError(
-      `Refusing repo-local "core.worktree" override in "${configPath}"`,
-    );
+    throw new GitHardeningError(`Refusing repo-local "core.worktree" override in "${configPath}"`);
   }
-  const resolved = resolvePathPosixStrict(realConfigDir, trimmed, 'core.worktree', {
-    allowMissingLeaf: false,
-    rejectSymlinkLeaf: true,
-  });
-  if (resolved !== realExpectedRoot) {
-    throw new GitHardeningError(
-      `Refusing out-of-worktree "core.worktree" override in "${configPath}"`,
-    );
+  if (!isOwnWorktreeSetting({ file: configPath, named, separateSettings, opened })) {
+    throw new GitHardeningError(`Refusing out-of-worktree "core.worktree" override in "${configPath}"`);
   }
+  return named;
+}
+
+interface OpenedRepository {
+  readonly worktreeRoot: string;
+  readonly gitDir: string;
+  readonly commonDir?: string | undefined;
 }
 
 interface InspectConfigOptions {
   readonly isSubmoduleConfig?: boolean | undefined;
   readonly allowedWorktreeRoots?: readonly string[] | undefined;
-  readonly allowedExactWorktreeRoot?: string | undefined;
+  /** The settings are the ones of the repository that Git is opened in, here. */
+  readonly opened?: OpenedRepository | undefined;
 }
 
 function inspectConfigFileRecursive(
@@ -1512,8 +1502,10 @@ function inspectConfigFileRecursive(
     } else if (entry.section === 'core' && entry.subsection === undefined && entry.key === 'worktree') {
       if (options?.isSubmoduleConfig === true && depth === 0) {
         assertSafeSubmoduleCoreWorktree(normalized, entry.value, options.allowedWorktreeRoots ?? []);
-      } else if (options?.allowedExactWorktreeRoot !== undefined && depth === 0) {
-        assertSafeExactCoreWorktree(normalized, entry.value, options.allowedExactWorktreeRoot);
+      } else if (options?.opened !== undefined && depth === 0) {
+        const separateSettings = entries.some((other) =>
+          other.section === 'extensions' && other.subsection === undefined && other.key === 'worktreeconfig' && !/^(?:false|no|off|0*)$/i.test(other.value.trim()));
+        findings.ownFolders.add(assertOwnCoreWorktree(normalized, entry.value, separateSettings, options.opened));
       } else {
         throw new GitHardeningError(
           `Refusing repo-local "core.worktree" override in "${normalized}"`,
@@ -1757,22 +1749,18 @@ export function buildHardenedGitArgs(
       httpExtraHeaders: new Set<string>(),
       httpFollowRedirects: new Set<string>(),
       pagerCommands: new Set<string>(),
+      ownFolders: new Set<string>(),
       lfsPrograms: false,
       diffExternal: false,
       gpgProgram: false,
       objectFormatSha256: false,
     };
     const visited = new Set<string>();
-    const primaryGitFileConfig =
-      layout.discoveredViaGitFile === true && layout.gitDir !== undefined && layout.worktreeRoot !== undefined
-        ? resolve(join(layout.gitDir, 'config'))
-        : undefined;
+    const { worktreeRoot, gitDir, commonDir } = layout;
+    const opened = worktreeRoot !== undefined && gitDir !== undefined ? { worktreeRoot, gitDir, commonDir } : undefined;
+    const openedDirs = [gitDir, commonDir].flatMap((dir) => (dir === undefined ? [] : [resolve(dir)]));
     for (const cfg of layout.configFiles) {
-      const cfgOpts: InspectConfigOptions | undefined =
-        primaryGitFileConfig !== undefined && resolve(cfg) === primaryGitFileConfig
-          ? { allowedExactWorktreeRoot: layout.worktreeRoot }
-          : undefined;
-      inspectConfigFileRecursive(cfg, 0, visited, findings, cfgOpts);
+      inspectConfigFileRecursive(cfg, 0, visited, findings, openedDirs.includes(dirname(resolve(cfg))) ? { opened } : undefined);
     }
     const allowedWorktreeRoots: string[] = [];
     if (layout.worktreeRoot !== undefined) {
@@ -1781,6 +1769,7 @@ export function buildHardenedGitArgs(
     if (layout.commonDir !== undefined && basename(layout.commonDir) === '.git') {
       allowedWorktreeRoots.push(dirname(layout.commonDir));
     }
+    allowedWorktreeRoots.push(...findings.ownFolders);
     const subConfigOpts: InspectConfigOptions = {
       isSubmoduleConfig: true,
       allowedWorktreeRoots,

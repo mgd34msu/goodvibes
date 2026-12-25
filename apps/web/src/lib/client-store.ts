@@ -26,7 +26,8 @@ import type {
   SessionRecord,
   TurnUsage,
 } from '@goodvibes/contracts';
-import { isReplyNote } from '@goodvibes/contracts/message-parts';
+import { isReplyNote, MCP_APP_NOTE } from '@goodvibes/contracts/message-parts';
+import { MISSING_OWN_TURN_NOTE } from '@goodvibes/contracts/own-turn';
 
 const EMPTY_MESSAGES: readonly MessageRecord[] = Object.freeze([]);
 const EMPTY_QUEUED: readonly QueuedMessageRecord[] = Object.freeze([]);
@@ -306,16 +307,17 @@ export function useSessionQueued(
   return useClientStore(store, (s) => (sessionId ? (s.queuedBySession[sessionId] ?? EMPTY_QUEUED) : EMPTY_QUEUED));
 }
 
-/** What GoodVibes had to say about the replies of a session, by the message it is shown after; without one before the first message. */
+/** The notes kept in a session, by the message they are shown after; without one before the first message. */
 export function useReplyNotes(store: ClientStore, sessionId: string | undefined): ReadonlyMap<string | undefined, readonly SessionNote[]> {
   const notes = useClientStore(store, (s) => (sessionId ? s.notesBySession?.[sessionId] : undefined));
   return useMemo(() => {
     const byMessage = new Map<string | undefined, SessionNote[]>();
     for (const note of notes ?? []) {
-      if (!isReplyNote(note)) continue;
+      // These have a row of their own, or are only for the terminal.
+      if (note.id.startsWith(MISSING_OWN_TURN_NOTE) || note.text.startsWith(MCP_APP_NOTE)) continue;
       const known = byMessage.get(note.afterMessageId);
       if (!known) byMessage.set(note.afterMessageId, [note]);
-      else if (!known.some(({ text }) => text === note.text)) known.push(note);
+      else if (!isReplyNote(note) || !known.some(({ text }) => text === note.text)) known.push(note);
     }
     return byMessage;
   }, [notes]);

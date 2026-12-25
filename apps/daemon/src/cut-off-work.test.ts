@@ -71,13 +71,14 @@ function programHasIt(
   }, undefined);
 }
 
-test('A cut-off reply goes on, but not one that waited for an answer, was turned off, or belongs to an agent, the own agent or a command', () => {
-  boot('a.db', (sink, engine, conversations) => { leaveRunning(sink, engine, conversations); });
-  expect(boot('a.db', () => {})).toEqual(['GoodVibes was restarted while you were replying']);
+test('A cut-off reply goes on, but not one that waited for an answer, was turned off, or belongs to an agent or a command', () => {
+  for (const driverId of ['claude-code', 'native'] as const) {
+    boot(`${driverId}.db`, (sink, engine, conversations) => { leaveRunning(sink, engine, conversations, { driverId }); });
+    expect(boot(`${driverId}.db`, () => {})).toEqual(['GoodVibes was restarted while you were replying']);
+  }
 
   boot('b.db', (sink, engine, conversations) => {
     leaveRunning(sink, engine, conversations, { isAgent: true });
-    leaveRunning(sink, engine, conversations, { driverId: 'native' });
     leaveRunning(sink, engine, conversations, { text: '/compact' });
     const sessionId = leaveRunning(sink, engine, conversations);
     sink.commit([{
@@ -109,7 +110,6 @@ test('A chat that waits for a cut-off reply of the own agent gets it, or hears t
     const told: string[] = [];
     const prompts = boot(name, () => {}, {
       goOn: (_sessionId, _cutOff, send) => send(),
-      isAwaited: () => true,
       tellCutOff: (sessionId) => { told.push(sessionId); },
     });
     expect([prompts.length, told.length]).toEqual([...expected]);

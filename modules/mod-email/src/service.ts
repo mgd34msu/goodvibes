@@ -610,7 +610,7 @@ export class EmailService {
     const rawFromForTriage = sanitizeInboundHeader(input.rawFromAddr ?? input.fromAddr);
     const fromAddr = input.alreadyDecodedRfc2047 ? sanitizeInboundHeader(input.fromAddr) : formatDecodedAddressHeader(input.fromAddr);
     const toAddr = input.alreadyDecodedRfc2047 ? sanitizeInboundHeader(input.toAddr) : formatDecodedAddressHeader(input.toAddr);
-    const subject = sanitizeInboundHeader(input.alreadyDecodedRfc2047 ? input.subject : decodeRfc2047(input.subject));
+    const subject = sanitizeInboundHeader(input.alreadyDecodedRfc2047 ? input.subject : decodeRfc2047(input.subject)) || '(no subject)';
     const body = input.body;
     const messageId = input.messageId !== undefined
       ? (sanitizeInboundHeader(input.messageId) || undefined)
@@ -1617,7 +1617,7 @@ export class EmailService {
           fromAddr: from || 'unknown@gmail.com',
           toAddr: to || (folder === 'sent' || folder === 'drafts' ? '' : 'me@gmail.com'),
           replyTo: replyAddresses(mail.header('reply-to'), from),
-          subject: mail.header('subject') ?? '(no subject)',
+          subject: mail.header('subject') || '(no subject)',
           body: mail.text,
           ...(mail.receivedAt !== undefined ? { receivedAt: mail.receivedAt } : {}),
           folder,

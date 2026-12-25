@@ -1,0 +1,102 @@
+/**
+ * The pictures and PDFs that tools gave the model of GoodVibes' own agent, for when it opens the conversation again,
+ * also when the file they came from has changed or is gone by then. Each content is there once: every conversation that
+ * has it holds a link in its own folder, and what no conversation holds any more is removed.
+ */
+import { linkSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { copyFile, link, readdir, stat, unlink } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { ReadImage } from '@goodvibes/tools-core';
+import { attachmentFilesDir } from './attachment-files.ts';
+
+const PREFIX = 'seen-';
+
+const contentsDir = (dataDir: string): string => join(dataDir, 'attachments', 'seen');
+const ownPath = (dataDir: string, sessionId: string, hash: string): string => join(attachmentFilesDir(dataDir, sessionId), `${PREFIX}${hash}`);
+
+/** The hashes of what is in memory, as a summary keeps the whole conversation anew. */
+const hashes = new WeakMap<ReadImage, string>();
+
+const isThere = (path: string): boolean => statSync(path, { throwIfNoEntry: false }) !== undefined;
+
+/** A link to a file that is there, or can be made there. */
+function linked(from: string, to: string): boolean {
+  try {
+    linkSync(from, to);
+    return true;
+  } catch {
+    return isThere(to);
+  }
+}
+
+/** Keeps the content for the conversation, and gives the name to find it by. */
+export function keepSeenFile(dataDir: string, sessionId: string, file: ReadImage): string {
+  const known = hashes.get(file);
+  if (known && isThere(ownPath(dataDir, sessionId, known))) return known;
+  const bytes = Buffer.from(file.dataBase64, 'base64');
+  const hash = known ?? new Bun.CryptoHasher('sha256').update(bytes).digest('hex');
+  hashes.set(file, hash);
+  try {
+    write(dataDir, ownPath(dataDir, sessionId, hash), hash, bytes);
+  } catch (err) {
+    // The reply goes on. When the conversation is opened again, the model is told that the picture is gone.
+    console.error(`[goodvibes-daemon] A picture or PDF of session ${sessionId} could not be kept: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return hash;
+}
+
+function write(dataDir: string, own: string, hash: string, bytes: Uint8Array): void {
+  const shared = join(contentsDir(dataDir), hash);
+  if (isThere(own) || linked(shared, own)) return;
+  const unfinished = `${own}.new`;
+  writeFileSync(unfinished, bytes, { mode: 0o600 });
+  renameSync(unfinished, own);
+  mkdirSync(contentsDir(dataDir), { recursive: true, mode: 0o700 });
+  linked(own, shared);
+}
+
+/** The content in Base64, unless it is gone. */
+export function readSeenFile(dataDir: string, sessionId: string, hash: string): string | undefined {
+  try {
+    return readFileSync(ownPath(dataDir, sessionId, hash)).toString('base64');
+  } catch {
+    return undefined;
+  }
+}
+
+/** Gives a copy of a session what the session has. */
+export async function linkSeenFiles(dataDir: string, fromSessionId: string, toSessionId: string): Promise<void> {
+  const from = attachmentFilesDir(dataDir, fromSessionId);
+  const names = (await readdir(from)).filter((name) => name.startsWith(PREFIX));
+  if (names.length === 0) return;
+  const to = attachmentFilesDir(dataDir, toSessionId);
+  await Promise.all(names.map(async (name) => {
+    // Not every drive has links.
+    await link(join(from, name), join(to, name)).catch(() => copyFile(join(from, name), join(to, name)));
+  }));
+}
+
+let lastRemoval: Promise<void> = Promise.resolve();
+const nextRemoval = new Map<string, Promise<void>>();
+
+/** Removes what no conversation has any more. When many are deleted at once, one look serves all that came before it. */
+export function removeUnheldFiles(dataDir: string): Promise<void> {
+  const known = nextRemoval.get(dataDir);
+  if (known) return known;
+  const removal = lastRemoval.then(() => {
+    nextRemoval.delete(dataDir);
+    return removeUnheld(dataDir);
+  });
+  nextRemoval.set(dataDir, removal);
+  lastRemoval = removal.catch(() => {});
+  return removal;
+}
+
+async function removeUnheld(dataDir: string): Promise<void> {
+  const dir = contentsDir(dataDir);
+  const names = await readdir(dir).catch(() => []);
+  await Promise.all(names.map(async (name) => {
+    const path = join(dir, name);
+    if ((await stat(path)).nlink === 1) await unlink(path);
+  }));
+}

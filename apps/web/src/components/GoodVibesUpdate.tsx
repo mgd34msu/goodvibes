@@ -71,28 +71,29 @@ export function GoodVibesUpdate(props: {
     const found = await lookForUpdate(callWithStepUp, true);
     if (open.current !== host) return;
     setOverview(found);
-    onNotify?.(versionLine(found), found.isNewer ? 'info' : 'success');
+    onNotify?.(versionLine(found), found.problem ? 'error' : found.isNewer ? 'info' : 'success');
   });
   const update = (): Promise<void> => ask(async (host) => follow(host, await beginUpdate(callWithStepUp)));
 
-  const { job } = overview ?? {};
-  const said = failure ?? job?.message;
+  const { job, problem } = overview ?? {};
+  const said = failure ?? job?.message ?? problem?.message;
+  const isBad = failure !== undefined || (job ? job.status === 'failed' : problem !== undefined);
   const disabled = !client || !connected || isAsking || job?.status === 'running';
   return (
     <div className="gv-row-wrap" style={{ gap: 6, marginBottom: 8 }}>
-      {overview && <span style={{ flexBasis: '100%' }}>Version {versionLine(overview)}</span>}
+      {overview && <span style={{ flexBasis: '100%' }}>Version {versionLine({ ...overview, problem: undefined })}</span>}
       <button type="button" className="gv-btn" disabled={disabled} onClick={() => void look()}>
         <RefreshCw size={12} /> Check Updates
       </button>
-      {overview?.isNewer && (
+      {overview?.isNewer && !problem?.isFinal && (
         <button type="button" className="gv-btn gv-btn-accent" disabled={disabled} onClick={() => void update()}>
-          <Download size={12} /> Update
+          <Download size={12} /> {job?.status === 'failed' || problem ? 'Try Again' : 'Update'}
         </button>
       )}
       {said && (
         <span
           role="status"
-          className={failure !== undefined || job?.status === 'failed' ? 'gv-text-danger' : 'gv-muted'}
+          className={isBad ? 'gv-text-danger' : 'gv-muted'}
           style={{ flexBasis: '100%', overflowWrap: 'anywhere' }}
         >
           {said}{failure === undefined && job?.status === 'running' ? '…' : ''}

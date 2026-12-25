@@ -17,18 +17,21 @@ function entry(id: string, label: string, kind: 'info' | 'action', value: string
 
 /** The three rows of the settings. `failure` says why the newest version is not known. */
 export function versionEntries(overview?: UpdateOverview, failure?: string): SettingsModalEntry[] {
-  const { installed = LOOKING, newest, job } = overview ?? {};
+  const { installed = LOOKING, newest, job, problem } = overview ?? {};
   const known = newest ?? (failure === undefined ? LOOKING : 'not known');
   const running = job?.status === 'running';
+  const isRefused = !running && problem?.isFinal === true;
   return [
     entry('version:installed', 'Installed Version', 'info', installed, 'The version of GoodVibes that runs now.'),
     entry(LOOK_ID, 'Newest Version', 'action', known, failure ?? 'Press Enter to look again.'),
     entry(
       UPDATE_ID,
       'Update to the Newest Version',
-      'action',
-      running ? RUNNING : job?.status === 'failed' ? 'Try Again' : 'Update',
-      job ? `${job.message}${running ? '…' : ''}` : 'Installs the newest version once the running replies are finished, and restarts the service.',
+      isRefused ? 'info' : 'action',
+      running ? RUNNING : isRefused ? 'not installed' : job?.status === 'failed' || problem ? 'Try Again' : 'Update',
+      job
+        ? `${job.message}${running ? '…' : ''}`
+        : problem?.message ?? 'Installs the newest version once the running replies are finished, and restarts the service.',
     ),
   ];
 }

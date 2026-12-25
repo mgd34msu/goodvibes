@@ -62,6 +62,8 @@ export interface AgentElsewhere {
   /** A Pause or Resume its machine has not followed yet. */
   wanted?: 'pause' | 'resume' | undefined;
   askedAt: number;
+  /** How often GoodVibes was restarted there and the agent went on after that, as far as is known here. */
+  restarts?: number | undefined;
   /** The session has gone on here while the agent could not be followed: it only gets what the agent writes. */
   readonly isBeside?: boolean | undefined;
   /** Told once when the agent is over here, with what went wrong if anything did. */
@@ -74,6 +76,8 @@ interface StepElsewhere {
   readonly onWaiting: ((waitsOn: string | undefined) => void) | undefined;
   readonly resolve: (text: string) => void;
   readonly reject: (reason: Error) => void;
+  /** When its machine last said that it works on the step, or was still away. */
+  heardAt: number;
 }
 
 export class JobsElsewhere {
@@ -309,8 +313,8 @@ export class JobsElsewhere {
   }
 
   /**
-   * Waits for a step another machine has. It is over there when the workflow is cancelled here, and it is not
-   * run again when that machine is lost while it works on it.
+   * Waits for a step another machine has. It is over there when the workflow is cancelled here. While that machine is
+   * away the step waits for it to come back; when it is back and knows nothing of the step, the step is not run again.
    */
   async awaitStep(
     lease: JobLeaseRecord,
@@ -319,7 +323,7 @@ export class JobsElsewhere {
     mayStop: () => boolean,
   ): Promise<string> {
     const { promise, resolve, reject } = Promise.withResolvers<string>();
-    this.steps.set(lease.jobId, { lease, onWaiting, resolve, reject });
+    this.steps.set(lease.jobId, { lease, onWaiting, resolve, reject, heardAt: this.daemon.clockNow() });
     const onAbort = (): void => {
       if (!this.takeStep(lease)) return;
       reject(new Error('Workflow cancelled'));
@@ -410,8 +414,9 @@ export class JobsElsewhere {
       // What is paused, or is to be paused or resumed once its machine is back, is not given up meanwhile.
       if (agent.isPaused || agent.wanted) this.leases.extendLeases(AFTER_AWAY_MS, agent.jobId);
     }
-    const expired = this.leases.reclaimExpiredLeases().filter((lease) => lease.ownerNodeId === this.me);
     const now = this.daemon.clockNow();
+    for (const step of this.steps.values()) this.waitForStep(step, now);
+    const expired = this.leases.reclaimExpiredLeases().filter((lease) => lease.ownerNodeId === this.me);
     const toTell = new Set([...this.agents.values()].filter((agent) => agent.wanted).map((agent) => agent.nodeId));
     for (const lease of this.leases.listPendingStops(this.me)) {
       const since = this.unansweredSince.get(lease.jobId);
@@ -428,6 +433,16 @@ export class JobsElsewhere {
     for (const nodeId of toTell) this.reached(nodeId);
     this.show();
     return [...new Set(expired.map((lease) => lease.workerNodeId))];
+  }
+
+  /** A step goes on when its machine is back, so it is not given up before that. */
+  private waitForStep(step: StepElsewhere, now: number): void {
+    const { jobId, workerNodeId } = step.lease;
+    if (!this.svc.isPeerReachableOnMesh(workerNodeId) && !this.svc.group.isMemberRevoked(workerNodeId)) {
+      step.heardAt = now;
+      step.onWaiting?.(`${this.labelOf(workerNodeId)} can't be reached. This step goes on there when it is back.`);
+    }
+    if (now - step.heardAt < AFTER_AWAY_MS) this.leases.extendLeases(2 * SWEEP_MS, jobId);
   }
 
   /** Shows for every agent and step what its machine still has to do. */
@@ -530,7 +545,8 @@ export class JobsElsewhere {
     const isReachable = this.svc.isPeerReachableOnMesh(agent.nodeId);
     const text = agent.wanted === 'pause' ? (isReachable ? `Pausing on ${label}…` : `Pauses on ${label} as soon as it can be reached`)
       : agent.wanted === 'resume' ? (isReachable ? `Resuming on ${label}…` : `Resumes on ${label} as soon as it can be reached`)
-        : agent.isPaused ? `Paused on ${label}` : undefined;
+        : agent.isPaused ? `Paused on ${label}`
+          : agent.restarts && !agent.isWaiting ? `Goes on after the restart on ${label}` : undefined;
     this.daemon.programActivities.showElsewhere(agent.sessionId, text);
   }
 
@@ -561,7 +577,11 @@ export class JobsElsewhere {
   }
 
   private applyHeartbeat(beat: JobHeartbeatFrame): void {
-    this.steps.get(beat.jobId)?.onWaiting?.(beat.waitingForUser ? this.waitNotice(beat.workerNodeId) : undefined);
+    const step = this.steps.get(beat.jobId);
+    if (step) {
+      step.heardAt = this.daemon.clockNow();
+      step.onWaiting?.(beat.waitingForUser ? this.waitNotice(beat.workerNodeId) : undefined);
+    }
     const agent = this.current(beat);
     if (!agent) return;
     this.showWaiting(agent, beat.waitingForUser === true);
@@ -584,6 +604,7 @@ export class JobsElsewhere {
       const from = frame.metadata?.['from'];
       agent.text = (typeof from === 'number' ? agent.text.slice(0, from) : agent.text) + frame.content;
       this.goOnBelow(agent, frame.metadata?.['starts']);
+      this.noteRestart(agent, frame.metadata?.['restarts']);
       this.write(agent, agent.text, 'streaming');
       // Only says that the agent begins another reply.
       if (!frame.content) return;
@@ -608,6 +629,7 @@ export class JobsElsewhere {
     else if (typeof result?.['summary'] === 'string' && result['summary'].trim() && !text) text = result['summary'];
     agent.text = text;
     this.goOnBelow(agent, result?.['starts']);
+    this.noteRestart(agent, result?.['restarts']);
     // Monotonic taint/exposure propagation back from remote worker result
     if (result && (result['exposed'] === true || Array.isArray(result['exposure']))) {
       const origin = `cluster-worker:${frame.workerNodeId}`;
@@ -656,6 +678,19 @@ export class JobsElsewhere {
       agent.isWrittenTo = false;
     }
     agent.replies = Math.max(agent.replies, starts.length);
+  }
+
+  /** Its machine was restarted, and the agent has gone on after that: `restarts` is how often. Said once for each. */
+  private noteRestart(agent: AgentElsewhere, restarts: unknown): void {
+    if (typeof restarts !== 'number' || restarts <= (agent.restarts ?? 0)) return;
+    agent.restarts = restarts;
+    this.showAgent(agent);
+    this.daemon.engine.addNote({
+      sessionId: agent.sessionId,
+      id: `rback_${agent.jobId}_${restarts}`,
+      text: `GoodVibes was restarted on ${this.labelOf(agent.nodeId)}, and the agent went on with its work there.`,
+      tone: 'plain',
+    });
   }
 
   /** `text` is all the agent has written, with what is to be said about it. */

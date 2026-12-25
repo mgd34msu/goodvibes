@@ -11,6 +11,7 @@ import {
   sanitizeInboundHeader,
   UNRESOLVED_MAIL_SECRET_REF_RE,
 } from './headers-and-attachments.ts';
+import { stripHtmlToText } from './html-text.ts';
 import {
   buildImapAppendHeader,
   inlineImapListChunks,
@@ -25,7 +26,6 @@ import {
   decodeMimeBody,
   decodeRfc2047,
   parseBodyStructure,
-  stripHtmlToText,
   type ImapPart,
 } from './mime.ts';
 import {
@@ -870,7 +870,7 @@ async function fetchViaImap(config: ImapMailbox & {
       if (incomplete === 'raw') {
         // In place of a text that could not be read: the beginning of the mail as it is.
         const raw = decodeMimeBody(start, encoding, charset);
-        body = (/"text"\s+"plain"/i.test(rec.bodyStructure ?? '') ? raw : stripHtmlToText(raw)).trim();
+        body = (/"text"\s+"plain"/i.test(rec.bodyStructure ?? '') ? raw : stripHtmlToText(raw, { keepsLines: true })).trim();
       }
 
       if (shown.from || body || attachments.length > 0) {

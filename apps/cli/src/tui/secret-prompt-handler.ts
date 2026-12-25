@@ -1,5 +1,5 @@
 import { secretEndText, secretPromptIn } from '@goodvibes/client-runtime';
-import type { OneUseSecretPromptRecord, SessionEvent } from '@goodvibes/contracts';
+import { MCP_APP_NOTE, type OneUseSecretPromptRecord, type SessionEvent } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import type { SecretPromptRow, TerminalEvent } from './compositor.ts';
 import {
@@ -208,7 +208,7 @@ export function formatMcpAppTextFallback(opts: {
   const safeServer = sanitizeDisplayText(opts.serverId);
   const safeUri = sanitizeDisplayText(opts.resourceUri);
   const lines = [
-    `[MCP App UI Fallback] server=${safeServer} uri=${safeUri}`,
+    `${MCP_APP_NOTE} server=${safeServer} uri=${safeUri}`,
     '  Interactive ui:// sandboxed iframe is available in WebUI/Desktop; terminal shows read-only text fallback.',
   ];
   if (opts.previewText) {

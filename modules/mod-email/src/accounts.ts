@@ -95,11 +95,11 @@ interface GraphPerson {
   readonly emailAddress?: { readonly name?: string; readonly address?: string };
 }
 
-/** Who a mail went to, and where its answers go when that is not its sender. */
-function graphReceivers(m: GraphInboxMessage): { readonly to: string; readonly replyTo?: string | undefined } {
+/** Who sent a mail and who got it, and where its answers go when that is not its sender. */
+function graphPeople(m: GraphInboxMessage): { readonly from: string; readonly to: string; readonly replyTo?: string | undefined } {
   const header = (people: readonly GraphPerson[] = []): string => addressHeader(people.map((p) => p.emailAddress ?? {}));
   const replyTo = replyAddresses(header(m.replyTo), m.from?.emailAddress?.address ?? '');
-  return { to: header(m.toRecipients), ...(replyTo ? { replyTo } : {}) };
+  return { from: header(m.from ? [m.from] : []), to: header(m.toRecipients), ...(replyTo ? { replyTo } : {}) };
 }
 
 /** When a mail came in, in milliseconds; 0 when Graph does not say. */
@@ -1139,7 +1139,7 @@ export class EmailAccountRegistry {
         fromAddr: from ?? 'unknown@gmail.com',
         toAddr: to ?? (isOwn ? '' : 'me@gmail.com'),
         replyTo: replyAddresses(mail.header('reply-to'), from ?? ''),
-        subject: mail.header('subject') ?? '(no subject)',
+        subject: mail.header('subject') || '(no subject)',
         body: mail.text,
         receivedAt: mail.receivedAt ?? Date.now(),
         folder,
@@ -1241,7 +1241,7 @@ export class EmailAccountRegistry {
         const itemUrl = buildContainedUrl(
           'https://graph.microsoft.com/v1.0/me/messages/',
           m.id!,
-          '?$select=body,from,toRecipients,replyTo',
+          '?$select=subject,body,from,toRecipients,replyTo',
           'Microsoft Graph messageId',
         );
         const itemResp = await this.publicHttpsRequest(
@@ -1276,7 +1276,7 @@ export class EmailAccountRegistry {
     if (body.retry) throw new Error('Outlook did not send the mail');
     const { text, attachments } = await outlookContent(body, files);
     const isUnread = body.missing !== undefined && body.missing !== 'too-long';
-    return { ...(text && !isUnread ? { text } : {}), isUnread, attachments, ...(body.item ? graphReceivers(body.item) : {}) };
+    return { ...(text && !isUnread ? { text } : {}), isUnread, attachments, ...(body.item ? { ...graphPeople(body.item), subject: body.item.subject } : {}) };
   }
 
   /**
@@ -1321,16 +1321,16 @@ export class EmailAccountRegistry {
       const files = await (listed ?? (showsPictures(body) ? readFiles() : []));
       if (isAborted()) return false;
       const { text, attachments } = await outlookContent(body, files ?? []);
-      const { to, replyTo } = graphReceivers(m);
+      const { from, to, replyTo } = graphPeople(m);
       taken.add(m.id);
       results.push({
         externalId: `msgraph:${accountId}:${m.id}`,
         ...(m.conversationId ? { threadId: m.conversationId } : {}),
         ...(m.internetMessageId ? { messageId: m.internetMessageId } : {}),
-        fromAddr: m.from?.emailAddress?.address ?? 'unknown@outlook.com',
+        fromAddr: from || 'unknown@outlook.com',
         toAddr: to || 'me@outlook.com',
         ...(replyTo ? { replyTo } : {}),
-        subject: m.subject ?? '(no subject)',
+        subject: m.subject || '(no subject)',
         body: text,
         receivedAt: graphReceivedAt(m) || Date.now(),
         received: files ? attachments : 'not known',

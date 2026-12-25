@@ -31,7 +31,7 @@ function named(files: readonly string[]): string {
 }
 
 /** The line of a failed command that says what went wrong. */
-function reasonIn(output: string): string | undefined {
+export function reasonIn(output: string): string | undefined {
   const lines = Bun.stripANSI(output).split(/[\r\n]+/).map((line) => line.trim()).filter(Boolean);
   const said = lines.find((line) => /^(?:\w*error|fatal)\b[^:]*:/i.test(line)) ?? lines.at(-1);
   return said?.replace(/^(?:error|fatal):\s*/i, '').replace(/\.$/, '').slice(0, 300);

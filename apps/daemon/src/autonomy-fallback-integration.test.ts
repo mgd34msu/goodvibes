@@ -180,7 +180,7 @@ describe('& + model-free autonomy fallback', () => {
     // Post-swap `paused` guard MUST NEVER be reset by pause() + start()
     const bin2 = join(dir, 'goodvibes-daemon-swap');
     writeFileSync(bin2, 'old-binary');
-    const newBinPayload = Buffer.from('new-binary-v4.1.0');
+    const newBinPayload = Buffer.from('#!/bin/sh\necho goodvibes-daemon 4.1.0\n');
     const newSha = createHash('sha256').update(newBinPayload).digest('hex');
     const assetName = 'goodvibes-test-bin';
     const swapUpdater = new DaemonAutoUpdater({

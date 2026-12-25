@@ -19,13 +19,16 @@ import {
 } from './archive-extract.ts';
 import {
   compareVersions,
+  CRASH_LOOP_WINDOW_MS,
   formatReceiptTimestamp,
   normalizeVersion,
   parseSemver,
   writePreviousVersionSidecar,
   type BootReceipt,
 } from './boot-rollback.ts';
+import { reasonIn } from './checkout-update.ts';
 import { unrefTimer } from '@goodvibes/contracts';
+import { runCommand } from '@goodvibes/driver-core';
 
 export { compareVersions };
 
@@ -230,6 +233,8 @@ export class DaemonAutoUpdater {
   private checkingPromise: Promise<UpdateCheckOutcome> | null = null;
   /** The user has asked for the update that runs: it waits for running replies instead of being put off. */
   private request: { readonly onState: (status: DaemonUpdateStatus) => void } | undefined;
+  /** The last download whose programs cannot be used here. */
+  private unusable: { readonly sha256: string; readonly reason: string } | undefined;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
   private readonly stopAbortController = new AbortController();
@@ -609,6 +614,32 @@ export class DaemonAutoUpdater {
     }
   }
 
+  /** Starts a new program once, before it takes the place of the old one. Throws when it cannot run here or is another version. */
+  private async expectRunning(path: string, name: string, { version, sha256 }: ReleaseAssetManifest): Promise<void> {
+    const env: Record<string, string> = {};
+    for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
+    let why: string | undefined;
+    try {
+      const { exitCode, stdout, stderr, stopped } = await runCommand([path, '--version'], {
+        env,
+        signal: this.stopAbortController.signal,
+        timeoutMs: CRASH_LOOP_WINDOW_MS,
+      });
+      const answer = stdout.trim();
+      if (stopped || exitCode !== 0) {
+        why = `does not run on this computer: ${stopped ? 'it does not answer' : reasonIn(stderr.replaceAll(`${path}: `, '')) ?? `it ended with ${exitCode}`}`;
+      } else if (normalizeVersion(answer.split(/\s+/).at(-1) ?? '') !== version) {
+        why = `is not ${version}: it says ${answer ? `"${answer.slice(0, 100)}"` : 'nothing'}`;
+      }
+    } catch (err) {
+      why = `cannot be started on this computer: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    if (why === undefined) return;
+    const reason = `the new ${name} ${why}. ${this.currentVersion} stays`;
+    if (!this.stopped) this.unusable = { sha256, reason };
+    throw new Error(reason);
+  }
+
   private async runCheckInternal(feedUrl: string | undefined): Promise<UpdateCheckOutcome> {
     if (!feedUrl || !this.binaryPath) {
       return { status: 'disabled' };
@@ -642,6 +673,9 @@ export class DaemonAutoUpdater {
       this.setState('held-rejected');
       return { status: 'held-rejected', version: manifest.version };
     }
+
+    // Downloading the same file every hour would not make it run. The user's own request tries it again.
+    if (!this.request && this.unusable?.sha256 === manifest.sha256) return this.handleFailure(this.unusable.reason);
 
     // First idle gate: do not even download while the daemon has work in flight
     if (!this.request && !this.isIdle()) {
@@ -717,23 +751,33 @@ export class DaemonAutoUpdater {
         throw new Error(`SHA-256 verification failed: expected ${manifest.sha256}, got ${actualHash}`);
       }
 
-      // Guard against stop() invoked while download was in flight
-      if (this.stopped) {
-        rmSync(stagedPath, { force: true });
-        return { status: 'disabled' };
-      }
-
-      // Second idle gate immediately before extraction / live binary swap
-      if (await this.mustPutOff()) {
-        rmSync(stagedPath, { force: true });
-        return { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork ?? [] };
-      }
+      /** The outcome when the swap may not happen now. Nothing of the download stays then. */
+      const mayNotSwap = async (): Promise<UpdateCheckOutcome | undefined> => {
+        // The service may have been stopped, or a reply begun, in the meantime.
+        const outcome: UpdateCheckOutcome | undefined = this.stopped
+          ? { status: 'disabled' }
+          : await this.mustPutOff()
+            ? { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork ?? [] }
+            : undefined;
+        if (outcome) {
+          rmSync(stagedPath, { force: true });
+          if (stageExtractDir) rmSync(stageExtractDir, { recursive: true, force: true });
+        }
+        return outcome;
+      };
+      // Extracting takes the processor from replies that run.
+      const early = await mayNotSwap();
+      if (early) return early;
 
       const assetFormat = manifest.format ?? detectReleaseAssetFormat(manifest.assetUrl, manifest.assetName);
 
       if (assetFormat === 'raw') {
         this.setState('applying');
         chmodSync(stagedPath, 0o755);
+        await this.expectRunning(stagedPath, basename(this.binaryPath), manifest);
+        const late = await mayNotSwap();
+        if (late) return late;
+        this.setState('applying');
 
         const previousPath = `${this.binaryPath}.previous`;
         const hadLive = existsSync(this.binaryPath);
@@ -780,18 +824,13 @@ export class DaemonAutoUpdater {
           throw new Error(`Release archive missing required binary "${requiredBinName}"`);
         }
 
-        if (this.stopped) {
-          rmSync(stagedPath, { force: true });
-          return { status: 'disabled' };
-        }
-        if (await this.mustPutOff()) {
-          rmSync(stagedPath, { force: true });
-          return { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork ?? [] };
-        }
-
         this.setState('applying');
         stageExtractDir = join(binDir, `.goodvibes-update-stage.${process.pid}.${randomBytes(6).toString('hex')}`);
         const staged = writeExtractedArchiveToStagingDir(extracted, stageExtractDir);
+        for (const { name, stagedPath: path } of staged.binaries) await this.expectRunning(path, name, manifest);
+        const late = await mayNotSwap();
+        if (late) return late;
+        this.setState('applying');
 
         interface SwapTargetPlan {
           readonly kind: 'file' | 'dir';

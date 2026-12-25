@@ -757,6 +757,11 @@ function buildTarGz(entries: readonly TarEntrySpec[]): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(gz);
 }
 
+/** A program that answers `--version`, as an update asks it to. */
+function standIn(name: string, version: string): string {
+  return `#!/bin/sh\necho ${name} ${version}\n`;
+}
+
 describe('multi-binary archive extraction and unified DaemonAutoUpdater', () => {
   test('defaultReleaseAssetName matches unified release archive naming across Linux and macOS', () => {
     expect(defaultReleaseAssetName('linux', 'x64')).toBe('goodvibes-v4-linux-x64.tar.gz');
@@ -782,9 +787,9 @@ describe('multi-binary archive extraction and unified DaemonAutoUpdater', () => 
       writeFileSync(join(binDir, 'web-dist', 'assets', 'old.js'), 'console.log("old")', 'utf8');
 
       const archiveBytes = buildTarGz([
-        { name: 'goodvibes', content: 'cli-v4.1.0' },
-        { name: 'goodvibes-agent', content: 'agent-v4.1.0' },
-        { name: 'goodvibes-daemon', content: 'daemon-v4.1.0' },
+        { name: 'goodvibes', content: standIn('goodvibes', '4.1.0') },
+        { name: 'goodvibes-agent', content: standIn('goodvibes-agent', '4.1.0') },
+        { name: 'goodvibes-daemon', content: standIn('goodvibes-daemon', '4.1.0') },
         { name: 'web-dist/', typeFlag: '5' },
         { name: 'web-dist/index.html', content: '<html>v4.1.0</html>' },
         { name: 'web-dist/assets/', typeFlag: '5' },
@@ -842,9 +847,9 @@ describe('multi-binary archive extraction and unified DaemonAutoUpdater', () => 
       expect(installedTo).toBe('4.1.0');
 
       // All 3 binaries + web-dist updated together
-      expect(readFileSync(daemonPath, 'utf8')).toBe('daemon-v4.1.0');
-      expect(readFileSync(cliPath, 'utf8')).toBe('cli-v4.1.0');
-      expect(readFileSync(agentPath, 'utf8')).toBe('agent-v4.1.0');
+      expect(readFileSync(daemonPath, 'utf8')).toBe(standIn('goodvibes-daemon', '4.1.0'));
+      expect(readFileSync(cliPath, 'utf8')).toBe(standIn('goodvibes', '4.1.0'));
+      expect(readFileSync(agentPath, 'utf8')).toBe(standIn('goodvibes-agent', '4.1.0'));
       expect(readFileSync(join(binDir, 'web-dist', 'index.html'), 'utf8')).toBe('<html>v4.1.0</html>');
       expect(readFileSync(join(binDir, 'web-dist', 'assets', 'app.js'), 'utf8')).toBe('console.log("v4.1.0")');
       expect(existsSync(join(binDir, 'web-dist', 'assets', 'old.js'))).toBe(false);
@@ -924,12 +929,23 @@ describe('multi-binary archive extraction and unified DaemonAutoUpdater', () => 
         extractReleaseArchive(bombBytes, { format: 'tar.gz', platform: 'posix', maxTotalBytes: 32 * 1024 }),
       ).toThrow(/exceeded maximum limit/i);
 
+      // Programs that would leave nothing that runs, or an older version, in place of the one that works
+      const notRunning = buildTarGz([
+        { name: 'goodvibes-daemon', content: '#!/bin/sh\necho "error: cannot open shared object file" >&2\nexit 127\n' },
+      ]);
+      const otherVersion = buildTarGz([
+        { name: 'goodvibes-daemon', content: standIn('goodvibes-daemon', '4.4.0') },
+        { name: 'goodvibes', content: standIn('goodvibes', '4.3.0') },
+      ]);
+
       // End-to-end through DaemonAutoUpdater for tar-slip, symlink, unexpected binary, and gzip bomb
       const cases: ReadonlyArray<{ readonly label: string; readonly bytes: Uint8Array<ArrayBuffer>; readonly pattern: RegExp; readonly maxAssetBytes?: number }> = [
         { label: 'tar-slip', bytes: tarSlip, pattern: /unsafe archive entry path/i },
         { label: 'symlink', bytes: symlinkTar, pattern: /symlink|link target/i },
         { label: 'unexpected-exe', bytes: unexpectedExeTar, pattern: /unexpected file entry/i },
         { label: 'gzip-bomb', bytes: bombBytes, pattern: /exceeded maximum limit/i, maxAssetBytes: 32 * 1024 },
+        { label: 'does not run', bytes: notRunning, pattern: /goodvibes-daemon does not run on this computer: cannot open shared object file\. 4\.0\.0 stays/ },
+        { label: 'another version', bytes: otherVersion, pattern: /goodvibes is not 4\.4\.0: it says "goodvibes 4\.3\.0"\. 4\.0\.0 stays/ },
       ];
 
       for (const c of cases) {
@@ -994,9 +1010,9 @@ describe('multi-binary archive extraction and unified DaemonAutoUpdater', () => 
       writeFileSync(`${daemonPath}.previous`, 'daemon-v3.9.0', 'utf8');
 
       const archiveBytes = buildTarGz([
-        { name: 'goodvibes', content: 'cli-v4.1.0' },
-        { name: 'goodvibes-agent', content: 'agent-v4.1.0' },
-        { name: 'goodvibes-daemon', content: 'daemon-v4.1.0' },
+        { name: 'goodvibes', content: standIn('goodvibes', '4.1.0') },
+        { name: 'goodvibes-agent', content: standIn('goodvibes-agent', '4.1.0') },
+        { name: 'goodvibes-daemon', content: standIn('goodvibes-daemon', '4.1.0') },
         { name: 'web-dist/index.html', content: '<html>v4.1.0</html>' },
       ]);
       const archiveSha = createHash('sha256').update(archiveBytes).digest('hex');

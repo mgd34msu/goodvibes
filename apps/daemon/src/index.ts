@@ -1,6 +1,7 @@
 import { spawn as spawnChildProcess, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { cleanLogOutput } from '@goodvibes/redaction';
 import { BootRollbackTriggeredError } from './boot-rollback.ts';
 import { CHECK_START_ENV, type CheckoutPlace } from './checkout-update.ts';
@@ -272,6 +273,11 @@ async function runDaemonCli(): Promise<void> {
 }
 
 if (import.meta.main) {
+  // An update asks the new program for its version before it takes the place of the old one.
+  if (['--version', '-v', '-V', 'version'].includes(process.argv[2] ?? '')) {
+    process.stdout.write(`goodvibes-daemon ${GOODVIBES_VERSION}\n`);
+    process.exit(0);
+  }
   cleanLogOutput();
   await runDaemonCli();
 }

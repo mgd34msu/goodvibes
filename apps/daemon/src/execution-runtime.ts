@@ -19,7 +19,6 @@ import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import {
   createPythonPtcTool,
   createRequestUserSecretTool,
-  mcpOAuthSecretKey,
   OneUseSecretRefStore,
   PythonPtcKernelManager,
 } from '@goodvibes/tools-core';
@@ -41,6 +40,7 @@ import {
 import { reclampSessionCeilingForLiveGlobal } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { McpUpstreamGateway } from './mcp-gateway.ts';
+import { mcpServersOfValue } from './mcp-manager.ts';
 
 // ---------------------------------------------------------------------------
 // Core Execution Runtime Services & Reserved HTTP Route Guard
@@ -671,41 +671,8 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
   };
 
   const onSecretChanged: DaemonExecutionRuntime['onSecretChanged'] = (rawKey) => {
-    const key = rawKey.trim();
-    if (!key) return;
-    const normalized = key.toLowerCase();
-    const affectedServers = new Set<string>();
-
-    // 1. Direct `mcp.<serverId>.*` key
-    if (normalized.startsWith('mcp.')) {
-      const rest = key.slice('mcp.'.length);
-      const dotIdx = rest.lastIndexOf('.');
-      const candidateServer = dotIdx > 0 ? rest.slice(0, dotIdx) : rest;
-      if (daemon.mcpClients.has(candidateServer)) {
-        affectedServers.add(candidateServer);
-      } else {
-        for (const id of daemon.mcpClients.keys()) affectedServers.add(id);
-      }
-    }
-
-    // 2. Direct `GOODVIBES_MCP_OAUTH_*` key
-    if (key.startsWith('GOODVIBES_MCP_OAUTH_')) {
-      // A server that waits for its sign-in is saved, but does not run.
-      const savedIds = daemon.sink.db.query<{ id: string }, []>('SELECT id FROM mcp_servers').all().map(({ id }) => id);
-      for (const id of [...daemon.mcpClients.keys(), ...savedIds]) {
-        if (mcpOAuthSecretKey(id) === key) affectedServers.add(id);
-      }
-    }
-
-    // 3. Any vault secret key referenced by an active MCP client's headers/env (`secret://`, `goodvibes://secrets/`)
-    for (const [serverId, entry] of daemon.mcpClients.entries()) {
-      const refs = entry.referencedSecretKeys;
-      if (refs && (refs.has(key) || refs.has(normalized))) {
-        affectedServers.add(serverId);
-      }
-    }
-
-    if (affectedServers.size === 0) return;
+    const affectedServers = mcpServersOfValue(daemon, rawKey.trim());
+    if (affectedServers.length === 0) return;
 
     // Immediately revoke affected `/mcp/up/:name` gateway tokens BEFORE any async work
     for (const serverId of affectedServers) {

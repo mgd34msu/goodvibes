@@ -104,16 +104,27 @@ function extractReferencedVaultSecretKeys(
       VAULT_REF_EXTRACT_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = VAULT_REF_EXTRACT_RE.exec(val)) !== null) {
-        if (m[1]) {
-          keys.add(m[1]);
-          keys.add(m[1].toLowerCase());
-        }
+        if (m[1]) keys.add(m[1]);
       }
     }
   };
   scan(headers);
   scan(env);
   return keys;
+}
+
+/** The servers a stored value belongs to: their headers, variables and sign-ins, and the values those refer to. */
+export function mcpServersOfValue({ sink, secrets, mcpClients }: DaemonContext, key: string): string[] {
+  const saved = sink.db.query<{ id: string }, []>('SELECT id FROM mcp_servers').all().map(({ id }) => id);
+  return [...new Set([...mcpClients.keys(), ...saved])].filter((id) => {
+    const own = [`mcp.${id}.headers`, `mcp.${id}.env`];
+    if (own.includes(key) || mcpOAuthSecretKey(id) === key) return true;
+    const running = mcpClients.get(id);
+    // One that is saved and does not run may be waiting for just this value.
+    return running
+      ? running.referencedSecretKeys?.has(key) === true
+      : own.some((name) => extractReferencedVaultSecretKeys(parseSaved(secrets.get(name)), undefined).has(key));
+  });
 }
 
 export function findUntrustedMcpSecretRef(
@@ -193,10 +204,10 @@ function isSameMcpResource(a: string | undefined, b: string | undefined): boolea
   return isSameMcpHost(a, b) && withoutQuery(a) === withoutQuery(b);
 }
 
-function parseSignIn(raw: string | undefined): McpOAuthTokenRecord | undefined {
+function parseSaved<T = Record<string, string>>(raw: string | undefined): T | undefined {
   if (!raw) return undefined;
   try {
-    return JSON.parse(raw) as McpOAuthTokenRecord;
+    return JSON.parse(raw) as T;
   } catch {
     return undefined;
   }
@@ -215,11 +226,11 @@ export function storedMcpSignIn(secrets: EncryptedSecretsStore, keyNow: () => st
   return {
     load: () => {
       loaded = secrets.get(keyNow());
-      return parseSignIn(loaded);
+      return parseSaved<McpOAuthTokenRecord>(loaded);
     },
     keepRenewed: (renewed) => {
       const key = keyNow();
-      const old = parseSignIn(loaded);
+      const old = parseSaved<McpOAuthTokenRecord>(loaded);
       const isOfOld = old?.issuer === renewed.issuer && old.clientId === renewed.clientId && old.resource === renewed.resource;
       if (!isOfOld || secrets.get(key) !== loaded) return;
       loaded = JSON.stringify(renewed);

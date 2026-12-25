@@ -180,7 +180,9 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
   let powerManager: PowerManager | null = null;
 
   let jobLeaseManager: ClusterJobLeaseManager | null = null;
-  let jobsHere: JobsHere | null = null;
+  /** Work that goes on while the link is off is followed further when it is on again. */
+  let jobs: { readonly here: JobsHere; readonly elsewhere: JobsElsewhere } | null = null;
+  /** Null while the link is off. */
   let jobsElsewhere: JobsElsewhere | null = null;
   let projectSearch: ProjectSearch | null = null;
   let memoryBridge: MemoryReplicationBridge | null = null;
@@ -190,9 +192,10 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
   const pendingClaimChunks = new Map<string, PendingJobClaimChunkTransfer>();
 
   const clearDetachFns = (): void => {
-    jobsHere?.dispose();
-    jobsHere = null;
-    jobsElsewhere?.dispose();
+    if (jobsElsewhere) {
+      jobs?.here.disconnect();
+      jobsElsewhere.disconnect();
+    }
     jobsElsewhere = null;
     projectSearch?.dispose();
     projectSearch = null;
@@ -337,8 +340,14 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const clusterRt = daemon.live.optInRuntimes.cluster;
     if (!clusterRt) return;
     const leases = new clusterRt.ClusterJobLeaseManager(daemon.sink.db, { nowFn: daemon.clockNow });
-    const here = new JobsHere(daemon, svc, clusterRt, leases);
-    const elsewhere = new JobsElsewhere(daemon, svc, leases, () => workflowsEngine);
+    const link = { svc, leases };
+    jobs ??= {
+      here: new JobsHere(daemon, clusterRt, link),
+      elsewhere: new JobsElsewhere(daemon, () => workflowsEngine, link),
+    };
+    const { here, elsewhere } = jobs;
+    here.connect(link);
+    elsewhere.connect(link);
     const projects = new ProjectSearch(daemon, svc, (nodeId, project, signal) => {
       const node = svc.coordinator.listNodes().find((n) => n.id === nodeId);
       const token = node ? workerTokenOf(clusterRt, nodeId) : null;
@@ -348,7 +357,6 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         .then((result) => FoundProjectSchema.parse(result).projectId);
     });
     jobLeaseManager = leases;
-    jobsHere = here;
     jobsElsewhere = elsewhere;
     projectSearch = projects;
     sessionReplication = new clusterRt.SessionReplicationManager({
@@ -441,9 +449,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     payload?: FleetRemoteControlPayload,
   ): Promise<boolean> => {
     if (!jobsElsewhere) {
-      throw new Error(
-        `Cannot forward "${verb}" to remote fleet node "${node.id}" on "${node.hostNodeId ?? 'unknown'}": mod-cluster is not active`,
-      );
+      throw new Error('The link to the other machines is off. Turn it on first: this agent works on another machine.');
     }
     await jobsElsewhere.control(node, verb, payload?.text);
     return true;

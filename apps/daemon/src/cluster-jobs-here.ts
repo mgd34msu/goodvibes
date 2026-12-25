@@ -22,6 +22,7 @@ import type {
 import { GO_ON_AFTER_PAUSE } from './after-restart.ts';
 import { stepCallStorage } from './auth-principals.ts';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
+import type { ClusterLink } from './cluster-jobs-elsewhere.ts';
 import type { ClusterRuntimePort } from './opt-in-ports.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
@@ -57,13 +58,17 @@ export class JobsHere {
   private readonly jobs = new Map<string, JobHere>();
   private readonly resultTries = new Map<string, number>();
 
+  /** `link` is the last one there was while the link is off: a job goes on without it, and its result is kept. */
   constructor(
     private readonly daemon: ClusterBridgeDaemonPort,
-    private readonly svc: ClusterService,
     private readonly clusterRt: ClusterRuntimePort,
-    private readonly leases: ClusterJobLeaseManager,
-  ) {
-    leases.endWorkerJobs(svc.group.nodeId, 'GoodVibes was restarted there while it worked on this.');
+    private link: ClusterLink,
+  ) {}
+
+  /** The link is on. */
+  connect(link: ClusterLink): void {
+    this.link = link;
+    link.leases.endWorkerJobs(link.svc.group.nodeId, 'GoodVibes was restarted there while it worked on this.', [...this.jobs.keys()]);
   }
 
   /** Begins a job another machine gives to this one. */
@@ -177,16 +182,21 @@ export class JobsHere {
     for (const result of this.leases.listKeptResults(nodeId, this.svc.group.nodeId)) this.repeatResult(nodeId, result);
   }
 
-  dispose(): void {
+  /** The link was turned off, or GoodVibes ends. */
+  disconnect(): void {
     for (const job of [...this.jobs.values()]) {
       // What the end of GoodVibes cuts off is reported when it runs again.
-      if (this.isClosing()) {
-        this.forget(job);
-        continue;
-      }
-      this.finish(job, false, undefined, 'The link to the other machines was turned off there.');
-      this.stopWork(job, 'interrupt');
+      if (this.isClosing()) this.forget(job);
+      else job.isBehind = true;
     }
+  }
+
+  private get svc(): ClusterService {
+    return this.link.svc;
+  }
+
+  private get leases(): ClusterJobLeaseManager {
+    return this.link.leases;
   }
 
   private isClosing(): boolean {

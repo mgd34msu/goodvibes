@@ -139,7 +139,7 @@ export function PersonalView(props: {
   const [planDestination, setPlanDestination] = useState('');
   const [planNotes, setPlanNotes] = useState('');
   const [checkins, setCheckins] = useState<Array<{ id: string; mood?: string; note: string; createdAt: number }>>([]);
-  const [cards, setCards] = useState<Array<{ id: string; label: string; last4: string; expMonth: number; expYear: number; spendLimitUsd: number; hasStoredCard: boolean; hasEphemeralSecurityCode: boolean }>>([]);
+  const [cards, setCards] = useState<Array<{ id: string; label: string; last4: string; expMonth: number; expYear: number; spendLimitUsd: number; hasStoredCard: boolean; hasSecurityCode: boolean }>>([]);
   const [payExpiry, setPayExpiry] = useState(NO_EXPIRY);
   const [cardVaultExpiry, setCardVaultExpiry] = useState(NO_EXPIRY);
   const [cardVaultProfileId, setCardVaultProfileId] = useState('');
@@ -566,7 +566,7 @@ export function PersonalView(props: {
       <div className="gv-dest-header">
         <div>
           <h2><User size={18} /> Personal Operations</h2>
-          <div className="gv-muted">Mail, calendar, occasions, check-ins, tokenized payment caps, smart home, and owner profile.</div>
+          <div className="gv-muted">Mail, calendar, occasions, check-ins, cards and purchases, smart home, and owner profile.</div>
         </div>
         <div className="gv-row-wrap">
           {([
@@ -1811,8 +1811,8 @@ export function PersonalView(props: {
           {tab === 'payments' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Register Tokenized Card Profile</strong>
-                <p className="gv-muted" style={{ fontSize: 12 }}>Only last-4 digits, the expiry date and spend caps are stored — raw PANs and CVVs are blocked by schema &amp; policy.</p>
+                <strong>Register a Card</strong>
+                <p className="gv-muted" style={{ fontSize: 12 }}>First its name, last four digits, expiry date and spending limit. The full number and the CVV come after that.</p>
                 <input className="gv-input" placeholder="Profile label (e.g. Ops Card)" value={payLabel} onChange={(e) => setPayLabel(e.target.value)} />
                 <div className="gv-row">
                   <input className="gv-input" placeholder="Brand (Visa)" value={payBrand} onChange={(e) => setPayBrand(e.target.value)} />
@@ -1840,7 +1840,7 @@ export function PersonalView(props: {
                       async () => {
                         setPayLabel(''); setPayLast4(''); setPayExpiry(NO_EXPIRY);
                         await loadTab();
-                        onNotify('Registered tokenized payment profile', 'success');
+                        onNotify('Registered the card. Now store its number and CVV.', 'success');
                       },
                     );
                   }}
@@ -1849,8 +1849,8 @@ export function PersonalView(props: {
                 </button>
                 {cards.length > 0 && (
                   <>
-                    <div className="gv-section-label">Isolated Encrypted Card Vault</div>
-                    <p className="gv-muted" style={{ fontSize: 12 }}>Local/paired transport only. Card number is encrypted outside SQLite and cleared from memory immediately.</p>
+                    <div className="gv-section-label">Card Number and CVV</div>
+                    <p className="gv-muted" style={{ fontSize: 12 }}>Both are stored encrypted and go only into the payment page of a shop the agent buys from. The agent never sees them. Enter them on this machine: a paired phone or the relay isn't accepted.</p>
                     <select
                       className="gv-input"
                       value={cardVaultProfileId}
@@ -1870,10 +1870,10 @@ export function PersonalView(props: {
                     <input className="gv-input" type="password" autoComplete="off" placeholder="Card number (12–19 digits, matching last4)" value={cardVaultNumber} onChange={(e) => setCardVaultNumber(e.target.value.replace(/[^\d\s-]/g, ''))} />
                     <CardExpiryFields cardName="the card to store" value={cardVaultExpiry} onChange={setCardVaultExpiry} />
                     <div className="gv-row">
-                      <input className="gv-input" type="password" autoComplete="off" placeholder="CVV (optional)" maxLength={4} value={cardVaultCvv} onChange={(e) => setCardVaultCvv(e.target.value.replace(/\D/g, '').slice(0, 4))} />
+                      <input className="gv-input" type="password" autoComplete="off" placeholder="CVV" maxLength={4} value={cardVaultCvv} onChange={(e) => setCardVaultCvv(e.target.value.replace(/\D/g, '').slice(0, 4))} />
                       <input className="gv-input" placeholder="Postal code (optional)" value={cardVaultPostal} onChange={(e) => setCardVaultPostal(e.target.value)} />
                     </div>
-                    <div className="gv-muted" style={{ fontSize: 12 }}>The CVV is never saved. It is kept in memory for the next purchase, and gone after it or after a restart.</div>
+                    <div className="gv-muted" style={{ fontSize: 12 }}>Most shops ask for the CVV. A card can be stored without it, and it can be added later.</div>
                     <div className="gv-row-wrap">
                       <button
                         type="button"
@@ -1910,10 +1910,10 @@ export function PersonalView(props: {
                         className="gv-btn"
                         disabled={!cardVaultProfileId}
                         onClick={() => void runGuardedMutation(
-                          (c) => c.call<{ hasStoredCard: boolean; hasEphemeralSecurityCode: boolean; last4?: string }>('payments.card.status', { profileId: cardVaultProfileId }),
+                          (c) => c.call<{ hasStoredCard: boolean; hasSecurityCode: boolean; last4?: string }>('payments.card.status', { profileId: cardVaultProfileId }),
                           (res) => {
                             setCardVaultStatus(res.hasStoredCard
-                              ? `Encrypted card stored (•••• ${res.last4 ?? '****'})${res.hasEphemeralSecurityCode ? ', CVV kept for the next purchase' : ''}`
+                              ? `Encrypted card stored (•••• ${res.last4 ?? '****'}), ${res.hasSecurityCode ? 'with its CVV' : 'the CVV is missing'}`
                               : 'No encrypted card material stored');
                           },
                         )}
@@ -2034,13 +2034,13 @@ export function PersonalView(props: {
                   ))
                 )}
 
-                <div className="gv-section-label">Tokenized Payment Profiles ({cards.length})</div>
+                <div className="gv-section-label">Cards ({cards.length})</div>
                 <div className="gv-row">
                   <input className="gv-input" type="number" min={1} style={{ width: 100 }} value={payCheckAmt} onChange={(e) => setPayCheckAmt(e.target.value)} placeholder="USD" />
                   <span className="gv-muted" style={{ fontSize: 12 }}>Test spend-cap amount</span>
                 </div>
-                {cards.some((c) => c.hasStoredCard) && (
-                  <div className="gv-muted" style={{ fontSize: 12 }}>Most shops ask for the CVV. It is never saved, so enter it here before each purchase. It is kept in memory for the next one, and gone after it or after a restart.</div>
+                {cards.some((c) => c.hasStoredCard && !c.hasSecurityCode) && (
+                  <div className="gv-muted" style={{ fontSize: 12 }}>Most shops ask for the CVV. Enter it once; it is stored encrypted with the card.</div>
                 )}
                 {cards.map((c) => (
                   <div key={c.id} className="gv-row-between" style={{ flexWrap: 'wrap' }}>
@@ -2100,7 +2100,7 @@ export function PersonalView(props: {
                         aria-label={`Delete payment profile ${c.label}`}
                         onClick={() => setConfirmAction({
                           title: 'Delete Payment Profile?',
-                          message: `Permanently delete tokenized payment profile "${c.label}" (•••• ${c.last4})?`,
+                          message: `Permanently delete the card "${c.label}" (•••• ${c.last4})${c.hasStoredCard ? ', with its stored number and CVV' : ''}?`,
                           confirmLabel: 'Delete Profile',
                           danger: true,
                           run: () => runGuardedMutation(
@@ -2123,14 +2123,14 @@ export function PersonalView(props: {
                     {c.hasStoredCard && (
                       <CardCvvField
                         cardName={`${c.label} (•••• ${c.last4})`}
-                        held={c.hasEphemeralSecurityCode}
+                        stored={c.hasSecurityCode}
                         onEnter={(securityCode, done) => void runGuardedMutation(
                           (reqClient) => reqClient.call('payments.card.setSecurityCode', { profileId: c.id, securityCode }),
                           async () => {
                             done();
                             setCardVaultStatus('');
                             await loadTab('payments');
-                            onNotify(`CVV held for the next purchase with ${c.label}`, 'success');
+                            onNotify(`Stored the CVV of ${c.label}`, 'success');
                           },
                         )}
                       />
@@ -2200,8 +2200,9 @@ export function PersonalView(props: {
                 ))}
 
                 <div className="gv-section-label">Standing Merchant Rules ({standingRules.length})</div>
+                <div className="gv-muted" style={{ fontSize: 12 }}>The agent buys at these shops up to the amount without asking, at every autonomy level except Off.</div>
                 <div className="gv-row-wrap">
-                  <input className="gv-input" placeholder="Merchant pattern (e.g. cloudflare)" value={ruleMerchant} onChange={(e) => setRuleMerchant(e.target.value)} />
+                  <input className="gv-input" placeholder="Shop domain (e.g. shop.example.com)"value={ruleMerchant} onChange={(e) => setRuleMerchant(e.target.value)} />
                   <input className="gv-input" type="number" min={1} style={{ width: 90 }} placeholder="Max $" value={ruleMaxAmt} onChange={(e) => setRuleMaxAmt(e.target.value)} />
                   <select className="gv-select" value={ruleProfileId} onChange={(e) => setRuleProfileId(e.target.value)}>
                     <option value="">Select card...</option>

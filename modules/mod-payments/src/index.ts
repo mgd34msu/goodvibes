@@ -778,6 +778,10 @@ export function createPaymentsModule(
           throw new Error(`Refused ${method}: unknown or closed sessionId "${sessionId}".`);
         }
       };
+      const listCards = () => getStore().listProfiles().map((profile) => {
+        const { hasStoredCard, hasSecurityCode } = cardStore.summarize(profile.id);
+        return { ...profile, hasStoredCard, hasSecurityCode };
+      });
       const s = getStore();
       const w = getWindows();
       w.runRecoverySweep();
@@ -802,14 +806,9 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.listProfiles',
         riskClass: 'admin',
-        description: 'List tokenized payment profiles, each with whether its card is stored and whether a CVV is held for its next purchase',
+        description: 'List the cards, each with whether its number and its CVV are stored',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({
-          profiles: getStore().listProfiles().map((profile) => {
-            const { hasStoredCard, hasEphemeralSecurityCode } = cardStore.summarize(profile.id);
-            return { ...profile, hasStoredCard, hasEphemeralSecurityCode };
-          }),
-        }),
+        handler: async () => ({ profiles: listCards() }),
       });
       ctx.registerRpc({
         method: 'payments.checkSpendCap',
@@ -1058,7 +1057,7 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.card.set',
         riskClass: 'admin',
-        description: 'Store isolated encrypted card material for a registered payment profile (server-verified local/paired transport only; returns last4 summary only). A security code given with it is held in memory for the next purchase only.',
+        description: 'Store the number, name, expiry and CVV of a registered card encrypted in the vault (server-verified local transport only; returns the last four digits and whether a CVV is stored)',
         inputSchema: z.object({
           profileId: z.string().min(1),
           number: z.string().min(12),
@@ -1096,11 +1095,11 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.card.status',
         riskClass: 'admin',
-        description: 'Inspect non-secret card storage status (last4/expiry presence only)',
+        description: 'Whether a card and its CVV are stored, with the last four digits and the expiry date',
         inputSchema: z.object({ profileId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
-          const sessionId = assertOwnerSession('payments.card.status', p.sessionId);
-          return cardStore.summarize(p.profileId, sessionId);
+          assertOwnerSession('payments.card.status', p.sessionId);
+          return cardStore.summarize(p.profileId);
         },
       });
       ctx.registerRpc({
@@ -1113,26 +1112,18 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.card.setSecurityCode',
         riskClass: 'admin',
-        description: 'Supply an ephemeral in-memory CVV/CVC for an active checkout session, or without a sessionId for the next purchase with a stored card (server-verified local/paired transport only)',
+        description: 'Store the CVV of a stored card, encrypted in the vault with the card (server-verified local transport only)',
         inputSchema: z.object({
-          sessionId: z.string().trim().min(1).optional(),
           profileId: z.string().min(1),
           securityCode: z.string().regex(/^\d{3,4}$/),
-          ttlMs: z.number().int().positive().optional(),
+          sessionId: z.string().trim().min(1).optional(),
         }),
         handler: async (p) => {
           const transport = options?.resolveEntryTransport?.('payments.card.setSecurityCode') ?? 'remote-unpaired';
           assertAllowedCardEntryTransport(transport);
-          const sessionId = assertOwnerSession('payments.card.setSecurityCode', p.sessionId);
-          if (sessionId !== undefined) assertVerifiedSession('payments.card.setSecurityCode', sessionId, false);
-          const profile = getStore().listProfiles().find((pr) => pr.id === p.profileId);
-          if (!profile) throw new Error(`Unknown payment profile: ${p.profileId}`);
-          if (sessionId === undefined) {
-            cardStore.setSecurityCodeOfNextPurchase(p.profileId, p.securityCode);
-            return { ok: true, profileId: p.profileId };
-          }
-          cardStore.setEphemeralSecurityCode(sessionId, p.profileId, p.securityCode, p.ttlMs);
-          return { ok: true, profileId: p.profileId, sessionId };
+          assertOwnerSession('payments.card.setSecurityCode', p.sessionId);
+          if (!getStore().getProfile(p.profileId)) throw new Error(`Unknown payment profile: ${p.profileId}`);
+          return cardStore.setSecurityCode(p.profileId, p.securityCode);
         },
       });
 
@@ -1783,7 +1774,6 @@ export function createPaymentsModule(
             });
           } catch (err) {
             const safeErr = withoutCards(err instanceof Error ? err.message : 'Unexpected submit error', p.sessionId, p.pageId);
-            cardStore.clearSecurityCodeOfNextPurchase(win.profileId);
             getWindows().recordJournal(p.windowId, p.sessionId, 'submit:error', safeErr);
             return {
               status: 'unclear' as const,
@@ -1791,7 +1781,6 @@ export function createPaymentsModule(
               reason: `Order submit threw an unexpected error (${safeErr}); verify merchant receipt before retrying to avoid duplicate charge. ${UNCONFIRMED_ORDER_NOTE}`,
             };
           }
-          if (res.status !== 'refused') cardStore.clearSecurityCodeOfNextPurchase(win.profileId);
           if (res.status === 'refused') {
             // This time the order was not sent. One that was sent before, up to a check by the bank, still counts.
             if (!sentBefore) getWindows().dropUnconfirmedOrder(p.windowId);
@@ -1810,14 +1799,14 @@ export function createPaymentsModule(
               commitConfirmedPurchase();
               clearPartialFillLocksForWindow(p.windowId);
             } finally {
-              // Keep live card/CVV redaction armed on the still-open checkout tab until
+              // Card/CVV redaction stays armed on the still-open checkout tab until
               // browser.close(pageId) or session end disarms it; only clear the window binding.
               redactor.clearFilledCardBinding(p.sessionId, p.pageId);
             }
           } else if (res.status === 'verification_required') {
             getWindows().claimTransition(p.windowId, ['submitted'], 'awaiting_security_code', res.reason);
           } else if (res.status === 'failed') {
-            // Keep ephemeral CVV/card redaction armed on the still-open checkout page until browser.close(pageId) disarms it.
+            // Card/CVV redaction stays armed on the still-open checkout page until browser.close(pageId) disarms it.
             db.transaction(() => {
               getWindows().claimTransition(p.windowId, ['submitted'], 'cancelled', `Merchant reported payment failure: ${res.reason}`);
               getWindows().dropUnconfirmedOrder(p.windowId);
@@ -1897,15 +1886,15 @@ export function createPaymentsModule(
 
       ctx.registerTool?.({
         name: 'payments_profiles_list',
-        description: 'List tokenized payment profiles (last4, brand, expiry, spend cap — zero PAN or CVV). Owner sessions only.',
+        description: 'List the user\'s cards: label, brand, last four digits, expiry date, spending limit, and whether the number (hasStoredCard) and the CVV (hasSecurityCode) are stored. Without the number nothing can be bought with a card; without the CVV only in shops that don\'t ask for one. The user enters both in the Personal screen, under Payments.',
         riskClass: 'read',
         inputSchema: z.object({}),
-        activityLabel: () => 'Listing tokenized payment profiles',
+        activityLabel: () => 'Listing the cards',
         execute: async (_input, toolCtx) =>
           runPaymentTool(toolCtx, async () => {
             const sid = resolveToolSessionId('payments_profiles_list', toolCtx);
             if (sid) assertVerifiedSession('payments_profiles_list', sid, false);
-            return { data: { profiles: getStore().listProfiles() } };
+            return { data: { profiles: listCards() } };
           }),
       });
 
@@ -2120,7 +2109,6 @@ export function createPaymentsModule(
       partialFillFailedWindows.clear();
       partialFillFailedPages.clear();
       partialFillPagesByWindow.clear();
-      cardStore.clearAllEphemeralSecurityCodes();
       unregisterStoredSecrets?.();
       unregisterStoredSecrets = null;
       options?.onReady?.(null);

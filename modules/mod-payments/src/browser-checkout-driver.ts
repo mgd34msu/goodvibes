@@ -21,7 +21,7 @@ import {
   MAX_PARSEABLE_MINOR_UNITS,
   stripInvisibleFormatChars,
 } from './money.ts';
-import { waitForOrderAnswer, type OrderAnswerTiming } from './order-answer.ts';
+import { readOrderAnswer, waitForOrderAnswer, type OrderAnswer, type OrderAnswerTiming } from './order-answer.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
 export interface SubmitOrderResult {
@@ -39,8 +39,7 @@ export interface SubmitOrderResult {
  * - Visible approved-terms verification (`pageShowsApprovedTerms`) before final submission.
  * - Post-submit outcome classification of what the shop shows in answer, on a new page or in the same one,
  *   via `confirmationBattery` (with deterministic fallback).
- * - Guaranteed ephemeral CVV cleanup in `CardMaterialStore` after submit attempts while keeping
- *   `CardMaterialRedactor` armed on the open checkout tab until the tab closes or the session ends.
+ * - `CardMaterialRedactor` stays armed on the open checkout tab until the tab closes or the session ends.
  */
 export class BrowserCheckoutDriver {
   constructor(
@@ -576,98 +575,111 @@ export class BrowserCheckoutDriver {
 
     const scrub = (raw: string): string => this.redactor.redact(redactPaymentCards(raw), sessionId, pageId);
 
+    let act: {
+      readonly ok: boolean;
+      readonly url?: string | undefined;
+      readonly title?: string | undefined;
+      readonly detail?: string | undefined;
+    };
     try {
-      let act: {
-        readonly ok: boolean;
-        readonly url?: string | undefined;
-        readonly title?: string | undefined;
-        readonly detail?: string | undefined;
-      };
-      try {
-        act = this.engine.submitApprovedCheckoutRef
-          ? await this.engine.submitApprovedCheckoutRef(pageId, submitRef, decision.sessionId, { expectedOrigin })
-          : await this.engine.actRef!(pageId, { ref: submitRef, action: 'click', confirmed: true });
-      } catch (err) {
-        if (err instanceof Error && /^Refused checkout submit:/i.test(err.message)) {
-          return {
-            status: 'refused',
-            evaluatedBy: 'deterministic',
-            reason: scrub(err.message),
-          };
-        }
-        throw err;
-      }
-      if (!act.ok) {
-        const safeUrl = act.url ? scrub(act.url) : undefined;
-        const safeTitle = act.title ? scrub(act.title) : undefined;
-        return {
-          status: 'failed',
-          evaluatedBy: 'deterministic',
-          ...(safeUrl ? { url: safeUrl } : {}),
-          ...(safeTitle ? { title: safeTitle } : {}),
-          reason: act.detail ? scrub(act.detail) : 'Submit click action failed',
-        };
-      }
-      const port = this.judgmentPort?.();
-      const answer = await waitForOrderAnswer({
-        engine: this.engine,
-        pageId,
-        sessionId: decision.sessionId,
-        before: { url: termsCheck.url ?? '', title: termsCheck.title ?? '', text: termsCheck.textExcerpt ?? '' },
-        totalMinor: decision.approvedTotalMinor,
-        currency: decision.currency,
-        scrub,
-        modelReads: port !== undefined,
-        timing: this.answerTiming,
-      });
-      const scrubbedTitle = answer.title || scrub(act.title ?? '');
-      const rawResultUrl = answer.url ?? act.url ?? this.engine.getPageUrl(pageId);
-      const resultUrl = rawResultUrl ? scrub(rawResultUrl) : undefined;
-
-      if (!answer.text && answer.refusedQuestion !== undefined) {
+      act = this.engine.submitApprovedCheckoutRef
+        ? await this.engine.submitApprovedCheckoutRef(pageId, submitRef, decision.sessionId, { expectedOrigin })
+        : await this.engine.actRef!(pageId, { ref: submitRef, action: 'click', confirmed: true });
+    } catch (err) {
+      if (err instanceof Error && /^Refused checkout submit:/i.test(err.message)) {
         return {
           status: 'refused',
           evaluatedBy: 'deterministic',
-          url: resultUrl,
-          title: scrubbedTitle,
-          reason: `The shop asked "${answer.refusedQuestion.slice(0, 300)}". That is not part of the approved purchase, so it was answered with Cancel.`,
+          reason: scrub(err.message),
         };
       }
-      // A page that shows nothing new has no answer to read; what it said before is about the time before the order.
-      if (port && answer.text) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(new DOMException('Order confirmation classification timed out', 'TimeoutError')), 15_000);
-        unrefTimer(timer);
-        try {
-          const run = await confirmationBattery.run(
-            port,
-            { title: scrubbedTitle, text: answer.text.slice(0, 2_000) },
-            { site: 'mod-payments.confirmation', signal: controller.signal },
-          );
-          if (run.readings.outcome.outcome === 'act') {
-            const choice = run.readings.outcome.choice;
-            run.recordAction(`order:${choice}`);
-            return {
-              status: choice,
-              evaluatedBy: 'system-one',
-              url: resultUrl,
-              title: scrubbedTitle,
-              reason: `Post-submit page classified as "${choice}".`,
-            };
-          }
-        } catch { /* fall through to deterministic classification */ } finally {
-          clearTimeout(timer);
-        }
-      }
-
-      if (answer.reading) {
-        const { status, reason } = answer.reading;
-        return { status, evaluatedBy: 'deterministic', url: resultUrl, title: scrubbedTitle, reason };
-      }
-      return { status: 'unclear', evaluatedBy: 'deterministic', url: resultUrl, title: scrubbedTitle, reason: 'Post-submit outcome could not be confirmed automatically.' };
-    } finally {
-      // Clear ephemeral CVV immediately after submission attempt
-      this.cardStore.clearEphemeralSecurityCode(sessionId, decision.profileId);
+      throw err;
     }
+    if (!act.ok) {
+      const safeUrl = act.url ? scrub(act.url) : undefined;
+      const safeTitle = act.title ? scrub(act.title) : undefined;
+      return {
+        status: 'failed',
+        evaluatedBy: 'deterministic',
+        ...(safeUrl ? { url: safeUrl } : {}),
+        ...(safeTitle ? { title: safeTitle } : {}),
+        reason: act.detail ? scrub(act.detail) : 'Submit click action failed',
+      };
+    }
+    const answer = await waitForOrderAnswer({
+      engine: this.engine,
+      pageId,
+      sessionId: decision.sessionId,
+      before: { url: termsCheck.url ?? '', title: termsCheck.title ?? '', text: termsCheck.textExcerpt ?? '' },
+      totalMinor: decision.approvedTotalMinor,
+      currency: decision.currency,
+      scrub,
+      modelReads: this.judgmentPort?.() !== undefined,
+      timing: this.answerTiming,
+    });
+    const title = answer.title || scrub(act.title ?? '');
+    const rawResultUrl = answer.url ?? act.url ?? this.engine.getPageUrl(pageId);
+    const url = rawResultUrl ? scrub(rawResultUrl) : undefined;
+
+    if (!answer.text && answer.refusedQuestion !== undefined) {
+      return {
+        status: 'refused',
+        evaluatedBy: 'deterministic',
+        url,
+        title,
+        reason: `The shop asked "${answer.refusedQuestion.slice(0, 300)}". That is not part of the approved purchase, so it was answered with Cancel.`,
+      };
+    }
+    return this.judgeAnswer({ ...answer, title, url });
+  }
+
+  /** Whether the order of a purchase that waits for the bank has gone through by now, by what the shop's page shows. */
+  async readOrderPage(pageId: string, purchase: { readonly sessionId: string; readonly merchantDomain: string }): Promise<SubmitOrderResult> {
+    this.engine.assertPageOwnedBySession?.(pageId, purchase.sessionId);
+    const snap = this.engine.observeCheckoutSnapshot
+      ? await this.engine.observeCheckoutSnapshot(pageId, purchase.sessionId)
+      : await this.engine.snapshotControls?.(pageId);
+    if (!snap) return { status: 'unclear', evaluatedBy: 'deterministic', reason: 'The page can\'t be read.' };
+    const scrub = (raw: string): string => this.redactor.redact(redactPaymentCards(raw), purchase.sessionId, pageId);
+    const url = scrub(snap.url);
+    const domain = registrableDomain(snap.url);
+    if (!domain || domain !== registrableDomain(purchase.merchantDomain)) {
+      return {
+        status: 'verification_required',
+        evaluatedBy: 'deterministic',
+        url,
+        reason: `The page is at ${domain || 'an unknown address'}, not at the shop.`,
+      };
+    }
+    const title = scrub(snap.title);
+    const text = scrub(snap.textExcerpt);
+    return this.judgeAnswer({ url, title, text, reading: readOrderAnswer(title, text) ?? undefined });
+  }
+
+  private async judgeAnswer(answer: OrderAnswer): Promise<SubmitOrderResult> {
+    const { url, title, text, reading } = answer;
+    const port = this.judgmentPort?.();
+    // A page that shows nothing new has no answer to read; what it said before is about the time before the order.
+    if (port && text) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(new DOMException('Order confirmation classification timed out', 'TimeoutError')), 15_000);
+      unrefTimer(timer);
+      try {
+        const run = await confirmationBattery.run(
+          port,
+          { title, text: text.slice(0, 2_000) },
+          { site: 'mod-payments.confirmation', signal: controller.signal },
+        );
+        if (run.readings.outcome.outcome === 'act') {
+          const choice = run.readings.outcome.choice;
+          run.recordAction(`order:${choice}`);
+          return { status: choice, evaluatedBy: 'system-one', url, title, reason: `Post-submit page classified as "${choice}".` };
+        }
+      } catch { /* fall through to deterministic classification */ } finally {
+        clearTimeout(timer);
+      }
+    }
+    if (reading) return { status: reading.status, evaluatedBy: 'deterministic', url, title, reason: reading.reason };
+    return { status: 'unclear', evaluatedBy: 'deterministic', url, title, reason: 'Post-submit outcome could not be confirmed automatically.' };
   }
 }

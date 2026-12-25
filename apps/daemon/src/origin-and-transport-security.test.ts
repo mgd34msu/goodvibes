@@ -5030,7 +5030,7 @@ describe('origin and transport security', () => {
     }
   });
 
-  test('paired read/write device gets HTTP 403 on owner PII, browser history/shutdown, payments addresses, and calendar subscriptions; session.delete clears ephemeral CVVs and disarms sharedCardRedactor', async () => {
+  test('paired read/write device gets HTTP 403 on owner PII, browser history/shutdown, payments addresses, and calendar subscriptions; session.delete disarms sharedCardRedactor and leaves the stored CVV', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r27-daemon-'));
     const daemon = await startDaemon({
       port: 0,
@@ -5114,7 +5114,7 @@ describe('origin and transport security', () => {
       expect(addrList.status).toBe(200);
       expect(addrList.body.ok).toBe(true);
 
-      // 2. P1-3: session.delete clears ephemeral CVVs and disarms sharedCardRedactor
+      // 2. session.delete disarms sharedCardRedactor and leaves the stored CVV
       const proj = daemon.engine.upsertProject({ name: 'R27PayProj', path: dir });
       const s1 = daemon.engine.createSession({ projectId: proj.id, title: 'Checkout s1' });
       const s2 = daemon.engine.createSession({ projectId: proj.id, title: 'Checkout s2' });
@@ -5130,47 +5130,30 @@ describe('origin and transport security', () => {
       expect(profileRes.ok).toBe(true);
       const profileId = profileRes.result!.id;
 
-      // Arm ephemeral CVV for both s1 and s2 + arm sharedCardRedactor
-      expect((await callRpc(daemon.url, daemon.token, 'payments.card.setSecurityCode', {
-        sessionId: s1.id,
-        profileId,
-        securityCode: '742',
-      })).ok).toBe(true);
-      expect((await callRpc(daemon.url, daemon.token, 'payments.card.setSecurityCode', {
-        sessionId: s2.id,
-        profileId,
-        securityCode: '853',
-      })).ok).toBe(true);
-
+      // Store the card, then its CVV, and arm sharedCardRedactor for both sessions
       const synthPan = ['4111', '1111', '1111', '1111'].join('');
-      daemon.cardRedactor.arm(s1.id, 'pg-r27-1', [synthPan, '742']);
-      daemon.cardRedactor.arm(s2.id, 'pg-r27-2', [synthPan, '853']);
-
-      const beforeS1 = await callRpc<{ hasEphemeralSecurityCode: boolean }>(daemon.url, daemon.token, 'payments.card.status', {
+      expect((await callRpc(daemon.url, daemon.token, 'payments.card.set', {
         profileId,
-        sessionId: s1.id,
-      });
-      expect(beforeS1.result?.hasEphemeralSecurityCode).toBe(true);
+        number: synthPan,
+        cardholderName: 'Ada Lovelace',
+        expMonth: 12,
+        expYear: 2029,
+      })).ok).toBe(true);
+      expect((await callRpc(daemon.url, daemon.token, 'payments.card.setSecurityCode', { profileId, securityCode: '742' })).ok).toBe(true);
+      daemon.cardRedactor.arm(s1.id, 'pg-r27-1', [synthPan, '742']);
+      daemon.cardRedactor.arm(s2.id, 'pg-r27-2', [synthPan, '742']);
       expect(daemon.cardRedactor.hasLiveMaterial(s1.id, 'pg-r27-1')).toBe(true);
 
       // Delete s1 via session.delete RPC
       const del1 = await callRpc(daemon.url, daemon.token, 'session.delete', { sessionId: s1.id });
       expect(del1.ok).toBe(true);
 
-      // s1 ephemeral CVV & card redactor MUST be cleared; s2 MUST remain intact
-      const afterS1 = await callRpc<{ hasEphemeralSecurityCode: boolean }>(daemon.url, daemon.token, 'payments.card.status', {
-        profileId,
-        sessionId: s1.id,
-      });
-      expect(afterS1.result?.hasEphemeralSecurityCode).toBe(false);
+      // The card redactor of s1 is cleared and s2 stays; the CVV stays with the card and no answer carries it
       expect(daemon.cardRedactor.hasLiveMaterial(s1.id, 'pg-r27-1')).toBe(false);
-
-      const stillS2 = await callRpc<{ hasEphemeralSecurityCode: boolean }>(daemon.url, daemon.token, 'payments.card.status', {
-        profileId,
-        sessionId: s2.id,
-      });
-      expect(stillS2.result?.hasEphemeralSecurityCode).toBe(true);
       expect(daemon.cardRedactor.hasLiveMaterial(s2.id, 'pg-r27-2')).toBe(true);
+      const status = await callRpc<{ hasSecurityCode: boolean }>(daemon.url, daemon.token, 'payments.card.status', { profileId });
+      expect(status.result?.hasSecurityCode).toBe(true);
+      expect(Object.values(status.result ?? {})).not.toContain('742');
 
       // Even if mod-payments is disabled while sharedCardRedactor is still armed (e.g. via mod-browser), session.delete MUST disarm sharedCardRedactor!
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', {

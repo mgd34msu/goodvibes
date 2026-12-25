@@ -1,13 +1,13 @@
 import { useState } from 'react';
 
-/** Whether a CVV is held for a stored card, and the field to give one for its next purchase. */
+/** Whether the CVV of a stored card is stored too, and the field to enter it. */
 export function CardCvvField(props: {
   readonly cardName: string;
-  readonly held: boolean;
-  /** Hands the CVV over; `done` empties the field once it is held. */
+  readonly stored: boolean;
+  /** Hands the CVV over; `done` empties the field once it is stored. */
   readonly onEnter: (cvv: string, done: () => void) => void;
 }) {
-  const { cardName, held, onEnter } = props;
+  const { cardName, stored, onEnter } = props;
   const [cvv, setCvv] = useState('');
   return (
     <form
@@ -18,7 +18,7 @@ export function CardCvvField(props: {
         if (cvv.length >= 3) onEnter(cvv, () => setCvv(''));
       }}
     >
-      <span className={held ? 'gv-pill gv-pill-ok' : 'gv-pill'}>{held ? 'CVV held for the next purchase' : 'No CVV held'}</span>
+      <span className={stored ? 'gv-pill gv-pill-ok' : 'gv-pill gv-pill-warn'}>{stored ? 'CVV stored' : 'CVV missing'}</span>
       <input
         className="gv-input"
         type="password"
@@ -31,7 +31,7 @@ export function CardCvvField(props: {
         value={cvv}
         onChange={(e) => setCvv(e.target.value.replace(/\D/g, '').slice(0, 4))}
       />
-      <button type="submit" className="gv-btn" disabled={cvv.length < 3}>{held ? 'Replace CVV' : 'Hold CVV'}</button>
+      <button type="submit" className="gv-btn" disabled={cvv.length < 3}>{stored ? 'Replace CVV' : 'Store CVV'}</button>
     </form>
   );
 }

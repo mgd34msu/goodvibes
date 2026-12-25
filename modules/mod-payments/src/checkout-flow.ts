@@ -526,9 +526,6 @@ export class PurchaseWindowManager {
       );
     }
     const updated = this.getWindow(windowId)!;
-    if (terminal) {
-      this.cardStore?.clearEphemeralSecurityCode(updated.sessionId, updated.profileId);
-    }
     if (toState === 'denied') this.dropUnconfirmedOrder(windowId);
     this.recordJournal(windowId, updated.sessionId, `state:${toState}`, safeNote ?? `Transitioned to ${toState}`);
     return updated;
@@ -588,16 +585,13 @@ export class PurchaseWindowManager {
 
   denyWindow(windowId: string, note = 'Denied by owner'): PurchaseWindowRecord {
     this.assertSafeWindowNote(windowId, note);
-    const updated = this.claimTransition(windowId, CANCELLABLE_WINDOW_STATES, 'denied', note);
-    this.cardStore?.clearEphemeralSecurityCode(updated.sessionId, updated.profileId);
-    return updated;
+    return this.claimTransition(windowId, CANCELLABLE_WINDOW_STATES, 'denied', note);
   }
 
   cancelWindow(windowId: string, note = 'Cancelled'): PurchaseWindowRecord {
     this.assertSafeWindowNote(windowId, note);
     const updated = this.claimTransition(windowId, CANCELLABLE_WINDOW_STATES, 'cancelled', note);
     this.dropUnconfirmedOrder(windowId);
-    this.cardStore?.clearEphemeralSecurityCode(updated.sessionId, updated.profileId);
     return updated;
   }
 
@@ -622,8 +616,8 @@ export class PurchaseWindowManager {
     if (!cleanSessionId) {
       return { cancelledWindows: 0, purgedVerifications: 0 };
     }
-    const openRows = this.db.query<{ id: string; profile_id: string }, [string]>(
-      `SELECT id, profile_id FROM mod_payment_windows
+    const openRows = this.db.query<{ id: string }, [string]>(
+      `SELECT id FROM mod_payment_windows
        WHERE session_id = ? AND state IN ('pending_approval', 'awaiting_security_code', 'approved', 'filled')`,
     ).all(cleanSessionId);
     let cancelledWindows = 0;
@@ -639,7 +633,6 @@ export class PurchaseWindowManager {
       } catch {
         // Window transitioned concurrently out of cancellable pre-fill state
       }
-      this.cardStore?.clearEphemeralSecurityCode(cleanSessionId, row.profile_id);
     }
     const purgedVerifications = this.db.query(
       'DELETE FROM mod_payment_verifications WHERE session_id = ? AND consumed_at IS NULL',
@@ -649,7 +642,7 @@ export class PurchaseWindowManager {
 
   /**
    * Cancel all pre-fill open purchase windows (`pending_approval`, `awaiting_security_code`, `approved`)
-   * associated with `profileId` and clear any ephemeral security codes for that profile.
+   * associated with `profileId`.
    * Leaves in-flight `filling`/`submitted` windows untouched so active charges are never silently masked.
    */
   cancelProfileWindows(profileId: string): {
@@ -659,8 +652,8 @@ export class PurchaseWindowManager {
     if (!cleanProfileId) {
       return { cancelledWindows: 0 };
     }
-    const openRows = this.db.query<{ id: string; session_id: string }, [string]>(
-      `SELECT id, session_id FROM mod_payment_windows
+    const openRows = this.db.query<{ id: string }, [string]>(
+      `SELECT id FROM mod_payment_windows
        WHERE profile_id = ? AND state IN ('pending_approval', 'awaiting_security_code', 'approved', 'filled')`,
     ).all(cleanProfileId);
     let cancelledWindows = 0;
@@ -676,13 +669,6 @@ export class PurchaseWindowManager {
       } catch {
         // Window transitioned concurrently out of cancellable pre-fill state
       }
-      this.cardStore?.clearEphemeralSecurityCode(row.session_id, cleanProfileId);
-    }
-    const fillingSessionRows = this.db.query<{ session_id: string }, [string]>(
-      `SELECT DISTINCT session_id FROM mod_payment_windows WHERE profile_id = ? AND state = 'filling'`,
-    ).all(cleanProfileId);
-    for (const row of fillingSessionRows) {
-      this.cardStore?.clearEphemeralSecurityCode(row.session_id, cleanProfileId);
     }
     return { cancelledWindows };
   }
@@ -791,14 +777,14 @@ export class PurchaseWindowManager {
         if (!this.cardStore) {
           throw new Error('Refused security code reply: isolated card store is not configured.');
         }
-        this.claimTransition(active.id, ['awaiting_security_code'], 'approved', 'Owner supplied one-time security code');
-        this.cardStore.setEphemeralSecurityCode(active.sessionId, active.profileId, codeMatch[0]);
+        this.cardStore.setSecurityCode(active.profileId, codeMatch[0]);
+        this.claimTransition(active.id, ['awaiting_security_code'], 'approved', 'The user gave the CVV; it is stored with the card');
         return {
           handled: true,
           windowId: active.id,
           action: 'security_code_accepted',
           evaluatedBy: 'deterministic',
-          reason: 'One-time security code held ephemerally in memory (never logged or persisted).',
+          reason: 'The CVV is stored encrypted with the card.',
         };
       }
       // Refuse trailing-punctuated standalone 3-4 digit codes or CVV/security-code markers BEFORE calling judgmentPort

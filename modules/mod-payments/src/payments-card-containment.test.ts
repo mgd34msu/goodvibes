@@ -81,17 +81,22 @@ describe('mod-payments', () => {
     expect(JSON.stringify(summary)).not.toContain(TEST_PAN);
     expect(secrets.map.has('payments.card.pay_1')).toBe(true);
 
-    // Ephemeral CVV attached per session without mutating stored blob
-    store.setEphemeralSecurityCode('sess-1', 'pay_1', TEST_CVV);
-    const forFill = store.readForFill('pay_1', 'sess-1');
+    // A card stored without its CVV works and says so; the CVV added later stays with it
+    expect(summary.hasSecurityCode).toBe(false);
+    expect(store.readForFill('pay_1')?.securityCode).toBeUndefined();
+    const withCode = store.setSecurityCode('pay_1', TEST_CVV);
+    expect(withCode.hasSecurityCode).toBe(true);
+    expect(JSON.stringify(withCode)).not.toContain(TEST_CVV);
+    const forFill = new CardMaterialStore(secrets).readForFill('pay_1');
     expect(forFill?.number).toBe(TEST_PAN);
+    expect(forFill?.postalCode).toBe('94107');
     expect(forFill?.securityCode).toBe(TEST_CVV);
-    expect(store.readForFill('pay_1', 'sess-other')?.securityCode).toBeUndefined();
+    expect([...secrets.map.keys()]).toEqual(['payments.card.pay_1']);
 
-    store.clearEphemeralSecurityCode('sess-1', 'pay_1');
-    expect(store.readForFill('pay_1', 'sess-1')?.securityCode).toBeUndefined();
     expect(store.deleteCardMaterial('pay_1')).toBe(true);
-    expect(store.summarize('pay_1').hasStoredCard).toBe(false);
+    expect(store.summarize('pay_1')).toMatchObject({ hasStoredCard: false, hasSecurityCode: false });
+    expect(() => store.setSecurityCode('pay_1', TEST_CVV)).toThrow(/No card number is stored/);
+    expect(() => store.setSecurityCode('bad::id', TEST_CVV)).toThrow(/Invalid payment profile identifier/i);
   });
 
   test('CardMaterialRedactor strips raw, spaced, and dashed PANs + standalone CVV without corrupting prices', () => {
@@ -244,8 +249,8 @@ describe('mod-payments', () => {
     expect(r4.ok).toBe(false);
     expect(r4.failedField).toBe('securityCode');
 
-    // Success once ephemeral CVV supplied
-    cardStore.setEphemeralSecurityCode('sess-1', 'pay_1', TEST_CVV);
+    // Success once the CVV is stored with the card
+    cardStore.setSecurityCode('pay_1', TEST_CVV);
     const okRes = await fillCard({
       engine: makeEngine('https://checkout.acme.test/pay'),
       redactor,
@@ -261,7 +266,7 @@ describe('mod-payments', () => {
     expect(registrableDomain('https://pay.shop.co.uk/cart')).toBe('shop.co.uk');
   });
 
-  test('BrowserCheckoutDriver verifies terms, submits order, classifies confirmation, and clears ephemeral CVV', async () => {
+  test('BrowserCheckoutDriver verifies terms, submits order, classifies confirmation, and keeps the stored CVV', async () => {
     const secrets = memorySecrets();
     const cardStore = new CardMaterialStore(secrets);
     cardStore.setCardMaterial('pay_1', {
@@ -269,8 +274,8 @@ describe('mod-payments', () => {
       cardholderName: 'Ada Lovelace',
       expMonth: 11,
       expYear: 2029,
+      securityCode: TEST_CVV,
     });
-    cardStore.setEphemeralSecurityCode('sess-1', 'pay_1', TEST_CVV);
     const redactor = new CardMaterialRedactor();
 
     let submitted = false;
@@ -331,8 +336,8 @@ describe('mod-payments', () => {
 
     const res = await driver.submitOrder({ decision, sessionId: 'sess-1', pageId: 'p1', submitRef: 'e1' });
     expect(res.status).toBe('confirmed');
-    // Ephemeral CVV must be cleared in finally
-    expect(cardStore.readForFill('pay_1', 'sess-1')?.securityCode).toBeUndefined();
+    // The next purchase needs the CVV again
+    expect(cardStore.readForFill('pay_1')?.securityCode).toBe(TEST_CVV);
   });
 
   test('PurchaseWindowManager handles owner replies, rejects untrusted transport, and recovers in-flight checkouts on boot', async () => {
@@ -371,12 +376,13 @@ describe('mod-payments', () => {
     await expect(
       mgr.offerOwnerReply({ replyText: TEST_CVV, transport: 'paired-channel' }),
     ).rejects.toThrow(/local-cli or local-webui/i);
-    expect(cardStore.readForFill('pay_1', 'sess-1')?.securityCode).toBeUndefined();
+    expect(cardStore.readForFill('pay_1')?.securityCode).toBeUndefined();
 
     const cvvReply = await mgr.offerOwnerReply({ replyText: TEST_CVV, transport: 'local-cli' });
     expect(cvvReply.handled).toBe(true);
     expect(cvvReply.action).toBe('security_code_accepted');
-    expect(cardStore.readForFill('pay_1', 'sess-1')?.securityCode).toBe(TEST_CVV);
+    expect(new CardMaterialStore(secrets).readForFill('pay_1')?.securityCode).toBe(TEST_CVV);
+    expect(mgr.listJournal(w1.id).map((j) => j.detail).join('\n')).not.toContain(TEST_CVV);
 
     // P2-2: Ambiguous reply without windowId refused when >1 active pending window is open
     const wAmb1 = mgr.openWindow({
@@ -420,37 +426,14 @@ describe('mod-payments', () => {
     db.close();
   });
 
-  test('1//CVV never persisted at rest, multi-currency FX caps, terms substring bypass blocked, and payment-input identity enforced', async () => {
+  test('a card stored again keeps its CVV, multi-currency FX caps, terms substring bypass blocked, and payment-input identity enforced', async () => {
     const secrets = memorySecrets();
     const cardStore = new CardMaterialStore(secrets);
-    // P0-1 #3: a CVV typed with the card is not in what is stored; memory holds it for one purchase in any session
-    cardStore.setCardMaterial('pay_1', {
-      number: TEST_PAN,
-      cardholderName: 'Ada Lovelace',
-      expMonth: 11,
-      expYear: 2029,
-      securityCode: TEST_CVV,
-    });
-    expect(JSON.stringify([...secrets.map])).not.toContain(TEST_CVV);
-    expect(cardStore.readForFill('pay_1', 'sess-1')?.securityCode).toBe(TEST_CVV);
-    expect(new CardMaterialStore(secrets).readForFill('pay_1', 'sess-1')?.securityCode).toBeUndefined();
-    cardStore.clearSecurityCodeOfNextPurchase('pay_1');
-    expect(cardStore.readForFill('pay_1', 'sess-1')?.securityCode).toBeUndefined();
-    // Given again for the stored card alone it is held the same way; without a stored card it isn't taken
-    cardStore.setSecurityCodeOfNextPurchase('pay_1', TEST_CVV);
-    expect(cardStore.summarize('pay_1').hasEphemeralSecurityCode).toBe(true);
-    expect(JSON.stringify([...secrets.map])).not.toContain(TEST_CVV);
-    expect(new CardMaterialStore(secrets).summarize('pay_1').hasEphemeralSecurityCode).toBe(false);
-    cardStore.clearSecurityCodeOfNextPurchase('pay_1');
-    expect(cardStore.summarize('pay_1').hasEphemeralSecurityCode).toBe(false);
-    expect(() => cardStore.setSecurityCodeOfNextPurchase('pay_2', TEST_CVV)).toThrow(/No card number is stored/);
-
-    cardStore.setCardMaterial('pay_1', {
-      number: TEST_PAN,
-      cardholderName: 'Ada Lovelace',
-      expMonth: 11,
-      expYear: 2029,
-    });
+    const card = { number: TEST_PAN, cardholderName: 'Ada Lovelace', expMonth: 11, expYear: 2029 };
+    cardStore.setCardMaterial('pay_1', { ...card, securityCode: TEST_CVV });
+    // The same card with a corrected name keeps its CVV; a renewed card has another one
+    expect(cardStore.setCardMaterial('pay_1', { ...card, cardholderName: 'Ada King' }).hasSecurityCode).toBe(true);
+    expect(cardStore.setCardMaterial('pay_1', { ...card, expYear: 2031 }).hasSecurityCode).toBe(false);
 
     // P0-3: Multi-currency conversion fails closed without FX rate and rounds up conservatively
     expect(convertMinorUnitsToUsd(9000, 'GBP')).toBeNull();
@@ -1299,7 +1282,6 @@ describe('mod-payments', () => {
         expYear: 2029,
       });
       await call('payments.card.setSecurityCode', {
-        sessionId: 'sess-live-r4',
         profileId: prof.id,
         securityCode: TEST_CVV,
       });
@@ -1739,7 +1721,7 @@ describe('mod-payments', () => {
         expMonth: 12,
         expYear: 2029,
       });
-      cardStore.setEphemeralSecurityCode('sess-r5', prof.id, TEST_CVV);
+      cardStore.setSecurityCode(prof.id, TEST_CVV);
       const leakyEngine: CheckoutBrowserEngine = {
         cardFieldGuard: () => redactor,
         getPageUrl: () => 'https://pay.shop.co.uk/checkout',
@@ -3866,7 +3848,7 @@ describe('mod-payments', () => {
       expMonth: 12,
       expYear: 2029,
     });
-    cardStore.setEphemeralSecurityCode('sess-r9', 'pay_r9', TEST_CVV);
+    cardStore.setSecurityCode('pay_r9', TEST_CVV);
     const filledSelectors: string[] = [];
     const fillEngine: CheckoutBrowserEngine = {
       cardFieldGuard: () => redactor,
@@ -4423,7 +4405,7 @@ describe('mod-payments', () => {
       cardholderName: 'Jordan Example',
       postalCode: '94105',
     });
-    cardStore.setEphemeralSecurityCode('sess-r12-fill', 'prof-r12', TEST_CVV);
+    cardStore.setSecurityCode('prof-r12', TEST_CVV);
 
     const decision: ApprovedCheckoutDecision = {
       decisionId: 'dec-r12-fill',
@@ -5433,7 +5415,6 @@ describe('mod-payments', () => {
         expYear: 2029,
       });
       await call('payments.card.setSecurityCode', {
-        sessionId: 'sess-r19-pay',
         profileId: prof.id,
         securityCode: TEST_CVV,
       });
@@ -5492,11 +5473,6 @@ describe('mod-payments', () => {
       // Legitimate payments.checkout.submit on a fresh window still confirms cleanly!
       submittedCount = 0;
       nextSubmitOutcome = 'confirmed';
-      await call('payments.card.setSecurityCode', {
-        sessionId: 'sess-r19-pay',
-        profileId: prof.id,
-        securityCode: TEST_CVV,
-      });
       const page2 = await ctrl.open('https://checkout.acme.test/pay', 'sess-r19-pay');
       const snap2 = await ctrl.snapshotControls(page2.pageId);
       const placeRef2 = snap2.controls.find((c) => c.selector === '#place')!.ref;
@@ -5596,17 +5572,10 @@ describe('mod-payments', () => {
     }
   });
 
-  test('setEphemeralSecurityCode/clearEphemeralSecurityCode validate profileId and payments.card.setSecurityCode rejects unknown profiles', async () => {
+  test('payments.card.setSecurityCode stores the CVV with a stored card and rejects unknown cards', async () => {
     const db = new Database(':memory:');
     const secrets = memorySecrets();
-    const cardStore = new CardMaterialStore(secrets);
     try {
-      // Direct CardMaterialStore validation rejects malformed profileId (including delimiter injection 'bad::id')
-      expect(() => cardStore.setEphemeralSecurityCode('sess-r21', 'bad::id', TEST_CVV)).toThrow(/Invalid payment profile identifier/i);
-      expect(() => cardStore.setEphemeralSecurityCode('sess-r21', '../escape', TEST_CVV)).toThrow(/Invalid payment profile identifier/i);
-      expect(() => cardStore.clearEphemeralSecurityCode('sess-r21', 'bad::id')).toThrow(/Invalid payment profile identifier/i);
-
-      // RPC payments.card.setSecurityCode verifies profile exists in PaymentVaultStore
       const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
       const mod = createPaymentsModule(db, {
         cardSecrets: secrets,
@@ -5621,7 +5590,6 @@ describe('mod-payments', () => {
 
       await expect(
         call('payments.card.setSecurityCode', {
-          sessionId: 'sess-r21',
           profileId: 'nonexistent-profile-id',
           securityCode: TEST_CVV,
         }),
@@ -5629,7 +5597,6 @@ describe('mod-payments', () => {
 
       await expect(
         call('payments.card.setSecurityCode', {
-          sessionId: 'sess-r21',
           profileId: 'bad::id',
           securityCode: TEST_CVV,
         }),
@@ -5643,20 +5610,22 @@ describe('mod-payments', () => {
         expYear: 2029,
         spendLimitUsd: 100,
       });
-      const ok = await call<{ ok: boolean; profileId: string }>('payments.card.setSecurityCode', {
-        sessionId: 'sess-r21',
-        profileId: prof.id,
-        securityCode: TEST_CVV,
-      });
-      expect(ok.ok).toBe(true);
-      expect(ok.profileId).toBe(prof.id);
+      const code = { profileId: prof.id, securityCode: TEST_CVV };
+      await expect(call('payments.card.setSecurityCode', code)).rejects.toThrow(/No card number is stored/);
+      const cardStore = new CardMaterialStore(secrets);
+      cardStore.setCardMaterial(prof.id, { number: TEST_PAN, cardholderName: 'Ada Lovelace', expMonth: 11, expYear: 2029 });
+      const stored = await call<{ hasSecurityCode: boolean }>('payments.card.setSecurityCode', code);
+      expect(stored.hasSecurityCode).toBe(true);
+      expect(Object.values(stored)).not.toContain(TEST_CVV);
+      expect(JSON.stringify(await call('payments.listProfiles', undefined))).toContain('"hasSecurityCode":true');
       await mod.dispose?.();
+      expect(cardStore.readForFill(prof.id)?.securityCode).toBe(TEST_CVV);
     } finally {
       db.close();
     }
   });
 
-  test('verifyCheckout riskClass/sessionId/item-qty binding/expiry pruning + ephemeral CVV cleared on deny/cancel/dispose', async () => {
+  test('verifyCheckout riskClass/sessionId/item-qty binding/expiry pruning', async () => {
     const db = new Database(':memory:');
     // Pre-create a legacy mod_payment_verifications table WITHOUT session_id / item_digest to prove clean ALTER TABLE migration
     db.exec(`
@@ -5697,7 +5666,6 @@ describe('mod-payments', () => {
         };
       },
     };
-    const TEST_CVV = ['8', '4', '2'].join('');
     let readyHandle: { cardStore: CardMaterialStore; windows: PurchaseWindowManager } | null = null;
     const rpcSpecs = new Map<string, { riskClass: string; handler: (p: unknown) => Promise<unknown> }>();
 
@@ -5805,51 +5773,7 @@ describe('mod-payments', () => {
         verificationId: verRes.verificationId,
       });
       expect(win1.id).toBeTruthy();
-
-      // P2-5a: Ephemeral CVV is cleared on denyWindow
-      readyHandle!.cardStore.setEphemeralSecurityCode('sess-alpha', prof.id, TEST_CVV);
-      expect(readyHandle!.cardStore.summarize(prof.id, 'sess-alpha').hasEphemeralSecurityCode).toBe(true);
-      await call('payments.windows.deny', { windowId: win1.id, note: 'Owner denied' });
-      expect(readyHandle!.cardStore.summarize(prof.id, 'sess-alpha').hasEphemeralSecurityCode).toBe(false);
-
-      // P2-5b: Ephemeral CVV is cleared on cancelWindow
-      const verRes2 = await call<{ approved: boolean; verificationId: string }>('payments.verifyCheckout', {
-        sessionId: 'sess-gamma',
-        requestedStore: 'Acme Store',
-        domain: 'shop.acme.test',
-        merchantName: 'Acme Store',
-        requestedItem: 'HDMI Cable',
-        requestedQuantity: 1,
-        item: 'HDMI Cable',
-        quantity: 1,
-        unitPrice: '$12.00',
-        total: '$12.00',
-        terms: 'Standard return policy',
-      });
-      const win2 = await call<{ id: string }>('payments.windows.open', {
-        sessionId: 'sess-gamma',
-        profileId: prof.id,
-        merchantName: 'Acme Store',
-        merchantDomain: 'shop.acme.test',
-        summary: 'HDMI Cable',
-        totalMinor: 1200,
-        currency: 'USD',
-        verificationId: verRes2.verificationId,
-      });
-      readyHandle!.cardStore.setEphemeralSecurityCode('sess-gamma', prof.id, TEST_CVV);
-      expect(readyHandle!.cardStore.summarize(prof.id, 'sess-gamma').hasEphemeralSecurityCode).toBe(true);
-      await call('payments.windows.cancel', { windowId: win2.id, note: 'Owner cancelled' });
-      expect(readyHandle!.cardStore.summarize(prof.id, 'sess-gamma').hasEphemeralSecurityCode).toBe(false);
-
-      // P2-5c: All remaining ephemeral CVVs are cleared on mod.dispose()
-      const cardStoreRef = readyHandle!.cardStore;
-      cardStoreRef.setEphemeralSecurityCode('sess-dispose-1', prof.id, TEST_CVV);
-      cardStoreRef.setEphemeralSecurityCode('sess-dispose-2', prof.id, TEST_CVV);
-      expect(cardStoreRef.summarize(prof.id, 'sess-dispose-1').hasEphemeralSecurityCode).toBe(true);
-      expect(cardStoreRef.summarize(prof.id, 'sess-dispose-2').hasEphemeralSecurityCode).toBe(true);
       await mod.dispose?.();
-      expect(cardStoreRef.summarize(prof.id, 'sess-dispose-1').hasEphemeralSecurityCode).toBe(false);
-      expect(cardStoreRef.summarize(prof.id, 'sess-dispose-2').hasEphemeralSecurityCode).toBe(false);
     } finally {
       db.close();
     }
@@ -6024,7 +5948,7 @@ describe('mod-payments', () => {
       expMonth: 11,
       expYear: 2029,
     });
-    cardStore.setEphemeralSecurityCode('sess-r25-pay', 'pay_r25', TEST_CVV);
+    cardStore.setSecurityCode('pay_r25', TEST_CVV);
     const redactor = new CardMaterialRedactor();
 
     const decision: ApprovedCheckoutDecision = {
@@ -6937,7 +6861,7 @@ describe('mod-payments', () => {
       expect(redactor.hasLiveMaterial('sess-r31', 'pg-r31')).toBe(true);
       redactor.disarm('sess-r31', 'pg-r31');
 
-      // P2-2: deleteProfile cascades standing rules + open/approved/awaiting_security_code windows + ephemeral CVVs
+      // P2-2: deleteProfile cascades standing rules + open/approved/awaiting_security_code windows + the stored card
       await call('payments.standing.add', {
         merchantPattern: '*.shop.example.com',
         maxAmountUsd: 100,
@@ -6970,7 +6894,7 @@ describe('mod-payments', () => {
       });
       runtimeHandle!.windows.approveWindow(winFilling.id);
       runtimeHandle!.windows.claimTransition(winFilling.id, ['approved'], 'filling', 'Filling started');
-      runtimeHandle!.cardStore.setEphemeralSecurityCode('sess-r31', profA.id, '482');
+      runtimeHandle!.cardStore.setSecurityCode(profA.id, '482');
 
       const delRes = await call<{ deleted: boolean }>('payments.deleteProfile', { id: profA.id });
       expect(delRes.deleted).toBe(true);
@@ -6979,10 +6903,10 @@ describe('mod-payments', () => {
       const remainingRules = (await call<{ rules: Array<{ profileId: string }> }>('payments.standing.list', {})).rules;
       expect(remainingRules.map((r) => r.profileId)).toEqual([profB.id]);
 
-      // Pre-fill open windows for profA cancelled; ephemeral CVV cleared
+      // Pre-fill open windows for profA cancelled; the stored number and CVV are deleted with the card
       expect(runtimeHandle!.windows.getWindow(win1.id)?.state).toBe('cancelled');
       expect(runtimeHandle!.windows.getWindow(winPending.id)?.state).toBe('cancelled');
-      expect(runtimeHandle!.cardStore.summarize(profA.id, 'sess-r31').hasEphemeralSecurityCode).toBe(false);
+      expect(runtimeHandle!.cardStore.summarize(profA.id)).toMatchObject({ hasStoredCard: false, hasSecurityCode: false });
 
       // In-flight `filling` window for deleted profile is NOT silently masked, AND payments.checkout.submit
       // refuses BEFORE claimTransition(..., 'submitted') because profile no longer exists!
@@ -7372,7 +7296,7 @@ describe('mod-payments', () => {
           securityCode: '742',
         }),
       ).rejects.toThrow(/non-owner/i);
-      expect(handle!.cardStore.summarize(prof.id, 'sess-peer-r33').hasEphemeralSecurityCode).toBe(false);
+      expect(handle!.cardStore.summarize(prof.id).hasSecurityCode).toBe(false);
 
       // P3-3: payments.checkout.fillCard missing-profile journals 'fill:refused' and returns FillCardResult { ok: false, filled: [], reason }
       const win = handle!.windows.openWindow({
@@ -7587,7 +7511,6 @@ describe('mod-payments', () => {
       const page = await browserCtrl.open('https://checkout.acme.test/pay', 'sess-r34-p2');
       await browserCtrl.snapshotControls(page.pageId, 'sess-r34-p2');
       redactor.arm('sess-r34-p2', page.pageId, [TEST_PAN, TEST_CVV]);
-      cardStore.setEphemeralSecurityCode('sess-r34-p2', prof.id, TEST_CVV);
 
       driftBeforeClick = () => {
         simLocation = { href: 'https://attacker.example.test/pay', origin: 'https://attacker.example.test', protocol: 'https:' };
@@ -7601,7 +7524,6 @@ describe('mod-payments', () => {
       expect(driftedRes.status).toBe('refused');
       expect(driftedRes.reason).toMatch(/drifted from pinned origin/i);
       expect(clickCount).toBe(0);
-      expect(cardStore.summarize(prof.id, 'sess-r34-p2').hasEphemeralSecurityCode).toBe(false);
 
       // Positive control: valid pinned https origin confirms cleanly!
       simLocation = { href: 'https://checkout.acme.test/pay', origin: 'https://checkout.acme.test', protocol: 'https:' };
@@ -7840,7 +7762,7 @@ describe('mod-payments', () => {
         expMonth: 11,
         expYear: 2029,
       });
-      cardStore.setEphemeralSecurityCode('sess-r37-psl', prof.id, TEST_CVV);
+      cardStore.setSecurityCode(prof.id, TEST_CVV);
       const redactor = new CardMaterialRedactor();
       const decision: ApprovedCheckoutDecision = {
         decisionId: 'dec-r37-psl',
@@ -8794,13 +8716,13 @@ describe('mod-payments', () => {
     }
   });
 
-  test('payments.card.setSecurityCode enforces untrusted-transport refusal before isKnownSession verification', async () => {
+  test('payments.card.setSecurityCode is refused over a paired channel and an unpaired remote, and taken on this machine', async () => {
     const db = new Database(':memory:');
+    const secrets = memorySecrets();
     const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
     let transport: 'paired-channel' | 'remote-unpaired' | 'local-cli' = 'paired-channel';
     const mod = createPaymentsModule(db, {
-      cardSecrets: memorySecrets(),
-      isKnownSession: (sid) => sid === 'sess-real-owner',
+      cardSecrets: secrets,
       resolveEntryTransport: () => transport,
     });
     try {
@@ -8838,15 +8760,11 @@ describe('mod-payments', () => {
         }),
       ).rejects.toThrow(/untrusted transport "remote-unpaired"/i);
 
-      // Trusted local-cli still enforces isKnownSession strictly
+      // On this machine the CVV is taken for the stored card, whatever session is open
       transport = 'local-cli';
-      await expect(
-        rpcs.get('payments.card.setSecurityCode')!({
-          sessionId: 'sess-nonexistent',
-          profileId: prof.id,
-          securityCode: TEST_CVV,
-        }),
-      ).rejects.toThrow(/unknown or closed sessionId/i);
+      new CardMaterialStore(secrets).setCardMaterial(prof.id, { number: TEST_PAN, cardholderName: 'Ada Lovelace', expMonth: 12, expYear: 2029 });
+      await rpcs.get('payments.card.setSecurityCode')!({ profileId: prof.id, securityCode: TEST_CVV });
+      expect(new CardMaterialStore(secrets).readForFill(prof.id)?.securityCode).toBe(TEST_CVV);
 
       await mod.dispose?.();
     } finally {

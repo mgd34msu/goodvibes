@@ -1121,7 +1121,6 @@ export function createDaemonChannelBridge(deps: {
         }
         nativeDriver?.compactionSnapshots.deleteSession(ev.sessionId);
         live.activePaymentsHandle?.windows.cancelSessionWindows(ev.sessionId);
-        live.activePaymentsHandle?.cardStore.clearSessionSecurityCodes(ev.sessionId);
         live.activePaymentsHandle?.redactor.disarmSession(ev.sessionId);
         sharedCardRedactor.disarmSession(ev.sessionId);
         live.activeBrowserHandle?.closePagesForSession(ev.sessionId);

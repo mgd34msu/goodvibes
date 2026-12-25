@@ -1,4 +1,5 @@
 import type { Database } from 'bun:sqlite';
+import { hostname } from 'node:os';
 import { resolve } from 'node:path';
 import { z } from 'zod';
 import {
@@ -1587,6 +1588,8 @@ export function createDefaultOptInCatalog(deps: {
               delete: (k) => deps.secretPort!.delete(k),
             }
           : undefined,
+        // macOS adds `.local` to the name.
+        label: hostname().replace(/\.local$/i, '').slice(0, 64),
         onServiceReady: deps.onClusterReady,
       });
       return {

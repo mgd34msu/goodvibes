@@ -117,6 +117,8 @@ export abstract class ClusterGroupStateBase {
   readonly roles = new ClusterRoles();
 
   protected label: string;
+  /** What the computer was called at the last start, if that has changed. */
+  private formerLabel: string | undefined;
   protected readonly clock: ClusterClock;
   protected readonly secretStore: ClusterSecretStore;
   protected readonly graceWindowMs: number | undefined;
@@ -371,6 +373,7 @@ export abstract class ClusterGroupStateBase {
       }
       if (requestedLabel && requestedLabel.trim() && requestedLabel.trim() !== row.label) {
         this.opts.db.query('UPDATE mod_cluster_identity SET label = ? WHERE singleton = 1').run(requestedLabel.trim());
+        this.formerLabel = row.label;
         return { nodeId: row.node_id, label: requestedLabel.trim() };
       }
       return { nodeId: row.node_id, label: row.label };
@@ -922,7 +925,8 @@ export abstract class ClusterGroupStateBase {
 
   /**
    * Re-issue the local node's authoritative active `member` slot when the running software version
-   * (`this.version`) differs from the persisted attested slot version (e.g. rolling upgrade restart),
+   * (`this.version`) differs from the persisted attested slot version (e.g. rolling upgrade restart)
+   * or the slot still shows the node's id or a former name of the computer as its name,
    * persisting atomically and broadcasting a self-signed authority update to peers.
    */
   protected syncLocalMemberVersionIfNeeded(): void {
@@ -948,7 +952,13 @@ export abstract class ClusterGroupStateBase {
       typeof localEntry.state.version === 'string' && isValidSemverVersion(localEntry.state.version)
         ? localEntry.state.version
         : null;
-    if (attestedVersion !== null && compareVersions(this.version, attestedVersion) <= 0) {
+    const isVersionCurrent = attestedVersion !== null && compareVersions(this.version, attestedVersion) <= 0;
+    // A name typed in when this machine was added to the group stays.
+    const shownLabel = localEntry.state.label;
+    const label = typeof shownLabel === 'string' && shownLabel.trim() && shownLabel !== this.nodeId && shownLabel !== this.formerLabel
+      ? shownLabel
+      : this.label;
+    if (isVersionCurrent && label === shownLabel) {
       return;
     }
     if (localEntry.revision >= Number.MAX_SAFE_INTEGER) {
@@ -962,8 +972,8 @@ export abstract class ClusterGroupStateBase {
       state: {
         ...localEntry.state,
         nodeId: this.nodeId,
-        label: this.label,
-        version: this.version,
+        label,
+        version: isVersionCurrent ? attestedVersion : this.version,
         identityPublicPem: this.material.nodeKeys.identityPublicPem,
         agreementPublicPem: this.material.nodeKeys.agreementPublicPem,
         updatedAt: nowMs,

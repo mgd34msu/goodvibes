@@ -380,6 +380,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       decisionLog,
       live,
       secretValuesProvider,
+      isNeeded: () => cleanupRefs.engine?.hasRunningTurns() ?? false,
+      onAnswering: (answers) => { cleanupRefs.engine?.noteModelAnswers(answers); },
       onCalibrationApplied: (records, endpoint) => {
         latestCalibrationRecords = records;
         latestCalibrationEndpoint = endpoint;

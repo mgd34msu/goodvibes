@@ -27,7 +27,7 @@ At every stop, `yolo` included, the built-in and your own `never-run` rules, OS 
 
 ### Without a decision model
 
-With no decision model set, `medium` and `high` act like `max`. The same goes for one that is set but doesn't answer; then GoodVibes tells you once and goes back to it as soon as it answers again. If a managed policy allows no level as high as `max`, they act like `low` instead.
+With no decision model set, `medium` and `high` act like `max`. The same goes for one that is set but doesn't answer: GoodVibes waits for it once, 30 seconds at most, tells you, and goes on without it everywhere. Meanwhile it tests in the background whether the model answers, and goes back to it as soon as it does. If a managed policy allows no level as high as `max`, they act like `low` instead.
 
 ### Runs nobody is watching
 

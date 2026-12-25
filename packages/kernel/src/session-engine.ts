@@ -319,8 +319,10 @@ export class SessionEngine {
   private readonly interactiveOwnerSessions = new Set<string>();
   /** Sessions another session's reply started as an agent. */
   private readonly agentSessions = new Set<string>();
-  /** The failure of the decision model that lasts now has been shown. */
-  private modelFailureShown = false;
+  /** The sessions that show the failure of the decision model that lasts now. */
+  private readonly modelFailureShown = new Set<string>();
+  /** The decision model that is set answers nothing any more. */
+  private isModelSilent = false;
   private maxConcurrentEffects = 8;
   private outboxRetryBaseMs = 250;
   private outboxRetryMaxMs = 15_000;
@@ -355,6 +357,25 @@ export class SessionEngine {
   /** Whether the session's turn is being worked on; one that waits for a free place isn't yet. */
   isTurnRunning(sessionId: string): boolean {
     return this.activeAbortControllers.has(sessionId);
+  }
+
+  hasRunningTurns(): boolean {
+    return this.activeAbortControllers.size > 0;
+  }
+
+  /** The decision model stopped answering, or answers again. Every session at work shows it once, whatever it asked for. */
+  noteModelAnswers(answers: boolean): void {
+    this.isModelSilent = !answers;
+    this.policy.noteModelAnswers(answers);
+    if (answers) this.modelFailureShown.clear();
+    else for (const sessionId of this.activeAbortControllers.keys()) this.showModelFailure(sessionId, 'targets-slow');
+  }
+
+  private showModelFailure(sessionId: string, reason: string): void {
+    const shownIn = this.userSessionOf(sessionId);
+    if (this.modelFailureShown.has(shownIn)) return;
+    this.modelFailureShown.add(shownIn);
+    this.addNote({ sessionId: shownIn, id: `decision_model_${Date.now()}`, text: modelFailureText(reason), tone: 'error' });
   }
 
   /** Dynamically wire or clear the predicate indicating whether a session is terminated (e.g. via `fleet.kill` / `fleet.interrupt` / `fleet.stop`). */
@@ -1747,15 +1768,9 @@ export class SessionEngine {
     }
     const runsLikeMax = decision.action === 'allow' && decision.modelUnavailableReason !== undefined;
     if (!this.policy.isModelFailing()) {
-      this.modelFailureShown = false;
-    } else if (!this.modelFailureShown && decision.action === 'allow' && decision.modelUnavailableReason !== undefined) {
-      this.modelFailureShown = true;
-      this.addNote({
-        sessionId: this.userSessionOf(input.sessionId),
-        id: `decision_model_${Date.now()}`,
-        text: modelFailureText(decision.modelUnavailableReason),
-        tone: 'error',
-      });
+      this.modelFailureShown.clear();
+    } else if (decision.action === 'allow' && decision.modelUnavailableReason !== undefined) {
+      this.showModelFailure(input.sessionId, decision.modelUnavailableReason);
     }
     if (decision.action === 'deny') return { allowed: false, scope: 'once', reason: decision.reason, ...hookExtras };
     // Once for a turn, however many calls a rule is about.
@@ -2489,6 +2504,7 @@ export class SessionEngine {
     const turnKey = SessionEngine.turnKey(sessionId, turnId);
     this.activeAbortControllers.set(sessionId, { turnId, controller });
     this.activeTurnEffectIds.set(turnKey, row.id);
+    if (this.isModelSilent) this.showModelFailure(sessionId, 'targets-slow');
     try {
       let effectivePrompt = prompt;
       // A hook changes or refuses what is sent, and a turn the program already does is sent nothing.

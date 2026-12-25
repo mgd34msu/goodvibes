@@ -499,6 +499,11 @@ export class PolicyGate {
     return this.modelFailing;
   }
 
+  /** Something else than a check of an action found out whether the decision model answers. */
+  noteModelAnswers(answers: boolean): void {
+    this.modelFailing = !answers;
+  }
+
   listRules(): readonly RememberedRule[] {
     return [...this.remembered];
   }

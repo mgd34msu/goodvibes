@@ -95,7 +95,7 @@ import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-
 import { storedConversation } from './model-conversation.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './opt-in-catalog.ts';
-import { programAsking, resolveTurnDriver } from './turn-driver.ts';
+import { programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
   const {
@@ -1618,9 +1618,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       let strategyUsed = 'manual';
       let focusApplied = false;
       if (nativeDriver && sess.driverId === 'native') {
+        const effectiveModel = sessionOrDefaultModel(sink, sess) ?? await nativeDriver.automaticModel();
         const targetWindow = p.maxChars !== undefined
           ? Math.max(2_048, Math.floor(p.maxChars / 4))
-          : nativeDriver.contextWindows.resolve(sess.model ?? 'default').tokens;
+          : nativeDriver.contextWindows.resolve(effectiveModel ?? 'default').tokens;
         const cm = new CompactionManager({
           sessionId: p.sessionId,
           contextWindow: targetWindow,
@@ -1629,7 +1630,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         for (const edit of resolvedEdits) {
           cm.recordContextEdit(edit);
         }
-        const effectiveModel = sess.model ?? sink.getSetting<string | null>('model.default', null) ?? undefined;
         const canRunLiveDistiller = Boolean(
           effectiveModel
           && process.env['GOODVIBES_TEST_ISOLATED'] !== '1'
@@ -1787,6 +1787,23 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(snapshotId ? { snapshotId } : {}),
       };
     }),
+  });
+
+  ctx.registerRpc({
+    method: 'session.contextUse',
+    riskClass: 'read',
+    description: "How much of its model's window a conversation with GoodVibes' own agent takes; nothing for another program",
+    inputSchema: z.object({ sessionId: z.string().min(1) }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      const session = sink.getSession(p.sessionId);
+      if (!session) throw new Error(`Session "${p.sessionId}" not found`);
+      if (!nativeDriver || session.driverId !== 'native') return {};
+      return nativeDriver.contextUse(
+        { id: session.id, model: sessionOrDefaultModel(sink, session) },
+        () => storedConversation(sink, session.id),
+      );
+    },
   });
 
   ctx.registerRpc({

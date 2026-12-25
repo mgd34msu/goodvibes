@@ -409,6 +409,7 @@ interface PersistedContextWindowState {
   readonly overrides: Record<string, number>;
   readonly observed: Record<string, number>;
   readonly accepted: Record<string, number>;
+  readonly reported: Record<string, number>;
 }
 
 function clampContextWindow(tokens: number): number | null {
@@ -419,15 +420,54 @@ function clampContextWindow(tokens: number): number | null {
   return floored;
 }
 
+/** How much a model can read at once, and how much it can answer. */
+export interface ModelLimits {
+  readonly contextWindow?: number | undefined;
+  readonly maxOutputTokens?: number | undefined;
+}
+
+/** Providers whose own entry speaks for their models at providers that have none. */
+const MODEL_MAKERS: ReadonlySet<string> = new Set([
+  'anthropic', 'openai', 'google', 'xai', 'deepseek', 'mistral', 'moonshot', 'zai', 'minimax', 'qwen', 'xiaomi', 'stepfun', 'cohere', 'inceptionlabs',
+]);
+
+/** The name of a model without its provider, region, date and variant. */
+const bareModelName = (model: string): string =>
+  normalizedAnthropicCapKey(model.replace(/@default$/, '').replace(/:[a-z]+$/i, '')).replace(/^.*\//, '');
+
+/** Looks a model up in a downloaded list: as its provider has it, else as its maker has it. A local server decides by itself. */
+export function listedLimits(
+  models: ReadonlyArray<ModelLimits & { readonly id: string; readonly provider: string }>,
+): (model: string) => ModelLimits | undefined {
+  const byId = new Map<string, ModelLimits>();
+  const byMaker = new Map<string, ModelLimits>();
+  for (const entry of models) {
+    byId.set(entry.id.toLowerCase(), entry);
+    const name = bareModelName(entry.id);
+    if (MODEL_MAKERS.has(entry.provider) && !byMaker.has(name)) byMaker.set(name, entry);
+  }
+  return (rawModel) => {
+    const { provider, model } = splitModelKey(rawModel);
+    if (provider && (LOCAL_UNPRICED_PROVIDERS.has(provider) || provider.startsWith('custom:') || provider.startsWith('local-endpoint-'))) return undefined;
+    return byId.get(`${provider === 'gemini' ? 'google' : provider}/${model}`.toLowerCase()) ?? byMaker.get(bareModelName(model));
+  };
+}
+
 export class ContextWindowRegistry {
   private readonly overrides = new Map<string, number>();
   private readonly observed = new Map<string, number>();
   private readonly accepted = new Map<string, number>();
   private readonly providerApiReported = new Map<string, number>();
   private readonly persistPath?: string | undefined;
+  private readonly listed?: ((model: string) => ModelLimits | undefined) | undefined;
 
-  constructor(options?: { readonly persistPath?: string | undefined }) {
+  constructor(options?: {
+    readonly persistPath?: string | undefined;
+    /** What the downloaded model list says. The table in this file only stands in for a list that was never fetched. */
+    readonly listed?: ((model: string) => ModelLimits | undefined) | undefined;
+  }) {
     this.persistPath = options?.persistPath;
+    this.listed = options?.listed;
     if (this.persistPath) {
       this.hydrateFromDisk();
     }
@@ -449,6 +489,10 @@ export class ContextWindowRegistry {
         const clamped = typeof v === 'number' ? clampContextWindow(v) : null;
         if (clamped !== null) this.accepted.set(k, clamped);
       }
+      for (const [k, v] of Object.entries(raw.reported ?? {})) {
+        const clamped = typeof v === 'number' ? clampContextWindow(v) : null;
+        if (clamped !== null) this.providerApiReported.set(k, clamped);
+      }
     } catch {
       // Ignore corrupt override file
     }
@@ -461,6 +505,7 @@ export class ContextWindowRegistry {
       overrides: Object.fromEntries(this.overrides),
       observed: Object.fromEntries(this.observed),
       accepted: Object.fromEntries(this.accepted),
+      reported: Object.fromEntries(this.providerApiReported),
     };
     const tmp = `${this.persistPath}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}`;
     try {
@@ -492,13 +537,20 @@ export class ContextWindowRegistry {
   }
 
   recordProviderReportedWindow(modelKey: string, tokens: number): void {
-    const clamped = clampContextWindow(tokens);
-    if (clamped !== null) {
-      for (const k of providerSeparatorKeys(modelKey)) {
-        if (k !== modelKey) this.providerApiReported.delete(k);
-      }
+    this.recordProviderReportedWindows([[modelKey, tokens]]);
+  }
+
+  /** What the provider itself says in its list of models. */
+  recordProviderReportedWindows(windows: ReadonlyArray<readonly [model: string, tokens: number]>): void {
+    let isChanged = false;
+    for (const [modelKey, tokens] of windows) {
+      const clamped = clampContextWindow(tokens);
+      if (clamped === null || this.providerApiReported.get(modelKey) === clamped) continue;
+      for (const k of providerSeparatorKeys(modelKey)) this.providerApiReported.delete(k);
       this.providerApiReported.set(modelKey, clamped);
+      isChanged = true;
     }
+    if (isChanged) this.persist();
   }
 
   /** Record a stated context-window limit learned from a provider HTTP 400/413/422 rejection. */
@@ -579,6 +631,8 @@ export class ContextWindowRegistry {
         return { tokens: rep, provenance: 'provider_api', origin: `provider_api:${k}` };
       }
     }
+    const listed = clampContextWindow(this.listed?.(rawModel)?.contextWindow ?? 0);
+    if (listed !== null) return { tokens: listed, provenance: 'catalog', origin: 'models.dev' };
     const normalizedProvider = provider === 'gemini' ? 'google' : provider;
     if (normalizedProvider) {
       // Skip subscription-only catch-all entries (`match: /.+/`) so e.g. `github-copilot/claude-sonnet-4` resolves via real model catalog

@@ -592,6 +592,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'session.commands': 'ui',
   'session.compact': 'ui',
   'session.contextEdit': 'ui',
+  'session.contextUse': 'ui',
   'session.create': 'ui',
   'session.delete': 'ui',
   'session.detail': 'ui',

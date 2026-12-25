@@ -630,6 +630,7 @@ const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
   'session.commands',
   'session.compact',
   'session.contextEdit',
+  'session.contextUse',
   'session.export',
   'session.restoreCheckpoint',
   'session.setOverrides',

@@ -138,6 +138,7 @@ import {
   type TuiSessionActions,
 } from './tui-state.ts';
 import { openSearchedRow } from './closed-matches.ts';
+import { loadContextUse } from './context-use.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
 import { invalidateTreeProse } from './turn-tree.ts';
 
@@ -151,6 +152,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const frameScheduler = createFrameScheduler(() => {
     renderTuiFrame(tui);
     loadWantedOutputs(tui, renderNow);
+    loadContextUse(tui, renderNow);
     openSearchedRow(tui, renderNow);
     syncSpinner();
   }, { syncRender, ...deps.frameSchedulerOptions });

@@ -306,6 +306,9 @@ export function normalizeAutoCompactThresholdPercent(raw: unknown): number | und
   return Math.min(95, Math.max(10, Math.round(pct)));
 }
 
+/** The model of a session without one while the user is not signed in to any provider. */
+const DEFAULT_MODEL = 'openai/gpt-4.1';
+
 export class NativeAgentDriver implements AgentDriver {
   readonly id = 'native' as const;
   readonly displayName = 'GoodVibes Native';
@@ -352,6 +355,7 @@ export class NativeAgentDriver implements AgentDriver {
     }
     this.contextWindows = new ContextWindowRegistry({
       persistPath: options.contextWindowOverridesPath,
+      listed: (model) => this.modelCatalog.listedLimits(model),
     });
     this.compactionSnapshots = new CompactionSnapshotStore({
       snapshotDir: options.compactionSnapshotDir,
@@ -401,6 +405,38 @@ export class NativeAgentDriver implements AgentDriver {
     }
     this.activeWarmers.clear();
     void this.geminiCache.dispose().catch(() => {});
+  }
+
+  private directTools(): CoreToolDefinition[] {
+    return this.options.tools.list().filter((t) => t.exposure !== 'codemode');
+  }
+
+  /** What the descriptions of the tools take in every request. */
+  private toolTokens(): number {
+    return estimateTextTokens(JSON.stringify(this.directTools().map((t) => [t.name, t.description, getToolJsonSchema(t)])));
+  }
+
+  /** A model of a provider the user is signed in to, for a session without one; `current` while it still will do. */
+  automaticModel(current?: string): Promise<string | undefined> {
+    return this.modelCatalog.automaticModel((id) => this.options.credentialPool?.hasSlots(id) === true, current);
+  }
+
+  /** How much of its model's window a conversation takes. `stored` is what a session goes on from that is not open. */
+  async contextUse(
+    session: { readonly id: string; readonly model?: string | undefined },
+    stored: () => readonly ConversationMessage[],
+  ): Promise<{ readonly model: string; readonly contextWindow: number; readonly usedTokens: number; readonly toolTokens: number }> {
+    const open = this.activeSessions.get(session.id)?.contextUse?.();
+    const isPool = session.model?.toLowerCase().startsWith('multi/') === true;
+    const model = (isPool ? open?.model ?? (await this.modelCatalog.resolveSyntheticBackendsAsync(session.model!))[0] : undefined)
+      ?? session.model ?? await this.automaticModel(open?.model) ?? open?.model ?? DEFAULT_MODEL;
+    const toolTokens = this.toolTokens();
+    return {
+      model,
+      contextWindow: this.contextWindows.resolve(model).tokens,
+      usedTokens: open?.usedTokens ?? toolTokens + estimateConversationTokens(stored() as readonly CompactableMessage[]),
+      toolTokens,
+    };
   }
 
   getActiveCacheWarmers(): readonly PromptCacheWarmer[] { return [...this.activeWarmers]; }
@@ -530,6 +566,7 @@ export class NativeAgentDriver implements AgentDriver {
       vertexAuth: this.vertexAuth,
       codexAuth: this.codexAuth,
       copilotAuth: this.copilotAuth,
+      onContextWindows: (windows) => this.contextWindows.recordProviderReportedWindows(windows),
     };
   }
 
@@ -607,12 +644,13 @@ export class NativeAgentDriver implements AgentDriver {
       maxRetries: this.options.maxRetries ?? 2,
       baseDelayMs: this.options.retryBaseDelayMs ?? 250,
     };
-    let activeModel = sessionOpts.model ?? 'openai/gpt-4.1';
+    let activeModel = sessionOpts.model ?? DEFAULT_MODEL;
     let currentResolvedModel = activeModel;
+    let isModelChosen = sessionOpts.model !== undefined;
+    let automaticModel: string | undefined;
     let reasoningEffort = ReasoningEffortSchema.safeParse(sessionOpts.reasoningEffort).data;
     const nextMessageId = (): string => `msg_${randomUUID().slice(0, 12)}`;
-    const listDirectWireTools = (): CoreToolDefinition[] =>
-      this.options.tools.list().filter((t) => t.exposure !== 'codemode');
+    const listDirectWireTools = (): CoreToolDefinition[] => this.directTools();
     const history: ConversationMessage[] = [];
     if (sessionOpts.systemPrompt) {
       history.push({ id: 'sys_0', role: 'system', content: sessionOpts.systemPrompt });
@@ -873,6 +911,10 @@ export class NativeAgentDriver implements AgentDriver {
           if (mapped && mapped.trim().length > 0) {
             tierPreferredModel = mapped.trim();
           }
+        }
+        if (!isModelChosen) {
+          automaticModel = await this.automaticModel(automaticModel);
+          if (!isModelChosen && automaticModel) activeModel = automaticModel;
         }
         const expandedTier = tierPreferredModel ? await expandCandidate(tierPreferredModel) : [];
         const expandedActive = await expandCandidate(activeModel);
@@ -1152,6 +1194,7 @@ export class NativeAgentDriver implements AgentDriver {
                   noCacheWrite: extra?.noCacheWrite,
                   providerId: provId,
                   customProviderIds,
+                  maxOutputTokens: this.modelCatalog.listedLimits(mdl)?.maxOutputTokens,
                 },
                 extraSecrets,
               );
@@ -1214,13 +1257,11 @@ export class NativeAgentDriver implements AgentDriver {
 
         const systemTokens = (): number =>
           estimateConversationTokens(history.filter((m) => m.role === 'system') as readonly CompactableMessage[]);
-        const toolTokens = (): number =>
-          estimateTextTokens(JSON.stringify(listDirectWireTools().map((t) => [t.name, t.description, getToolJsonSchema(t)])));
         /** What the instructions and the conversation can take beside the tools and an answer; `undefined` when that is not known. */
         const limitFor = (mdl: string): number | undefined => {
           const { tokens, provenance } = this.contextWindows.resolve(mdl);
           if (provenance === 'fallback' || provenance === 'accepted_floor') return undefined;
-          return tokens - toolTokens() - Math.min(4_096, Math.floor(tokens / 8));
+          return tokens - this.toolTokens() - Math.min(4_096, Math.floor(tokens / 8));
         };
         /** What the conversation can take of that. */
         const roomFor = (mdl: string): number | undefined => {
@@ -1990,7 +2031,7 @@ export class NativeAgentDriver implements AgentDriver {
                   }
                   hasRefusedFiles = !assistantCommitted && isRefusalOfFiles(effectivePrimaryErr);
                   const messageTokens = isContextLimitFailure ? newestMessageTokens(needed) : 0;
-                  if (messageTokens > (refusedTokens + toolTokens()) / 2) {
+                  if (messageTokens > (refusedTokens + this.toolTokens()) / 2) {
                     const tooLarge = new MessageTooLargeError(currentResolvedModel, messageTokens, roomFor(currentResolvedModel));
                     if (fallbackErrors.length > 0) tooLarge.message += ` (fallbacks failed: ${fallbackErrors.join('; ')})`;
                     throw tooLarge;
@@ -2343,6 +2384,7 @@ export class NativeAgentDriver implements AgentDriver {
           throw new Error(`Native session "${sessionOpts.sessionId}" is already closed`);
         }
         activeModel = model;
+        isModelChosen = true;
         if (!turnInFlight) {
           currentResolvedModel = model;
         }
@@ -2383,6 +2425,10 @@ export class NativeAgentDriver implements AgentDriver {
       },
       getContextEdits(): readonly ContextEditEntry[] {
         return compactionManager.getContextEdits();
+      },
+      contextUse: () => {
+        const { tokens, source } = compactionManager.getEffectiveTokens(history as readonly CompactableMessage[]);
+        return { model: currentResolvedModel, usedTokens: source === 'reported' ? tokens : tokens + this.toolTokens() };
       },
       getHistoryMessageIds(): readonly { readonly index: number; readonly id: string; readonly role: ConversationMessage['role']; readonly turnMessageId?: string | undefined }[] {
         return history.map((m, index) => ({

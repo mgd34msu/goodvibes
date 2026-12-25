@@ -10,7 +10,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { FALLBACK_CONTEXT_WINDOW, resolveModelPricing } from './catalog.ts';
+import { FALLBACK_CONTEXT_WINDOW, listedLimits, resolveModelPricing, type ModelLimits } from './catalog.ts';
 import { SUBSCRIPTION_PROVIDERS, type ProviderWithStatus } from './provider-catalog.ts';
 import { NoModelListError } from './provider-discovery.ts';
 import { lookupCredentialAsync, parseLocalEnvEndpoints } from './wire-shared.ts';
@@ -131,6 +131,7 @@ interface ProviderModelsCacheFile {
 export const DEFAULT_MODELS_DEV_URL = 'https://models.dev/api.json';
 const MODELS_DEV_CACHE_VERSION = 2;
 export const SYNTHETIC_MULTI_PROVIDER_ID = 'multi';
+const CLOUD_PROVIDERS = new Set(['amazon-bedrock', 'amazon-bedrock-mantle', 'anthropic-vertex']);
 const MODELS_DEV_TTL_MS = 24 * 60 * 60 * 1000;
 const PROVIDER_MODELS_TTL_MS = 60 * 60 * 1000;
 const MAX_MODELS_DEV_BYTES = 16 * 1024 * 1024;
@@ -638,6 +639,7 @@ export interface ModelCatalogServiceOptions {
  */
 export class ModelCatalogService {
   private modelsDevCache: ModelsDevCacheFile | null = null;
+  private limits: { readonly from: ModelsDevCacheFile | null; readonly of: ReturnType<typeof listedLimits> } = { from: null, of: () => undefined };
   private readonly providerCaches = new Map<string, ProviderModelsCacheFile>();
   private readonly lastReports = new Map<string, ProviderDiscoveryReport>();
   private diskHydrated = false;
@@ -749,6 +751,40 @@ export class ModelCatalogService {
   private isModelsDevStale(): boolean {
     if (!this.modelsDevCache || this.modelsDevCache.models.length === 0) return true;
     return this.now() - this.modelsDevCache.fetchedAt >= this.modelsDevCache.ttlMs;
+  }
+
+  /**
+   * A model for a session that has none: of the first provider the user is signed in to, else of a server that
+   * runs on this machine. A session keeps the one it has (`current`) while its provider is there.
+   */
+  async automaticModel(hasMoreKeys: (providerId: string) => boolean, current?: string): Promise<string | undefined> {
+    this.hydrateFromDisk();
+    const providers = (await (this.options.listProvidersAsync?.() ?? this.options.listProviders()))
+      .filter((p) => p.configured || hasMoreKeys(p.id))
+      // Being signed in to a cloud on this machine doesn't mean that it has models to offer.
+      .sort((a, b) => Number(CLOUD_PROVIDERS.has(a.id)) - Number(CLOUD_PROVIDERS.has(b.id)));
+    if (current && providers.some((p) => current.toLowerCase().startsWith(`${p.id.toLowerCase()}/`))) return current;
+    for (const provider of providers) {
+      const preferred = provider.id === 'openai' ? ['openai/gpt-4.1', ...provider.defaultModels] : provider.defaultModels;
+      if (preferred.length === 0 && !this.savedList(provider)?.models.length) {
+        await this.refresh({ providerId: provider.id, includeModelsDev: false }).catch(() => undefined);
+      }
+      const listed = (this.savedList(provider)?.models ?? []).map((m) => qualifyModel(provider.id.toLowerCase(), m));
+      const model = preferred.find((m) => listed.length === 0 || listed.includes(m)) ?? listed[0];
+      if (model) return model;
+    }
+    for (const { id } of DEFAULT_LOCAL_OPENAI_RUNTIMES) {
+      const model = this.loadProviderCacheFromDisk(id)?.models[0];
+      if (model) return qualifyModel(id.toLowerCase(), model);
+    }
+    return undefined;
+  }
+
+  /** What the downloaded list says about how much a model can read and answer. */
+  listedLimits(model: string): ModelLimits | undefined {
+    this.hydrateFromDisk();
+    if (this.limits.from !== this.modelsDevCache) this.limits = { from: this.modelsDevCache, of: listedLimits(this.modelsDevCache?.models ?? []) };
+    return this.limits.of(model);
   }
 
   private isStale(cached: ProviderModelsCacheFile | undefined): boolean {

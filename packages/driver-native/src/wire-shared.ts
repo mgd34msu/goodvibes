@@ -35,6 +35,8 @@ export interface NativeDriverSession extends DriverSession {
   setReasoningEffort(effort: string | undefined): void;
   addContextEdit?(edit: ContextEditInput): ContextEditEntry;
   getContextEdits?(): readonly ContextEditEntry[];
+  /** The model that answered last, and the tokens the next request takes. */
+  contextUse?(): { readonly model: string; readonly usedTokens: number };
   getHistoryMessageIds?(): readonly { readonly index: number; readonly id: string; readonly role: ConversationMessage['role']; readonly turnMessageId?: string | undefined }[];
 }
 

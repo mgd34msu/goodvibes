@@ -93,11 +93,11 @@ export interface TruncatedToolCallResult {
   readonly isError: true;
 }
 
-/** True when a provider stop/finish reason indicates the assistant output hit the token length limit. */
+/** How a provider says that an answer breaks off because it reached its longest length, or the end of the model's window. */
+const CUT_OFF_REASONS: ReadonlySet<string> = new Set(['max_tokens', 'length', 'max_output_tokens', 'model_context_window_exceeded']);
+
 export function isTruncatedStopReason(finishReason: string | undefined): boolean {
-  if (!finishReason) return false;
-  const normalized = finishReason.trim().toLowerCase();
-  return normalized === 'max_tokens' || normalized === 'length' || normalized === 'max_output_tokens';
+  return finishReason !== undefined && CUT_OFF_REASONS.has(finishReason.trim().toLowerCase());
 }
 
 /**

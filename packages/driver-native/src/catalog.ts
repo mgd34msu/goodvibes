@@ -444,8 +444,11 @@ export interface ResolvedContextWindow {
   readonly origin: string;
 }
 
+/** Up to version 2, `observed` could hold the length of a refused request in the place of the model's limit. */
+const FIRST_VERSION_WITH_TRUE_LIMITS = 3;
+
 interface PersistedContextWindowState {
-  readonly version: 2;
+  readonly version: typeof FIRST_VERSION_WITH_TRUE_LIMITS;
   readonly overrides: Record<string, number>;
   readonly observed: Record<string, number>;
   readonly accepted: Record<string, number>;
@@ -518,12 +521,14 @@ export class ContextWindowRegistry {
   private hydrateFromDisk(): void {
     if (!this.persistPath || !existsSync(this.persistPath)) return;
     try {
-      const raw = JSON.parse(readFileSync(this.persistPath, 'utf8')) as Partial<PersistedContextWindowState>;
+      const raw = JSON.parse(readFileSync(this.persistPath, 'utf8')) as Partial<Omit<PersistedContextWindowState, 'version'>> & { readonly version?: number };
+      const hasTrueLimits = (raw.version ?? 0) >= FIRST_VERSION_WITH_TRUE_LIMITS;
       for (const [k, v] of Object.entries(raw.overrides ?? {})) {
         const clamped = typeof v === 'number' ? clampContextWindow(v) : null;
         if (clamped !== null) this.overrides.set(k, clamped);
       }
-      for (const [k, v] of Object.entries(raw.observed ?? {})) {
+      // The provider says it again with its next refusal.
+      for (const [k, v] of Object.entries((hasTrueLimits ? raw.observed : undefined) ?? {})) {
         const clamped = typeof v === 'number' ? clampContextWindow(v) : null;
         if (clamped !== null) this.observed.set(k, clamped);
       }
@@ -543,7 +548,7 @@ export class ContextWindowRegistry {
   private persist(): void {
     if (!this.persistPath) return;
     const payload: PersistedContextWindowState = {
-      version: 2,
+      version: FIRST_VERSION_WITH_TRUE_LIMITS,
       overrides: Object.fromEntries(this.overrides),
       observed: Object.fromEntries(this.observed),
       accepted: Object.fromEntries(this.accepted),

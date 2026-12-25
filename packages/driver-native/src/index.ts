@@ -81,9 +81,11 @@ import {
   CONTEXT_REFUSAL_STATUSES,
   extractStatedContextLimit,
   isContextSizeExceededError,
+  isTooLongWithoutNumbers,
   normalizeHealthProviderKey,
   ProviderHealthTracker,
   ProviderHttpError,
+  statedRoomForAnswer,
 } from './retry.ts';
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './tool-batch.ts';
 import { ModelFiles, type FileTarget } from './model-files.ts';
@@ -322,6 +324,12 @@ export function normalizeAutoCompactThresholdPercent(raw: unknown): number | und
 /** The model of a session without one while the user is not signed in to any provider. */
 const DEFAULT_MODEL = 'openai/gpt-4.1';
 
+const tokensOfTools = (tools: readonly CoreToolDefinition[]): number =>
+  estimateTextTokens(JSON.stringify(tools.map((t) => [t.name, t.description, getToolJsonSchema(t)])));
+
+/** What a conversation always leaves of a model's window for the answer. */
+const shortestAnswerRoom = (window: number): number => Math.min(4_096, Math.floor(window / 8));
+
 export class NativeAgentDriver implements AgentDriver {
   readonly id = 'native' as const;
   readonly displayName = 'GoodVibes Native';
@@ -427,7 +435,7 @@ export class NativeAgentDriver implements AgentDriver {
 
   /** What the descriptions of a session's tools take in every request. */
   private toolTokens(sessionId: string): number {
-    return estimateTextTokens(JSON.stringify(this.directTools(sessionId).map((t) => [t.name, t.description, getToolJsonSchema(t)])));
+    return tokensOfTools(this.directTools(sessionId));
   }
 
   /** A model of a provider the user is signed in to, for a session without one; `current` while it still will do. */
@@ -751,7 +759,9 @@ export class NativeAgentDriver implements AgentDriver {
       estimateConversationTokens(history.filter((m) => m.role === 'system') as readonly CompactableMessage[]);
     /** What the instructions and the conversation can take beside the tools and an answer. */
     const besideTools = (tokens: number): number =>
-      tokens - this.toolTokens(sessionOpts.sessionId) - Math.min(4_096, Math.floor(tokens / 8));
+      tokens - this.toolTokens(sessionOpts.sessionId) - shortestAnswerRoom(tokens);
+    /** For each model, how many tokens its provider counted in the last request for one that was estimated here. */
+    const countedPerEstimated = new Map<string, number>();
     const fileTarget = (mdl: string, ep: NativeProviderEndpoint, fileSignal: AbortSignal): FileTarget =>
       this.fileTarget(mdl, ep, () => Math.max(1_000, besideTools(this.contextWindows.resolve(mdl).tokens) - systemTokens()), fileSignal);
     let currentAbort: AbortController | null = null;
@@ -1256,9 +1266,28 @@ export class NativeAgentDriver implements AgentDriver {
           const epWithSession: NativeProviderEndpoint = ep.kind === 'openai-responses'
             ? { ...ep, headers: { ...(ep.headers ?? {}), session_id: sessionOpts.sessionId } }
             : ep;
-          const runWireCall = (msgs: readonly WireMessage[], wireTools: readonly CoreToolDefinition[]): Promise<ParsedLlmResponse> => {
+          const window = this.contextWindows.resolve(mdl);
+          const isWindowKnown = window.provenance !== 'fallback' && window.provenance !== 'accepted_floor';
+          const estimatedTokens = ep.kind === 'anthropic'
+            ? estimateConversationTokens(messages as readonly CompactableMessage[]) + tokensOfTools(toolList)
+            : 0;
+          /**
+           * What is left of the model's window for its answer. The Anthropic format wants a longest answer named, and
+           * some providers refuse a request that together with it is longer than the window.
+           */
+          // A provider counts a little differently from one message to the next.
+          const roomLeft = Math.floor(window.tokens - estimatedTokens * (countedPerEstimated.get(mdl) ?? 1) * 1.02);
+          const shortestRoom = shortestAnswerRoom(window.tokens);
+          const roomForAnswer = isWindowKnown ? Math.max(shortestRoom, roomLeft) : undefined;
+          /** The longest answer to ask for after a refusal that need not mean the conversation; `undefined` when it does. */
+          const roomAfterRefusal = (refusal: unknown): number | undefined => {
+            const stated = statedRoomForAnswer(refusal);
+            if (stated !== undefined) return stated >= shortestRoom ? stated : undefined;
+            return isTooLongWithoutNumbers(refusal) && roomLeft > shortestRoom ? shortestRoom : undefined;
+          };
+          const runWireCall = async (msgs: readonly WireMessage[], wireTools: readonly CoreToolDefinition[]): Promise<ParsedLlmResponse> => {
             if (epWithSession.kind === 'anthropic') {
-              return callAnthropic(
+              const askAnthropic = (longestAnswer: number | undefined): Promise<ParsedLlmResponse> => callAnthropic(
                 epWithSession,
                 mdl,
                 msgs,
@@ -1275,9 +1304,18 @@ export class NativeAgentDriver implements AgentDriver {
                   providerId: provId,
                   customProviderIds,
                   maxOutputTokens: this.modelCatalog.listedLimits(mdl)?.maxOutputTokens,
+                  maxTokensOverride: longestAnswer,
                 },
                 extraSecrets,
               );
+              const response = await askAnthropic(roomForAnswer).catch((refusal: unknown) => {
+                const room = roomAfterRefusal(refusal);
+                if (room === undefined) throw refusal;
+                this.learnLimit(mdl, refusal);
+                return askAnthropic(room);
+              });
+              if (response.usage && estimatedTokens > 0) countedPerEstimated.set(mdl, response.usage.inputTokens / estimatedTokens);
+              return response;
             }
             if (epWithSession.kind === 'google') {
               return callGemini(

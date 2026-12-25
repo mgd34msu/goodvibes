@@ -78,7 +78,38 @@ export const STATED_CONTEXT_LIMIT_WORDINGS: readonly RegExp[] = [
   /n_ctx\D{0,6}(\d[\d,_]*)/i,
 ];
 
+/**
+ * "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000": what is sent, what it may answer,
+ * and what the model takes. The request alone would have been short enough.
+ */
+const REQUEST_WITH_ANSWER_TOO_LONG = /(\d[\d,_]*)\s*\+\s*\d[\d,_]*\s*>\s*(\d[\d,_]*)/;
+
+/** "you requested 94590 tokens (62590 in the messages, 32000 in the completion)", beside the limit of the model. */
+const TOKENS_IN_MESSAGES = /(\d[\d,_]*)\s*(?:tokens\s*)?in the (?:messages|input|prompt)\b.{0,40}?\bin the (?:completion|output)/i;
+
+const plainNumber = (digits: string | undefined): number => Number.parseInt((digits ?? '').replace(/[,_]/g, ''), 10);
+
+/** What a provider says in a refusal that may be about the length of a request; empty for every other one. */
+const textOfRefusal = (refusal: unknown): string =>
+  refusal instanceof ProviderHttpError && CONTEXT_REFUSAL_STATUSES.has(refusal.statusCode) ? `${refusal.message} ${refusal.body}` : '';
+
+/** What the model can still answer to a request that a provider refuses only together with the longest answer asked for. */
+export function statedRoomForAnswer(refusal: unknown): number | undefined {
+  const text = textOfRefusal(refusal);
+  const sum = REQUEST_WITH_ANSWER_TOO_LONG.exec(text);
+  const room = sum
+    ? plainNumber(sum[2]) - plainNumber(sum[1])
+    : (extractStatedContextLimit(text) ?? 0) - plainNumber(TOKENS_IN_MESSAGES.exec(text)?.[1]);
+  return room > 0 ? room : undefined;
+}
+
+/** Whether a provider says that a request is too long and gives no numbers, so that the answer asked for can be the reason too. */
+export const isTooLongWithoutNumbers = (refusal: unknown): boolean =>
+  isContextSizeExceededError(refusal) && extractStatedContextLimit(textOfRefusal(refusal)) === null;
+
 export function extractStatedContextLimit(text: string): number | null {
+  const withAnswer = plainNumber(REQUEST_WITH_ANSWER_TOO_LONG.exec(text)?.[2]);
+  if (withAnswer >= 1024 && withAnswer <= 10_000_000) return withAnswer;
   for (const re of STATED_CONTEXT_LIMIT_WORDINGS) {
     const m = re.exec(text);
     if (!m?.[1]) continue;

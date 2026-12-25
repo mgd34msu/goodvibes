@@ -5518,7 +5518,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         writeFileSync(
           persistPath,
           JSON.stringify({
-            version: 2,
+            version: 3,
             overrides: {},
             observed: { 'openai/gpt-4.1': 64_000 },
             accepted: { 'openai/gpt-4.1': 90_000 },

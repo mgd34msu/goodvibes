@@ -541,9 +541,14 @@ export class JobsElsewhere {
     const agent = this.current(beat);
     if (!agent) return;
     this.showWaiting(agent, beat.waitingForUser === true);
+    const wasPaused = agent.isPaused;
     agent.isPaused = beat.paused === true;
     if (agent.wanted === (agent.isPaused ? 'pause' : 'resume')) agent.wanted = undefined;
     else if (agent.wanted && this.daemon.clockNow() - agent.askedAt > ASK_AGAIN_MS) void this.ask(agent, agent.wanted).catch(() => {});
+    // Paused or resumed over there.
+    if (wasPaused !== agent.isPaused && !agent.wanted) {
+      this.daemon.fleet.showPause(agent.sessionId, agent.isPaused ? 'paused' : 'running', { isElsewhere: true });
+    }
     this.showAgent(agent);
   }
 

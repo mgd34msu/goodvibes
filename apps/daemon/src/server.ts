@@ -480,6 +480,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const pausedFleetSessions = new PausedSessions(sink);
     const engine = new SessionEngine(sink, policy, {
       isSessionPaused: (sessionId) => pausedFleetSessions.has(sessionId),
+      pausedSessions: pausedFleetSessions,
       deferOutboxDrain: true,
       skipUnregisteredOutboxKinds: true,
     });
@@ -611,7 +612,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       async (turn) => daemonCtxRef?.execution?.createTurnCheckpoints({ ...turn, signal: daemonShutdownAbort.signal }),
     );
     const nextMessages = new NextMessages(sink);
-    const provenance = createSessionProvenanceTracker({ sink, live });
+    const provenance = createSessionProvenanceTracker({ sink, live, isCutOffByPause: (sessionId) => engine.isCutOffByPause(sessionId) });
     const codeIndexStores = new Map<string, CodeIndexStore>();
     cleanupRefs.codeIndexStores = codeIndexStores;
     const codeIndexSchedulers = new Map<string, CodeIndexReindexScheduler>();
@@ -1661,7 +1662,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     void engine.startOutboxDrain();
     cutOffWork.continueAfterStart(cutOffTurns);
     for (const s of sink.listSessions()) {
-      if (s.status === 'idle' && !pausedFleetSessions.has(s.id) && sink.listQueued(s.id).length > 0) {
+      if (s.status === 'idle' && !pausedFleetSessions.has(s.id) && (engine.isCutOffByPause(s.id) || sink.listQueued(s.id).length > 0)) {
         engine.drainSessionQueue(s.id);
       }
     }

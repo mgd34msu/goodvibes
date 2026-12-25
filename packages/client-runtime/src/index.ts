@@ -23,6 +23,7 @@ export {
   backgroundWorkLine,
   createInitialClientState,
   elsewhereLine,
+  fleetNodeStatus,
   isStopping,
   suggestedNextMessage,
   type ApplyEventOptions,

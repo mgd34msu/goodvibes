@@ -79,7 +79,7 @@ export class CutOffWork {
   private sessionToContinue(sessionId: string): SessionRecord | undefined {
     if (!isSwitchOn(CONTINUE_AFTER_RESTART, this.sink.getSetting<unknown>(CONTINUE_AFTER_RESTART.key, undefined))) return undefined;
     const session = this.sink.getSession(sessionId);
-    if (!session || session.status !== 'idle' || session.driverId === 'native') return undefined;
+    if (!session || session.status !== 'idle' || session.driverId === 'native' || this.engine.isCutOffByPause(sessionId)) return undefined;
     // Nobody waits any more for the answer to a channel, an agent or a workflow step.
     const isFromChannel = this.engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other';
     return isFromChannel || this.sink.isAgentSession(sessionId) ? undefined : session;

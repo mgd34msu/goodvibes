@@ -65,7 +65,7 @@ import {
   stepCallStorage,
   writeSessionCeiling,
 } from './auth-principals.ts';
-import { GO_ON_AFTER_RESTART, leftOff } from './after-restart.ts';
+import { GO_ON_AFTER_RESTART, lastReplyText, leftOff } from './after-restart.ts';
 import type {
   ActiveDriverSessionEntry,
   DaemonContext,
@@ -186,6 +186,8 @@ export function createApprovalAwareStepTimeout<THandle = ReturnType<typeof setTi
   readonly timeoutMs: number;
   readonly onTimeout: () => void;
   readonly isStopped?: (() => boolean) | undefined;
+  /** Whether the user has paused the session. */
+  readonly isPaused?: (() => boolean) | undefined;
   readonly clock?: PausableTimerClock<THandle> | undefined;
   /** When true, caller forwards envelopes via `onEnvelope` instead of creating a separate `sink.subscribe`. */
   readonly manualFeed?: boolean | undefined;
@@ -213,7 +215,7 @@ export function createApprovalAwareStepTimeout<THandle = ReturnType<typeof setTi
     const liveStatus = !isClosedOrStopped()
       ? options.sink.getSession(options.sessionId)?.status
       : undefined;
-    if (pendingApprovalIds.size > 0 || sessionWaitingApproval || liveStatus === 'waiting_approval') {
+    if (pendingApprovalIds.size > 0 || sessionWaitingApproval || liveStatus === 'waiting_approval' || options.isPaused?.()) {
       stepTimeout.pause();
     } else {
       stepTimeout.resume();
@@ -239,6 +241,8 @@ export function createApprovalAwareStepTimeout<THandle = ReturnType<typeof setTi
       syncApprovalPause();
     } else if (ev.type === 'session.updated' && ev.session.id === options.sessionId) {
       sessionWaitingApproval = ev.session.status === 'waiting_approval';
+      syncApprovalPause();
+    } else if ((ev.type === 'turn.cancelled' || ev.type === 'turn.started') && ev.sessionId === options.sessionId) {
       syncApprovalPause();
     }
   };
@@ -757,11 +761,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           await live.contractsEngine.onPostTurn({
             sessionId: hctx.sessionId,
             status: hctx.cutOffFor === 'pause' ? 'paused' : hctx.status,
-            content: hctx.content,
+            content: hctx.status === 'completed' && live.contractsEngine.isAtWork(hctx.sessionId) ? lastReplyText(sink, hctx.sessionId) : hctx.content,
             projectPath: resolveSessionCwd(hctx.sessionId),
           }).catch(() => {});
-          // It may have been resumed before the paused turn had ended.
-          if (hctx.cutOffFor === 'pause') live.contractsEngine?.goOnAfterPause(hctx.sessionId);
         }
         if (live.ciWatchService) {
           live.ciWatchService.completeContinuationBySession(
@@ -770,6 +772,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           );
         }
       },
+      onPausedTurnDropped: ({ sessionId }) => live.contractsEngine?.stoppedWhilePaused(sessionId),
       onPreTool: async (hctx) => {
         const toolDef = tools.get(hctx.toolName);
         const effectiveRiskClass = hctx.riskClass ?? toolDef?.riskClass;
@@ -981,7 +984,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 : last?.deliveryState === 'cancelled'
                   ? 'cancelled'
                   : 'completed';
-            return { content: capDelegateOutput(last?.content ?? ''), status };
+            return { content: capDelegateOutput(lastReplyText(sink, req.childSessionId)), status };
           } catch {
             return { content: '', status: 'cancelled' };
           }
@@ -996,7 +999,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ...(currentChild.branchName ? { branchName: currentChild.branchName } : {}),
           };
         };
-        if ((child.status === 'idle' || child.status === 'closed') && !child.activeTurnId) {
+        if ((child.status === 'idle' || child.status === 'closed') && !child.activeTurnId && !engine.isCutOffByPause(child.id)) {
           const last = readLastAssistant();
           return {
             sessionId: child.id,
@@ -1044,12 +1047,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const unsub = sink.subscribe((env) => {
             if (env.sessionId !== child.id && !(env.event.type === 'session.deleted' && env.event.sessionId === child.id)) return;
             if (env.event.type === 'turn.completed') {
-              finish({ sessionId: child.id, status: 'completed', content: env.event.content });
+              finish({ sessionId: child.id, status: 'completed', content: lastReplyText(sink, child.id) });
             } else if (env.event.type === 'turn.failed') {
               finish({ sessionId: child.id, status: 'failed', content: env.event.error });
             } else if (env.event.type === 'turn.cancelled') {
-              // Stopped for an instruction, it goes on with that.
-              if (!env.event.isSteered) finish({ sessionId: child.id, status: 'cancelled', content: env.event.partialContent });
+              // Stopped for an instruction, it goes on with that; paused, it goes on when it is resumed.
+              if (!env.event.isSteered && !env.event.isPaused) finish({ sessionId: child.id, status: 'cancelled', content: env.event.partialContent });
             } else if (env.event.type === 'session.deleted') {
               finish({ sessionId: child.id, status: 'cancelled', content: 'Delegated session deleted' });
             } else if (
@@ -1082,7 +1085,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const latestChild = sink.isClosed() ? undefined : sink.getSession(child.id);
           if (!latestChild) {
             finish({ sessionId: child.id, status: 'cancelled', content: 'Delegated session deleted' });
-          } else if ((latestChild.status === 'idle' || latestChild.status === 'closed') && !latestChild.activeTurnId) {
+          } else if (
+            (latestChild.status === 'idle' || latestChild.status === 'closed') && !latestChild.activeTurnId && !engine.isCutOffByPause(child.id)
+          ) {
             const last = readLastAssistant();
             finish({
               sessionId: child.id,
@@ -2832,11 +2837,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       engine.setSessionInteractiveOwner(sess.id, true);
     }
     const { stillToCome, lastReply } = interrupted
-      ? leftOff(sink, interrupted)
+      ? leftOff(engine, interrupted)
       : { stillToCome: false, lastReply: undefined };
     if (lastReply?.deliveryState === 'sent') {
       snapshotWorkflowRunExposure(context?.runId, sess.id, stepLineage);
-      return lastReply.content;
+      return lastReplyText(sink, sess.id);
     }
     const stepClock: PausableTimerClock<unknown> = timerClock ?? {
       now: daemon.clockNow,
@@ -2876,6 +2881,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             sessionId: sess.id,
             getSession: (id) => (live.daemonStopped || sink.isClosed() ? undefined : sink.getSession(id)),
             isTurnRunning: (id) => engine.isTurnRunning(id),
+            isPaused: (id) => engine.isCutOffByPause(id),
             onHang: () => stopStep(TURN_HUNG),
           })
         : createApprovalAwareStepTimeout({
@@ -2883,6 +2889,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             sessionId: sess.id,
             timeoutMs: ownTimeoutMs,
             isStopped: () => live.daemonStopped,
+            isPaused: () => engine.isCutOffByPause(sess.id),
             clock: stepClock,
             manualFeed: true,
             onTimeout: () => stopStep('timed out'),
@@ -2897,14 +2904,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         if (ev.type === 'turn.completed') {
           settled = true;
           cleanup();
-          resolveStep(ev.content);
+          resolveStep(lastReplyText(sink, sess.id));
         } else if (ev.type === 'turn.failed') {
           settled = true;
           cleanup();
           rejectStep(new Error(ev.error));
         } else if (ev.type === 'turn.cancelled') {
-          // Stopped for an instruction, it goes on with that.
-          if (ev.isSteered) return;
+          // Stopped for an instruction, it goes on with that; paused, it goes on when it is resumed.
+          if (ev.isSteered || ev.isPaused) return;
           settled = true;
           cleanup();
           rejectStep(new Error('Workflow step cancelled'));

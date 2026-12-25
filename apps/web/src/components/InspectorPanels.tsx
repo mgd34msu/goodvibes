@@ -17,7 +17,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { describeLeftAlone, elsewhereLine, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { describeLeftAlone, elsewhereLine, fleetNodeStatus, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import {
@@ -1002,7 +1002,7 @@ export function InspectorPanels(props: {
                             remote: {node.hostNodeId}
                           </span>
                         )}
-                        <span className="gv-pill">{node.status}</span>
+                        <span className="gv-pill">{fleetNodeStatus(state, node)}</span>
                       </div>
                     </div>
                     <div className="gv-muted" style={{ fontSize: 12 }}>

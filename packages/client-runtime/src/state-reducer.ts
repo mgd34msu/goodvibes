@@ -641,6 +641,14 @@ export function backgroundWorkLine(state: ClientRuntimeState, sessionId: string)
   return `${background.program} still works in the background${names && `: ${names}`}`;
 }
 
+/** How a row of the fleet stands, in one word. One that waits, though nobody is asked anything, is paused. */
+export function fleetNodeStatus(state: ClientRuntimeState, { sessionId, status, hostNodeId }: FleetNodeRecord): FleetNodeRecord['status'] | 'paused' {
+  if (status !== 'waiting' || !sessionId) return status;
+  if (hostNodeId) return elsewhereLine(state, sessionId) ? 'paused' : status;
+  const session = state.sessions.find(({ id }) => id === sessionId);
+  return session?.status === 'idle' || session?.status === 'running' ? 'paused' : status;
+}
+
 /** What a Stop or Pause of the session's agent has come to on the machine it works on. */
 export function elsewhereLine(state: ClientRuntimeState, sessionId: string): string | undefined {
   return getOwn(state.activityBySession, sessionId)?.elsewhere;

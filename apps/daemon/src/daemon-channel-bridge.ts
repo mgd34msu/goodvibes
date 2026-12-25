@@ -795,6 +795,7 @@ export function createDaemonChannelBridge(deps: {
           sessionId: session.id,
           getSession: (id) => (live.daemonStopped || sink.isClosed() ? undefined : sink.getSession(id)),
           isTurnRunning: (id) => engine.isTurnRunning(id),
+          isPaused: (id) => engine.isCutOffByPause(id),
           onHang: () => {
             if (!live.daemonStopped && !sink.isClosed()) {
               try { engine.cancelTurn(session.id); } catch { /* ignore */ }
@@ -812,7 +813,7 @@ export function createDaemonChannelBridge(deps: {
           }
           if (
             env.event.type === 'turn.completed'
-            || (env.event.type === 'turn.cancelled' && !env.event.isSteered)
+            || (env.event.type === 'turn.cancelled' && !env.event.isSteered && !env.event.isPaused)
             || env.event.type === 'session.deleted'
           ) {
             finish();
@@ -1027,7 +1028,7 @@ export function createDaemonChannelBridge(deps: {
           settled = true;
           cleanup();
           rejectReply(new Error(envelope.event.error));
-        } else if (envelope.event.type === 'turn.cancelled' && !envelope.event.isSteered) {
+        } else if (envelope.event.type === 'turn.cancelled' && !envelope.event.isSteered && !envelope.event.isPaused) {
           settled = true;
           cleanup();
           rejectReply(new Error('Home Assistant turn cancelled'));
@@ -1152,7 +1153,7 @@ export function createDaemonChannelBridge(deps: {
           }
         }
       }
-      // A turn stopped for an instruction goes on with that in the next one.
+      // A turn stopped for an instruction goes on with that in the next one. A paused one holds nothing up.
       if (
         (ev.type === 'turn.completed' || ev.type === 'turn.failed' || (ev.type === 'turn.cancelled' && !ev.isSteered))
         && activeSchedulePowerIds.has(ev.sessionId)
@@ -1173,12 +1174,14 @@ export function createDaemonChannelBridge(deps: {
         releaseTriggerSlotForSession(ev.sessionId);
       }
       if (
-        (ev.type === 'turn.completed' || ev.type === 'turn.failed' || ev.type === 'turn.cancelled')
+        (ev.type === 'turn.completed' || ev.type === 'turn.failed' || (ev.type === 'turn.cancelled' && !ev.isPaused))
         && delegatedChildSessions.has(ev.sessionId)
-        && !pausedFleetSessions.has(ev.sessionId)
         && sink.listQueued(ev.sessionId).length === 0
       ) {
-        fleet.finishNode(`sub_${ev.sessionId}`, ev.type === 'turn.failed' ? 'error' : 'done');
+        // It was done before the pause had stopped it, so there is nothing to resume.
+        const wasPaused = pausedFleetSessions.delete(ev.sessionId);
+        fleet.finishNode(`sub_${ev.sessionId}`, ev.type === 'turn.failed' ? 'error' : 'done', { allowOverwritePaused: wasPaused });
+        if (wasPaused) fleet.showPause(ev.sessionId, 'idle');
         releaseDelegatedChild(ev.sessionId);
       }
       if (live.remoteAccessService) {

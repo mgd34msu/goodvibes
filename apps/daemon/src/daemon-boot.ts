@@ -522,8 +522,9 @@ export interface SessionProvenanceTracker {
 export function createSessionProvenanceTracker(deps: {
   readonly sink: EventSink;
   readonly live: DaemonLiveServices;
+  readonly isCutOffByPause: (sessionId: string) => boolean;
 }): SessionProvenanceTracker {
-  const { sink, live } = deps;
+  const { sink, live, isCutOffByPause } = deps;
   const delegatedChildSessions = new Set<string>();
   const delegationDepth = new Map<string, number>();
   const triggerOriginSessions = new Set<string>();
@@ -553,7 +554,7 @@ export function createSessionProvenanceTracker(deps: {
     if (
       row.is_delegated_child === 1
       && existingSess.status !== 'closed'
-      && (Boolean(existingSess.activeTurnId) || sink.listQueued(row.session_id).length > 0)
+      && (Boolean(existingSess.activeTurnId) || isCutOffByPause(row.session_id) || sink.listQueued(row.session_id).length > 0)
     ) {
       delegatedChildSessions.add(row.session_id);
     }
@@ -1195,7 +1196,8 @@ export function createDaemonFleetCoordinator(deps: {
   } = deps;
 
   const endPause = (sessionId: string): void => {
-    if (pausedFleetSessions.delete(sessionId)) live.contractsEngine?.stoppedWhilePaused(sessionId);
+    pausedFleetSessions.delete(sessionId);
+    engine.dropPausedTurn(sessionId);
   };
 
   const fleet = new FleetCoordinator(sink, {
@@ -1224,37 +1226,22 @@ export function createDaemonFleetCoordinator(deps: {
       }
     },
     onPauseNode: (node) => {
-      if (node.sessionId) {
-        pausedFleetSessions.add(node.sessionId);
-        programActivities.stop(node.sessionId);
-      }
+      if (!node.sessionId || pausedFleetSessions.has(node.sessionId)) return;
+      pausedFleetSessions.add(node.sessionId);
+      // Resumed and paused again, before what the first pause cut off has ended.
+      if (!engine.isCutOffByPause(node.sessionId)) programActivities.stop(node.sessionId);
+      fleet.showPause(node.sessionId, 'paused', { exceptNodeId: node.id });
     },
     onResumeNode: (node) => {
       if (!node.sessionId) return false;
       const sid = node.sessionId;
       pausedFleetSessions.delete(sid);
-      const drained = engine.drainSessionQueue(sid) || live.contractsEngine?.goOnAfterPause(sid) === true;
-      const refreshedSess = sink.getSession(sid);
-      const isStillRunningTurn = Boolean(refreshedSess && refreshedSess.status !== 'idle' && refreshedSess.activeTurnId);
-      const isMoreToCome = sink.listQueued(sid).length > 0 || live.contractsEngine?.isAtWork(sid) === true;
+      // Resumed so soon that the paused turn has not ended yet, what it was at work on, or what waits, comes next.
+      const goesOn = engine.drainSessionQueue(sid) || Boolean(sink.getSession(sid)?.activeTurnId);
+      fleet.showPause(sid, goesOn ? 'running' : 'idle', { exceptNodeId: node.id });
       // Ephemeral `turn_*` nodes belong to a single cancelled turn; even if a queued turn drains
       // (creating a brand-new `turn_<next>` node), this `turn_*` node must settle cleanly to `'done'`.
-      if (node.id.startsWith('turn_')) {
-        return false;
-      }
-      if (drained) {
-        return true;
-      }
-      // Rapid pause->resume while Turn 1 is still settling its abort: what waits, or the contract attempt, comes next.
-      if (isStillRunningTurn && isMoreToCome) {
-        return true;
-      }
-      // No queued work resumed and no pending drain: release any delegated subagent slot and return `false`
-      // so `FleetCoordinator.resumeNode` settles the node cleanly to `'idle'` (session) or `'done'` (subagent).
-      if (delegatedChildSessions.has(sid) && !isStillRunningTurn) {
-        releaseDelegatedChild(sid);
-      }
-      return false;
+      return goesOn && !node.id.startsWith('turn_');
     },
     onSteerNode: async (node, message) => {
       if (!node.sessionId) {

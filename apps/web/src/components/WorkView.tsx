@@ -1,7 +1,7 @@
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { Briefcase, Download, Plus, ShieldAlert } from 'lucide-react';
 import {
-  approvalChoices, approvalDetailLabel, approvedText,
+  approvalChoices, approvalDetailLabel, approvedText, fleetNodeStatus,
   type ChangeableContract, type ClientRuntimeState, type ContractChange as ContractChangeInput, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
@@ -842,7 +842,7 @@ export function WorkView(props: {
                   {n.label} ({n.kind})
                   {n.hostNodeId ? ` · remote: ${n.hostNodeId}` : ''}
                 </span>
-                <span className="gv-pill">{n.status}</span>
+                <span className="gv-pill">{fleetNodeStatus(state, n)}</span>
               </div>
             ))}
           </div>

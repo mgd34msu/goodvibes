@@ -85,11 +85,23 @@ export class ChannelReplies {
    * was last at work on. That is said where the reply was to be said, after what had been written of it.
    */
   goOn<T>(sessionId: string, cutOff: CutOffReply | undefined, send: () => T): T {
-    const asked = cutOff && this.chatOf(sessionId, cutOff.to.id);
-    if (cutOff && asked) this.forget(sessionId, cutOff.to.id);
-    const chat = asked ?? (!cutOff || cutOff.to.ownTurn ? this.chatOf(sessionId, LATER) : undefined);
-    if (cutOff && chat) this.say(chat, cutOff.reply.content, sessionId, cutOff.reply.turnId ?? cutOff.reply.id);
-    return this.answerIn(sessionId, chat, send);
+    return this.answerIn(sessionId, cutOff ? this.sayCutOff(sessionId, cutOff) : this.chatOf(sessionId, LATER), send);
+  }
+
+  /** Says what had been written of a reply that goes on now, and gives the chat it was to be said in. */
+  private sayCutOff(sessionId: string, { to, reply }: CutOffReply): Chat | undefined {
+    const asked = this.chatOf(sessionId, to.id);
+    if (asked) this.forget(sessionId, to.id);
+    const chat = asked ?? (to.ownTurn ? this.chatOf(sessionId, LATER) : undefined);
+    if (chat) this.say(chat, reply.content, sessionId, reply.turnId ?? reply.id);
+    return chat;
+  }
+
+  private cutOffIn(sessionId: string, turnId: string): CutOffReply | undefined {
+    const messages = this.sink.listMessages(sessionId).filter((message) => message.turnId === turnId);
+    const to = messages.find((message) => message.role === 'user');
+    const reply = messages.findLast((message) => message.role === 'assistant');
+    return to && reply && { to, reply };
   }
 
   private follow(event: SessionEvent): void {
@@ -116,7 +128,9 @@ export class ChannelReplies {
         return;
       }
       case 'turn.cancelled': {
-        const turn = this.end(event);
+        // A reply that is paused is said once it has gone on, also after a restart.
+        if (event.isPaused) return;
+        const turn = this.end(event) ?? this.endPaused(event);
         if (turn?.messageId === undefined) return;
         const instruction = instructionAfter(this.sink, event);
         if (instruction) this.expect(event.sessionId, instruction.id, turn.chat);
@@ -128,8 +142,12 @@ export class ChannelReplies {
     }
   }
 
-  private begin({ sessionId, turnId, userMessageId: messageId }: Extract<SessionEvent, { type: 'turn.started' }>): void {
-    const arriving = this.arriving?.sessionId === sessionId ? this.arriving.chat : undefined;
+  private begin({ sessionId, turnId, goesOnFrom, userMessageId: messageId }: Extract<SessionEvent, { type: 'turn.started' }>): void {
+    const paused = goesOnFrom === undefined ? undefined : this.cutOffIn(sessionId, goesOnFrom);
+    if (goesOnFrom !== undefined) this.turns.delete(goesOnFrom);
+    const goesOnIn = paused && this.sayCutOff(sessionId, paused);
+    const arriving = this.arriving?.sessionId === sessionId ? this.arriving.chat
+      : this.chatOf(sessionId, messageId) ? undefined : goesOnIn;
     if (arriving) this.expect(sessionId, messageId, arriving);
     const asked = arriving ?? this.chatOf(sessionId, messageId);
     if (asked) {
@@ -155,6 +173,15 @@ export class ChannelReplies {
     this.turns.delete(turnId);
     if (turn.messageId !== undefined) this.forget(sessionId, turn.messageId);
     return turn;
+  }
+
+  /** A reply that was paused before the last restart, and stopped now. */
+  private endPaused({ sessionId, turnId }: { readonly sessionId: string; readonly turnId: string }): ChatTurn | undefined {
+    const messageId = this.cutOffIn(sessionId, turnId)?.to.id;
+    const chat = messageId && this.chatOf(sessionId, messageId);
+    if (!chat) return undefined;
+    this.forget(sessionId, messageId);
+    return { chat, messageId };
   }
 
   private chatOf(sessionId: string, messageId: string): Chat | undefined {

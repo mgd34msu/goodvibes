@@ -1093,7 +1093,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     inputSchema: z.object({ sessionId: z.string().min(1), turnId: z.string().min(1).optional() }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
-      if (p.turnId !== undefined && sink.getSession(p.sessionId)?.activeTurnId !== p.turnId) return { ok: true, cancelled: false };
+      const isIt = p.turnId === undefined || sink.getSession(p.sessionId)?.activeTurnId === p.turnId || engine.isCutOffByPause(p.sessionId, p.turnId);
+      if (!isIt) return { ok: true, cancelled: false };
       // A program can take some seconds to end; the session shows it until then.
       return { ok: true, cancelled: programActivities.stop(p.sessionId).cancelled };
     },

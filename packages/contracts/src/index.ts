@@ -231,6 +231,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     assistantMessageId: z.string(),
     driverId: DriverIdSchema,
     branchId: z.string().min(1).optional(),
+    /** The turn that a pause cut off and that goes on with this one. */
+    goesOnFrom: z.string().optional(),
   }),
   z.object({
     type: z.literal('turn.delta'),
@@ -299,6 +301,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     partialContent: z.string(),
     /** Stopped for an instruction the user sent; the session goes on with that. */
     isSteered: z.boolean().optional(),
+    /** A pause cut it off, and it goes on when the session is resumed. If it is stopped before that, this comes again without it. */
+    isPaused: z.boolean().optional(),
   }),
   z.object({
     type: z.literal('turn.failed'),

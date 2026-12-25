@@ -247,7 +247,7 @@ export class ExternalProtocolsHandler {
       this.endRun(run, 'failed', RESTARTED);
       return;
     }
-    if (session.activeTurnId === run.turnId) {
+    if (session.activeTurnId === run.turnId || this.daemon.engine.isCutOffByPause(session.id, run.turnId)) {
       this.runsById.set(run.id, run);
       this.followReply(run, { messageId: queuedMessageId ?? '', turnId: run.turnId });
       return;

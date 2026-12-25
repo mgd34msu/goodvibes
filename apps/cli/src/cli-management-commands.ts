@@ -1286,6 +1286,8 @@ export async function handleAcpCommand(input: {
               return;
             }
 
+            // Paused elsewhere, it goes on in another turn once it is resumed.
+            if (env.event.type === 'turn.started' && targetTurnId && env.event.goesOnFrom === targetTurnId) targetTurnId = env.event.turnId;
             const evTurnId = extractEventTurnId(env.event);
             if (targetTurnId && evTurnId && evTurnId !== targetTurnId) return;
 
@@ -1369,6 +1371,8 @@ export async function handleAcpCommand(input: {
             } else if (env.event.type === 'turn.cancelled' && env.event.isSteered) {
               // Stopped for an instruction sent from elsewhere, it goes on with that in the next turn.
               targetTurnId = queuedMessageId = undefined;
+            } else if (env.event.type === 'turn.cancelled' && env.event.isPaused) {
+              if (env.event.partialContent) onDelta('\n\n');
             } else if (env.event.type === 'turn.cancelled') {
               if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'cancelled' }); }
             } else if (env.event.type === 'turn.failed') {

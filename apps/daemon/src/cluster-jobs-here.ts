@@ -20,7 +20,6 @@ import type {
   JobResultFrame,
   MeshExecutionFrame,
 } from '@goodvibes/mod-cluster';
-import { GO_ON_AFTER_PAUSE } from './after-restart.ts';
 import { stepCallStorage } from './auth-principals.ts';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
 import { CiRepairSchema, type CiRepair } from './cluster-ci-failures.ts';
@@ -49,8 +48,6 @@ interface JobHere {
   hasSeveralTurns: boolean;
   isPaused: boolean;
   isStopped: boolean;
-  /** Resumed before its paused reply had ended, so it goes on once that has. */
-  goesOnAfterReply: boolean;
   /** The other machine was away and has missed something. */
   isBehind: boolean;
   isOver: boolean;
@@ -92,7 +89,6 @@ export class JobsHere {
       hasSeveralTurns: false,
       isPaused: false,
       isStopped: false,
-      goesOnAfterReply: false,
       isBehind: false,
       isOver: false,
     };
@@ -280,8 +276,9 @@ export class JobsHere {
           sessionId: session.id,
           getSession: (id) => (this.isClosing() ? undefined : daemon.sink.getSession(id)),
           isTurnRunning: (id) => daemon.engine.isTurnRunning(id),
+          isPaused: (id) => daemon.engine.isCutOffByPause(id),
           onHang: () => {
-            if (job.isPaused || job.isOver) return;
+            if (job.isOver) return;
             this.finish(job, false, undefined, `It was ${TURN_HUNG}`);
             this.stopWork(job, 'interrupt');
           },
@@ -299,11 +296,10 @@ export class JobsHere {
           this.sendText(job);
           return;
         case 'turn.started':
+          if (event.sessionId !== session.id) return;
+          if (event.goesOnFrom) job.hasSeveralTurns = true;
           // Somebody goes on with it here.
-          if (event.sessionId === session.id && job.isPaused) {
-            job.isPaused = false;
-            this.beat(job);
-          }
+          if (job.isPaused) this.showPaused(job, false);
           return;
         case 'turn.completed':
           if (event.sessionId === session.id) this.replied(job, session.id, event.assistantMessageId, event.content);
@@ -312,7 +308,11 @@ export class JobsHere {
           if (event.sessionId === session.id) this.finish(job, false, undefined, event.error || 'Remote delegated turn failed');
           return;
         case 'turn.cancelled':
-          if (event.sessionId === session.id) this.cutOff(job, session.id);
+          if (event.sessionId !== session.id) return;
+          job.written.set(event.assistantMessageId, event.partialContent);
+          this.sendText(job);
+          if (event.isPaused) this.showPaused(job, true);
+          else this.cutOff(job, session.id);
           return;
         case 'session.deleted':
           if (event.sessionId === session.id) this.finish(job, false, undefined, 'Remote delegated session deleted');
@@ -381,7 +381,6 @@ export class JobsHere {
   private stopWork(job: JobHere, action: 'kill' | 'interrupt'): void {
     job.isStopped = true;
     job.isPaused = false;
-    job.goesOnAfterReply = false;
     job.abort.abort();
     if (!job.agentSessionId) return;
     const nodeId = `session:${job.agentSessionId}`;
@@ -393,14 +392,18 @@ export class JobsHere {
     }
   }
 
+  private showPaused(job: JobHere, isPaused: boolean): void {
+    job.isPaused = isPaused;
+    this.beat(job);
+  }
+
   private pause(job: JobHere, sessionId: string): void {
     if (!job.isPaused) {
       job.isPaused = true;
-      job.goesOnAfterReply = false;
       try {
         this.daemon.fleet.pauseNode(`session:${sessionId}`);
       } catch {
-        this.daemon.engine.cancelTurn(sessionId);
+        // It is paused here already.
       }
     }
     this.beat(job);
@@ -408,30 +411,18 @@ export class JobsHere {
 
   private resume(job: JobHere, sessionId: string): void {
     if (job.isPaused) {
-      const isReplying = this.isReplying(job);
       job.isPaused = false;
-      job.hasSeveralTurns = true;
-      job.goesOnAfterReply = isReplying;
       try {
         this.daemon.fleet.resumeNode(`session:${sessionId}`);
       } catch {
-        // It was stopped without being marked as paused here.
+        // It is resumed here already.
       }
-      if (!isReplying) this.goOn(job, sessionId);
+      if (!this.isReplying(job)) this.finish(job, false, undefined, 'It could not go on there after the pause.');
     }
     this.beat(job);
   }
 
-  private goOn(job: JobHere, sessionId: string): void {
-    if (job.isOver || job.isPaused || this.isClosing()) return;
-    if (this.isReplying(job) || this.daemon.engine.drainSessionQueue(sessionId)) return;
-    if (!this.daemon.engine.continueWork(sessionId, GO_ON_AFTER_PAUSE, false, { continuesReply: false, crashes: 0 })) {
-      this.finish(job, false, undefined, 'It could not go on there after the pause.');
-    }
-  }
-
   private replied(job: JobHere, sessionId: string, messageId: string, content: string): void {
-    job.goesOnAfterReply = false;
     job.written.set(messageId, content);
     // A message that waits in the queue is answered as part of the job.
     if (this.daemon.sink.listQueued(sessionId).length > 0) {
@@ -445,19 +436,9 @@ export class JobsHere {
   }
 
   private cutOff(job: JobHere, sessionId: string): void {
-    if (job.isPaused) return;
     // A reply that was stopped for a message goes on with that message.
-    if (!job.isStopped && this.daemon.sink.listQueued(sessionId).length > 0) {
-      job.goesOnAfterReply = false;
-      job.hasSeveralTurns = true;
-      return;
-    }
-    if (!job.goesOnAfterReply) {
-      this.finish(job, false, undefined, 'Remote delegated turn cancelled');
-      return;
-    }
-    job.goesOnAfterReply = false;
-    queueMicrotask(() => this.goOn(job, sessionId));
+    if (!job.isStopped && this.daemon.sink.listQueued(sessionId).length > 0) job.hasSeveralTurns = true;
+    else this.finish(job, false, undefined, 'Remote delegated turn cancelled');
   }
 
   private beat(job: JobHere): void {

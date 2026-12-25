@@ -2,7 +2,7 @@ import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { SessionRecord } from '@goodvibes/contracts';
 import type { ContractAttemptSessions } from '@goodvibes/mod-contracts';
-import { GO_ON_AFTER_PAUSE, GO_ON_AFTER_RESTART, leftOff } from './after-restart.ts';
+import { GO_ON_AFTER_RESTART, leftOff } from './after-restart.ts';
 import type { ActiveDriverSessionEntry, DaemonContext } from './daemon-context.ts';
 
 /** How long a stopped session gets to end its commands. */
@@ -36,8 +36,8 @@ export function createContractAttemptSessions(deps: {
     state: (sessionId) => {
       const session = sink.getSession(sessionId);
       if (!session || session.status === 'closed') return { at: 'gone' };
-      const { stillToCome, lastReply } = leftOff(sink, session);
-      if (stillToCome || (pausedSessions.has(sessionId) && lastReply?.deliveryState !== 'sent')) return { at: 'work' };
+      const { stillToCome, lastReply } = leftOff(engine, session);
+      if (stillToCome) return { at: 'work' };
       if (!lastReply) return { at: 'gone' };
       if (lastReply.deliveryState !== 'sent' && lastReply.deliveryState !== 'failed') return { at: 'interrupted' };
       return {
@@ -54,13 +54,6 @@ export function createContractAttemptSessions(deps: {
       engine.sendMessage(sessionId, GO_ON_AFTER_RESTART, { explicitOwnerTurn: false });
     },
     isPaused: (sessionId) => pausedSessions.has(sessionId),
-    goOnAfterPause: (sessionId) => {
-      const session = sink.getSession(sessionId);
-      if (session?.status !== 'idle' || session.activeTurnId || pausedSessions.has(sessionId)) return false;
-      if (leftOff(sink, session).lastReply?.deliveryState === 'sent') return false;
-      showAtWork(session);
-      return engine.continueWork(sessionId, GO_ON_AFTER_PAUSE, false, { continuesReply: false, crashes: 0 });
-    },
     stop: async (sessionId) => {
       if (deps.isStopped()) return false;
       const session = sink.getSession(sessionId);

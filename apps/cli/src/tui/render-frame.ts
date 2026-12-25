@@ -1,4 +1,4 @@
-import { accountTrouble, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
+import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
 import { holdsOnlyStarted } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
@@ -793,7 +793,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
     secretPrompt: getSecretPromptRow(s),
     queued,
     fleetPaneOpen: s.fleetPaneOpen,
-    fleetNodes: st.fleet.filter((n) => !n.isBackgroundService),
+    fleetNodes: st.fleet.filter((n) => !n.isBackgroundService).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
     ...(pluginWidgets ? { pluginWidgets } : {}),
     ...(trouble ? { trouble: `${trouble} /model shows the accounts that can answer.` } : {}),
     modal: s.modal,

@@ -154,8 +154,6 @@ export interface ContractAttemptSessions {
   /** Lets a session go on with what a restart interrupted. */
   readonly goOn: (sessionId: string) => void;
   readonly isPaused: (sessionId: string) => boolean;
-  /** Lets a session go on with what a pause cut off. False when it takes no turn now. */
-  readonly goOnAfterPause: (sessionId: string) => boolean;
   /** Ends what the session works on and waits until it has ended. False when it wasn't working. */
   readonly stop: (sessionId: string) => Promise<boolean>;
 }

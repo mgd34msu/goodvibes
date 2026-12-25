@@ -742,15 +742,9 @@ export class ContractEngine {
     return this.listOpenAttempts().some((attempt) => attempt.sessionId === sessionId);
   }
 
-  /** Lets an attempt go on that was paused. False when the session works on none, or takes no turn now. */
-  goOnAfterPause(sessionId: string): boolean {
-    return this.attemptSessions !== undefined && this.isAtWork(sessionId) && this.attemptSessions.goOnAfterPause(sessionId);
-  }
-
   /** A paused attempt was stopped for good. Its turn has ended before, so nothing else says so. */
   stoppedWhilePaused(sessionId: string): void {
-    const state = this.attemptSessions?.state(sessionId);
-    if (!state || state.at === 'work' || (state.at === 'end' && state.status === 'completed') || !this.isAtWork(sessionId)) return;
+    if (!this.isAtWork(sessionId)) return;
     void this.onPostTurn({ sessionId, status: 'cancelled', content: '' }).catch(() => {});
   }
 

@@ -824,7 +824,7 @@ export class OwnerProfileStore {
         try {
           const a = await postalAddressBattery.run(
             port,
-            { text: text },
+            { text },
             { site: 'mod-owner-profile.postal-address', signal: controller.signal },
           );
           if (a.readings.is_postal_address.outcome === 'act') {

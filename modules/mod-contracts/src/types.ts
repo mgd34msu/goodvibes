@@ -472,7 +472,8 @@ export function buildHostExportRedactionContext(): ExportRedactionContext {
   }
   return {
     homeDirectory: homedir(),
-    ...(currentUser ? { userName: currentUser } : {}),  };
+    ...(currentUser ? { userName: currentUser } : {}),
+  };
 }
 
 export function sanitizeProofsForPeer(proofs: readonly ContractProofRecord[]): ContractProofRecord[] {

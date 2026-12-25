@@ -1559,7 +1559,6 @@ export class CalendarStore {
     const id = input.id?.trim() || `cal_${randomUUID().slice(0, 10)}`;
     if (/[\r\n\0]/.test(id)) throw new Error('Calendar event id cannot contain control characters');
     const calendarId = input.calendarId?.trim() || 'primary';
-    // What a person writes is stored as written. It is hidden where a model reads it (`calendar_range`).
     const title = input.title.trim();
     if (!title) throw new Error('Calendar event title cannot be empty');
     const location = input.location?.trim();

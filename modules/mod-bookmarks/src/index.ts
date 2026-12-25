@@ -144,7 +144,7 @@ export class BookmarkStore {
     readonly sessionId?: string | undefined;
   }): BookmarkRecord {
     this.assertWritable(input.sessionId);
-    const id =`bm_${randomUUID().slice(0, 10)}`;
+    const id = `bm_${randomUUID().slice(0, 10)}`;
     const url = linkToKeep(input.url);
     const title = input.title.trim();
     if (!title) throw new Error('Bookmark title cannot be empty');

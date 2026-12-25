@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import { rest, STEP_MS } from '@goodvibes/sandbox';
+import { rest, STEP_MS, unrefTimer } from '@goodvibes/sandbox';
 
 /** So many pages in its log SQLite moves to the database by itself, in the middle of a commit. */
 const SQLITE_CHECKPOINT_PAGES = 1000;
@@ -9,6 +9,8 @@ const STEPS_TO_SYNC = 16;
 const STEPS_TO_CHECKPOINT = 64;
 /** With no more than this many steps in the log, the next commit of anything else does not reach SQLite's number. */
 const STEPS_LEFT_IN_LOG = 2;
+/** An agent hands over one conversation after the other. The log is emptied for all of them, not after each. */
+const LAST_JOB_MS = 2_000;
 
 /** Waits for the disk in another thread. */
 interface LogKeeper {
@@ -27,6 +29,7 @@ export class StepwiseWrites {
   private last: Promise<void> = Promise.resolve();
   private jobs = 0;
   private stepsInLog = 0;
+  private ending: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
     private readonly db: Database,
@@ -37,9 +40,15 @@ export class StepwiseWrites {
 
   /** `writes` does one small piece each time it is asked. When it throws, the earlier steps stay written. */
   run(writes: Iterator<void>): Promise<void> {
+    clearTimeout(this.ending);
     this.jobs += 1;
     const job = this.last.then(() => this.steps(writes));
-    this.last = job.catch(() => {}).then(() => this.end());
+    this.last = job.catch(() => {}).then(() => {
+      this.jobs -= 1;
+      if (this.jobs > 0 || !this.log) return;
+      this.ending = setTimeout(() => { this.last = this.last.then(() => this.end()); }, LAST_JOB_MS);
+      unrefTimer(this.ending);
+    });
     return job;
   }
 
@@ -60,11 +69,9 @@ export class StepwiseWrites {
   }
 
   private async end(): Promise<void> {
-    this.jobs -= 1;
-    if (this.jobs > 0) return;
-    await rest();
+    if (this.isClosed()) return;
     if (this.stepsInLog > STEPS_LEFT_IN_LOG) await this.emptyLog();
-    if (this.log && !this.isClosed()) this.db.exec(`PRAGMA wal_autocheckpoint = ${SQLITE_CHECKPOINT_PAGES};`);
+    if (!this.isClosed()) this.db.exec(`PRAGMA wal_autocheckpoint = ${SQLITE_CHECKPOINT_PAGES};`);
   }
 
   private async emptyLog(): Promise<void> {

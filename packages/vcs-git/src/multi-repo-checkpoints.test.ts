@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { CheckpointRecord } from '@goodvibes/contracts';
 import {
   cleanupSessionManagedWorktrees,
   createMultiRepoCheckpointGroup,
@@ -187,6 +188,41 @@ describe('Multi-repo atomic checkpoints & worktree cleanup', () => {
     expect(readFileSync(join(repoA, 'a.txt'), 'utf8')).toBe('v2-before-failed-restore-a\n');
     expect(readFileSync(join(repoA, 'new-a.txt'), 'utf8')).toBe('keep-me-on-rollback\n');
     expect(readFileSync(join(repoB, 'b.txt'), 'utf8')).toBe('v2-before-failed-restore-b\n');
+  });
+
+  test('files that cannot be put back after a failed restore are in the checkpoint that was kept, and the error names it', async () => {
+    const base = makeTempDir('gv-p6-vcs-kept-');
+    const repoA = join(base, 'repo-a');
+    const repoB = join(base, 'repo-b');
+    initGitRepo(repoA, { 'a.txt': 'start\n' });
+    initGitRepo(repoB, { 'b.txt': 'start\n' });
+    const group = await createMultiRepoCheckpointGroup({ sessionId: 'sess_kept', turnNumber: 1, repos: [{ cwd: repoA }, { cwd: repoB }] });
+    writeFileSync(join(repoA, 'a.txt'), 'my work\n');
+    writeFileSync(join(repoB, 'b.txt'), 'my work\n');
+
+    const kept: CheckpointRecord[] = [];
+    const failed: unknown = await restoreMultiRepoCheckpointGroup({
+      groupId: group.groupId,
+      entries: group.checkpoints.map((checkpoint) => ({ cwd: checkpoint.repoPath!, checkpoint })),
+      keepSafetyCheckpoints: (checkpoints) => kept.push(...checkpoints),
+      restoreSingleCheckpoint: async (opts) => {
+        if (opts.checkpoint === group.checkpoints[0]) return restoreHiddenCheckpoint(opts);
+        // Half done, and Git no longer works there.
+        writeFileSync(join(repoB, 'b.txt'), 'half\n');
+        renameSync(join(repoB, '.git'), join(repoB, 'away'));
+        throw new Error('disk error');
+      },
+    }).catch((err: unknown) => err);
+
+    expect(readFileSync(join(repoA, 'a.txt'), 'utf8')).toBe('my work\n');
+    expect(kept).toHaveLength(2);
+    const message = failed instanceof Error ? failed.message : '';
+    expect(message).toContain(`"${kept[1]!.repoPath}" (checkpoint ${kept[1]!.id})`);
+    expect(message).not.toContain(kept[0]!.id);
+
+    renameSync(join(repoB, 'away'), join(repoB, '.git'));
+    await restoreHiddenCheckpoint({ cwd: repoB, checkpoint: kept[1]! });
+    expect(readFileSync(join(repoB, 'b.txt'), 'utf8')).toBe('my work\n');
   });
 
   test('cleanupSessionManagedWorktrees removes all managed multi-repo worktrees and spares unmanaged worktrees', async () => {

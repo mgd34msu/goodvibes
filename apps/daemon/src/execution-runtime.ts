@@ -43,6 +43,7 @@ import {
 import { reclampSessionCeilingForLiveGlobal } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { McpUpstreamGateway } from './mcp-gateway.ts';
+import { keepInSession } from './safety-checkpoints.ts';
 
 // ---------------------------------------------------------------------------
 // Core Execution Runtime Services & Reserved HTTP Route Guard
@@ -120,7 +121,6 @@ export interface DaemonExecutionRuntime {
     readonly firstRemovedTurnId: string;
   }) => Promise<{
     readonly workspaceRestored: boolean;
-    readonly safetyCheckpoints: readonly CheckpointRecord[];
     /** What the restore left alone because it is, or belongs to, another repository inside the project. */
     readonly leftAlone?: readonly string[] | undefined;
   }>;
@@ -440,11 +440,11 @@ export function createDaemonExecutionRuntime(
     firstRemovedTurnId,
   }) => {
     const sess = daemon.sink.getSession(sessionId);
-    if (!sess) return { workspaceRestored: false, safetyCheckpoints: [] };
+    if (!sess) return { workspaceRestored: false };
     const allCps = daemon.sink.listCheckpoints(sessionId);
     const matchingTurnCps = allCps.filter((c) => c.turnId === firstRemovedTurnId);
     if (matchingTurnCps.length === 0) {
-      return { workspaceRestored: false, safetyCheckpoints: [] };
+      return { workspaceRestored: false };
     }
     const primaryCwd = daemon.resolveSessionCwd(sessionId);
     const requireOs = (): boolean => daemon.policy.requiresOsContainment();
@@ -471,31 +471,13 @@ export function createDaemonExecutionRuntime(
     const entries: Array<{ readonly cwd: string; readonly checkpoint: CheckpointRecord }> = [];
     for (const cp of targetCps) entries.push(...(await placesOf(cp)));
     if (entries.length === 0) {
-      return { workspaceRestored: false, safetyCheckpoints: [] };
+      return { workspaceRestored: false };
     }
-    if (entries.length > 1 || groupCps.length > 1) {
-      const restored = await restoreMultiRepoCheckpointGroup({
-        groupId: firstWithGroup?.groupId ?? entries[0]!.checkpoint.id,
-        entries,
-        requireOsContainment: requireOs,
-      });
-      return {
-        workspaceRestored: true,
-        safetyCheckpoints: restored.safetyCheckpoints,
-        leftAlone: restored.leftAlone,
-      };
-    }
-
-    const restoreRes = await restoreHiddenCheckpoint({
-      cwd: entries[0]!.cwd,
-      checkpoint: entries[0]!.checkpoint,
-      requireOsContainment: requireOs,
-    });
-    return {
-      workspaceRestored: true,
-      safetyCheckpoints: restoreRes.safetyCheckpoint ? [restoreRes.safetyCheckpoint] : [],
-      leftAlone: restoreRes.leftAlone,
-    };
+    const options = { keepSafetyCheckpoints: keepInSession(daemon, sessionId), requireOsContainment: requireOs };
+    const restored = entries.length > 1 || groupCps.length > 1
+      ? await restoreMultiRepoCheckpointGroup({ ...options, groupId: firstWithGroup?.groupId ?? entries[0]!.checkpoint.id, entries })
+      : await restoreHiddenCheckpoint({ ...options, ...entries[0]! });
+    return { workspaceRestored: true, leftAlone: restored.leftAlone };
   };
 
   const cleanupSessionResources: DaemonExecutionRuntime['cleanupSessionResources'] = async (

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { MessageRecord } from '@goodvibes/contracts';
+import type { CheckpointRecord, MessageRecord } from '@goodvibes/contracts';
 import {
   MAX_KEPT_TURNS,
   type DriverAttachedSize,
@@ -310,14 +310,19 @@ export function firstPromptOfLastTurns(messages: readonly MessageRecord[], turns
   return prompts[Math.max(0, prompts.length - turns)]?.id;
 }
 
-/** What going back to a checkpoint takes out: everything from its turn on, or the last `turns` turns when its turn is not known. */
+/**
+ * What going back takes out: the last `turns` turns, or everything since a checkpoint was made. That is nothing after the
+ * last turn, as for what is saved before a restore.
+ */
 export function turnsToTakeBack(
   messages: readonly MessageRecord[],
-  checkpoint: { readonly turnId?: string | undefined; readonly turns: number },
+  back: { readonly turns: number } | Pick<CheckpointRecord, 'turnId' | 'createdAt'>,
 ): { readonly keepUpTo: string | null; readonly turns: number } | undefined {
-  let first = checkpoint.turnId === undefined ? -1 : messages.findIndex((m) => m.turnId === checkpoint.turnId);
+  let first = 'turns' in back || back.turnId === undefined ? -1 : messages.findIndex((m) => m.turnId === back.turnId);
   if (first < 0) {
-    const prompt = firstPromptOfLastTurns(messages, checkpoint.turns);
+    const prompt = 'turns' in back
+      ? firstPromptOfLastTurns(messages, back.turns)
+      : turnPrompts(messages).find((m) => m.createdAt > back.createdAt)?.id;
     first = messages.findIndex((m) => m.id === prompt);
   }
   if (first < 0) return undefined;

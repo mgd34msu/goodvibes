@@ -67,7 +67,6 @@ import {
   resolveSessionGitFolders,
   restoreHiddenCheckpoint,
   restoreMultiRepoCheckpointGroup,
-  SingleRepoRestoreRollbackError,
 } from '@goodvibes/vcs-git';
 import {
   assertPrincipalCanAccessSession,
@@ -98,6 +97,7 @@ import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-
 import { storedConversation, withFileTexts } from './model-conversation.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './opt-in-catalog.ts';
+import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
 import { programAsking, resolveTurnDriver, sessionOrDefaultModel, sessionProfileId } from './turn-driver.ts';
 
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
@@ -689,12 +689,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       let workspaceRestored = false;
       let leftAlone: readonly string[] = [];
-      let safetyCheckpointsToRecord: readonly import('@goodvibes/contracts').CheckpointRecord[] = [];
       if (p.restoreWorkspace && expectedRemovedCount > 0 && firstRemovedTurnId) {
         const restored = await daemon.execution?.restoreTurnCheckpoints({ sessionId: p.sessionId, firstRemovedTurnId });
         if (restored) {
           workspaceRestored = restored.workspaceRestored;
-          safetyCheckpointsToRecord = restored.safetyCheckpoints;
           leftAlone = restored.leftAlone ?? [];
         }
       }
@@ -704,9 +702,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const liveSess = sink.getSession(p.sessionId);
       if (!liveSess) {
         throw new Error(`Session "${p.sessionId}" was deleted during rewind`);
-      }
-      for (const safetyCp of safetyCheckpointsToRecord) {
-        sink.recordCheckpoint(safetyCp);
       }
       if (liveSess.status !== 'idle' || liveSess.activeTurnId) {
         throw new Error(`Cannot commit rewind for session "${p.sessionId}": status changed to "${liveSess.status}"`);
@@ -1386,10 +1381,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const primaryCwd = resolveSessionCwd(p.sessionId);
       if (!primaryCwd) throw new Error(`Session "${p.sessionId}" has no workspace directory`);
-      const checkpoints = sink.listCheckpoints(p.sessionId);
-      const cpIdx = checkpoints.findIndex((c) => c.id === p.checkpointId);
-      if (cpIdx < 0) throw new Error(`Checkpoint not found: ${p.checkpointId}`);
-      const checkpoint = checkpoints[cpIdx]!;
+      const checkpoint = sink.listCheckpoints(p.sessionId).find((c) => c.id === p.checkpointId);
+      if (!checkpoint) throw new Error(`Checkpoint not found: ${p.checkpointId}`);
       const requireOs = (): boolean => policy.requiresOsContainment();
 
       const wsCtx = daemon.execution?.getSessionWorkspaceContext(p.sessionId);
@@ -1398,12 +1391,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         { requireOsContainment: requireOs },
       );
 
-      const groupCheckpoints = checkpoint.groupId && p.singleRepoOnly !== true
-        ? sink.listCheckpointsByGroup(p.sessionId, checkpoint.groupId)
-        : [];
-
       const resolvedEntries: Array<{ readonly cwd: string; readonly checkpoint: import('@goodvibes/contracts').CheckpointRecord }> = [];
-      for (const cp of groupCheckpoints.length > 1 ? groupCheckpoints : [checkpoint]) {
+      for (const cp of p.singleRepoOnly === true ? [checkpoint] : checkpointsMadeWith(sink, checkpoint)) {
         const dirs = await resolveCheckpointFolders(cp.repoPath ?? primaryCwd, sessionFolders, { requireOsContainment: requireOs });
         if (dirs.length === 0) {
           throw new Error(`Forbidden: checkpoint "${cp.id}" repository is not a writable workspace of session "${p.sessionId}"`);
@@ -1413,22 +1402,19 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const cwd = resolvedEntries[0]!.cwd;
 
       const priorMsgs = sink.listMessages(p.sessionId);
-      const inferredTurns = Math.max(1, checkpoints.length - cpIdx);
       const takenBack = p.forceFilesystemOnly === true
         ? undefined
-        : turnsToTakeBack(priorMsgs, {
-            ...(p.rollbackTurns === undefined && checkpoint.turnId ? { turnId: checkpoint.turnId } : {}),
-            turns: p.rollbackTurns ?? inferredTurns,
-          });
-      const turns = takenBack?.turns ?? p.rollbackTurns ?? inferredTurns;
+        : turnsToTakeBack(priorMsgs, p.rollbackTurns === undefined ? checkpoint : { turns: p.rollbackTurns });
+      // Undefined when only the files go back.
+      const turns = p.forceFilesystemOnly === true ? undefined : takenBack?.turns ?? p.rollbackTurns;
 
       const ds = activeDriverSessions.get(p.sessionId);
-      const rollbackDriverFn = p.forceFilesystemOnly !== true && ds?.session.rollback
+      const rollbackDriverFn = turns !== undefined && ds?.session.rollback
         ? () => ds.session.rollback!(turns, firstPromptOfLastTurns(priorMsgs, turns))
         : undefined;
 
+      const keepSafetyCheckpoints = keepInSession({ sink, live }, p.sessionId);
       let driverRolledBack = false;
-      let safetyCheckpointsToCommit: readonly import('@goodvibes/contracts').CheckpointRecord[] = [];
       let responsePayload: Record<string, unknown>;
 
       if (resolvedEntries.length > 1) {
@@ -1436,10 +1422,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           groupId: checkpoint.groupId ?? checkpoint.id,
           entries: resolvedEntries,
           rollbackDriver: rollbackDriverFn,
+          keepSafetyCheckpoints,
           requireOsContainment: requireOs,
         });
         driverRolledBack = multiRes.driverRolledBack;
-        safetyCheckpointsToCommit = multiRes.safetyCheckpoints;
         const primaryEntry = multiRes.restored.find((r) => r.checkpoint.id === checkpoint.id) ?? multiRes.restored[0]!;
         const primarySafety = multiRes.safetyCheckpoints[0];
         responsePayload = {
@@ -1458,39 +1444,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           leftAlone: multiRes.leftAlone,
         };
       } else {
-        let result: Awaited<ReturnType<typeof restoreHiddenCheckpoint>>;
-        try {
-          result = await restoreHiddenCheckpoint({
-            cwd,
-            checkpoint,
-            rollbackDriver: rollbackDriverFn,
-            requireOsContainment: requireOs,
-          });
-        } catch (err) {
-          if (
-            err instanceof SingleRepoRestoreRollbackError
-            && !err.rolledBack
-            && err.safetyCheckpoint
-            && !live.daemonStopped
-            && !sink.isClosed()
-          ) {
-            try {
-              sink.commit([
-                {
-                  event: { type: 'checkpoint.created' as const, checkpoint: err.safetyCheckpoint },
-                  sessionId: p.sessionId,
-                },
-              ]);
-            } catch {
-              // Best-effort safety checkpoint recording so manual recovery remains possible
-            }
-          }
-          throw err;
-        }
+        const result = await restoreHiddenCheckpoint({
+          cwd,
+          checkpoint,
+          rollbackDriver: rollbackDriverFn,
+          keepSafetyCheckpoints,
+          requireOsContainment: requireOs,
+        });
         driverRolledBack = result.driverRolledBack;
-        if (result.safetyCheckpoint) {
-          safetyCheckpointsToCommit = [result.safetyCheckpoint];
-        }
         responsePayload = { ok: true, ...result };
       }
 
@@ -1501,18 +1462,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!liveSess) {
         throw new Error(`Session "${p.sessionId}" was deleted during checkpoint restore`);
       }
-      if (safetyCheckpointsToCommit.length > 0) {
-        sink.commit(
-          safetyCheckpointsToCommit.map((safetyCp) => ({
-            event: { type: 'checkpoint.created' as const, checkpoint: safetyCp },
-            sessionId: p.sessionId,
-          })),
-        );
-      }
       if (liveSess.status !== 'idle' || Boolean(liveSess.activeTurnId)) {
         throw new Error(`Cannot commit checkpoint restore for session "${p.sessionId}": status changed to "${liveSess.status}"`);
       }
-      const shouldEvictDriverSession = p.forceFilesystemOnly !== true && !driverRolledBack;
+      const shouldEvictDriverSession = turns !== undefined && !driverRolledBack;
       const liveDs = activeDriverSessions.get(p.sessionId);
       const closing = shouldEvictDriverSession ? idleDriverSessions.closeOf(p.sessionId) : undefined;
       if (takenBack) {

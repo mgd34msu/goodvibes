@@ -70,6 +70,27 @@ export interface RollbackSyncResult {
   readonly leftAlone?: readonly string[] | undefined;
 }
 
+/** Gets what is saved before a restore. It is called before any file changes, and when it throws none does. */
+export type KeepSafetyCheckpoints = (checkpoints: readonly CheckpointRecord[]) => void;
+
+/** What a person reads when a restore failed: why, and which folders are not as they were before. */
+export function describeFailedRestore(
+  folder: string,
+  cause: string,
+  notPutBack: readonly { readonly folder: string; readonly error: string; readonly checkpointId?: string | undefined }[],
+): string {
+  const sentence = (text: string): string => `${text.trim().replace(/\.$/, '')}.`;
+  const names = notPutBack.map((left) => `"${left.folder}"${left.checkpointId ? ` (checkpoint ${left.checkpointId})` : ''}`);
+  return [
+    `The files in "${folder}" could not be restored.`,
+    notPutBack.length === 0
+      ? 'All files are as they were before.'
+      : `They could not all be put back as they were either. Still to be restored from the checkpoints of this session: ${names.join(', ')}.`,
+    `Reason: ${sentence(cause)}`,
+    ...notPutBack.filter((left) => left.error.trim() !== cause.trim()).map((left) => `Putting back "${left.folder}": ${sentence(left.error)}`),
+  ].join(' ');
+}
+
 export class SingleRepoRestoreRollbackError extends Error {
   readonly checkpointId: string;
   readonly repoPath: string;
@@ -86,12 +107,11 @@ export class SingleRepoRestoreRollbackError extends Error {
     readonly rollbackError?: string | undefined;
     readonly safetyCheckpoint?: CheckpointRecord | undefined;
   }) {
-    const recoveryDetail = input.rolledBack
-      ? `Working tree was atomically rolled back to pre-restore safety checkpoint ${input.safetyCheckpoint?.id ?? 'unknown'}.`
-      : `Automatic rollback to pre-restore safety checkpoint ${input.safetyCheckpoint?.id ?? 'unknown'} (${input.safetyCheckpoint?.refName ?? 'no-ref'} @ ${input.safetyCheckpoint?.commitSha ?? 'unknown'}) ALSO failed: ${input.rollbackError ?? 'unknown error'}.`;
-    super(
-      `Checkpoint restore "${input.checkpointId}" failed in "${input.repoPath}": ${input.causeMessage}. ${recoveryDetail}`,
-    );
+    super(describeFailedRestore(input.repoPath, input.causeMessage, input.rolledBack ? [] : [{
+      folder: input.repoPath,
+      error: input.rollbackError ?? '',
+      checkpointId: input.safetyCheckpoint?.id,
+    }]));
     this.name = 'SingleRepoRestoreRollbackError';
     this.checkpointId = input.checkpointId;
     this.repoPath = input.repoPath;
@@ -2356,6 +2376,7 @@ export async function restoreHiddenCheckpoint(input: {
   readonly rollbackDriver?: (() => Promise<boolean>) | undefined;
   readonly cleanUntracked?: boolean | undefined;
   readonly skipSafetyCheckpoint?: boolean | undefined;
+  readonly keepSafetyCheckpoints?: KeepSafetyCheckpoints | undefined;
 } & VcsContainmentOptions): Promise<RollbackSyncResult> {
   const c = pickContainment(input);
   const safeCwd = assertSafeWorkspaceDir(input.cwd, 'git working directory');
@@ -2526,6 +2547,7 @@ export async function restoreHiddenCheckpoint(input: {
           })),
           repoPath: safeCwd,
         };
+    if (safetyCheckpoint) input.keepSafetyCheckpoints?.([safetyCheckpoint]);
 
     // 3-5. Mutate the working tree atomically: if deleting post-checkpoint files, clearing
     //      collisions, or checking out target files throws partway through, immediately restore
@@ -2619,7 +2641,7 @@ export async function restoreHiddenCheckpoint(input: {
       if (hasTargetSubtree && targetFiles.length > notPutBack.size) {
         const checkoutIdxRes = await git(safeCwd, ['checkout-index', '-a', '-f'], indexExecOpts);
         if (!checkoutIdxRes.ok) {
-          throw new Error(`Checkpoint restore checkout-index failed: ${checkoutIdxRes.stderr || checkoutIdxRes.stdout}`);
+          throw new Error(`Git could not write them: ${checkoutIdxRes.stderr || checkoutIdxRes.stdout}`);
         }
       }
     } catch (restoreErr) {
@@ -3057,21 +3079,19 @@ export function createVcsGitModule(options?: {
         handler: async (input) => {
           const effectiveRollbackTurns = input.rollbackTurns ?? DEFAULT_CHECKPOINT_ROLLBACK_TURNS;
           // `forceFilesystemOnly` asks for the files alone: the conversation is left as it is.
-          const result = await restoreHiddenCheckpoint({
+          return restoreHiddenCheckpoint({
             ...containment,
             cwd: input.cwd,
             checkpoint: input.checkpoint,
+            keepSafetyCheckpoints: (checkpoints) => {
+              for (const checkpoint of checkpoints) ctx.publishEvent({ type: 'checkpoint.created', checkpoint }, input.checkpoint.sessionId);
+            },
             ...(input.forceFilesystemOnly !== true && options?.rollbackDriverForSession
               ? {
                   rollbackDriver: () => options.rollbackDriverForSession!(input.checkpoint.sessionId, effectiveRollbackTurns),
                 }
               : {}),
           });
-          if (result.safetyCheckpoint) {
-            // Single canonical `checkpoint.created` commit for the safety checkpoint.
-            ctx.publishEvent({ type: 'checkpoint.created', checkpoint: result.safetyCheckpoint }, input.checkpoint.sessionId);
-          }
-          return result;
         },
       });
       ctx.registerRpc({

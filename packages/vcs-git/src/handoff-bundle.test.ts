@@ -1,21 +1,20 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runContained } from '@goodvibes/sandbox';
 import {
-  captureWorkingTreeSnapshot,
-  createGitBundle,
-  HandoffPatchRejectedError,
   importGitBundle,
   isMarkedProductWorktree,
   listGitBranches,
   materializeHandoffWorktree,
+  MissingCommitsError,
+  packHandoffRepository,
   pruneOrphanManagedWorktrees,
-  validateHandoffPatch,
   verifyGitBundle,
 } from './index.ts';
 
+const MiB = 1024 * 1024;
 const tempDirs: string[] = [];
 
 function makeTempDir(prefix: string): string {
@@ -48,6 +47,20 @@ async function initRepo(dir: string): Promise<string> {
   return runGit(dir, ['rev-parse', 'HEAD']);
 }
 
+/** A repository, a clone of its first commit on "the other computer", and that computer's data folder. */
+async function twoComputers(name: string): Promise<{ root: string; here: string; there: string; dataDir: string; bundle: string }> {
+  const root = makeTempDir(name);
+  // As it is by default: the data folder lies in GoodVibes' own folder.
+  const paths = { root, here: join(root, 'here'), there: join(root, 'there'), dataDir: join(root, 'home', '.goodvibes', 'v4'), bundle: join(root, 'thread.bundle') };
+  mkdirSync(paths.here, { recursive: true });
+  mkdirSync(paths.dataDir, { recursive: true });
+  await initRepo(paths.here);
+  await runGit(root, ['clone', paths.here, paths.there]);
+  await runGit(paths.there, ['config', 'user.email', 'test@goodvibes.local']);
+  await runGit(paths.there, ['config', 'user.name', 'GoodVibes Test']);
+  return paths;
+}
+
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
@@ -56,511 +69,156 @@ afterEach(() => {
 });
 
 describe('vcs-git handoff-bundle', () => {
-  test('round-trips bundle create -> verify -> unbundle -> isolated gv/handoff-* worktree + patch apply + orphan GC', async () => {
-    const root = makeTempDir('gv-handoff-rt-');
-    const srcRepo = join(root, 'src-repo');
-    const dstRepo = join(root, 'dst-repo');
-    const dataDir = join(root, 'data-dir');
-    mkdirSync(srcRepo, { recursive: true });
-    mkdirSync(dataDir, { recursive: true });
+  test('a worktree arrives with its commits, its files and what was staged, and goes only once its work is taken over', async () => {
+    const { root, here, there, dataDir, bundle } = await twoComputers('gv-handoff-rt-');
+    const baseSha = await runGit(there, ['rev-parse', 'HEAD']);
 
-    const baseSha = await initRepo(srcRepo);
-
-    // Clone base commit to destination repo so destination does NOT yet have the handoff commits.
-    await runGit(root, ['clone', srcRepo, dstRepo]);
-    await runGit(dstRepo, ['config', 'user.email', 'test@goodvibes.local']);
-    await runGit(dstRepo, ['config', 'user.name', 'GoodVibes Test']);
-
-    // Install a hostile post-checkout hook in destination repo to prove core.hooksPath=/dev/null blocks it.
-    const hookSentinel = join(root, 'hook-pwned.txt');
-    const hooksDir = join(dstRepo, '.git', 'hooks');
-    mkdirSync(hooksDir, { recursive: true });
-    const hookPath = join(hooksDir, 'post-checkout');
-    writeFileSync(hookPath, `#!/bin/sh\necho pwned > "${hookSentinel}"\n`, 'utf8');
+    const hookSentinel = join(root, 'hook-ran.txt');
+    const hookPath = join(there, '.git', 'hooks', 'post-checkout');
+    mkdirSync(join(there, '.git', 'hooks'), { recursive: true });
+    writeFileSync(hookPath, `#!/bin/sh\necho ran > "${hookSentinel}"\n`, 'utf8');
     chmodSync(hookPath, 0o755);
 
-    // Add a feature commit in source repo
-    writeFileSync(join(srcRepo, 'feature.ts'), 'export const feature = 1;\n', 'utf8');
-    await runGit(srcRepo, ['add', 'feature.ts']);
-    await runGit(srcRepo, ['commit', '-m', 'add feature']);
-    const headSha = await runGit(srcRepo, ['rev-parse', 'HEAD']);
+    const picture = (n: number): Buffer => Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 255, 254, n]);
+    mkdirSync(join(here, 'tracked', '.goodvibes'), { recursive: true });
+    writeFileSync(join(here, 'tracked', '.goodvibes', 'rules.md'), 'ours\n', 'utf8');
+    writeFileSync(join(here, 'logo.png'), picture(1));
+    writeFileSync(join(here, 'old.txt'), 'goes\n', 'utf8');
+    await runGit(here, ['add', '-A']);
+    await runGit(here, ['commit', '-m', 'add feature']);
+    const headSha = await runGit(here, ['rev-parse', 'HEAD']);
 
-    // Add staged change, unstaged change, regular untracked file, symlink untracked file, and .goodvibes/ file
-    writeFileSync(join(srcRepo, 'feature.ts'), 'export const feature = 2;\n', 'utf8');
-    await runGit(srcRepo, ['add', 'feature.ts']);
-    writeFileSync(join(srcRepo, 'README.md'), 'hello\nupdated unstaged\n', 'utf8');
-    writeFileSync(join(srcRepo, 'notes.txt'), 'untracked note\n', 'utf8');
-    symlinkSync('/etc/hosts', join(srcRepo, 'evil-link.txt'));
-    mkdirSync(join(srcRepo, '.goodvibes'), { recursive: true });
-    writeFileSync(join(srcRepo, '.goodvibes', 'local.json'), '{"local":true}\n', 'utf8');
+    writeFileSync(join(here, 'feature.ts'), 'export const feature = 2;\n', 'utf8');
+    await runGit(here, ['add', 'feature.ts']);
+    writeFileSync(join(here, 'README.md'), 'hello\nnot staged\n', 'utf8');
+    writeFileSync(join(here, 'logo.png'), picture(2));
+    writeFileSync(join(here, 'tracked', '.goodvibes', 'rules.md'), 'ours, changed\n', 'utf8');
+    writeFileSync(join(here, 'notes of today.txt'), 'new\n', 'utf8');
+    symlinkSync('README.md', join(here, 'link.txt'));
+    rmSync(join(here, 'old.txt'));
+    mkdirSync(join(here, '.goodvibes'), { recursive: true });
+    writeFileSync(join(here, '.goodvibes', 'local.json'), '{"local":true}\n', 'utf8');
+    const statusBefore = await runGit(here, ['status', '--porcelain']);
 
-    // 1. Create bundle for baseSha..HEAD
-    const bundlePath = join(root, 'bundles', 'thread.bundle');
-    const created = await createGitBundle(srcRepo, {
-      outFile: bundlePath,
-      revRange: `${baseSha}..HEAD`,
-    });
-    expect(created.bundlePath).toBe(bundlePath);
-    expect(created.bundleByteLength).toBeGreaterThan(0);
-    expect(created.headSha).toBe(headSha);
-    expect(created.baseSha).toBe(baseSha);
+    const packed = await packHandoffRepository([{ id: 'w0', worktree: here, checkpoints: [] }], { outFile: bundle, maxBytes: 64 * MiB });
+    const [worktree] = packed.worktrees;
+    expect(worktree!.headSha).toBe(headSha);
+    expect(packed.warnings).toEqual(['".goodvibes" is not part of the repository and stays behind.']);
+    // Nothing here is changed by it.
+    expect(await runGit(here, ['status', '--porcelain'])).toBe(statusBefore);
+    expect(await runGit(here, ['for-each-ref', 'refs/goodvibes/'])).toBe('');
 
-    // 2. Capture working-tree snapshot (excludes symlink & .goodvibes/)
-    const snapshot = await captureWorkingTreeSnapshot(srcRepo);
-    expect(snapshot.stagedPatch).toContain('export const feature = 2;');
-    expect(snapshot.unstagedPatch).toContain('updated unstaged');
-    expect(snapshot.untrackedFiles.map((f) => f.path)).toEqual(['notes.txt']);
-    expect(snapshot.skippedPaths.some((s) => s.path === 'evil-link.txt' && s.reason === 'symlink')).toBe(true);
-    expect(snapshot.skippedPaths.some((s) => s.path.startsWith('.goodvibes/') && s.reason === 'forbidden-path')).toBe(true);
-
-    // 3. Verify bundle in destination repo (and reject mismatched SHA-256)
-    const badVerify = await verifyGitBundle(dstRepo, bundlePath, { expectedSha256: '0'.repeat(64) });
-    expect(badVerify.valid).toBe(false);
-    expect(badVerify.error).toContain('SHA-256 mismatch');
-
-    const verified = await verifyGitBundle(dstRepo, bundlePath, { expectedSha256: created.bundleSha256 });
-    expect(verified.valid).toBe(true);
-    expect(verified.heads.some((h) => h.sha === headSha)).toBe(true);
-
-    // 4. Import bundle into isolated refs/goodvibes/handoff/<id>/* without touching destination HEAD/branches
-    const imported = await importGitBundle(dstRepo, bundlePath, 'Handoff_42', {
-      expectedSha256: created.bundleSha256,
-    });
-    expect(imported.handoffId).toBe('handoff_42');
+    const imported = await importGitBundle(there, bundle, 'Handoff_42', { expectedSha256: packed.bundleSha256 });
     expect(imported.refPrefix).toBe('refs/goodvibes/handoff/handoff_42');
-    expect(imported.headSha).toBe(headSha);
-    expect(await runGit(dstRepo, ['rev-parse', 'HEAD'])).toBe(baseSha);
-    expect(await runGit(dstRepo, ['rev-parse', 'refs/goodvibes/handoff/handoff_42/HEAD'])).toBe(headSha);
+    expect(await runGit(there, ['rev-parse', 'HEAD'])).toBe(baseSha);
 
-    // 5. Materialize managed handoff worktree on branch gv/handoff-handoff_42
-    const mat = await materializeHandoffWorktree(dstRepo, dataDir, 'Handoff_42', {
-      baseRef: 'refs/goodvibes/handoff/handoff_42/HEAD',
-      stagedPatch: snapshot.stagedPatch,
-      unstagedPatch: snapshot.unstagedPatch,
-      untrackedFiles: snapshot.untrackedFiles,
-    });
-    expect(mat.branchName).toBe('gv/handoff-handoff_42');
-    expect(realpathSync(mat.worktreePath)).toBe(realpathSync(join(dataDir, 'worktrees', 'handoff-handoff_42')));
-    expect(mat.appliedPatches).toBe(2);
-    expect(mat.writtenUntrackedFiles).toEqual(['notes.txt']);
-    expect(isMarkedProductWorktree(mat.worktreePath)).toBe(true);
-    expect(readFileSync(join(mat.worktreePath, 'feature.ts'), 'utf8')).toBe('export const feature = 2;\n');
-    expect(readFileSync(join(mat.worktreePath, 'README.md'), 'utf8')).toBe('hello\nupdated unstaged\n');
-    expect(readFileSync(join(mat.worktreePath, 'notes.txt'), 'utf8')).toBe('untracked note\n');
-    // Hostile hook must NEVER have executed
+    const arrived = await materializeHandoffWorktree({ repoRoot: there, dataDir, handoffId: 'Handoff_42', ...worktree! });
+    expect(arrived.branchName).toBe('gv/handoff-handoff_42');
+    expect(realpathSync(arrived.worktreePath)).toBe(realpathSync(join(dataDir, 'worktrees', 'handoff-handoff_42')));
+    expect(isMarkedProductWorktree(arrived.worktreePath)).toBe(true);
+    const read = (name: string): string => readFileSync(join(arrived.worktreePath, name), 'utf8');
+    expect(read('feature.ts')).toBe('export const feature = 2;\n');
+    expect(read('README.md')).toBe('hello\nnot staged\n');
+    expect(read('notes of today.txt')).toBe('new\n');
+    expect(read('tracked/.goodvibes/rules.md')).toBe('ours, changed\n');
+    expect(readFileSync(join(arrived.worktreePath, 'logo.png')).equals(picture(2))).toBe(true);
+    expect(readlinkSync(join(arrived.worktreePath, 'link.txt'))).toBe('README.md');
+    expect(existsSync(join(arrived.worktreePath, 'old.txt'))).toBe(false);
+    expect(await runGit(arrived.worktreePath, ['rev-parse', 'HEAD'])).toBe(headSha);
+    expect(await runGit(arrived.worktreePath, ['diff', '--cached', '--name-only'])).toBe('feature.ts');
     expect(existsSync(hookSentinel)).toBe(false);
 
-    // 6. Orphan handoff worktree GC MUST spare dirty worktree with uncommitted/untracked changes first,
-    //    and only remove it (plus gv/handoff-* branch) once clean
-    const gcDirty = await pruneOrphanManagedWorktrees(dstRepo, new Set(), {
-      minAgeMs: 0,
-      deleteBranches: true,
-    });
-    expect(gcDirty.removedWorktreePaths).not.toContain(mat.worktreePath);
-    expect(gcDirty.skippedDirtyPaths).toContain(realpathSync(mat.worktreePath));
-    expect(existsSync(mat.worktreePath)).toBe(true);
+    const prune = () => pruneOrphanManagedWorktrees(there, new Set(), { minAgeMs: 0, deleteBranches: true });
+    // Changes that are not committed, then commits that are nowhere else, keep it.
+    expect((await prune()).skippedDirtyPaths).toContain(realpathSync(arrived.worktreePath));
+    await runGit(arrived.worktreePath, ['add', '-A']);
+    await runGit(arrived.worktreePath, ['commit', '-m', 'work that arrived']);
+    expect((await prune()).skippedDirtyPaths).toContain(realpathSync(arrived.worktreePath));
+    expect(existsSync(arrived.worktreePath)).toBe(true);
 
-    // Clean the working tree by committing changes: orphan GC MUST STILL spare it while commits are unmerged
-    await runGit(mat.worktreePath, ['add', '-A']);
-    await runGit(mat.worktreePath, ['commit', '-m', 'clean handoff state']);
-    const gcUnmerged = await pruneOrphanManagedWorktrees(dstRepo, new Set(), {
-      minAgeMs: 0,
-      deleteBranches: true,
-    });
-    expect(gcUnmerged.removedWorktreePaths).not.toContain(mat.worktreePath);
-    expect(gcUnmerged.skippedDirtyPaths).toContain(realpathSync(mat.worktreePath));
-    expect(existsSync(mat.worktreePath)).toBe(true);
-
-    // Once merged into dstRepo, orphan GC removes both the clean merged worktree and its gv/handoff-* branch
-    await runGit(dstRepo, ['merge', '--no-edit', 'gv/handoff-handoff_42']);
-    const gc = await pruneOrphanManagedWorktrees(dstRepo, new Set(), {
-      minAgeMs: 0,
-      deleteBranches: true,
-    });
-    expect(gc.removedWorktreePaths).toContain(mat.worktreePath);
-    expect(gc.deletedBranches).toContain('gv/handoff-handoff_42');
-    const remainingBranches = await listGitBranches(dstRepo);
-    expect(remainingBranches.branches).not.toContain('gv/handoff-handoff_42');
+    await runGit(there, ['merge', '--no-edit', arrived.branchName]);
+    await runGit(there, ['worktree', 'lock', arrived.worktreePath]);
+    const locked = await prune();
+    expect(locked.errors).toEqual([]);
+    expect(locked.skippedActivePaths).toContain(arrived.worktreePath);
+    await runGit(there, ['worktree', 'unlock', arrived.worktreePath]);
+    const gone = await prune();
+    expect(gone.removedWorktreePaths).toContain(arrived.worktreePath);
+    expect((await listGitBranches(there)).branches).not.toContain(arrived.branchName);
   });
 
   test('a password in a commit, a change and a new file arrives as it is', async () => {
-    const root = makeTempDir('gv-handoff-sec-');
-    const repo = join(root, 'repo');
-    const dstRepo = join(root, 'dst');
-    const dataDir = join(root, 'data');
-    mkdirSync(repo, { recursive: true });
-    mkdirSync(dataDir, { recursive: true });
-    await initRepo(repo);
-    await runGit(root, ['clone', repo, dstRepo]);
-
+    const { here, there, dataDir, bundle } = await twoComputers('gv-handoff-sec-');
     const password = ['Zq', 'pass', '1', 'wort'].join('');
-    writeFileSync(join(repo, 'config.ts'), `export const password = "${password}";\n`, 'utf8');
-    await runGit(repo, ['add', 'config.ts']);
-    await runGit(repo, ['commit', '-m', 'add config']);
-    writeFileSync(join(repo, 'README.md'), `password: ${password}\n`, 'utf8');
-    writeFileSync(join(repo, '.env'), `DB_PASSWORD=${password}\n`, 'utf8');
+    writeFileSync(join(here, 'config.ts'), `export const password = "${password}";\n`, 'utf8');
+    await runGit(here, ['add', 'config.ts']);
+    await runGit(here, ['commit', '-m', 'add config']);
+    writeFileSync(join(here, 'README.md'), `password: ${password}\n`, 'utf8');
+    writeFileSync(join(here, '.env'), `DB_PASSWORD=${password}\n`, 'utf8');
 
-    const bundlePath = join(root, 'thread.bundle');
-    await createGitBundle(repo, { outFile: bundlePath, revRange: 'HEAD' });
-    await importGitBundle(dstRepo, bundlePath, 'pw');
-    const snapshot = await captureWorkingTreeSnapshot(repo);
-    const mat = await materializeHandoffWorktree(dstRepo, dataDir, 'pw', {
-      baseRef: 'refs/goodvibes/handoff/pw/HEAD',
-      unstagedPatch: snapshot.unstagedPatch,
-      untrackedFiles: snapshot.untrackedFiles,
-    });
-    expect(readFileSync(join(mat.worktreePath, 'config.ts'), 'utf8')).toBe(`export const password = "${password}";\n`);
-    expect(readFileSync(join(mat.worktreePath, 'README.md'), 'utf8')).toBe(`password: ${password}\n`);
-    expect(readFileSync(join(mat.worktreePath, '.env'), 'utf8')).toBe(`DB_PASSWORD=${password}\n`);
+    const packed = await packHandoffRepository([{ id: 'w0', worktree: here, checkpoints: [] }], { outFile: bundle, maxBytes: 64 * MiB });
+    await importGitBundle(there, bundle, 'pw');
+    const { worktreePath } = await materializeHandoffWorktree({ repoRoot: there, dataDir, handoffId: 'pw', ...packed.worktrees[0]! });
+    expect(readFileSync(join(worktreePath, 'config.ts'), 'utf8')).toBe(`export const password = "${password}";\n`);
+    expect(readFileSync(join(worktreePath, 'README.md'), 'utf8')).toBe(`password: ${password}\n`);
+    expect(readFileSync(join(worktreePath, '.env'), 'utf8')).toBe(`DB_PASSWORD=${password}\n`);
   });
 
-  test('rejects symlink, .git/, .goodvibes/, and submodule patches before applying to handoff worktree', async () => {
-    const root = makeTempDir('gv-handoff-mal-');
-    const repo = join(root, 'repo');
-    const dataDir = join(root, 'data');
-    mkdirSync(repo, { recursive: true });
-    mkdirSync(dataDir, { recursive: true });
-    await initRepo(repo);
-
-    const symlinkPatch = [
-      'diff --git a/link.txt b/link.txt',
-      'new file mode 120000',
-      'index 0000000..1111111',
-      '--- /dev/null',
-      '+++ b/link.txt',
-      '@@ -0,0 +1 @@',
-      '+/etc/passwd',
-      '\\ No newline at end of file',
-    ].join('\n');
-
-    const dotGitPatch = [
-      'diff --git a/.git/hooks/post-checkout b/.git/hooks/post-checkout',
-      'new file mode 100755',
-      '--- /dev/null',
-      '+++ b/.git/hooks/post-checkout',
-      '@@ -0,0 +1 @@',
-      '+#!/bin/sh',
-    ].join('\n');
-
-    const goodvibesPatch = [
-      'diff --git a/.goodvibes/state.json b/.goodvibes/state.json',
-      'new file mode 100644',
-      '--- /dev/null',
-      '+++ b/.goodvibes/state.json',
-      '@@ -0,0 +1 @@',
-      '+{"evil":true}',
-    ].join('\n');
-
-    const submodulePatch = [
-      'diff --git a/submod b/submod',
-      'new file mode 160000',
-      'index 0000000..1234567',
-      '--- /dev/null',
-      '+++ b/submod',
-      '@@ -0,0 +1 @@',
-      '+Subproject commit 1234567890abcdef1234567890abcdef12345678',
-    ].join('\n');
-
-    const gitmodulesPatch = [
-      'diff --git a/.gitmodules b/.gitmodules',
-      'new file mode 100644',
-      '--- /dev/null',
-      '+++ b/.gitmodules',
-      '@@ -0,0 +1 @@',
-      '+[submodule "evil"]',
-    ].join('\n');
-
-    for (const [idx, patch] of [symlinkPatch, dotGitPatch, goodvibesPatch, submodulePatch, gitmodulesPatch].entries()) {
-      expect(() => validateHandoffPatch(patch)).toThrow(HandoffPatchRejectedError);
-      await expect(
-        materializeHandoffWorktree(repo, dataDir, `bad-patch-${idx}`, {
-          workingTreePatch: patch,
-        }),
-      ).rejects.toBeInstanceOf(HandoffPatchRejectedError);
-      // Rollback cleanup leaves no leaked worktree behind
-      expect(existsSync(join(dataDir, 'worktrees', `handoff-bad-patch-${idx}`))).toBe(false);
+  test('a bundle that is not the one that was announced is refused', async () => {
+    const { here, there, bundle } = await twoComputers('gv-handoff-sha-');
+    await packHandoffRepository([{ id: 'w0', worktree: here, checkpoints: [] }], { outFile: bundle, maxBytes: 64 * MiB });
+    for (const expectedSha256 of ['', '0'.repeat(64)]) {
+      const verified = await verifyGitBundle(there, bundle, { expectedSha256 });
+      expect(verified.valid).toBe(false);
+      expect(verified.error).toContain('SHA-256 mismatch');
     }
   });
 
-  test('stateful validateHandoffPatch blocks octal/mode-bit symlink/gitlink bypasses, non-a/b -p1 prefixes, binary diffs, and allows ---/+++ inside hunks', async () => {
-    const bypassPatches = [
-      // Leading-zero octal symlink mode
-      [
-        'diff --git a/link.txt b/link.txt',
-        'new file mode 0120000',
-        'index 0000000..1111111',
-        '--- /dev/null',
-        '+++ b/link.txt',
-        '@@ -0,0 +1 @@',
-        '+/etc/passwd',
-      ].join('\n'),
-      // Symlink with permission bits
-      [
-        'diff --git a/link.txt b/link.txt',
-        'new file mode 120777',
-        '--- /dev/null',
-        '+++ b/link.txt',
-        '@@ -0,0 +1 @@',
-        '+/etc/passwd',
-      ].join('\n'),
-      // Leading-zero gitlink mode
-      [
-        'diff --git a/sub b/sub',
-        'new file mode 0160000',
-        '--- /dev/null',
-        '+++ b/sub',
-        '@@ -0,0 +1 @@',
-        '+Subproject commit 1234567890abcdef1234567890abcdef12345678',
-      ].join('\n'),
-      // Forbidden mode in index line
-      [
-        'diff --git a/f.txt b/f.txt',
-        'index 0000000..1111111 0120000',
-        '--- a/f.txt',
-        '+++ b/f.txt',
-        '@@ -1 +1 @@',
-        '-a',
-        '+b',
-      ].join('\n'),
-      // Non-b/ prefix trying to exploit git apply -p1 strip mismatch
-      [
-        '--- /dev/null',
-        '+++ x/symlink_dir/evil.txt',
-        '@@ -0,0 +1 @@',
-        '+pwn',
-      ].join('\n'),
-      // Binary files differ header
-      [
-        'diff --git a/bin.dat b/bin.dat',
-        'index 1111111..2222222 100644',
-        'Binary files a/bin.dat and b/bin.dat differ',
-      ].join('\n'),
-    ];
-    for (const p of bypassPatches) {
-      expect(() => validateHandoffPatch(p)).toThrow(HandoffPatchRejectedError);
-    }
+  test('checkpoints travel, and what is too much is left out by its size and named', async () => {
+    const { root, here, there, dataDir, bundle } = await twoComputers('gv-handoff-size-');
+    // Bytes that can not be made smaller, different for each file.
+    const noise = (seed: number, bytes: number): Buffer => {
+      const out = Buffer.alloc(bytes);
+      let x = seed * 2_654_435_761 >>> 0;
+      for (let i = 0; i < bytes; i += 1) {
+        x = Math.imul(x ^ (x >>> 15), 2_246_822_519) + 0x6d2b79f5 >>> 0;
+        out[i] = x >>> 11;
+      }
+      return out;
+    };
+    writeFileSync(join(here, 'history.bin'), noise(1, MiB));
+    await runGit(here, ['add', '-A']);
+    await runGit(here, ['commit', '-m', 'a large file']);
+    await runGit(here, ['remote', 'add', 'origin', there]);
+    await runGit(there, ['checkout', '--detach']);
+    await runGit(here, ['push', '-u', 'origin', 'main']);
+    writeFileSync(join(here, 'README.md'), 'changed\n', 'utf8');
 
-    // Legitimate diff removing `-- comment` (`--- comment`) and adding `++x` (`+++x`) or mentioning mode strings INSIDE hunk body MUST succeed!
-    const legitPatch = [
-      'diff --git a/code.ts b/code.ts',
-      'index 1111111..2222222 100644',
-      '--- a/code.ts',
-      '+++ b/code.ts',
-      '@@ -1,2 +1,3 @@',
-      '--- old sql comment',
-      '-new file mode 120000',
-      '+++x;',
-      '+GIT binary patch',
-      '+const ok = true;',
-    ].join('\n');
-    expect(validateHandoffPatch(legitPatch)).toEqual(['code.ts']);
-  });
+    const tree = await runGit(here, ['rev-parse', 'HEAD^{tree}']);
+    const checkpoint = await runGit(here, ['commit-tree', tree, '-p', 'HEAD', '-m', 'saved state']);
+    const pack = (maxBytes: number) => packHandoffRepository(
+      [{ id: 'w0', worktree: here, checkpoints: [{ id: 'cp', commitSha: checkpoint }] }],
+      { outFile: bundle, maxBytes },
+    );
 
-  test('verifyGitBundle fails closed on empty expectedSha256', async () => {
-    const root = makeTempDir('gv-handoff-empty-sha-');
-    const cleanRepo = join(root, 'clean-repo');
-    mkdirSync(cleanRepo, { recursive: true });
-    await initRepo(cleanRepo);
-    const cleanBundle = join(root, 'clean.bundle');
-    await createGitBundle(cleanRepo, { outFile: cleanBundle, revRange: 'HEAD' });
-    const emptyShaRes = await verifyGitBundle(cleanRepo, cleanBundle, { expectedSha256: '' });
-    expect(emptyShaRes.valid).toBe(false);
-    expect(emptyShaRes.error).toContain('SHA-256 mismatch');
-  });
+    // The commits that were pushed are the ones the other computer can have.
+    const cut = await pack(MiB / 2);
+    expect(cut.warnings).toEqual([]);
+    expect(cut.worktrees[0]!.checkpointIds).toEqual(['cp']);
+    await importGitBundle(there, bundle, 'cut');
+    expect(await runGit(there, ['cat-file', '-t', checkpoint])).toBe('commit');
+    const stranger = join(root, 'stranger');
+    mkdirSync(stranger);
+    await initRepo(stranger);
+    await expect(importGitBundle(stranger, bundle, 'cut')).rejects.toBeInstanceOf(MissingCommitsError);
 
-  test('materializeHandoffWorktree enforces untracked caps, refuses overwriting tracked files, and pruneOrphanManagedWorktrees spares locked worktrees', async () => {
-    const root = makeTempDir('gv-handoff-caps-');
-    const repo = join(root, 'repo');
-    const dataDir = join(root, 'data');
-    mkdirSync(repo, { recursive: true });
-    mkdirSync(dataDir, { recursive: true });
-    await initRepo(repo);
-
-    // 1. Attempting to overwrite existing tracked README.md via untrackedFiles MUST fail closed
-    const evilBytes = Buffer.from('overwritten tracked file!\n', 'utf8');
-    const { createHash } = await import('node:crypto');
-    const evilSha = createHash('sha256').update(evilBytes).digest('hex');
-    await expect(
-      materializeHandoffWorktree(repo, dataDir, 'overwrite-test', {
-        untrackedFiles: [
-          {
-            path: 'README.md',
-            sha256: evilSha,
-            sizeBytes: evilBytes.byteLength,
-            contentBase64: evilBytes.toString('base64'),
-            mode: 0o644,
-          },
-        ],
-      }),
-    ).rejects.toBeInstanceOf(HandoffPatchRejectedError);
-
-    // 2. Exceeding max untracked file count (65 > 64) MUST fail closed
-    const tiny = Buffer.from('a', 'utf8');
-    const tinySha = createHash('sha256').update(tiny).digest('hex');
-    await expect(
-      materializeHandoffWorktree(repo, dataDir, 'too-many-files', {
-        untrackedFiles: Array.from({ length: 65 }, (_, i) => ({
-          path: `u_${i}.txt`,
-          sha256: tinySha,
-          sizeBytes: tiny.byteLength,
-          contentBase64: tiny.toString('base64'),
-          mode: 0o644,
-        })),
-      }),
-    ).rejects.toBeInstanceOf(HandoffPatchRejectedError);
-
-    // 3. Locked managed worktree MUST be cleanly spared by pruneOrphanManagedWorktrees with zero errors
-    const mat = await materializeHandoffWorktree(repo, dataDir, 'locked-wt');
-    await runGit(repo, ['worktree', 'lock', mat.worktreePath]);
-    const gcLocked = await pruneOrphanManagedWorktrees(repo, new Set(), { minAgeMs: 0, deleteBranches: true });
-    expect(gcLocked.errors).toEqual([]);
-    expect(gcLocked.removedWorktreePaths).not.toContain(mat.worktreePath);
-    expect(gcLocked.skippedActivePaths).toContain(mat.worktreePath);
-    expect(existsSync(mat.worktreePath)).toBe(true);
-    await runGit(repo, ['worktree', 'unlock', mat.worktreePath]);
-  });
-
-  test('createGitBundle and materializeHandoffWorktree reject dangling symlinks', async () => {
-    const root = makeTempDir('gv-handoff-dangling-');
-    const cleanRepo = join(root, 'clean-repo');
-    mkdirSync(cleanRepo, { recursive: true });
-    await initRepo(cleanRepo);
-
-    // 1. Dangling symlink at bundle outFile MUST be rejected without creating target
-    const danglingTarget = join(root, 'outside-dangling.bundle');
-    const danglingLink = join(root, 'dangling-out.bundle');
-    symlinkSync(danglingTarget, danglingLink);
-    await expect(
-      createGitBundle(cleanRepo, { outFile: danglingLink, revRange: 'HEAD' }),
-    ).rejects.toThrow(/non-regular bundle output path/i);
-    expect(existsSync(danglingTarget)).toBe(false);
-
-    // 2. Dangling symlink committed in repo worktree MUST be rejected by materializeHandoffWorktree
-    //    for both patches traversing a dangling symlink directory AND untrackedFiles targeting a dangling symlink!
-    const dangRepo = join(root, 'dangling-wt-repo');
-    const dataDir = join(root, 'dangling-data');
-    mkdirSync(dangRepo, { recursive: true });
-    mkdirSync(dataDir, { recursive: true });
-    await initRepo(dangRepo);
-    symlinkSync(join(root, 'nonexistent-outside-dir'), join(dangRepo, 'dangling-dir'));
-    symlinkSync(join(root, 'nonexistent-outside-file.txt'), join(dangRepo, 'dangling-file.txt'));
-    await runGit(dangRepo, ['add', 'dangling-dir', 'dangling-file.txt']);
-    await runGit(dangRepo, ['commit', '-m', 'add dangling symlinks']);
-
-    const { createHash } = await import('node:crypto');
-    const payload = Buffer.from('escape attempt\n', 'utf8');
-    const payloadSha = createHash('sha256').update(payload).digest('hex');
-
-    await expect(
-      materializeHandoffWorktree(dangRepo, dataDir, 'dangling-dir-untracked', {
-        untrackedFiles: [{
-          path: 'dangling-dir/pwn.txt',
-          sha256: payloadSha,
-          sizeBytes: payload.byteLength,
-          contentBase64: payload.toString('base64'),
-          mode: 0o644,
-        }],
-      }),
-    ).rejects.toBeInstanceOf(HandoffPatchRejectedError);
-
-    await expect(
-      materializeHandoffWorktree(dangRepo, dataDir, 'dangling-leaf-untracked', {
-        untrackedFiles: [{
-          path: 'dangling-file.txt',
-          sha256: payloadSha,
-          sizeBytes: payload.byteLength,
-          contentBase64: payload.toString('base64'),
-          mode: 0o644,
-        }],
-      }),
-    ).rejects.toBeInstanceOf(HandoffPatchRejectedError);
-
-    const danglingDirPatch = [
-      'diff --git a/dangling-dir/pwn.txt b/dangling-dir/pwn.txt',
-      'new file mode 100644',
-      '--- /dev/null',
-      '+++ b/dangling-dir/pwn.txt',
-      '@@ -0,0 +1 @@',
-      '+pwned',
-    ].join('\n');
-    await expect(
-      materializeHandoffWorktree(dangRepo, dataDir, 'dangling-dir-patch', {
-        workingTreePatch: danglingDirPatch,
-      }),
-    ).rejects.toBeInstanceOf(HandoffPatchRejectedError);
-  });
-
-  test('createGitBundle supports upstream branch-delta scoping, cuts a history over the size limit down, and takes hidden checkpoint refs not reachable from HEAD', async () => {
-    const root = makeTempDir('gv-handoff-scope-cp-');
-    const bareRemote = join(root, 'remote.git');
-    const srcRepo = join(root, 'src-repo');
-    const dstRepo = join(root, 'dst-repo');
-    mkdirSync(bareRemote, { recursive: true });
-    await runGit(bareRemote, ['init', '--bare', '-b', 'main']);
-
-    // Seed 6 base commits on origin/main (well over 18 git objects total)
-    mkdirSync(srcRepo, { recursive: true });
-    await initRepo(srcRepo);
-    await runGit(srcRepo, ['remote', 'add', 'origin', bareRemote]);
-    for (let i = 1; i <= 5; i += 1) {
-      writeFileSync(join(srcRepo, `base-${i}.txt`), `base file ${i}\n`, 'utf8');
-      await runGit(srcRepo, ['add', `base-${i}.txt`]);
-      await runGit(srcRepo, ['commit', '-m', `base commit ${i}`]);
-    }
-    await runGit(srcRepo, ['push', '-u', 'origin', 'main']);
-    const upstreamSha = await runGit(srcRepo, ['rev-parse', 'HEAD']);
-
-    // Clone origin into destination repo so dstRepo shares the upstream base
-    await runGit(root, ['clone', bareRemote, dstRepo]);
-
-    // Create 1 local feature commit ahead of origin/main
-    writeFileSync(join(srcRepo, 'delta.txt'), 'delta feature\n', 'utf8');
-    await runGit(srcRepo, ['add', 'delta.txt']);
-    await runGit(srcRepo, ['commit', '-m', 'feature ahead of upstream']);
-    const featureHead = await runGit(srcRepo, ['rev-parse', 'HEAD']);
-
-    // Without scoping the whole history is taken; one over the limit is cut down to what is not upstream yet
-    const whole = await createGitBundle(srcRepo, { outFile: join(root, 'whole.bundle'), revRange: 'HEAD' });
-    expect(whole.scopedRevRange).toBeUndefined();
-    const cut = await createGitBundle(srcRepo, {
-      outFile: join(root, 'cut.bundle'),
-      revRange: 'HEAD',
-      maxBundleBytes: whole.bundleByteLength - 1,
-    });
-    expect(cut.scopedRevRange).toEqual([`${upstreamSha}..HEAD`]);
-    expect(cut.warnings).toHaveLength(1);
-
-    // With scopeToUpstream: true, only the 1-commit delta is bundled!
-    const scopedPath = join(root, 'scoped.bundle');
-    const scopedRes = await createGitBundle(srcRepo, {
-      outFile: scopedPath,
-      revRange: 'HEAD',
-      scopeToUpstream: true,
-    });
-    expect(scopedRes.baseSha).toBe(upstreamSha);
-    expect(scopedRes.headSha).toBe(featureHead);
-    expect(scopedRes.scopedRevRange).toEqual([`${upstreamSha}..HEAD`]);
-    const importedDelta = await importGitBundle(dstRepo, scopedPath, 'scoped-delta', {
-      expectedSha256: scopedRes.bundleSha256,
-    });
-    expect(importedDelta.headSha).toBe(featureHead);
-
-    // Create a hidden checkpoint ref whose commit is NOT an ancestor of HEAD (snapshot commit off HEAD)
-    const cpTree = await runGit(srcRepo, ['rev-parse', 'HEAD^{tree}']);
-    const cpSha = await runGit(srcRepo, ['commit-tree', cpTree, '-p', featureHead, '-m', 'hidden checkpoint snapshot']);
-    const cpRef = 'refs/goodvibes/checkpoints/sess_test/cp_hidden_1';
-    await runGit(srcRepo, ['update-ref', cpRef, cpSha]);
-
-    const cpBundlePath = join(root, 'with-checkpoint.bundle');
-    const cpBundle = await createGitBundle(srcRepo, {
-      outFile: cpBundlePath,
-      revRange: ['HEAD', cpRef],
-    });
-    const importedWithCp = await importGitBundle(dstRepo, cpBundlePath, 'with-cp', {
-      expectedSha256: cpBundle.bundleSha256,
-    });
-    expect(importedWithCp.refs.some((r) => r.sha === cpSha)).toBe(true);
-    // Destination repo can now resolve the hidden checkpoint commit!
-    expect(await runGit(dstRepo, ['rev-parse', '--verify', `${cpSha}^{commit}`])).toBe(cpSha);
+    writeFileSync(join(here, 'video.bin'), noise(2, 2 * MiB));
+    const without = await pack(MiB / 2);
+    expect(without.warnings).toHaveLength(2);
+    expect(without.warnings.at(-1)).toContain('"video.bin"');
+    await importGitBundle(there, bundle, 'without');
+    const { worktreePath } = await materializeHandoffWorktree({ repoRoot: there, dataDir, handoffId: 'without', ...without.worktrees[0]! });
+    expect(readFileSync(join(worktreePath, 'README.md'), 'utf8')).toBe('changed\n');
+    expect(existsSync(join(worktreePath, 'video.bin'))).toBe(false);
   });
 });

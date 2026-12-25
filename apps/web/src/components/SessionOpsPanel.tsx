@@ -1,4 +1,4 @@
-import { Suspense, lazy, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { ArrowRightLeft, GitBranch, History, Layers, Link2, MessageSquare, Plus, Trash2, Users } from 'lucide-react';
 import { describeLeftAlone, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
@@ -19,6 +19,9 @@ export interface SessionOpsPanelProps {
   readonly activeSessionId?: string | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
+
+/** A session with a long history takes a while over a slow line; the service gives up by itself. */
+const HANDOFF_TIMEOUT_MS = 20 * 60_000;
 
 type SessionOpsTab = 'session' | 'tree' | 'handoff' | 'share' | 'rooms';
 
@@ -76,6 +79,15 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
   });
 
   const disabled = !client || busy;
+
+  const activeStatus = state?.sessions.find((s) => s.id === activeSessionId)?.status;
+  const [waitingHandoffTo, setWaitingHandoffTo] = useState<string>();
+  const readWaitingHandoff = useCallback((): void => {
+    if (!client || !activeSessionId) return setWaitingHandoffTo(undefined);
+    client.call<{ value: Readonly<Record<string, { readonly to: string }>> | null }>('settings.get', { key: 'handoff.waiting' })
+      .then(({ value }) => setWaitingHandoffTo(value?.[activeSessionId]?.to), () => setWaitingHandoffTo(undefined));
+  }, [client, activeSessionId]);
+  useEffect(readWaitingHandoff, [readWaitingHandoff, activeStatus, subTab]);
 
   const runRpc = async <T = unknown>(label: string, fn: () => Promise<T>, okMsg?: string | ((res: T) => string)): Promise<unknown> => {
     if (!client || busy) return undefined;
@@ -366,17 +378,41 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
                         includeDiff: handoffIncludeGit,
                         includeGit: handoffIncludeGit,
                         version: 2,
-                      });
+                      }, { timeoutMs: HANDOFF_TIMEOUT_MS });
                     } finally {
                       setHandoffTargetBearerToken('');
+                      readWaitingHandoff();
                     }
                   },
-                  'Completed thread handoff',
+                  (res) => (res && typeof res === 'object' && 'waiting' in res && res.waiting === true
+                    ? 'The session moves as soon as the work in it is finished'
+                    : 'Completed thread handoff'),
                 );
               }}
             >
               <ArrowRightLeft size={12} /> Send Handoff
             </button>
+            {waitingHandoffTo && (
+              <div className="gv-row-wrap" style={{ gap: 8, marginTop: 6 }}>
+                <span className="gv-muted">Moves to {waitingHandoffTo} as soon as the work in it is finished.</span>
+                <button
+                  type="button"
+                  className="gv-btn"
+                  disabled={disabled}
+                  onClick={() => void runRpc(
+                    'session.handoff',
+                    async () => {
+                      const res = await callWithStepUp<{ ok?: boolean }>('session.handoff', { sessionId: activeSessionId!, stay: true });
+                      readWaitingHandoff();
+                      return res;
+                    },
+                    (res) => (res.ok ? 'The session stays here' : 'The session is moving already'),
+                  )}
+                >
+                  Keep It Here
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="gv-card">

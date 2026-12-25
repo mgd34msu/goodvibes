@@ -1,0 +1,558 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
+import { z } from 'zod';
+import { MAX_HANDOFF_SUBAGENT_DEPTH, type ProjectRecord, type SessionRecord } from '@goodvibes/contracts';
+import {
+  execHardenedGit,
+  importGitBundle,
+  materializeHandoffWorktree,
+  MissingCommitsError,
+  packHandoffRepository,
+  removeManagedWorktree,
+  resolveGitRepoRoot,
+  sanitizeHandoffSlug,
+  type VcsContainmentOptions,
+} from '@goodvibes/vcs-git';
+import { isPrincipalAllowedProject, validateWorkspacePath, type AuthPrincipal } from './auth-principals.ts';
+import type { DaemonContext } from './daemon-context.ts';
+import { projectOfFolder } from './work-project.ts';
+
+const MAX_FIRST_COMMITS = 8;
+
+const ShaSchema = z.string().regex(/^[0-9a-f]{40,64}$/i);
+const KeySchema = z.string().min(1).max(256);
+/** A path below a folder; empty for the folder itself. */
+const PathBelowSchema = z.string().max(4096).refine(
+  (path) => !isAbsolute(path) && !path.includes('\0') && !path.split(/[/\\]/).includes('..'),
+  { message: 'Must be a path below the folder' },
+);
+
+/** What says which project it is on a computer where it lies somewhere else. */
+const HandoffProjectSchema = z.object({
+  /** Missing for a folder that is no project of GoodVibes. */
+  id: KeySchema.optional(),
+  name: z.string().min(1),
+  /** Where it lies below the user's home folder. */
+  inHome: PathBelowSchema.optional(),
+  /** Its folder in the repository. */
+  inRepository: PathBelowSchema.optional(),
+  /** Where the repository is hosted, `origin` first. */
+  remotes: z.array(z.string()).optional(),
+  firstCommits: z.array(ShaSchema).optional(),
+});
+type HandoffProject = z.infer<typeof HandoffProjectSchema>;
+
+const HandoffPlaceSchema = z.object({
+  project: KeySchema,
+  /** The path below the project's folder. */
+  inside: PathBelowSchema,
+  worktree: KeySchema.optional(),
+  /** The path below the top of the worktree. */
+  inWorktree: PathBelowSchema.optional(),
+});
+type HandoffPlace = z.infer<typeof HandoffPlaceSchema>;
+
+/** The folders a session and its agents work in, and their files when they travel along. */
+export const HandoffFoldersSchema = z.object({
+  projects: z.record(KeySchema, HandoffProjectSchema),
+  worktrees: z.record(KeySchema, z.object({
+    repository: KeySchema,
+    headSha: ShaSchema.optional(),
+    filesSha: ShaSchema,
+    stagedSha: ShaSchema.optional(),
+  })),
+  repositories: z.record(KeySchema, z.object({ sha256: z.string(), bundleBase64: z.string() })),
+  sessions: z.record(KeySchema, z.object({
+    place: HandoffPlaceSchema,
+    attached: z.array(z.object({ place: HandoffPlaceSchema, readOnly: z.boolean().optional() })),
+    checkpoints: z.array(z.object({
+      place: HandoffPlaceSchema,
+      commitSha: ShaSchema,
+      label: z.string(),
+      turnId: z.string().optional(),
+      groupId: z.string().optional(),
+      createdAt: z.number().int(),
+    })),
+  })),
+});
+export type HandoffFolders = z.infer<typeof HandoffFoldersSchema>;
+
+const real = (path: string): string => {
+  try { return realpathSync(path); } catch { return resolve(path); }
+};
+
+/** The path of `folder` below `top`, empty when it is `top`, undefined when it is elsewhere. */
+function below(top: string, folder: string): string | undefined {
+  const rel = relative(top, folder);
+  return rel === '..' || rel.startsWith('../') || isAbsolute(rel) ? undefined : rel;
+}
+
+/** `git@host:owner/repo.git`, `ssh://git@host/owner/repo` and `https://host/owner/repo` name the same repository. */
+function hostedAt(url: string): string | undefined {
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.startsWith('/') || trimmed.startsWith('.') || trimmed.startsWith('~') || /^file:/i.test(trimmed)) return undefined;
+  const parts = /^[a-z][a-z0-9+.-]*:\/\/(?:[^@/]*@)?([^/:]+)(?::\d+)?\/(.+)$/i.exec(trimmed) ?? /^(?:[^@/]*@)?([^/:]+):(.+)$/.exec(trimmed);
+  if (!parts) return undefined;
+  return `${parts[1]!.toLowerCase()}/${parts[2]!.replace(/^\/+/, '').replace(/\/+$/, '').replace(/\.git$/i, '')}`;
+}
+
+type Containment = Pick<Required<VcsContainmentOptions>, 'requireOsContainment'>;
+const containment = (daemon: DaemonContext): Containment => ({ requireOsContainment: () => daemon.policy.requiresOsContainment() });
+
+interface FolderHere {
+  readonly repoRoot: string | null;
+  readonly inRepository: string;
+  readonly remotes: readonly string[];
+}
+
+async function lookAt(folder: string, c: Containment): Promise<FolderHere> {
+  const repoRoot = await resolveGitRepoRoot(folder, c);
+  if (!repoRoot) return { repoRoot: null, inRepository: '', remotes: [] };
+  const listed = await execHardenedGit(repoRoot, ['remote', '-v'], c);
+  const remotes = new Map<string, string>();
+  for (const line of listed.ok ? listed.stdout.split('\n') : []) {
+    const [name, url] = line.split('\t');
+    const at = name && url?.endsWith(' (fetch)') ? hostedAt(url.slice(0, -' (fetch)'.length)) : undefined;
+    if (at) remotes.set(name!, at);
+  }
+  return {
+    repoRoot,
+    inRepository: below(real(repoRoot), real(folder)) ?? '',
+    remotes: [...new Set([...remotes].sort(([a], [b]) => Number(b === 'origin') - Number(a === 'origin')).map(([, at]) => at))],
+  };
+}
+
+async function describeProject(folder: string, project: ProjectRecord | undefined, c: Containment): Promise<HandoffProject> {
+  const here = await lookAt(folder, c);
+  const inHome = below(real(homedir()), real(folder));
+  const about: HandoffProject = {
+    ...(project ? { id: project.id } : {}),
+    name: project?.name || basename(folder) || folder,
+    ...(inHome ? { inHome } : {}),
+  };
+  if (!here.repoRoot) return about;
+  const first = await execHardenedGit(here.repoRoot, ['rev-list', '--max-parents=0', `--max-count=${MAX_FIRST_COMMITS}`, 'HEAD'], c);
+  const shallow = (await execHardenedGit(here.repoRoot, ['rev-parse', '--is-shallow-repository'], c)).stdout.trim() !== 'false';
+  const firstCommits = first.ok && !shallow ? first.stdout.split('\n').filter((sha) => ShaSchema.safeParse(sha).success) : [];
+  return { ...about, inRepository: here.inRepository, remotes: [...here.remotes], firstCommits };
+}
+
+/** The session and every one below it, as far down as a session can be sent. */
+export function handoffTree(sessions: readonly SessionRecord[], rootId: string): SessionRecord[] {
+  const tree = sessions.filter((s) => s.id === rootId);
+  let above = new Set(tree.map((s) => s.id));
+  for (let depth = 1; depth <= MAX_HANDOFF_SUBAGENT_DEPTH; depth += 1) {
+    const next = sessions.filter((s) => s.parentSessionId !== undefined && above.has(s.parentSessionId) && !tree.some((t) => t.id === s.id));
+    tree.push(...next);
+    above = new Set(next.map((s) => s.id));
+  }
+  return tree;
+}
+
+export interface CollectedHandoffFolders {
+  readonly folders: HandoffFolders;
+  readonly warnings: readonly string[];
+  /** The same for the same folders with the same files. */
+  readonly contentKey: string;
+}
+
+/** The folders the sessions work in, with their files, history and checkpoints as far as `maxGitBytes` goes. */
+export async function collectHandoffFolders(
+  daemon: DaemonContext,
+  sessions: readonly SessionRecord[],
+  opts: { readonly includeGit: boolean; readonly maxGitBytes: number; readonly cleanText: (text: string) => string },
+): Promise<CollectedHandoffFolders> {
+  const c = containment(daemon);
+  const allProjects = daemon.sink.listProjects();
+  const allSessions = daemon.sink.listSessions();
+  const warnings = new Set<string>();
+
+  const projects = new Map<string, { readonly key: string; readonly about: HandoffProject }>();
+  const projectAt = async (folder: string, project: ProjectRecord | undefined): Promise<string> => {
+    const at = real(folder);
+    const known = projects.get(at);
+    if (known) return known.key;
+    const about = await describeProject(folder, project, c);
+    const entry = projects.get(at) ?? { key: `p${projects.size}`, about };
+    projects.set(at, entry);
+    return entry.key;
+  };
+
+  interface Worktree { readonly key: string; readonly top: string; readonly checkpoints: { id: string; commitSha: string }[] }
+  const worktrees = new Map<string, Worktree>();
+  const placeAt = async (folder: string, owner: string, project: ProjectRecord | undefined): Promise<HandoffPlace> => {
+    const place = { project: await projectAt(owner, project), inside: below(real(owner), real(folder)) ?? '' };
+    if (!opts.includeGit) return place;
+    const root = await resolveGitRepoRoot(folder, c);
+    if (!root) {
+      warnings.add(`"${project?.name ?? (basename(folder) || folder)}" is not a Git repository, so its files do not travel: the session works with the ones on the computer it moves to.`);
+      return place;
+    }
+    const top = real(root);
+    const worktree = worktrees.get(top) ?? { key: `w${worktrees.size}`, top, checkpoints: [] };
+    worktrees.set(top, worktree);
+    return { ...place, worktree: worktree.key, inWorktree: below(top, real(folder)) ?? '' };
+  };
+
+  const placed: HandoffFolders['sessions'] = {};
+  for (const session of sessions) {
+    const project = allProjects.find((p) => p.id === session.projectId);
+    if (!project) throw new Error(`The project of the session "${session.title}" is not there any more.`);
+    // An agent's worktree may be gone once its work is taken over.
+    const folder = session.worktreePath && existsSync(session.worktreePath) ? session.worktreePath : project.path;
+    const place = await placeAt(folder, project.path, project);
+    const attached: HandoffFolders['sessions'][string]['attached'] = [];
+    for (const root of daemon.sink.listSessionWorkspaces(session.id)) {
+      if (root.role === 'primary') continue;
+      const owner = allProjects.find((p) => p.id === root.projectId && below(real(p.path), real(root.path)) !== undefined)
+        ?? projectOfFolder(root.path, allProjects, allSessions);
+      const at = root.worktreePath && existsSync(root.worktreePath) ? root.worktreePath : root.path;
+      const own = await placeAt(at, owner?.path ?? root.path, owner);
+      attached.push({
+        place: { ...own, inside: below(real(owner?.path ?? root.path), real(root.path)) ?? '' },
+        ...(root.readOnly !== undefined ? { readOnly: root.readOnly } : {}),
+      });
+    }
+    const checkpoints: HandoffFolders['sessions'][string]['checkpoints'] = [];
+    if (opts.includeGit) {
+      const own = [place, ...attached.map((a) => a.place)];
+      for (const cp of daemon.sink.listCheckpoints(session.id)) {
+        const holding = cp.repoPath
+          ? own.find((p) => [...worktrees.values()].some((w) => w.key === p.worktree && below(w.top, real(cp.repoPath!)) !== undefined))
+          : place;
+        const worktree = [...worktrees.values()].find((w) => w.key === (holding ?? place).worktree);
+        if (!worktree || !ShaSchema.safeParse(cp.commitSha).success) continue;
+        worktree.checkpoints.push({ id: `${session.id} ${cp.id}`, commitSha: cp.commitSha });
+        const inWorktree = holding && cp.repoPath ? below(worktree.top, real(cp.repoPath)) : undefined;
+        checkpoints.push({
+          place: { ...(holding ?? place), ...(inWorktree !== undefined ? { inWorktree } : {}) },
+          commitSha: cp.commitSha,
+          label: opts.cleanText(cp.label),
+          ...(cp.turnId ? { turnId: cp.turnId } : {}),
+          ...(cp.groupId ? { groupId: cp.groupId } : {}),
+          createdAt: cp.createdAt,
+        });
+      }
+    }
+    placed[session.id] = { place, attached, checkpoints };
+  }
+
+  const repositories = new Map<string, { readonly key: string; readonly bytes: number; readonly worktrees: Worktree[] }>();
+  for (const worktree of worktrees.values()) {
+    const shared = await execHardenedGit(worktree.top, ['rev-parse', '--path-format=absolute', '--git-common-dir'], c);
+    const at = shared.ok ? real(shared.stdout.trim()) : worktree.top;
+    let repository = repositories.get(at);
+    if (!repository) {
+      const counted = (await execHardenedGit(worktree.top, ['count-objects', '-v'], c)).stdout;
+      const kilobytes = [...counted.matchAll(/^size(?:-pack)?: (\d+)$/gm)].reduce((sum, match) => sum + Number(match[1]), 0);
+      repository = { key: `r${repositories.size}`, bytes: kilobytes * 1024, worktrees: [] };
+      repositories.set(at, repository);
+    }
+    repository.worktrees.push(worktree);
+  }
+
+  const packed: HandoffFolders['repositories'] = {};
+  const packedWorktrees: HandoffFolders['worktrees'] = {};
+  const travelling = new Set<string>();
+  const contents: string[] = [];
+  const tmpDir = join(daemon.dataDir, 'tmp');
+  let left = opts.maxGitBytes;
+  // The small ones first, so that a long history shortens only itself.
+  for (const repository of [...repositories.values()].sort((a, b) => a.bytes - b.bytes)) {
+    const outFile = join(tmpDir, `handoff-export-${randomUUID()}.bundle`);
+    try {
+      const bundle = await packHandoffRepository(
+        repository.worktrees.map((w) => ({ id: w.key, worktree: w.top, checkpoints: w.checkpoints })),
+        { ...c, outFile, maxBytes: left, leaveOut: [daemon.dataDir, join(homedir(), '.goodvibes')] },
+      );
+      left -= bundle.bundleByteLength;
+      packed[repository.key] = { sha256: bundle.bundleSha256, bundleBase64: readFileSync(outFile).toString('base64') };
+      for (const warning of bundle.warnings) warnings.add(warning);
+      for (const { id, headSha, filesSha, stagedSha, checkpointIds, contentKey } of bundle.worktrees) {
+        packedWorktrees[id] = { repository: repository.key, filesSha, ...(headSha ? { headSha } : {}), ...(stagedSha ? { stagedSha } : {}) };
+        for (const checkpointId of checkpointIds) travelling.add(checkpointId);
+        contents.push(`${id} ${contentKey}`);
+      }
+    } finally {
+      rmSync(outFile, { force: true });
+    }
+  }
+  for (const session of sessions) {
+    const own = placed[session.id]!;
+    const kept = new Set(daemon.sink.listCheckpoints(session.id).filter((cp) => travelling.has(`${session.id} ${cp.id}`)).map((cp) => cp.commitSha));
+    own.checkpoints = own.checkpoints.filter((cp) => kept.has(cp.commitSha));
+  }
+
+  const about = Object.fromEntries([...projects.values()].map(({ key, about: project }) => [key, project]));
+  return {
+    folders: { projects: about, worktrees: packedWorktrees, repositories: packed, sessions: placed },
+    warnings: [...warnings],
+    contentKey: JSON.stringify([about, placed, contents.sort()]),
+  };
+}
+
+interface LocalFolder extends FolderHere {
+  readonly project?: ProjectRecord | undefined;
+  readonly path: string;
+  /** From `path` to the folder that was looked for, when a project holds it. */
+  readonly inside: string;
+}
+
+/** Finds the folders that came from another computer among the projects and folders of this one. */
+function createFolderFinder(daemon: DaemonContext, caller: AuthPrincipal | undefined): (sent: HandoffProject, mustBeProject: boolean) => Promise<LocalFolder | undefined> {
+  const c = containment(daemon);
+  const projects = daemon.sink.listProjects().filter((p) => isPrincipalAllowedProject(caller, p.id) && existsSync(p.path));
+  const lastUsed = new Map<string, number>();
+  for (const s of daemon.sink.listSessions()) lastUsed.set(s.projectId, Math.max(s.updatedAt, lastUsed.get(s.projectId) ?? 0));
+  const looked = new Map<string, Promise<FolderHere>>();
+  const look = (path: string): Promise<FolderHere> => {
+    const pending = looked.get(path) ?? lookAt(path, c);
+    looked.set(path, pending);
+    return pending;
+  };
+  const inHomeOf = (path: string): string | undefined => below(real(homedir()), real(path));
+
+  /** Whether both are the same repository; undefined when nothing says so either way. */
+  const sameRepository = async (sent: HandoffProject, here: FolderHere): Promise<boolean | undefined> => {
+    if (!here.repoRoot || sent.inRepository === undefined) return undefined;
+    const sentRemotes = sent.remotes ?? [];
+    if (sentRemotes.some((at) => here.remotes.includes(at))) return true;
+    const hostedElsewhere = sentRemotes.length > 0 && here.remotes.length > 0;
+    for (const sha of sent.firstCommits ?? []) {
+      if ((await execHardenedGit(here.repoRoot, ['cat-file', '-e', `${sha}^{commit}`], c)).ok) {
+        // Repositories made from the same template share their first commit.
+        return hostedElsewhere ? undefined : true;
+      }
+    }
+    if (hostedElsewhere) return false;
+    const comparable = Boolean(sent.firstCommits?.length)
+      && (await execHardenedGit(here.repoRoot, ['rev-parse', '--verify', '--quiet', 'HEAD'], c)).ok;
+    return comparable ? false : undefined;
+  };
+
+  return async (sent, mustBeProject) => {
+    const known = projects.find((p) => p.id === sent.id);
+    if (known) return { ...await look(known.path), project: known, path: known.path, inside: '' };
+    const found: { readonly at: LocalFolder; readonly rank: number }[] = [];
+    for (const project of projects) {
+      const here = await look(project.path);
+      const same = await sameRepository(sent, here);
+      if (same === false) continue;
+      const sameName = project.name === sent.name;
+      const sameHome = sent.inHome !== undefined && inHomeOf(project.path) === sent.inHome;
+      const at: LocalFolder = { ...here, project, path: project.path, inside: '' };
+      if (same) {
+        const inside = below(`/${here.inRepository}`, `/${sent.inRepository}`);
+        if (inside === undefined) continue;
+        const sameOrigin = here.remotes.length > 0 && here.remotes[0] === sent.remotes?.[0];
+        // The project itself before one that holds it, the same origin before a fork, then what it is called and where it lies.
+        const rank = 1_000 - inside.length + (inside === '' ? 5_000 : 0) + (sameOrigin ? 2_000 : 0) + (sameHome ? 200 : 0) + (sameName ? 100 : 0);
+        found.push({ at: { ...at, inside }, rank: 10_000 + rank });
+      } else if (sameHome || sameName) {
+        found.push({ at, rank: sameHome ? 2 : 1 });
+      }
+    }
+    found.sort((a, b) => b.rank - a.rank || (lastUsed.get(b.at.project!.id) ?? 0) - (lastUsed.get(a.at.project!.id) ?? 0));
+    const best = found[0];
+    // A name alone says nothing when two projects have it.
+    if (best && !(best.rank === 1 && found[1]?.rank === 1)) return best.at;
+    if (mustBeProject || sent.inHome === undefined || (caller?.kind === 'user' && caller.workspaceIds !== undefined)) return undefined;
+    const path = join(homedir(), sent.inHome);
+    if (!existsSync(path) || !statSync(path).isDirectory()) return undefined;
+    const here = await look(path);
+    if (await sameRepository(sent, here) === false) return undefined;
+    return { ...here, path: validateWorkspacePath(path), inside: '' };
+  };
+}
+
+/** What is being made for a session that arrives, kept until the session is there. */
+const ARRIVING_KEY = 'handoff.arriving';
+interface ArrivingWorktree {
+  readonly repoRoot: string;
+  readonly slug: string;
+}
+
+function setArriving(daemon: DaemonContext, change: (arriving: readonly ArrivingWorktree[]) => readonly ArrivingWorktree[]): void {
+  if (daemon.sink.isClosed()) return;
+  const arriving = change(daemon.sink.getSetting<readonly ArrivingWorktree[]>(ARRIVING_KEY, []));
+  if (arriving.length > 0) daemon.sink.setSetting(ARRIVING_KEY, arriving);
+  else daemon.sink.deleteSetting(ARRIVING_KEY);
+}
+
+const worktreeFolder = (daemon: DaemonContext, slug: string): string => join(daemon.dataDir, 'worktrees', `handoff-${slug}`);
+
+async function dropArriving(daemon: DaemonContext, { repoRoot, slug }: ArrivingWorktree): Promise<void> {
+  const c = containment(daemon);
+  const worktree = worktreeFolder(daemon, slug);
+  const branchName = `gv/handoff-${slug}`;
+  if (existsSync(worktree)) {
+    await removeManagedWorktree(repoRoot, worktree, { ...c, force: true, deleteBranch: true, branchName }).catch(async () => {
+      // Cut off while Git was making it: it is locked still, and nothing says yet whose it is.
+      await execHardenedGit(repoRoot, ['worktree', 'remove', '--force', '--force', worktree], c).catch(() => {});
+      rmSync(worktree, { recursive: true, force: true });
+      await execHardenedGit(repoRoot, ['branch', '-D', branchName], c).catch(() => {});
+    });
+  }
+  const refs = await execHardenedGit(repoRoot, ['for-each-ref', '--format=%(refname)', `refs/goodvibes/handoff/${slug}/`], c).catch(() => undefined);
+  for (const refName of refs?.ok ? refs.stdout.split('\n').filter(Boolean) : []) {
+    await execHardenedGit(repoRoot, ['update-ref', '-d', '--', refName], c).catch(() => {});
+  }
+}
+
+/** Removes what was made for sessions that never arrived because GoodVibes ended in the middle. */
+export async function dropCutOffArrivals(daemon: DaemonContext): Promise<void> {
+  const cutOff = daemon.sink.getSetting<readonly ArrivingWorktree[]>(ARRIVING_KEY, []);
+  if (cutOff.length === 0) return;
+  setArriving(daemon, () => []);
+  const used = daemon.sink.listSessions().flatMap((s) => [
+    ...(s.worktreePath ? [real(s.worktreePath)] : []),
+    ...daemon.sink.listSessionWorkspaces(s.id).flatMap((root) => (root.worktreePath ? [real(root.worktreePath)] : [])),
+  ]);
+  for (const arriving of cutOff) {
+    const folder = real(worktreeFolder(daemon, arriving.slug));
+    if (!used.some((path) => below(folder, path) !== undefined)) await dropArriving(daemon, arriving);
+  }
+}
+
+export interface ArrivedPlace {
+  readonly projectId?: string | undefined;
+  /** The folder of the user's own it belongs to. */
+  readonly path: string;
+  /** Where the work goes on when that is another folder. */
+  readonly worktreePath?: string | undefined;
+  readonly branchName?: string | undefined;
+  readonly repoRoot: string | null;
+}
+
+export interface ArrivedHandoffFolders {
+  /** Where something that was at `place` there is here. */
+  readonly at: (place: HandoffPlace) => ArrivedPlace;
+  readonly warnings: readonly string[];
+  /** The sessions are there: what was made is theirs, whatever happens next. */
+  readonly arrived: () => void;
+  /** Removes what only served to get the files here. */
+  readonly settle: () => Promise<void>;
+  /** Takes back everything that was made. */
+  readonly undo: () => Promise<void>;
+}
+
+/** Finds the folders of the sessions here and makes a worktree for each one whose files came along. */
+export async function arriveHandoffFolders(
+  daemon: DaemonContext,
+  sent: HandoffFolders,
+  opts: {
+    readonly handoffId: string;
+    readonly rootSessionId: string;
+    /** The project picked for the session itself. */
+    readonly rootProject?: ProjectRecord | undefined;
+    readonly caller: AuthPrincipal | undefined;
+  },
+): Promise<ArrivedHandoffFolders> {
+  const c = containment(daemon);
+  const find = createFolderFinder(daemon, opts.caller);
+  const rootPlace = sent.sessions[opts.rootSessionId]?.place;
+  if (!rootPlace) throw new Error('The session that was sent has no folder.');
+  const sessionProjects = new Set(Object.values(sent.sessions).map((s) => s.place.project));
+  const local = new Map<string, LocalFolder>();
+  const missing: string[] = [];
+  for (const [key, project] of Object.entries(sent.projects)) {
+    const at = key === rootPlace.project && opts.rootProject
+      ? { ...await lookAt(opts.rootProject.path, c), project: opts.rootProject, path: opts.rootProject.path, inside: '' }
+      : await find(project, sessionProjects.has(key));
+    if (at) local.set(key, at);
+    else missing.push(`"${project.name}"`);
+  }
+  if (missing.length > 0) {
+    throw new Error(
+      `The other computer has no project ${missing.join(' or ')}. Open ${missing.length === 1 ? 'its folder' : 'their folders'} in GoodVibes there, then send the session again.`,
+    );
+  }
+
+  const warnings = new Set<string>();
+  const refs: { readonly repoRoot: string; readonly refName: string }[] = [];
+  const made = new Map<string, { readonly worktreePath: string; readonly branchName: string }>();
+  const madeKey = (worktree: string, repoRoot: string): string => `${worktree} ${repoRoot}`;
+  const making: ArrivingWorktree[] = [];
+  const isMine = ({ slug }: ArrivingWorktree): boolean => making.some((own) => own.slug === slug);
+  const undo = async (): Promise<void> => {
+    for (const arriving of [...making].reverse()) await dropArriving(daemon, arriving);
+    setArriving(daemon, (all) => all.filter((arriving) => !isMine(arriving)));
+    made.clear();
+  };
+
+  const tmpDir = join(daemon.dataDir, 'tmp');
+  const places = Object.values(sent.sessions).flatMap((s) => [s.place, ...s.attached.map((a) => a.place)]);
+  const imported = new Set<string>();
+  try {
+    for (const place of places) {
+      if (!place.worktree) continue;
+      const worktree = sent.worktrees[place.worktree];
+      const repository = worktree && sent.repositories[worktree.repository];
+      const here = local.get(place.project)!;
+      if (!worktree || !repository) throw new Error('The files of the session did not arrive as a whole.');
+      if (!here.repoRoot) {
+        warnings.add(`"${sent.projects[place.project]!.name}" is not a Git repository on the computer the session moved to, so its files did not travel: the session works with the ones on that computer.`);
+        continue;
+      }
+      if (made.has(madeKey(place.worktree, here.repoRoot))) continue;
+      const slug = sanitizeHandoffSlug(`${opts.handoffId.slice(0, 30)}-${made.size}-${randomBytes(3).toString('hex')}`);
+      making.push({ repoRoot: here.repoRoot, slug });
+      setArriving(daemon, (all) => [...all, making.at(-1)!]);
+      if (!imported.has(madeKey(worktree.repository, here.repoRoot))) {
+        mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
+        const file = join(tmpDir, `handoff-import-${randomUUID()}.bundle`);
+        try {
+          writeFileSync(file, Buffer.from(repository.bundleBase64, 'base64'), { mode: 0o600, flag: 'wx' });
+          const { refs: arrived } = await importGitBundle(here.repoRoot, file, slug, { ...c, expectedSha256: repository.sha256 });
+          for (const { targetRef } of arrived) refs.push({ repoRoot: here.repoRoot, refName: targetRef });
+        } catch (err) {
+          if (!(err instanceof MissingCommitsError)) throw err;
+          throw new Error(`"${sent.projects[place.project]!.name}" on the other computer lacks commits this session is based on, and its history is too large to send along. Fetch them there, then send the session again.`);
+        } finally {
+          rmSync(file, { force: true });
+        }
+        imported.add(madeKey(worktree.repository, here.repoRoot));
+      }
+      const arrived = await materializeHandoffWorktree({
+        ...c,
+        repoRoot: here.repoRoot,
+        dataDir: daemon.dataDir,
+        handoffId: slug,
+        headSha: worktree.headSha,
+        filesSha: worktree.filesSha,
+        stagedSha: worktree.stagedSha,
+      });
+      made.set(madeKey(place.worktree, here.repoRoot), arrived);
+      if (!worktree.headSha) warnings.add(`"${sent.projects[place.project]!.name}" has no commit yet, so its files arrived as a first one.`);
+    }
+  } catch (err) {
+    await undo();
+    throw err;
+  }
+
+  return {
+    at: (place) => {
+      const here = local.get(place.project)!;
+      const project = { ...(here.project ? { projectId: here.project.id } : {}), repoRoot: here.repoRoot };
+      const path = join(here.path, here.inside, place.inside);
+      const worktree = place.worktree && here.repoRoot ? made.get(madeKey(place.worktree, here.repoRoot)) : undefined;
+      if (worktree) {
+        const worktreePath = join(worktree.worktreePath, place.inWorktree ?? '');
+        // Git keeps no empty folders, and the project's may be one.
+        if (!existsSync(worktreePath)) mkdirSync(worktreePath, { recursive: true });
+        return { ...project, path, worktreePath, branchName: worktree.branchName };
+      }
+      return { ...project, path, ...(path !== resolve(here.path) && existsSync(path) ? { worktreePath: path } : {}) };
+    },
+    warnings: [...warnings],
+    arrived: () => setArriving(daemon, (all) => all.filter((arriving) => !isMine(arriving))),
+    settle: async () => {
+      for (const { repoRoot, refName } of refs) {
+        await execHardenedGit(repoRoot, ['update-ref', '-d', '--', refName], c).catch(() => {});
+      }
+    },
+    undo,
+  };
+}

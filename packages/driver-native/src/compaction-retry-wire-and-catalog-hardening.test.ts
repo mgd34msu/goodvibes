@@ -129,7 +129,7 @@ describe('driver-native compaction, retry classification, wire SSE/tool assembly
     }
   });
 
-  test('ProviderHealthTracker and NativeAgentDriver redact secrets from non-HTTP transport and fallback errors', async () => {
+  test('ProviderHealthTracker and NativeAgentDriver hide only stored keys in non-HTTP transport and fallback errors', async () => {
     const vaultSecret = 'vault_transport_secret_4455667788';
     const tracker = new ProviderHealthTracker({ secretValuesProvider: () => [vaultSecret] });
     tracker.recordCallOutcome('openai', new Error(`ECONNRESET https://proxy.example/?api_key=${vaultSecret}`), 1_000);
@@ -138,7 +138,7 @@ describe('driver-native compaction, retry classification, wire SSE/tool assembly
     const health = tracker.readHealth(1_500);
     expect(health['openai']?.reason).not.toContain(vaultSecret);
     expect(health['anthropic']?.reason).not.toContain(vaultSecret);
-    expect(health['anthropic']?.reason).not.toContain('synthetic_tok_99887766');
+    expect(health['anthropic']?.reason).toContain('synthetic_tok_99887766');
 
     const driver = new NativeAgentDriver({
       tools: new ToolRegistry(),

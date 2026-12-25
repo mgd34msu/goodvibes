@@ -1,0 +1,158 @@
+import type { EventEnvelope, QueuedMessageRecord } from '@goodvibes/contracts';
+import type { EventSink, SessionEngine } from '@goodvibes/kernel';
+import type { ProgramActivities } from './program-activity.ts';
+
+export interface OwnReplyDeps {
+  readonly sink: EventSink;
+  readonly engine: SessionEngine;
+  readonly programActivities: ProgramActivities;
+}
+
+export interface OwnReplyListeners {
+  /** Called whenever `status` has changed. */
+  readonly onChange?: ((reply: OwnReply) => void) | undefined;
+  readonly onDelta?: ((delta: string) => void) | undefined;
+}
+
+export type OwnReplyStatus = 'queued' | 'running' | 'completed' | 'failed' | 'canceled';
+
+/** The instruction a reply was stopped for, first in the queue unless the user has taken it out. What a program goes on with by itself is none. */
+export function instructionAfter(
+  sink: EventSink,
+  { sessionId, isSteered }: { readonly sessionId: string; readonly isSteered?: boolean | undefined },
+): QueuedMessageRecord | undefined {
+  const next = isSteered ? sink.listQueued(sessionId)[0] : undefined;
+  return next?.ownTurn ? undefined : next;
+}
+
+/**
+ * One message in a session and the reply to it. The session may work for others too: a reply to what its user or
+ * another caller sent is never taken for this one, and stopping this one leaves the others alone.
+ */
+export class OwnReply {
+  status: OwnReplyStatus = 'queued';
+  /** The turn that replies; none while the message waits for the session to be free. */
+  turnId: string | undefined;
+  /** What has been written so far. */
+  content = '';
+  error: string | undefined;
+  private readonly unsubscribe: () => void;
+
+  private constructor(
+    private readonly deps: OwnReplyDeps,
+    readonly sessionId: string,
+    /** The message it replies to: the one sent, or an instruction it was stopped for since. */
+    public messageId: string,
+    turnId: string | undefined,
+    private readonly listeners: OwnReplyListeners,
+    earlier: readonly EventEnvelope[],
+  ) {
+    if (turnId !== undefined) {
+      this.turnId = turnId;
+      this.status = 'running';
+    }
+    this.unsubscribe = deps.sink.subscribe((env) => this.read(env));
+    for (const env of earlier) this.read(env);
+  }
+
+  /** Sends the message, which waits for its turn when the session is busy. Throws when the session takes none. */
+  static send(
+    deps: OwnReplyDeps,
+    sessionId: string,
+    prompt: string,
+    options: OwnReplyListeners & { readonly explicitOwnerTurn?: boolean } = {},
+  ): OwnReply {
+    const earlier: EventEnvelope[] = [];
+    const stopCollecting = deps.sink.subscribe((env) => { earlier.push(env); });
+    try {
+      const sent = deps.engine.sendMessage(sessionId, prompt, { explicitOwnerTurn: options.explicitOwnerTurn ?? true });
+      return new OwnReply(deps, sessionId, sent.messageId, sent.turnId, options, earlier);
+    } finally {
+      stopCollecting();
+    }
+  }
+
+  /** Goes on with a message that has been sent already. */
+  static follow(
+    deps: OwnReplyDeps,
+    sessionId: string,
+    sent: { readonly messageId: string; readonly turnId?: string | undefined },
+    listeners: OwnReplyListeners = {},
+  ): OwnReply {
+    return new OwnReply(deps, sessionId, sent.messageId, sent.turnId, listeners, []);
+  }
+
+  get isOver(): boolean {
+    return this.status !== 'queued' && this.status !== 'running';
+  }
+
+  /** Takes the message out of the queue, or stops the reply to it. */
+  stop(): void {
+    if (this.isOver) return;
+    try {
+      if (this.turnId === undefined) this.deps.engine.deleteQueuedMessage(this.sessionId, this.messageId);
+      else if (this.deps.sink.getSession(this.sessionId)?.activeTurnId === this.turnId) this.deps.programActivities.stop(this.sessionId);
+    } catch {
+      // The session is closed or gone, and the message with it.
+    }
+  }
+
+  /** No longer listens; the message and its reply go on. */
+  detach(): void {
+    this.unsubscribe();
+  }
+
+  private settle(status: 'completed' | 'failed' | 'canceled', content: string | undefined, error?: string): void {
+    this.status = status;
+    if (content) this.content = content;
+    this.error = error;
+    this.unsubscribe();
+    this.listeners.onChange?.(this);
+  }
+
+  private read(env: EventEnvelope): void {
+    if (this.isOver) return;
+    const event = env.event;
+    switch (event.type) {
+      case 'session.deleted':
+        if (event.sessionId === this.sessionId) this.settle('canceled', undefined, 'The session was deleted.');
+        return;
+      case 'session.updated':
+        if (event.session.id === this.sessionId && event.session.status === 'closed') this.settle('canceled', undefined, 'The session was closed.');
+        return;
+      case 'queue.dequeued':
+        if (event.itemId !== this.messageId) return;
+        this.turnId = event.turnId;
+        this.status = 'running';
+        this.listeners.onChange?.(this);
+        return;
+      case 'queue.deleted':
+        if (event.itemId === this.messageId) this.settle('canceled', undefined, 'The message was taken out of the queue.');
+        return;
+      case 'turn.delta':
+        if (event.turnId !== this.turnId) return;
+        this.content += event.delta;
+        this.listeners.onDelta?.(event.delta);
+        return;
+      case 'turn.completed':
+        if (event.turnId === this.turnId) this.settle('completed', event.content);
+        return;
+      case 'turn.failed':
+        if (event.turnId === this.turnId) this.settle('failed', undefined, event.error);
+        return;
+      case 'turn.cancelled': {
+        if (event.turnId !== this.turnId) return;
+        // Stopped for an instruction, it goes on with that in the next turn.
+        const instruction = instructionAfter(this.deps.sink, event);
+        if (!instruction) {
+          this.settle('canceled', event.partialContent, 'The reply was stopped.');
+          return;
+        }
+        this.messageId = instruction.id;
+        this.turnId = undefined;
+        this.status = 'queued';
+        this.listeners.onChange?.(this);
+      }
+    }
+  }
+}

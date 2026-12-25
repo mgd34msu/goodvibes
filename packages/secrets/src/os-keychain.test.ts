@@ -405,6 +405,42 @@ describe('@goodvibes/secrets OS keychain master-key wrapping', () => {
     }
   });
 
+  test('a service without the OS keychain keeps its key: a backup leaves it in place, and a key moved into the keychain comes back', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-key-in-reach-'));
+    try {
+      const value = ['kept', 'secret', '4242'].join('_');
+      const first = new EncryptedSecretsStore(dir, { keyStorage: 'file' });
+      first.set('OPENAI_API_KEY', value);
+      first.dispose();
+      const desktop = { asyncKeychain: new MemoryAsyncKeychainBackend({ name: 'linux-secret-service' }) };
+      const service = {
+        asyncKeychain: new MemoryAsyncKeychainBackend({ name: 'linux-secret-service', available: false }),
+        needsKeyAtEveryStart: true,
+      };
+      const read = async (options: Parameters<typeof EncryptedSecretsStore.open>[1]): Promise<string | undefined> => {
+        const store = await EncryptedSecretsStore.open(dir, options);
+        try { return store.get('OPENAI_API_KEY'); } finally { store.dispose(); }
+      };
+
+      expect(await read({ ...desktop, leaveKeyInPlace: true })).toBe(value);
+      expect(existsSync(join(dir, 'secrets.key'))).toBe(true);
+
+      expect(await read(desktop)).toBe(value);
+      expect(existsSync(join(dir, 'secrets.key'))).toBe(false);
+      await expect(read(service)).rejects.toThrow(/currently unavailable\. Start GoodVibes once/);
+      expect(await read(desktop)).toBe(value);
+      expect(await read(service)).toBe(value);
+      expect(await read(desktop)).toBe(value);
+
+      const store = await EncryptedSecretsStore.open(dir, service);
+      store.set('OPENAI_API_KEY', `${value}_changed`);
+      store.dispose();
+      expect(await read(service)).toBe(`${value}_changed`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('EncryptedSecretsStore.open(dataDir, { keychainRunner }) handles headless/CI fallback and interactive macOS/Linux/Windows desktops cleanly', async () => {
     // 1. Headless / CI environment gracefully falls back to 0600 file storage without failing startup
     const headlessDir = mkdtempSync(join(tmpdir(), 'gv-secrets-open-headless-'));

@@ -68,6 +68,7 @@
     "@goodvibes/tools-core": "workspace:*",
     "@goodvibes/tracker-jira": "workspace:*",
     "@goodvibes/tracker-linear": "workspace:*",
+    "@goodvibes/usage-history": "workspace:*",
     "@goodvibes/vcs-git": "workspace:*",
     "zod": "^3.24.2"
   }

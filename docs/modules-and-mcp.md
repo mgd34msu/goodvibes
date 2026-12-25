@@ -19,7 +19,7 @@ GoodVibes v4.3.0 keeps its core spine small and fast by packaging **37 opt-in mo
 | `mod-ci-watch` | `@goodvibes/mod-ci-watch` | Continuous CI workflow & check monitoring |
 | `mod-contracts` | `@goodvibes/mod-contracts` | Verifiable task contracts & acceptance checks |
 | `mod-hooks` | `@goodvibes/mod-hooks` | Lifecycle hooks (`pre-session`, pre/post tool, custom actions) |
-| `mod-observe` | `@goodvibes/mod-observe` | Telemetry, spans, metrics, and cost observability (tier-3 redacted) |
+| `mod-observe` | `@goodvibes/mod-observe` | Telemetry, spans and metrics (tier-3 redacted). The [usage history](providers-and-models.md#usage-history) works without it |
 | `mod-ssh` | `@goodvibes/mod-ssh` | Remote SSH hosts, remote tool execution, and `--ssh` workspaces |
 
 ### Memory, Knowledge & Reuse (6)
@@ -126,7 +126,7 @@ goodvibes mcp serve [--mode <mode> | --autonomy <level>] [--cwd <dir>]
 
 ### Building Plugins & Opt-In npm Bundling (`--bundle-npm`)
 
-By default, `goodvibes plugin build <dir> [--out <outDir>]` bundles only local relative TypeScript/JavaScript modules inside `<dir>`, keeps `@goodvibes/plugin-sdk` external (injected as an immutable virtual module by QuickJS-WASM), produces a self-contained output directory with **zero `node_modules/` and zero symlinks**, and **rejects all bare npm specifiers fail-closed**.
+By default, `goodvibes plugin build <dir> [--out <outDir>]` bundles only local relative TypeScript/JavaScript modules inside `<dir>`, keeps `@goodvibes/plugin-sdk` external (injected as an immutable virtual module by QuickJS-WASM), produces a self-contained output directory with **zero `node_modules/` and zero symlinks**, and **rejects all bare npm specifiers fail-closed**. In an output directory that already exists, only files of an earlier build are replaced; anything else stays, and the build stops with the names if one of those files is in the way.
 
 To bundle pure-JavaScript third-party packages installed locally inside the plugin directory, opt in explicitly with `--bundle-npm`:
 

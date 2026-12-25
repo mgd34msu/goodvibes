@@ -5,7 +5,7 @@ import {
   PermissionModeSchema,
   type GoodVibesModule,
 } from '@goodvibes/contracts';
-import type { NativeAgentDriver, NativeDriverSession } from '@goodvibes/driver-native';
+import type { NativeAgentDriver } from '@goodvibes/driver-native';
 import { createFleetModule, type FleetCoordinator } from '@goodvibes/fleet';
 import { createForgeGitHubModule, type GitHubForgeService } from '@goodvibes/forge-github';
 import type { SqliteDecisionLog } from '@goodvibes/judgment';
@@ -73,15 +73,17 @@ import type {
   DaemonOptions,
   OptInModuleEntry,
 } from './daemon-context.ts';
-import { firstPromptOfLastTurns } from './driver-reopen.ts';
+import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
+import { registerConversationRpcs } from './rpc-conversations.ts';
 import { registerProgramSignInRpcs } from './rpc-program-sign-ins.ts';
 import { registerProviderRpcs } from './rpc-providers.ts';
 import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
+import { registerUsageRpcs } from './rpc-usage.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver } from './work-project.ts';
 
@@ -406,7 +408,6 @@ export function populateOptInCatalog(deps: {
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
   readonly sessionMutationLocks: Map<string, Promise<void>>;
   readonly pausedFleetSessions: Set<string>;
-  readonly pendingContextEdits: Map<string, unknown[]>;
   readonly delegatedChildSessions: Set<string>;
   readonly delegationDepth: Map<string, number>;
   readonly triggerOriginSessions: Set<string>;
@@ -466,7 +467,6 @@ export function populateOptInCatalog(deps: {
     activeDriverSessions,
     sessionMutationLocks,
     pausedFleetSessions,
-    pendingContextEdits,
     delegatedChildSessions,
     delegationDepth,
     triggerOriginSessions,
@@ -596,7 +596,6 @@ export function populateOptInCatalog(deps: {
         delegationDepth.delete(trimmed);
         triggerOriginSessions.delete(trimmed);
         deleteSessionProvenance(trimmed);
-        pendingContextEdits.delete(trimmed);
       });
     },
     contractAttemptSessions: createContractAttemptSessions({
@@ -1093,7 +1092,6 @@ export async function registerCoreAndBuiltinModules(deps: {
   readonly fleet: FleetCoordinator;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
   readonly sessionMutationLocks: Map<string, Promise<void>>;
-  readonly pendingContextEdits: Map<string, unknown[]>;
   readonly sessionScopeLookup: SessionScopeLookup;
   readonly getLatestCalibrationEndpoint: () => string | undefined;
   readonly buildJevEvaluator: DaemonContext['buildJevEvaluator'];
@@ -1120,7 +1118,6 @@ export async function registerCoreAndBuiltinModules(deps: {
     fleet,
     activeDriverSessions,
     sessionMutationLocks,
-    pendingContextEdits,
     sessionScopeLookup,
     getLatestCalibrationEndpoint,
     buildJevEvaluator,
@@ -1147,8 +1144,10 @@ export async function registerCoreAndBuiltinModules(deps: {
       const monitoredCtx = daemonCtx.rpcBudgetMonitor.wrapModuleContext(ctx);
       registerSessionRpcs(monitoredCtx, daemonCtx);
       registerProviderRpcs(monitoredCtx, daemonCtx);
+      registerConversationRpcs(monitoredCtx, daemonCtx);
       registerProgramSignInRpcs(monitoredCtx, daemonCtx);
       registerSystemRpcs(monitoredCtx, daemonCtx);
+      registerUsageRpcs(monitoredCtx, daemonCtx);
       daemonCtx.handoffV2?.registerRpcs(monitoredCtx);
       daemonCtx.shareAndRooms?.registerRpcs(monitoredCtx);
       daemonCtx.oidcAuth?.registerRpcs(monitoredCtx);
@@ -1272,35 +1271,13 @@ export async function registerCoreAndBuiltinModules(deps: {
                       && rec['rollbackTurns'] > 0
                         ? rec['rollbackTurns']
                         : undefined;
-                    const priorMsgs = sink.listMessages(sessionId);
-                    let effectiveRollbackTurns = explicitRollbackTurns ?? DEFAULT_CHECKPOINT_ROLLBACK_TURNS;
-                    let rewindAnchorMessageId: string | null | undefined;
-                    if (!forceFsOnly && priorMsgs.length > 0) {
-                      if (explicitRollbackTurns === undefined && trackedCp.turnId) {
-                        const firstTurnMsgIdx = priorMsgs.findIndex((m) => m.turnId === trackedCp.turnId);
-                        if (firstTurnMsgIdx >= 0) {
-                          rewindAnchorMessageId = firstTurnMsgIdx === 0 ? null : (priorMsgs[firstTurnMsgIdx - 1]?.id ?? null);
-                          let rewoundUserTurns = 0;
-                          for (let i = firstTurnMsgIdx; i < priorMsgs.length; i += 1) {
-                            if (priorMsgs[i]?.role === 'user') rewoundUserTurns += 1;
-                          }
-                          effectiveRollbackTurns = Math.max(
-                            DEFAULT_CHECKPOINT_ROLLBACK_TURNS,
-                            Math.min(100, rewoundUserTurns),
-                          );
-                        }
-                      }
-                      if (rewindAnchorMessageId === undefined) {
-                        const userIndices: number[] = [];
-                        for (let i = 0; i < priorMsgs.length; i += 1) {
-                          if (priorMsgs[i]?.role === 'user') userIndices.push(i);
-                        }
-                        if (userIndices.length > 0) {
-                          const cutUserIdx = userIndices[Math.max(0, userIndices.length - effectiveRollbackTurns)] ?? 0;
-                          rewindAnchorMessageId = cutUserIdx === 0 ? null : (priorMsgs[cutUserIdx - 1]?.id ?? null);
-                        }
-                      }
-                    }
+                    const takenBack = forceFsOnly
+                      ? undefined
+                      : turnsToTakeBack(sink.listMessages(sessionId), {
+                          ...(explicitRollbackTurns === undefined && trackedCp.turnId ? { turnId: trackedCp.turnId } : {}),
+                          turns: explicitRollbackTurns ?? DEFAULT_CHECKPOINT_ROLLBACK_TURNS,
+                        });
+                    const effectiveRollbackTurns = Math.min(100, takenBack?.turns ?? explicitRollbackTurns ?? DEFAULT_CHECKPOINT_ROLLBACK_TURNS);
                     const forwardedInput = rec
                       ? {
                           ...rec,
@@ -1348,23 +1325,12 @@ export async function registerCoreAndBuiltinModules(deps: {
                     const closing = shouldEvictDriverSession
                       ? deps.daemonCtx.idleDriverSessions.closeOf(sessionId)
                       : undefined;
-                    if (!forceFsOnly && rewindAnchorMessageId !== undefined) {
-                      sink.rewindSessionMessages(sessionId, rewindAnchorMessageId);
+                    if (takenBack) {
+                      sink.rewindSessionMessages(sessionId, takenBack.keepUpTo);
                       if (res?.driverRolledBack && liveDs) {
                         liveDs.seenThrough = sink.listMessages(sessionId).at(-1)?.id;
                         deps.daemonCtx.idleDriverSessions.remember(sessionId, liveDs);
                       }
-                    }
-                    pendingContextEdits.delete(sessionId);
-                    try {
-                      nativeDriver?.clearContextEdits(sessionId);
-                    } catch {
-                      // Best-effort in-memory cleanup; SQLite rewind already succeeded
-                    }
-                    try {
-                      (liveDs?.session as NativeDriverSession | undefined)?.clearContextEdits?.();
-                    } catch {
-                      // Ignore concurrently stopped native driver session
                     }
                     if (shouldEvictDriverSession) {
                       await closing;

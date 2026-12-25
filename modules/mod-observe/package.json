@@ -11,6 +11,7 @@
     "@goodvibes/policy": "workspace:*",
     "@goodvibes/redaction": "workspace:*",
     "@goodvibes/sandbox": "workspace:*",
+    "@goodvibes/usage-history": "workspace:*",
     "zod": "^3.24.2"
   }
 }

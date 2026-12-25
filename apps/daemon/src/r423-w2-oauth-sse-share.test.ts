@@ -317,6 +317,15 @@ describe('R423-W2 daemon fixes: MCP OAuth private/HTTP opt-in, OpenAI SSE backpr
         headers: { 'sec-fetch-dest': 'document', 'sec-fetch-mode': 'navigate' },
       })).text();
       expect(normalHtml).toContain('gv-local-bootstrap');
+      // The same page load handed on by the page's service worker gets it, a script's request doesn't.
+      const viaWorkerHtml = await (await fetch(`${daemon.url}/`, {
+        headers: { 'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'navigate' },
+      })).text();
+      expect(viaWorkerHtml).toContain('gv-local-bootstrap');
+      const scriptHtml = await (await fetch(`${daemon.url}/`, {
+        headers: { 'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'cors' },
+      })).text();
+      expect(scriptHtml).not.toContain('gv-local-bootstrap');
 
       // Guest share link navigations (`/?share=...` and `/share/...`) must NOT inject owner loopback bootstrap
       const queryShareHtml = await (await fetch(`${daemon.url}/?share=tok_demo`, {

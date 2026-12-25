@@ -58,9 +58,12 @@ export function endedHelper({ name, turn, said, callId }: {
   };
 }
 
+/** How a report begins, by which it is told from a message of the user in what Codex has stored. */
+export const REPORT_BEGINNING = 'This is a report by GoodVibes, not a message of the user. Work you left running has ended since:';
+
 function reportText(ended: readonly EndedWork[]): string {
   return [
-    'This is a report by GoodVibes, not a message of the user. Work you left running has ended since:',
+    REPORT_BEGINNING,
     ...ended.map(({ report }) => report),
     'Go on with what depended on it. If nothing did, say in a sentence what came of it.',
     // Codex never answers a message with half a character in it.

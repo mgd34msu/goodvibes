@@ -15,6 +15,10 @@
       "types": "./src/own-turn.ts",
       "default": "./src/own-turn.ts"
     },
+    "./program-conversations": {
+      "types": "./src/program-conversations.ts",
+      "default": "./src/program-conversations.ts"
+    },
     "./programs": {
       "types": "./src/programs.ts",
       "default": "./src/programs.ts"
@@ -22,6 +26,10 @@
     "./search-text": {
       "types": "./src/search-text.ts",
       "default": "./src/search-text.ts"
+    },
+    "./usage": {
+      "types": "./src/usage.ts",
+      "default": "./src/usage.ts"
     },
     "./version": {
       "types": "./src/version.ts",

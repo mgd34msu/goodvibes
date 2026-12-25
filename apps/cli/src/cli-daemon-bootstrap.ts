@@ -30,7 +30,7 @@ import {
   type PolicyRequest,
 } from '@goodvibes/policy';
 import { launchDetachedCommand } from '@goodvibes/sandbox';
-import { emitUsageError, type ParsedCliArgs } from './cli-args.ts';
+import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 
 export interface DiscoveryFile {
   readonly pid?: number | undefined;
@@ -610,6 +610,10 @@ export function createLiveSshPolicyEvaluator(
         if (baseDec.action === 'deny') {
           return baseDec;
         }
+        // A rule that allows the tool allows it on the remote machine too.
+        if (dec.action === 'ask' && baseDec.action === 'allow' && baseDec.decidedBy === 'memory') {
+          return baseDec;
+        }
       }
       return dec;
     } catch {
@@ -708,11 +712,17 @@ export async function handleDaemonOrWebCommand(input: {
       try { launchDetachedCommand([opener, cleanUrl], { cwd }); } catch { /* best effort */ }
     }
   };
-  if (parsed.command === 'web' && !parsed.standalone && parsed.port === undefined && parsed.hostname === undefined) {
+  if (parsed.command === 'web' && !parsed.standalone) {
     const existing = await readLiveDiscovery(dataDir);
     if (existing?.url) {
       const cleanWebUrl = existing.url.replace(/\/$/, '');
       out(`GoodVibes v4 daemon is already running on ${cleanWebUrl}\n`);
+      const asked = new URL(cleanWebUrl);
+      if (parsed.port) asked.port = String(parsed.port);
+      if (parsed.hostname && parsed.hostname !== 'localhost') asked.hostname = formatHostForUrl(parsed.hostname);
+      if (asked.origin !== new URL(cleanWebUrl).origin) {
+        out('It keeps this address. To use the one you named, end GoodVibes first, then run this again.\n');
+      }
       out(`WebUI available at ${webUiUrl(cleanWebUrl)}\n`);
       if (!isLoopbackHttpUrl(cleanWebUrl)) {
         out(`Authenticate with the owner token from ${join(dataDir, 'daemon.json')} or run \`goodvibes pair\`.\n`);

@@ -104,6 +104,9 @@ import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { setWakeSettingsInStorage } from '../lib/voice/wake-settings.ts';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
+import { ConversationTotal } from './ConversationTotal.tsx';
+import { ImportButton } from './ImportButton.tsx';
+import { ImportNote } from './ImportNote.tsx';
 import type { InspectorTab } from './InspectorPanels.tsx';
 import {
   fetchSessionTurnInjections,
@@ -1510,6 +1513,7 @@ export function ChatView(props: {
                     <span className="gv-hero-gem"><Spark size={26} /></span>
                     <h2 className="gv-greeting-title">{greeting}</h2>
                   </div>
+                  <ImportNote store={effectiveStore} sessionId={activeSessionId} />
                 </div>
               </>
             );
@@ -1553,6 +1557,7 @@ export function ChatView(props: {
                   {history.isLoading ? 'Loading earlier messages…' : 'Show earlier messages'}
                 </button>
               )}
+              <ImportNote store={effectiveStore} sessionId={activeSessionId} />
               {compactionBoundaryIdx < start && compactionCard}
               {topSpacerPx > 0 && (
                 <div
@@ -2192,6 +2197,9 @@ export function ChatView(props: {
                   {lastUsage.costUsd !== undefined ? ` · $${lastUsage.costUsd.toFixed(4)}` : ''}
                 </span>
               )}
+              {client && activeSessionId && !isNewChat && connection === 'connected' && (
+                <ConversationTotal client={client} sessionId={activeSessionId} isAnswering={isTurnActive} onNotify={onNotify} />
+              )}
             </div>
 
             <div className="gv-row" style={{ gap: 6 }}>
@@ -2347,6 +2355,7 @@ export function ChatView(props: {
             >
               Models &amp; Harnesses
             </button>
+            <ImportButton className="gv-suggestion-chip" />
           </div>
         )}
       </footer>

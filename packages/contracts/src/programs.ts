@@ -184,6 +184,8 @@ export interface ProgramModel {
   /** The program's own id, sent back to it unchanged. */
   readonly id: string;
   readonly displayName: string;
+  /** The name its replies carry, when that is another one. */
+  readonly answersAs?: string | undefined;
   /** Whose model it is, for a program that offers models of several providers. */
   readonly providerId?: string | undefined;
   readonly providerName?: string | undefined;
@@ -214,6 +216,15 @@ export interface ProgramModels {
 
 /** What Claude Code adds to a model's name for its larger context window. */
 export const LARGE_CONTEXT = /\[1m\]$/i;
+
+/** The model of a program's list that wrote a reply, by the name the reply has for it. */
+export function findAnsweringModel(models: readonly ProgramModel[], writer: string | undefined): ProgramModel | undefined {
+  if (!writer) return undefined;
+  const plain = (name: string): string => name.toLowerCase().replace(/\[[^\]]*\]$/, '').replace(/-\d{8}$/, '');
+  return findProgramModel(models, writer)
+    ?? models.find((m) => m.answersAs === writer)
+    ?? models.find((m) => plain(m.answersAs ?? m.id) === plain(writer));
+}
 
 /**
  * The model of a program's list that a conversation's model names. Models picked before the lists

@@ -39,11 +39,17 @@ export class ErrorBoundary extends Component<{ readonly children: ReactNode }, {
 
   override render(): ReactNode {
     if (this.state.error) {
+      // A part of the page that didn't load, as while the service restarts, only comes with the page itself.
+      const isPartMissing = /dynamically imported module|module script failed/i.test(this.state.error.message);
       return (
         <div className="gv-empty-hero" style={{ padding: 32 }}>
           <h2>Something went wrong in the GoodVibes UI</h2>
           <pre className="gv-code">{this.state.error.message}</pre>
-          <button type="button" className="gv-btn gv-btn-accent" onClick={() => this.setState({ error: null })}>
+          <button
+            type="button"
+            className="gv-btn gv-btn-accent"
+            onClick={() => (isPartMissing ? window.location.reload() : this.setState({ error: null }))}
+          >
             Recover View
           </button>
         </div>

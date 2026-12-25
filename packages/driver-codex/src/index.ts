@@ -9,6 +9,7 @@ import {
   codexHomeDir,
   isNonOwnerTurn,
   partitionWorkspaceBinds,
+  ProgramNotInstalledError,
   ProgramSignInNeededError,
   resolveEffectiveTurnInputParty,
   resolveHarnessBinary,
@@ -24,7 +25,9 @@ import {
   type DriverSessionOptions,
   type DriverSignInOptions,
   type DriverUsageLimits,
+  type ProgramRecordFolders,
   type SignInRun,
+  type StoredConversations,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
 import { CodexAppServer, type CodexSubprocessLike } from './app-server.ts';
@@ -34,6 +37,7 @@ import { readCodexModels, type CodexRequest } from './models.ts';
 import { codexPermissionsForLevel } from './permissions.ts';
 import { ServerSignInEnds, signInToCodexServer } from './server-sign-in.ts';
 import { CODEX_SIGN_IN_METHODS, CODEX_TOO_OLD, codexAuthStatus, codexSignIn, isTooOld, withOwnServer } from './sign-in.ts';
+import { CodexStoredConversations } from './stored-conversations.ts';
 import { codexUsageLimits } from './usage-limits.ts';
 
 export type { CodexSubprocessLike } from './app-server.ts';
@@ -63,6 +67,8 @@ const SIGN_OUT_TIMEOUT_MS = 30_000;
 const QUESTION_TIMEOUT_MS = 8_000;
 const MODELS_TIMEOUT_MS = 20_000;
 const FRESH_MODELS_WAIT_MS = 3_000;
+/** Stored turns come many in one line, with the output of their commands. */
+const MAX_STORED_LINE_CHARS = 128 * 1024 * 1024;
 
 /** Runs Codex through its own `codex app-server`, which signs in, keeps threads and runs the tools itself. */
 export class CodexAgentDriver implements AgentDriver {
@@ -216,6 +222,10 @@ export class CodexAgentDriver implements AgentDriver {
     void this.signIns.dispose();
   }
 
+  recordFolders(): ProgramRecordFolders {
+    return { account: codexHomeDir(this.env), others: [] };
+  }
+
   private hasSignInFile(): boolean {
     return existsSync(join(codexHomeDir(this.env), 'auth.json'));
   }
@@ -267,6 +277,23 @@ export class CodexAgentDriver implements AgentDriver {
     const answer = await this.askAppServer(async (request) => record(await request('account/rateLimits/read', {}))).catch(() => undefined);
     if (!answer) return { driverId: 'codex', available: false, summary: 'Codex did not answer when asked for its limits', windows: [] };
     return codexUsageLimits(record(answer['rateLimits']) ?? answer);
+  }
+
+  async openConversations(): Promise<StoredConversations> {
+    if (!this.installedBinary()) throw new ProgramNotInstalledError('Codex is not installed.');
+    const program = this.spawnAppServer(resolveSafeProbeCwd());
+    const server = new CodexAppServer(program, undefined, MAX_STORED_LINE_CHARS);
+    const end = async (): Promise<void> => {
+      await server.close();
+      await stopChildGracefully(program, { graceMs: 250, forcedExitMs: 2_000 });
+    };
+    try {
+      await server.initialize(Math.max(500, this.options.handshakeTimeoutMs ?? START_TIMEOUT_MS));
+    } catch (err) {
+      await end();
+      throw err;
+    }
+    return new CodexStoredConversations(server, end);
   }
 
   async probeStatus(): Promise<DriverStatusRecord> {

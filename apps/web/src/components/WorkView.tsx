@@ -1,6 +1,7 @@
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
-import { Briefcase, Download, Plus, ShieldAlert, TrendingUp } from 'lucide-react';
+import { Briefcase, Download, Plus, ShieldAlert } from 'lucide-react';
 import { approvalChoices, approvalDetailLabel, approvedText, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import type { ApprovalAnswer, ApprovalScope } from '@goodvibes/contracts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -21,6 +22,7 @@ import { AutomationView } from './AutomationView.tsx';
 const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
 );
+const UsagePage = lazy(() => import('./UsagePage.tsx'));
 
 export { parseContractCriteria, parseWorkApprovalParams, type PendingApprovalDeepLink, type WorkSubTab };
 
@@ -44,14 +46,6 @@ interface ContractTaskRow {
 
 type AttemptRow = ContractAttemptView;
 
-interface UsageSummaryView {
-  readonly windowHours: number;
-  readonly totalInputTokens: number;
-  readonly totalOutputTokens: number;
-  readonly totalCostUsd: number;
-  readonly byModel: ReadonlyArray<{ readonly model: string; readonly turns: number; readonly costUsd: number }>;
-}
-
 interface UnknownOutboxRowView {
   readonly id: number;
   readonly eventSeq: number;
@@ -71,9 +65,14 @@ export function WorkView(props: {
   readonly initialTab?: WorkSubTab | TabDeepLinkRequest<WorkSubTab> | undefined;
   readonly focusApprovalId?: string | undefined;
   readonly onSelectSession: (id: string) => void;
+  /** All machines this browser is connected to, for the usage history. */
+  readonly usageMachines: readonly UsageMachine[];
+  readonly onOpenConversation: (sessionId: string, machineId: string) => void;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, state, activeProjectId, activeCwd, initialTab, focusApprovalId, onSelectSession, onNotify } = props;
+  const {
+    client, state, activeProjectId, activeCwd, initialTab, focusApprovalId, onSelectSession, usageMachines, onOpenConversation, onNotify,
+  } = props;
   const { tab: requestedTab, seq: requestedSeq } = resolveTabDeepLink(initialTab);
   const [subTab, setSubTab] = useState<WorkSubTab>(() => requestedTab ?? (focusApprovalId ? 'approvals' : 'contracts'));
   const [contractsEnabled, setContractsEnabled] = useState(true);
@@ -89,7 +88,6 @@ export function WorkView(props: {
   const [newTaskDep, setNewTaskDep] = useState('');
   const [bestOfCount, setBestOfCount] = useState<number>(2);
   const [bestOfDrivers, setBestOfDrivers] = useState<string[]>(['native', 'native', 'native', 'native']);
-  const [usage, setUsage] = useState<UsageSummaryView | null>(null);
   const [unknownOutboxRows, setUnknownOutboxRows] = useState<UnknownOutboxRowView[]>([]);
   const [resolvingOutboxId, setResolvingOutboxId] = useState<number | null>(null);
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
@@ -139,7 +137,6 @@ export function WorkView(props: {
 
   const contractsGenRef = useRef(0);
   const detailGenRef = useRef(0);
-  const usageGenRef = useRef(0);
   const outboxGenRef = useRef(0);
   const approvalCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const mountedRef = useRef(true);
@@ -163,7 +160,6 @@ export function WorkView(props: {
       hostGenRef.current += 1;
       contractsGenRef.current += 1;
       detailGenRef.current += 1;
-      usageGenRef.current += 1;
       outboxGenRef.current += 1;
     };
   }, []);
@@ -174,7 +170,6 @@ export function WorkView(props: {
       hostGenRef.current += 1;
       contractsGenRef.current += 1;
       detailGenRef.current += 1;
-      usageGenRef.current += 1;
       outboxGenRef.current += 1;
       inFlightApprovalIdsRef.current.clear();
       creatingContractRef.current = false;
@@ -192,7 +187,6 @@ export function WorkView(props: {
       setAttempts([]);
       setNewTaskDep('');
       setNewTaskTitle('');
-      setUsage(null);
       setUnknownOutboxRows([]);
       setResolvingOutboxId(null);
     }
@@ -252,23 +246,6 @@ export function WorkView(props: {
     }
   };
 
-  const loadUsage = async (): Promise<void> => {
-    const reqClient = client;
-    if (!reqClient || activeClientRef.current !== reqClient || activeSubTabRef.current !== 'usage') return;
-    const reqHostGen = hostGenRef.current;
-    const reqGen = ++usageGenRef.current;
-    try {
-      const res = await reqClient.call<UsageSummaryView>('observe.summary', { windowHours: 168 });
-      if (reqGen !== usageGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeSubTabRef.current !== 'usage') return;
-      setObserveEnabled(true);
-      setUsage(res);
-    } catch (err) {
-      if (reqGen !== usageGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeSubTabRef.current !== 'usage') return;
-      if (isRpcNotFound(err)) setObserveEnabled(false);
-      else notifyRpcErr(err);
-    }
-  };
-
   const loadUnknownOutbox = async (): Promise<void> => {
     const reqClient = client;
     if (!reqClient || activeClientRef.current !== reqClient || activeSubTabRef.current !== 'approvals') return;
@@ -312,11 +289,9 @@ export function WorkView(props: {
     if (state.connection !== 'connected') return undefined;
     if (subTab === 'contracts') void loadContracts();
     if (subTab === 'approvals') void loadUnknownOutbox();
-    if (subTab === 'usage') void loadUsage();
     return () => {
       contractsGenRef.current += 1;
       outboxGenRef.current += 1;
-      usageGenRef.current += 1;
     };
   }, [subTab, state.connection, client]);
 
@@ -344,7 +319,7 @@ export function WorkView(props: {
       if (!isCurrentHost(reqClient, reqHostGen)) return;
       onNotify(`Enabled ${moduleId}`, 'success');
       if (moduleId === 'mod-contracts') await loadContracts();
-      if (moduleId === 'mod-observe') await loadUsage();
+      if (moduleId === 'mod-observe') setObserveEnabled(true);
     } catch (err) {
       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
     }
@@ -850,18 +825,21 @@ export function WorkView(props: {
       )}
 
       {subTab === 'usage' && (
-        !observeEnabled ? (
-          <div className="gv-card">
-            <strong>Observability &amp; Usage (`mod-observe`) is disabled.</strong>
-            <button type="button" className="gv-btn gv-btn-accent" onClick={() => void enableMod('mod-observe')}>
-              Enable Observability
-            </button>
-          </div>
-        ) : (
-          <div className="gv-dest-stack">
+        <>
+          <Suspense fallback={<div className="gv-card gv-muted">Loading the usage history…</div>}>
+            <UsagePage machines={usageMachines} onOpenConversation={onOpenConversation} onNotify={onNotify} />
+          </Suspense>
+          {!observeEnabled ? (
+            <div className="gv-card">
+              <strong>A support bundle needs the Observability module (`mod-observe`), which is disabled.</strong>
+              <button type="button" className="gv-btn gv-btn-accent" onClick={() => void enableMod('mod-observe')}>
+                Enable Observability
+              </button>
+            </div>
+          ) : (
             <div className="gv-card">
               <div className="gv-row-between">
-                <strong><TrendingUp size={15} /> 7-Day Token &amp; Spend Summary</strong>
+                <strong>Support</strong>
                 <button
                   type="button"
                   className="gv-btn"
@@ -881,29 +859,18 @@ export function WorkView(props: {
                       setTimeout(() => URL.revokeObjectURL(url), 1000);
                       onNotify('Downloaded redacted support bundle', 'success');
                     } catch (err) {
-                      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                      if (!isCurrentHost(reqClient, reqHostGen)) return;
+                      if (isRpcNotFound(err)) setObserveEnabled(false);
+                      else notifyRpcErr(err);
                     }
                   }}
                 >
                   <Download size={13} /> Export Redacted Support Bundle
                 </button>
               </div>
-              {usage && (
-                <div className="gv-kpi-grid">
-                  <div className="gv-kpi"><span>Input Tokens</span><strong>{usage.totalInputTokens.toLocaleString()}</strong></div>
-                  <div className="gv-kpi"><span>Output Tokens</span><strong>{usage.totalOutputTokens.toLocaleString()}</strong></div>
-                  <div className="gv-kpi"><span>Estimated Spend</span><strong>${usage.totalCostUsd.toFixed(4)}</strong></div>
-                </div>
-              )}
-              {(usage?.byModel ?? []).map((m) => (
-                <div key={m.model} className="gv-row-between" style={{ fontSize: 12 }}>
-                  <code>{m.model}</code>
-                  <span>{m.turns} turns · ${m.costUsd.toFixed(4)}</span>
-                </div>
-              ))}
             </div>
-          </div>
-        )
+          )}
+        </>
       )}
       <StepUpVerificationModal
         open={pendingPrompt !== null}

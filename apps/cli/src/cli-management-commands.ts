@@ -45,6 +45,7 @@ import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import { loadManagedPolicy, PolicyGate, type ManagedPolicy } from '@goodvibes/policy';
 import { detectContainmentCapabilities, stripDynamicLinkerEnv } from '@goodvibes/sandbox';
 import { CLI_VERSION, emitUsageError, type ParsedCliArgs } from './cli-args.ts';
+import { runImportConversations } from './cli-import-conversations.ts';
 import {
   loadPersistedPolicyState,
   readLiveDiscovery,
@@ -639,6 +640,11 @@ export async function handleDaemonManagementCommand(input: {
 
   if (parsed.command === 'sessions') {
     const sub = parsed.subArgs[0];
+    /** What the service answers about a session, or null when it has no such session. */
+    const askAbout = <T>(answer: Promise<T>): Promise<T | null> => answer.catch((err: unknown) => {
+      if (err instanceof Error && err.message.startsWith('Session not found')) return null;
+      throw err;
+    });
     if (sub === 'resume') {
       const targetId = parsed.subArgs[1];
       if (!targetId) {
@@ -660,7 +666,8 @@ export async function handleDaemonManagementCommand(input: {
       if (!parsed.subArgs[1]) {
         return emitUsageError('Usage: goodvibes sessions show <sessionId>', parsed.output, out, errOut);
       }
-      const detail = await client.call('session.detail', { sessionId: parsed.subArgs[1] });
+      const detail = await askAbout(client.call('session.detail', { sessionId: parsed.subArgs[1] }));
+      if (!detail) return emitUsageError(`Session not found: ${parsed.subArgs[1]}`, parsed.output, out, errOut);
       out(`${JSON.stringify(detail, null, 2)}\n`);
       return 0;
     }
@@ -674,7 +681,8 @@ export async function handleDaemonManagementCommand(input: {
       const format = isExplicitFormat
         ? (arg2 === 'json' ? 'json' : 'markdown')
         : (outFile?.toLowerCase().endsWith('.json') ? 'json' : 'markdown');
-      const res = await client.call<{ content: string }>('session.export', { sessionId: parsed.subArgs[1], format, redactForExport: true });
+      const res = await askAbout(client.call<{ content: string }>('session.export', { sessionId: parsed.subArgs[1], format, redactForExport: true }));
+      if (!res) return emitUsageError(`Session not found: ${parsed.subArgs[1]}`, parsed.output, out, errOut);
       if (outFile) {
         const dest = resolve(cwd, outFile);
         writeRestrictedExportFile(dest, `${res.content}\n`);
@@ -687,8 +695,9 @@ export async function handleDaemonManagementCommand(input: {
       out(`${exportIsTty ? stripAllAnsi(res.content) : res.content}\n`);
       return 0;
     }
+    if (sub === 'import') return runImportConversations(parsed, client, cwd, out, errOut);
     if (sub !== undefined && sub !== 'list') {
-      return emitUsageError(`Unknown sessions subcommand "${sub}". Usage: goodvibes sessions [list|show <id>|resume <id>|export <id> [json|markdown] [file]]`, parsed.output, out, errOut);
+      return emitUsageError(`Unknown sessions subcommand "${sub}". Usage: goodvibes sessions [list|show <id>|resume <id>|export <id> [json|markdown] [file]|import [<program> [<id>...]] [--all]]`, parsed.output, out, errOut);
     }
     const sessions = snapshot.sessions;
     if (parsed.output === 'json') { out(`${JSON.stringify({ sessions }, null, 2)}\n`); return 0; }
@@ -935,7 +944,11 @@ export async function handleDaemonManagementCommand(input: {
 
   if (parsed.command === 'pair' || parsed.command === 'remote') {
     await client.call('modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true }).catch(() => {});
-    const baseUrl = pairOriginOverride ?? wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '');
+    const tunnel = pairOriginOverride
+      ? null
+      : await client.call<{ value?: unknown }>('settings.get', { key: 'remote.cloudflareHostname' }).catch(() => null);
+    const baseUrl = pairOriginOverride
+      ?? (typeof tunnel?.value === 'string' && tunnel.value ? `https://${tunnel.value}` : wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, ''));
     const qr = await client.call<{ code: string; url: string; ascii: string; expiresAt: number }>('remote.pairingQr', {
       baseUrl,
       ttlMs: 300_000,
@@ -958,7 +971,7 @@ export async function handleDaemonManagementCommand(input: {
       }
     };
     const loopbackWarning = isLoopbackPairingUrl(qr.url) || isLoopbackPairingUrl(baseUrl)
-      ? `Warning: Pairing URL (${sanitizeDisplayText(baseUrl)}) points to a loopback address. Phones scanning a loopback QR code will try to reach their own localhost and cannot connect. Restart the daemon on a reachable interface (\`goodvibes daemon --hostname 0.0.0.0\`) or expose it via Tailscale / Cloudflare Tunnel and pass \`-- --origin https://...\` (or generate the QR from WebUI -> Places -> Remote Access).`
+      ? `Warning: Pairing URL (${sanitizeDisplayText(baseUrl)}) points to a loopback address. Phones scanning a loopback QR code will try to reach their own localhost and cannot connect. Restart the daemon on a reachable interface (\`goodvibes daemon --hostname 0.0.0.0\`) or expose it via Tailscale / Cloudflare Tunnel and pass \`--origin https://...\` (or generate the QR from WebUI -> Places -> Remote Access).`
       : undefined;
     if (parsed.output === 'json') {
       out(`${JSON.stringify(loopbackWarning ? { ...qr, warning: loopbackWarning } : qr, null, 2)}\n`);
@@ -1167,22 +1180,9 @@ export async function handleAcpCommand(input: {
         }
         return true;
       },
-      async cancelSession(sid) {
-        const tracked = activeAcpTurns.get(sid);
-        if (tracked) {
-          await tracked.cancelRemote();
-          return;
-        }
-        await client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
-      },
-      async closeSession(sid) {
-        const tracked = activeAcpTurns.get(sid);
-        if (tracked) {
-          await tracked.cancelRemote();
-          return;
-        }
-        await client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
-      },
+      // The session may work for the web app or another client too: only what this editor sent is taken back.
+      cancelSession: async (sid) => activeAcpTurns.get(sid)?.cancelRemote(),
+      closeSession: async (sid) => activeAcpTurns.get(sid)?.cancelRemote(),
       async runPrompt(sid, prompt, onDelta, onToolUpdate, extra) {
         return new Promise((resolveTurn, rejectTurn) => {
           let done = false;
@@ -1192,19 +1192,23 @@ export async function handleAcpCommand(input: {
           let turnSendAcked = false;
           let queueDeleteSent = false;
           let turnCancelSent = false;
+          let markSent = (): void => {};
+          const sent = new Promise<void>((r) => { markSent = r; });
 
           const dispatchRemoteCancel = async (): Promise<void> => {
             cancelRequested = true;
-            if (done || !turnSendAcked) return;
+            // Only the answer to the message tells which turn or queued message is this editor's.
+            if (!turnSendAcked) await sent;
+            if (done) return;
             if (queuedMessageId && !targetTurnId) {
               if (queueDeleteSent) return;
               queueDeleteSent = true;
               await client!.call('queue.delete', { sessionId: sid, itemId: queuedMessageId }).catch(() => {});
               return;
             }
-            if (turnCancelSent) return;
+            if (turnCancelSent || !targetTurnId) return;
             turnCancelSent = true;
-            await client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
+            await client!.call('turn.cancel', { sessionId: sid, turnId: targetTurnId }).catch(() => {});
           };
 
           const entry = {
@@ -1269,7 +1273,7 @@ export async function handleAcpCommand(input: {
                 targetTurnId = env.event.turnId;
                 if (cancelRequested && !turnCancelSent) {
                   turnCancelSent = true;
-                  void client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
+                  void client!.call('turn.cancel', { sessionId: sid, turnId: targetTurnId }).catch(() => {});
                 }
               } else if (env.event.type === 'queue.deleted' && env.event.itemId === queuedMessageId) {
                 if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'cancelled' }); }
@@ -1357,6 +1361,9 @@ export async function handleAcpCommand(input: {
               })();
             } else if (env.event.type === 'turn.completed') {
               if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'completed' }); }
+            } else if (env.event.type === 'turn.cancelled' && env.event.isSteered) {
+              // Stopped for an instruction sent from elsewhere, it goes on with that in the next turn.
+              targetTurnId = queuedMessageId = undefined;
             } else if (env.event.type === 'turn.cancelled') {
               if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'cancelled' }); }
             } else if (env.event.type === 'turn.failed') {
@@ -1394,12 +1401,9 @@ export async function handleAcpCommand(input: {
               processEnvelope(buffered);
             }
             bufferedEnvelopes.length = 0;
-            if (cancelRequested && !done) {
-              void dispatchRemoteCancel();
-            }
           }).catch((e) => {
             if (!done) { done = true; cleanup(); rejectTurn(e instanceof Error ? e : new Error(String(e))); }
-          });
+          }).finally(markSent);
         });
       },
     },

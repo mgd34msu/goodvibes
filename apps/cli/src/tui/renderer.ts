@@ -338,8 +338,10 @@ function formatMarkdownProseLine(raw: string, theme: TuiThemePalette, width: num
   if (/^[-*_]{3,}\s*$/.test(safeRaw)) return ansiWrap(theme.border, '─'.repeat(Math.min(width, 72)));
   let line = safeRaw;
   if (line.startsWith('> ')) {
-    line = `${ansiWrap(theme.accent, '▎')} ${ansiDim(line.slice(2), colorOn)}`;
-  } else if (/^\s*[-*]\s+/.test(line)) {
+    const quoted = formatMarkdownInline(line.slice(2), theme).replaceAll('\x1b[0m', '\x1b[0m\x1b[2m');
+    return `${ansiWrap(theme.accent, '▎')} ${ansiDim(quoted, colorOn)}`;
+  }
+  if (/^\s*[-*]\s+/.test(line)) {
     line = line.replace(/^(\s*)[-*]\s+(?:\[([ xX])\]\s+)?/, (_m, indent: string, box: string | undefined) => {
       const mark = box === undefined ? ansiWrap(theme.accent, '•') : box === ' ' ? ansiWrap(theme.muted, '○') : ansiWrap(theme.success, '✓');
       return `${indent}${mark} `;

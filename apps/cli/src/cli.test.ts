@@ -138,7 +138,7 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
     const cmds = defs.map((c) => c.name);
     for (const req of [
       'agent', 'fleet', 'driver', 'model', 'mode', 'checkpoint', 'diff', 'fork', 'export', 'search', 'theme', 'secret',
-      'compact', 'undo', 'redo', 'retry', 'steer', 'queue', 'rename', 'delete', 'copy', 'cost', 'rollback',
+      'compact', 'undo', 'redo', 'retry', 'steer', 'queue', 'rename', 'delete', 'copy', 'usage', 'rollback',
       'settings', 'permissions', 'changes', 'work', 'bug', 'hooks', 'skills', 'workflows', 'schedules',
       'channels', 'knowledge', 'templates', 'browser', 'tailscale', 'ssh', 'cluster',
     ]) {

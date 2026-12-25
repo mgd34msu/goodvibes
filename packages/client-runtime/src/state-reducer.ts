@@ -1252,7 +1252,7 @@ export function applySessionEvent(
             ev.sessionId,
             prev.map((m) =>
               m.id === ev.assistantMessageId
-                ? { ...withParts(m, (parts) => settleParts(parts, m.content, ev.partialContent, effectiveTs)), content: ev.partialContent, deliveryState: 'cancelled' as const, updatedAt: Math.max(m.updatedAt, effectiveTs) }
+                ? { ...withParts(m, (parts) => settleParts(parts, m.content, ev.partialContent, effectiveTs)), content: ev.partialContent, deliveryState: 'cancelled' as const, ...(ev.isSteered ? { isSteered: true } : {}), updatedAt: Math.max(m.updatedAt, effectiveTs) }
                 : m,
             ),
           )

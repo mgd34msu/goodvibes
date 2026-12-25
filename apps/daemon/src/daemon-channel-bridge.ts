@@ -6,7 +6,7 @@ import {
   type ProjectRecord,
   type SessionRecord,
 } from '@goodvibes/contracts';
-import type { ContextEditEntry, NativeAgentDriver } from '@goodvibes/driver-native';
+import type { NativeAgentDriver } from '@goodvibes/driver-native';
 import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { GitHubCheckRun } from '@goodvibes/forge-github';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
@@ -38,6 +38,7 @@ import type {
 import type { FinishedTurn } from './finished-turns.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ensureChannelSessionBindingsSchema } from './daemon-migrations.ts';
+import { instructionAfter } from './own-reply.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
@@ -103,7 +104,6 @@ export function createDaemonChannelBridge(deps: {
   readonly sessionMutationLocks: Map<string, Promise<void>>;
   readonly sessionCwdCache: Map<string, string>;
   readonly pausedFleetSessions: Set<string>;
-  readonly pendingContextEdits: Map<string, ContextEditEntry[]>;
   readonly skillsDeltaTrackers: Map<string, SkillsIndexDeltaTracker>;
   readonly skillsTurnOneRendered: Set<string>;
   readonly skillsTurnOneIndex: Map<string, string>;
@@ -160,7 +160,6 @@ export function createDaemonChannelBridge(deps: {
     sessionMutationLocks,
     sessionCwdCache,
     pausedFleetSessions,
-    pendingContextEdits,
     skillsDeltaTrackers,
     skillsTurnOneRendered,
     skillsTurnOneIndex,
@@ -816,7 +815,7 @@ export function createDaemonChannelBridge(deps: {
           }
           if (
             env.event.type === 'turn.completed'
-            || env.event.type === 'turn.cancelled'
+            || (env.event.type === 'turn.cancelled' && !env.event.isSteered)
             || env.event.type === 'session.deleted'
           ) {
             finish();
@@ -1031,7 +1030,7 @@ export function createDaemonChannelBridge(deps: {
           settled = true;
           cleanup();
           rejectReply(new Error(envelope.event.error));
-        } else if (envelope.event.type === 'turn.cancelled') {
+        } else if (envelope.event.type === 'turn.cancelled' && !envelope.event.isSteered) {
           settled = true;
           cleanup();
           rejectReply(new Error('Home Assistant turn cancelled'));
@@ -1106,7 +1105,6 @@ export function createDaemonChannelBridge(deps: {
         delegationDepth.delete(ev.sessionId);
         deleteSessionProvenance(ev.sessionId);
         pausedFleetSessions.delete(ev.sessionId);
-        pendingContextEdits.delete(ev.sessionId);
         skillsDeltaTrackers.delete(ev.sessionId);
         skillsTurnOneRendered.delete(ev.sessionId);
         skillsTurnOneIndex.delete(ev.sessionId);
@@ -1159,8 +1157,9 @@ export function createDaemonChannelBridge(deps: {
           }
         }
       }
+      // A turn stopped for an instruction goes on with that in the next one.
       if (
-        (ev.type === 'turn.completed' || ev.type === 'turn.failed' || ev.type === 'turn.cancelled')
+        (ev.type === 'turn.completed' || ev.type === 'turn.failed' || (ev.type === 'turn.cancelled' && !ev.isSteered))
         && activeSchedulePowerIds.has(ev.sessionId)
       ) {
         activeSchedulePowerIds.delete(ev.sessionId);
@@ -1173,7 +1172,7 @@ export function createDaemonChannelBridge(deps: {
         }
       }
       if (
-        (ev.type === 'turn.completed' || ev.type === 'turn.failed' || ev.type === 'turn.cancelled')
+        (ev.type === 'turn.completed' || ev.type === 'turn.failed' || (ev.type === 'turn.cancelled' && !ev.isSteered))
         && activeTriggerSlotSessions.has(ev.sessionId)
       ) {
         releaseTriggerSlotForSession(ev.sessionId);
@@ -1216,7 +1215,9 @@ export function createDaemonChannelBridge(deps: {
         const pendingReply = pendingChannelRepliesByTurnId.get(ev.turnId);
         if (pendingReply && pendingReply.sessionId === ev.sessionId) {
           pendingChannelRepliesByTurnId.delete(ev.turnId);
-          deliverChannelReply(pendingReply, '[GoodVibes] Request was cancelled before completion.', ev.turnId);
+          const instruction = instructionAfter(sink, ev);
+          if (instruction) pendingChannelRepliesByMessageId.set(instruction.id, pendingReply);
+          else deliverChannelReply(pendingReply, '[GoodVibes] Request was cancelled before completion.', ev.turnId);
         }
       } else if (ev.type === 'turn.completed') {
         const pendingReply = pendingChannelRepliesByTurnId.get(ev.turnId);

@@ -22,14 +22,8 @@ function asRequest(messageId: string, driverId: DriverId, { reason, text }: Driv
   return { messageId, driverId, reason, content: text ?? ownTurnText(reason, programAsking(driverId)) };
 }
 
-/** A message as a program reads it that was not there: the user did not say what stands for an own turn. */
-export function asHistory(message: MessageRecord, reader: DriverId): MessageRecord {
-  if (!message.ownTurn) return message;
-  // GoodVibes' own agent is given the history as messages, in which the user and the agent take turns.
-  return reader === 'native'
-    ? { ...message, content: `[The user did not write this. ${message.content}]` }
-    : { ...message, role: 'system' };
-}
+/** A message as an outside program reads it that was not there: the user did not say what stands for an own turn. */
+export const asHistory = (message: MessageRecord): MessageRecord => (message.ownTurn ? { ...message, role: 'system' } : message);
 
 export class OwnTurns implements OwnTurnOwner {
   /** Those that have not started, by the id their message gets. */

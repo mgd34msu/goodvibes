@@ -11,6 +11,7 @@ import {
   CredentialPoolManager,
   isPoolSecretKey,
   NativeAgentDriver,
+  type ConversationMessage,
 } from './index.ts';
 
 function openAiJsonReply(text: string, headers?: Record<string, string>): Response {
@@ -359,7 +360,7 @@ describe('CredentialPoolManager & NativeAgentDriver rotation, usageProbe, and hi
     await badSess.stop();
   });
 
-  test('rebuildSessionHistory replaces live history and invalidates CompactionManager/context edits', async () => {
+  test('a session opened again goes on from the conversation it is given', async () => {
     const sentMessages: Array<Array<{ role: string; content: string }>> = [];
     const driver = new NativeAgentDriver({
       tools: new ToolRegistry(),
@@ -371,31 +372,24 @@ describe('CredentialPoolManager & NativeAgentDriver rotation, usageProbe, and hi
       },
     });
 
-    const session = await driver.startSession({
+    const open = (history?: ConversationMessage[]) => driver.startSession({
       sessionId: 'sess_branch_rebuild',
       cwd: '/tmp',
       model: 'openai/gpt-4.1',
       systemPrompt: 'System instructions',
+      ...(history ? { history } : {}),
     });
-
-    await session.sendTurn(
+    const branchA = await open();
+    await branchA.sendTurn(
       'branch A message',
       { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => false },
       new AbortController().signal,
     );
-    const ids = session.getHistoryMessageIds!();
-    const userMsg = ids.find((m) => m.role === 'user');
-    expect(userMsg).toBeDefined();
-    session.addContextEdit!({ operation: 'omit', targetMessageId: userMsg!.id });
-    expect(session.getContextEdits!()).toHaveLength(1);
-
-    const rebuilt = driver.rebuildSessionHistory('sess_branch_rebuild', [
+    await branchA.stop();
+    const session = await open([
       { id: 'b2_u1', role: 'user', content: 'branch B prior user' },
       { id: 'b2_a1', role: 'assistant', content: 'branch B prior assistant' },
     ]);
-    expect(rebuilt).toBe(true);
-    expect(session.getContextEdits!()).toHaveLength(0);
-
     await session.sendTurn(
       'branch B next turn',
       { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => false },

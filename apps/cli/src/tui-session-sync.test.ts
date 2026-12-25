@@ -340,7 +340,7 @@ describe('tui session sync', () => {
 
     const cmds = createBuiltinSlashCommands();
     const completer = createInlineLineCompleter({
-      cwd: dir,
+      getCwd: () => dir,
       commands: cmds,
       slashMap: buildSlashCommandMap(cmds),
     });

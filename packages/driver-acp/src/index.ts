@@ -29,6 +29,7 @@ import {
   SteerNotPossibleError,
   sessionAutonomyLevel,
   spawnExternalProgram,
+  ProgramNotInstalledError,
   ProgramSignInNeededError,
   PROGRAM_STOP_GRACE_MS,
   resolveSafeProbeCwd,
@@ -44,6 +45,7 @@ import {
   type DriverTurnUsage,
   type DriverUsageLimits,
   type DriverUsageWindow,
+  type StoredConversations,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
 import type { AcpAgentTraits } from './agent-traits.ts';
@@ -97,6 +99,7 @@ import {
 } from './protocol-v2.ts';
 import { hasRawInputCommandPayload, hasRawInputWritePayload, runnerCeilingRefusal, type AcpRunnerCeilingTask } from './runner-ceiling.ts';
 import { AcpSessionSettings } from './session-settings.ts';
+import { ACP_REOPEN_TIMEOUT_MS, MODEL_LIST_FOLDER, openAcpConversations } from './stored-conversations.ts';
 import {
   acpFinalStatus,
   acpRequestToolCall,
@@ -545,7 +548,7 @@ export class AcpAgentDriver implements AgentDriver {
         if (list.models.length > 0) gotModels();
       },
     });
-    const cwd = await mkdtemp(join(tmpdir(), 'goodvibes-models-'));
+    const cwd = await mkdtemp(join(tmpdir(), MODEL_LIST_FOLDER));
     try {
       const session = await asking.startSession({ sessionId: 'models', cwd, startSignal });
       if (list.models.length === 0 && waitForModelsMs > 0) {
@@ -567,8 +570,20 @@ export class AcpAgentDriver implements AgentDriver {
     }
   }
 
-  async startSession(sessionOpts: DriverSessionOptions): Promise<DriverSession> {
-    await this.options.beforeStart?.(sessionOpts);
+  async openConversations({ cwd }: { readonly cwd?: string | undefined } = {}): Promise<StoredConversations> {
+    if (!this.options.spawnImpl && !resolveHarnessBinary(this.command()[0]!)) {
+      throw new ProgramNotInstalledError(`${this.displayName} is not installed.`);
+    }
+    const { proc } = this.launch({ sessionId: 'conversations', cwd: cwd ?? resolveSafeProbeCwd() });
+    return openAcpConversations({
+      program: proc,
+      name: this.displayName,
+      handshakeTimeoutMs: this.options.handshakeTimeoutMs,
+    });
+  }
+
+  /** Starts the program in the folder of a session, with what that session may open. */
+  private launch(sessionOpts: DriverSessionOptions) {
     const baseCmd = this.command();
     const rawCombinedAdditional = [
       ...(sessionOpts.additionalWorkspaceRoots ?? []),
@@ -682,6 +697,12 @@ export class AcpAgentDriver implements AgentDriver {
       throw new AcpHostError('spawn', err instanceof Error ? err.message : String(err), err);
     }
     this.options.onStarted?.(proc);
+    return { proc, baseEnv, level, folderMarks, extraWorkspaceRoots, combinedReadOnlyRoots, isNonOwnerSession };
+  }
+
+  async startSession(sessionOpts: DriverSessionOptions): Promise<DriverSession> {
+    await this.options.beforeStart?.(sessionOpts);
+    const { proc, baseEnv, level, folderMarks, extraWorkspaceRoots, combinedReadOnlyRoots, isNonOwnerSession } = this.launch(sessionOpts);
 
     const handshakeTimeoutMs = Math.max(500, this.options.handshakeTimeoutMs ?? ACP_HANDSHAKE_TIMEOUT_MS);
     const permissionWire = new AcpPermissionWire();
@@ -1691,6 +1712,7 @@ export class AcpAgentDriver implements AgentDriver {
               ? ['session/load', 'session/resume']
               : ['session/resume', 'session/load'];
           for (const resumeMethod of resumeMethods) {
+            const isAnnounced = resumeMethod === 'session/load' ? supportsLoadSession : supportsResumeSession;
             try {
               const rawResumed = await request(resumeMethod, {
                 sessionId: sessionOpts.resumeSessionId,
@@ -1698,7 +1720,7 @@ export class AcpAgentDriver implements AgentDriver {
                 mcpServers: acpMcpServers,
                 ...folderParams,
                 ...setupExtras(true),
-              }, handshakeTimeoutMs);
+              }, isAnnounced ? this.options.handshakeTimeoutMs ?? ACP_REOPEN_TIMEOUT_MS : handshakeTimeoutMs);
               return { created: asRecord(version2 ? setupFromVersion2(rawResumed) : rawResumed), resumed: true };
             } catch (err) {
               if (closed || stopping || disconnected) throw err;

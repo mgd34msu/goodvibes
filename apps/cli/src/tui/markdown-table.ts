@@ -8,7 +8,8 @@ import { createHash } from 'node:crypto';
 import { safeTerminalLink, sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import type { CopySource, FullTable } from './cell-grid.ts';
 import type { ReplyCodeRow } from './code-rows.ts';
-import { ansiBold, ansiItalic, ansiWrap, hexToFgSgr, type TuiThemePalette } from './themes.ts';
+import { formatEmphasis } from './emphasis.ts';
+import { ansiBold, ansiWrap, hexToFgSgr, type TuiThemePalette } from './themes.ts';
 import { getDisplayWidth, wrapAnsiLine } from './width.ts';
 
 /** One rendered row of Markdown. Table rows also say how they copy and which columns are drawing. */
@@ -45,7 +46,7 @@ const bareAddress = (address: string): string => address.trim().replace(/^(?:htt
 
 /** A link by its name alone, or with where it goes when it cannot be clicked or its name says it goes elsewhere. */
 function formatLink(label: string, target: string, theme: TuiThemePalette): string {
-  const name = formatEmphasis(label, theme);
+  const name = formatEmphasis(label, Boolean(theme.accent));
   const plainName = stripAllAnsi(name);
   const url = theme.accent ? safeTerminalLink(target) : undefined;
   const isNamedByAddress = bareAddress(plainName) === bareAddress(target);
@@ -54,13 +55,6 @@ function formatLink(label: string, target: string, theme: TuiThemePalette): stri
     return !isNamedByAddress && NAMES_ADDRESS_RE.test(plainName) ? `${link} (${url})` : link;
   }
   return isNamedByAddress ? name : `${name} (${target})`;
-}
-
-function formatEmphasis(text: string, theme: TuiThemePalette): string {
-  const colorOn = Boolean(theme.accent);
-  return text
-    .replace(/\*\*([^*]+)\*\*/g, (_m, b: string) => ansiBold(b, colorOn))
-    .replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, (_m, it: string) => ansiItalic(it, colorOn));
 }
 
 /** Code, or a link that is not a picture; the address may hold one pair of brackets and be followed by a title. */
@@ -74,7 +68,7 @@ export function formatMarkdownInline(text: string, theme: TuiThemePalette): stri
     done.push(code !== undefined ? ansiWrap(theme.code, code) : formatLink(label.replaceAll('`', ''), target, theme));
     return `\0${done.length - 1}\0`;
   });
-  return formatEmphasis(marked, theme).replace(/\0(\d+)\0/g, (_m, i: string) => done[Number(i)] ?? '');
+  return formatEmphasis(marked, Boolean(theme.accent), done);
 }
 
 export function isTableRow(line: string): boolean {

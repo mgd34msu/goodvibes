@@ -3,12 +3,15 @@ import { Activity, Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, Refresh
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   DRIVER_IDS,
+  KEEPS_CONVERSATIONS,
   PERMISSION_MODES,
   REASONING_EFFORTS,
   type DriverId,
   type PermissionMode,
   type ReasoningEffort,
 } from '@goodvibes/contracts';
+import { PROGRAM_SWITCHES } from '@goodvibes/contracts/programs';
+import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import {
   getDesktopInfo,
   isDesktopShell,
@@ -29,6 +32,7 @@ import {
   setWakeSettingsInStorage,
 } from '../lib/voice/wake-settings.ts';
 import { AutonomySlider } from './AutonomySlider.tsx';
+import { ImportButton } from './ImportButton.tsx';
 import { resolveProviderDisplayName } from './ModelPicker.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { ProgramSetupLine, useProgramSetups } from './ProgramSetup.tsx';
@@ -655,12 +659,17 @@ export function SettingsModal(props: {
                   )}
                 </div>
 
-                <ProgramSwitches
-                  client={client}
-                  isConnected={state.connection === 'connected'}
-                  onSet={(key, value) => callWithStepUp('settings.set', { key, value })}
-                  onError={notifyRpcErr}
-                />
+                {([['Conversations with Outside Programs', PROGRAM_SWITCHES], ['Usage History', USAGE_SWITCHES]] as const).map(([title, switches]) => (
+                  <ProgramSwitches
+                    key={title}
+                    title={title}
+                    switches={switches}
+                    client={client}
+                    isConnected={state.connection === 'connected'}
+                    onSet={(key, value) => callWithStepUp('settings.set', { key, value })}
+                    onError={notifyRpcErr}
+                  />
+                ))}
 
                 <div className="gv-card">
                   <strong>Max Tool Rounds</strong>
@@ -738,6 +747,9 @@ export function SettingsModal(props: {
                           </div>
                         </div>
                         {setup && <ProgramSetupLine setup={setup} setups={programSetups} />}
+                        {d.installed && KEEPS_CONVERSATIONS.includes(d.id) && (
+                          <span className="gv-row"><ImportButton className="gv-btn" program={d.id} /></span>
+                        )}
                         {d.installed && usage?.windows.length === 0 && usage.summary && (
                           <span className="gv-muted" style={{ fontSize: 11 }}>{usage.summary}</span>
                         )}

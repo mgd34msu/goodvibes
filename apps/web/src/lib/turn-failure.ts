@@ -33,7 +33,7 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
   const text = rawError.trim() || 'Unknown turn error';
   const lower = text.slice(0, MAX_CLASSIFY_CHARS).toLowerCase();
 
-  if (lower.startsWith('your message with the attached files is too large')) {
+  if (lower.startsWith('your message is too large for')) {
     return {
       category: 'context-length',
       title: 'Message too large',

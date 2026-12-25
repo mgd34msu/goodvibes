@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { ClientRuntimeState, EnvironmentPoolRecord } from '@goodvibes/client-runtime';
 import type { SessionRecord } from '@goodvibes/contracts';
+import { ImportButton } from '../components/ImportButton.tsx';
 import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
 import { Spark } from '../components/Spark.tsx';
 import type { PluginWidgetEntry } from '../lib/plugin-ui-state.ts';
@@ -360,6 +361,7 @@ export function AppSidebar(props: AppSidebarProps) {
                 Add
               </button>
             </div>
+            <ImportButton className="gv-nav-item" iconSize={15} />
           </div>
 
           <div className="gv-recent-header">

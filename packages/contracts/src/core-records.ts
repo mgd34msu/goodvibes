@@ -329,6 +329,8 @@ export const MessageRecordSchema = z.object({
   error: z.string().optional(),
   /** The user did not write this: the outside program went on by itself, for this reason. */
   ownTurn: OwnTurnReasonSchema.optional(),
+  /** The reply was stopped for the instruction that follows it. */
+  isSteered: z.boolean().optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });

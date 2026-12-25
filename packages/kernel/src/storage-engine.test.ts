@@ -675,6 +675,27 @@ describe('Storage Engine: migrations, WAL read worker, retention, and vacuum', (
     }
   });
 
+  test('another program that opens and closes the database does not cut the service off from its log', () => {
+    const dir = createTempDir('gv-second-program-');
+    const path = join(dir, 'goodvibes.db');
+    const inAnotherProgram = (): string => Bun.spawnSync([process.execPath, '-e', `
+      const db = new (require('bun:sqlite').Database)(${JSON.stringify(path)});
+      console.log(db.query("SELECT count(*) AS n FROM settings WHERE key LIKE 'kept_%'").get().n);
+      db.close();
+    `]).stdout.toString().trim();
+    const sink = new EventSink(path);
+    try {
+      const save = sink.db.query("INSERT INTO settings (key, value_json, updated_at) VALUES (?, '1', 0)");
+      save.run('kept_before');
+      expect(inAnotherProgram()).toBe('1');
+      save.run('kept_after');
+      expect(inAnotherProgram()).toBe('2');
+    } finally {
+      sink.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('event retention & archival: policy validation, cursor monotonicity on empty events, gap accuracy, chunked passes, active-turn exclusion & redacted .jsonl.gz archives', async () => {
     const dir = createTempDir('gv-p4-retention-');
     const outsideDir = createTempDir('gv-p4-outside-');

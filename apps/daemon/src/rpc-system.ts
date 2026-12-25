@@ -21,6 +21,7 @@ import {
   type ModuleContext,
   type PermissionMode,
   unrefTimer,
+  USAGE_SWITCHES,
 } from '@goodvibes/contracts';
 import { assertProviderDriverCompatible, type DriverSession } from '@goodvibes/driver-core';
 import { MAX_CONFIGURABLE_TOOL_ROUNDS } from '@goodvibes/driver-native';
@@ -51,6 +52,8 @@ import type { DaemonContext, PhoneCommandResultRecord } from './daemon-context.t
 import { buildDaemonPerfMetricsSnapshot, buildTransportMetricsSnapshot } from './daemon-perf.ts';
 import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, validateEventRetentionSetting } from './daemon-storage.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
+import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
+import { discoverProjectSkills } from './work-project.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
   'owner.',
@@ -81,7 +84,7 @@ const ADMIN_ONLY_SETTING_PREFIXES = [
   'plugins.',
   'permissions.neverrun',
   'events.retention.',
-  'sandbox.', 'a2a.', 'kanban.', 'bitbucket.', 'azdo.',
+  'sandbox.', 'safety.', 'a2a.', 'kanban.', 'bitbucket.', 'azdo.',
 ] as const;
 
 function isAdminOnlySettingKey(key: string): boolean {
@@ -260,19 +263,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         ...(p.id !== undefined ? { id: p.id } : {}),
         ...(p.defaultBranch !== undefined ? { defaultBranch: p.defaultBranch } : {}),
       });
-      if (live.skillsRegistry) {
-        try {
-          const sortedRoots = [...new Set(sink.listProjects().map((pr) => resolve(pr.path)))].sort((a, b) =>
-            a.localeCompare(b),
-          );
-          live.skillsRegistry.autoDiscover({
-            projectRoots: sortedRoots,
-            dataDir,
-          });
-        } catch {
-          // Auto-discovery is fail-safe and must not block project registration
-        }
-      }
+      discoverProjectSkills(daemon);
       return upserted;
     },
   });
@@ -468,6 +459,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         ...(p.workspaceRoot ? { workspaceRoot: p.workspaceRoot } : {}),
         ...(p.commandPrefix ? { commandPrefix: p.commandPrefix } : {}),
         ...(p.pathPrefix ? { pathPrefix: p.pathPrefix } : {}),
+        ...(!p.commandPrefix && !p.pathPrefix
+          ? { covers: p.toolName.trim() === '*' ? 'every tool' : `every use of ${p.toolName.trim()}` }
+          : {}),
       });
       return { rules: policy.listRules() };
     },
@@ -1291,7 +1285,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         syncClusterSetting(p.key, nextDefault);
         return { ok: true };
       }
-      if (PROGRAM_SWITCHES.some((option) => option.key === p.key) && p.value !== null && typeof p.value !== 'boolean') {
+      if ([...PROGRAM_SWITCHES, ...USAGE_SWITCHES].some((option) => option.key === p.key) && p.value !== null && typeof p.value !== 'boolean') {
         throw new Error(`${p.key} must be true or false`);
       }
       if (p.key === 'model.reasoningEffort') {
@@ -1417,6 +1411,18 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             throw new Error(`Overbroad wildcard origin refused: "${entry}"`);
           }
         }
+      }
+      if (p.key === TUNNEL_HOSTNAME_SETTING) {
+        if (p.value !== null && typeof p.value !== 'string') {
+          throw new Error(`${TUNNEL_HOSTNAME_SETTING} must be a string or null`);
+        }
+        valueToStore = p.value?.trim() ? parseTunnelHostname(p.value) : null;
+        if (valueToStore !== null && managedPolicy?.limits?.allowRemoteAccess === false) {
+          throw new Error(`Managed policy (${managedPolicy.organization}) prohibits remote access; cannot open GoodVibes to a tunnel.`);
+        }
+      }
+      if (p.key === 'safety.sandbox' && typeof p.value !== 'boolean') {
+        throw new Error('safety.sandbox must be a boolean');
       }
       if (p.key === 'update.releasesUrl') {
         if (p.value !== null && typeof p.value !== 'string') {

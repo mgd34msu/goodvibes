@@ -21,6 +21,7 @@ import {
   type SessionScopeLookup,
 } from '../auth-principals.ts';
 import type { DaemonContext } from '../daemon-context.ts';
+import { readAllowedRemoteOrigins } from '../remote-origins.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 
 export const MAX_RPC_BODY_BYTES = 2 * 1024 * 1024;
@@ -272,10 +273,7 @@ export function createHttpRequestHelpers(
 ): HttpRequestHelpers {
   const { host, sink, registry, live, auth } = daemon;
   const url = new URL(req.url);
-  const allowedRemoteOrigins = sink.getSetting<unknown>('remote.allowedOrigins', []);
-  const remoteOriginList = Array.isArray(allowedRemoteOrigins)
-    ? allowedRemoteOrigins.filter((o): o is string => typeof o === 'string')
-    : [];
+  const remoteOriginList = readAllowedRemoteOrigins(sink);
   const trustProxy = sink.getSetting<unknown>('remote.trustProxy', false) === true;
   const isRelayedContext = requestRelayedStorage.getStore() === true;
   const hasRemoteProxyHeader =

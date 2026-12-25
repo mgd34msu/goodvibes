@@ -30,6 +30,7 @@
         "@goodvibes/policy": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
+        "@goodvibes/secrets": "workspace:*",
         "@goodvibes/tools-core": "workspace:*",
         "tree-sitter-css": "0.25.0",
         "tree-sitter-javascript": "0.25.0",
@@ -104,6 +105,7 @@
         "@goodvibes/tools-core": "workspace:*",
         "@goodvibes/tracker-jira": "workspace:*",
         "@goodvibes/tracker-linear": "workspace:*",
+        "@goodvibes/usage-history": "workspace:*",
         "@goodvibes/vcs-git": "workspace:*",
         "zod": "^3.24.2",
       },
@@ -350,6 +352,7 @@
         "@goodvibes/policy": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
+        "@goodvibes/usage-history": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -741,6 +744,7 @@
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/policy": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -760,6 +764,15 @@
         "quickjs-emscripten-core": "0.32.0",
         "sqlite-vec": "0.1.9",
         "zod": "^3.24.2",
+      },
+    },
+    "packages/usage-history": {
+      "name": "@goodvibes/usage-history",
+      "version": "4.3.0",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/driver-core": "workspace:*",
+        "@goodvibes/kernel": "workspace:*",
       },
     },
     "packages/vcs-git": {
@@ -942,6 +955,8 @@
     "@goodvibes/tracker-jira": ["@goodvibes/tracker-jira@workspace:modules/tracker-jira"],
 
     "@goodvibes/tracker-linear": ["@goodvibes/tracker-linear@workspace:modules/tracker-linear"],
+
+    "@goodvibes/usage-history": ["@goodvibes/usage-history@workspace:packages/usage-history"],
 
     "@goodvibes/vcs-git": ["@goodvibes/vcs-git@workspace:packages/vcs-git"],
 

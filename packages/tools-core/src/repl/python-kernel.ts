@@ -637,7 +637,7 @@ export class PythonPtcKernelManager {
         ...(binds.extraRwBinds.length > 0 ? { extraRwBinds: binds.extraRwBinds } : {}),
         ...(binds.extraRoBinds.length > 0 ? { extraRoBinds: binds.extraRoBinds } : {}),
         ...(binds.readOnlyCwd ? { readOnlyCwd: true } : {}),
-        sandboxPolicy: 'contain',
+        sandboxPolicy: containment.useSandbox ? 'contain' : 'host',
         boundary: containment.requireBoundary ? 'required' : 'host-allowed',
         isolateNetwork: containment.isolateNetwork,
         stdin: 'pipe',
@@ -1116,7 +1116,7 @@ export class PythonPtcKernelManager {
       ...(activity.command !== undefined ? { command: activity.command } : {}),
       ...(activity.targetPaths !== undefined ? { targetPaths: activity.targetPaths } : {}),
       rawInput: args,
-      sandboxed: containment.hasOsContainment,
+      sandboxed: containment.hasOsContainment && containment.useSandbox,
       mode,
       signal: ctx.signal,
     };

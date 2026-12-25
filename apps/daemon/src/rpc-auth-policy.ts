@@ -115,6 +115,15 @@ const SCOPED_WRITE_FORBIDDEN: RpcAuthPolicy = Object.freeze({
   stepUp: 'relay',
 });
 
+/** For what changes nothing but how figures are shown, on several machines at a time. */
+const SCOPED_WRITE_FORBIDDEN_NO_STEPUP: RpcAuthPolicy = Object.freeze({
+  access: 'scoped',
+  requiredScopes: Object.freeze(['session:write']),
+  peerAllowed: false,
+  sessionScoped: 'forbidden',
+  stepUp: 'never',
+});
+
 const SCOPED_WRITE_SESSION_REQUIRED: RpcAuthPolicy = Object.freeze({
   access: 'scoped',
   requiredScopes: Object.freeze(['session:write']),
@@ -323,6 +332,10 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'contracts.verifyAttempt': SCOPED_WRITE_FORBIDDEN,
   'contracts.verifyCitations': SCOPED_WRITE_FORBIDDEN,
   'contracts.verifyExecutionProof': SCOPED_WRITE_FORBIDDEN,
+  'conversations.delete': ADMIN_FORBIDDEN_RELAY,
+  'conversations.import': ADMIN_FORBIDDEN_RELAY,
+  'conversations.list': ADMIN_FORBIDDEN_NO_STEPUP,
+  'conversations.programs': ADMIN_FORBIDDEN_NO_STEPUP,
   'daemon.boot.status': SCOPED_READ_FORBIDDEN,
   'daemon.health': SCOPED_READ_SESSION_FILTERED,
   'daemon.outbox.deadLetters': ADMIN_FORBIDDEN_RELAY,
@@ -665,6 +678,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'session.commands': SCOPED_READ_SESSION_REQUIRED,
   'session.compact': SCOPED_WRITE_SESSION_REQUIRED,
   'session.contextEdit': SCOPED_WRITE_SESSION_REQUIRED,
+  'session.contextUse': SCOPED_READ_SESSION_REQUIRED,
   'session.create': SCOPED_WRITE_PEER_FORBIDDEN,
   'session.delete': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'session.detail': SCOPED_READ_PEER_SESSION_REQUIRED,
@@ -741,6 +755,11 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'turn.cancel': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'turn.send': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'turn.steer': SCOPED_WRITE_PEER_SESSION_REQUIRED,
+  'usage.conversation': SCOPED_READ_FORBIDDEN,
+  'usage.countModel': SCOPED_WRITE_FORBIDDEN_NO_STEPUP,
+  'usage.history': SCOPED_READ_FORBIDDEN,
+  'usage.prices': SCOPED_READ_FORBIDDEN,
+  'usage.setPrice': SCOPED_WRITE_FORBIDDEN_NO_STEPUP,
   'v3.import': ADMIN_FORBIDDEN_RELAY,
   'voice.capture.backends': ADMIN_FORBIDDEN_RELAY,
   'voice.capture.cancel': ADMIN_FORBIDDEN_RELAY,

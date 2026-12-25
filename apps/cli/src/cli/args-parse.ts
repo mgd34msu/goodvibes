@@ -19,6 +19,8 @@ import { CLI_VERSION } from './version.ts';
 
 export { CLI_VERSION };
 
+export const IMPORT_USAGE = 'goodvibes sessions import [<program> [<id>...]] [--all] [--json]';
+
 /** Lightweight local resolver matching `@goodvibes/daemon` without importing the daemon graph. */
 export function resolveGoodVibesV4HomeFast(): string {
   return process.env['GOODVIBES_HOME'] ?? join(homedir(), '.goodvibes', 'v4');
@@ -273,6 +275,10 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
   sessions: [
     'goodvibes sessions [list|show <id>|export <id> [markdown|json]|resume <id>] [--json]',
     'Inspect, export, or resume persisted WAL SQLite sessions.',
+    '',
+    IMPORT_USAGE,
+    'List the conversations that Claude Code, Codex, OpenCode, Muse and ACP agents have in this folder (--all: in all folders), newest first.',
+    'With a program and ids from the list, import those: goodvibes sessions import codex <id>',
   ].join('\n'),
   auth: [
     'goodvibes auth [status|set <KEY> [--stdin]|delete <KEY> [--yes]|login github-copilot|poll github-copilot <codeId>]',
@@ -324,6 +330,12 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
 export function formatHostForUrl(host: string): string {
   return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
 }
+
+/** Options that only one command knows and reads itself. */
+const OWN_FLAGS: Readonly<Record<string, Readonly<Record<string, 'value' | 'switch'>>>> = {
+  pair: { '--origin': 'value' },
+  'mcp oauth': { '--allow-http': 'switch', '--allow-private-host': 'switch', '--code': 'value', '--state': 'value', '--iss': 'value' },
+};
 
 export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, dataDir?: string): ParsedCliArgs {
   const args = [...argv];
@@ -415,6 +427,11 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
       positional.push(raw);
       continue;
     }
+    // From the first word of the command on, everything belongs to the other computer.
+    if (positional[0] === 'ssh' && positional[1] === 'exec' && positional.length > 3) {
+      positional.push(raw);
+      continue;
+    }
     if (raw === '--') {
       stopFlags = true;
       if (positional[0] === 'plugin' || positional[0] === 'plugins') {
@@ -466,6 +483,12 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
     const eqIdx = raw.indexOf('=');
     const flag = eqIdx >= 0 ? raw.slice(0, eqIdx) : raw;
     const inlineVal = eqIdx >= 0 ? raw.slice(eqIdx + 1) : undefined;
+    const ownFlag = (OWN_FLAGS[positional.slice(0, 2).join(' ')] ?? OWN_FLAGS[positional[0] ?? ''])?.[flag];
+    if (ownFlag) {
+      positional.push(raw);
+      if (ownFlag === 'value' && inlineVal === undefined && i + 1 < args.length) positional.push(args[++i]!);
+      continue;
+    }
     const assertNoValue = (): void => {
       if (inlineVal !== undefined) throw new Error(`Flag "${flag}" does not accept a value`);
     };
@@ -992,7 +1015,7 @@ export function formatCliHelpText(parsed: Pick<ParsedCliArgs, 'helpTarget' | 'su
     '  goodvibes plugin <status|reload|bundles|init|validate|sign|verify|trust> Manage plugins & signed bundles',
     '  goodvibes setup | auth | doctor [explain|routing|hooks] [--strict] | status',
     '  goodvibes service <print|status|check|install|start|stop|restart|uninstall>',
-    '  goodvibes providers|models [list|current|use <m>|discover <p>] | drivers | sessions [list|show|export|resume]',
+    '  goodvibes providers|models [list|current|use <m>|discover <p>] | drivers | sessions [list|show|export|resume|import]',
     '  goodvibes ps|fleet [list|inspect|stop|clean|wait] [-w|--wide|--flat|--sort <k>|-q|--all]',
     '  goodvibes modules | secrets [list|set [--stdin]|delete] | config | work [list|show|create]',
     '  goodvibes remote [discover|pair] | pair | relay serve [--port 4880] | support-bundle [export [path]|inspect <path>] | open goodvibes://...',

@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
-import type { DriverTurnUsage } from '@goodvibes/driver-core';
 import { redactKnownValues } from '@goodvibes/redaction';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { signAwsSigV4Request } from './cloud-auth.ts';
@@ -19,7 +18,6 @@ import {
   MAX_NON_SSE_RESPONSE_BYTES,
   MAX_STREAM_TOOL_CALLS,
   nonEmptyString,
-  providerCostOrFallback,
   readSseLines,
   readWireJsonResponse,
   setHeaderCaseInsensitive,
@@ -325,10 +323,7 @@ export async function callOpenAiCompatible(
         const outputTokens = nonNegativeFiniteNumber(usageRec?.['completion_tokens']) ?? 0;
         const promptDetailsRec = asRecord(usageRec?.['prompt_tokens_details']);
         const cacheReadTokens = nonNegativeFiniteNumber(promptDetailsRec?.['cached_tokens']) ?? 0;
-        const freshInput = Math.max(0, promptTokens - cacheReadTokens);
-        const costUsd = usageRec && !endpoint.localOnly
-          ? providerCostOrFallback(model, { inputTokens: freshInput, outputTokens, cacheReadTokens })
-          : undefined;
+        const thinkingTokens = nonNegativeFiniteNumber(asRecord(usageRec?.['completion_tokens_details'])?.['reasoning_tokens']);
         return {
           text,
           toolCalls: deduplicateToolCallIds(toolCalls),
@@ -338,7 +333,7 @@ export async function callOpenAiCompatible(
                 inputTokens: promptTokens,
                 outputTokens,
                 cacheReadTokens,
-                ...(costUsd !== undefined ? { costUsd } : {}),
+                ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
               }
             : undefined,
         };
@@ -354,10 +349,11 @@ export async function callOpenAiCompatible(
       };
       const pendingTools = new Map<number, { id: string; name: string; args: string; malformedArgs?: boolean | undefined }>();
       const indexSlotMap = new Map<number, number>();
-      let usage: (DriverTurnUsage & { readonly cacheWriteTokens?: number | undefined; readonly cacheWriteLongTokens?: number | undefined }) | undefined;
+      let usage: ParsedLlmResponse['usage'];
       let lastPromptTokens = 0;
       let lastOutputTokens = 0;
       let lastCacheReadTokens = 0;
+      let lastThinkingTokens: number | undefined;
       let finishReason: string | undefined;
 
       const { sawDone } = await readSseLines(classified.stream, (data) => {
@@ -404,19 +400,12 @@ export async function callOpenAiCompatible(
           if (promptTokens !== undefined) lastPromptTokens = promptTokens;
           if (outputTokens !== undefined) lastOutputTokens = outputTokens;
           if (cacheReadTokens !== undefined) lastCacheReadTokens = cacheReadTokens;
-          const freshInput = Math.max(0, lastPromptTokens - lastCacheReadTokens);
-          const costUsd = endpoint.localOnly
-            ? undefined
-            : providerCostOrFallback(model, {
-                inputTokens: freshInput,
-                outputTokens: lastOutputTokens,
-                cacheReadTokens: lastCacheReadTokens,
-              });
+          lastThinkingTokens = nonNegativeFiniteNumber(asRecord(chunkUsageRec['completion_tokens_details'])?.['reasoning_tokens']) ?? lastThinkingTokens;
           usage = {
             inputTokens: lastPromptTokens,
             outputTokens: lastOutputTokens,
             cacheReadTokens: lastCacheReadTokens,
-            ...(costUsd !== undefined ? { costUsd } : {}),
+            ...(lastThinkingTokens !== undefined ? { thinkingTokens: lastThinkingTokens } : {}),
           };
         }
         const firstChoice = Array.isArray(chunk.choices) ? asRecord(chunk.choices[0]) : null;

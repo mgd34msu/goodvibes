@@ -1,27 +1,29 @@
 import { useEffect, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { isSwitchOn, PROGRAM_SWITCHES } from '@goodvibes/contracts/programs';
+import { isSwitchOn, type ProgramSwitch } from '@goodvibes/contracts/programs';
 
 /** What can be turned on and off for the outside programs. */
 export function ProgramSwitches(props: {
+  readonly title: string;
+  readonly switches: readonly ProgramSwitch[];
   readonly client: GoodVibesClient | null;
   readonly isConnected: boolean;
   readonly onSet: (key: string, value: boolean) => Promise<unknown>;
   readonly onError: (err: unknown) => void;
 }) {
-  const { client, isConnected, onSet, onError } = props;
+  const { title, switches, client, isConnected, onSet, onError } = props;
   const [stored, setStored] = useState<Readonly<Record<string, unknown>>>({});
 
   useEffect(() => {
     if (!client || !isConnected) return;
     let isGone = false;
-    for (const { key } of PROGRAM_SWITCHES) {
+    for (const { key } of switches) {
       void client.call<{ value?: unknown }>('settings.get', { key }).then(({ value }) => {
         if (!isGone) setStored((known) => ({ ...known, [key]: value }));
       }).catch(() => {});
     }
     return () => { isGone = true; };
-  }, [client, isConnected]);
+  }, [client, isConnected, switches]);
 
   const change = (key: string, value: boolean): void => {
     const before = stored[key];
@@ -34,8 +36,8 @@ export function ProgramSwitches(props: {
 
   return (
     <div className="gv-card">
-      <strong>Conversations with Outside Programs</strong>
-      {PROGRAM_SWITCHES.map((option) => (
+      <strong>{title}</strong>
+      {switches.map((option) => (
         <div key={option.key}>
           <label className="gv-check-label">
             <input

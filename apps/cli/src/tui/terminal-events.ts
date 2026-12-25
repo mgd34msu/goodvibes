@@ -16,11 +16,13 @@ import { stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
 import { MAX_COMPOSER_IMAGE_BYTES, MAX_COMPOSER_IMAGES, trackPasteFloodGuard } from './composer.ts';
 import type { TerminalEvent } from './compositor.ts';
+import { handleImportHit, searchImport } from './import-screen.ts';
 import {
   activateSettingsEntry,
   getSettingsTopics,
   handleHostsModalHit,
   handleWorkspaceModalKey,
+  showSelectedChange,
   switchChangesScope,
   toggleModuleEntry,
 } from './modal-key-handlers.ts';
@@ -72,6 +74,7 @@ import {
   type TuiSessionState,
 } from './tui-state.ts';
 import { withBlockText } from './tool-outputs.ts';
+import { handleUsageHit } from './usage-screen.ts';
 import type { PaintedWorkTreeBlock, WorkTreeKeyAction } from './work-tree.ts';
 
 const APPROVAL_KEY_GRACE_MS = 600;
@@ -426,7 +429,7 @@ export function handleTerminalEvent(
             }
           } else if (handlePluginsPanelsMouseHit(tui, actions, hit.id)) {
             return;
-          } else if (handleHostsModalHit(tui, actions, hit.id)) {
+          } else if (handleHostsModalHit(tui, actions, hit.id) || handleImportHit(tui, actions, hit.id) || handleUsageHit(tui, actions, hit.id)) {
             return;
           } else if (tui.activeWorkspaceModal?.kind === 'model') {
             if (hit.id === 'tab:back') {
@@ -498,7 +501,7 @@ export function handleTerminalEvent(
               if (Number.isFinite(idx) && idx >= 0 && idx < tui.activeWorkspaceModal.files.length) {
                 tui.activeWorkspaceModal.selectedIndex = idx;
                 tui.activeWorkspaceModal.diffScrollOffset = 0;
-                actions.renderNow();
+                showSelectedChange(tui, actions, tui.activeWorkspaceModal);
               }
             }
           } else if (hit.id.startsWith('bookmark:') && tui.activeWorkspaceModal?.kind === 'bookmarks') {
@@ -768,6 +771,7 @@ export function handleTerminalEvent(
         if (fHit.id === 'autonomy') safeOpenModal('autonomy');
         else if (fHit.id === 'changes') safeOpenModal('changes');
         else if (fHit.id === 'context') safeOpenModal('context');
+        else if (fHit.id === 'usage') safeOpenModal('usage');
         else if (fHit.id === 'model') safeOpenModal('model');
         else if (fHit.id === 'palette') {
           void actions.openCommandPalette().catch((err) => {
@@ -830,7 +834,8 @@ export function handleTerminalEvent(
     tui.pendingApprovalScopeConfirm = null;
     tui.selection.clear();
     tui.kbSelCursor = null;
-    const singleLinePaste = stripAllAnsi(ev.text).replace(/[\r\n]+/g, ' ');
+    // Many terminals send a line break as CR, which the cleaning would drop.
+    const singleLinePaste = stripAllAnsi(ev.text.replace(/[\r\n]+$/, '').replace(/[\r\n]+/g, ' '));
     if (tui.activeWorkspaceModal) {
       const wm = tui.activeWorkspaceModal;
       if (wm.kind === 'changes') {
@@ -887,6 +892,8 @@ export function handleTerminalEvent(
         wm.query += singleLinePaste;
         wm.selectedIndex = 0;
         actions.renderNow();
+      } else if (wm.kind === 'import') {
+        searchImport(wm, wm.query + singleLinePaste);
       } else if (wm.kind === 'settings' || wm.kind === 'sessions' || wm.kind === 'modules') {
         wm.query += singleLinePaste;
         wm.selectedIndex = 0;
@@ -914,7 +921,7 @@ export function handleTerminalEvent(
       actions.renderNow();
       return;
     }
-    tui.composer.insertPaste(stripAllAnsi(ev.text));
+    tui.composer.insertPaste(ev.text);
     actions.renderNow();
     return;
   }
@@ -1624,14 +1631,6 @@ export function handleDaemonEvent(
     dropSentPrompt(tui, env.event.itemId);
   } else if (env.event.type === 'turn.started') {
     tui.turnStartedAt = Date.now();
-  } else if (env.event.type === 'turn.tool_call') {
-    const toolName = env.event.tool.toolName;
-    const arg = env.event.tool.label !== toolName ? env.event.tool.label : '';
-    // Track file paths mutated during this session for Changes Modal `scope === 'session'`
-    if (['edit', 'write', 'multi_edit', 'undo_edit'].includes(toolName) && arg) {
-      const pathMatch = /(?:^|\s)([^\s:]+\.[A-Za-z0-9_-]+|[^\s:]+\/[^\s:]+)/.exec(arg);
-      if (pathMatch?.[1]) tui.sessionTouchedPaths.add(pathMatch[1].replace(/^\.\//, ''));
-    }
   } else if (env.event.type === 'turn.completed' || env.event.type === 'turn.cancelled' || env.event.type === 'turn.failed') {
     tui.turnStartedAt = null;
     if (env.event.type === 'turn.completed') actions.refreshGitDirty();

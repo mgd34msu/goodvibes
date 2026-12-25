@@ -1,18 +1,25 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import type { OwnPrice } from '@goodvibes/contracts/usage';
+import { listedPrice, modelKey, priceOrigin, ratesForRequest, type ListedPrice, type PriceList } from '@goodvibes/driver-core/price-list';
 
 /**
- * Full model pricing & context-window catalog with 5-tier pricing precedence,
- * 7-tier context-window resolution, learned provider-rejection limits, and
- * cache-read / 5m-write / 1h-write usage cost computation lifted from `main`.
+ * What a model costs and how much it can read at once: the user's own price, that of
+ * its provider, that of its maker in the downloaded list; the context window as given,
+ * learned from the provider or known; and the cost of a request with its cache reads
+ * and writes.
  */
 
-export interface DetailedModelPricing {
+export interface ModelPrice {
   readonly inputPerMTok: number;
   readonly outputPerMTok: number;
   readonly cacheReadPerMTok?: number | undefined;
   readonly cacheWritePerMTok?: number | undefined;
+  readonly longRequests?: ListedPrice['longRequests'];
+}
+
+export interface DetailedModelPricing extends ModelPrice {
   readonly contextWindow: number;
   readonly maxOutputTokens: number;
   readonly tier?: 'standard' | 'subscription' | undefined;
@@ -20,7 +27,8 @@ export interface DetailedModelPricing {
 }
 
 export type PricingResolution =
-  | { readonly status: 'priced'; readonly source: 'user' | 'provider' | 'catalog'; readonly rates: DetailedModelPricing; readonly provider?: string | undefined }
+  | { readonly status: 'priced'; readonly source: 'user' | 'provider' | 'list'; readonly rates: ModelPrice; readonly provider?: string | undefined }
+  | { readonly status: 'priced'; readonly source: 'catalog'; readonly rates: DetailedModelPricing; readonly provider?: string | undefined }
   | { readonly status: 'subscription'; readonly source: 'catalog' }
   | { readonly status: 'unknown' };
 
@@ -209,9 +217,29 @@ function splitModelKey(rawModel: string): { readonly provider?: string | undefin
 }
 
 export interface ResolvePricingOptions {
-  readonly userOverrides?: Readonly<Record<string, DetailedModelPricing>> | undefined;
-  readonly providerServedPricing?: Readonly<Record<string, DetailedModelPricing>> | undefined;
+  /** What the user says a model costs. */
+  readonly userOverrides?: Readonly<Record<string, ModelPrice>> | undefined;
+  /** What the provider itself takes for a model, by `provider/model`. */
+  readonly providerServedPricing?: Readonly<Record<string, ModelPrice>> | undefined;
+  /** The downloaded prices of the models' makers. The table in this file only stands in for a list that was never fetched. */
+  readonly list?: PriceList | undefined;
   readonly localProviderIds?: ReadonlySet<string> | undefined;
+}
+
+export function modelPrice({ input, output, cacheRead, cacheWrite, longRequests }: ListedPrice): ModelPrice {
+  return { inputPerMTok: input, outputPerMTok: output, cacheReadPerMTok: cacheRead, cacheWritePerMTok: cacheWrite, longRequests };
+}
+
+/** The prices the user gave, also those taken from another model. */
+export function userPrices(own: readonly OwnPrice[], list: PriceList | undefined): Readonly<Record<string, ModelPrice>> {
+  const byName = new Map(own.map((price) => [price.model, price]));
+  return Object.fromEntries(own.flatMap(({ model }) => {
+    const from = priceOrigin(model, byName);
+    if ('rates' in from) return [[model, modelPrice(from.rates)]];
+    if (from.listedAs === model) return [];
+    const same = resolveModelPricing(from.listedAs, { list });
+    return same.status === 'priced' ? [[model, same.rates]] : [];
+  }));
 }
 
 function addProviderSeparatorKeys(keys: Set<string>, provider: string | undefined, model: string): void {
@@ -253,9 +281,9 @@ export function resolveModelPricing(rawModel: string, options?: ResolvePricingOp
       if (hit) return { status: 'priced', source: 'user', rates: hit, ...(provider ? { provider } : {}) };
     }
   }
-  // 2. Provider-served API pricing (e.g. OpenRouter /v1/models)
+  // 2. What this very provider takes; the same model costs more or less elsewhere
   if (options?.providerServedPricing) {
-    for (const k of lookupKeys) {
+    for (const k of providerSeparatorKeys(rawModel)) {
       const hit = Object.hasOwn(options.providerServedPricing, k) ? options.providerServedPricing[k] : undefined;
       if (hit) return { status: 'priced', source: 'provider', rates: hit, ...(provider ? { provider } : {}) };
     }
@@ -297,6 +325,10 @@ export function resolveModelPricing(rawModel: string, options?: ResolvePricingOp
       },
       ...(provider ? { provider } : {}),
     };
+  }
+  if (options?.list) {
+    const listed = listedPrice(options.list, model);
+    return listed ? { status: 'priced', source: 'list', rates: modelPrice(listed), ...(provider ? { provider } : {}) } : { status: 'unknown' };
   }
   if (provider) {
     const normalizedProvider = provider === 'gemini' ? 'google' : provider;
@@ -348,6 +380,14 @@ function defaultCacheMultipliers(provider?: string): { readonly read: number; re
   return { read: 1.0, write: 1.0 };
 }
 
+/** Some makers take more for a request above a certain size. */
+function priceForSize(price: ModelPrice, inputTokens: number): ModelPrice {
+  const { inputPerMTok: input, outputPerMTok: output, longRequests } = price;
+  if (!longRequests) return price;
+  const { rates } = ratesForRequest({ input, output, cacheRead: price.cacheReadPerMTok, cacheWrite: price.cacheWritePerMTok, longRequests }, inputTokens, 'standard');
+  return modelPrice(rates);
+}
+
 /**
  * Exact usage cost in USD (returns `null` when model pricing is subscription or unknown — never coerced to `$0`).
  * Accounts for fresh input, output, cache reads, 5m cache writes (1.25x on Anthropic), and 1h cache writes (2.0x on Anthropic).
@@ -359,13 +399,13 @@ export function computeUsageCostUsd(
 ): number | null {
   const resolved = resolveModelPricing(rawModel, options);
   if (resolved.status !== 'priced') return null;
-  const mult = defaultCacheMultipliers(resolved.provider);
-  const rates = resolved.rates;
+  const mult = defaultCacheMultipliers(modelKey(rawModel).startsWith('claude-') ? 'anthropic' : resolved.provider);
 
   const freshInput = Math.max(0, usage.inputTokens);
   const output = Math.max(0, usage.outputTokens);
   const cacheRead = Math.max(0, usage.cacheReadTokens ?? 0);
   const cacheWrite = Math.max(0, usage.cacheWriteTokens ?? 0);
+  const rates = priceForSize(resolved.rates, freshInput + cacheRead + cacheWrite);
   const longWrite = mult.writeLong === undefined
     ? 0
     : Math.min(cacheWrite, Math.max(0, usage.cacheWriteLongTokens ?? 0));
@@ -409,6 +449,7 @@ interface PersistedContextWindowState {
   readonly overrides: Record<string, number>;
   readonly observed: Record<string, number>;
   readonly accepted: Record<string, number>;
+  readonly reported: Record<string, number>;
 }
 
 function clampContextWindow(tokens: number): number | null {
@@ -419,15 +460,54 @@ function clampContextWindow(tokens: number): number | null {
   return floored;
 }
 
+/** How much a model can read at once, and how much it can answer. */
+export interface ModelLimits {
+  readonly contextWindow?: number | undefined;
+  readonly maxOutputTokens?: number | undefined;
+}
+
+/** Providers whose own entry speaks for their models at providers that have none. */
+const MODEL_MAKERS: ReadonlySet<string> = new Set([
+  'anthropic', 'openai', 'google', 'xai', 'deepseek', 'mistral', 'moonshot', 'zai', 'minimax', 'qwen', 'xiaomi', 'stepfun', 'cohere', 'inceptionlabs',
+]);
+
+/** The name of a model without its provider, region, date and variant. */
+const bareModelName = (model: string): string =>
+  normalizedAnthropicCapKey(model.replace(/@default$/, '').replace(/:[a-z]+$/i, '')).replace(/^.*\//, '');
+
+/** Looks a model up in a downloaded list: as its provider has it, else as its maker has it. A local server decides by itself. */
+export function listedLimits(
+  models: ReadonlyArray<ModelLimits & { readonly id: string; readonly provider: string }>,
+): (model: string) => ModelLimits | undefined {
+  const byId = new Map<string, ModelLimits>();
+  const byMaker = new Map<string, ModelLimits>();
+  for (const entry of models) {
+    byId.set(entry.id.toLowerCase(), entry);
+    const name = bareModelName(entry.id);
+    if (MODEL_MAKERS.has(entry.provider) && !byMaker.has(name)) byMaker.set(name, entry);
+  }
+  return (rawModel) => {
+    const { provider, model } = splitModelKey(rawModel);
+    if (provider && (LOCAL_UNPRICED_PROVIDERS.has(provider) || provider.startsWith('custom:') || provider.startsWith('local-endpoint-'))) return undefined;
+    return byId.get(`${provider === 'gemini' ? 'google' : provider}/${model}`.toLowerCase()) ?? byMaker.get(bareModelName(model));
+  };
+}
+
 export class ContextWindowRegistry {
   private readonly overrides = new Map<string, number>();
   private readonly observed = new Map<string, number>();
   private readonly accepted = new Map<string, number>();
   private readonly providerApiReported = new Map<string, number>();
   private readonly persistPath?: string | undefined;
+  private readonly listed?: ((model: string) => ModelLimits | undefined) | undefined;
 
-  constructor(options?: { readonly persistPath?: string | undefined }) {
+  constructor(options?: {
+    readonly persistPath?: string | undefined;
+    /** What the downloaded model list says. The table in this file only stands in for a list that was never fetched. */
+    readonly listed?: ((model: string) => ModelLimits | undefined) | undefined;
+  }) {
     this.persistPath = options?.persistPath;
+    this.listed = options?.listed;
     if (this.persistPath) {
       this.hydrateFromDisk();
     }
@@ -449,6 +529,10 @@ export class ContextWindowRegistry {
         const clamped = typeof v === 'number' ? clampContextWindow(v) : null;
         if (clamped !== null) this.accepted.set(k, clamped);
       }
+      for (const [k, v] of Object.entries(raw.reported ?? {})) {
+        const clamped = typeof v === 'number' ? clampContextWindow(v) : null;
+        if (clamped !== null) this.providerApiReported.set(k, clamped);
+      }
     } catch {
       // Ignore corrupt override file
     }
@@ -461,6 +545,7 @@ export class ContextWindowRegistry {
       overrides: Object.fromEntries(this.overrides),
       observed: Object.fromEntries(this.observed),
       accepted: Object.fromEntries(this.accepted),
+      reported: Object.fromEntries(this.providerApiReported),
     };
     const tmp = `${this.persistPath}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}`;
     try {
@@ -492,13 +577,20 @@ export class ContextWindowRegistry {
   }
 
   recordProviderReportedWindow(modelKey: string, tokens: number): void {
-    const clamped = clampContextWindow(tokens);
-    if (clamped !== null) {
-      for (const k of providerSeparatorKeys(modelKey)) {
-        if (k !== modelKey) this.providerApiReported.delete(k);
-      }
+    this.recordProviderReportedWindows([[modelKey, tokens]]);
+  }
+
+  /** What the provider itself says in its list of models. */
+  recordProviderReportedWindows(windows: ReadonlyArray<readonly [model: string, tokens: number]>): void {
+    let isChanged = false;
+    for (const [modelKey, tokens] of windows) {
+      const clamped = clampContextWindow(tokens);
+      if (clamped === null || this.providerApiReported.get(modelKey) === clamped) continue;
+      for (const k of providerSeparatorKeys(modelKey)) this.providerApiReported.delete(k);
       this.providerApiReported.set(modelKey, clamped);
+      isChanged = true;
     }
+    if (isChanged) this.persist();
   }
 
   /** Record a stated context-window limit learned from a provider HTTP 400/413/422 rejection. */
@@ -579,6 +671,8 @@ export class ContextWindowRegistry {
         return { tokens: rep, provenance: 'provider_api', origin: `provider_api:${k}` };
       }
     }
+    const listed = clampContextWindow(this.listed?.(rawModel)?.contextWindow ?? 0);
+    if (listed !== null) return { tokens: listed, provenance: 'catalog', origin: 'models.dev' };
     const normalizedProvider = provider === 'gemini' ? 'google' : provider;
     if (normalizedProvider) {
       // Skip subscription-only catch-all entries (`match: /.+/`) so e.g. `github-copilot/claude-sonnet-4` resolves via real model catalog

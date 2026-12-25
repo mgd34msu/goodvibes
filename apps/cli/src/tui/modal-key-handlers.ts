@@ -1,4 +1,5 @@
 import type { TerminalEvent } from './compositor.ts';
+import { backInImport, handleImportKey } from './import-screen.ts';
 import type { KeybindingsManager } from './keybindings.ts';
 import {
   handleBookmarksModalKey,
@@ -6,6 +7,8 @@ import {
   handleCompactionModalKey,
   handleContextModalKey,
   handleInspectorModalKey,
+  openChangesModal,
+  showSelectedChange,
   switchChangesScope,
 } from './modal-keys/changes-inspectors.ts';
 import {
@@ -13,8 +16,6 @@ import {
   callAutoEnableRpc,
   clearModalConfirm,
   getSettingsTopics,
-  loadChangesModalFiles,
-  loadRecentCommits,
   loadResourceInspector,
   mapRpcMcpServerEntry,
 } from './modal-keys/loaders.ts';
@@ -46,17 +47,18 @@ import {
 } from './modal-keys/settings-modules.ts';
 import { cancelShownSignIn, handleProgramServerKey } from './program-sign-in.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
+import { handleUsageKey, leaveUsagePart } from './usage-screen.ts';
 
 export {
   activateSettingsEntry,
   callAutoEnableRpc,
   getSettingsTopics,
   handleHostsModalHit,
-  loadChangesModalFiles,
-  loadRecentCommits,
   loadResourceInspector,
   mapRpcMcpServerEntry,
+  openChangesModal,
   openHostsWorkspaceModal,
+  showSelectedChange,
   switchChangesScope,
   toggleModuleEntry,
 };
@@ -182,6 +184,8 @@ export function handleWorkspaceModalKey(
       actions.renderNow();
       return;
     }
+    if (wm.kind === 'import' && !(ev.ctrl && ev.name === 'c') && backInImport(actions, wm)) return;
+    if (wm.kind === 'usage' && !(ev.ctrl && ev.name === 'c') && leaveUsagePart(actions, wm)) return;
     if (wm.kind === 'theme') {
       actions.setThemeId(wm.originalThemeId);
     }
@@ -201,6 +205,9 @@ export function handleWorkspaceModalKey(
       return;
     case 'sessions':
       handleSessionsModalKey(tui, actions, wm, ev, nav);
+      return;
+    case 'import':
+      handleImportKey(tui, actions, wm, ev, nav);
       return;
     case 'modules':
       handleModulesModalKey(tui, actions, wm, ev, nav);
@@ -249,6 +256,9 @@ export function handleWorkspaceModalKey(
       return;
     case 'setup':
       handleOnboardingModalKey(tui, actions, wm, ev, nav);
+      return;
+    case 'usage':
+      handleUsageKey(tui, actions, wm, ev, nav);
       return;
   }
 }

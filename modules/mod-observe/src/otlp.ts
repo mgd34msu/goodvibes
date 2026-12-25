@@ -225,7 +225,8 @@ export interface OtlpDeltaMetricsParams {
   readonly endMs: number;
   readonly inputTokens: number;
   readonly outputTokens: number;
-  readonly costUsd: number;
+  /** Left out of the metrics when it is not known. */
+  readonly costUsd?: number | undefined;
 }
 
 export function buildOtlpDeltaMetricsPayload(
@@ -241,7 +242,6 @@ export function buildOtlpDeltaMetricsPayload(
   const endNano = formatEpochMsAsUnixNano(endClamped);
   const safeInputTokens = clampFiniteInt(params.inputTokens);
   const safeOutputTokens = clampFiniteInt(params.outputTokens);
-  const safeCostUsd = clampFiniteNonNegDouble(params.costUsd);
   const safeServiceName = redactLogText(serviceName, redactionContext).slice(0, 128);
   const safeServiceVersion = redactLogText(serviceVersion, redactionContext).slice(0, 128);
   return {
@@ -273,14 +273,14 @@ export function buildOtlpDeltaMetricsPayload(
                   dataPoints: [{ startTimeUnixNano: startNano, timeUnixNano: endNano, asInt: String(safeOutputTokens) }],
                 },
               },
-              {
+              ...(params.costUsd === undefined ? [] : [{
                 name: 'goodvibes.cost.usd',
                 sum: {
                   aggregationTemporality: 1, // AGGREGATION_TEMPORALITY_DELTA (rolling window / per-turn delta)
                   isMonotonic: true,
-                  dataPoints: [{ startTimeUnixNano: startNano, timeUnixNano: endNano, asDouble: safeCostUsd }],
+                  dataPoints: [{ startTimeUnixNano: startNano, timeUnixNano: endNano, asDouble: clampFiniteNonNegDouble(params.costUsd) }],
                 },
-              },
+              }]),
             ],
           },
         ],

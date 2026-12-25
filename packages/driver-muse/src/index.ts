@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import type { ApprovalQuestion, ApprovalScope, AttachmentRecord, DriverStatusRecord, RiskClass } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
@@ -27,6 +27,7 @@ import {
   resolveEffectiveHarnessRiskClass,
   resolveEffectiveTurnInputParty,
   resolveHarnessBinary,
+  resolveSafeProbeCwd,
   isFullAccessLevel,
   isListedModel,
   sessionAutonomyLevel,
@@ -34,6 +35,7 @@ import {
   showTaskList,
   spawnExternalProgram,
   PROGRAM_STOP_GRACE_MS,
+  ProgramNotInstalledError,
   SteerNotPossibleError,
   usableChoice,
   type AgentDriver,
@@ -47,6 +49,9 @@ import {
   type DriverTurnResult,
   type DriverTurnUsage,
   type DriverUsageLimits,
+  type ExternalProgramOptions,
+  type ProgramRecordFolders,
+  type StoredConversations,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
 import {
@@ -69,6 +74,7 @@ import {
   museTokens,
   sanitizeMuseErrorText as sanitizeDriverErrorText,
 } from './session-helpers.ts';
+import { openMuseConversations } from './stored-conversations.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
 export { buildMuseServeArgs } from './session-helpers.ts';
@@ -313,7 +319,16 @@ export class MuseAgentDriver implements AgentDriver {
     windows: [],
   };
 
+  /** Muse's own folder, once a session has named it. */
+  private home: string | undefined;
+
   constructor(private readonly options: MuseDriverOptions = {}) {}
+
+  recordFolders(): ProgramRecordFolders {
+    const { env } = this.options;
+    const usual = join(getEnvCaseInsensitive(env, 'HOME') || getEnvCaseInsensitive(env, 'USERPROFILE') || homedir(), '.muse');
+    return { account: this.home ?? usual, others: [usual] };
+  }
 
   async probeStatus(): Promise<DriverStatusRecord> {
     if (this.options.statusRunImpl) {
@@ -373,6 +388,46 @@ export class MuseAgentDriver implements AgentDriver {
     return this.lastUsage;
   }
 
+  async openConversations(): Promise<StoredConversations> {
+    const bin = this.options.binaryPath ?? 'muse';
+    const found = this.options.spawnImpl ? bin : resolveHarnessBinary(bin, { env: this.options.env });
+    if (!found) throw new ProgramNotInstalledError('Muse is not installed.');
+    return openMuseConversations(this.serve([found, 'serve', '--disable-shell', '--disable-write'], {
+      cwd: resolveSafeProbeCwd(),
+      env: buildMuseHarnessEnv(this.options.env ?? process.env),
+    }));
+  }
+
+  private serve(
+    command: readonly string[],
+    { cwd, env, workspaceRoots, extraRoBinds }: Pick<ExternalProgramOptions, 'cwd' | 'workspaceRoots' | 'extraRoBinds'>
+      & { readonly env: Record<string, string> },
+  ): MuseSubprocessLike {
+    if (this.options.spawnImpl) return this.options.spawnImpl(command, { cwd, env });
+    const handle = spawnExternalProgram(command, {
+      cwd,
+      env,
+      driverId: 'muse',
+      requireOsContainment: this.options.requireOsContainment,
+      workspaceRoots,
+      extraRoBinds,
+      stateDir: this.options.stateDir,
+      spawnContainedImpl: this.options.spawnContainedImpl,
+    });
+    if (!handle.stdin || !handle.stdout) {
+      try { handle.kill(); } catch { /* ignore */ }
+      throw new Error('Muse Code CLI failed to open stdio pipes');
+    }
+    return {
+      pid: handle.pid,
+      stdin: handle.stdin,
+      stdout: handle.stdout,
+      stderr: handle.stderr,
+      exited: handle.exited,
+      kill: (sig) => handle.kill(sig),
+    };
+  }
+
   async startSession(sessionOpts: DriverSessionOptions): Promise<DriverSession> {
     assertDriverModelCompatible('muse', sessionOpts.model);
     const bin = this.options.binaryPath ?? resolveHarnessBinary('muse', { env: this.options.env }) ?? 'muse';
@@ -400,33 +455,12 @@ export class MuseAgentDriver implements AgentDriver {
     // At Off Muse keeps its shell and file tools and asks; a message from a channel goes without them.
     const museServeArgs = buildMuseServeArgs(bin, isNonOwnerSession, extraWorkspaceRoots, fullAccess);
 
-    let proc: MuseSubprocessLike;
-    if (this.options.spawnImpl) {
-      proc = this.options.spawnImpl(museServeArgs, { cwd: sessionOpts.cwd, env });
-    } else {
-      const handle = spawnExternalProgram(museServeArgs, {
-        cwd: sessionOpts.cwd,
-        env,
-        driverId: 'muse',
-        requireOsContainment: this.options.requireOsContainment,
-        workspaceRoots: workspaceBinds,
-        extraRoBinds: sessionOpts.attachmentsDir ? [sessionOpts.attachmentsDir] : undefined,
-        stateDir: this.options.stateDir,
-        spawnContainedImpl: this.options.spawnContainedImpl,
-      });
-      if (!handle.stdin || !handle.stdout) {
-        try { handle.kill(); } catch { /* ignore */ }
-        throw new Error('Muse Code CLI failed to open stdio pipes');
-      }
-      proc = {
-        pid: handle.pid,
-        stdin: handle.stdin,
-        stdout: handle.stdout,
-        stderr: handle.stderr,
-        exited: handle.exited,
-        kill: (sig) => handle.kill(sig),
-      };
-    }
+    const proc = this.serve(museServeArgs, {
+      cwd: sessionOpts.cwd,
+      env,
+      workspaceRoots: workspaceBinds,
+      extraRoBinds: sessionOpts.attachmentsDir ? [sessionOpts.attachmentsDir] : undefined,
+    });
 
     let nextId = 1;
     let closed = false;
@@ -1479,6 +1513,8 @@ export class MuseAgentDriver implements AgentDriver {
       if (schemaVersion !== undefined && schemaVersion !== 1) {
         throw new Error(`This Muse version speaks protocol ${String(schemaVersion)}; GoodVibes supports 1.`);
       }
+      const museHome = initResult?.['museHome'];
+      if (typeof museHome === 'string' && isAbsolute(museHome)) this.home = museHome;
       const initialized = writeMsg({ jsonrpc: '2.0', method: 'initialized' });
       if (!initialized.ok) throw initialized.error;
       const grantedCapabilities = Array.isArray(initResult?.['grantedCapabilities'])

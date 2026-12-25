@@ -328,59 +328,6 @@ describe('driver-native wire, compaction, catalog, warming, and auth hardening',
     await sess2.stop();
   });
 
-  test('M-16: multi-turn rollback(2) succeeds after compaction preserves prior user turns in tail', async () => {
-    const captured: Array<Array<{ role: string; content: string }>> = [];
-    let callNum = 0;
-    const driver = new NativeAgentDriver({
-      tools: new ToolRegistry(),
-      dnsLookupFn: publicDns,
-      maxRetries: 0,
-      maxContextChars: 1_400,
-      resolveEndpoint: () => ({ kind: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-rb' }),
-      fetchImpl: async (_url, init) => {
-        callNum += 1;
-        const body = JSON.parse(String(init?.body ?? '{}')) as { messages: Array<{ role: string; content: string }> };
-        captured.push(body.messages);
-        return Response.json({ choices: [{ finish_reason: 'stop', message: { content: `ans-${callNum}` } }] });
-      },
-    });
-
-    const priorHistory = [
-      { role: 'user' as const, content: `ancient-1 ${'X'.repeat(800)}` },
-      { role: 'assistant' as const, content: `ancient-a1 ${'Y'.repeat(800)}` },
-      { role: 'user' as const, content: 'preserved-turn-2' },
-      { role: 'assistant' as const, content: 'preserved-ans-2' },
-    ];
-    const sess = await driver.startSession({
-      sessionId: 's-multi-rb',
-      cwd: '/tmp',
-      model: 'openai/gpt-4.1',
-      systemPrompt: 'sys',
-      history: priorHistory,
-    });
-
-    await sess.sendTurn(
-      'turn-3-current',
-      { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
-      new AbortController().signal,
-    );
-    expect(captured[0]?.some((m) => m.content === 'preserved-turn-2')).toBe(true);
-    expect(captured[0]?.some((m) => m.content === 'turn-3-current')).toBe(true);
-
-    const ok = await sess.rollback!(2);
-    expect(ok).toBe(true);
-
-    await sess.sendTurn(
-      'turn-after-rb2',
-      { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
-      new AbortController().signal,
-    );
-    expect(captured[1]?.some((m) => m.content === 'turn-3-current')).toBe(false);
-    expect(captured[1]?.some((m) => m.content === 'preserved-turn-2')).toBe(false);
-    expect(captured[1]?.some((m) => m.content === 'turn-after-rb2')).toBe(true);
-    await sess.stop();
-  });
-
   test('M-17 & L-18: ModelCatalogService never caches fallback defaults or wipes rich cache on force: true, and strips positive rates on :free models', async () => {
     const parsedFree = parseModelsDevApiJson(
       {

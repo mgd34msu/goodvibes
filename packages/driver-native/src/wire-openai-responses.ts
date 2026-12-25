@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
-import { redactKnownValues } from '@goodvibes/redaction';
+import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { ProviderHttpError, withRetry } from './retry.ts';
 import {
@@ -531,7 +531,7 @@ export async function callOpenAiResponses(
           let malformedArgs = Boolean(acc.malformedArgs);
           if (!malformedArgs) {
             try {
-              const parsed = JSON.parse(acc.args || '{}') as unknown;
+              const parsed = parseJsonExactly(acc.args || '{}');
               if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
               else malformedArgs = true;
             } catch {
@@ -607,7 +607,7 @@ export async function callOpenAiResponses(
             if (rawArgs !== undefined && rawArgs !== null) {
               if (typeof rawArgs === 'string') {
                 try {
-                  const parsed = JSON.parse(rawArgs || '{}') as unknown;
+                  const parsed = parseJsonExactly(rawArgs || '{}');
                   const parsedRec = asRecord(parsed);
                   if (parsedRec) args = parsedRec;
                   else malformedArgs = true;

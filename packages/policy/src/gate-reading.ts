@@ -10,7 +10,7 @@ import {
   type YesNoReading,
   withCallLimit,
 } from '@goodvibes/judgment';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { parseJsonExactly, redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
   autonomousDispositionBattery,
   boundaryBattery,
@@ -409,7 +409,7 @@ function equalsAllowingCanonicalJsonString(
     const trimmed = orig.trim();
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
       try {
-        return JSON.stringify(JSON.parse(trimmed)) === red;
+        return JSON.stringify(parseJsonExactly(trimmed)) === red;
       } catch {
         return false;
       }

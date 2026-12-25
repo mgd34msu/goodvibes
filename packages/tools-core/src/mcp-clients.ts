@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { redactKnownValues, secretValuesIn } from '@goodvibes/redaction';
+import { isLongNumber, parseJsonExactly, redactKnownValues, roundLongNumbers, secretValuesIn } from '@goodvibes/redaction';
 import {
   assertNotGoodVibesProductHome,
   buildSanitizedEnv,
@@ -152,6 +152,9 @@ interface JsonRpcMessage {
   readonly result?: unknown;
   readonly error?: { readonly code?: number | undefined; readonly message?: string | undefined; readonly data?: unknown } | undefined;
 }
+
+/** What a tool returns keeps all digits of its numbers. Code reads the rest, the schemas of the tools for example, and needs JavaScript's. */
+const resultOf = (method: string, result: unknown): unknown => (method === 'tools/call' ? result : roundLongNumbers(result));
 
 export class McpHttpRedirectError extends Error {
   readonly status: number;
@@ -301,7 +304,7 @@ async function handleServerInitiatedRequest(
       error: { code: MCP_ERROR_CODES.METHOD_NOT_FOUND, message: 'Client does not support elicitation' },
     };
   }
-  const parsed = parseElicitationParams(msg.id, serverId, msg.params);
+  const parsed = parseElicitationParams(isLongNumber(msg.id) ? msg.id.rawJSON : msg.id, serverId, roundLongNumbers(msg.params));
   if (!parsed.ok) {
     return {
       jsonrpc: '2.0',
@@ -559,10 +562,11 @@ abstract class McpClientBase {
     this.lastAnswerAt = Date.now();
     if (msg.id !== undefined) return;
     if (msg.method === 'notifications/tools/list_changed') this.reportChangedTools();
-    if (msg.method === 'notifications/progress' && isPlainJsonObject(msg.params)) {
-      const said = describeMcpProgress(msg.params);
-      if (said !== undefined) this.progressOf.get(String(msg.params['progressToken']))?.(said);
-    }
+    if (msg.method !== 'notifications/progress') return;
+    const params = roundLongNumbers(msg.params);
+    if (!isPlainJsonObject(params)) return;
+    const said = describeMcpProgress(params);
+    if (said !== undefined) this.progressOf.get(String(params['progressToken']))?.(said);
   }
 
   /** What a local server has computed so far, in ms of processor time. */
@@ -688,7 +692,7 @@ abstract class McpClientBase {
 const MAX_PENDING_SERVER_REQUESTS = 16;
 
 function isValidJsonRpcRequest(msg: JsonRpcMessage): boolean {
-  const validId = typeof msg.id === 'string' || (typeof msg.id === 'number' && Number.isFinite(msg.id));
+  const validId = typeof msg.id === 'string' || (typeof msg.id === 'number' && Number.isFinite(msg.id)) || isLongNumber(msg.id);
   return msg.jsonrpc === '2.0' && typeof msg.method === 'string' && validId;
 }
 
@@ -1241,7 +1245,7 @@ export class McpStdioPluginClient extends McpClientBase {
           bufferedBytes = Buffer.byteLength(buf, 'utf8');
           if (!line) continue;
           try {
-            const parsed: unknown = JSON.parse(line);
+            const parsed = parseJsonExactly(line);
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
             const msg = parsed as JsonRpcMessage;
             this.hear(msg);
@@ -1345,7 +1349,7 @@ export class McpStdioPluginClient extends McpClientBase {
     } catch (err) {
       this.pending.get(id)?.reject(err instanceof Error ? err : new Error(String(err)));
     }
-    return answer;
+    return resultOf(method, await answer);
   }
 
   getPinEndpoint(): string {
@@ -1641,7 +1645,7 @@ export class McpHttpSseClient extends McpClientBase {
     if (!trimmed || trimmed === '[DONE]') return;
     let parsed: unknown;
     try {
-      parsed = JSON.parse(trimmed);
+      parsed = parseJsonExactly(trimmed);
     } catch {
       return;
     }
@@ -1800,7 +1804,7 @@ export class McpHttpSseClient extends McpClientBase {
         if (body.truncated) {
           throw new Error(`MCP HTTP+SSE "${this.config.id}" JSON response exceeded ${MAX_JSON_RESPONSE_BYTES} byte cap`);
         }
-        const parsedRaw: unknown = JSON.parse(body.text || '{}');
+        const parsedRaw = parseJsonExactly(body.text || '{}');
         if (parsedRaw && typeof parsedRaw === 'object' && !Array.isArray(parsedRaw)) {
           const parsed = parsedRaw as JsonRpcMessage;
           if (parsed.id === id && isValidJsonRpcResponse(parsed)) {
@@ -1820,7 +1824,7 @@ export class McpHttpSseClient extends McpClientBase {
     } else {
       await cancelResponseBody(resp);
     }
-    return answer;
+    return resultOf(method, await answer);
   }
 
   getPinEndpoint(): string {
@@ -2026,7 +2030,7 @@ export class McpHttpClient extends McpClientBase {
       if (!payload || payload === '[DONE]') return;
       let parsed: unknown;
       try {
-        parsed = JSON.parse(payload);
+        parsed = parseJsonExactly(payload);
       } catch {
         return;
       }
@@ -2247,7 +2251,7 @@ export class McpHttpClient extends McpClientBase {
       if (matched.error !== undefined && matched.error !== null) {
         throw extractJsonRpcError(matched.error, 'MCP HTTP SSE error', this.config, this.oauthToken);
       }
-      return matched.result;
+      return resultOf(method, matched.result);
     }
 
     const body = await readBoundedTextStream(resp, MAX_JSON_RESPONSE_BYTES);
@@ -2260,7 +2264,7 @@ export class McpHttpClient extends McpClientBase {
     }
     let parsedRaw: unknown;
     try {
-      parsedRaw = JSON.parse(trimmed);
+      parsedRaw = parseJsonExactly(trimmed);
     } catch {
       throw new Error(`MCP HTTP "${this.config.id}" request "${method}" returned non-JSON response body`);
     }
@@ -2274,7 +2278,7 @@ export class McpHttpClient extends McpClientBase {
     if (parsed.error !== undefined && parsed.error !== null) {
       throw extractJsonRpcError(parsed.error, 'MCP HTTP error', this.config, this.oauthToken);
     }
-    return parsed.result;
+    return resultOf(method, parsed.result);
   }
 
   protected async notify(method: string, params: unknown): Promise<void> {
@@ -2479,7 +2483,7 @@ export class McpHttpClient extends McpClientBase {
           const trimmed = evt.data.trim();
           if (!trimmed) return;
           try {
-            const parsed: unknown = JSON.parse(trimmed);
+            const parsed = parseJsonExactly(trimmed);
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
             const msg = parsed as JsonRpcMessage;
             this.hear(msg);

@@ -5,6 +5,7 @@ import type {
   QuickJSHandle,
   VmCallResult,
 } from 'quickjs-emscripten-core';
+import { isLongNumber } from '@goodvibes/redaction';
 import { createIsolatedQuickJsModule } from '../quickjs-module.ts';
 import {
   assertQuickJsAllocated,
@@ -214,8 +215,10 @@ export async function createQuickJsVmSession(
   const refusalRegistry = new Map<string, PluginTierRefusalError>();
   let refusalSeq = 0;
 
-  const dumpVm = (handle: QuickJSHandle): unknown =>
-    safeDumpVm(ctx, handle, { intrinsics, checkInterrupted: isInterrupted });
+  const dumpVm = (handle: QuickJSHandle): unknown => {
+    const value = safeDumpVm(ctx, handle, { intrinsics, checkInterrupted: isInterrupted });
+    return isLongNumber(value) ? value.rawJSON : value;
+  };
 
   const takeComplete = (handle: QuickJSHandle, onlyTooLarge: boolean): unknown => {
     let missing: string | undefined;

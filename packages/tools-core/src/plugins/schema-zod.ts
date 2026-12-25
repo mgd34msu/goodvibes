@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { RISK_CLASSES, type RiskClass } from '@goodvibes/contracts';
 import type { RuleWarning } from '@goodvibes/policy';
+import { roundLongNumbers } from '@goodvibes/redaction';
 import type { JsonSchemaObject } from '../json-schema.ts';
 import type { BundleActivationCallbacks, PluginHookStage } from './bundle-activation.ts';
 import type { BundleCapabilityGuard, BundleKind } from './bundles.ts';
@@ -90,7 +91,11 @@ export function jsonSchemaToZod(schema: JsonSchemaObject, depth = 0): z.ZodTypeA
       if (typeof schema['maximum'] === 'number' && Number.isFinite(schema['maximum'])) {
         n = n.max(schema['maximum']);
       }
-      return n;
+      // A long number is checked like one of JavaScript's and passed on with all its digits.
+      return z.unknown().superRefine((value, ctx) => {
+        const checked = n.safeParse(roundLongNumbers(value));
+        for (const issue of checked.error?.issues ?? []) ctx.addIssue(issue);
+      });
     }
     case 'boolean':
       return z.boolean();

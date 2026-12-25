@@ -5,14 +5,14 @@ import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contr
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_HOOKS_MIGRATIONS } from './migrations.ts';
-import { redactKnownValues } from '@goodvibes/redaction';
+import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpUrl,
   assertSafeServiceBaseUrl,
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
   pinnedHttpRequestAnyAddress,
-  readBoundedJsonStrict,
+  readBoundedTextStrict,
   resolveSafePublicDestination,
   resolveSafeServiceDestination, resolveShellCommandArgv,
   spawnContainedProcess,
@@ -288,7 +288,7 @@ function parseRichHookJson(raw: string): RichHookJsonParseResult {
   if (!trimmed.startsWith('{')) return { kind: 'none' };
   let parsedUnknown: unknown;
   try {
-    parsedUnknown = JSON.parse(trimmed);
+    parsedUnknown = parseJsonExactly(trimmed);
   } catch {
     return { kind: 'malformed', reason: 'Hook command returned malformed JSON payload (fail-closed)' };
   }
@@ -1173,7 +1173,7 @@ export class HookChainEngine {
           if (isJsonResp) {
             let parsed: unknown;
             try {
-              parsed = await readBoundedJsonStrict(resp, 32 * 1024, 'HTTP hook');
+              parsed = parseJsonExactly((await readBoundedTextStrict(resp, 32 * 1024, 'HTTP hook')).trim() || '{}');
             } catch (err) {
               const bodyDur = Date.now() - t0;
               if (!this.disposeController.signal.aborted && !context?.signal?.aborted && this.rules.get(rule.id) !== rule) {

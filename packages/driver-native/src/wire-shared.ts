@@ -6,7 +6,7 @@ import {
   type DriverSession,
   type DriverTurnUsage,
 } from '@goodvibes/driver-core';
-import { redactKnownValues } from '@goodvibes/redaction';
+import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import {
   pinnedHttpRequestAnyAddress,
   readBoundedTextStrict,
@@ -959,7 +959,7 @@ export async function readWireJsonResponse(
     throw new ProviderHttpError(`${label} returned an empty response body`, { statusCode: 502 });
   }
   try {
-    return JSON.parse(text) as unknown;
+    return parseJsonExactly(text);
   } catch {
     throw new ProviderHttpError(`${label} returned invalid JSON`, { statusCode: 502 });
   }

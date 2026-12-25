@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
-import { redactKnownValues } from '@goodvibes/redaction';
+import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import {
   getToolJsonSchema,
   jsonSchemaToGeminiSchema,
@@ -100,7 +100,7 @@ export async function callGemini(
       if (m.content) parts.push({ text: m.content });
       for (const tc of m.toolCalls ?? []) {
         let args: Record<string, unknown> = {};
-        try { args = asRecord(JSON.parse(tc.arguments || '{}')) ?? {}; } catch { /* ignore */ }
+        try { args = asRecord(parseJsonExactly(tc.arguments || '{}')) ?? {}; } catch { /* ignore */ }
         parts.push({
           functionCall: { name: tc.name, args },
           ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
@@ -390,7 +390,7 @@ export async function callGemini(
         await readSseLines(classified.stream, (data) => {
           let rawParsed: unknown;
           try {
-            rawParsed = JSON.parse(data);
+            rawParsed = parseJsonExactly(data);
           } catch {
             return;
           }

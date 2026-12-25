@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import { chmodPrivateFile, ensurePrivateDir } from '@goodvibes/sandbox';
 import { approvalExtraJson, readApprovalExtra } from './approval-extra.ts';
 import { CLAUDE_COST_MIGRATIONS, CLAUDE_COST_MIGRATIONS_NAMESPACE } from './claude-cost-migration.ts';
@@ -2726,7 +2727,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     ).get(pid, k);
     if (!row) return undefined;
     try {
-      return JSON.parse(row.value_json) as unknown;
+      return parseJsonExactly(row.value_json);
     } catch {
       return undefined;
     }

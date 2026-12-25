@@ -47,6 +47,7 @@ import {
   createCodebaseTools,
   createCodemodeTools,
   EmbeddingProviderRegistry,
+  readToolInput,
   toolAttachments,
   toolFailureText,
 } from '@goodvibes/tools-core';
@@ -1129,7 +1130,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const tool = tools.get(toolName, ctx.sessionId);
           if (!tool) throw new Error(`Unknown tool "${toolName}"`);
           const repaired = await tools.prepareArguments(toolName, args, { judgmentPort: ctx.judgmentPort });
-          const parsed = tool.inputSchema.parse(repaired.args);
+          const parsed = readToolInput(tool.inputSchema, repaired.args);
           const desc = tool.describeActivity(parsed, { sessionId: ctx.sessionId, workspaceRoot: ctx.workspaceRoot });
           const sess = sink.getSession(ctx.sessionId);
           const rawInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
@@ -1183,7 +1184,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             throw new Error(`Codemode sub-tool "${tool.name}" blocked by policy: ${gate.reason}`);
           }
           const effectiveArgs = gate.updatedInput
-            ? tool.inputSchema.parse(gate.updatedInput)
+            ? readToolInput(tool.inputSchema, gate.updatedInput)
             : parsed;
           const requireOsContainment = ctx.requireOsContainment || policy.requiresOsContainment();
           const allowSubToolNetworkOnce = gate.allowNetworkOnce === true && gate.isolateNetwork === false && ctx.isolateNetwork !== true;
@@ -2952,7 +2953,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
     const rawArgs = step.toolInput ?? {};
     const repaired = await tools.prepareArguments(tool.name, rawArgs, { judgmentPort: live.currentJudgmentPort });
-    const parsed = tool.inputSchema.parse(repaired.args);
+    const parsed = readToolInput(tool.inputSchema, repaired.args);
     await runPreSessionHooks({
       projectId: project.id,
       title: `Workflow tool: ${step.name}`,
@@ -3041,7 +3042,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     let result: Awaited<ReturnType<typeof tool.execute>>;
     const wfWsCtx = daemon.execution?.getSessionWorkspaceContext(sess.id);
     try {
-      result = await tool.execute(gate.updatedInput ? tool.inputSchema.parse(gate.updatedInput) : parsed, {
+      result = await tool.execute(gate.updatedInput ? readToolInput(tool.inputSchema, gate.updatedInput) : parsed, {
         sessionId: sess.id,
         workspaceRoot: project.path,
         ...(wfWsCtx && wfWsCtx.additionalWorkspaceRoots.length > 0 ? { additionalWorkspaceRoots: wfWsCtx.additionalWorkspaceRoots } : {}),

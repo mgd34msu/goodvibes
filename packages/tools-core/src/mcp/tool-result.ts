@@ -4,6 +4,7 @@
  */
 import { isDeepStrictEqual } from 'node:util';
 import { MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import type { ReadImage, ToolFile } from '../index.ts';
 
 export interface McpToolResult {
@@ -73,7 +74,7 @@ function isSaidAlready(structured: unknown, texts: readonly string[]): boolean {
   return texts.some((text) => {
     if (!/^\s*[[{]/.test(text)) return false;
     try {
-      return isDeepStrictEqual(JSON.parse(text), structured);
+      return isDeepStrictEqual(parseJsonExactly(text), structured);
     } catch {
       return false;
     }

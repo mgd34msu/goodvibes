@@ -2,8 +2,10 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { PermissionMode, RiskClass } from '@goodvibes/contracts';
 import type { DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import {
   assertNoUnconsumedSecretRefs,
+  parseToolInput,
   type McpReadResourceResult,
   type McpResourceContentItem,
 } from '@goodvibes/tools-core';
@@ -603,7 +605,7 @@ export class McpUpstreamGateway {
       } catch (err) {
         return jsonRpcError(id, -32602, err instanceof Error ? err.message : String(err));
       }
-      const parsedArgs = tool.inputSchema.safeParse(effectiveArgs);
+      const parsedArgs = parseToolInput(tool.inputSchema, effectiveArgs);
       if (!parsedArgs.success) {
         return jsonRpcError(id, -32602, `Invalid arguments: ${parsedArgs.error.message}`);
       }
@@ -904,7 +906,7 @@ export class McpUpstreamGateway {
     }
     let rpcBody: unknown;
     try {
-      rpcBody = JSON.parse(rawBody);
+      rpcBody = parseJsonExactly(rawBody);
     } catch {
       return jsonRpcError(null, -32700, 'Parse error');
     }

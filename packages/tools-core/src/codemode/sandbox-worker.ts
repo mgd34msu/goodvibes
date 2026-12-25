@@ -1,5 +1,6 @@
 import type { QuickJSContext, QuickJSDeferredPromise, QuickJSHandle } from 'quickjs-emscripten-core';
 import { unrefTimer } from '@goodvibes/contracts';
+import { fromScriptValue, parseJsonExactly, toScriptValue } from '@goodvibes/redaction';
 import { createIsolatedQuickJsModule } from '../quickjs-module.ts';
 import {
   captureQuickJsIntrinsics,
@@ -1004,7 +1005,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
           if (typeof res === 'string') {
             const trimmed = res.trim();
             if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
-              try { unwrapped = JSON.parse(trimmed); } catch { /* keep string */ }
+              try { unwrapped = parseJsonExactly(trimmed); } catch { /* keep string */ }
             }
           }
           try {
@@ -1263,9 +1264,10 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
 
 // Worker thread message bridge (when spawned via `new Worker(new URL('./sandbox-worker.ts', import.meta.url))`)
 const rawWorkerPostMessage: unknown = Reflect.get(globalThis, 'postMessage');
-const workerPostMessage = typeof rawWorkerPostMessage === 'function'
+const postToMain = typeof rawWorkerPostMessage === 'function'
   ? (rawWorkerPostMessage as (msg: unknown) => void).bind(globalThis)
   : undefined;
+const workerPostMessage = postToMain && ((msg: unknown): void => postToMain(toScriptValue(msg)));
 const isWorkerRuntime = typeof Bun !== 'undefined' && !Bun.isMainThread && workerPostMessage !== undefined;
 
 if (isWorkerRuntime) {
@@ -1273,7 +1275,7 @@ if (isWorkerRuntime) {
   let nextCallId = 1;
 
   Reflect.set(globalThis, 'onmessage', (ev: MessageEvent) => {
-    const msg = ev.data as
+    const msg = fromScriptValue(ev.data) as
       | {
           type: 'run';
           jsCode: string;

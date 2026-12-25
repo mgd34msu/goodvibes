@@ -2,7 +2,9 @@ import { createHash, randomBytes } from 'node:crypto';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
+import { isLongNumber, parseJsonExactly } from '@goodvibes/redaction';
 import { getToolJsonSchema, type ToolRegistry } from './index.ts';
+import { parseToolInput } from './tool-input.ts';
 import {
   buildWorkspaceRejectionResponse,
   extractJsonRpcId,
@@ -49,6 +51,8 @@ import { unrefTimer } from '@goodvibes/contracts';
 export const DEFAULT_MAX_MCP_LINE_CHARS = 16 * 1024 * 1024;
 export const MAX_HTTP_MCP_BODY_BYTES = 1024 * 1024;
 export const MAX_HTTP_MCP_BATCH_SIZE = 64;
+
+const idText = (id: unknown): string => (isLongNumber(id) ? id.rawJSON : String(id));
 
 export interface McpPromptDefinition {
   readonly name: string;
@@ -222,6 +226,7 @@ export class OperatorMcpServer {
       && req.id !== null
       && typeof req.id !== 'string'
       && !(typeof req.id === 'number' && Number.isFinite(req.id))
+      && !isLongNumber(req.id)
     ) {
       return this.fail(null, MCP_ERROR_CODES.INVALID_REQUEST, 'Invalid Request: id must be a string, finite number, or null');
     }
@@ -364,8 +369,8 @@ export class OperatorMcpServer {
         const actual = resolved.value;
         const actualStr = typeof actual === 'string'
           ? actual
-          : typeof actual === 'number' || typeof actual === 'boolean'
-            ? String(actual)
+          : typeof actual === 'number' || typeof actual === 'boolean' || isLongNumber(actual)
+            ? idText(actual)
             : undefined;
         if (actualStr === undefined || actualStr !== decodedVal.value) {
           return this.fail(
@@ -384,7 +389,7 @@ export class OperatorMcpServer {
     if (method === 'notifications/cancelled') {
       const rec = (params && typeof params === 'object' ? params : {}) as { requestId?: unknown };
       if (rec.requestId !== undefined && rec.requestId !== null) {
-        const key = `${ctx?.sessionId ?? this.defaultSessionId}::${String(rec.requestId)}`;
+        const key = `${ctx?.sessionId ?? this.defaultSessionId}::${idText(rec.requestId)}`;
         const controller = this.inFlightCalls.get(key);
         if (controller) {
           controller.abort();
@@ -525,7 +530,7 @@ export class OperatorMcpServer {
       if (!tool) {
         return this.fail(id, MCP_ERROR_CODES.INVALID_PARAMS, `Unknown tool: ${toolName}`);
       }
-      const parsed = tool.inputSchema.safeParse(rec.arguments ?? {});
+      const parsed = parseToolInput(tool.inputSchema, rec.arguments ?? {});
       if (!parsed.success) {
         return this.fail(id, MCP_ERROR_CODES.INVALID_PARAMS, `Invalid arguments for ${tool.name}: ${parsed.error.message}`);
       }
@@ -571,7 +576,7 @@ export class OperatorMcpServer {
         });
       }
 
-      const callKey = id !== undefined && id !== null ? `${sessionId}::${String(id)}` : undefined;
+      const callKey = id !== undefined && id !== null ? `${sessionId}::${idText(id)}` : undefined;
       const controller = new AbortController();
       const onCallerAbort = (): void => {
         controller.abort(ctx?.signal?.reason);
@@ -676,7 +681,7 @@ export class McpStdioServer {
     if (!line) return;
     let parsed: unknown;
     try {
-      parsed = JSON.parse(line);
+      parsed = parseJsonExactly(line);
     } catch {
       this.options.writeLine(
         JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }),
@@ -1258,7 +1263,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       liveSession.lastActiveAt = nowFn();
       let parsed: unknown;
       try {
-        parsed = JSON.parse(bodyText);
+        parsed = parseJsonExactly(bodyText);
       } catch {
         return Response.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, { status: 400 });
       }
@@ -1442,7 +1447,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
     }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(bodyText);
+      parsed = parseJsonExactly(bodyText);
     } catch {
       return Response.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, { status: 400 });
     }

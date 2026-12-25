@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
-import { redactKnownValues } from '@goodvibes/redaction';
+import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { REASONING_BUDGET_TOKENS } from './provider-catalog.ts';
 import { documentedMaxOutput, normalizedAnthropicCapKey } from './catalog.ts';
@@ -418,7 +418,7 @@ export async function callAnthropic(
         if (m.content) blocks.push({ type: 'text', text: m.content });
         for (const tc of m.toolCalls ?? []) {
           let input: Record<string, unknown> = {};
-          try { input = asRecord(JSON.parse(tc.arguments || '{}')) ?? {}; } catch { /* ignore */ }
+          try { input = asRecord(parseJsonExactly(tc.arguments || '{}')) ?? {}; } catch { /* ignore */ }
           blocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input });
         }
         if (blocks.length > 0) {
@@ -780,7 +780,7 @@ export async function callAnthropic(
           let malformedArgs = false;
           if (block.json.length > 0) {
             try {
-              const parsed = JSON.parse(block.json) as unknown;
+              const parsed = parseJsonExactly(block.json);
               if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
               else malformedArgs = true;
             } catch {
@@ -833,7 +833,7 @@ export async function callAnthropic(
       const handleAnthropicEvent = (data: string): void => {
         let rawEv: unknown;
         try {
-          rawEv = JSON.parse(data);
+          rawEv = parseJsonExactly(data);
         } catch {
           return;
         }
@@ -912,7 +912,7 @@ export async function callAnthropic(
               if (rawInitialInput.trim().length > 0) {
                 chargeAccumulatedChars(rawInitialInput.length);
                 try {
-                  const parsed = JSON.parse(rawInitialInput) as unknown;
+                  const parsed = parseJsonExactly(rawInitialInput);
                   if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
                     initialInput = parsed as Record<string, unknown>;
                   } else {
@@ -1064,7 +1064,7 @@ export async function callAnthropic(
               } else if (typeof rawInput === 'string') {
                 if (rawInput.trim().length > 0) {
                   try {
-                    const parsed = JSON.parse(rawInput) as unknown;
+                    const parsed = parseJsonExactly(rawInput);
                     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
                       args = parsed as Record<string, unknown>;
                     } else {

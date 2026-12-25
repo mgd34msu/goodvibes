@@ -9,7 +9,7 @@ import {
   type ContainedProcessHandle,
   type ContainedProcessOptions,
 } from '@goodvibes/sandbox';
-import { parseJsonExactly } from '../exact-json.ts';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import { toolFailureText } from '../exec-format.ts';
 import {
   resolveToolContainment,
@@ -21,6 +21,7 @@ import { resolveWorkspaceRoots } from '../multi-workspace.ts';
 import { ScriptClock } from '../script-clock.ts';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { keepScriptFiles } from '../tool-files.ts';
+import { parseToolInput } from '../tool-input.ts';
 import {
   applyPythonPtcUpdatedInput,
   capTextBytes,
@@ -1089,9 +1090,7 @@ export class PythonPtcKernelManager {
     if (!tool) {
       return { ok: false, error: `Unknown tool "${name}".` };
     }
-    let parsed = tool.inputSchema.safeParse(args);
-    // An argument that has to be a JavaScript number takes a long one only rounded.
-    if (!parsed.success) parsed = tool.inputSchema.safeParse(JSON.parse(JSON.stringify(args)));
+    const parsed = parseToolInput(tool.inputSchema, args);
     if (!parsed.success) {
       return {
         ok: false,

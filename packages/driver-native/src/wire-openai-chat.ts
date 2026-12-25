@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
-import { redactKnownValues } from '@goodvibes/redaction';
+import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { signAwsSigV4Request } from './cloud-auth.ts';
 import { computeStablePromptCacheKey } from './prompt-cache.ts';
@@ -300,7 +300,7 @@ export async function callOpenAiCompatible(
           if (rawArgs !== undefined && rawArgs !== null) {
             if (typeof rawArgs === 'string') {
               try {
-                const parsed = JSON.parse(rawArgs || '{}') as unknown;
+                const parsed = parseJsonExactly(rawArgs || '{}');
                 const parsedRec = asRecord(parsed);
                 if (parsedRec) args = parsedRec;
                 else malformedArgs = true;
@@ -486,7 +486,7 @@ export async function callOpenAiCompatible(
         let malformedArgs = Boolean(tc.malformedArgs);
         if (!malformedArgs) {
           try {
-            const parsed = JSON.parse(tc.args || '{}') as unknown;
+            const parsed = parseJsonExactly(tc.args || '{}');
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
             else malformedArgs = true;
           } catch {

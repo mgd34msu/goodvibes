@@ -6,6 +6,7 @@ import { z } from 'zod';
 import type { ModuleToolRegistration, RiskClass, ToolOutput } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
   assertSafeWorkspaceDir,
@@ -75,6 +76,7 @@ export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from
 export * from './batteries.ts';
 export * from './edit-match.ts';
 export * from './auto-repair.ts';
+export * from './tool-input.ts';
 export * from './exec-format.ts';
 export * from './repl/index.ts';
 export * from './codemode/index.ts';
@@ -1074,7 +1076,7 @@ export function createBuiltinCoreTools(options?: {
       if (full.toLowerCase().endsWith('.ipynb')) {
         let parsedNotebook: { cells?: Array<{ source?: string | string[] }> } | undefined;
         try {
-          const parsed = JSON.parse(original) as unknown;
+          const parsed = parseJsonExactly(original);
           if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray((parsed as { cells?: unknown }).cells)) {
             parsedNotebook = parsed as { cells: Array<{ source?: string | string[] }> };
           }

@@ -1,4 +1,5 @@
 import { unrefTimer } from '@goodvibes/contracts';
+import { isLongNumber } from '@goodvibes/redaction';
 
 /** Many programs give up a request that is not answered at all for a while, so a call that lasts is answered with a stream. */
 const STREAM_AFTER_MS = 5_000;
@@ -19,7 +20,7 @@ export interface GatewayCallContext {
 const field = (value: unknown, name: string): unknown =>
   (value !== null && typeof value === 'object' ? (value as Record<string, unknown>)[name] : undefined);
 
-const isRpcId = (value: unknown): value is string | number => typeof value === 'string' || typeof value === 'number';
+const isRpcId = (value: unknown): boolean => typeof value === 'string' || typeof value === 'number' || isLongNumber(value);
 
 /** The tool calls outside programs have running through the gateway. None has a time limit; the program can stop its own. */
 export class GatewayCalls {

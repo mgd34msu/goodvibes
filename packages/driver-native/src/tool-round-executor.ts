@@ -2,7 +2,7 @@ import type { ToolOutput } from '@goodvibes/contracts';
 import type { DriverTurnCallbacks } from '@goodvibes/driver-core';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
-import { toolAttachments, toolFailureText, withFileIds, type CoreToolDefinition, type ReadImage, type ToolRegistry } from '@goodvibes/tools-core';
+import { parseToolInput, toolAttachments, toolFailureText, withFileIds, type CoreToolDefinition, type ReadImage, type ToolRegistry } from '@goodvibes/tools-core';
 import { withCompletionRepairContext } from './retry.ts';
 import { AdmittedLanes, planToolBatch, runBounded, toolCallLane } from './tool-batch.ts';
 import type { ConversationMessage, ParsedLlmResponse } from './wire-shared.ts';
@@ -264,7 +264,7 @@ export async function executeToolCallRound(
         continue;
       }
       if (!repaired || signal.aborted) break;
-      const parsed = tool.inputSchema.safeParse(repaired.args);
+      const parsed = parseToolInput(tool.inputSchema, repaired.args);
       if (!parsed.success) {
         const hintSuffix =
           repaired.unknownParamHints.length > 0
@@ -470,7 +470,7 @@ export async function executeToolCallRound(
               let effectiveDesc = desc;
               let effectiveLane = lane;
               if (approvalOutcome.updatedInput !== undefined) {
-                const parsedUpdated = tool.inputSchema.safeParse(approvalOutcome.updatedInput);
+                const parsedUpdated = parseToolInput(tool.inputSchema, approvalOutcome.updatedInput);
                 if (!parsedUpdated.success) {
                   const msg = `Invalid updated arguments for ${tool.name}: ${parsedUpdated.error.message}`;
                   safeOnToolResult(item.callId, 'error', desc.detail || undefined, msg);

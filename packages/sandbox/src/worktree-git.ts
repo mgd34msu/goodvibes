@@ -47,7 +47,8 @@ function repositoryAt(top: string): { readonly project: string; readonly own: st
   try {
     lstatSync(pointer);
   } catch {
-    return undefined;
+    // Nor further up than a Git folder itself, such as that of a submodule. `.git` belongs to the folder it is in.
+    return basename(top) !== '.git' && ['HEAD', 'objects', 'refs'].every((name) => existsSync(join(top, name))) ? null : undefined;
   }
   try {
     const isGitFolder = (path: string): boolean =>

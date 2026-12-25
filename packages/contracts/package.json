@@ -16,6 +16,10 @@
       "types": "./src/own-turn.ts",
       "default": "./src/own-turn.ts"
     },
+    "./paged-list": {
+      "types": "./src/paged-list.ts",
+      "default": "./src/paged-list.ts"
+    },
     "./program-conversations": {
       "types": "./src/program-conversations.ts",
       "default": "./src/program-conversations.ts"

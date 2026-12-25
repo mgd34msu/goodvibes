@@ -45,7 +45,9 @@ import {
 } from '../lib/preview-tunnel-client.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, resolveClientAuthToken } from '../lib/step-up-rpc.ts';
+import { useForgeList } from '../lib/use-forge-list.ts';
 import { DiffFileCard } from './DiffFileCard.tsx';
+import { ForgeListRows } from './ForgeListRows.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import type {
   PluginPanelDescriptor,
@@ -146,6 +148,8 @@ interface PullRequestView {
   readonly headBranch?: string;
 }
 
+const pullRequestNumber = (pr: PullRequestView): number => pr.number;
+
 interface PtyTabEntry {
   readonly ptyId: string;
   readonly label: string;
@@ -212,7 +216,7 @@ export function InspectorPanels(props: {
   const [gitChangesError, setGitChangesError] = useState('');
   const [diffMode, setDiffMode] = useState<'head' | 'unstaged' | 'staged'>('head');
   const [worktrees, setWorktrees] = useState<WorktreeView[]>([]);
-  const [pullRequests, setPullRequests] = useState<PullRequestView[]>([]);
+  const pullRequests = useForgeList<PullRequestView>(pullRequestNumber, client, activeCwd);
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const [confirmRevertFilePath, setConfirmRevertFilePath] = useState<{ readonly filePath: string; readonly oldPath?: string; readonly cwd: string } | null>(null);
   const [confirmRevertHunk, setConfirmRevertHunk] = useState<{ readonly filePath: string; readonly hunk: ParsedDiffHunk; readonly cwd: string } | null>(null);
@@ -322,7 +326,6 @@ export function InspectorPanels(props: {
   const activeClientRef = useRef<GoodVibesClient>(client);
   activeClientRef.current = client;
   const panelHostGenRef = useRef(0);
-  const ghPrReqGenRef = useRef(0);
   const createPrGenRef = useRef(0);
   const ghChecksReqGenRef = useRef(0);
   const clientHostKeyRef = useRef<{ client: GoodVibesClient; key: number }>({ client, key: 0 });
@@ -340,7 +343,6 @@ export function InspectorPanels(props: {
       mountedRef.current = false;
       panelHostGenRef.current += 1;
       gitReqGenRef.current += 1;
-      ghPrReqGenRef.current += 1;
       createPrGenRef.current += 1;
       ghChecksReqGenRef.current += 1;
       pluginPanelGenRef.current += 1;
@@ -392,14 +394,12 @@ export function InspectorPanels(props: {
       setPrReviewNumber('');
       setPrReviewBody('');
       gitReqGenRef.current += 1;
-      ghPrReqGenRef.current += 1;
       createPrGenRef.current += 1;
       ghChecksReqGenRef.current += 1;
       setGitStatus(null);
       setGitChanges(null);
       setGitChangesError('');
       setWorktrees([]);
-      setPullRequests([]);
       setGhChecks([]);
       setConfirmRevertFilePath(null);
       setConfirmRevertHunk(null);
@@ -418,7 +418,6 @@ export function InspectorPanels(props: {
     if (prevCwdRef.current !== activeCwd) {
       prevCwdRef.current = activeCwd;
       gitReqGenRef.current += 1;
-      ghPrReqGenRef.current += 1;
       createPrGenRef.current += 1;
       ghChecksReqGenRef.current += 1;
       creatingPrRef.current = false;
@@ -435,7 +434,6 @@ export function InspectorPanels(props: {
       setGitChanges(null);
       setGitChangesError('');
       setWorktrees([]);
-      setPullRequests([]);
       setGhChecks([]);
     }
   }, [activeCwd]);
@@ -443,6 +441,14 @@ export function InspectorPanels(props: {
   useEffect(() => {
     setConfirmPluginAction(null);
   }, [selectedPluginPanelKey]);
+
+  const loadPullRequests = (owner: string, repo: string, onError: (err: unknown) => void): Promise<void> => {
+    const reqClient = client;
+    return pullRequests.load(async (cursor) => {
+      const res = await reqClient.call<{ pullRequests?: readonly PullRequestView[]; nextCursor?: string }>('github.pr.list', { owner, repo, cursor });
+      return { items: res.pullRequests ?? [], nextCursor: res.nextCursor };
+    }, onError);
+  };
 
   const refreshGit = async (modeOverride?: 'head' | 'unstaged' | 'staged'): Promise<void> => {
     const reqCwd = activeCwd;
@@ -1600,18 +1606,7 @@ export function InspectorPanels(props: {
                     onClick={async () => {
                       const [owner, repo] = ghRepo.trim().split('/');
                       if (!owner || !repo) return;
-                      const reqClient = client;
-                      const reqHostGen = panelHostGenRef.current;
-                      const reqCwd = activeCwd;
-                      const reqPrGen = ++ghPrReqGenRef.current;
-                      try {
-                        const res = await reqClient.call<{ pullRequests: PullRequestView[] }>('github.pr.list', { owner, repo });
-                        if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || ghPrReqGenRef.current !== reqPrGen) return;
-                        setPullRequests(res.pullRequests ?? []);
-                      } catch (err) {
-                        if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || ghPrReqGenRef.current !== reqPrGen) return;
-                        notifyRpcErr(err);
-                      }
+                      await loadPullRequests(owner, repo, notifyRpcErr);
                     }}
                   >
                     Load
@@ -1674,15 +1669,8 @@ export function InspectorPanels(props: {
                       if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || createPrGenRef.current !== reqCreateGen) return;
                       setPrTitle('');
                       onNotify('Created GitHub pull request', 'success');
-                      const reqListGen = ++ghPrReqGenRef.current;
-                      try {
-                        const res = await reqClient.call<{ pullRequests: PullRequestView[] }>('github.pr.list', { owner, repo });
-                        if (isCurrentHost(reqClient, reqHostGen) && activeCwdRef.current === reqCwd && ghPrReqGenRef.current === reqListGen) {
-                          setPullRequests(res.pullRequests ?? []);
-                        }
-                      } catch {
-                        // PR was already created; preserve success toast even if refresh fails
-                      }
+                      // The pull request is there: its notice stays, also when the list does not load.
+                      await loadPullRequests(owner, repo, () => undefined);
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || createPrGenRef.current !== reqCreateGen) return;
                       notifyRpcErr(err);
@@ -1706,31 +1694,33 @@ export function InspectorPanels(props: {
                   ))}
                 </div>
               )}
-              {pullRequests.map((pr) => (
-                <div key={pr.number} className="gv-row-between" style={{ fontSize: 12 }}>
-                  <span>#{pr.number} {pr.title}</span>
-                  <div className="gv-row" style={{ gap: 4 }}>
-                    <button
-                      type="button"
-                      className="gv-btn"
-                      style={{ fontSize: 11, padding: '2px 6px' }}
-                      aria-label={`Select PR #${pr.number} for review`}
-                      onClick={() => setPrReviewNumber(String(pr.number))}
-                    >
-                      Review
-                    </button>
-                    <button
-                      type="button"
-                      className="gv-icon-btn"
-                      aria-label={`Open pull request #${pr.number}`}
-                      title={`Open pull request #${pr.number}`}
-                      onClick={() => void openExternalUrl(pr.url)}
-                    >
-                      <ExternalLink size={12} />
-                    </button>
+              <ForgeListRows list={pullRequests} noun="pull requests">
+                {(pr) => (
+                  <div className="gv-row-between" style={{ fontSize: 12 }}>
+                    <span>#{pr.number} {pr.title}</span>
+                    <div className="gv-row" style={{ gap: 4 }}>
+                      <button
+                        type="button"
+                        className="gv-btn"
+                        style={{ fontSize: 11, padding: '2px 6px' }}
+                        aria-label={`Select PR #${pr.number} for review`}
+                        onClick={() => setPrReviewNumber(String(pr.number))}
+                      >
+                        Review
+                      </button>
+                      <button
+                        type="button"
+                        className="gv-icon-btn"
+                        aria-label={`Open pull request #${pr.number}`}
+                        title={`Open pull request #${pr.number}`}
+                        onClick={() => void openExternalUrl(pr.url)}
+                      >
+                        <ExternalLink size={12} />
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ))}
+                )}
+              </ForgeListRows>
               <div className="gv-dest-stack" style={{ gap: 6, marginTop: 6 }} data-testid="github-pr-review-form">
                 <div className="gv-section-label">Submit PR Review</div>
                 <div className="gv-row-wrap" style={{ gap: 6 }}>

@@ -1,14 +1,15 @@
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, type ListPage, readListPage, sayMorePages } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
   isRestrictedHost,
+  MAX_LIST_CURSOR_CHARS,
   MAX_LIST_PAGE_BYTES,
-  namesNextPage,
+  nextPageQuery,
+  pageQuery,
   pinnedHttpRequestAnyAddress,
-  readAllPages,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
   type DnsLookupFn,
@@ -37,6 +38,9 @@ export interface GitLabIssue {
   readonly state: string;
   readonly webUrl: string;
 }
+
+type GitLabMergeRequestState = 'opened' | 'closed' | 'merged' | 'all';
+type GitLabIssueState = 'opened' | 'closed' | 'all';
 
 export type GitLabFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -203,23 +207,39 @@ export class GitLabForgeService {
     }
   }
 
-  async listMergeRequests(projectPath: string, state: 'opened' | 'closed' | 'merged' | 'all' = 'opened'): Promise<GitLabMergeRequest[]> {
+  async listMergeRequests(projectPath: string, state: GitLabMergeRequestState = 'opened'): Promise<GitLabMergeRequest[]> {
+    return [...(await this.pageOfMergeRequests(projectPath, state)).items];
+  }
+
+  /** One page of the merge requests, or without a cursor all of them. */
+  async pageOfMergeRequests(projectPath: string, state: GitLabMergeRequestState = 'opened', cursor?: string): Promise<ListPage<GitLabMergeRequest>> {
     const encoded = validateProjectPath(projectPath);
     if (typeof state !== 'string' || !GITLAB_MR_STATES.has(state)) {
       throw new Error(`Invalid GitLab merge request state: "${String(state)}"`);
     }
-    const path = `/projects/${encoded}/merge_requests?state=${encodeURIComponent(state)}&per_page=100`;
-    return readAllPages((page) => this.request(page === 1 ? path : `${path}&page=${page}`, {}, (rows, headers) => ({
-      items: (Array.isArray(rows) ? rows.filter(isRecord) : []).map((r) => ({
-        iid: Number(r['iid'] ?? 0),
-        title: String(r['title'] ?? ''),
-        state: String(r['state'] ?? ''),
-        webUrl: String(r['web_url'] ?? ''),
-        sourceBranch: String(r['source_branch'] ?? ''),
-        targetBranch: String(r['target_branch'] ?? ''),
-      })),
-      more: namesNextPage(headers) || Boolean(headers.get('x-next-page')),
-    })), (mr) => mr.iid);
+    return this.pageOfList(`/projects/${encoded}/merge_requests`, { state, per_page: '100' }, cursor, (r) => ({
+      iid: Number(r['iid'] ?? 0),
+      title: String(r['title'] ?? ''),
+      state: String(r['state'] ?? ''),
+      webUrl: String(r['web_url'] ?? ''),
+      sourceBranch: String(r['source_branch'] ?? ''),
+      targetBranch: String(r['target_branch'] ?? ''),
+    }));
+  }
+
+  private async pageOfList<T extends { readonly iid: number }>(
+    path: string,
+    query: Readonly<Record<string, string>>,
+    cursor: string | undefined,
+    read: (row: Record<string, unknown>) => T,
+  ): Promise<ListPage<T>> {
+    return readListPage(cursor, (page) => this.request(`${path}?${pageQuery(query, page)}`, {}, (rows, headers) => {
+      const nextPage = headers.get('x-next-page');
+      return {
+        items: (Array.isArray(rows) ? rows.filter(isRecord) : []).map(read),
+        nextCursor: nextPageQuery(headers) ?? (nextPage ? pageQuery({ page: nextPage }, '') : undefined),
+      };
+    }), (item) => item.iid);
   }
 
   async createMergeRequest(input: {
@@ -283,13 +303,19 @@ export class GitLabForgeService {
     return mapped;
   }
 
-  async listIssues(projectPath: string, state: 'opened' | 'closed' | 'all' = 'opened'): Promise<GitLabIssue[]> {
+  async listIssues(projectPath: string, state: GitLabIssueState = 'opened'): Promise<GitLabIssue[]> {
+    return [...(await this.pageOfIssues(projectPath, state)).items];
+  }
+
+  /** One page of the issues, or without a cursor all of them. */
+  async pageOfIssues(projectPath: string, state: GitLabIssueState = 'opened', cursor?: string): Promise<ListPage<GitLabIssue>> {
     const encoded = validateProjectPath(projectPath);
     if (typeof state !== 'string' || !GITLAB_ISSUE_STATES.has(state)) {
       throw new Error(`Invalid GitLab issue state: "${String(state)}"`);
     }
-    const rows = await this.request<unknown>(`/projects/${encoded}/issues?state=${encodeURIComponent(state)}`);
-    return (Array.isArray(rows) ? rows.filter(isRecord) : []).map((r) => ({
+    // Counting pages ends at 50,000 issues. Since 18.3 GitLab goes on from the last issue instead; older ones count.
+    const query = { state, per_page: '100', pagination: 'keyset', order_by: 'created_at', sort: 'desc' };
+    return this.pageOfList(`/projects/${encoded}/issues`, query, cursor, (r) => ({
       iid: Number(r['iid'] ?? 0),
       title: String(r['title'] ?? ''),
       state: String(r['state'] ?? ''),
@@ -356,22 +382,23 @@ export function createGitLabForgeModule(
       ctx.registerRpc({
         method: 'gitlab.mrs.list',
         riskClass: 'network',
-        description: 'List GitLab merge requests',
+        description: 'List GitLab merge requests: all of them, or page by page with cursor (empty for the first page, then nextCursor)',
         inputSchema: z.object({
           projectPath: z.string().min(3).max(256),
           state: z.enum(['opened', 'closed', 'merged', 'all']).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           const sid = assertOwnerSession('gitlab.mrs.list', p.sessionId);
-          const mergeRequests = await service.listMergeRequests(p.projectPath, p.state ?? 'opened');
+          const { items: mergeRequests, nextCursor } = await service.pageOfMergeRequests(p.projectPath, p.state ?? 'opened', p.cursor);
           if (mergeRequests.length > 0) {
             const summary = mergeRequests
               .map((m) => `!${m.iid} [${m.state}] ${m.title} (${m.sourceBranch}->${m.targetBranch}) ${m.webUrl}`)
               .join('\n');
             recordRead(sid, `gitlab:${p.projectPath.trim()}`, summary);
           }
-          return { mergeRequests };
+          return { mergeRequests, nextCursor };
         },
       });
       ctx.registerRpc({
@@ -415,31 +442,33 @@ export function createGitLabForgeModule(
       ctx.registerRpc({
         method: 'gitlab.issues.list',
         riskClass: 'network',
-        description: 'List GitLab project issues',
+        description: 'List GitLab project issues: all of them, or page by page with cursor (empty for the first page, then nextCursor)',
         inputSchema: z.object({
           projectPath: z.string().min(3).max(256),
           state: z.enum(['opened', 'closed', 'all']).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           const sid = assertOwnerSession('gitlab.issues.list', p.sessionId);
-          const issues = await service.listIssues(p.projectPath, p.state ?? 'opened');
+          const { items: issues, nextCursor } = await service.pageOfIssues(p.projectPath, p.state ?? 'opened', p.cursor);
           if (issues.length > 0) {
             const summary = issues
               .map((iss) => `#${iss.iid} [${iss.state}] ${iss.title} ${iss.webUrl}`)
               .join('\n');
             recordRead(sid, `gitlab:issues:${p.projectPath.trim()}`, summary);
           }
-          return { issues };
+          return { issues, nextCursor };
         },
       });
       ctx.registerTool?.({
         name: 'gitlab_mrs',
-        description: 'List GitLab merge requests for a project path (group/repo).',
+        description: 'List GitLab merge requests for a project path (group/repo), 100 at a time.',
         riskClass: 'network',
         inputSchema: z.object({
           projectPath: z.string().min(3).max(256),
           state: z.enum(['opened', 'closed', 'merged', 'all']).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
         }),
         activityLabel: (i) =>
           `Listing GitLab MRs (${(i as { projectPath?: string }).projectPath ?? ''})`.slice(0, 120),
@@ -465,9 +494,10 @@ export function createGitLabForgeModule(
               isError: true,
             };
           }
-          const p = i as { projectPath: string; state?: 'opened' | 'closed' | 'merged' | 'all' };
-          const mrs = await service.listMergeRequests(p.projectPath, p.state ?? 'opened');
-          const output = mrs.map((m) => `- !${m.iid} [${m.state}] ${m.title}`).join('\n') || '(no MRs)';
+          const p = i as { projectPath: string; state?: GitLabMergeRequestState; cursor?: string };
+          const page = await service.pageOfMergeRequests(p.projectPath, p.state ?? 'opened', p.cursor ?? '');
+          const mrs = page.items;
+          const output = (mrs.map((m) => `- !${m.iid} [${m.state}] ${m.title}`).join('\n') || '(no MRs)') + sayMorePages(page);
           if (effectiveSessionId) {
             recordRead(effectiveSessionId, `gitlab:${p.projectPath.trim()}`, output);
           }

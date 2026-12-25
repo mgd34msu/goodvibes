@@ -1,14 +1,15 @@
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, type ListPage, readListPage, sayMorePages } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
   isRestrictedHost,
+  MAX_LIST_CURSOR_CHARS,
   MAX_LIST_PAGE_BYTES,
-  namesNextPage,
+  nextPageQuery,
+  pageQuery,
   pinnedHttpRequestAnyAddress,
-  readAllPages,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
   type DnsLookupFn,
@@ -37,6 +38,8 @@ export interface ForgejoIssue {
   readonly state: string;
   readonly url: string;
 }
+
+type ForgejoListState = 'open' | 'closed' | 'all';
 
 export type ForgejoFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -217,28 +220,41 @@ export class ForgejoService {
     }
   }
 
-  async listPullRequests(owner: string, repo: string, state: 'open' | 'closed' | 'all' = 'open'): Promise<ForgejoPullRequest[]> {
+  async listPullRequests(owner: string, repo: string, state: ForgejoListState = 'open'): Promise<ForgejoPullRequest[]> {
+    return [...(await this.pageOfPullRequests(owner, repo, state)).items];
+  }
+
+  /** One page of the pull requests, or without a cursor all of them. */
+  async pageOfPullRequests(owner: string, repo: string, state: ForgejoListState = 'open', cursor?: string): Promise<ListPage<ForgejoPullRequest>> {
     const o = assertSlug(owner, 'owner');
     const r = assertSlug(repo, 'repo');
     if (typeof state !== 'string' || !FORGEJO_STATES.has(state)) {
       throw new Error(`Invalid Forgejo pull request state: "${String(state)}"`);
     }
-    const path = `/api/v1/repos/${o}/${r}/pulls?state=${encodeURIComponent(state)}&limit=50`;
-    return readAllPages((page) => this.request(page === 1 ? path : `${path}&page=${page}`, {}, (rows, headers) => ({
-      items: (Array.isArray(rows) ? rows.filter(isRecord) : []).map((row) => {
-        const head = isRecord(row['head']) ? row['head'] : {};
-        const base = isRecord(row['base']) ? row['base'] : {};
-        return {
-          number: Number(row['number'] ?? 0),
-          title: String(row['title'] ?? ''),
-          state: String(row['state'] ?? ''),
-          url: String(row['html_url'] ?? ''),
-          headRef: String(head['ref'] ?? ''),
-          baseRef: String(base['ref'] ?? ''),
-        };
-      }),
-      more: namesNextPage(headers),
-    })), (pr) => pr.number);
+    return this.pageOfList(`/api/v1/repos/${o}/${r}/pulls`, { state, limit: '50' }, cursor, (row) => {
+      const head = isRecord(row['head']) ? row['head'] : {};
+      const base = isRecord(row['base']) ? row['base'] : {};
+      return {
+        number: Number(row['number'] ?? 0),
+        title: String(row['title'] ?? ''),
+        state: String(row['state'] ?? ''),
+        url: String(row['html_url'] ?? ''),
+        headRef: String(head['ref'] ?? ''),
+        baseRef: String(base['ref'] ?? ''),
+      };
+    });
+  }
+
+  private async pageOfList<T extends { readonly number: number }>(
+    path: string,
+    query: Readonly<Record<string, string>>,
+    cursor: string | undefined,
+    read: (row: Record<string, unknown>) => T,
+  ): Promise<ListPage<T>> {
+    return readListPage(cursor, (page) => this.request(`${path}?${pageQuery(query, page)}`, {}, (rows, headers) => ({
+      items: (Array.isArray(rows) ? rows.filter(isRecord) : []).map(read),
+      nextCursor: nextPageQuery(headers),
+    })), (item) => item.number);
   }
 
   async createPullRequest(input: {
@@ -290,14 +306,18 @@ export class ForgejoService {
     }));
   }
 
-  async listIssues(owner: string, repo: string, state: 'open' | 'closed' | 'all' = 'open'): Promise<ForgejoIssue[]> {
+  async listIssues(owner: string, repo: string, state: ForgejoListState = 'open'): Promise<ForgejoIssue[]> {
+    return [...(await this.pageOfIssues(owner, repo, state)).items];
+  }
+
+  /** One page of the issues, or without a cursor all of them. */
+  async pageOfIssues(owner: string, repo: string, state: ForgejoListState = 'open', cursor?: string): Promise<ListPage<ForgejoIssue>> {
     const o = assertSlug(owner, 'owner');
     const r = assertSlug(repo, 'repo');
     if (typeof state !== 'string' || !FORGEJO_STATES.has(state)) {
       throw new Error(`Invalid Forgejo issue state: "${String(state)}"`);
     }
-    const rows = await this.request<unknown>(`/api/v1/repos/${o}/${r}/issues?state=${encodeURIComponent(state)}&type=issues`);
-    return (Array.isArray(rows) ? rows.filter(isRecord) : []).map((row) => ({
+    return this.pageOfList(`/api/v1/repos/${o}/${r}/issues`, { state, type: 'issues', limit: '50' }, cursor, (row) => ({
       number: Number(row['number'] ?? 0),
       title: String(row['title'] ?? ''),
       state: String(row['state'] ?? ''),
@@ -364,23 +384,24 @@ export function createForgejoModule(
       ctx.registerRpc({
         method: 'forgejo.prs.list',
         riskClass: 'network',
-        description: 'List Forgejo pull requests',
+        description: 'List Forgejo pull requests: all of them, or page by page with cursor (empty for the first page, then nextCursor)',
         inputSchema: z.object({
           owner: z.string().min(1).max(100),
           repo: z.string().min(1).max(100),
           state: z.enum(['open', 'closed', 'all']).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           const sid = assertOwnerSession('forgejo.prs.list', p.sessionId);
-          const pullRequests = await service.listPullRequests(p.owner, p.repo, p.state ?? 'open');
+          const { items: pullRequests, nextCursor } = await service.pageOfPullRequests(p.owner, p.repo, p.state ?? 'open', p.cursor);
           if (pullRequests.length > 0) {
             const summary = pullRequests
               .map((pr) => `#${pr.number} [${pr.state}] ${pr.title} (${pr.headRef}->${pr.baseRef}) ${pr.url}`)
               .join('\n');
             recordRead(sid, `forgejo:${p.owner.trim()}/${p.repo.trim()}`, summary);
           }
-          return { pullRequests };
+          return { pullRequests, nextCursor };
         },
       });
       ctx.registerRpc({
@@ -426,33 +447,35 @@ export function createForgejoModule(
       ctx.registerRpc({
         method: 'forgejo.issues.list',
         riskClass: 'network',
-        description: 'List Forgejo repository issues',
+        description: 'List Forgejo repository issues: all of them, or page by page with cursor (empty for the first page, then nextCursor)',
         inputSchema: z.object({
           owner: z.string().min(1).max(100),
           repo: z.string().min(1).max(100),
           state: z.enum(['open', 'closed', 'all']).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           const sid = assertOwnerSession('forgejo.issues.list', p.sessionId);
-          const issues = await service.listIssues(p.owner, p.repo, p.state ?? 'open');
+          const { items: issues, nextCursor } = await service.pageOfIssues(p.owner, p.repo, p.state ?? 'open', p.cursor);
           if (issues.length > 0) {
             const summary = issues
               .map((iss) => `#${iss.number} [${iss.state}] ${iss.title} ${iss.url}`)
               .join('\n');
             recordRead(sid, `forgejo:issues:${p.owner.trim()}/${p.repo.trim()}`, summary);
           }
-          return { issues };
+          return { issues, nextCursor };
         },
       });
       ctx.registerTool?.({
         name: 'forgejo_prs',
-        description: 'List Forgejo/Gitea pull requests for owner/repo.',
+        description: 'List Forgejo/Gitea pull requests for owner/repo, 50 at a time.',
         riskClass: 'network',
         inputSchema: z.object({
           owner: z.string().min(1).max(100),
           repo: z.string().min(1).max(100),
           state: z.enum(['open', 'closed', 'all']).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
         }),
         activityLabel: (i) =>
           `Listing Forgejo PRs (${(i as { owner?: string; repo?: string }).owner ?? ''}/${(i as { repo?: string }).repo ?? ''})`
@@ -479,9 +502,10 @@ export function createForgejoModule(
               isError: true,
             };
           }
-          const p = i as { owner: string; repo: string; state?: 'open' | 'closed' | 'all' };
-          const prs = await service.listPullRequests(p.owner, p.repo, p.state ?? 'open');
-          const output = prs.map((x) => `- #${x.number} [${x.state}] ${x.title}`).join('\n') || '(no PRs)';
+          const p = i as { owner: string; repo: string; state?: ForgejoListState; cursor?: string };
+          const page = await service.pageOfPullRequests(p.owner, p.repo, p.state ?? 'open', p.cursor ?? '');
+          const prs = page.items;
+          const output = (prs.map((x) => `- #${x.number} [${x.state}] ${x.title}`).join('\n') || '(no PRs)') + sayMorePages(page);
           if (effectiveSessionId) {
             recordRead(effectiveSessionId, `forgejo:${p.owner.trim()}/${p.repo.trim()}`, output);
           }

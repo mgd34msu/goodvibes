@@ -143,7 +143,7 @@ export { buildLandlockWrappedCommand } from './landlock.ts';
 export { newFolderBehindLink, StandInFolders } from './new-files.ts';
 export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 export { planGitFilters, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
-export { MAX_LIST_PAGE_BYTES, namesNextPage, readAllPages, type ListPage } from './paged-list.ts';
+export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
 export { Pace, rest, STEP_MS } from './pace.ts';
 export {
   launchDetachedCommand,

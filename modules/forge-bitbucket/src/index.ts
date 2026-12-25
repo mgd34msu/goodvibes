@@ -1,14 +1,16 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, type ListPage, readListPage, sayMorePages } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
   isRestrictedHost,
+  MAX_LIST_CURSOR_CHARS,
   MAX_LIST_PAGE_BYTES,
+  pageQuery,
   pinnedHttpRequestAnyAddress,
-  readAllPages,
+  queryOfLink,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
   type DnsLookupFn,
@@ -37,6 +39,8 @@ export interface BitbucketSecretStorePort {
   get?(key: string): string | undefined;
   set(key: string, value: string, scope?: 'daemon-needed' | 'surface-local'): void;
 }
+
+type BitbucketPullRequestState = 'OPEN' | 'MERGED' | 'DECLINED' | 'SUPERSEDED' | 'ALL';
 
 export type BitbucketFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -291,34 +295,56 @@ export class BitbucketForgeService {
   async listPullRequests(
     workspace: string,
     repoSlug: string,
-    state: 'OPEN' | 'MERGED' | 'DECLINED' | 'SUPERSEDED' | 'ALL' = 'OPEN',
+    state: BitbucketPullRequestState = 'OPEN',
   ): Promise<BitbucketPullRequest[]> {
+    return [...(await this.pageOfPullRequests(workspace, repoSlug, state)).items];
+  }
+
+  /** One page of the pull requests, or without a cursor all of them. */
+  async pageOfPullRequests(
+    workspace: string,
+    repoSlug: string,
+    state: BitbucketPullRequestState = 'OPEN',
+    cursor?: string,
+  ): Promise<ListPage<BitbucketPullRequest>> {
     const ws = assertSlug(workspace, 'workspace');
     const repo = assertSlug(repoSlug, 'repoSlug');
     if (typeof state !== 'string' || !BITBUCKET_PR_STATES.has(state)) {
       throw new Error(`Invalid Bitbucket PR state: "${String(state)}"`);
     }
-    const path = `/repositories/${ws}/${repo}/pullrequests?${state === 'ALL' ? '' : `state=${encodeURIComponent(state)}&`}pagelen=50`;
-    return readAllPages((page) => this.request(page === 1 ? path : `${path}&page=${page}`, {}, (data) => {
-      const values = isRecord(data) && Array.isArray(data['values']) ? data['values'].filter(isRecord) : [];
-      const items = values.map((r) => {
-        const links = isRecord(r['links']) ? r['links'] : {};
-        const html = isRecord(links['html']) ? links['html'] : {};
-        const src = isRecord(r['source']) && isRecord(r['source']['branch']) ? r['source']['branch'] : {};
-        const dst = isRecord(r['destination']) && isRecord(r['destination']['branch']) ? r['destination']['branch'] : {};
-        const author = isRecord(r['author']) ? r['author'] : {};
-        return {
-          id: Number(r['id'] ?? 0),
-          title: String(r['title'] ?? ''),
-          state: String(r['state'] ?? ''),
-          webUrl: String(html['href'] ?? ''),
-          sourceBranch: String(src['name'] ?? ''),
-          targetBranch: String(dst['name'] ?? ''),
-          author: String(author['display_name'] ?? author['nickname'] ?? ''),
-        };
-      });
-      return { items, more: isRecord(data) && Boolean(data['next']) };
-    }), (pr) => pr.id);
+    // Bitbucket names only the open ones unless it is asked for every state.
+    const states = state === 'ALL' ? [...BITBUCKET_PR_STATES].filter((one) => one !== 'ALL') : state;
+    return this.pageOfList(`/repositories/${ws}/${repo}/pullrequests`, { state: states, pagelen: '50' }, cursor, (r) => {
+      const links = isRecord(r['links']) ? r['links'] : {};
+      const html = isRecord(links['html']) ? links['html'] : {};
+      const src = isRecord(r['source']) && isRecord(r['source']['branch']) ? r['source']['branch'] : {};
+      const dst = isRecord(r['destination']) && isRecord(r['destination']['branch']) ? r['destination']['branch'] : {};
+      const author = isRecord(r['author']) ? r['author'] : {};
+      return {
+        id: Number(r['id'] ?? 0),
+        title: String(r['title'] ?? ''),
+        state: String(r['state'] ?? ''),
+        webUrl: String(html['href'] ?? ''),
+        sourceBranch: String(src['name'] ?? ''),
+        targetBranch: String(dst['name'] ?? ''),
+        author: String(author['display_name'] ?? author['nickname'] ?? ''),
+      };
+    });
+  }
+
+  private async pageOfList<T extends { readonly id: number }>(
+    path: string,
+    query: Readonly<Record<string, string | readonly string[]>>,
+    cursor: string | undefined,
+    read: (row: Record<string, unknown>) => T,
+  ): Promise<ListPage<T>> {
+    return readListPage(cursor, (page) => this.request(`${path}?${pageQuery(query, page)}`, {}, (data) => {
+      const answer = isRecord(data) ? data : {};
+      return {
+        items: (Array.isArray(answer['values']) ? answer['values'].filter(isRecord) : []).map(read),
+        nextCursor: typeof answer['next'] === 'string' ? queryOfLink(answer['next']) : undefined,
+      };
+    }), (item) => item.id);
   }
 
   async createPullRequest(input: {
@@ -358,16 +384,19 @@ export class BitbucketForgeService {
   }
 
   async listIssues(workspace: string, repoSlug: string, state = 'open'): Promise<BitbucketIssue[]> {
+    return [...(await this.pageOfIssues(workspace, repoSlug, state)).items];
+  }
+
+  /** One page of the issues, or without a cursor all of them. */
+  async pageOfIssues(workspace: string, repoSlug: string, state = 'open', cursor?: string): Promise<ListPage<BitbucketIssue>> {
     const ws = assertSlug(workspace, 'workspace');
     const repo = assertSlug(repoSlug, 'repoSlug');
     const normalizedState = state.trim().toLowerCase();
     if (!BITBUCKET_ISSUE_STATES.has(normalizedState)) {
       throw new Error(`Invalid Bitbucket issue state: "${state}"`);
     }
-    const qs = normalizedState === 'all' ? '' : `?q=${encodeURIComponent(`state="${normalizedState}"`)}`;
-    const data = await this.request<unknown>(`/repositories/${ws}/${repo}/issues${qs}`);
-    const values = isRecord(data) && Array.isArray(data['values']) ? data['values'].filter(isRecord) : [];
-    return values.map((r) => {
+    const query = { q: normalizedState === 'all' ? [] : `state="${normalizedState}"`, pagelen: '50' };
+    return this.pageOfList(`/repositories/${ws}/${repo}/issues`, query, cursor, (r) => {
       const links = isRecord(r['links']) ? r['links'] : {};
       const html = isRecord(links['html']) ? links['html'] : {};
       const reporter = isRecord(r['reporter']) ? r['reporter'] : {};
@@ -446,23 +475,24 @@ export function createBitbucketForgeModule(
       ctx.registerRpc({
         method: 'bitbucket.prs.list',
         riskClass: 'network',
-        description: 'List Bitbucket repository pull requests',
+        description: 'List Bitbucket repository pull requests: all of them, or page by page with cursor (empty for the first page, then nextCursor)',
         inputSchema: z.object({
           workspace: z.string().min(1).max(100),
           repoSlug: z.string().min(1).max(100),
           state: z.enum(['OPEN', 'MERGED', 'DECLINED', 'SUPERSEDED', 'ALL']).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           const sid = assertOwnerSession('bitbucket.prs.list', p.sessionId);
-          const pullRequests = await service.listPullRequests(p.workspace, p.repoSlug, p.state ?? 'OPEN');
+          const { items: pullRequests, nextCursor } = await service.pageOfPullRequests(p.workspace, p.repoSlug, p.state ?? 'OPEN', p.cursor);
           if (pullRequests.length > 0) {
             const summary = pullRequests
               .map((pr) => `#${pr.id} [${pr.state}] ${pr.title} (${pr.sourceBranch}->${pr.targetBranch}) ${pr.webUrl}`)
               .join('\n');
             recordRead(sid, `bitbucket:${p.workspace.trim()}/${p.repoSlug.trim()}`, summary);
           }
-          return { pullRequests };
+          return { pullRequests, nextCursor };
         },
       });
 
@@ -488,23 +518,24 @@ export function createBitbucketForgeModule(
       ctx.registerRpc({
         method: 'bitbucket.issues.list',
         riskClass: 'network',
-        description: 'List Bitbucket repository issues',
+        description: 'List Bitbucket repository issues: all of them, or page by page with cursor (empty for the first page, then nextCursor)',
         inputSchema: z.object({
           workspace: z.string().min(1).max(100),
           repoSlug: z.string().min(1).max(100),
           state: z.enum(['new', 'open', 'resolved', 'on hold', 'invalid', 'duplicate', 'wontfix', 'closed', 'all']).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           const sid = assertOwnerSession('bitbucket.issues.list', p.sessionId);
-          const issues = await service.listIssues(p.workspace, p.repoSlug, p.state ?? 'open');
+          const { items: issues, nextCursor } = await service.pageOfIssues(p.workspace, p.repoSlug, p.state ?? 'open', p.cursor);
           if (issues.length > 0) {
             const summary = issues
               .map((iss) => `#${iss.id} [${iss.state}] ${iss.title} ${iss.webUrl}`)
               .join('\n');
             recordRead(sid, `bitbucket:issues:${p.workspace.trim()}/${p.repoSlug.trim()}`, summary);
           }
-          return { issues };
+          return { issues, nextCursor };
         },
       });
 
@@ -540,12 +571,13 @@ export function createBitbucketForgeModule(
 
       ctx.registerTool?.({
         name: 'bitbucket_prs',
-        description: 'List Bitbucket pull requests for workspace/repoSlug.',
+        description: 'List Bitbucket pull requests for workspace/repoSlug, 50 at a time.',
         riskClass: 'network',
         inputSchema: z.object({
           workspace: z.string().min(1).max(100),
           repoSlug: z.string().min(1).max(100),
           state: z.enum(['OPEN', 'MERGED', 'DECLINED', 'SUPERSEDED', 'ALL']).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
         }),
         activityLabel: (i) =>
           `Listing Bitbucket PRs (${(i as { workspace?: string }).workspace ?? ''}/${(i as { repoSlug?: string }).repoSlug ?? ''})`
@@ -572,9 +604,10 @@ export function createBitbucketForgeModule(
               isError: true,
             };
           }
-          const p = i as { workspace: string; repoSlug: string; state?: 'OPEN' | 'MERGED' | 'DECLINED' | 'SUPERSEDED' | 'ALL' };
-          const prs = await service.listPullRequests(p.workspace, p.repoSlug, p.state ?? 'OPEN');
-          const output = prs.map((x) => `- #${x.id} [${x.state}] ${x.title}`).join('\n') || '(no PRs)';
+          const p = i as { workspace: string; repoSlug: string; state?: BitbucketPullRequestState; cursor?: string };
+          const page = await service.pageOfPullRequests(p.workspace, p.repoSlug, p.state ?? 'OPEN', p.cursor ?? '');
+          const prs = page.items;
+          const output = (prs.map((x) => `- #${x.id} [${x.state}] ${x.title}`).join('\n') || '(no PRs)') + sayMorePages(page);
           if (effectiveSessionId) recordRead(effectiveSessionId, `bitbucket:${p.workspace.trim()}/${p.repoSlug.trim()}`, output);
           return { output, detail: `${prs.length} PRs` };
         },
@@ -582,12 +615,13 @@ export function createBitbucketForgeModule(
 
       ctx.registerTool?.({
         name: 'bitbucket_issues',
-        description: 'List Bitbucket issues for workspace/repoSlug.',
+        description: 'List Bitbucket issues for workspace/repoSlug, 50 at a time.',
         riskClass: 'network',
         inputSchema: z.object({
           workspace: z.string().min(1).max(100),
           repoSlug: z.string().min(1).max(100),
           state: z.enum(['new', 'open', 'resolved', 'on hold', 'invalid', 'duplicate', 'wontfix', 'closed', 'all']).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
         }),
         activityLabel: (i) =>
           `Listing Bitbucket issues (${(i as { workspace?: string }).workspace ?? ''}/${(i as { repoSlug?: string }).repoSlug ?? ''})`
@@ -614,9 +648,10 @@ export function createBitbucketForgeModule(
               isError: true,
             };
           }
-          const p = i as { workspace: string; repoSlug: string; state?: string };
-          const issues = await service.listIssues(p.workspace, p.repoSlug, p.state ?? 'open');
-          const output = issues.map((x) => `- #${x.id} [${x.state}] ${x.title}`).join('\n') || '(no issues)';
+          const p = i as { workspace: string; repoSlug: string; state?: string; cursor?: string };
+          const page = await service.pageOfIssues(p.workspace, p.repoSlug, p.state ?? 'open', p.cursor ?? '');
+          const issues = page.items;
+          const output = (issues.map((x) => `- #${x.id} [${x.state}] ${x.title}`).join('\n') || '(no issues)') + sayMorePages(page);
           if (effectiveSessionId) recordRead(effectiveSessionId, `bitbucket:issues:${p.workspace.trim()}/${p.repoSlug.trim()}`, output);
           return { output, detail: `${issues.length} issues` };
         },

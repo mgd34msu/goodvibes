@@ -3,7 +3,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { isAbsolute, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, type ListPage, readListPage, unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -14,11 +14,12 @@ import {
   hasOsContainmentBackend,
   isRestrictedHost,
   isV4GoodVibesWorktreePath,
+  MAX_LIST_CURSOR_CHARS,
   MAX_LIST_PAGE_BYTES,
-  namesNextPage,
+  nextPageQuery,
+  pageQuery,
   pinnedHttpRequestAnyAddress,
   planGitFilters,
-  readAllPages,
   readBoundedJsonStrict,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
@@ -37,9 +38,7 @@ const MAX_FORGE_PUSH_URLS = 16;
 const MAX_REMOTE_URL_LIST_BYTES = 64 * 1024;
 const GITHUB_REQUEST_TIMEOUT_MS = 15_000;
 const MAX_MARKER_PAGINATION_PAGES = 25;
-const MAX_ISSUES_PAGINATION_PAGES = 10;
 const MAX_CHECKS_PAGINATION_PAGES = 10;
-const DEFAULT_ISSUES_PAGE_TARGET = 30;
 const DEFAULT_PUBLIC_GITHUB_API_HOSTS = new Set(['api.github.com', 'uploads.github.com']);
 
 function isPathEqualOrInside(candidate: string, ancestor: string): boolean {
@@ -132,6 +131,15 @@ export interface GitHubPullRequest {
   readonly headBranch: string;
   readonly baseBranch: string;
 }
+
+export interface GitHubIssue {
+  readonly number: number;
+  readonly title: string;
+  readonly state: string;
+  readonly url: string;
+}
+
+type GitHubListState = 'open' | 'closed' | 'all';
 
 export interface GitHubCheckRun {
   readonly name: string;
@@ -974,28 +982,41 @@ export class GitHubForgeService {
     };
   }
 
-  async listPullRequests(owner: string, repo: string, state: 'open' | 'closed' | 'all' = 'open'): Promise<GitHubPullRequest[]> {
-    const safeState = encodeURIComponent(safeGitHubState(state));
-    const path = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/pulls?state=${safeState}&per_page=100`;
-    return readAllPages(async (page) => {
-      const { data: list, headers } = await this.requestJsonWithHeaders<Array<{
-        number: number;
-        title: string;
-        state: string;
-        html_url: string;
-        head?: { ref?: string };
-        base?: { ref?: string };
-      }>>(page === 1 ? path : `${path}&page=${page}`, {}, 'GitHub PR list', MAX_LIST_PAGE_BYTES);
-      const items = list.map((pr) => ({
-        number: pr.number,
-        title: pr.title,
-        state: pr.state,
-        url: pr.html_url,
-        headBranch: pr.head?.ref ?? '',
-        baseBranch: pr.base?.ref ?? '',
-      }));
-      return { items, more: namesNextPage(headers) };
-    }, (pr) => pr.number);
+  async listPullRequests(owner: string, repo: string, state: GitHubListState = 'open'): Promise<GitHubPullRequest[]> {
+    return [...(await this.pageOfPullRequests(owner, repo, state)).items];
+  }
+
+  /** One page of the pull requests, or without a cursor all of them. */
+  pageOfPullRequests(owner: string, repo: string, state: GitHubListState = 'open', cursor?: string): Promise<ListPage<GitHubPullRequest>> {
+    return this.pageOfList<{
+      number: number;
+      title: string;
+      state: string;
+      html_url: string;
+      head?: { ref?: string };
+      base?: { ref?: string };
+    }, GitHubPullRequest>('pulls', 'GitHub PR list', { owner, repo, state, cursor }, (list) => list.map((pr) => ({
+      number: pr.number,
+      title: pr.title,
+      state: pr.state,
+      url: pr.html_url,
+      headBranch: pr.head?.ref ?? '',
+      baseBranch: pr.base?.ref ?? '',
+    })));
+  }
+
+  private async pageOfList<TRow, TItem extends { readonly number: number }>(
+    what: 'pulls' | 'issues',
+    label: string,
+    list: { readonly owner: string; readonly repo: string; readonly state: GitHubListState; readonly cursor: string | undefined },
+    read: (rows: readonly TRow[]) => readonly TItem[],
+  ): Promise<ListPage<TItem>> {
+    const path = `/repos/${safeSlug(list.owner, 'owner')}/${safeSlug(list.repo, 'repo')}/${what}`;
+    const query = { state: safeGitHubState(list.state), per_page: '100' };
+    return readListPage(list.cursor, async (cursor) => {
+      const { data: rows, headers } = await this.requestJsonWithHeaders<TRow[]>(`${path}?${pageQuery(query, cursor)}`, {}, label, MAX_LIST_PAGE_BYTES);
+      return { items: Array.isArray(rows) ? read(rows) : [], nextCursor: nextPageQuery(headers) };
+    }, (item) => item.number);
   }
 
   /** Everything that checks a commit: check runs, commit statuses, and suites with jobs still to come. */
@@ -1069,24 +1090,18 @@ export class GitHubForgeService {
     }
   }
 
-  async listIssues(owner: string, repo: string, state: 'open' | 'closed' | 'all' = 'open'): Promise<Array<{ readonly number: number; readonly title: string; readonly state: string; readonly url: string }>> {
-    const safeState = encodeURIComponent(safeGitHubState(state));
-    const out: Array<{ readonly number: number; readonly title: string; readonly state: string; readonly url: string }> = [];
-    let nextPath: string | null = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/issues?state=${safeState}&per_page=100`;
-    for (let page = 0; page < MAX_ISSUES_PAGINATION_PAGES && nextPath !== null; page += 1) {
-      const { data: list, headers } = await this.requestJsonWithHeaders<
-        Array<{ number: number; title: string; state: string; html_url: string; pull_request?: unknown }>
-      >(nextPath, {}, 'GitHub issues list');
-      if (!Array.isArray(list)) break;
-      for (const i of list) {
-        if (!i.pull_request) {
-          out.push({ number: i.number, title: i.title, state: i.state, url: i.html_url });
-        }
-      }
-      if (out.length >= DEFAULT_ISSUES_PAGE_TARGET) break;
-      nextPath = extractNextPagePath(headers.get('link'), this.apiBaseUrl);
-    }
-    return out;
+  async listIssues(owner: string, repo: string, state: GitHubListState = 'open'): Promise<GitHubIssue[]> {
+    return [...(await this.pageOfIssues(owner, repo, state)).items];
+  }
+
+  /** One page of the issues, or without a cursor all of them. GitHub counts pull requests as issues: a page can be short or empty. */
+  pageOfIssues(owner: string, repo: string, state: GitHubListState = 'open', cursor?: string): Promise<ListPage<GitHubIssue>> {
+    return this.pageOfList<{ number: number; title: string; state: string; html_url: string; pull_request?: unknown }, GitHubIssue>(
+      'issues',
+      'GitHub issues list',
+      { owner, repo, state, cursor },
+      (list) => list.filter((i) => !i.pull_request).map((i) => ({ number: i.number, title: i.title, state: i.state, url: i.html_url })),
+    );
   }
 
   async createIssue(input: { readonly owner: string; readonly repo: string; readonly title: string; readonly body?: string | undefined; readonly labels?: readonly string[] | undefined }): Promise<{ readonly number: number; readonly title: string; readonly url: string }> {
@@ -1213,9 +1228,17 @@ export function createForgeGitHubModule(service = new GitHubForgeService()): Goo
       ctx.registerRpc({
         method: 'github.pr.list',
         riskClass: 'network',
-        description: 'List GitHub pull requests',
-        inputSchema: z.object({ owner: z.string().min(1), repo: z.string().min(1), state: z.enum(['open', 'closed', 'all']).optional() }),
-        handler: async (p) => ({ pullRequests: await service.listPullRequests(p.owner, p.repo, p.state ?? 'open') }),
+        description: 'List GitHub pull requests: all of them, or page by page with cursor (empty for the first page, then nextCursor)',
+        inputSchema: z.object({
+          owner: z.string().min(1),
+          repo: z.string().min(1),
+          state: z.enum(['open', 'closed', 'all']).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
+        }),
+        handler: async (p) => {
+          const { items: pullRequests, nextCursor } = await service.pageOfPullRequests(p.owner, p.repo, p.state ?? 'open', p.cursor);
+          return { pullRequests, nextCursor };
+        },
       });
       ctx.registerRpc({
         method: 'github.pr.create',
@@ -1260,9 +1283,17 @@ export function createForgeGitHubModule(service = new GitHubForgeService()): Goo
       ctx.registerRpc({
         method: 'github.issues.list',
         riskClass: 'network',
-        description: 'List GitHub issues',
-        inputSchema: z.object({ owner: z.string().min(1), repo: z.string().min(1), state: z.enum(['open', 'closed', 'all']).optional() }),
-        handler: async (p) => ({ issues: await service.listIssues(p.owner, p.repo, p.state ?? 'open') }),
+        description: 'List GitHub issues: all of them, or page by page with cursor (empty for the first page, then nextCursor)',
+        inputSchema: z.object({
+          owner: z.string().min(1),
+          repo: z.string().min(1),
+          state: z.enum(['open', 'closed', 'all']).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
+        }),
+        handler: async (p) => {
+          const { items: issues, nextCursor } = await service.pageOfIssues(p.owner, p.repo, p.state ?? 'open', p.cursor);
+          return { issues, nextCursor };
+        },
       });
       ctx.registerRpc({
         method: 'github.issues.create',

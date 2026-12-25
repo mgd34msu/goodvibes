@@ -34,6 +34,7 @@ import { ToolOutputInfoSchema } from './tool-output.ts';
 import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
 export * from './programs.ts';
+export * from './program-conversations.ts';
 export * from './core-records.ts';
 export * from './tool-output.ts';
 export * from './message-parts.ts';

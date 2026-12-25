@@ -1,9 +1,11 @@
+import { existsSync } from 'node:fs';
 import type { DriverStatusRecord } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
   buildNonOwnerPartyEnv,
   isNonOwnerTurn,
   partitionWorkspaceBinds,
+  ProgramNotInstalledError,
   ProgramSignInNeededError,
   resolveEffectiveTurnInputParty,
   resolveHarnessBinary,
@@ -20,6 +22,7 @@ import {
   type DriverUsageWindow,
   type ProgramAccount,
   type ProgramInstaller,
+  type StoredConversations,
 } from '@goodvibes/driver-core';
 import type { spawnContainedProcess } from '@goodvibes/sandbox';
 import {
@@ -38,7 +41,9 @@ import {
 import { claudeSubprocess, loadClaudeSdk, type ClaudeSpawnFn } from './claude-query.ts';
 import { buildClaudeCodeEnv } from './claude-settings.ts';
 import { ClaudeConversation, normalizeClaudeModelId } from './conversation.ts';
+import { claudeStoredConversations } from './history.ts';
 import { SlowMcpServers } from './launch.ts';
+import { claudeProjectsDir } from './memory-notes.ts';
 import { claudeInstaller } from './updates.ts';
 
 export {
@@ -277,6 +282,16 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     const answer = await this.check(found, opts?.profileId);
     if (!answer.signedIn) throw new ProgramSignInNeededError('Claude Code is not signed in.');
     return { models: answer.models, account: answer.account.email };
+  }
+
+  /** Read from Claude Code's own files, so Claude Code is not started for them. */
+  async openConversations(opts: ProgramAccount): Promise<StoredConversations> {
+    const configDir = this.configDirForProfile(opts.profileId, { create: false });
+    const env = buildClaudeCodeEnv(this.options.env ?? process.env, configDir);
+    if (!this.installedBinary() && !existsSync(claudeProjectsDir(env, process.cwd()))) {
+      throw new ProgramNotInstalledError('Claude Code is not installed.');
+    }
+    return claudeStoredConversations(env);
   }
 
   async probeUsage(opts?: { readonly profileId?: string | undefined }): Promise<DriverUsageLimits> {

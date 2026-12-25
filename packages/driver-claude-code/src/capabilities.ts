@@ -235,9 +235,11 @@ function claudeModels(raw: unknown, settings: readonly Fields[]): readonly Drive
     const levels: readonly unknown[] = Array.isArray(model['supportedEffortLevels']) ? model['supportedEffortLevels'] : [];
     const effortLevels = model['supportsEffort'] === false ? [] : levels.filter((level) => typeof level === 'string');
     const cap = effortCap(effortLevels, settings.map((file) => capOf(file, names[i] ?? '', names)));
+    const answersAs = text(model['resolvedModel']);
     return {
       id,
       displayName: text(model['displayName']) ?? id,
+      ...(answersAs !== undefined && answersAs !== id ? { answersAs } : {}),
       ...(effortLevels.length > 0 ? { effortLevels } : {}),
       ...(cap !== undefined ? { effortCap: cap } : {}),
     };

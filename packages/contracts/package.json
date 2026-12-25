@@ -11,6 +11,10 @@
       "types": "./src/message-parts.ts",
       "default": "./src/message-parts.ts"
     },
+    "./program-conversations": {
+      "types": "./src/program-conversations.ts",
+      "default": "./src/program-conversations.ts"
+    },
     "./programs": {
       "types": "./src/programs.ts",
       "default": "./src/programs.ts"

@@ -8,6 +8,7 @@ import type { DriverMcpServerSpec } from './env.ts';
 import { isListedModel, type DriverModelList } from './program-models.ts';
 import type { ProgramInstaller } from './program-setup.ts';
 import type { ProgramAccount } from './provider-service.ts';
+import type { StoredConversations } from './stored-conversations.ts';
 export { redactLocalText };
 export { ProgramChecks, programIdentity, versionIn, type ProgramCheck } from './program-check.ts';
 export {
@@ -31,7 +32,18 @@ export { COMPACT_COMMAND, isCompactCommand, programCommand, type DriverCommand }
 export { displayPath } from './tool-display.ts';
 export { offeredEffort } from '@goodvibes/contracts';
 export { limitResetText, usedUpUntil } from './limits.ts';
-export { readTaskList, showTaskList } from './task-list.ts';
+export { describeTaskList, readTaskList, showTaskList } from './task-list.ts';
+export {
+  CannotListConversationsError,
+  ProgramNotInstalledError,
+  readDataUrl,
+  storedAttachment,
+  StoredMessages,
+  type StoredConversation,
+  type StoredConversationPage,
+  type StoredConversations,
+  type StoredMessage,
+} from './stored-conversations.ts';
 export { attachedImages, withAttachmentPaths, type AttachedImage } from './attachments.ts';
 export {
   backgroundWorkLabel,
@@ -496,6 +508,12 @@ export interface AgentDriver {
     readonly profileId?: string | undefined;
     readonly stopSessions?: (() => Promise<void>) | undefined;
   }): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }>;
+  /**
+   * The conversations the program keeps itself, those begun outside GoodVibes among them. `cwd` is
+   * where a program is started that has to be. Throws `ProgramNotInstalledError`,
+   * `ProgramSignInNeededError` or `CannotListConversationsError` when that is why there are none.
+   */
+  openConversations?(options: ProgramAccount & { readonly cwd?: string | undefined }): Promise<StoredConversations>;
   rebuildSessionHistory?(sessionId: string, messages: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
   resetSessionHistory?(sessionId: string, messages?: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
   dispose?(): void;
@@ -880,7 +898,6 @@ export function formatHandoffPrefix(
   }
   return sections.length > 0 ? `${sections.join('\n\n')}\n\n` : '';
 }
-
 export const MAX_DRIVER_ERROR_CHARS = 512;
 
 /**

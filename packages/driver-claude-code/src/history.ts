@@ -1,8 +1,9 @@
-/** What Claude Code has stored of a conversation, for going on with a reply that was cut off. */
+/** What Claude Code has stored of its conversations, to go on with one that was cut off and to import others. */
 import { existsSync } from 'node:fs';
 import { open, type FileHandle } from 'node:fs/promises';
+import type { StoredConversations } from '@goodvibes/driver-core';
 import { asPlainRecord, plainRecords } from './approval-guard.ts';
-import type { HistoryAnswer, HistoryRequest } from './history-worker-entry.ts';
+import type { HistoryAnswer, HistoryQuestions } from './history-worker-entry.ts';
 
 export interface ClaudeStoredMessage {
   readonly type: string;
@@ -13,6 +14,7 @@ export interface ClaudeStoredMessage {
 }
 
 const READ_TIMEOUT_MS = 30_000;
+const WHOLE_READ_TIMEOUT_MS = 2 * 60_000;
 const BUNDLED_WORKER = '/$bunfs/root/packages/driver-claude-code/src/history-worker-entry.js';
 
 function workerFile(): string | URL {
@@ -34,13 +36,16 @@ function storedMessage(value: unknown): ClaudeStoredMessage | undefined {
   };
 }
 
-export function readClaudeHistory(
-  request: HistoryRequest,
+/** Asks the thread, which was made to answer each kind of request in the form that belongs to it. */
+function askWorker<K extends keyof HistoryQuestions>(
+  kind: K,
+  request: HistoryQuestions[K]['ask'],
   env: Readonly<Record<string, string>>,
-): Promise<readonly ClaudeStoredMessage[]> {
+  timeoutMs: number,
+): Promise<HistoryQuestions[K]['answer']> {
   const worker = new Worker(workerFile(), { type: 'module', env: { ...env } });
-  return new Promise<readonly ClaudeStoredMessage[]>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('Claude Code\'s stored conversation could not be read in time')), READ_TIMEOUT_MS);
+  return new Promise<HistoryQuestions[K]['answer']>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Claude Code\'s stored conversations could not be read in time')), timeoutMs);
     const done = (act: () => void): void => {
       clearTimeout(timer);
       act();
@@ -48,12 +53,29 @@ export function readClaudeHistory(
     worker.onmessage = ({ data }: MessageEvent<HistoryAnswer>) => {
       done(() => {
         if ('error' in data) reject(new Error(data.error));
-        else resolve(data.messages.flatMap((entry) => storedMessage(entry) ?? []));
+        else resolve(data.answer as HistoryQuestions[K]['answer']);
       });
     };
-    worker.onerror = (event) => done(() => reject(new Error(event.message || 'Claude Code\'s stored conversation could not be read')));
-    worker.postMessage(request);
+    worker.onerror = (event) => done(() => reject(new Error(event.message || 'Claude Code\'s stored conversations could not be read')));
+    worker.postMessage({ kind, ...request });
   }).finally(() => worker.terminate());
+}
+
+export async function readClaudeHistory(
+  request: HistoryQuestions['messages']['ask'],
+  env: Readonly<Record<string, string>>,
+): Promise<readonly ClaudeStoredMessage[]> {
+  const messages = await askWorker('messages', request, env, READ_TIMEOUT_MS);
+  return messages.flatMap((entry) => storedMessage(entry) ?? []);
+}
+
+/** The conversations below the folder `env` names. Claude Code itself is not started for them. */
+export function claudeStoredConversations(env: Readonly<Record<string, string>>): StoredConversations {
+  return {
+    list: ({ cwd, cursor, limit }) => askWorker('list', { cwd, offset: Number(cursor ?? 0) || 0, limit }, env, READ_TIMEOUT_MS),
+    read: ({ id, cwd }) => askWorker('conversation', { sessionId: id, cwd }, env, WHOLE_READ_TIMEOUT_MS),
+    close: async () => {},
+  };
 }
 
 /** What Claude Code writes behind a stopped reply: a mark, and before a tool's mark the refusal of that tool. */

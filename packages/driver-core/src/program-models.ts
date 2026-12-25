@@ -66,6 +66,7 @@ export function readStoredModels(raw: unknown): readonly ProgramModel[] {
     return [{
       id: r['id'],
       displayName: text('displayName') ?? r['id'],
+      answersAs: text('answersAs'),
       providerId: text('providerId'),
       providerName: text('providerName'),
       effortLevels: levels,

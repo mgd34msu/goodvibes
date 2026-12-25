@@ -231,8 +231,8 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     expect(list).toEqual({
       account: 'u@example.com',
       models: [
-        { id: 'opus[1m]', displayName: 'Opus (1M context)', effortLevels: efforts, effortCap: 'high' },
-        { id: 'sonnet', displayName: 'Sonnet', effortLevels: efforts, effortCap: 'medium' },
+        { id: 'opus[1m]', displayName: 'Opus (1M context)', answersAs: 'claude-opus-5-6[1m]', effortLevels: efforts, effortCap: 'high' },
+        { id: 'sonnet', displayName: 'Sonnet', answersAs: 'claude-sonnet-5-6', effortLevels: efforts, effortCap: 'medium' },
         { id: 'haiku', displayName: 'Haiku' },
       ],
     });

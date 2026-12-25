@@ -1,3 +1,4 @@
+import type { ToolOutput } from '@goodvibes/contracts';
 import type { DriverTurnCallbacks } from './index.ts';
 
 interface TaskListItem {
@@ -24,21 +25,30 @@ export function readTaskList(entries: unknown): readonly TaskListItem[] | undefi
   });
 }
 
+const MARK = { done: 'x', in_progress: '~', pending: ' ' } as const;
+
+/** A program's list in the form of GoodVibes' own plan; undefined when it is empty. */
+export function describeTaskList(items: readonly TaskListItem[]) {
+  if (items.length === 0) return undefined;
+  const output: ToolOutput = {
+    kind: 'text',
+    text: items.map((item, i) => `[${MARK[item.status]}] ${i + 1}: ${item.text}`).join('\n'),
+  };
+  return {
+    call: { toolName: 'todo', label: 'Updating the plan' },
+    result: { detail: `${items.filter((item) => item.status === 'done').length} of ${items.length} done`, output },
+  };
+}
+
 /** Shows a program's list as GoodVibes shows its own plan. One `callId` is one list, however often it changes. */
 export function showTaskList(
   callbacks: DriverTurnCallbacks,
   callId: string,
   items: readonly TaskListItem[],
 ): void {
-  if (items.length === 0) return;
+  const list = describeTaskList(items);
+  if (!list) return;
   const now = Date.now();
-  const mark = { done: 'x', in_progress: '~', pending: ' ' } as const;
-  callbacks.onToolCall({ callId, toolName: 'todo', label: 'Updating the plan', status: 'done', startedAt: now, finishedAt: now });
-  void callbacks.onToolResult(
-    callId,
-    'done',
-    `${items.filter((item) => item.status === 'done').length} of ${items.length} done`,
-    undefined,
-    { kind: 'text', text: items.map((item, i) => `[${mark[item.status]}] ${i + 1}: ${item.text}`).join('\n') },
-  );
+  callbacks.onToolCall({ callId, ...list.call, status: 'done', startedAt: now, finishedAt: now });
+  void callbacks.onToolResult(callId, 'done', list.result.detail, undefined, list.result.output);
 }

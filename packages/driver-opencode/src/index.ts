@@ -435,6 +435,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           env,
           driverId: 'opencode',
           requireOsContainment: this.options.requireOsContainment,
+          sessionId: sessionOpts.sessionId,
           workspaceRoots: workspaceBinds,
           extraRoBinds: sessionOpts.attachmentsDir ? [sessionOpts.attachmentsDir] : undefined,
           stdin: 'ignore',

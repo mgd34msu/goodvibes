@@ -349,6 +349,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       ...opts,
       driverId: 'claude-code',
       requireOsContainment: this.options.requireOsContainment,
+      sessionId: session.sessionId,
       claudeConfigDir: configDir,
       workspaceRoots: partitionWorkspaceBinds(
         session.cwd,

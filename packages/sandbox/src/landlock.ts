@@ -163,7 +163,11 @@ export function buildLandlockWrappedCommand(
     readonly gitIdentity?: string | undefined;
     /** The home folder and other folders of the person that a command may read and write, except for what is denied in them. */
     readonly ownFolders?: readonly string[] | undefined;
-    /** `privateTmpDir` lies in GoodVibes' own folder, which stays closed otherwise. */
+    /** The home folder a program has for itself. It lies in GoodVibes' own folder, which stays closed otherwise. */
+    readonly ownHome?: string | undefined;
+    /** What starts the command, put before it. */
+    readonly before?: readonly string[] | undefined;
+    /** `privateTmpDir` lies in GoodVibes' own folder as well. */
     readonly isSessionTmp?: boolean | undefined;
     readonly noOtherPrograms?: boolean | undefined;
     /** The `git` that comes before the real one. */
@@ -553,6 +557,7 @@ export function buildLandlockWrappedCommand(
     }
   }
 
+  if (options.ownHome) rwSet.add(options.ownHome);
   if (options.gitIdentity) roSet.add(options.gitIdentity);
   for (const path of options.gitCommand?.readable ?? []) roSet.add(path);
   for (const path of options.gitCommand?.writable ?? []) rwSet.add(path);
@@ -600,11 +605,11 @@ export function buildLandlockWrappedCommand(
           ]
         : []),
     ];
-    return landlockArgs(options.helper, list, effectiveArgv);
+    return landlockArgs(options.helper, list, [...(options.before ?? []), ...effectiveArgv]);
   }
   const withOwnFolders = config();
   // A longer argument isn't possible. Without these folders a command that writes there gets an error.
   const configJson = Buffer.byteLength(withOwnFolders) < MAX_CONFIG_BYTES ? withOwnFolders : withoutOwnFolders;
   const launcherPath = options.launcherPath?.trim() || process.execPath;
-  return [launcherPath, '-e', LANDLOCK_BUN_LAUNCHER, '--', configJson, ...effectiveArgv];
+  return [launcherPath, '-e', LANDLOCK_BUN_LAUNCHER, '--', configJson, ...(options.before ?? []), ...effectiveArgv];
 }

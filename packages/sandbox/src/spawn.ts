@@ -18,7 +18,7 @@ import {
   stripDynamicLinkerEnv,
 } from './env.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
-import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace } from './paths.ts';
+import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside } from './paths.ts';
 import { wrapContainedCommand } from './wrap.ts';
 
 // Register the sole Bun.spawnSync probe runner used by backend detection (`backends.ts`)
@@ -60,6 +60,8 @@ export interface ContainedRunOptions {
   readonly ownFolderOnly?: boolean | undefined;
   /** For the agent's own commands: see `wrapContainedCommand`. */
   readonly sessionFolder?: string | undefined;
+  /** For programs of others: a folder to use as their home folder, see `wrapContainedCommand`. */
+  readonly homeFolder?: string | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
   /** When true, use `options.env` as the complete environment (after dynamic-linker stripping) instead of merging over `process.env`. */
   readonly replaceEnv?: boolean | undefined;
@@ -250,22 +252,19 @@ export async function runContained(
   let release: (() => readonly string[]) | undefined;
 
   try {
-    const privateTmpOverrides = privateTmpDir
-      ? { TMPDIR: privateTmpDir, TEMP: privateTmpDir, TMP: privateTmpDir }
-      : undefined;
+    const given = {
+      ...options.env,
+      ...(privateTmpDir ? { TMPDIR: privateTmpDir, TEMP: privateTmpDir, TMP: privateTmpDir } : {}),
+      // Without the others, a program looks for its folders in its home folder.
+      ...(options.homeFolder
+        ? { HOME: options.homeFolder, XDG_CONFIG_HOME: undefined, XDG_DATA_HOME: undefined, XDG_CACHE_HOME: undefined, XDG_STATE_HOME: undefined }
+        : {}),
+    };
     const env = options.exactEnv
-      ? { ...definedEnv(options.env), ...privateTmpOverrides }
+      ? definedEnv(given)
       : options.replaceEnv
-        ? stripDynamicLinkerEnv(
-            privateTmpOverrides ? { ...(options.env ?? {}), ...privateTmpOverrides } : (options.env ?? {}),
-            options.allowDangerousEnvKeys,
-          )
-        : buildSanitizedEnv(
-            process.env,
-            privateTmpOverrides ? { ...options.env, ...privateTmpOverrides } : options.env,
-            options.allowSecretEnvKeys,
-            options.allowDangerousEnvKeys,
-          );
+        ? stripDynamicLinkerEnv(given, options.allowDangerousEnvKeys)
+        : buildSanitizedEnv(process.env, given, options.allowSecretEnvKeys, options.allowDangerousEnvKeys);
 
     const wrapped = wrapContainedCommand(argv, {
       cwd,
@@ -279,6 +278,7 @@ export async function runContained(
       readOnlyCwd: options.readOnlyCwd,
       ownFolderOnly: options.ownFolderOnly,
       sessionFolder: options.sessionFolder,
+      homeFolder: options.homeFolder,
       isDetached: true,
       resourceLimits: options.resourceLimits,
     });
@@ -510,7 +510,11 @@ export function spawnContainedProcess(
           options.allowSecretEnvKeys,
           explicitDangerousOverrides ? options.allowDangerousEnvKeys : undefined,
         );
-    if (privateTmpDir) {
+    // Or the caller has made a temporary folder for this program alone.
+    const chosenTmp = options.exactEnv && options.sessionFolder ? cleanEnv['TMPDIR'] : undefined;
+    const writable = options.sessionFolder ? [safeCwd, join(options.sessionFolder, 'tmp'), ...(options.extraRwBinds ?? [])] : [];
+    const temporaryFolder = chosenTmp && writable.some((place) => isPathAtOrInside(chosenTmp, place)) ? chosenTmp : undefined;
+    if (privateTmpDir && !temporaryFolder) {
       cleanEnv['TMPDIR'] = privateTmpDir;
       cleanEnv['TEMP'] = privateTmpDir;
       cleanEnv['TMP'] = privateTmpDir;
@@ -528,6 +532,7 @@ export function spawnContainedProcess(
           extraRwBinds: options.extraRwBinds,
           readOnlyCwd: options.readOnlyCwd,
           sessionFolder: options.sessionFolder,
+          temporaryFolder,
           noOtherPrograms: options.noOtherPrograms,
           isDetached: true,
           resourceLimits: options.resourceLimits,

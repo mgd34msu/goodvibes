@@ -1,5 +1,6 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, symlinkSync, type Dirent } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, symlinkSync, type Dirent } from 'node:fs';
+import { chmod, readdir, rm } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { Mount } from './mounts.ts';
 import { isPathAtOrInside, isProtectedCoverRoot, listStandInRoots } from './paths.ts';
@@ -99,16 +100,66 @@ const sharedBy = (all: string, links: readonly Dirent[]): ReadonlySet<string> =>
     }
   }));
 
-/** Deletes the folder of a session that has been deleted, unless an agent it started still has it. */
-export async function removeSessionFolder(sessionId: string, dataDir?: string): Promise<void> {
-  const all = allSessions(dataDir);
-  if (sessionId && !sharedBy(all, entriesOf(all)).has(nameOf(sessionId))) {
-    await removeFromTmp(join(all, nameOf(sessionId)));
-    await rm(join(all, nameOf(sessionId)), { recursive: true, force: true });
+/** Lets the owner change every folder in `folder`: Go, for one, takes that right away from the folders of its packages. */
+async function openUp(folder: string): Promise<void> {
+  await chmod(folder, 0o700);
+  for (const entry of await readdir(folder, { withFileTypes: true })) if (entry.isDirectory()) await openUp(join(folder, entry.name));
+}
+
+/** What is being deleted has a name that no session can have. */
+const DISCARDED = '.old-';
+
+/** Moves a folder in GoodVibes' data away, so that its name is free. Returns where it is now, or null if it isn't there. */
+function moveAway(folder: string, all: string): string | null {
+  const old = join(all, `${DISCARDED}${randomUUID()}`);
+  try {
+    mkdirSync(all, { recursive: true, mode: 0o700 });
+    renameSync(folder, old);
+    return old;
+  } catch (err) {
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') return null;
+    throw err;
   }
 }
 
-/** Deletes the folders that belong to none of the sessions there are. */
+async function deleteFolder(folder: string): Promise<void> {
+  await removeFromTmp(folder);
+  try {
+    await rm(folder, { recursive: true, force: true });
+  } catch (err) {
+    if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) throw err;
+    await openUp(folder);
+    await rm(folder, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Deletes another folder in GoodVibes' data. Its name is free at once. If the rest is cut short, the next start of
+ * GoodVibes goes on with it: see `removeOldSessionFolders`.
+ */
+export async function discardFolder(folder: string, dataDir?: string): Promise<void> {
+  if (!existsSync(folder)) return;
+  const old = join(allSessions(dataDir), `${DISCARDED}${randomUUID()}`);
+  mkdirSync(old, { recursive: true, mode: 0o700 });
+  // A folder can only be moved to another one by who may write to it.
+  chmodSync(folder, 0o700);
+  // Not in the place of a session's folder: what a program has put in here would count as GoodVibes' list of files in `/tmp`.
+  renameSync(folder, join(old, 'folder'));
+  await deleteFolder(old);
+}
+
+/** Deletes the folder of a session that has been deleted, unless an agent it started still has it. */
+export async function removeSessionFolder(sessionId: string, dataDir?: string): Promise<void> {
+  const all = allSessions(dataDir);
+  if (!sessionId || sharedBy(all, entriesOf(all)).has(nameOf(sessionId))) return;
+  const old = moveAway(join(all, nameOf(sessionId)), all);
+  if (old) await deleteFolder(old);
+}
+
+/**
+ * Deletes the folders that belong to none of the sessions there are. From the call on, a program that starts gets a new
+ * one, also under a name that is there from the last time.
+ */
 export async function removeOldSessionFolders(sessionIds: () => ReadonlySet<string>, dataDir?: string): Promise<void> {
   const all = allSessions(dataDir);
   const entries = entriesOf(all);
@@ -116,11 +167,14 @@ export async function removeOldSessionFolders(sessionIds: () => ReadonlySet<stri
   const kept = new Set([...sessionIds()].map(nameOf));
   const old = entries.filter((entry) => !kept.has(entry.name));
   const shared = sharedBy(all, entries.filter((entry) => !old.includes(entry)));
-  for (const { name } of old) {
-    if (shared.has(name)) continue;
-    await removeFromTmp(join(all, name));
-    await rm(join(all, name), { recursive: true, force: true });
-  }
+  // All of them before the first is deleted: until then this doesn't let anything else run.
+  const discarded = old.flatMap(({ name }) => {
+    if (shared.has(name)) return [];
+    const folder = join(all, name);
+    return (name.startsWith(DISCARDED) ? folder : moveAway(folder, all)) ?? [];
+  });
+  // One that can't be deleted now is tried again at the next start.
+  for (const folder of discarded) await deleteFolder(folder).catch(() => {});
 }
 
 /** What the commands of a session see of its folder. */

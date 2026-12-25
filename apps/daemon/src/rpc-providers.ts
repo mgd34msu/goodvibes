@@ -32,7 +32,7 @@ import {
 } from '@goodvibes/driver-native';
 import { endpointKind } from '@goodvibes/judgment';
 import { redactExportText, redactLocalText, redactValue } from '@goodvibes/redaction';
-import { assertWithinWorkspace, discoverLocalOpenAiRuntimes, ensurePrivateSafeTmpCwd } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, discoverLocalOpenAiRuntimes, ensurePrivateSafeTmpCwd, sessionFolder } from '@goodvibes/sandbox';
 import {
   canonicalizeMcpPinEndpoint,
   canonicalToolSchemaHash,
@@ -825,6 +825,7 @@ export function registerProviderRpcs(
                 command,
                 env: resolvedEnv,
                 cwd: effectiveCwd,
+                sessionFolder: sessionFolder('no-session', daemon.dataDir),
                 useBubblewrap: effectiveUseBubblewrap,
                 boundary: effectiveBoundary,
                 isolateNetwork: effectiveIsolateNetwork,

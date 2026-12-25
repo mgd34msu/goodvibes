@@ -489,9 +489,15 @@ export class PolicyGate {
     this.semanticAllowCache.clear();
   }
 
-  /** Whether a level runs without waiting for anyone: Max and YOLO, and Medium and High while no decision model answers. */
+  /**
+   * Whether a level runs without waiting for anyone: Max and YOLO, and Medium and High while no decision model answers.
+   * Where the managed policy allows no level as high as Max, Medium and High act like Low instead.
+   */
   runsLikeMax(mode: PermissionMode): boolean {
-    return mode === 'yolo' || mode === 'just-vibes' || (mode === 'jev-decides' && (!this.jev || this.modelFailing));
+    if (mode === 'jev-decides') {
+      return (!this.jev || this.modelFailing) && this.clampPermissionMode('just-vibes') === 'just-vibes';
+    }
+    return mode === 'yolo' || mode === 'just-vibes';
   }
 
   /** The decision model that is set did not answer the last time it was asked. */

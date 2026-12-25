@@ -51,7 +51,7 @@ function clockIn(zone: string): Intl.DateTimeFormat {
 }
 
 /** What the clock shows in a time zone, as if it were UTC. */
-function clockTime(at: number, zone: string): number {
+export function clockTime(at: number, zone: string): number {
   const shown: Record<string, number> = {};
   for (const part of clockIn(zone).formatToParts(at)) shown[part.type] = Number(part.value);
   return Date.UTC(shown['year']!, shown['month']! - 1, shown['day']!, shown['hour']!, shown['minute']!, shown['second']!);

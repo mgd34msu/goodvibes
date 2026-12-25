@@ -2,9 +2,11 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  clockTime,
   computerTimeZone,
   defineModule,
   formatEveryInterval,
+  momentIn,
   momentOfText,
   projectAskedOrFrom,
   SCHEDULES_AND_WATCHERS,
@@ -483,6 +485,36 @@ export function computeNextCronRun(expression: string | CronExpression, fromMs: 
   throw new Error(`Cron expression "${cron.source}" has no matching time in the next eight years.`);
 }
 
+/** The longest time between two runs on days on which a cron schedule runs. */
+function longestPauseMs(cron: CronExpression): number {
+  const valuesOf = (field: CronField, count: number): readonly number[] => (
+    field.type === 'any' ? Array.from({ length: count }, (_, i) => i) : [...field.values].sort((a, b) => a - b)
+  );
+  const longestStep = (values: readonly number[]): number => values.reduce((most, value, i) => Math.max(most, value - (values[i - 1] ?? value)), 0);
+  const minutes = valuesOf(cron.minute, 60);
+  const hours = valuesOf(cron.hour, 24);
+  const hoursApart = Math.max(longestStep(hours), hours[0]! + 24 - hours.at(-1)!);
+  return Math.max(longestStep(minutes), hoursApart * 60 - (minutes.at(-1)! - minutes[0]!)) * MINUTE_MS;
+}
+
+/**
+ * The slot key of the last run, said on the clock of another time zone. A daily 09:00 that ran at 09:00 on the old
+ * clock has run for that day, whenever 09:00 comes on the new one. Of a schedule whose runs come faster than the two
+ * clocks are apart that would leave out hours, so there only a time too close to the last run is taken as run.
+ */
+function carrySlotKeyOver(cron: CronExpression, slotKey: string, timeZone: string): string {
+  const last = splitCronSlotKey(slotKey);
+  if (!last || !isValidTimeZone(last.tz)) return computeCronSlotKey(new Date(0), timeZone);
+  const clock = Date.parse(`${last.localIso}Z`);
+  const lastMs = momentIn(last.tz, clock);
+  const pauseMs = longestPauseMs(cron);
+  const runsAllTheTime = pauseMs <= Math.abs(clockTime(lastMs, timeZone) - clock)
+    && computeNextCronRun(cron, lastMs - pauseMs, timeZone) <= lastMs;
+  return runsAllTheTime
+    ? computeCronSlotKey(new Date(Math.max(lastMs, lastMs + pauseMs / 2 - MINUTE_MS)), timeZone)
+    : `${last.localIso}@${timeZone}`;
+}
+
 /** Compute the next scheduled execution timestamp strictly after `fromMs` for any schedule kind. */
 export function computeNextScheduleRun(
   schedule: ScheduleRecord,
@@ -902,6 +934,40 @@ export class ScheduleStore {
     return passed;
   }
 
+  /**
+   * A cron schedule without a time zone of its own goes by the user's. Where that is no longer the one of its last run,
+   * this carries the last run over, so that no time comes a second time. It gives those whose next time was still to
+   * come on the old clock and has passed on the new one: they have to run now. One that has not run yet counts as run
+   * up to when it was made, by the clock of `formerUserZone`.
+   */
+  followTimeZone(userZone: string, now: Date, formerUserZone = userZone): Array<{ readonly schedule: ScheduleRecord; readonly missedSlotKey: string }> {
+    const timeZone = splitCronSlotKey(computeCronSlotKey(now, userZone))!.tz;
+    const untilMs = Math.floor(now.getTime() / MINUTE_MS) * MINUTE_MS;
+    const skipped: Array<{ readonly schedule: ScheduleRecord; readonly missedSlotKey: string }> = [];
+    const ofAnotherZone = this.db.query<RawScheduleRow, [string, string, string]>(`
+      SELECT * FROM mod_schedules
+      WHERE kind = 'cron' AND COALESCE(timezone, '') = ''
+        AND COALESCE(substr(last_fired_slot_key, instr(last_fired_slot_key, '@') + 1), CASE WHEN ? <> ? THEN '' END) <> ?
+    `).all(formerUserZone, userZone, timeZone).map(rowToScheduleRecord);
+    for (const schedule of ofAnotherZone) {
+      const lastSlotKey = schedule.lastFiredSlotKey ?? computeCronSlotKey(new Date(schedule.createdAt - MINUTE_MS), formerUserZone);
+      const formerZone = splitCronSlotKey(lastSlotKey)?.tz ?? 'UTC';
+      let lastFiredSlotKey: string;
+      try {
+        lastFiredSlotKey = carrySlotKeyOver(parseCronCached(schedule.cron), lastSlotKey, timeZone);
+      } catch {
+        continue; // Its cron line cannot be read, so it does not run either.
+      }
+      const apartMs = Math.abs(clockTime(untilMs, timeZone) - clockTime(untilMs, isValidTimeZone(formerZone) ? formerZone : 'UTC'));
+      const missedSlotKey = schedule.enabled && apartMs > 0
+        ? this.latestMissedCronSlot({ ...schedule, lastFiredSlotKey }, untilMs - apartMs, untilMs, timeZone)
+        : undefined;
+      if (missedSlotKey !== undefined) skipped.push({ schedule, missedSlotKey });
+      else this.db.query('UPDATE mod_schedules SET last_fired_slot_key = ? WHERE id = ?').run(lastFiredSlotKey, schedule.id);
+    }
+    return skipped;
+  }
+
   /** Detect schedules missed during downtime (up to `lookbackMinutes`, default 60m). */
   findMissed(now = new Date(), lookbackMinutes = 60, fallbackTimeZone?: string): ScheduleRecord[] {
     return this.findMissedWithSlots(now, lookbackMinutes, fallbackTimeZone).map((m) => m.schedule);
@@ -965,6 +1031,7 @@ export class ScheduleStore {
   passOver(now: Date, fallbackTimeZone?: string): void {
     const nowMs = now.getTime();
     this.db.transaction(() => {
+      if (fallbackTimeZone) this.followTimeZone(fallbackTimeZone, now);
       for (const s of this.list()) {
         if (!s.enabled) continue;
         if (s.kind === 'at') {
@@ -1197,6 +1264,7 @@ export class ScheduleTicker {
   private lastLookMs = 0;
   /** The switch was off when it was last looked at. */
   private wasOff = false;
+  private lastTimeZone: string | undefined;
 
   constructor(
     private readonly store: ScheduleStore,
@@ -1495,11 +1563,22 @@ export class ScheduleTicker {
       });
   }
 
+  private runSkippedByZoneChange(now: Date, timeZone: string | undefined): void {
+    if (!timeZone) return;
+    const skipped = this.store.followTimeZone(timeZone, now, this.lastTimeZone);
+    this.lastTimeZone = timeZone;
+    for (const { schedule, missedSlotKey } of skipped) {
+      this.dispatchScheduled(schedule, now.getTime(), 'missed_catchup', 'Ran late: the time zone it goes by changed', missedSlotKey);
+    }
+  }
+
   tickOnce(): void {
     if (!this.started || !this.maySchedulesStart()) return;
     const now = this.currentNow();
     const nowMs = now.getTime();
     const tz = this.options.getTimeZone?.();
+    this.runSkippedByZoneChange(now, tz);
+    if (!this.started) return;
     const due = this.store.findDue(now, tz);
     const dueIds = new Set(due.map((s) => s.id));
     // Nobody looks while the computer sleeps. What came due then runs now, once.
@@ -1540,6 +1619,7 @@ export class ScheduleTicker {
         const startupTz = this.options.getTimeZone?.();
         const startupNow = this.currentNow();
         try {
+          this.runSkippedByZoneChange(startupNow, startupTz);
           for (const missed of this.store.findMissedWithSlots(startupNow, 60, startupTz)) {
             if (!this.started || gen !== this.generation) return;
             try {

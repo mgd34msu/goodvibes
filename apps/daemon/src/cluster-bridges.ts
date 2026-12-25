@@ -536,7 +536,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     }
     const where = onlyIn ? ` Without Git it is the same project only in ${onlyIn}, and without Git there too.` : '';
     if (!job.isNamed) {
-      throw new Error(`Nothing was started: no machine that can take this says it has ${what}. Open it on one of them first: ${labels(nodeIds)}.${where}`);
+      const noAnswer = silent.length > 0 ? ` No answer came from ${labels(silent)}: check that it is awake and runs the same version of GoodVibes.` : '';
+      throw new Error(`Nothing was started: no machine that can take this says it has ${what}. Open it on one of them first: ${labels(nodeIds)}.${where}${noAnswer}`);
     }
     if (silent.length > 0) {
       throw new Error(`Nothing was started: ${labels(nodeIds)} did not say whether it has ${what}. Check that it is awake and runs the same version of GoodVibes.`);

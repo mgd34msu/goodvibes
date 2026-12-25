@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import {
-  accessSync, closeSync, constants, fstatSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeFileSync,
+  accessSync, closeSync, constants, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
@@ -189,19 +190,22 @@ export class CommitHookRun {
   readonly sessionFolder: string;
   private readonly programs: readonly CommitHookProgram[];
   private readonly folder: string;
-  private readonly ownFolder: PrivateFolder;
   private readonly releases: NonNullable<WrappedCommand['release']>[] = [];
+  private readonly keepFor: NonNullable<WrappedCommand['keepFor']>[] = [];
   private pid: number | undefined;
   private isOver = false;
 
-  constructor(input: CommitHookInput) {
+  static async prepare(input: CommitHookInput): Promise<CommitHookRun> {
+    return new CommitHookRun(input, await PrivateFolder.make('commit-hooks'));
+  }
+
+  private constructor(input: CommitHookInput, private readonly ownFolder: PrivateFolder) {
     const { hooks, worktree, gitDir, gitFolder, contained } = input;
     this.programs = hooks.programs;
-    this.ownFolder = new PrivateFolder('commit-hooks');
-    this.folder = this.ownFolder.path;
+    this.folder = ownFolder.path;
     try {
-      if (contained) this.folder = mkdtempSync(join(gitDir, 'gv-hooks-'));
-      this.sessionFolder = this.ownFolder.makeSessionFolder();
+      if (contained) this.folder = ownFolder.makeElsewhere(join(gitDir, `gv-hooks-${randomUUID()}`));
+      this.sessionFolder = ownFolder.makeSessionFolder();
       const inSight = [worktree, gitFolder, ...foldersOfPerson(realpathSync(homeFolder()))];
       const isShown = (path: string): boolean => inSight.some((folder) => isPathAtOrInside(path, folder));
       const shown = new Set<string>();
@@ -268,6 +272,7 @@ export class CommitHookRun {
         sessionFolder: this.sessionFolder,
       });
       if (wrapped.release) this.releases.push(wrapped.release);
+      if (wrapped.keepFor) this.keepFor.push(wrapped.keepFor);
       if (wrapped.containmentStatus === 'active') {
         command = `${wrapped.sandboxBackend === 'landlock' ? 'BUN_BE_BUN=1 ' : ''}${wrapped.cmd.map(quote).join(' ')}`;
       }
@@ -293,6 +298,7 @@ rm -f ${at('running')}
   begun(pid: number): void {
     this.pid = pid;
     this.ownFolder.begun(pid);
+    for (const keepFor of this.keepFor) keepFor(pid);
   }
 
   /** Never through a link: what runs in the sandbox may be able to put one there. */
@@ -384,7 +390,6 @@ rm -f ${at('running')}
   finish(): void {
     this.isOver = true;
     for (const note of this.releases.splice(0).flatMap((release) => release())) console.warn(`[goodvibes:sandbox] ${note}`);
-    if (this.folder !== this.ownFolder.path) rmSync(this.folder, { recursive: true, force: true });
     this.ownFolder.remove();
   }
 }

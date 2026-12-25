@@ -62,6 +62,8 @@ export interface WrappedCommand {
    * home folder in their place for good, and returns what is worth telling about them.
    */
   readonly release?: (() => readonly string[]) | undefined;
+  /** For a command that goes on when GoodVibes is killed: the process that has to end before its folders are cleared. */
+  readonly keepFor?: ((pid: number) => void) | undefined;
 }
 
 function applyPostWrapResourceLimits(
@@ -1212,6 +1214,7 @@ export function wrapContainedCommand(
                   if (!helper?.canWatch) removePlanted(gitFolders);
                   return standIns?.finish() ?? [];
                 }),
+                keepFor: (pid: number) => standIns?.keepFor(pid),
               }
             : {}),
           cmd: helper && standIns
@@ -1260,7 +1263,7 @@ export function wrapContainedCommand(
       never: ['config.worktree', ...[...git.fixed, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path))],
     })));
     gitCopies?.begin([], [], true);
-    const release = gitCopies ? { release: onlyOnce(() => gitCopies.finish()) } : {};
+    const release = gitCopies ? { release: onlyOnce(() => gitCopies.finish()), keepFor: (pid: number) => gitCopies.keepFor(pid) } : {};
     if (seatbelt) {
       const seatbeltRoFiles: string[] = [];
       const firstArg = argv[0];

@@ -95,6 +95,7 @@ describe('new files of a command whose folder is the home folder', () => {
     const root = listStandInRoots(home)[0] ?? '';
     const id = own(root)[0] ?? '';
     const args = shownArgs(wrapped);
+    wrapped.keepFor?.(process.pid);
     const standIn = args[args.findIndex((arg, i) => arg === '--bind' && args[i + 2] === home && args[i + 1] !== home) + 1] ?? '';
     mkdirSync(join(standIn, 'made'));
     writeFileSync(join(standIn, 'made', 'f'), 'late');
@@ -109,6 +110,12 @@ describe('new files of a command whose folder is the home folder', () => {
     const old = join(root, '1-1-1');
     renameSync(join(root, id), old);
     writeFileSync(join(old, 'folders.json'), JSON.stringify(list.map((f) => ({ ...f, path: f.path.replace(join(root, id), old) }))));
+    // GoodVibes was killed, and the command goes on.
+    StandInFolders.finishAbandoned(home);
+    expect(existsSync(join(old, 'folders.json'))).toBe(true);
+    expect(existsSync(join(home, 'made'))).toBe(false);
+
+    rmSync(join(old, 'used-by'));
     StandInFolders.finishAbandoned(home);
     expect(lstatSync(join(home, 'made')).isDirectory()).toBe(true);
     expect([text('made/f'), text('taken.txt'), text('both.txt'), text('both.txt.from-command')]).toEqual(['late', 'mine', 'mine', 'late']);

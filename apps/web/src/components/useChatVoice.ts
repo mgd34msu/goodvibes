@@ -4,6 +4,7 @@ import { isDesktopShell, transcribeDesktopSpeech } from '../lib/desktop-bridge.t
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import type { VoiceStreamClient } from '../lib/voice-stream-client.ts';
+import { splitForSpeech } from '../lib/voice/speech-parts.ts';
 import {
   DEFAULT_WAKE_PHRASES,
   getStoredWakePhrase,
@@ -49,6 +50,10 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   } | null>(null);
   const mediaRecorderRef = useRef<{ recorder: MediaRecorder; stream: MediaStream } | null>(null);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
+  /** Chrome forgets a text nothing refers to before it is spoken. */
+  const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  /** Counts up with each message to speak and each stop. */
+  const speechRef = useRef(0);
   const voiceStreamRef = useRef<VoiceStreamClient | null>(null);
   const recordingPendingRef = useRef(false);
   const unmountedRef = useRef(false);
@@ -187,6 +192,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   }, []);
 
   const bargeInSpeech = async (): Promise<void> => {
+    speechRef.current += 1;
     stopLocalAudioPlayback();
     setSpeakingActive(false);
     if (voiceStreamRef.current) {
@@ -204,14 +210,17 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       lang: string;
       interimResults: boolean;
       onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-      onerror: (() => void) | null;
+      onerror: ((ev: { readonly error?: string }) => void) | null;
       onend: (() => void) | null;
       start(): void;
       stop(): void;
     };
-    const rawSpeechCtor: unknown = Reflect.get(window, 'SpeechRecognition') ?? Reflect.get(window, 'webkitSpeechRecognition');
-    const Ctor = typeof rawSpeechCtor === 'function' ? (rawSpeechCtor as SpeechRecCtor) : undefined;
-    if (!Ctor) {
+    if (window.isSecureContext === false) {
+      onNotify('This browser gives GoodVibes the microphone only when you open it over https', 'error');
+      return;
+    }
+
+    const recordForTranscription = (): void => {
       if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia || !reqClient) {
         onNotify('Microphone STT unavailable in this browser; configure mod-voice in Settings → Voice', 'info');
         return;
@@ -286,9 +295,14 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
         recordingPendingRef.current = false;
         if (isVoiceCurrent()) onNotify(`Microphone access denied: ${errMsg(err)}`, 'error');
       });
+    };
+
+    const rawSpeechCtor: unknown = Reflect.get(window, 'SpeechRecognition') ?? Reflect.get(window, 'webkitSpeechRecognition');
+    if (typeof rawSpeechCtor !== 'function') {
+      recordForTranscription();
       return;
     }
-    const rec = new Ctor();
+    const rec = new (rawSpeechCtor as SpeechRecCtor)();
     rec.lang = 'en-US';
     rec.interimResults = false;
     rec.onresult = (ev) => {
@@ -296,15 +310,24 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       const phrase = ev.results[0]?.[0]?.transcript;
       if (phrase) setComposer((prev) => (prev ? `${prev} ${phrase}` : phrase));
     };
-    rec.onerror = () => {
-      if (recognitionRef.current === rec) recognitionRef.current = null;
-      if (isVoiceCurrent()) {
-        setRecording(false);
-        setVoiceCaptureMode('idle');
+    rec.onerror = (ev) => {
+      if (recognitionRef.current !== rec) return;
+      recognitionRef.current = null;
+      if (!isVoiceCurrent()) return;
+      setRecording(false);
+      setVoiceCaptureMode('idle');
+      if (ev.error === 'not-allowed' || ev.error === 'audio-capture') {
+        onNotify('This browser doesn\'t let GoodVibes use the microphone', 'error');
+      } else if (ev.error === 'no-speech') {
+        onNotify('No speech detected', 'info');
+      } else if (ev.error !== 'aborted') {
+        // Not every browser that offers speech recognition has a service behind it.
+        recordForTranscription();
       }
     };
     rec.onend = () => {
-      if (recognitionRef.current === rec) recognitionRef.current = null;
+      if (recognitionRef.current !== rec) return;
+      recognitionRef.current = null;
       if (isVoiceCurrent()) {
         setRecording(false);
         setVoiceCaptureMode('idle');
@@ -392,7 +415,8 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     }
 
     const startFallbackVoiceInput = (): void => {
-      if (reqClient && connection === 'connected') {
+      // The daemon records with the microphone of its own computer.
+      if (reqClient && connection === 'connected' && reqClient.isDaemonHere()) {
         recordingPendingRef.current = true;
         void ensureVoiceStreamClient(reqClient)
           .then((activeStream) => {
@@ -472,81 +496,94 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     startFallbackVoiceInput();
   };
 
-  const speakMessage = async (text: string): Promise<void> => {
-    const reqClient = client;
-    const voiceGen = voiceClientGenRef.current;
-    const isVoiceCurrent = (): boolean =>
-      !unmountedRef.current && activeClientRef.current === reqClient && voiceClientGenRef.current === voiceGen;
+  /** Plays one piece of sound to its end. False when it was stopped or cannot be played. */
+  const playSound = (audio: HTMLAudioElement, sound: { readonly mimeType: string; readonly audioBase64: string }): Promise<boolean> =>
+    new Promise((resolve) => {
+      activeAudioRef.current = audio;
+      audio.onended = () => resolve(true);
+      audio.onerror = () => resolve(false);
+      audio.src = `data:${sound.mimeType};base64,${sound.audioBase64}`;
+      void audio.play().catch(() => resolve(false));
+    });
 
-    if (reqClient) {
-      const activeStream = await ensureVoiceStreamClient(reqClient).catch(() => null);
-      if (activeStream && isVoiceCurrent()) {
-        try {
-          const [provRes, voiceRes] = await Promise.all([
-            reqClient.call<{ value: unknown }>('settings.get', { key: 'voice.ttsProvider' }).catch(() => ({ value: null })),
-            reqClient.call<{ value: unknown }>('settings.get', { key: 'voice.ttsVoice' }).catch(() => ({ value: null })),
-          ]);
-          if (!isVoiceCurrent() || voiceStreamRef.current !== activeStream) return;
-          const ttsProvider = typeof provRes.value === 'string' && provRes.value.trim() ? provRes.value.trim() : undefined;
-          const ttsVoice = typeof voiceRes.value === 'string' && voiceRes.value.trim() ? voiceRes.value.trim() : undefined;
-          setSpeakingActive(true);
-          const result = await activeStream.speakText(text, {
-            ...(ttsProvider ? { provider: ttsProvider } : {}),
-            ...(ttsVoice ? { voice: ttsVoice } : {}),
-          });
-          if (!isVoiceCurrent() || voiceStreamRef.current !== activeStream || result.interrupted) {
-            if (isVoiceCurrent()) setSpeakingActive(false);
-            return;
-          }
-          if (result.chunks.length > 0) {
-            const playGen = activeStream.getSpokenGeneration();
-            onNotify(
-              result.mode === 'streaming'
-                ? `Playing streaming speech (${result.chunks.length} chunk${result.chunks.length === 1 ? '' : 's'})`
-                : 'Playing speech via mod-voice TTS',
-              'info',
-            );
-            for (const chunk of result.chunks) {
-              if (!isVoiceCurrent() || voiceStreamRef.current !== activeStream || activeStream.getSpokenGeneration() !== playGen) break;
-              stopLocalAudioPlayback();
-              const audio = new Audio(`data:${chunk.mimeType};base64,${chunk.audioBase64}`);
-              activeAudioRef.current = audio;
-              await new Promise<void>((resolve) => {
-                audio.onended = () => {
-                  if (activeAudioRef.current === audio) activeAudioRef.current = null;
-                  resolve();
-                };
-                audio.onerror = () => {
-                  if (activeAudioRef.current === audio) activeAudioRef.current = null;
-                  resolve();
-                };
-                void audio.play().catch(() => {
-                  if (activeAudioRef.current === audio) activeAudioRef.current = null;
-                  resolve();
-                });
-              });
-            }
-            if (isVoiceCurrent() && voiceStreamRef.current === activeStream && activeStream.getSpokenGeneration() === playGen) {
-              setSpeakingActive(false);
-            }
-            return;
-          }
-          setSpeakingActive(false);
-        } catch {
-          if (isVoiceCurrent()) setSpeakingActive(false);
+  /** Speaks one part after the other with the daemon's speech service. Gives back what is still to be spoken. */
+  const speakWithDaemon = async (
+    reqClient: GoodVibesClient,
+    audio: HTMLAudioElement,
+    parts: readonly string[],
+    isCurrent: () => boolean,
+  ): Promise<readonly string[]> => {
+    const activeStream = await ensureVoiceStreamClient(reqClient).catch(() => null);
+    if (!activeStream || !isCurrent()) return parts;
+    const [provRes, voiceRes] = await Promise.all([
+      reqClient.call<{ value: unknown }>('settings.get', { key: 'voice.ttsProvider' }).catch(() => ({ value: null })),
+      reqClient.call<{ value: unknown }>('settings.get', { key: 'voice.ttsVoice' }).catch(() => ({ value: null })),
+    ]);
+    if (!isCurrent()) return parts;
+    const ttsProvider = typeof provRes.value === 'string' && provRes.value.trim() ? provRes.value.trim() : undefined;
+    const ttsVoice = typeof voiceRes.value === 'string' && voiceRes.value.trim() ? voiceRes.value.trim() : undefined;
+    const options = { ...(ttsProvider ? { provider: ttsProvider } : {}), ...(ttsVoice ? { voice: ttsVoice } : {}) };
+    let next = activeStream.speakText(parts[0]!, options);
+    for (let i = 0; i < parts.length; i += 1) {
+      const result = await next;
+      if (!isCurrent() || result.interrupted) return [];
+      if (result.chunks.length === 0) return parts.slice(i);
+      if (i === 0) onNotify('Playing speech via mod-voice TTS', 'info');
+      const following = parts[i + 1];
+      if (following) next = activeStream.speakText(following, { ...options, follows: activeStream.getSpokenGeneration() });
+      for (const [at, chunk] of result.chunks.entries()) {
+        const isPlayed = await playSound(audio, chunk);
+        if (!isCurrent()) return [];
+        if (!isPlayed) {
+          void activeStream.bargeInSpoken();
+          return [...result.chunks.slice(at).map((c) => c.text), ...parts.slice(i + 1)];
         }
       }
     }
-    if (!isVoiceCurrent()) return;
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-      const utter = new SpeechSynthesisUtterance(text.slice(0, 1000));
-      utter.onend = () => { if (isVoiceCurrent()) setSpeakingActive(false); };
-      utter.onerror = () => { if (isVoiceCurrent()) setSpeakingActive(false); };
-      setSpeakingActive(true);
-      window.speechSynthesis.speak(utter);
-      onNotify('Speaking message via browser TTS', 'info');
+    return [];
+  };
+
+  /** Speaks with the browser's own voice. False when it cannot. */
+  const speakWithBrowser = async (parts: readonly string[], isCurrent: () => boolean): Promise<boolean> => {
+    if (!('speechSynthesis' in window)) return false;
+    onNotify('Speaking message via browser TTS', 'info');
+    // Some voices of Chrome fall silent after 15 seconds of one text.
+    for (const sentence of parts.flatMap((part) => splitForSpeech(part, 200))) {
+      const isSpoken = await new Promise<boolean>((resolve) => {
+        const utter = new SpeechSynthesisUtterance(sentence);
+        utteranceRef.current = utter;
+        utter.onend = () => resolve(true);
+        utter.onerror = () => resolve(false);
+        window.speechSynthesis.speak(utter);
+      });
+      if (!isCurrent()) return true;
+      if (!isSpoken) return false;
     }
+    return true;
+  };
+
+  const speakMessage = async (text: string): Promise<void> => {
+    const reqClient = client;
+    const voiceGen = voiceClientGenRef.current;
+    const speech = ++speechRef.current;
+    const isCurrent = (): boolean =>
+      !unmountedRef.current
+      && activeClientRef.current === reqClient
+      && voiceClientGenRef.current === voiceGen
+      && speechRef.current === speech;
+    stopLocalAudioPlayback();
+    const parts = splitForSpeech(text);
+    if (parts.length === 0) return;
+    // Safari plays later sounds only through an element that was loaded during the click.
+    const audio = new Audio();
+    audio.load();
+    setSpeakingActive(true);
+    const unspoken = reqClient ? await speakWithDaemon(reqClient, audio, parts, isCurrent) : parts;
+    if (!isCurrent()) return;
+    if (unspoken.length > 0 && !(await speakWithBrowser(unspoken, isCurrent)) && isCurrent()) {
+      onNotify('This browser can\'t read the message aloud to its end', 'error');
+    }
+    if (isCurrent()) setSpeakingActive(false);
   };
 
   return {

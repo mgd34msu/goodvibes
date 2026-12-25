@@ -193,6 +193,8 @@ export interface StreamingVoiceSession {
   readonly id: string;
   readonly interrupted: boolean;
   readonly chunks: readonly SpokenAudioChunk[];
+  /** Pieces of the text the speech service failed at. They are missing in `chunks`. */
+  readonly failedChunks: number;
 }
 
 export interface SpokenTurnStatus {
@@ -230,6 +232,7 @@ interface InternalSpokenSession {
   finishRequested: boolean;
   finishing: boolean;
   nextIndex: number;
+  failedChunks: number;
   totalChars: number;
   bufferedAudioBytes: number;
   lastActivityAt: number;
@@ -333,6 +336,7 @@ export class StreamingVoiceSessionManager {
       finishRequested: false,
       finishing: false,
       nextIndex: 0,
+      failedChunks: 0,
       totalChars: 0,
       bufferedAudioBytes: 0,
       lastActivityAt: now,
@@ -452,7 +456,7 @@ export class StreamingVoiceSessionManager {
           .then((res) => {
             this.bufferChunkOrFail(s, idx, text, res);
           })
-          .catch(() => { /* drop failed chunk gracefully without crashing turn */ })
+          .catch(() => { s.failedChunks += 1; })
           .finally(() => {
             const pos = s.pending.indexOf(task);
             if (pos !== -1) s.pending.splice(pos, 1);
@@ -513,7 +517,7 @@ export class StreamingVoiceSessionManager {
             .then((res) => {
               this.bufferChunkOrFail(s, idx, text, res);
             })
-            .catch(() => { /* drop failed trailing chunk gracefully */ })
+            .catch(() => { s.failedChunks += 1; })
             .finally(() => {
               const pos = s.pending.indexOf(task);
               if (pos !== -1) s.pending.splice(pos, 1);
@@ -528,6 +532,7 @@ export class StreamingVoiceSessionManager {
         id: s.id,
         interrupted: s.interrupted,
         chunks: [...s.chunks],
+        failedChunks: s.failedChunks,
       };
     } finally {
       this.releaseSessionChunks(s);

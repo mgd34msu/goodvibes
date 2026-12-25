@@ -1,7 +1,7 @@
 import { errMsg, isRpcNotFound } from './rpc-helpers.ts';
 
 export interface VoiceRpcCaller {
-  call<T = unknown>(method: string, params?: unknown): Promise<T>;
+  call<T = unknown>(method: string, params?: unknown, options?: { readonly timeoutMs?: number | undefined }): Promise<T>;
 }
 
 export type VoiceCaptureBackend = 'pw-record' | 'parecord' | 'arecord' | 'ffmpeg' | 'sox';
@@ -67,6 +67,8 @@ export interface VoiceSpokenFinishResult {
   readonly id: string;
   readonly interrupted: boolean;
   readonly chunks: readonly VoiceSpokenChunk[];
+  /** Pieces the speech service failed at. Daemons up to 4.3.0 don't say. */
+  readonly failedChunks?: number | undefined;
 }
 
 export interface VoiceSpokenStatus {
@@ -79,6 +81,8 @@ export interface VoiceSpokenStatus {
 export interface VoiceSpeakOptions {
   readonly voice?: string | undefined;
   readonly provider?: string | undefined;
+  /** This text goes on with the reply of this generation (`getSpokenGeneration`), which may still be playing. */
+  readonly follows?: number | undefined;
 }
 
 export interface VoiceSpeakResult {
@@ -89,6 +93,8 @@ export interface VoiceSpeakResult {
 }
 
 const MAX_SPOKEN_PUSH_CHARS = 4096;
+/** A speech service needs seconds for each sentence, and the sound has to come over the line. */
+const SPEECH_TIMEOUT_MS = 2 * 60_000;
 
 function isCaptureUnavailableError(err: unknown): boolean {
   if (isRpcNotFound(err)) return true;
@@ -392,7 +398,7 @@ export class VoiceStreamClient {
       const res = await this.client.call<{ queuedChunks?: number }>('voice.spoken.push', {
         sessionId,
         delta: slice,
-      });
+      }, { timeoutMs: SPEECH_TIMEOUT_MS });
       totalQueued += res.queuedChunks ?? 0;
     }
     this.spokenChunkCount += totalQueued;
@@ -403,7 +409,7 @@ export class VoiceStreamClient {
     const sessionId = this.activeSpokenSessionId;
     if (!sessionId) return null;
     try {
-      const res = await this.client.call<VoiceSpokenFinishResult>('voice.spoken.finish', { sessionId });
+      const res = await this.client.call<VoiceSpokenFinishResult>('voice.spoken.finish', { sessionId }, { timeoutMs: SPEECH_TIMEOUT_MS });
       this.spokenChunkCount = res.chunks.length;
       if (this.activeSpokenSessionId === sessionId) {
         this.activeSpokenSessionId = null;
@@ -446,19 +452,21 @@ export class VoiceStreamClient {
    * Speak text using streaming `voice.spoken.*` RPCs (`start` -> `push` -> `finish`),
    * gracefully falling back to batch `voice.synthesize` if streaming RPCs are unavailable,
    * or returning `mode: 'browser'` when daemon voice synthesis is unavailable.
+   * Speech services take only so much text at once: a long one comes part by part (`splitForSpeech`).
    */
   async speakText(text: string, options?: VoiceSpeakOptions): Promise<VoiceSpeakResult> {
     const trimmed = text.trim();
     if (!trimmed || this.disposed) {
       return { mode: 'browser', chunks: [], interrupted: this.disposed };
     }
-    if (this.activeSpokenSessionId || this.spokenState === 'speaking') {
+    const follows = options?.follows;
+    if (follows === undefined && (this.activeSpokenSessionId || this.spokenState === 'speaking')) {
       await this.bargeInSpoken();
     }
-    if (this.disposed) {
+    if (this.disposed || (follows !== undefined && follows !== this.spokenGeneration)) {
       return { mode: 'browser', chunks: [], interrupted: true };
     }
-    const gen = ++this.spokenGeneration;
+    const gen = follows ?? ++this.spokenGeneration;
     this.spokenState = 'speaking';
 
     let shouldFallbackToBatch = false;
@@ -475,7 +483,7 @@ export class VoiceStreamClient {
         return { mode: 'streaming', chunks: [], interrupted: true, sessionId };
       }
       startedSessionId = sessionId;
-      await this.pushSpokenDelta(trimmed.slice(0, 8192));
+      await this.pushSpokenDelta(trimmed);
       if (this.disposed || this.spokenGeneration !== gen) {
         return { mode: 'streaming', chunks: [], interrupted: true, sessionId };
       }
@@ -484,7 +492,8 @@ export class VoiceStreamClient {
       if (this.disposed || this.spokenGeneration !== gen || finished?.interrupted) {
         return { mode: 'streaming', chunks: [], interrupted: true, sessionId };
       }
-      if (finished && finished.chunks.length > 0) {
+      // With a piece missing, the whole text is made again in one request.
+      if (finished && finished.chunks.length > 0 && !finished.failedChunks && finished.chunks.every((c, i) => c.index === i)) {
         return {
           mode: 'streaming',
           chunks: finished.chunks,
@@ -515,10 +524,10 @@ export class VoiceStreamClient {
     if (shouldFallbackToBatch && !this.disposed && this.spokenGeneration === gen) {
       try {
         const res = await this.client.call<{ mimeType: string; audioBase64: string }>('voice.synthesize', {
-          text: trimmed.slice(0, 1500),
+          text: trimmed,
           ...(options?.provider ? { provider: options.provider } : {}),
           ...(options?.voice ? { voice: options.voice } : {}),
-        });
+        }, { timeoutMs: SPEECH_TIMEOUT_MS });
         if (this.disposed || this.spokenGeneration !== gen) {
           return { mode: 'batch', chunks: [], interrupted: true };
         }
@@ -529,7 +538,7 @@ export class VoiceStreamClient {
           chunks: [
             {
               index: 0,
-              text: trimmed.slice(0, 1500),
+              text: trimmed,
               mimeType: res.mimeType,
               audioBase64: res.audioBase64,
             },

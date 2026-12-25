@@ -29,7 +29,6 @@ import { createRpcSseWsHandlers } from './http/rpc-sse-ws.ts';
 import {
   createHttpRequestHelpers,
   MAX_RPC_BODY_BYTES,
-  onRequestArrived,
   type HttpRouterState,
 } from './http/shared.ts';
 import { createWebhookRouteHandlers } from './http/webhooks.ts';
@@ -638,7 +637,10 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       idleTimeout: IDLE_SECONDS,
       async fetch(req, srv) {
         const reqIp = srv.requestIP(req);
-        onRequestArrived(req, () => srv.timeout(req, 0));
+        // Bun counts a connection as idle while a request without a body is worked on, and while a stream is silent.
+        // With a body it does so only until that has arrived.
+        const hasBody = req.headers.has('transfer-encoding') || Number(req.headers.get('content-length') ?? 0) > 0;
+        if (!hasBody) srv.timeout(req, 0);
         const response = await handleHttpRequest(req, {
           boundPort: srv.port ?? requestedPort,
           remoteAddress: reqIp?.address ?? '',
@@ -648,8 +650,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
             ...(opts.headers ? { headers: opts.headers } : {}),
           }),
         });
-        // The connection may be kept for further requests: from here on it counts as idle again.
-        if (response && !response.headers.get('content-type')?.startsWith('text/event-stream')) srv.timeout(req, IDLE_SECONDS);
+        // The limit stays with the connection, which may be kept for further requests.
+        if (response) srv.timeout(req, response.headers.get('content-type')?.startsWith('text/event-stream') ? 0 : IDLE_SECONDS);
         return response;
       },
       websocket: rpcSseWs.createBunWebsocketHandler(),

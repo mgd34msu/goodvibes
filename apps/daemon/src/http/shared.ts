@@ -34,14 +34,6 @@ export class BodyTooLargeError extends Error {
   }
 }
 
-const arrivals = new WeakMap<Request, () => void>();
-
-/** Calls `fn` once the request has arrived as a whole: at once when it has no body, otherwise when the body has been read. */
-export function onRequestArrived(req: Request, fn: () => void): void {
-  if (req.body) arrivals.set(req, fn);
-  else fn();
-}
-
 export async function readBoundedRequestBytes(req: Request, maxBytes: number): Promise<Buffer> {
   const cl = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
   if (Number.isFinite(cl) && cl > maxBytes) {
@@ -70,7 +62,6 @@ export async function readBoundedRequestBytes(req: Request, maxBytes: number): P
   } finally {
     try { reader.releaseLock(); } catch { /* ignore */ }
   }
-  arrivals.get(req)?.();
   return Buffer.concat(chunks, total);
 }
 

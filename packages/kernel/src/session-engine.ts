@@ -1449,15 +1449,17 @@ export class SessionEngine {
     if (!session || session.status !== 'idle') return false;
     for (const next of this.sink.listQueued(sessionId)) {
       const { id: messageId, ownTurn: reason } = next;
-      if (reason && this.ownTurns?.isWanted(messageId) === false) {
-        this.sink.commit([{ event: { type: 'queue.deleted', sessionId, itemId: messageId }, sessionId }]);
-        continue;
+      if (!reason) {
+        this.startTurnInternal(session, next.content, messageId, false, next.attachments);
+        return true;
       }
       const driverId = this.sink.getQueuedChoice(messageId)?.driverId ?? session.driverId;
-      this.startTurnInternal(
-        session, next.content, messageId, false, next.attachments, undefined, reason && { messageId, driverId, reason },
-      );
-      return true;
+      const ownTurn = this.ownTurns?.ready(sessionId, { messageId, driverId, reason, content: next.content });
+      if (ownTurn) {
+        this.startTurnInternal(session, ownTurn.content, messageId, false, undefined, undefined, ownTurn);
+        return true;
+      }
+      this.sink.commit([{ event: { type: 'queue.deleted', sessionId, itemId: messageId }, sessionId }]);
     }
     return false;
   }

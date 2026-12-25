@@ -556,7 +556,8 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       const fullMessages = sourceMessages.map((m) => cleanMessage(m, exportCtx));
       exportShown(sessionId, sourceMessages);
       const contextEdits = toHandoffContextEdits(daemon.pendingContextEdits.get(sessionId), exportCtx);
-      const queued = daemon.sink.listQueued(sessionId).map((q) => ({
+      // What the program here goes on with by itself stays with it.
+      const queued = daemon.sink.listQueued(sessionId).filter((q) => !q.ownTurn).map((q) => ({
         ...q,
         content: redactExportText(q.content, exportCtx),
       }));
@@ -927,6 +928,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
           ...(m.usage ? { usage: m.usage } : {}),
           ...(m.model ? { model: m.model } : {}),
           ...(m.error ? { error: m.error } : {}),
+          ...(m.ownTurn ? { ownTurn: m.ownTurn } : {}),
           ...(m.turnId ? { turnId: m.turnId } : {}),
           createdAt: m.createdAt ?? (now + msgIdx),
           updatedAt: m.updatedAt ?? m.createdAt ?? (now + msgIdx),

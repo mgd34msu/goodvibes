@@ -129,6 +129,7 @@ import { CutOffWork } from './cut-off-work.ts';
 import { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ModelChoices } from './model-choices.ts';
 import { NextMessages } from './next-message.ts';
+import { OwnTurns } from './own-turns.ts';
 import { ProgramActivities } from './program-activity.ts';
 import { ProgramServers } from './program-servers.ts';
 import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
@@ -591,6 +592,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       cleanupRefs.auth?.broadcastCustomEvent({ ...event });
     });
     const cutOffWork = new CutOffWork(engine, sink, idleDriverSessions.conversations);
+    const ownTurns = new OwnTurns(
+      engine,
+      sink,
+      activeDriverSessions,
+      (driverId) => isDriverAllowedByManagedPolicy(driverId, managedPolicy),
+      async (turn) => daemonCtxRef?.execution?.createTurnCheckpoints({ ...turn, signal: daemonShutdownAbort.signal }),
+    );
     const nextMessages = new NextMessages(sink);
     const provenance = createSessionProvenanceTracker({ sink, live });
     const codeIndexStores = new Map<string, CodeIndexStore>();
@@ -1249,6 +1257,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       idleDriverSessions,
       programActivities,
       cutOffWork,
+      ownTurns,
       nextMessages,
       modelChoices,
       activeSubscriptionFlows: subscriptionFlows.activeSubscriptionFlows,

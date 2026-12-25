@@ -13,8 +13,8 @@ export interface OwnTurnRequest {
 
 /** Whoever made the requests hears what becomes of those that had to wait. */
 export interface OwnTurnOwner {
-  /** Asked when the turn's time has come. */
-  isWanted(messageId: string): boolean;
+  /** Its time has come: the turn as it is by now, or `undefined` when there is no need of it any more. */
+  ready(sessionId: string, waiting: OwnTurnRequest): OwnTurnRequest | undefined;
   /** The user stopped the program or deleted the waiting turn. */
   dropped(messageId: string): void;
 }

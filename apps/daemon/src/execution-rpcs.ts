@@ -38,6 +38,7 @@ import {
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { readBoundedMcpResource } from './mcp-gateway.ts';
+import { asHistory } from './own-turns.ts';
 
 // ---------------------------------------------------------------------------
 // Daemon Execution RPCs (Multi-Repo Workspaces, Durable Signals, Session Trees,
@@ -377,7 +378,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       // Rebuild driver-native history (also invalidating CompactionManager & context edits).
       const activeMessages = await Promise.all(sink.listMessages(p.sessionId)
         .filter((m) => (m.role === 'user' || m.role === 'assistant') && !holdsOnlyStarted(m))
-        .map((m) => withAttachedTexts(daemon.dataDir, p.sessionId, m)));
+        .map((m) => withAttachedTexts(daemon.dataDir, p.sessionId, asHistory(m, 'native'))));
       const rebuiltHistory: NativePriorHistoryMessage[] = activeMessages.map((m) => ({
           id: m.id,
           role: m.role === 'assistant' ? 'assistant' : 'user',

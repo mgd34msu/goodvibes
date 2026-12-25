@@ -82,6 +82,7 @@ import { asDriverChoice } from './model-choices.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectOfFolder } from './work-project.ts';
 import { instructionsHash, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
+import { asHistory } from './own-turns.ts';
 import { conversationTitle, programAsking, programProfileId, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 import { attachmentFilesDir, removeAttachmentFiles, withAttachedFiles, withAttachedTexts, withEarlierFiles } from './attachment-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
@@ -310,6 +311,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     idleDriverSessions,
     programActivities,
     cutOffWork,
+    ownTurns,
     nextMessages,
     modelChoices,
     activeTurnPowerReasons,
@@ -1448,6 +1450,23 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
   };
 
+  /** Counts what a turn has used, or a program outside any turn, for the session. */
+  const bookUsage = (sessionId: string, driverId: DriverId, model: string, usage: DriverTurnUsage): void => {
+    const { inputTokens, outputTokens, cacheReadTokens, costUsd } = usage;
+    if (live.daemonStopped || sink.isClosed() || !(inputTokens > 0 || outputTokens > 0 || (costUsd ?? 0) > 0)) return;
+    try {
+      live.observeService?.recordUsage({
+        sessionId,
+        driverId,
+        model,
+        inputTokens,
+        outputTokens,
+        ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+        ...(costUsd !== undefined ? { costUsd } : {}),
+      });
+    } catch { /* ignore ledger write failure */ }
+  };
+
   const wireTurnExecutor = (): void => {
     // Wire SessionEngine's TurnExecutor to the unified AgentDriver pipeline
     engine.setTurnExecutor((ctx) => workForSession(ctx.session.id, async () => {
@@ -1469,8 +1488,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       let latestUsage: DriverTurnUsage | undefined;
       const turnStartedAt = Date.now();
       let turnSpanStatus: 'ok' | 'error' = 'error';
+      /** The program already does this turn and is sent nothing. */
+      const isHeld = ctx.ownTurn?.isHeld === true;
       // Taken off again once a program has it, however far this turn gets.
-      undelivered.add(ctx.session.id, { id: ctx.userMessageId, text: ctx.prompt, attachments: ctx.attachments ?? [] });
+      if (!isHeld) undelivered.add(ctx.session.id, { id: ctx.userMessageId, text: ctx.prompt, attachments: ctx.attachments ?? [] });
       try {
         if (live.daemonStopped || sink.isClosed() || ctx.signal.aborted) {
           throw new Error(`Daemon stopped or turn aborted before start: ${ctx.session.id}`);
@@ -1489,14 +1510,19 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           prompt: ctx.prompt,
           cwd,
         };
-        const { driver, model: effectiveModel } = await resolveTurnDriver(daemon, {
-          sessionDriverId: ctx.session.driverId,
-          model: ctx.session.model,
-          ...virtualRouteCtx,
-        });
+        // It goes on with the model and settings it has. What the user has picked since is for the next message.
+        const goesOn = ownTurns.programOf(ctx);
+        const ownDriver = goesOn && daemon.drivers.get(goesOn.session.driverId);
+        const { driver, model: effectiveModel } = goesOn && ownDriver
+          ? { driver: ownDriver, model: goesOn.model }
+          : await resolveTurnDriver(daemon, {
+              sessionDriverId: ctx.session.driverId,
+              model: ctx.session.model,
+              ...virtualRouteCtx,
+            });
         recordedModel = effectiveModel;
         resolvedDriverId = driver.id;
-        const written = driver.id !== 'native' && driver.id === ctx.session.driverId ? ctx.options ?? [] : [];
+        const written = !goesOn && driver.id !== 'native' && driver.id === ctx.session.driverId ? ctx.options ?? [] : [];
         const lost = written.length > 0 ? modelChoices.lost(ctx.session, ctx.session.model, written) : [];
         /** What the user has set for the program's model, without what it no longer has. */
         const chosen = asDriverChoice(written.filter(({ id }) => !lost.some((value) => value.id === id)));
@@ -1536,14 +1562,16 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
         // Automatic hidden-ref git checkpoint(s) anchored to this turn (atomic multi-repo group when >1 git repo attached)
         try {
-          await daemon.execution?.createTurnCheckpoints({ sessionId: ctx.session.id, turnId: ctx.turnId, signal: ctx.signal });
+          await (ctx.ownTurn
+            ? ownTurns.checkpoint(ctx.session.id, ctx.turnId)
+            : daemon.execution?.createTurnCheckpoints({ sessionId: ctx.session.id, turnId: ctx.turnId, signal: ctx.signal }));
         } catch {
           // Non-fatal if git repo is empty or unavailable
         }
 
         // Run turn recall BEFORE evaluating overrides or starting the driver session so
         // concurrent override narrowing is observed cleanly.
-        const turnRecallBlock = await buildTurnRecallBlock({
+        const turnRecallBlock = ctx.ownTurn ? '' : await buildTurnRecallBlock({
           sessionId: ctx.session.id,
           turnId: ctx.turnId,
           projectId: ctx.session.projectId,
@@ -1642,8 +1670,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         };
         const entryAtStart = cached;
         const wantsSuggestion = driver.id === 'native' ? undefined : nextMessages.wantedAfter(ctx);
-        let reusedCached = false;
-        if (cached && await canReuseCached(cached, liveSec)) {
+        let reusedCached = goesOn !== undefined && cached === goesOn;
+        if (isHeld && !reusedCached) throw new Error(`${programAsking(driver.id)} ended before the reply it had begun by itself could be shown.`);
+        if (cached && !reusedCached && await canReuseCached(cached, liveSec)) {
           const candidate = cached;
           let awaitedUpdate = false;
           let updateFailedWhileEvicted = false;
@@ -1748,7 +1777,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ),
             );
           const withFiles = driver.id === 'native' ? withAttachedTexts : withEarlierFiles;
-          const slicedRecords = await Promise.all(allPriorRecords.slice(-40).map((m) => withFiles(dataDir, ctx.session.id, m)));
+          const slicedRecords = await Promise.all(allPriorRecords.slice(-40).map((m) => withFiles(dataDir, ctx.session.id, asHistory(m, driver.id))));
           const fullNonSystemRecords = allPriorRecords.filter((m) => m.role !== 'system');
           const priorMessages: Array<
             Omit<NativePriorHistoryMessage, 'role'> & { readonly role: 'user' | 'assistant' | 'system' }
@@ -1845,6 +1874,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                       const seenThrough = idleDriverSessions.rememberCurrent(ctx.session.id, driver.id);
                       void programActivities.refresh(ctx.session.id);
                       if (seenThrough !== undefined && !live.daemonStopped) cutOffWork.continueBackgroundWork(ctx.session.id, seenThrough);
+                    },
+                    onOwnTurn: (turn) => ownTurns.begin(ctx.session.id, driver.id, turn),
+                    onUsageOutsideTurn: (usage) => {
+                      const model = usage.model ?? activeDriverSessions.get(ctx.session.id)?.model ?? effectiveModel ?? driver.id;
+                      bookUsage(ctx.session.id, driver.id, model, usage);
                     },
                   }),
               ...(sessionWsCtx && sessionWsCtx.additionalWorkspaceRoots.length > 0
@@ -2228,7 +2262,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           };
           let skillsDeltaBlock = '';
           let triggeredSkillsBlock = '';
-          if (live.skillsRegistry && !liveSec.nonOwner) {
+          if (live.skillsRegistry && !liveSec.nonOwner && !ctx.ownTurn) {
             const tracker = skillsDeltaTrackers.get(ctx.session.id);
             if (tracker && skillsTurnOneRendered.has(ctx.session.id)) {
               const delta = tracker.diff(live.skillsRegistry.list({ onlyEnabled: true }));
@@ -2250,7 +2284,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           // a rewind has not taken out of the conversation.
           const transcript = sink.listMessages(ctx.session.id);
           const inTranscript = new Set(transcript.map((m) => m.id));
-          const handed = undelivered.list(ctx.session.id).filter((m) => inTranscript.has(m.id));
+          const handed = isHeld ? [] : undelivered.list(ctx.session.id).filter((m) => inTranscript.has(m.id));
           const missed = handed.filter((m) => m.id !== ctx.userMessageId);
           let attachments: readonly AttachmentRecord[] = ctx.attachments ?? [];
           let userRequest = ctx.prompt;
@@ -2258,19 +2292,20 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           let holdsFiles = false;
           const program = cached!;
           const currentInstructions = instructionsHash(program.systemPrompt);
-          if (driver.id !== 'native') {
-            // What was said without the program, with another one or before a restart, and instructions that
-            // have changed since its conversation began.
-            const seen = transcript.findIndex((m) => m.id === program.seenThrough);
-            const since = seen < 0
-              ? []
-              : await Promise.all(transcript.slice(seen + 1)
-                  .filter((m) =>
-                    m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && m.content.trim() && !handed.some((h) => h.id === m.id))
-                  .map((m) => withEarlierFiles(dataDir, ctx.session.id, m)));
+          // What was said without the program, with another one or before a restart.
+          const seen = transcript.findIndex((m) => m.id === program.seenThrough);
+          const unseen = seen < 0
+            ? []
+            : transcript.slice(seen + 1).filter((m) =>
+                m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && m.content.trim() && !handed.some((h) => h.id === m.id));
+          const hasMissedMessage = unseen.some((m) => m.role === 'user' && !m.ownTurn);
+          if (driver.id !== 'native' && !isHeld) {
             const catchUp = formatHandoffPrefix({
+              // Also instructions that have changed since its conversation began.
               ...(program.instructionsHash === currentInstructions ? {} : { systemPrompt: liveSec.systemPrompt }),
-              ...(since.some((m) => m.role === 'user') ? { history: since } : {}),
+              ...(hasMissedMessage
+                ? { history: await Promise.all(unseen.map((m) => withEarlierFiles(dataDir, ctx.session.id, asHistory(m, driver.id)))) }
+                : {}),
             }).trimEnd();
             if (catchUp) promptBlocks.unshift(catchUp);
             const current = await withAttachedFiles(dataDir, ctx.session.id, ctx.prompt, attachments);
@@ -2280,7 +2315,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             if (earlier.length > 0) {
               promptBlocks.push(`[Earlier messages that did not reach you]\n${earlier.map((m) => m.text).join('\n\n')}`);
             }
-          } else {
+          } else if (driver.id === 'native') {
             const message = await withAttachedTexts(dataDir, ctx.session.id, { content: ctx.prompt, attachments });
             holdsFiles = message.content !== ctx.prompt;
             userRequest = message.content;
@@ -2304,7 +2339,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             // Said once more after the reply, when the program may have had a further message already.
             if (isPromptSent) return;
             isPromptSent = true;
-            if (!isHeldBack || program.seenThrough === undefined) {
+            if (isHeld) {
+              // It was sent nothing, so what it had not been told by then still goes with the next message.
+              if (!hasMissedMessage) program.seenThrough = ctx.assistantMessageId;
+            } else if (!isHeldBack || program.seenThrough === undefined) {
               program.seenThrough = ctx.assistantMessageId;
               program.instructionsHash = currentInstructions;
             }
@@ -2477,10 +2515,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           };
           if (lost.length > 0) leaveOut(lost, 'does not have');
           const runDriverTurn = () =>
-            dSession.sendTurn(
-              turnPrompt,
-              turnCallbacks,
-              ctx.signal,
+            (isHeld && dSession.showOwnTurn
+              ? dSession.showOwnTurn(turnCallbacks, ctx.signal)
+              : dSession.sendTurn(turnPrompt, turnCallbacks, ctx.signal)
             ).then(
               (ended) => {
                 endRetry('done');
@@ -2562,19 +2599,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             });
           } catch { /* ignore span write failure */ }
         }
-        if (!live.daemonStopped && !sink.isClosed() && latestUsage && (latestUsage.inputTokens > 0 || latestUsage.outputTokens > 0 || (latestUsage.costUsd ?? 0) > 0)) {
-          try {
-            live.observeService?.recordUsage({
-              sessionId: ctx.session.id,
-              driverId: resolvedDriverId,
-              model: loggedModel,
-              inputTokens: latestUsage.inputTokens,
-              outputTokens: latestUsage.outputTokens,
-              ...(latestUsage.cacheReadTokens !== undefined ? { cacheReadTokens: latestUsage.cacheReadTokens } : {}),
-              ...(latestUsage.costUsd !== undefined ? { costUsd: latestUsage.costUsd } : {}),
-            });
-          } catch { /* ignore ledger write failure */ }
-        }
+        if (latestUsage) bookUsage(ctx.session.id, resolvedDriverId, loggedModel, latestUsage);
         activeTurnSignalsByTurnId.delete(ctx.turnId);
         if (activeTurnSignalsBySessionId.get(ctx.session.id)?.turnId === ctx.turnId) {
           activeTurnSignalsBySessionId.delete(ctx.session.id);

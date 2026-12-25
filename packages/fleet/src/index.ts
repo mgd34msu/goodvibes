@@ -122,6 +122,20 @@ const MAX_LIVE_FLEET_NODES_PER_PRINCIPAL = 32;
 const MAX_FLEET_LABEL_CHARS = 200;
 const MAX_CONTROL_FAILURE_CHARS = 300;
 
+/**
+ * A program started outside GoodVibes and found running on this machine. Turns of external programs
+ * share the `external-harness` kind, so the kind alone does not say which this is.
+ */
+function isWatchedProgram(node: { readonly id: string; readonly kind: string }): boolean {
+  return node.id.startsWith('obs_') && node.kind === 'external-harness';
+}
+
+function assertNotWatchedProgram(node: { readonly id: string; readonly kind: string; readonly label: string }): void {
+  if (isWatchedProgram(node)) {
+    throw new Error(`"${node.label}" was started outside GoodVibes, which only watches it. Stop it where it was started.`);
+  }
+}
+
 function toCoarseStatus(state: ProcessState): FleetNodeRecord['status'] {
   switch (state) {
     case 'running':
@@ -326,6 +340,9 @@ export class FleetCoordinator {
   }
 
   private computeCapabilities(record: FleetNodeRecord, meta: NodeMeta): ProcessCapabilities {
+    if (isWatchedProgram(record)) {
+      return { interruptible: false, killable: false, pausable: false, resumable: false, steerable: false };
+    }
     const terminal = TERMINAL_STATES.has(meta.state);
     const live = !terminal;
     const isConversational = record.kind === 'session' || record.kind === 'subagent';
@@ -1051,20 +1068,10 @@ export class FleetCoordinator {
       }
       activeIds.add(id);
       const existingMeta = existing ? this.metaById.get(id) : undefined;
-      // Preserve operator-controlled states (`paused`, `interrupted`, `killed`, `awaiting-approval`)
-      // across periodic observed-process polls instead of clobbering them back to `running`.
-      const preservedState: ProcessState =
-        existingMeta
-        && (existingMeta.state === 'paused'
-          || existingMeta.state === 'interrupted'
-          || existingMeta.state === 'killed'
-          || existingMeta.state === 'awaiting-approval')
-          ? existingMeta.state
-          : 'running';
-
       const safeSummary = sanitizeObservedCommandSummary(proc.command, this.handlers.redactText);
       const activityText = safeSummary || proc.driverId;
-      const desiredStatus = toCoarseStatus(preservedState);
+      // GoodVibes only watches it, so one that is running is `running`.
+      const desiredStatus = toCoarseStatus('running');
       if (
         existing !== undefined
         && existing.label === proc.label
@@ -1074,7 +1081,7 @@ export class FleetCoordinator {
       ) {
         if (existingMeta !== undefined) {
           if (
-            existingMeta.state === preservedState
+            existingMeta.state === 'running'
             && existingMeta.observedPid === proc.pid
             && existingMeta.activity?.kind === 'phase'
             && existingMeta.activity.text === activityText
@@ -1084,7 +1091,7 @@ export class FleetCoordinator {
         } else {
           // Hydrate in-memory metadata after restart without emitting a redundant `fleet.upserted` event.
           const hydrated = this.ensureMeta(existing);
-          hydrated.state = preservedState;
+          hydrated.state = 'running';
           hydrated.observedPid = proc.pid;
           hydrated.activity = { kind: 'phase', text: activityText, at: Date.now() };
           continue;
@@ -1097,7 +1104,7 @@ export class FleetCoordinator {
           label: proc.label,
           kind: 'external-harness',
           driverId: proc.driverId,
-          state: preservedState,
+          state: 'running',
           observedPid: proc.pid,
           activity: { kind: 'phase', text: activityText, at: Date.now() },
         },
@@ -1258,6 +1265,7 @@ export class FleetCoordinator {
     }
     const projected = this.project(existing);
     const remote = isRemoteFleetNode(projected);
+    if (!remote) assertNotWatchedProgram(projected);
     if (remote && !this.handlers.onRemoteControl) {
       throw new Error(
         `Remote fleet node "${nodeId}" on host "${projected.hostNodeId ?? 'unknown'}" cannot be controlled without onRemoteControl handler`,
@@ -1433,6 +1441,7 @@ export class FleetCoordinator {
     }
     const projected = this.project(existing);
     const remote = isRemoteFleetNode(projected);
+    if (!remote) assertNotWatchedProgram(projected);
     if (remote && !this.handlers.onRemoteControl) {
       throw new Error(
         `Remote fleet node "${nodeId}" on host "${projected.hostNodeId ?? 'unknown'}" cannot be controlled without onRemoteControl handler`,
@@ -1650,6 +1659,7 @@ export class FleetCoordinator {
     }
     const projected = this.project(existing);
     const remote = isRemoteFleetNode(projected);
+    if (!remote) assertNotWatchedProgram(projected);
     if (!projected.capabilities.pausable || (!remote && !this.handlers.onPauseNode) || (remote && !this.handlers.onRemoteControl)) {
       throw new Error(`Node ${nodeId} is not pausable`);
     }

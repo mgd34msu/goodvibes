@@ -1,0 +1,165 @@
+/**
+ * Nothing a program started outlives it, and neither it nor they outlive the daemon.
+ *
+ * Every start has an id, which the program and all it starts carry in their environment. Where systemd
+ * runs for the user, the program also has a scope of its own, which a process in it does not leave by
+ * starting a new session. Beside the program waits a small shell on a pipe whose other end only the
+ * daemon holds: the pipe closes when the daemon dies, however it dies, and the shell ends what is left.
+ */
+import { randomUUID } from 'node:crypto';
+import { PROGRAM_NAMES, type DriverId } from '@goodvibes/contracts';
+import { detectLinuxCgroupAvailability } from '@goodvibes/sandbox';
+import { hasVariable, isInUnit, readProcesses, signalProcesses, stillRunning, type SeenProcess } from './processes.ts';
+import { runCommand } from './run-command.ts';
+
+/**
+ * How long a stopped program has to end by itself before it is killed. It needs the time to stop the
+ * commands it started and to run the user's exit hooks: without a sandbox nothing else does.
+ */
+export const PROGRAM_STOP_GRACE_MS = 5_000;
+
+const ID = 'GOODVIBES_PROGRAM_ID';
+/** On the watching shell and what it runs, so that they are not taken for the program's own. */
+const WATCHES = 'GOODVIBES_WATCHED_PROGRAM';
+const GRACE_SECONDS = PROGRAM_STOP_GRACE_MS / 1_000;
+const LOOK_AGAIN_MS = 50;
+/** How long the system may take to clear away a process that was killed. */
+const KILLED_MS = 1_000;
+/** systemd kills what is left in a scope after the grace itself; the rest is for it to answer. */
+const STOP_SCOPE_MS = PROGRAM_STOP_GRACE_MS + 10_000;
+
+export interface ProgramIdentity {
+  readonly id: string;
+  /** The systemd scope it runs in. */
+  readonly unit?: string | undefined;
+}
+
+export interface ProgramLaunch extends ProgramIdentity {
+  readonly env: Readonly<Record<string, string>>;
+  /** Goes before the program's own command line. */
+  readonly launcher?: readonly string[] | undefined;
+}
+
+/**
+ * Arguments: the text of WATCH, the id, the scope or nothing, then the program with its arguments. The
+ * shell starts the watcher as nobody's child and then becomes the program. It gives no variable a value,
+ * since the program would inherit it. Descriptor 3 is the daemon's pipe.
+ */
+const LAUNCH = `
+( export ${WATCHES}="$2"; unset ${ID}; exec /bin/sh -c "$1" goodvibes-watch "$2" "$3" "$$" <&3 3<&- >/dev/null 2>&1 & )
+shift 3
+exec "$@" 3<&-`;
+
+/**
+ * Arguments: the id, the scope or nothing, and the program's process group. This shell is in that group
+ * too, so the number cannot become another group's meanwhile. A line from the daemon says that there is
+ * nothing to do; the end of the pipe without one says that the daemon is gone.
+ */
+const WATCH = `
+trap '' HUP INT TERM
+IFS= read -r said && exit 0
+[ -n "$2" ] && systemctl --user --no-block stop "$2" && exit 0
+started() {
+  if [ -r /proc/self/environ ]; then
+    grep -lszxF "${ID}=$1" /proc/[0-9]*/environ | cut -d/ -f3
+  else
+    ps -xwwE -o pid=,command= | while read -r pid rest; do
+      case " $rest " in *" ${ID}=$1 "*) echo "$pid" ;; esac
+    done
+  fi
+}
+for signal in TERM KILL; do
+  for pid in $(started "$1"); do kill -s "$signal" "$pid"; done
+  kill -s "$signal" -- "-$3"
+  [ "$signal" = KILL ] || sleep ${GRACE_SECONDS}
+done`;
+
+/** `systemd-run`, when this user has a systemd of their own that starts scopes. Tried once. */
+function scopeStarter(env: Readonly<Record<string, string>>): string | undefined {
+  // It gets the program's environment; `systemctl` gets the daemon's later.
+  if (process.platform !== 'linux' || !env['XDG_RUNTIME_DIR'] || !process.env['XDG_RUNTIME_DIR']) return undefined;
+  if (Bun.which('systemctl') === null) return undefined;
+  const { available, systemdRunPath } = detectLinuxCgroupAvailability();
+  return available ? systemdRunPath ?? undefined : undefined;
+}
+
+/** How to start a program. A sandbox ends what is in it by itself. */
+export function programLaunch(driverId: DriverId, env: Readonly<Record<string, string>>, isContained: boolean): ProgramLaunch {
+  const id = randomUUID();
+  if (process.platform === 'win32') return { id, env };
+  if (isContained) return { id, env: { ...env, [ID]: id } };
+  const starter = scopeStarter(env);
+  const unit = starter && `goodvibes-${driverId}-${id.slice(0, 8)}.scope`;
+  const scope = !starter ? [] : [
+    starter, '--user', '--scope', '--quiet', '--collect', `--unit=${unit}`,
+    // Without one, the journal gets the program's whole command line.
+    `--description=${PROGRAM_NAMES[driverId]} in GoodVibes`,
+    `--property=TimeoutStopSec=${GRACE_SECONDS}s`, '--property=Delegate=yes', '--',
+  ];
+  // systemd-run adds this variable, by which some programs take themselves for a service.
+  const launch = starter && env['INVOCATION_ID'] === undefined ? `unset INVOCATION_ID${LAUNCH}` : LAUNCH;
+  return {
+    id,
+    unit,
+    env: { ...env, [ID]: id },
+    launcher: [...scope, '/bin/sh', '-c', launch, 'goodvibes', WATCH, id, unit ?? ''],
+  };
+}
+
+/** Whether the program, or something it started, started this process. True for the program itself. */
+export function belongsTo(seen: SeenProcess, program: ProgramIdentity): boolean {
+  return hasVariable(seen, ID, program.id);
+}
+
+/** Ends a scope with everything in it, but never the one this process is in itself. */
+async function stopScope(unit: string): Promise<void> {
+  if (await isInUnit('self', unit)) return;
+  const env = Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined);
+  await runCommand(['systemctl', '--user', 'stop', unit], { env: Object.fromEntries(env), timeoutMs: STOP_SCOPE_MS });
+}
+
+/**
+ * Ends what a program that is gone has left running. With `leftover` the program itself was still there
+ * when it was looked at, and is ended as well.
+ */
+export async function endRemains(
+  program: ProgramIdentity,
+  { leftover, graceMs = PROGRAM_STOP_GRACE_MS }: {
+    readonly leftover?: SeenProcess | undefined;
+    readonly graceMs?: number | undefined;
+  } = {},
+): Promise<void> {
+  if (program.unit) {
+    await stopScope(program.unit).catch(() => {
+      // What is in it is found by the id as well.
+    });
+  }
+  const find = async (): Promise<SeenProcess[]> => {
+    const seen = await readProcesses();
+    const watcher = seen.find((one) => hasVariable(one, WATCHES, program.id));
+    const itself = leftover && seen.find(({ pid, startTime }) => pid === leftover.pid && startTime === leftover.startTime);
+    // A group keeps its number as long as one of these is in it. After that it may be a stranger's.
+    const group = watcher?.groupId ?? (itself?.groupId === itself?.pid ? itself?.groupId : undefined);
+    return seen.filter((one) =>
+      !hasVariable(one, WATCHES, program.id) && (belongsTo(one, program) || one === itself || one.groupId === group));
+  };
+  const found = await find();
+  if (found.length === 0) return;
+  await signalProcesses(found, 'SIGTERM');
+  const stubborn = await stillThereAfter(found, graceMs);
+  // Something may have been started in answer to the first signal.
+  const last = [...stubborn, ...await find()];
+  await signalProcesses(last, 'SIGKILL');
+  await stillThereAfter(last, KILLED_MS);
+}
+
+/** Waits for processes to end, at most this long. Returns those that did not. */
+async function stillThereAfter(processes: readonly SeenProcess[], ms: number): Promise<readonly SeenProcess[]> {
+  const giveUpAt = Date.now() + ms;
+  let left = processes;
+  while (left.length > 0 && Date.now() < giveUpAt) {
+    await new Promise((resolve) => setTimeout(resolve, LOOK_AGAIN_MS));
+    left = await stillRunning(left);
+  }
+  return left;
+}

@@ -1,6 +1,7 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 
 const RESTRICTED_HOSTS = new Set([
   'localhost',
@@ -779,7 +780,7 @@ export async function fetchSafePublicText(
   let current = await resolveDest(rawUrl);
   const initialOrigin = current.url.origin;
   const visited = new Set<string>([current.url.toString()]);
-  let activeHeaders: Record<string, string> = { 'user-agent': 'GoodVibes/4.0', ...(options?.headers ?? {}) };
+  let activeHeaders: Record<string, string> = { 'user-agent': `GoodVibes/${GOODVIBES_VERSION}`, ...(options?.headers ?? {}) };
   const signal = options?.signal ?? AbortSignal.timeout(15_000);
 
   for (let hop = 0; hop <= 5; hop += 1) {

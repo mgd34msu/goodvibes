@@ -1,0 +1,38 @@
+/** What an outside program goes on with by itself after its reply. */
+export interface DriverBackgroundWork {
+  readonly id: string;
+  readonly kind: 'shell' | 'monitor' | 'subagent' | 'task';
+  readonly label: string;
+}
+
+/** About as much as stands in one row of the wider screens. */
+const LABEL_CHARS = 140;
+const MAX_NAMED = 10;
+
+/** `idPart` stays whole however long the name is: the program finds the work again by it. */
+export function backgroundWorkLabel(name: string | undefined, fallback: string, idPart: string): string {
+  const shown = name?.replace(/\s+/g, ' ').trim() || fallback;
+  const room = Math.max(LABEL_CHARS - idPart.length, 0);
+  return (shown.length > room ? `${shown.slice(0, Math.max(room - 1, 0)).trimEnd()}…` : shown) + idPart;
+}
+
+const WITH_A_RESULT: ReadonlySet<DriverBackgroundWork['kind']> = new Set(['subagent', 'task']);
+
+/** Whether the program goes on once this is done. Commands and watchers run without an end, a server for example. */
+export function bringsResult({ kind }: DriverBackgroundWork): boolean {
+  return WITH_A_RESULT.has(kind);
+}
+
+/** Tells a program what it had running when the process before this one ended. */
+export function lostWorkNote(work: readonly DriverBackgroundWork[]): string {
+  const lines = work.slice(0, MAX_NAMED).map(({ kind, label }) => `- ${kind}: ${label}`);
+  if (work.length > MAX_NAMED) lines.push(`- and ${work.length - MAX_NAMED} more`);
+  return [
+    '[From GoodVibes: You are running in a new process. What you had left in the background was ended together with the old one, so do not wait for it: nothing on this list will report back.]',
+    ...lines,
+  ].join('\n');
+}
+
+/** Goes before the message after a reply GoodVibes ended because the model's service failed. */
+export const STOPPED_ON_FAILURE_NOTE =
+  '[From GoodVibes: Your last reply was cut short by a failure of the model service, not by the user. Where a tool call says it was interrupted, that failure is what ended it.]';

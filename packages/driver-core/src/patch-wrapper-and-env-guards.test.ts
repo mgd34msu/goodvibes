@@ -7,15 +7,14 @@ import {
   extractHarnessApprovalTargets,
   FORBIDDEN_MCP_ENV_KEYS_UPPER,
   hasHarnessWritePayload,
-  isPausedAntigravityArgv,
   NdjsonLineBuffer,
   parsePatchTargetPaths,
   resolveEffectiveHarnessRiskClass,
   resolveHarnessSandboxBinds,
-  sanitizeSubscriptionCliEnv,
+  buildProgramEnv,
 } from './index.ts';
 
-describe('driver-core patch parser, wrapper guards, env sanitization & NDJSON buffer', () => {
+describe('driver-core patch parser, env sanitization & NDJSON buffer', () => {
   test('parsePatchTargetPaths never drops +++ targets after *** + --- inside apply_patch hunks and records -p0/-p1 interpretations', () => {
     const mixedPatch = [
       '*** Begin Patch',
@@ -101,22 +100,7 @@ describe('driver-core patch parser, wrapper guards, env sanitization & NDJSON bu
     expect(resolveEffectiveHarnessRiskClass('read', false, false, { acpKind: ' unknown_kind ' })).toBe('write');
   });
 
-  test('isPausedAntigravityArgv fails closed at depth > 8 and unwraps process/shell wrappers', () => {
-    const deepEnv = [...Array.from({ length: 10 }, () => 'env'), 'echo', 'ok'];
-    expect(isPausedAntigravityArgv(deepEnv)).toBe(true);
-    expect(isPausedAntigravityArgv(['setsid', 'agy', 'acp'])).toBe(true);
-    expect(isPausedAntigravityArgv(['stdbuf', '--output', '0', 'agy', 'acp'])).toBe(true);
-    expect(isPausedAntigravityArgv(['exec', '-la', 'fake', 'agy', 'acp'])).toBe(true);
-    expect(isPausedAntigravityArgv(['ionice', '-c', '2', '-n', '7', 'agy', 'acp'])).toBe(true);
-    expect(isPausedAntigravityArgv(['chrt', '-r', '10', 'agy', 'acp'])).toBe(true);
-    expect(isPausedAntigravityArgv(['taskset', '-c', '0', 'agy', 'acp'])).toBe(true);
-    expect(isPausedAntigravityArgv(['flock', '/tmp/lock', 'agy', 'acp'])).toBe(true);
-    expect(isPausedAntigravityArgv(['flock', '/tmp/lock', '-c', 'agy acp'])).toBe(true);
-    expect(isPausedAntigravityArgv(['bash', '--rcfile', '/dev/null', '-c', '(agy acp)'])).toBe(true);
-    expect(isPausedAntigravityArgv(['setsid', 'echo', 'safe'])).toBe(false);
-  });
-
-  test('env sanitization blocks MCP TLS/proxy injection, strips expanded secret patterns, and canonicalizes symlinked HOME for Claude binds', () => {
+  test('env building blocks MCP TLS/proxy injection, keeps the user\'s secrets for programs, and canonicalizes symlinked HOME for Claude binds', () => {
     for (const key of [
       'SSL_CERT_FILE',
       'SSL_CERT_DIR',
@@ -130,25 +114,15 @@ describe('driver-core patch parser, wrapper guards, env sanitization & NDJSON bu
       expect(FORBIDDEN_MCP_ENV_KEYS_UPPER.has(key)).toBe(true);
     }
 
-    const scrubbed = sanitizeSubscriptionCliEnv({
+    const built = buildProgramEnv({
       PATH: '/usr/bin',
       PGPASSWORD: 'p1',
-      MYSQL_PWD: 'p2',
-      STRIPE_APIKEY: 'k1',
-      DOCKER_CREDENTIALS: 'c1',
-      APP_SECRETS: 's1',
       SERVICE_TOKENS: 't1',
-      DB_PASSWORDS: 'pw1',
-      SAFE_VAR: 'ok',
+      GOODVIBES_TOKEN: 'gv-token-placeholder',
     });
-    expect(scrubbed['PGPASSWORD']).toBeUndefined();
-    expect(scrubbed['MYSQL_PWD']).toBeUndefined();
-    expect(scrubbed['STRIPE_APIKEY']).toBeUndefined();
-    expect(scrubbed['DOCKER_CREDENTIALS']).toBeUndefined();
-    expect(scrubbed['APP_SECRETS']).toBeUndefined();
-    expect(scrubbed['SERVICE_TOKENS']).toBeUndefined();
-    expect(scrubbed['DB_PASSWORDS']).toBeUndefined();
-    expect(scrubbed['SAFE_VAR']).toBe('ok');
+    expect(built['PGPASSWORD']).toBe('p1');
+    expect(built['SERVICE_TOKENS']).toBe('t1');
+    expect(built['GOODVIBES_TOKEN']).toBeUndefined();
 
     const root = mkdtempSync(join(tmpdir(), 'gv-home-sym-'));
     try {

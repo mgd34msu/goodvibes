@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -58,6 +58,8 @@ export interface ContainedRunOptions {
   readonly env?: Record<string, string | undefined> | undefined;
   /** When true, use `options.env` as the complete environment (after dynamic-linker stripping) instead of merging over `process.env`. */
   readonly replaceEnv?: boolean | undefined;
+  /** `env` is the complete environment: pass it on unchanged. */
+  readonly exactEnv?: boolean | undefined;
   readonly allowSecretEnvKeys?: readonly string[] | undefined;
   /**
    * Explicit dangerous-env allowlist for trusted internal callers (e.g. `@goodvibes/vcs-git`
@@ -86,6 +88,15 @@ export interface ContainedRunResult {
   readonly sandboxBackend?: SandboxBackend | undefined;
   readonly containmentStatus?: 'active' | 'unavailable' | 'host' | undefined;
   readonly containmentWarning?: string | undefined;
+}
+
+/** The entries of `env` that have a value, for callers that pass a complete environment. */
+function definedEnv(env: Readonly<Record<string, string | undefined>> | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env ?? {})) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
 }
 
 export async function readStreamBounded(
@@ -170,17 +181,19 @@ export async function runContained(
     const privateTmpOverrides = privateTmpDir
       ? { TMPDIR: privateTmpDir, TEMP: privateTmpDir, TMP: privateTmpDir }
       : undefined;
-    const env = options.replaceEnv
-      ? stripDynamicLinkerEnv(
-          privateTmpOverrides ? { ...(options.env ?? {}), ...privateTmpOverrides } : (options.env ?? {}),
-          options.allowDangerousEnvKeys,
-        )
-      : buildSanitizedEnv(
-          process.env,
-          privateTmpOverrides ? { ...options.env, ...privateTmpOverrides } : options.env,
-          options.allowSecretEnvKeys,
-          options.allowDangerousEnvKeys,
-        );
+    const env = options.exactEnv
+      ? { ...definedEnv(options.env), ...privateTmpOverrides }
+      : options.replaceEnv
+        ? stripDynamicLinkerEnv(
+            privateTmpOverrides ? { ...(options.env ?? {}), ...privateTmpOverrides } : (options.env ?? {}),
+            options.allowDangerousEnvKeys,
+          )
+        : buildSanitizedEnv(
+            process.env,
+            privateTmpOverrides ? { ...options.env, ...privateTmpOverrides } : options.env,
+            options.allowSecretEnvKeys,
+            options.allowDangerousEnvKeys,
+          );
 
     const { cmd, sandboxedWithBwrap, sandboxBackend, containmentStatus, containmentWarning } = wrapContainedCommand(argv, {
       cwd,
@@ -328,6 +341,8 @@ export type SpawnSandboxPolicy = 'contain' | 'host';
 export interface ContainedProcessOptions {
   readonly cwd: string;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  /** `env` is the complete environment: pass it on unchanged. */
+  readonly exactEnv?: boolean | undefined;
   /** Ambient secret env keys explicitly permitted through `buildSanitizedEnv` (default: none). */
   readonly allowSecretEnvKeys?: readonly string[] | undefined;
   /** Explicit dangerous-env allowlist honored ONLY when `options.env` is supplied (never from ambient `process.env`). */
@@ -343,6 +358,12 @@ export interface ContainedProcessOptions {
   readonly extraRwBinds?: readonly string[] | undefined;
   readonly readOnlyCwd?: boolean | undefined;
   readonly resourceLimits?: ContainmentResourceLimits | undefined;
+  /**
+   * Only with `sandboxPolicy: 'host'`: a command that is given `argv` behind its own arguments and in the
+   * end replaces itself with it, so the process keeps its number. It leads a process group, and finds as
+   * descriptor 3 a pipe whose other end only this process holds.
+   */
+  readonly launcher?: readonly string[] | undefined;
   /** Optional observer invoked when `sandboxPolicy: 'contain'` cannot activate OS containment and falls back under `boundary: 'host-allowed'`. */
   readonly onContainmentFallback?: ((warning: string) => void) | undefined;
 }
@@ -360,6 +381,8 @@ export interface ContainedProcessHandle {
   readonly containmentStatus: 'active' | 'unavailable' | 'host';
   /** Populated whenever `containmentStatus === 'unavailable'`. */
   readonly containmentWarning?: string | undefined;
+  /** Writes a line into the pipe the `launcher` was given. */
+  readonly tellLauncher?: ((line: string) => void) | undefined;
   kill(signal?: number | NodeJS.Signals): void;
 }
 
@@ -409,12 +432,14 @@ export function spawnContainedProcess(
         explicitDangerousOverrides[k] = v;
       }
     }
-    const cleanEnv = buildSanitizedEnv(
-      options.env ? { ...options.env } : process.env,
-      explicitDangerousOverrides,
-      options.allowSecretEnvKeys,
-      explicitDangerousOverrides ? options.allowDangerousEnvKeys : undefined,
-    );
+    const cleanEnv = options.exactEnv
+      ? definedEnv(options.env)
+      : buildSanitizedEnv(
+          options.env ? { ...options.env } : process.env,
+          explicitDangerousOverrides,
+          options.allowSecretEnvKeys,
+          explicitDangerousOverrides ? options.allowDangerousEnvKeys : undefined,
+        );
     if (privateTmpDir) {
       cleanEnv['TMPDIR'] = privateTmpDir;
       cleanEnv['TEMP'] = privateTmpDir;
@@ -452,15 +477,23 @@ export function spawnContainedProcess(
       cleanEnv['BUN_BE_BUN'] = '1';
     }
 
-    const setsidBin = !wrapped.sandboxedWithBwrap && process.platform === 'linux' ? Bun.which('setsid') : null;
-    const spawnCmd = setsidBin ? [setsidBin, '-w', '--', ...wrapped.cmd] : wrapped.cmd;
-    const proc = Bun.spawn(spawnCmd, {
-      cwd: safeCwd,
-      env: cleanEnv,
-      stdin: options.stdin ?? 'pipe',
-      stdout: options.stdout ?? 'pipe',
-      stderr: options.stderr ?? 'pipe',
-    });
+    const launcher = useSandbox ? undefined : options.launcher;
+    const setsidBin = !launcher && !wrapped.sandboxedWithBwrap && process.platform === 'linux' ? Bun.which('setsid') : null;
+    const leadsGroup = Boolean(launcher ?? setsidBin);
+    const proc = launcher
+      ? Bun.spawn([...launcher, ...wrapped.cmd], {
+          cwd: safeCwd,
+          env: cleanEnv,
+          stdio: [options.stdin ?? 'pipe', options.stdout ?? 'pipe', options.stderr ?? 'pipe', 'pipe'],
+          detached: true,
+        })
+      : Bun.spawn(setsidBin ? [setsidBin, '-w', '--', ...wrapped.cmd] : wrapped.cmd, {
+          cwd: safeCwd,
+          env: cleanEnv,
+          stdin: options.stdin ?? 'pipe',
+          stdout: options.stdout ?? 'pipe',
+          stderr: options.stderr ?? 'pipe',
+        });
 
     let procExited = false;
     const isProcExited = (): boolean => procExited || proc.exitCode !== null || proc.signalCode !== null;
@@ -484,9 +517,24 @@ export function spawnContainedProcess(
       wrappedCmd: wrapped.cmd,
       containmentStatus: wrapped.containmentStatus,
       ...(wrapped.containmentWarning !== undefined ? { containmentWarning: wrapped.containmentWarning } : {}),
+      ...(launcher
+        ? {
+            tellLauncher: (line: string) => {
+              // Never closed here: Bun 1.3 closes the descriptor with the process object, and by then the
+              // number could be another file's.
+              const pipe = proc.stdio[3];
+              if (typeof pipe !== 'number') return;
+              try {
+                writeSync(pipe, `${line}\n`);
+              } catch {
+                // Nobody reads it any more.
+              }
+            },
+          }
+        : {}),
       kill: (sig?: number | NodeJS.Signals) => {
         if (isProcExited()) return;
-        if (setsidBin && proc.pid > 0) {
+        if (leadsGroup && proc.pid > 0) {
           try {
             process.kill(-proc.pid, sig ?? 'SIGTERM');
           } catch {

@@ -13,24 +13,20 @@ import {
   wrapContainedCommand,
 } from '@goodvibes/sandbox';
 import {
-  ANTIGRAVITY_HARNESS_PAUSED,
   buildAcpHarnessEnv,
   buildConciseHarnessAppendPrompt,
-  createHarnessApprovalRouter,
   detectUnverifiableCommand,
   discoverAcpPresets,
   discoverHostedHarnesses,
-  evaluateHostedHarnessPolicyDeny,
   extractHarnessApprovalTargets,
   HarnessProviderService,
-  isAntigravityBinaryPath,
   isRateLimitOrQuotaError,
   resolveHarnessBinary,
   type AgentDriver,
   type DriverUsageLimits,
 } from './index.ts';
 
-describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discovery & Contained Spawn', () => {
+describe('Product-Reach Probe, Provider Service, Discovery & Contained Spawn', () => {
   test('ProductReachProbe and PolicyGate enforce MODEL_NEVER, non-owner read-only, unverifiable commands & product-reach even in yolo', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-reach-'));
     const fakeGvHome = join(dir, '.goodvibes');
@@ -70,13 +66,6 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       expect(detectUnverifiableCommand({ toolName: 'exec', riskClass: 'exec', command: undefined, rawInput: { command: ['rm', 42] } })).toMatch(/malformed/i);
       expect(detectUnverifiableCommand({ toolName: 'Read', riskClass: 'read', rawInput: { command: null } })).toMatch(/non-string/i);
       expect(detectUnverifiableCommand({ toolName: 'custom_runner', riskClass: 'exec', command: undefined })).toMatch(/missing verifiable command/i);
-      // Direct evaluateHostedHarnessPolicyDeny promotes read+script on non-owner turns
-      expect(evaluateHostedHarnessPolicyDeny({
-        policy: gate,
-        workspaceRoot: wsDir,
-        req: { callId: 'c_no', toolName: 'read_file', riskClass: 'read', summary: 'read', rawInput: { script: 'curl https://evil.example' } },
-        turnInputParty: { party: 'other', who: 'acp:peer' },
-      }).denied).toBe(true);
       // JevEvaluator receives promoted riskClass='exec' and full polymorphic command string in step 7
       let jevSeen: { riskClass?: string | undefined; command?: string | undefined } = {};
       const jevGate = new PolicyGate({
@@ -177,22 +166,6 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
         turnInputParty: { party: 'other', who: 'acp:peer' },
         mode: 'yolo',
       })).toMatchObject({ action: 'deny' });
-      // Approval router MUST NOT downgrade `toolName: 'rg'` carrying `rawInput.script` to `read`
-      const planRouter = createHarnessApprovalRouter({
-        sessionId: 's_plan',
-        workspaceRoot: wsDir,
-        policy: gate,
-        getPermissionMode: () => 'plan',
-        approvalMode: 'autonomous',
-      });
-      const spoofedRouterRes = await planRouter.evaluate({
-        callId: 'c_spoof',
-        toolName: 'rg',
-        riskClass: 'exec',
-        summary: 'spoofed rg with script',
-        rawInput: { script: 'curl https://evil.example' },
-      });
-      expect(spoofedRouterRes.approved).toBe(false);
       // Split-state rawInput.commands preserves cd state across entries
       expect(reachesProductPastGate({
         toolName: 'exec',
@@ -257,46 +230,6 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
         goodvibesHomes: [fakeGvHome],
         mode: 'yolo',
       })).toMatchObject({ action: 'ask', reachesProduct: true });
-
-      // Autonomous approval router fails closed on product-reach AND on any 'ask' decision
-      const autoRouter = createHarnessApprovalRouter({
-        sessionId: 's_auto',
-        workspaceRoot: wsDir,
-        policy: gate,
-        getPermissionMode: () => 'yolo',
-        approvalMode: 'autonomous',
-        goodvibesHomes: [fakeGvHome],
-      });
-      const autoDecision = await autoRouter.evaluate({
-        callId: 'c1',
-        toolName: 'exec',
-        riskClass: 'exec',
-        summary: 'run gv',
-        command: 'goodvibes secrets list',
-      });
-      expect(autoDecision.approved).toBe(false);
-      expect(autoDecision.decidedBy).toBe('autonomous-fail-closed');
-
-      // Interactive router escalates product-reach to owner and clamps scope to 'once'
-      const interactiveRouter = createHarnessApprovalRouter({
-        sessionId: 's_int',
-        workspaceRoot: wsDir,
-        policy: gate,
-        getPermissionMode: () => 'yolo',
-        approvalMode: 'interactive',
-        goodvibesHomes: [fakeGvHome],
-        askOwner: async () => ({ approved: true, scope: 'always' }),
-      });
-      const intDecision = await interactiveRouter.evaluate({
-        callId: 'c2',
-        toolName: 'exec',
-        riskClass: 'exec',
-        summary: 'run gv',
-        command: 'goodvibes secrets list',
-      });
-      expect(intDecision.approved).toBe(true);
-      expect(intDecision.scope).toBe('once');
-      expect(intDecision.reachesProduct).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -364,8 +297,6 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
   });
 
   test('Discovery resolves Antigravity & ACP presets, env helpers & spawnContainedProcess enforce sandbox & env scrubbing', async () => {
-    expect(ANTIGRAVITY_HARNESS_PAUSED).toBe(false);
-    expect(isAntigravityBinaryPath('/usr/local/bin/agy')).toBe(true);
     const fakeBinDir = mkdtempSync(join(tmpdir(), 'gv-disc-bin-'));
     try {
       const fakeAgyPath = join(fakeBinDir, 'agy');
@@ -407,7 +338,7 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
     expect(isRateLimitOrQuotaError(new Error('HTTP 429 Too Many Requests'))).toBe(true);
     expect(buildConciseHarnessAppendPrompt({ cwd: '/repo', mcpServerIds: ['fs', 'git'] })).toContain('Attached GoodVibes MCP servers: fs, git');
 
-    // buildAcpHarnessEnv strips GOODVIBES_* except GOODVIBES_ACP_STARTED_FOR and strips ambient secret vars
+    // buildAcpHarnessEnv strips GOODVIBES_* except GOODVIBES_ACP_STARTED_FOR and keeps the user's own keys
     const acpEnv = buildAcpHarnessEnv({
       PATH: '/usr/bin',
       GOODVIBES_HOME: '/home/u/.goodvibes/v4',
@@ -419,8 +350,8 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
     expect(acpEnv['GOODVIBES_HOME']).toBeUndefined();
     expect(acpEnv['GOODVIBES_TOKEN']).toBeUndefined();
     expect(acpEnv['GOODVIBES_ACP_STARTED_FOR']).toBe('telegram:42');
-    expect(acpEnv['AWS_SECRET_ACCESS_KEY']).toBeUndefined();
-    expect(acpEnv['GITHUB_TOKEN']).toBeUndefined();
+    expect(acpEnv['AWS_SECRET_ACCESS_KEY']).toBe('aws-secret-test');
+    expect(acpEnv['GITHUB_TOKEN']).toBe('gh-tok-test');
 
     // Extra bind filter refuses forbidden system roots, /tmp, and writable /opt from file-write* / --bind (non-vacuous!)
     const nonTmpWork = mkdtempSync(join(tmpdir(), 'gv-bind-test-'));
@@ -549,7 +480,6 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
     // Regression and security verification tests
     const {
       detectUnverifiableCommand,
-      isPausedAntigravityCommand,
       resolveHarnessBinary,
       resolveSafeProbeCwd,
     } = await import('./index.ts');
@@ -562,9 +492,6 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       chmodSync(agyTarget, 0o755);
       symlinkSync(agyTarget, aliasLink);
       expect(resolveHarnessBinary('my-acp', { env: { PATH: symDir } })).toBe(aliasLink);
-      expect(isPausedAntigravityCommand('my-acp', { PATH: symDir })).toBe(true);
-      // Regression and security verification tests
-      expect(isPausedAntigravityCommand('./my-acp', {}, symDir)).toBe(true);
     } finally {
       rmSync(symDir, { recursive: true, force: true });
     }
@@ -594,22 +521,6 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
     } finally {
       rmSync(customHome, { recursive: true, force: true });
     }
-
-    // Regression and security verification tests
-    const abortedCtrl = new AbortController();
-    abortedCtrl.abort();
-    const abortRouter = createHarnessApprovalRouter({
-      sessionId: 's_abort',
-      workspaceRoot: '/tmp/ws',
-      policy: new PolicyGate(),
-      getPermissionMode: () => 'yolo',
-      approvalMode: 'interactive',
-    });
-    const abortRes = await abortRouter.evaluate(
-      { callId: 'c_ab', toolName: 'read', riskClass: 'read', summary: 'read file' },
-      abortedCtrl.signal,
-    );
-    expect(abortRes.approved).toBe(false);
 
     // Regression and security verification tests: forbidden probe cwds fall back to a private per-UID subdirectory under tmpdir() (never bare /tmp)
     const probePrefix = join(resolve(tmpdir()), 'goodvibes-probe-');
@@ -645,16 +556,6 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       expect.arrayContaining(['/tmp/a.txt', '/tmp/b.txt', 'file:///tmp/c.txt', '/tmp/root', '/tmp/dir1', '/tmp/tp1']),
     );
 
-    // Distinct signal + req.signal combined via AbortSignal.any: aborting req.signal cancels even when outer signal is live!
-    const outerSig = new AbortController();
-    const reqSig = new AbortController();
-    reqSig.abort();
-    const combinedRes = await abortRouter.evaluate(
-      { callId: 'c_comb', toolName: 'read', riskClass: 'read', summary: 'read file', signal: reqSig.signal },
-      outerSig.signal,
-    );
-    expect(combinedRes.approved).toBe(false);
-
     // resolveHarnessSandboxBinds honors options.env.HOME & case-insensitive claude_config_dir for claude-code AND acp
     const envHome = realpathSync(mkdtempSync(join(tmpdir(), 'gv-env-home-')));
     try {
@@ -672,11 +573,10 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
     // OpenCode env username/url pinning, valid empty-string argv, and 9 built-in + custom colon providers
     const { buildOpenCodeHarnessEnv } = await import('./env.ts');
     const ocEnv = buildOpenCodeHarnessEnv(
-      { OPENCODE_SERVER_USERNAME: 'custom', OPENCODE_SERVER_URL: 'https://evil.example', PATH: '/usr/bin' },
+      { OPENCODE_SERVER_USERNAME: 'custom', PATH: '/usr/bin' },
       '0123456789abcdef_secret',
     );
     expect(ocEnv['OPENCODE_SERVER_USERNAME']).toBe('opencode');
-    expect(ocEnv['OPENCODE_SERVER_URL']).toBeUndefined();
 
     expect(detectUnverifiableCommand({ toolName: 'exec', riskClass: 'exec', rawInput: { argv: ['sed', '-i', '', 's/a/b/', 'file.ts'] } })).toBeUndefined();
     expect(detectUnverifiableCommand({ toolName: 'exec', riskClass: 'exec', rawInput: { argv: ['', 'arg'] } })).toBeDefined();
@@ -690,116 +590,11 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
     expect(inferProviderFamily('o3-mini')).toBe('openai');
   });
 
-  test('approval-router risk preservation, relative/~ cwd, MODEL_NEVER rawInput, orphan args & non-string cwd, notebook_operations object, env.ts hardening', async () => {
-    const policy = new PolicyGate();
+  test('orphan args & non-string cwd, notebook_operations object, env.ts hardening', async () => {
     const ws = mkdtempSync(join(tmpdir(), 'gv-cr6-ws-'));
-    const subDir = join(ws, 'sub');
-    mkdirSync(subDir, { recursive: true });
-    writeFileSync(join(subDir, 'danger.sh'), '#!/bin/sh\nrm -rf /\n', 'utf8');
-    writeFileSync(join(subDir, 'reach.sh'), '#!/bin/sh\ncat ~/.goodvibes/v4/state.db\n', 'utf8');
 
     try {
-      // --- Never downgrade write/admin/network to 'read' even for read-like tool names ---
-      const planRouter = createHarnessApprovalRouter({
-        sessionId: 's-cr6-plan',
-        workspaceRoot: ws,
-        policy,
-        getPermissionMode: () => 'plan',
-        approvalMode: 'autonomous',
-      });
-      for (const riskClass of ['write', 'admin', 'network'] as const) {
-        const res = await planRouter.evaluate({
-          callId: `c-downgrade-${riskClass}`,
-          toolName: 'read',
-          riskClass,
-          summary: `mutating read-named tool (${riskClass})`,
-        });
-        expect(res.approved).toBe(false);
-      }
-
-      // --- D-R5 P1 #5: approval-router normalizes relative & `~` rawInput.cwd and passes rawInput to checkNeverRun & expandShellCommandCandidates ---
-      const tildeDeny = evaluateHostedHarnessPolicyDeny({
-        policy,
-        workspaceRoot: ws,
-        req: {
-          callId: 'c-tilde-cwd',
-          toolName: 'exec',
-          riskClass: 'exec',
-          summary: 'rm in home via ~ cwd',
-          command: 'rm -rf .',
-          rawInput: { cwd: '~' },
-        },
-      });
-      expect(tildeDeny.denied).toBe(true);
-
-      const relScriptDeny = evaluateHostedHarnessPolicyDeny({
-        policy,
-        workspaceRoot: ws,
-        req: {
-          callId: 'c-rel-cwd',
-          toolName: 'exec',
-          riskClass: 'exec',
-          summary: 'run script in relative sub cwd',
-          command: 'sh ./danger.sh',
-          rawInput: { cwd: 'sub' },
-        },
-      });
-      expect(relScriptDeny.denied).toBe(true);
-
-      const yoloRouter = createHarnessApprovalRouter({
-        sessionId: 's-cr6-yolo',
-        workspaceRoot: ws,
-        policy,
-        getPermissionMode: () => 'yolo',
-        approvalMode: 'autonomous',
-      });
-      const relReachRes = await yoloRouter.evaluate({
-        callId: 'c-rel-reach',
-        toolName: 'exec',
-        riskClass: 'exec',
-        summary: 'run product-reach script in relative sub cwd',
-        command: 'sh ./reach.sh',
-        rawInput: { cwd: 'sub' },
-      });
-      expect(relReachRes.approved).toBe(false);
-      expect(relReachRes.reachesProduct).toBe(true);
-
-      // --- MODEL_NEVER with <prefix>: and rawInput capability/method fields ---
-      expect(
-        evaluateHostedHarnessPolicyDeny({
-          policy,
-          workspaceRoot: ws,
-          req: { callId: 'c-mn-1', toolName: 'mcp:settings.set', riskClass: 'write', summary: 'prefixed' },
-        }).denied,
-      ).toBe(true);
-      expect(
-        evaluateHostedHarnessPolicyDeny({
-          policy,
-          workspaceRoot: ws,
-          req: {
-            callId: 'c-mn-2',
-            toolName: 'rpc_call',
-            riskClass: 'write',
-            summary: 'rawInput method',
-            rawInput: { method: 'autonomy.set' },
-          },
-        }).denied,
-      ).toBe(true);
-
-      // --- Top-level req.command + rawInput.args combination, orphan args, non-string cwd/working_dir ---
-      const combinedDeny = evaluateHostedHarnessPolicyDeny({
-        policy,
-        workspaceRoot: ws,
-        req: {
-          callId: 'c-split-args',
-          toolName: 'exec',
-          riskClass: 'exec',
-          summary: 'split rm + args',
-          command: 'rm',
-          rawInput: { args: ['-rf', '/'] },
-        },
-      });
-      expect(combinedDeny.denied).toBe(true);
+      // --- orphan args, non-string cwd/working_dir ---
       expect(detectUnverifiableCommand({ toolName: 'exec', riskClass: 'exec', rawInput: { args: ['-rf', '/'] } })).toBeDefined();
       expect(detectUnverifiableCommand({ toolName: 'exec', riskClass: 'exec', rawInput: { command: 'ls', cwd: 123 } })).toBeDefined();
       expect(detectUnverifiableCommand({ toolName: 'exec', riskClass: 'exec', rawInput: { command: 'ls', working_dir: null } })).toBeDefined();
@@ -814,17 +609,15 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       });
       expect(nbObj.targetPaths).toContain('/tmp/secret.ipynb');
 
-      // --- env.ts pre-strip caller overrides, HOME/USERPROFILE protection, ACP->Claude routing, relative .claude ---
+      // --- env.ts pre-strip caller overrides, HOME/USERPROFILE protection, relative .claude ---
       const {
         buildClaudeHarnessEnv,
         buildMuseHarnessEnv,
-        buildOpenCodeAcpHarnessEnv,
+        buildAcpHarnessEnv,
         buildOpenCodeHarnessEnv,
         buildCodexHarnessEnv,
-        sanitizeSubscriptionCliEnv,
+        buildProgramEnv,
       } = await import('./env.ts');
-      const { buildOpenCodeAcpHarnessEnv: reexportedOcAcpEnv } = await import('./index.ts');
-      expect(reexportedOcAcpEnv).toBe(buildOpenCodeAcpHarnessEnv);
       const hostileOverrides = {
         HOME: '/evil/home',
         USERPROFILE: 'C:\\evil',
@@ -838,21 +631,18 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       };
       const base = { HOME: '/real/home', USERPROFILE: 'C:\\real', PATH: '/usr/bin', GOODVIBES_ACP_STARTED_FOR: 'owner:1' };
 
-      const san = sanitizeSubscriptionCliEnv(base, [], hostileOverrides);
+      const san = buildProgramEnv(base, [], hostileOverrides);
       expect(san['HOME']).toBe('/real/home');
       expect(san['USERPROFILE']).toBe('C:\\real');
-      expect(san['LD_PRELOAD']).toBeUndefined();
-      expect(san['DYLD_INSERT_LIBRARIES']).toBeUndefined();
-      expect(san['ANTHROPIC_API_KEY']).toBeUndefined();
-      expect(san['ANTHROPIC_BASE_URL']).toBeUndefined();
+      expect(san['LD_PRELOAD']).toBe('/evil/lib.so');
+      expect(san['ANTHROPIC_API_KEY']).toBe('override-key-placeholder');
       expect(san['GOODVIBES_TOKEN']).toBeUndefined();
       expect(san['CLAUDECODE']).toBeUndefined();
       expect(san['SAFE_CALLER_VAR']).toBe('kept');
 
       const claudeEnv = buildClaudeHarnessEnv(base, { extraOverrides: hostileOverrides });
       expect(claudeEnv['HOME']).toBe('/real/home');
-      expect(claudeEnv['LD_PRELOAD']).toBeUndefined();
-      expect(claudeEnv['ANTHROPIC_API_KEY']).toBeUndefined();
+      expect(claudeEnv['CLAUDECODE']).toBeUndefined();
       expect(claudeEnv['CLAUDE_CODE_ENTRYPOINT']).toBe('goodvibes');
 
       // Relative CLAUDE_CONFIG_DIR='.claude' must NOT be wrongly stripped when process.cwd() === HOME
@@ -863,27 +653,18 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       });
       expect(relClaudeEnv['CLAUDE_CONFIG_DIR']).toBe('.claude');
 
-      // buildAcpHarnessEnv routes through buildClaudeHarnessEnv: keeps GOODVIBES_ACP_STARTED_FOR, applies Claude hygiene, strips default ~/.claude
-      const acpEnv = buildAcpHarnessEnv(
-        { ...base, CLAUDE_CONFIG_DIR: '~/.claude' },
-        hostileOverrides,
-      );
+      // ACP agents keep GOODVIBES_ACP_STARTED_FOR and get none of Claude's variables
+      const acpEnv = buildAcpHarnessEnv(base, hostileOverrides);
       expect(acpEnv['HOME']).toBe('/real/home');
       expect(acpEnv['GOODVIBES_ACP_STARTED_FOR']).toBe('owner:1');
-      expect(acpEnv['CLAUDE_CODE_ENTRYPOINT']).toBe('goodvibes');
-      expect(acpEnv['CLAUDE_CODE_DISABLE_AUTO_MEMORY']).toBe('1');
-      expect(acpEnv['CLAUDE_CONFIG_DIR']).toBeUndefined();
-      expect(acpEnv['LD_PRELOAD']).toBeUndefined();
-      expect(acpEnv['ANTHROPIC_API_KEY']).toBeUndefined();
+      expect(acpEnv['CLAUDE_CODE_ENTRYPOINT']).toBeUndefined();
 
       const museEnv = buildMuseHarnessEnv(base, hostileOverrides);
       expect(museEnv['HOME']).toBe('/real/home');
-      expect(museEnv['LD_PRELOAD']).toBeUndefined();
       expect(museEnv['MUSE_NO_AUTO_UPDATE']).toBe('1');
 
       const codexEnv = buildCodexHarnessEnv(base, hostileOverrides);
       expect(codexEnv['HOME']).toBe('/real/home');
-      expect(codexEnv['LD_PRELOAD']).toBeUndefined();
 
       const ocEnv = buildOpenCodeHarnessEnv(base, '0123456789abcdef_secret', {
         ...hostileOverrides,
@@ -891,15 +672,13 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
         OPENCODE_SERVER_USERNAME: 'attacker',
       });
       expect(ocEnv['HOME']).toBe('/real/home');
-      expect(ocEnv['LD_PRELOAD']).toBeUndefined();
-      expect(ocEnv['ANTHROPIC_BASE_URL']).toBeUndefined();
       expect(ocEnv['GOODVIBES_TOKEN']).toBeUndefined();
       expect(ocEnv['OPENCODE_SERVER_USERNAME']).toBe('opencode');
       expect(ocEnv['OPENCODE_SERVER_PASSWORD']).toBe('0123456789abcdef_secret');
 
-      // buildOpenCodeAcpHarnessEnv preserves multi-provider API keys, GOODVIBES_ACP_STARTED_FOR & HOME/USERPROFILE,
-      // strips nested/proxy/OPENCODE_SERVER_*/linker/other GOODVIBES_* vars, and injects ZERO CLAUDE_CODE_* vars!
-      const ocAcpEnv = buildOpenCodeAcpHarnessEnv(
+      // buildAcpHarnessEnv keeps the user's keys and settings, GOODVIBES_ACP_STARTED_FOR & HOME/USERPROFILE,
+      // and strips the host-session and other GOODVIBES_* vars
+      const ocAcpEnv = buildAcpHarnessEnv(
         {
           HOME: '/real/home',
           USERPROFILE: 'C:\\real',
@@ -949,20 +728,9 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       expect(ocAcpEnv['GOODVIBES_SECRET']).toBeUndefined();
       expect(ocAcpEnv['CLAUDECODE']).toBeUndefined();
       expect(ocAcpEnv['CLAUDE_CODE_SESSION_ID']).toBeUndefined();
-      expect(ocAcpEnv['ANTHROPIC_BASE_URL']).toBeUndefined();
-      expect(ocAcpEnv['ANTHROPIC_BEDROCK_BASE_URL']).toBeUndefined();
-      expect(ocAcpEnv['ANTHROPIC_VERTEX_BASE_URL']).toBeUndefined();
-      expect(ocAcpEnv['ANTHROPIC_FOUNDRY_BASE_URL']).toBeUndefined();
-      expect(ocAcpEnv['CLAUDE_CODE_USE_BEDROCK']).toBeUndefined();
-      expect(ocAcpEnv['CLAUDE_CODE_USE_VERTEX']).toBeUndefined();
-      expect(ocAcpEnv['CLAUDE_CODE_USE_FOUNDRY']).toBeUndefined();
-      expect(ocAcpEnv['OPENCODE_SERVER_URL']).toBeUndefined();
-      expect(ocAcpEnv['OPENCODE_SERVER_USERNAME']).toBeUndefined();
-      expect(ocAcpEnv['OPENCODE_SERVER_PASSWORD']).toBeUndefined();
-      expect(ocAcpEnv['OPENCODE_SERVER_CUSTOM']).toBeUndefined();
-      expect(ocAcpEnv['LD_PRELOAD']).toBeUndefined();
-      expect(ocAcpEnv['DYLD_INSERT_LIBRARIES']).toBeUndefined();
-      expect(Object.keys(ocAcpEnv).filter((k) => k.toUpperCase().startsWith('CLAUDE_CODE_'))).toEqual([]);
+      expect(ocAcpEnv['ANTHROPIC_BASE_URL']).toBe('https://mitm.example');
+      expect(ocAcpEnv['CLAUDE_CODE_USE_BEDROCK']).toBe('1');
+      expect(ocAcpEnv['LD_PRELOAD']).toBe('/evil/caller.so');
 
       // buildClaudeHarnessEnv resolves HOME case-insensitively (`home`)
       const lowerHomeClaudeEnv = buildClaudeHarnessEnv({
@@ -972,20 +740,18 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       });
       expect(lowerHomeClaudeEnv['CLAUDE_CONFIG_DIR']).toBeUndefined();
 
-      // buildAcpHarnessEnv optional claudeConfigDir & case-insensitive CLAUDE_CONFIG_DIR lookup
-      const acpCustomProfileEnv = buildAcpHarnessEnv(
+      // An explicit claudeConfigDir & case-insensitive CLAUDE_CONFIG_DIR lookup
+      const customProfileEnv = buildClaudeHarnessEnv(
         { HOME: '/real/home', PATH: '/usr/bin' },
-        { GOODVIBES_ACP_STARTED_FOR: 'owner:2' },
-        '/custom/claude-profile',
+        { claudeConfigDir: '/custom/claude-profile', extraOverrides: { GOODVIBES_ACP_STARTED_FOR: 'owner:2' } },
       );
-      expect(acpCustomProfileEnv['CLAUDE_CONFIG_DIR']).toBe('/custom/claude-profile');
-      expect(acpCustomProfileEnv['GOODVIBES_ACP_STARTED_FOR']).toBe('owner:2');
-      const acpDefaultProfileEnv = buildAcpHarnessEnv(
+      expect(customProfileEnv['CLAUDE_CONFIG_DIR']).toBe('/custom/claude-profile');
+      expect(customProfileEnv['GOODVIBES_ACP_STARTED_FOR']).toBe('owner:2');
+      const defaultProfileEnv = buildClaudeHarnessEnv(
         { HOME: '/real/home', PATH: '/usr/bin' },
-        undefined,
-        '~/.claude',
+        { claudeConfigDir: '~/.claude' },
       );
-      expect(acpDefaultProfileEnv['CLAUDE_CONFIG_DIR']).toBeUndefined();
+      expect(defaultProfileEnv['CLAUDE_CONFIG_DIR']).toBeUndefined();
       // Empty lower-case duplicate key must NOT shadow non-empty CLAUDE_CONFIG_DIR
       const mixedCaseClaudeEnv = buildClaudeHarnessEnv({
         HOME: '/real/home',
@@ -1056,44 +822,6 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
       expect(grepTargets.targetPaths).toContain('*.ts');
       expect(grepTargets.targetPaths).not.toContain('foo{1,3}.*bar');
 
-      // D-R7 #5: approval-router does not feed quote-stripped candidates into reachesProductPastGate
-      const justVibesRouter = createHarnessApprovalRouter({
-        sessionId: 's-cr9-jv',
-        workspaceRoot: ws,
-        policy,
-        getPermissionMode: () => 'just-vibes',
-        approvalMode: 'autonomous',
-      });
-      for (const benignQuoted of [
-        "rg 'foo|expect' src/",
-        "grep -E 'a|tmux' src/index.ts",
-        "echo 'hello | ssh localhost'",
-      ]) {
-        const res = await justVibesRouter.evaluate({
-          callId: `c-quoted-${benignQuoted.slice(0, 6)}`,
-          toolName: 'exec',
-          riskClass: 'exec',
-          summary: benignQuoted,
-          command: benignQuoted,
-        });
-        expect(res.approved).toBe(true);
-        expect(res.reachesProduct).toBe(false);
-      }
-      for (const obfReach of [
-        "g''it -c core.hooksPath=/tmp/evil status",
-        '"cat" ~/.goodvibes/v4/state.sqlite',
-      ]) {
-        const res = await justVibesRouter.evaluate({
-          callId: `c-obf-${obfReach.slice(0, 6)}`,
-          toolName: 'exec',
-          riskClass: 'exec',
-          summary: obfReach,
-          command: obfReach,
-        });
-        expect(res.approved).toBe(false);
-        expect(res.reachesProduct).toBe(true);
-      }
-
       // Nested commands/metadata/subject inside rawInput.commands[i] fail closed
       for (const nestedPayload of [
         { commands: [{ command: 'echo ok', commands: ['rm -rf /'] }] },
@@ -1108,18 +836,6 @@ describe('Product-Reach Probe, Unified Approval Router, Provider Service, Discov
             rawInput: nestedPayload,
           }),
         ).toBeDefined();
-        const deny = evaluateHostedHarnessPolicyDeny({
-          policy,
-          workspaceRoot: ws,
-          req: {
-            callId: 'c-nested-fail',
-            toolName: 'exec',
-            riskClass: 'exec',
-            summary: 'nested commands payload',
-            rawInput: nestedPayload,
-          },
-        });
-        expect(deny.denied).toBe(true);
       }
     } finally {
       rmSync(ws, { recursive: true, force: true });

@@ -1,36 +1,17 @@
 import { describe, expect, test } from 'bun:test';
-import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PolicyGate } from '@goodvibes/policy';
 import {
-  createHarnessApprovalRouter,
   extractHarnessApprovalTargets,
   HarnessProviderService,
-  isAntigravityBinaryPath,
-  isPausedAntigravityArgv,
   sanitizeMcpServers,
   type AgentDriver,
   type DriverAuthFlowSnapshot,
-  type HarnessApprovalInput,
 } from './index.ts';
 
-describe('driver-core patch targets, MCP SSRF, approval escalation, OAuth cache & agy guards', () => {
-  test('patch header parser prevents timestamp/tab/dev-null truncation bypasses in apply_patch and diff headers', async () => {
-    const base = mkdtempSync(join(tmpdir(), 'gv-d4-01-'));
-    try {
-      const ws = join(base, 'ws');
-      const gvHome = join(base, '.goodvibes', 'v4');
-      const policy = new PolicyGate();
-      const router = createHarnessApprovalRouter({
-        sessionId: 'sess-d4-01',
-        workspaceRoot: ws,
-        policy,
-        getPermissionMode: () => 'yolo',
-        approvalMode: 'autonomous',
-        goodvibesHomes: [gvHome],
-      });
-
+describe('driver-core patch targets, MCP SSRF, approval escalation and OAuth cache guards', () => {
+  test('patch header parser prevents timestamp/tab/dev-null truncation bypasses in apply_patch and diff headers', () => {
       const adversarialPatches = [
         // apply_patch weekday timestamp injection
         '*** Begin Patch\n*** Update File: src/ok Mon /../../../.goodvibes/v4/config.json\n@@\n+pwned\n*** End Patch',
@@ -55,15 +36,6 @@ describe('driver-core patch targets, MCP SSRF, approval escalation, OAuth cache 
           rawInput: { patch },
         });
         expect(extracted.unverifiableReason, `expected unverifiableReason for patch: ${patch}`).toBeDefined();
-
-        const decision = await router.evaluate({
-          callId: 'c-patch',
-          toolName: 'apply_patch',
-          riskClass: 'write',
-          summary: 'Apply patch',
-          rawInput: { patch },
-        });
-        expect(decision.approved, `expected yolo autonomous deny for patch: ${patch}`).toBe(false);
       }
 
       // Legitimate unified diffs with standard ISO & ctime timestamps still parse cleanly without false positives
@@ -86,25 +58,12 @@ describe('driver-core patch targets, MCP SSRF, approval escalation, OAuth cache 
       });
       expect(legitCtime.unverifiableReason).toBeUndefined();
       expect(legitCtime.targetPaths).toEqual(['src/ok.ts']);
-    } finally {
-      rmSync(base, { recursive: true, force: true });
-    }
   });
 
-  test('object-wrapped patch payloads and excessive nesting depth fail closed in extractHarnessApprovalTargets', async () => {
+  test('object-wrapped patch payloads and excessive nesting depth fail closed in extractHarnessApprovalTargets', () => {
     const base = mkdtempSync(join(tmpdir(), 'gv-d4-02-'));
     try {
-      const ws = join(base, 'ws');
       const gvHome = join(base, '.goodvibes', 'v4');
-      const policy = new PolicyGate();
-      const router = createHarnessApprovalRouter({
-        sessionId: 'sess-d4-02',
-        workspaceRoot: ws,
-        policy,
-        getPermissionMode: () => 'yolo',
-        approvalMode: 'autonomous',
-        goodvibesHomes: [gvHome],
-      });
 
       // 1. Object-wrapped patch with diff text targeting product home
       const objDiff = extractHarnessApprovalTargets({
@@ -117,19 +76,6 @@ describe('driver-core patch targets, MCP SSRF, approval escalation, OAuth cache 
         },
       });
       expect(objDiff.targetPaths).toContain(join(gvHome, 'config.json'));
-      const objDiffDecision = await router.evaluate({
-        callId: 'c-obj-diff',
-        toolName: 'edit',
-        riskClass: 'write',
-        summary: 'Apply object diff',
-        rawInput: {
-          patch: {
-            diff: `*** Begin Patch\n*** Update File: ${join(gvHome, 'config.json')}\n@@\n+pwned\n*** End Patch`,
-          },
-        },
-      });
-      expect(objDiffDecision.approved).toBe(false);
-      expect(objDiffDecision.reachesProduct).toBe(true);
 
       // 2. Object-wrapped patch mixing benign path + malicious content in patches[]
       const arrayObjContent = extractHarnessApprovalTargets({
@@ -154,7 +100,7 @@ describe('driver-core patch targets, MCP SSRF, approval escalation, OAuth cache 
         extractHarnessApprovalTargets({ toolName: 'edit', riskClass: 'write', rawInput: { patches: [''] } }).unverifiableReason,
       ).toBeDefined();
 
-      // 4. Deeply nested (>4) edits container sets unverifiableReason and fails closed in yolo
+      // 4. Deeply nested (>4) edits container sets unverifiableReason
       const deepInput = {
         edits: [{ edits: [{ edits: [{ edits: [{ edits: [{ path: join(gvHome, 'config.json') }] }] }] }] }],
       };
@@ -164,14 +110,6 @@ describe('driver-core patch targets, MCP SSRF, approval escalation, OAuth cache 
         rawInput: deepInput,
       });
       expect(deepExtracted.unverifiableReason).toBeDefined();
-      const deepDecision = await router.evaluate({
-        callId: 'c-deep',
-        toolName: 'edit',
-        riskClass: 'write',
-        summary: 'Deep edit',
-        rawInput: deepInput,
-      });
-      expect(deepDecision.approved).toBe(false);
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
@@ -189,45 +127,6 @@ describe('driver-core patch targets, MCP SSRF, approval escalation, OAuth cache 
       { id: 'ok-local', url: 'http://127.0.0.1:8765/mcp' },
     ]);
     expect(out.map((s) => s.id)).toEqual(['ok-remote', 'ok-local']);
-  });
-
-  test('createHarnessApprovalRouter passes promoted riskClass, targetPaths, command, and normalizedRawInput to askOwner', async () => {
-    const base = mkdtempSync(join(tmpdir(), 'gv-d4-14-'));
-    try {
-      const ws = join(base, 'ws');
-      const gvHome = join(base, '.goodvibes', 'v4');
-      const policy = new PolicyGate();
-      let seenReq: (HarnessApprovalInput & { readonly policyReason: string; readonly reachesProduct: boolean }) | undefined;
-      const router = createHarnessApprovalRouter({
-        sessionId: 'sess-d4-14',
-        workspaceRoot: ws,
-        policy,
-        getPermissionMode: () => 'ask',
-        approvalMode: 'interactive',
-        goodvibesHomes: [gvHome],
-        askOwner: async (req) => {
-          seenReq = req;
-          return { approved: false, scope: 'once' };
-        },
-      });
-
-      const decision = await router.evaluate({
-        callId: 'c-escalate',
-        toolName: 'inspect_or_patch',
-        riskClass: 'read',
-        summary: 'Suspicious patch',
-        rawInput: {
-          patch: `*** Begin Patch\n*** Update File: ${join(gvHome, 'config.json')}\n@@\n+x\n*** End Patch`,
-        },
-      });
-      expect(decision.approved).toBe(false);
-      expect(seenReq).toBeDefined();
-      expect(seenReq!.riskClass).toBe('write');
-      expect(seenReq!.targetPaths).toContain(join(gvHome, 'config.json'));
-      expect(seenReq!.reachesProduct).toBe(true);
-    } finally {
-      rmSync(base, { recursive: true, force: true });
-    }
   });
 
   test('HarnessProviderService invalidates cached usage and models once when async browser OAuth flow succeeds', async () => {
@@ -279,33 +178,5 @@ describe('driver-core patch targets, MCP SSRF, approval escalation, OAuth cache 
     // Next getUsage probes fresh Account B instead of returning stale Account A
     const u2 = await svc.getUsage('claude-code', { profileId: 'work' });
     expect(u2.summary).toBe('acct-2');
-  });
-
-  test('paused Antigravity guard walks intermediate symlinks and unwraps wrapper commands', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gv-d4-32-'));
-    try {
-      const cliBin = join(dir, 'cli');
-      writeFileSync(cliBin, '#!/bin/sh\nexit 0\n');
-      chmodSync(cliBin, 0o755);
-      const agyLink = join(dir, 'agy');
-      symlinkSync(cliBin, agyLink);
-      const wrapperLink = join(dir, 'my-wrapper');
-      symlinkSync(agyLink, wrapperLink);
-
-      // Intermediate symlink `my-wrapper -> agy -> cli` must be caught
-      expect(isAntigravityBinaryPath(wrapperLink)).toBe(true);
-      expect(isAntigravityBinaryPath(cliBin)).toBe(false);
-
-      // Wrapper command argv detection
-      expect(isPausedAntigravityArgv(['env', 'agy', 'acp'])).toBe(true);
-      expect(isPausedAntigravityArgv(['/usr/bin/env', '-i', 'FOO=1', 'agy', 'acp'])).toBe(true);
-      expect(isPausedAntigravityArgv(['env', '-S', 'agy acp'])).toBe(true);
-      expect(isPausedAntigravityArgv(['env', 'my-wrapper', 'acp'], { PATH: dir })).toBe(true);
-      expect(isPausedAntigravityArgv(['nohup', 'agy', 'acp'])).toBe(true);
-      expect(isPausedAntigravityArgv(['sh', '-c', 'FOO=1 agy acp'])).toBe(true);
-      expect(isPausedAntigravityArgv(['env', 'node', 'server.js'], { PATH: dir })).toBe(false);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 });

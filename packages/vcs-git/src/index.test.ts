@@ -168,6 +168,11 @@ describe('vcs-git', () => {
       await stageFiles(dir, ['staged-after.txt']);
       writeFileSync(join(dir, 'untracked-after.txt'), 'temp\n', 'utf8');
       writeFileSync(join(dir, '.env'), 'LOCAL=1\n', 'utf8');
+      // An ignored file that was staged all the same, and changed since
+      writeFileSync(join(dir, '.git', 'info', 'exclude'), '*.cfg\n', 'utf8');
+      writeFileSync(join(dir, 'local.cfg'), 'staged\n', 'utf8');
+      await runContained(['git', 'add', '-f', 'local.cfg'], { cwd: dir, workspaceRoot: dir });
+      writeFileSync(join(dir, 'local.cfg'), 'my work\n', 'utf8');
 
       // Restore checkpoint
       const res = await restoreHiddenCheckpoint({ cwd: dir, checkpoint: cp });
@@ -181,6 +186,8 @@ describe('vcs-git', () => {
       expect(existsSync(join(dir, 'staged-after.txt'))).toBe(false);
       expect(existsSync(join(dir, 'untracked-after.txt'))).toBe(false);
       expect(existsSync(join(dir, '.env'))).toBe(true);
+      expect(readFileSync(join(dir, 'local.cfg'), 'utf8')).toBe('my work\n');
+      writeFileSync(join(dir, 'local.cfg'), 'overwritten\n', 'utf8');
       expect(readFileSync(join(dir, 'base.txt'), 'utf8')).toBe('line1\nstaged-by-user\n');
 
       // User's staged git index for base.txt was NOT clobbered!
@@ -194,6 +201,7 @@ describe('vcs-git', () => {
         skipSafetyCheckpoint: true,
       });
       expect(existsSync(join(dir, 'sub', 'tracked-after.txt'))).toBe(true);
+      expect(readFileSync(join(dir, 'local.cfg'), 'utf8')).toBe('my work\n');
       expect(readFileSync(join(dir, 'base.txt'), 'utf8')).toBe('line1\nuser-index-preserved\n');
     } finally {
       rmSync(dir, { recursive: true, force: true });

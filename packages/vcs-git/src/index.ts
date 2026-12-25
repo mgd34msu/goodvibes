@@ -2221,6 +2221,44 @@ async function listCommittedFiles(cwd: string, c: VcsContainmentOptions): Promis
   return new Set(res.stdout.split('\0').filter(Boolean));
 }
 
+/** Files below `cwd` that Git tracks although they are ignored: committed ones, and ones staged with `git add -f`. */
+async function listIgnoredTrackedFiles(cwd: string, options: GitExecOptions): Promise<readonly string[]> {
+  const res = await git(cwd, ['ls-files', '--cached', '--ignored', '--exclude-standard', '--stage', '-z'], {
+    ...options,
+    maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES,
+  });
+  if (!res.ok || res.truncated) {
+    throw new Error(`Checkpoint failed to list ignored files: ${res.truncated ? 'too many files' : res.stderr || res.stdout}`);
+  }
+  const files = res.stdout.split('\0').filter((entry) => entry && !entry.startsWith('160000 '));
+  return [...new Set(files.map((entry) => entry.slice(entry.indexOf('\t') + 1)))];
+}
+
+/** `git add -A` passes over ignored files, also those that are staged. This adds them to the index of a checkpoint. */
+async function addIgnoredStagedFiles(cwd: string, staged: readonly string[], tmpDir: string, options: GitExecOptions): Promise<void> {
+  if (staged.length === 0) return;
+  const stored = new Set(await listIgnoredTrackedFiles(cwd, options));
+  const nested = createNestedRepositoryLookup(cwd);
+  const isThere = (path: string): boolean => {
+    try {
+      return !lstatSync(join(cwd, path)).isDirectory() && hasSafeRealAncestors(cwd, path) && nested.around(path) === undefined;
+    } catch {
+      return false;
+    }
+  };
+  const list = join(tmpDir, 'ignored-files');
+  let files = staged.filter((path) => !stored.has(path) && isThere(path));
+  while (files.length > 0) {
+    writeFileSync(list, files.join('\0'));
+    const res = await git(cwd, ['--literal-pathspecs', 'add', '--force', `--pathspec-from-file=${list}`, '--pathspec-file-nul'], options);
+    if (res.ok) return;
+    // Git refuses them all when one was deleted just now.
+    const left = files.filter(isThere);
+    if (left.length === files.length) throw new Error(`Checkpoint add failed: ${res.stderr || res.stdout}`);
+    files = left;
+  }
+}
+
 /**
  * Create a hidden-ref checkpoint (`refs/goodvibes/checkpoints/<session>/<id>`)
  * using a temporary git index so user branch history and staged index are never polluted.
@@ -2251,11 +2289,12 @@ export async function createHiddenCheckpoint(input: {
     GIT_COMMITTER_EMAIL: process.env['GIT_COMMITTER_EMAIL'] || 'checkpoint@goodvibes.local',
   };
   try {
-    if (parentSha) {
-      const readTreeRes = await git(safeCwd, ['read-tree', parentSha], indexExecOpts);
-      if (!readTreeRes.ok) {
-        throw new Error(`Checkpoint read-tree failed: ${readTreeRes.stderr || readTreeRes.stdout}`);
-      }
+    const [ignoredFiles, readTreeRes] = await Promise.all([
+      listIgnoredTrackedFiles(safeCwd, c),
+      parentSha ? git(safeCwd, ['read-tree', parentSha], indexExecOpts) : undefined,
+    ]);
+    if (readTreeRes && !readTreeRes.ok) {
+      throw new Error(`Checkpoint read-tree failed: ${readTreeRes.stderr || readTreeRes.stdout}`);
     }
     let addRes = await git(safeCwd, ['add', '-A'], indexExecOpts);
     if (!addRes.ok) {
@@ -2268,6 +2307,7 @@ export async function createHiddenCheckpoint(input: {
     if (!addRes.ok) {
       throw new Error(`Checkpoint add failed: ${addRes.stderr || addRes.stdout}`);
     }
+    await addIgnoredStagedFiles(safeCwd, ignoredFiles, tmpDir, indexExecOpts);
     const treeRes = await git(safeCwd, ['write-tree'], indexExecOpts);
     if (!treeRes.ok) {
       throw new Error(`Checkpoint write-tree failed: ${treeRes.stderr || treeRes.stdout}`);
@@ -2422,9 +2462,12 @@ export async function restoreHiddenCheckpoint(input: {
   // has committed there (a repository made inside a tracked folder), which checkpoints do hold.
   const nested = createNestedRepositoryLookup(absRoot);
   const leftAlone = new Set<string>();
-  const committed = [...beforeFiles, ...targetFiles].some((path) => nested.around(path) !== undefined)
+  const ignoredFiles = await listIgnoredTrackedFiles(safeCwd, c);
+  const committed = ignoredFiles.length > 0 || [...beforeFiles, ...targetFiles].some((path) => nested.around(path) !== undefined)
     ? await listCommittedFiles(safeCwd, c)
     : new Set<string>();
+  // An ignored file is left alone, also when it is staged.
+  const ignoredStaged = new Set(ignoredFiles.filter((path) => !committed.has(path)));
   const shared = new Set([...committed].map((path) => nested.around(path)));
   const belongsToNested = (relPath: string): boolean => {
     const repository = nested.around(relPath);
@@ -2494,7 +2537,7 @@ export async function restoreHiddenCheckpoint(input: {
       //    replacements never fail mid-checkout with EISDIR/ENOTDIR.
       for (const relPath of beforeFiles) {
         if (trackedGitlinkSet.has(relPath)) holdsRepositories(relPath);
-        if (targetFileSet.has(relPath)) continue;
+        if (targetFileSet.has(relPath) || ignoredStaged.has(relPath)) continue;
         const relCheck = isSafeRepoRelativePath(absRoot, relPath);
         if (!relCheck || belongsToNested(relCheck)) continue;
         if (!hasSafeRealAncestors(absRoot, relCheck)) continue;

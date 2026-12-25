@@ -10,7 +10,6 @@ import {
   AutonomyLevelSchema,
   autonomyLevelToPermissionMode,
   DriverIdSchema,
-  FIRST_ACCOUNT,
   foldedSearchTerms,
   foldSearchText,
   HandoffSecurityStateSchema,
@@ -100,7 +99,7 @@ import { storedConversation, withFileTexts } from './model-conversation.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './opt-in-catalog.ts';
 import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
-import { programAsking, resolveTurnDriver, sessionOrDefaultModel, sessionProfileId } from './turn-driver.ts';
+import { programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
   const {
@@ -195,12 +194,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     return validateWorkspacePath(rawWorktreePath);
   };
 
-  const assertAccountUsable = (driverId: DriverId, acpAgentId: string | undefined, id: string | undefined, projectId: string): void => {
-    if (id === undefined || id === FIRST_ACCOUNT || driverId === 'native') return;
-    const refusal = programAccounts.refusal(driverId, { ...(driverId === 'acp' ? { acpAgentId } : {}), profileId: id }, projectId);
-    if (refusal) throw new Error(refusal);
-  };
-
   ctx.registerRpc({
     method: 'session.create',
     riskClass: 'write',
@@ -212,8 +205,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       driverId: DriverIdSchema.optional(),
       model: z.string().optional(),
       acpAgentId: z.string().trim().min(1).max(64).optional(),
-      /** The account of the program; without it the one last picked. */
-      accountId: z.string().trim().min(1).max(64).optional(),
       worktreePath: z.string().optional(),
       branchName: z.string().optional(),
       permissionMode: PermissionModeSchema.optional(),
@@ -242,7 +233,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const requestedDriverId = p.driverId ?? sink.getSetting<DriverId>('drivers.default', 'native');
       assertDriverAllowedByManagedPolicy(requestedDriverId);
-      assertAccountUsable(requestedDriverId, p.acpAgentId ?? acpSelection(p.model).acpAgentId, p.accountId, p.projectId);
       const project = sink.listProjects().find((pr) => pr.id === p.projectId);
       if (!project) {
         throw new Error(`Project not found: ${p.projectId}`);
@@ -267,7 +257,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
         ...(p.branchName !== undefined ? { branchName: p.branchName } : {}),
         ...(p.acpAgentId !== undefined ? { acpAgentId: p.acpAgentId } : {}),
-        ...(p.accountId !== undefined && requestedDriverId !== 'native' ? { accountId: p.accountId } : {}),
       });
       if (p.parentSessionId !== undefined) {
         exposure.inherit(p.parentSessionId, created.id);
@@ -467,8 +456,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         value: z.union([z.string().max(300), z.boolean(), z.null()]),
       })).max(32).optional(),
       acpAgentId: z.string().trim().min(1).max(64).nullable().optional(),
-      /** Another account of the program. */
-      accountId: z.string().trim().min(1).max(64).optional(),
       worktreePath: z.string().optional(),
       branchName: z.string().optional(),
     }),
@@ -509,26 +496,18 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const programChanges = nextDriverId !== existing.driverId || (nextDriverId === 'acp' && p.acpAgentId !== undefined);
       const before = modelChoices.programOf(existing);
       const nextAgentId = p.acpAgentId ?? (programChanges ? undefined : before.acpAgentId);
-      assertAccountUsable(nextDriverId, nextAgentId, p.accountId, existing.projectId);
-      const isOtherProgram = nextDriverId !== existing.driverId || nextAgentId !== before.acpAgentId;
-      const nextAccountId = p.accountId ?? (isOtherProgram ? engine.accountInUse(nextDriverId, nextAgentId) ?? null : undefined);
-      const nextProfileId = nextAccountId === undefined
-        ? before.profileId
-        : sessionProfileId(sink, { driverId: nextDriverId, accountId: nextAccountId ?? undefined }, nextDriverId);
       const nextModel = programChanges && p.model === undefined
-        ? engine.rememberedModel(nextDriverId, p.acpAgentId ?? undefined, nextProfileId) ?? null
+        ? engine.rememberedModel(nextDriverId, p.acpAgentId ?? undefined) ?? null
         : p.model;
-      const moved = programChanges || nextModel !== undefined || nextProfileId !== before.profileId
+      const moved = programChanges || nextModel !== undefined
         ? modelChoices.move(existing, {
             driverId: nextDriverId,
             model: (nextModel === undefined ? existing.model : nextModel) ?? undefined,
             acpAgentId: nextAgentId,
-            profileId: nextProfileId,
           })
         : undefined;
       const updated = engine.updateSession(p.sessionId, {
         ...p,
-        accountId: nextDriverId === 'native' ? null : nextAccountId,
         options: moved && !sameValues(moved.options, existing.options) ? moved.options : undefined,
         ...(nextModel !== undefined ? { model: nextModel } : {}),
         ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
@@ -908,8 +887,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     const acpAgentId = driver.id === 'acp'
       ? engine.getSessionOverrides(session.id)?.acpAgentId ?? acpSelection(session.model).acpAgentId
       : undefined;
-    const profileId = sessionProfileId(sink, session, driver.id, acpAgentId);
-    const commands = idleDriverSessions.commandsOf(session.id, cwd, driver.id, { acpAgentId, profileId });
+    const commands = idleDriverSessions.commandsOf(session.id, cwd, driver.id, acpAgentId);
     return {
       program: programAsking(driver.id),
       commands,

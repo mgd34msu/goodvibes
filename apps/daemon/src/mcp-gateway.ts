@@ -138,12 +138,17 @@ export async function readBoundedMcpResource(input: {
   return { ok: true, contents: safeContents, decodedTexts };
 }
 
+/** The resources of a server, read over the connection it has when the reading begins. */
+export function resourcesOf(daemon: Pick<DaemonContext, 'useMcpServer'>, serverName: string, signal?: AbortSignal): Pick<McpClientEntry['client'], 'readResource'> {
+  return { readResource: (uri, options) => daemon.useMcpServer(serverName, (client) => client.readResource(uri, options), { signal }) };
+}
+
 interface GatewayTokenRecord {
   readonly token: string;
   readonly tokenDigest: Buffer;
   readonly sessionId: string;
   readonly serverName: string;
-  readonly secretEpoch: number;
+  secretEpoch: number;
   readonly createdAt: number;
 }
 
@@ -408,10 +413,10 @@ export class McpUpstreamGateway {
     return count;
   }
 
-  revokeByServer(serverName: string): number {
+  revokeByServer(serverName: string, keepsAccess?: (sessionId: string) => boolean): number {
     let count = 0;
     for (const rec of [...this.tokensByKey.values()]) {
-      if (rec.serverName === serverName) {
+      if (rec.serverName === serverName && !keepsAccess?.(rec.sessionId)) {
         this.deleteRecord(rec);
         count += 1;
       }
@@ -419,10 +424,14 @@ export class McpUpstreamGateway {
     return count;
   }
 
-  bumpSecretEpoch(serverName?: string): number {
+  bumpSecretEpoch(serverName?: string, keepsAccess?: (sessionId: string) => boolean): number {
     if (serverName) {
       this.serverSecretEpochs.set(serverName, (this.serverSecretEpochs.get(serverName) ?? 0) + 1);
-      return this.revokeByServer(serverName);
+      const count = this.revokeByServer(serverName, keepsAccess);
+      for (const rec of this.tokensByKey.values()) {
+        if (rec.serverName === serverName) rec.secretEpoch = this.getEffectiveSecretEpoch(serverName);
+      }
+      return count;
     }
     this.globalSecretEpoch += 1;
     return this.revokeAll();
@@ -528,7 +537,9 @@ export class McpUpstreamGateway {
     }
     if (method === 'tools/list') {
       const offered = new Set(entry.toolNames.map((name) => readToolNameSuffix(name, record.serverName)));
-      const rawTools = (await entry.client.listRawTools()).filter((tool) => offered.has(tool.name));
+      // A program that starts up doesn't wait for the calls of others.
+      const listed = await this.daemon.useMcpServer(record.serverName, (client) => client.listRawTools(), { signal, waits: false });
+      const rawTools = listed.filter((tool) => offered.has(tool.name));
       const safeTools = rawTools.map((t) => ({
         name: t.name,
         ...(t.title ? { title: t.title } : {}),
@@ -703,7 +714,7 @@ export class McpUpstreamGateway {
           effectiveUri = rewrittenUri.trim();
         }
       }
-      const readOut = await readBoundedMcpResource({ client: entry.client, uri: effectiveUri });
+      const readOut = await readBoundedMcpResource({ client: resourcesOf(this.daemon, record.serverName, signal), uri: effectiveUri });
       if (!readOut.ok) {
         return jsonRpcError(
           id,
@@ -1013,8 +1024,7 @@ export class McpUpstreamGateway {
       );
     }
     await this.awaitPendingServerReconnect(serverName);
-    const entry = this.daemon.mcpClients.get(serverName);
-    if (!entry) {
+    if (!this.daemon.mcpClients.has(serverName)) {
       return helpers.withCors(
         Response.json(
           { ok: false, code: 'NOT_FOUND', message: `MCP server "${serverName}" is not connected` },
@@ -1127,7 +1137,7 @@ export class McpUpstreamGateway {
       );
     }
 
-    const readOut = await readBoundedMcpResource({ client: entry.client, uri: effectiveUri });
+    const readOut = await readBoundedMcpResource({ client: resourcesOf(this.daemon, serverName, req.signal), uri: effectiveUri });
     if (!readOut.ok) {
       if (readOut.code === 'PAYLOAD_TOO_LARGE') {
         return helpers.withCors(

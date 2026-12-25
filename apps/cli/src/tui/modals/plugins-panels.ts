@@ -1,3 +1,4 @@
+import type { PluginTrustTier } from '@goodvibes/tools-core';
 import type { RenderedPluginPanelData } from '../../plugin-command.ts';
 import { sanitizeDisplayText } from '../ansi-sanitize.ts';
 import type { SurfaceLayer } from '../cell-grid.ts';
@@ -9,6 +10,7 @@ import {
   fitModalPresetHeight,
   inset,
   insetLines,
+  MODAL_MARK_INSET,
   resolveKitTokens,
   scrollCountText,
   searchRow,
@@ -18,6 +20,7 @@ import {
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { getDisplayWidth, wrapAnsiLine } from '../width.ts';
+import { drawLogEnd, type PluginLogView } from './plugin-log.ts';
 
 // ---------------------------------------------------------------------------
 // 1. Plugins Manager Modal (`/plugins`)
@@ -54,12 +57,38 @@ export type PluginManagerListItem =
   | { readonly entryKind: 'plugin'; readonly plugin: PluginModalEntry }
   | { readonly entryKind: 'bundle'; readonly bundle: PluginBundleSummaryEntry };
 
-export interface PluginConfirmAction {
-  readonly kind: 'unload' | 'trust';
+/** What a plugin or a bundle of each tier may do. */
+export const TRUST_TIERS: ReadonlyArray<{ readonly tier: PluginTrustTier; readonly means: string }> = [
+  { tier: 'untrusted', means: "It doesn't run." },
+  { tier: 'limited', means: "It can't write files, go online or run programs." },
+  { tier: 'trusted', means: 'It can do everything it asks for.' },
+];
+
+export interface PluginTrustChoice {
+  readonly kind: 'trust';
   readonly pluginId: string;
   /** The kind of its bundle: a plugin and a skill may have the same id. */
   readonly pluginKind?: string | undefined;
-  readonly targetTier?: 'untrusted' | 'limited' | 'trusted' | undefined;
+  readonly currentTier: PluginTrustTier;
+  readonly selectedTier: PluginTrustTier;
+}
+
+export type PluginConfirmAction =
+  | { readonly kind: 'unload'; readonly pluginId: string }
+  | PluginTrustChoice;
+
+function trustChoiceRows({ pluginId, currentTier, selectedTier }: PluginTrustChoice, isNarrow: boolean, tokens: TuiThemeTokens): KitRow[] {
+  return [
+    { header: `Trust of "${sanitizeDisplayText(pluginId)}"`, headerAsWritten: true },
+    ...TRUST_TIERS.map(({ tier, means }): KitRow => ({
+      label: tier,
+      // Beside the list there is no room for it on the row; it stands below the rows there.
+      desc: isNarrow ? means : undefined,
+      selected: tier === selectedTier,
+      hitId: `trust:${tier}`,
+      ...(tier === currentTier ? { mark: '●', markFg: trustTierColor(tier, tokens) } : {}),
+    })),
+  ];
 }
 
 export function filterPluginManagerItems(
@@ -110,6 +139,8 @@ export function buildPluginsManagerModal(input: {
   readonly statusNotice?: string | undefined;
   /** What the notice is about did not work out. */
   readonly statusFailed?: boolean | undefined;
+  /** Of the selected row. */
+  readonly log?: PluginLogView | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -125,15 +156,18 @@ export function buildPluginsManagerModal(input: {
     return st === 'active' || st === 'loaded';
   }).length;
 
+  const trustChoice = input.confirmAction?.kind === 'trust' ? input.confirmAction : undefined;
   const hints: KitHint[] = input.confirmAction
-    ? [['y/⏎', 'confirm'], ['n/esc', 'cancel']]
+    ? trustChoice
+      ? [['↑↓', 'choose'], ['⏎', 'set'], ['esc', 'cancel']]
+      : [['y/⏎', 'confirm'], ['n/esc', 'cancel']]
     : [
         ['↑↓', 'move'],
-        ['r', 'reload'],
-        ['u', 'unload'],
-        ['t', 'trust'],
-        ['ctrl+r', 'refresh'],
-        ['p', 'panels'],
+        ['⏎', 'log'],
+        ['ctrl+t', 'trust'],
+        ['ctrl+d', 'unload'],
+        ['ctrl+r', 'reload'],
+        ['ctrl+p', 'panels'],
         ['esc', 'close'],
       ];
 
@@ -219,13 +253,16 @@ export function buildPluginsManagerModal(input: {
     const detailH = Math.max(4, frame.bottom - bodyTop + 1);
     const p = inset(frame.canvas, detailX, bodyTop, detailW, detailH);
     const lines: InsetLine[] = [];
+    let linesTop = p.top;
 
-    if (input.confirmAction) {
+    if (trustChoice) {
+      const rows = trustChoiceRows(trustChoice, false, tokens);
+      linesTop += drawList(frame.canvas, { rows, top: p.top, bottom: p.bottom, x0: p.l + MODAL_MARK_INSET, x1: p.r - MODAL_MARK_INSET }).rendered;
+      lines.push({ text: TRUST_TIERS.find(({ tier }) => tier === trustChoice.selectedTier)?.means ?? '', style: { fg: tokens.textMuted } });
+      lines.push({ text: '' });
+    } else if (input.confirmAction) {
       const targetId = sanitizeDisplayText(input.confirmAction.pluginId);
-      const promptMsg = input.confirmAction.kind === 'unload'
-        ? `Confirm unload plugin "${targetId}"? (y/Enter to unload, n/Esc to cancel)`
-        : `Confirm trust tier "${sanitizeDisplayText(input.confirmAction.targetTier ?? 'limited')}" for "${targetId}"? (y/Enter confirm, n/Esc cancel)`;
-      lines.push({ text: promptMsg, style: { fg: tokens.warning, bold: true } });
+      lines.push({ text: `Confirm unload plugin "${targetId}"? (y/Enter to unload, n/Esc to cancel)`, style: { fg: tokens.warning, bold: true } });
       lines.push({ text: '' });
     } else if (input.statusNotice) {
       lines.push({
@@ -269,7 +306,7 @@ export function buildPluginsManagerModal(input: {
         });
       }
       lines.push({ text: '' });
-      lines.push({ text: 'Actions: r reload · u unload · t cycle trust · Ctrl+R refresh · p panels', style: { fg: tokens.textFaint } });
+      lines.push({ text: 'Actions: Enter log · Ctrl+T trust · Ctrl+D unload · Ctrl+R reload · Ctrl+P panels', style: { fg: tokens.textFaint } });
     } else if (focused?.entryKind === 'bundle') {
       const b = focused.bundle;
       const safeId = sanitizeDisplayText(b.id);
@@ -278,28 +315,31 @@ export function buildPluginsManagerModal(input: {
       lines.push({ text: `${safeId}@${sanitizeDisplayText(b.version)}`, style: { fg: tokens.text, bold: true } });
       lines.push({ text: `Kind: ${safeKind} · Tier: ${safeTier}`, style: { fg: trustTierColor(safeTier, tokens) } });
       if (b.quarantined) {
-        lines.push({ text: 'Quarantined: grant limited or verified trusted tier to activate.', style: { fg: tokens.warning } });
+        lines.push({ text: 'Quarantined: it runs once it is limited or trusted.', style: { fg: tokens.warning } });
       }
       if (b.description) {
         lines.push({ text: '' });
         lines.push({ text: sanitizeDisplayText(b.description), style: { fg: tokens.textMuted } });
       }
       lines.push({ text: '' });
-      lines.push({ text: 'Actions: r reload · t cycle trust · Ctrl+R refresh', style: { fg: tokens.textFaint } });
+      lines.push({ text: 'Actions: Enter log · Ctrl+T trust · Ctrl+R reload', style: { fg: tokens.textFaint } });
     } else {
       lines.push({ text: 'Sandboxed QuickJS-WASM plugins & capability bundles.', style: { fg: tokens.textMuted } });
-      lines.push({ text: 'Press r to reload, Ctrl+R to refresh, or p to open Plugin Panels.', style: { fg: tokens.textFaint } });
+      lines.push({ text: 'Press Ctrl+R to reload, or Ctrl+P to open Plugin Panels.', style: { fg: tokens.textFaint } });
     }
-    insetLines(frame.canvas, p, p.l, p.top, lines);
+    const next = insetLines(frame.canvas, p, p.l, linesTop, lines);
+    if (input.log) drawLogEnd(frame.canvas, p, next + 1, input.log);
   } else {
     let curTop = bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);
     const banner = input.confirmAction
-      ? `Confirm ${input.confirmAction.kind} "${sanitizeDisplayText(input.confirmAction.pluginId)}"? [y/n]`
+      ? `Confirm unload "${sanitizeDisplayText(input.confirmAction.pluginId)}"? [y/n]`
       : input.statusNotice
         ? sanitizeDisplayText(input.statusNotice)
         : undefined;
-    if (banner && curTop <= frame.bottom) {
+    if (trustChoice) {
+      curTop += drawList(frame.canvas, { rows: trustChoiceRows(trustChoice, true, tokens), top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r }).rendered + 1;
+    } else if (banner && curTop <= frame.bottom) {
       frame.canvas.put(frame.l, curTop, clipText(banner, innerW), {
         fg: input.confirmAction ? tokens.warning : input.statusFailed ? tokens.error : tokens.success,
         bold: true,

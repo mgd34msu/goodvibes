@@ -1,4 +1,4 @@
-/** Drawing the accounts of the outside programs: a few sentences, a line to type in, and the rows to choose from. */
+/** Drawing a screen that is made of pages: a few sentences, a line to type in, and the rows to choose from. */
 import { sanitizeDisplayText } from '../ansi-sanitize.ts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
@@ -18,12 +18,12 @@ import {
 import type { TuiThemeTokens } from '../themes.ts';
 import { wrapAnsiLine } from '../width.ts';
 
-export interface AccountsLine {
+export interface PageLine {
   readonly text: string;
   readonly isWarning?: boolean | undefined;
 }
 
-export interface AccountsRow {
+export interface PageRow {
   readonly id: string;
   readonly label: string;
   readonly detail?: string | undefined;
@@ -32,16 +32,17 @@ export interface AccountsRow {
   readonly isDanger?: boolean | undefined;
 }
 
-export interface AccountsView {
+export interface PageView {
+  /** Empty on the first page of a list. */
   readonly title: string;
-  readonly lines: readonly AccountsLine[];
-  readonly rows: readonly AccountsRow[];
+  readonly lines: readonly PageLine[];
+  readonly rows: readonly PageRow[];
   /** What typing looks for; missing where there is nothing to search. */
   readonly search?: string | undefined;
   readonly keys?: ReadonlyArray<readonly [string, string]> | undefined;
 }
 
-export interface AccountsEditorView {
+export interface PageEditorView {
   readonly label: string;
   readonly help?: string | undefined;
   readonly isHidden: boolean;
@@ -54,11 +55,13 @@ const LEAST_ROWS_SHOWN = 4;
 const INSET_ROWS = 2;
 const INSET_COLUMNS = 4;
 
-export function buildProgramAccountsModal(input: {
-  readonly view: AccountsView;
-  readonly machine: string | undefined;
+export function buildPagesModal(input: {
+  /** Of the whole screen. */
+  readonly name: string;
+  readonly view: PageView;
+  readonly machine?: string | undefined;
   readonly selectedIndex: number;
-  readonly editor: AccountsEditorView | undefined;
+  readonly editor: PageEditorView | undefined;
   readonly notice: string | undefined;
   readonly cols: number;
   readonly rows: number;
@@ -68,7 +71,7 @@ export function buildProgramAccountsModal(input: {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
   const { view, editor, notice } = input;
   const frame = beginModal(input.cols, input.rows, {
-    title: 'Accounts of Other Programs',
+    title: input.name,
     ...(view.title ? { crumbs: [sanitizeDisplayText(view.title)] } : input.machine ? { sub: `on ${sanitizeDisplayText(input.machine)}` } : {}),
     hints: editor
       ? [['⏎', 'save'], ['ctrl+u', 'empty'], ['esc', 'back']]
@@ -117,7 +120,7 @@ export function buildProgramAccountsModal(input: {
       muted: row.isMuted === true,
       danger: row.isDanger === true,
       selected: !editor && idx === selected,
-      hitId: `paccount:${idx}`,
+      hitId: `page:${idx}`,
     }));
     const shown = drawList(frame.canvas, { rows, top, bottom: frame.bottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(shown.above, shown.below);

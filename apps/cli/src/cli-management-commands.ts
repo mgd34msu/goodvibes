@@ -24,15 +24,16 @@ import {
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import {
-  accountSettingKey,
   acpSelection,
   autonomyLevelToPermissionMode,
   DRIVER_IDS,
   DriverIdSchema,
+  keyHoldLine,
   modelSettingKey,
   programVersionLine,
   type AutonomyLevel,
   type EventEnvelope,
+  type KeyHold,
   type PermissionMode,
   type ProgramModels,
   type ReasoningEffort,
@@ -537,10 +538,7 @@ export async function handleDaemonManagementCommand(input: {
         (await client.call<{ value: unknown }>('settings.get', { key }).catch(() => ({ value: null }))).value;
       const defaultModel = await read('model.default');
       const { defaultDriver } = snapshot;
-      const account = defaultDriver === 'native' ? undefined : await read(accountSettingKey(defaultDriver));
-      const driverModel = defaultDriver === 'native'
-        ? undefined
-        : await read(modelSettingKey(defaultDriver, undefined, typeof account === 'string' ? account : undefined));
+      const driverModel = defaultDriver === 'native' ? undefined : await read(modelSettingKey(defaultDriver));
       out(parsed.output === 'json'
         ? `${JSON.stringify({ defaultModel, defaultDriver, ...(driverModel !== undefined ? { driverModel } : {}) })}\n`
         : `Default model: ${sanitizeDisplayText(String(defaultModel ?? '(auto)'))} · Default driver: ${sanitizeDisplayText(defaultDriver)}${
@@ -567,11 +565,12 @@ export async function handleDaemonManagementCommand(input: {
     if (sub !== undefined && sub !== 'list') {
       return emitUsageError(`Unknown providers subcommand "${sub}". Usage: goodvibes providers [list|current|use <model>|discover <providerId>]`, parsed.output, out, errOut);
     }
-    const res = await client.call<{ providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; defaultModels?: readonly string[] }> }>('providers.list', {});
+    const res = await client.call<{ providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; hold?: KeyHold; defaultModels?: readonly string[] }> }>('providers.list', {});
     if (parsed.output === 'json') { out(`${JSON.stringify(res, null, 2)}\n`); return 0; }
     for (const p of res.providers) {
       const label = p.displayName ?? p.name ?? p.id;
-      out(`[${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(label).padEnd(26)} ${sanitizeDisplayText(p.defaultModels?.[0] ?? '')}\n`);
+      const hold = p.hold ? `  (${keyHoldLine(p.hold)})` : '';
+      out(`[${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(label).padEnd(26)} ${sanitizeDisplayText(p.defaultModels?.[0] ?? '')}${hold}\n`);
     }
     return 0;
   }

@@ -67,6 +67,7 @@ export {
   type ProgramSignInView,
   fieldToFill,
   filterProviderModalEntries,
+  newConnectionEntry,
   buildProvidersModal,
   buildProgramServerModal,
   type DriverModalEntry,

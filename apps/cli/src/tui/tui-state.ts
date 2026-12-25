@@ -37,7 +37,6 @@ import type {
   WorkspaceModalOptions,
 } from '../commands.ts';
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
-import { accountLoginName } from '../program-login.ts';
 import { programOf } from '../program-models.ts';
 import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
 import { folderOfSession, folderOfSessionHere } from '../session-folder.ts';
@@ -87,8 +86,10 @@ import type {
   SettingsModalEntry,
   SubscriptionAuthKind,
 } from './modals.ts';
+import type { ConnectionScreen } from './connections.ts';
 import type { ImportScreen } from './modals/import-conversations.ts';
 import type { MailScreen } from './modals/mail.ts';
+import type { PluginLogView } from './modals/plugin-log.ts';
 import type { UsageScreen } from './modals/usage.ts';
 import type { PickerItem } from './palette.ts';
 import {
@@ -125,6 +126,7 @@ export type { WorkspaceModalKind } from '../commands.ts';
 
 export type ActiveWorkspaceModal =
   | ProgramAccountsScreen
+  | ConnectionScreen
   | {
       readonly kind: 'context';
       readonly sessionId?: string | undefined;
@@ -166,7 +168,9 @@ export type ActiveWorkspaceModal =
     }
   | {
       readonly kind: 'mcp';
-      mode: 'browse' | 'form';
+      mode: 'browse' | 'form' | 'sign-in';
+      codeDraft: string;
+      programSignIn?: ProgramSignInView | undefined;
       servers: McpWorkspaceServerEntry[];
       query: string;
       selectedIndex: number;
@@ -320,6 +324,8 @@ export type ActiveWorkspaceModal =
       confirmAction?: PluginConfirmAction | undefined;
       statusNotice?: string | undefined;
       statusFailed?: boolean | undefined;
+      /** Of the selected row, or of the one whose log is open. */
+      log?: PluginLogView | undefined;
     }
   | {
       readonly kind: 'panels';
@@ -1502,7 +1508,7 @@ function drawReplyEnd(s: TuiSessionState, { usage, state, error }: ReplyEnd): re
 
 function programToSignInTo(s: TuiSessionState): string | undefined {
   const program = programOf(getActiveSession(s));
-  return program && accountLoginName({ driverId: program.driverId, acpAgentId: program.acpAgentId, profileId: program.accountId });
+  return program?.acpAgentId ?? program?.driverId;
 }
 
 export function pruneTranscriptOverflow(s: TuiSessionState): void {

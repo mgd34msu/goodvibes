@@ -5,32 +5,21 @@ import {
   conversationTitle,
   newIdempotencyKey,
   pickedConversation,
+  programParams,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
-import {
-  conversationSourceName,
-  type ConversationImport,
-  type ConversationPage,
-  type ConversationSource,
-  type ListedConversation,
-} from '@goodvibes/contracts';
+import type { ConversationImport, ConversationPage, ConversationSource, ListedConversation } from '@goodvibes/contracts';
 import { emitUsageError, IMPORT_USAGE, type ParsedCliArgs } from './cli-args.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
 const LIST_TIMEOUT_MS = 2 * 60_000;
 
-type Row = ListedConversation & { readonly program: string; readonly account?: string | undefined };
+type Row = ListedConversation & { readonly program: string };
 
 interface ReadList {
   readonly rows: readonly Row[];
   readonly problem?: string | undefined;
 }
-
-const accountOf = ({ driverId, acpAgentId, profileId }: ConversationSource) => ({
-  driverId,
-  ...(acpAgentId ? { acpAgentId } : {}),
-  ...(profileId ? { profileId } : {}),
-});
 
 /** All pages, or those up to where `isEnough` says so. */
 async function readRows(
@@ -40,20 +29,20 @@ async function readRows(
   isEnough: (rows: readonly Row[]) => boolean,
 ): Promise<ReadList> {
   const rows: Row[] = [];
-  const from = { program: conversationProgramKey(source), ...(source.account === undefined ? {} : { account: source.account }) };
+  const program = conversationProgramKey(source);
   let cursor: string | undefined;
   do {
     let page: ConversationPage;
     try {
       page = await client.call<ConversationPage>('conversations.list', {
-        ...accountOf(source),
+        ...programParams(source),
         ...(cwd ? { cwd } : {}),
         ...(cursor === undefined ? {} : { cursor }),
       }, { timeoutMs: LIST_TIMEOUT_MS });
     } catch (err) {
-      return { rows, problem: `${conversationSourceName(source)}: ${err instanceof Error ? err.message : String(err)}` };
+      return { rows, problem: `${source.name}: ${err instanceof Error ? err.message : String(err)}` };
     }
-    rows.push(...page.conversations.map((conversation) => ({ ...conversation, ...from })));
+    rows.push(...page.conversations.map((conversation) => ({ ...conversation, program })));
     if (page.problem) return { rows, problem: page.problem.message };
     cursor = page.cursor;
   } while (cursor !== undefined && !isEnough(rows));
@@ -76,7 +65,7 @@ export async function runImportConversations(
   const chosen = named === undefined ? sources : sources.filter((source) => conversationProgramKey(source) === named);
   const [first] = chosen;
   if (!first) {
-    const programs = [...new Set(sources.map(conversationProgramKey))].join(', ');
+    const programs = sources.map(conversationProgramKey).join(', ');
     return emitUsageError(`Usage: ${IMPORT_USAGE}. Programs: ${programs}`, parsed.output, out, errOut);
   }
 
@@ -94,7 +83,7 @@ export async function runImportConversations(
       if (found.length === 0) continue;
       wanted = left.filter((id) => !found.some((row) => row.id === id));
       const answer = await client.call<ConversationImport>('conversations.import', {
-        ...accountOf(source),
+        ...programParams(source),
         conversations: found.map(pickedConversation),
       }, { timeoutMs: 0, idempotencyKey: newIdempotencyKey() });
       imported.push(...answer.imported.map((one) => ({ ...one, title: conversationTitle(found.find(({ id }) => id === one.id) ?? { title: '' }) })));
@@ -111,9 +100,7 @@ export async function runImportConversations(
   }
 
   const lists = await Promise.all(chosen.map((asked) => readRows(client, asked, parsed.showAll ? undefined : cwd, () => false)));
-  // Two accounts of an agent may both know a conversation.
-  const rows = [...new Map(lists.flatMap((list) => list.rows).map((row) => [`${row.program} ${row.id}`, row])).values()]
-    .sort((a, b) => (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0));
+  const rows = lists.flatMap((list) => list.rows).sort((a, b) => (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0));
   const problems = lists.flatMap(({ problem }) => problem ?? []);
   if (isJson) {
     out(`${JSON.stringify({ conversations: rows, problems }, null, 2)}\n`);
@@ -122,8 +109,7 @@ export async function runImportConversations(
   for (const row of rows) {
     const at = row.lastUsedAt === undefined ? '' : new Date(row.lastUsedAt).toLocaleString();
     const state = row.sessionId ? `already here: ${row.sessionId}` : row.isFolderGone ? 'its folder no longer exists' : undefined;
-    const program = row.account === undefined ? row.program : `${row.program} (${row.account})`;
-    out(`${[program, row.id, at, conversationTitle(row), row.cwd, additionalFoldersText(row) ?? [], state ? `[${state}]` : []].flat().map(sanitizeDisplayText).join('  ')}\n`);
+    out(`${[row.program, row.id, at, conversationTitle(row), row.cwd, additionalFoldersText(row) ?? [], state ? `[${state}]` : []].flat().map(sanitizeDisplayText).join('  ')}\n`);
   }
   if (rows.length === 0 && problems.length < lists.length) say(parsed.showAll ? 'No conversations.' : `No conversations in ${cwd}. With --all you see those of all folders.`);
   for (const problem of problems) complain(problem);

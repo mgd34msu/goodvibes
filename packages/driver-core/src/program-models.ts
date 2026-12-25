@@ -119,19 +119,22 @@ export function readStoredModels(raw: unknown): readonly ProgramModel[] {
   });
 }
 
-/** The last list of each program and account, kept so that a picker has it at once. */
+/** The last list of each program, kept so that a picker has it at once. */
 export class SavedModelLists {
   private readonly lists = new Map<string, SavedModelList>();
 
   constructor(private readonly file?: string | undefined) {
     if (!file) return;
-    let stored: Record<string, unknown> | null;
+    let lists: Record<string, unknown> | null;
     try {
-      stored = asRecord(JSON.parse(readFileSync(file, 'utf8')));
+      lists = asRecord(JSON.parse(readFileSync(file, 'utf8')));
     } catch {
       return;
     }
-    for (const [key, raw] of Object.entries(stored ?? {})) {
+    for (const [stored, raw] of Object.entries(lists ?? {})) {
+      // GoodVibes 4.4.0 kept one for each of several accounts, with its id after the program.
+      const key = stored.replace(/ default$/, '');
+      if (key.includes(' ')) continue;
       const r = asRecord(raw);
       const driverId = DriverIdSchema.safeParse(r?.['driverId']);
       const models = readStoredModels(r?.['models']);

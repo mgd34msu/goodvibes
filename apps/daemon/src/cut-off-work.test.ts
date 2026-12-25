@@ -62,7 +62,7 @@ function programHasIt(
 ): void {
   sink.claimPendingOutbox(10);
   conversations.set(sessionId, 'claude-code', {
-    profileId: 'default', cwd: dir, isNonOwner: false, isWorkStopped, instructionsHash: '',
+    cwd: dir, isNonOwner: false, isWorkStopped, instructionsHash: '',
     resume: { sessionId: 'c1', turns: [], backgroundWork }, lastMessageId,
   }, undefined);
 }

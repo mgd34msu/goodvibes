@@ -52,7 +52,6 @@ export interface ProgramSignIn {
   readonly id: string;
   readonly driverId: DriverId;
   readonly acpAgentId?: string | undefined;
-  readonly profileId?: string | undefined;
   /** An MCP server the program has in its own settings; without one it is the program's account. */
   readonly server?: string | undefined;
   readonly method: string;
@@ -76,7 +75,6 @@ export type SignInAnswer =
 export interface ProgramAccountStatus {
   readonly driverId: DriverId;
   readonly acpAgentId?: string | undefined;
-  readonly profileId?: string | undefined;
   readonly name: string;
   /** Of the program. */
   readonly version?: string | undefined;
@@ -96,10 +94,9 @@ export interface ProgramAccountStatus {
   readonly signIn?: ProgramSignIn | undefined;
 }
 
-/** An MCP server that is in the settings of a program itself, for one account of it. */
+/** An MCP server that is in the settings of a program itself. */
 export interface ProgramServerRef {
   readonly driverId: DriverId;
-  readonly profileId?: string | undefined;
   readonly name: string;
 }
 
@@ -115,7 +112,7 @@ export interface ProgramServer extends ProgramServerRef {
 export type ProgramServerChoice = 'use' | 'leave-out' | 'quiet';
 
 export function isSameServer(a: ProgramServerRef, b: ProgramServerRef): boolean {
-  return a.driverId === b.driverId && a.name === b.name && (a.profileId ?? '') === (b.profileId ?? '');
+  return a.driverId === b.driverId && a.name === b.name;
 }
 
 /** Whether the program can be told to work without the server: neither takes every name for that. */
@@ -144,6 +141,41 @@ export function programServerNote(server: ProgramServer | undefined, program: st
   if (server?.leftOut) return `Not used in GoodVibes, from the next start of ${program} on.`;
   if (server?.signedIn) return 'Signed in.';
   return server?.quiet ? 'You are not told about it again.' : undefined;
+}
+
+/** How an MCP server that GoodVibes connects itself stands with its sign-in, as `mcp.servers.list` answers. */
+export interface McpServerSignIn {
+  /** It has none, or one that no longer holds. */
+  readonly needsSignIn?: boolean | undefined;
+  readonly signedIn?: boolean | undefined;
+  /** The one that runs, or the last one when that failed. */
+  readonly signIn?: ProgramSignIn | undefined;
+}
+
+/** What an MCP server does when the calls that run at it have ended: apply changed settings, or only connect anew. */
+export type McpServerAfterCalls = 'change' | 'reconnect';
+
+export function mcpServerAfterCallsLine(afterCalls: McpServerAfterCalls | undefined): string | undefined {
+  if (!afterCalls) return undefined;
+  return `${afterCalls === 'change' ? 'The change applies' : 'Reconnects'} when its running calls have ended.`;
+}
+
+export function isSigningIn({ signIn }: McpServerSignIn): boolean {
+  return signIn !== undefined && !isSignInOver(signIn);
+}
+
+/** Whether there is something to sign in to; one that is signed in can be signed out of. */
+export function offersSignIn({ needsSignIn, signIn }: McpServerSignIn): boolean {
+  return needsSignIn === true || signIn !== undefined;
+}
+
+/** One line on it; nothing for a server that works without a sign-in. */
+export function mcpServerSignInLine(server: McpServerSignIn): string | undefined {
+  const { needsSignIn, signedIn, signIn } = server;
+  if (signIn?.state === 'failed') return signIn.error ?? 'The sign-in did not succeed.';
+  if (signIn && isSigningIn(server)) return signIn.isElsewhere ? 'A sign-in is running on another device.' : signIn.message ?? 'Signing in…';
+  if (needsSignIn) return 'Needs a sign-in.';
+  return signedIn ? 'Signed in.' : undefined;
 }
 
 const NEEDS_SIGN_IN = 'needs a sign-in';

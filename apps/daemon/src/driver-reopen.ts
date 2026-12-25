@@ -11,8 +11,7 @@ import type { EventSink } from '@goodvibes/kernel';
 
 /** What a driver session was started with that decides whether its conversation may be reopened. */
 export interface DriverConversationScope {
-  readonly profileId: string | undefined;
-  /** Where the program keeps the conversation. Missing in those from before accounts could share one. */
+  /** Where the program keeps the conversation. Missing in those from before that was noted. */
   readonly place?: string | undefined;
   readonly cwd: string;
   readonly isNonOwner: boolean;
@@ -55,26 +54,18 @@ export function sharedPart(
   return undefined;
 }
 
-/** Whether the account has the conversation: its own, or that of one that keeps them in the same place. */
-export function hasConversation(
-  account: Partial<Pick<DriverConversationScope, 'profileId' | 'place'>>,
-  earlier: ReopenableConversation,
-): boolean {
-  return earlier.place !== undefined && account.place !== undefined
-    ? earlier.place === account.place
-    : earlier.profileId === account.profileId;
+/** Whether the program still has the conversation where it keeps them now. */
+export function hasConversation(place: string | undefined, earlier: ReopenableConversation): boolean {
+  return earlier.place === undefined || place === undefined || earlier.place === place;
 }
 
-/**
- * Mode, model, reasoning and MCP servers may differ, and the account where the other one has the
- * conversation too; everything else listed here must be the same.
- */
+/** Mode, model, reasoning and MCP servers may differ; everything listed here must be the same. */
 export function resumeFor(
   earlier: ReopenableConversation | undefined,
   next: DriverConversationScope,
 ): DriverResumeState | undefined {
   if (!earlier || earlier.cwd !== next.cwd || earlier.isNonOwner !== next.isNonOwner) return undefined;
-  return hasConversation(next, earlier) ? earlier.resume : undefined;
+  return hasConversation(next.place, earlier) ? earlier.resume : undefined;
 }
 
 export function instructionsHash(systemPrompt: string | undefined): string {
@@ -87,7 +78,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
     if (!value || typeof value !== 'object') return undefined;
     const row = value as Record<string, unknown>;
     const resume = row['resume'] as Record<string, unknown> | null | undefined;
-    const { profileId, place, cwd, isNonOwner, instructionsHash: hash } = row;
+    const { place, cwd, isNonOwner, instructionsHash: hash } = row;
     const sessionId = resume?.['sessionId'];
     const totalCostUsd = resume?.['totalCostUsd'];
     const headId = resume?.['headId'];
@@ -98,7 +89,6 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
     const turns = Array.isArray(resume?.['turns']) ? resume['turns'].flatMap(parseTurn) : [];
     if (typeof cwd !== 'string' || typeof hash !== 'string' || typeof sessionId !== 'string') return undefined;
     return {
-      profileId: typeof profileId === 'string' ? profileId : undefined,
       ...(typeof place === 'string' ? { place } : {}),
       cwd,
       isNonOwner: isNonOwner === true,
@@ -198,7 +188,7 @@ export class DriverConversations {
   takeOver(
     sessionId: string,
     program: string,
-    taken: Pick<DriverConversationScope, 'profileId' | 'place' | 'cwd'> & {
+    taken: Pick<DriverConversationScope, 'place' | 'cwd'> & {
       readonly nativeId: string;
       readonly title: string;
       /** None when the program does not tell what was said in it. */

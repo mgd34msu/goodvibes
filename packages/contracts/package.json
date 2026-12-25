@@ -8,6 +8,14 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./connections": {
+      "types": "./src/connections.ts",
+      "default": "./src/connections.ts"
+    },
+    "./key-hold": {
+      "types": "./src/key-hold.ts",
+      "default": "./src/key-hold.ts"
+    },
     "./message-parts": {
       "types": "./src/message-parts.ts",
       "default": "./src/message-parts.ts"

@@ -36,7 +36,7 @@ interface Kept {
   last: DriverAuthFlowSnapshot;
 }
 
-/** The sign-ins that run or have just ended, one for each account. Nothing of them outlives GoodVibes. */
+/** The sign-ins that run or have just ended, one for each program and server. Nothing of them outlives GoodVibes. */
 export class ProgramSignIns {
   private readonly byKey = new Map<string, Kept>();
   private readonly starts = new Map<string, Promise<unknown>>();
@@ -88,7 +88,6 @@ export class ProgramSignIns {
       id: flowId,
       driverId,
       ...(account.acpAgentId ? { acpAgentId: account.acpAgentId } : {}),
-      ...(account.profileId ? { profileId: account.profileId } : {}),
       ...(server ? { server } : {}),
       method,
       state: status,
@@ -134,6 +133,15 @@ export class ProgramSignIns {
   async cancel(id: string, device: string): Promise<boolean> {
     if (!this.known(id)) return false;
     return this.own(id, device).request.source.cancel(id);
+  }
+
+  /** Ends the sign-in of a key, whoever started it, and forgets how it went. */
+  async drop(key: string): Promise<void> {
+    await this.starts.get(key);
+    const kept = this.byKey.get(key);
+    if (!kept) return;
+    this.byKey.delete(key);
+    await kept.request.source.cancel(kept.last.flowId);
   }
 
   isUnderway(key: string): boolean {

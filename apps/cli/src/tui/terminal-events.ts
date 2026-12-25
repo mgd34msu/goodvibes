@@ -47,6 +47,7 @@ import { openWithDesktop, writeFullTable } from './full-table.ts';
 import { handleMailHit, searchMails } from './mail-screen.ts';
 import { tableAsRecords } from './markdown-table.ts';
 import { filterPickerItems } from './palette.ts';
+import { clickConnection, pasteIntoConnection } from './connections.ts';
 import { clickProgramAccount, pasteIntoProgramAccounts } from './program-accounts.ts';
 import { openProgramServer } from './program-sign-in.ts';
 import { getActiveSlashCompletions } from './render-frame.ts';
@@ -581,6 +582,8 @@ export function handleTerminalEvent(
             }
           } else if (tui.activeWorkspaceModal?.kind === 'program-accounts') {
             clickProgramAccount(tui, actions, tui.activeWorkspaceModal, hit.id);
+          } else if (tui.activeWorkspaceModal?.kind === 'connection') {
+            clickConnection(tui, actions, tui.activeWorkspaceModal, hit.id);
           } else if (tui.activeWorkspaceModal?.kind === 'program-server') {
             const idx = hit.id.startsWith('pserver:') ? Number.parseInt(hit.id.slice('pserver:'.length), 10) : -1;
             if (idx >= 0) {
@@ -866,6 +869,9 @@ export function handleTerminalEvent(
             wm.form.target += singleLinePaste;
             actions.renderNow();
           }
+        } else if (wm.mode === 'sign-in') {
+          wm.codeDraft += singleLinePaste;
+          actions.renderNow();
         } else if (!wm.confirmRemoveId) {
           wm.query += singleLinePaste;
           wm.selectedIndex = 0;
@@ -887,6 +893,8 @@ export function handleTerminalEvent(
         actions.renderNow();
       } else if (wm.kind === 'program-accounts') {
         pasteIntoProgramAccounts(tui, actions, wm, singleLinePaste);
+      } else if (wm.kind === 'connection') {
+        pasteIntoConnection(actions, wm, singleLinePaste);
       } else if (wm.kind === 'program-server') {
         if (wm.mode === 'sign-in') {
           wm.codeDraft += singleLinePaste;

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Bot, KeyRound, Plus, RefreshCw, RotateCw, TestTube2, Trash2 } from 'lucide-react';
+import { Bot, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { programKey } from '@goodvibes/contracts/programs';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -30,18 +30,7 @@ export interface AcpPresetView {
   readonly installed: boolean;
 }
 
-export interface CredentialSlotView {
-  readonly providerId: string;
-  readonly slotId: string;
-  readonly label: string;
-  readonly priority?: number | undefined;
-  readonly enabled?: boolean | undefined;
-  readonly health?: string | undefined;
-  readonly hasSecret?: boolean | undefined;
-  readonly failureCount?: number | undefined;
-}
-
-export interface CredentialsAndAcpPanelProps {
+export interface AcpAgentsPanelProps {
   readonly client: GoodVibesClient | null;
   readonly connected: boolean;
   readonly onNotify?: ((msg: string, tone?: 'info' | 'success' | 'error') => void) | undefined;
@@ -147,32 +136,7 @@ function normalizeAcpPresets(res: unknown): AcpPresetView[] | null {
   return out;
 }
 
-function normalizeCredentialSlots(res: unknown): CredentialSlotView[] {
-  if (!res || typeof res !== 'object') return [];
-  const raw = (res as Record<string, unknown>)['slots'] ?? (res as Record<string, unknown>)['credentials'];
-  if (!Array.isArray(raw)) return [];
-  const out: CredentialSlotView[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
-    const r = item as Record<string, unknown>;
-    const providerId = typeof r['providerId'] === 'string' ? r['providerId'] : '';
-    const slotId = typeof r['slotId'] === 'string' ? r['slotId'] : '';
-    if (!providerId || !slotId) continue;
-    out.push({
-      providerId,
-      slotId,
-      label: typeof r['label'] === 'string' ? r['label'] : slotId,
-      ...(typeof r['priority'] === 'number' ? { priority: r['priority'] } : {}),
-      ...(typeof r['enabled'] === 'boolean' ? { enabled: r['enabled'] } : {}),
-      ...(typeof r['health'] === 'string' ? { health: r['health'] } : {}),
-      ...(typeof r['hasSecret'] === 'boolean' ? { hasSecret: r['hasSecret'] } : {}),
-      ...(typeof r['failureCount'] === 'number' ? { failureCount: r['failureCount'] } : {}),
-    });
-  }
-  return out;
-}
-
-export function CredentialsAndAcpPanel(props: CredentialsAndAcpPanelProps) {
+export function AcpAgentsPanel(props: AcpAgentsPanelProps) {
   const { client, connected, onNotify } = props;
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const [busy, setBusy] = useState(false);
@@ -188,22 +152,12 @@ export function CredentialsAndAcpPanel(props: CredentialsAndAcpPanelProps) {
   const [acpArgs, setAcpArgs] = useState('');
   const [acpSourceUrl, setAcpSourceUrl] = useState('');
 
-  // Credential Pool state
-  const [poolProvider, setPoolProvider] = useState('openai');
-  const [slots, setSlots] = useState<CredentialSlotView[]>([]);
-  const [slotId, setSlotId] = useState('');
-  const [slotLabel, setSlotLabel] = useState('');
-  const [slotPriority, setSlotPriority] = useState('10');
-  const [slotSecret, setSlotSecret] = useState('');
-
   const hostGuard = useHostEpoch(client, undefined, () => {
     setBusy(false);
     setResultTitle('');
     setResultJson('');
     setAcpAgents([]);
     setAcpPresets(DEFAULT_ACP_PRESETS);
-    setSlots([]);
-    setSlotSecret('');
   });
 
   const disabled = !client || !connected || busy;
@@ -256,17 +210,8 @@ export function CredentialsAndAcpPanel(props: CredentialsAndAcpPanelProps) {
     if (client && connected) loadAgents(client);
   }, [client, connected, loadAgents]);
 
-  const refreshSlots = async (targetProvider = poolProvider): Promise<void> => {
-    const req = hostGuard.capture();
-    const prov = targetProvider.trim();
-    const res = await runRpc('providers.credentials.list', () => callWithStepUp('providers.credentials.list', {
-      ...(prov ? { providerId: prov } : {}),
-    }));
-    if (res !== undefined && hostGuard.isCurrent(req)) setSlots(normalizeCredentialSlots(res));
-  };
-
   return (
-    <div className="gv-dest-stack" data-testid="credentials-and-acp-panel">
+    <div className="gv-dest-stack" data-testid="acp-agents-panel">
       {/* Dynamic ACP Agent Registry */}
       <div className="gv-card">
         <div className="gv-row-between" style={{ marginBottom: 6 }}>
@@ -469,200 +414,6 @@ export function CredentialsAndAcpPanel(props: CredentialsAndAcpPanelProps) {
             }}
           >
             <Plus size={12} /> Install ACP Agent
-          </button>
-        </div>
-      </div>
-
-      {/* Per-Provider Credential Rotation Pools */}
-      <div className="gv-card">
-        <div className="gv-row-between" style={{ marginBottom: 6 }}>
-          <strong className="gv-row" style={{ gap: 6 }}>
-            <KeyRound size={14} /> Provider Credential Rotation Pool
-          </strong>
-          <div className="gv-row" style={{ gap: 6 }}>
-            <input
-              className="gv-input gv-mono"
-              style={{ width: 130 }}
-              aria-label="Credential pool provider ID"
-              placeholder="Provider ID"
-              value={poolProvider}
-              onChange={(e) => setPoolProvider(e.target.value)}
-            />
-            <button
-              type="button"
-              className="gv-btn"
-              disabled={disabled || !poolProvider.trim()}
-              onClick={async () => {
-                const prov = poolProvider.trim();
-                const req = hostGuard.capture();
-                const res = await runRpc(
-                  'providers.credentials.rotate',
-                  () => callWithStepUp<{ readonly activeSlotId?: string | undefined }>('providers.credentials.rotate', {
-                    providerId: prov,
-                  }),
-                ) as { readonly activeSlotId?: string | undefined } | undefined;
-                if (res !== undefined && hostGuard.isCurrent(req)) {
-                  const active = typeof res.activeSlotId === 'string' && res.activeSlotId ? res.activeSlotId : 'next';
-                  onNotify?.(`Rotated ${prov} credential pool (active slot: ${active})`, 'success');
-                }
-              }}
-            >
-              <RotateCw size={12} /> Rotate Pool
-            </button>
-            <button
-              type="button"
-              className="gv-btn"
-              disabled={disabled}
-              onClick={() => void refreshSlots()}
-            >
-              <RefreshCw size={12} /> List Slots
-            </button>
-          </div>
-        </div>
-
-        {slots.length > 0 && (
-          <div className="gv-dest-stack" style={{ gap: 6, marginBottom: 8 }}>
-            {slots.map((slot) => (
-              <div key={`${slot.providerId}:${slot.slotId}`} className="gv-row-between" style={{ fontSize: 12, gap: 6 }}>
-                <div style={{ minWidth: 0 }}>
-                  <strong>{slot.label}</strong> <code className="gv-mono">{slot.providerId}/{slot.slotId}</code>
-                  <div className="gv-row-wrap" style={{ gap: 4, marginTop: 2 }}>
-                    {slot.health && <span className="gv-pill">{slot.health}</span>}
-                    {slot.priority !== undefined && <span className="gv-pill">p:{slot.priority}</span>}
-                    {slot.failureCount !== undefined && slot.failureCount > 0 && (
-                      <span className="gv-pill gv-pill-warn">fails:{slot.failureCount}</span>
-                    )}
-                  </div>
-                </div>
-                <div className="gv-row" style={{ gap: 4 }}>
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    disabled={disabled}
-                    onClick={() => void runRpc(
-                      'providers.credentials.test',
-                      () => callWithStepUp('providers.credentials.test', {
-                        providerId: slot.providerId,
-                        slotId: slot.slotId,
-                      }),
-                      `Tested credential slot ${slot.slotId}`,
-                    )}
-                  >
-                    <TestTube2 size={12} /> Test
-                  </button>
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    disabled={disabled}
-                    onClick={async () => {
-                      const req = hostGuard.capture();
-                      const res = await runRpc(
-                        'providers.credentials.rotate',
-                        () => callWithStepUp<{ readonly activeSlotId?: string | undefined }>('providers.credentials.rotate', {
-                          providerId: slot.providerId,
-                          slotId: slot.slotId,
-                        }),
-                      ) as { readonly activeSlotId?: string | undefined } | undefined;
-                      if (res !== undefined && hostGuard.isCurrent(req)) {
-                        const active = typeof res.activeSlotId === 'string' && res.activeSlotId ? res.activeSlotId : slot.slotId;
-                        onNotify?.(`Active credential slot for ${slot.providerId}: ${active}`, 'success');
-                      }
-                    }}
-                  >
-                    <RotateCw size={12} /> Rotate
-                  </button>
-                  <button
-                    type="button"
-                    className="gv-btn gv-btn-danger"
-                    disabled={disabled}
-                    onClick={async () => {
-                      const removed = await runRpc(
-                        'providers.credentials.remove',
-                        () => callWithStepUp('providers.credentials.remove', {
-                          providerId: slot.providerId,
-                          slotId: slot.slotId,
-                        }),
-                        `Removed credential slot ${slot.slotId}`,
-                      );
-                      if (removed !== undefined) {
-                        setSlots((prev) => prev.filter((s) => !(s.providerId === slot.providerId && s.slotId === slot.slotId)));
-                      }
-                    }}
-                  >
-                    <Trash2 size={12} /> Remove
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-
-        <div className="gv-row-wrap" style={{ gap: 6 }}>
-          <input
-            className="gv-input gv-mono"
-            style={{ width: 120 }}
-            aria-label="Credential slot ID"
-            placeholder="Slot ID (e.g. backup-1)"
-            value={slotId}
-            onChange={(e) => setSlotId(e.target.value)}
-          />
-          <input
-            className="gv-input"
-            style={{ flex: 1 }}
-            aria-label="Credential slot label"
-            placeholder="Label"
-            value={slotLabel}
-            onChange={(e) => setSlotLabel(e.target.value)}
-          />
-          <input
-            className="gv-input"
-            type="number"
-            style={{ width: 80 }}
-            aria-label="Credential slot priority"
-            placeholder="Priority"
-            value={slotPriority}
-            onChange={(e) => setSlotPriority(e.target.value)}
-          />
-        </div>
-        <div className="gv-row-wrap" style={{ gap: 6, marginTop: 6 }}>
-          <input
-            className="gv-input"
-            type="password"
-            autoComplete="off"
-            spellCheck={false}
-            style={{ flex: 1 }}
-            aria-label="Provider credential API key"
-            placeholder="Enter API credential for vault pool slot..."
-            value={slotSecret}
-            onChange={(e) => setSlotSecret(e.target.value)}
-          />
-          <button
-            type="button"
-            className="gv-btn gv-btn-accent"
-            disabled={disabled || !poolProvider.trim() || !slotSecret}
-            onClick={async () => {
-              const req = hostGuard.capture();
-              const secretToSend = slotSecret;
-              setSlotSecret('');
-              const parsedPriority = Number.parseInt(slotPriority, 10);
-              const res = await runRpc(
-                'providers.credentials.add',
-                () => callWithStepUp('providers.credentials.add', {
-                  providerId: poolProvider.trim(),
-                  ...(slotId.trim() ? { slotId: slotId.trim() } : {}),
-                  ...(slotLabel.trim() ? { label: slotLabel.trim() } : {}),
-                  ...(Number.isFinite(parsedPriority) ? { priority: parsedPriority } : {}),
-                  secret: secretToSend,
-                }),
-                `Added credential slot to ${poolProvider.trim()} pool`,
-              );
-              if (res !== undefined && hostGuard.isCurrent(req)) {
-                setSlotId('');
-                setSlotLabel('');
-              }
-            }}
-          >
-            <Plus size={12} /> Add Pool Slot
           </button>
         </div>
       </div>

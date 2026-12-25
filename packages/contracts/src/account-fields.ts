@@ -1,16 +1,10 @@
 /**
- * What the user sets for an account of an outside program: one description of the fields for the service,
+ * What the user sets for the account of an outside program: one description of the fields for the service,
  * the web app, the phone and the terminal app, and what may be written into them.
  * Without zod, like the rest of what the web app takes from `programs.ts`.
  */
-import {
-  FIRST_ACCOUNT,
-  MAX_ACCOUNT_NAME_CHARS,
-  sameProgram,
-  type AccountRef,
-  type ProgramAccountSettings,
-} from './program-accounts.ts';
-import { PROGRAM_NAMES, type DriverId } from './programs.ts';
+import { MAX_ACCOUNT_NAME_CHARS } from './program-accounts.ts';
+import type { DriverId } from './programs.ts';
 
 export const MAX_ACCOUNT_VALUE_CHARS = 16_384;
 
@@ -25,21 +19,16 @@ export interface AccountFieldChoice {
 
 export interface AccountField {
   readonly id: string;
-  readonly kind: 'text' | 'long' | 'secret' | 'switch' | 'choice';
+  readonly kind: 'text' | 'long' | 'secret' | 'choice';
   readonly label: string;
   readonly help?: string | undefined;
   readonly example?: string | undefined;
   /** The first one stands for an empty field. */
   readonly choices?: readonly AccountFieldChoice[] | undefined;
-  /** What an empty switch is at. */
-  readonly isOnWhenEmpty?: boolean | undefined;
   readonly showWhen?: { readonly field: string; readonly is: readonly string[] } | undefined;
-  /** Only for the first account, or only for the others. */
-  readonly only?: 'first' | 'others' | undefined;
 }
 
 export const PATH_FIELD = 'path';
-export const SHARE_FIELD = 'share';
 export const HOME_FIELD = 'home';
 export const ARGUMENTS_FIELD = 'arguments';
 export const COMPACT_FIELD = 'compactAt';
@@ -71,20 +60,11 @@ const FIELDS: Readonly<Partial<Record<DriverId, readonly AccountField[]>>> = {
   codex: [
     pathField('codex'),
     {
-      id: SHARE_FIELD,
-      kind: 'switch',
-      label: 'Share conversations and settings with my first Codex',
-      help: 'Both accounts see the same conversations, settings and skills. Only the sign-in is separate; after a change here it is needed again.',
-      isOnWhenEmpty: true,
-      only: 'others',
-    },
-    {
       id: HOME_FIELD,
       kind: 'text',
       label: 'Codex folder (CODEX_HOME)',
-      help: 'Empty: ~/.codex for your first Codex, and a folder of its own for every other account.',
+      help: 'Where Codex keeps its sign-in, conversations and settings. Empty: ~/.codex.',
       example: '~/.codex',
-      showWhen: { field: SHARE_FIELD, is: ['off'] },
     },
     { ...LAUNCH_ARGUMENTS, example: '--enable web_search' },
   ],
@@ -94,7 +74,7 @@ const FIELDS: Readonly<Partial<Record<DriverId, readonly AccountField[]>>> = {
       id: HOME_FIELD,
       kind: 'text',
       label: 'Claude Code folder (CLAUDE_CONFIG_DIR)',
-      help: 'Empty: ~/.claude for your first Claude Code, and a folder of its own for every other account. Accounts with the same folder share sign-in and conversations.',
+      help: 'Where Claude Code keeps its sign-in, conversations and settings. Empty: ~/.claude.',
       example: '~/.claude',
     },
     {
@@ -179,28 +159,14 @@ const FIELDS: Readonly<Partial<Record<DriverId, readonly AccountField[]>>> = {
   ],
 };
 
-/** The fields an account of the program has, whether or not they are shown with its present values. */
-export function accountFields(account: Pick<AccountRef, 'driverId' | 'id'>): readonly AccountField[] {
-  const only = account.id === FIRST_ACCOUNT ? 'others' : 'first';
-  return (FIELDS[account.driverId] ?? []).filter((field) => field.only !== only);
+/** The fields the account of a program has, whether or not they are shown with its present values. */
+export function accountFields(driverId: DriverId): readonly AccountField[] {
+  return FIELDS[driverId] ?? [];
 }
 
 /** Those that count with the values given. */
-export function shownFields(
-  account: Pick<AccountRef, 'driverId' | 'id'>,
-  values: Readonly<Record<string, string | undefined>>,
-): readonly AccountField[] {
-  const fields = accountFields(account);
-  return fields.filter(({ showWhen }) => {
-    const other = showWhen && fields.find(({ id }) => id === showWhen.field);
-    return !showWhen || !other || showWhen.is.includes(fieldValue(other, values));
-  });
-}
-
-/** What a field is at, also when nothing was set. */
-export function fieldValue(field: AccountField, values: Readonly<Record<string, string | undefined>>): string {
-  const value = values[field.id] ?? '';
-  return field.kind === 'switch' && value === '' ? (field.isOnWhenEmpty ? 'on' : 'off') : value;
+export function shownFields(driverId: DriverId, values: Readonly<Record<string, string | undefined>>): readonly AccountField[] {
+  return accountFields(driverId).filter(({ showWhen }) => !showWhen || showWhen.is.includes(values[showWhen.field] ?? ''));
 }
 
 // --- What a value may be -----------------------------------------------------------------------------
@@ -271,7 +237,6 @@ export function fieldProblem(driverId: DriverId, field: AccountField, value: str
   if (value.length > MAX_ACCOUNT_VALUE_CHARS) return 'That is too long.';
   if (value.includes('\0')) return 'That cannot be used here.';
   if (field.kind === 'choice') return field.choices?.some((choice) => choice.value === value) ? undefined : 'Choose one of the list.';
-  if (field.kind === 'switch') return value === 'on' || value === 'off' ? undefined : 'It can only be on or off.';
   if (field.id === PATH_FIELD || field.id === HOME_FIELD) {
     return isWholePath(text) ? undefined : 'Write the whole path, beginning with / or ~.';
   }
@@ -304,16 +269,8 @@ export function variableNameProblem(name: string): string | undefined {
     : 'A name begins with a letter or _, followed by letters, digits and _.';
 }
 
-export function accountColorProblem(color: string): string | undefined {
-  return /^#[0-9a-f]{6}$/i.test(color) ? undefined : 'Write the colour as #rrggbb.';
-}
-
-export function accountNameProblem(account: AccountRef, name: string, others: readonly Pick<ProgramAccountSettings, 'driverId' | 'acpAgentId' | 'id' | 'name'>[]): string | undefined {
+export function accountNameProblem(name: string): string | undefined {
   const wanted = name.trim();
   if (!wanted) return 'Give the account a name.';
-  if (wanted.length > MAX_ACCOUNT_NAME_CHARS) return 'That name is too long.';
-  const same = (other: string): boolean => other.trim().toLowerCase() === wanted.toLowerCase();
-  if (account.id !== FIRST_ACCOUNT && same(PROGRAM_NAMES[account.driverId])) return 'That is the name of the program. Choose another one.';
-  const isTaken = others.some((other) => sameProgram(other, account) && other.id !== account.id && same(other.name));
-  return isTaken ? 'Another account of the program has that name.' : undefined;
+  return wanted.length > MAX_ACCOUNT_NAME_CHARS ? 'That name is too long.' : undefined;
 }

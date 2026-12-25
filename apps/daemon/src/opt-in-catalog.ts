@@ -127,6 +127,7 @@ function resolveAllowedBrowserSecretKey(key: string): string | undefined {
     || normalized.startsWith('push.')
     || normalized.startsWith('mcp.')
     || normalized.startsWith('provider.pool.')
+    || normalized.startsWith('provider.connection.')
     || normalized.startsWith('gitlab.')
     || normalized.startsWith('forgejo.')
     || normalized.startsWith('bitbucket.')

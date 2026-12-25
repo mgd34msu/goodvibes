@@ -1,17 +1,13 @@
-/** Everything that can be set for one account of an outside program. */
+/** Everything that can be set for an outside program. */
 import { useEffect, useState, type ReactNode } from 'react';
-import { accountRemoval, changeProgramAccount, removeProgramAccount, signInRef, type GoodVibesClient } from '@goodvibes/client-runtime';
-import {
-  FIRST_ACCOUNT,
-  type AccountChange,
-  type ProgramAccountSettings,
-} from '@goodvibes/contracts/programs';
+import { ACCOUNT_RESET_NOTE, changeProgramAccount, resetProgramAccount, type GoodVibesClient } from '@goodvibes/client-runtime';
+import type { AccountChange, DriverId, ProgramAccountSettings } from '@goodvibes/contracts/programs';
 import { draftChange, draftProblems, EMPTY_DRAFT, type AccountDraft } from '../lib/account-draft.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
-import { AccountRemarks } from './AccountParts.tsx';
+import { AccountProblem } from './AccountProblem.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
-import { AccountFields, AccountNameFields, AccountVariables, Switch, type AccountFormProps } from './ProgramAccountForm.tsx';
+import { AccountFields, AccountNameField, AccountVariables, Switch, type AccountFormProps } from './ProgramAccountForm.tsx';
 import { ProgramAccountModels } from './ProgramAccountModels.tsx';
 import { ProgramSetupLine, useProgramSetups } from './ProgramSetup.tsx';
 import { ProgramAccountCard, programCallOf, SignInDialogFrame } from './ProgramSignIn.tsx';
@@ -22,18 +18,17 @@ export interface AccountProject {
   readonly name: string;
 }
 
-function Limits({ client, account }: { readonly client: GoodVibesClient; readonly account: ProgramAccountSettings }) {
+function Limits({ client, driverId }: { readonly client: GoodVibesClient; readonly driverId: DriverId }) {
   const [usage, setUsage] = useState<DriverUsageEntry>();
-  const { driverId, id } = account;
   useEffect(() => {
     let isCurrent = true;
-    client.call<{ usage: DriverUsageEntry[] }>('drivers.usage', { driverId, profileId: id }).then(
+    client.call<{ usage: DriverUsageEntry[] }>('drivers.usage', { driverId }).then(
       (answer) => { if (isCurrent) setUsage(answer.usage[0]); },
       // The account's own line says when the program does not answer.
       () => {},
     );
     return () => { isCurrent = false; };
-  }, [client, driverId, id]);
+  }, [client, driverId]);
   if (!usage || (usage.windows.length === 0 && !usage.summary)) return null;
   return (
     <div className="gv-card">
@@ -54,7 +49,6 @@ function Limits({ client, account }: { readonly client: GoodVibesClient; readonl
 export function ProgramAccountPage(props: {
   readonly client: GoodVibesClient;
   readonly account: ProgramAccountSettings;
-  readonly accounts: readonly ProgramAccountSettings[];
   readonly shortensAt: number | 'off' | undefined;
   readonly project: AccountProject | undefined;
   /** Just added: the ways to sign in are shown at once. */
@@ -64,14 +58,13 @@ export function ProgramAccountPage(props: {
   readonly onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
   readonly onClose: () => void;
 }) {
-  const { client, account, accounts, project, read, onNotify, onClose } = props;
+  const { client, account, project, read, onNotify, onClose } = props;
   const [draft, setDraft] = useState<AccountDraft>(EMPTY_DRAFT);
   const [isSaving, setSaving] = useState(false);
-  const [asks, setAsks] = useState<'leave' | 'remove'>();
+  const [asks, setAsks] = useState<'leave' | 'reset'>();
   const call = programCallOf(client);
-  const isFirst = account.id === FIRST_ACCOUNT;
   const change = draftChange(account, draft);
-  const problems = draftProblems(account, draft, accounts);
+  const problems = draftProblems(account, draft);
   const setups = useProgramSetups({
     client,
     isShown: account.driverId !== 'acp',
@@ -106,16 +99,15 @@ export function ProgramAccountPage(props: {
       onNotify(`Saved. It counts from the next message with ${change.name ?? account.name}.`, 'success');
     }
   };
-  const remove = async (signOut: boolean): Promise<void> => {
+  const reset = async (): Promise<void> => {
     setAsks(undefined);
     const isDone = await attempt(async () => {
-      await removeProgramAccount(call, account, signOut);
+      await resetProgramAccount(call, account);
       await read();
     });
     if (!isDone) return;
-    onNotify(isFirst ? `${account.name} is back at its defaults.` : `${account.name} was removed.`, 'success');
-    if (isFirst) setDraft(EMPTY_DRAFT);
-    else onClose();
+    onNotify(`${account.name} is back at its defaults.`, 'success');
+    setDraft(EMPTY_DRAFT);
   };
   const close = (): void => {
     if (change) setAsks('leave');
@@ -126,7 +118,6 @@ export function ProgramAccountPage(props: {
   const card = (title: string, content: ReactNode): ReactNode => (
     <div className="gv-card"><strong>{title}</strong>{content}</div>
   );
-  const removal = accountRemoval(account, accounts);
 
   return (
     <SignInDialogFrame title={account.name} onClose={close}>
@@ -134,18 +125,18 @@ export function ProgramAccountPage(props: {
         <ProgramAccountCard
           key={JSON.stringify([account.fields, account.storedFields, account.variables, account.problem])}
           client={client}
-          account={signInRef(account)}
+          program={account}
           onNotify={onNotify}
           showsAbsent
           beginsWithSignIn={props.isNew}
           controls={<Switch label={`Use ${account.name}`} isOn onChange={props.onTurn} />}
         >
-          <AccountRemarks account={account} onReadAgain={() => void read(true)} />
+          <AccountProblem account={account} onReadAgain={() => void read(true)} />
         </ProgramAccountCard>
       ) : (
         <div className="gv-card">
           <div className="gv-row-between">
-            <span>This account is off. No conversation can use it.</span>
+            <span>This program is off. No conversation can use it.</span>
             <Switch label={`Use ${account.name}`} isOn={false} onChange={props.onTurn} />
           </div>
         </div>
@@ -164,8 +155,8 @@ export function ProgramAccountPage(props: {
         </div>
       )}
       {setup && card('Program', <ProgramSetupLine setup={setup} setups={setups} />)}
-      {account.isOn && account.driverId !== 'acp' && <Limits client={client} account={account} />}
-      {card('Name', <AccountNameFields {...form} />)}
+      {account.isOn && account.driverId !== 'acp' && <Limits client={client} driverId={account.driverId} />}
+      {card('Name', <AccountNameField {...form} />)}
       {card('Settings', <AccountFields {...form} />)}
       {card('Environment variables', <AccountVariables {...form} />)}
       {change && (
@@ -190,9 +181,7 @@ export function ProgramAccountPage(props: {
         </div>
       )}
       <div className="gv-row">
-        <button type="button" className="gv-btn gv-btn-danger" disabled={isSaving} onClick={() => void read().then(() => setAsks('remove'))}>
-          {isFirst ? 'Reset to defaults' : 'Remove account'}
-        </button>
+        <button type="button" className="gv-btn gv-btn-danger" disabled={isSaving} onClick={() => setAsks('reset')}>Reset to defaults</button>
       </div>
       <ConfirmDialog
         open={asks === 'leave'}
@@ -204,14 +193,13 @@ export function ProgramAccountPage(props: {
         onConfirm={onClose}
       />
       <ConfirmDialog
-        open={asks === 'remove'}
-        title={removal.title}
-        message={removal.message}
-        confirmLabel={removal.confirm}
+        open={asks === 'reset'}
+        title={`Reset ${account.name}?`}
+        message={ACCOUNT_RESET_NOTE}
+        confirmLabel="Reset"
         danger
-        {...(removal.canSignOut ? { alternative: { label: 'Remove and sign out', onChoose: () => void remove(true) } } : {})}
         onCancel={() => setAsks(undefined)}
-        onConfirm={() => void remove(false)}
+        onConfirm={() => void reset()}
       />
     </SignInDialogFrame>
   );

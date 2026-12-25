@@ -11,12 +11,14 @@ import {
   classifyResponseStream,
   collectEndpointSecrets,
   deduplicateToolCallIds,
+  errorInAnswer,
   fetchProviderOnce,
   nonNegativeFiniteNumber,
   hasHeaderCaseInsensitive,
   MAX_ACCUMULATED_RESPONSE_CHARS,
   MAX_NON_SSE_RESPONSE_BYTES,
   MAX_STREAM_TOOL_CALLS,
+  mayLackFinalEvent,
   nonEmptyString,
   readSseLines,
   readWireJsonResponse,
@@ -28,6 +30,16 @@ import {
   type WireMessage,
   type WirePart,
 } from './wire-shared.ts';
+
+/** What a reply does without where a server doesn't know it. */
+const OPTIONAL_FIELDS = ['reasoning_effort', 'stream_options'] as const;
+/** The optional fields a model of a connection refused, with their value, so that the next request leaves them out at once. */
+const REFUSED_FIELDS = new Set<string>();
+
+/** The user saved or tested a connection: its server may have been changed too. */
+export function forgetRefusedFields(): void {
+  REFUSED_FIELDS.clear();
+}
 
 export function openAiToolSchemas(tools: readonly CoreToolDefinition[]): unknown[] {
   return tools.map((t) => ({
@@ -149,6 +161,10 @@ export async function callOpenAiCompatible(
   }
 
   const targetUrl = `${endpoint.baseUrl.replace(/\/$/, '')}/chat/completions`;
+  const asRefused = (field: typeof OPTIONAL_FIELDS[number]): string => `${targetUrl} ${strippedModel} ${field} ${JSON.stringify(bodyObj[field])}`;
+  for (const field of OPTIONAL_FIELDS) {
+    if (REFUSED_FIELDS.has(asRefused(field))) delete bodyObj[field];
+  }
   const buildSignedInit = (payloadStr: string): (() => RequestInit) => () => {
     if (!endpoint.awsSigV4) {
       return { method: 'POST', redirect: 'error', headers, signal, body: payloadStr };
@@ -185,27 +201,9 @@ export async function callOpenAiCompatible(
 
   return withRetry(
     async (): Promise<ParsedLlmResponse> => {
-      let resp: Response;
-      try {
-        resp = await fetchProviderOnce(
-          fetchImpl,
-          targetUrl,
-          buildSignedInit(JSON.stringify(bodyObj)),
-          {
-            label: `Provider ${endpoint.kind}`,
-            secretValues: allSecrets,
-            ...(endpoint.resolvedAddresses ? { resolvedAddresses: endpoint.resolvedAddresses } : {}),
-          },
-        );
-      } catch (err) {
-        if (
-          err instanceof ProviderHttpError
-          && err.statusCode === 400
-          && bodyObj['reasoning_effort'] !== undefined
-          && /reasoning_effort/i.test(err.body)
-        ) {
-          delete bodyObj['reasoning_effort'];
-          resp = await fetchProviderOnce(
+      const request = async (): Promise<Response> => {
+        try {
+          return await fetchProviderOnce(
             fetchImpl,
             targetUrl,
             buildSignedInit(JSON.stringify(bodyObj)),
@@ -215,10 +213,18 @@ export async function callOpenAiCompatible(
               ...(endpoint.resolvedAddresses ? { resolvedAddresses: endpoint.resolvedAddresses } : {}),
             },
           );
-        } else {
-          throw err;
+        } catch (err) {
+          const { statusCode, body } = err instanceof ProviderHttpError ? err : { statusCode: 0, body: '' };
+          const refused = statusCode === 400 || statusCode === 422
+            ? OPTIONAL_FIELDS.find((field) => bodyObj[field] !== undefined && body.toLowerCase().includes(field))
+            : undefined;
+          if (refused === undefined) throw err;
+          if (endpoint.isConnection) REFUSED_FIELDS.add(asRefused(refused));
+          delete bodyObj[refused];
+          return request();
         }
-      }
+      };
+      const resp = await request();
 
       const classified = await classifyResponseStream(resp);
       if (classified.kind !== 'sse' || !classified.stream) {
@@ -253,7 +259,8 @@ export async function callOpenAiCompatible(
           });
         }
         if (!Array.isArray(json.choices)) {
-          throw new ProviderHttpError(`Provider ${endpoint.kind} returned missing or malformed choices`, { statusCode: 502 });
+          const said = errorInAnswer(asRecord(rawJson) ?? {}, allSecrets);
+          throw new ProviderHttpError(said ? `Provider ${endpoint.kind} error: ${said}` : `Provider ${endpoint.kind} returned missing or malformed choices`, { statusCode: 502 });
         }
         const firstChoice = Array.isArray(json.choices) ? asRecord(json.choices[0]) : null;
         const msgRec = asRecord(firstChoice?.['message']);
@@ -375,6 +382,8 @@ export async function callOpenAiCompatible(
             body: safeBody,
           });
         }
+        const said = chunk.choices === undefined && chunk.usage === undefined ? errorInAnswer(asRecord(rawChunk) ?? {}, allSecrets) : undefined;
+        if (said) throw new ProviderHttpError(`Provider ${endpoint.kind} stream error: ${said}`, { statusCode: 502 });
         const chunkUsageRec = asRecord(chunk.usage);
         if (chunkUsageRec) {
           const promptTokens = nonNegativeFiniteNumber(chunkUsageRec['prompt_tokens']);
@@ -458,7 +467,8 @@ export async function callOpenAiCompatible(
           }
         }
       });
-      if (!sawDone && finishReason === undefined) {
+      const hasAnswer = text !== '' || pendingTools.size > 0;
+      if (!sawDone && finishReason === undefined && !(hasAnswer && mayLackFinalEvent(endpoint))) {
         throw new ProviderHttpError(`Provider ${endpoint.kind} stream ended prematurely before completion`, { statusCode: 502 });
       }
 

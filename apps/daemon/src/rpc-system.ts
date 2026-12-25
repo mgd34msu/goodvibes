@@ -1272,9 +1272,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         }
         const nextDefault = engine.setDefaultModel(p.value, p.key);
         notifySettingChanged(p.key, nextDefault);
-        // The accounts are those of this computer, and another one of the group has its own.
-        if (p.key.endsWith('.account')) daemon.programAccounts.announce();
-        else syncClusterSetting(p.key, nextDefault);
+        syncClusterSetting(p.key, nextDefault);
         return { ok: true };
       }
       if ([...PROGRAM_SWITCHES, ...USAGE_SWITCHES].some((option) => option.key === p.key) && p.value !== null && typeof p.value !== 'boolean') {

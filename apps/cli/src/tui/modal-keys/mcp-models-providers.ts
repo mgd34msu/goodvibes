@@ -1,4 +1,4 @@
-import { splitCommandLine, type DriverId } from '@goodvibes/contracts';
+import { offersSignIn, splitCommandLine, type DriverId } from '@goodvibes/contracts';
 import { setSessionModel } from '../../program-models.ts';
 import {
   driverSetupKeys,
@@ -13,8 +13,9 @@ import {
   type PermissionsTab,
   type ProviderFilterTab,
 } from '../modals.ts';
+import { openConnection } from '../connections.ts';
 import { changeProgram } from '../program-setups.ts';
-import { handleSignInKey, signInToProgram, signOutOfProgramAccount, useProgramServersAgain } from '../program-sign-in.ts';
+import { handleSignInKey, signInToMcp, signInToProgram, signOutOfMcp, signOutOfProgramAccount, useProgramServersAgain } from '../program-sign-in.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import type { ActiveWorkspaceModal, RpcModelCatalogResponse, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
@@ -44,6 +45,10 @@ export function handleMcpModalKey(
   ev: ModalKeyEvent,
   nav: ModalNav,
 ): void {
+  if (wm.mode === 'sign-in') {
+    handleSignInKey(tui, actions, wm, ev);
+    return;
+  }
   if (wm.confirmRemoveId) {
     const expiresAt = mcpConfirmRemoveExpiresMap.get(wm) ?? 0;
     if (expiresAt > 0 && Date.now() > expiresAt) {
@@ -167,7 +172,7 @@ export function handleMcpModalKey(
           ...(!before && isProgram && scope === 'project' ? { cwd: projectFolder(tui) } : {}),
         };
         // The old connection is kept until the new one works.
-        void tui.client.call<{ notKept?: readonly string[] }>('mcp.servers.add', {
+        void tui.client.call<{ notKept?: readonly string[]; needsSignIn?: boolean }>('mcp.servers.add', {
           ...rpcPayload,
           ...(!editingId ? {} : editingId === id ? { replace: true } : { renames: editingId }),
         })
@@ -176,9 +181,10 @@ export function handleMcpModalKey(
             if (tui.closed || tui.hostGen !== hostGen) return;
             const listed = await readMcpServers(tui).catch(() => null);
             if (tui.closed || tui.hostGen !== hostGen) return;
-            const msg = `${editingId ? 'Updated' : 'Connected & saved'} MCP server "${id}" for ${mcpProjectText({ scope, otherProject })}${
+            const done = editingId ? 'Updated' : saved?.needsSignIn ? 'Saved' : 'Connected & saved';
+            const msg = `${done} MCP server "${id}" for ${mcpProjectText({ scope, otherProject })}${
               notKept.length > 0 ? `. Its ${notKept.join(' and ')} belonged to the old target and were removed` : ''
-            }`;
+            }${saved?.needsSignIn ? '. It needs a sign-in' : ''}`;
             if (tui.activeWorkspaceModal === wm) {
               if (listed) {
                 wm.servers = listed;
@@ -190,7 +196,8 @@ export function handleMcpModalKey(
                     scope,
                     otherProject,
                     transport,
-                    status: 'connected',
+                    status: saved?.needsSignIn ? 'reconnecting' : 'connected',
+                    needsSignIn: saved?.needsSignIn,
                     toolCount: 0,
                     target: redactMcpTargetForDisplay(transport, target),
                   },
@@ -268,6 +275,10 @@ export function handleMcpModalKey(
     }
     const cur = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
     if (!cur) return;
+    if (offersSignIn(cur)) {
+      signInToMcp(tui, actions, wm, cur.id);
+      return;
+    }
     const opKey = `mcp:reconnect:${cur.id}`;
     if (isModalInFlight(wm, opKey)) return;
     const hostGen = tui.hostGen;
@@ -275,20 +286,21 @@ export function handleMcpModalKey(
     setModalInFlight(wm, opKey, true);
     wm.statusNotice = `Reconnecting MCP server "${cur.id}"…`;
     actions.renderNow();
-    void tui.client.call<{ id: string; toolNames?: readonly string[] }>('mcp.servers.reconnect', { id: cur.id })
+    void tui.client.call<{ id: string; toolNames?: readonly string[]; afterCalls?: boolean }>('mcp.servers.reconnect', { id: cur.id })
       .then(async (res) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
         const servers = await readMcpServers(tui).catch(() => []);
         if (tui.closed || tui.hostGen !== hostGen) return;
         const count = Array.isArray(res?.toolNames) ? res.toolNames.length : 0;
-        const msg = `Reconnected MCP server "${cur.id}" (${count} tool${count === 1 ? '' : 's'})`;
+        // When it waits for running calls, its row says so.
+        const msg = res?.afterCalls ? undefined : `Reconnected MCP server "${cur.id}" (${count} tool${count === 1 ? '' : 's'})`;
         if (tui.activeWorkspaceModal === wm && tui.mcpLoadSeq === ticket) {
           wm.servers = servers;
           const nextFiltered = filterMcpServers(wm.servers, wm.query);
           wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
           wm.statusNotice = msg;
         }
-        actions.setTransientStatus(msg);
+        if (msg) actions.setTransientStatus(msg);
         actions.renderNow();
       })
       .catch(async (err) => {
@@ -306,6 +318,11 @@ export function handleMcpModalKey(
       .finally(() => {
         setModalInFlight(wm, opKey, false);
       });
+  } else if (ev.ctrl && ev.name === 'x') {
+    const cur = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
+    if (!cur?.signedIn || offersSignIn(cur)) return;
+    clearModalConfirm(wm);
+    signOutOfMcp(tui, actions, wm, cur.id);
   } else if (ev.ctrl && ev.name === 't') {
     const cur = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
     if (!cur?.changedTools) return;
@@ -316,12 +333,12 @@ export function handleMcpModalKey(
     setModalInFlight(wm, opKey, true);
     wm.statusNotice = `Reading the tools of "${cur.id}"…`;
     actions.renderNow();
-    void tui.client.call('mcp.repin', { id: cur.id })
-      .then(async () => {
+    void tui.client.call<{ afterCalls?: boolean }>('mcp.repin', { id: cur.id })
+      .then(async (res) => {
         const servers = await readMcpServers(tui);
         if (tui.closed || tui.hostGen !== hostGen) return;
         wm.servers = servers;
-        wm.statusNotice = `All tools of "${cur.id}" are used now`;
+        wm.statusNotice = res?.afterCalls ? undefined : `All tools of "${cur.id}" are used now`;
       })
       .catch((err: unknown) => {
         wm.statusNotice = `The tools of "${cur.id}" could not be read: ${err instanceof Error ? err.message : String(err)}`;
@@ -596,6 +613,8 @@ export function handleProvidersModalKey(
 ): void {
   const filtered = filterProviderModalEntries(wm.providers, wm.query, wm.filter);
   const focused = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
+  /** What has models: not the row that adds a connection. */
+  const provider = focused?.connection === 'new' ? undefined : focused;
   if (wm.mode === 'set-key') {
     if (ev.name === 'return') {
       const val = wm.keyDraft.trim();
@@ -776,6 +795,7 @@ export function handleProvidersModalKey(
     return;
   }
   if (ev.ctrl && ev.name === 'x' && focused) {
+    if (focused.connection) return;
     const targetId = focused.id;
     const opKey = `prov:rm:${targetId}`;
     if (isModalInFlight(wm, opKey)) return;
@@ -875,7 +895,7 @@ export function handleProvidersModalKey(
   }
   if (ev.ctrl && ev.name === 'o') {
     clearModalConfirm(wm);
-    void actions.openWorkspaceModal('model', focused ? { initialQuery: focused.id } : undefined).catch((err) => {
+    void actions.openWorkspaceModal('model', provider ? { initialQuery: provider.id } : undefined).catch((err) => {
       if (!tui.closed) actions.setTransientStatus(`Modal error: ${err instanceof Error ? err.message : String(err)}`);
     });
     return;
@@ -883,15 +903,15 @@ export function handleProvidersModalKey(
   if (ev.ctrl && ev.name === 'r') {
     clearModalConfirm(wm);
     const hostGen = tui.hostGen;
-    const focusedId = focused?.id;
+    const focusedId = provider?.id;
     const ticket = ++tui.modelCatalogLoadSeq;
     wm.loadTicket = ticket;
     wm.refreshing = true;
-    wm.statusNotice = focused ? `⟳ Refreshing live models for ${focused.displayName}…` : '⟳ Refreshing live models…';
+    wm.statusNotice = provider ? `⟳ Refreshing live models for ${provider.displayName}…` : '⟳ Refreshing live models…';
     actions.renderNow();
     void tui.client.call<RpcModelCatalogResponse>('models.refresh', {
       force: true,
-      ...(focused ? { providerId: focused.id } : {}),
+      ...(provider ? { providerId: provider.id } : {}),
     })
       .then(async () => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
@@ -901,7 +921,7 @@ export function handleProvidersModalKey(
           wm.providers = updated;
           reconcileProviderSelection(wm, currentFocusedId ?? focusedId);
           wm.refreshing = false;
-          wm.statusNotice = focused ? `✓ Refreshed ${focused.displayName}` : '✓ Refreshed all configured providers';
+          wm.statusNotice = provider ? `✓ Refreshed ${provider.displayName}` : '✓ Refreshed all configured providers';
           actions.renderNow();
         }
       })
@@ -936,7 +956,9 @@ export function handleProvidersModalKey(
   } else if (nav === 'choose' || ev.name === 'return') {
     clearModalConfirm(wm);
     if (!focused) return;
-    if (focused.program) {
+    if (focused.connection) {
+      openConnection(tui, actions, wm, focused.connection);
+    } else if (focused.program) {
       signInToProgram(tui, actions, wm, focused);
     } else if (focused.subscriptionProvider) {
       actions.startSubscriptionAuthFlow(wm, focused.subscriptionProvider);

@@ -4,9 +4,9 @@ import {
   DriverIdSchema,
   MAX_SIGN_IN_ANSWER_CHARS,
   MAX_SIGN_IN_FIELDS,
-  type DriverId,
   type ModuleContext,
   type ProgramAccountStatus,
+  type ProgramRef,
   type ProgramServer,
   type ProgramServerRef,
   type ProgramSignIn,
@@ -15,22 +15,19 @@ import type { ProgramAccount } from '@goodvibes/driver-core';
 import { requestPrincipalStorage } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { toPrincipalKey } from './principal-isolation.ts';
-import { askedAccount } from './turn-driver.ts';
 
 const AccountSchema = z.object({
   driverId: DriverIdSchema,
   acpAgentId: z.string().trim().min(1).max(64).optional(),
-  profileId: z.string().trim().min(1).max(128).optional(),
 });
 
 const ServerSchema = z.object({
   driverId: z.enum(['codex', 'claude-code']),
-  profileId: z.string().trim().min(1).max(128).optional(),
   server: z.string().min(1).max(256),
 });
 
-function serverOf({ driverId, profileId, server }: z.infer<typeof ServerSchema>): ProgramServerRef {
-  return { driverId, ...(profileId ? { profileId } : {}), name: server };
+function serverOf({ driverId, server }: z.infer<typeof ServerSchema>): ProgramServerRef {
+  return { driverId, name: server };
 }
 
 const SignInIdSchema = z.object({ id: z.string().min(1).max(128) });
@@ -46,17 +43,17 @@ const AnswerSchema = z.discriminatedUnion('kind', [
 ]);
 
 /** Links and codes go to the device that started the sign-in and to no other. */
-function askingDevice(): string {
+export function askingDevice(): string {
   const principal = requestPrincipalStorage.getStore();
   return principal ? toPrincipalKey(principal) : 'owner';
 }
 
 export function registerProgramSignInRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
-  const { sink, harnessProviderService, programServers, programAccounts, assertDriverAllowedByManagedPolicy } = daemon;
+  const { harnessProviderService, programServers, programAccounts, assertDriverAllowedByManagedPolicy } = daemon;
 
-  const accountOf = (asked: { readonly driverId: DriverId } & ProgramAccount): ProgramAccount => {
-    assertDriverAllowedByManagedPolicy(asked.driverId);
-    return askedAccount(sink, asked);
+  const accountOf = ({ driverId, acpAgentId }: ProgramRef): ProgramAccount => {
+    assertDriverAllowedByManagedPolicy(driverId);
+    return { acpAgentId };
   };
 
   ctx.registerRpc({
@@ -67,8 +64,8 @@ export function registerProgramSignInRpcs(ctx: ModuleContext, daemon: DaemonCont
     handler: async (p): Promise<ProgramAccountStatus> => {
       const account = accountOf(p);
       const status = await harnessProviderService.accountStatus(p.driverId, account, askingDevice());
-      const leftOutServers = programServers.leftOut(p.driverId, account.profileId);
-      const name = programAccounts.accountName(p.driverId, account) ?? status.name;
+      const leftOutServers = programServers.leftOut(p.driverId);
+      const name = programAccounts.accountName(p) ?? status.name;
       return { ...status, name, ...(leftOutServers.length > 0 ? { leftOutServers } : {}) };
     },
   });
@@ -95,7 +92,7 @@ export function registerProgramSignInRpcs(ctx: ModuleContext, daemon: DaemonCont
   ctx.registerRpc({
     method: 'drivers.auth.start',
     riskClass: 'admin',
-    description: "Start signing in to an outside program. The running conversations of its account end first.",
+    description: 'Start signing in to an outside program. Its running conversations end first.',
     inputSchema: AccountSchema.extend({
       method: z.string().min(1).max(128).optional(),
       /** The user is not at the machine GoodVibes runs on. */
@@ -136,7 +133,7 @@ export function registerProgramSignInRpcs(ctx: ModuleContext, daemon: DaemonCont
   ctx.registerRpc({
     method: 'drivers.auth.logout',
     riskClass: 'admin',
-    description: 'Sign out of an outside program. The running conversations of its account end first.',
+    description: 'Sign out of an outside program. Its running conversations end first.',
     inputSchema: AccountSchema,
     handler: async (p) => {
       const result = await harnessProviderService.signOut(p.driverId, accountOf(p));

@@ -20,8 +20,8 @@ import type { ActiveDriverSessionEntry } from './daemon-context.ts';
 
 const SETTING = 'drivers.mcpServers';
 
-function keyOf({ driverId, profileId, name }: ProgramServerRef): string {
-  return JSON.stringify([driverId, profileId ?? '', name]);
+function keyOf({ driverId, name }: ProgramServerRef): string {
+  return JSON.stringify([driverId, name]);
 }
 
 export class ProgramServers {
@@ -44,10 +44,8 @@ export class ProgramServers {
   }
 
   /** The servers a program is started without, by name. */
-  leftOut(driverId: DriverId, profileId: string | undefined): readonly string[] {
-    return this.list()
-      .filter((server) => server.leftOut && isSameServer(server, { driverId, profileId, name: server.name }))
-      .map(({ name }) => name);
+  leftOut(driverId: DriverId): readonly string[] {
+    return this.list().filter((server) => server.leftOut && server.driverId === driverId).map(({ name }) => name);
   }
 
   private find(ref: ProgramServerRef): ProgramServer | undefined {
@@ -55,8 +53,8 @@ export class ProgramServers {
   }
 
   private save(ref: ProgramServerRef, state: Pick<ProgramServer, 'signedIn' | 'leftOut' | 'quiet'>): ProgramServer {
-    const { driverId, profileId, name } = ref;
-    const server = { driverId, ...(profileId ? { profileId } : {}), name, ...state };
+    const { driverId, name } = ref;
+    const server = { driverId, name, ...state };
     if (this.sink.isClosed()) return server;
     const others = this.list().filter((known) => !isSameServer(known, ref));
     const all = Object.keys(state).length > 0 ? [...others, server] : others;
@@ -86,13 +84,13 @@ export class ProgramServers {
 
   /** A conversation's own program signs in; Codex can also do it when that has ended. A second sign-in joins the first. */
   signIn(sessionId: string, ref: ProgramServerRef, options: { readonly remote: boolean; readonly device: string }): Promise<ProgramSignIn> {
-    const { driverId, profileId, name } = ref;
+    const { driverId, name } = ref;
     const { remote, device } = options;
     const program = PROGRAM_NAMES[driverId];
     return this.programs.signIns.start({
       key: JSON.stringify(['mcp-server', keyOf(ref)]),
       driverId,
-      account: { profileId },
+      account: {},
       server: name,
       method: 'mcp-server',
       device,
@@ -100,9 +98,9 @@ export class ProgramServers {
       begin: async () => {
         if (this.programs.isUpdating?.(driverId)) throw new Error(`${program} is being updated. Sign in when that is done.`);
         const entry = this.sessions.get(sessionId);
-        const running = entry && this.isOnAccount(entry, ref) ? entry : undefined;
+        const running = entry?.session.driverId === driverId ? entry : undefined;
         const run = running?.session.signInToServer?.(name, remote)
-          ?? this.drivers.get(driverId)?.signInToServer?.(name, { profileId, remote, cwd: this.folderOf(sessionId) ?? process.cwd() });
+          ?? this.drivers.get(driverId)?.signInToServer?.(name, { remote, cwd: this.folderOf(sessionId) ?? process.cwd() });
         if (!run) throw new Error(`${program} is not running in this conversation. Send it a message, then sign in.`);
         return this.flows.start('mcp-server', `Asking ${program}…`, async (stage) => {
           if (running) running.serverSignIns = (running.serverSignIns ?? 0) + 1;
@@ -117,15 +115,11 @@ export class ProgramServers {
     });
   }
 
-  private isOnAccount({ session, profileId }: ActiveDriverSessionEntry, ref: ProgramServerRef): boolean {
-    return isSameServer({ driverId: session.driverId, profileId, name: ref.name }, ref);
-  }
-
   private signedIn(ref: ProgramServerRef, by: ActiveDriverSessionEntry | undefined): void {
     this.told.delete(keyOf(ref));
     this.save(ref, { signedIn: true });
     for (const entry of this.sessions.values()) {
-      if (entry !== by && this.isOnAccount(entry, ref)) void entry.session.reconnectServer?.(ref.name).catch(() => {});
+      if (entry !== by && entry.session.driverId === ref.driverId) void entry.session.reconnectServer?.(ref.name).catch(() => {});
     }
   }
 

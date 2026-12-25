@@ -84,7 +84,8 @@ import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
 import { instructionsHash, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
 import { asHistory } from './own-turns.ts';
-import { conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel, sessionProfileId } from './turn-driver.ts';
+import { conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
+import { connectionTools } from './rpc-connections.ts';
 import {
   attachmentFilesDir, earlierMessages, readAttachment, removeAttachmentFiles, withAttachedFiles, withAttachedTexts, withLongTexts,
 } from './attachment-files.ts';
@@ -1139,6 +1140,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       return store;
     };
     tools.registerAll(createCodebaseTools(getCodeIndexForWorkspace));
+    if (daemon.connections) tools.registerAll(connectionTools(daemon.connections));
 
     // QuickJS-WASM codemode tools routed through full `engine.gateToolAction` (hooks, turnInputParty, goodvibesHomes, PolicyGate)
     tools.registerAll(
@@ -1630,11 +1632,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const nonOwner = ov?.turnInputParty?.party === 'other';
           const named = driver.id === 'acp' ? acpSelection(effectiveModel) : { model: effectiveModel };
           const acpAgentId = driver.id === 'acp' ? ov?.acpAgentId?.trim() || named.acpAgentId : undefined;
-          const profileId = sessionProfileId(sink, ctx.session, driver.id, acpAgentId);
-          // What the program has already done by itself is shown on any account.
-          const refusal = isHeld ? undefined : programAccounts.refusal(driver.id, { acpAgentId, profileId }, ctx.session.projectId);
+          const program = { driverId: driver.id, acpAgentId };
+          // What the program has already done by itself is shown in any case.
+          const refusal = isHeld ? undefined : programAccounts.refusal(program, ctx.session.projectId);
           if (refusal) throw new Error(refusal);
-          const accountSettings = programAccounts.startNow({ acpAgentId, profileId }, driver.id)?.fingerprint;
+          const accountSettings = programAccounts.startNow(program)?.fingerprint;
           const reasoning = ov?.reasoningEffort
             ?? chosen.reasoningEffort
             ?? sink.getSetting<string | undefined>(effortSettingKey(driver.id, acpAgentId), undefined)
@@ -1643,7 +1645,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const systemPrompt = [baseSystemPrompt, ov?.systemPrompt]
             .filter((s): s is string => Boolean(s && s.trim()))
             .join('\n\n') || undefined;
-          return { ov, effPermMode, autonomyLevel, nonOwner, reasoning, profileId, accountSettings, systemPrompt, acpAgentId, driverModel: named.model };
+          return { ov, effPermMode, autonomyLevel, nonOwner, reasoning, accountSettings, systemPrompt, acpAgentId, driverModel: named.model };
         };
         let liveSec = await readLiveSessionSecurity();
         let cached = activeDriverSessions.get(ctx.session.id);
@@ -1660,8 +1662,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         /** What the user has picked in place of the program that runs. */
         const pickedInstead = (entry: ActiveDriverSessionEntry, sec: Awaited<ReturnType<typeof readLiveSessionSecurity>>): string | undefined => {
           if (entry.session.driverId !== driver.id) return programAsking(driver.id);
-          if (driver.id === 'acp' && entry.acpAgentId !== sec.acpAgentId) return 'another agent';
-          return entry.profileId === sec.profileId ? undefined : 'another account';
+          return driver.id === 'acp' && entry.acpAgentId !== sec.acpAgentId ? 'another agent' : undefined;
         };
         /** What the user has changed that the program only takes over by starting again; it goes on with its conversation. */
         const changedForNewStart = (entry: ActiveDriverSessionEntry, sec: Awaited<ReturnType<typeof readLiveSessionSecurity>>): string | undefined => {
@@ -1843,7 +1844,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               throw new Error(`Session paused via fleet.pause before driver start: ${ctx.session.id}`);
             }
             const attemptMcpGen = live.mcpConfigGeneration;
-            const problem = await programAccounts.problem(driver.id, liveSec);
+            const problem = await programAccounts.problem({ driverId: driver.id, acpAgentId: liveSec.acpAgentId });
             if (problem) throw new Error(problem);
             liveSec = await readLiveSessionSecurity();
             const {
@@ -1852,13 +1853,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               autonomyLevel: attemptLevel,
               nonOwner: attemptNonOwner,
               reasoning: attemptReasoning,
-              profileId: attemptProfileId,
               accountSettings: attemptAccountSettings,
               systemPrompt: attemptSystemPrompt,
               acpAgentId: attemptAcpAgentId,
               driverModel: attemptDriverModel,
             } = liveSec;
-            const place = programAccounts.conversationPlace(driver.id, liveSec);
+            const place = programAccounts.conversationPlace({ driverId: driver.id, acpAgentId: attemptAcpAgentId });
             if (driver.id === 'acp' && attemptAcpAgentId) {
               daemon.execution?.syncAcpRegistryFromSink();
             }
@@ -1867,7 +1867,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               attemptNonOwner || (driver.id === 'native' && attemptPermMode === 'plan')
                 ? []
                 : daemon.collectDriverMcpSpecs(driver.id, ctx.session.id);
-            const leftOutServers = programServers.leftOut(driver.id, attemptProfileId);
+            const leftOutServers = programServers.leftOut(driver.id);
             const sessionWsCtx = daemon.execution?.getSessionWorkspaceContext(ctx.session.id);
             const effectiveTurnInputParty = attemptOv?.turnInputParty;
             // The conversation is no longer that of the transcript once a rewind or another branch has
@@ -1877,7 +1877,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               : idleDriverSessions.earlierConversation(ctx.session.id, driver.id, attemptAcpAgentId);
             const shared = earlier && sharedPart(earlier, storedMessages);
             const resume = shared
-              ? resumeFor(earlier, { profileId: attemptProfileId, place, cwd, isNonOwner: attemptNonOwner })
+              ? resumeFor(earlier, { place, cwd, isNonOwner: attemptNonOwner })
               : undefined;
             reopened = resume && shared ? { ...earlier!, lastMessageId: shared.lastMessageId } : undefined;
             const startSessionPromise = driver.startSession({
@@ -1924,7 +1924,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               model: attemptDriverModel,
               permissionMode: attemptPermMode,
               autonomyLevel: attemptLevel,
-              ...(attemptProfileId ? { profileId: attemptProfileId } : {}),
               ...(effectiveTurnInputParty ? { turnInputParty: effectiveTurnInputParty } : {}),
               ...(attemptReasoning ? { reasoningEffort: attemptReasoning } : {}),
               ...(chosen.options?.length ? { options: chosen.options } : {}),
@@ -1988,7 +1987,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               const boundaryChanged =
                 (driver.id === 'native' ? latest.effPermMode !== attemptPermMode : !sameProgramMode(latest.autonomyLevel, attemptLevel))
                 || (!attemptNonOwner && latest.nonOwner)
-                || latest.profileId !== attemptProfileId
                 || latest.accountSettings !== attemptAccountSettings
                 || latest.systemPrompt !== attemptSystemPrompt
                 || latest.reasoning !== attemptReasoning
@@ -2020,7 +2018,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 autonomyLevel: attemptLevel,
                 nonOwner: attemptNonOwner,
                 reasoning: attemptReasoning,
-                profileId: attemptProfileId,
                 accountSettings: attemptAccountSettings,
                 systemPrompt: attemptSystemPrompt,
                 acpAgentId: attemptAcpAgentId,
@@ -2038,7 +2035,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           cached = {
             session: startedSession,
             model: effectiveModel,
-            profileId: liveSec.profileId,
             accountSettings: liveSec.accountSettings,
             place: startedPlace,
             cwd,
@@ -2491,7 +2487,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             },
             onUsageLimitsUpdate: (limits) => {
               if (live.daemonStopped || sink.isClosed()) return;
-              harnessProviderService.ingestLiveUsage(driver.id, limits, program.profileId);
+              harnessProviderService.ingestLiveUsage(driver.id, limits);
             },
             onLateReply: (text) => {
               if (live.daemonStopped) return;
@@ -2505,8 +2501,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             },
             onServerNeedsSignIn: (name) => {
               if (!isCurrentTurnActive()) return;
-              const { profileId } = program;
-              const server = { driverId: driver.id, ...(profileId ? { profileId } : {}), name };
+              const server = { driverId: driver.id, name };
               if (!programServers.noteMissingSignIn(ctx.session.id, server)) return;
               const at = Date.now();
               engine.emitToolCall(ctx.session.id, ctx.turnId, {

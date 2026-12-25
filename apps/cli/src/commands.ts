@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
-  approvalChoices, approvedText, commitAndWatch, commitDoneLine, commitRunLine, readWholeList, unofferedApprovalText, type GoodVibesClient, type ProgramAccountRef,
+  approvalChoices, approvedText, commitAndWatch, commitDoneLine, commitRunLine, readWholeList, unofferedApprovalText, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import {
   type ApprovalRecord,
@@ -10,6 +10,8 @@ import {
   AUTONOMY_LEVEL_SPECS,
   type CommitResult,
   DRIVER_IDS,
+  keyHoldLine,
+  mcpServerAfterCallsLine,
   parseAutonomyLevel,
   PERMISSION_MODES,
   REASONING_EFFORTS,
@@ -18,8 +20,10 @@ import {
   type CheckpointRecord,
   type DriverId,
   type FleetNodeRecord,
+  type KeyHold,
   type MessageRecord,
   type PermissionMode,
+  type ProgramRef,
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { USAGE_PERIODS } from '@goodvibes/contracts/usage';
@@ -153,7 +157,7 @@ export interface WorkspaceModalOptions {
   readonly initialTab?: string | undefined;
   readonly autoConfigure?: boolean | undefined;
   /** A program whose sign-in starts with the screen. */
-  readonly signInTo?: ProgramAccountRef | undefined;
+  readonly signInTo?: ProgramRef | undefined;
 }
 
 export interface SlashCommandContext {
@@ -1006,7 +1010,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const q = filter.toLowerCase();
-        const res = await ctx.client.call<{ providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; defaultModels?: readonly string[] }> }>('providers.list', {});
+        const res = await ctx.client.call<{ providers: Array<{ id: string; displayName?: string; name?: string; configured: boolean; hold?: KeyHold; defaultModels?: readonly string[] }> }>('providers.list', {});
         const matched = res.providers.filter((p) => {
           const label = p.displayName ?? p.name ?? p.id;
           return !q || p.id.toLowerCase().includes(q) || label.toLowerCase().includes(q);
@@ -1014,7 +1018,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         for (const p of matched.slice(0, 30)) {
           const label = p.displayName ?? p.name ?? p.id;
           const firstModel = p.defaultModels?.[0] ?? '';
-          ctx.write(`  [${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(label)} (${sanitizeDisplayText(firstModel)})\n`);
+          const hold = p.hold ? ` · ${keyHoldLine(p.hold)}` : '';
+          ctx.write(`  [${p.configured ? 'on ' : 'off'}] ${sanitizeDisplayText(p.id).padEnd(20)} ${sanitizeDisplayText(label)} (${sanitizeDisplayText(firstModel)})${hold}\n`);
         }
         if (matched.length > 30) ctx.write(`  ...and ${matched.length - 30} more (use /providers <filter>)\n`);
       },
@@ -1425,8 +1430,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx.write('Refused /mcp reconnect while --ssh is active: local MCP server management is disabled under remote-only SSH isolation.\n');
             return;
           }
-          const res = await ctx.client.call<{ id: string; toolNames: string[] }>('mcp.servers.reconnect', { id: args[1] });
-          ctx.write(`Reconnected MCP server "${sanitizeDisplayText(res.id)}" (${res.toolNames.length} tools).\n`);
+          const res = await ctx.client.call<{ id: string; toolNames: string[]; afterCalls?: boolean }>('mcp.servers.reconnect', { id: args[1] });
+          const name = `MCP server "${sanitizeDisplayText(res.id)}"`;
+          ctx.write(res.afterCalls ? `${name}: ${mcpServerAfterCallsLine('reconnect')}\n` : `Reconnected ${name} (${res.toolNames.length} tools).\n`);
           return;
         }
         if (args[0] === 'remove' && args[1]) {
@@ -1445,12 +1451,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           }
           const isHttp = /^https?:\/\//i.test(args[2]);
           const project = projectFolder(ctx);
-          await ctx.client.call('mcp.servers.add', {
+          const { needsSignIn } = await ctx.client.call<{ needsSignIn?: boolean }>('mcp.servers.add', {
             id: args[1],
             project,
             ...(isHttp ? { transport: 'http', url: args[2] } : { transport: 'stdio', command: args.slice(2), cwd: project }),
           });
-          ctx.write(`Connected MCP server "${sanitizeDisplayText(args[1])}" for this project.\n`);
+          const name = `MCP server "${sanitizeDisplayText(args[1])}"`;
+          ctx.write(needsSignIn ? `Saved ${name} for this project. It connects when you have signed in to it: press Enter at it in /mcp.\n` : `Connected ${name} for this project.\n`);
           return;
         }
         if (!args[0] && ctx.openWorkspaceModal) {
@@ -1469,15 +1476,16 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             toolCount: number;
             status?: string;
             lastError?: string;
+            needsSignIn?: boolean;
           }>;
         }>('mcp.servers.list', {});
         if (res.servers.length === 0) { ctx.write('No MCP servers configured.\n'); return; }
         for (const s of res.servers) {
-          const status = s.status ?? 'connected';
+          const status = s.needsSignIn ? 'sign-in needed' : s.status ?? 'connected';
           const detail = status === 'connected'
             ? `${s.toolCount} tools`
-            : `${sanitizeDisplayText(status)}${s.lastError ? `: ${sanitizeDisplayText(s.lastError)}` : ''}`;
-          ctx.write(`  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)}, ${sanitizeDisplayText(s.project ?? 'all projects')}) — ${detail}\n`);
+            : `${sanitizeDisplayText(status)}${s.lastError && !s.needsSignIn ? `: ${sanitizeDisplayText(s.lastError)}` : ''}`;
+          ctx.write(`  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)},${sanitizeDisplayText(s.project ?? 'all projects')}) — ${detail}\n`);
         }
       },
     }),

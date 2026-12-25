@@ -36,10 +36,12 @@ import {
 } from './modals.ts';
 import { programOf } from '../program-models.ts';
 import { buildImportModal } from './modals/import-conversations.ts';
-import { buildProgramAccountsModal } from './modals/program-accounts.ts';
 import { buildMailModal } from './modals/mail.ts';
+import { buildPagesModal } from './modals/pages.ts';
+import { buildPluginLogPage, pluginLogKey } from './modals/plugin-log.ts';
 import { buildUsageModal } from './modals/usage.ts';
 import { foundItems, shownItems } from './modal-keys/inspector-items.ts';
+import { connectionOnScreen } from './connections.ts';
 import { programAccountsOnScreen } from './program-accounts.ts';
 import { programServerOnScreen } from './program-sign-in.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
@@ -215,7 +217,7 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.query}|${wm.selectedIndex}|${list.length}|${list[0]?.key ?? ''}|${list[list.length - 1]?.key ?? ''}`;
     }
     case 'mcp':
-      return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${JSON.stringify(wm.servers)}|${wm.confirmRemoveId ?? ''}|${wm.editingId ?? ''}|${wm.formField}|${wm.form.name}|${wm.form.scope}|${wm.form.otherProject ?? ''}|${wm.form.transport}|${wm.form.target}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${JSON.stringify(wm.servers)}|${wm.confirmRemoveId ?? ''}|${wm.editingId ?? ''}|${wm.formField}|${wm.form.name}|${wm.form.scope}|${wm.form.otherProject ?? ''}|${wm.form.transport}|${wm.form.target}|${JSON.stringify(wm.programSignIn)}|${wm.codeDraft}|${wm.statusNotice ?? ''}`;
     case 'model':
       return `${base}|${wm.models.length}|${wm.selectedProvider ?? ''}|${wm.query}|${wm.categoryFilter}|${wm.availableOnly ? 1 : 0}|${wm.groupBy}|${wm.selectedIndex}|${wm.refreshing ? 1 : 0}|${wm.fetchedAt ?? ''}|${wm.loadTicket}|${wm.statusNotice ?? ''}`;
     case 'providers':
@@ -224,6 +226,8 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${JSON.stringify(wm.drivers.map(({ id, installed, authenticated, signInUnknown, active, setup }) => [id, installed, authenticated, signInUnknown, active, setup]))}|${wm.selectedIndex}|${wm.statusNotice ?? ''}`;
     case 'program-accounts':
       return `${base}|${JSON.stringify(programAccountsOnScreen(s, wm))}`;
+    case 'connection':
+      return `${base}|${JSON.stringify(connectionOnScreen(wm))}`;
     case 'program-server':
       return `${base}|${wm.selectedIndex}|${JSON.stringify([wm.server, programServerOnScreen(s, wm).known, wm.programSignIn])}|${wm.codeDraft}|${wm.statusNotice ?? ''}`;
     case 'permissions': {
@@ -254,7 +258,7 @@ function computeWorkspaceModalCacheKey(
     case 'modules':
       return `${base}|${wm.query}|${wm.selectedIndex}|${wm.modules.map((m) => (m.enabled ? '1' : '0')).join('')}|${wm.statusNotice ?? ''}`;
     case 'plugins':
-      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.plugins.map((p) => `${p.id}:${p.state}:${p.trustTier}`).join(',')}|${wm.bundles.map((b) => `${b.id}:${b.trustTier}`).join(',')}|${wm.confirmAction ? `${wm.confirmAction.kind}:${wm.confirmAction.pluginId}:${wm.confirmAction.targetTier ?? ''}` : ''}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.plugins.map((p) => `${p.id}:${p.state}:${p.trustTier}`).join(',')}|${wm.bundles.map((b) => `${b.id}:${b.trustTier}`).join(',')}|${wm.confirmAction ? `${wm.confirmAction.kind}:${wm.confirmAction.pluginId}:${wm.confirmAction.kind === 'trust' ? wm.confirmAction.selectedTier : ''}` : ''}|${wm.statusNotice ?? ''}|${wm.log ? pluginLogKey(wm.log) : ''}`;
     case 'panels':
       return `${base}|${wm.panels.length}|${wm.selectedPanelIndex}|${wm.loading ? 1 : 0}|${wm.error ?? ''}|${wm.scrollOffset}|${wm.selectedActionIndex}|${wm.activeTabId ?? ''}|${wm.formEditing ? 1 : 0}|${JSON.stringify(wm.formValues)}|${wm.renderedPanel?.id ?? ''}:${wm.renderedPanel?.content?.length ?? 0}:${wm.renderedPanel?.structured?.text ?? ''}|${wm.statusNotice ?? ''}`;
     case 'hosts':
@@ -383,6 +387,8 @@ function buildWorkspaceModalLayerUncached(
       selectedIndex: wm.selectedIndex,
       confirmRemoveId: wm.confirmRemoveId,
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      programSignIn: wm.programSignIn,
+      codeDraft: wm.codeDraft,
       form: { ...wm.form, focusedField: wm.formField, ...(wm.editingId ? { editingId: wm.editingId } : {}) },
       isLight,
       tokens,
@@ -444,8 +450,14 @@ function buildWorkspaceModalLayerUncached(
     return { kind: 'surface', title: 'Agent Drivers & Harnesses', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'program-accounts') {
-    const layer = buildProgramAccountsModal({ cols, rows, ...programAccountsOnScreen(s, wm), isLight, tokens });
-    return { kind: 'surface', title: 'Accounts of Other Programs', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+    const name = 'Accounts of Other Programs';
+    const layer = buildPagesModal({ name, cols, rows, ...programAccountsOnScreen(s, wm), isLight, tokens });
+    return { kind: 'surface', title: name, query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+  }
+  if (wm.kind === 'connection') {
+    const name = 'Connections';
+    const layer = buildPagesModal({ name, cols, rows, ...connectionOnScreen(wm), isLight, tokens });
+    return { kind: 'surface', title: name, query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'program-server') {
     const layer = buildProgramServerModal({
@@ -598,6 +610,10 @@ function buildWorkspaceModalLayerUncached(
     });
     return { kind: 'surface', title: 'Opt-In Modules', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
+  if (wm.kind === 'plugins' && wm.log?.isOpen) {
+    const layer = buildPluginLogPage({ view: wm.log, cols, rows, isLight, tokens });
+    return { kind: 'surface', title: 'Plugins', query: '', items: [], selectedIndex: 0, surfaceLayer: layer };
+  }
   if (wm.kind === 'plugins') {
     const layer = buildPluginsManagerModal({
       cols,
@@ -606,6 +622,7 @@ function buildWorkspaceModalLayerUncached(
       bundles: wm.bundles,
       query: wm.query,
       selectedIndex: wm.selectedIndex,
+      log: wm.log,
       ...(wm.confirmAction ? { confirmAction: wm.confirmAction } : {}),
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice, statusFailed: wm.statusFailed } : {}),
       isLight,
@@ -736,7 +753,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
       : undefined);
 
   const program = programOf(cur);
-  const trouble = program && accountTrouble(st.programAccounts, { ...program, projectId: cur.projectId, hasBegun: true });
+  const trouble = program && accountTrouble(st.programAccounts, program, cur.projectId);
 
   const pluginStatuses = s.pluginStatusItems.size > 0
     ? [...s.pluginStatusItems.entries()].map(([key, text]) => ({ key, text }))
@@ -800,7 +817,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
     fleetPaneOpen: s.fleetPaneOpen,
     fleetNodes: st.fleet.filter((n) => !n.isBackgroundService),
     ...(pluginWidgets ? { pluginWidgets } : {}),
-    ...(trouble ? { trouble: `${trouble} /model shows the accounts that can answer.` } : {}),
+    ...(trouble ? { trouble: `${trouble} Change it in /settings, "Accounts of Other Programs".` } : {}),
     modal: s.modal,
     search: { ...s.search, closedRows: closedMatches(s) },
     slashCompletions,

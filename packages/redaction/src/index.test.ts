@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { redactExportText, redactForDecision, redactLocalText, redactLogText, redactValue } from './index.ts';
+import { redactExportText, redactLocalText, redactLogText, redactValue } from './index.ts';
 
 describe('@goodvibes/redaction tiers', () => {
   test('local tier keeps normal truncated JSON, Rust lifetimes, and /home/<user> intact while masking secrets & cards', () => {
@@ -1059,9 +1059,24 @@ describe('@goodvibes/redaction tiers', () => {
     }
     // Each on its own is a value, an ordinary word too
     expect(redactLogText('password: swordfish\ntoken: check\n')).toBe('password: [REDACTED]\ntoken: [REDACTED]\n');
-    // Only logs: a command that is judged, spoken or sent is not one that holds more secrets than before
-    expect(redactForDecision(`mysql -u root -p${password} shop`)).toBe(`mysql -u root -p${password} shop`);
-    expect(redactLocalText(`curl -u dan:${password} x`)).toBe(`curl -u dan:${password} x`);
-    expect(redactForDecision('Missing token: check your settings')).toBe('Missing token: [REDACTED] your settings');
+    // Only logs: a command that is judged is not one that holds more secrets than before
+    for (const command of [`mysql -u root -p${password} shop`, `curl -u dan:${password} x`]) expect(redactLocalText(command)).toBe(command);
+  });
+
+  test('a command that is judged holds no secret for a sentence in it, and still holds the password that stands in one', () => {
+    const password = ['Xq7v', 'Lm2p'].join('');
+    for (const plain of ['echo "Missing token: check the settings"', 'git commit -m "Invalid password: must be at least 8 characters"']) {
+      expect(redactLocalText(plain)).toBe(plain);
+      expect(redactLocalText(JSON.stringify({ command: plain }))).toBe(JSON.stringify({ command: plain }));
+    }
+    for (const [before, after] of [
+      ['echo "Missing token: check the settings, or use ', '"'], ['echo "New password: set it to ', ' now"'], ['{"command":"echo \\"Your token: is the following:\\n', '\\""}'],
+    ]) {
+      expect(redactLocalText(`${before}${password}${after}`)).toBe(`${before}[REDACTED]${after}`);
+    }
+    // A password may be made of ordinary words
+    for (const words of ['the quick brown fox', 'open sesame now', 'use swordfish in the settings']) {
+      expect(redactLocalText(`echo "password: ${words}"`)).not.toBe(`echo "password: ${words}"`);
+    }
   });
 });

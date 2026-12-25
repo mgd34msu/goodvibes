@@ -2,7 +2,7 @@ import { isSecretContent, nameStrength } from './credential-names.ts';
 import { isEmptyContent, isReference } from './references.ts';
 import { startsSentence } from './sentences.ts';
 import type { RedactionSpan } from './spans.ts';
-import type { TextScan } from './text-scan.ts';
+import { isLetter, type TextScan } from './text-scan.ts';
 
 /**
  * Finds passwords that are given to a program on its command line: `mysql -psecret`, `curl -u name:secret`,
@@ -76,10 +76,6 @@ function matchEnd(re: RegExp, text: string, at: number): number {
   return re.test(text) ? re.lastIndex : -1;
 }
 
-function isLetter(ch: string | undefined): boolean {
-  return ch !== undefined && /[A-Za-z]/.test(ch);
-}
-
 interface Word {
   /** The word without quotes that stand around all of it. */
   readonly start: number;
@@ -97,9 +93,7 @@ class CommandWords {
 
   constructor(private readonly text: string, scan: TextScan, start: number, from: number) {
     this.at = from;
-    const isOpen = (quote: '"' | "'", escaped: boolean): boolean => scan.quotesBefore(escaped ? `\\${quote}` : quote, start, (i) =>
-      (escaped || text[i - 1] !== '\\') && !(quote === "'" && isLetter(text[i - 1]) && isLetter(text[i + 1]))) % 2 === 1;
-    this.around = [...(isOpen('"', false) ? ['"'] : []), ...(isOpen("'", false) ? ["'"] : []), ...(isOpen('"', true) ? ['\\"'] : [])];
+    this.around = ['"', "'", '\\"'].filter((quote) => scan.isInQuotes(quote, start));
   }
 
   private endsAround(at: number): string | undefined {

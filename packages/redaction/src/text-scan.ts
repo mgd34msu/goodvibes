@@ -8,6 +8,10 @@ const SPACE_RE = /\s/g;
 /** Values are short nearly always. Only for longer ones it pays to work out all ends in a stretch at once. */
 const MAX_WALK_CHARS = 1_000;
 
+export function isLetter(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z]/.test(ch);
+}
+
 /**
  * A text that is looked through from front to back, one name after the other. What was found far ahead or far behind is
  * remembered, so that a long line or a long value is not read again for each name in it: the time grows with the text and
@@ -18,8 +22,7 @@ export class TextScan {
   private quotes: Map<string, { readonly at: number; readonly count: number }> | undefined;
   private levels: (Stretch & { readonly ends: Int32Array }) | undefined;
 
-  /** With `keepsSentences`, "Missing token: check your settings" holds no value. */
-  constructor(readonly text: string, readonly keepsSentences: boolean) {}
+  constructor(readonly text: string) {}
 
   /** Where `re` (with the flag `g`) is found next from `at` on, or the length of the text. */
   next(re: RegExp, at: number): number {
@@ -31,9 +34,11 @@ export class TextScan {
     return to;
   }
 
-  /** How often `quote` stands on its line in front of `at`, without those that `isQuote` says are none. */
-  quotesBefore(quote: string, at: number, isQuote: (at: number) => boolean): number {
+  /** Whether an odd number of these quotes (`"`, `'` or, escaped, `\"`) stands on its line in front of `at`, so that it stands in them. */
+  isInQuotes(quote: string, at: number): boolean {
     const { text } = this;
+    const isQuote = (i: number): boolean =>
+      !(quote.length === 1 && text[i - 1] === '\\') && !(quote === "'" && isLetter(text[i - 1]) && isLetter(text[i + 1]));
     const last = this.quotes?.get(quote);
     const goesOn = last !== undefined && last.at <= at;
     const from = goesOn ? last.at : text.lastIndexOf('\n', at - 1) + 1;
@@ -44,7 +49,7 @@ export class TextScan {
       if (isQuote(from + i)) count += 1;
     }
     (this.quotes ??= new Map()).set(quote, { at, count });
-    return count;
+    return count % 2 === 1;
   }
 
   /** From `at` on, the first space, or the first comma, semicolon or closing bracket that is not inside brackets opened after `at`. */

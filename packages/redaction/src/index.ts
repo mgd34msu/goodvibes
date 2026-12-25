@@ -6,7 +6,7 @@ import { isSecretContent, nameStrength } from './credential-names.ts';
 import { collectFieldSpans } from './fields.ts';
 import { collectIssuedTokenSpans, collectSecurityCodeSpans, collectUrlLoginSpans, isAsciiAlphaNum } from './fixed-forms.ts';
 import { headerReferenceEnd, isEmptyContent } from './references.ts';
-import { startsSentence } from './sentences.ts';
+import { readSentence } from './sentences.ts';
 import { applySpans, mergeSpanIntervals, mergeSpans, overlapsMergedIntervals, type Interval, type RedactionSpan } from './spans.ts';
 import { HEADER_END_RE, TextScan } from './text-scan.ts';
 
@@ -17,17 +17,16 @@ import { HEADER_END_RE, TextScan } from './text-scan.ts';
  *  1. `local`     — Masks verified credentials and payment card material ONLY.
  *                   NEVER hides the owner's `/home/<user>` path or username, and
  *                   NEVER collapses normal truncated code/JSON into `[REDACTED]`.
- *  2. `decision`  — The same for what decides about an action, see `redactForDecision`.
- *  3. `export`    — Takes out who the owner is, for sessions leaving the owner's machine: the home
+ *  2. `export`    — Takes out who the owner is, for sessions leaving the owner's machine: the home
  *                   folder, the user name and the profile. Credentials stay readable.
- *  4. `log`       — `local` and `export` together, and passwords on command lines and in named
+ *  3. `log`       — `local` and `export` together, and passwords on command lines and in named
  *                   fields, for traces and support bundles.
- *  5. `telemetry` — Fail-closed strict allowlist: ONLY explicitly allowlisted metadata
+ *  4. `telemetry` — Fail-closed strict allowlist: ONLY explicitly allowlisted metadata
  *                   keys pass string values (still cleaned as a log); all undeclared
  *                   string fields are withheld as `[REDACTED_TEXT]`.
  */
 
-export type RedactionTier = 'local' | 'decision' | 'export' | 'log' | 'telemetry';
+export type RedactionTier = 'local' | 'export' | 'log' | 'telemetry';
 
 export interface ExportRedactionContext {
   readonly homeDirectory?: string | undefined;
@@ -478,11 +477,8 @@ export function redactKnownValues(text: string, values: readonly (string | undef
   return applySpans(text, mergeSpans(text, findKnownValues(text, values.filter((v) => v !== undefined))));
 }
 
-/**
- * What a text is looked through for. In a log, passwords on command lines and in named fields are hidden as well. What
- * decides about an action reads the word after "Missing token:" as a value too, so that it stays as careful as it is.
- */
-type Reading = 'decision' | 'message' | 'log';
+/** What a text is looked through for. In a log, passwords on command lines and in named fields are hidden as well. */
+type Reading = 'text' | 'log';
 
 function findSecretSpans(text: string, secretValues: readonly string[], reading: Reading): readonly RedactionSpan[] {
   // Compute exact-secret spans AND all pattern-redactor spans against the ORIGINAL `text`,
@@ -507,7 +503,7 @@ function findSecretSpans(text: string, secretValues: readonly string[], reading:
   const preKeyIntervals = mergeSpanIntervals(patternSpans);
 
   // 4. Authorization / Cookie headers
-  const scan = new TextScan(text, reading !== 'decision');
+  const scan = new TextScan(text);
   collectHeaderSpans(scan, AUTH_HEADER_RE, '[REDACTED_AUTH]', preKeyIntervals, patternSpans);
   collectHeaderSpans(scan, COOKIE_HEADER_RE, '[REDACTED_COOKIE]', preKeyIntervals, patternSpans);
 
@@ -553,8 +549,8 @@ function collectHeaderSpans(
     const name = /^[A-Za-z-]+/.exec(prefix)![0];
     const site = { text, scan, name, nameStart: keyStart, delimiter: ':', tight: prefix.length === name.length + 1 } as const;
     // `Missing cookie: check your browser settings`
-    const isSentence = scan.keepsSentences && startsSentence(text, start, keyStart) && !text.slice(start, end).includes('=');
-    if (isSentence || isQuotedCode(text, start, end) || headerReferenceEnd(site, start, end) !== -1) {
+    const sentence = text.slice(start, end).includes('=') ? undefined : readSentence(scan, name, keyStart, start);
+    if ((sentence && !sentence.value) || isQuotedCode(text, start, end) || headerReferenceEnd(site, start, end) !== -1) {
       headerRe.lastIndex = start;
       continue;
     }
@@ -581,12 +577,7 @@ export function redactPaymentCards(text: string): string {
 
 /** Mask verified credentials and payment cards in plain text without ever throwing on truncated quotes. */
 export function redactLocalText(text: string, secretValues: readonly string[] = []): string {
-  return hideSecrets(text, secretValues, 'message');
-}
-
-/** The same for what decides about an action: whether a command holds a secret is a question of its own there. */
-export function redactForDecision(text: string, secretValues: readonly string[] = []): string {
-  return hideSecrets(text, secretValues, 'decision');
+  return hideSecrets(text, secretValues, 'text');
 }
 
 function hideSecrets(text: string, secretValues: readonly string[], reading: Reading): string {
@@ -680,7 +671,6 @@ export function redactExportText(text: string, ctx: ExportRedactionContext = {})
 
 function redactTextOfTier(text: string, tier: RedactionTier, ctx: ExportRedactionContext): string {
   if (tier === 'local') return redactLocalText(text, ctx.secretValues);
-  if (tier === 'decision') return redactForDecision(text, ctx.secretValues);
   return tier === 'export' ? redactExportText(text, ctx) : redactLogText(text, ctx);
 }
 
@@ -732,7 +722,7 @@ function classifyKey(
     const flat = normalizeToken(key);
     if (SECRET_KEY_TOKENS.has(flat) || nameStrength(leafName(key)) === 'always') return 'secret';
   }
-  if (tier !== 'local' && tier !== 'decision' && ((leaf && PROFILE_KEY_TOKENS.has(leaf)) || (lastWord && PROFILE_KEY_TOKENS.has(lastWord)) || (lastTwoWords && PROFILE_KEY_TOKENS.has(lastTwoWords)))) {
+  if (tier !== 'local' && ((leaf && PROFILE_KEY_TOKENS.has(leaf)) || (lastWord && PROFILE_KEY_TOKENS.has(lastWord)) || (lastTwoWords && PROFILE_KEY_TOKENS.has(lastTwoWords)))) {
     return 'profile';
   }
   if (tier === 'telemetry' && (!leaf || !TELEMETRY_ALLOWED_STRING_KEYS.has(leaf))) return 'telemetry-text';

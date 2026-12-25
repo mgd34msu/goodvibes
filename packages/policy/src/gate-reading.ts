@@ -10,7 +10,7 @@ import {
   type YesNoReading,
   withCallLimit,
 } from '@goodvibes/judgment';
-import { redactForDecision, redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
   autonomousDispositionBattery,
   boundaryBattery,
@@ -543,7 +543,7 @@ export function hasSensitiveStructuredRawInput(
   rawInputJson: string,
   secretValues: readonly string[],
 ): boolean {
-  const redacted = redactValue(rawInput, 'decision', { secretValues });
+  const redacted = redactValue(rawInput, 'local', { secretValues });
   const redactedSerialized = safeJsonStringify(redacted);
   if (!redactedSerialized.ok) return true;
   if (redactedSerialized.text !== rawInputJson && !equalsAllowingCanonicalJsonString(rawInput, redacted)) {
@@ -621,20 +621,20 @@ export async function readGateAction(
 ): Promise<GateReadingSummary> {
   const secretValues = options.secretValuesProvider?.() ?? [];
   const decidesAlone = modelDecidesAlone(req);
-  const safeSummary = redactForDecision(req.summary, secretValues);
-  const safeCommand = req.command ? redactForDecision(req.command, secretValues) : undefined;
-  const safeTargetPaths = req.targetPaths?.map((p) => redactForDecision(p, secretValues));
+  const safeSummary = redactLocalText(req.summary, secretValues);
+  const safeCommand = req.command ? redactLocalText(req.command, secretValues) : undefined;
+  const safeTargetPaths = req.targetPaths?.map((p) => redactLocalText(p, secretValues));
   const rawCommands = extractCommandCandidatesFromRawInput(req.rawInput, req.command);
-  const safeRawCommands = rawCommands.map((c) => redactForDecision(c, secretValues));
+  const safeRawCommands = rawCommands.map((c) => redactLocalText(c, secretValues));
   let safeRawInputJson: string | undefined;
   if (req.rawInput !== undefined) {
     const serialized = safeJsonStringify(req.rawInput);
     if (decidesAlone) {
       // Nobody is asked instead of the model at High, so it gets the input with every key and password masked.
       const masked = serialized.ok
-        ? safeJsonStringify(maskSensitiveFields(redactValue(JSON.parse(serialized.text), 'decision', { secretValues })))
+        ? safeJsonStringify(maskSensitiveFields(redactValue(JSON.parse(serialized.text), 'local', { secretValues })))
         : serialized;
-      safeRawInputJson = masked.ok ? redactForDecision(masked.text, secretValues) : '"[could not be read]"';
+      safeRawInputJson = masked.ok ? redactLocalText(masked.text, secretValues) : '"[could not be read]"';
     } else {
       if (!serialized.ok) {
         return {
@@ -645,7 +645,7 @@ export async function readGateAction(
           notAsked: true,
         };
       }
-      safeRawInputJson = redactForDecision(serialized.text, secretValues);
+      safeRawInputJson = redactLocalText(serialized.text, secretValues);
       const hasSensitiveRawInput =
         safeRawInputJson !== serialized.text || hasSensitiveStructuredRawInput(req.rawInput, serialized.text, secretValues);
       if (hasSensitiveRawInput) return withheldForSecrets();
@@ -696,10 +696,10 @@ export async function readGateAction(
     arguments: argsState,
     workingDirectory: req.workspaceRoot,
     ...(conversation && conversation.userRequest.length > 0
-      ? { userRequest: conversation.userRequest.map((text) => redactForDecision(text, secretValues)) }
+      ? { userRequest: conversation.userRequest.map((text) => redactLocalText(text, secretValues)) }
       : {}),
-    ...(conversation?.task !== undefined ? { task: redactForDecision(conversation.task, secretValues) } : {}),
-    ...(decidesAlone && req.ruleConcern !== undefined ? { ruleConcern: redactForDecision(req.ruleConcern, secretValues) } : {}),
+    ...(conversation?.task !== undefined ? { task: redactLocalText(conversation.task, secretValues) } : {}),
+    ...(decidesAlone && req.ruleConcern !== undefined ? { ruleConcern: redactLocalText(req.ruleConcern, secretValues) } : {}),
   };
   const callOpts = { site: 'policy.gate-reading' };
 
@@ -723,7 +723,7 @@ export async function readGateAction(
     if (useLinkHost) {
       const rawUrlCandidate = extractLinkFetchRawUrl(req.rawInput);
       const linkUrl = rawUrlCandidate !== undefined
-        ? redactForDecision(rawUrlCandidate, secretValues)
+        ? redactLocalText(rawUrlCandidate, secretValues)
         : (safeTargetPaths?.[0] ?? safeSummary);
       const linkRun = await limited((signal) => linkHostBattery.run(port, {
         url: linkUrl,

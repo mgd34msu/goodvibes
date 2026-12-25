@@ -46,6 +46,7 @@ export * from './tool-output.ts';
 export * from './message-parts.ts';
 export * from './own-turn.ts';
 export * from './search-text.ts';
+export * from './spoken-text.ts';
 export * from './file-text.ts';
 export * from './time-zone.ts';
 export * from './transcript.ts';

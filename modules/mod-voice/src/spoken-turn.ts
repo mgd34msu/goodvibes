@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { spokenText } from '@goodvibes/contracts';
 
 /**
  * Streaming spoken-turn pipeline lifted from v3 `platform/voice/spoken-turn/`:
  * - `StreamingCodeFenceFilter`: strips ``` fenced code blocks across streaming chunk boundaries
- * - `stripMarkdownForSpeech`: turns headings, links, bold/italic, tables, and inline code into natural speech
+ * - `stripMarkdownForSpeech`: the words of one piece of text, in one line
  * - `TtsTextChunker`: accumulates streaming deltas and flushes clean sentence chunks
  * - `StreamingVoiceSessionManager`: bounded 2-slot synthesis pipeline with immediate `interrupt()` (barge-in)
  */
@@ -72,18 +73,7 @@ export class StreamingCodeFenceFilter {
 }
 
 export function stripMarkdownForSpeech(raw: string): string {
-  return raw
-    .replace(/```[\s\S]*?```/g, ' (code omitted) ')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/!\[([^\[\]\r\n]*)\]\([^()\r\n]+\)/g, '$1')
-    .replace(/\[([^\[\]\r\n]+)\]\([^()\r\n]+\)/g, '$1')
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/^>\s+/gm, '')
-    .replace(/^[-*+]\s+/gm, '')
-    .replace(/(\*\*|__|\*|_)(.*?)\1/g, '$2')
-    .replace(/https?:\/\/\S+/g, 'a link')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return spokenText(raw.replace(/```[\s\S]*?```/g, ' (code omitted) ')).replace(/\s+/g, ' ').trim();
 }
 
 export class TtsTextChunker {

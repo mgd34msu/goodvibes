@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, spokenText, unrefTimer } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
@@ -420,6 +420,7 @@ export class VoiceService {
     if (input.signal?.aborted) {
       throw new Error('Voice synthesis aborted');
     }
+    const text = spokenText(input.text).trim() || input.text;
     const opSignal = input.signal
       ? AbortSignal.any([this.disposeController.signal, input.signal])
       : this.disposeController.signal;
@@ -451,7 +452,7 @@ export class VoiceService {
       try {
         return await synthesizeElevenLabs({
           apiKey,
-          text: input.text,
+          text,
           ...(input.voice ? { voiceId: input.voice } : {}),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
@@ -470,7 +471,7 @@ export class VoiceService {
       try {
         return await synthesizeGoogleCloud({
           apiKey,
-          text: input.text,
+          text,
           ...(input.voice ? { voiceName: input.voice } : {}),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
@@ -491,7 +492,7 @@ export class VoiceService {
         return await synthesizeAzureSpeech({
           apiKey,
           region,
-          text: input.text,
+          text,
           ...(input.voice ? { voiceName: input.voice } : {}),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
@@ -514,7 +515,7 @@ export class VoiceService {
         const resp = await this.postServiceEndpoint(dest, '', {
           headers: { 'content-type': 'application/json' },
           signal: this.requestSignal(input.signal),
-          body: JSON.stringify({ text: input.text, voice: input.voice ?? 'default' }),
+          body: JSON.stringify({ text, voice: input.voice ?? 'default' }),
         });
         if (!resp.ok) {
           await resp.body?.cancel().catch(() => {});
@@ -540,7 +541,7 @@ export class VoiceService {
       const resp = await this.postServiceEndpoint(openaiDest, '/audio/speech', {
         headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
         signal: this.requestSignal(input.signal),
-        body: JSON.stringify({ model: 'gpt-4o-mini-tts', voice: input.voice ?? 'alloy', input: input.text }),
+        body: JSON.stringify({ model: 'gpt-4o-mini-tts', voice: input.voice ?? 'alloy', input: text }),
       });
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});

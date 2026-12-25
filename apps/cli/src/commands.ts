@@ -174,6 +174,12 @@ function answeredSession(ctx: SlashCommandContext): Pick<SessionRecord, 'id' | '
   return ctx.client.getState().sessions.find((session) => session.id === ctx.sessionId) ?? { id: ctx.sessionId, driverId: 'native' };
 }
 
+/** What `session.rewind` keeps when the message at `index` goes: everything before it, and nothing before the first one. */
+function backToBefore(messages: readonly { readonly id: string }[], index: number): { upToMessageId: string } | { clearAll: true } {
+  const before = messages[index - 1];
+  return before ? { upToMessageId: before.id } : { clearAll: true };
+}
+
 export function defineCommand(cmd: SlashCommandDef): SlashCommandDef {
   if (!cmd.name.trim() || !cmd.summary.trim() || !cmd.usage.trim()) {
     throw new Error(`Invalid slash command definition: "${cmd.name}"`);
@@ -477,12 +483,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         for (let i = msgs.length - 1; i >= 0; i -= 1) {
           if (msgs[i]?.role === 'user') { lastUserIdx = i; break; }
         }
-        if (lastUserIdx <= 0) {
-          ctx.write('Nothing earlier to rewind to (use /clear or /new to start fresh).\n');
+        if (lastUserIdx < 0) {
+          ctx.write('Nothing to undo.\n');
           return;
         }
         const undonePrompt = msgs[lastUserIdx]!.content;
-        const anchor = msgs[lastUserIdx - 1]!;
         const res = await ctx.client.call<{
           removedMessages: number;
           workspaceRestored?: boolean;
@@ -491,7 +496,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           leftAlone?: readonly string[];
         }>('session.rewind', {
           sessionId: ctx.sessionId,
-          upToMessageId: anchor.id,
+          ...backToBefore(msgs, lastUserIdx),
           restoreWorkspace: !ctx.sshActive,
         });
         ctx.pushUndoPrompt?.(undonePrompt);
@@ -530,15 +535,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (lastUserIdx < 0) { ctx.write('No prior user prompt to retry.\n'); return; }
         const replacement = args.join(' ').trim();
         const prompt = replacement || msgs[lastUserIdx]!.content;
-        let rewound: RollbackAnswer | undefined;
-        if (lastUserIdx > 0) {
-          rewound = await ctx.client.call<RollbackAnswer>('session.rewind', {
-            sessionId: ctx.sessionId,
-            upToMessageId: msgs[lastUserIdx - 1]!.id,
-            restoreWorkspace: !ctx.sshActive,
-          });
-          await ctx.client.loadSessionDetail(ctx.sessionId);
-        }
+        const rewound = await ctx.client.call<RollbackAnswer>('session.rewind', {
+          sessionId: ctx.sessionId,
+          ...backToBefore(msgs, lastUserIdx),
+          restoreWorkspace: !ctx.sshActive,
+        });
+        await ctx.client.loadSessionDetail(ctx.sessionId);
         await ctx.client.call('turn.send', { sessionId: ctx.sessionId, content: prompt });
         ctx.write(`${replacement ? 'Retrying with modified prompt...\n' : 'Retrying last prompt...\n'}${formatLeftAlone(rewound)}`);
       },

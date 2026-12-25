@@ -345,6 +345,8 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<String, String> {
         bun_bins.push(PathBuf::from("bun"));
         for bun in bun_bins {
             let mut cmd = Command::new(&bun);
+            // Bun would otherwise read the `.env` of whatever folder it is started in.
+            cmd.arg("--no-env-file");
             cmd.arg(&entry);
             let label = format!("{} {}", bun.display(), entry.display());
             if let Ok(pid) = spawn_daemon_with_log(&mut cmd, data_dir, &label) {
@@ -510,7 +512,8 @@ pub fn terminate_live_local_daemon_in(data_dir: &Path) -> Result<Option<u32>, St
         let _ = send_posix_signal(pid, 15); // SIGTERM
     }
 
-    for _ in 0..30 {
+    // A stopping daemon first ends the agent programs it runs, which can take some seconds each.
+    for _ in 0..200 {
         if !is_daemon_pid_alive(pid) && !is_daemon_reachable(&disc) {
             return Ok(Some(pid));
         }

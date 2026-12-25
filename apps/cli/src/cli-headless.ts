@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import type { EventEnvelope, SessionRecord, TurnUsage } from '@goodvibes/contracts';
+import { approvalChoices, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { ApprovalAnswerSchema, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { readLiveDiscovery } from './cli-daemon-bootstrap.ts';
@@ -795,8 +795,14 @@ export async function executeHeadlessRun(
     let stdinPermRl: ReturnType<typeof createInterface> | null = null;
     let stdinClosed = false;
     const pendingApprovalIds = new Set<string>();
-    const preloadedDecisions = new Map<string, { readonly approved: boolean; readonly scope: 'once' | 'session' | 'workspace'; readonly reason?: string | undefined }>();
-    const wildcardDecisions: Array<{ readonly approved: boolean; readonly scope: 'once' | 'session' | 'workspace'; readonly reason?: string | undefined }> = [];
+    interface StdinDecision {
+      readonly approved: boolean;
+      readonly scope: 'once' | 'session' | 'workspace';
+      readonly reason?: string | undefined;
+      readonly answers?: readonly ApprovalAnswer[] | undefined;
+    }
+    const preloadedDecisions = new Map<string, StdinDecision>();
+    const wildcardDecisions: StdinDecision[] = [];
     const trackedChildSessions = new Set<string>();
     const runningChildSessions = new Set<string>();
     const bufferedChildEnvelopes: EventEnvelope[] = [];
@@ -839,6 +845,7 @@ export async function executeHeadlessRun(
       approved: boolean,
       scope: 'once' | 'session' | 'workspace',
       reason?: string,
+      answers?: readonly ApprovalAnswer[],
     ): void => {
       pendingApprovalIds.delete(approvalId);
       void client.call('approval.resolve', {
@@ -846,6 +853,38 @@ export async function executeHeadlessRun(
         approved,
         scope,
         ...(reason ? { reason } : {}),
+        ...(answers ? { answers } : {}),
+      }).catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        // The card stays open when an answer does not fit it: another line may answer it.
+        const wanted = message.includes('offers only a lasting approval')
+          ? '"scope": "session"'
+          : message.includes('Answer every question') ? '"answers"' : undefined;
+        if (!wanted) return;
+        errOut(`Warning: ${sanitizeDisplayText(message)} Answer approval ${sanitizeDisplayText(approvalId)} with ${wanted} or "approved": false.\n`);
+        if (stdinClosed) {
+          resolveApprovalNow(approvalId, false, 'once', 'Permission stdin closed before approval response');
+        } else {
+          pendingApprovalIds.add(approvalId);
+        }
+      });
+    };
+
+    /** The answer of `--answer-permissions=allow`, or the no of a run that was given none. */
+    const answerByFlag = (approval: ApprovalRecord): void => {
+      const unanswerable = parsed.answerPermissions === 'allow' && Boolean(approval.questions?.length);
+      if (unanswerable) errOut(`A question needs an answer: declined ${sanitizeDisplayText(approval.id)}.\n`);
+      const allow = parsed.answerPermissions === 'allow' && !unanswerable;
+      void client.call('approval.resolve', {
+        approvalId: approval.id,
+        approved: allow,
+        // The first choice is once wherever once works.
+        scope: approvalChoices(approval)[0] ?? 'once',
+        reason: unanswerable
+          ? 'A question needs an answer'
+          : allow
+            ? 'Allowed via --answer-permissions=allow'
+            : 'Headless run requires explicit permission mode or --answer-permissions=allow',
       }).catch(() => {});
     };
 
@@ -864,7 +903,7 @@ export async function executeHeadlessRun(
         errOut('Warning: Ignoring invalid permission response on stdin (expected JSON object with boolean "approved").\n');
         return;
       }
-      const msg = parsedLine as { approvalId?: unknown; approved?: unknown; scope?: unknown; reason?: unknown; sessionId?: unknown };
+      const msg = parsedLine as { approvalId?: unknown; approved?: unknown; scope?: unknown; reason?: unknown; sessionId?: unknown; answers?: unknown };
       if (typeof msg.approved !== 'boolean') {
         errOut('Warning: Ignoring invalid permission response on stdin (missing boolean "approved").\n');
         return;
@@ -877,12 +916,18 @@ export async function executeHeadlessRun(
       }
       const scope = msg.scope === 'session' || msg.scope === 'workspace' ? msg.scope : 'once';
       const reason = typeof msg.reason === 'string' ? msg.reason : undefined;
+      const parsedAnswers = msg.answers === undefined ? undefined : ApprovalAnswerSchema.array().safeParse(msg.answers);
+      if (parsedAnswers && !parsedAnswers.success) {
+        errOut('Warning: Ignoring permission response on stdin with invalid "answers".\n');
+        return;
+      }
+      const answers = parsedAnswers?.data;
       if (msg.approvalId === '*' || msg.approvalId === undefined) {
         const nextPending = pendingApprovalIds.values().next().value as string | undefined;
         if (nextPending) {
-          resolveApprovalNow(nextPending, msg.approved, scope, reason);
+          resolveApprovalNow(nextPending, msg.approved, scope, reason, answers);
         } else if (wildcardDecisions.length < MAX_PRELOADED_DECISIONS) {
-          wildcardDecisions.push({ approved: msg.approved, scope, reason });
+          wildcardDecisions.push({ approved: msg.approved, scope, reason, answers });
         }
         return;
       }
@@ -891,13 +936,13 @@ export async function executeHeadlessRun(
         // (or a tracked child session). Otherwise queue in `preloadedDecisions` so pre-ack responses match
         // when `approval.requested` arrives for this session, without ever resolving another session's approval.
         if (pendingApprovalIds.has(msg.approvalId)) {
-          resolveApprovalNow(msg.approvalId, msg.approved, scope, reason);
+          resolveApprovalNow(msg.approvalId, msg.approved, scope, reason, answers);
         } else {
           if (preloadedDecisions.size >= MAX_PRELOADED_DECISIONS) {
             const oldestKey = preloadedDecisions.keys().next().value;
             if (oldestKey !== undefined) preloadedDecisions.delete(oldestKey);
           }
-          preloadedDecisions.set(msg.approvalId, { approved: msg.approved, scope, reason });
+          preloadedDecisions.set(msg.approvalId, { approved: msg.approved, scope, reason, answers });
         }
         return;
       }
@@ -1217,12 +1262,12 @@ export async function executeHeadlessRun(
           const exact = preloadedDecisions.get(approvalId);
           if (exact) {
             preloadedDecisions.delete(approvalId);
-            resolveApprovalNow(approvalId, exact.approved, exact.scope, exact.reason);
+            resolveApprovalNow(approvalId, exact.approved, exact.scope, exact.reason, exact.answers);
             return;
           }
           const wildcard = wildcardDecisions.shift();
           if (wildcard) {
-            resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason);
+            resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason, wildcard.answers);
             return;
           }
           if (stdinClosed) {
@@ -1232,15 +1277,7 @@ export async function executeHeadlessRun(
           pendingApprovalIds.add(approvalId);
           return;
         }
-        const allow = parsed.answerPermissions === 'allow';
-        void client.call('approval.resolve', {
-          approvalId: env.event.approval.id,
-          approved: allow,
-          scope: 'once',
-          reason: allow
-            ? 'Allowed via --answer-permissions=allow'
-            : 'Headless run requires explicit permission mode or --answer-permissions=allow',
-        }).catch(() => {});
+        answerByFlag(env.event.approval);
       } else if (env.event.type === 'turn.completed') {
         const finalContent = env.event.content ?? '';
         const failEarly = (stopReason: HeadlessStopReason, msg: string, content?: string): void => {
@@ -1346,12 +1383,12 @@ export async function executeHeadlessRun(
         const exact = preloadedDecisions.get(approvalId);
         if (exact) {
           preloadedDecisions.delete(approvalId);
-          resolveApprovalNow(approvalId, exact.approved, exact.scope, exact.reason);
+          resolveApprovalNow(approvalId, exact.approved, exact.scope, exact.reason, exact.answers);
           return;
         }
         const wildcard = wildcardDecisions.shift();
         if (wildcard) {
-          resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason);
+          resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason, wildcard.answers);
           return;
         }
         if (stdinClosed) {
@@ -1361,15 +1398,7 @@ export async function executeHeadlessRun(
         pendingApprovalIds.add(approvalId);
         return;
       }
-      const allow = parsed.answerPermissions === 'allow';
-      void client.call('approval.resolve', {
-        approvalId: env.event.approval.id,
-        approved: allow,
-        scope: 'once',
-        reason: allow
-          ? 'Allowed via --answer-permissions=allow'
-          : 'Headless run requires explicit permission mode or --answer-permissions=allow',
-      }).catch(() => {});
+      answerByFlag(env.event.approval);
     };
 
     const maybeFinishAfterChildSettled = (): void => {

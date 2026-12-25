@@ -1,7 +1,9 @@
 import { existsSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
+  type ApprovalRecord,
+  type ApprovalScope,
   AUTONOMY_LEVELS,
   AUTONOMY_LEVEL_SPECS,
   DRIVER_IDS,
@@ -13,7 +15,6 @@ import {
   type DriverId,
   type FleetNodeRecord,
   type PermissionMode,
-  type ReasoningEffort,
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
@@ -30,6 +31,7 @@ import {
   summarizePluginsReloadResponse,
 } from './plugin-command.ts';
 import { runPanelsSlashCommand } from './plugin-ui-events.ts';
+import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
@@ -162,8 +164,13 @@ export interface SlashCommandDef {
   readonly usage: string;
   /** Positional arg indices whose values are sensitive and must be masked in history/logs. */
   readonly secretArgIndices?: readonly number[] | undefined;
-  readonly complete?: ((partialArgs: readonly string[]) => readonly string[]) | undefined;
+  readonly complete?: ((partialArgs: readonly string[], approvals?: readonly ApprovalRecord[]) => readonly string[]) | undefined;
   readonly run: (args: string[], ctx: SlashCommandContext) => Promise<void> | void;
+}
+
+/** The session a command works on, with the program that answers it. */
+function answeredSession(ctx: SlashCommandContext): Pick<SessionRecord, 'id' | 'driverId' | 'model'> {
+  return ctx.client.getState().sessions.find((session) => session.id === ctx.sessionId) ?? { id: ctx.sessionId, driverId: 'native' };
 }
 
 export function defineCommand(cmd: SlashCommandDef): SlashCommandDef {
@@ -422,6 +429,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         });
         await ctx.client.loadSessionDetail(ctx.sessionId);
         ctx.refreshStatus?.();
+        // An outside program shortens its own conversation as a turn, which says itself how it went.
+        if (res.strategy === 'program') return;
         if (res.compacted) {
           ctx.write(
             `Compacted conversation (${res.messagesBefore} -> ${res.messagesAfter} messages${res.snapshotId ? `, snapshot ${sanitizeDisplayText(res.snapshotId)}` : ''}).\n`,
@@ -900,12 +909,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write('Usage: /model <provider/model|default>\n');
           return;
         }
-        const nextModel = model === 'default' ? null : model;
-        await ctx.client.call('session.update', {
-          sessionId: ctx.sessionId,
-          model: nextModel,
-        });
-        await ctx.client.call('settings.set', { key: 'model.default', value: nextModel }).catch(() => {});
+        await setSessionModel(ctx.client, answeredSession(ctx), model === 'default' ? undefined : model);
         ctx.refreshStatus?.();
         ctx.write(model === 'default' ? 'Session model reset to default.\n' : `Session model set to "${sanitizeDisplayText(model)}".\n`);
       },
@@ -914,24 +918,22 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'effort',
       category: 'model',
       summary: 'Open Reasoning Effort picker modal, or set default reasoning effort directly',
-      usage: `/effort [<${REASONING_EFFORTS.join('|')}>]`,
+      usage: `/effort [<${REASONING_EFFORTS.join('|')}>] (or a level the session's program offers)`,
       complete: (a) => (a.length <= 1 ? REASONING_EFFORTS : []),
       async run(args, ctx) {
-        const eff = args[0] as ReasoningEffort | undefined;
-        if (!eff) {
-          if (ctx.openWorkspaceModal) {
-            await ctx.openWorkspaceModal('effort');
-            return;
-          }
-          ctx.write(`Usage: /effort <${REASONING_EFFORTS.join('|')}>\n`);
+        const eff = args[0];
+        if (!eff && ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('effort');
           return;
         }
-        if (!REASONING_EFFORTS.includes(eff)) {
-          ctx.write(`Usage: /effort <${REASONING_EFFORTS.join('|')}>\n`);
+        const session = answeredSession(ctx);
+        const levels = (await effortItems(ctx.client, session)).map((item) => item.id);
+        if (!eff || !levels.includes(eff)) {
+          ctx.write(levels.length > 0 ? `Usage: /effort <${levels.map(sanitizeDisplayText).join('|')}>\n` : 'This model has no thinking levels to choose from.\n');
           return;
         }
-        await ctx.client.call('settings.set', { key: 'model.reasoningEffort', value: eff });
-        ctx.write(`Reasoning effort set to "${eff}".\n`);
+        await setSessionEffort(ctx.client, session, eff);
+        ctx.write(`Reasoning effort set to "${sanitizeDisplayText(eff)}".\n`);
       },
     }),
     defineCommand({
@@ -1128,14 +1130,24 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'approve',
       category: 'permissions',
       summary: 'Approve a pending policy request',
-      usage: '/approve <id> [once|session|workspace]',
-      complete: (a) => (a.length === 2 ? ['once', 'session', 'workspace'] : []),
+      usage: '/approve <id> [once|session|workspace|always]',
+      complete: (a, approvals) => {
+        if (a.length !== 2) return [];
+        const card = approvals?.find((p) => p.id === a[0]);
+        const offered = card ? approvalChoices(card) : undefined;
+        return ['once', 'session', 'workspace', 'always'].filter((s) => !offered || offered.some((o) => o === s));
+      },
       async run(args, ctx) {
         const id = args[0];
-        if (!id) { ctx.write('Usage: /approve <id> [once|session|workspace]\n'); return; }
-        const scope = args[1] === 'session' || args[1] === 'workspace' ? args[1] : 'once';
-        await ctx.client.call('approval.resolve', { approvalId: id, approved: true, scope });
-        ctx.write(`Approved ${sanitizeDisplayText(id)} (${scope}).\n`);
+        if (!id) { ctx.write('Usage: /approve <id> [once|session|workspace|always]\n'); return; }
+        const scope = args[1] === 'session' || args[1] === 'workspace' || args[1] === 'always' ? args[1] : 'once';
+        const card = ctx.client.getState().approvals.find((p) => p.id === id);
+        if (card && !approvalChoices(card).includes(scope)) {
+          ctx.write(`${unofferedApprovalText(card, scope)}\n`);
+          return;
+        }
+        const res = await ctx.client.call<{ scope?: ApprovalScope }>('approval.resolve', { approvalId: id, approved: true, scope });
+        ctx.write(`${approvedText(res?.scope)}: ${sanitizeDisplayText(id)}.\n`);
       },
     }),
     defineCommand({
@@ -1948,10 +1960,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'login',
       category: 'model',
-      summary: 'Sign in to a subscription (OpenAI Codex, GitHub Copilot, Claude) or store an API key',
-      usage: '/login [openai-codex|github-copilot|claude-code|<provider>|<ENV_KEY> <value>]',
+      summary: 'Sign in to a subscription (OpenAI Codex, GitHub Copilot, Claude, Antigravity) or store an API key',
+      usage: '/login [openai-codex|github-copilot|claude-code|antigravity|<provider>|<ENV_KEY> <value>]',
       secretArgIndices: [1],
-      complete: (a) => (a.length <= 1 ? ['openai-codex', 'github-copilot', 'claude-code', 'openai', 'anthropic', 'google', 'openrouter'] : []),
+      complete: (a) => (a.length <= 1 ? ['openai-codex', 'github-copilot', 'claude-code', 'antigravity', 'openai', 'anthropic', 'google', 'openrouter'] : []),
       async run(args, ctx) {
         const rawTarget = args[0]?.trim();
         if (!rawTarget && ctx.openWorkspaceModal) {
@@ -1974,9 +1986,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             'github-copilot': 'github-copilot',
             claude: 'claude-code',
             'claude-code': 'claude-code',
+            antigravity: 'antigravity',
+            agy: 'antigravity',
           };
           const resolved = aliasMap[lower] ?? target;
-          const isSub = resolved === 'openai-codex' || resolved === 'github-copilot' || resolved === 'claude-code';
+          const isSub = resolved === 'openai-codex' || resolved === 'github-copilot' || resolved === 'claude-code' || resolved === 'antigravity';
           await ctx.openWorkspaceModal('providers', {
             initialQuery: resolved,
             ...(isSub ? { initialTab: 'subscriptions' } : {}),
@@ -2001,7 +2015,23 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`Open ${sanitizeDisplayText(flow.authorizationUrl ?? '')} to sign in to OpenAI ChatGPT / Codex subscription (flow ${sanitizeDisplayText(flow.flowId)}).\n`);
           return;
         }
-        ctx.write('Usage: /login [openai-codex|github-copilot|claude-code]  OR  /login <ENV_KEY> <value>\n');
+        if (lower === 'antigravity' || lower === 'agy') {
+          const flow = await ctx.client.call<{ authorizationUrl?: string; flowId: string; status: string; message?: string }>('auth.subscription.start', {
+            provider: 'antigravity',
+            ...(ctx.sshActive ? { remote: true } : {}),
+          });
+          let state = flow;
+          // Antigravity prints its link only once it has started.
+          for (let asked = 0; !state.authorizationUrl && state.status === 'pending' && asked < 60; asked++) {
+            await new Promise<void>((done) => setTimeout(done, 1_000));
+            state = { ...flow, ...(await ctx.client.call<{ status: string; authorizationUrl?: string; message?: string }>('auth.subscription.status', { flowId: flow.flowId })) };
+          }
+          ctx.write(state.authorizationUrl
+            ? `Open ${sanitizeDisplayText(state.authorizationUrl)} to sign in to Antigravity (flow ${sanitizeDisplayText(flow.flowId)}).\n`
+            : `${sanitizeDisplayText(state.message ?? 'Antigravity did not give a sign-in link.')}\n`);
+          return;
+        }
+        ctx.write('Usage: /login [openai-codex|github-copilot|claude-code|antigravity]  OR  /login <ENV_KEY> <value>\n');
       },
     }),
     defineCommand({

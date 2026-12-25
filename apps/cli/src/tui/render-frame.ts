@@ -1,4 +1,4 @@
-import { inferRouteKindFromUrl } from '@goodvibes/client-runtime';
+import { inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
 import { holdsOnlyStarted } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
@@ -39,6 +39,9 @@ import {
   isTurnRunning,
   describeRunning,
   layoutTranscript,
+  offeredNextMessage,
+  shownBackgroundWork,
+  stopKey,
   type ActiveWorkspaceModal,
   type TuiSessionState,
 } from './tui-state.ts';
@@ -581,6 +584,9 @@ export function renderTuiFrame(s: TuiSessionState): void {
   if (s.closed || !s.compositor.isActive()) return;
   const st = s.client.getState();
   const cur = getActiveSession(s);
+  const nextMessage = offeredNextMessage(s);
+  const backgroundWork = shownBackgroundWork(s);
+  const isBeingStopped = isStopping(st, s.activeSessionId);
   const pendingApproval = st.approvals.find(
     (a) => a.sessionId === s.activeSessionId && !s.resolvingApprovalIds.has(a.id),
   );
@@ -663,8 +669,15 @@ export function renderTuiFrame(s: TuiSessionState): void {
         ? {
             throbberText: describeRunning(s),
             throbberElapsedMs: s.turnStartedAt !== null ? Math.max(0, Date.now() - s.turnStartedAt) : 0,
+            ...(isBeingStopped ? {} : { throbberKey: { key: stopKey(s), does: 'interrupt' } }),
           }
-        : {}),
+        : backgroundWork !== undefined
+          ? {
+              throbberText: isBeingStopped ? describeRunning(s) : backgroundWork,
+              // In an agent's session Esc goes back, and Ctrl+C leaves.
+              ...(isBeingStopped || stopKey(s) !== 'esc' ? {} : { throbberKey: { key: 'esc', does: 'stop' } }),
+            }
+          : {}),
     },
     splash: {
       workingDir: s.cwd,
@@ -677,7 +690,9 @@ export function renderTuiFrame(s: TuiSessionState): void {
     },
     transcriptLines: displayLines,
     composer: s.composer,
+    ...(nextMessage && !pendingApproval ? { nextMessage: sanitizeDisplayText(nextMessage.text) } : {}),
     pendingApproval,
+    ...(pendingApproval?.questions ? { questionIndex: s.questionProgress.get(pendingApproval.id)?.length ?? 0 } : {}),
     queued,
     fleetPaneOpen: s.fleetPaneOpen,
     fleetNodes: st.fleet.filter((n) => !n.isBackgroundService),

@@ -1,5 +1,7 @@
 import { rankProviders } from '@goodvibes/client-runtime';
+import { programSetupAction, programVersionLine, updateForTerminal, type ProgramSetup } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
+import { sanitizeDisplayText } from '../ansi-sanitize.ts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
   beginModal,
@@ -271,7 +273,7 @@ export function buildMcpWorkspaceModal(input: {
 
 export type ProviderFilterTab = 'all' | 'subscriptions' | 'configured' | 'unconfigured';
 
-export type SubscriptionAuthKind = 'openai-codex' | 'github-copilot' | 'claude-code' | 'codex';
+export type SubscriptionAuthKind = 'openai-codex' | 'github-copilot' | 'claude-code' | 'codex' | 'antigravity';
 
 export interface ProviderModalEntry {
   readonly id: string;
@@ -283,6 +285,9 @@ export interface ProviderModalEntry {
   readonly configured: boolean;
   readonly localOnly?: boolean | undefined;
   readonly subscriptionProvider?: SubscriptionAuthKind | undefined;
+  /** One of a program's own sign-in methods other than its usual one, and what it uses. */
+  readonly signInMethod?: string | undefined;
+  readonly signInNote?: string | undefined;
   readonly defaultModels: readonly string[];
   readonly modelCount?: number | undefined;
 }
@@ -297,6 +302,8 @@ export interface ProviderOAuthModalState {
   readonly localCallbackListening?: boolean | undefined;
   readonly expiresInSec?: number | undefined;
   readonly message?: string | undefined;
+  /** The program's sign-in page shows a code to paste here. */
+  readonly acceptsCode?: boolean | undefined;
 }
 
 export function filterProviderModalEntries(
@@ -465,6 +472,17 @@ export function buildProvidersModal(input: {
         : '';
       const rawCodeDraft = input.codeDraft ?? '';
       const maskedCode = rawCodeDraft.length > 0 ? '•'.repeat(Math.min(28, rawCodeDraft.length)) : '';
+      if (oi.kind === 'harness') {
+        return [
+          { text: oi.message ?? (urlDisplay ? 'Finish signing in on this page:' : 'Starting sign-in…'), style: { fg: tokens.brand, bold: true } },
+          ...(urlDisplay ? [{ text: urlDisplay, style: { fg: tokens.textMuted } }] : []),
+          ...(oi.acceptsCode ? [{ text: `Paste the code from the page: ▏ ${maskedCode}▌`, style: { fg: tokens.text } }] : []),
+          {
+            text: `${oi.acceptsCode ? 'Enter sends the code. ' : ''}${urlDisplay ? 'Ctrl+Y copies the link. ' : ''}Esc cancels.`,
+            style: { fg: tokens.textFaint },
+          },
+        ];
+      }
       return [
         { text: oi.localCallbackListening ? '● Browser sign-in open (listening on localhost:1455…)' : 'Open sign-in URL in browser, then paste callback URL/code:', style: { fg: tokens.brand, bold: true } },
         ...(urlDisplay ? [{ text: urlDisplay, style: { fg: tokens.textMuted } }] : []),
@@ -499,7 +517,7 @@ export function buildProvidersModal(input: {
     } else if (focused) {
       lines.push(
         { text: focused.displayName ?? focused.id, style: { fg: tokens.text, bold: true } },
-        { text: `${focused.id}${focused.subscriptionProvider ? ' · OAuth subscription' : focused.protocol ? ` · ${focused.protocol}` : ''}`, style: { fg: tokens.brand } },
+        { text: `${focused.id}${focused.signInNote ? '' : focused.subscriptionProvider ? ' · OAuth subscription' : focused.protocol ? ` · ${focused.protocol}` : ''}`, style: { fg: tokens.brand } },
         { text: '' },
         { text: `Status: ${focused.configured ? '● signed in / configured' : '○ not configured'}`, style: { fg: focused.configured ? tokens.success : tokens.warning } },
       );
@@ -509,7 +527,7 @@ export function buildProvidersModal(input: {
             ? 'Auth: OpenAI ChatGPT / Codex OAuth PKCE (browser sign-in)'
             : focused.subscriptionProvider === 'github-copilot'
               ? 'Auth: GitHub Copilot OAuth Device Flow'
-              : 'Auth: Claude Pro / Max CLI OAuth subscription',
+              : `Auth: ${focused.signInNote ?? 'the program\'s own sign-in'}`,
           style: { fg: tokens.textMuted },
         });
       } else if (focused.apiKeyEnv) {
@@ -533,7 +551,9 @@ export function buildProvidersModal(input: {
           text: focused.subscriptionProvider
             ? (focused.configured
                 ? 'Press Enter to re-authenticate, Ctrl+X to sign out, or Ctrl+O for models.'
-                : 'Press Enter to start OAuth subscription sign-in.')
+                : focused.signInNote
+                  ? 'Press Enter to sign in.'
+                  : 'Press Enter to start OAuth subscription sign-in.')
             : focused.localOnly
               ? 'Press Ctrl+R to probe local server, or Ctrl+O to browse models.'
               : 'Press Enter to set encrypted API key, Ctrl+X to remove, or Ctrl+O for models.',
@@ -580,6 +600,37 @@ export interface DriverModalEntry {
   readonly e2eTestingPaused?: boolean | undefined;
   readonly active?: boolean | undefined;
   readonly models?: readonly string[] | undefined;
+  /** For a program GoodVibes can install and update. */
+  readonly setup?: ProgramSetup | undefined;
+}
+
+/** The keys that install, update or remove a program now, with their names in the footer. */
+export function driverSetupKeys(setup: ProgramSetup): ReadonlyArray<{
+  readonly key: string;
+  readonly label: string;
+  readonly action: 'install' | 'update' | 'cancel' | 'removeCopy';
+}> {
+  if (setup.job?.status === 'running') return setup.job.canCancel ? [{ key: 'x', label: 'cancel', action: 'cancel' }] : [];
+  const action = programSetupAction(setup);
+  return [
+    ...(action === 'install' ? [{ key: 'i', label: 'install', action } as const] : []),
+    ...(action === 'update' ? [{ key: 'u', label: 'update', action } as const] : []),
+    ...(setup.isOwnCopy ? [{ key: 'd', label: 'remove copy', action: 'removeCopy' } as const] : []),
+  ];
+}
+
+function driverSetupLines(setup: ProgramSetup, tokens: TuiThemeTokens): InsetLine[] {
+  const { problem, job } = setup;
+  const terminalCommand = updateForTerminal(setup);
+  return [
+    { text: programVersionLine(setup), style: { fg: setup.isBehind ? tokens.warning : tokens.textMuted } },
+    ...(job ? [{ text: sanitizeDisplayText(job.message), style: { fg: job.status === 'failed' ? tokens.warning : tokens.brand } }] : []),
+    ...(problem ? [{ text: sanitizeDisplayText(problem), style: { fg: tokens.warning } }] : []),
+    ...(programSetupAction(setup) === 'install'
+      ? [{ text: `Press i to run the model provider's own installer: ${setup.installCommand}`, style: { fg: tokens.textFaint } }]
+      : []),
+    ...(terminalCommand ? [{ text: `Update it in a terminal: ${sanitizeDisplayText(terminalCommand)}`, style: { fg: tokens.textFaint } }] : []),
+  ];
 }
 
 export function buildDriversModal(input: {
@@ -610,13 +661,19 @@ export function buildDriversModal(input: {
   const frame = beginModal(input.cols, input.rows, {
     title: 'Agent Drivers & Harnesses',
     sub: `${input.drivers.filter((d) => d.installed).length} of ${input.drivers.length} installed`,
-    hints: [['↑↓', 'move'], ['⏎', 'switch driver'], ['esc', 'close']],
+    hints: [
+      ['↑↓', 'move'],
+      ['⏎', 'switch driver'],
+      ...(focused?.setup ? driverSetupKeys(focused.setup).map(({ key, label }): [string, string] => [key, label]) : []),
+      ['esc', 'close'],
+    ],
     height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
     isLight: input.isLight,
   });
 
+  const setupLines = focused?.setup ? driverSetupLines(focused.setup, tokens) : [];
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   if (twoCol) {
     const listX1 = frame.l + Math.floor((frame.r - frame.l + 1) * 0.54);
@@ -632,6 +689,7 @@ export function buildDriversModal(input: {
             { text: '' },
             { text: `Installed: ${focused.installed ? 'yes' : 'no'}`, style: { fg: focused.installed ? tokens.success : tokens.warning } },
             { text: `Authenticated: ${focused.authenticated ? 'yes' : 'not detected'}`, style: { fg: focused.authenticated ? tokens.success : tokens.textMuted } },
+            ...setupLines,
             ...(focused.active ? [{ text: 'Current active harness for this session.', style: { fg: tokens.brand } }] : []),
             ...(focused.e2eTestingPaused
               ? [{ text: '' }, { text: 'Paused: live Antigravity execution is disabled until Google clarifies Terms of Service.', style: { fg: tokens.warning } }]
@@ -645,6 +703,12 @@ export function buildDriversModal(input: {
     const innerW = Math.max(1, frame.r - frame.l + 1);
     if (input.statusNotice && curTop <= frame.bottom) {
       frame.canvas.put(frame.l, curTop, clipText(input.statusNotice, innerW), { fg: tokens.warning, bold: true });
+      curTop += 1;
+    }
+    // Two lines are enough for the version and what is being done about it.
+    for (const line of setupLines.slice(0, 2)) {
+      if (curTop >= frame.bottom) break;
+      frame.canvas.put(frame.l, curTop, clipText(line.text, innerW), line.style ?? {});
       curTop += 1;
     }
     const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });

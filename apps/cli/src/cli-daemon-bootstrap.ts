@@ -1260,7 +1260,8 @@ export function resolveDetachedDaemonCommand(
     }
     const repoDaemonEntry = resolve(moduleDir, '../../daemon/src/index.ts');
     if (exists(repoDaemonEntry)) {
-      return [resolvedExec, repoDaemonEntry];
+      // Bun would otherwise read the `.env` of the project the daemon happens to start in.
+      return [resolvedExec, '--no-env-file', repoDaemonEntry];
     }
   }
 

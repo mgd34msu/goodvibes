@@ -1,9 +1,12 @@
 import {
   AUTONOMY_LEVELS,
   MAX_ATTACHMENT_BYTES,
+  type ApprovalScope,
   type EventEnvelope,
 } from '@goodvibes/contracts';
+import { approvalChoices, approvedText, unofferedApprovalText } from '@goodvibes/client-runtime';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
+import { setSessionModel } from '../program-models.ts';
 import {
   handlePluginDaemonEvent,
   handlePluginsPanelsMouseHit,
@@ -53,11 +56,14 @@ import {
   isSessionScopedWorkspaceModal,
   isTurnRunning,
   lastVisibleTreeRow,
+  offeredNextMessage,
   persistSessionFolds,
   rebuildTranscriptLines,
   resetMidStreamBuffers,
   scrollToTreeRow,
   showKeptNote,
+  shownBackgroundWork,
+  stopActiveSession,
   syncMessages,
   treeBlockAt,
   treeRowAt,
@@ -70,6 +76,16 @@ import type { PaintedWorkTreeBlock, WorkTreeKeyAction } from './work-tree.ts';
 const APPROVAL_KEY_GRACE_MS = 600;
 const APPROVAL_SCOPE_CONFIRM_MS = 5_000;
 const APPROVAL_SCOPE_CONFIRM_MIN_DELAY_MS = 250;
+
+/** The scope an approval key asks for; `n` asks for none. */
+function approvalKeyScope(key: string): ApprovalScope | undefined {
+  return key === 'y' ? 'once' : key === 'a' ? 'session' : key === 'w' ? 'workspace' : key === 'A' ? 'always' : undefined;
+}
+
+/** How the confirmation of a lasting approval names it. */
+function lastingApprovalName(scope: 'session' | 'workspace' | 'always'): string {
+  return scope === 'always' ? 'lasting' : `persistent ${scope}`;
+}
 
 /** Paste what the clipboard holds: text goes wherever typing would, an image goes into the message. */
 async function pasteFromClipboard(tui: TuiSessionState, actions: TuiSessionActions): Promise<void> {
@@ -449,10 +465,9 @@ export function handleTerminalEvent(
                     const hostGen = tui.hostGen;
                     const targetSessionId = tui.activeWorkspaceModal.sessionId ?? tui.activeSessionId;
                     actions.closeModal(null);
-                    void tui.client.call('session.update', { sessionId: targetSessionId, model: target.model.id })
+                    void setSessionModel(tui.client, { id: targetSessionId, driverId: 'native' }, target.model.id)
                       .then(() => {
                         if (tui.closed || tui.hostGen !== hostGen) return;
-                        void tui.client.call('settings.set', { key: 'model.default', value: target.model.id }).catch(() => {});
                         actions.setTransientStatus(`Model set to "${target.model.id}"`);
                       })
                       .catch((err) => {
@@ -663,14 +678,20 @@ export function handleTerminalEvent(
           pendingApproval
           && frame.visibleApprovalId === pendingApproval.id
           && pendingApproval.id === tui.shownApprovalId
-          && (key === 'y' || key === 'a' || key === 'w' || key === 'n')
+          && !pendingApproval.questions?.length
+          && (key === 'y' || key === 'a' || key === 'w' || key === 'A' || key === 'n')
         ) {
           if (!approvalReady) {
             actions.setTransientStatus('Approval just appeared — review and click again to confirm', 1500);
             return;
           }
-          if (key === 'a' || key === 'w') {
-            const targetScope: 'session' | 'workspace' = key === 'a' ? 'session' : 'workspace';
+          const wanted = approvalKeyScope(key);
+          if (wanted && !approvalChoices(pendingApproval).includes(wanted)) {
+            actions.setTransientStatus(unofferedApprovalText(pendingApproval, wanted));
+            return;
+          }
+          if (wanted && wanted !== 'once') {
+            const targetScope = wanted;
             const now = Date.now();
             const curConfirm = tui.pendingApprovalScopeConfirm;
             const sameArmed =
@@ -686,7 +707,7 @@ export function handleTerminalEvent(
                 expiresAt: now + APPROVAL_SCOPE_CONFIRM_MS,
               };
               actions.setTransientStatus(
-                `Click "${key}" again within 5s to confirm persistent ${targetScope} approval for "${pendingApproval.toolName}" (Esc/n to cancel)`,
+                `Click "${key}" again within 5s to confirm ${lastingApprovalName(targetScope)} approval for "${pendingApproval.toolName}" (Esc/n to cancel)`,
                 APPROVAL_SCOPE_CONFIRM_MS,
               );
               return;
@@ -699,13 +720,13 @@ export function handleTerminalEvent(
           tui.pendingApprovalScopeConfirm = null;
           tui.resolvingApprovalIds.add(pendingApproval.id);
           actions.renderNow();
-          void tui.client.call('approval.resolve', {
+          void tui.client.call<{ scope?: ApprovalScope }>('approval.resolve', {
             approvalId: pendingApproval.id,
             approved: key !== 'n',
-            scope: key === 'a' ? 'session' : key === 'w' ? 'workspace' : 'once',
-          }).then(() => {
+            scope: wanted ?? 'once',
+          }).then((res) => {
             if (tui.closed || tui.hostGen !== hostGen) return;
-            actions.setTransientStatus(`Approval ${key === 'n' ? 'denied' : 'approved'}`);
+            actions.setTransientStatus(key === 'n' ? 'Approval denied' : approvedText(res?.scope));
           }).catch((err) => {
             if (tui.closed || tui.hostGen !== hostGen) return;
             actions.setTransientStatus(`Approval error: ${err instanceof Error ? err.message : String(err)}`);
@@ -1042,8 +1063,7 @@ export function handleTerminalEvent(
       return;
     }
     if (isTurnRunning(tui)) {
-      void tui.client.call('turn.cancel', { sessionId: tui.activeSessionId }).catch(() => {});
-      actions.setTransientStatus('Cancelled active turn');
+      stopActiveSession(tui, actions.setTransientStatus);
     } else if (!tui.composer.isEmpty()) {
       tui.composer.clear();
       actions.renderNow();
@@ -1100,13 +1120,18 @@ export function handleTerminalEvent(
       actions.renderNow();
       return;
     }
+    const suggestion = offeredNextMessage(tui);
+    if (suggestion) {
+      tui.dismissedSuggestion = suggestion.messageId;
+      actions.renderNow();
+      return;
+    }
     const startedFrom = tui.openedFrom.at(-1);
     if (startedFrom !== undefined) {
       // An agent works on when its session is left; Ctrl+C is what stops it.
       showSession(tui, actions, startedFrom, tui.openedFrom.slice(0, -1));
-    } else if (isTurnRunning(tui)) {
-      void tui.client.call('turn.cancel', { sessionId: tui.activeSessionId }).catch(() => {});
-      actions.setTransientStatus('Cancelled active turn');
+    } else if (isTurnRunning(tui) || shownBackgroundWork(tui) !== undefined) {
+      stopActiveSession(tui, actions.setTransientStatus);
     } else if (tui.fleetPaneOpen) {
       tui.fleetPaneOpen = false;
       actions.renderNow();
@@ -1257,9 +1282,10 @@ export function handleTerminalEvent(
     && !exitedWorkTreeThisEvent
     && tui.composer.isEmpty()
     && !ev.ctrl
-    && !ev.alt
     && !ev.shift
-    && exactChar === 'd'
+    && ev.name === 'd'
+    // A typed answer may begin with any letter; Alt+D types nothing and still opens the full text.
+    && (ev.alt || !pendingApproval.questions?.[tui.questionProgress.get(pendingApproval.id)?.length ?? 0]?.allowText)
   ) {
     actions.openApprovalDetailModal(pendingApproval);
     return;
@@ -1278,11 +1304,19 @@ export function handleTerminalEvent(
     && tui.composer.isEmpty()
     && !ev.ctrl
     && !ev.alt
-    && !ev.shift
-    && (exactChar === 'y' || exactChar === 'a' || exactChar === 'w' || exactChar === 'n')
+    && (!ev.shift || exactChar === 'A')
+    && !pendingApproval.questions?.length
+    && (exactChar === 'y' || exactChar === 'a' || exactChar === 'w' || exactChar === 'n'
+      // A message may begin with a capital A: it is an answer only where the card offers always.
+      || (exactChar === 'A' && approvalChoices(pendingApproval).includes('always')))
   ) {
-    if (exactChar === 'a' || exactChar === 'w') {
-      const targetScope: 'session' | 'workspace' = exactChar === 'a' ? 'session' : 'workspace';
+    const wanted = approvalKeyScope(exactChar);
+    if (wanted && !approvalChoices(pendingApproval).includes(wanted)) {
+      actions.setTransientStatus(unofferedApprovalText(pendingApproval, wanted));
+      return;
+    }
+    if (wanted && wanted !== 'once') {
+      const targetScope = wanted;
       const curConfirm = tui.pendingApprovalScopeConfirm;
       const sameArmed =
         curConfirm !== null
@@ -1297,7 +1331,7 @@ export function handleTerminalEvent(
           expiresAt: nowMs + APPROVAL_SCOPE_CONFIRM_MS,
         };
         actions.setTransientStatus(
-          `Press "${exactChar}" again within 5s to confirm persistent ${targetScope} approval for "${pendingApproval.toolName}" (Esc/n to cancel)`,
+          `Press "${exactChar}" again within 5s to confirm ${lastingApprovalName(targetScope)} approval for "${pendingApproval.toolName}" (Esc/n to cancel)`,
           APPROVAL_SCOPE_CONFIRM_MS,
         );
         return;
@@ -1310,13 +1344,13 @@ export function handleTerminalEvent(
     const hostGen = tui.hostGen;
     tui.resolvingApprovalIds.add(pendingApproval.id);
     actions.renderNow();
-    void tui.client.call('approval.resolve', {
+    void tui.client.call<{ scope?: ApprovalScope }>('approval.resolve', {
       approvalId: pendingApproval.id,
       approved: exactChar !== 'n',
-      scope: exactChar === 'a' ? 'session' : exactChar === 'w' ? 'workspace' : 'once',
-    }).then(() => {
+      scope: wanted ?? 'once',
+    }).then((res) => {
       if (tui.closed || tui.hostGen !== hostGen) return;
-      actions.setTransientStatus(`Approval ${exactChar === 'n' ? 'denied' : 'approved'}`);
+      actions.setTransientStatus(exactChar === 'n' ? 'Approval denied' : approvedText(res?.scope));
     }).catch((err) => {
       if (tui.closed || tui.hostGen !== hostGen) return;
       actions.setTransientStatus(`Approval error: ${err instanceof Error ? err.message : String(err)}`);
@@ -1457,6 +1491,14 @@ export function handleTerminalEvent(
     actions.submitComposer();
     return;
   }
+  if ((ev.name === 'tab' || ev.name === 'right') && !ev.shift && !ev.ctrl && !ev.alt) {
+    const suggestion = offeredNextMessage(tui);
+    if (suggestion) {
+      tui.composer.setValue(stripAllAnsi(suggestion.text));
+      actions.renderNow();
+      return;
+    }
+  }
   if (ev.name === 'tab') {
     actions.completeComposerToken();
     return;
@@ -1475,6 +1517,7 @@ export function handleTerminalEvent(
   if (ev.char && !ev.ctrl && !ev.alt) {
     tui.composer.insert(ev.char);
     actions.renderNow();
+    if (tui.composer.getDisplayText() === '/') void actions.refreshPluginCommands?.();
   }
 }
 

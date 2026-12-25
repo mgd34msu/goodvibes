@@ -496,7 +496,7 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
         realpath: (p) => p,
         which: () => null,
       }),
-    ).toEqual(['/usr/bin/bun', '/repo/apps/daemon/src/index.ts']);
+    ).toEqual(['/usr/bin/bun', '--no-env-file', '/repo/apps/daemon/src/index.ts']);
 
     // When detached spawn publishes daemon.json, CLI A gets embeddedDaemon=null so exiting CLI A
     // never stops the shared daemon that CLI B attached to.

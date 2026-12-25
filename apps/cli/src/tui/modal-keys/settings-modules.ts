@@ -1,4 +1,5 @@
 import {
+  acpSelection,
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
   DRIVER_IDS,
@@ -9,6 +10,7 @@ import {
   type PermissionMode,
 } from '@goodvibes/contracts';
 import type { WorkspaceModalKind } from '../../commands.ts';
+import { modelNames, setSessionModel } from '../../program-models.ts';
 import {
   filterModuleModalEntries,
   filterSessionModalEntries,
@@ -20,7 +22,7 @@ import {
 } from '../modals.ts';
 import { getAllTuiThemes } from '../themes.ts';
 import { deleteLastCodePoint } from '../width.ts';
-import { getCurrentAutonomyLevel, setReplyDetails, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
+import { getActiveSession, getCurrentAutonomyLevel, setReplyDetails, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
 import {
   type ModalKeyEvent,
   type ModalNav,
@@ -597,6 +599,21 @@ export function handleModulesModalKey(
   return;
 }
 
+/** Reads the models a program can run, for the setup's Default Model field. */
+export function loadSetupModels(
+  tui: TuiSessionState,
+  wm: Extract<ActiveWorkspaceModal, { kind: 'setup' }>,
+  driverId: DriverId,
+): void {
+  const session = getActiveSession(tui);
+  wm.modelNames = { driverId, names: [] };
+  void modelNames(tui.client, { driverId, model: driverId === session.driverId ? session.model : undefined })
+    .then((names) => {
+      if (wm.modelNames?.driverId === driverId) wm.modelNames = { driverId, names };
+    })
+    .catch(() => {});
+}
+
 export function handleOnboardingModalKey(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -643,7 +660,13 @@ export function handleOnboardingModalKey(
           ? ['native']
           : DRIVER_IDS;
         const curIdx = allowed.indexOf(f.value as DriverId);
-        fields[wm.selectedIndex] = { ...f, value: allowed[(curIdx + 1) % allowed.length]!, dirty: true, validationError: undefined };
+        const driverId = allowed[(curIdx + 1) % allowed.length]!;
+        fields[wm.selectedIndex] = { ...f, value: driverId, dirty: true, validationError: undefined };
+        // Another program has models of its own, and GoodVibes keeps the one last picked for it.
+        const modelIdx = fields.findIndex((field) => field.id === 'model');
+        const modelField = fields[modelIdx];
+        if (modelField) fields[modelIdx] = { ...modelField, value: 'auto', dirty: false, validationError: undefined };
+        loadSetupModels(tui, wm, driverId);
       } else if (f.id === 'theme') {
         const themeChoices = ['auto', ...getAllTuiThemes(tui.dataDir).map((t) => t.id)];
         const curIdx = themeChoices.indexOf(String(f.value));
@@ -652,9 +675,9 @@ export function handleOnboardingModalKey(
         const curIdx = REASONING_EFFORTS.indexOf(String(f.value) as (typeof REASONING_EFFORTS)[number]);
         fields[wm.selectedIndex] = { ...f, value: REASONING_EFFORTS[(curIdx + 1) % REASONING_EFFORTS.length]!, dirty: true, validationError: undefined };
       } else if (f.id === 'model') {
-        const quickModels = ['auto', 'gpt-5', 'claude-sonnet-4-6', 'gemini-2.5-pro', 'o3'];
-        const curIdx = quickModels.indexOf(String(f.value));
-        fields[wm.selectedIndex] = { ...f, value: quickModels[(curIdx + 1) % quickModels.length]!, dirty: true, validationError: undefined };
+        const names = ['auto', ...(wm.modelNames?.names ?? [])];
+        const curIdx = names.indexOf(acpSelection(String(f.value)).model ?? 'auto');
+        fields[wm.selectedIndex] = { ...f, value: names[(curIdx + 1) % names.length]!, dirty: true, validationError: undefined };
       } else if (ev.char === ' ' && typeof f.value === 'string' && f.kind === 'text') {
         fields[wm.selectedIndex] = { ...f, value: `${f.value} `, dirty: true, validationError: undefined };
       }
@@ -775,6 +798,7 @@ export function handleOnboardingModalKey(
       readonly run: () => Promise<unknown>;
       readonly onSuccess?: () => void;
     }> = [];
+    let programSaved: Promise<unknown> = Promise.resolve();
 
     for (let tIdx = 0; tIdx < ONBOARDING_TOPICS.length; tIdx += 1) {
       const topicKey = ONBOARDING_TOPICS[tIdx]!;
@@ -789,7 +813,10 @@ export function handleOnboardingModalKey(
             fieldIdx: fIdx,
             label: f.label,
             submittedValue: f.value,
-            run: () => tui.client.call('session.update', { sessionId: targetSessionId, driverId: driverVal }),
+            run: () => {
+              programSaved = tui.client.call('session.update', { sessionId: targetSessionId, driverId: driverVal });
+              return programSaved;
+            },
             onSuccess: () => {
               if (!tui.closed && tui.hostGen === hostGen) {
                 void tui.client.call('settings.set', { key: 'drivers.default', value: driverVal }).catch(() => {});
@@ -798,18 +825,19 @@ export function handleOnboardingModalKey(
           });
         } else if (f.id === 'model' && typeof f.value === 'string') {
           const nextModel = f.value.trim();
-          const modelParam = !nextModel || nextModel === 'auto' ? null : nextModel;
+          const session = getActiveSession(tui);
+          const driverId = (topicFields.find((field) => field.id === 'driver')?.value ?? session.driverId) as DriverId;
           saveTasks.push({
             topicIdx: tIdx,
             fieldIdx: fIdx,
             label: f.label,
             submittedValue: f.value,
-            run: () => tui.client.call('session.update', { sessionId: targetSessionId, model: modelParam }),
-            onSuccess: () => {
-              if (!tui.closed && tui.hostGen === hostGen) {
-                void tui.client.call('settings.set', { key: 'model.default', value: modelParam }).catch(() => {});
-              }
-            },
+            // The model belongs to the program, so that one is set first.
+            run: () => programSaved.then(() => setSessionModel(
+              tui.client,
+              { id: targetSessionId, driverId, model: driverId === session.driverId ? session.model : undefined },
+              !nextModel || nextModel === 'auto' ? undefined : nextModel,
+            )),
           });
         } else if (f.id === 'theme' && typeof f.value === 'string') {
           const nextTheme = f.value.trim();

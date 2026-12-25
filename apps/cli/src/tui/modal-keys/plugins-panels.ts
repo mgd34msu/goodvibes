@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { programCommandSummary, type ProgramCommands } from '@goodvibes/contracts';
 import { listInstalledBundles, PluginTrustStore, type PluginTrustTier } from '@goodvibes/tools-core';
 import {
   extractPluginPanelsFromList,
@@ -117,18 +118,22 @@ function loadLocalBundleSummaries(tui: TuiSessionState): PluginBundleSummaryEntr
   }
 }
 
+/** The commands `/` offers besides GoodVibes' own: those of plugins and of the session's outside program. */
 export async function refreshPluginCommandsLive(
   tui: TuiSessionState,
   renderNow: () => void,
 ): Promise<void> {
-  const hostGen = tui.hostGen;
+  const { hostGen, activeSessionId } = tui;
   try {
-    const res = await tui.client
-      .call<{
-        readonly commands?: ReadonlyArray<{ readonly name: string; readonly pluginId?: string; readonly description?: string }>;
-      }>('plugins.list', {});
-    if (tui.closed || tui.hostGen !== hostGen) return;
-    tui.pluginCommands = Array.isArray(res?.commands)
+    const [res, own] = await Promise.all([
+      tui.client
+        .call<{
+          readonly commands?: ReadonlyArray<{ readonly name: string; readonly pluginId?: string; readonly description?: string }>;
+        }>('plugins.list', {}),
+      tui.client.call<ProgramCommands>('session.commands', { sessionId: activeSessionId }).catch(() => undefined),
+    ]);
+    if (tui.closed || tui.hostGen !== hostGen || tui.activeSessionId !== activeSessionId) return;
+    const pluginCommands = Array.isArray(res?.commands)
       ? res.commands
           .filter((c): c is { readonly name: string; readonly pluginId?: string; readonly description?: string } => typeof c?.name === 'string' && c.name.trim().length > 0)
           .map((c) => ({
@@ -139,6 +144,11 @@ export async function refreshPluginCommandsLive(
             ...(c.pluginId ? { pluginId: c.pluginId } : {}),
           }))
       : [];
+    const programCommands = (own?.commands ?? []).map((command) => ({
+      name: command.name,
+      summary: programCommandSummary(own?.program, command),
+    }));
+    tui.pluginCommands = [...pluginCommands, ...programCommands];
     renderNow();
   } catch {
     if (!tui.closed && tui.hostGen === hostGen) {

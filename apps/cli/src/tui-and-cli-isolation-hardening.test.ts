@@ -72,6 +72,7 @@ function makeFakeApproval(id: string, sessionId: string, overrides?: Partial<App
     riskClass: 'exec',
     summary: 'Execute shell command',
     detail: 'echo safe',
+    scopes: ['once', 'session', 'workspace', 'always'],
     status: 'pending',
     createdAt: Date.now(),
     ...overrides,

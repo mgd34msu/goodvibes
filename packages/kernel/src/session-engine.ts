@@ -1602,6 +1602,7 @@ export class SessionEngine {
     let requestContext: RequestContext | undefined;
     const policyReq = {
       sessionId: input.sessionId,
+      userSessionId: this.userSessionOf(input.sessionId),
       autonomyLevel: effectiveAutonomy,
       conversation: () => (requestContext ??= this.requestContext(input.sessionId)),
       workspaceRoot: input.workspaceRoot,

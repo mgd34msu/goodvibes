@@ -15,7 +15,7 @@ Cycle autonomy live in the TUI with `Shift+Tab`, adjust it in `/autonomy` or `/s
 | `medium` | `jev-decides` | The decision model runs what it is sure about and asks you about the rest. The fixed rules (deletions, key files, GoodVibes' own files and the like) ask you too |
 | `high` | `jev-decides` | The decision model decides alone. You get a card only for extremely serious damage that can't be undone, such as destroying production data or overwriting the shared history of a main branch |
 | `max` | `just-vibes` | Runs everything without a card and without a decision model. Only the `never-run` list and your own deny rules refuse something |
-| `yolo` | `yolo` | Like `max`, and it also skips your saved deny rules and those of policy packs (requires explicit opt-in confirmation in UI) |
+| `yolo` | `yolo` | Like `max`, and it also skips your saved deny rules and those of policy packs (requires explicit opt-in confirmation in UI). A tool turned off for the session, as `--disallowed-tools` does, stays off |
 
 At every stop, `yolo` included, the built-in and your own `never-run` rules, OS sandboxing, SSRF guards, and payment-card containment stay in force, and purchases keep their own approval step.
 
@@ -105,7 +105,7 @@ Catastrophic command patterns (`rm -rf /`, `rm -rf ~`, fork bombs, `mkfs`, raw b
 ### Managed Policy & Remembered Permission Rules
 
 - **Managed Policy (`packages/policy/src/managed-policy.ts`)**: Operators can layer immutable allow/deny ceilings and tool restrictions that sessions cannot weaken.
-- **Remembered Rules**: Allowing something once (`y`) counts for that one time. Allowing it for the session (`a`), the workspace (`w`) or always (`A`) means the same thing is not asked again there, whichever rule or model answer would cause the card. The card says what the longer answers cover: commands that start with the same two words, exactly this command, a website, a file, or a tool with its target. Your `never-run` rules, your deny rules, `off`, and the rule about naming the path of a deletion still win. Rules are kept in SQLite (`permission_rules`); see or revoke them anytime in `/permissions` or `/rules`. They apply to GoodVibes' own agent. A card of another agent program offers the answers that program takes, and the program keeps them itself.
+- **Remembered Rules**: Allowing something once (`y`) counts for that one time. Allowing it for the session (`a`), the workspace (`w`) or always (`A`) means the same thing is not asked again there, whichever rule or model answer would cause the card. The card says what the longer answers cover: commands that start with the same two words, exactly this command, a website, a file, or a tool with its target. A rule for a whole tool, from `/rules add allow <tool>`, the settings or `--allowed-tools`, covers everything that tool does. Your `never-run` rules, your deny rules, `off`, and the rule about naming the path of a deletion still win. Rules are kept in SQLite (`permission_rules`); see or revoke them anytime in `/permissions` or `/rules`. They apply to GoodVibes' own agent. A card of another agent program offers the answers that program takes, and the program keeps them itself.
 - **Policy Diagnostics**: Run `goodvibes doctor explain "<tool or command>"` to inspect how `PolicyGate` classifies a specific call.
 
 ---

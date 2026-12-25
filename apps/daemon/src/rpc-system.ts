@@ -468,6 +468,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         ...(p.workspaceRoot ? { workspaceRoot: p.workspaceRoot } : {}),
         ...(p.commandPrefix ? { commandPrefix: p.commandPrefix } : {}),
         ...(p.pathPrefix ? { pathPrefix: p.pathPrefix } : {}),
+        ...(!p.commandPrefix && !p.pathPrefix
+          ? { covers: p.toolName.trim() === '*' ? 'every tool' : `every use of ${p.toolName.trim()}` }
+          : {}),
       });
       return { rules: policy.listRules() };
     },

@@ -610,6 +610,10 @@ export function createLiveSshPolicyEvaluator(
         if (baseDec.action === 'deny') {
           return baseDec;
         }
+        // A rule that allows the tool allows it on the remote machine too.
+        if (dec.action === 'ask' && baseDec.action === 'allow' && baseDec.decidedBy === 'memory') {
+          return baseDec;
+        }
       }
       return dec;
     } catch {

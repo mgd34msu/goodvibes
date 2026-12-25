@@ -5,7 +5,7 @@ import type { CommitOutcome } from '@goodvibes/contracts';
 import { folderCommits } from '../lib/folder-commits.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 
-/** Makes a commit in `cwd`, shows which hook of the repository runs, and can stop it. */
+/** Makes a commit in `cwd`, shows which hook runs, and can stop it. */
 export function CommitBox({ client, cwd, message, onMessage, stageAll, onStageAll, trustChanges, onTrustFolder, onChanged, onNotify }: {
   readonly client: GoodVibesClient;
   readonly cwd: string;

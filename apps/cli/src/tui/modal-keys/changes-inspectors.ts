@@ -80,7 +80,7 @@ export async function openChangesModal(tui: TuiSessionState, actions: ChangesAct
   ]);
 }
 
-/** Asks which hooks the repository has, and shows a commit that is being made already. */
+/** Asks which hooks there are, and shows a commit that is being made already. */
 async function readCommitState(tui: TuiSessionState, actions: ChangesActions, wm: ChangesModal): Promise<void> {
   if (tui.deps.sshActive) return;
   const hostGen = tui.hostGen;
@@ -174,7 +174,7 @@ function stopCommit(tui: TuiSessionState, actions: ChangesActions, wm: ChangesMo
 function trustFolder(tui: TuiSessionState, actions: ChangesActions, wm: ChangesModal, state: CommitState): void {
   void tui.client.call('workspace.trust.set', { path: state.trustFolder, trusted: true })
     .then(() => {
-      if (tui.activeWorkspaceModal === wm) wm.statusNotice = `Trusted ${state.trustFolder}. Its hooks run on commits, and its skills are active.`;
+      if (tui.activeWorkspaceModal === wm) wm.statusNotice = `Trusted ${state.trustFolder}. Git hooks run on commits, and its skills are active.`;
       return readCommitState(tui, actions, wm);
     })
     .catch((err: unknown) => {

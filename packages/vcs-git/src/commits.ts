@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { type CommitOutcome, type CommitResult, type CommitState, unrefTimer } from '@goodvibes/contracts';
-import { assertSafeWorkspaceDir, buildSanitizedEnv, CommitHookRun, findCommitHooks, type CommitHooks } from '@goodvibes/sandbox';
+import {
+  assertSafeWorkspaceDir, buildSanitizedEnv, CommitHookRun, findCommitHooks, hookLabel, type CommitHookEnd, type CommitHooks,
+} from '@goodvibes/sandbox';
 import { buildHardenedGitEnv, discoverRepoLayout } from './hardening.ts';
 import { commitStaged, isGitContained, type VcsContainmentOptions } from './index.ts';
 
@@ -28,11 +30,12 @@ interface CommitUnderWay {
   stoppedBy: 'You' | 'GoodVibes' | null;
 }
 
-const NO_HOOKS: CommitHooks = { folder: '', names: [], skipped: [] };
+const NO_HOOKS: CommitHooks = { folder: '', programs: [], skipped: [] };
 
 /**
- * The commits the user makes in the web app and the terminal app. In a folder that the user trusts, the repository's own
- * hooks run around them as they do for `git commit`. Every other use of Git in GoodVibes goes without hooks.
+ * The commits the user makes in the web app and the terminal app. In a folder that the user trusts, the hooks of the
+ * repository and those in the user's own Git settings run around them as they do for `git commit`. Every other use of Git
+ * in GoodVibes goes without hooks.
  */
 export class UserCommits {
   private readonly underWay = new Map<string, CommitUnderWay>();
@@ -86,22 +89,26 @@ export class UserCommits {
     try {
       const hooks = await this.findHooks(place);
       if (this.isEnding) throw new Error('GoodVibes is ending. Nothing was committed.');
-      const hookRun = hooks.names.length > 0 && this.trustOf(cwd).isTrusted
+      const { isTrusted } = this.trustOf(cwd);
+      if (hooks.fault && isTrusted) {
+        throw new Error(`Git can't use the hooks in its settings for this folder. Nothing was committed.\n\n${hooks.fault}`);
+      }
+      const hookRun = hooks.programs.length > 0 && isTrusted
         ? new CommitHookRun({ hooks, ...place, contained: isGitContained(this.containment), useSandbox: !this.options.isSandboxOff?.() })
         : undefined;
       under = { id, startedAt: Date.now(), hooks, hookRun, stoppedBy: null };
       this.underWay.set(place.worktree, under);
       const made = await commitStaged(cwd, message, { ...this.containment, hookRun });
       const ended = hookRun?.ended() ?? [];
-      const hookOutput = ended.map(({ name }) => hookRun!.output(name)).filter(Boolean).join('\n');
-      const failed = ended.find(({ code }) => code !== 0);
+      const hookOutput = printed(ended);
+      const failed = ended.filter(({ code }) => code !== 0);
       const result: CommitResult = {
         ...made,
         ...(hookOutput ? { hookOutput } : {}),
-        ...(failed
-          ? { afterwards: under.stoppedBy ? `${under.stoppedBy} stopped the hook ${failed.name}.` : `The hook ${failed.name} ended with an error.` }
+        ...(failed.length > 0
+          ? { afterwards: under.stoppedBy ? `${under.stoppedBy} stopped ${theHooks(failed.slice(-1))}.` : `${theHooks(failed, 'The')} ended with an error.` }
           : {}),
-        ...(!hookRun && hooks.names.length > 0 ? { hooksLeftOut: hooks.names } : {}),
+        ...(!hookRun && hooks.programs.length > 0 ? { hooksLeftOut: hooks.programs.map(hookLabel) } : {}),
       };
       return { id, result };
     } catch (err) {
@@ -120,13 +127,14 @@ export class UserCommits {
     const hooks = under?.hooks ?? (place ? await this.findHooks(place) : NO_HOOKS);
     const trust = this.trustOf(cwd);
     const outcome = place && this.outcomes.get(place.worktree);
+    const running = under?.hookRun?.running();
     return {
-      hooks: hooks.names,
+      hooks: hooks.programs.map(hookLabel),
       skippedHooks: hooks.skipped,
       isTrusted: trust.isTrusted,
       trustFolder: trust.folder,
       run: under
-        ? { id: under.id, hook: under.hookRun?.running() ?? null, startedAt: under.startedAt, isStopping: under.stoppedBy !== null }
+        ? { id: under.id, hook: running ? hookLabel(running) : null, startedAt: under.startedAt, isStopping: under.stoppedBy !== null }
         : null,
       outcome: outcome && outcome.id === id ? outcome : null,
     };
@@ -159,11 +167,20 @@ export class UserCommits {
   }
 }
 
-/** Says why there is no commit when a hook is the reason, with what the hook has printed. */
+const printed = (hooks: readonly CommitHookEnd[]): string => hooks.map(({ output }) => output).filter(Boolean).join('\n');
+
+function theHooks(hooks: readonly CommitHookEnd[], the: 'the' | 'The' = 'the'): string {
+  const labels = hooks.map(({ program }) => hookLabel(program));
+  const last = labels.pop();
+  return labels.length === 0 ? `${the} hook ${last}` : `${the} hooks ${labels.join(', ')} and ${last}`;
+}
+
+/** Says why there is no commit when hooks are the reason, with what they have printed. */
 function describeRefusal({ hookRun, stoppedBy }: CommitUnderWay): string | undefined {
-  const refused = hookRun?.ended().find(({ name, code }) => name !== 'post-commit' && code !== 0);
-  if (!hookRun || !refused) return undefined;
-  const output = hookRun.output(refused.name);
-  const what = stoppedBy ? `${stoppedBy} stopped the hook ${refused.name}` : `The hook ${refused.name} refused the commit`;
-  return `${what}. Nothing was committed.${output ? `\n\n${output}` : stoppedBy ? '' : ' It gave no reason.'}`;
+  const refused = hookRun?.ended().filter(({ program, code }) => program.at !== 'post-commit' && code !== 0) ?? [];
+  if (refused.length === 0) return undefined;
+  const output = printed(refused);
+  const what = stoppedBy ? `${stoppedBy} stopped ${theHooks(refused.slice(-1))}` : `${theHooks(refused, 'The')} refused the commit`;
+  const noReason = refused.length === 1 ? 'It gave no reason.' : 'They gave no reason.';
+  return `${what}. Nothing was committed.${output ? `\n\n${output}` : stoppedBy ? '' : ` ${noReason}`}`;
 }

@@ -78,6 +78,7 @@ import {
   ProviderHttpError,
 } from './retry.ts';
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './tool-batch.ts';
+import { ToolPictures } from './tool-pictures.ts';
 import { executeToolCallRound } from './tool-round-executor.ts';
 import {
   compactConversationHistory,
@@ -312,6 +313,7 @@ export class NativeAgentDriver implements AgentDriver {
   readonly contextWindows: ContextWindowRegistry;
   readonly compactionSnapshots: CompactionSnapshotStore;
   readonly modelCatalog: ModelCatalogService;
+  private readonly toolPictures = new ToolPictures((model) => this.modelCatalog.readsNoPictures(model));
   readonly cacheHits = new CacheHitTracker();
   readonly geminiCache: GeminiExplicitCacheManager;
   readonly rateLimitTracker = new HeaderRateLimitTracker();
@@ -1245,7 +1247,7 @@ export class NativeAgentDriver implements AgentDriver {
         const invokeWithEndpoint = async (
           ep: NativeProviderEndpoint,
           mdl: string,
-          msgs: readonly ConversationMessage[],
+          messages: readonly ConversationMessage[],
           toolList: readonly CoreToolDefinition[],
           cbs: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
           extra?: {
@@ -1268,7 +1270,7 @@ export class NativeAgentDriver implements AgentDriver {
           const epWithSession: NativeProviderEndpoint = ep.kind === 'openai-responses'
             ? { ...ep, headers: { ...(ep.headers ?? {}), session_id: sessionOpts.sessionId } }
             : ep;
-          const runWireCall = (): Promise<ParsedLlmResponse> => {
+          const runWireCall = (msgs: readonly ConversationMessage[]): Promise<ParsedLlmResponse> => {
             if (epWithSession.kind === 'anthropic') {
               return callAnthropic(
                 epWithSession,
@@ -1343,7 +1345,7 @@ export class NativeAgentDriver implements AgentDriver {
               }
             },
             onPiece: callbacks.onSignOfLife,
-          }, runWireCall);
+          }, () => this.toolPictures.send(mdl, messages, runWireCall));
         };
 
         const extractPoolHttpFailure = (err: unknown) =>

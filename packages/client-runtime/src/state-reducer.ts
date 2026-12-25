@@ -23,7 +23,7 @@ import type {
   ShellSnapshot,
   TurnUsage,
 } from '@goodvibes/contracts';
-import { addTextPart, addThinkingPart, putPart, settleParts } from '@goodvibes/contracts/message-parts';
+import { addTextPart, addThinkingPart, putPart, settleParts, withToolAttachments } from '@goodvibes/contracts/message-parts';
 import { nameProgramWork } from '@goodvibes/contracts/programs';
 import { permissionModeToAutonomyLevel } from './runtime-helpers.ts';
 
@@ -1197,7 +1197,12 @@ export function applySessionEvent(
               }
             : t,
         );
-        return { ...m, tools, updatedAt: Math.max(m.updatedAt, ev.finishedAt, effectiveTs) };
+        return {
+          ...m,
+          tools,
+          ...(ev.attachments ? { attachments: withToolAttachments(m.attachments, ev.attachments) } : {}),
+          updatedAt: Math.max(m.updatedAt, ev.finishedAt, effectiveTs),
+        };
       });
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, touchedIds, eventSeq);
       return {

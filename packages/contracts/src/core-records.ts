@@ -292,7 +292,7 @@ export const MessageRecordSchema = z.object({
   driverId: DriverIdSchema.optional(),
   deliveryState: MessageDeliveryStateSchema,
   tools: z.array(ToolActivitySummarySchema).optional(),
-  attachments: z.array(AttachmentRecordSchema).max(32).optional(),
+  attachments: z.array(AttachmentRecordSchema).optional(),
   /** The order its text, thinking, calls, agents and workflows came in. */
   parts: z.array(MessagePartSchema).optional(),
   /** What the turn used, and the model that wrote it. */

@@ -602,7 +602,11 @@ export class McpUpstreamGateway {
         ...(isolateNetwork ? { isolateNetwork: true } : {}),
       });
       return jsonRpcResult(id, {
-        content: [{ type: 'text', text: res.ok ? res.output : (res.error || res.output || 'MCP tool call failed') }],
+        content: [
+          { type: 'text', text: res.ok ? res.output : (res.error || res.output || 'MCP tool call failed') },
+          ...(res.images ?? []).filter((image) => image.mimeType.startsWith('image/'))
+            .map((image) => ({ type: 'image', data: image.dataBase64, mimeType: image.mimeType })),
+        ],
         isError: !res.ok,
       });
     }

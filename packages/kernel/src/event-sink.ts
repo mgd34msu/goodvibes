@@ -42,6 +42,7 @@ import { listNotes, readAgentRuns, withTranscript } from './transcript.ts';
 import {
   AUTONOMY_LEVELS,
   permissionModeToAutonomyLevel,
+  withToolAttachments,
   type AcpAgentRecord,
   type AgentRunRecord,
   type ApprovalRecord,
@@ -1376,7 +1377,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, driver_id, delivery_state, tools_json, parts_json, model, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, 'assistant', '', ?, 'streaming', '[]', '[]', (SELECT model FROM sessions WHERE id = ?), ?, ?)
           ON CONFLICT(id) DO UPDATE SET
-            parts_json = excluded.parts_json, model = excluded.model, usage_json = NULL, error = NULL,
+            parts_json = excluded.parts_json, model = excluded.model, usage_json = NULL, error = NULL, attachments_json = NULL,
             session_id = excluded.session_id, turn_id = excluded.turn_id,
             parent_id = COALESCE(excluded.parent_id, messages.parent_id), branch_id = COALESCE(excluded.branch_id, messages.branch_id),
             role = excluded.role, content = excluded.content, driver_id = excluded.driver_id,
@@ -1417,10 +1418,15 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         break;
       }
       case 'turn.tool_result': {
-        const msgRow = this.db.query<{ id: string; tools_json: string | null }, [string, string]>(
-          'SELECT id, tools_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = \'assistant\' LIMIT 1',
+        const msgRow = this.db.query<{ id: string; tools_json: string | null; attachments_json: string | null }, [string, string]>(
+          'SELECT id, tools_json, attachments_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = \'assistant\' LIMIT 1',
         ).get(event.sessionId, event.turnId);
         if (msgRow) {
+          if (event.attachments) {
+            const earlier = msgRow.attachments_json ? JSON.parse(msgRow.attachments_json) as AttachmentRecord[] : undefined;
+            this.db.query('UPDATE messages SET attachments_json = ? WHERE id = ?')
+              .run(JSON.stringify(withToolAttachments(earlier, event.attachments)), msgRow.id);
+          }
           const tools: ToolActivitySummary[] = msgRow.tools_json ? JSON.parse(msgRow.tools_json) as ToolActivitySummary[] : [];
           const idx = tools.findIndex((t) => t.callId === event.callId);
           if (idx >= 0) {

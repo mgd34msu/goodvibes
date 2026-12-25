@@ -10,6 +10,7 @@ import type { CoreToolDefinition, ToolExecutionContext, ToolRegistry } from '../
 import { getToolJsonSchema } from '../index.ts';
 import { assertNoPluginImportMacros } from '../plugins/sandbox-worker.ts';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
+import { keepScriptFiles } from '../tool-files.ts';
 import {
   canonicalJsonStringify,
   CodemodeReplayDivergenceError,
@@ -647,7 +648,8 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       } else {
         ctx.signal.addEventListener('abort', onParentAbort, { once: true });
       }
-      const subCtx: ToolExecutionContext = { ...ctx, signal: localAbort.signal };
+      const brought = keepScriptFiles(ctx);
+      const subCtx: ToolExecutionContext = { ...ctx, signal: localAbort.signal, passFiles: brought.passFiles };
 
       const callTool: CodemodeToolCaller = async (name, args) => {
         if (localAbort.signal.aborted) {
@@ -730,19 +732,24 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       }
       const spilled = spillOverflowOutput(sections.join('\n\n'), maxChars);
       const output = [spilled.text, ...notes].filter(Boolean).join('\n\n');
+      const images = [...result.images, ...brought.images];
+      const given = {
+        ...(images.length > 0 ? { images } : {}),
+        ...(brought.files.length > 0 ? { files: brought.files } : {}),
+      };
 
       if (!result.ok) {
         return {
           ok: false,
           output,
           error: spillOverflowOutput(result.error ?? 'codemode execution failed', maxChars).text,
-          ...(result.images.length > 0 ? { images: result.images } : {}),
+          ...given,
         };
       }
       return {
         ok: true,
         output: output || '(no output)',
-        ...(result.images.length > 0 ? { images: result.images } : {}),
+        ...given,
         summary: `codemode ok${spilled.spillPath ? ' (spilled)' : ''}`,
       };
     },

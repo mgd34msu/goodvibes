@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   AgentRunRecordSchema,
   ApprovalRecordSchema,
+  AttachmentRecordSchema,
   AutonomyLevelSchema,
   CheckpointRecordSchema,
   DriverIdSchema,
@@ -267,6 +268,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     error: z.string().optional(),
     finishedAt: z.number().int(),
     output: ToolOutputInfoSchema.optional(),
+    /** Pictures and files that came with it, added to those of the reply. */
+    attachments: z.array(AttachmentRecordSchema).optional(),
   }),
   /** A workflow the session started moved on. */
   z.object({ type: z.literal('workflow.updated'), sessionId: z.string(), run: WorkflowRunViewSchema }),

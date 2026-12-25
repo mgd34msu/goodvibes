@@ -25,6 +25,8 @@ export interface ModelCatalogCapabilities {
   readonly toolCalling?: boolean | undefined;
   readonly reasoning?: boolean | undefined;
   readonly multimodal?: boolean | undefined;
+  /** `false` when the list says that it reads neither pictures nor PDFs. */
+  readonly pictures?: false | undefined;
 }
 
 export interface SyntheticBackendInfo {
@@ -267,6 +269,7 @@ function sanitizeStoredModelsDevEntry(raw: unknown): StoredModelsDevEntry | null
         ...(capsRec['toolCalling'] === true ? { toolCalling: true } : {}),
         ...(capsRec['reasoning'] === true ? { reasoning: true } : {}),
         ...(capsRec['multimodal'] === true ? { multimodal: true } : {}),
+        ...(capsRec['pictures'] === false ? { pictures: false } : {}),
       }
     : undefined;
   return {
@@ -606,6 +609,7 @@ export function parseModelsDevApiJson(
           ...(toolCalling ? { toolCalling: true } : {}),
           ...(reasoning ? { reasoning: true } : {}),
           ...(multimodal ? { multimodal: true } : {}),
+          ...(inputMods && !inputMods.some((mod) => mod === 'image' || mod === 'pdf') ? { pictures: false } : {}),
         },
         ...(releaseDate ? { releaseDate } : {}),
       });
@@ -744,6 +748,13 @@ export class ModelCatalogService {
       // Ignore corrupt per-provider cache
     }
     return undefined;
+  }
+
+  /** Whether the list says that a `provider/model` reads neither pictures nor PDFs. */
+  readsNoPictures(model: string): boolean {
+    this.hydrateFromDisk();
+    const id = model.trim().toLowerCase().replace(/^openai-codex\//, 'openai/');
+    return this.modelsDevCache?.models.find((entry) => entry.id.toLowerCase() === id)?.capabilities?.pictures === false;
   }
 
   private isModelsDevStale(): boolean {

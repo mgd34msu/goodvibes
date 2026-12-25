@@ -14,7 +14,7 @@ import {
   resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
-import type { ReadImage } from '@goodvibes/tools-core';
+import { imagesOfCall, type ReadImage } from '@goodvibes/tools-core';
 import { BUILTIN_PROVIDER_MAP } from './provider-catalog.ts';
 import {
   BARE_MODEL_TAG_SUFFIX_RE,
@@ -29,6 +29,7 @@ import {
   parseRetryAfterMs,
   ProviderHttpError,
 } from './retry.ts';
+import { boundToolImages } from './tool-round-executor.ts';
 
 export interface NativePriorHistoryToolEntry {
   readonly callId: string;
@@ -1282,9 +1283,7 @@ export function hydratePriorHistoryInto(
       && msg.tools.length > 0
       && (!msg.toolCalls || msg.toolCalls.length === 0)
     ) {
-      const hasFinalText = msg.content.trim().length > 0;
-      const hasAttachments = Boolean(msg.attachments && msg.attachments.length > 0);
-      const hasFinalAssistantMessage = hasFinalText || hasAttachments;
+      const hasFinalAssistantMessage = msg.content.trim().length > 0;
       target.push({
         id: hasFinalAssistantMessage ? `${preservedId}_tools` : preservedId,
         turnMessageId: preservedId,
@@ -1298,6 +1297,7 @@ export function hydratePriorHistoryInto(
       });
       for (const t of msg.tools) {
         const isErr = t.status === 'error' || t.status === 'cancelled' || Boolean(t.error);
+        const { images } = boundToolImages(imagesOfCall(t.callId, msg.attachments));
         target.push({
           id: `tool_${t.callId}`,
           turnMessageId: preservedId,
@@ -1306,6 +1306,7 @@ export function hydratePriorHistoryInto(
           toolName: t.toolName,
           content: t.error ?? t.detail ?? t.label ?? '',
           ...(isErr ? { isError: true } : {}),
+          ...(images.length > 0 ? { images } : {}),
         });
       }
       if (hasFinalAssistantMessage) {
@@ -1314,7 +1315,6 @@ export function hydratePriorHistoryInto(
           turnMessageId: preservedId,
           role: 'assistant',
           content: msg.content,
-          ...attachmentsField,
         });
       }
       continue;

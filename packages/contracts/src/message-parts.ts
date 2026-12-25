@@ -1,3 +1,4 @@
+import type { AttachmentRecord } from './core-records.ts';
 import type { MessagePart } from './transcript.ts';
 
 /**
@@ -45,6 +46,15 @@ export function putPart(parts: Parts, part: MessagePart, now: number): Parts {
     return sessionId ? { ...s, sessionId } : s;
   });
   return parts.with(at, { kind: 'workflow', run: { ...part.run, steps } });
+}
+
+/** The attachments of a reply with those a call brought, each once: a call can report its result again. */
+export function withToolAttachments(
+  earlier: readonly AttachmentRecord[] | undefined,
+  brought: readonly AttachmentRecord[],
+): AttachmentRecord[] {
+  const again = new Set(brought.map((file) => file.id));
+  return [...(earlier ?? []).filter((file) => !again.has(file.id)), ...brought];
 }
 
 /** The text of each text part, given the content they point into. */

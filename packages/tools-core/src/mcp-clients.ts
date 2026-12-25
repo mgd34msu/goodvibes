@@ -68,6 +68,7 @@ import {
   type McpToolExposure,
   type McpToolInfo,
 } from './mcp/app-resources.ts';
+import { readMcpToolResult } from './mcp/tool-result.ts';
 import { assertNoUnconsumedSecretRefs } from './secret-ref-store.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
@@ -402,10 +403,7 @@ function buildCoreTools(
   serverId: string,
   riskClass: 'exec' | 'network',
   rawTools: readonly RawMcpTool[],
-  callTool: (name: string, args: unknown) => Promise<{
-    readonly content?: ReadonlyArray<{ readonly type: string; readonly text?: string | undefined }> | undefined;
-    readonly isError?: boolean | undefined;
-  }>,
+  callTool: (name: string, args: unknown) => Promise<unknown>,
 ): CoreToolDefinition[] {
   validateRawMcpToolNames(serverId, rawTools);
   return rawTools.map((t): CoreToolDefinition => {
@@ -429,20 +427,17 @@ function buildCoreTools(
         assertNoUnconsumedSecretRefs(input, `MCP tool "${serverId}:${t.name}" arguments`);
         // Record untrusted MCP exposure BEFORE awaiting response so errors returned to history still taint the session
         ctx.exposure?.record(ctx.sessionId, 'mcp', serverId);
-        const rawRes: unknown = await callTool(t.name, input);
-        const callRes = rawRes && typeof rawRes === 'object' && !Array.isArray(rawRes)
-          ? (rawRes as { content?: unknown; isError?: unknown })
-          : {};
-        const contentItems = Array.isArray(callRes.content) ? callRes.content : [];
-        const text = contentItems
-          .map((c) => (c && typeof c === 'object' && typeof (c as { text?: unknown }).text === 'string' ? (c as { text: string }).text : ''))
-          .filter(Boolean)
-          .join('\n');
+        const { isError, text, images, files } = readMcpToolResult(t.name, await callTool(t.name, input));
         ctx.taintLedger?.recordRead(ctx.sessionId, 'mcp', serverId, text);
-        const isError = callRes.isError === true;
+        const given = {
+          ...(images.length > 0 ? { images } : {}),
+          ...(files.length > 0 ? { files } : {}),
+        };
+        ctx.passFiles?.(given);
         return {
           ok: !isError,
           output: text,
+          ...given,
           ...(isError ? { error: text || 'MCP tool failed' } : {}),
         };
       },

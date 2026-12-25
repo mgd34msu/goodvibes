@@ -52,6 +52,7 @@ import {
   createCodebaseTools,
   createCodemodeTools,
   EmbeddingProviderRegistry,
+  toolAttachments,
   toolFailureText,
 } from '@goodvibes/tools-core';
 import {
@@ -3037,7 +3038,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     settleCall(combinedSignal.aborted ? 'cancelled' : result.ok ? 'done' : 'error', {
       detail: result.summary ?? desc.detail,
       ...(result.error ? { error: result.error } : {}),
-      output: result.shown ?? { kind: 'text', text: result.output },
+      output: { ...(result.shown ?? { kind: 'text', text: result.output }), files: toolAttachments(callId, result.files) },
     });
     snapshotWorkflowRunExposure(context.runId, sess.id, toolLineage);
     const postSummary = result.summary ?? desc.detail ?? desc.label;

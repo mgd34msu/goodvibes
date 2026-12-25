@@ -19,6 +19,7 @@ import {
 } from '../index.ts';
 import { resolveWorkspaceRoots } from '../multi-workspace.ts';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
+import { keepScriptFiles } from '../tool-files.ts';
 import {
   applyPythonPtcUpdatedInput,
   capTextBytes,
@@ -1208,6 +1209,7 @@ export function createPythonPtcTool(
       return { label: `Python PTC: ${firstLine}` };
     },
     async execute(input, ctx) {
+      const { passFiles, images, files } = keepScriptFiles(ctx);
       const res = await manager.eval(
         {
           code: input.code,
@@ -1216,7 +1218,7 @@ export function createPythonPtcTool(
           requireSandbox: input.requireSandbox,
           isolateNetwork: input.isolateNetwork,
         },
-        ctx,
+        { ...ctx, passFiles },
       );
       const sections: string[] = [];
       if (res.stdout) sections.push(res.stdout.trimEnd());
@@ -1228,6 +1230,8 @@ export function createPythonPtcTool(
       return {
         ok: res.ok,
         output,
+        ...(images.length > 0 ? { images } : {}),
+        ...(files.length > 0 ? { files } : {}),
         ...(res.error !== undefined ? { error: res.error } : {}),
         summary: res.ok
           ? `python_ptc ok (${res.toolCalls} tool call${res.toolCalls === 1 ? '' : 's'})`

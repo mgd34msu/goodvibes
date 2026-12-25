@@ -69,6 +69,7 @@ export {
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
 export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
+export { imagesOfCall, toolAttachments } from './tool-files.ts';
 
 export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 export * from './batteries.ts';
@@ -174,9 +175,18 @@ export interface ReadImage {
   readonly path?: string | undefined;
 }
 
+/** A picture or another file a tool gave, for the conversation. */
+export interface ToolFile {
+  readonly name: string;
+  readonly mimeType: string;
+  readonly dataBase64: string;
+}
+
 export interface ToolExecutionContext {
   readonly sessionId: string;
   readonly workspaceRoot: string;
+  /** Set for a tool that a script calls: the script gets the text, its caller the pictures and files. */
+  readonly passFiles?: ((given: Pick<ToolRunOutput, 'images' | 'files'>) => void) | undefined;
   /** Optional attached workspace roots permitted for multi-repo sessions. */
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   /** Optional read-only workspace roots that may be read/searched but NEVER written. */
@@ -231,7 +241,10 @@ export function resolveToolContainment(
 export interface ToolRunOutput {
   readonly ok: boolean;
   readonly output: string;
+  /** Pictures and PDFs the model looks at. */
   readonly images?: readonly ReadImage[] | undefined;
+  /** What is kept in the conversation beside the text. */
+  readonly files?: readonly ToolFile[] | undefined;
   readonly error?: string | undefined;
   readonly summary?: string | undefined;
   /** What people see when they open the call, when that isn't `output` itself: a file's text or the lines an edit changed. */

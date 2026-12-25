@@ -239,8 +239,8 @@ export class JobsHere {
     if (frame.action === 'kill' || frame.action === 'interrupt') {
       this.stopWork(job, frame.action);
       if (!this.isReplying(job) && (job.agentSessionId || job.isCutOff)) this.finishStopped(job, 'Stopped');
-    } else if (job.isCutOff) {
-      // The agent goes on first.
+    } else if (job.isCutOff || (!job.agentSessionId && !isStep(job.frame))) {
+      // The agent begins, or goes on, first.
       job.waitingControls.push(frame);
     } else if (job.agentSessionId) {
       if (frame.action === 'pause') this.pause(job, job.agentSessionId);
@@ -365,14 +365,18 @@ export class JobsHere {
     if (ci) daemon.live.ciWatchService?.knownFailures.noteTakenBy(ci.runs, frame.ownerNodeId);
     const from = StartedFromSchema.optional().parse(params['startedFrom']);
     const project = projectOfJob(daemon, params);
-    let tellWarnings: ((sessionId: string) => void) | undefined;
-    if (isSchedule) {
-      tellWarnings = await daemon.runPreSessionHooks({ projectId: project.id, title, cwd: project.path, source: ci ? 'ci-watch' : 'schedule' });
-      if (job.isOver || this.isClosing()) return;
-      if (job.isStopped) {
-        this.finishStopped(job, 'Stopped');
-        return;
-      }
+    const tellWarnings = await daemon.runPreSessionHooks({
+      projectId: project.id,
+      title,
+      cwd: project.path,
+      ...(isSchedule
+        ? { source: ci ? 'ci-watch' : 'schedule' }
+        : { driverId, ...(model ? { model } : {}), source: 'delegate' }),
+    });
+    if (job.isOver || this.isClosing()) return;
+    if (job.isStopped) {
+      this.finishStopped(job, 'Stopped');
+      return;
     }
     const session = daemon.engine.createSession({
       projectId: project.id,
@@ -380,8 +384,14 @@ export class JobsHere {
       driverId,
       ...(model ? { model } : {}),
     });
-    tellWarnings?.(session.id);
+    tellWarnings(session.id);
     if (isSchedule) daemon.markTriggerOrigin(session.id);
+    const depth = params['depth'];
+    if (typeof depth === 'number') {
+      // How deep it is counts for the agents it starts. It takes a place among those of the machine that sent it.
+      daemon.markDelegatedChild(session.id, depth);
+      daemon.releaseDelegatedChild(session.id);
+    }
     if (ci) {
       daemon.exposure.record(session.id, 'ci', ci.repo);
       daemon.policy.taintLedger.recordRead(session.id, 'ci', ci.repo, ci.summary);
@@ -394,6 +404,7 @@ export class JobsHere {
       ...(autonomyCeiling ? { autonomyLevel: autonomyCeiling } : {}),
     });
     daemon.engine.sendMessage(session.id, prompt, { explicitOwnerTurn: false });
+    for (const control of job.waitingControls.splice(0)) this.control(control);
   }
 
   /** Follow what the agent does in this session, until its job is over. */

@@ -89,7 +89,8 @@ export interface DaemonClusterBridges {
   ) => Promise<SpawnDelegatedSessionResult | null>;
   /**
    * Hands a run of a schedule or the repair of a CI failure to the machine that leads the group. Null when that one
-   * can't be reached or does not have the project: nothing has begun there then, so the run belongs here.
+   * can't be reached or does not have the project: nothing has begun there then, so the run belongs here. Rejects when
+   * this machine refuses the run, by a hook for example.
    */
   readonly startOnLeader: (run: {
     readonly project: ProjectRecord;
@@ -598,7 +599,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const parent = req.parentSessionId ? daemon.sink.getSession(req.parentSessionId) : undefined;
     const project = daemon.resolveTargetProject(req.projectId ?? parent?.projectId, 'spawn remote delegated subagent');
     const at = await nodeWithProject({ project, nodeIds, isNamed: Boolean(namedId), mayRunHere: fallbackLocal, canReach });
-    return at && placeAgent(at.nodeId, project, req, at.projectId);
+    return at && await placeAgent(at.nodeId, project, req, at.projectId);
   };
 
   /** Sends the texts an agent or a step goes on from after it, so that it begins without waiting for them. `id` names it there. */
@@ -623,15 +624,14 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
   };
 
   /** Starts a session here whose agent works on another machine; `run` is what GoodVibes starts by itself there. */
-  const placeAgent = (
+  const placeAgent = async (
     nodeId: string,
     project: ProjectRecord,
     req: Parameters<DaemonClusterBridges['trySpawnRemoteDelegatedSession']>[0],
     projectIdThere: string,
     run?: { readonly onEnd: NonNullable<AgentElsewhere['onEnd']>; readonly ci?: CiRepair | undefined },
-  ): SpawnDelegatedSessionResult | null => {
+  ): Promise<SpawnDelegatedSessionResult | null> => {
     const daemon = getDaemon();
-    if (!clusterService || !jobLeaseManager || !jobsElsewhere) return null;
     // Compute worker ceiling intersection before dispatching remotely
     const parsedDriver = req.driverId ? DriverIdSchema.safeParse(req.driverId) : undefined;
     if (parsedDriver && !parsedDriver.success) {
@@ -639,12 +639,21 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     }
     const effectiveDriver: DriverId = parsedDriver?.data ?? daemon.sink.getSetting<DriverId>('drivers.default', 'native');
     daemon.assertDriverAllowedByManagedPolicy(effectiveDriver);
+    // The hooks of that machine run there, before its session begins.
+    const tellWarnings = await daemon.runPreSessionHooks({
+      projectId: project.id,
+      title: req.title,
+      cwd: project.path,
+      ...(run
+        ? { source: run.ci ? 'ci-watch' : 'schedule' }
+        : { driverId: effectiveDriver, ...(req.model ? { model: req.model } : {}), source: 'delegate' }),
+    });
 
     const hostMode = daemon.policy.clampPermissionMode(
       daemon.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
     );
     const clusterRt = daemon.live.optInRuntimes.cluster;
-    if (!clusterRt) return null;
+    if (!clusterService || !jobLeaseManager || !jobsElsewhere || !clusterRt) return null;
 
     const child = daemon.engine.createSession({
       projectId: project.id,
@@ -665,6 +674,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       createdAt: now,
       updatedAt: now,
     }));
+    tellWarnings(child.id);
     if (req.parentSessionId) {
       daemon.exposure.inherit(req.parentSessionId, child.id);
       daemon.policy.taintLedger.inherit(req.parentSessionId, child.id);
@@ -689,8 +699,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       level?.autonomyLevel
         ?? (level?.permissionMode ? permissionModeToAutonomyLevel(level.permissionMode) : daemon.sink.getAutonomyLevel()),
     );
-    const parentDepth = req.parentSessionId ? (daemon.delegationDepth.get(req.parentSessionId) ?? 0) : 0;
-    daemon.markDelegatedChild(child.id, parentDepth + 1);
+    const depth = (req.parentSessionId ? (daemon.delegationDepth.get(req.parentSessionId) ?? 0) : 0) + 1;
+    daemon.markDelegatedChild(child.id, depth);
 
     const jobId = `cjob_${randomUUID().slice(0, 12)}`;
     const ownerNodeId = clusterService.group.nodeId;
@@ -731,7 +741,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         remoteSessionId: agent.remoteSessionId,
         projectId: projectIdThere,
         // What GoodVibes starts by itself uses the program and model of that machine.
-        ...(run ? { origin: 'schedule' } : { driverId: effectiveDriver }),
+        ...(run ? { origin: 'schedule' } : { driverId: effectiveDriver, depth }),
         ...(run?.ci ? { ci: run.ci } : {}),
         title: req.title,
         prompt: req.prompt,
@@ -773,22 +783,24 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const node = svc.coordinator.listNodes().find((n) => n.id === nodeId);
     if (node && !isClusterNodeAwake(node)) return null;
     // One that has just gone to sleep does not answer, so nothing is handed to it.
-    const projectIdThere = await projectSearch.find(nodeId, project, signal);
+    const projectIdThere = await projectSearch.find(nodeId, project, signal).catch(() => undefined);
     if (!projectIdThere || signal?.aborted || clusterService !== svc || !svc.isPeerReachableOnMesh(nodeId)) return null;
     const { promise: ended, resolve, reject } = Promise.withResolvers<void>();
     ended.catch(() => {});
     let sessionId: string | undefined;
     try {
-      placeAgent(nodeId, project, { title, prompt, onSessionCreated: (id) => { sessionId = id; } }, projectIdThere, {
+      await placeAgent(nodeId, project, { title, prompt, onSessionCreated: (id) => { sessionId = id; } }, projectIdThere, {
         ci,
         onEnd: (failure) => {
           if (failure === undefined) resolve();
           else reject(new Error(failure));
         },
       });
-    } catch {
+    } catch (err) {
+      // Refused here, by a hook for example, it does not run on any machine.
+      if (!sessionId) throw err;
       // It did not leave this machine, so it can run here.
-      if (sessionId) getDaemon().engine.deleteSession(sessionId);
+      getDaemon().engine.deleteSession(sessionId);
       return null;
     }
     if (!sessionId) return null;
@@ -922,6 +934,17 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         ...(step.timeoutMs !== undefined ? { timeoutMs: step.timeoutMs } : {}),
         priorOutputs,
       };
+      // The hooks of that machine run there, before its session begins.
+      const here = daemon.resolveTargetProject(context.projectId, `run workflow step "${step.name}"`);
+      const isTool = step.kind === 'tool';
+      const tellWarnings = await daemon.runPreSessionHooks({
+        projectId: here.id,
+        title: `Workflow${isTool ? ' tool' : ''}: ${step.name}`,
+        cwd: here.path,
+        source: isTool ? 'workflow-tool' : 'workflow',
+      });
+      // The step has no session here.
+      if (context.callerSessionId) tellWarnings(context.callerSessionId);
       if (signal?.aborted) throw new Error('Workflow cancelled');
       const lease = leases.claimJob({
         jobId: stepJobId(runId, step.id, fencingToken),

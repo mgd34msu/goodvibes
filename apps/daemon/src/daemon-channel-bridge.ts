@@ -375,13 +375,21 @@ export function createDaemonChannelBridge(deps: {
         void ciWatch.check(target.id).then(({ checks: seen }) => ciWatch.knownFailures.noteTakenHere(ciWatch.failureOf(target, seen).runs)).catch(() => {});
       }
       const { repairPrompt, continuation } = contRes;
+      let isRefused = false;
       const run = isSurfaceLeader('ci-watch') ? null : await machines?.startOnLeader({
         project,
         title,
         prompt: repairPrompt,
         signal: daemonShutdownAbort.signal,
         ci: { ...failure, summary },
-      }).catch(() => null);
+      }).catch(() => {
+        isRefused = true;
+        return null;
+      });
+      if (isRefused) {
+        ciWatch.completeContinuation(continuation.id, 'failed');
+        return;
+      }
       if (run) {
         markTriggerOrigin(run.sessionId);
         // It was called off while the machine was asked.

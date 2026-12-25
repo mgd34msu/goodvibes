@@ -222,7 +222,7 @@ export class JobsElsewhere {
     };
     this.begin(agent, node?.label ?? session.title, node?.parentId);
     if (written && written.content !== agent.text.slice(agent.startsAt)) this.write(agent, agent.text, 'streaming');
-    if (!isBeside) daemon.markDelegatedChild(session.id, 1);
+    if (!isBeside) daemon.markDelegatedChild(session.id, daemon.delegationDepth.get(session.id) ?? 1);
     return agent;
   }
 

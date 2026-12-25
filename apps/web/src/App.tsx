@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, PermissionMode, ReasoningEffort, SessionRecord } from '@goodvibes/contracts';
+import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import { ErrorBoundary, ToastStack, type ToastItem } from './components/AppChromeOverlays.tsx';
 import { OpenImport } from './components/ImportButton.tsx';
 import type { ImportStart } from './components/ImportConversations.tsx';
@@ -1344,10 +1345,11 @@ export function App() {
   const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
   const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
   const filteredSessions = useMemo(() => {
+    const words = foldedSearchTerms(filterText);
     return sessions
       .filter((s) => selectedProjectId === 'all' || s.projectId === selectedProjectId)
       .filter((s) => (showArchived ? archivedSet.has(s.id) : !archivedSet.has(s.id)))
-      .filter((s) => !filterText.trim() || s.title.toLowerCase().includes(filterText.trim().toLowerCase()))
+      .filter((s) => words.length === 0 || holdsEveryTerm(foldSearchText(s.title), words))
       .sort((a, b) => Number(pinnedSet.has(b.id)) - Number(pinnedSet.has(a.id)) || b.updatedAt - a.updatedAt);
   }, [sessions, selectedProjectId, showArchived, archivedSet, filterText, pinnedSet]);
   const recentSessions = useMemo(() => filteredSessions.slice(0, 5), [filteredSessions]);

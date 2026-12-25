@@ -1,3 +1,4 @@
+import { foldSearchText } from '@goodvibes/contracts/search-text';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { PickerItem } from '../palette.ts';
 import {
@@ -134,11 +135,11 @@ export function filterSessionModalEntries(
   items: readonly SessionModalEntry[],
   query: string,
 ): SessionModalEntry[] {
-  const q = query.trim().toLowerCase();
+  const q = foldSearchText(query.trim());
   if (!q) return [...items];
   const score = (s: SessionModalEntry): number => {
-    const title = s.title.toLowerCase();
-    const branch = (s.branchName ?? '').toLowerCase();
+    const title = foldSearchText(s.title);
+    const branch = foldSearchText(s.branchName ?? '');
     const model = (s.model ?? '').toLowerCase();
     const driver = s.driverId.toLowerCase();
     const id = s.id.toLowerCase();

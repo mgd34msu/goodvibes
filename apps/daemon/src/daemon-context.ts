@@ -604,7 +604,7 @@ export interface DaemonContext {
     readonly sender: string;
     readonly content: string;
     readonly sessionId?: string | undefined;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
   connectAndPersistMcpServer: (cfg: McpConnectConfig) => Promise<McpConnectResult>;
   /** Connects a saved server anew. After a change its old connection is given up also when that fails. */
   reconnectMcpServer: (id: string, why?: 'change' | 'reconnect') => Promise<McpReconnectResult>;

@@ -7,6 +7,7 @@ import {
   type McpServerAfterCalls,
   type McpServerSignIn as McpServerSignInState,
 } from '@goodvibes/contracts';
+import { SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedSchedule } from '@goodvibes/contracts/schedules';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient } from '@goodvibes/client-runtime';
 import { relayBase64UrlDecode, relayBase64UrlEncode } from '@goodvibes/client-runtime';
@@ -29,6 +30,7 @@ import { McpProjectSelect } from './McpProjectSelect.tsx';
 import { McpServerSignIn } from './McpServerSignIn.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PhoneNodeView } from './PhoneNodeView.tsx';
+import { ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
 
 const DaemonOpsPanel = lazy(() =>
@@ -38,7 +40,9 @@ const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
 );
 
-export type PlacesTab = 'mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'phone' | 'power' | 'infra';
+const SCHEDULE_SWITCHES = [SCHEDULES_AND_WATCHERS];
+
+export type PlacesTab ='mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'phone' | 'power' | 'infra';
 
 export interface PasskeyCredentialView {
   readonly credentialId: string;
@@ -301,7 +305,7 @@ export function PlacesView(props: {
   const [secKey, setSecKey] = useState('');
   const [secVal, setSecVal] = useState('');
 
-  const [schedules, setSchedules] = useState<Array<{ id: string; name: string; projectId?: string; cron: string; timezone?: string; prompt: string; enabled: boolean }>>([]);
+  const [schedules, setSchedules] = useState<Array<ListedSchedule & { id: string; name: string; projectId?: string; prompt: string; enabled: boolean }>>([]);
   const [defaultTimeZone, setDefaultTimeZone] = useState('');
   const [scheduleRuns, setScheduleRuns] = useState<ScheduleRunView[]>([]);
   const [schName, setSchName] = useState('');
@@ -1233,6 +1237,17 @@ export function PlacesView(props: {
 
           {tab === 'schedules' && (
             <div className="gv-dest-stack">
+            <ProgramSwitches
+              title="Schedules and Watchers"
+              switches={SCHEDULE_SWITCHES}
+              client={client}
+              isConnected={state.connection === 'connected'}
+              onSet={async (key, value) => {
+                await callWithStepUp('settings.set', { key, value });
+                await loadTab();
+              }}
+              onError={notifyRpcErr}
+            />
             <div className="gv-dest-grid">
               <div className="gv-card">
                 <strong>Create Cron Schedule{defaultTimeZone && ` (${defaultTimeZone})`}</strong>
@@ -1272,7 +1287,7 @@ export function PlacesView(props: {
                 {schedules.map((s) => (
                   <div key={s.id} className="gv-row-between">
                     <div>
-                      <strong>{s.name}</strong> · <code>{s.cron}</code>{s.cron && ` ${s.timezone ?? defaultTimeZone}`}
+                      <strong>{s.name}</strong> · {scheduleTimeText(s, defaultTimeZone)}
                       <ProjectTag projects={state.projects} projectId={s.projectId} otherwise="runs in the project used last" />
                       <div className="gv-muted" style={{ fontSize: 12 }}>{s.prompt}</div>
                     </div>

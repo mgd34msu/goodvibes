@@ -750,12 +750,14 @@ export class ClusterJobLeaseManager {
     }));
   }
 
-  /** After a start: what this machine was working on for others ended with the last run. */
-  endWorkerJobs(workerNodeId: string, error: string): void {
+  /** What this machine was working on for others ended with the last run of GoodVibes, except the jobs it still has. */
+  endWorkerJobs(workerNodeId: string, error: string, stillHere: readonly string[] = []): void {
     const now = this.nowFn();
-    this.db.query(
-      "UPDATE mod_cluster_job_leases SET status = 'failed', error = ?, result_due = 1, updated_at = ? WHERE worker_node_id = ? AND owner_node_id != ? AND status IN ('active', 'paused')",
-    ).run(error, now, workerNodeId, workerNodeId);
+    this.db.query(`
+      UPDATE mod_cluster_job_leases SET status = 'failed', error = ?, result_due = 1, updated_at = ?
+      WHERE worker_node_id = ? AND owner_node_id != ? AND status IN ('active', 'paused')
+        AND job_id NOT IN (SELECT value FROM json_each(?))
+    `).run(error, now, workerNodeId, workerNodeId, JSON.stringify(stillHere));
     this.db.query(
       'UPDATE mod_cluster_job_leases SET result_due = 0, result_json = NULL WHERE result_due = 1 AND updated_at < ?',
     ).run(now - KEPT_RESULT_MS);

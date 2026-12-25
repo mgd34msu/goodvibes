@@ -564,6 +564,12 @@ export async function onPostTurnImpl(
     if (!detail || isTerminalContractStatus(detail.contract.status)) return null;
     if (isPastFixing(detail.contract, attempt)) return null;
 
+    if (input.status === 'paused') {
+      host.bumpAttemptEpoch(attempt.id);
+      host.updateAttempt(attempt.id, { verificationStatus: 'pending' });
+      return host.getAttempt(attempt.id);
+    }
+
     if (input.status !== 'completed') {
       // Immediately supersede any in-flight async verification for this attempt before failing.
       host.bumpAttemptEpoch(attempt.id);
@@ -863,7 +869,7 @@ export async function pickWinnerWithMergeImpl(
         return {
           ok: false,
           merged: false,
-          error: `Contract "${contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds}); amend the contract before picking a winner`,
+          error: `Contract "${contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds}). Change the contract to give it new rounds.`,
         };
       }
       if (target.verificationStatus === 'failed') {

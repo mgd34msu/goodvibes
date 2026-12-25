@@ -15,12 +15,15 @@ import {
   parseAutonomyLevel,
   PERMISSION_MODES,
   REASONING_EFFORTS,
+  SCHEDULES_AND_WATCHERS,
+  scheduleTimeText,
   shownMessage,
   type AutonomyLevel,
   type CheckpointRecord,
   type DriverId,
   type FleetNodeRecord,
   type KeyHold,
+  type ListedSchedule,
   type MessageRecord,
   type PermissionMode,
   type ProgramRef,
@@ -50,7 +53,7 @@ import {
   type LineTerminal,
 } from './program-login.ts';
 import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
-import { isOnThisComputer } from './session-folder.ts';
+import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { listChangedFiles } from './tui/git-changes.ts';
@@ -166,6 +169,8 @@ export interface SlashCommandContext {
   /** The project and the folder of the session, which can be others than those the window was started in. */
   readonly projectId: string;
   readonly cwd: string;
+  /** The folder in the project that a new session starts in, when it is not the project's own. */
+  readonly startIn?: string | undefined;
   readonly dataDir?: string | undefined;
   readonly sshActive?: boolean | undefined;
   readonly nextCheckpointNum: () => number;
@@ -357,7 +362,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         const title = args.join(' ').trim() || 'New terminal chat';
         const created = await ctx.client.call<SessionRecord>('session.create', {
-          projectId: ctx.projectId,
+          ...inStartFolder({ id: ctx.projectId, startIn: ctx.startIn }),
           title,
           ...(ctx.sshActive ? { driverId: 'native' } : {}),
         });
@@ -448,7 +453,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         });
         if (targetId === ctx.sessionId) {
           const fresh = await ctx.client.call<SessionRecord>('session.create', {
-            projectId: ctx.projectId,
+            ...inStartFolder({ id: ctx.projectId, startIn: ctx.startIn }),
             title: 'New terminal chat',
             ...(ctx.sshActive ? { driverId: 'native' } : {}),
           });
@@ -715,7 +720,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/clear',
       async run(_args, ctx) {
         const fresh = await ctx.client.call<SessionRecord>('session.create', {
-          projectId: ctx.projectId,
+          ...inStartFolder({ id: ctx.projectId, startIn: ctx.startIn }),
           title: 'New terminal chat',
           ...(ctx.sshActive ? { driverId: 'native' } : {}),
         });
@@ -1812,7 +1817,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'schedules',
       category: 'modules',
-      summary: 'List, toggle, or delete cron schedules',
+      summary: 'List, toggle, or delete schedules',
       usage: '/schedules [list|toggle <id> <on|off>|delete <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'toggle', 'delete'] : []),
       async run(args, ctx) {
@@ -1830,9 +1835,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('schedules');
           return;
         }
-        const res = await callWithAutoEnable<{ schedules: Array<{ id: string; name: string; projectId?: string; cron: string; enabled: boolean }> }>(ctx, 'mod-schedules', 'schedules.list', {});
+        const res = await callWithAutoEnable<{
+          schedules: Array<ListedSchedule & { id: string; name: string; projectId?: string; enabled: boolean }>;
+          defaultTimeZone?: string;
+          areOn?: boolean;
+        }>(ctx, 'mod-schedules', 'schedules.list', {});
         if (res.schedules.length === 0) { ctx.write('No schedules configured.\n'); return; }
-        for (const s of res.schedules) ctx.write(`  [${s.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(s.cron)}  ${sanitizeDisplayText(s.name)}${inProject(ctx, s.projectId)}\n`);
+        if (res.areOn === false) ctx.write(`  ${SCHEDULES_AND_WATCHERS.whenOff}\n`);
+        for (const s of res.schedules) ctx.write(`  [${s.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(scheduleTimeText(s, res.defaultTimeZone))}  ${sanitizeDisplayText(s.name)}${inProject(ctx, s.projectId)}\n`);
       },
     }),
     defineCommand({

@@ -19,6 +19,7 @@ export interface ContractAttemptView {
   readonly diffStat?: string | undefined;
   readonly unifiedDiff?: string | undefined;
   readonly verificationStatus?: 'pending' | 'passed' | 'failed' | undefined;
+  readonly isPaused?: boolean | undefined;
   readonly decisionId?: string | undefined;
   readonly score?: number | undefined;
   readonly winner: boolean;
@@ -210,7 +211,7 @@ export function AttemptComparison(props: {
                   <span className="gv-pill">{att.driverId}</span>
                   {effectiveStatus && (
                     <span className={`gv-pill ${isFailed ? 'gv-pill-danger' : isPassed ? 'gv-pill-ok' : ''}`}>
-                      {isFailed && <AlertTriangle size={10} />} {effectiveStatus}
+                      {isFailed && <AlertTriangle size={10} />} {att.isPaused ? 'paused' : effectiveStatus}
                     </span>
                   )}
                   {att.score !== undefined && <span className="gv-pill gv-pill-ok">{att.score}</span>}

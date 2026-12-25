@@ -1,4 +1,4 @@
-import { accountTrouble, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
+import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
 import { holdsOnlyStarted } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
@@ -8,6 +8,7 @@ import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
 import { closedMatches } from './closed-matches.ts';
 import type { CompositorModalState, SlashCompletionOverlayState } from './compositor.ts';
 import { shownContextUse } from './context-use.ts';
+import { contractChangeOnScreen } from './contract-change.ts';
 import { shownConversationTotal } from './conversation-total.ts';
 import {
   buildAutonomyModal,
@@ -228,6 +229,8 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${JSON.stringify(programAccountsOnScreen(s, wm))}`;
     case 'connection':
       return `${base}|${JSON.stringify(connectionOnScreen(wm))}`;
+    case 'contract-change':
+      return `${base}|${JSON.stringify(contractChangeOnScreen(wm))}`;
     case 'program-server':
       return `${base}|${wm.selectedIndex}|${JSON.stringify([wm.server, programServerOnScreen(s, wm).known, wm.programSignIn])}|${wm.codeDraft}|${wm.statusNotice ?? ''}`;
     case 'permissions': {
@@ -457,6 +460,11 @@ function buildWorkspaceModalLayerUncached(
   if (wm.kind === 'connection') {
     const name = 'Connections';
     const layer = buildPagesModal({ name, cols, rows, ...connectionOnScreen(wm), isLight, tokens });
+    return { kind: 'surface', title: name, query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+  }
+  if (wm.kind === 'contract-change') {
+    const name = 'Work Contract';
+    const layer = buildPagesModal({ name, cols, rows, ...contractChangeOnScreen(wm), isLight, tokens });
     return { kind: 'surface', title: name, query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'program-server') {
@@ -815,7 +823,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
     secretPrompt: getSecretPromptRow(s),
     queued,
     fleetPaneOpen: s.fleetPaneOpen,
-    fleetNodes: st.fleet.filter((n) => !n.isBackgroundService),
+    fleetNodes: st.fleet.filter((n) => !n.isBackgroundService).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
     ...(pluginWidgets ? { pluginWidgets } : {}),
     ...(trouble ? { trouble: `${trouble} Change it in /settings, "Accounts of Other Programs".` } : {}),
     modal: s.modal,

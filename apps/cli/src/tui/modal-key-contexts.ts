@@ -251,6 +251,16 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     ],
   },
   {
+    id: 'modal.contract-change',
+    title: 'Work Contract',
+    actions: [
+      { id: 'contract-change.choose', label: 'Do what is selected / keep what is typed', defaultBindings: ['enter'] },
+      { id: 'contract-change.drop', label: 'Drop or keep the selected criterion', defaultBindings: ['ctrl+d', 'delete'] },
+      { id: 'contract-change.clear', label: 'Empty the line that is typed in', defaultBindings: ['ctrl+u'] },
+      { id: 'contract-change.back', label: 'Back to the contracts', defaultBindings: ['escape'] },
+    ],
+  },
+  {
     id: 'modal.shortcuts',
     title: 'Keyboard Shortcuts Help',
     actions: [

@@ -64,7 +64,7 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
-import { projectOfSession } from '../session-folder.ts';
+import { placeOfSession, type StartedIn } from '../session-folder.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
 import { InlineViewportRenderer, sanitizeTerminalPlainText } from '../tui/accessible.ts';
 import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
@@ -100,7 +100,8 @@ export interface PendingLineScopeConfirm {
 }
 
 export interface InteractiveMutableState {
-  activeProjectId: string;
+  /** The project and the folder in it that the window works in. */
+  startedIn: StartedIn;
   activeSessionId: string;
   activeAutonomyLevel: AutonomyLevel | undefined;
   activeModeOverride: PermissionMode | undefined;
@@ -453,7 +454,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       inlineTurnActive = false;
       mdStream.reset();
       flushPendingInlineUsage();
-      writeInline(env.event.isSteered ? '\n' : '\n[Turn cancelled]\n');
+      writeInline(env.event.isSteered ? '\n' : env.event.isPaused ? '\n[Paused]\n' : '\n[Turn cancelled]\n');
       repaintPromptFn?.();
     } else if (env.event.type === 'turn.failed') {
       activeTools.clear();
@@ -871,7 +872,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const buildCmdContext = (): SlashCommandContext => ({
       client: activeClient,
       sessionId: state.activeSessionId,
-      projectId: projectOfSession(activeClient, state.activeSessionId, state.activeProjectId),
+      ...placeOfSession(activeClient, state.activeSessionId, state.startedIn),
       cwd: folderOf(state.activeSessionId),
       dataDir,
       sshActive: Boolean(parsed.sshTarget),

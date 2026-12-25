@@ -18,7 +18,7 @@ import {
 } from './types.ts';
 
 export class ContractAttemptStore {
-  private readonly expectedLaunchSessions = new Map<string, number>();
+  private readonly expectedLaunchSessions = new Map<string, { readonly at: number; readonly contractId: string }>();
   private activeLaunchCount = 0;
   private readonly inflightPostTurnReplays = new Map<string, Promise<ContractAttemptRecord | null>>();
 
@@ -124,8 +124,8 @@ export class ContractAttemptStore {
 
   private pruneExpiredLaunchBuffers(now = Date.now()): void {
     const cutoff = now - PENDING_LAUNCH_BUFFER_TTL_MS;
-    for (const [sid, registeredAt] of this.expectedLaunchSessions) {
-      if (registeredAt < cutoff) this.expectedLaunchSessions.delete(sid);
+    for (const [sid, expected] of this.expectedLaunchSessions) {
+      if (expected.at < cutoff) this.expectedLaunchSessions.delete(sid);
     }
     for (const [sid, entry] of this.pendingPostTurns) {
       if (entry.bufferedAt < cutoff) this.pendingPostTurns.delete(sid);
@@ -139,13 +139,13 @@ export class ContractAttemptStore {
    * Pre-register a sessionId created specifically for a contract attempt so early post-turn
    * completions arriving before `bindAttemptSession` can be safely buffered with a short TTL.
    */
-  registerExpectedContractSession(sessionId: string): void {
+  registerExpectedContractSession(sessionId: string, contractId: string): void {
     const trimmed = sessionId.trim();
     if (!trimmed) return;
     const now = Date.now();
     this.pruneExpiredLaunchBuffers(now);
     this.expectedLaunchSessions.delete(trimmed);
-    this.expectedLaunchSessions.set(trimmed, now);
+    this.expectedLaunchSessions.set(trimmed, { at: now, contractId });
     while (this.expectedLaunchSessions.size > MAX_PENDING_LAUNCH_BUFFERS) {
       const oldest = this.expectedLaunchSessions.keys().next().value;
       if (oldest === undefined) break;
@@ -231,6 +231,12 @@ export class ContractAttemptStore {
       'SELECT * FROM mod_contract_attempts WHERE session_id = ?',
     ).get(sessionId);
     return row ? rowToAttempt(row) : null;
+  }
+
+  /** The contract whose attempt a session was started for, also while it isn't bound to the attempt yet. */
+  contractOfSession(sessionId: string): string | undefined {
+    return this.expectedLaunchSessions.get(sessionId)?.contractId
+      ?? this.db.query<{ contract_id: string }, [string]>('SELECT contract_id FROM mod_contract_attempts WHERE session_id = ?').get(sessionId)?.contract_id;
   }
 
   listOpenAttempts(): OpenAttempt[] {

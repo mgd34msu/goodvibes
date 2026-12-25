@@ -97,6 +97,7 @@ import {
   type BracketedPasteTrackerState,
   type TerminalPalette,
 } from './palette-probe.ts';
+import type { ContractChangeScreen } from './contract-change.ts';
 import type { ProgramAccountsScreen } from './program-accounts.ts';
 import type { MarkdownRow } from './markdown-table.ts';
 import { renderMarkdownRows, StreamingMarkdownRenderer } from './renderer.ts';
@@ -127,6 +128,7 @@ export type { WorkspaceModalKind } from '../commands.ts';
 export type ActiveWorkspaceModal =
   | ProgramAccountsScreen
   | ConnectionScreen
+  | ContractChangeScreen
   | {
       readonly kind: 'context';
       readonly sessionId?: string | undefined;

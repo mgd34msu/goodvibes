@@ -1,6 +1,14 @@
 import { relative, resolve } from 'node:path';
-import { readWholeList } from '@goodvibes/client-runtime';
-import { parseDiffLines, unrefTimer, type McpServerAfterCalls, type McpServerSignIn } from '@goodvibes/contracts';
+import { contractRounds, readWholeList, unchangeableReason, type ChangeableContract } from '@goodvibes/client-runtime';
+import {
+  parseDiffLines,
+  SCHEDULES_AND_WATCHERS,
+  scheduleTimeText,
+  unrefTimer,
+  type ListedSchedule,
+  type McpServerAfterCalls,
+  type McpServerSignIn,
+} from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { runContained } from '@goodvibes/sandbox';
 import type { ResourceInspectorModalKind } from '../../commands.ts';
@@ -368,24 +376,36 @@ export async function loadResourceInspector(
     }
     case 'schedules': {
       const res = await callAutoEnableRpc<{
-        schedules?: Array<{ id: string; name: string; projectId?: string; cron: string; timezone?: string; enabled: boolean }>;
+        schedules?: Array<ListedSchedule & { id: string; name: string; projectId?: string; enabled: boolean }>;
         defaultTimeZone?: string;
-      }>(tui, 'mod-schedules', 'schedules.list', {}).catch(() => ({ schedules: [], defaultTimeZone: '' }));
+        areOn?: boolean;
+      }>(tui, 'mod-schedules', 'schedules.list', {}).catch(() => undefined);
       const list = Array.isArray(res?.schedules) ? res.schedules : [];
-      const zoneOf = (s: { readonly cron: string; readonly timezone?: string }): string => (s.cron ? ` ${s.timezone ?? res.defaultTimeZone ?? ''}` : '');
+      const areOff = res?.areOn === false;
       return {
-        title: 'Cron Schedules',
-        emptyMessage: 'No cron schedules configured.',
+        title: 'Schedules',
+        emptyMessage: 'No schedules configured.',
         primaryHint: 'toggle on/off',
         deleteHint: 'delete',
-        items: list.map((s) => ({
-          id: s.id,
-          label: s.name,
-          desc: `${s.cron} · ${projectName(tui, s.projectId) ?? 'project used last'}`,
-          right: s.enabled ? 'on' : 'off',
-          status: s.enabled ? ('ok' as const) : ('off' as const),
-          detailLines: [`Cron: ${s.cron}${zoneOf(s)}`, `Runs in: ${projectName(tui, s.projectId) ?? 'the project used last'}`, `Status: ${s.enabled ? 'enabled' : 'disabled'}`, `ID: ${s.id}`, '', 'Press Enter to toggle enabled state, or Ctrl+D to delete.'],
-        })),
+        items: list.map((s) => {
+          const when = scheduleTimeText(s, res?.defaultTimeZone);
+          return {
+            id: s.id,
+            label: s.name,
+            desc: `${when} · ${projectName(tui, s.projectId) ?? 'project used last'}`,
+            right: s.enabled ? 'on' : 'off',
+            status: s.enabled ? ('ok' as const) : ('off' as const),
+            detailLines: [
+              `When: ${when}`,
+              `Runs in: ${projectName(tui, s.projectId) ?? 'the project used last'}`,
+              `Status: ${s.enabled ? 'enabled' : 'disabled'}`,
+              ...(areOff ? [`${SCHEDULES_AND_WATCHERS.whenOff} You turn them on in Settings.`] : []),
+              `ID: ${s.id}`,
+              '',
+              'Press Enter to toggle enabled state, or Ctrl+D to delete.',
+            ],
+          };
+        }),
       };
     }
     case 'channels': {
@@ -495,18 +515,27 @@ export async function loadResourceInspector(
       };
     }
     case 'work': {
-      const res = await callAutoEnableRpc<{ contracts?: Array<{ id: string; title: string; status: string }> }>(tui, 'mod-contracts', 'contracts.list', {}).catch(() => ({ contracts: [] }));
+      const res = await callAutoEnableRpc<{ contracts?: ChangeableContract[] }>(tui, 'mod-contracts', 'contracts.list', {}).catch(() => ({ contracts: [] }));
       const list = Array.isArray(res?.contracts) ? res.contracts : [];
       return {
         title: 'Work Contracts',
         emptyMessage: 'No autonomous work contracts yet. Use /work create <title> :: <goal>.',
+        primaryHint: 'open contract',
         items: list.map((c) => ({
           id: c.id,
           label: c.title,
           desc: c.id,
           right: c.status,
           status: c.status === 'active' || c.status === 'completed' ? ('ok' as const) : ('warn' as const),
-          detailLines: [`Status: ${c.status}`, `Contract ID: ${c.id}`],
+          detailLines: [
+            `Status: ${c.status}, ${contractRounds(c)}`,
+            `Goal: ${c.goal}`,
+            '',
+            c.structuredCriteria.length > 0 ? 'Criteria:' : 'No criteria.',
+            ...c.structuredCriteria.map(({ text }) => `- ${text}`),
+            '',
+            unchangeableReason(c) ?? 'Press Enter to run or change the contract. A change gives it new rounds.',
+          ],
         })),
       };
     }

@@ -1,8 +1,11 @@
 import type { Database } from 'bun:sqlite';
+import { hostname } from 'node:os';
 import { resolve } from 'node:path';
 import { z } from 'zod';
 import {
+  isSwitchOn,
   PermissionModeSchema,
+  SCHEDULES_AND_WATCHERS,
   SPEECH_LANGUAGE_SETTING,
   type GoodVibesModule,
   type ModuleContext,
@@ -16,7 +19,7 @@ import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
 import type { BrowserController } from '@goodvibes/mod-browser';
 import type { ChannelManager } from '@goodvibes/mod-channels';
 import type { ForgejoService } from '@goodvibes/forge-forgejo';
-import type { CiCheckRun, CiWatchService, CiWatchTarget, ForgeCheckFetcher, ReportedFailure } from '@goodvibes/mod-ci-watch';
+import type { CiCheckRun, CiRepairSessions, CiWatchService, CiWatchTarget, ForgeCheckFetcher, ReportedFailure } from '@goodvibes/mod-ci-watch';
 import type { CloudflareService } from '@goodvibes/mod-cloudflare';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type {
@@ -571,6 +574,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly writeSetting?: ((key: string, value: unknown) => void) | undefined;
   readonly subscribeSetting?: ((key: string, cb: (newValue: unknown) => void) => () => void) | undefined;
   readonly onCiFailure?: ((target: CiWatchTarget, checks?: readonly CiCheckRun[]) => Promise<void> | void) | undefined;
+  readonly ciRepairSessions?: CiRepairSessions | undefined;
   readonly onVolumeAlert?: ((alert: import('@goodvibes/mod-observe').JudgmentVolumeAlert) => void) | undefined;
   readonly onPromptTrigger?: ((
     outcome: import('@goodvibes/mod-triggers').TriggerEvaluationOutcome,
@@ -580,7 +584,9 @@ export function createDefaultOptInCatalog(deps: {
   readonly resolveEntryTransport?: (() => import('@goodvibes/mod-payments').PaymentEntryTransport) | undefined;
   readonly purchaseHost?: import('@goodvibes/mod-payments').PurchaseHost | undefined;
   readonly onHomeAssistantTurn?: ((req: { readonly text: string; readonly conversationId?: string | undefined; readonly deviceId?: string | undefined }) => Promise<string>) | undefined;
-  readonly onChannelInbound?: ((msg: { readonly channelId: string; readonly sender: string; readonly content: string; readonly sessionId?: string | undefined; readonly fromReview?: true | undefined }) => Promise<void> | void) | undefined;
+  readonly onChannelInbound?: ((msg: { readonly channelId: string; readonly sender: string; readonly content: string; readonly sessionId?: string | undefined; readonly fromReview?: true | undefined }) => Promise<boolean>) | undefined;
+  /** Settles which of the user's machines answers a chat that several have set up. */
+  readonly messageSharing?: import('@goodvibes/mod-channels').MessageSharing | undefined;
   readonly screenUntrustedContent?: ((origin: string, rawText: string) => Promise<{ readonly text: string; readonly held: boolean; readonly holdReason?: string | undefined }>) | undefined;
   readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
   readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
@@ -594,6 +600,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly githubForge?: GitHubForgeService | undefined;
   readonly emailPollIntervalMs?: number | undefined;
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
+  readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
   readonly occasionsTickerIntervalMs?: number | undefined;
   readonly onOccasionDue?: ((due: ReadonlyArray<import('@goodvibes/mod-occasions').OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: import('@goodvibes/mod-occasions').OccasionCadenceStage }>) => Promise<void> | void) | undefined;
 }): OptInModuleEntry[] {
@@ -876,6 +883,7 @@ export function createDefaultOptInCatalog(deps: {
       create: () => createLazyOptInModule(manifest, loader),
     };
   };
+  const areSchedulesAndWatchersOn = (): boolean => isSwitchOn(SCHEDULES_AND_WATCHERS, deps.readSetting?.(SCHEDULES_AND_WATCHERS.key));
 
   return [
     // Intelligence, Browser & Automation
@@ -933,12 +941,15 @@ export function createDefaultOptInCatalog(deps: {
         resolveProject: deps.resolveProject,
         getTimeZone: deps.getTimeZone,
         isNonOwnerSession: deps.isNonOwnerSession,
+        isOn: areSchedulesAndWatchersOn,
+        ...(deps.subscribeSetting ? { onSwitch: (listener) => deps.subscribeSetting!(SCHEDULES_AND_WATCHERS.key, listener) } : {}),
       });
     }),
     entry('mod-watchers', async () => {
       const { createWatchersModule } = await import('@goodvibes/mod-watchers');
       return createWatchersModule(deps.db, {
         onChanges: deps.onWatcherChanges,
+        isOn: areSchedulesAndWatchersOn,
         onReady: deps.onWatchersReady,
         resolveProject: deps.resolveProject,
         pollIntervalMs: 10_000,
@@ -1034,6 +1045,7 @@ export function createDefaultOptInCatalog(deps: {
           {
             forgeCheckFetcher: multiForgeFetcher,
             meaningOfFailure,
+            sessions: deps.ciRepairSessions,
           },
         ),
         {
@@ -1210,6 +1222,7 @@ export function createDefaultOptInCatalog(deps: {
             void Promise.resolve(deps.onEmailTriageNotice?.(notice)).catch(() => {});
           },
         } : {}),
+        onAccounts: deps.onEmailAccounts,
       }));
     }),
     entry('mod-calendar', async () => {
@@ -1324,11 +1337,13 @@ export function createDefaultOptInCatalog(deps: {
         warmSecrets: warmExternalSecrets,
         resolveHomeAssistantBaseUrl,
         onInboundMessage: deps.onChannelInbound,
-        onPaymentReplyOffer: async (replyText) => {
+        sharing: deps.messageSharing,
+        onPaymentReplyOffer: async (replyText, isOneOfSeveral) => {
           if (!activePayments) return { handled: false };
-          const res = await activePayments.windows.offerOwnerReply({ replyText, transport: 'paired-channel' });
+          const res = await activePayments.windows.offerOwnerReply({ replyText, transport: 'paired-channel', isOneOfSeveral });
           return { handled: res.handled };
         },
+        isPaymentReplyAwaited: () => (activePayments?.windows.listWaitingForReply().length ?? 0) > 0,
         onReady: deps.onChannelsReady,
         ...(deps.onHomeAssistantTurn ? { onHomeAssistantTurn: deps.onHomeAssistantTurn } : {}),
         ...(deps.getCallerPrincipal ? { getCallerPrincipal: deps.getCallerPrincipal } : {}),
@@ -1620,6 +1635,8 @@ export function createDefaultOptInCatalog(deps: {
               delete: (k) => deps.secretPort!.delete(k),
             }
           : undefined,
+        // macOS adds `.local` to the name.
+        label: hostname().replace(/\.local$/i, '').slice(0, 64),
         onServiceReady: deps.onClusterReady,
       });
       return {

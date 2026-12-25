@@ -97,6 +97,7 @@ import {
   validateExplicitDaemonToken,
 } from './daemon-boot.ts';
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
+import { ChannelReplies } from './channel-replies.ts';
 import { commandFolder } from './command-folder.ts';
 import { Connections } from './connections.ts';
 import { letGoOfFormerAccounts, takeOverNamedAccount } from './former-accounts.ts';
@@ -488,6 +489,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const pausedFleetSessions = new PausedSessions(sink);
     const engine = new SessionEngine(sink, policy, {
       isSessionPaused: (sessionId) => pausedFleetSessions.has(sessionId),
+      pausedSessions: pausedFleetSessions,
       deferOutboxDrain: true,
       skipUnregisteredOutboxKinds: true,
     });
@@ -619,7 +621,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       async (turn) => daemonCtxRef?.execution?.createTurnCheckpoints({ ...turn, signal: daemonShutdownAbort.signal }),
     );
     const nextMessages = new NextMessages(sink);
-    const provenance = createSessionProvenanceTracker({ sink, live });
+    const provenance = createSessionProvenanceTracker({ sink, live, isCutOffByPause: (sessionId) => engine.isCutOffByPause(sessionId) });
     const codeIndexStores = new Map<string, CodeIndexStore>();
     cleanupRefs.codeIndexStores = codeIndexStores;
     const codeIndexSchedulers = new Map<string, CodeIndexReindexScheduler>();
@@ -1062,11 +1064,18 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         driverId,
         acpAgentId: acpAgentId ?? (driverId === 'acp' ? acpSelection(model).acpAgentId : undefined),
       }, model));
+    const channelReplies = new ChannelReplies(
+      engine,
+      sink,
+      live,
+      pluginHost,
+      (sessionId) => programActivities.of(sessionId)?.background !== undefined,
+    );
     const cutOffWork = new CutOffWork(engine, sink, idleDriverSessions.conversations, (session, conversation) => {
       const program = modelChoices.programOf(session);
       return programAccounts.refusal(program, session.projectId) === undefined
         && hasConversation(programAccounts.conversationPlace(program), conversation);
-    },(sessionId) => daemonCtxRef?.clusterBridges?.isJobOfAnother(sessionId) === true);
+    }, (sessionId) => daemonCtxRef?.clusterBridges?.isJobOfAnother(sessionId) === true, channelReplies);
 
     // A driver may have to ask its program, so the start does not wait; clients ask `drivers.status`
     // while the list is empty.
@@ -1261,6 +1270,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const channelBridge = createDaemonChannelBridge({
       sink,
       engine,
+      channelReplies,
       policy,
       exposure,
       fleet,
@@ -1286,7 +1296,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       getPersistentTurnInjectionHistory: () => persistentTurnInjectionHistory,
       secretValuesProvider,
       isSurfaceLeader,
-      startOnLeader: async (run) => await daemonCtxRef?.clusterBridges?.startOnLeader(run) ?? null,
+      getClusterBridges: () => daemonCtxRef?.clusterBridges,
       resolveTargetProject,
       resolveSessionCwd,
       runPreSessionHooks,
@@ -1494,6 +1504,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       turnPipeline,
       authoritySync,
       channelBridge,
+      channelReplies,
       contractWorktreeProvisioner,
       optInMap,
       builtinOptInIds,
@@ -1514,7 +1525,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       getBoundPort,
       isServerBound: () => Boolean(cleanupRefs.server),
       isDaemonIdle,
-      isSurfaceLeader,
       secretValuesProvider,
       resolvePrimaryWorkspaceRoot,
       resolveEmbeddingProvider: embeddings.resolveEmbeddingProvider,
@@ -1665,7 +1675,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     void engine.startOutboxDrain();
     cutOffWork.continueAfterStart(cutOffTurns);
     for (const s of sink.listSessions()) {
-      if (s.status === 'idle' && !pausedFleetSessions.has(s.id) && sink.listQueued(s.id).length > 0) {
+      if (s.status === 'idle' && !pausedFleetSessions.has(s.id) && (engine.isCutOffByPause(s.id) || sink.listQueued(s.id).length > 0)) {
         engine.drainSessionQueue(s.id);
       }
     }

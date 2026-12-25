@@ -53,6 +53,7 @@ import {
 import { readTurnContinuation, type EventSink, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
 import { copyModelConversation } from './model-conversation.ts';
 import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
+import { GO_ON_AFTER_PAUSE, PausedTurns } from './paused-turns.ts';
 
 /**
  * Clean module-load AsyncLocalStorage snapshot used to detach global outbox draining
@@ -141,9 +142,14 @@ export interface PostHookOutcome {
   readonly additionalContext?: string | undefined;
 }
 
+/** Why a turn ended before its work was done: the session was paused, or a message was sent into it that comes next. */
+export type CutOffFor = 'pause' | 'message';
+
 export interface SessionLifecycleHooks {
   readonly onPreTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly prompt: string; readonly cwd: string }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
-  readonly onPostTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly status: 'completed' | 'cancelled' | 'failed'; readonly content: string }) => Promise<void> | void) | undefined;
+  readonly onPostTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly status: 'completed' | 'cancelled' | 'failed'; readonly content: string; readonly cutOffFor?: CutOffFor | undefined }) => Promise<void> | void) | undefined;
+  /** What a pause had cut off does not go on any more. `onPostTurn` came at the pause. */
+  readonly onPausedTurnDropped?: ((ctx: { readonly sessionId: string }) => void) | undefined;
   readonly onPreTool?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly toolName: string; readonly riskClass?: RiskClass | undefined; readonly summary: string; readonly workspaceRoot: string; readonly rawInput?: Readonly<Record<string, unknown>> | undefined }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
   readonly onPostTool?: ((ctx: {
     readonly sessionId: string;
@@ -178,6 +184,8 @@ export interface EnqueueOutboxEffectOptions {
 
 export interface SessionEngineOptions {
   readonly isSessionPaused?: ((sessionId: string) => boolean) | undefined;
+  /** The sessions that were paused when GoodVibes last ended. */
+  readonly pausedSessions?: Iterable<string> | undefined;
   readonly isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
   /**
    * Hold outbox draining during startup until `startOutboxDrain()` is called (default `false`).
@@ -261,10 +269,15 @@ export const UNNAMED_SESSION = 'New chat';
 export class SessionEngine {
   readonly sink: EventSink;
   readonly policy: PolicyGate;
-  private readonly activeAbortControllers = new Map<string, { readonly turnId: string; readonly controller: AbortController }>();
+  private readonly activeAbortControllers = new Map<string, {
+    readonly turnId: string;
+    readonly controller: AbortController;
+    readonly explicitOwnerTurn: boolean;
+  }>();
   private readonly stops = new Map<string, number>();
   /** Turns being stopped for a message that was steered into them. */
   private readonly steeredTurns = new Set<string>();
+  private readonly pausedTurns: PausedTurns;
   private readonly outboxHandlers = new Map<
     string,
     {
@@ -301,6 +314,7 @@ export class SessionEngine {
     readonly sessionId: string;
   }) => void) | undefined;
   private readonly overridesListeners = new Set<(sessionId: string) => void>();
+  private readonly lateReplyListeners = new Set<(reply: { readonly sessionId: string; readonly turnId: string; readonly text: string }) => void>();
   private readonly sessionOverrides = new Map<string, {
     readonly permissionMode?: PermissionMode | undefined;
     readonly autonomyLevel?: AutonomyLevel | undefined;
@@ -332,6 +346,7 @@ export class SessionEngine {
   constructor(sink: EventSink, policy?: PolicyGate, options?: SessionEngineOptions) {
     this.sink = sink;
     this.policy = policy ?? new PolicyGate();
+    this.pausedTurns = new PausedTurns(sink, options?.pausedSessions);
     this.isSessionPaused = options?.isSessionPaused;
     this.isSessionTerminated = options?.isSessionTerminated;
     this.bootDrainDeferred = options?.deferOutboxDrain === true;
@@ -821,6 +836,7 @@ export class SessionEngine {
     this.activeAbortControllers.get(sessionId)?.controller.abort();
     this.activeAbortControllers.delete(sessionId);
     this.stops.delete(sessionId);
+    this.pausedTurns.take(sessionId);
     for (const [approvalId, pending] of [...this.pendingApprovals.entries()]) {
       if (pending.sessionId === sessionId) {
         this.pendingApprovals.delete(approvalId);
@@ -957,6 +973,8 @@ export class SessionEngine {
     };
     // Event-sourced steer: queue.enqueued at position 0 shifts existing queued items atomically in EventSink
     this.sink.enqueueQueuedMessage(item, attachments);
+    const pausedTurn = this.pausedTurns.get(sessionId);
+    if (pausedTurn) this.pausedTurns.set(sessionId, { ...pausedTurn, instructionId: item.id });
     if (session.activeTurnId) this.steeredTurns.add(session.activeTurnId);
     this.interruptTurn(sessionId);
     return { messageId: item.id, steered: true };
@@ -986,12 +1004,44 @@ export class SessionEngine {
 
   /** Stop the running turn. What the program began by itself and still waits to be shown goes with it. */
   cancelTurn(sessionId: string): boolean {
-    if (this.sink.getSession(sessionId)?.status !== 'closed') {
+    const session = this.sink.getSession(sessionId);
+    if (session?.status !== 'closed') {
       for (const item of this.sink.listQueued(sessionId)) if (item.ownTurn?.isHeld) this.deleteQueuedMessage(sessionId, item.id);
+    }
+    const turnId = session?.activeTurnId ?? (session?.status === 'suspended' ? this.sink.getActiveSuspension(sessionId)?.turnId : undefined);
+    if (turnId && this.isSessionPaused?.(sessionId) && !this.pausedTurns.has(sessionId, turnId)) {
+      this.pausedTurns.set(sessionId, { turnId, explicitOwnerTurn: this.activeAbortControllers.get(sessionId)?.explicitOwnerTurn ?? false });
+    } else if (this.dropPausedTurn(sessionId)) {
+      return true;
     }
     const stopped = this.interruptTurn(sessionId);
     if (stopped) this.stops.set(sessionId, this.stopCount(sessionId) + 1);
     return stopped;
+  }
+
+  /** Whether a pause cut off a turn of the session, or just this one. It goes on when the session is resumed. */
+  isCutOffByPause(sessionId: string, turnId?: string): boolean {
+    const turn = this.pausedTurns.get(sessionId);
+    return turn !== undefined && (turnId === undefined || turn.turnId === turnId);
+  }
+
+  /**
+   * The session was stopped while it was paused: what the pause cut off does not go on, and whoever waits for it hears
+   * that. False when there is nothing to say, or when the turn still ends and says it itself.
+   */
+  dropPausedTurn(sessionId: string): boolean {
+    const turn = this.pausedTurns.take(sessionId);
+    const session = this.sink.getSession(sessionId);
+    if (!turn || !session || session.activeTurnId === turn.turnId) return false;
+    const { turnId } = turn;
+    const reply = this.sink.listMessages(sessionId).findLast((m) => m.turnId === turnId && m.role === 'assistant');
+    if (!reply) return false;
+    this.sink.commit([{
+      event: { type: 'turn.cancelled', sessionId, turnId, assistantMessageId: reply.id, partialContent: reply.content },
+      sessionId,
+    }]);
+    this.lifecycleHooks?.onPausedTurnDropped?.({ sessionId });
+    return true;
   }
 
   /** How often a turn of this session was stopped: a steer given before a Stop never starts work after it. */
@@ -1013,7 +1063,14 @@ export class SessionEngine {
       for (const assistant of this.sink.listStreamingMessages(sessionId)) {
         if (assistant.role !== 'assistant') continue;
         const msgTurnId = assistant.turnId ?? targetTurnId ?? sessionId;
-        this.sink.commit([{ event: { type: 'turn.cancelled', sessionId, turnId: msgTurnId, assistantMessageId: assistant.id, partialContent: assistant.content }, sessionId }]);
+        const isPaused = this.pausedTurns.has(sessionId, msgTurnId);
+        this.sink.commit([{
+          event: {
+            type: 'turn.cancelled', sessionId, turnId: msgTurnId, assistantMessageId: assistant.id, partialContent: assistant.content,
+            ...(isPaused ? { isPaused } : {}),
+          },
+          sessionId,
+        }]);
       }
       const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'idle', false);
       this.sink.commit([fleetUpdate.entry]);
@@ -1054,6 +1111,7 @@ export class SessionEngine {
       ...(ownTurn ? { ownTurn: storedOwnTurn(ownTurn.reason) } : {}),
       createdAt: now, updatedAt: now,
     };
+    const goesOnFrom = this.pausedTurns.take(session.id)?.turnId;
     const events: Array<{ readonly event: Parameters<EventSink['commit']>[0][number]['event']; readonly sessionId: string }> = [];
     if (dequeuedItemId) {
       events.push({ event: { type: 'queue.dequeued', sessionId: session.id, itemId: dequeuedItemId, turnId }, sessionId: session.id });
@@ -1069,6 +1127,7 @@ export class SessionEngine {
           assistantMessageId,
           driverId,
           ...(activeBranchId ? { branchId: activeBranchId } : {}),
+          ...(goesOnFrom ? { goesOnFrom } : {}),
         },
         sessionId: session.id,
       },
@@ -1301,6 +1360,14 @@ export class SessionEngine {
       id: randomUUID(), sessionId, turnId, role: 'assistant', content: text,
       deliveryState: 'sent', createdAt: at, updatedAt: at,
     }));
+    for (const listener of this.lateReplyListeners) {
+      try { listener({ sessionId, turnId, text }); } catch { /* a listener never breaks the reply */ }
+    }
+  }
+
+  /** Told of every reply that is added without a turn of its own. */
+  onLateReply(listener: (reply: { readonly sessionId: string; readonly turnId: string; readonly text: string }) => void): void {
+    this.lateReplyListeners.add(listener);
   }
 
   /**
@@ -1485,6 +1552,7 @@ export class SessionEngine {
     this.abortAndClearControllerForTurn(sessionId, turnId);
     this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn completed before approval', true);
     this.clearToolMetaForTurn(sessionId, turnId);
+    if (this.pausedTurns.has(sessionId, turnId)) this.pausedTurns.take(sessionId);
     if (this.isSupersededTurn(sessionId, turnId)) return;
     const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'idle');
     this.sink.commit([{ event: { type: 'turn.completed', sessionId, turnId, assistantMessageId, content }, sessionId }, fleetUpdate.entry]);
@@ -1496,18 +1564,30 @@ export class SessionEngine {
     this.abortAndClearControllerForTurn(sessionId, turnId);
     this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn cancelled before approval');
     this.clearToolMetaForTurn(sessionId, turnId);
-    const isSteered = this.steeredTurns.delete(turnId) && !this.isSessionPaused?.(sessionId) && !this.isSessionTerminated?.(sessionId);
+    const isPaused = this.pausedTurns.has(sessionId, turnId);
+    const isSteered = this.steeredTurns.delete(turnId) && !isPaused && !this.isSessionPaused?.(sessionId) && !this.isSessionTerminated?.(sessionId);
+    const cutOffFor = isPaused ? 'pause' : isSteered ? 'message' : undefined;
     if (this.isSupersededTurn(sessionId, turnId)) return;
     const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'idle', true);
     this.sink.commit([
-      { event: { type: 'turn.cancelled', sessionId, turnId, assistantMessageId, partialContent, ...(isSteered ? { isSteered } : {}) }, sessionId },
+      {
+        event: {
+          type: 'turn.cancelled', sessionId, turnId, assistantMessageId, partialContent,
+          ...(isSteered ? { isSteered } : {}), ...(isPaused ? { isPaused } : {}),
+        },
+        sessionId,
+      },
       fleetUpdate.entry,
     ]);
-    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'cancelled', content: partialContent })).catch(() => {});
+    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'cancelled', content: partialContent, cutOffFor })).catch(() => {});
     if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
   }
 
   settleTurnFailed(sessionId: string, turnId: string, assistantMessageId: string, error: string): void {
+    if (this.pausedTurns.has(sessionId, turnId)) {
+      this.settleTurnCancelled(sessionId, turnId, assistantMessageId, this.sink.getMessage(assistantMessageId)?.content ?? '');
+      return;
+    }
     this.abortAndClearControllerForTurn(sessionId, turnId);
     this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn failed before approval');
     this.clearToolMetaForTurn(sessionId, turnId);
@@ -1518,14 +1598,23 @@ export class SessionEngine {
     if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
   }
 
-  /** Dequeue and start the next persisted queued message for an idle, non-paused, non-terminated session (e.g. after daemon restart or fleet.resume). */
+  /**
+   * Starts what is next in an idle session that is neither paused nor terminated: the reply that a pause cut off, or else
+   * the first message in its queue.
+   */
   drainSessionQueue(sessionId: string): boolean {
     if (this.disposed || this.sink.isClosed()) return false;
     if (this.isSessionPaused?.(sessionId)) return false;
     if (this.isSessionTerminated?.(sessionId)) return false;
     const session = this.sink.getSession(sessionId);
     if (!session || session.status !== 'idle') return false;
-    for (const next of this.sink.listQueued(sessionId)) {
+    const queued = this.sink.listQueued(sessionId);
+    const pausedTurn = this.pausedTurns.get(sessionId);
+    if (pausedTurn && (!pausedTurn.instructionId || queued[0]?.id !== pausedTurn.instructionId)) {
+      this.startTurnInternal(session, GO_ON_AFTER_PAUSE, undefined, pausedTurn.explicitOwnerTurn, undefined, { continuesReply: false, crashes: 0 });
+      return true;
+    }
+    for (const next of queued) {
       const { id: messageId, ownTurn: reason } = next;
       if (!reason) {
         this.startTurnInternal(session, next.content, messageId, false, next.attachments);
@@ -2512,7 +2601,7 @@ export class SessionEngine {
     // Register AbortController BEFORE awaiting async onPreTurn so cancelTurn/deleteSession always signals cleanly
     const controller = new AbortController();
     const turnKey = SessionEngine.turnKey(sessionId, turnId);
-    this.activeAbortControllers.set(sessionId, { turnId, controller });
+    this.activeAbortControllers.set(sessionId, { turnId, controller, explicitOwnerTurn });
     this.activeTurnEffectIds.set(turnKey, row.id);
     if (this.isModelSilent) this.showModelFailure(sessionId, 'targets-slow');
     try {

@@ -504,6 +504,21 @@ export class ClusterService {
     return true;
   }
 
+  /** Whether this machine has begun, or was asleep, so lately that some of the others may be there without a link yet. */
+  isLookingForPeers(): boolean {
+    return this.links.isLooking();
+  }
+
+  /** Whether that machine may be there although it is not linked right now. */
+  mayPeerConnect(peerId: string): boolean {
+    return this.links.mayConnect(peerId);
+  }
+
+  /** Settles as soon as that machine is linked, or is known not to be there. */
+  lookForPeer(peerId: string): Promise<void> {
+    return this.links.lookFor(peerId);
+  }
+
   /** The machines that are connected and have been heard of lately; one that is frozen keeps its connection open. */
   private connectedPeerIds(): string[] {
     return this.wsMesh?.connectedPeerIds().filter((peerId) => !this.links.isSilent(peerId)) ?? [];

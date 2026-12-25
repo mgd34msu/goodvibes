@@ -1,4 +1,5 @@
 import type { TerminalEvent } from './compositor.ts';
+import { handleContractChangeKey, leaveContractChange } from './contract-change.ts';
 import { backInImport, handleImportKey } from './import-screen.ts';
 import type { KeybindingsManager } from './keybindings.ts';
 import { handleMailKey, leaveMailPart } from './mail-screen.ts';
@@ -153,6 +154,10 @@ export function handleWorkspaceModalKey(
       leaveConnection(tui, actions, wm);
       return;
     }
+    if (wm.kind === 'contract-change' && !(ev.ctrl && ev.name === 'c')) {
+      leaveContractChange(tui, actions, wm);
+      return;
+    }
     if (wm.kind === 'permissions' && wm.addingNeverRun && !(ev.ctrl && ev.name === 'c')) {
       wm.addingNeverRun = false;
       wm.neverRunDraft = '';
@@ -275,6 +280,9 @@ export function handleWorkspaceModalKey(
       return;
     case 'program-server':
       handleProgramServerKey(tui, actions, wm, ev, nav);
+      return;
+    case 'contract-change':
+      handleContractChangeKey(tui, actions, wm, ev, nav);
       return;
     case 'permissions':
       handlePermissionsModalKey(tui, actions, wm, ev, nav);

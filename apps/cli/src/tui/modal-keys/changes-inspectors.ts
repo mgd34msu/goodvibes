@@ -20,6 +20,7 @@ import {
   type ResourceInspectorItem,
 } from '../modals.ts';
 import { getContextInspectorData } from '../render-frame.ts';
+import { openContractChange } from '../contract-change.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import {
@@ -825,6 +826,8 @@ export function handleInspectorModalKey(
         });
     } else if (wm.resourceKind === 'channels' && wm.primaryHint) {
       createAccountCode(tui, actions, wm, focused);
+    } else if (wm.resourceKind === 'work') {
+      openContractChange(tui, actions, wm, focused.id);
     } else if (wm.resourceKind === 'workflows') {
       const wfOpKey = `wf:run:${focused.id}`;
       if (isModalInFlight(wm, wfOpKey)) return;

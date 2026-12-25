@@ -210,6 +210,38 @@ function leaveOutServersOfFormerAccounts(db: Database): void {
   }
 }
 
+/** The chat each reply is said in, by the message it replies to. An empty `message_id` stands for what the agent says later by itself. */
+const DAEMON_CHANNEL_REPLIES_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_channel_replies (
+  session_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  sender TEXT NOT NULL,
+  PRIMARY KEY (session_id, message_id)
+);
+`;
+
+/** Until then only the messages themselves said which chat they came from: the last one of a session, and those that wait. */
+function findChatsOfSessions(db: Database): void {
+  const lastOf = db.query<{ id: string; content: string }, [string]>(
+    "SELECT id, content FROM messages WHERE session_id = ? AND role = 'user' AND own_turn_json IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1",
+  );
+  const waitingOf = db.query<{ id: string; content: string }, [string]>('SELECT id, content FROM queued_messages WHERE session_id = ?');
+  const store = db.query('INSERT OR IGNORE INTO daemon_channel_replies (session_id, message_id, channel_id, sender) VALUES (?, ?, ?, ?)');
+  const bindings = db.query<{ channel_id: string; session_id: string }, []>('SELECT channel_id, session_id FROM channel_session_bindings').all();
+  for (const { channel_id: channelId, session_id: sessionId } of bindings) {
+    const start = `[Channel ${channelId} from `;
+    const last = lastOf.get(sessionId);
+    for (const message of [...(last ? [last] : []), ...waitingOf.all(sessionId)]) {
+      const end = message.content.startsWith(start) ? message.content.indexOf(']: ') : -1;
+      if (end < 0) continue;
+      const sender = message.content.slice(start.length, end);
+      store.run(sessionId, message.id, channelId, sender);
+      if (message === last) store.run(sessionId, '', channelId, sender);
+    }
+  }
+}
+
 /** Every conversation of an outside program that a session has gone on in. One belongs to one session only. */
 const DAEMON_PROGRAM_CONVERSATIONS_DDL = `
 CREATE TABLE IF NOT EXISTS daemon_program_conversations (
@@ -619,6 +651,15 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up(db) {
       db.exec(DAEMON_ONE_ACCOUNT_EACH_SQL);
       leaveOutServersOfFormerAccounts(db);
+    },
+  },
+  {
+    version: 10,
+    name: 'daemon_channel_replies_v10',
+    checksumSource: `${DAEMON_CHANNEL_REPLIES_DDL}\nSessions whose last message came from a chat channel go on there.`,
+    up(db) {
+      db.exec(DAEMON_CHANNEL_REPLIES_DDL);
+      findChatsOfSessions(db);
     },
   },
 ];

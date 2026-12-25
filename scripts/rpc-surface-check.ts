@@ -539,6 +539,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'preview.register': 'agent',
   'preview.remove': 'agent',
   'preview.scan': 'ui',
+  'project.findSame': 'internal',
   'project.upsert': 'ui',
   'providers.connections.check': 'ui',
   'providers.connections.list': 'ui',

@@ -12,6 +12,7 @@ export * from './program-setups.ts';
 export * from './program-sign-ins.ts';
 export * from './commits.ts';
 export * from './call-times.ts';
+export * from './contract-change.ts';
 export * from './conversation-list.ts';
 export * from './approval-choices.ts';
 export * from './mobile-adapter.ts';
@@ -27,6 +28,7 @@ export {
   backgroundWorkLine,
   createInitialClientState,
   elsewhereLine,
+  fleetNodeStatus,
   isStopping,
   suggestedNextMessage,
   type ApplyEventOptions,

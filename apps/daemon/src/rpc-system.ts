@@ -20,6 +20,7 @@ import {
   PROGRAM_SWITCHES,
   PURCHASE_WAIT,
   ReasoningEffortSchema,
+  SCHEDULES_AND_WATCHERS,
   type AutonomyLevel,
   type DriverId,
   type ModuleContext,
@@ -55,9 +56,10 @@ import {
 import type { DaemonContext, PhoneCommandResultRecord } from './daemon-context.ts';
 import { buildDaemonPerfMetricsSnapshot, buildTransportMetricsSnapshot } from './daemon-perf.ts';
 import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, validateEventRetentionSetting } from './daemon-storage.ts';
+import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
 import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
-import { discoverProjectSkills, projectFolderFor } from './work-project.ts';
+import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './work-project.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
   'owner.',
@@ -259,17 +261,29 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       name: z.string().min(1),
       path: z.string().min(1),
       defaultBranch: z.string().optional(),
+      /** Work starts in this folder: the project there already is for it, or for a folder above it, is used as it is. */
+      orProjectAbove: z.boolean().optional(),
     }),
     handler: async (p) => {
-      const upserted = engine.upsertProject({
+      const path = validateWorkspacePath(p.path);
+      const existing = p.orProjectAbove ? projectToStartIn(path, sink) : undefined;
+      const upserted = engine.upsertProject(existing ?? {
         name: p.name,
-        path: validateWorkspacePath(p.path),
+        path,
         ...(p.id !== undefined ? { id: p.id } : {}),
         ...(p.defaultBranch !== undefined ? { defaultBranch: p.defaultBranch } : {}),
       });
       discoverProjectSkills(daemon);
-      return upserted;
+      return { ...upserted, ...(existing && !isSameFolder(existing.path, path) ? { startIn: path } : {}) };
     },
+  });
+
+  ctx.registerRpc({
+    method: 'project.findSame',
+    riskClass: 'read',
+    description: 'Find the project that is the same as one on another of the user\'s machines, by its repository',
+    inputSchema: z.object({ project: HandoffProjectSchema }),
+    handler: async (p) => ({ projectId: (await findSameProject(daemon, p.project))?.id }),
   });
 
   ctx.registerRpc({
@@ -1275,7 +1289,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         syncClusterSetting(p.key, nextDefault);
         return { ok: true };
       }
-      if ([...PROGRAM_SWITCHES, ...USAGE_SWITCHES].some((option) => option.key === p.key) && p.value !== null && typeof p.value !== 'boolean') {
+      if ([...PROGRAM_SWITCHES, ...USAGE_SWITCHES, SCHEDULES_AND_WATCHERS].some((option) => option.key === p.key) && p.value !== null && typeof p.value !== 'boolean') {
         throw new Error(`${p.key} must be true or false`);
       }
       if (p.key === HISTORY_AS_TEXT.key && p.value !== null && !isHistoryTokens(p.value)) {

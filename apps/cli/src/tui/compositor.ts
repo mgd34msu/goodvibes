@@ -1026,7 +1026,7 @@ export interface CompositorRenderState {
   readonly secretPrompt?: SecretPromptRow | undefined;
   readonly queued: readonly QueuedMessageRecord[];
   readonly fleetPaneOpen: boolean;
-  readonly fleetNodes: readonly FleetNodeRecord[];
+  readonly fleetNodes: ReadonlyArray<Omit<FleetNodeRecord, 'status'> & { readonly status: FleetNodeRecord['status'] | 'paused' }>;
   readonly pluginWidgets?: ReadonlyArray<{ readonly id: string; readonly content: string }> | undefined;
   /** Why no message can be sent now, and what to do. */
   readonly trouble?: string | undefined;

@@ -79,13 +79,15 @@ export interface ProgramSwitch {
   readonly key: string;
   readonly label: string;
   readonly description: string;
+  /** What the page says beside the switch while it is off. */
+  readonly whenOff?: string | undefined;
   readonly isOnByDefault: boolean;
 }
 
 export const CONTINUE_AFTER_RESTART: ProgramSwitch = {
   key: 'drivers.continueAfterRestart',
   label: 'Go on after a restart',
-  description: 'A reply of Claude Code, Codex or another program that an update, a crash or a restart cut off goes on by itself.',
+  description: 'A reply of Claude Code, Codex or another program, or one to a chat message, that an update, a crash or a restart cut off goes on by itself.',
   isOnByDefault: true,
 };
 

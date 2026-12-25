@@ -33,7 +33,7 @@ export { usableChoice, type DriverChoice, type UsableChoice } from './model-choi
 export { chosenValue, findOption, offeredEffort, thinkingLevels, thinkingOption, type ModelOption, type OptionValue } from '@goodvibes/contracts';
 export { limitResetText, usedUpUntil } from './limits.ts';
 export { readTaskList, showTaskList } from './task-list.ts';
-export { attachedImages, withAttachmentPaths, type AttachedImage } from './attachments.ts';
+export { attachedImages, attachedText, withAttachmentPaths, type AttachedImage } from './attachments.ts';
 export {
   backgroundWorkLabel,
   bringsResult,

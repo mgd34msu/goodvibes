@@ -292,7 +292,7 @@ export const MessageRecordSchema = z.object({
   driverId: DriverIdSchema.optional(),
   deliveryState: MessageDeliveryStateSchema,
   tools: z.array(ToolActivitySummarySchema).optional(),
-  attachments: z.array(AttachmentRecordSchema).max(32).optional(),
+  attachments: z.array(AttachmentRecordSchema).optional(),
   /** The order its text, thinking, calls, agents and workflows came in. */
   parts: z.array(MessagePartSchema).optional(),
   /** What the turn used, and the model that wrote it. */
@@ -326,7 +326,7 @@ export const QueuedMessageRecordSchema = z.object({
   id: z.string().min(1),
   sessionId: z.string().min(1),
   content: z.string().min(1),
-  attachments: z.array(AttachmentRecordSchema).max(32).optional(),
+  attachments: z.array(AttachmentRecordSchema).optional(),
   /** The options it was written with. They count as long as the session keeps this program and model. */
   writtenWith: z.object({
     driverId: DriverIdSchema,

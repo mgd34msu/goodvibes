@@ -35,7 +35,9 @@ import {
   CompactionManager,
   CompactionQualityError,
   CompactionSnapshotStore,
+  estimateConversationTokens,
   extractCumulativeTrackedFiles,
+  MessageTooLargeError,
   NothingToCompactError,
   routeCompactionStrategy,
   shouldAutoCompact,
@@ -184,6 +186,8 @@ export interface NativeDriverSessionOptions extends Omit<DriverSessionOptions, '
 export interface NativeDriverTurnCallbacks extends DriverTurnCallbacks {
   readonly userMessageId?: string | undefined;
   readonly assistantMessageId?: string | undefined;
+  /** The prompt holds the text of attached files: the model gets all of it, or the turn fails and says so. */
+  readonly holdsFiles?: boolean | undefined;
 }
 
 export interface NativeDriverOptions {
@@ -922,6 +926,17 @@ export class NativeAgentDriver implements AgentDriver {
           ...(callbacks.attachments && callbacks.attachments.length > 0 ? { attachments: callbacks.attachments } : {}),
         });
         let assistantCommitted = false;
+        const tooLargeWithFiles = (): MessageTooLargeError => {
+          const { tokens: limit, provenance } = this.contextWindows.resolve(currentResolvedModel);
+          const needed = estimateConversationTokens(history.filter((m) => m.role === 'system' || m.id === turnUserMessageId));
+          const isGuess = provenance === 'fallback' || provenance === 'accepted_floor';
+          return new MessageTooLargeError(currentResolvedModel, needed, isGuess ? undefined : limit);
+        };
+        /** Shortening the conversation must not take anything from files the model has not answered yet. */
+        const assertFilesAreWhole = (compacted: readonly CompactableMessage[]): void => {
+          if (!callbacks.holdsFiles || assistantCommitted) return;
+          if (compacted.find((m) => m.id === turnUserMessageId)?.content !== prompt) throw tooLargeWithFiles();
+        };
         let pendingRepairUserMessageId: string | undefined;
         const cleanupOrphanedRepairPrompt = (): void => {
           if (!pendingRepairUserMessageId) return;
@@ -1451,6 +1466,7 @@ export class NativeAgentDriver implements AgentDriver {
                       trackedModifiedFiles: [...trackedModifiedFiles],
                       trackedReadFiles: [...trackedReadFiles],
                       signal: localAbort.signal,
+                      beforeCommit: async (compacted) => assertFilesAreWhole(compacted),
                       callDistiller: this.options.preferDistillerCompaction
                         ? async (distillReq) => {
                             const dRes = await invokeWithEndpoint(
@@ -1642,6 +1658,11 @@ export class NativeAgentDriver implements AgentDriver {
               }
             }
 
+            if (callbacks.holdsFiles && !assistantCommitted) {
+              // Some local models cut off in silence what they cannot take.
+              const tooLarge = tooLargeWithFiles();
+              if (tooLarge.isCertain) throw tooLarge;
+            }
             const tools = resolveWireToolsAndEmitDelta();
             const wireHistory = compactionManager.projectMessages(history);
             let activeWireMessageCount = wireHistory.length;
@@ -1924,6 +1945,7 @@ export class NativeAgentDriver implements AgentDriver {
                       trackedReadFiles: [...trackedReadFiles],
                       signal: localAbort.signal,
                       beforeCommit: async (compacted) => {
+                        assertFilesAreWhole(compacted);
                         retryResponse = await invokeWithEndpoint(
                           retryEndpoint,
                           resolvedModel,
@@ -2006,7 +2028,7 @@ export class NativeAgentDriver implements AgentDriver {
                     rollbackPendingUserTurn();
                     throw reactiveErr;
                   }
-                  if (reactiveErr instanceof ProviderHttpError) {
+                  if (reactiveErr instanceof ProviderHttpError || reactiveErr instanceof MessageTooLargeError) {
                     effectivePrimaryErr = reactiveErr;
                   }
                 }

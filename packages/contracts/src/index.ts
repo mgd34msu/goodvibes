@@ -38,6 +38,7 @@ export * from './core-records.ts';
 export * from './tool-output.ts';
 export * from './message-parts.ts';
 export * from './search-text.ts';
+export * from './file-text.ts';
 export * from './transcript.ts';
 export * from './handoff-and-rooms.ts';
 export * from './execution-schemas.ts';

@@ -31,7 +31,14 @@
   padding: 28px 24px 18px;
   display: flex;
   flex-direction: column;
+}
+
+.gv-chat-content {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
   gap: 20px;
+  padding-bottom: 20px;
 }
 
 /* What stands above the shown messages. When it changes, the browser has to hold on to a message, not to this. */
@@ -114,10 +121,8 @@
   max-width: var(--reading-width);
   width: 100%;
   margin: 0 auto;
-  /* A row that is not drawn yet would shrink to nothing. */
+  /* Not "content-visibility: auto": the browser would guess the height of rows out of sight, and the chat would stand in the wrong place. */
   flex-shrink: 0;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 96px;
 }
 
 .gv-message {

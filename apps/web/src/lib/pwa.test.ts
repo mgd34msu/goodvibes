@@ -9,6 +9,8 @@ import {
   type PwaServiceWorkerRegistrationLike,
 } from './pwa.ts';
 
+const page = (script: string): string => `<head><script type="module" crossorigin src="/gv/assets/${script}"></script></head>`;
+
 function flushMicrotasks(): Promise<void> {
   return Promise.resolve()
     .then(() => Promise.resolve())
@@ -147,6 +149,18 @@ describe('PWA lifecycle controller & web manifest contract', () => {
     expect(desktopCtrl.getState().swState).toBe('unsupported');
   });
 
+  test('a page of an earlier build is out of date although the Service Worker is the same', async () => {
+    const ctrl = createPwaController({
+      isDesktop: () => false,
+      getBasePath: () => '/gv',
+      serviceWorker: null,
+      getOpenPage: () => page('index-one.js'),
+      loadStartPage: async () => page('index-two.js'),
+    });
+    expect(await ctrl.checkForUpdate()).toBe(true);
+    expect(ctrl.getState().updateAvailable).toBe(true);
+  });
+
   test('detects waiting/updatefound Service Worker, posts SKIP_WAITING on applyUpdate, and reloads once on controllerchange', async () => {
     const swListeners = new Map<string, Set<() => void>>();
     const regListeners = new Map<string, Set<() => void>>();
@@ -214,6 +228,8 @@ describe('PWA lifecycle controller & web manifest contract', () => {
       },
       addWindowListener: () => {},
       removeWindowListener: () => {},
+      getOpenPage: () => page('index-one.js'),
+      loadStartPage: async () => page('index-one.js'),
     });
 
     ctrl.init();
@@ -221,7 +237,7 @@ describe('PWA lifecycle controller & web manifest contract', () => {
     expect(ctrl.getState().swState).toBe('active');
     expect(ctrl.getState().updateAvailable).toBe(false);
 
-    await ctrl.checkForUpdate();
+    expect(await ctrl.checkForUpdate()).toBe(false);
     expect(updateCalls).toBe(1);
 
     // Simulate updatefound -> installing -> installed with active controller

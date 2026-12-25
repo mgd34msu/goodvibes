@@ -2,10 +2,12 @@ import { useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, FileText, ZoomIn, ZoomOut } from 'lucide-react';
 import {
   decodeBase64Bytes,
+  MAX_SHEET_COLUMNS,
   parseDocumentArtifact,
   type DocumentArtifactKind,
   type ParsedDocumentArtifact,
 } from '../lib/document-parsers.ts';
+import { SheetTable } from './SheetTable.tsx';
 
 export interface DocumentArtifactViewerProps {
   readonly kind: DocumentArtifactKind;
@@ -38,7 +40,7 @@ export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
     }
     if (!dataBase64OrUri) {
       setParsed(null);
-      setError('Document binary payload is not attached in memory.');
+      setError('the file itself was not kept.');
       setLoading(false);
       return undefined;
     }
@@ -51,7 +53,7 @@ export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
 
     const bytes = decodeBase64Bytes(dataBase64OrUri);
     if (!bytes) {
-      setError('Could not decode base64 document payload.');
+      setError('it is damaged or larger than 16 MB.');
       setLoading(false);
       return undefined;
     }
@@ -75,6 +77,8 @@ export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
     };
   }, [dataBase64OrUri, kind, preParsed]);
 
+  const pageCount = parsed?.kind === 'pdf' ? parsed.pageCount ?? parsed.pages.length : 0;
+
   return (
     <div
       className="gv-card"
@@ -88,7 +92,7 @@ export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
           <strong>{title}</strong>
           <span className="gv-pill">{kind.toUpperCase()}</span>
           {parsed?.kind === 'pdf' && (
-            <span className="gv-pill gv-mono">PDF {parsed.version} · {parsed.pages.length} page{parsed.pages.length === 1 ? '' : 's'}</span>
+            <span className="gv-pill gv-mono">PDF {parsed.version} · {pageCount} page{pageCount === 1 ? '' : 's'}</span>
           )}
         </div>
         {onDownload && (
@@ -101,7 +105,7 @@ export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
       {loading && <div className="gv-muted" style={{ fontSize: 12 }}>Parsing {kind.toUpperCase()} locally…</div>}
       {error && (
         <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
-          Could not render {kind.toUpperCase()} inline: {error}
+          This {kind.toUpperCase()} can't be shown here: {error}
         </div>
       )}
 
@@ -122,7 +126,7 @@ export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
                   <ChevronLeft size={12} /> Prev
                 </button>
                 <span className="gv-pill gv-mono">
-                  Page {clampedIdx + 1} of {parsed.pages.length}
+                  Page {clampedIdx + 1} of {pageCount}
                 </span>
                 <button
                   type="button"
@@ -171,14 +175,23 @@ export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
             >
               {page && page.lines.length > 0 ? (
                 page.lines.map((line, i) => (
-                  <p key={i} style={{ margin: '0 0 6px 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                  <p key={i} dir="auto" style={{ margin: '0 0 6px 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
                     {line}
                   </p>
                 ))
               ) : (
-                <div className="gv-muted">No extractable text layer found on page {clampedIdx + 1}.</div>
+                <div className="gv-muted">
+                  {page?.isUnreadable
+                    ? "The text of this page can't be read here. Open the file in another program to see it."
+                    : 'This page has no text. Open the file in another program to see it.'}
+                </div>
               )}
             </div>
+            {pageCount > parsed.pages.length && clampedIdx === parsed.pages.length - 1 && (
+              <div className="gv-muted" style={{ fontSize: 12 }}>
+                The file is too large to show all of it here. The other {pageCount - parsed.pages.length} pages are left out.
+              </div>
+            )}
           </div>
         );
       })()}
@@ -252,32 +265,19 @@ export function DocumentArtifactViewer(props: DocumentArtifactViewerProps) {
                 </button>
               ))}
             </div>
-            <div style={{ maxHeight: '52vh', overflow: 'auto' }}>
-              {activeSheet && activeSheet.rows.length > 0 ? (
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
-                  <tbody>
-                    {activeSheet.rows.map((row, rIdx) => (
-                      <tr key={rIdx}>
-                        {row.map((cell, cIdx) => (
-                          <td
-                            key={cIdx}
-                            style={{
-                              border: '1px solid var(--line, rgba(255,255,255,0.14))',
-                              padding: '4px 8px',
-                              fontWeight: rIdx === 0 ? 600 : 400,
-                            }}
-                          >
-                            {cell}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              ) : (
-                <div className="gv-muted" style={{ fontSize: 12 }}>Empty worksheet.</div>
-              )}
-            </div>
+            {activeSheet && activeSheet.rows.length > 0
+              ? <SheetTable key={clampedSheetIdx} rows={activeSheet.rows} />
+              : <div className="gv-muted" style={{ fontSize: 12 }}>Empty worksheet.</div>}
+            {activeSheet?.isCut && (
+              <div className="gv-muted" style={{ fontSize: 12 }}>
+                This sheet is too wide to show all of it here. The columns after the first {MAX_SHEET_COLUMNS.toLocaleString('en-US')} are left out.
+              </div>
+            )}
+            {parsed.hasMissingResults && (
+              <div className="gv-muted" style={{ fontSize: 12 }}>
+                Some formulas were saved without their results. Their cells are empty here.
+              </div>
+            )}
           </div>
         );
       })()}

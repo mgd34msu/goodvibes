@@ -15,6 +15,7 @@ import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { redactExportText } from '@goodvibes/redaction';
 import { assertWithinWorkspace } from '@goodvibes/sandbox';
 import { assertNoUnconsumedSecretRefs } from '@goodvibes/tools-core';
+import { withAttachedTexts } from './attachment-files.ts';
 import {
   assertPrincipalCanAccessSession,
   authorizePrincipalSessionScope,
@@ -374,10 +375,10 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       await daemon.execution?.pythonPtc.teardownSession(p.sessionId).catch(() => {});
 
       // Rebuild driver-native history (also invalidating CompactionManager & context edits).
-      const activeMessages = sink.listMessages(p.sessionId);
-      const rebuiltHistory: NativePriorHistoryMessage[] = activeMessages
+      const activeMessages = await Promise.all(sink.listMessages(p.sessionId)
         .filter((m) => (m.role === 'user' || m.role === 'assistant') && !holdsOnlyStarted(m))
-        .map((m) => ({
+        .map((m) => withAttachedTexts(daemon.dataDir, p.sessionId, m)));
+      const rebuiltHistory: NativePriorHistoryMessage[] = activeMessages.map((m) => ({
           id: m.id,
           role: m.role === 'assistant' ? 'assistant' : 'user',
           content: m.content,

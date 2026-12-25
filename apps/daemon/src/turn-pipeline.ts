@@ -30,7 +30,6 @@ import {
   programCommand,
   resolveEffectiveHarnessRiskClass,
   sameProgramMode,
-  withAttachmentPaths,
   workForSession,
   type DriverSession,
   type DriverTurnUsage,
@@ -83,7 +82,7 @@ import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectOfFolder } from './work-project.ts';
 import { instructionsHash, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
 import { conversationTitle, programAsking, programProfileId, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
-import { attachmentFilesDir, removeAttachmentFiles, saveAttachmentFiles } from './attachment-files.ts';
+import { attachmentFilesDir, removeAttachmentFiles, withAttachedFiles, withAttachedTexts, withEarlierFiles } from './attachment-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
@@ -1732,7 +1731,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                   || (m.attachments !== undefined && m.attachments.length > 0)
                 ),
             );
-          const slicedRecords = allPriorRecords.slice(-40);
+          const withFiles = driver.id === 'native' ? withAttachedTexts : withEarlierFiles;
+          const slicedRecords = await Promise.all(allPriorRecords.slice(-40).map((m) => withFiles(dataDir, ctx.session.id, m)));
           const fullNonSystemRecords = allPriorRecords.filter((m) => m.role !== 'system');
           const priorMessages: Array<
             Omit<NativePriorHistoryMessage, 'role'> & { readonly role: 'user' | 'assistant' | 'system' }
@@ -2234,6 +2234,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const missed = handed.filter((m) => m.id !== ctx.userMessageId);
           let attachments: readonly AttachmentRecord[] = ctx.attachments ?? [];
           let userRequest = ctx.prompt;
+          /** The text of attached files is part of the message. */
+          let holdsFiles = false;
           const program = cached!;
           const currentInstructions = instructionsHash(program.systemPrompt);
           if (driver.id !== 'native') {
@@ -2242,23 +2244,27 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             const seen = transcript.findIndex((m) => m.id === program.seenThrough);
             const since = seen < 0
               ? []
-              : transcript.slice(seen + 1).filter((m) =>
-                  m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && m.content.trim() && !handed.some((h) => h.id === m.id));
+              : await Promise.all(transcript.slice(seen + 1)
+                  .filter((m) =>
+                    m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && m.content.trim() && !handed.some((h) => h.id === m.id))
+                  .map((m) => withEarlierFiles(dataDir, ctx.session.id, m)));
             const catchUp = formatHandoffPrefix({
               ...(program.instructionsHash === currentInstructions ? {} : { systemPrompt: liveSec.systemPrompt }),
               ...(since.some((m) => m.role === 'user') ? { history: since } : {}),
             }).trimEnd();
             if (catchUp) promptBlocks.unshift(catchUp);
-            const saved = await saveAttachmentFiles(dataDir, ctx.session.id, attachments);
-            userRequest = withAttachmentPaths(ctx.prompt, saved);
-            const earlier = await Promise.all(missed.map(async (m) => {
-              const files = await saveAttachmentFiles(dataDir, ctx.session.id, m.attachments);
-              return { files, text: withAttachmentPaths(m.text, files) };
-            }));
-            attachments = [...earlier.flatMap((m) => m.files), ...saved];
+            const current = await withAttachedFiles(dataDir, ctx.session.id, ctx.prompt, attachments);
+            userRequest = current.text;
+            const earlier = await Promise.all(missed.map((m) => withAttachedFiles(dataDir, ctx.session.id, m.text, m.attachments)));
+            attachments = [...earlier.flatMap((m) => m.files), ...current.files];
             if (earlier.length > 0) {
               promptBlocks.push(`[Earlier messages that did not reach you]\n${earlier.map((m) => m.text).join('\n\n')}`);
             }
+          } else {
+            const message = await withAttachedTexts(dataDir, ctx.session.id, { content: ctx.prompt, attachments });
+            holdsFiles = message.content !== ctx.prompt;
+            userRequest = message.content;
+            attachments = message.attachments;
           }
           // One of the program's own commands goes alone; what it has missed goes with the message after it.
           const typed = driver.id === 'native' ? undefined : programCommand(ctx.prompt);
@@ -2314,6 +2320,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           };
           const turnCallbacks: NativeDriverTurnCallbacks = {
             ...(attachments.length > 0 ? { attachments } : {}),
+            ...(holdsFiles ? { holdsFiles } : {}),
             userMessageId: ctx.userMessageId,
             assistantMessageId: ctx.assistantMessageId,
             title: conversationTitle(sink.getSession(ctx.session.id)?.title ?? ctx.session.title, transcript),

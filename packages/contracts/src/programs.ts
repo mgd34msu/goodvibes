@@ -15,6 +15,7 @@ import {
 } from './model-options.ts';
 
 export * from './model-options.ts';
+export * from './mcp-server-variables.ts';
 export * from './program-sign-ins.ts';
 export * from './program-accounts.ts';
 export * from './account-fields.ts';

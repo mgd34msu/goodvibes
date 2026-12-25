@@ -3,9 +3,14 @@ import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, Shie
 import {
   isSigningIn,
   mcpServerAfterCallsLine,
+  mcpServerNeedLabel,
+  mcpServerSignInLine,
   splitCommandLine,
+  variableChanges,
   type McpServerAfterCalls,
   type McpServerSignIn as McpServerSignInState,
+  type McpServerVariable,
+  type McpVariableDraft,
 } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient } from '@goodvibes/client-runtime';
@@ -26,6 +31,7 @@ import {
 import { ClusterRoutesCard, InfraView } from './InfraView.tsx';
 import { ChannelAccountSetup } from './ChannelAccountSetup.tsx';
 import { McpProjectSelect } from './McpProjectSelect.tsx';
+import { McpKeyFields, McpServerKey, McpVariableFields } from './McpServerKey.tsx';
 import { McpServerSignIn } from './McpServerSignIn.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PhoneNodeView } from './PhoneNodeView.tsx';
@@ -288,6 +294,7 @@ export function PlacesView(props: {
     readonly attemptCount?: number | undefined;
     readonly afterCalls?: McpServerAfterCalls | undefined;
     readonly changedTools?: readonly string[] | undefined;
+    readonly variables?: readonly McpServerVariable[] | undefined;
     readonly toolCount: number;
     readonly digest?: string | undefined;
   } & McpServerSignInState>>([]);
@@ -296,6 +303,11 @@ export function PlacesView(props: {
   const [mcpCmd, setMcpCmd] = useState('');
   const [mcpUrl, setMcpUrl] = useState('');
   const [mcpProject, setMcpProject] = useState('');
+  const [mcpKey, setMcpKey] = useState('');
+  const [mcpKeyHeader, setMcpKeyHeader] = useState('');
+  const [mcpVariables, setMcpVariables] = useState<readonly McpVariableDraft[]>([]);
+  /** The server whose key or variables are being changed. */
+  const [openMcpId, setOpenMcpId] = useState<string | null>(null);
 
   const [secretKeys, setSecretKeys] = useState<Array<{ key: string; scope: string; updatedAt: number }>>([]);
   const [secKey, setSecKey] = useState('');
@@ -836,6 +848,21 @@ export function PlacesView(props: {
     }
   };
 
+  /** Gives a server another key or other variables. Returns whether that is saved; the row says when the server refuses them. */
+  const changeMcpServer = async (id: string, change: Readonly<Record<string, unknown>>): Promise<boolean> => {
+    const reqClient = client;
+    if (!reqClient) return false;
+    const reqHostGen = hostGenRef.current;
+    try {
+      await callWithStepUp('mcp.servers.add', { id, replace: true, ...change });
+      if (isCurrentHost(reqClient, reqHostGen)) await loadTab('mcp');
+      return true;
+    } catch (err) {
+      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+      return false;
+    }
+  };
+
   // A server can end or come back at any time.
   const showsMcpServers = tab === 'mcp' && state.connection === 'connected';
   useEffect(() => {
@@ -964,6 +991,17 @@ export function PlacesView(props: {
                 <input className="gv-input" placeholder="Server ID (e.g. filesystem)" value={mcpId} onChange={(e) => setMcpId(e.target.value)} />
                 <input className="gv-input" placeholder="Stdio command (e.g. npx -y @modelcontextprotocol/server-memory)" value={mcpCmd} onChange={(e) => setMcpCmd(e.target.value)} />
                 <input className="gv-input" placeholder="OR HTTP URL (https://...)" value={mcpUrl} onChange={(e) => setMcpUrl(e.target.value)} />
+                {mcpUrl.trim() ? (
+                  <McpKeyFields
+                    value={mcpKey}
+                    header={mcpKeyHeader}
+                    placeholder="Key, if the server wants one, or where it is kept: op://…"
+                    onValue={setMcpKey}
+                    onHeader={setMcpKeyHeader}
+                  />
+                ) : mcpCmd.trim() ? (
+                  <McpVariableFields drafts={mcpVariables} onChange={setMcpVariables} />
+                ) : null}
                 <McpProjectSelect label="Projects that get its tools" projects={state.projects} value={mcpProject} onChange={setMcpProject} />
                 <button
                   type="button"
@@ -973,21 +1011,44 @@ export function PlacesView(props: {
                     const reqClient = client;
                     if (!reqClient) return;
                     const reqHostGen = hostGenRef.current;
+                    const variables = variableChanges(mcpVariables);
+                    if (!mcpUrl.trim() && 'problem' in variables) {
+                      onNotify(variables.problem, 'error');
+                      return;
+                    }
+                    if (mcpUrl.trim() && mcpKeyHeader.trim() && !mcpKey.trim()) {
+                      onNotify('The header is there, but no key.', 'error');
+                      return;
+                    }
                     try {
-                      const added = await callWithStepUp<{ id: string; needsSignIn?: boolean }>('mcp.servers.add', {
+                      const added = await callWithStepUp<{ id: string } & McpServerSignInState>('mcp.servers.add', {
                         id: mcpId.trim(),
                         project: mcpProject,
                         ...(mcpUrl.trim()
-                          ? { transport: 'http', url: mcpUrl.trim() }
-                          : { transport: 'stdio', command: splitCommandLine(mcpCmd) }),
+                          ? {
+                              transport: 'http',
+                              url: mcpUrl.trim(),
+                              ...(mcpKey.trim() ? { key: { value: mcpKey.trim(), ...(mcpKeyHeader.trim() ? { header: mcpKeyHeader.trim() } : {}) } } : {}),
+                            }
+                          : {
+                              transport: 'stdio',
+                              command: splitCommandLine(mcpCmd),
+                              // The program of one project runs in its folder, as one added in the terminal does.
+                              ...(mcpProject ? { cwd: mcpProject } : {}),
+                              ...('changes' in variables ? { variables: variables.changes } : {}),
+                            }),
                       });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setMcpId('');
                       setMcpCmd('');
                       setMcpUrl('');
+                      setMcpKey('');
+                      setMcpKeyHeader('');
+                      setMcpVariables([]);
                       await loadTab();
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      if (added.needsSignIn) onNotify(`The MCP server "${added.id}" is saved. It connects when you have signed in to it.`, 'info');
+                      const need = mcpServerSignInLine(added);
+                      if (need) onNotify(`The MCP server "${added.id}" is saved. ${need}`, 'info');
                       else onNotify('Connected MCP server & pinned tool digest', 'success');
                     } catch (err) {
                       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
@@ -1041,15 +1102,19 @@ export function PlacesView(props: {
                         ? 'gv-pill gv-pill-warn'
                         : 'gv-pill gv-pill-danger';
                   const isReconnectingThis = reconnectingMcpId === s.id;
-                  const signInPill = isSigningIn(s) ? 'signing in' : s.needsSignIn ? 'sign-in needed' : undefined;
+                  const need = mcpServerNeedLabel(s);
+                  const isProgram = s.transport === 'stdio';
+                  /** The field is there by itself when the server wants a key, and otherwise on demand. */
+                  const showsKey = s.needsKey !== undefined && !isSigningIn(s);
+                  const takesKey = !isSigningIn(s) && !s.signedIn;
                   return (
                     <div key={s.id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                       <div className="gv-row-between" style={{ gap: 8, alignItems: 'flex-start' }}>
                         <div style={{ minWidth: 0 }}>
                           <strong>{s.id}</strong> ({s.transport}){' '}
-                          <span className={signInPill ? 'gv-pill gv-pill-warn' : pillClass}>{signInPill ?? status}</span> · {s.toolCount} tools
+                          <span className={need ? 'gv-pill gv-pill-warn' : pillClass}>{need ?? status}</span> · {s.toolCount} tools
                           {s.digest && <div className="gv-muted" style={{ fontSize: 11 }}>SHA-256: {s.digest.slice(0, 16)}…</div>}
-                          {s.lastError && !signInPill && (
+                          {s.lastError && !isSigningIn(s) && (
                             <div className="gv-muted" style={{ fontSize: 11, color: 'var(--gv-danger, #f87171)', overflowWrap: 'anywhere' }}>
                               {s.lastError}
                             </div>
@@ -1095,6 +1160,11 @@ export function PlacesView(props: {
                               }}
                             >
                               Use these tools
+                            </button>
+                          )}
+                          {!showsKey && takesKey && (
+                            <button type="button" className="gv-btn" aria-expanded={openMcpId === s.id} onClick={() => setOpenMcpId((cur) => (cur === s.id ? null : s.id))}>
+                              {isProgram ? 'Variables' : 'Key'}
                             </button>
                           )}
                           <button
@@ -1159,7 +1229,20 @@ export function PlacesView(props: {
                           </button>
                         </div>
                       </div>
+                      {showsKey && (
+                        <span role="status" style={{ fontSize: 12, color: 'var(--warn)' }}>
+                          {mcpServerSignInLine({ needsKey: s.needsKey, needsSignIn: s.needsSignIn })}
+                        </span>
+                      )}
                       {client && <McpServerSignIn client={client} server={s} onChanged={() => void loadTab('mcp')} onNotify={onNotify} />}
+                      {(showsKey || (openMcpId === s.id && takesKey)) && (
+                        <McpServerKey
+                          server={s}
+                          save={(change) => changeMcpServer(s.id, change)}
+                          onProblem={(problem) => onNotify(problem, 'error')}
+                          {...(showsKey ? {} : { onClose: () => setOpenMcpId((cur) => (cur === s.id ? null : cur)) })}
+                        />
+                      )}
                     </div>
                   );
                 })}

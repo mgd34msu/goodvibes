@@ -206,6 +206,7 @@ export async function handleConnectedMcpCommand(input: {
     yes: parsed.yes,
     isTty: options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
     stdin: options.stdin,
+    stdinText: options.stdinText,
     out,
     errOut,
   });

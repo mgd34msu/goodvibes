@@ -7,6 +7,7 @@ import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
   DRIVER_IDS,
+  mcpServerNeedLabel,
   MISSING_OWN_TURN_NOTE,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
@@ -15,6 +16,7 @@ import {
   type AutonomyLevel,
   type DriverId,
   type FleetNodeRecord,
+  type McpServerSignIn,
   type PermissionMode,
   type ProgramModels,
   type ProgramRef,
@@ -769,13 +771,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           return;
         }
         const mcpRes = await activeClient.call<{
-          servers?: Array<{ id: string; transport?: string; status?: string; lastError?: string; toolCount?: number }>;
+          servers?: Array<McpServerSignIn & { id: string; transport?: string; status?: string; lastError?: string; toolCount?: number }>;
         }>('mcp.servers.list', {}).catch(() => ({ servers: [] }));
         const list = mcpRes.servers ?? [];
         writeInline(list.length === 0
           ? 'MCP Workspace: no servers configured.\n'
           : `MCP Workspace (${list.length}):\n${list.map((s) => {
-              const status = s.status ?? 'connected';
+              const status = mcpServerNeedLabel(s) ?? s.status ?? 'connected';
               const errSuffix = status !== 'connected' && s.lastError ? ` — ${sanitizeDisplayText(s.lastError)}` : '';
               return `  - ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport ?? 'stdio')}) [${sanitizeDisplayText(status)}] · ${s.toolCount ?? 0} tools${errSuffix}`;
             }).join('\n')}\n`);

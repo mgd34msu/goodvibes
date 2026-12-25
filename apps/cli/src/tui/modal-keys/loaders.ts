@@ -1,6 +1,6 @@
 import { relative, resolve } from 'node:path';
 import { readWholeList } from '@goodvibes/client-runtime';
-import { parseDiffLines, unrefTimer, type McpServerAfterCalls, type McpServerSignIn } from '@goodvibes/contracts';
+import { parseDiffLines, unrefTimer, type McpServerAfterCalls, type McpServerSignIn, type McpServerVariable } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { runContained } from '@goodvibes/sandbox';
 import type { ResourceInspectorModalKind } from '../../commands.ts';
@@ -55,6 +55,7 @@ interface RpcMcpServer extends McpServerSignIn {
   readonly attemptCount?: number | undefined;
   readonly afterCalls?: McpServerAfterCalls | undefined;
   readonly changedTools?: readonly string[] | undefined;
+  readonly variables?: readonly McpServerVariable[] | undefined;
 }
 
 /** The servers for the MCP window. */
@@ -132,6 +133,9 @@ function mapRpcMcpServerEntry(
     toolCount: srv.toolCount ?? 0,
     target: redactLocalText(srv.target ?? ''),
     needsSignIn: srv.needsSignIn,
+    needsKey: srv.needsKey,
+    key: srv.key,
+    variables: srv.variables,
     signedIn: srv.signedIn,
     signIn: srv.signIn,
     afterCalls: srv.afterCalls,

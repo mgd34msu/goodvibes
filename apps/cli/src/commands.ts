@@ -9,6 +9,8 @@ import {
   DRIVER_IDS,
   keyHoldLine,
   mcpServerAfterCallsLine,
+  mcpServerNeedLabel,
+  mcpServerSignInLine,
   parseAutonomyLevel,
   PERMISSION_MODES,
   REASONING_EFFORTS,
@@ -18,6 +20,7 @@ import {
   type DriverId,
   type FleetNodeRecord,
   type KeyHold,
+  type McpServerSignIn,
   type MessageRecord,
   type PermissionMode,
   type ProgramRef,
@@ -1445,13 +1448,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           }
           const isHttp = /^https?:\/\//i.test(args[2]);
           const project = projectFolder(ctx);
-          const { needsSignIn } = await ctx.client.call<{ needsSignIn?: boolean }>('mcp.servers.add', {
+          const need = mcpServerSignInLine(await ctx.client.call<McpServerSignIn>('mcp.servers.add', {
             id: args[1],
             project,
             ...(isHttp ? { transport: 'http', url: args[2] } : { transport: 'stdio', command: args.slice(2), cwd: project }),
-          });
+          }));
           const name = `MCP server "${sanitizeDisplayText(args[1])}"`;
-          ctx.write(needsSignIn ? `Saved ${name} for this project. It connects when you have signed in to it: press Enter at it in /mcp.\n` : `Connected ${name} for this project.\n`);
+          ctx.write(need ? `Saved ${name} for this project. ${need} Press Enter at it in /mcp.\n` : `Connected ${name} for this project.\n`);
           return;
         }
         if (!args[0] && ctx.openWorkspaceModal) {
@@ -1463,22 +1466,21 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const res = await ctx.client.call<{
-          servers: Array<{
+          servers: Array<McpServerSignIn & {
             id: string;
             transport: string;
             project?: string;
             toolCount: number;
             status?: string;
             lastError?: string;
-            needsSignIn?: boolean;
           }>;
         }>('mcp.servers.list', {});
         if (res.servers.length === 0) { ctx.write('No MCP servers configured.\n'); return; }
         for (const s of res.servers) {
-          const status = s.needsSignIn ? 'sign-in needed' : s.status ?? 'connected';
+          const status = mcpServerNeedLabel(s) ?? s.status ?? 'connected';
           const detail = status === 'connected'
             ? `${s.toolCount} tools`
-            : `${sanitizeDisplayText(status)}${s.lastError && !s.needsSignIn ? `: ${sanitizeDisplayText(s.lastError)}` : ''}`;
+            : `${sanitizeDisplayText(status)}${s.lastError ? `: ${sanitizeDisplayText(s.lastError)}` : ''}`;
           ctx.write(`  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)},${sanitizeDisplayText(s.project ?? 'all projects')}) — ${detail}\n`);
         }
       },

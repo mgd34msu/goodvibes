@@ -45,6 +45,7 @@ import type { FullTable } from './cell-grid.ts';
 import { MAX_ROWS_TO_OPEN, searchedClosedRow } from './closed-matches.ts';
 import { openWithDesktop, writeFullTable } from './full-table.ts';
 import { tableAsRecords } from './markdown-table.ts';
+import { changeMcpField, mcpFormFields } from './mcp-form.ts';
 import { filterPickerItems } from './palette.ts';
 import { clickConnection, pasteIntoConnection } from './connections.ts';
 import { clickProgramAccount, pasteIntoProgramAccounts } from './program-accounts.ts';
@@ -524,7 +525,7 @@ export function handleTerminalEvent(
             if (tui.activeWorkspaceModal.mode === 'form') {
               if (hit.id.startsWith('mcp-field:')) {
                 const idx = Number.parseInt(hit.id.slice('mcp-field:'.length), 10);
-                if (idx === 0 || idx === 1 || idx === 2 || idx === 3) {
+                if (mcpFormFields(tui.activeWorkspaceModal.form)[idx] !== undefined) {
                   tui.activeWorkspaceModal.formField = idx;
                   actions.renderNow();
                 }
@@ -858,13 +859,8 @@ export function handleTerminalEvent(
         actions.renderNow();
       } else if (wm.kind === 'mcp') {
         if (wm.mode === 'form') {
-          if (wm.formField === 0) {
-            wm.form.name += singleLinePaste;
-            actions.renderNow();
-          } else if (wm.formField === 3) {
-            wm.form.target += singleLinePaste;
-            actions.renderNow();
-          }
+          wm.form = changeMcpField(wm.form, mcpFormFields(wm.form)[wm.formField], (typed) => typed + singleLinePaste);
+          actions.renderNow();
         } else if (wm.mode === 'sign-in') {
           wm.codeDraft += singleLinePaste;
           actions.renderNow();

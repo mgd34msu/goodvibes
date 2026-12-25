@@ -54,6 +54,7 @@ import {
 import type { ContextUse } from './context-use.ts';
 import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
 import { KeybindingsManager } from './keybindings.ts';
+import type { McpForm } from './mcp-form.ts';
 import type {
   ChangedFileEntry,
   ChangesViewScope,
@@ -167,8 +168,9 @@ export type ActiveWorkspaceModal =
       selectedIndex: number;
       confirmRemoveId?: string | undefined;
       editingId?: string | undefined;
-      formField: 0 | 1 | 2 | 3;
-      form: { name: string; scope: 'project' | 'global'; otherProject?: string | undefined; transport: 'stdio' | 'http' | 'sse'; target: string };
+      /** The place of the field in `mcpFormFields`. */
+      formField: number;
+      form: McpForm;
       statusNotice?: string | undefined;
     }
   | {

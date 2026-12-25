@@ -269,8 +269,26 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
     'Manages the user-level background daemon service.',
   ].join('\n'),
   mcp: [
-    'goodvibes mcp [list|serve|import|remove <id>|repin <server>|oauth <server>] — Manage MCP servers, tool schema pins, OAuth, or MCP stdio',
-    'Example: goodvibes mcp serve --mode plan',
+    'goodvibes mcp [list|serve|import|add|change|remove <id>|repin <server>|oauth <server>] — Manage MCP servers, tool schema pins, OAuth, or MCP stdio',
+    '',
+    'goodvibes mcp add <id> [options] <url | command...>',
+    'goodvibes mcp change <id> [options] [url | command...]',
+    'Options stand before the command; everything after its first word belongs to it.',
+    '  --key[=<key>]              Key for an address. Without the value you are asked for it. References such as op://… work too',
+    '  --header <name>            Header the key is sent in, instead of "Authorization: Bearer …"',
+    '  --no-key                   Remove the key',
+    '  --secret <NAME[=value]>    Environment variable of a local program that is never shown again',
+    '  --env <NAME=value>         Environment variable of a local program that is no secret',
+    '  --unset <NAME>             Remove a variable',
+    '  --stdin                    Read the values left out above from standard input, one a line',
+    '  --sse                      The address speaks SSE instead of Streamable HTTP',
+    '  --all-projects | --this-project   Who gets its tools; a new server is for this project',
+    '',
+    'Examples:',
+    '  goodvibes mcp add tickets https://mcp.example.com/mcp --key',
+    '  goodvibes mcp add db --secret DB_PASSWORD --env DB_NAME=shop npx -y some-mcp-server',
+    '  goodvibes mcp change tickets --key',
+    '  goodvibes mcp serve --mode plan',
   ].join('\n'),
   sessions: [
     'goodvibes sessions [list|show <id>|export <id> [markdown|json]|resume <id>] [--json]',
@@ -331,9 +349,16 @@ export function formatHostForUrl(host: string): string {
   return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
 }
 
+const MCP_SERVER_FLAGS = {
+  '--key': 'switch', '--no-key': 'switch', '--header': 'value', '--env': 'value', '--secret': 'value', '--unset': 'value',
+  '--sse': 'switch', '--all-projects': 'switch', '--this-project': 'switch',
+} as const;
+
 /** Options that only one command knows and reads itself. */
 const OWN_FLAGS: Readonly<Record<string, Readonly<Record<string, 'value' | 'switch'>>>> = {
   pair: { '--origin': 'value' },
+  'mcp add': MCP_SERVER_FLAGS,
+  'mcp change': MCP_SERVER_FLAGS,
   'mcp oauth': { '--allow-http': 'switch', '--allow-private-host': 'switch', '--code': 'value', '--state': 'value', '--iss': 'value' },
 };
 
@@ -419,6 +444,7 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
   });
 
   let stopFlags = false;
+  let ownFlagWords = 0;
   let firstPosAfterDashDash = false;
   for (let i = 0; i < args.length; i += 1) {
     const raw = args[i]!;
@@ -459,6 +485,11 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
     }
     if (!raw.startsWith('-')) {
       positional.push(raw);
+      // An MCP server that is a program: from its first word on, everything belongs to it.
+      if (
+        positional[0] === 'mcp' && (positional[1] === 'add' || positional[1] === 'change')
+        && positional.length - ownFlagWords === 4 && !/^https?:\/\//i.test(raw)
+      ) stopFlags = true;
       continue;
     }
 
@@ -485,8 +516,9 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
     const inlineVal = eqIdx >= 0 ? raw.slice(eqIdx + 1) : undefined;
     const ownFlag = (OWN_FLAGS[positional.slice(0, 2).join(' ')] ?? OWN_FLAGS[positional[0] ?? ''])?.[flag];
     if (ownFlag) {
-      positional.push(raw);
-      if (ownFlag === 'value' && inlineVal === undefined && i + 1 < args.length) positional.push(args[++i]!);
+      const words = ownFlag === 'value' && inlineVal === undefined && i + 1 < args.length ? [raw, args[++i]!] : [raw];
+      positional.push(...words);
+      ownFlagWords += words.length;
       continue;
     }
     const assertNoValue = (): void => {
@@ -967,7 +999,7 @@ export function generateShellCompletion(shell: string): string {
       ...Object.keys(SUBCOMMAND_ALIASES).map((c) => `complete -c goodvibes -n "__fish_use_subcommand" -a "${c}"`),
       'complete -c goodvibes -n "__fish_seen_subcommand_from service" -a "print status check install start stop restart uninstall"',
       'complete -c goodvibes -n "__fish_seen_subcommand_from ps fleet" -a "list inspect stop clean wait"',
-      'complete -c goodvibes -n "__fish_seen_subcommand_from mcp" -a "list serve import remove repin oauth"',
+      'complete -c goodvibes -n "__fish_seen_subcommand_from mcp" -a "list serve import add change remove repin oauth"',
       'complete -c goodvibes -n "__fish_seen_subcommand_from plugin" -a "status reload panel run unload bundles init validate sign verify trust"',
       'complete -c goodvibes -n "__fish_seen_subcommand_from db" -a "salvage"',
       'complete -c goodvibes -n "__fish_seen_subcommand_from backup" -a "export import transfer"',
@@ -1011,7 +1043,7 @@ export function formatCliHelpText(parsed: Pick<ParsedCliArgs, 'helpTarget' | 'su
     '  goodvibes daemon|serve [--port 4878]       Start local GoodVibes v4 daemon',
     '  goodvibes web [--port 4878]                Start daemon serving WebUI',
     '  goodvibes acp                              Run GoodVibes as an ACP stdio host for IDEs',
-    '  goodvibes mcp [list|serve|import|remove|repin|oauth] Manage MCP servers, tool pins, OAuth, or MCP stdio server',
+    '  goodvibes mcp [list|serve|import|add|change|remove|repin|oauth] Manage MCP servers, tool pins, OAuth, or MCP stdio server',
     '  goodvibes plugin <status|reload|bundles|init|validate|sign|verify|trust> Manage plugins & signed bundles',
     '  goodvibes setup | auth | doctor [explain|routing|hooks] [--strict] | status',
     '  goodvibes service <print|status|check|install|start|stop|restart|uninstall>',

@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { defineModule, fileSizeText, mailTextWithFiles, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, fileSizeText, mailTextWithFiles, textPiece, type GoodVibesModule } from '@goodvibes/contracts';
 import type { ExposureTracker } from '@goodvibes/policy';
 import type {
   EmailAccountCredentials,
@@ -17,6 +17,9 @@ import {
   type EmailTransportOptions,
 } from './headers-and-attachments.ts';
 import { EmailService } from './service.ts';
+
+/** So much of a mail goes into one answer. The middle of a longer answer is left out of what a model gets. */
+const MAIL_PIECE_CHARS = 192 * 1024;
 
 export function createEmailModule(
   db: Database,
@@ -203,13 +206,16 @@ export function createEmailModule(
         name: 'email_read',
         description: 'Read the full body of an email by ID (marks session exposed for inbound mail).',
         riskClass: 'read',
-        inputSchema: z.object({ id: z.string().min(1) }),
+        inputSchema: z.object({
+          id: z.string().min(1),
+          offset: z.number().int().nonnegative().optional().describe('Where to go on in a long text'),
+        }),
         activityLabel: (input) => `Reading email ${(input as { id?: string }).id ?? ''}`,
         execute: async (input, toolCtx) => {
           const { sessionId, refused } = toolSession('email_read', toolCtx);
           if (refused) return refused;
           const svc = getService();
-          const p = input as { id: string };
+          const p = input as { id: string; offset?: number };
           const m = svc.read(p.id, sessionId);
           const account = svc.accountOf(m);
           const head = [
@@ -223,7 +229,7 @@ export function createEmailModule(
               ? `- ${a.filename} (not in the mail but kept online: ${a.link})`
               : `- [${a.id}] ${a.filename} (${a.contentType}, ${fileSizeText(a.sizeBytes)})`)),
           ];
-          return { output: `${head.join('\n')}\n\n${mailTextWithFiles(m.body, m.attachments ?? [])}`, detail: m.subject };
+          return { output: `${head.join('\n')}\n\n${textPiece(mailTextWithFiles(m.body, m.attachments ?? []), p.offset ?? 0, MAIL_PIECE_CHARS)}`, detail: m.subject };
         },
       });
       ctx.registerTool?.({

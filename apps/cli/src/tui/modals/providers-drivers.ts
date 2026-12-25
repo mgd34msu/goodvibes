@@ -41,6 +41,8 @@ export interface McpWorkspaceServerEntry {
   readonly lastAttemptAt?: number | undefined;
   readonly nextRetryAt?: number | undefined;
   readonly attemptCount?: number | undefined;
+  /** New and changed tools, not used before the user says so. */
+  readonly changedTools?: readonly string[] | undefined;
 }
 
 export function filterMcpServers(
@@ -153,7 +155,11 @@ export function buildMcpWorkspaceModal(input: {
   const filtered = filterMcpServers(input.servers, input.query);
   const frame = beginModal(input.cols, input.rows, {
     title: 'MCP Workspace',
-    hints: [['⏎', 'reconnect'], ['ctrl+n', 'add'], ['ctrl+e', 'edit'], ['ctrl+d', 'del'], ['ctrl+o', 'import'], ['ctrl+r', 'reload'], ['esc', 'close']],
+    hints: [
+      ['⏎', 'reconnect'],
+      ...(input.servers.some((s) => s.changedTools) ? [['ctrl+t', 'use changed tools']] satisfies KitHint[] : []),
+      ['ctrl+n', 'add'], ['ctrl+e', 'edit'], ['ctrl+d', 'del'], ['ctrl+o', 'import'], ['ctrl+r', 'reload'], ['esc', 'close'],
+    ],
     height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
@@ -183,7 +189,9 @@ export function buildMcpWorkspaceModal(input: {
               : tokens.textFaint,
         label: s.id,
         desc: `${s.transport} · ${s.scope}`,
-        right: s.status === 'connected' ? `${s.toolCount} tools` : s.status,
+        right: s.status !== 'connected'
+          ? s.status
+          : s.changedTools?.length ? `${s.toolCount} tools, ${s.changedTools.length} new` : `${s.toolCount} tools`,
         selected: idx === clamped,
         danger: input.confirmRemoveId === s.id,
         hitId: `mcp:${idx}`,
@@ -239,6 +247,18 @@ export function buildMcpWorkspaceModal(input: {
               : []),
             ...(focused.status !== 'connected'
               ? [{ text: 'Press Enter to reconnect now.', style: { fg: tokens.textFaint } }]
+              : []),
+            ...(focused.changedTools
+              ? [
+                  { text: '' },
+                  {
+                    text: focused.changedTools.length > 0
+                      ? `New or changed tools, not used yet: ${focused.changedTools.join(', ')}`
+                      : 'Its tools changed.',
+                    style: { fg: tokens.warning },
+                  },
+                  { text: 'Press Ctrl+T to use them.', style: { fg: tokens.textFaint } },
+                ]
               : []),
           ]
         : [{ text: 'MCP servers run out-of-process and expose tools gated by PolicyGate.', style: { fg: tokens.textFaint } }]),

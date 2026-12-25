@@ -275,6 +275,7 @@ export function PlacesView(props: {
     readonly lastAttemptAt?: number | undefined;
     readonly nextRetryAt?: number | undefined;
     readonly attemptCount?: number | undefined;
+    readonly changedTools?: readonly string[] | undefined;
     readonly toolCount: number;
     readonly digest?: string | undefined;
   }>>([]);
@@ -810,6 +811,22 @@ export function PlacesView(props: {
     return () => clearInterval(timer);
   }, [waitsForAccountCode, client]);
 
+  // A server can end or come back at any time.
+  const showsMcpServers = tab === 'mcp' && state.connection === 'connected';
+  useEffect(() => {
+    if (!showsMcpServers || !client) return undefined;
+    const reqClient = client;
+    const reqHostGen = hostGenRef.current;
+    const timer = setInterval(() => {
+      const reqGen = loadGenRef.current;
+      void reqClient.call<{ servers?: typeof mcpServers }>('mcp.servers.list', {}).then((res) => {
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'mcp') return;
+        setMcpServers(res.servers ?? []);
+      }).catch(() => {});
+    }, 5_000);
+    return () => clearInterval(timer);
+  }, [showsMcpServers, client]);
+
   const enableMod = async (modId: string): Promise<void> => {
     const reqClient = client;
     if (!reqClient) return;
@@ -987,8 +1004,36 @@ export function PlacesView(props: {
                             {s.lastError}
                           </div>
                         )}
+                        {s.changedTools && (
+                          <div className="gv-muted" style={{ fontSize: 11 }}>
+                            {s.changedTools.length > 0
+                              ? `New or changed tools, not used yet: ${s.changedTools.join(', ')}`
+                              : 'Its tools changed.'}
+                          </div>
+                        )}
                       </div>
                       <div className="gv-row-wrap" style={{ flexShrink: 0 }}>
+                        {s.changedTools && (
+                          <button
+                            type="button"
+                            className="gv-btn"
+                            onClick={async () => {
+                              const reqClient = client;
+                              if (!reqClient) return;
+                              const reqHostGen = hostGenRef.current;
+                              try {
+                                await callWithStepUp('mcp.repin', { id: s.id });
+                                if (!isCurrentHost(reqClient, reqHostGen)) return;
+                                await loadTab('mcp');
+                                if (isCurrentHost(reqClient, reqHostGen)) onNotify(`All tools of "${s.id}" are used now`, 'success');
+                              } catch (err) {
+                                if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                              }
+                            }}
+                          >
+                            Use these tools
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="gv-btn"

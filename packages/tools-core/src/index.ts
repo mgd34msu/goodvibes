@@ -121,6 +121,7 @@ export {
   McpHttpRedirectError,
   McpHttpSseClient,
   McpStdioPluginClient,
+  McpToolsChangedError,
   McpUnauthorizedError,
   parseMcpReadResourceResult,
   validateMcpResourceUri,

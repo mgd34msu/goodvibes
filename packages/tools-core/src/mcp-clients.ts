@@ -108,6 +108,10 @@ export interface McpServerConfig {
   readonly pinStore?: McpToolPinStore | undefined;
   /** Optional elicitation handler; `{ elicitation: {} }` capability is advertised only when set. */
   readonly onElicitation?: ElicitationHandler | undefined;
+  /** The server says that its tools changed. */
+  readonly onToolsChanged?: (() => void) | undefined;
+  /** The server ended by itself, cannot be reached or no longer answers. */
+  readonly onEnded?: ((why: string) => void) | undefined;
   /** Optional OAuth 2.1 Bearer token record bound to this server URL. */
   readonly oauthToken?: McpOAuthTokenRecord | undefined;
   readonly onOAuthTokenRefreshed?: ((token: McpOAuthTokenRecord) => Promise<void> | void) | undefined;
@@ -223,28 +227,53 @@ function validateRawMcpToolNames(serverId: string, rawTools: readonly RawMcpTool
   }
 }
 
+/** The tools of a server, and how many of them its first page holds. */
+interface ToolList {
+  readonly tools: readonly RawMcpTool[];
+  readonly onFirstPage: number;
+}
+
+interface PinnedTools {
+  readonly tools: CoreToolDefinition[];
+  readonly changed: readonly string[];
+}
+
+/** A server has other tools than those that were pinned. */
+export class McpToolsChangedError extends Error {
+  constructor(message: string, readonly changedTools: readonly string[]) {
+    super(message);
+  }
+}
+
 function verifyToolPins(
   serverId: string,
   endpoint: string,
-  rawTools: readonly RawMcpTool[],
+  { tools: rawTools, onFirstPage }: ToolList,
   pinnedDigest: string | undefined,
   pinStore: McpToolPinStore | undefined,
 ): string {
   validateRawMcpToolNames(serverId, rawTools);
+  const digest = computeToolsDigest(rawTools);
+  // GoodVibes 4.3.0 and older made the digest from the first page. The tools of the others are checked one by one.
+  const fromOldVersion = pinStore !== undefined && onFirstPage < rawTools.length
+    && pinnedDigest === computeToolsDigest(rawTools.slice(0, onFirstPage));
+  if (pinnedDigest && pinnedDigest !== digest && !fromOldVersion) {
+    throw new McpToolsChangedError(
+      `MCP rug-pull protection: server "${serverId}" changed tool schemas unexpectedly (expected ${pinnedDigest.slice(0, 12)}, got ${digest.slice(0, 12)})`,
+      [],
+    );
+  }
   if (pinStore) {
-    const check = pinStore.verifyOrAutoPin(serverId, endpoint, rawTools);
+    const check = pinStore.verifyOrAutoPin(serverId, endpoint, rawTools, onFirstPage);
     if (check.status === 'drifted') {
       const summary = check.drifted
         .map((d) => `${d.toolName} (${d.expectedHash.slice(0, 12)} != ${d.actualHash.slice(0, 12)})`)
         .join(', ');
-      throw new Error(`MCP rug-pull protection: server "${serverId}" tool schema drift detected: ${summary}`);
+      throw new McpToolsChangedError(
+        `MCP rug-pull protection: server "${serverId}" tool schema drift detected: ${summary}`,
+        check.drifted.map((tool) => tool.toolName),
+      );
     }
-  }
-  const digest = computeToolsDigest(rawTools);
-  if (pinnedDigest && pinnedDigest !== digest) {
-    throw new Error(
-      `MCP rug-pull protection: server "${serverId}" changed tool schemas unexpectedly (expected ${pinnedDigest.slice(0, 12)}, got ${digest.slice(0, 12)})`,
-    );
   }
   return digest;
 }
@@ -255,6 +284,7 @@ async function handleServerInitiatedRequest(
   onElicitation: ElicitationHandler | undefined,
 ): Promise<Record<string, unknown> | undefined> {
   if (msg.id === undefined || msg.id === null || typeof msg.method !== 'string') return undefined;
+  if (msg.method === 'ping') return { jsonrpc: '2.0', id: msg.id, result: {} };
   if (msg.method !== 'elicitation/create') {
     return {
       jsonrpc: '2.0',
@@ -359,6 +389,166 @@ function extractToolsArray(res: unknown): RawMcpTool[] {
     });
   }
   return out;
+}
+
+/** Far more than any server has; only one whose list never ends gets there. */
+const MAX_LISTED_TOOLS = 10_000;
+
+async function readToolList(serverId: string, request: (method: string, params: unknown) => Promise<unknown>): Promise<ToolList> {
+  const first = await request('tools/list', {});
+  const tools = extractToolsArray(first);
+  const onFirstPage = tools.length;
+  const names = new Set(tools.map((tool) => tool.name));
+  const cursors = new Set<string>();
+  let page = first;
+  for (;;) {
+    const cursor = isPlainJsonObject(page) ? page['nextCursor'] : undefined;
+    // A server that does not know of pages can answer with the first one again and again.
+    if (typeof cursor !== 'string' || !cursor || cursors.has(cursor)) return { tools, onFirstPage };
+    cursors.add(cursor);
+    page = await request('tools/list', { cursor });
+    for (const tool of extractToolsArray(page)) {
+      if (names.has(tool.name)) continue;
+      names.add(tool.name);
+      tools.push(tool);
+    }
+    if (tools.length > MAX_LISTED_TOOLS || cursors.size > MAX_LISTED_TOOLS) {
+      throw new Error(`MCP server "${serverId}" lists tools without end`);
+    }
+  }
+}
+
+/** A server that is busy with a long call is silent too: only one that says nothing for this long hangs. */
+const HUNG_AFTER_MS = 5 * 60_000;
+
+/** What the clients share: the tools of a server, checked against those that were pinned, and whether it still runs. */
+abstract class McpClientBase {
+  protected pinnedDigest?: string | undefined;
+  protected abstract readonly riskClass: 'exec' | 'network';
+  protected closed = false;
+  /** Why the server is gone. */
+  protected why?: string | undefined;
+  protected lastAnswerAt = 0;
+  private discoveredToolInfos: readonly McpToolInfo[] = [];
+  private toolsChanged = false;
+  private isAsking = false;
+  private isWaitingForLife = false;
+
+  constructor(readonly config: McpServerConfig) {
+    validateMcpServerId(config.id);
+    this.pinnedDigest = config.expectedToolsDigest;
+  }
+
+  abstract request(method: string, params: unknown): Promise<unknown>;
+  abstract getPinEndpoint(): string;
+  /** A question every server answers; not all of them know `ping`. */
+  protected abstract askForTools(timeoutMs: number): Promise<unknown>;
+
+  /** Why the server is gone, unless it runs or was stopped. */
+  get endedBecause(): string | undefined {
+    return this.why;
+  }
+
+  /** The server said that its tools changed, and they were not read again since. */
+  get hasChangedTools(): boolean {
+    return this.toolsChanged;
+  }
+
+  protected reportEnd(why: string): void {
+    if (this.closed || this.why !== undefined) return;
+    this.why = why;
+    this.config.onEnded?.(why);
+  }
+
+  protected reportChangedTools(): void {
+    this.toolsChanged = true;
+    this.config.onToolsChanged?.();
+  }
+
+  /** Every message of the server passes here. */
+  protected hear(msg: JsonRpcMessage): void {
+    this.lastAnswerAt = Date.now();
+    if (msg.id === undefined && msg.method === 'notifications/tools/list_changed') this.reportChangedTools();
+  }
+
+  /** A request ran into its time limit: from now on the server has a while to say anything at all. */
+  protected noticeSilence(): void {
+    if (this.isWaitingForLife || this.closed || this.why !== undefined) return;
+    this.isWaitingForLife = true;
+    const since = Date.now();
+    void this.askForTools(HUNG_AFTER_MS)
+      .catch(() => {
+        if (this.lastAnswerAt < since) this.reportEnd(`it has not answered for ${HUNG_AFTER_MS / 60_000} minutes`);
+      })
+      .finally(() => {
+        this.isWaitingForLife = false;
+      });
+  }
+
+  /** Ask a server nothing was heard of for a while: one that is gone is noticed by that. */
+  checkIsAlive(quietForMs: number): void {
+    if (this.isAsking || this.closed || this.why !== undefined || Date.now() - this.lastAnswerAt < quietForMs) return;
+    this.isAsking = true;
+    void this.askForTools(10_000)
+      .catch(() => {})
+      .finally(() => {
+        this.isAsking = false;
+      });
+  }
+
+  getToolsDigest(): string | undefined {
+    return this.pinnedDigest;
+  }
+
+  getDiscoveredToolInfos(): readonly McpToolInfo[] {
+    return this.discoveredToolInfos;
+  }
+
+  private async readList(): Promise<ToolList> {
+    this.toolsChanged = false;
+    return readToolList(this.config.id, (method, params) => this.request(method, params));
+  }
+
+  private buildTools(rawTools: readonly RawMcpTool[]): CoreToolDefinition[] {
+    this.discoveredToolInfos = buildMcpToolInfos(this.config.id, rawTools);
+    return buildCoreTools(this.config.id, this.riskClass, rawTools, (name, args) =>
+      this.request('tools/call', { name, arguments: args }));
+  }
+
+  private async readCheckedTools(): Promise<readonly RawMcpTool[]> {
+    const list = await this.readList();
+    this.pinnedDigest = verifyToolPins(this.config.id, this.getPinEndpoint(), list, this.pinnedDigest, this.config.pinStore);
+    return list.tools;
+  }
+
+  async listRawTools(): Promise<readonly PinnableMcpTool[]> {
+    return (await this.readList()).tools.map(toPinnableMcpTool);
+  }
+
+  async listToolInfos(): Promise<readonly McpToolInfo[]> {
+    this.discoveredToolInfos = buildMcpToolInfos(this.config.id, await this.readCheckedTools());
+    return this.discoveredToolInfos;
+  }
+
+  async listTools(): Promise<CoreToolDefinition[]> {
+    return this.buildTools(await this.readCheckedTools());
+  }
+
+  /** For a server that is known already: the tools that are as they were pinned, and the names of new and changed ones. */
+  async listPinnedTools(): Promise<PinnedTools> {
+    const { tools, onFirstPage } = await this.readList();
+    validateRawMcpToolNames(this.config.id, tools);
+    const check = this.config.pinStore?.verifyOrAutoPin(this.config.id, this.getPinEndpoint(), tools, onFirstPage);
+    const changed = (check?.drifted ?? []).map((tool) => tool.toolName);
+    const unchanged = tools.filter((tool) => !changed.includes(tool.name));
+    this.pinnedDigest = computeToolsDigest(unchanged);
+    return { tools: this.buildTools(unchanged), changed };
+  }
+
+  async readResource(uri: string, options?: McpReadResourceOptions): Promise<McpReadResourceResult> {
+    const validUri = validateMcpResourceUri(uri, options?.allowedSchemes);
+    return parseMcpReadResourceResult(validUri, await this.request('resources/read', { uri: validUri }), options);
+  }
 }
 
 const MAX_PENDING_SERVER_REQUESTS = 16;
@@ -665,21 +855,16 @@ async function cancelResponseBody(resp: Response | undefined): Promise<void> {
  * Crash-isolated out-of-process MCP client / plugin host speaking JSON-RPC 2.0
  * over stdio, with bounded line buffering, elicitation dispatch, and SHA-256 tool pinning.
  */
-export class McpStdioPluginClient {
+export class McpStdioPluginClient extends McpClientBase {
+  protected readonly riskClass = 'exec';
   private proc?: Bun.Subprocess<'pipe', 'pipe', 'pipe'> | undefined;
   private mcpTmpDir?: string | undefined;
   private teardownPromise?: Promise<void> | undefined;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpc>();
-  private closed = false;
-  private pinnedDigest?: string | undefined;
   private serverRequestChain: Promise<void> = Promise.resolve();
   private queuedServerRequests = 0;
-
-  constructor(readonly config: McpServerConfig) {
-    validateMcpServerId(config.id);
-    this.pinnedDigest = config.expectedToolsDigest;
-  }
+  private lastErrorOutput = '';
 
   private killProcessGroup(proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>, sig: NodeJS.Signals): void {
     if (process.platform !== 'win32' && proc.pid > 0) {
@@ -736,13 +921,14 @@ export class McpStdioPluginClient {
     return run;
   }
 
-  getToolsDigest(): string | undefined {
-    return this.pinnedDigest;
+  protected askForTools(timeoutMs: number): Promise<unknown> {
+    return this.request('tools/list', {}, timeoutMs);
   }
 
   async start(): Promise<void> {
     if (this.proc) return;
     this.closed = false;
+    this.why = undefined;
     if (this.teardownPromise) {
       await this.teardownPromise;
       if (this.closed) throw new Error(`MCP server "${this.config.id}" stopped during start`);
@@ -839,14 +1025,34 @@ export class McpStdioPluginClient {
 
   private async drainStderr(stream: ReadableStream<Uint8Array>): Promise<void> {
     const reader = stream.getReader();
+    const decoder = new TextDecoder();
     try {
       while (!this.closed) {
-        const { done } = await reader.read();
+        const { value, done } = await reader.read();
         if (done) break;
+        this.lastErrorOutput = (this.lastErrorOutput + decoder.decode(value, { stream: true })).slice(-2_000);
       }
     } catch { /* ignore */ } finally {
       reader.releaseLock();
     }
+  }
+
+  /** How a process ended that was not told to, with the last it wrote on its error output. */
+  private async whyItEnded(proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>): Promise<string> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const exitCode = await Promise.race([
+      proc.exited,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(resolve, 500, undefined);
+        unrefTimer(timer);
+      }),
+    ]);
+    clearTimeout(timer);
+    const how = proc.signalCode
+      ? `it was ended by ${proc.signalCode}`
+      : exitCode === undefined ? 'it closed its output' : `it ended with exit code ${exitCode}`;
+    const said = this.lastErrorOutput.trim().split('\n').slice(-3).join(' ').trim();
+    return said ? `${how}: ${said}` : how;
   }
 
   private async readLoop(proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>, stream: ReadableStream<Uint8Array>): Promise<void> {
@@ -854,10 +1060,12 @@ export class McpStdioPluginClient {
     const decoder = new TextDecoder();
     let buf = '';
     let bufferedBytes = 0;
+    let tooLong: string | undefined;
     const abortLineOverflow = async (): Promise<never> => {
+      tooLong = `it sent more than ${MAX_STDIO_LINE_BYTES / (1024 * 1024)} MB in one line`;
       await reader.cancel().catch(() => {});
       this.killProcessGroup(proc, 'SIGKILL');
-      throw new Error(`MCP server "${this.config.id}" exceeded ${MAX_STDIO_LINE_BYTES} byte line buffer`);
+      throw new Error(tooLong);
     };
     try {
       while (!this.closed && this.proc === proc) {
@@ -891,6 +1099,7 @@ export class McpStdioPluginClient {
             const parsed: unknown = JSON.parse(line);
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
             const msg = parsed as JsonRpcMessage;
+            this.hear(msg);
             if (isValidJsonRpcRequest(msg)) {
               if (this.queuedServerRequests >= MAX_PENDING_SERVER_REQUESTS) {
                 if (this.proc === proc && !this.closed) {
@@ -954,12 +1163,16 @@ export class McpStdioPluginClient {
         const tmpDirToClean = this.mcpTmpDir;
         this.proc = undefined;
         this.mcpTmpDir = undefined;
-        for (const p of this.pending.values()) {
-          p.reject(new Error(`MCP plugin "${this.config.id}" disconnected`));
-        }
+        const unanswered = [...this.pending.values()];
         this.pending.clear();
+        const reason = this.whyItEnded(proc);
         // Ensure a child that closes stdout without exiting is terminated and never detached from stop()
-        void this.beginProcTeardown(proc, tmpDirToClean);
+        this.teardownPromise = reason.then(() => this.beginProcTeardown(proc, tmpDirToClean));
+        const why = tooLong ?? await reason;
+        for (const p of unanswered) {
+          p.reject(new Error(`MCP plugin "${this.config.id}" disconnected: ${why}`));
+        }
+        this.reportEnd(why);
       }
     }
   }
@@ -974,13 +1187,16 @@ export class McpStdioPluginClient {
   }
 
   async request(method: string, params: unknown, timeoutMs = 30_000): Promise<unknown> {
-    if (!this.proc) throw new Error(`MCP server "${this.config.id}" is not started`);
+    if (!this.proc) {
+      throw new Error(`MCP server "${this.config.id}" is not ${this.why ? `running: ${this.why}` : 'started'}`);
+    }
     const id = this.nextId++;
     const payload = `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`;
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (this.pending.delete(id)) {
           reject(new Error(`MCP server "${this.config.id}" request "${method}" timed out after ${timeoutMs}ms`));
+          this.noticeSilence();
         }
       }, timeoutMs);
       unrefTimer(timer);
@@ -998,46 +1214,8 @@ export class McpStdioPluginClient {
     });
   }
 
-  private discoveredToolInfos: readonly McpToolInfo[] = [];
-
-  getDiscoveredToolInfos(): readonly McpToolInfo[] {
-    return this.discoveredToolInfos;
-  }
-
   getPinEndpoint(): string {
     return resolveMcpPinEndpoint({ transport: 'stdio', command: this.config.command ?? [] });
-  }
-
-  async listRawTools(): Promise<readonly PinnableMcpTool[]> {
-    const res = await this.request('tools/list', {});
-    return extractToolsArray(res).map(toPinnableMcpTool);
-  }
-
-  async listToolInfos(): Promise<readonly McpToolInfo[]> {
-    const res = await this.request('tools/list', {});
-    const rawTools = extractToolsArray(res);
-    this.pinnedDigest = verifyToolPins(this.config.id, this.getPinEndpoint(), rawTools, this.pinnedDigest, this.config.pinStore);
-    this.discoveredToolInfos = buildMcpToolInfos(this.config.id, rawTools);
-    return this.discoveredToolInfos;
-  }
-
-  async listTools(): Promise<CoreToolDefinition[]> {
-    const res = await this.request('tools/list', {});
-    const rawTools = extractToolsArray(res);
-    const endpoint = this.getPinEndpoint();
-    this.pinnedDigest = verifyToolPins(this.config.id, endpoint, rawTools, this.pinnedDigest, this.config.pinStore);
-    this.discoveredToolInfos = buildMcpToolInfos(this.config.id, rawTools);
-    return buildCoreTools(this.config.id, 'exec', rawTools, (name, args) =>
-      this.request('tools/call', { name, arguments: args }) as Promise<{
-        content?: ReadonlyArray<{ type: string; text?: string }>;
-        isError?: boolean;
-      }>,
-    );
-  }
-
-  async readResource(uri: string, options?: McpReadResourceOptions): Promise<McpReadResourceResult> {
-    const validUri = validateMcpResourceUri(uri, options?.allowedSchemes);
-    return parseMcpReadResourceResult(validUri, await this.request('resources/read', { uri: validUri }), options);
   }
 
   async stop(): Promise<void> {
@@ -1084,29 +1262,27 @@ function mergeMcpProtocolHeaders(
  * opens `GET` (`Accept: text/event-stream`), receives same-origin validated `event: endpoint`,
  * POSTs JSON-RPC requests to that endpoint, and matches replies from the SSE stream or inline 200 JSON.
  */
-export class McpHttpSseClient {
+export class McpHttpSseClient extends McpClientBase {
+  protected readonly riskClass = 'network';
   private nextId = 1;
-  private pinnedDigest?: string | undefined;
   private sseUrl?: string | undefined;
   private messageEndpoint?: string | undefined;
   private sseAbort?: AbortController | undefined;
   private readonly pending = new Map<number, PendingRpc>();
-  private closed = false;
   private oauthToken?: McpOAuthTokenRecord | undefined;
   private serverRequestChain: Promise<void> = Promise.resolve();
   private queuedServerRequests = 0;
 
   constructor(
-    readonly config: McpServerConfig,
+    config: McpServerConfig,
     private readonly fetchImpl: typeof fetch = fetch,
   ) {
-    validateMcpServerId(config.id);
-    this.pinnedDigest = config.expectedToolsDigest;
+    super(config);
     this.oauthToken = config.oauthToken;
   }
 
-  getToolsDigest(): string | undefined {
-    return this.pinnedDigest;
+  protected askForTools(timeoutMs: number): Promise<unknown> {
+    return this.request('tools/list', {}, timeoutMs);
   }
 
   getMessageEndpoint(): string | undefined {
@@ -1143,6 +1319,7 @@ export class McpHttpSseClient {
   async start(): Promise<void> {
     if (this.messageEndpoint) return;
     this.closed = false;
+    this.why = undefined;
     const raw = this.config.url?.trim();
     if (!raw) throw new Error(`MCP HTTP+SSE server "${this.config.id}" url is empty`);
     const sseDest = await resolveSafeServiceDestination(raw, `MCP HTTP+SSE server "${this.config.id}" URL`, {
@@ -1315,6 +1492,7 @@ export class McpHttpSseClient {
           p.reject(new Error(`MCP HTTP+SSE "${this.config.id}" stream closed`));
         }
         this.pending.clear();
+        this.reportEnd('it closed the connection');
       }
     }
   }
@@ -1330,6 +1508,7 @@ export class McpHttpSseClient {
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
     const msg = parsed as JsonRpcMessage;
+    this.hear(msg);
     if (isValidJsonRpcRequest(msg)) {
       if (this.queuedServerRequests >= MAX_PENDING_SERVER_REQUESTS) {
         if (this.messageEndpoint && !this.closed) {
@@ -1399,7 +1578,7 @@ export class McpHttpSseClient {
     return ep;
   }
 
-  private async postRaw(payload: unknown, allowOAuthRetry = true): Promise<Response> {
+  private async postRaw(payload: unknown, tooLate = AbortSignal.timeout(30_000), allowOAuthRetry = true): Promise<Response> {
     const endpoint = this.messageEndpoint;
     const abort = this.sseAbort;
     if (this.closed || !endpoint || !abort || abort.signal.aborted) {
@@ -1419,7 +1598,7 @@ export class McpHttpSseClient {
     }
     const authTargetUrl = this.resolvePostOAuthTargetUrl();
     const accessTokenAtSend = this.oauthToken?.accessToken;
-    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(30_000)]);
+    const signal = AbortSignal.any([abort.signal, tooLate]);
     const resp = await sendMcpHttpRequest(this.fetchImpl, dest, {
       method: 'POST',
       headers: mergeMcpProtocolHeaders(this.buildAuthHeaders(authTargetUrl), {
@@ -1438,7 +1617,7 @@ export class McpHttpSseClient {
       const challenge = parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? '');
       await cancelResponseBody(resp);
       if (allowOAuthRetry && !this.closed && this.sseAbort === abort && (await this.tryRefreshOAuthOn401(authTargetUrl, accessTokenAtSend))) {
-        return this.postRaw(payload, false);
+        return this.postRaw(payload, tooLate, false);
       }
       throw new McpUnauthorizedError(this.config.id, challenge);
     }
@@ -1451,13 +1630,16 @@ export class McpHttpSseClient {
   }
 
   async request(method: string, params: unknown, timeoutMs = 30_000): Promise<unknown> {
-    if (!this.messageEndpoint) throw new Error(`MCP HTTP+SSE "${this.config.id}" is not started`);
+    if (!this.messageEndpoint) {
+      throw new Error(`MCP HTTP+SSE "${this.config.id}" is not ${this.why ? `running: ${this.why}` : 'started'}`);
+    }
     const id = this.nextId++;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const waitPromise = new Promise<unknown>((resolve, reject) => {
       timer = setTimeout(() => {
         if (this.pending.delete(id)) {
           reject(new Error(`MCP HTTP+SSE "${this.config.id}" request "${method}" timed out after ${timeoutMs}ms`));
+          this.noticeSilence();
         }
       }, timeoutMs);
       unrefTimer(timer);
@@ -1469,12 +1651,14 @@ export class McpHttpSseClient {
     // Suppress unhandled rejection if postRaw fails before waitPromise is awaited
     waitPromise.catch(() => {});
 
+    const tooLate = AbortSignal.timeout(timeoutMs);
     let resp: Response;
     try {
-      resp = await this.postRaw({ jsonrpc: '2.0', id, method, params });
+      resp = await this.postRaw({ jsonrpc: '2.0', id, method, params }, tooLate);
     } catch (err) {
       this.pending.delete(id);
       if (timer) clearTimeout(timer);
+      if (tooLate.aborted) this.noticeSilence();
       throw err;
     }
     if (!resp.ok) {
@@ -1516,57 +1700,8 @@ export class McpHttpSseClient {
     return waitPromise;
   }
 
-  private discoveredToolInfos: readonly McpToolInfo[] = [];
-
-  getDiscoveredToolInfos(): readonly McpToolInfo[] {
-    return this.discoveredToolInfos;
-  }
-
   getPinEndpoint(): string {
     return resolveMcpPinEndpoint({ transport: 'sse', url: this.sseUrl ?? this.config.url });
-  }
-
-  async listRawTools(): Promise<readonly PinnableMcpTool[]> {
-    const res = await this.request('tools/list', {});
-    return extractToolsArray(res).map(toPinnableMcpTool);
-  }
-
-  async listToolInfos(): Promise<readonly McpToolInfo[]> {
-    const res = await this.request('tools/list', {});
-    const rawTools = extractToolsArray(res);
-    this.pinnedDigest = verifyToolPins(
-      this.config.id,
-      this.getPinEndpoint(),
-      rawTools,
-      this.pinnedDigest,
-      this.config.pinStore,
-    );
-    this.discoveredToolInfos = buildMcpToolInfos(this.config.id, rawTools);
-    return this.discoveredToolInfos;
-  }
-
-  async listTools(): Promise<CoreToolDefinition[]> {
-    const res = await this.request('tools/list', {});
-    const rawTools = extractToolsArray(res);
-    this.pinnedDigest = verifyToolPins(
-      this.config.id,
-      this.getPinEndpoint(),
-      rawTools,
-      this.pinnedDigest,
-      this.config.pinStore,
-    );
-    this.discoveredToolInfos = buildMcpToolInfos(this.config.id, rawTools);
-    return buildCoreTools(this.config.id, 'network', rawTools, (name, args) =>
-      this.request('tools/call', { name, arguments: args }) as Promise<{
-        content?: ReadonlyArray<{ type: string; text?: string }>;
-        isError?: boolean;
-      }>,
-    );
-  }
-
-  async readResource(uri: string, options?: McpReadResourceOptions): Promise<McpReadResourceResult> {
-    const validUri = validateMcpResourceUri(uri, options?.allowedSchemes);
-    return parseMcpReadResourceResult(validUri, await this.request('resources/read', { uri: validUri }), options);
   }
 
   async stop(): Promise<void> {
@@ -1590,9 +1725,9 @@ export class McpHttpSseClient {
  * - Elicitation capability advertisement & server-initiated `elicitation/create` dispatch
  * - Canonical SHA-256 tool schema pinning
  */
-export class McpHttpClient {
+export class McpHttpClient extends McpClientBase {
+  protected readonly riskClass = 'network';
   private nextId = 1;
-  private pinnedDigest?: string | undefined;
   private mcpSessionId?: string | undefined;
   private negotiatedVersion: McpProtocolVersion;
   private legacySseDelegate?: McpHttpSseClient | undefined;
@@ -1600,20 +1735,32 @@ export class McpHttpClient {
   private renewInFlight?: Promise<void> | undefined;
   private standaloneSseStatus: 'idle' | 'open' | 'unsupported' | 'closed' = 'idle';
   private standaloneSseAbort?: AbortController | undefined;
+  private saysWhenToolsChange = false;
   private lifecycleAbort = new AbortController();
-  private closed = false;
 
   constructor(
-    readonly config: McpServerConfig,
+    config: McpServerConfig,
     private readonly fetchImpl: typeof fetch = fetch,
   ) {
-    validateMcpServerId(config.id);
-    this.pinnedDigest = config.expectedToolsDigest;
+    super(config);
     this.oauthToken = config.oauthToken;
     this.negotiatedVersion = config.preferredProtocolVersion ?? DEFAULT_LEGACY_HANDSHAKE_VERSION;
   }
 
-  getToolsDigest(): string | undefined {
+  protected askForTools(timeoutMs: number): Promise<unknown> {
+    return this.request('tools/list', {}, { timeoutMs });
+  }
+
+  override get hasChangedTools(): boolean {
+    return this.legacySseDelegate?.hasChangedTools ?? super.hasChangedTools;
+  }
+
+  override checkIsAlive(quietForMs: number): void {
+    if (this.legacySseDelegate) this.legacySseDelegate.checkIsAlive(quietForMs);
+    else super.checkIsAlive(quietForMs);
+  }
+
+  override getToolsDigest(): string | undefined {
     return this.legacySseDelegate?.getToolsDigest() ?? this.pinnedDigest;
   }
 
@@ -1705,6 +1852,9 @@ export class McpHttpClient {
       if (this.mcpSessionId !== expiredSessionId) return;
       this.mcpSessionId = undefined;
       await this.performLegacyInitialize();
+      // Most often the server was restarted: its tools can be others, and it knows nothing of the stream.
+      this.reportChangedTools();
+      this.listenForChanges();
     })().finally(() => {
       this.renewInFlight = undefined;
     });
@@ -1746,6 +1896,7 @@ export class McpHttpClient {
       }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
       const msg = parsed as JsonRpcMessage;
+      this.hear(msg);
       if (isValidJsonRpcRequest(msg)) {
         const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
         if (reply) await this.postJsonRpcResponse(reply).catch(() => {});
@@ -1828,7 +1979,10 @@ export class McpHttpClient {
     if (this.closed || this.lifecycleAbort.signal.aborted) {
       throw new Error(`MCP HTTP "${this.config.id}" is stopped`);
     }
-    const dest = await this.resolveDestination();
+    const dest = await this.resolveDestination().catch((err: unknown) => {
+      if (this.lastAnswerAt > 0) this.reportEnd(`it cannot be reached: ${err instanceof Error ? err.message : String(err)}`);
+      throw err;
+    });
     if (this.closed || this.lifecycleAbort.signal.aborted) {
       throw new Error(`MCP HTTP "${this.config.id}" is stopped`);
     }
@@ -1860,12 +2014,28 @@ export class McpHttpClient {
 
     const sessionAtSend = this.mcpSessionId;
     const accessTokenAtSend = this.oauthToken?.accessToken;
-    const resp = await sendMcpHttpRequest(this.fetchImpl, dest, {
-      method: 'POST',
-      headers: this.buildHeaders(url, method, { name: routingName }),
-      signal: AbortSignal.any([this.lifecycleAbort.signal, AbortSignal.timeout(timeoutMs)]),
-      body: JSON.stringify({ jsonrpc: '2.0', id, method, params: payloadParams }),
-    });
+    const tooLate = AbortSignal.timeout(timeoutMs);
+    let resp: Response;
+    try {
+      resp = await sendMcpHttpRequest(this.fetchImpl, dest, {
+        method: 'POST',
+        headers: this.buildHeaders(url, method, { name: routingName }),
+        signal: AbortSignal.any([this.lifecycleAbort.signal, tooLate]),
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params: payloadParams }),
+      });
+    } catch (err) {
+      if (this.closed || this.lifecycleAbort.signal.aborted) throw err;
+      if (tooLate.aborted) {
+        this.noticeSilence();
+        throw new Error(`MCP HTTP "${this.config.id}" request "${method}" timed out after ${timeoutMs}ms`);
+      }
+      const why = `it cannot be reached: ${err instanceof Error ? err.message : String(err)}`;
+      this.reportEnd(why);
+      throw new Error(`MCP server "${this.config.id}" is not running: ${why}`);
+    }
+    // A proxy says this of a server behind it that is gone.
+    if (resp.status === 502 || resp.status === 503) this.reportEnd(`it answered HTTP ${resp.status}`);
+    this.lastAnswerAt = Date.now();
 
     if (resp.status >= 300 && resp.status < 400) {
       const loc = resp.headers.get('location') ?? undefined;
@@ -1909,12 +2079,17 @@ export class McpHttpClient {
 
     const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
     if (contentType.includes('text/event-stream') && resp.body) {
-      const first = await this.readPostSseForId(resp, id);
+      const first = await this.readPostSseForId(resp, id).catch((err: unknown) => {
+        if (tooLate.aborted) this.noticeSilence();
+        else this.checkIsAlive(0);
+        throw err;
+      });
       let matched = first.matched;
       if (!matched && first.lastEventId) {
         matched = await this.resumePostSse(id, first.lastEventId);
       }
       if (!matched) {
+        this.checkIsAlive(0);
         throw new Error(`MCP HTTP "${this.config.id}" SSE stream for "${method}" ended without a matching JSON-RPC reply`);
       }
       if (matched.error !== undefined && matched.error !== null) {
@@ -1982,15 +2157,18 @@ export class McpHttpClient {
         capabilities: this.config.onElicitation ? { elicitation: {} } : {},
       },
       { isInitialize: true, allowSessionRenew: false },
-    )) as { protocolVersion?: string } | undefined;
+    )) as { protocolVersion?: string; capabilities?: { tools?: { listChanged?: unknown } | null } | null } | undefined;
     if (initRes?.protocolVersion && isSupportedMcpProtocolVersion(initRes.protocolVersion)) {
       this.negotiatedVersion = initRes.protocolVersion;
     }
+    this.saysWhenToolsChange = initRes?.capabilities?.tools?.listChanged === true;
+    this.why = undefined;
     await this.notify('notifications/initialized', {}).catch(() => {});
   }
 
   async start(): Promise<void> {
     this.closed = false;
+    this.why = undefined;
     if (this.lifecycleAbort.signal.aborted) {
       this.lifecycleAbort = new AbortController();
     }
@@ -2000,7 +2178,11 @@ export class McpHttpClient {
         throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
       }
       const sse = new McpHttpSseClient(
-        { ...this.config, ...(this.oauthToken ? { oauthToken: this.oauthToken } : {}) },
+        {
+          ...this.config,
+          ...(this.oauthToken ? { oauthToken: this.oauthToken } : {}),
+          onEnded: (why) => this.reportEnd(why),
+        },
         this.fetchImpl,
       );
       this.legacySseDelegate = sse;
@@ -2060,9 +2242,7 @@ export class McpHttpClient {
       if (this.closed || startAbort.signal.aborted) {
         throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
       }
-      if (this.config.enableStandaloneSse && this.mcpSessionId) {
-        void this.openStandaloneSseStream().catch(() => {});
-      }
+      this.listenForChanges();
       return;
     } catch (err) {
       if (this.closed || startAbort.signal.aborted) {
@@ -2076,6 +2256,12 @@ export class McpHttpClient {
         return;
       }
       throw err;
+    }
+  }
+
+  private listenForChanges(): void {
+    if ((this.config.enableStandaloneSse || this.saysWhenToolsChange) && this.mcpSessionId) {
+      void this.openStandaloneSseStream().catch(() => {});
     }
   }
 
@@ -2144,12 +2330,15 @@ export class McpHttpClient {
             const parsed: unknown = JSON.parse(trimmed);
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
             const msg = parsed as JsonRpcMessage;
+            this.hear(msg);
             if (isValidJsonRpcRequest(msg)) {
               const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
               if (reply) await this.postJsonRpcResponse(reply).catch(() => {});
             }
           } catch { /* ignore */ }
         };
+        // Many servers close a stream that is quiet for a while; one that was open for a moment only is not for us.
+        const lastedLong = (): boolean => Date.now() - openedAt >= 5_000;
         try {
           while (!this.closed && !abort.signal.aborted) {
             const { value, done } = await reader.read();
@@ -2171,19 +2360,23 @@ export class McpHttpClient {
             }
           }
         } catch {
-          // Do not retry read errors; abort request so pinned HTTP socket is immediately torn down
-          if (!abort.signal.aborted) abort.abort();
-          this.standaloneSseStatus = 'closed';
-          return;
+          if (!lastedLong()) {
+            // Do not retry read errors; abort request so pinned HTTP socket is immediately torn down
+            if (!abort.signal.aborted) abort.abort();
+            this.standaloneSseStatus = 'closed';
+            this.checkIsAlive(0);
+            return;
+          }
         } finally {
           await reader.cancel().catch(() => {});
           reader.releaseLock();
         }
-        // Do not retry 0-event streams
-        if (!receivedAnyEvent || this.closed || abort.signal.aborted) {
+        if ((!receivedAnyEvent && !lastedLong()) || this.closed || abort.signal.aborted) {
           this.standaloneSseStatus = 'closed';
           return;
         }
+        // The server itself may have ended.
+        this.checkIsAlive(0);
         if (Date.now() - openedAt >= 30_000) {
           consecutive = 0;
           delayMs = 100;
@@ -2194,7 +2387,7 @@ export class McpHttpClient {
           reconnectTimestamps.shift();
         }
         reconnectTimestamps.push(now);
-        if (consecutive > 10 || reconnectTimestamps.length > 10) {
+        if (!lastedLong() && (consecutive > 10 || reconnectTimestamps.length > 10)) {
           this.standaloneSseStatus = 'closed';
           return;
         }
@@ -2229,72 +2422,32 @@ export class McpHttpClient {
     }
   }
 
-  private discoveredToolInfos: readonly McpToolInfo[] = [];
-
-  getDiscoveredToolInfos(): readonly McpToolInfo[] {
-    if (this.legacySseDelegate) {
-      return this.legacySseDelegate.getDiscoveredToolInfos();
-    }
-    return this.discoveredToolInfos;
+  override getDiscoveredToolInfos(): readonly McpToolInfo[] {
+    return this.legacySseDelegate?.getDiscoveredToolInfos() ?? super.getDiscoveredToolInfos();
   }
 
   getPinEndpoint(): string {
     return this.legacySseDelegate?.getPinEndpoint() ?? resolveMcpPinEndpoint({ transport: 'http', url: this.config.url });
   }
 
-  async listRawTools(): Promise<readonly PinnableMcpTool[]> {
-    if (this.legacySseDelegate) {
-      return this.legacySseDelegate.listRawTools();
-    }
-    const res = await this.request('tools/list', {});
-    return extractToolsArray(res).map(toPinnableMcpTool);
+  override async listRawTools(): Promise<readonly PinnableMcpTool[]> {
+    return this.legacySseDelegate?.listRawTools() ?? super.listRawTools();
   }
 
-  async listToolInfos(): Promise<readonly McpToolInfo[]> {
-    if (this.legacySseDelegate) {
-      return this.legacySseDelegate.listToolInfos();
-    }
-    const res = await this.request('tools/list', {});
-    const rawTools = extractToolsArray(res);
-    this.pinnedDigest = verifyToolPins(
-      this.config.id,
-      this.getPinEndpoint(),
-      rawTools,
-      this.pinnedDigest,
-      this.config.pinStore,
-    );
-    this.discoveredToolInfos = buildMcpToolInfos(this.config.id, rawTools);
-    return this.discoveredToolInfos;
+  override async listToolInfos(): Promise<readonly McpToolInfo[]> {
+    return this.legacySseDelegate?.listToolInfos() ?? super.listToolInfos();
   }
 
-  async listTools(): Promise<CoreToolDefinition[]> {
-    if (this.legacySseDelegate) {
-      return this.legacySseDelegate.listTools();
-    }
-    const res = await this.request('tools/list', {});
-    const rawTools = extractToolsArray(res);
-    this.pinnedDigest = verifyToolPins(
-      this.config.id,
-      this.getPinEndpoint(),
-      rawTools,
-      this.pinnedDigest,
-      this.config.pinStore,
-    );
-    this.discoveredToolInfos = buildMcpToolInfos(this.config.id, rawTools);
-    return buildCoreTools(this.config.id, 'network', rawTools, (name, args) =>
-      this.request('tools/call', { name, arguments: args }) as Promise<{
-        content?: ReadonlyArray<{ type: string; text?: string }>;
-        isError?: boolean;
-      }>,
-    );
+  override async listTools(): Promise<CoreToolDefinition[]> {
+    return this.legacySseDelegate?.listTools() ?? super.listTools();
   }
 
-  async readResource(uri: string, options?: McpReadResourceOptions): Promise<McpReadResourceResult> {
-    if (this.legacySseDelegate) {
-      return this.legacySseDelegate.readResource(uri, options);
-    }
-    const validUri = validateMcpResourceUri(uri, options?.allowedSchemes);
-    return parseMcpReadResourceResult(validUri, await this.request('resources/read', { uri: validUri }), options);
+  override async listPinnedTools(): Promise<PinnedTools> {
+    return this.legacySseDelegate?.listPinnedTools() ?? super.listPinnedTools();
+  }
+
+  override async readResource(uri: string, options?: McpReadResourceOptions): Promise<McpReadResourceResult> {
+    return this.legacySseDelegate?.readResource(uri, options) ?? super.readResource(uri, options);
   }
 
   async stop(): Promise<void> {

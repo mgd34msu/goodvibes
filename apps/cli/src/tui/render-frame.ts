@@ -174,7 +174,7 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.query}|${wm.selectedIndex}|${list.length}|${list[0]?.key ?? ''}|${list[list.length - 1]?.key ?? ''}`;
     }
     case 'mcp':
-      return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${wm.servers.map((sv) => `${sv.id}:${sv.status}:${sv.toolCount}`).join(',')}|${wm.confirmRemoveId ?? ''}|${wm.editingId ?? ''}|${wm.formField}|${wm.form.name}|${wm.form.scope}|${wm.form.transport}|${wm.form.target}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${JSON.stringify(wm.servers)}|${wm.confirmRemoveId ?? ''}|${wm.editingId ?? ''}|${wm.formField}|${wm.form.name}|${wm.form.scope}|${wm.form.transport}|${wm.form.target}|${wm.statusNotice ?? ''}`;
     case 'model':
       return `${base}|${wm.models.length}|${wm.selectedProvider ?? ''}|${wm.query}|${wm.categoryFilter}|${wm.availableOnly ? 1 : 0}|${wm.groupBy}|${wm.selectedIndex}|${wm.refreshing ? 1 : 0}|${wm.fetchedAt ?? ''}|${wm.loadTicket}|${wm.statusNotice ?? ''}`;
     case 'providers':

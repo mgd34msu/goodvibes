@@ -21,6 +21,7 @@ import {
   type ModalKeyEvent,
   type ModalNav,
   mapRpcMcpServerEntry,
+  readMcpServers,
   mcpFormGenMap,
   mcpConfirmRemoveExpiresMap,
   DESTRUCTIVE_CONFIRM_MS,
@@ -390,6 +391,30 @@ export function handleMcpModalKey(
       })
       .finally(() => {
         setModalInFlight(wm, opKey, false);
+      });
+  } else if (ev.ctrl && ev.name === 't') {
+    const cur = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
+    if (!cur?.changedTools) return;
+    clearModalConfirm(wm);
+    const opKey = `mcp:repin:${cur.id}`;
+    if (isModalInFlight(wm, opKey)) return;
+    const hostGen = tui.hostGen;
+    setModalInFlight(wm, opKey, true);
+    wm.statusNotice = `Reading the tools of "${cur.id}"…`;
+    actions.renderNow();
+    void tui.client.call('mcp.repin', { id: cur.id })
+      .then(async () => {
+        const servers = await readMcpServers(tui);
+        if (tui.closed || tui.hostGen !== hostGen) return;
+        wm.servers = servers;
+        wm.statusNotice = `All tools of "${cur.id}" are used now`;
+      })
+      .catch((err: unknown) => {
+        wm.statusNotice = `The tools of "${cur.id}" could not be read: ${err instanceof Error ? err.message : String(err)}`;
+      })
+      .finally(() => {
+        setModalInFlight(wm, opKey, false);
+        if (tui.activeWorkspaceModal === wm) actions.renderNow();
       });
   } else if (ev.ctrl && ev.name === 'n') {
     clearModalConfirm(wm);

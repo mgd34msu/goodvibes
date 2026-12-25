@@ -1,10 +1,12 @@
 import { readWholeList } from '@goodvibes/client-runtime';
+import { unrefTimer } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { runContained } from '@goodvibes/sandbox';
 import type { ResourceInspectorModalKind } from '../../commands.ts';
 import type { TerminalEvent } from '../compositor.ts';
 import type { KeybindingsManager } from '../keybindings.ts';
 import {
+  filterMcpServers,
   filterProviderModalEntries,
   SETTINGS_TOPICS,
   type ChangedFileEntry,
@@ -148,20 +150,68 @@ function parseDiffGitHeader(line: string): { readonly oldPath: string; readonly 
   return null;
 }
 
+interface RpcMcpServer {
+  readonly id: string;
+  readonly scope?: string | undefined;
+  readonly transport?: string | undefined;
+  readonly toolCount?: number | undefined;
+  readonly status?: string | undefined;
+  readonly target?: string | undefined;
+  readonly oauthConnected?: boolean | undefined;
+  readonly lastError?: string | undefined;
+  readonly lastAttemptAt?: number | undefined;
+  readonly nextRetryAt?: number | undefined;
+  readonly attemptCount?: number | undefined;
+  readonly changedTools?: readonly string[] | undefined;
+}
+
+/** The servers for the MCP window. */
+export async function readMcpServers(tui: TuiSessionState): Promise<McpWorkspaceServerEntry[]> {
+  const [listed, scopes] = await Promise.all([
+    tui.client.call<{ servers?: RpcMcpServer[] }>('mcp.servers.list', {}),
+    tui.client.call<{ value?: unknown }>('settings.get', { key: 'mcp.serverScopes' }).catch(() => null),
+  ]);
+  const saved = scopes?.value;
+  const savedScopes = saved && typeof saved === 'object' && !Array.isArray(saved) ? (saved as Record<string, unknown>) : {};
+  return (listed.servers ?? []).map((srv) => mapRpcMcpServerEntry(srv, savedScopes));
+}
+
+const MCP_REFRESH_MS = 3_000;
+
+/** A server can end or come back at any time: the open window shows it. */
+export function keepMcpModalUpToDate(
+  tui: TuiSessionState,
+  wm: Extract<ActiveWorkspaceModal, { kind: 'mcp' }>,
+  renderNow: () => void,
+): void {
+  let isReading = false;
+  const timer = setInterval(() => {
+    if (tui.closed || tui.activeWorkspaceModal !== wm) {
+      clearInterval(timer);
+      return;
+    }
+    if (isReading || wm.mode !== 'browse') return;
+    isReading = true;
+    const { hostGen, mcpLoadSeq } = tui;
+    void readMcpServers(tui)
+      .then((servers) => {
+        if (tui.closed || tui.hostGen !== hostGen || tui.mcpLoadSeq !== mcpLoadSeq || tui.activeWorkspaceModal !== wm) return;
+        const selected = filterMcpServers(wm.servers, wm.query)[wm.selectedIndex]?.id;
+        wm.servers = servers;
+        const at = filterMcpServers(servers, wm.query).findIndex((srv) => srv.id === selected);
+        if (at !== -1) wm.selectedIndex = at;
+        renderNow();
+      })
+      .catch(() => {})
+      .finally(() => {
+        isReading = false;
+      });
+  }, MCP_REFRESH_MS);
+  unrefTimer(timer);
+}
+
 export function mapRpcMcpServerEntry(
-  srv: {
-    readonly id: string;
-    readonly scope?: string | undefined;
-    readonly transport?: string | undefined;
-    readonly toolCount?: number | undefined;
-    readonly status?: string | undefined;
-    readonly target?: string | undefined;
-    readonly oauthConnected?: boolean | undefined;
-    readonly lastError?: string | undefined;
-    readonly lastAttemptAt?: number | undefined;
-    readonly nextRetryAt?: number | undefined;
-    readonly attemptCount?: number | undefined;
-  },
+  srv: RpcMcpServer,
   savedScopes: Readonly<Record<string, unknown>>,
 ): McpWorkspaceServerEntry {
   const savedScope = savedScopes[srv.id];
@@ -203,6 +253,7 @@ export function mapRpcMcpServerEntry(
     ...(typeof srv.lastAttemptAt === 'number' ? { lastAttemptAt: srv.lastAttemptAt } : {}),
     ...(typeof srv.nextRetryAt === 'number' ? { nextRetryAt: srv.nextRetryAt } : {}),
     ...(typeof srv.attemptCount === 'number' ? { attemptCount: srv.attemptCount } : {}),
+    ...(srv.changedTools ? { changedTools: srv.changedTools } : {}),
   };
 }
 

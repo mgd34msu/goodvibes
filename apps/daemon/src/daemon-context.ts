@@ -278,6 +278,8 @@ export interface McpServerConnectionState {
   readonly lastAttemptAt: number;
   readonly nextRetryAt?: number | undefined;
   readonly attemptCount: number;
+  /** New and changed tools of the server; they are not used before the user says so. */
+  readonly changedTools?: readonly string[] | undefined;
 }
 
 export interface McpClientEntry {
@@ -559,8 +561,8 @@ export interface DaemonContext {
     id: string,
   ) => Promise<{ readonly id: string; readonly toolNames: readonly string[]; readonly digest: string }>;
   cancelMcpReconnect: (id: string) => void;
-  /** Settles once the daemon has started and no server of these tools is still being connected. */
-  whenToolsReady: (toolNames: readonly string[]) => Promise<void>;
+  /** Settles once the daemon has started and no server of these tools is still being connected, or the limit is reached. */
+  whenToolsReady: (toolNames: readonly string[], limit?: AbortSignal) => Promise<void>;
   disposeMcpReconnectTimers: () => void;
   evictExternalDriverSessionsForMcpChange: () => Promise<void>;
   collectDriverMcpSpecs: (driverId?: DriverId, sessionId?: string) => DriverMcpServerSpec[];

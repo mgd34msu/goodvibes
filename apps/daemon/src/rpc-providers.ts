@@ -63,6 +63,7 @@ import {
   normalizeMcpUrlForComparison,
   resolveMcpRecordSecretRefs,
   runWithMcpServerLock,
+  savedMcpFolder,
   valueContainsMcpSecretRef,
 } from './mcp-manager.ts';
 import {
@@ -481,6 +482,7 @@ export function registerProviderRpcs(
         readonly lastAttemptAt?: number | undefined;
         readonly nextRetryAt?: number | undefined;
         readonly attemptCount: number;
+        readonly changedTools?: readonly string[] | undefined;
         readonly toolCount: number;
         readonly tools: readonly string[];
         readonly digest: string;
@@ -488,13 +490,17 @@ export function registerProviderRpcs(
 
       for (const [id, entry] of mcpClients.entries()) {
         const connState = daemon.mcpServerStates?.get(id);
+        entry.client.checkIsAlive(30_000);
         servers.push({
           id,
           transport: entry.client.config.transport ?? (entry.client.config.url ? 'http' : 'stdio'),
           target: formatRedactedTarget(entry.client.config.url, entry.client.config.command),
-          status: 'connected',
+          status: connState?.status ?? 'connected',
+          ...(connState?.lastError !== undefined ? { lastError: connState.lastError } : {}),
           ...(connState?.lastAttemptAt !== undefined ? { lastAttemptAt: connState.lastAttemptAt } : {}),
-          attemptCount: 0,
+          ...(connState?.nextRetryAt !== undefined ? { nextRetryAt: connState.nextRetryAt } : {}),
+          ...(connState?.changedTools ? { changedTools: connState.changedTools } : {}),
+          attemptCount: connState?.attemptCount ?? 0,
           toolCount: entry.toolNames.length,
           tools: entry.toolNames,
           digest: entry.client.getToolsDigest() ?? '',
@@ -551,6 +557,7 @@ export function registerProviderRpcs(
             ...(connState?.lastError !== undefined ? { lastError: connState.lastError } : {}),
             ...(connState?.lastAttemptAt !== undefined ? { lastAttemptAt: connState.lastAttemptAt } : {}),
             ...(connState?.nextRetryAt !== undefined ? { nextRetryAt: connState.nextRetryAt } : {}),
+            ...(connState?.changedTools ? { changedTools: connState.changedTools } : {}),
             attemptCount: connState?.attemptCount ?? 0,
             toolCount: 0,
             tools: [],
@@ -758,6 +765,7 @@ export function registerProviderRpcs(
         const transport: 'stdio' | 'http' | 'sse' =
           liveClient?.client.config.transport
           ?? (persisted?.transport === 'sse' ? 'sse' : persisted?.transport === 'http' ? 'http' : 'stdio');
+        const savedFolder = savedMcpFolder(liveClient?.client.config.cwd ?? persisted?.cwd);
         const url = liveClient?.client.config.url ?? persisted?.url ?? undefined;
         const command = liveClient?.client.config.command
           ?? (persisted?.command_json ? (JSON.parse(persisted.command_json) as string[]) : undefined);
@@ -850,7 +858,7 @@ export function registerProviderRpcs(
           };
           const savedOAuthToken = loadLatestOAuthToken() ?? liveClient?.client.config.oauthToken;
           const requireOsContainment = policy.requiresOsContainment();
-          const effectiveCwd = liveClient?.client.config.cwd ?? persisted?.cwd ?? ensurePrivateSafeTmpCwd('goodvibes-mcp');
+          const effectiveCwd = savedFolder ?? ensurePrivateSafeTmpCwd('goodvibes-mcp');
           const effectiveBoundary: 'host-allowed' | 'required' | undefined =
             requireOsContainment ? 'required' : (liveClient?.client.config.boundary ?? persistedBoundary);
           const effectiveUseBubblewrap = requireOsContainment
@@ -930,7 +938,7 @@ export function registerProviderRpcs(
               ...(command !== undefined ? { command } : {}),
               ...(!persisted && liveHeaders !== undefined ? { headers: liveHeaders } : {}),
               ...(!persisted && liveEnv !== undefined ? { env: liveEnv } : {}),
-              cwd: liveClient?.client.config.cwd ?? persisted?.cwd ?? ensurePrivateSafeTmpCwd('goodvibes-mcp'),
+              cwd: savedFolder,
               expectedToolsDigest: repinnedDigest,
               hasExplicitToolsPin: liveClient?.hasExplicitToolsPin ?? (persisted?.explicit_tools_pin === 1),
               useBubblewrap: liveClient?.client.config.useBubblewrap ?? (persisted ? persisted.use_bubblewrap !== 0 : true),

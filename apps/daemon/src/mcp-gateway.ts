@@ -21,6 +21,7 @@ import {
   reclampSessionCeilingForLiveGlobal,
 } from './auth-principals.ts';
 import type { DaemonContext, McpClientEntry } from './daemon-context.ts';
+import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers } from './http/shared.ts';
 import {
@@ -466,6 +467,9 @@ export class McpUpstreamGateway {
     if (pending) {
       await pending.catch(() => {});
     }
+    if (this.daemon.mcpClients.get(serverName)?.client.endedBecause !== undefined) {
+      await this.daemon.whenToolsReady([`mcp:${serverName}:`], AbortSignal.timeout(MCP_RESTART_WAIT_MS));
+    }
   }
 
   private async handleGatewayJsonRpc(
@@ -495,7 +499,8 @@ export class McpUpstreamGateway {
       return jsonRpcResult(id, {});
     }
     if (method === 'tools/list') {
-      const rawTools = await entry.client.listRawTools();
+      const offered = new Set(entry.toolNames.map((name) => readToolNameSuffix(name, record.serverName)));
+      const rawTools = (await entry.client.listRawTools()).filter((tool) => offered.has(tool.name));
       const safeTools = rawTools.map((t) => ({
         name: t.name,
         ...(t.title ? { title: t.title } : {}),

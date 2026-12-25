@@ -16,7 +16,6 @@ import {
   loadChangesModalFiles,
   loadRecentCommits,
   loadResourceInspector,
-  mapRpcMcpServerEntry,
 } from './modal-keys/loaders.ts';
 import {
   handleDriversModalKey,
@@ -54,7 +53,6 @@ export {
   loadChangesModalFiles,
   loadRecentCommits,
   loadResourceInspector,
-  mapRpcMcpServerEntry,
   openHostsWorkspaceModal,
   switchChangesScope,
   toggleModuleEntry,

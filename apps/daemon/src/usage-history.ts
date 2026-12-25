@@ -136,6 +136,13 @@ export class DaemonUsageHistory {
     return this.listPrices();
   }
 
+  /** The models left out of all figures from now on. */
+  countModel(model: string, isCounted: boolean): readonly string[] {
+    const others = this.leftOutModels().filter((leftOut) => leftOut !== model);
+    this.host.sink.setSetting(LEFT_OUT_MODELS, isCounted ? others : [...others, model]);
+    return this.leftOutModels();
+  }
+
   /** What a conversation used since it began, and the programs in it whose use is not known. */
   async conversation(sessionId: string): Promise<ConversationUsage> {
     await this.prepare();

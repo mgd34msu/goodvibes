@@ -1,5 +1,5 @@
 /** Goes through the records of the programs and keeps what is new in them. */
-import type { RecordingProgram, UsageProgramState, UsageReadingProgress } from '@goodvibes/contracts/usage';
+import { KEEPS_ALL_RECORDS, type RecordingProgram, type UsageProgramState, type UsageReadingProgress } from '@goodvibes/contracts/usage';
 import { antigravityRecords } from './antigravity.ts';
 import { claudeCodeRecords } from './claude-code.ts';
 import { codexRecords } from './codex.ts';
@@ -30,8 +30,6 @@ export interface ProgramFolders {
 /** A file is written to for a while after the last request in it, and clocks differ. */
 const AROUND_PERIOD_MS = 36 * 60 * 60_000;
 const FILES_AT_ONCE = 4;
-/** Claude Code deletes conversations it has not touched for some time. */
-const DELETES_BY_AGE: ReadonlySet<RecordingProgram> = new Set(['claude-code']);
 
 interface Work {
   readonly owner: EntryOwner;
@@ -133,7 +131,7 @@ export class RecordReading {
       await eachOf(changed.filter(isRecent), (work) => this.readFile(work));
     }
     const oldest = files.reduce((at, { file }) => Math.min(at, file.changedAt), Number.POSITIVE_INFINITY);
-    this.store.noteRead(program, this.now(), DELETES_BY_AGE.has(program) && files.length > 0 ? oldest : undefined);
+    this.store.noteRead(program, this.now(), !KEEPS_ALL_RECORDS.has(program) && files.length > 0 ? oldest : undefined);
     return older;
   }
 

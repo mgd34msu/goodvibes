@@ -9,6 +9,12 @@ export const RECORDING_PROGRAMS = ['claude-code', 'codex', 'opencode', 'muse', '
 
 export type RecordingProgram = (typeof RECORDING_PROGRAMS)[number];
 
+/**
+ * Programs that never delete a conversation by themselves, so nothing is missing before their first one. Claude
+ * Code deletes the ones it has not touched for some time, and GoodVibes did not always note its own replies.
+ */
+export const KEEPS_ALL_RECORDS: ReadonlySet<string> = new Set<RecordingProgram>(['codex', 'opencode', 'muse', 'antigravity']);
+
 /** Whether GoodVibes counts what a program has used. */
 export function usageSwitch(program: RecordingProgram): ProgramSwitch {
   const name = PROGRAM_NAMES[program];

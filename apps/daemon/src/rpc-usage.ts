@@ -31,6 +31,8 @@ const HistoryInput = z.object({
   'This period is empty or too long',
 );
 
+const ModelName = z.string().trim().min(1).max(256);
+
 export function registerUsageRpcs(ctx: ModuleContext, { usageHistory }: DaemonContext): void {
   ctx.registerRpc({
     method: 'usage.history',
@@ -60,7 +62,15 @@ export function registerUsageRpcs(ctx: ModuleContext, { usageHistory }: DaemonCo
     method: 'usage.setPrice',
     riskClass: 'write',
     description: 'Say what a model costs, or that it costs the same as another one; without either, the downloaded list counts again',
-    inputSchema: z.union([OwnPriceSchema, z.object({ model: z.string().trim().min(1).max(256) }).strict()]),
+    inputSchema: z.union([OwnPriceSchema, z.object({ model: ModelName }).strict()]),
     handler: async (price) => usageHistory.setPrice(price.model, 'rates' in price || 'sameAs' in price ? price : undefined),
+  });
+
+  ctx.registerRpc({
+    method: 'usage.countModel',
+    riskClass: 'write',
+    description: 'Leave a model out of all figures of the usage history, or count it again',
+    inputSchema: z.object({ model: ModelName, isCounted: z.boolean() }),
+    handler: async ({ model, isCounted }) => ({ leftOutModels: usageHistory.countModel(model, isCounted) }),
   });
 }

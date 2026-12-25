@@ -1663,6 +1663,15 @@ export function App() {
                     initialTab={workInitialTab}
                     focusApprovalId={focusApprovalId}
                     onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
+                    usageMachines={poolEnvironments.flatMap(({ environmentId, label, connected }) => {
+                      const machine = poolRef.current?.getClient(environmentId);
+                      return machine ? [{ id: environmentId, name: label ?? environmentId, client: machine, isReachable: connected }] : [];
+                    })}
+                    onOpenConversation={(id, environmentId) => {
+                      if (environmentId !== activeEnvId) handleSwitchPoolEnvironment(environmentId);
+                      setActiveSessionId(id);
+                      navigate('chat');
+                    }}
                     onNotify={notify}
                   />
                 )}

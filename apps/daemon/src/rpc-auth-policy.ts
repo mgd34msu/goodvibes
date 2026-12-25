@@ -115,6 +115,15 @@ const SCOPED_WRITE_FORBIDDEN: RpcAuthPolicy = Object.freeze({
   stepUp: 'relay',
 });
 
+/** For what changes nothing but how figures are shown, on several machines at a time. */
+const SCOPED_WRITE_FORBIDDEN_NO_STEPUP: RpcAuthPolicy = Object.freeze({
+  access: 'scoped',
+  requiredScopes: Object.freeze(['session:write']),
+  peerAllowed: false,
+  sessionScoped: 'forbidden',
+  stepUp: 'never',
+});
+
 const SCOPED_WRITE_SESSION_REQUIRED: RpcAuthPolicy = Object.freeze({
   access: 'scoped',
   requiredScopes: Object.freeze(['session:write']),
@@ -739,9 +748,10 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'turn.send': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'turn.steer': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'usage.conversation': SCOPED_READ_FORBIDDEN,
+  'usage.countModel': SCOPED_WRITE_FORBIDDEN_NO_STEPUP,
   'usage.history': SCOPED_READ_FORBIDDEN,
   'usage.prices': SCOPED_READ_FORBIDDEN,
-  'usage.setPrice': SCOPED_WRITE_FORBIDDEN,
+  'usage.setPrice': SCOPED_WRITE_FORBIDDEN_NO_STEPUP,
   'v3.import': ADMIN_FORBIDDEN_RELAY,
   'voice.capture.backends': ADMIN_FORBIDDEN_RELAY,
   'voice.capture.cancel': ADMIN_FORBIDDEN_RELAY,

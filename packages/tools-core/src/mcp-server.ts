@@ -3,6 +3,7 @@ import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { isLongNumber, parseJsonExactly } from '@goodvibes/redaction';
+import { toolFailureText } from './exec-format.ts';
 import { getToolJsonSchema, type ToolRegistry } from './index.ts';
 import { mcpFiles } from './tool-files.ts';
 import { parseToolInput } from './tool-input.ts';
@@ -627,7 +628,7 @@ export class OperatorMcpServer {
           });
         }
         const content: Array<Record<string, unknown>> = [
-          { type: 'text', text: out.ok ? out.output : (out.error ?? out.output) },
+          { type: 'text', text: out.ok ? out.output : toolFailureText(tool.name, out) },
           ...await mcpFiles(out, controller.signal),
         ];
         return this.ok(id, { content, isError: !out.ok });

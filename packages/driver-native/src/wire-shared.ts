@@ -76,6 +76,16 @@ export interface ConversationMessage {
   images?: readonly ReadImage[] | undefined;
 }
 
+/** What goes to a model with the text of a message, in this order. */
+export type WirePart =
+  | { readonly type: 'picture'; readonly mimeType: string; readonly dataBase64: string }
+  | { readonly type: 'pdf'; readonly name: string; readonly dataBase64: string };
+
+/** A message as it goes to a provider: its files in the form the model gets them. */
+export interface WireMessage extends Omit<ConversationMessage, 'attachments' | 'images'> {
+  parts?: readonly WirePart[] | undefined;
+}
+
 export interface TruncatedToolCallResult {
   readonly id: string;
   readonly role: 'tool';

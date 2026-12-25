@@ -4,6 +4,7 @@
  */
 import { isDeepStrictEqual } from 'node:util';
 import { MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
+import { pictureTypeOf } from '@goodvibes/documents/pictures';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import type { ReadImage, ToolFile } from '../index.ts';
 
@@ -20,6 +21,7 @@ const PDF = 'application/pdf';
 const EXTENSIONS: Readonly<Record<string, string>> = {
   'image/jpeg': 'jpg',
   'image/svg+xml': 'svg',
+  'image/x-icon': 'ico',
   'audio/mpeg': 'mp3',
   'audio/x-wav': 'wav',
   'text/plain': 'txt',
@@ -32,16 +34,6 @@ const asRecord = (value: unknown): Readonly<Record<string, unknown>> =>
 const textOf = (value: unknown): string => (typeof value === 'string' ? value : '');
 
 const plainMime = (value: unknown): string => textOf(value).split(';', 1)[0]!.trim().toLowerCase();
-
-/** The kinds of picture every provider reads, told by how they begin: servers name some of them wrongly. */
-function pictureType(bytes: Buffer): string | undefined {
-  const starts = (...codes: number[]): boolean => codes.every((code, at) => bytes[at] === code);
-  if (starts(0x89, 0x50, 0x4e, 0x47)) return 'image/png';
-  if (starts(0xff, 0xd8, 0xff)) return 'image/jpeg';
-  if (starts(0x47, 0x49, 0x46, 0x38)) return 'image/gif';
-  if (starts(0x52, 0x49, 0x46, 0x46) && bytes.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
-  return undefined;
-}
 
 function sizeText(bytes: number): string {
   if (bytes < 1_024) return `${bytes} bytes`;
@@ -97,7 +89,8 @@ export function readMcpToolResult(toolName: string, raw: unknown): McpToolResult
       texts.push(`[The tool gave an empty ${kind}${givenName ? `: ${givenName}` : ''}.]`);
       return;
     }
-    const picture = pictureType(bytes);
+    // Servers name some kinds of picture wrongly.
+    const picture = pictureTypeOf(bytes);
     const mimeType = picture ?? (givenType || 'application/octet-stream');
     const text = picture || kind === 'sound' ? undefined : textIn(bytes);
     const name = givenName || newName(mimeType);

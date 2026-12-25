@@ -40,11 +40,12 @@ import {
   readWireJsonResponse,
   setHeaderCaseInsensitive,
   stripProviderPrefix,
-  type ConversationMessage,
   type FetchLike,
   type NativeProviderEndpoint,
   type ParsedLlmResponse,
   type ThinkingBlockRecord,
+  type WireMessage,
+  type WirePart,
 } from './wire-shared.ts';
 
 function decodeBedrockEventStreamHeaders(headerBytes: Uint8Array, decoder: TextDecoder): Map<string, string> {
@@ -344,10 +345,16 @@ export function resolveAnthropicReasoningParams(
   return { mode, maxTokens, thinkingBudget, ...(outputEffort ? { outputEffort } : {}) };
 }
 
+function anthropicPart(part: WirePart): Record<string, unknown> {
+  return part.type === 'picture'
+    ? { type: 'image', source: { type: 'base64', media_type: part.mimeType, data: part.dataBase64 } }
+    : { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: part.dataBase64 } };
+}
+
 export async function callAnthropic(
   endpoint: NativeProviderEndpoint,
   model: string,
-  messages: readonly ConversationMessage[],
+  messages: readonly WireMessage[],
   tools: readonly CoreToolDefinition[],
   callbacks: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
   signal: AbortSignal,
@@ -371,15 +378,8 @@ export async function callAnthropic(
     if (m.role === 'system') continue;
     if (m.role === 'tool') {
       const toolContent: string | Array<Record<string, unknown>> =
-        m.images && m.images.length > 0
-          ? [
-              ...(m.content ? [{ type: 'text', text: m.content }] : []),
-              ...m.images.map((img) =>
-                img.mimeType === 'application/pdf'
-                  ? { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: img.dataBase64 } }
-                  : { type: 'image', source: { type: 'base64', media_type: img.mimeType, data: img.dataBase64 } },
-              ),
-            ]
+        m.parts?.length
+          ? [...(m.content ? [{ type: 'text', text: m.content }] : []), ...m.parts.map(anthropicPart)]
           : m.content;
       const block: Record<string, unknown> = {
         type: 'tool_result',
@@ -461,21 +461,7 @@ export async function callAnthropic(
       if (m.content.length > 0) {
         userBlocks.push({ type: 'text', text: m.content });
       }
-      for (const att of m.attachments ?? []) {
-        if (att.mimeType.startsWith('image/') && att.dataBase64) {
-          userBlocks.push({
-            type: 'image',
-            source: { type: 'base64', media_type: att.mimeType, data: att.dataBase64 },
-          });
-        } else if (att.mimeType === 'application/pdf' && att.dataBase64) {
-          userBlocks.push({
-            type: 'document',
-            source: { type: 'base64', media_type: 'application/pdf', data: att.dataBase64 },
-          });
-        } else if (att.path) {
-          userBlocks.push({ type: 'text', text: `[Attached file: ${att.name} (${att.mimeType}) at ${att.path}]` });
-        }
-      }
+      userBlocks.push(...(m.parts ?? []).map(anthropicPart));
       if (userBlocks.length === 0) {
         userBlocks.push({ type: 'text', text: '[Attached content]' });
       }
@@ -515,11 +501,7 @@ export async function callAnthropic(
   if (endpoint.apiKey && !hasHeaderCaseInsensitive(headers, 'authorization')) {
     setHeaderCaseInsensitive(headers, 'x-api-key', endpoint.apiKey);
   }
-  const hasImages = messages.some(
-    (m) =>
-      (m.attachments ?? []).some((a) => a.mimeType.startsWith('image/') && Boolean(a.dataBase64))
-      || (m.images ?? []).some((img) => img.mimeType.startsWith('image/')),
-  );
+  const hasImages = messages.some((m) => m.parts?.some((part) => part.type === 'picture'));
   if (hasHeaderCaseInsensitive(headers, 'editor-version')) {
     const lastRole = messages[messages.length - 1]?.role;
     headers['X-Initiator'] = lastRole && lastRole !== 'user' ? 'agent' : 'user';

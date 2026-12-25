@@ -47,7 +47,8 @@ export const CODEMODE_JOBS_PER_POLL = 50;
 export const CODEMODE_MAX_CONCURRENT_TOOL_CALLS = 16;
 export const CODEMODE_MAX_TOTAL_TOOL_CALLS = 256;
 
-const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const IMAGE_KINDS = ['png', 'jpeg', 'gif', 'webp', 'bmp', 'tiff', 'heic', 'heif', 'avif', 'x-icon'] as const;
+const ALLOWED_IMAGE_MIMES: ReadonlySet<string> = new Set(IMAGE_KINDS.map((kind) => `image/${kind}`));
 
 export interface CodemodeToolDescriptor {
   readonly name: string;
@@ -760,7 +761,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         }
       }
       let base64 = rawData;
-      const dataUrlMatch = /^data:(image\/[a-z]+);base64,([\s\S]+)$/i.exec(rawData);
+      const dataUrlMatch = /^data:(image\/[a-z-]+);base64,([\s\S]+)$/i.exec(rawData);
       if (dataUrlMatch) {
         mime = dataUrlMatch[1]!.toLowerCase();
         base64 = dataUrlMatch[2]!;
@@ -769,7 +770,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
       }
       base64 = base64.replace(/\s+/g, '');
       if (!ALLOWED_IMAGE_MIMES.has(mime)) {
-        return returnSafeError(`Unsupported image mimeType "${mime}" (allowed: png, jpeg, gif, webp)`);
+        return returnSafeError(`Unsupported image mimeType "${mime}" (allowed: ${IMAGE_KINDS.join(', ')})`);
       }
       if (base64.length === 0 || base64.length % 4 !== 0 || !BASE64_RE.test(base64)) {
         return returnSafeError('image() requires valid non-empty base64 image data');

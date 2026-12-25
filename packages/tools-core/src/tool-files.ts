@@ -1,4 +1,5 @@
 import type { AttachmentRecord } from '@goodvibes/contracts';
+import { encodedPictures, pictureTypeOf } from '@goodvibes/documents/pictures';
 import type { ReadImage, ToolExecutionContext, ToolFile, ToolRunOutput } from './index.ts';
 
 const idPrefix = (callId: string): string => `${callId.slice(0, 240)}_file`;
@@ -26,9 +27,22 @@ export function withFileIds(images: readonly ReadImage[] | undefined, attachment
 /** The pictures and PDFs among the attachments of a reply that one of its calls brought. */
 export function imagesOfCall(callId: string, attachments: readonly AttachmentRecord[] | undefined): ReadImage[] {
   return (attachments ?? []).flatMap(({ id, name, mimeType, dataBase64 }) => (
-    dataBase64 && id.startsWith(idPrefix(callId)) && /^(?:image\/(?:png|jpeg|gif|webp)|application\/pdf)$/.test(mimeType)
+    dataBase64 && id.startsWith(idPrefix(callId)) && (mimeType === 'application/pdf' || pictureTypeOf(Buffer.from(dataBase64.slice(0, 172), 'base64')))
       ? [{ mimeType, dataBase64, path: name, fileId: id }]
       : []));
+}
+
+/** The pictures of a result as another program gets them: those that not every model reads as PNG or JPEG. */
+export async function mcpPictures(images: readonly ReadImage[] | undefined, signal?: AbortSignal): Promise<Array<Record<string, unknown>>> {
+  const pictures = (images ?? []).filter((image) => image.mimeType.startsWith('image/'));
+  return (await Promise.all(pictures.map(async ({ dataBase64, path }) => {
+    try {
+      const made = await encodedPictures(dataBase64, { alsoTakes: ['image/webp', 'image/gif'] }, signal);
+      return made.map((picture) => ({ type: 'image', data: picture.dataBase64, mimeType: picture.mimeType }));
+    } catch (err) {
+      return [{ type: 'text', text: `[The picture${path ? ` "${path}"` : ''} cannot be shown to you. ${err instanceof Error ? err.message : String(err)}]` }];
+    }
+  }))).flat();
 }
 
 /** For a tool that runs a script: keeps the pictures and files the script's own calls bring, which it only gets the text of. */

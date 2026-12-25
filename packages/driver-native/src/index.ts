@@ -81,13 +81,12 @@ import {
   CONTEXT_REFUSAL_STATUSES,
   extractStatedContextLimit,
   isContextSizeExceededError,
-  isRefusalOfFiles,
   normalizeHealthProviderKey,
   ProviderHealthTracker,
   ProviderHttpError,
 } from './retry.ts';
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './tool-batch.ts';
-import { ToolPictures } from './tool-pictures.ts';
+import { ModelFiles } from './model-files.ts';
 import { executeToolCallRound } from './tool-round-executor.ts';
 import {
   compactConversationHistory,
@@ -107,6 +106,7 @@ import {
   type NativeDriverSession,
   type NativeProviderEndpoint,
   type ParsedLlmResponse,
+  type WireMessage,
 } from './wire-shared.ts';
 import {
   bindEndpointPoolCredential,
@@ -331,7 +331,7 @@ export class NativeAgentDriver implements AgentDriver {
   readonly contextWindows: ContextWindowRegistry;
   readonly compactionSnapshots: CompactionSnapshotStore;
   readonly modelCatalog: ModelCatalogService;
-  private readonly toolPictures = new ToolPictures((model) => this.modelCatalog.readsNoPictures(model));
+  private readonly modelFiles = new ModelFiles((model) => this.modelCatalog.readsNoPictures(model));
   readonly cacheHits = new CacheHitTracker();
   readonly geminiCache: GeminiExplicitCacheManager;
   readonly rateLimitTracker = new HeaderRateLimitTracker();
@@ -788,7 +788,7 @@ export class NativeAgentDriver implements AgentDriver {
           const warmRes = await callAnthropic(
             ep,
             mdl,
-            warmMessages,
+            await this.modelFiles.asLastSent({ model: mdl, providerId: warmProvKey, kind: ep.kind }, warmMessages, warmSignal),
             pinnedWireTools ?? listDirectWireTools(),
             { onDelta: () => {} },
             warmSignal,
@@ -853,8 +853,6 @@ export class NativeAgentDriver implements AgentDriver {
         let assistantCommitted = false;
         /** What the model has written of an answer that is not in the conversation yet. */
         let unfinishedText = '';
-        /** The provider would not take this turn's files. */
-        let hasRefusedFiles = false;
         let pendingRepairUserMessageId: string | undefined;
         const cleanupOrphanedRepairPrompt = (): void => {
           if (!pendingRepairUserMessageId) return;
@@ -893,19 +891,6 @@ export class NativeAgentDriver implements AgentDriver {
         const keepTurn = (): void => {
           cleanupOrphanedRepairPrompt();
           if (unfinishedText.trim()) addAnswer({ id: turnAssistantMessageId, content: unfinishedText });
-          if (hasRefusedFiles) {
-            const at = history.findIndex((m) => m.id === turnUserMessageId);
-            const message = history[at];
-            if (message?.attachments) {
-              const { attachments, ...rest } = message;
-              history[at] = {
-                ...rest,
-                written: rest.written ?? rest.content,
-                content: `${rest.content}\n\n[The attached files are not here: the model's provider did not take them (${attachments.map((a) => a.name).join(', ')}).]`,
-              };
-              compactionManager.invalidateCachedUsage('rollback');
-            }
-          }
           tellConversation();
         };
         try {
@@ -1200,7 +1185,7 @@ export class NativeAgentDriver implements AgentDriver {
           const epWithSession: NativeProviderEndpoint = ep.kind === 'openai-responses'
             ? { ...ep, headers: { ...(ep.headers ?? {}), session_id: sessionOpts.sessionId } }
             : ep;
-          const runWireCall = (msgs: readonly ConversationMessage[]): Promise<ParsedLlmResponse> => {
+          const runWireCall = (msgs: readonly WireMessage[]): Promise<ParsedLlmResponse> => {
             if (epWithSession.kind === 'anthropic') {
               return callAnthropic(
                 epWithSession,
@@ -1276,7 +1261,7 @@ export class NativeAgentDriver implements AgentDriver {
               }
             },
             onPiece: callbacks.onSignOfLife,
-          }, () => this.toolPictures.send(mdl, messages, runWireCall));
+          }, () => this.modelFiles.send({ model: mdl, providerId: normProvId, kind: ep.kind }, messages, runWireCall, callSignal));
         };
 
         const systemTokens = (): number =>
@@ -1982,7 +1967,6 @@ export class NativeAgentDriver implements AgentDriver {
                       ? localAbort.signal.reason
                       : Object.assign(new Error('Request aborted'), { name: 'AbortError' }));
                   }
-                  hasRefusedFiles = !assistantCommitted && isRefusalOfFiles(effectivePrimaryErr);
                   const messageTokens = isContextLimitFailure ? newestMessageTokens(needed) : 0;
                   if (messageTokens > (refusedTokens + this.toolTokens(sessionOpts.sessionId)) / 2) {
                     const tooLarge = new MessageTooLargeError(currentResolvedModel, messageTokens, roomFor(currentResolvedModel));

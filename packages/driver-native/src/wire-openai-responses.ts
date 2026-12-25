@@ -20,17 +20,24 @@ import {
   readWireJsonResponse,
   setHeaderCaseInsensitive,
   stripProviderPrefix,
-  type ConversationMessage,
   type FetchLike,
   type NativeProviderEndpoint,
   type ParsedLlmResponse,
+  type WireMessage,
+  type WirePart,
 } from './wire-shared.ts';
+
+function responsesPart(part: WirePart): Record<string, unknown> {
+  return part.type === 'picture'
+    ? { type: 'input_image', image_url: `data:${part.mimeType};base64,${part.dataBase64}` }
+    : { type: 'input_file', filename: part.name, file_data: `data:application/pdf;base64,${part.dataBase64}` };
+}
 
 /** OpenAI Codex / Responses API (`/responses`) streaming adapter. */
 export async function callOpenAiResponses(
   endpoint: NativeProviderEndpoint,
   model: string,
-  messages: readonly ConversationMessage[],
+  messages: readonly WireMessage[],
   tools: readonly CoreToolDefinition[],
   callbacks: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
   signal: AbortSignal,
@@ -62,22 +69,8 @@ export async function callOpenAiResponses(
     if (m.role === 'system') continue;
     if (m.role === 'tool') {
       inputItems.push({ type: 'function_call_output', call_id: m.toolCallId ?? 'call', output: m.content });
-      if (m.images && m.images.length > 0) {
-        const imgs = m.images.filter((img) => img.mimeType.startsWith('image/'));
-        const pdfs = m.images.filter((img) => img.mimeType === 'application/pdf');
-        if (imgs.length > 0) {
-          pendingRespVision.push({ type: 'input_text', text: `[Visual content from ${m.toolName ?? 'tool'}]` });
-          for (const img of imgs) {
-            pendingRespVision.push({ type: 'input_image', image_url: `data:${img.mimeType};base64,${img.dataBase64}` });
-          }
-        }
-        for (const pdf of pdfs) {
-          pendingRespVision.push({
-            type: 'input_file',
-            filename: pdf.path ?? 'document.pdf',
-            file_data: `data:application/pdf;base64,${pdf.dataBase64}`,
-          });
-        }
+      if (m.parts?.length) {
+        pendingRespVision.push({ type: 'input_text', text: `[Visual content from ${m.toolName ?? 'tool'}]` }, ...m.parts.map(responsesPart));
       }
       continue;
     }
@@ -87,25 +80,8 @@ export async function callOpenAiResponses(
       for (const tc of m.toolCalls) {
         inputItems.push({ type: 'function_call', call_id: tc.id, name: tc.name, arguments: tc.arguments });
       }
-    } else if (m.role === 'user' && m.attachments && m.attachments.length > 0) {
-      const parts: Array<Record<string, unknown>> = [];
-      if (m.content.length > 0) {
-        parts.push({ type: 'input_text', text: m.content });
-      }
-      for (const att of m.attachments) {
-        if (att.mimeType.startsWith('image/') && att.dataBase64) {
-          parts.push({ type: 'input_image', image_url: `data:${att.mimeType};base64,${att.dataBase64}` });
-        } else if (att.mimeType === 'application/pdf' && att.dataBase64) {
-          parts.push({
-            type: 'input_file',
-            filename: att.name || 'document.pdf',
-            file_data: `data:application/pdf;base64,${att.dataBase64}`,
-          });
-        } else if (att.path) {
-          parts.push({ type: 'input_text', text: `[Attached file: ${att.name} (${att.mimeType}) at ${att.path}]` });
-        }
-      }
-      inputItems.push({ role: 'user', content: parts.length > 0 ? parts : m.content });
+    } else if (m.role === 'user' && m.parts?.length) {
+      inputItems.push({ role: 'user', content: [...(m.content ? [{ type: 'input_text', text: m.content }] : []), ...m.parts.map(responsesPart)] });
     } else {
       inputItems.push({ role: m.role, content: m.content });
     }

@@ -86,6 +86,9 @@ import {
 import { estimateConversationTokens, extractCumulativeTrackedFiles } from './compaction.ts';
 import { resolveWellKnownAdcPath } from './cloud-auth.ts';
 
+/** A PNG of one pixel. */
+const ONE_PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
 }
@@ -2720,7 +2723,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       execute: async () => ({
         ok: true,
         output: '',
-        images: [{ mimeType: 'image/png', dataBase64: 'iVBORw0KGgo=' }],
+        images: [{ mimeType: 'image/png', dataBase64: ONE_PIXEL }],
       }),
     });
     let anthImgCall = 0;
@@ -2750,7 +2753,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     const anthImgRes = await anthImgSess.sendTurn(
       '',
       {
-        attachments: [{ id: 'att-pic-1', name: 'pic.png', mimeType: 'image/png', sizeBytes: 3, dataBase64: 'AAAA' }],
+        attachments: [{ id: 'att-pic-1', name: 'pic.png', mimeType: 'image/png', sizeBytes: 70, dataBase64: ONE_PIXEL }],
         onDelta: () => {},
         onToolCall: () => {},
         onToolResult: () => {},
@@ -2760,11 +2763,11 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     );
     expect(anthImgRes.content).toBe('saw images');
     const firstAnthMsgs = anthropicPayloadBodies[0]?.['messages'] as Array<{ role: string; content: Array<Record<string, unknown>> }>;
-    expect(firstAnthMsgs[0]?.content).toEqual([{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } }]);
+    expect(firstAnthMsgs[0]?.content).toEqual([{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: ONE_PIXEL } }]);
     const secondAnthMsgs = anthropicPayloadBodies[1]?.['messages'] as Array<{ role: string; content: Array<{ type: string; content?: Array<Record<string, unknown>> }> }>;
     const toolResultMsg = secondAnthMsgs[secondAnthMsgs.length - 1];
     expect(toolResultMsg?.content[0]?.content).toEqual([
-      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: ONE_PIXEL } },
     ]);
 
     // 8c. P3: Reactive emergency truncation strips media attachments/images & oversized toolCalls args when clipping text alone does not shrink tokens
@@ -3267,23 +3270,23 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       return captured;
     };
 
-    const imgAtt = { id: 'a1', name: 'pic.png', mimeType: 'image/png', sizeBytes: 4, dataBase64: 'AAAA' };
+    const imgAtt = { id: 'a1', name: 'pic.png', mimeType: 'image/png', sizeBytes: 70, dataBase64: ONE_PIXEL };
     const pathAtt = { id: 'a2', name: 'notes.txt', mimeType: 'text/plain', sizeBytes: 10, path: '/tmp/notes.txt' };
 
     adapterBodies['openai'] = await runAdapterPayload('openai', 'openai/gpt-4.1', '', [imgAtt]);
     const oaiMsgs = adapterBodies['openai']['messages'] as Array<{ role: string; content: Array<Record<string, unknown>> }>;
-    expect(oaiMsgs[0]?.content).toEqual([{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }]);
+    expect(oaiMsgs[0]?.content).toEqual([{ type: 'image_url', image_url: { url: `data:image/png;base64,${ONE_PIXEL}` } }]);
 
     adapterBodies['openai-responses'] = await runAdapterPayload('openai-responses', 'openai-codex/gpt-5.4', '', [imgAtt, pathAtt]);
     const respInput = adapterBodies['openai-responses']['input'] as Array<{ role: string; content: Array<Record<string, unknown>> }>;
     expect(respInput[0]?.content).toEqual([
-      { type: 'input_image', image_url: 'data:image/png;base64,AAAA' },
       { type: 'input_text', text: '[Attached file: notes.txt (text/plain) at /tmp/notes.txt]' },
+      { type: 'input_image', image_url: `data:image/png;base64,${ONE_PIXEL}` },
     ]);
 
     adapterBodies['google'] = await runAdapterPayload('google', 'google/gemini-2.5-pro', '', [imgAtt]);
     const gemContents = adapterBodies['google']['contents'] as Array<{ role: string; parts: Array<Record<string, unknown>> }>;
-    expect(gemContents[0]?.parts).toEqual([{ inlineData: { mimeType: 'image/png', data: 'AAAA' } }]);
+    expect(gemContents[0]?.parts).toEqual([{ inlineData: { mimeType: 'image/png', data: ONE_PIXEL } }]);
 
     adapterBodies['anthropic-path'] = await runAdapterPayload('anthropic', 'anthropic/claude-sonnet-4', '', [pathAtt]);
     const anthPathMsgs = adapterBodies['anthropic-path']['messages'] as Array<{ role: string; content: unknown }>;

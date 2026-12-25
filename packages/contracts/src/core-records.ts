@@ -165,6 +165,8 @@ export const AttachmentRecordSchema = z.object({
   path: z.string().max(4096).optional(),
   /** A file with the text of an Office document. */
   textPath: z.string().max(4096).optional(),
+  /** The attached file itself, when `path` is a picture made of it. */
+  originalPath: z.string().max(4096).optional(),
 });
 export type AttachmentRecord= z.infer<typeof AttachmentRecordSchema>;
 

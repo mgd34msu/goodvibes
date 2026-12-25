@@ -10,6 +10,19 @@
     "./text-file": {
       "types": "./src/text-file.ts",
       "default": "./src/text-file.ts"
+    },
+    "./pictures": {
+      "types": "./src/pictures.ts",
+      "default": "./src/pictures.ts"
+    },
+    "./picture-files": {
+      "types": "./src/picture-files.ts",
+      "default": "./src/picture-files.ts"
     }
+  },
+  "dependencies": {
+    "@jsquash/avif": "2.1.1",
+    "libheif-js": "1.23.7",
+    "utif2": "4.1.0"
   }
 }

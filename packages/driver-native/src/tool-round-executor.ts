@@ -1,4 +1,4 @@
-import type { ToolOutput } from '@goodvibes/contracts';
+import { MAX_ATTACHMENT_BASE64_CHARS, type ToolOutput } from '@goodvibes/contracts';
 import type { DriverTurnCallbacks } from '@goodvibes/driver-core';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
@@ -12,8 +12,9 @@ export const MAX_TOOL_ERROR_CHARS = 32 * 1024;
 export const MAX_HOOK_CONTEXT_CHARS = 32 * 1024;
 export const MAX_TOOL_DETAIL_CHARS = 4 * 1024;
 export const MAX_TOOL_RESULT_IMAGES = 16;
-export const MAX_TOOL_RESULT_IMAGE_BASE64_CHARS = 8 * 1024 * 1024;
-export const MAX_TOOL_RESULT_TOTAL_IMAGE_BASE64_CHARS = 16 * 1024 * 1024;
+/** As much as the conversation keeps of a file. */
+export const MAX_TOOL_RESULT_IMAGE_BASE64_CHARS = MAX_ATTACHMENT_BASE64_CHARS;
+export const MAX_TOOL_RESULT_TOTAL_IMAGE_BASE64_CHARS = 2 * MAX_ATTACHMENT_BASE64_CHARS;
 
 function boundTextHeadTail(raw: string, maxChars: number, label: string): string {
   if (raw.length <= maxChars) return raw;

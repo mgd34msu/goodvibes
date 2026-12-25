@@ -7,6 +7,8 @@ import { mkdirSync } from 'node:fs';
 import { readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AttachmentRecord, MessageRecord } from '@goodvibes/contracts';
+import { pictureFiles } from '@goodvibes/documents/picture-files';
+import { COMMON_PICTURES, mediaTypeOf, pictureTypeOf } from '@goodvibes/documents/pictures';
 import { officeTextFile } from '@goodvibes/documents/text-file';
 import { attachedText, newestWithin, whoAttached, withAttachmentPaths, type DriverSessionOptions } from '@goodvibes/driver-core';
 
@@ -29,28 +31,47 @@ export function attachmentFilesDir(dataDir: string, sessionId: string): string {
   return dir;
 }
 
-/** The attachments, each with the file it is kept in. The same content is kept once. */
-export async function saveAttachmentFiles(
+/**
+ * The attachments, each with the file it is kept in. The same content is kept once. A picture of a kind that not every
+ * model reads comes as the PNG or JPEG made of it, one for each of its pages.
+ */
+async function saveAttachmentFiles(
   dataDir: string,
   sessionId: string,
   attachments: readonly AttachmentRecord[],
 ): Promise<AttachmentRecord[]> {
-  return Promise.all(attachments.map(async (attachment) => {
-    if (attachment.dataBase64 === undefined) return attachment;
+  return (await Promise.all(attachments.map(async (attachment) => {
+    if (attachment.dataBase64 === undefined) return [attachment];
     const bytes = Buffer.from(attachment.dataBase64, 'base64');
     const hash = createHash('sha256').update(bytes).digest('hex').slice(0, 16);
     const path = join(attachmentFilesDir(dataDir, sessionId), `${hash}-${fileSafe(attachment.name)}`);
     const kept = await stat(path).catch(() => undefined);
     if (kept?.size !== bytes.length) await writeFile(path, bytes, { mode: 0o600 });
     const textPath = await officeTextFile(path);
-    return { ...attachment, path, ...(textPath ? { textPath } : {}) };
-  }));
+    const file = { ...attachment, path, ...(textPath ? { textPath } : {}) };
+    const picture = pictureTypeOf(bytes);
+    if (!picture) return [file];
+    if (COMMON_PICTURES.has(picture)) return [{ ...file, mimeType: picture }];
+    // One that cannot be read is still there for the program to open.
+    const made = await pictureFiles(path, bytes).catch(() => []);
+    return made.length === 0 ? [file] : made.map((page, i) => ({
+      ...file,
+      ...(i > 0 ? { id: `${file.id}_${i + 1}` } : {}),
+      name: made.length > 1 ? `${file.name}, page ${i + 1}` : file.name,
+      mimeType: page.mimeType,
+      sizeBytes: page.bytes.length,
+      dataBase64: Buffer.from(page.bytes).toString('base64'),
+      path: page.path,
+      originalPath: path,
+    }));
+  }))).flat();
 }
 
-/** Whether a model takes the file itself. A drawing in SVG is a text. */
-function isPictureOrPdf({ mimeType }: AttachmentRecord): boolean {
+/** Whether a model is to look at the file itself. A drawing in SVG is a text, and browsers do not know every picture. */
+function isPictureOrPdf({ mimeType, dataBase64 = '' }: AttachmentRecord): boolean {
   const type = mimeType.split(';', 1)[0]!.trim().toLowerCase();
-  return type === 'application/pdf' || (type.startsWith('image/') && type !== 'image/svg+xml');
+  if (type === 'image/svg+xml') return false;
+  return type === 'application/pdf' || type.startsWith('image/') || mediaTypeOf(Buffer.from(dataBase64.slice(0, 172), 'base64')) !== undefined;
 }
 
 function textBlock(name: string, text: string): string {

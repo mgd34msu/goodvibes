@@ -113,7 +113,7 @@ for await (const chunk of Bun.stdin.stream()) {
       reg.registerAll(createBuiltinCoreTools());
 
       // Multimodal image read returns concise text + structured images[] out-of-band (never flooding text with raw base64)
-      const pngBytes = Buffer.from('89504e470d0a1a0a', 'hex');
+      const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
       writeFileSync(join(root, 'pixel.png'), pngBytes);
       const readTool = reg.get('read')!;
       const imgRes = await readTool.execute({ path: 'pixel.png' }, { sessionId: 's1', workspaceRoot: root, signal: new AbortController().signal });

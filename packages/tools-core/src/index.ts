@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { ModuleToolRegistration, RiskClass, ToolOutput } from '@goodvibes/contracts';
+import { MAX_ATTACHMENT_BYTES, type ModuleToolRegistration, type RiskClass, type ToolOutput } from '@goodvibes/contracts';
+import { mediaTypeOf } from '@goodvibes/documents/pictures';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { parseJsonExactly } from '@goodvibes/redaction';
@@ -70,7 +71,7 @@ export {
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
 export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
-export { imagesOfCall, toolAttachments, withFileIds } from './tool-files.ts';
+export { imagesOfCall, mcpPictures, toolAttachments, withFileIds } from './tool-files.ts';
 
 export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 export * from './batteries.ts';
@@ -768,15 +769,8 @@ export function createBuiltinCoreTools(options?: {
     }
   };
 
-  const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
-    '.png': 'image/png',
-    '.jpg': 'image/jpeg',
-    '.jpeg': 'image/jpeg',
-    '.webp': 'image/webp',
-    '.gif': 'image/gif',
-    '.pdf': 'application/pdf',
-  };
-  const MAX_IMAGE_READ_BYTES = 10 * 1024 * 1024;
+  /** Files that can be larger than a text. What is in them is told by their bytes. */
+  const MEDIA_ENDINGS = /\.(?:png|jpe?g|webp|gif|bmp|tiff?|hei[cf]|avif|ico|pdf)$/i;
   const MAX_TEXT_READ_BYTES = 10 * 1024 * 1024;
 
   const writeRegularFileSafely = (
@@ -855,7 +849,7 @@ export function createBuiltinCoreTools(options?: {
   const readTool: CoreToolDefinition<{ path: string; startLine?: number | undefined; endLine?: number | undefined }> = {
     name: 'read',
     riskClass: 'read',
-    description: 'Read a text file (with optional 1-based line range), image (png/jpg/webp/gif), or PDF inside the workspace.',
+    description: 'Read a text file (with optional 1-based line range), image (png/jpg/webp/gif/bmp/tiff/heic/avif/ico), or PDF inside the workspace.',
     inputSchema: z.object({
       path: z.string().min(1).describe('Workspace-relative or workspace-contained file path'),
       startLine: z.number().int().positive().optional().describe('1-based starting line number'),
@@ -888,36 +882,29 @@ export function createBuiltinCoreTools(options?: {
         return { ok: false, output: '', error: inspected.error };
       }
       const full = inspected.fullPath;
-      const extMatch = /\.[a-z0-9]+$/i.exec(full);
-      const mime = extMatch ? IMAGE_MIME_BY_EXT[extMatch[0].toLowerCase()] : undefined;
-      if (mime) {
-        const mediaRead = readRegularFileNoFollowBounded(full, MAX_IMAGE_READ_BYTES, input.path, 'read');
-        if (!mediaRead.ok) {
-          return {
-            ok: false,
-            output: '',
-            error: mediaRead.reason === 'too-large'
-              ? `Media file exceeds ${MAX_IMAGE_READ_BYTES} byte limit`
-              : mediaRead.error,
-          };
-        }
-        const b64 = mediaRead.bytes.toString('base64');
-        // Return concise metadata as text and pass binary media out-of-band in `images` so LLM text tokens are never flooded with base64
-        return {
-          ok: true,
-          output: `Attached ${mime} file "${input.path}" (${mediaRead.bytes.byteLength} bytes) as structured multimodal input.`,
-          images: [{ mimeType: mime, dataBase64: b64, path: input.path }],
-          summary: `${input.path} (${mime}, ${mediaRead.bytes.byteLength} bytes)`,
-        };
-      }
-      const textRead = readRegularFileNoFollowBounded(full, MAX_TEXT_READ_BYTES, input.path, 'read');
+      const isNamedMedia = MEDIA_ENDINGS.test(full);
+      const textRead = readRegularFileNoFollowBounded(full, isNamedMedia ? MAX_ATTACHMENT_BYTES : MAX_TEXT_READ_BYTES, input.path, 'read');
       if (!textRead.ok) {
         return {
           ok: false,
           output: '',
-          error: textRead.reason === 'too-large'
-            ? `${textRead.error} Use \`grep\` or \`exec\` to inspect slices of very large files.`
-            : textRead.error,
+          error: textRead.reason !== 'too-large'
+            ? textRead.error
+            : isNamedMedia
+              ? `Media file exceeds ${MAX_ATTACHMENT_BYTES} byte limit`
+              : `${textRead.error} Use \`grep\` or \`exec\` to inspect slices of very large files.`,
+        };
+      }
+      const mime = mediaTypeOf(textRead.bytes)
+        // Something can stand before the head of a PDF.
+        ?? (/\.pdf$/i.test(full) && textRead.bytes.subarray(0, 1024).includes('%PDF-') ? 'application/pdf' : undefined);
+      if (mime) {
+        // The file goes beside the text, which would be flooded by it.
+        return {
+          ok: true,
+          output: `Attached ${mime} file "${input.path}" (${textRead.bytes.byteLength} bytes) as structured multimodal input.`,
+          images: [{ mimeType: mime, dataBase64: textRead.bytes.toString('base64'), path: input.path }],
+          summary: `${input.path} (${mime}, ${textRead.bytes.byteLength} bytes)`,
         };
       }
       const lines = readableFileText(textRead.bytes).split('\n');

@@ -6,11 +6,11 @@
  * Compiles every entrypoint with `--root .` alongside ALL runtime Worker
  * entrypoints so QuickJS-WASM plugins, QuickJS-WASM codemode, the SQLite
  * off-thread WAL read worker, the reader of Claude Code's stored
- * conversations, the reader of attached Office files, and the usage
- * history all run inside real OS Worker threads in compiled binaries —
- * and verifies every compiled executable actually embeds:
+ * conversations, the readers of attached Office files and pictures, and
+ * the usage history all run inside real OS Worker threads in compiled
+ * binaries — and verifies every compiled executable actually embeds:
  *   1. QuickJS WASM (`emscripten-module-*.wasm` + `\x00asm\x01\x00\x00\x00` magic header)
- *   2. All 6 Worker scripts under `/$bunfs/root/...`
+ *   2. All 7 Worker scripts under `/$bunfs/root/...`
  *   3. The target OS/arch `@ast-grep/napi` native `.node` binding
  *
  * Usage:
@@ -26,6 +26,7 @@ export const COMPILED_WORKER_ENTRYPOINTS = [
   'packages/kernel/src/sqlite-read-worker-entry.ts',
   'packages/driver-claude-code/src/history-worker-entry.ts',
   'packages/documents/src/office-text-worker-entry.ts',
+  'packages/documents/src/media-worker-entry.ts',
   'packages/usage-history/src/usage-worker-entry.ts',
 ] as const;
 
@@ -35,6 +36,7 @@ export const EXPECTED_BUNDLED_WORKER_PATHS = [
   'packages/kernel/src/sqlite-read-worker-entry.js',
   'packages/driver-claude-code/src/history-worker-entry.js',
   'packages/documents/src/office-text-worker-entry.js',
+  'packages/documents/src/media-worker-entry.js',
   'packages/usage-history/src/usage-worker-entry.js',
 ] as const;
 

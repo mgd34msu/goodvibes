@@ -22,10 +22,11 @@ import {
   readWireJsonResponse,
   setHeaderCaseInsensitive,
   stripProviderPrefix,
-  type ConversationMessage,
   type FetchLike,
   type NativeProviderEndpoint,
   type ParsedLlmResponse,
+  type WireMessage,
+  type WirePart,
 } from './wire-shared.ts';
 
 export function openAiToolSchemas(tools: readonly CoreToolDefinition[]): unknown[] {
@@ -39,10 +40,16 @@ export function openAiToolSchemas(tools: readonly CoreToolDefinition[]): unknown
   }));
 }
 
+function chatPart(part: WirePart): Record<string, unknown> {
+  return part.type === 'picture'
+    ? { type: 'image_url', image_url: { url: `data:${part.mimeType};base64,${part.dataBase64}` } }
+    : { type: 'text', text: `[The PDF "${part.name}" is not here: reading PDFs needs an Anthropic or Gemini model.]` };
+}
+
 export async function callOpenAiCompatible(
   endpoint: NativeProviderEndpoint,
   model: string,
-  messages: readonly ConversationMessage[],
+  messages: readonly WireMessage[],
   tools: readonly CoreToolDefinition[],
   callbacks: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
   signal: AbortSignal,
@@ -74,21 +81,8 @@ export async function callOpenAiCompatible(
   for (const m of messages) {
     if (m.role === 'tool') {
       wireMessages.push({ role: 'tool', tool_call_id: m.toolCallId ?? 'call', content: m.content });
-      if (m.images && m.images.length > 0) {
-        const imgs = m.images.filter((img) => img.mimeType.startsWith('image/'));
-        const pdfs = m.images.filter((img) => img.mimeType === 'application/pdf');
-        if (imgs.length > 0) {
-          pendingToolVisionParts.push({ type: 'text', text: `[Visual content from ${m.toolName ?? 'tool'}]` });
-          for (const img of imgs) {
-            pendingToolVisionParts.push({ type: 'image_url', image_url: { url: `data:${img.mimeType};base64,${img.dataBase64}` } });
-          }
-        }
-        for (const pdf of pdfs) {
-          pendingToolVisionParts.push({
-            type: 'text',
-            text: `[PDF document "${pdf.path ?? 'attachment'}" omitted by OpenAI chat/completions — switch to an Anthropic or Gemini model for native PDF reading]`,
-          });
-        }
+      if (m.parts?.length) {
+        pendingToolVisionParts.push({ type: 'text', text: `[Visual content from ${m.toolName ?? 'tool'}]` }, ...m.parts.map(chatPart));
       }
       continue;
     }
@@ -105,24 +99,8 @@ export async function callOpenAiCompatible(
       });
       continue;
     }
-    if (m.role === 'user' && m.attachments && m.attachments.length > 0) {
-      const parts: Array<Record<string, unknown>> = [];
-      if (m.content.length > 0) {
-        parts.push({ type: 'text', text: m.content });
-      }
-      for (const att of m.attachments) {
-        if (att.mimeType.startsWith('image/') && att.dataBase64) {
-          parts.push({ type: 'image_url', image_url: { url: `data:${att.mimeType};base64,${att.dataBase64}` } });
-        } else if (att.mimeType === 'application/pdf') {
-          parts.push({
-            type: 'text',
-            text: `[Attached PDF: ${att.name} (${att.sizeBytes ?? 0} bytes) — native PDF reading requires an Anthropic or Gemini model]`,
-          });
-        } else if (att.path) {
-          parts.push({ type: 'text', text: `[Attached file: ${att.name} (${att.mimeType}) at ${att.path}]` });
-        }
-      }
-      wireMessages.push({ role: 'user', content: parts.length > 0 ? parts : m.content });
+    if (m.role === 'user' && m.parts?.length) {
+      wireMessages.push({ role: 'user', content: [...(m.content ? [{ type: 'text', text: m.content }] : []), ...m.parts.map(chatPart)] });
       continue;
     }
     wireMessages.push({ role: m.role, content: m.content });
@@ -154,10 +132,7 @@ export async function callOpenAiCompatible(
   }
 
   // Copilot vision header & dynamic X-Initiator when images/agent turns are present
-  const hasVision = messages.some((m) =>
-    Boolean(m.attachments?.some((a) => a.mimeType.startsWith('image/')))
-    || Boolean(m.images?.some((i) => i.mimeType.startsWith('image/'))),
-  );
+  const hasVision = messages.some((m) => m.parts?.some((part) => part.type === 'picture'));
   if (hasHeaderCaseInsensitive(headers, 'editor-version')) {
     const lastRole = messages[messages.length - 1]?.role;
     headers['X-Initiator'] = lastRole && lastRole !== 'user' ? 'agent' : 'user';

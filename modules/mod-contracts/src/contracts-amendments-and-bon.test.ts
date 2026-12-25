@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { JudgmentPort, JudgmentResult, Questions } from '@goodvibes/judgment';
 import { runContained } from '@goodvibes/sandbox';
+import { findSubmoduleCommitOnlyHere, inspectGitWorktreeState } from './git-helpers.ts';
 import {
   changedFinalAcceptancePolicy,
   ContractEngine,
@@ -3096,6 +3097,39 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
     } finally {
       rmSync(base, { recursive: true, force: true });
       db.close();
+    }
+  });
+
+  test('a worktree is not clean when work in a submodule would be lost with it', async () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'gv-contract-submodule-')));
+    const lib = join(base, 'lib');
+    const project = join(base, 'project');
+    const withFiles = ['-c', 'protocol.file.allow=always', 'submodule'];
+    try {
+      await initMockGitWorktree(lib, 'main', { 'a.c': 'one\n' });
+      await initMockGitWorktree(project, 'main', { 'x.txt': 'x\n' });
+      await gitTestExec(project, [...withFiles, 'add', lib, 'lib']);
+      await gitTestExec(project, ['commit', '-m', 'with lib']);
+      const state = async (): Promise<string | undefined> => {
+        const { clean, reason } = await inspectGitWorktreeState(project);
+        return clean ? undefined : reason;
+      };
+      expect(await state()).toBeUndefined();
+
+      writeFileSync(join(project, 'lib/a.c'), 'two\n');
+      expect(await state()).toContain('"lib" has changes that are not committed');
+      await gitTestExec(join(project, 'lib'), ['commit', '-am', 'two']);
+      await gitTestExec(project, ['commit', '-am', 'move lib']);
+      expect(await state()).toBeUndefined();
+      expect(await findSubmoduleCommitOnlyHere(project, ['x.txt', 'lib'])).toBe('lib');
+      await gitTestExec(join(project, 'lib'), ['push', 'origin', 'HEAD:refs/heads/two']);
+      expect(await findSubmoduleCommitOnlyHere(project, ['x.txt', 'lib'])).toBeUndefined();
+
+      await gitTestExec(project, ['submodule', 'deinit', '--force', 'lib']);
+      writeFileSync(join(project, 'lib/a.c'), 'three\n');
+      expect(await state()).toContain('"lib", but it is not checked out');
+    } finally {
+      rmSync(base, { recursive: true, force: true });
     }
   });
 

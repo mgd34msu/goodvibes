@@ -11,6 +11,7 @@ import {
   autoCommitContractWorktree,
   canonicalizeExistingDir,
   findLinkLeadingOut,
+  findSubmoduleCommitOnlyHere,
   hashableChangedFiles,
   inspectGitWorktreeState,
   isSafeGitBranchName,
@@ -734,6 +735,16 @@ export async function onPostTurnImpl(
             attempt.contractId,
             attempt.id,
             { summary: `${summaryText}\n[It made a link that leads out of the project: ${linkLeadingOut}]`.slice(0, 600) },
+            guardOpts,
+          );
+        }
+        const submodule = await findSubmoduleCommitOnlyHere(safeWorktreePath, changedPaths, host.isOsContainmentRequired());
+        if (!isStillCurrent() || isContractOver()) return null;
+        if (submodule !== undefined) {
+          return host.failAttemptAndConsumeFixRound(
+            attempt.contractId,
+            attempt.id,
+            { summary: `${summaryText}\n[The commit in the submodule "${submodule}" is only in this worktree and was not pushed.]`.slice(0, 600) },
             guardOpts,
           );
         }

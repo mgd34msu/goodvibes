@@ -1437,14 +1437,12 @@ export async function diffWorktree(
     baseRef = wtHeadRes.stdout.trim();
   }
 
+  // Of a submodule, the diff shows that it is at another commit. That is all a merge takes along.
+  const diff = ['-c', 'core.quotepath=false', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--submodule=short'];
   const [statRes, diffRes, namesRes, untrackedRes] = await Promise.all([
-    git(safeWorktreePath, ['-c', 'core.quotepath=false', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--stat', baseRef], c),
-    git(
-      safeWorktreePath,
-      ['-c', 'core.quotepath=false', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--src-prefix=a/', '--dst-prefix=b/', baseRef],
-      { ...c, maxOutputBytes: maxDiffBytes + 1 },
-    ),
-    git(safeWorktreePath, ['-c', 'core.quotepath=false', 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--name-only', '-z', baseRef], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
+    git(safeWorktreePath, [...diff, '--stat', baseRef], c),
+    git(safeWorktreePath, [...diff, '--src-prefix=a/', '--dst-prefix=b/', baseRef], { ...c, maxOutputBytes: maxDiffBytes + 1 }),
+    git(safeWorktreePath, [...diff, '--name-only', '-z', baseRef], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
     git(safeWorktreePath, ['-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard', '-z'], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
   ]);
 

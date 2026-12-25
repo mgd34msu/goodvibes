@@ -105,6 +105,7 @@ export function antigravity({ accounts, harnessProviderService, dataDir, require
       return new AntigravityAgentDriver({
         ...shared,
         ...common(set),
+        profile: set.profile,
         account: { ...(isAntigravityAuthMethod(method) ? { method } : {}), apiKey, project, location },
       });
     },

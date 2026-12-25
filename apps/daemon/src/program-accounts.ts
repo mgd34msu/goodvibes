@@ -49,6 +49,8 @@ export interface StoredAccount {
   /** The secret fields with a value in the encrypted store, and when it was put there. */
   readonly storedFields?: Readonly<Record<string, number>> | undefined;
   readonly models?: AccountModels | undefined;
+  /** What a setting named the account up to 4.3. Antigravity goes on in the profile of that name. */
+  readonly profile?: string | undefined;
 }
 
 interface StoredVariable extends AccountVariable {
@@ -208,7 +210,7 @@ export class ProgramAccounts {
   private readNow(program: ProgramRef): { readonly start?: AccountStart | undefined; readonly problem?: string | undefined } {
     if (!this.rows.has(keyOf(program))) return {};
     const { driverId } = program;
-    const { fields = {}, storedFields = {}, variables = [] } = this.stored(program);
+    const { fields = {}, storedFields = {}, variables = [], profile } = this.stored(program);
     let problem: string | undefined;
     const values: Record<string, string> = {};
     for (const field of shownFields(driverId, fields)) {
@@ -243,8 +245,9 @@ export class ProgramAccounts {
       variables: env,
       fields: own,
       ...(own[HOME_FIELD] === undefined ? {} : { folder: this.folder(program, env) }),
+      ...(profile === undefined ? {} : { profile }),
     };
-    const isPlain = path === undefined && args === undefined && variables.length === 0 && Object.keys(own).length === 0;
+    const isPlain = path === undefined && args === undefined && variables.length === 0 && profile === undefined && Object.keys(own).length === 0;
     const fingerprint = createHash('sha256').update(JSON.stringify([start, Object.keys(env)])).digest('hex');
     return { ...(isPlain ? {} : { start: { ...start, fingerprint } }), ...(problem ? { problem } : {}) };
   }
@@ -263,8 +266,9 @@ export class ProgramAccounts {
   /** Where the program keeps its conversations now, with links resolved: it only goes on with those from the same place. */
   conversationPlace(program: ProgramRef): string {
     const folder = this.folder(program);
+    const { fields, profile = 'default' } = this.stored(program);
     // Conversations are stored with this, also those of versions in which a program could have more accounts.
-    if (folder === undefined) return `default ${serverOf(this.stored(program).fields?.[ADDRESS_FIELD])}`;
+    if (folder === undefined) return `${profile} ${serverOf(fields?.[ADDRESS_FIELD])}`;
     try {
       return realpathSync(folder);
     } catch {
@@ -316,11 +320,12 @@ export class ProgramAccounts {
     return this.view(program);
   }
 
-  /** Everything the user set for the program goes, with its stored secrets. */
+  /** Everything the user set for the program goes, with its stored secrets. Its sign-in and conversations stay where they are. */
   reset(asked: ProgramRef): void {
     const program = asRef(asked);
     if (!this.rows.has(keyOf(program))) return;
-    this.forget(program);
+    const { profile } = this.stored(program);
+    this.forget(program, profile === undefined ? undefined : { profile });
     this.deps.setAnew(program);
     this.deps.changed();
   }
@@ -331,8 +336,8 @@ export class ProgramAccounts {
     this.deps.changed();
   }
 
-  private forget(program: ProgramRef): void {
-    this.save(program, undefined, accountSecretNames(program, this.stored(program)).map((name) => ({ name, value: undefined })));
+  private forget(program: ProgramRef, left?: StoredAccount): void {
+    this.save(program, left, accountSecretNames(program, this.stored(program)).map((name) => ({ name, value: undefined })));
   }
 
   private write(program: ProgramRef, change: AccountChange): void {

@@ -97,7 +97,7 @@ import {
 } from './daemon-boot.ts';
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import { Connections } from './connections.ts';
-import { letGoOfFormerAccounts, takeOverNamedAccount } from './former-accounts.ts';
+import { letGoOfFormerAccounts, takeOverNamedAccounts } from './former-accounts.ts';
 import { keepOneKeyEach } from './former-keys.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
 import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
@@ -994,7 +994,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     // Before any driver is used: stop external programs that a previous daemon left running.
     await stopLeftoverPrograms(dataDir);
 
-    takeOverNamedAccount({ dataDir, sink });
+    takeOverNamedAccounts({ dataDir, secrets, sink });
     if (dbPath !== ':memory:') {
       try {
         keepOneKeyEach({ dataDir, secrets, sink });

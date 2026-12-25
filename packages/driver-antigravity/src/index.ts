@@ -1,5 +1,5 @@
 /** Antigravity's `agy acp`, in a profile of its own. */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -55,6 +55,7 @@ import { profileMcpServerNames, profileMcpServersSettled } from './mcp-servers.t
 import {
   ANTIGRAVITY_APP_DATA_NAME,
   bringProfileUpToDate,
+  takeOverFormerData,
   userConfigReadBinds,
   type AntigravityProfilePaths,
 } from './profile.ts';
@@ -68,7 +69,6 @@ import { AntigravityUsage } from './usage.ts';
 import { isAntigravityAtLeast, MIN_ANTIGRAVITY_ACP_VERSION, parseAntigravityVersion, type AntigravityVersion } from './version.ts';
 
 export { isAntigravityAuthMethod } from './auth.ts';
-export { ANTIGRAVITY_APP_DATA_NAME } from './profile.ts';
 
 export const ANTIGRAVITY_TESTING_NOTE =
   'Antigravity (agy) runtime is enabled; automated unit tests remain isolated behind local spawnImpl stubs.';
@@ -125,6 +125,8 @@ function isSignInNeeded(err: unknown): boolean {
 export interface AntigravityDriverOptions {
   readonly binaryPath?: string | undefined;
   readonly baseHome?: string | undefined;
+  /** The profile that a setting named up to 4.3, in place of the usual one. */
+  readonly profile?: string | undefined;
   /** A managed policy that requires OS containment: the program is contained, or it does not start. */
   readonly requireOsContainment?: AcpDriverOptions['requireOsContainment'];
   readonly stateDir?: string | undefined;
@@ -140,8 +142,10 @@ export interface AntigravityDriverOptions {
 }
 
 /** In a folder outside `~/.goodvibes`, which a contained program may not see. */
-function profilePaths(baseHome: string): AntigravityProfilePaths {
-  const profileDir = resolveIsolatedHarnessProfileDir('antigravity', baseHome, 'default');
+export function antigravityProfilePaths(baseHome: string, profile?: string): AntigravityProfilePaths {
+  const profileDir = resolveIsolatedHarnessProfileDir('antigravity', baseHome, profile === undefined
+    ? 'default'
+    : `p-${createHash('sha256').update(profile).digest('hex').slice(0, 16)}`);
   const geminiDir = join(profileDir, 'gemini');
   return { profileDir, geminiDir, appDataDir: join(geminiDir, ANTIGRAVITY_APP_DATA_NAME) };
 }
@@ -165,7 +169,7 @@ export class AntigravityAgentDriver implements AgentDriver {
 
   constructor(private readonly options: AntigravityDriverOptions = {}) {
     this.baseHome = options.baseHome ?? process.env['GOODVIBES_HOME'] ?? join(homedir(), '.goodvibes', 'v4');
-    this.paths = profilePaths(this.baseHome);
+    this.paths = antigravityProfilePaths(this.baseHome, options.profile);
     this.program = { path: options.binaryPath ?? 'agy' };
     this.usage = new AntigravityUsage(this.paths, (args, { cwd, env }) => this.run([this.program.path, ...args], cwd, env), this.env);
     if (!options.spawnImpl && process.env['GOODVIBES_TEST_ISOLATED'] !== '1') {
@@ -217,7 +221,13 @@ export class AntigravityAgentDriver implements AgentDriver {
     const home = homedir();
     const chosen = (this.env['ANTIGRAVITY_DATA_DIR'] ?? '').split(',').map((folder) => folder.trim()).filter(Boolean);
     const usual = ['antigravity', 'antigravity-cli', 'antigravity-ide', 'antigravity-backup'].map((name) => join(home, '.gemini', name));
-    return { account: this.paths.appDataDir, others: chosen.length > 0 ? chosen : [...usual, join(home, '.config', 'antigravity')] };
+    return {
+      account: this.paths.appDataDir,
+      others: [
+        antigravityProfilePaths(this.baseHome).appDataDir,
+        ...(chosen.length > 0 ? chosen : [...usual, join(home, '.config', 'antigravity')]),
+      ],
+    };
   }
 
   private acpArgs(): readonly string[] {
@@ -434,6 +444,14 @@ export class AntigravityAgentDriver implements AgentDriver {
 
   /** A sign-in that has worked, unless the user wants the account signed in by another method now. */
   private state(): AntigravityState | undefined {
+    try {
+      // Up to 4.3 there was only the sign-in with Google, and nothing written down about it.
+      if (takeOverFormerData(this.paths) && this.usage.hasSignIn()) {
+        writeAntigravityState(this.paths, { signedIn: true, method: 'oauth-personal', models: [] });
+      }
+    } catch {
+      // Said when it is started.
+    }
     const wanted = this.options.account?.method;
     const state = readAntigravityState(this.paths);
     return wanted === undefined || state?.method === wanted ? state : undefined;
@@ -513,9 +531,9 @@ export class AntigravityAgentDriver implements AgentDriver {
     return this.usage.read(this.method(), parseAntigravityVersion(found.version) ?? this.lastVersion);
   }
 
-  /** The models of the account. Only a wish to refresh starts the program for them. */
+  /** The models of the account. Only a wish to refresh starts the program for them, and a sign-in that none are known of yet. */
   async probeModels(options?: { readonly forceRefresh?: boolean | undefined }): Promise<DriverModelList> {
-    if (options?.forceRefresh) {
+    if (options?.forceRefresh || this.state()?.models.length === 0) {
       const late = AbortSignal.timeout(START_LIMIT_MS);
       try {
         await this.flows.withAccount(async (signal) => {

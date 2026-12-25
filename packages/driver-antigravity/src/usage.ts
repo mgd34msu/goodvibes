@@ -168,6 +168,10 @@ export class AntigravityUsage {
     }
   }
 
+  hasSignIn(): boolean {
+    return this.signInFile() !== undefined;
+  }
+
   accountEmail(): string | undefined {
     const signIn = this.signInFile();
     return signIn && this.emailOf(signIn);

@@ -136,6 +136,8 @@ export interface DriverTurnCallbacks {
   readonly onApprovalDetailed?: ((req: DriverApprovalRequest, signal?: AbortSignal) => Promise<DriverApprovalOutcome>) | undefined;
   readonly onUsage?: ((usage: DriverTurnUsage) => void) | undefined;
   readonly onUsageLimitsUpdate?: ((limits: DriverUsageLimits) => void) | undefined;
+  /** The answer still comes in, though none of it can be shown yet. */
+  readonly onSignOfLife?: (() => void) | undefined;
   readonly attachments?: readonly AttachmentRecord[] | undefined;
 }
 

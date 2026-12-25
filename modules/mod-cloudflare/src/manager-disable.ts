@@ -215,14 +215,14 @@ export async function disableOperation(
       if (hostsToStrip.size > 0) {
         try {
           const api = await ensureClient();
-          const currentCfg = await api.getTunnelConfiguration(accountId, tunnelId);
+          const currentCfg = await api.readTunnelConfiguration(accountId, tunnelId);
           const filteredIngress = currentCfg.ingress.filter(
             (r) => !hostsToStrip.has(normalizeHostname(r.hostname)),
           );
           if (filteredIngress.length !== currentCfg.ingress.length) {
             await api.updateTunnelConfiguration(accountId, tunnelId, {
+              ...currentCfg,
               ingress: normalizeTunnelIngressForRestore(filteredIngress),
-              ...(currentCfg.warpRouting ? { warpRouting: currentCfg.warpRouting } : {}),
             });
             steps.push({
               name: 'delete-tunnel-ingress',
@@ -260,14 +260,14 @@ export async function disableOperation(
       if (hostsToStrip.size > 0) {
         try {
           const api = await ensureClient();
-          const currentCfg = await api.getTunnelConfiguration(accountId, tunnelId);
+          const currentCfg = await api.readTunnelConfiguration(accountId, tunnelId);
           const filteredIngress = currentCfg.ingress.filter(
             (r) => !hostsToStrip.has(normalizeHostname(r.hostname)),
           );
           if (filteredIngress.length !== currentCfg.ingress.length) {
             await api.updateTunnelConfiguration(accountId, tunnelId, {
+              ...currentCfg,
               ingress: normalizeTunnelIngressForRestore(filteredIngress),
-              ...(currentCfg.warpRouting ? { warpRouting: currentCfg.warpRouting } : {}),
             });
             steps.push({
               name: 'delete-tunnel-ingress',
@@ -325,14 +325,14 @@ export async function disableOperation(
       if (hostsToStrip.size > 0) {
         try {
           const api = await ensureClient();
-          const currentCfg = await api.getTunnelConfiguration(accountId, retiredTid);
+          const currentCfg = await api.readTunnelConfiguration(accountId, retiredTid);
           const filteredIngress = currentCfg.ingress.filter(
             (r) => !hostsToStrip.has(normalizeHostname(r.hostname)),
           );
           if (filteredIngress.length !== currentCfg.ingress.length) {
             await api.updateTunnelConfiguration(accountId, retiredTid, {
+              ...currentCfg,
               ingress: normalizeTunnelIngressForRestore(filteredIngress),
-              ...(currentCfg.warpRouting ? { warpRouting: currentCfg.warpRouting } : {}),
             });
             steps.push({
               name: 'delete-retired-tunnel-ingress',

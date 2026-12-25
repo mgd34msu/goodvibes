@@ -657,6 +657,7 @@
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
+        "@goodvibes/vcs-git": "workspace:*",
         "zod": "^3.24.2",
       },
     },

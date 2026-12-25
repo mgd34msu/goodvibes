@@ -203,7 +203,7 @@ export function registerCiWatchAbiHandlers(
             checkName = screenedName.text;
           }
         }
-        const isCompleteGitLabPipeline = payload['object_kind'] === 'pipeline';
+        const pipelineIsOver = payload['object_kind'] === 'pipeline' && mapped.status === 'completed';
         let ingested: ReturnType<CiWatchService['ingestWebhookCheckEvent']>;
         try {
           ingested = svc.ingestWebhookCheckEvent({
@@ -211,7 +211,6 @@ export function registerCiWatchAbiHandlers(
             owner,
             repo,
             ref,
-            ...(isCompleteGitLabPipeline ? { complete: true } : {}),
             checks: [{
               name: checkName,
               status: mapped.status,
@@ -238,6 +237,13 @@ export function registerCiWatchAbiHandlers(
           for (const failingTarget of ingested.newlyFailing) {
             dispatchFailure(failingTarget, ingested.checks);
           }
+        }
+        if (pipelineIsOver) {
+          void svc.checkAfterWebhook(ingested.matched, ingested.checks, (target, checks, newlyFailing) => {
+            if (!opts.isActive()) return;
+            publishCiWatchFleetEvent(ctx, target);
+            if (newlyFailing) dispatchFailure(target, checks);
+          });
         }
       }
       return {

@@ -32,7 +32,7 @@ import {
   ensureR2Bucket,
   ensureSecretsStore,
   ensureTunnel,
-  normalizeTunnelIngressForRestore,
+  previousTunnelConfig,
   persistAccessServiceTokenToVault,
   persistTunnelTokenToVault,
   rollbackProvisionedResources,
@@ -493,10 +493,7 @@ export async function provisionOperation(
       let allReverted = true;
       for (const cfg of [...rollbackTracker.updatedTunnelConfigs].reverse()) {
         try {
-          await client.updateTunnelConfiguration(cfg.accountId, cfg.tunnelId, {
-            ingress: normalizeTunnelIngressForRestore(cfg.previousIngress),
-            ...(cfg.previousWarpRouting ? { warpRouting: cfg.previousWarpRouting } : {}),
-          });
+          await client.updateTunnelConfiguration(cfg.accountId, cfg.tunnelId, previousTunnelConfig(cfg));
           steps.push({
             name: 'zero-trust-tunnel-config-revert',
             status: 'ok',
@@ -653,6 +650,7 @@ export async function provisionOperation(
               updatedApp.accountId,
               updatedApp.previousApp,
               updatedApp.previousPolicies,
+              { restoreApp: updatedApp.appMutated !== false },
             );
             steps.push({
               name: 'zero-trust-access-app-revert',

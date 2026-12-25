@@ -51,6 +51,9 @@ import {
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
 import { diffOutput, diffText, unrefTimer } from '@goodvibes/contracts';
+import { canOpenFolder, isNoAccessError, scanReadableFiles, unreadableInRipgrepMessages, unreadableNote } from './file-search.ts';
+import { decodeFileText, encodeFileText, encodingName, readableFileText, shownFileText, type FileEncoding } from './file-text.ts';
+import { contentAfter, isUnchangedSince, takeBackChange, undoEntry, type UndoEntry } from './undo-change.ts';
 
 export {
   assertSafeWorkspaceRoots,
@@ -273,7 +276,7 @@ export interface ToolActivityContext {
 /** What changed in a file. Secrets are taken out of the whole texts: a hunk can show too little of one to tell it by. */
 function shownChange(ctx: ToolExecutionContext, path: string, before: string, after: string): ToolOutput | undefined {
   const secrets = ctx.secretValuesProvider?.();
-  return diffOutput([{ path, hunks: diffText(before, after, 1, (text) => redactTextPreservingLines(text, secrets)) }]);
+  return diffOutput([{ path, hunks: diffText(before, after, 1, (text) => redactTextPreservingLines(shownFileText(text), secrets)) }]);
 }
 
 /** A wide window has room for this much of a command beside what came of it. */
@@ -289,13 +292,6 @@ const MAX_UNDO_BYTES_GLOBAL = 32 * 1024 * 1024;
 export const MAX_CORE_TOOL_STATE_SESSIONS = 128;
 export const MAX_RETAINED_EXITED_BG_PROCESSES_PER_SESSION = 16;
 export const MAX_RETAINED_EXITED_BG_PROCESSES_GLOBAL = 64;
-
-interface UndoEntry {
-  readonly path: string;
-  readonly previousContent: string | null;
-  readonly bytes: number;
-  readonly savedAt: number;
-}
 
 interface TodoItem {
   readonly id: string;
@@ -724,28 +720,11 @@ export function createBuiltinCoreTools(options?: {
     }
   };
 
-  const pushUndo = (sessionId: string, absPath: string, preReadPrevious?: string | null): void => {
+  const pushUndo = (sessionId: string, written: { readonly fullPath: string; readonly bytes: Buffer }, before: Buffer | null): void => {
     const stack = undoStacks.get(sessionId) ?? [];
-    let prev: string | null = null;
-    if (preReadPrevious !== undefined) {
-      prev = preReadPrevious;
-    } else {
-      const readRes = readRegularFileNoFollowBounded(absPath, MAX_TEXT_READ_BYTES, absPath, 'snapshot');
-      if (readRes.ok) {
-        prev = readRes.bytes.toString('utf8');
-      } else if (readRes.reason === 'missing') {
-        prev = null;
-      } else if (readRes.reason === 'too-large') {
-        return;
-      } else {
-        throw new Error(readRes.error);
-      }
-    }
-    const entryBytes = prev !== null ? Buffer.byteLength(prev, 'utf8') : 0;
-    if (entryBytes > MAX_UNDO_BYTES_PER_SESSION) {
-      return;
-    }
-    stack.push({ path: absPath, previousContent: prev, bytes: entryBytes, savedAt: Date.now() });
+    const entry = undoEntry(written.fullPath, before, written.bytes, MAX_UNDO_BYTES_PER_SESSION);
+    if (!entry) return;
+    stack.push(entry);
     let sessionBytes = stack.reduce((acc, e) => acc + e.bytes, 0);
     while (stack.length > MAX_UNDO_PER_SESSION || (stack.length > 1 && sessionBytes > MAX_UNDO_BYTES_PER_SESSION)) {
       const evicted = stack.shift();
@@ -783,16 +762,24 @@ export function createBuiltinCoreTools(options?: {
   const writeRegularFileSafely = (
     workspaceOrCtx: string | MultiWorkspaceContextLike,
     rawPath: string,
-    content: string,
+    content: string | Buffer,
     opts?: {
       readonly displayPath?: string | undefined;
       readonly actionLabel?: string | undefined;
       readonly expectedIdentity?: FileIdentity | undefined;
       readonly existingMode?: number | undefined;
+      /** Encoding for a text, UTF-8 without it. */
+      readonly encoding?: FileEncoding | undefined;
     },
-  ): { readonly ok: true; readonly fullPath: string } | { readonly ok: false; readonly error: string } => {
+  ): { readonly ok: true; readonly fullPath: string; readonly bytes: Buffer } | { readonly ok: false; readonly error: string } => {
     const label = opts?.displayPath ?? rawPath;
     const actionLabel = opts?.actionLabel ?? 'write';
+    const encoding = opts?.encoding ?? 'utf8';
+    const encoded = typeof content === 'string' ? encodeFileText(content, encoding) : { ok: true as const, bytes: content };
+    if (!encoded.ok) {
+      const some = encoded.missing.slice(0, 5).map((c) => `"${c}"`).join(', ');
+      return { ok: false, error: `"${label}" is saved as ${encodingName(encoding)}, which has no ${some}. Nothing was changed. Use other characters, or convert the file to UTF-8 first.` };
+    }
     const wsCtx: MultiWorkspaceContextLike = typeof workspaceOrCtx === 'string'
       ? { workspaceRoot: workspaceOrCtx }
       : workspaceOrCtx;
@@ -838,11 +825,11 @@ export function createBuiltinCoreTools(options?: {
     const mode = opts?.existingMode && opts.existingMode > 0
       ? opts.existingMode
       : (postMkdirCheck.stat ? ((Number(postMkdirCheck.stat.mode) & 0o777) || 0o644) : 0o644);
-    writeFileAtomic(postMkdirCheck.fullPath, content, {
+    writeFileAtomic(postMkdirCheck.fullPath, encoded.bytes, {
       mode,
       ensurePrivateParent: false,
     });
-    return { ok: true, fullPath: postMkdirCheck.fullPath };
+    return { ok: true, fullPath: postMkdirCheck.fullPath, bytes: encoded.bytes };
   };
 
   const readTool: CoreToolDefinition<{ path: string; startLine?: number | undefined; endLine?: number | undefined }> = {
@@ -913,7 +900,7 @@ export function createBuiltinCoreTools(options?: {
             : textRead.error,
         };
       }
-      const raw = textRead.bytes.toString('utf8');
+      const raw = readableFileText(textRead.bytes);
       // Redact full file text (preserving exact line count) BEFORE slicing/line-numbering
       // so multi-line PEM private keys and multi-line vault secrets cannot be leaked via startLine >= 2.
       const redactedFull = redactTextPreservingLines(raw, ctx.secretValuesProvider?.());
@@ -975,7 +962,9 @@ export function createBuiltinCoreTools(options?: {
         return { ok: false, output: '', error: inspected.error };
       }
       const full = inspected.fullPath;
-      let existingPrev: string | null = null;
+      let existingPrev: Buffer | null = null;
+      let existingText = '';
+      let encoding: FileEncoding = 'utf8';
       let existingMode: number | undefined;
       if (inspected.stat) {
         const prevRead = readRegularFileNoFollowBounded(full, MAX_TEXT_READ_BYTES, input.path, 'write');
@@ -984,11 +973,15 @@ export function createBuiltinCoreTools(options?: {
             return { ok: false, output: '', error: prevRead.error };
           }
         } else {
-          existingPrev = prevRead.bytes.toString('utf8');
+          existingPrev = prevRead.bytes;
           existingMode = prevRead.identity.mode;
+          const previous = decodeFileText(prevRead.bytes);
+          existingText = previous.text;
+          // A whole new text may need characters the old encoding doesn't have. Then it becomes UTF-8.
+          if (previous.encoding !== 'utf8-mixed' && encodeFileText(input.content, previous.encoding).ok) encoding = previous.encoding;
         }
       }
-      const file = new HiddenText(existingPrev ?? '', ctx.secretValuesProvider?.(), [input.content]);
+      const file = new HiddenText(existingText, ctx.secretValuesProvider?.(), [input.content]);
       file.change([{ start: 0, end: file.text.length, text: input.content }]);
       const content = file.result((text) => turnedDown.isRepeated(ctx.sessionId, full, text));
       if (!content.ok) {
@@ -997,16 +990,17 @@ export function createBuiltinCoreTools(options?: {
       const written = writeRegularFileSafely(ctx, input.path, content.text, {
         actionLabel: 'write',
         existingMode,
+        encoding,
       });
       if (!written.ok) {
         return { ok: false, output: '', error: written.error };
       }
-      pushUndo(ctx.sessionId, written.fullPath, existingPrev);
+      pushUndo(ctx.sessionId, written, existingPrev);
       return {
         ok: true,
-        output: `Wrote ${Buffer.byteLength(content.text, 'utf8')} bytes to ${input.path}`,
+        output: `Wrote ${written.bytes.byteLength} bytes to ${input.path}${encoding === 'utf8' ? '' : ` (still as ${encodingName(encoding)})`}`,
         summary: input.path,
-        shown: shownChange(ctx, input.path, existingPrev ?? '', content.text),
+        shown: shownChange(ctx, input.path, existingText, content.text),
       };
     },
   };
@@ -1069,7 +1063,7 @@ export function createBuiltinCoreTools(options?: {
       if (!origRead.ok) {
         return { ok: false, output: '', error: origRead.error };
       }
-      const original = origRead.bytes.toString('utf8');
+      const { text: original, encoding } = decodeFileText(origRead.bytes);
       const originalIdentity = origRead.identity;
       if (full.toLowerCase().endsWith('.ipynb')) {
         let parsedNotebook: { cells?: Array<{ source?: string | string[] }> } | undefined;
@@ -1161,9 +1155,10 @@ export function createBuiltinCoreTools(options?: {
               actionLabel: 'edit',
               expectedIdentity: originalIdentity,
               existingMode: originalIdentity.mode,
+              encoding,
             });
             if (!written.ok) return { ok: false, output: '', error: written.error };
-            pushUndo(ctx.sessionId, written.fullPath, original);
+            pushUndo(ctx.sessionId, written, origRead.bytes);
             return {
               ok: true,
               output: `Updated notebook ${input.path} cell ${input.cellIndex}`,
@@ -1216,9 +1211,10 @@ export function createBuiltinCoreTools(options?: {
             actionLabel: 'edit',
             expectedIdentity: originalIdentity,
             existingMode: originalIdentity.mode,
+            encoding,
           });
           if (!written.ok) return { ok: false, output: '', error: written.error };
-          pushUndo(ctx.sessionId, written.fullPath, original);
+          pushUndo(ctx.sessionId, written, origRead.bytes);
           const firstCell = allOccurrences[picked.indices[0]!]!.cellIdx;
           const replCount = picked.indices.length;
           return {
@@ -1279,11 +1275,12 @@ export function createBuiltinCoreTools(options?: {
         actionLabel: 'edit',
         expectedIdentity: originalIdentity,
         existingMode: originalIdentity.mode,
+        encoding,
       });
       if (!written.ok) {
         return { ok: false, output: '', error: written.error };
       }
-      pushUndo(ctx.sessionId, written.fullPath, original);
+      pushUndo(ctx.sessionId, written, origRead.bytes);
       const warnSuffix = computed.warnings.length > 0 ? `\nWarnings:\n- ${computed.warnings.join('\n- ')}` : '';
       return {
         ok: true,
@@ -1328,7 +1325,7 @@ export function createBuiltinCoreTools(options?: {
       if (!origRead.ok) {
         return { ok: false, output: '', error: origRead.error };
       }
-      const original = origRead.bytes.toString('utf8');
+      const { text: original, encoding } = decodeFileText(origRead.bytes);
       const file = new HiddenText(original, ctx.secretValuesProvider?.(), input.edits.flatMap((e) => [e.target, e.replacement]));
       for (let i = 0; i < input.edits.length; i += 1) {
         const e = input.edits[i]!;
@@ -1357,11 +1354,12 @@ export function createBuiltinCoreTools(options?: {
         actionLabel: 'edit',
         expectedIdentity: origRead.identity,
         existingMode: origRead.identity.mode,
+        encoding,
       });
       if (!written.ok) {
         return { ok: false, output: '', error: written.error };
       }
-      pushUndo(ctx.sessionId, written.fullPath, original);
+      pushUndo(ctx.sessionId, written, origRead.bytes);
       return {
         ok: true,
         output: `Applied ${input.edits.length} edits to ${input.path}`,
@@ -1374,7 +1372,7 @@ export function createBuiltinCoreTools(options?: {
   const undoEditTool: CoreToolDefinition<{ path?: string | undefined }> = {
     name: 'undo_edit',
     riskClass: 'write',
-    description: 'Restore the most recent pre-edit snapshot for a file (or the last edited file in this session).',
+    description: 'Take back your most recent edit of a file (or of the last edited file in this session). Later changes to other lines are kept.',
     inputSchema: z.object({
       path: z.string().optional().describe('Optional workspace file path to restore; defaults to most recently edited file'),
     }),
@@ -1477,15 +1475,36 @@ export function createBuiltinCoreTools(options?: {
         return { ok: false, output: '', error: inspected.error };
       }
       rel = relative(inspected.matchedRoot, entry.path);
-      if (entry.previousContent === null) {
+      if (entry.before === null) {
         stack.splice(idx, 1);
         if (stack.length === 0) undoStacks.delete(ctx.sessionId);
         return { ok: false, output: '', error: `File ${rel} did not exist before write; delete manually if desired.` };
       }
       const current = readRegularFileNoFollowBounded(entry.path, MAX_TEXT_READ_BYTES, rel, 'restore');
-      const written = writeRegularFileSafely(ctx, entry.path, entry.previousContent, {
+      if (!current.ok && current.reason !== 'missing') {
+        return { ok: false, output: '', error: current.error };
+      }
+      const now = current.ok ? decodeFileText(current.bytes) : undefined;
+      // Changed again since the edit: only the edit itself is taken back.
+      const keepLater = current.ok && !isUnchangedSince(entry, current.bytes);
+      let restored: string | Buffer = entry.before;
+      if (now && keepLater) {
+        const after = contentAfter(entry);
+        const merged = after && takeBackChange(decodeFileText(entry.before).text, decodeFileText(after).text, now.text);
+        if (merged === null) {
+          return {
+            ok: false,
+            output: '',
+            error: `The changes made to ${rel} since that edit touch the same lines or can't be told apart from it, so nothing was undone. Use \`edit\` to change it back by hand.`,
+          };
+        }
+        restored = merged;
+      }
+      const written = writeRegularFileSafely(ctx, entry.path, restored, {
         displayPath: rel,
         actionLabel: 'restore',
+        ...(current.ok ? { expectedIdentity: current.identity } : {}),
+        ...(now ? { encoding: now.encoding } : {}),
       });
       if (!written.ok) {
         return { ok: false, output: '', error: written.error };
@@ -1494,9 +1513,11 @@ export function createBuiltinCoreTools(options?: {
       if (stack.length === 0) undoStacks.delete(ctx.sessionId);
       return {
         ok: true,
-        output: `Restored previous content of ${rel}`,
+        output: keepLater
+          ? `Took back the last edit of ${rel} and kept what was changed since`
+          : `Restored previous content of ${rel}`,
         summary: rel,
-        ...(current.ok ? { shown: shownChange(ctx, rel, current.bytes.toString('utf8'), entry.previousContent) } : {}),
+        ...(now ? { shown: shownChange(ctx, rel, now.text, decodeFileText(written.bytes).text) } : {}),
       };
     },
   };
@@ -1618,6 +1639,7 @@ export function createBuiltinCoreTools(options?: {
               warningBanner,
               formatted.stdout ?? '',
               formatted.stderr ? `[stderr]\n${formatted.stderr}` : '',
+              ...(res.newFileNotes ?? []),
             ].filter(Boolean).join('\n');
       const rendered = shapeBeforeCap ? truncateHeadTail(rawRendered, MAX_EXEC_OUTPUT_CHARS).text : rawRendered;
       if (res.aborted) {
@@ -1679,26 +1701,39 @@ export function createBuiltinCoreTools(options?: {
       const glob = new Bun.Glob(input.pattern);
       const limit = input.maxResults ?? 200;
       const matches: string[] = [];
+      const unreadable: string[] = [];
       let truncated = false;
       for (const target of scanTargets) {
         if (truncated) break;
-        for await (const rel of glob.scan({ cwd: target.dir, dot: false })) {
-          if (rel.split('/').some((seg) => IGNORE_DIRS.has(seg))) continue;
-          let full: string;
-          try {
-            full = assertWithinAnyWorkspace(wsRoots.allRoots, join(target.dir, rel)).resolvedPath;
-          } catch {
-            continue;
+        const found = new Set<string>();
+        const take = async (files: AsyncIterable<string>): Promise<void> => {
+          for await (const rel of files) {
+            if (found.has(rel) || rel.split('/').some((seg) => IGNORE_DIRS.has(seg))) continue;
+            let full: string;
+            try {
+              full = assertWithinAnyWorkspace(wsRoots.allRoots, join(target.dir, rel)).resolvedPath;
+            } catch {
+              continue;
+            }
+            if (matches.length >= limit) {
+              truncated = true;
+              break;
+            }
+            found.add(rel);
+            matches.push(target.prefixFull ? full : rel);
           }
-          if (matches.length >= limit) {
-            truncated = true;
-            break;
-          }
-          matches.push(target.prefixFull ? full : rel);
+        };
+        try {
+          await take(glob.scan({ cwd: target.dir, dot: false }));
+        } catch (err) {
+          if (!isNoAccessError(err)) throw err;
+          const left: string[] = [];
+          await take(scanReadableFiles(target.dir, input.pattern, IGNORE_DIRS, left));
+          unreadable.push(...left.map((rel) => (target.prefixFull ? join(target.dir, rel) : rel)));
         }
       }
       matches.sort();
-      const body = matches.join('\n') || '(no matches)';
+      const body = `${matches.join('\n') || '(no matches)'}${unreadableNote(unreadable)}`;
       const output = truncated ? `${body}\n[Results truncated at ${limit} files. Narrow the glob pattern or \`dir\` to see more.]` : body;
       return { ok: true, output, summary: `${matches.length} files${truncated ? '+' : ''}` };
     },
@@ -1793,7 +1828,7 @@ export function createBuiltinCoreTools(options?: {
               if (readRes.ok) {
                 cached = {
                   kind: 'ok',
-                  lines: redactTextPreservingLines(readRes.bytes.toString('utf8'), extraSecrets).split('\n'),
+                  lines: redactTextPreservingLines(readableFileText(readRes.bytes), extraSecrets).split('\n'),
                 };
               } else {
                 cached = readRes.reason === 'too-large' ? { kind: 'too-large' } : { kind: 'unreadable' };
@@ -1808,9 +1843,14 @@ export function createBuiltinCoreTools(options?: {
           return { kind: 'ok', line: cached.lines[lineNum - 1]!.replace(/\r$/, '') };
         };
         const formattedHits: string[] = [];
+        const unreadable: string[] = [];
         let truncated = false;
         for (const target of searchTargets) {
           if (truncated) break;
+          if (!canOpenFolder(target.dir)) {
+            unreadable.push(target.prefixFull ? target.dir : input.dir ?? '.');
+            continue;
+          }
           const rgArgs = [rgPath, '--no-config', '--no-follow', '-n', '--no-heading', '-0', '-m', String(maxMatches + 1)];
           if (!input.regex) rgArgs.push('-F');
           if (input.glob) {
@@ -1836,7 +1876,12 @@ export function createBuiltinCoreTools(options?: {
             return { ok: false, output: '', error: 'grep search timed out after 15s; narrow `dir` or `glob`.' };
           }
           if (res.exitCode >= 2) {
-            return { ok: false, output: '', error: redactLocalText(res.stderr.trim() || `rg failed with exit code ${res.exitCode}`, extraSecrets) };
+            // It also ends like this when all went well but for a few files and folders it may not open.
+            const left = unreadableInRipgrepMessages(res.stderr).filter((rel) => !isSensitiveWorkspaceFilePath(rel));
+            if (left.length === 0) {
+              return { ok: false, output: '', error: redactLocalText(res.stderr.trim() || `rg failed with exit code ${res.exitCode}`, extraSecrets) };
+            }
+            unreadable.push(...left.map((rel) => (target.prefixFull ? join(target.dir, rel) : rel)));
           }
           const rawLines = res.stdout.length > 0 ? res.stdout.split('\n') : [];
           if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') rawLines.pop();
@@ -1874,7 +1919,7 @@ export function createBuiltinCoreTools(options?: {
             }
           }
         }
-        const body = formattedHits.join('\n') || '(no matches)';
+        const body = `${formattedHits.join('\n') || '(no matches)'}${redactLocalText(unreadableNote(unreadable), extraSecrets)}`;
         return {
           ok: true,
           output: truncated ? `${body}\n[Truncated at ${maxMatches} matches. Narrow \`dir\`, \`glob\`, or query to see more.]` : body,
@@ -1891,13 +1936,15 @@ export function createBuiltinCoreTools(options?: {
       }
       const fileGlob = input.glob ? new Bun.Glob(input.glob) : null;
       const hits: string[] = [];
+      const unreadable: string[] = [];
       let truncated = false;
       const walk = (baseDir: string, canonRoot: string, dir: string, prefixFull: boolean): void => {
         if (truncated) return;
         let entries: string[];
         try {
           entries = readdirSync(dir);
-        } catch {
+        } catch (err) {
+          if (isNoAccessError(err)) unreadable.push(prefixFull ? dir : relative(baseDir, dir) || '.');
           return;
         }
         for (const entry of entries) {
@@ -1915,9 +1962,12 @@ export function createBuiltinCoreTools(options?: {
             if (isSensitiveWorkspaceFilePath(wsRel)) continue;
             if (fileGlob && !fileGlob.match(rel) && !fileGlob.match(entry)) continue;
             const fileRead = readRegularFileNoFollowBounded(full, 512 * 1024, rel, 'search');
-            if (!fileRead.ok) continue;
+            if (!fileRead.ok) {
+              if (fileRead.reason === 'io') unreadable.push(prefixFull ? full : rel);
+              continue;
+            }
             // Redact full file preserving line indices BEFORE matching so multi-line PEM/secrets never leak.
-            const redactedFile = redactTextPreservingLines(fileRead.bytes.toString('utf8'), extraSecrets);
+            const redactedFile = redactTextPreservingLines(readableFileText(fileRead.bytes), extraSecrets);
             const lines = redactedFile.split('\n');
             const displayFile = prefixFull ? full : rel;
             for (let i = 0; i < lines.length; i += 1) {
@@ -1937,7 +1987,7 @@ export function createBuiltinCoreTools(options?: {
         if (truncated) break;
         walk(target.dir, target.canonicalRoot, target.dir, target.prefixFull);
       }
-      const body = hits.join('\n') || '(no matches)';
+      const body = `${hits.join('\n') || '(no matches)'}${redactLocalText(unreadableNote(unreadable), extraSecrets)}`;
       return {
         ok: true,
         output: truncated ? `${body}\n[Truncated at ${maxMatches} matches. Narrow \`dir\`, \`glob\`, or query to see more.]` : body,
@@ -2490,6 +2540,7 @@ export function createBuiltinCoreTools(options?: {
       const id = `bg_${randomUUID().slice(0, 8)}`;
       const bgTmpDir = mkdtempSync(join(tmpdir(), 'gv-bg-'));
       let keepHostTmpDir = true;
+      let release: (() => readonly string[]) | undefined;
       let wrapped: ReturnType<typeof wrapContainedCommand>;
       let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
       try {
@@ -2503,6 +2554,7 @@ export function createBuiltinCoreTools(options?: {
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
           privateTmpDir: bgTmpDir,
         });
+        release = wrapped.release;
         // Under Linux bwrap, wrapContainedCommand mounts a fresh empty `--tmpfs /tmp` and does NOT
         // bind the host privateTmpDir; pointing TMPDIR at the unmounted host path fails with ENOENT.
         const effectiveTmpDir = wrapped.sandboxedWithBwrap ? '/tmp' : bgTmpDir;
@@ -2539,6 +2591,7 @@ export function createBuiltinCoreTools(options?: {
           stderr: 'pipe',
         });
       } catch (err) {
+        release?.();
         if (keepHostTmpDir) {
           try { rmSync(bgTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
         }
@@ -2663,11 +2716,13 @@ export function createBuiltinCoreTools(options?: {
           streamAbort.abort();
         }, 250);
         unrefTimer(drainGraceTimer);
+        const newFileNotes = release?.() ?? [];
         try {
           await drainPromise;
         } finally {
           clearTimeout(drainGraceTimer);
         }
+        if (newFileNotes.length > 0) appendRedacted(`${newFileNotes.join('\n')}\n`);
         rec.exitCode = code;
         activeBgProcessesGlobal.delete(rec);
         if (rec.stopping) {

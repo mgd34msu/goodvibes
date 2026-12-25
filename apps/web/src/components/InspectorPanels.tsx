@@ -17,7 +17,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { describeLeftAlone, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import {
@@ -118,6 +118,8 @@ async function fetchPluginPanels(reqClient: GoodVibesClient): Promise<readonly P
 
 interface GitStatusView {
   readonly branch: string;
+  /** Empty before the first commit. */
+  readonly headSha?: string;
   readonly dirty: boolean;
   readonly totalAdditions: number;
   readonly totalDeletions: number;
@@ -1389,7 +1391,9 @@ export function InspectorPanels(props: {
                 parsedDiffFiles.map((file) => {
                   const fileSt = gitStatus?.files.find((f) => f.path === file.path);
                   const isStaged = Boolean(fileSt && fileSt.indexStatus && fileSt.indexStatus !== ' ' && fileSt.indexStatus !== '?');
-                  const isUnstaged = Boolean(fileSt && fileSt.worktreeStatus && fileSt.worktreeStatus !== ' ');
+                  // Git names a new folder instead of the files in it.
+                  const isNew = fileSt ? fileSt.worktreeStatus === '?' : gitStatus?.headSha === '';
+                  const isUnstaged = Boolean(fileSt && fileSt.worktreeStatus && fileSt.worktreeStatus !== ' ' && !isNew);
                   return (
                     <DiffFileCard
                       key={file.path}
@@ -1398,6 +1402,7 @@ export function InspectorPanels(props: {
                       diffMode={diffMode}
                       isStaged={isStaged}
                       isUnstaged={isUnstaged}
+                      isNew={isNew}
                       hasSendToChat={Boolean(onSendToChat)}
                       workspaceRoot={activeCwd}
                       onNotify={onNotify}
@@ -1474,11 +1479,7 @@ export function InspectorPanels(props: {
                     creatingWorktreeRef.current = true;
                     setCreatingWorktree(true);
                     try {
-                      await reqClient.call('git.worktree.create', {
-                        repoRoot: reqCwd,
-                        branchName: safe,
-                        worktreePath: `${reqCwd}/../wt-${safe.replace(/\//g, '-')}`,
-                      });
+                      await reqClient.call('git.worktree.create', { repoRoot: reqCwd, branchName: safe });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       setNewBranch('');
                       await refreshGit();
@@ -2265,18 +2266,19 @@ export function InspectorPanels(props: {
           const reqClient = client;
           const reqHostGen = panelHostGenRef.current;
           try {
-            if (pending.checkpoint.sessionId) {
-              await reqClient.call('session.restoreCheckpoint', {
-                sessionId: pending.checkpoint.sessionId,
-                checkpointId: pending.checkpoint.id,
-              });
-            } else {
-              await reqClient.call('git.checkpoint.restore', { cwd: pending.cwd, checkpoint: pending.checkpoint });
-            }
+            const res = pending.checkpoint.sessionId
+              ? await reqClient.call<{ leftAlone?: readonly string[] }>('session.restoreCheckpoint', {
+                  sessionId: pending.checkpoint.sessionId,
+                  checkpointId: pending.checkpoint.id,
+                })
+              : await reqClient.call<{ leftAlone?: readonly string[] }>('git.checkpoint.restore', { cwd: pending.cwd, checkpoint: pending.checkpoint });
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             await refreshGit();
             if (!isCurrentHost(reqClient, reqHostGen)) return;
-            onNotify(`Restored checkpoint ${pending.checkpoint.commitSha.slice(0, 8)}`, 'success');
+            onNotify(
+              [`Restored checkpoint ${pending.checkpoint.commitSha.slice(0, 8)}`, describeLeftAlone(res?.leftAlone)].filter(Boolean).join('. '),
+              'success',
+            );
           } catch (err) {
             if (!isCurrentHost(reqClient, reqHostGen)) return;
             notifyRpcErr(err);

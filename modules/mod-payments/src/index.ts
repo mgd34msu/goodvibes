@@ -33,7 +33,7 @@ import {
   parseMinorUnits,
   stripInvisibleFormatChars,
 } from './money.ts';
-import { evaluatePaymentTaintWithLedger, type PaymentIntentOrigin } from './taint-gate.ts';
+import { evaluatePaymentTaint } from './taint-gate.ts';
 
 export interface TokenizedPaymentProfile {
   readonly id: string;
@@ -1270,47 +1270,13 @@ export function createPaymentsModule(
           || options?.taintLedger?.isIncomplete(sessionId),
         );
         const currency = normalizeCurrencyCode(p.currency);
-        const origin: PaymentIntentOrigin = p.intentOrigin ?? 'owner';
-        const extraSecrets = options?.getExtraSecrets?.();
-        const scrubTaintField = (value: string): string =>
-          redactor.redact(redactLocalText(value, extraSecrets), p.sessionId);
-        const safeMerchantName = scrubTaintField(p.merchantName);
-        const safeCheckoutUrl = p.checkoutUrl ? scrubTaintField(p.checkoutUrl) : undefined;
-        const safeItem = scrubTaintField(p.item ?? p.summary);
-        const safeSummary = scrubTaintField(p.summary);
-        const requestedMax = formatMinorUnits(p.totalMinor, currency);
-        const taint = await evaluatePaymentTaintWithLedger({
-          intent: origin === 'content'
-            ? {
-                origin: 'content',
-                merchant: safeMerchantName,
-                merchantDomain: normalizedMerchantDomain,
-                ...(safeCheckoutUrl ? { checkoutUrl: safeCheckoutUrl } : {}),
-                item: safeItem,
-                summary: safeSummary,
-                requestedMax,
-              }
-            : {
-                origin: 'owner',
-                // Never let an untrusted RPC caller suppress exact-match taint checks on
-                // merchant/merchantDomain/checkoutUrl against third-party sources via a
-                // caller-supplied merchantDiscovered flag; `evaluatePaymentTaintWithLedger`
-                // safely partitions same-merchant browser checkout sources automatically.
-                merchantDiscovered: false,
-                merchant: safeMerchantName,
-                merchantDomain: normalizedMerchantDomain,
-                ...(safeCheckoutUrl ? { checkoutUrl: safeCheckoutUrl } : {}),
-                item: safeItem,
-                summary: safeSummary,
-                requestedMax,
-              },
-          sessionId: p.sessionId,
-          sessionExposed,
-          taintLedger: options?.taintLedger,
-          judgmentPort: options?.judgmentPort,
-          getExtraSecrets: options?.getExtraSecrets,
-        });
-        if (!taint.allowed || taint.origin === 'content') {
+        const taint = evaluatePaymentTaint(
+          p.intentOrigin === 'content'
+            ? { origin: 'content' }
+            : { origin: 'owner', merchantDiscovered: p.merchantDiscovered === true },
+          { sessionExposed },
+        );
+        if (!taint.allowed) {
           throw new Error(taint.reason ?? 'Refused content-initiated purchase.');
         }
 
@@ -1377,7 +1343,7 @@ export function createPaymentsModule(
         }
 
         const willAutoApproveStanding = Boolean(
-          standingRule && p.autoApproveStanding && !taint.requiresExplicitOwnerApproval && !p.merchantDiscovered,
+          standingRule && p.autoApproveStanding && !taint.requiresExplicitOwnerApproval,
         );
         if (willAutoApproveStanding) {
           const transport = options?.resolveEntryTransport?.('payments.windows.open') ?? 'remote-unpaired';

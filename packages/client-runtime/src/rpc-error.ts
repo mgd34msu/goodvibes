@@ -41,7 +41,17 @@ export class GoodVibesRpcError extends Error {
   }
 }
 
+/** A key for one piece of work, so that sending it again after a broken connection does not do it twice. */
+export function newIdempotencyKey(): string {
+  // `crypto.randomUUID` is missing on pages opened over plain http.
+  return relayBase64UrlEncode(crypto.getRandomValues(new Uint8Array(16)));
+}
+
 export interface GoodVibesRpcCallOptions {
+  /**
+   * Marks the call as safe to repeat: the daemon does the work once per key (`newIdempotencyKey`). When the connection
+   * breaks before the answer is in, the call goes out again by itself as soon as there is a connection.
+   */
   readonly idempotencyKey?: string | undefined;
   readonly timeoutMs?: number | undefined;
   readonly stepUpAssertion?: unknown;

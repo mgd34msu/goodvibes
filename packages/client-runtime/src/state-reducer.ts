@@ -65,6 +65,8 @@ export interface ClientRuntimeState {
   readonly fleet: readonly FleetNodeRecord[];
   readonly previews: readonly PreviewTargetRecord[];
   readonly messagesBySession: Readonly<Record<string, readonly MessageRecord[]>>;
+  /** How many messages come before the loaded ones, for sessions of which only the newest part is loaded. */
+  readonly olderMessagesBySession?: Readonly<Record<string, number>> | undefined;
   readonly queuedBySession: Readonly<Record<string, readonly QueuedMessageRecord[]>>;
   readonly checkpointsBySession: Readonly<Record<string, readonly CheckpointRecord[]>>;
   readonly ptyOutputById: Readonly<Record<string, string>>;
@@ -346,6 +348,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
   }
   const nextResyncEpoch = clearDetailCaches ? (state.resyncEpoch ?? 0) + 1 : (state.resyncEpoch ?? 0);
   const {
+    olderMessagesBySession: prevOlderMessages,
     suspendedBySession: _prevSuspended,
     lastSignalBySession: _prevSignal,
     rewindBySession: _prevRewind,
@@ -371,6 +374,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     fleet: snap.fleet,
     previews: snap.previews,
     messagesBySession,
+    ...(prevOlderMessages && !clearDetailCaches ? { olderMessagesBySession: prevOlderMessages } : {}),
     queuedBySession,
     checkpointsBySession,
     ptyOutputById: {},
@@ -406,13 +410,21 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
       for (const rw of rewind.upToRewinds) {
         if (detail.cursor < rw.cursor) {
           const idx = incomingMessages.findIndex((m) => m.id === rw.upToMessageId);
-          if (idx !== -1) {
+          if (idx !== -1 || detail.olderMessages !== undefined) {
             incomingMessages = incomingMessages.slice(0, idx + 1);
           }
         }
       }
     }
   }
+  // A part of the session replaces the part loaded before. Older messages loaded meanwhile stay when they lead up to it.
+  const isPart = detail.olderMessages !== undefined && incomingMessages.length > 0;
+  const firstAt = isPart ? existingMessages.findIndex((m) => m.id === incomingMessages[0]!.id) : -1;
+  const olderThanLoaded = getOwn(state.olderMessagesBySession, sid) ?? 0;
+  const keepsOlder = firstAt > 0 && olderThanLoaded + firstAt === detail.olderMessages;
+  const olderKept = keepsOlder ? existingMessages.slice(0, firstAt) : [];
+  const olderIds = new Set(olderKept.map((m) => m.id));
+  const olderMessages = isPart && !keepsOlder ? detail.olderMessages! : detail.olderMessages === undefined ? 0 : olderThanLoaded;
   const detailIds = new Set<string>(incomingMessages.map((m) => m.id));
   let thinkingByMessage: Record<string, string> | undefined;
   let messageCursorById: Record<string, number> | undefined;
@@ -498,14 +510,15 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
     return m;
   });
   if (isStaleSnapshot) {
+    const newestAt = isPart ? incomingMessages.at(-1)!.createdAt : 0;
     for (const existing of existingMessages) {
-      if (!detailIds.has(existing.id)) {
+      if (!detailIds.has(existing.id) && !olderIds.has(existing.id) && existing.createdAt >= newestAt) {
         mergedMessages.push(existing);
       }
     }
   } else {
     for (const existing of existingMessages) {
-      if (!detailIds.has(existing.id)) {
+      if (!detailIds.has(existing.id) && !olderIds.has(existing.id)) {
         if (hasOwn(thinkingByMessage ?? state.thinkingByMessage, existing.id)) {
           if (!thinkingByMessage) thinkingByMessage = cloneRecord(state.thinkingByMessage);
           thinkingByMessage = deleteOwnRecordEntry(thinkingByMessage, existing.id);
@@ -528,8 +541,12 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
     ? (Object.keys(messageCursorById).length > 0 ? messageCursorById : undefined)
     : state.messageCursorById;
   const resyncPatch = removeResyncSessionId(state, sid);
+  const messages = keepsOlder ? [...olderKept, ...mergedMessages] : mergedMessages;
+  const knownRuns = getOwn(state.agentRunsBySession, sid) ?? [];
+  const knownNotes = getOwn(state.notesBySession, sid) ?? [];
   const {
     messageCursorById: _prevMsgCursors,
+    olderMessagesBySession: _prevOlder,
     needsResync: _prevNeedsResync,
     resyncSessionIds: _prevResyncSessions,
     ...baseState
@@ -537,12 +554,13 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
   return {
     ...baseState,
     sessions: nextSessions,
-    messagesBySession: setOwnRecordEntry(withRunningAgents(state.messagesBySession, detail.agents), sid, mergedMessages),
+    messagesBySession: setOwnRecordEntry(withRunningAgents(state.messagesBySession, detail.agents), sid, messages),
+    ...withOlderCount(state, sid, olderMessages),
     agentRunsBySession: setOwnRecordEntry(
-      state.agentRunsBySession ?? {}, sid, isStaleSnapshot ? mergeAgentRuns(getOwn(state.agentRunsBySession, sid) ?? [], detail.agents ?? []) : detail.agents ?? [],
+      state.agentRunsBySession ?? {}, sid, isStaleSnapshot || keepsOlder ? mergeAgentRuns(knownRuns, detail.agents ?? []) : detail.agents ?? [],
     ),
     notesBySession: setOwnRecordEntry(
-      state.notesBySession ?? {}, sid, isStaleSnapshot ? mergeNotes(getOwn(state.notesBySession, sid) ?? [], detail.notes ?? [], mergedMessages) : detail.notes ?? [],
+      state.notesBySession ?? {}, sid, isStaleSnapshot || keepsOlder ? mergeNotes(knownNotes, detail.notes ?? [], messages) : detail.notes ?? [],
     ),
     queuedBySession: isStaleSnapshot && hasOwn(state.queuedBySession, sid)
       ? state.queuedBySession
@@ -554,6 +572,36 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
     lastUsageBySession,
     ...(nextMessageCursorById ? { messageCursorById: nextMessageCursorById } : {}),
     ...resyncPatch,
+  };
+}
+
+/** The change that keeps how many messages of a session are not loaded, 0 for none. */
+function withOlderCount(state: ClientRuntimeState, sessionId: string, count: number): Pick<ClientRuntimeState, 'olderMessagesBySession'> {
+  const known = state.olderMessagesBySession;
+  if (count > 0) return { olderMessagesBySession: setOwnRecordEntry(known, sessionId, count) };
+  return known ? { olderMessagesBySession: deleteOwnRecordEntry(known, sessionId) } : {};
+}
+
+/** Puts the part of a session that ends before the message `before` in front of the messages loaded so far. */
+export function applyOlderMessages(state: ClientRuntimeState, detail: SessionDetailSnapshot, before: string): ClientRuntimeState {
+  const sid = detail.session.id;
+  const loaded = getOwn(state.messagesBySession, sid);
+  if (!loaded || loaded[0]?.id !== before) return state;
+  const ids = new Set(loaded.map((m) => m.id));
+  const older = detail.messages.filter((m) => !ids.has(m.id));
+  const thinkingByMessage = cloneRecord(state.thinkingByMessage);
+  for (const m of older) if (m.thinking) defineOwnProp(thinkingByMessage, m.id, m.thinking);
+  const runs = getOwn(state.agentRunsBySession, sid) ?? [];
+  const notes = getOwn(state.notesBySession, sid) ?? [];
+  const runIds = new Set(runs.map((r) => r.sessionId));
+  const noteIds = new Set(notes.map((n) => n.id));
+  return {
+    ...state,
+    messagesBySession: setOwnRecordEntry(withRunningAgents(state.messagesBySession, detail.agents), sid, [...older, ...loaded]),
+    ...withOlderCount(state, sid, detail.olderMessages ?? 0),
+    agentRunsBySession: setOwnRecordEntry(state.agentRunsBySession, sid, [...(detail.agents ?? []).filter((r) => !runIds.has(r.sessionId)), ...runs]),
+    notesBySession: setOwnRecordEntry(state.notesBySession, sid, [...(detail.notes ?? []).filter((n) => !noteIds.has(n.id)), ...notes]),
+    thinkingByMessage,
   };
 }
 
@@ -604,7 +652,10 @@ function putInReply(state: ClientRuntimeState, sessionId: string, part: MessageP
   if (!messages) return state;
   const holds = (m: MessageRecord): boolean =>
     part.kind === 'workflow' && Boolean(m.parts?.some((p) => p.kind === 'workflow' && p.run.runId === part.run.runId));
-  const reply = messages.find(holds)
+  const holder = messages.find(holds);
+  // A workflow from before the loaded messages belongs to a reply that is not loaded.
+  if (!holder && part.kind === 'workflow' && getOwn(state.olderMessagesBySession, sessionId) && part.run.startedAt < messages[0]!.createdAt) return state;
+  const reply = holder
     ?? messages.findLast((m) => m.role === 'assistant' && m.deliveryState === 'streaming')
     ?? messages.findLast((m) => m.role === 'assistant');
   if (!reply) return state;
@@ -774,6 +825,7 @@ export function applySessionEvent(
         pendingSecretPrompts: state.pendingSecretPrompts.filter((p) => p.sessionId !== ev.sessionId),
         fleet: state.fleet.filter((f) => f.sessionId !== ev.sessionId),
         messagesBySession: restMessages,
+        ...withOlderCount(state, ev.sessionId, 0),
         queuedBySession: restQueued,
         checkpointsBySession: restCheckpoints,
         lastUsageBySession: restUsage,
@@ -851,7 +903,12 @@ export function applySessionEvent(
         return state;
       }
 
-      const resyncPatch = removeResyncSessionId(state, ev.sessionId);
+      // Rewound to a message that is not loaded: what the session holds now has to be loaded.
+      const olderMessages = getOwn(state.olderMessagesBySession, ev.sessionId) ?? 0;
+      const isTargetLoaded = ev.clearAll || !existing || existing.some((m) => m.id === ev.upToMessageId);
+      const resyncPatch = olderMessages > 0 && !isTargetLoaded
+        ? { needsResync: true, resyncSessionIds: addResyncSessionId(state.resyncSessionIds, ev.sessionId) }
+        : removeResyncSessionId(state, ev.sessionId);
       const notes = getOwn(state.notesBySession, ev.sessionId);
       const keptIds = new Set(getOwn(nextMessagesBySession, ev.sessionId)?.map((m) => m.id));
       const {
@@ -870,6 +927,7 @@ export function applySessionEvent(
           ),
         } : {}),
         messagesBySession: nextMessagesBySession,
+        ...(ev.clearAll ? withOlderCount(state, ev.sessionId, 0) : {}),
         thinkingByMessage: nextThinking,
         rewindBySession: setOwnRecordEntry(state.rewindBySession, ev.sessionId, nextWatermark),
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
@@ -885,6 +943,15 @@ export function applySessionEvent(
     }
     case 'message.upserted': {
       const prev = getOwn(state.messagesBySession, ev.message.sessionId) ?? [];
+      // A message from before the loaded ones comes with its part when that is loaded.
+      if (
+        getOwn(state.olderMessagesBySession, ev.message.sessionId)
+        && prev[0] !== undefined
+        && ev.message.createdAt < prev[0].createdAt
+        && !prev.some((m) => m.id === ev.message.id)
+      ) {
+        return state;
+      }
       const nextThinking = ev.message.thinking !== undefined
         ? setOwnRecordEntry(state.thinkingByMessage, ev.message.id, ev.message.thinking)
         : state.thinkingByMessage;

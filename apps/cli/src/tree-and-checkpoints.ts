@@ -1,3 +1,4 @@
+import { describeLeftAlone } from '@goodvibes/client-runtime';
 import type { CheckpointRecord } from '@goodvibes/contracts';
 import type { SlashCommandContext } from './commands.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
@@ -54,7 +55,12 @@ export interface SessionTreeResponse {
   readonly tree?: readonly SessionTreeNodeSummary[] | undefined;
 }
 
-export interface UndoRewindResult {
+/** What every call that puts files back answers about other repositories inside the project. */
+export interface RollbackAnswer {
+  readonly leftAlone?: readonly string[] | undefined;
+}
+
+export interface UndoRewindResult extends RollbackAnswer {
   readonly removedMessages: number;
   readonly workspaceRestored?: boolean | undefined;
   readonly restoredGroupId?: string | undefined;
@@ -118,7 +124,13 @@ export function formatUndoSummary(res: UndoRewindResult, sshActive: boolean): st
     const groupPart = res.restoredGroupId ? ` [group:${sanitizeDisplayText(res.restoredGroupId.slice(0, 12))}]` : '';
     workspaceNote = `, workspace files restored${groupPart}${repoPart}`;
   }
-  return `Undid last turn (${res.removedMessages} messages removed${workspaceNote}). Use /redo to resend.\n`;
+  return `Undid last turn (${res.removedMessages} messages removed${workspaceNote}). Use /redo to resend.\n${formatLeftAlone(res)}`;
+}
+
+/** The line that names what a restore left alone, or nothing. */
+export function formatLeftAlone(res: RollbackAnswer | undefined): string {
+  const text = describeLeftAlone(res?.leftAlone);
+  return text ? `${sanitizeDisplayText(text)}.\n` : '';
 }
 
 /**

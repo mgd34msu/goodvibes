@@ -4,6 +4,7 @@ import {
   encodeWebAuthnStepUpAssertion,
   mintStepUpChallenge,
   nextStepUpPromptId,
+  type CallRpcWithStepUpOptions,
   type StepUpAssertionPayload,
   type StepUpChallengeContext,
   type StepUpChallengePrompt,
@@ -78,6 +79,7 @@ export interface UseStepUpQueueResult {
   readonly callWithStepUp: <TResult = unknown>(
     method: string,
     params?: Record<string, unknown>,
+    options?: CallRpcWithStepUpOptions,
   ) => Promise<TResult>;
   readonly requestGlobalStepUpAssertion: (
     ctx: StepUpChallengeContext,

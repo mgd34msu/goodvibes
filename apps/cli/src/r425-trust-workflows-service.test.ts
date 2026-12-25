@@ -97,7 +97,7 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
       errOut: () => {},
     });
     expect(code1).toBe(0);
-    expect(client.calls[0]).toEqual({ method: 'workflows.start', params: { workflowId: 'nightly' } });
+    expect(client.calls[0]).toEqual({ method: 'workflows.start', params: { workflowId: 'nightly', from: { cwd: '/tmp/repo' } } });
     expect(out1).toContain('run_async_1');
 
     // Explicit `--wait`: `goodvibes workflows run nightly --wait` -> workflows.start + workflows.runDetail polling (never blocking workflows.run!)

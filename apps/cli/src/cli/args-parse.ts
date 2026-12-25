@@ -247,6 +247,8 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
   workflows: [
     'goodvibes workflows [list|run <workflowId> [--wait]|runs] — Manage and execute multi-step workflows',
     '  `workflows run <id>` starts asynchronously by default (`workflows.start`); pass `--wait` to block until completion.',
+    '  With `--wait` it exits with 0 when the run completed, 1 when it failed and 130 when it was cancelled.',
+    '  `--timeout <dur>` stops waiting after that time and exits with 124; the run goes on.',
   ].join('\n'),
   fleet: [
     'goodvibes ps|fleet [list|inspect <id>|stop <id>|clean|wait <id>] — Inspect and manage active agents & harnesses',

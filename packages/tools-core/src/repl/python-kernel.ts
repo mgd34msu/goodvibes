@@ -10,6 +10,8 @@ import {
   type ContainedProcessHandle,
   type ContainedProcessOptions,
 } from '@goodvibes/sandbox';
+import { parseJsonExactly } from '../exact-json.ts';
+import { toolFailureText } from '../exec-format.ts';
 import {
   resolveToolContainment,
   type CoreToolDefinition,
@@ -784,7 +786,7 @@ export class PythonPtcKernelManager {
   ): void {
     let parsed: unknown;
     try {
-      parsed = JSON.parse(rawJson);
+      parsed = parseJsonExactly(rawJson);
     } catch {
       return;
     }
@@ -997,6 +999,8 @@ export class PythonPtcKernelManager {
     return new Promise<PythonPtcEvalResult>((resolve) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      // Ends the tool calls of a script that was stopped: a card still waiting for an answer goes away with it.
+      const stopped = new AbortController();
 
       const cleanup = (): void => {
         if (timer !== undefined) {
@@ -1013,21 +1017,26 @@ export class PythonPtcKernelManager {
         if (session.activeEval?.id === reqId) {
           session.activeEval = undefined;
         }
+        if (!session.alive) stopped.abort(new Error(res.error ?? 'The Python script was stopped.'));
         resolve(res);
       };
 
-      const onAbort = (): void => {
-        void this.teardownSession(session.sessionId);
+      /** Ends the script before its kernel, so that the reason given here is the one that counts. */
+      const stop = (error: string, why: { readonly timedOut: true } | { readonly aborted: true }): void => {
+        stopped.abort(new Error(error));
         finish({
           ok: false,
           stdout: '',
           stderr: '',
-          error: 'Python PTC execution aborted.',
-          toolCalls: 0,
+          error,
+          toolCalls: session.activeEval?.id === reqId ? session.activeEval.hostToolCalls : 0,
           backend: 'local-contained',
-          aborted: true,
+          ...why,
         });
+        void this.teardownSession(session.sessionId);
       };
+
+      const onAbort = (): void => stop('Python PTC execution aborted.', { aborted: true });
 
       if (ctx.signal.aborted) {
         onAbort();
@@ -1036,22 +1045,17 @@ export class PythonPtcKernelManager {
       ctx.signal.addEventListener('abort', onAbort, { once: true });
 
       timer = setTimeout(() => {
-        void this.teardownSession(session.sessionId);
-        finish({
-          ok: false,
-          stdout: '',
-          stderr: '',
-          error: `Python PTC evaluation timed out after ${timeoutMs}ms`,
-          toolCalls: 0,
-          backend: 'local-contained',
-          timedOut: true,
-        });
+        const calls = session.activeEval?.id === reqId ? session.activeEval.inFlightToolCalls : 0;
+        stop(
+          `Python PTC evaluation timed out after ${timeoutMs}ms and was stopped${calls > 0 ? ', and with it a tool call that was still running or waiting for approval' : ''}. The variables of this Python session are gone.`,
+          { timedOut: true },
+        );
       }, timeoutMs);
       unrefTimer(timer);
 
       session.activeEval = {
         id: reqId,
-        ctx,
+        ctx: { ...ctx, signal: AbortSignal.any([ctx.signal, stopped.signal]) },
         hostToolCalls: 0,
         inFlightToolCalls: 0,
         resolve: (res) => finish(res),
@@ -1096,7 +1100,9 @@ export class PythonPtcKernelManager {
     if (!tool) {
       return { ok: false, error: `Unknown tool "${name}".` };
     }
-    const parsed = tool.inputSchema.safeParse(args);
+    let parsed = tool.inputSchema.safeParse(args);
+    // An argument that has to be a JavaScript number takes a long one only rounded.
+    if (!parsed.success) parsed = tool.inputSchema.safeParse(JSON.parse(JSON.stringify(args)));
     if (!parsed.success) {
       return {
         ok: false,
@@ -1170,6 +1176,9 @@ export class PythonPtcKernelManager {
       }
     }
 
+    if (ctx.signal.aborted) {
+      return { ok: false, error: `"${name}" was not run: the script had already been stopped.` };
+    }
     const postCtx = this.withLiveContainment(ctx);
     const effectiveIsolateNetwork: boolean | undefined =
       postCtx.isolateNetwork === true || policyIsolateNetwork === true
@@ -1185,7 +1194,7 @@ export class PythonPtcKernelManager {
     if (!res.ok) {
       return {
         ok: false,
-        error: redactLocalText(res.error || res.output || `Tool "${name}" failed`, safeSecrets),
+        error: redactLocalText(toolFailureText(name, res), safeSecrets),
       };
     }
     return {

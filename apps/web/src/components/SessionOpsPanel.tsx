@@ -1,8 +1,9 @@
 import { Suspense, lazy, useState } from 'react';
 import { ArrowRightLeft, GitBranch, History, Layers, Link2, MessageSquare, Plus, Trash2, Users } from 'lucide-react';
-import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { describeLeftAlone, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { safeCopyText } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -77,7 +78,7 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
 
   const disabled = !client || busy;
 
-  const runRpc = async (label: string, fn: () => Promise<unknown>, okMsg?: string): Promise<unknown> => {
+  const runRpc = async <T = unknown>(label: string, fn: () => Promise<T>, okMsg?: string | ((res: T) => string)): Promise<unknown> => {
     if (!client || busy) return undefined;
     const req = hostGuard.capture();
     setBusy(true);
@@ -86,7 +87,7 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
       if (!hostGuard.isCurrent(req)) return undefined;
       setResultTitle(label);
       setResultJson(previewJson(res));
-      if (okMsg) onNotify(okMsg, 'success');
+      if (okMsg) onNotify(typeof okMsg === 'string' ? okMsg : okMsg(res), 'success');
       return res;
     } catch (err) {
       if (hostGuard.isCurrent(req) && !isStepUpCancelledError(err)) {
@@ -206,11 +207,11 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
                 disabled={disabled || !activeSessionId || !checkpointId.trim()}
                 onClick={() => void runRpc(
                   'session.restoreCheckpoint',
-                  () => callWithStepUp('session.restoreCheckpoint', {
+                  () => callWithStepUp<{ leftAlone?: readonly string[] }>('session.restoreCheckpoint', {
                     sessionId: activeSessionId!,
                     checkpointId: checkpointId.trim(),
                   }),
-                  'Restored session checkpoint',
+                  (res) => ['Restored session checkpoint', describeLeftAlone(res?.leftAlone)].filter(Boolean).join('. '),
                 )}
               >
                 <History size={12} /> Restore Checkpoint
@@ -451,7 +452,8 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
               disabled={disabled || !activeSessionId}
               onClick={async () => {
                 const req = hostGuard.capture();
-                const res = await runRpc(
+                let createdUrl = '';
+                await runRpc(
                   'share.create',
                   async () => {
                     const created = await callWithStepUp<{
@@ -468,15 +470,17 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
                     const shareUrl = token ? `${origin}/#/share/${encodeURIComponent(token)}` : '';
                     if (shareUrl && hostGuard.isCurrent(req)) {
                       setLastShareUrl(shareUrl);
-                      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-                        void navigator.clipboard.writeText(shareUrl).catch(() => {});
-                      }
+                      createdUrl = shareUrl;
                     }
                     return shareUrl ? { ...created, shareUrl } : created;
                   },
-                  'Created guest share link (copied URL to clipboard)',
                 );
-                void res;
+                if (!createdUrl) return;
+                const isCopied = await safeCopyText(createdUrl);
+                onNotify(
+                  isCopied ? 'Share link created and copied' : 'Share link created. "Copy URL" copies it.',
+                  'success',
+                );
               }}
             >
               <Plus size={12} /> Create Share Link
@@ -505,12 +509,12 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
                 type="button"
                 className="gv-btn"
                 onClick={() => {
-                  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-                    void navigator.clipboard.writeText(lastShareUrl).then(
-                      () => onNotify('Copied guest share URL to clipboard', 'success'),
-                      () => onNotify('Unable to copy share URL automatically', 'error'),
+                  void safeCopyText(lastShareUrl).then((isCopied) => {
+                    onNotify(
+                      isCopied ? 'Copied share link' : "This browser didn't copy the link. Select it and copy it by hand.",
+                      isCopied ? 'success' : 'error',
                     );
-                  }
+                  });
                 }}
               >
                 Copy URL

@@ -1787,6 +1787,17 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
     });
     expect(exprArrowEdit.status).toBe('not_found');
 
+    // Quotes in a regular expression or in text on the page must not carry the end of `a` into the next function.
+    for (const [path, body] of [['quote.ts', "return s.replace(/'/g, '');"], ['quote.tsx', "return <p>Don't stop</p>;"], ['quote.vue', "return s.replace(/'/g, '');"]] as const) {
+      const quoteEdit = await computeSingleEdit(`function a(s) {\n  ${body}\n}\nfunction b() {\n  const target = 'x';\n}\n`, {
+        path,
+        find: "const target = 'x';",
+        replace: "const target = 'y';",
+        hints: { in_function: 'a' },
+      });
+      expect(quoteEdit.status).toBe('not_found');
+    }
+
     // Finding #14: auto-repair collectUnknownParameters catches Object.prototype keys (`toString`, `valueOf`)
     const protoHints = collectUnknownParameters(
       'read',

@@ -11,8 +11,10 @@ import {
   detectSeatbeltPath,
   type SandboxBackend,
 } from './backends.ts';
+import { gitIdentityFolder, gitSettingsFiles } from './git-identity.ts';
 import { buildLandlockWrappedCommand } from './landlock.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
+import { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 import {
   assertNotForbiddenSystemCwd,
   collectRelocatedSensitiveEnvPaths,
@@ -34,29 +36,32 @@ import {
   SEATBELT_WRITE_ONLY_DENIED_HOME_ENTRIES,
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
+import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import { buildSeatbeltProfile } from './seatbelt.ts';
 import {
   hasActiveResourceLimits,
   normalizeContainmentResourceLimits,
 } from './resource-limits.ts';
+import { gitAccessFor, removePlanted } from './worktree-git.ts';
 
-function applyPostWrapResourceLimits(
-  result: {
-    readonly cmd: string[];
-    readonly sandboxedWithBwrap: boolean;
-    readonly sandboxBackend: SandboxBackend;
-    readonly containmentStatus: 'active' | 'unavailable' | 'host';
-    readonly containmentWarning?: string | undefined;
-  },
-  resourceLimits?: ContainmentResourceLimits,
-): {
+export interface WrappedCommand {
   readonly cmd: string[];
   readonly sandboxedWithBwrap: boolean;
   readonly sandboxBackend: SandboxBackend;
   readonly containmentStatus: 'active' | 'unavailable' | 'host';
   readonly containmentWarning?: string | undefined;
   readonly resourceLimitsApplied?: boolean | undefined;
-} {
+  /**
+   * Call it once the process has ended (or could not be started): it puts the files the command has newly made in the
+   * home folder in their place for good, and returns what is worth telling about them.
+   */
+  readonly release?: (() => readonly string[]) | undefined;
+}
+
+function applyPostWrapResourceLimits(
+  result: Omit<WrappedCommand, 'resourceLimitsApplied'>,
+  resourceLimits?: ContainmentResourceLimits,
+): WrappedCommand {
   if (!resourceLimits || !hasActiveResourceLimits(resourceLimits)) {
     return result;
   }
@@ -97,16 +102,13 @@ export function wrapContainedCommand(
     readonly extraRoBinds?: readonly string[] | undefined;
     readonly extraRwBinds?: readonly string[] | undefined;
     readonly readOnlyCwd?: boolean | undefined;
+    /** For programs of others, such as plugins: nothing of the repository around their folder is shown to them. */
+    readonly ownFolderOnly?: boolean | undefined;
+    /** For a command that starts no other program by its name, such as Git runs of GoodVibes itself. */
+    readonly noOtherPrograms?: boolean | undefined;
     readonly resourceLimits?: ContainmentResourceLimits | undefined;
   },
-): {
-  readonly cmd: string[];
-  readonly sandboxedWithBwrap: boolean;
-  readonly sandboxBackend: SandboxBackend;
-  readonly containmentStatus: 'active' | 'unavailable' | 'host';
-  readonly containmentWarning?: string | undefined;
-  readonly resourceLimitsApplied?: boolean | undefined;
-} {
+): WrappedCommand {
   const needsBoundary = options.boundary === 'required' || options.isolateNetwork === true;
   const wantSandbox = Boolean(options.useBubblewrap || needsBoundary);
   if (wantSandbox) {
@@ -150,11 +152,20 @@ export function wrapContainedCommand(
       ...(realHome ? SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
       ...relocatedWriteDeniedEntries.map((e) => e.path),
     ];
+    // The same protected paths are asked for again and again while one command is prepared.
+    const realTargets = new Map<string, string>();
+    const realTargetOf = (path: string): string => {
+      const known = realTargets.get(path);
+      if (known !== undefined) return known;
+      const found = resolveRealOrParent(path);
+      realTargets.set(path, found);
+      return found;
+    };
     const expandBwrapTargets = (targets: readonly string[]): string[] =>
       targets.flatMap((d) => {
         const list = [d];
         try {
-          const resolved = resolveRealOrParent(d);
+          const resolved = realTargetOf(d);
           if (
             resolved !== d
             && !isProtectedCoverRoot(resolved)
@@ -180,6 +191,36 @@ export function wrapContainedCommand(
       )
     ) {
       throw new Error(`Refused to sandbox command with working directory inside sensitive path (${realCwd}).`);
+    }
+    // No Git command works in a worktree without the Git folder of its project, or in a folder of a repository without
+    // the rest of it. The home folder and what lies above it are never shown for that.
+    const mayShowRepository = (top: string): boolean => {
+      if (
+        isProtectedCoverRoot(top)
+        || matchesForbiddenSystemPath(top)
+        || /^(?:(?:\/private)?\/var\/tmp|\/dev\/shm)\//.test(top)
+        || (realHome !== '' && isPathAtOrInside(realHome, top))
+        || (/^\/(?:home|Users)\//.test(top) && !(realHome !== '' && isPathAtOrInside(top, realHome)))
+      ) {
+        return false;
+      }
+      const above = expandedDeniedTargets.filter((d) => isPathAtOrInside(top, d));
+      return above.length === 0
+        || (isV4GoodVibesWorktreePath(top, realHome) && above.every((d) => isWorktreeExemptProductHome(d, top, true)));
+    };
+    const attached = (options.extraRwBinds ?? []).filter((path) => !isV4GoodVibesWorktreePath(path, realHome));
+    const { folders: gitFolders, around } = gitAccessFor({
+      writable: options.readOnlyCwd ? attached : [realCwd, ...attached],
+      readOnly: options.readOnlyCwd ? [realCwd, ...(options.extraRoBinds ?? [])] : (options.extraRoBinds ?? []),
+      mayShow: options.ownFolderOnly ? undefined : mayShowRepository,
+      hidden: expandedDeniedTargets,
+    });
+    if (gitFolders.length > 0) {
+      options = {
+        ...options,
+        extraRwBinds: [...(options.extraRwBinds ?? []), ...gitFolders.filter((git) => git.writable).map((git) => git.path)],
+        extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.filter((git) => !git.writable).map((git) => git.path)],
+      };
     }
 
     if (bwrap) {
@@ -301,6 +342,18 @@ export function wrapContainedCommand(
         }
       }
 
+      // The command is nearly always a shell, so the programs it starts by name have to be there too, read-only.
+      const shownWritable = [realCwd, ...(options.extraRwBinds ?? []).filter((raw) => raw && existsSync(raw)).map((raw) => resolveRealOrParent(raw))];
+      for (const { at, source } of options.noOtherPrograms ? [] : programPlaces(process.env['PATH'], realHome)) {
+        if (source !== LINUXBREW_FOLDER && isBlockedAutoBindDir(source)) continue;
+        if (addedRoBinds.some((root) => isPathAtOrInside(at, root))) continue;
+        if (shownWritable.some((root) => isPathAtOrInside(at, root) || isPathAtOrInside(root, at))) continue;
+        const isDenied = (path: string): boolean => expandedDeniedTargets.some((d) => isPathAtOrInside(path, d) || isPathAtOrInside(d, path));
+        if (isDenied(at) || (source !== at && isDenied(source))) continue;
+        seenRoBinds.add(at);
+        addedRoBinds.push(at);
+      }
+
       // If /etc/resolv.conf is a symlink into /run (e.g. systemd-resolved), bind ONLY that resolved file
       // when network is not isolated so DNS lookups succeed inside bwrap without exposing /run.
       if (!options.isolateNetwork && existsSync('/etc/resolv.conf')) {
@@ -397,6 +450,10 @@ export function wrapContainedCommand(
         seenRwBinds.add(realRw);
         addedRwBinds.push(realRw);
         extraRwBindsArgs.push('--bind', realRw, realRw);
+        const git = gitFolders.find((folder) => folder.path === realRw);
+        // As a mount of its own, a folder can't be moved away with what is fixed in it.
+        for (const path of git?.onTheWay ?? []) extraRwBindsArgs.push('--bind', path, path);
+        for (const path of git?.fixed ?? []) extraRwBindsArgs.push('--ro-bind', path, path);
       }
 
       // Cover sensitive $HOME subpaths (including ~/.goodvibes, ~/.ssh, ~/.aws, ~/.cargo/credentials*,
@@ -422,7 +479,7 @@ export function wrapContainedCommand(
         '.cargo/credentials', '.cargo/credentials.toml',
         '.config/git/config', '.config/git/credentials', '.config/hub',
       ]);
-      const hostBoundRoots = [...new Set([realCwd, ...addedRoBinds, ...addedRwBinds])];
+      const hostBoundRoots = [...new Set([realCwd, ...addedRoBinds, ...addedRwBinds, ...around])];
       const writableBoundRoots = cwdIsReadOnly
         ? [...new Set(addedRwBinds)]
         : [...new Set([realCwd, ...addedRwBinds])];
@@ -436,7 +493,7 @@ export function wrapContainedCommand(
       // including a read-only cwd nested inside an extraRwBinds ancestor — is emitted AFTER
       // `--bind realCwd realCwd` / `extraRwBindsArgs` (and overlay mounts) and BEFORE `sensitiveCovers`,
       // preventing writable root binds or intermediate overlays from overmounting nested RO binds.
-      const preRwRoBinds: string[] = [];
+      const preRwRoBinds: string[] = around.flatMap((top) => ['--ro-bind', top, top]);
       const postRwRoBindPaths: string[] = [];
       for (const roPath of addedRoBinds) {
         if (isStrictlyInsideAnyRoot(roPath, writableBoundRoots)) {
@@ -532,7 +589,7 @@ export function wrapContainedCommand(
       const addSpec = (spec: BwrapSensitiveSpec): void => {
         upsertSpec(spec);
         try {
-          const resolved = resolveRealOrParent(spec.target);
+          const resolved = realTargetOf(spec.target);
           if (resolved !== spec.target && !isRealTargetProtectedOrHomeAncestor(resolved)) {
             const origSt = pathEntryLstat(spec.target);
             const resolvedSt = pathEntryLstat(resolved);
@@ -747,7 +804,7 @@ export function wrapContainedCommand(
         // Also register overlay ancestors for symlink-resolved targets inside writableBoundRoots
         // (e.g. `~/.bashrc -> ~/dotfiles/bashrc` overlays `~/dotfiles` so `mv ~/dotfiles ...` returns EBUSY!).
         try {
-          const realTarget = resolveRealOrParent(spec.target);
+          const realTarget = realTargetOf(spec.target);
           if (
             realTarget !== spec.target
             && !isRealTargetProtectedOrHomeAncestor(realTarget)
@@ -803,12 +860,30 @@ export function wrapContainedCommand(
         return false;
       };
       const overlayMounts: string[] = [];
+      // Folders the command can't write to for real: it gets an error there instead of losing what it writes.
+      const readOnlyOverlays: string[] = [];
+      const standIns = sortedParentOverlays.length > 0 ? StandInFolders.open(rawHome) : null;
+      if (standIns) carryOverNewFiles();
       for (const overlayDir of sortedParentOverlays) {
-        overlayMounts.push('--tmpfs', overlayDir);
         const sourceDir = overlayDirs.get(overlayDir) ?? null;
-        if (!sourceDir) continue;
-        // Re-validate sourceDir against the finalized sensitive target set (including symlink-resolved targets).
-        if (isForbiddenOverlaySourceDir(sourceDir, overlayDir)) continue;
+        let realDir = sourceDir;
+        if (!realDir && pathEntryLstat(overlayDir) === null) {
+          try {
+            realDir = resolveRealOrParent(overlayDir);
+          } catch {
+            // A circular link on the way to it.
+          }
+        }
+        // Re-validate against the finalized sensitive target set (including symlink-resolved targets).
+        if (realDir && isForbiddenOverlaySourceDir(realDir, overlayDir)) realDir = null;
+        const standIn = realDir ? standIns?.addFolder(realDir, overlayDir) : null;
+        if (standIn) {
+          overlayMounts.push('--bind', standIn, overlayDir);
+        } else {
+          overlayMounts.push('--tmpfs', overlayDir);
+          readOnlyOverlays.push('--remount-ro', overlayDir);
+        }
+        if (!sourceDir || !realDir) continue;
         let children: string[] = [];
         try {
           children = readdirSync(sourceDir);
@@ -837,8 +912,14 @@ export function wrapContainedCommand(
           const childSt = pathEntryLstat(childHostPath);
           if (!childSt) continue;
           if (childSt.isDirectory() || childSt.isFile()) {
-            overlayMounts.push('--bind', childHostPath, childMountPath);
+            // `-try`: a temporary file of another program may be gone before the sandbox starts.
+            overlayMounts.push('--bind-try', childHostPath, childMountPath);
           } else if (childSt.isSymbolicLink()) {
+            const madeByRunningCommand = newFolderBehindLink(childHostPath);
+            if (madeByRunningCommand) {
+              overlayMounts.push('--bind-try', madeByRunningCommand, childMountPath);
+              continue;
+            }
             let safeLink = false;
             try {
               const resolvedChild = resolveRealOrParent(childHostPath);
@@ -965,8 +1046,32 @@ export function wrapContainedCommand(
         }
       }
 
+      standIns?.begin(
+        [...overlayMounts, ...postRwRoBinds, ...sensitiveCovers],
+        [...coveredSensitiveTargets, ...postRwRoBindPaths, ...effectiveNonexistentNestedRoPaths],
+      );
+
+      // In place of the settings of the computer, so that every other setting still comes before it. Only where the
+      // person's own settings files are covered it takes their place: Git gives up when it can't open them.
+      const settingsAreCovered = realHome !== '' && gitSettingsFiles(realHome).some((file) => isStrictlyInsideAnyRoot(file, hostBoundRoots));
+      const gitIdentity = gitIdentityFolder(realHome, [realCwd, ...addedRwBinds, ...safeExtraRoPaths, ...around], !settingsAreCovered);
+      const gitIdentityArgs = [
+        ...(gitIdentity ? ['--ro-bind', gitIdentity, '/run/goodvibes-git'] : []),
+        ...(settingsAreCovered
+          ? ['--setenv', 'GIT_CONFIG_GLOBAL', gitIdentity ? '/run/goodvibes-git/0' : '/dev/null']
+          : gitIdentity ? ['--setenv', 'GIT_CONFIG_SYSTEM', '/run/goodvibes-git/0'] : []),
+      ];
+
       return applyPostWrapResourceLimits(
         {
+          ...(standIns || gitFolders.length > 0
+            ? {
+                release: () => {
+                  removePlanted(gitFolders);
+                  return standIns?.finish() ?? [];
+                },
+              }
+            : {}),
           cmd: [
             bwrap,
             '--ro-bind', '/usr', '/usr',
@@ -986,6 +1091,8 @@ export function wrapContainedCommand(
             ...overlayMounts,
             ...postRwRoBinds,
             ...sensitiveCovers,
+            ...readOnlyOverlays,
+            ...gitIdentityArgs,
             '--chdir', realCwd,
             '--unshare-pid',
             '--unshare-ipc',
@@ -1004,6 +1111,7 @@ export function wrapContainedCommand(
         options.resourceLimits,
       );
     }
+    const gitIdentity = gitIdentityFolder(realHome, [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? []), ...around], false) ?? undefined;
     if (seatbelt) {
       const seatbeltRoFiles: string[] = [];
       const firstArg = argv[0];
@@ -1015,6 +1123,10 @@ export function wrapContainedCommand(
           if (realBin !== resolvedBin) seatbeltRoFiles.push(realBin);
         }
       }
+      const programFolders: string[] = [];
+      for (const { at, source } of options.noOtherPrograms ? [] : programPlaces(process.env['PATH'], realHome)) {
+        (statSync(source).isDirectory() ? programFolders : seatbeltRoFiles).push(at);
+      }
       const effectivePrivateTmpDir = options.privateTmpDir?.trim()
         ? options.privateTmpDir.trim()
         : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
@@ -1024,12 +1136,17 @@ export function wrapContainedCommand(
             seatbelt,
             '-p',
             buildSeatbeltProfile(realCwd, Boolean(options.isolateNetwork), rawHome, effectivePrivateTmpDir, {
-              extraRoBinds: options.extraRoBinds,
+              extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.flatMap((git) => (git.writable ? [...git.fixed, ...git.missing] : []))],
               extraRwBinds: options.extraRwBinds,
+              around,
               extraRoFiles: seatbeltRoFiles,
+              programFolders,
+              gitIdentity,
               readOnlyCwd: options.readOnlyCwd,
             }),
             '--',
+            // Git gives up when it can't open the person's own settings, so it gets others in their place.
+            '/usr/bin/env', `GIT_CONFIG_GLOBAL=${gitIdentity ? join(gitIdentity, '0') : '/dev/null'}`,
             ...argv,
           ],
           sandboxedWithBwrap: false,
@@ -1051,10 +1168,18 @@ export function wrapContainedCommand(
             cwd: realCwd,
             isolateNetwork: options.isolateNetwork,
             privateTmpDir: effectivePrivateTmpDir,
-            extraRoBinds: options.extraRoBinds,
+            around,
+            // With Landlock no new file can be made in a folder that holds something fixed, and Git has to make some in
+            // the folder of the worktree. A repository without one can be read but not committed to.
+            extraRoBinds: [
+              ...(options.extraRoBinds ?? []),
+              ...gitFolders.flatMap((git) => git.fixed.filter((path) => dirname(path) === git.path)),
+            ],
             extraRwBinds: options.extraRwBinds,
             readOnlyCwd: options.readOnlyCwd,
             homeDir: rawHome,
+            gitIdentity,
+            noOtherPrograms: options.noOtherPrograms,
           }),
           sandboxedWithBwrap: false,
           sandboxBackend: 'landlock',

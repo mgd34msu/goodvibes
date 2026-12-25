@@ -25,4 +25,13 @@ export const MOD_WATCHERS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       }
     },
   },
+  {
+    version: 2,
+    name: 'mod_watchers_v2_project',
+    checksumSource: 'ALTER TABLE mod_watchers ADD COLUMN project_id TEXT;',
+    up(db: Database): void {
+      const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_watchers)').all().map((c) => c.name));
+      if (!cols.has('project_id')) db.exec('ALTER TABLE mod_watchers ADD COLUMN project_id TEXT');
+    },
+  },
 ];

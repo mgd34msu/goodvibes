@@ -67,7 +67,7 @@ Ensure `~/.local/bin` is on your `PATH`.
    ```sh
    goodvibes web --port 4878 --open
    ```
-   Opening `http://127.0.0.1:4878/` from a local browser connects automatically via loopback same-origin bootstrap without manually copying bearer tokens.
+   Opening `http://localhost:4878/` from a local browser connects automatically via loopback same-origin bootstrap without manually copying bearer tokens.
 4. **Authenticate a provider or subscription:**
    - Run `/login` (or `/providers`) inside the TUI to sign in via **OpenAI ChatGPT / Codex OAuth**, **GitHub Copilot Device Flow**, **Claude Code**, or to store an encrypted API key for any of the **54 built-in providers** (or custom providers in `~/.goodvibes/v4/providers.json`).
    - Run `/model` to pick your default model (automatically persisted in `model.default` across restarts).

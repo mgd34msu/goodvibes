@@ -14,7 +14,7 @@ GoodVibes v4.3.0 is an autonomous coding agent and personal assistant that runs 
 
 Most AI coding tools live inside a single terminal tab: close the tab and work stops; try to let them run and you either drown in `Allow? [y/N]` prompts or turn safety off completely. GoodVibes is built around a persistent local daemon (`127.0.0.1:4878`), a single event-sourced WAL SQLite log, and a two-model architecture — your frontier model does the real work, while an optional fast decision model (**Jev** / System One) handles routine approvals and guardrails inside real OS sandboxing (`bubblewrap` / Landlock on Linux, Seatbelt on macOS).
 
-Start a task in the terminal, spin up parallel agents in isolated git worktrees, and keep moving. Open `http://127.0.0.1:4878/` in your local browser (with seamless loopback auto-connect) or launch the native Tauri v2 Desktop app to steer running sessions, inspect diffs, or use xterm terminals. Approve high-stakes calls from your phone with WebAuthn passkey step-up, connect across machines via E2EE Noise-NK relay, Tailscale, Cloudflare Zero Trust, Peer Links, or Cluster Mesh, or check in from Telegram, Slack, Discord, Signal, WhatsApp, or Matrix.
+Start a task in the terminal, spin up parallel agents in isolated git worktrees, and keep moving. Open `http://localhost:4878/` in your local browser (with seamless loopback auto-connect) or launch the native Tauri v2 Desktop app to steer running sessions, inspect diffs, or use xterm terminals. Approve high-stakes calls from your phone with WebAuthn passkey step-up, connect across machines via E2EE Noise-NK relay, Tailscale, Cloudflare Zero Trust, Peer Links, or Cluster Mesh, or check in from Telegram, Slack, Discord, Signal, WhatsApp, or Matrix.
 
 Bring your own models — **54 built-in providers** (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), custom `~/.goodvibes/v4/providers.json` endpoints, automatic same-tier multi-provider failover (`multi/<slug>`), or sandboxed external CLI harnesses (`claude-code`, `codex`, `opencode`, `muse`, `acp`).
 
@@ -52,7 +52,7 @@ goodvibes              # unified terminal app (coding, personal assistant, auton
 <summary>More install options (background service, Web UI, local dev, uninstall)</summary>
 
 - **Background daemon service (`systemd --user` / `launchd`):** `goodvibes service install && goodvibes service start`
-- **Local Web UI:** `goodvibes web --port 4878` and open `http://127.0.0.1:4878/`
+- **Local Web UI:** `goodvibes web --port 4878` and open `http://localhost:4878/`
 - **Local development:** `bun run validate` (20 automated CI checks), `bun run dev:daemon`, `bun run dev:cli`, `bun run dev:web`
 - **Uninstall binaries/shims (keeps `~/.goodvibes/`):** `./scripts/uninstall.sh`
 
@@ -70,7 +70,7 @@ One install ships unified surfaces backed by the same local daemon, settings, me
 | --- | --- |
 | **`goodvibes`** | Unified borderless 2D cell-grid terminal app with 71 declarative slash commands, workspace modals, parallel worktree agents, checkpoints/rewind, MCP/ACP, `--ssh` remote mode, `/hosts` switching, and headless `goodvibes run`. ([guide](docs/terminal-app.md)) |
 | **`goodvibes-daemon`** | Always-on local control plane (`127.0.0.1:4878`) holding WAL SQLite sessions, versioned migrations, WAL read worker, OS-keychain-backed encrypted secrets, unified MCP Gateway, multi-user OIDC/SSO & shared rooms, Thread Handoff v2, schedules, watchers, workflows, chat channels, QR remote pairing, E2EE Noise-NK relay, Cloudflare Zero Trust, and Cluster Mesh. ([guide](docs/architecture.md)) |
-| **Web UI** | Shared React browser app served at `http://127.0.0.1:4878/` (`goodvibes web`) with local loopback auto-connect and installable as a mobile PWA (`goodvibes pair`) for live chat, approvals, Fleet DAG, Diff Multibuffer, xterm PTY, Phone Node, and multi-host switching. ([guide](docs/web-desktop-and-remote.md)) |
+| **Web UI** | Shared React browser app served at `http://localhost:4878/` (`goodvibes web`) with local loopback auto-connect and installable as a mobile PWA (`goodvibes pair`) for live chat, approvals, Fleet DAG, Diff Multibuffer, xterm PTY, Phone Node, and multi-host switching. ([guide](docs/web-desktop-and-remote.md)) |
 | **Desktop App** | Native Tauri v2 desktop shell (`apps/desktop`) wrapping the shared Web UI with hardened CSP, deep-link validation, and daemon lifecycle integration. ([guide](docs/web-desktop-and-remote.md)) |
 
 Inside the TUI:
@@ -275,7 +275,7 @@ Ensure `~/.local/bin` is on your `PATH`.
    ```sh
    goodvibes web --port 4878 --open
    ```
-   Opening `http://127.0.0.1:4878/` from a local browser connects automatically via loopback same-origin bootstrap without manually copying bearer tokens.
+   Opening `http://localhost:4878/` from a local browser connects automatically via loopback same-origin bootstrap without manually copying bearer tokens.
 4. **Authenticate a provider or subscription:**
    - Run `/login` (or `/providers`) inside the TUI to sign in via **OpenAI ChatGPT / Codex OAuth**, **GitHub Copilot Device Flow**, **Claude Code**, or to store an encrypted API key for any of the **54 built-in providers** (or custom providers in `~/.goodvibes/v4/providers.json`).
    - Run `/model` to pick your default model (automatically persisted in `model.default` across restarts).
@@ -725,7 +725,7 @@ bun run dev:web
 
 ### Seamless Local Loopback Browser Auto-Connect
 
-Opening **`http://127.0.0.1:4878/`** from a browser on the same machine connects automatically without manually copying bearer tokens:
+Opening **`http://localhost:4878/`** from a browser on the same machine connects automatically without manually copying bearer tokens (`http://127.0.0.1:4878/` works too, but browsers have no passkeys there):
 
 - The daemon injects a per-process bootstrap token into the served local HTML (`<meta name="gv-local-bootstrap">`).
 - The WebUI exchanges it via same-origin `POST /api/local-session` with the `x-goodvibes-local-bootstrap` header, `Sec-Fetch-Site: same-origin`, and strict loopback `Host` / `Origin` matching.
@@ -842,7 +842,7 @@ GoodVibes v4.3.0 keeps its core spine small and fast by packaging **37 opt-in mo
 | `mod-knowledge` | `@goodvibes/mod-knowledge` | Structured knowledge graphs, wiki notes, and semantic retrieval |
 | `mod-skills` | `@goodvibes/mod-skills` | Workspace & user `SKILL.md` discovery and invocation |
 | `mod-templates` | `@goodvibes/mod-templates` | Reusable parameterized prompt templates (global and per-project) |
-| `mod-bookmarks` | `@goodvibes/mod-bookmarks` | Saved transcript blocks and redacted snippet bookmarks |
+| `mod-bookmarks` | `@goodvibes/mod-bookmarks` | Saved web links with notes and tags; agents see the links without sign-in data |
 | `mod-owner-profile` | `@goodvibes/mod-owner-profile` | Owner preferences & profile context (stripped on `export` redaction) |
 
 ### Automation, Browser & Scheduling (5)
@@ -1266,7 +1266,7 @@ GoodVibes v4.3.0 enforces defense in depth across its spine, drivers, tools, dae
 - **Linux `bubblewrap` (`bwrap`), Landlock / cgroup v2 & macOS Seatbelt**:
   - Primary Linux isolation (including Windows via WSL2) runs under `bwrap` with isolated mount/PID/IPC/UTS namespaces, `--new-session` (TIOCSTI defense), `--die-with-parent`, read-only system trees (`/usr`, `/bin`, `/lib`, `/opt`, `/nix/store`, `/etc`), tmpfs overlays hiding `~/.goodvibes` and sensitive `$HOME` paths, private per-command temp directories, cgroup v2 resource limits when available, and optional `--unshare-net`.
   - On Linux kernels with Landlock LSM enabled where `bwrap` is unavailable, `@goodvibes/sandbox` detects and falls back to kernel **Landlock** (`landlock_create_ruleset`, `landlock_add_rule`, `PR_SET_NO_NEW_PRIVS`, `landlock_restrict_self`).
-- **macOS Seatbelt (`sandbox-exec`)**: `(deny default)` allowlist profiles restricting writes to the workspace `cwd` + private temp directory + `/dev/null`, with explicit `file-read*` denials over sensitive `$HOME` credential/keychain/browser/`.goodvibes` paths plus `/etc/shadow` and `/etc/master.passwd`, and optional `(deny network*)`.
+- **macOS Seatbelt (`sandbox-exec`)**: `(deny default)` allowlist profiles restricting writes to the workspace `cwd` + the Git folder of its repository (without its hooks and settings, if that folder lies outside of `cwd`) + private temp directory + `/dev/null`, with explicit `file-read*` denials over sensitive `$HOME` credential/keychain/browser/`.goodvibes` paths plus `/etc/shadow` and `/etc/master.passwd`, and optional `(deny network*)`.
 - **Sanitized Child Environments**: Strips ambient secret environment variables and dynamic-linker / runtime injection variables (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `BASH_ENV`, `NODE_OPTIONS`).
 - **Canonical Containment Enforcement**: Core shell tools, external CLI harnesses, and out-of-process stdio MCP servers route through `wrapContainedCommand` / `runContained`, enforced via AST checks in `scripts/architecture-check.ts`.
 
@@ -1293,7 +1293,7 @@ GoodVibes v4.3.0 enforces defense in depth across its spine, drivers, tools, dae
 ### Per-Principal Daemon Isolation & Remote Access (`apps/daemon`, `@goodvibes/relay-protocol`, `mod-remote-access`, `mod-cloudflare`)
 
 - **Per-Principal WS/SSE/RPC Isolation (`apps/daemon/src/auth-principals.ts`)**: Enforces strict separation across `owner`, paired device, restricted device, peer-link, and session-scoped principals across HTTP endpoints, WebSocket subscriptions, SSE streams, and RPC dispatch. Snapshots and event envelopes are sanitized per principal so restricted or session-scoped clients cannot observe unrelated domains or sessions.
-- **Local Loopback Auth & Auto-Connect**: Daemon stores a `0600` bearer token in `~/.goodvibes/v4/daemon.json` and verifies tokens in constant time. Local browser auto-connect at `http://127.0.0.1:4878/` requires a same-origin `POST /api/local-session` presenting a daemon-minted bootstrap header (`x-goodvibes-local-bootstrap`), verified `Sec-Fetch-Site: same-origin` / `Host` / `Origin` match, and Linux `/proc/net/tcp*` peer-UID verification (failing closed to explicit bearer sign-in when peer-UID verification is unavailable).
+- **Local Loopback Auth & Auto-Connect**: Daemon stores a `0600` bearer token in `~/.goodvibes/v4/daemon.json` and verifies tokens in constant time. Local browser auto-connect at `http://localhost:4878/` requires a same-origin `POST /api/local-session` presenting a daemon-minted bootstrap header (`x-goodvibes-local-bootstrap`), verified `Sec-Fetch-Site: same-origin` / `Host` / `Origin` match, and Linux `/proc/net/tcp*` peer-UID verification (failing closed to explicit bearer sign-in when peer-UID verification is unavailable).
 - **Noise-NK E2EE Relay & WebAuthn Passkey Step-Up**: Remote relay traffic uses a Noise-NK-shaped handshake (`P-256` and `X25519`) with `aes-256-gcm` / `chacha20-poly1305` AEAD, transcript- and counter-bound AAD, and deterministic SAS verification codes. Privileged remote RPCs enforce WebAuthn passkey step-up (`ES256`, `EdDSA`, `RS256`) with bounded CBOR parsing and monotonic `signCount` clone detection.
 - **Cloudflare Zero Trust & Peer Links**: Verifies Cloudflare Access JWTs (`RS256`/`ES256`) against cached JWKS endpoints, blocks cross-origin/HTTP-downgrade redirects when forwarding Access service-token headers, and holds sessions started or handed over through a peer link at or below the level picked for that link.
 

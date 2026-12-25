@@ -49,7 +49,7 @@ describe('mod-triggers bus cursor monotonicity across event archival', () => {
         }),
       );
 
-      expect(getSchemaVersion(sink.db, 'mod-triggers')).toBe(1);
+      expect(getSchemaVersion(sink.db, 'mod-triggers')).toBe(2);
 
       const oldTs = Date.now() - 10 * 24 * 60 * 60 * 1000;
       const appended = sink.commit([

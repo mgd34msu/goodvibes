@@ -20,6 +20,7 @@ import {
   SEATBELT_DENIED_HOME_SUBPATHS,
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
+import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 
 const LANDLOCK_BUN_LAUNCHER = [
   'import { constants, fstatSync } from "node:fs";',
@@ -118,6 +119,7 @@ const LANDLOCK_BUN_LAUNCHER = [
   '    }',
   '  }',
   '}',
+  'for (const [k, v] of Object.entries(cfg.env || {})) libc.setenv(Buffer.from(k + "\\0"), Buffer.from(v + "\\0"), 1);',
   'libc.unsetenv(Buffer.from("BUN_BE_BUN\\0"));',
   'const argvBufs = cmd.map((s) => Buffer.from(String(s) + "\\0"));',
   'const argvPtrs = new BigUint64Array(argvBufs.length + 1);',
@@ -145,6 +147,11 @@ export function buildLandlockWrappedCommand(
     readonly extraRwBinds?: readonly string[] | undefined;
     readonly readOnlyCwd?: boolean | undefined;
     readonly homeDir?: string | undefined;
+    /** Repositories around the shown folders (`gitAccessFor`): readable, and no more writable than without them. */
+    readonly around?: readonly string[] | undefined;
+    /** The folder of `gitIdentityFolder`. */
+    readonly gitIdentity?: string | undefined;
+    readonly noOtherPrograms?: boolean | undefined;
   },
 ): string[] {
   if (options.isolateNetwork) {
@@ -342,6 +349,11 @@ export function buildLandlockWrappedCommand(
       }
     }
   }
+  // The command is nearly always a shell, so the programs it starts by name have to be readable too.
+  for (const { at, source } of options.noOtherPrograms ? [] : programPlaces(process.env['PATH'], realHome)) {
+    // Landlock goes by real paths and leaves links alone.
+    if (source === LINUXBREW_FOLDER || (isSafeLandlockExtra(source, false) && !overlapsDenied(at))) roSet.add(source);
+  }
   const safeExtraRoPaths: string[] = [];
   for (const rawRo of options.extraRoBinds ?? []) {
     if (!rawRo || !rawRo.trim()) continue;
@@ -463,38 +475,40 @@ export function buildLandlockWrappedCommand(
     }
   };
 
-  if (cwdIsReadOnly) {
-    // Never add a read-only cwd to rwSet; grant RO access to realCwd (or its non-sensitive children if cwd contains denied targets).
-    const deniedStrictlyInsideCwd = expandedDenied.some(
-      (d) => !isWorktreeExemptProductHome(d, realCwd, isRealCwdGoodVibesWorktree) && isPathStrictlyInside(d, realCwd),
+  // Grant RO access to a folder, or to its non-sensitive children if it contains denied targets.
+  const grantRo = (root: string, isV4Wt: boolean): void => {
+    const deniedStrictlyInside = expandedDenied.some(
+      (d) => !isWorktreeExemptProductHome(d, root, isV4Wt) && isPathStrictlyInside(d, root),
     );
-    if (!deniedStrictlyInsideCwd) {
-      roSet.add(realCwd);
-    } else {
-      let entries: string[] = [];
+    if (!deniedStrictlyInside) {
+      roSet.add(root);
+      return;
+    }
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(root);
+    } catch {
+      entries = [];
+    }
+    for (const entry of entries) {
+      const child = join(root, entry);
+      let childReal: string;
       try {
-        entries = readdirSync(realCwd);
+        childReal = resolveRealOrParent(child);
       } catch {
-        entries = [];
+        continue;
       }
-      for (const entry of entries) {
-        const child = join(realCwd, entry);
-        let childReal: string;
-        try {
-          childReal = resolveRealOrParent(child);
-        } catch {
-          continue;
-        }
-        const relToCwd = relative(realCwd, childReal);
-        if (!relToCwd || escapesRelative(relToCwd)) continue;
-        if (
-          !overlapsDenied(child, isRealCwdGoodVibesWorktree)
-          && !overlapsDenied(childReal, isRealCwdGoodVibesWorktree)
-        ) {
-          roSet.add(childReal);
-        }
+      const relToRoot = relative(root, childReal);
+      if (!relToRoot || escapesRelative(relToRoot)) continue;
+      if (!overlapsDenied(child, isV4Wt) && !overlapsDenied(childReal, isV4Wt)) {
+        roSet.add(childReal);
       }
     }
+  };
+  for (const top of options.around ?? []) grantRo(top, isV4GoodVibesWorktreePath(top, realHome));
+  if (cwdIsReadOnly) {
+    // Never add a read-only cwd to rwSet.
+    grantRo(realCwd, isRealCwdGoodVibesWorktree);
   } else {
     grantRwExcludingSubtrees(realCwd, isRealCwdGoodVibesWorktree);
     // When realCwd had only nested extraRoBinds excluded (no sensitive read-denied subtrees),
@@ -534,11 +548,14 @@ export function buildLandlockWrappedCommand(
     }
   }
 
+  if (options.gitIdentity) roSet.add(options.gitIdentity);
   const configJson = JSON.stringify({
     ro: [...roSet],
     rw: [...rwSet],
     abi: options.abiVersion,
     tmpdir: tmpTarget,
+    // Git gives up when it can't open the person's own settings, so it gets others in their place.
+    env: { GIT_CONFIG_GLOBAL: options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null' },
   });
   const launcherPath = options.launcherPath?.trim() || process.execPath;
   return [launcherPath, '-e', LANDLOCK_BUN_LAUNCHER, '--', configJson, ...effectiveArgv];

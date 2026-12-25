@@ -57,7 +57,7 @@ describe('/workflows slash command non-blocking start and --wait flag', () => {
     // 1. Default `/workflows run <id>` uses non-blocking workflows.start
     const out1: string[] = [];
     await wfCmd.run(['run', 'release-check'], makeCtx(client, out1));
-    expect(calls[0]).toEqual({ method: 'workflows.start', params: { workflowId: 'release-check' } });
+    expect(calls[0]).toEqual({ method: 'workflows.start', params: { workflowId: 'release-check', from: { sessionId: 'sess_1' } } });
     expect(out1.join('')).toContain('Started workflow run wfrun_start_1 [running]');
 
     // 2. `/workflows run <id> --wait` calls workflows.start + workflows.runDetail (never blocking workflows.run)

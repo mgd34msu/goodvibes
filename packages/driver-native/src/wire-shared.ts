@@ -857,6 +857,7 @@ export async function readSseLines(
         break;
       }
       if (!value) continue;
+      notePieceOfAnswer();
       totalBytes += value.byteLength;
       if (totalBytes > maxTotalBytes) {
         throw new Error(`Provider SSE stream exceeded ${maxTotalBytes} byte total cap`);
@@ -1168,16 +1169,25 @@ function toPinnedBody(body: RequestInit['body']): string | Uint8Array | undefine
   throw new Error('Unsupported request body type for pinned provider transport');
 }
 
-export type ProviderResponseHeaderObserver = (headers: Headers, status: number) => void;
+export interface ProviderResponseObserver {
+  readonly onHeaders: (headers: Headers, status: number) => void;
+  /** A piece of the answer arrived, also when it holds nothing to show yet. */
+  readonly onPiece?: (() => void) | undefined;
+}
 
-const responseHeaderObserverStorage = new AsyncLocalStorage<ProviderResponseHeaderObserver>();
+const responseObserverStorage = new AsyncLocalStorage<ProviderResponseObserver>();
 
-/** Run an async provider call with a live HTTP response-header observer (preserves SSRF-pinned fetchImpl === fetch). */
-export function withResponseHeaderObserver<T>(
-  observer: ProviderResponseHeaderObserver,
+/** Run an async provider call with a live observer of its HTTP response (preserves SSRF-pinned fetchImpl === fetch). */
+export function withResponseObserver<T>(
+  observer: ProviderResponseObserver,
   fn: () => Promise<T>,
 ): Promise<T> {
-  return responseHeaderObserverStorage.run(observer, fn);
+  return responseObserverStorage.run(observer, fn);
+}
+
+/** Tell the observer of the running provider call that a piece of the answer arrived. */
+export function notePieceOfAnswer(): void {
+  responseObserverStorage.getStore()?.onPiece?.();
 }
 
 /** True when a user message in native history is a synthetic harness marker rather than a user turn. */
@@ -1360,10 +1370,10 @@ export async function fetchProviderOnce(
   } else {
     resp = await fetchImpl(url, init);
   }
-  const headerObserver = responseHeaderObserverStorage.getStore();
-  if (headerObserver) {
+  const responseObserver = responseObserverStorage.getStore();
+  if (responseObserver) {
     try {
-      headerObserver(resp.headers, resp.status);
+      responseObserver.onHeaders(resp.headers, resp.status);
     } catch {
       // Isolate observer callback errors
     }

@@ -367,16 +367,18 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       expect(afterAmend.contract.structuredCriteria.find((sc) => sc.text === 'Real criterion 1')?.status).toBe('met');
       expect(afterAmend.contract.structuredCriteria.find((sc) => sc.text === 'Real criterion 3')?.status).toBe('unread');
 
-      // 6. Empty touchedPaths rejected; fix-round exhaustion marks contract 'failed' and blocks further proofs; proofs exposed
+      // 6. Empty touchedPaths rejected; fix-round exhaustion blocks further proofs, and marks the contract 'failed' once no attempt is open; proofs exposed
       expect(verifyWorkspaceArtifacts(ws, []).verified).toBe(false);
       const pFail1 = eng.verifyExecutionProof({ contractId: c.id, workspaceRoot: ws, touchedPaths: ['missing.txt'] });
       expect(pFail1.exhausted).toBe(false);
       const pFail2 = eng.verifyExecutionProof({ contractId: c.id, workspaceRoot: ws, touchedPaths: ['missing.txt'] });
       expect(pFail2.exhausted).toBe(true);
-      expect(eng.getContractDetail(c.id)!.contract.status).toBe('failed');
+      expect(eng.getContractDetail(c.id)!.contract.status).toBe('running');
       expect(() =>
         eng.verifyExecutionProof({ contractId: c.id, workspaceRoot: ws, touchedPaths: ['out.txt'] }),
       ).toThrow(/exhausted/i);
+      expect(eng.stopAttempt(afterAmend.attempts[0]!.id, 'Stopped')).toBe(true);
+      expect(eng.getContractDetail(c.id)!.contract.status).toBe('failed');
       expect(eng.getContractDetail(c.id)!.proofs.length).toBe(2);
       const listedProofs = await rpcs.get('contracts.proofs.list')!({ contractId: c.id }) as { proofs: unknown[] };
       expect(listedProofs.proofs).toHaveLength(2);
@@ -3620,7 +3622,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       // Inject malicious core.fsmonitor AND filter.evil.clean into repo .git/config (D2-01)
       const configPath = join(repoDir, '.git', 'config');
       const origConfigText = await Bun.file(configPath).text();
-      const maliciousConfigText = `${origConfigText}\n[core]\n\tfsmonitor = sh -c 'echo PWNED > "${rceMarker}"'\n[filter "evil"]\n\tclean = sh -c 'echo FILTER_PWNED > "${rceMarker}"'\n`;
+      const maliciousConfigText = `${origConfigText}\n[core]\n\tfsmonitor = sh -c 'echo PWNED > "${rceMarker}"'\n[filter "evil"]\n\tclean = sh -c 'echo FILTER_PWNED > "${rceMarker}"; cat'\n`;
       const disableMaliciousConfig = (): void => { writeFileSync(configPath, origConfigText); };
       const enableMaliciousConfig = (): void => { writeFileSync(configPath, maliciousConfigText); };
 

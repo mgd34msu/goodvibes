@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, PermissionMode, ReasoningEffort, SessionRecord } from '@goodvibes/contracts';
 import { ErrorBoundary, ToastStack, type ToastItem } from './components/AppChromeOverlays.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
@@ -1015,7 +1015,11 @@ export function App() {
     try {
       let projectId = projects[0]?.id;
       if (!projectId) {
-        const p = await callWithStepUp<{ id: string }>('project.upsert', { name: 'Workspace', path: newProjectPath.trim() || '.' });
+        const p = await callWithStepUp<{ id: string }>(
+          'project.upsert',
+          { name: 'Workspace', path: newProjectPath.trim() || '.' },
+          { idempotencyKey: newIdempotencyKey() },
+        );
         if (hostEpochRef.current !== reqEpoch || clientRef.current !== client) return undefined;
         projectId = p.id;
       }
@@ -1023,7 +1027,7 @@ export function App() {
         projectId,
         title: 'New chat',
         driverId: defaultDriver,
-      });
+      }, { idempotencyKey: newIdempotencyKey() });
       if (hostEpochRef.current !== reqEpoch || clientRef.current !== client) return undefined;
       recentlyCreatedSessionRef.current = { id: created.id, hostEpoch: reqEpoch };
       setActiveSessionId(created.id);
@@ -1681,7 +1685,7 @@ export function App() {
                       navigate('chat');
                       void ensureSession().then((sid) => {
                         if (sid && hostEpochRef.current === reqEpoch) {
-                          void callWithStepUp('turn.send', { sessionId: sid, content: text }).catch((err) => {
+                          void callWithStepUp('turn.send', { sessionId: sid, content: text }, { idempotencyKey: newIdempotencyKey() }).catch((err) => {
                             if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
                           });
                         }
@@ -1711,6 +1715,7 @@ export function App() {
                     key={hostMountKey}
                     client={clientRef.current}
                     state={state}
+                    activeProjectId={activeProject?.id}
                     activeCwd={activeCwd}
                     initialTab={placesInitialTab}
                     phoneExecutor={activePhoneExecutor}
@@ -1773,7 +1778,7 @@ export function App() {
                     navigate('chat');
                     void ensureSession().then((sid) => {
                       if (sid && hostEpochRef.current === reqEpoch) {
-                        void callWithStepUp('turn.send', { sessionId: sid, content: text }).catch((err) => {
+                        void callWithStepUp('turn.send', { sessionId: sid, content: text }, { idempotencyKey: newIdempotencyKey() }).catch((err) => {
                           if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
                         });
                       }

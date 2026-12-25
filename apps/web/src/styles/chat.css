@@ -34,6 +34,17 @@
   gap: 20px;
 }
 
+/* What stands above the shown messages. When it changes, the browser has to hold on to a message, not to this. */
+.gv-virtual-spacer,
+.gv-earlier-messages {
+  overflow-anchor: none;
+}
+
+.gv-earlier-messages {
+  align-self: center;
+  flex-shrink: 0;
+}
+
 /* Empty greeting hero (v3: Spark + Good morning, Name) */
 .gv-empty-hero {
   margin: 0 auto;
@@ -103,6 +114,8 @@
   max-width: var(--reading-width);
   width: 100%;
   margin: 0 auto;
+  /* A row that is not drawn yet would shrink to nothing. */
+  flex-shrink: 0;
   content-visibility: auto;
   contain-intrinsic-size: auto 96px;
 }

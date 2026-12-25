@@ -12,6 +12,7 @@ import type {
   AutonomyLevel,
 } from '@goodvibes/contracts';
 import { unrefTimer } from '@goodvibes/sandbox';
+import type { SessionPart } from './session-tree-and-durable.ts';
 
 export const DEFAULT_READ_WORKER_TIMEOUT_MS = 5_000;
 
@@ -72,6 +73,7 @@ export type ReadWorkerRequest =
       readonly id: number;
       readonly dbPath: string;
       readonly sessionId: string;
+      readonly part: SessionPart | undefined;
       readonly timeoutMs: number;
     };
 
@@ -432,12 +434,13 @@ export class SqliteReadWorkerClient {
     return resp.result;
   }
 
-  async getSessionDetail(sessionId: string): Promise<SessionDetailSnapshot | undefined> {
+  async getSessionDetail(sessionId: string, part?: SessionPart): Promise<SessionDetailSnapshot | undefined> {
     const resp = await this.dispatch('getSessionDetail', (id) => ({
       kind: 'sessionDetail',
       id,
       dbPath: this.dbPath,
       sessionId,
+      part,
       timeoutMs: this.timeoutMs,
     }));
     if (resp.kind !== 'sessionDetail') {

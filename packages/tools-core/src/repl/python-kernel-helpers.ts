@@ -1,6 +1,7 @@
 import type { PolicyRequest } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
+import { isLongNumber } from '../exact-json.ts';
 import {
   resolveToolContainment,
   type CoreToolDefinition,
@@ -44,7 +45,7 @@ export function capTextBytes(text: string, maxBytes: number): { readonly text: s
 export function redactUnknownForKernel(value: unknown, secretValues?: readonly string[], depth = 0): unknown {
   if (depth > 16 || value === null || value === undefined) return value;
   if (typeof value === 'string') return redactLocalText(value, secretValues);
-  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (typeof value === 'number' || typeof value === 'boolean' || isLongNumber(value)) return value;
   if (Array.isArray(value)) return value.map((v) => redactUnknownForKernel(v, secretValues, depth + 1));
   if (typeof value === 'object') {
     const out: Record<string, unknown> = {};

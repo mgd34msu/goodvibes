@@ -139,7 +139,7 @@ export function BranchCompareDrawer(props: {
     setChatError(null);
     setLoadingChat(true);
     void reqClient
-      .call<{ messages: MessageRecord[] }>('session.detail', { sessionId: targetSessionId })
+      .call<{ messages: MessageRecord[] }>('session.detail', { sessionId: targetSessionId }, { timeoutMs: 5 * 60_000 })
       .then((res) => {
         if (!cancelled && activeClientRef.current === reqClient) {
           setTargetMessages(res.messages ?? []);

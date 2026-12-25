@@ -35,6 +35,7 @@ import {
   detachRelayTunnel,
   reassembleIncomingWsMessage,
   resetChunkState,
+  stopHeartbeat,
   type ClientTransportContext,
 } from './ws-framing.ts';
 
@@ -56,11 +57,48 @@ export function resolvePendingPongWaiters(ctx: ClientTransportContext, alive: bo
   }
 }
 
-export function stopHeartbeat(ctx: ClientTransportContext): void {
-  if (ctx.heartbeatTimer) {
-    clearInterval(ctx.heartbeatTimer);
-    ctx.heartbeatTimer = null;
-  }
+/** How long the relay may take to answer. Even a slow line brings one piece of a larger message in less. */
+const RELAY_ANSWER_MS = 20_000;
+
+/**
+ * Asks the relay for an answer and gives the line up when nothing comes back: a line can die without closing. Anything
+ * received counts as an answer, and so do bytes still leaving this device, since on a slow line the question waits behind them.
+ */
+export function checkRelayLine(ctx: ClientTransportContext, tunnel: RelayTunnelConnection): void {
+  if (ctx.relayCheckTimer !== null || ctx.relayTunnel !== tunnel || !tunnel.isConnected) return;
+  const askedAt = Date.now();
+  let leaving = tunnel.bufferedAmount ?? 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const lookLater = (): void => {
+    timer = setTimeout(look, RELAY_ANSWER_MS);
+    ctx.relayCheckTimer = timer;
+    unrefTimer(timer);
+  };
+  const look = (): void => {
+    ctx.relayCheckTimer = null;
+    if (ctx.relayTunnel !== tunnel || (tunnel.lastReceivedAt ?? 0) > askedAt) return;
+    const left = tunnel.bufferedAmount ?? 0;
+    if (left < leaving) {
+      leaving = left;
+      lookLater();
+      return;
+    }
+    tunnel.close('no-answer');
+  };
+  lookLater();
+  void tunnel.ping().then(() => {
+    if (timer === null || ctx.relayCheckTimer !== timer) return;
+    clearTimeout(timer);
+    ctx.relayCheckTimer = null;
+  }, () => {});
+}
+
+function startRelayHeartbeat(ctx: ClientTransportContext, tunnel: RelayTunnelConnection): void {
+  stopHeartbeat(ctx);
+  const interval = ctx.options.heartbeatIntervalMs ?? 25_000;
+  if (interval <= 0) return;
+  ctx.heartbeatTimer = setInterval(() => checkRelayLine(ctx, tunnel), interval);
+  unrefTimer(ctx.heartbeatTimer);
 }
 
 export function startHeartbeat(ctx: ClientTransportContext, ws: WebSocket): void {
@@ -206,8 +244,10 @@ export function attachRelayTunnel(
   ctx.relayTunnel = tunnel;
   ctx.activeRoute = route;
   ctx.activeTransport = 'relay';
+  startRelayHeartbeat(ctx, tunnel);
   ctx.relayCloseUnsub = tunnel.onClose((err) => {
     if (ctx.relayTunnel !== tunnel) return;
+    stopHeartbeat(ctx);
     ctx.relayTunnel = null;
     ctx.relayCloseUnsub = null;
     const hadActiveSse = ctx.sseAbort !== null;

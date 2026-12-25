@@ -7,7 +7,7 @@ import {
   type SessionDetailSnapshot,
   type SessionNote,
 } from '@goodvibes/contracts';
-import { rowToMessageWithTree, type RawMessageRowWithTree } from './session-tree-and-durable.ts';
+import { rowToMessageWithTree, type RawMessageRowWithTree, type SessionPart } from './session-tree-and-durable.ts';
 
 /** Reads back what a session looked like: the agents and workflow steps its replies started, and the text shown between messages. */
 
@@ -128,12 +128,14 @@ function listAgentRuns(
 }
 
 /** Complete a session's detail with what its replies started and what was shown between them. */
-export function withTranscript(db: Database, detail: SessionDetailSnapshot): SessionDetailSnapshot {
+export function withTranscript(db: Database, detail: SessionDetailSnapshot, part?: SessionPart): SessionDetailSnapshot {
   const sessionId = detail.session.id;
   const messages = withParts(db, sessionId, detail.messages);
-  const newest = messages.findLast((m) => m.role === 'assistant');
+  const newest = part?.before === undefined ? messages.findLast((m) => m.role === 'assistant') : undefined;
   const agents = listAgentRuns(db, messages, (_id, message) => message === newest);
-  const notes = listNotes(db, sessionId);
+  const ids = new Set(messages.map((m) => m.id));
+  const notes = listNotes(db, sessionId)
+    .filter((n) => !part || (n.afterMessageId ? ids.has(n.afterMessageId) : detail.olderMessages === undefined));
   return {
     ...detail,
     messages,

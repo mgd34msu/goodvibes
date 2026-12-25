@@ -4,10 +4,10 @@ import type { ModuleContext, ModuleToolRegistration } from '@goodvibes/contracts
 import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { CalendarAccountRegistry } from './accounts.ts';
 import { discoverCaldavCalendars, patchAttendeePartstatInIcs, reportCaldavEvents } from './caldav.ts';
-import { CalendarStore, createCalendarModule, removeRecurrenceOverrideFromIcs } from './index.ts';
+import { CalendarStore, createCalendarModule, removeDateFromIcs } from './index.ts';
 
 describe('mod-calendar', () => {
-  test('upserts events, queries date ranges, rejects invalid intervals, and deletes', () => {
+  test('upserts events, queries date ranges, rejects invalid intervals, and deletes', async () => {
     const db = new Database(':memory:');
     try {
       const store = new CalendarStore(db);
@@ -21,7 +21,7 @@ describe('mod-calendar', () => {
       const ics = store.exportIcs('2026-12-15T00:00:00Z', '2026-12-16T00:00:00Z');
       expect(ics).toContain('BEGIN:VCALENDAR');
       expect(ics).toContain('SUMMARY:Release review');
-      expect(store.importIcs(ics, 'roundtrip').imported).toBeGreaterThanOrEqual(1);
+      expect((await store.importIcs(ics, 'roundtrip')).imported).toBeGreaterThanOrEqual(1);
       expect(store.delete(ev.id)).toBe(true);
     } finally {
       db.close();
@@ -100,7 +100,7 @@ describe('mod-calendar', () => {
           fetchImpl: fakeFetch,
           dnsLookupFn: async () => [{ address: '192.168.1.50' }],
         }),
-      ).resolves.toEqual([]);
+      ).resolves.toMatchObject({ resources: [] });
       expect(fetchCalls).toBe(1);
     } finally {
       db.close();
@@ -392,7 +392,7 @@ describe('mod-calendar', () => {
     }
   });
 
-  test('CalendarStore.range expands >200 daily occurrences up to limit, removeRecurrenceOverrideFromIcs adds EXDATE on RDATE-only masters, CalDAV 204 PUT clears stale ETag, dispose() aborts in-flight syncs, and calendar_range enforces caller/known session checks', async () => {
+  test('CalendarStore.range expands >200 daily occurrences up to limit, removeDateFromIcs adds EXDATE on RDATE-only masters, CalDAV 204 PUT clears stale ETag, dispose() aborts in-flight syncs, and calendar_range enforces caller/known session checks', async () => {
     // L-12: RDATE-only master gets EXDATE when deleting override
     const rdateIcs = [
       'BEGIN:VCALENDAR',
@@ -413,7 +413,7 @@ describe('mod-calendar', () => {
       'END:VEVENT',
       'END:VCALENDAR',
     ].join('\r\n');
-    const patched = removeRecurrenceOverrideFromIcs(rdateIcs, '2026-01-08T10:00:00.000Z', 'rdate-series-1');
+    const patched = removeDateFromIcs(rdateIcs, '2026-01-08T10:00:00.000Z', 'rdate-series-1');
     expect(patched.kind).toBe('put');
     if (patched.kind === 'put') {
       expect(patched.icsData).toContain('EXDATE:20260108T100000Z');

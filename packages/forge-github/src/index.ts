@@ -9,9 +9,15 @@ import {
   assertSafeServiceBaseUrl,
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
+  type GitFilterInput,
+  hasOsContainmentBackend,
   isRestrictedHost,
   isV4GoodVibesWorktreePath,
+  MAX_LIST_PAGE_BYTES,
+  namesNextPage,
   pinnedHttpRequestAnyAddress,
+  planGitFilters,
+  readAllPages,
   readBoundedJsonStrict,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
@@ -19,6 +25,7 @@ import {
   spawnContainedProcess,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
+import { commitStaged } from '@goodvibes/vcs-git';
 import { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, ForgeGitHardeningError } from './git-hardening.ts';
 
 export { ForgeGitHardeningError };
@@ -404,6 +411,9 @@ function extractNextPagePath(linkHeader: string | null, apiBaseUrl: string): str
   return null;
 }
 
+/** GitHub hides or refuses this; asking less often would not help. */
+class GitHubForbiddenError extends Error {}
+
 function assertPositiveInt(value: number, label: string): number {
   if (!Number.isInteger(value) || value <= 0) {
     throw new Error(`Invalid ${label}: ${String(value)}`);
@@ -650,6 +660,7 @@ export class GitHubForgeService {
     path: string,
     init: { readonly method?: string | undefined; readonly body?: string | undefined },
     label: string,
+    maxBytes = MAX_GITHUB_RESPONSE_BYTES,
   ): Promise<{ readonly data: T; readonly headers: Headers }> {
     const targetUrl = `${this.apiBaseUrl}${path}`;
     const useRealTransport = this.fetchImpl === fetch;
@@ -692,9 +703,12 @@ export class GitHubForgeService {
     }
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`${label} failed: HTTP ${resp.status}`);
+      const message = `${label} failed: HTTP ${resp.status}`;
+      const overLimit = resp.headers.get('x-ratelimit-remaining') === '0' || resp.headers.has('retry-after');
+      if ((resp.status === 403 || resp.status === 404) && !overLimit) throw new GitHubForbiddenError(message);
+      throw new Error(message);
     }
-    const data = (await readBoundedJsonStrict(resp, MAX_GITHUB_RESPONSE_BYTES, label)) as T;
+    const data = (await readBoundedJsonStrict(resp, maxBytes, label)) as T;
     return { data, headers: resp.headers };
   }
 
@@ -723,14 +737,25 @@ export class GitHubForgeService {
         : Boolean(this.requireOsContainment);
     const effectiveUseBubblewrap = requireContainment || this.useBubblewrap;
     const allowHttpsProtocol = options?.allowHttpsProtocol ?? false;
-    const hardenedArgs = buildHardenedGitArgs(safeCwd, args, {
+    const gitEnv = buildHardenedGitEnv(buildSanitizedEnv(process.env), { allowHttpsProtocol });
+    let repository: Pick<GitFilterInput, 'layout' | 'repoFilters' | 'repoLfsPrograms'> = { layout: {}, repoFilters: [], repoLfsPrograms: false };
+    const safetyFlags = buildHardenedGitArgs(safeCwd, [], {
       allowHttpsProtocol,
       ...(options?.pinnedCurloptResolves !== undefined
         ? { pinnedCurloptResolves: options.pinnedCurloptResolves }
         : {}),
+      onRepository: (found) => { repository = found; },
     });
-    const sanitizedBase = buildSanitizedEnv(process.env);
-    const hardenedEnv = buildHardenedGitEnv(sanitizedBase, { allowHttpsProtocol });
+    const filters = await planGitFilters({
+      cwd: safeCwd,
+      safetyFlags,
+      args,
+      env: gitEnv,
+      contained: requireContainment || (effectiveUseBubblewrap && hasOsContainmentBackend()),
+      ...repository,
+    });
+    const hardenedArgs = [...filters.flags, ...args];
+    const hardenedEnv = { ...gitEnv, ...filters.env };
     const maxBytes = maxOutputBytes ?? 256 * 1024;
 
     if (effectiveUseBubblewrap) {
@@ -761,7 +786,10 @@ export class GitHubForgeService {
         stderr: 'pipe',
         sandboxPolicy: 'contain',
         boundary: requireContainment ? 'required' : 'host-allowed',
+        noOtherPrograms: !filters.active,
         ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
+        ...(filters.programs.length > 0 ? { extraRoBinds: filters.programs } : {}),
+        ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
       });
 
       const readerKillController = new AbortController();
@@ -787,7 +815,7 @@ export class GitHubForgeService {
         return {
           exitCode,
           stdout: stdoutRes.text,
-          stderr: stderrRes.text,
+          stderr: exitCode === 0 ? stderrRes.text : filters.explain(stderrRes.text),
           truncated: stdoutRes.truncated || stderrRes.truncated,
         };
       } finally {
@@ -796,7 +824,7 @@ export class GitHubForgeService {
       }
     }
 
-    return runContained(['git', ...hardenedArgs], {
+    const res = await runContained(['git', ...hardenedArgs], {
       cwd: safeCwd,
       workspaceRoot: safeCwd,
       env: hardenedEnv,
@@ -806,26 +834,29 @@ export class GitHubForgeService {
       ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
       boundary: 'host-allowed',
       useBubblewrap: false,
-    });
+    }).finally(filters.finish);
+    return res.exitCode === 0 ? res : { ...res, stderr: filters.explain(res.stderr) };
   }
 
+  /** Commit the folder `cwd`: all of its changes, or only those that are staged. What is staged elsewhere stays staged. */
   async commit(cwd: string, message: string, stageAll = true): Promise<{ sha: string }> {
     const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
-    const cleanMsg = message.trim();
-    if (!cleanMsg) {
+    if (!message.trim()) {
       throw new Error('Commit message cannot be empty');
     }
     if (stageAll) {
-      const add = await this.runHardenedGit(safeCwd, ['add', '-A']);
+      const add = await this.runHardenedGit(safeCwd, ['add', '-A', '--', '.']);
       if (add.exitCode !== 0) throw new Error(`git add failed: ${redactLocalText(add.stderr, this.secretValues())}`);
     }
-    const c = await this.runHardenedGit(safeCwd, ['commit', '--no-gpg-sign', '-m', cleanMsg]);
-    if (c.exitCode !== 0) throw new Error(`git commit failed: ${redactLocalText(c.stderr || c.stdout, this.secretValues())}`);
-    const rev = await this.runHardenedGit(safeCwd, ['rev-parse', 'HEAD']);
-    if (rev.exitCode !== 0 || rev.truncated) {
-      throw new Error(`git rev-parse HEAD failed: ${redactLocalText(rev.stderr || rev.stdout, this.secretValues())}`);
+    try {
+      const { sha } = await commitStaged(safeCwd, message, {
+        requireOsContainment: this.requireOsContainment,
+        useBubblewrap: this.useBubblewrap,
+      });
+      return { sha };
+    } catch (err) {
+      throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), this.secretValues()));
     }
-    return { sha: rev.stdout.trim() };
   }
 
   async push(cwd: string, remote = 'origin', branch?: string): Promise<{ ok: true; output: string }> {
@@ -944,50 +975,97 @@ export class GitHubForgeService {
 
   async listPullRequests(owner: string, repo: string, state: 'open' | 'closed' | 'all' = 'open'): Promise<GitHubPullRequest[]> {
     const safeState = encodeURIComponent(safeGitHubState(state));
-    const list = await this.requestJson<Array<{
-      number: number;
-      title: string;
-      state: string;
-      html_url: string;
-      head?: { ref?: string };
-      base?: { ref?: string };
-    }>>(
-      `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/pulls?state=${safeState}`,
-      {},
-      'GitHub PR list',
-    );
-    return list.map((pr) => ({
-      number: pr.number,
-      title: pr.title,
-      state: pr.state,
-      url: pr.html_url,
-      headBranch: pr.head?.ref ?? '',
-      baseBranch: pr.base?.ref ?? '',
-    }));
+    const path = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/pulls?state=${safeState}&per_page=100`;
+    return readAllPages(async (page) => {
+      const { data: list, headers } = await this.requestJsonWithHeaders<Array<{
+        number: number;
+        title: string;
+        state: string;
+        html_url: string;
+        head?: { ref?: string };
+        base?: { ref?: string };
+      }>>(page === 1 ? path : `${path}&page=${page}`, {}, 'GitHub PR list', MAX_LIST_PAGE_BYTES);
+      const items = list.map((pr) => ({
+        number: pr.number,
+        title: pr.title,
+        state: pr.state,
+        url: pr.html_url,
+        headBranch: pr.head?.ref ?? '',
+        baseBranch: pr.base?.ref ?? '',
+      }));
+      return { items, more: namesNextPage(headers) };
+    }, (pr) => pr.number);
   }
 
-  async getChecks(owner: string, repo: string, ref: string): Promise<GitHubCheckRun[]> {
+  /** Everything that checks a commit: check runs, commit statuses, and suites with jobs still to come. */
+  async getChecks(
+    owner: string,
+    repo: string,
+    ref: string,
+    options?: { readonly sparing?: boolean | undefined },
+  ): Promise<GitHubCheckRun[]> {
     const trimmedRef = ref.trim();
     if (!trimmedRef || trimmedRef === '.' || trimmedRef === '..' || trimmedRef.split('/').some((seg) => seg === '.' || seg === '..')) {
       throw new Error(`Invalid git ref: "${ref}"`);
     }
-    const out: GitHubCheckRun[] = [];
-    let nextPath: string | null = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/commits/${encodeURIComponent(trimmedRef)}/check-runs?per_page=100`;
-    for (let page = 0; page < MAX_CHECKS_PAGINATION_PAGES && nextPath !== null; page += 1) {
-      const { data: body, headers } = await this.requestJsonWithHeaders<{
-        check_runs?: Array<{ name: string; status: string; conclusion: string | null; details_url?: string }>;
-      }>(nextPath, {}, 'GitHub check-runs');
-      for (const c of body.check_runs ?? []) {
-        out.push({
-          name: c.name,
-          status: c.status,
-          conclusion: c.conclusion,
-          detailsUrl: c.details_url,
-        });
-      }
-      nextPath = extractNextPagePath(headers.get('link'), this.apiBaseUrl);
+    const commit = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/commits/${encodeURIComponent(trimmedRef)}`;
+    const out: GitHubCheckRun[] = await this.everyPage<
+      { check_runs?: Array<{ name: string; status: string; conclusion: string | null; details_url?: string }> },
+      GitHubCheckRun
+    >(`${commit}/check-runs?per_page=100`, 'GitHub check-runs', (body) => (body.check_runs ?? []).map((c) => ({
+      name: c.name,
+      status: c.status,
+      conclusion: c.conclusion,
+      detailsUrl: c.details_url,
+    })));
+    const isOver = (c: GitHubCheckRun): boolean => c.status === 'completed';
+    // Without a token GitHub answers 60 times an hour: what still runs is enough to know.
+    if (options?.sparing && !this.getToken() && !out.every(isOver)) return out;
+    const statuses = await this.unlessForbidden(() => this.everyPage<
+      { statuses?: Array<{ context: string; state: string; target_url?: string | null }> },
+      GitHubCheckRun
+    >(`${commit}/status?per_page=100`, 'GitHub commit statuses', (body) => (body.statuses ?? []).map((s) => ({
+      name: s.context,
+      status: s.state === 'pending' ? 'in_progress' : 'completed',
+      conclusion: s.state === 'pending' ? null : s.state === 'success' ? 'success' : 'failure',
+      detailsUrl: s.target_url ?? undefined,
+    }))));
+    if (statuses) out.push(...statuses);
+    // Alone it would read as everything having passed, while nothing has checked the commit yet.
+    else if (out.length > 0) out.push({ name: 'commit statuses (this token may not read them)', status: 'completed', conclusion: 'neutral' });
+    // A job that waits for another one is not listed until that one is over; its suite is not over then.
+    if (out.length > 0 && out.every((c) => isOver(c) && c.conclusion !== 'failure')) {
+      const suites = await this.unlessForbidden(() => this.everyPage<
+        { check_suites?: Array<{ status: string | null; latest_check_runs_count?: number; app?: { slug?: string; name?: string } | null }> },
+        GitHubCheckRun
+      >(`${commit}/check-suites?per_page=100`, 'GitHub check-suites', (body) => (body.check_suites ?? [])
+        // GitHub opens a suite for every installed app, also for one that never checks anything.
+        .filter((s) => s.status !== 'completed' && ((s.latest_check_runs_count ?? 0) > 0 || s.app?.slug === 'github-actions'))
+        .map((s) => ({ name: s.app?.name ?? 'check suite', status: 'in_progress', conclusion: null }))));
+      out.push(...(suites ?? []));
     }
     return out;
+  }
+
+  private async everyPage<TBody, TItem>(firstPath: string, label: string, items: (body: TBody) => readonly TItem[]): Promise<TItem[]> {
+    const out: TItem[] = [];
+    let nextPath: string | null = firstPath;
+    for (let page = 0; page < MAX_CHECKS_PAGINATION_PAGES && nextPath !== null; page += 1) {
+      const res: { readonly data: TBody; readonly headers: Headers } = await this.requestJsonWithHeaders<TBody>(nextPath, {}, label);
+      out.push(...items(res.data));
+      nextPath = extractNextPagePath(res.headers.get('link'), this.apiBaseUrl);
+    }
+    return out;
+  }
+
+  /** Nothing when the token has no right to what is asked. */
+  private async unlessForbidden<T>(read: () => Promise<T>): Promise<T | undefined> {
+    try {
+      return await read();
+    } catch (err) {
+      if (err instanceof GitHubForbiddenError) return undefined;
+      throw err;
+    }
   }
 
   async listIssues(owner: string, repo: string, state: 'open' | 'closed' | 'all' = 'open'): Promise<Array<{ readonly number: number; readonly title: string; readonly state: string; readonly url: string }>> {

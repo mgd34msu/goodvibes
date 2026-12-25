@@ -277,6 +277,11 @@ export function useSessionMessages(
   return useClientStore(store, (s) => (sessionId ? (s.messagesBySession[sessionId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES));
 }
 
+/** How many messages of a session come before the loaded ones. */
+export function useOlderMessageCount(store: ClientStore, sessionId: string | undefined): number {
+  return useClientStore(store, (s) => (sessionId ? (s.olderMessagesBySession?.[sessionId] ?? 0) : 0));
+}
+
 export function useSessionQueued(
   store: ClientStore,
   sessionId: string | undefined,

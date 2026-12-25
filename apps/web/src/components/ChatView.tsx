@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
 import {
   ArrowUp,
   Camera,
@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import {
   createInitialClientState,
+  newIdempotencyKey,
   type ClientRuntimeState,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
@@ -43,6 +44,7 @@ import {
   useConnectionState,
   useDriverState,
   useHasCursor,
+  useOlderMessageCount,
   usePendingApprovals,
   useProjectList,
   useSessionLastUsage,
@@ -58,6 +60,14 @@ import {
   type DesktopScreenshotResult,
 } from '../lib/desktop-bridge.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
+import {
+  firstInSight,
+  useChatHistory,
+  useKeptMatch,
+  useKeptPlace,
+  useMessageWindow,
+  useRowInSight,
+} from '../lib/older-messages.ts';
 import {
   BUILTIN_SLASH_SUGGESTIONS,
   mergeSlashSuggestions,
@@ -221,6 +231,7 @@ export function ChatView(props: {
   const storeApprovals = usePendingApprovals(effectiveStore);
   const storeHasCursor = useHasCursor(effectiveStore);
   const storeMessages = useSessionMessages(effectiveStore, activeSessionId);
+  const storeOlderCount = useOlderMessageCount(effectiveStore, activeSessionId);
   const storeQueued = useSessionQueued(effectiveStore, activeSessionId);
   const storeLastUsage = useSessionLastUsage(effectiveStore, activeSessionId);
   const storeThinkingByMessage = useThinkingByMessage(effectiveStore);
@@ -235,7 +246,10 @@ export function ChatView(props: {
   const messages = stateProp
     ? (activeSessionId ? (stateProp.messagesBySession[activeSessionId] ?? []) : [])
     : storeMessages;
-  const isNewChat = messages.every(holdsOnlyStarted);
+  const olderCount = stateProp
+    ? (activeSessionId ? (stateProp.olderMessagesBySession?.[activeSessionId] ?? 0) : 0)
+    : storeOlderCount;
+  const isNewChat = olderCount === 0 && messages.every(holdsOnlyStarted);
   const queued =stateProp
     ? (activeSessionId ? (stateProp.queuedBySession[activeSessionId] ?? []) : [])
     : storeQueued;
@@ -440,9 +454,22 @@ export function ChatView(props: {
   const autoScrollRafRef = useRef<number | null>(null);
   const windowScrollRafRef = useRef<number | null>(null);
   const rowHeightsRef = useRef<Map<string, number>>(new Map());
-  const [virtualWindow, setVirtualWindow] = useState<{ readonly start: number; readonly end: number }>({
-    start: 0,
-    end: VIRTUAL_WINDOW_SIZE,
+  const [virtualWindow, setVirtualWindow] = useMessageWindow(messages, VIRTUAL_WINDOW_SIZE);
+  useKeptPlace(messages, scrollContainerRef, msgRefs);
+  const bringInSight = useRowInSight(scrollContainerRef, msgRefs);
+  const isSearching = searchOpen && searchQuery.trim() !== '';
+  const history = useChatHistory({
+    client,
+    sessionId: activeSessionId,
+    messages,
+    olderCount,
+    wantsAll: isSearching || compareOpen,
+    scrollRef: scrollContainerRef,
+    pinnedToBottomRef,
+    onError: (err) => {
+      setCompareOpen(false);
+      notifyRpcErr(err);
+    },
   });
 
   const isTurnActive = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
@@ -552,9 +579,11 @@ export function ChatView(props: {
   }, [messages, searchOpen, searchQuery]);
 
   const searchMatchSet = useMemo(() => new Set(searchMatches), [searchMatches]);
+  useKeptMatch(searchQuery, searchMatches, (by) => setSearchCursor((c) => c + by));
 
-  // Keep virtualized window anchored to bottom when messages grow and user is pinned to bottom
-  useEffect(() => {
+  // Keep virtualized window anchored to bottom when messages grow and user is pinned to bottom.
+  // The newest rows have to be drawn before the chat scrolls to its end.
+  useLayoutEffect(() => {
     if (messages.length <= VIRTUALIZE_THRESHOLD) {
       setVirtualWindow({ start: 0, end: messages.length });
       return;
@@ -562,7 +591,7 @@ export function ChatView(props: {
     if (pinnedToBottomRef.current) {
       const end = messages.length;
       const start = Math.max(0, end - VIRTUAL_WINDOW_SIZE);
-      setVirtualWindow((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
+      setVirtualWindow({ start, end });
     }
   }, [messages.length, activeSessionId]);
 
@@ -580,12 +609,9 @@ export function ChatView(props: {
         const nextStart = Math.max(0, targetIdx - VIRTUAL_OVERSCAN);
         const nextEnd = Math.min(messages.length, nextStart + VIRTUAL_WINDOW_SIZE);
         setVirtualWindow({ start: nextStart, end: nextEnd });
-        if (typeof requestAnimationFrame === 'function') {
-          requestAnimationFrame(() => {
-            msgRefs.current[targetId]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          });
-          return;
-        }
+        // Not smoothly: the rows on the way are not drawn.
+        bringInSight(targetId);
+        return;
       }
     }
     msgRefs.current[targetId]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -996,6 +1022,12 @@ export function ChatView(props: {
     // from creating two sessions and dispatching duplicate turns.
     sendInFlightRef.current = true;
     setSending(true);
+    // Without a connection a message waits for it, and more may have been typed or attached by then.
+    const clearSent = (): void => {
+      setComposer((now) => (now.startsWith(composer) ? now.slice(composer.length).trimStart() : now));
+      setAttachments((now) => now.filter((a) => !attachments.includes(a)));
+    };
+    if (connection !== 'connected') onNotify('No connection. Your message goes out once it is back.', 'info');
     try {
       const sid = await onEnsureSession();
       if (!sid || unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
@@ -1008,24 +1040,18 @@ export function ChatView(props: {
           sessionId: sid,
           content: prompt,
           ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
-        });
+        }, { idempotencyKey: newIdempotencyKey() });
         if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
-        if (isSameTargetSession()) {
-          setComposer('');
-          setAttachments([]);
-        }
+        if (isSameTargetSession()) clearSent();
         onNotify('Steered active turn', 'info');
       } else {
         await callWithStepUp('turn.send', {
           sessionId: sid,
           content: prompt,
           ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
-        });
+        }, { idempotencyKey: newIdempotencyKey() });
         if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
-        if (isSameTargetSession()) {
-          setComposer('');
-          setAttachments([]);
-        }
+        if (isSameTargetSession()) clearSent();
       }
     } catch (err) {
       // Preserve composer text and attachments when send/steer fails
@@ -1130,7 +1156,7 @@ export function ChatView(props: {
     }
   };
 
-  const handleEditAndResend = async (msgIndex: number, newText: string): Promise<void> => {
+  const handleEditAndResend = async (msgIndex: number, newText: string, list = messages): Promise<void> => {
     const reqClient = client;
     const reqSessionId = activeSessionId;
     if (!reqClient || !reqSessionId || !newText.trim() || branchActionInFlightRef.current) return;
@@ -1139,7 +1165,10 @@ export function ChatView(props: {
     branchActionInFlightRef.current = true;
     setBranchActionBusy(true);
     try {
-      const prevMsg = msgIndex > 0 ? messages[msgIndex - 1] : undefined;
+      const editedId = list[msgIndex]?.id;
+      const known = await history.messagesWith((loaded) => loaded[0]?.id !== editedId);
+      if (!known) return;
+      const prevMsg = known[known.findIndex((m) => m.id === editedId) - 1];
       const rootParentId = activeSession?.parentSessionId ?? reqSessionId;
       let targetBranch: SessionRecord;
       if (prevMsg) {
@@ -1193,17 +1222,15 @@ export function ChatView(props: {
 
   const handleRegenerate = async (assistantIndex: number): Promise<void> => {
     if (!client || !activeSessionId || branchActionInFlightRef.current) return;
-    // Find nearest preceding user message
-    let userIdx = -1;
-    for (let i = assistantIndex - 1; i >= 0; i -= 1) {
-      if (messages[i]?.role === 'user') {
-        userIdx = i;
-        break;
-      }
-    }
+    const replyId = messages[assistantIndex]?.id;
+    /** The user's message before the reply, or -1. */
+    const promptBefore = (list: readonly MessageRecord[]): number =>
+      list.slice(0, Math.max(0, list.findIndex((m) => m.id === replyId))).findLastIndex((m) => m.role === 'user');
+    const known = await history.messagesWith((loaded) => promptBefore(loaded) !== -1);
+    if (!known || activeSessionIdRef.current !== activeSessionId) return;
+    const userIdx = promptBefore(known);
     if (userIdx === -1) return;
-    const prompt = messages[userIdx]!.content;
-    await handleEditAndResend(userIdx, prompt);
+    await handleEditAndResend(userIdx, known[userIdx]!.content, known);
   };
 
   const handleRetryFailedTurn = async (): Promise<void> => {
@@ -1222,10 +1249,13 @@ export function ChatView(props: {
       && isSameHost()
       && activeSessionIdRef.current === reqSessionId;
     try {
+      // Without the message before the one to send again, the whole session would be cleared.
+      const known = await history.messagesWith((loaded) => loaded.findLastIndex((m) => m.role === 'user') > 0);
+      if (!known) return;
       const retried = await retryFailedTurn({
         client: { call: callWithStepUp, loadSessionDetail: reqClient.loadSessionDetail.bind(reqClient) },
         sessionId: reqSessionId,
-        messages,
+        messages: known,
         shouldContinue: isStillActiveSession,
         shouldContinueAfterRewind: isSameHost,
       });
@@ -1384,17 +1414,22 @@ export function ChatView(props: {
 
   const handleChatScroll = (el: HTMLElement): void => {
     pinnedToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    history.loadNearTop();
     if (messages.length <= VIRTUALIZE_THRESHOLD) return;
     if (windowScrollRafRef.current !== null) return;
     const updateWindow = (): void => {
       windowScrollRafRef.current = null;
       const container = scrollContainerRef.current;
+      // Older messages may have come in since the person scrolled.
+      const messages = activeMessagesRef.current;
       if (!container || messages.length <= VIRTUALIZE_THRESHOLD) return;
       const scrollTop = container.scrollTop;
       const viewHeight = container.clientHeight || 600;
       let acc = 0;
-      let firstVisible = 0;
-      for (let i = 0; i < messages.length; i += 1) {
+      // The estimated heights only count when no row is in sight: with them the window would run away from the rows in sight.
+      const inSight = firstInSight(messages, container, msgRefs.current);
+      let firstVisible = Math.max(0, inSight);
+      for (let i = 0; inSight === -1 && i < messages.length; i += 1) {
         const h = rowHeightsRef.current.get(messages[i]!.id) ?? ESTIMATED_ROW_HEIGHT_PX;
         if (acc + h >= scrollTop) {
           firstVisible = i;
@@ -1411,7 +1446,8 @@ export function ChatView(props: {
       }
       const nextStart = Math.max(0, firstVisible - VIRTUAL_OVERSCAN);
       const nextEnd = Math.min(messages.length, Math.max(lastVisible + VIRTUAL_OVERSCAN + 1, nextStart + VIRTUAL_WINDOW_SIZE));
-      setVirtualWindow((prev) => (prev.start === nextStart && prev.end === nextEnd ? prev : { start: nextStart, end: nextEnd }));
+      setVirtualWindow({ start: nextStart, end: nextEnd });
+      if (inSight === -1) bringInSight(messages[firstVisible]!.id);
     };
     if (typeof requestAnimationFrame === 'function') {
       windowScrollRafRef.current = requestAnimationFrame(updateWindow);
@@ -1449,7 +1485,7 @@ export function ChatView(props: {
                 className="gv-btn"
                 onClick={() => setCompareOpen(true)}
               >
-                Compare Branches
+                {compareOpen && olderCount > 0 ? 'Loading earlier messages…' : 'Compare Branches'}
               </button>
             </div>
           )}
@@ -1471,7 +1507,10 @@ export function ChatView(props: {
                 }}
               />
               <span className="gv-muted" style={{ fontSize: 12 }}>
-                {searchMatches.length > 0 ? `${(searchCursor % searchMatches.length) + 1}/${searchMatches.length}` : '0 matches'}
+                {searchMatches.length > 0
+                  ? `${(searchCursor % searchMatches.length) + 1}/${searchMatches.length}`
+                  : isSearching && history.isLoading ? '' : '0 matches'}
+                {isSearching && history.isLoading && ' Searching earlier messages…'}
               </span>
               {searchMatches.length > 1 && (
                 <button type="button" className="gv-btn" onClick={() => setSearchCursor((c) => (c + 1) % searchMatches.length)}>Next</button>
@@ -1571,6 +1610,16 @@ export function ChatView(props: {
 
           return (
             <>
+              {olderCount > 0 && (
+                <button
+                  type="button"
+                  className="gv-btn gv-earlier-messages"
+                  disabled={history.isLoading}
+                  onClick={() => void history.load()}
+                >
+                  {history.isLoading ? 'Loading earlier messages…' : 'Show earlier messages'}
+                </button>
+              )}
               {(compactionBoundaryIdx < 0 || (isVirtualized && compactionBoundaryIdx < winStart)) && compactionCard}
               {topSpacerPx > 0 && (
                 <div
@@ -2305,7 +2354,7 @@ export function ChatView(props: {
         </Suspense>
       )}
 
-      {compareOpen && (
+      {compareOpen && olderCount === 0 && (
         <Suspense fallback={null}>
           <BranchCompareDrawer
             open={compareOpen}

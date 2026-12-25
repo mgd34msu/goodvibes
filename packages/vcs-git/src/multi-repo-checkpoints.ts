@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import type { CheckpointRecord } from '@goodvibes/contracts';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import {
@@ -64,6 +65,8 @@ export interface MultiRepoRestoreResult {
     readonly result: RollbackSyncResult;
   }[];
   readonly safetyCheckpoints: readonly CheckpointRecord[];
+  /** What the restore left alone because it is, or belongs to, another repository inside the folders (full paths). */
+  readonly leftAlone?: readonly string[] | undefined;
 }
 
 export class MultiRepoRestoreRollbackError extends Error {
@@ -328,11 +331,13 @@ export async function restoreMultiRepoCheckpointGroup(
     }
   }
 
+  const leftAlone = restored.flatMap((r) => (r.result.leftAlone ?? []).map((path) => join(r.cwd, path)));
   return {
     groupId: input.groupId,
     driverRolledBack,
     restored,
     safetyCheckpoints: allSafetyCheckpoints,
+    ...(leftAlone.length > 0 ? { leftAlone } : {}),
   };
 }
 

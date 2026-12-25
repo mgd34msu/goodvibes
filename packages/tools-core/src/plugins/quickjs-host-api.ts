@@ -7,12 +7,8 @@ import {
   assertPluginAllowedPath,
 } from './path-domain-guard.ts';
 import { getActivePluginWorkspaceRoot } from './workspace-context.ts';
-import {
-  FORBIDDEN_DUMP_KEYS,
-  readVmStringLength,
-  toQuickJsValue,
-  type QuickJsVmSession,
-} from './quickjs-bridge.ts';
+import { FORBIDDEN_DUMP_KEYS, readQuickJsLength } from '../quickjs-values.ts';
+import type { QuickJsVmSession } from './quickjs-bridge.ts';
 import {
   PluginTierRefusalError,
   type PluginCapability,
@@ -309,7 +305,7 @@ export function attachPluginHostApis(
             vm.runSettledVmStep(() => {
               if (!vm.deletePendingDeferred(deferred)) return;
               try {
-                const h = toQuickJsValue(ctx, val);
+                const h = vm.toQuickJsValue(val);
                 try {
                   deferred.resolve(h);
                 } finally {
@@ -425,7 +421,7 @@ export function attachPluginHostApis(
           vm.runSettledVmStep(() => {
             if (!vm.deletePendingDeferred(deferred)) return;
             try {
-              const h = toQuickJsValue(ctx, val);
+              const h = vm.toQuickJsValue(val);
               try {
                 deferred.resolve(h);
               } finally {
@@ -524,7 +520,7 @@ export function attachPluginHostApis(
 
     bridgeAsyncHost(storageObj, 'set', (keyH, valH) => {
       const key = validateStorageKey(keyH, 'set');
-      const dumped = valH ? vm.dumpVm(valH) : undefined;
+      const dumped = valH ? vm.takeVm(valH) : undefined;
       if (dumped === undefined) {
         throw new Error('api.storage.set value cannot be undefined (use delete() to remove a key)');
       }
@@ -636,11 +632,11 @@ export function attachPluginHostApis(
       if (!contentH || ctx.typeof(contentH) !== 'string') {
         throw new Error('api.fs.writeText requires a string content argument');
       }
-      const contentLen = readVmStringLength(ctx, contentH);
+      const contentLen = readQuickJsLength(ctx, contentH);
       if (contentLen > MAX_PLUGIN_HOST_FS_BYTES) {
         throw new Error(`api.fs.writeText content exceeds ${MAX_PLUGIN_HOST_FS_BYTES} byte limit`);
       }
-      const rawContent = vm.dumpVm(contentH);
+      const rawContent = vm.takeVm(contentH);
       if (typeof rawContent !== 'string') {
         throw new Error('api.fs.writeText requires a string content argument');
       }
@@ -707,13 +703,13 @@ export function attachPluginHostApis(
     if (vm.isNonNullObject(initH)) {
       const bodyPropH = ctx.getProp(initH, 'body');
       try {
-        if (ctx.typeof(bodyPropH) === 'string' && readVmStringLength(ctx, bodyPropH) > MAX_PLUGIN_HOST_FETCH_BYTES) {
+        if (ctx.typeof(bodyPropH) === 'string' && readQuickJsLength(ctx, bodyPropH) > MAX_PLUGIN_HOST_FETCH_BYTES) {
           throw new Error(`api.fetch request body exceeds ${MAX_PLUGIN_HOST_FETCH_BYTES} byte limit`);
         }
       } finally {
         bodyPropH.dispose();
       }
-      const dumped = vm.dumpVm(initH);
+      const dumped = vm.takeVm(initH);
       if (dumped && typeof dumped === 'object' && !Array.isArray(dumped)) {
         const rec = dumped as Record<string, unknown>;
         assertNoUnconsumedSecretRefs(
@@ -783,7 +779,7 @@ export function attachPluginHostApis(
     const command = rawCommand.trim();
     let execArgs: string[] | undefined;
     if (argsH && ctx.typeof(argsH) !== 'undefined' && !ctx.sameValue(argsH, ctx.null)) {
-      const dumpedArgs = vm.dumpVm(argsH);
+      const dumpedArgs = vm.takeVm(argsH);
       if (!Array.isArray(dumpedArgs)) {
         throw new Error('api.exec args must be an array of strings when provided');
       }

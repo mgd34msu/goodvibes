@@ -112,6 +112,9 @@ export class TailscaleService {
 
   constructor(
     private readonly runner: TailscaleRunner = async (args) => {
+      if (Bun.which('tailscale', { PATH: process.env['PATH'] ?? '' }) === null) {
+        throw new Error('Tailscale is not installed on this computer');
+      }
       const res = await runContained(['tailscale', ...args], {
         cwd: ensurePrivateSafeTmpCwd('goodvibes-tailscale'),
         timeoutMs: 15_000,

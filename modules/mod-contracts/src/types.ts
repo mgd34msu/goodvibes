@@ -52,7 +52,10 @@ export interface ContractAttemptRecord {
   readonly driverId: string;
   readonly model?: string | undefined;
   readonly sessionId?: string | undefined;
+  /** The top of the worktree. */
   readonly worktreePath?: string | undefined;
+  /** Where the project lies in the worktree, such as "packages/app". Not there when the project is the whole repository. */
+  readonly projectFolder?: string | undefined;
   readonly branchName?: string | undefined;
   readonly verifiedHeadSha?: string | undefined;
   readonly summary: string;
@@ -68,6 +71,7 @@ export interface ContractAttemptRecord {
 
 export interface ContractWorktreeInfo {
   readonly worktreePath: string;
+  readonly projectFolder?: string | undefined;
   readonly branchName: string;
   readonly baseRef?: string | undefined;
 }
@@ -104,6 +108,9 @@ export interface ContractWorktreeProvisioner {
     readonly attemptId: string;
     readonly label: string;
   }) => Promise<ContractWorktreeInfo>;
+  /** Where a project lies in its repository; undefined when it is the whole repository. */
+  readonly findProjectFolder?: ((projectPath: string) => Promise<string | undefined>) | undefined;
+  /** `touchedPaths` start at the top of the worktree. */
   readonly diffWorktree: (input: {
     readonly projectPath: string;
     readonly worktreePath: string;
@@ -130,7 +137,26 @@ export interface ContractWorktreeProvisioner {
   }) => Promise<ContractWorktreeVerification> | ContractWorktreeVerification) | undefined;
 }
 
+/** How far an attempt's session has got. */
+export type AttemptSessionState =
+  | { readonly at: 'work' }
+  | { readonly at: 'interrupted' }
+  | { readonly at: 'end'; readonly status: 'completed' | 'failed'; readonly content: string; readonly endedAt: number }
+  | { readonly at: 'gone' };
+
+/** What the daemon does with the sessions attempts work in. */
+export interface ContractAttemptSessions {
+  /** Settles once the daemon has started. */
+  readonly ready: () => Promise<void>;
+  readonly state: (sessionId: string) => AttemptSessionState;
+  /** Lets a session go on with what a restart interrupted. */
+  readonly goOn: (sessionId: string) => void;
+  /** Ends what the session works on and waits until it has ended. False when it wasn't working. */
+  readonly stop: (sessionId: string) => Promise<boolean>;
+}
+
 export interface ContractEngineOptions {
+  readonly attemptSessions?: ContractAttemptSessions | undefined;
   readonly worktreeProvisioner?: ContractWorktreeProvisioner | undefined;
   readonly resolveProjectPath?: ((projectId: string) => string | undefined) | undefined;
   readonly getSessionProjectId?: ((sessionId: string) => string | undefined) | undefined;
@@ -166,6 +192,8 @@ export interface VerifyAttemptOptions {
   readonly expectedDigests?: Readonly<Record<string, string>> | undefined;
   readonly verifiedHeadSha?: string | undefined;
   readonly precomputedProof?: WorkspaceArtifactProof | undefined;
+  /** The commit changes something. Then it counts without a single file to hash, as when it only deletes files. */
+  readonly committedChanges?: boolean | undefined;
   readonly status?: 'passed' | 'failed' | undefined;
   readonly evidence?: string | undefined;
   readonly decisionIds?: readonly string[] | undefined;
@@ -248,6 +276,7 @@ export interface RawAttemptRow {
   model: string | null;
   session_id: string | null;
   worktree_path: string | null;
+  project_folder: string | null;
   branch_name: string | null;
   verified_head_sha: string | null;
   summary: string;
@@ -330,6 +359,7 @@ export function rowToAttempt(a: RawAttemptRow): ContractAttemptRecord {
     ...(a.model !== null ? { model: a.model } : {}),
     ...(a.session_id !== null ? { sessionId: a.session_id } : {}),
     ...(a.worktree_path !== null ? { worktreePath: a.worktree_path } : {}),
+    ...(a.project_folder !== null ? { projectFolder: a.project_folder } : {}),
     ...(a.branch_name !== null ? { branchName: a.branch_name } : {}),
     ...(a.verified_head_sha !== null ? { verifiedHeadSha: a.verified_head_sha } : {}),
     summary: a.summary,
@@ -346,6 +376,19 @@ export function rowToAttempt(a: RawAttemptRow): ContractAttemptRecord {
   };
 }
 
+/** An attempt that began and has no verdict yet. */
+export interface OpenAttempt {
+  readonly id: string;
+  readonly contractId: string;
+  /** Missing when the daemon stopped before the session was there. */
+  readonly sessionId?: string | undefined;
+  readonly worktreePath?: string | undefined;
+  /** False for the ones an earlier version began. */
+  readonly goesOn: boolean;
+}
+
+export const LAUNCHING_ATTEMPT = 'Launching attempt session...';
+
 export interface PendingSessionAttemptPatch {
   readonly summary?: string | undefined;
   readonly answer?: string | undefined;
@@ -354,6 +397,10 @@ export interface PendingSessionAttemptPatch {
   readonly worktreePath?: string | undefined;
   readonly branchName?: string | undefined;
   readonly verificationStatus?: 'pending' | 'passed' | 'failed' | undefined;
+}
+
+export interface AttemptPatch extends PendingSessionAttemptPatch {
+  readonly projectFolder?: string | undefined;
 }
 
 export interface BufferedSessionPatch {
@@ -381,6 +428,15 @@ export function isFixRoundBudgetExhausted(
   const rounds = fixRounds ?? 0;
   const max = maxFixRounds ?? 3;
   return rounds > max || (rounds >= max && (max > 0 || status === 'failed'));
+}
+
+/** A failed attempt gets no further verdict once the fix rounds are used up. One still at work, or a good one, does. */
+export function isPastFixing(
+  contract: Pick<WorkContractRecord, 'status' | 'fixRounds' | 'maxFixRounds'>,
+  attempt: Pick<ContractAttemptRecord, 'verificationStatus'> | null | undefined,
+): boolean {
+  return (!attempt || attempt.verificationStatus === 'failed')
+    && isFixRoundBudgetExhausted(contract.status, contract.fixRounds, contract.maxFixRounds);
 }
 
 export type ContractRunLauncherFn = (input: {

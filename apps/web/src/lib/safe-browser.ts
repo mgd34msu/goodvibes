@@ -72,8 +72,8 @@ export function safeAtob(encoded: string): string | null {
 }
 
 /**
- * Copy text to clipboard safely across secure (HTTPS/localhost) and non-HTTPS
- * LAN HTTP origins where `navigator.clipboard` is undefined.
+ * Copies text and tells whether it is on the clipboard. Over plain http from another device the browser has no
+ * `navigator.clipboard`; there the text goes through a hidden field and the browser's own copy command.
  */
 export async function safeCopyText(text: string): Promise<boolean> {
   try {
@@ -82,27 +82,39 @@ export async function safeCopyText(text: string): Promise<boolean> {
       return true;
     }
   } catch {
-    // Fall through to legacy textarea copy fallback on restricted contexts
+    // Refused, for example without focus: the copy command may still work.
   }
+  if (typeof document === 'undefined' || !document.body || typeof document.execCommand !== 'function') return false;
+  const before = document.activeElement;
+  // An open dialog takes the focus back from anything outside it, and nothing would be selected.
+  const parent = before?.closest('[role="dialog"], dialog') ?? document.body;
+  const field = document.createElement('textarea');
+  field.value = text;
+  field.setAttribute('readonly', '');
+  field.setAttribute('aria-hidden', 'true');
+  field.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;';
+  // The copy command answers "done" also when it copied nothing, so what counts is whether the text was handed over.
+  let handedOver = false;
+  const onCopy = (event: ClipboardEvent): void => {
+    if (!event.clipboardData) return;
+    event.clipboardData.setData('text/plain', text);
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    handedOver = true;
+  };
+  document.addEventListener('copy', onCopy, true);
   try {
-    if (typeof document === 'undefined' || !document.body || typeof document.createElement !== 'function') {
-      return false;
-    }
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.top = '-9999px';
-    ta.style.left = '-9999px';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.focus();
-    ta.select();
-    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
-    document.body.removeChild(ta);
-    return ok;
+    parent.appendChild(field);
+    field.focus({ preventScroll: true });
+    field.select();
+    field.setSelectionRange(0, text.length);
+    return document.execCommand('copy') && handedOver;
   } catch {
     return false;
+  } finally {
+    document.removeEventListener('copy', onCopy, true);
+    field.remove();
+    if (before instanceof HTMLElement) before.focus({ preventScroll: true });
   }
 }
 

@@ -7,6 +7,8 @@ import {
   type ModuleContext,
   type ModuleManifest,
   type PermissionMode,
+  type ProjectRecord,
+  type ProjectResolver,
 } from '@goodvibes/contracts';
 import { GitHubForgeService } from '@goodvibes/forge-github';
 import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
@@ -16,6 +18,7 @@ import type { CiCheckRun, CiWatchService, CiWatchTarget } from '@goodvibes/mod-c
 import type { CloudflareService } from '@goodvibes/mod-cloudflare';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type {
+  ContractAttemptSessions,
   ContractEngine,
   ContractRunLauncherFn,
   ContractWorktreeProvisioner,
@@ -505,8 +508,12 @@ export function createDefaultOptInCatalog(deps: {
   readonly onWatchersReady?: ((registry: WatcherRegistry | null) => void) | undefined;
   readonly launchContractAttempt?: ContractRunLauncherFn | undefined;
   readonly cancelContractSession?: ((sessionId: string) => Promise<void> | void) | undefined;
+  readonly contractAttemptSessions?: ContractAttemptSessions | undefined;
   readonly contractWorktreeProvisioner?: ContractWorktreeProvisioner | undefined;
   readonly resolveProjectPath?: ((projectId: string) => string | undefined) | undefined;
+  /** The project of a workflow, schedule, trigger, watcher or CI watch, by where it is made or started. */
+  readonly resolveProject?: ProjectResolver | undefined;
+  readonly listProjects?: (() => readonly ProjectRecord[]) | undefined;
   readonly isAdminCaller?: (() => boolean) | undefined;
   readonly allowWorktreeProvisioning?: (() => boolean) | undefined;
   readonly hasDecisionId?: ((id: string) => boolean) | undefined;
@@ -518,6 +525,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly resolveWorkflowParentRunId?: ((sessionId: string) => string | undefined) | undefined;
   readonly onWorkflowsReady?: ((engine: WorkflowEngine | null) => void) | undefined;
   readonly autoResumeInterruptedWorkflows?: boolean | undefined;
+  readonly whenToolsReady?: ((toolNames: readonly string[]) => Promise<void>) | undefined;
   readonly onHooksReady?: ((engine: HookChainEngine | null) => void) | undefined;
   readonly onMemoryReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
   readonly onKnowledgeReady?: ((store: KnowledgeGraphStore | null) => void) | undefined;
@@ -913,6 +921,7 @@ export function createDefaultOptInCatalog(deps: {
       const { createSchedulesModule } = await import('@goodvibes/mod-schedules');
       return createSchedulesModule(deps.db, {
         onDue: deps.onScheduleDue,
+        resolveProject: deps.resolveProject,
         getTimeZone: deps.getTimeZone,
         isNonOwnerSession: deps.isNonOwnerSession,
         getExtraSecrets: deps.getExtraSecrets,
@@ -923,6 +932,7 @@ export function createDefaultOptInCatalog(deps: {
       return createWatchersModule(deps.db, {
         onChanges: deps.onWatcherChanges,
         onReady: deps.onWatchersReady,
+        resolveProject: deps.resolveProject,
         pollIntervalMs: 10_000,
         getExtraSecrets: deps.getExtraSecrets,
       });
@@ -936,6 +946,8 @@ export function createDefaultOptInCatalog(deps: {
         isNeverRun: deps.isNeverRun,
         getExtraSecrets: deps.getExtraSecrets,
         defaultCwd: resolveDefaultTriggerCwd,
+        resolveProject: deps.resolveProject,
+        projectFolder: (projectId) => deps.listProjects?.().find((p) => p.id === projectId)?.path,
         ...(deps.onPromptTrigger ? { onPromptTrigger: deps.onPromptTrigger } : {}),
         ...(deps.onTriggerBusEvent ? { onBusEvent: deps.onTriggerBusEvent } : {}),
       });
@@ -955,7 +967,7 @@ export function createDefaultOptInCatalog(deps: {
       const multiForgeFetcher = async (target: CiWatchTarget): Promise<readonly CiCheckRun[]> => {
         await warmExternalSecrets();
         if (target.forge === 'github') {
-          return githubForge.getChecks(target.owner, target.repo, target.ref);
+          return githubForge.getChecks(target.owner, target.repo, target.ref, { sparing: true });
         }
         if (target.forge === 'gitlab') {
           const { GitLabForgeService } = await import('@goodvibes/forge-gitlab');
@@ -1000,6 +1012,8 @@ export function createDefaultOptInCatalog(deps: {
         {
           pollIntervalMs: 60_000,
           onFailure: deps.onCiFailure,
+          resolveProject: deps.resolveProject,
+          listProjects: deps.listProjects,
           resolveSecretAsync,
           screenUntrustedContent: deps.screenUntrustedContent,
           getExtraSecrets: deps.getExtraSecrets,
@@ -1025,8 +1039,10 @@ export function createDefaultOptInCatalog(deps: {
         getExtraSecrets: deps.getExtraSecrets,
         resolveParentRunId: deps.resolveWorkflowParentRunId,
         ...(deps.workflowToolRunner ? { toolRunner: deps.workflowToolRunner } : {}),
+        resolveProject: deps.resolveProject,
         ...(deps.onWorkflowsReady ? { onReady: deps.onWorkflowsReady } : {}),
         autoResumeInterrupted: deps.autoResumeInterruptedWorkflows ?? true,
+        whenToolsReady: deps.whenToolsReady,
       }));
     }),
     entry('mod-browser', async () => {
@@ -1185,6 +1201,7 @@ export function createDefaultOptInCatalog(deps: {
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
+        getTimeZone: deps.getTimeZone,
       }));
     }),
     entry('mod-voice', async () => {
@@ -1813,6 +1830,7 @@ export function createDefaultOptInCatalog(deps: {
       return createContractsModule(deps.db, {
         launchAttempt: deps.launchContractAttempt,
         cancelSession: deps.cancelContractSession,
+        attemptSessions: deps.contractAttemptSessions,
         worktreeProvisioner: deps.contractWorktreeProvisioner,
         resolveProjectPath: deps.resolveProjectPath,
         isAdminCaller: deps.isAdminCaller ?? isCurrentPrincipalAdmin,

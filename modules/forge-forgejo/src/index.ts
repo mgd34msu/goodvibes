@@ -5,7 +5,10 @@ import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
   isRestrictedHost,
+  MAX_LIST_PAGE_BYTES,
+  namesNextPage,
   pinnedHttpRequestAnyAddress,
+  readAllPages,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
   type DnsLookupFn,
@@ -41,6 +44,7 @@ const SLUG_RE = /^[A-Za-z0-9._-]{1,100}$/;
 const REF_RE = /^[A-Za-z0-9._/-]{1,200}$/;
 const FORGEJO_STATES: ReadonlySet<string> = new Set(['open', 'closed', 'all']);
 const MAX_FJ_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_CHECK_PAGES = 20;
 const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 
@@ -124,7 +128,12 @@ export class ForgejoService {
     return { url: new URL(safeBase), addresses: [] };
   }
 
-  private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown }): Promise<T> {
+  /** `readPage` picks what is needed out of a page of a list. Redaction looks at so many values only and drops the rest. */
+  private async request<T>(
+    path: string,
+    init?: { readonly method?: string; readonly body?: unknown },
+    readPage?: (json: unknown, headers: Headers) => T,
+  ): Promise<T> {
     const vaultHasBase = Boolean(this.options?.hasVaultKey?.('FORGEJO_API_BASE'));
     const vaultHasToken = Boolean(this.options?.hasVaultKey?.('FORGEJO_TOKEN'));
     const rawVaultBase = this.options?.vaultSecretResolver?.('FORGEJO_API_BASE');
@@ -201,8 +210,8 @@ export class ForgejoService {
         await resp.body?.cancel().catch(() => {});
         throw new Error(`Forgejo API failed: HTTP ${resp.status}`);
       }
-      const json = await readBoundedJsonStrict(resp, MAX_FJ_RESPONSE_BYTES, 'Forgejo response');
-      return redactValue(json, 'local', { secretValues: [token] }) as T;
+      const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_FJ_RESPONSE_BYTES, 'Forgejo response');
+      return redactValue(readPage ? readPage(json, resp.headers) : json, 'local', { secretValues: [token] }) as T;
     } catch (err) {
       throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [token]));
     }
@@ -214,19 +223,22 @@ export class ForgejoService {
     if (typeof state !== 'string' || !FORGEJO_STATES.has(state)) {
       throw new Error(`Invalid Forgejo pull request state: "${redactLocalText(String(state))}"`);
     }
-    const rows = await this.request<unknown>(`/api/v1/repos/${o}/${r}/pulls?state=${encodeURIComponent(state)}`);
-    return (Array.isArray(rows) ? rows.filter(isRecord) : []).map((row) => {
-      const head = isRecord(row['head']) ? row['head'] : {};
-      const base = isRecord(row['base']) ? row['base'] : {};
-      return {
-        number: Number(row['number'] ?? 0),
-        title: String(row['title'] ?? ''),
-        state: String(row['state'] ?? ''),
-        url: String(row['html_url'] ?? ''),
-        headRef: String(head['ref'] ?? ''),
-        baseRef: String(base['ref'] ?? ''),
-      };
-    });
+    const path = `/api/v1/repos/${o}/${r}/pulls?state=${encodeURIComponent(state)}&limit=50`;
+    return readAllPages((page) => this.request(page === 1 ? path : `${path}&page=${page}`, {}, (rows, headers) => ({
+      items: (Array.isArray(rows) ? rows.filter(isRecord) : []).map((row) => {
+        const head = isRecord(row['head']) ? row['head'] : {};
+        const base = isRecord(row['base']) ? row['base'] : {};
+        return {
+          number: Number(row['number'] ?? 0),
+          title: String(row['title'] ?? ''),
+          state: String(row['state'] ?? ''),
+          url: String(row['html_url'] ?? ''),
+          headRef: String(head['ref'] ?? ''),
+          baseRef: String(base['ref'] ?? ''),
+        };
+      }),
+      more: namesNextPage(headers),
+    })), (pr) => pr.number);
   }
 
   async createPullRequest(input: {
@@ -260,8 +272,16 @@ export class ForgejoService {
     const o = assertSlug(owner, 'owner');
     const r = assertSlug(repo, 'repo');
     const safeRef = assertRef(ref);
-    const data = await this.request<unknown>(`/api/v1/repos/${o}/${r}/commits/${safeRef}/status`);
-    const statuses = isRecord(data) && Array.isArray(data['statuses']) ? data['statuses'].filter(isRecord) : [];
+    const statuses: Record<string, unknown>[] = [];
+    // Forgejo hands them out in pages of 30 or, asked for more, 50.
+    for (let page = 1; page <= MAX_CHECK_PAGES; page += 1) {
+      const data = await this.request<unknown>(`/api/v1/repos/${o}/${r}/commits/${safeRef}/status?limit=50&page=${page}`);
+      const batch = isRecord(data) && Array.isArray(data['statuses']) ? data['statuses'].filter(isRecord) : [];
+      const known = new Set(statuses.map((s) => s['context']));
+      const added = batch.filter((s) => !known.has(s['context']));
+      statuses.push(...added);
+      if (batch.length < 30 || added.length === 0) break;
+    }
     return statuses.map((s) => ({
       context: String(s['context'] ?? ''),
       status: String(s['status'] ?? ''),

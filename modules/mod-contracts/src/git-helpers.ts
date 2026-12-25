@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
@@ -10,7 +10,7 @@ import {
   spawnContainedProcess,
   stopChildGracefully,
 } from '@goodvibes/sandbox';
-import { buildHardenedGitArgs, buildHardenedGitEnv, GitHardeningError } from '@goodvibes/vcs-git';
+import { buildHardenedGitArgs, buildHardenedGitEnv, GitHardeningError, prepareGit } from '@goodvibes/vcs-git';
 import {
   MAX_PROOF_FILE_BYTES,
   MAX_PROOF_PATHS,
@@ -40,6 +40,9 @@ export function isValidGitCommitSha(sha: string | undefined): sha is string {
 }
 
 const MAX_WORKTREE_GITFILE_BYTES = 8 * 1024;
+const MAX_FILE_LISTING_BYTES = 64 * 1024 * 1024;
+/** Staging and committing a large change takes its time. */
+const COMMIT_TIMEOUT_MS = 120_000;
 
 export function resolveRequireOsContainment(opt: boolean | (() => boolean) | undefined): boolean {
   return typeof opt === 'function' ? Boolean(opt()) : Boolean(opt);
@@ -162,7 +165,7 @@ async function readBoundedGitStream(
   };
 }
 
-function buildHardenedContractGitEnv(): Record<string, string | undefined> {
+function buildHardenedContractGitEnv(): Record<string, string> {
   const baseProcessEnv: Record<string, string | undefined> = { ...process.env };
   delete baseProcessEnv['GIT_INDEX_FILE'];
   const sanitizedEnv = buildSanitizedEnv(baseProcessEnv, undefined, []);
@@ -180,17 +183,18 @@ async function runHardenedGit(
     readonly extraEnv?: Readonly<Record<string, string>> | undefined;
   },
 ): Promise<{ readonly ok: boolean; readonly stdout: string; readonly stderr: string; readonly exitCode: number; readonly truncated: boolean }> {
-  const hardenedArgs = buildHardenedGitArgs(safeWorktreePath, args);
+  const requireContainment = Boolean(opts?.requireOsContainment);
+  const gitEnv = { ...buildHardenedContractGitEnv(), ...opts?.extraEnv };
+  const { hardenedArgs, filters } = await prepareGit(safeWorktreePath, args, gitEnv, { contained: requireContainment });
   const gitArgv = ['git', '--no-optional-locks', ...hardenedArgs];
-  const hardenedEnv: Record<string, string | undefined> = opts?.extraEnv
-    ? { ...buildHardenedContractGitEnv(), ...opts.extraEnv }
-    : buildHardenedContractGitEnv();
+  const hardenedEnv = { ...gitEnv, ...filters.env };
   const timeoutMs = opts?.timeoutMs ?? 10_000;
   const maxOutputBytes = opts?.maxOutputBytes ?? 256 * 1024;
-  const requireContainment = Boolean(opts?.requireOsContainment);
 
   if (requireContainment) {
     const gitDirBinds = resolveWorktreeGitRoBinds(safeWorktreePath);
+    const writableGitDirs = opts?.writableGitDirs || filters.active;
+    const extraRoBinds = [...filters.programs, ...(writableGitDirs ? [] : gitDirBinds)];
     const proc = spawnContainedProcess(gitArgv, {
       cwd: safeWorktreePath,
       env: hardenedEnv,
@@ -199,9 +203,10 @@ async function runHardenedGit(
       stderr: 'pipe',
       sandboxPolicy: 'contain',
       boundary: 'required',
-      ...(gitDirBinds.length > 0
-        ? (opts?.writableGitDirs ? { extraRwBinds: gitDirBinds } : { extraRoBinds: gitDirBinds })
-        : {}),
+      noOtherPrograms: !filters.active,
+      ...(writableGitDirs && gitDirBinds.length > 0 ? { extraRwBinds: gitDirBinds } : {}),
+      ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
+      ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
     });
     const readerKill = new AbortController();
     let timedOut = false;
@@ -232,7 +237,7 @@ async function runHardenedGit(
           ? 'git command timed out'
           : hadStreamError
             ? redactLocalText(String(stdoutRes.streamError ?? stderrRes.streamError))
-            : stderrRes.text,
+            : exitCode === 0 ? stderrRes.text : filters.explain(stderrRes.text),
         exitCode: timedOut || hadStreamError ? -1 : exitCode,
         truncated: stdoutRes.truncated || stderrRes.truncated,
       };
@@ -253,11 +258,11 @@ async function runHardenedGit(
     env: hardenedEnv,
     replaceEnv: true,
     boundary: 'host-allowed',
-  });
+  }).finally(filters.finish);
   return {
     ok: res.exitCode === 0,
     stdout: res.stdout,
-    stderr: res.stderr,
+    stderr: res.exitCode === 0 ? res.stderr : filters.explain(res.stderr),
     exitCode: res.exitCode,
     truncated: res.truncated,
   };
@@ -440,14 +445,38 @@ function normalizeCommittedGitRelPath(safeWorktreePath: string, rawPath: string)
   return posixRel;
 }
 
+/** Where an attempt with a worktree works: in the project's folder of it. */
+export function attemptWorkFolder(worktreePath: string, projectFolder: string | undefined): string {
+  return projectFolder ? join(worktreePath, projectFolder) : worktreePath;
+}
+
+/** A path from the top of the worktree, as Git gives it, seen from the project's folder. */
+export function pathFromProject(projectFolder: string | undefined, path: string): string {
+  return projectFolder ? posix.relative(projectFolder, path) : path;
+}
+
+/**
+ * `relPaths` and `expectedDigests` start at the project's folder. `changedPaths` start at the top of the worktree and
+ * may lie outside the project's folder: they are merged as well. The proof names all files from the project's folder.
+ */
 export async function verifyGitHeadArtifacts(
   safeWorktreePath: string,
   headSha: string,
   relPaths: readonly string[],
   expectedDigests?: Readonly<Record<string, string>>,
   requireOsContainment?: boolean,
+  projectFolder?: string,
+  changedPaths: readonly string[] = [],
 ): Promise<WorkspaceArtifactProof> {
-  if (relPaths.length === 0) {
+  const toGitPath = (rawPath: string): string | null => {
+    const rel = normalizeCommittedGitRelPath(attemptWorkFolder(safeWorktreePath, projectFolder), rawPath);
+    return rel && projectFolder ? `${projectFolder}/${rel}` : rel;
+  };
+  const wanted = [
+    ...relPaths.map((rawPath) => ({ rawPath, gitPath: toGitPath(rawPath) })),
+    ...changedPaths.map((rawPath) => ({ rawPath, gitPath: normalizeCommittedGitRelPath(safeWorktreePath, rawPath) })),
+  ];
+  if (wanted.length === 0) {
     return {
       verified: false,
       artifacts: [],
@@ -455,7 +484,7 @@ export async function verifyGitHeadArtifacts(
       reason: 'At least one touched artifact path is required for execution proof',
     };
   }
-  if (relPaths.length > MAX_PROOF_PATHS) {
+  if (new Set(wanted.map((w) => w.gitPath ?? w.rawPath)).size > MAX_PROOF_PATHS) {
     return {
       verified: false,
       artifacts: [],
@@ -475,7 +504,7 @@ export async function verifyGitHeadArtifacts(
   const canonicalExpectedDigests = new Map<string, { readonly rawKey: string; readonly digest: string }>();
   if (expectedDigests !== undefined) {
     for (const [rawKey, expectedValue] of Object.entries(expectedDigests)) {
-      const canonicalRelKey = normalizeCommittedGitRelPath(safeWorktreePath, rawKey);
+      const canonicalRelKey = toGitPath(rawKey);
       if (!canonicalRelKey) {
         return {
           verified: false,
@@ -498,7 +527,7 @@ export async function verifyGitHeadArtifacts(
           verified: false,
           artifacts: [],
           failureCode: 'digest-mismatch',
-          reason: `Conflicting expected digests for ${canonicalRelKey}`,
+          reason: `Conflicting expected digests for ${pathFromProject(projectFolder, canonicalRelKey)}`,
         };
       }
       canonicalExpectedDigests.set(canonicalRelKey, { rawKey, digest: expectedValue });
@@ -507,9 +536,8 @@ export async function verifyGitHeadArtifacts(
 
   const artifacts: AttestedArtifact[] = [];
   const verifiedCanonicalPaths = new Set<string>();
-  for (const rawPath of relPaths) {
-    const canonicalRelPath = normalizeCommittedGitRelPath(safeWorktreePath, rawPath);
-    if (!canonicalRelPath) {
+  for (const { rawPath, gitPath } of wanted) {
+    if (!gitPath) {
       return {
         verified: false,
         artifacts,
@@ -517,15 +545,16 @@ export async function verifyGitHeadArtifacts(
         reason: `Artifact path escapes worktree root or targets restricted git metadata: ${rawPath}`,
       };
     }
-    if (verifiedCanonicalPaths.has(canonicalRelPath)) {
+    if (verifiedCanonicalPaths.has(gitPath)) {
       continue;
     }
+    const canonicalRelPath = pathFromProject(projectFolder, gitPath);
 
     let lsTreeRes;
     try {
       lsTreeRes = await runHardenedGit(
         safeWorktreePath,
-        ['-c', 'core.quotepath=false', 'ls-tree', '-z', '-l', headSha, '--', canonicalRelPath],
+        ['-c', 'core.quotepath=false', 'ls-tree', '-z', '-l', headSha, '--', gitPath],
         { maxOutputBytes: 64 * 1024, requireOsContainment },
       );
     } catch (err) {
@@ -565,7 +594,7 @@ export async function verifyGitHeadArtifacts(
     }
     const meta = entry.slice(0, tabIdx).trim().split(/\s+/);
     const entryPath = entry.slice(tabIdx + 1);
-    if (meta.length !== 4 || entryPath !== canonicalRelPath) {
+    if (meta.length !== 4 || entryPath !== gitPath) {
       return {
         verified: false,
         artifacts,
@@ -604,7 +633,7 @@ export async function verifyGitHeadArtifacts(
       };
     }
 
-    const expectedEntry = canonicalExpectedDigests.get(canonicalRelPath);
+    const expectedEntry = canonicalExpectedDigests.get(gitPath);
     if (expectedEntry !== undefined && expectedEntry.digest.toLowerCase() !== blobHash.sha256.toLowerCase()) {
       return {
         verified: false,
@@ -613,7 +642,7 @@ export async function verifyGitHeadArtifacts(
         reason: `Digest mismatch for committed blob ${canonicalRelPath}: expected ${expectedEntry.digest}, got ${blobHash.sha256}`,
       };
     }
-    verifiedCanonicalPaths.add(canonicalRelPath);
+    verifiedCanonicalPaths.add(gitPath);
     artifacts.push({
       path: canonicalRelPath,
       sha256: blobHash.sha256,
@@ -663,11 +692,11 @@ export async function inspectGitWorktreeState(
       runHardenedGit(
         safeWorktreePath,
         ['-c', 'core.quotepath=false', 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=all', '-z'],
-        { requireOsContainment },
+        { maxOutputBytes: MAX_FILE_LISTING_BYTES, requireOsContainment },
       ),
       runHardenedGit(safeWorktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { requireOsContainment }),
       runHardenedGit(safeWorktreePath, ['-c', 'core.quotepath=false', 'ls-files', '-v', '-z'], {
-        maxOutputBytes: 4 * 1024 * 1024,
+        maxOutputBytes: MAX_FILE_LISTING_BYTES,
         requireOsContainment,
       }),
     ]);
@@ -766,11 +795,11 @@ export async function autoCommitContractWorktree(
       runHardenedGit(
         safeWorktreePath,
         ['-c', 'core.quotepath=false', 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=all', '-z'],
-        { requireOsContainment },
+        { maxOutputBytes: MAX_FILE_LISTING_BYTES, requireOsContainment },
       ),
       runHardenedGit(safeWorktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { requireOsContainment }),
       runHardenedGit(safeWorktreePath, ['-c', 'core.quotepath=false', 'ls-files', '-v', '-z'], {
-        maxOutputBytes: 4 * 1024 * 1024,
+        maxOutputBytes: MAX_FILE_LISTING_BYTES,
         requireOsContainment,
       }),
       runHardenedGit(
@@ -830,6 +859,7 @@ export async function autoCommitContractWorktree(
 
   try {
     const addRes = await runHardenedGit(safeWorktreePath, ['add', '-A'], {
+      timeoutMs: COMMIT_TIMEOUT_MS,
       requireOsContainment,
       writableGitDirs: true,
     });
@@ -854,6 +884,7 @@ export async function autoCommitContractWorktree(
     }
     const cleanMsg = commitMessage.trim().replace(/[\r\n\0]+/g, ' ').slice(0, 200) || 'Auto-commit contract attempt changes';
     const commitRes = await runHardenedGit(safeWorktreePath, ['commit', '--no-gpg-sign', '-m', cleanMsg], {
+      timeoutMs: COMMIT_TIMEOUT_MS,
       requireOsContainment,
       writableGitDirs: true,
       ...(Object.keys(identityEnv).length > 0 ? { extraEnv: identityEnv } : {}),
@@ -878,35 +909,53 @@ export async function autoCommitContractWorktree(
   }
 }
 
-export function filterNonDeletedWorktreePaths(
+/**
+ * The first `limit` files of a change that can be hashed one by one: regular files that are still there and not too
+ * large. For the rest of the change (what it deleted, links, large files, files past the limit) the commit stands.
+ */
+export function hashableChangedFiles(
   safeWorktreePath: string,
-  relPaths: readonly string[],
+  changedPaths: readonly string[],
+  limit: number,
 ): string[] {
-  const kept: string[] = [];
-  for (const raw of relPaths) {
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    if (trimmed.includes('\0') || isAbsolute(trimmed)) {
-      kept.push(trimmed);
-      continue;
-    }
-    const candidate = resolve(safeWorktreePath, trimmed);
-    const rel = relative(safeWorktreePath, candidate);
-    if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../') || isAbsolute(rel)) {
-      kept.push(trimmed);
-      continue;
-    }
+  const files: string[] = [];
+  for (const path of changedPaths) {
+    if (files.length >= limit) break;
+    if (normalizeCommittedGitRelPath(safeWorktreePath, path) !== path) continue;
+    const file = join(safeWorktreePath, path);
     try {
-      lstatSync(candidate);
-      kept.push(trimmed);
-    } catch (err) {
-      const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
-      if (code !== 'ENOENT') {
-        kept.push(trimmed);
-      }
+      const st = lstatSync(file);
+      // A file reached through a link, or by a spelling only the file system accepts, isn't in the commit by this name.
+      if (st.isFile() && st.size <= MAX_PROOF_FILE_BYTES && realpathSync.native(file) === file) files.push(path);
+    } catch {
+      // Deleted
     }
   }
-  return kept;
+  return files;
+}
+
+/** A link among the changed paths that leads out of the worktree, or would once it is merged. */
+export function findLinkLeadingOut(safeWorktreePath: string, changedPaths: readonly string[]): string | undefined {
+  const isOutside = (path: string): boolean => {
+    const rel = relative(safeWorktreePath, path);
+    return rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+  };
+  return changedPaths.find((path) => {
+    const link = join(safeWorktreePath, path);
+    let target: string;
+    try {
+      if (!lstatSync(link).isSymbolicLink()) return false;
+      target = readlinkSync(link);
+    } catch {
+      return false; // Deleted
+    }
+    if (isAbsolute(target) || isOutside(resolve(dirname(link), target))) return true;
+    try {
+      return isOutside(realpathSync.native(link));
+    } catch {
+      return false; // Leads to nothing yet, but stays inside
+    }
+  });
 }
 
 export function canonicalizeExistingDir(rawPath: string, label: string): string {

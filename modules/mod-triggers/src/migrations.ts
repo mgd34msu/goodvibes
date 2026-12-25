@@ -74,6 +74,12 @@ const TRIGGER_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
   ['last_observation_json', 'TEXT'],
 ];
 
+/** Triggers did not note where they were made. With a single project there is no doubt; the others go on where their event comes from. */
+const ONLY_PROJECT_SQL = `
+  UPDATE mod_triggers SET project_id = (SELECT id FROM projects)
+  WHERE project_id IS NULL AND (SELECT COUNT(*) FROM projects) = 1
+`;
+
 export const MOD_TRIGGERS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -85,6 +91,16 @@ export const MOD_TRIGGERS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       for (const [col, def] of TRIGGER_ADDITIVE_COLS) {
         if (!cols.has(col)) db.exec(`ALTER TABLE mod_triggers ADD COLUMN ${col} ${def}`);
       }
+    },
+  },
+  {
+    version: 2,
+    name: 'mod_triggers_v2_project',
+    checksumSource: `ALTER TABLE mod_triggers ADD COLUMN project_id TEXT;\n${ONLY_PROJECT_SQL}`,
+    up(db: Database): void {
+      const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_triggers)').all().map((c) => c.name));
+      if (!cols.has('project_id')) db.exec('ALTER TABLE mod_triggers ADD COLUMN project_id TEXT');
+      if (db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projects'").get()) db.exec(ONLY_PROJECT_SQL);
     },
   },
 ];

@@ -75,6 +75,11 @@ function isLoopbackHttpUrl(rawUrl: string): boolean {
   }
 }
 
+/** The address to open in a browser: passkeys work at localhost, but at no address like 127.0.0.1. */
+function webUiUrl(daemonUrl: string): string {
+  return daemonUrl.replace(/\/$/, '').replace(/^http:\/\/(?:127\.0\.0\.1|\[::1\])(?=[:/]|$)/, 'http://localhost');
+}
+
 function isDaemonPidAliveAndOwned(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -697,7 +702,7 @@ export async function handleDaemonOrWebCommand(input: {
   const isSupervisedFn = input.isSupervisedImpl ?? isDaemonSupervised;
   const relaunchDaemonFn = input.relaunchDaemonImpl ?? relaunchDaemonDetached;
   const openCleanWebUrl = (baseUrl: string): void => {
-    const cleanUrl = `${baseUrl.replace(/\/$/, '')}/`;
+    const cleanUrl = `${webUiUrl(baseUrl)}/`;
     const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
     if (Bun.which(opener)) {
       try { launchDetachedCommand([opener, cleanUrl], { cwd }); } catch { /* best effort */ }
@@ -708,7 +713,7 @@ export async function handleDaemonOrWebCommand(input: {
     if (existing?.url) {
       const cleanWebUrl = existing.url.replace(/\/$/, '');
       out(`GoodVibes v4 daemon is already running on ${cleanWebUrl}\n`);
-      out(`WebUI available at ${cleanWebUrl}\n`);
+      out(`WebUI available at ${webUiUrl(cleanWebUrl)}\n`);
       if (!isLoopbackHttpUrl(cleanWebUrl)) {
         out(`Authenticate with the owner token from ${join(dataDir, 'daemon.json')} or run \`goodvibes pair\`.\n`);
       }
@@ -791,7 +796,7 @@ export async function handleDaemonOrWebCommand(input: {
       // Never emit the raw owner bearer token on stdout (persisted to systemd/launchd logs)
       // or pass `?token=...` in browser launcher argv (`/proc/<pid>/cmdline`).
       // Local loopback browsers bootstrap an HttpOnly session automatically via POST /api/local-session.
-      out(`WebUI available at ${cleanRunningUrl}\n`);
+      out(`WebUI available at ${webUiUrl(cleanRunningUrl)}\n`);
       if (parsed.command === 'web' && !isLoopbackHttpUrl(cleanRunningUrl)) {
         out(`Authenticate with the owner token from ${join(effectiveDataDir, 'daemon.json')} or run \`goodvibes pair\`.\n`);
       }

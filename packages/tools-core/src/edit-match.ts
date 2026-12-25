@@ -3,6 +3,10 @@ import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText, type TextChange } from '@goodvibes/redaction';
 import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
 import { DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, editTargetBattery, withBatteryAbortSignal } from './batteries.ts';
+import { AST_GREP_LANG_BY_EXTENSION, findNamedScopes, loadAstGrep, type AstGrepNodeLike, type NamedScopes } from './code-scopes.ts';
+
+export { AST_GREP_LANG_BY_EXTENSION } from './code-scopes.ts';
+
 /**
  * Fuzzy, whitespace-normalized, regex, AST-symbol, and `@ast-grep/napi` structural edit engine
  * lifted from `main@0793f5bee:platform/tools/edit/{match,edit-text,core}.ts`.
@@ -69,52 +73,6 @@ export interface ComputeEditResult {
 const NEAR_WINDOW_ANCHORS = 48;
 const NEAR_WINDOW_SHOW_SCORE = 0.3;
 const MAX_JUDGED_EDIT_CHARS = 20_000;
-
-export const AST_GREP_LANG_BY_EXTENSION: Readonly<Record<string, 'TypeScript' | 'Tsx' | 'JavaScript' | 'Css' | 'Html'>> = {
-  '.ts': 'TypeScript',
-  '.mts': 'TypeScript',
-  '.cts': 'TypeScript',
-  '.tsx': 'Tsx',
-  '.js': 'JavaScript',
-  '.mjs': 'JavaScript',
-  '.cjs': 'JavaScript',
-  '.jsx': 'Tsx',
-  '.css': 'Css',
-  '.html': 'Html',
-  '.htm': 'Html',
-};
-
-interface AstGrepNodeLike {
-  range(): { start: { index: number; line: number }; end: { index: number; line: number } };
-  text(): string;
-  getMatch(name: string): AstGrepNodeLike | null;
-  getMultipleMatches(name: string): AstGrepNodeLike[];
-  findAll(pattern: string | Record<string, unknown>): AstGrepNodeLike[];
-}
-
-interface AstGrepModuleLike {
-  Lang: Readonly<Record<string, unknown>>;
-  parse(lang: unknown, source: string): { root(): AstGrepNodeLike };
-}
-
-function isAstGrepModuleLike(mod: unknown): mod is AstGrepModuleLike {
-  if (!mod || typeof mod !== 'object') return false;
-  const lang: unknown = Reflect.get(mod, 'Lang');
-  return typeof Reflect.get(mod, 'parse') === 'function' && Boolean(lang) && typeof lang === 'object';
-}
-
-let cachedAstGrep: AstGrepModuleLike | null | undefined;
-
-async function loadAstGrep(): Promise<AstGrepModuleLike | null> {
-  if (cachedAstGrep !== undefined) return cachedAstGrep;
-  try {
-    const rawMod: unknown = await import('@ast-grep/napi');
-    cachedAstGrep = isAstGrepModuleLike(rawMod) ? rawMod : null;
-  } catch {
-    cachedAstGrep = null;
-  }
-  return cachedAstGrep;
-}
 
 /**
  * Resolve `find`/`find_base64` and `replace`/`replace_base64`.
@@ -415,12 +373,13 @@ function skipStringOrComment(content: string, pos: number): number {
   }
   if (ch === "'" || ch === '"') {
     let i = pos + 1;
-    while (i < content.length) {
+    while (i < content.length && content[i] !== '\n') {
       if (content[i] === '\\') { i += 2; continue; }
       if (content[i] === ch) return i + 1;
       i += 1;
     }
-    return content.length;
+    // Not the start of a string, which would end on its line, but an apostrophe in a text.
+    return pos + 1;
   }
   if (ch === '`') {
     let i = pos + 1;
@@ -436,6 +395,22 @@ function skipStringOrComment(content: string, pos: number): number {
       i += 1;
     }
     return content.length;
+  }
+  return pos;
+}
+
+/** Past a regular expression that starts here, or `pos` if the slash is something else (a division, a closing tag). */
+function skipRegexLiteral(content: string, pos: number): number {
+  let before = pos - 1;
+  while (before >= 0 && (content[before] === ' ' || content[before] === '\t')) before -= 1;
+  if (before >= 0 && !'(,=:[!&|?{;\n'.includes(content[before]!) && !/\breturn$/.test(content.slice(Math.max(0, before - 6), before + 1))) return pos;
+  let inClass = false;
+  for (let i = pos + 1; i < content.length && content[i] !== '\n'; i += 1) {
+    const ch = content[i];
+    if (ch === '\\') i += 1;
+    else if (ch === '[') inClass = true;
+    else if (ch === ']') inClass = false;
+    else if (ch === '/' && !inClass) return i + 1;
   }
   return pos;
 }
@@ -470,6 +445,10 @@ function skipBalancedDelimiter(content: string, pos: number, openCh: string, clo
     }
     if (ch === "'" || ch === '"' || ch === '`') {
       i = skipStringOrComment(content, i);
+      continue;
+    }
+    if (ch === '/') {
+      i = Math.max(i + 1, skipRegexLiteral(content, i));
       continue;
     }
     // Inside generic `<...>` skip `=>` so arrow types don't prematurely close `<`
@@ -568,10 +547,6 @@ function skipTsTypeAnnotation(content: string, startPos: number, stopAt: '{' | '
   return -1;
 }
 
-function findBalancedBraceEnd(content: string, braceStart: number): number {
-  const end = skipBalancedDelimiter(content, braceStart, '{', '}');
-  return end >= 0 ? end : content.length;
-}
 
 function findExpressionArrowEnd(content: string, exprStart: number): number {
   let i = exprStart;
@@ -587,6 +562,10 @@ function findExpressionArrowEnd(content: string, exprStart: number): number {
     }
     if (ch === "'" || ch === '"' || ch === '`') {
       i = skipStringOrComment(content, i);
+      continue;
+    }
+    if (ch === '/') {
+      i = Math.max(i + 1, skipRegexLiteral(content, i));
       continue;
     }
     if (ch === '(') { parenDepth += 1; i += 1; continue; }
@@ -632,30 +611,58 @@ function findExpressionArrowEnd(content: string, exprStart: number): number {
     }
     i += 1;
   }
-  return content.length;
+  return parenDepth + bracketDepth + braceDepth === 0 ? content.length : -1;
 }
 
+/** The start of the first line after a Python block. Lines within a text or within brackets may stand anywhere. */
 function findPythonDefEnd(content: string, anchorIdx: number, colonPos: number): number {
   const lineStart = content.lastIndexOf('\n', anchorIdx) + 1;
   const baseIndent = (content.slice(lineStart, anchorIdx).match(/^[ \t]*/)?.[0] ?? '').length;
-  const lineEnd = content.indexOf('\n', colonPos);
-  if (lineEnd === -1) return content.length;
-  let cursor = lineEnd + 1;
-  let end = content.length;
-  while (cursor < content.length) {
-    const nextNl = content.indexOf('\n', cursor);
-    const rawLine = content.slice(cursor, nextNl === -1 ? content.length : nextNl);
-    if (rawLine.trim().length > 0) {
-      const indent = (rawLine.match(/^[ \t]*/)?.[0] ?? '').length;
-      if (indent <= baseIndent) {
-        end = cursor;
-        break;
-      }
+  let depth = 0;
+  // A comment far left belongs to the block only if more of the block follows.
+  let commentAt: number | undefined;
+  let i = colonPos + 1;
+  while (i < content.length) {
+    const ch = content[i]!;
+    if (ch === '#') {
+      const nl = content.indexOf('\n', i);
+      if (nl === -1) break;
+      i = nl;
+      continue;
     }
-    if (nextNl === -1) break;
-    cursor = nextNl + 1;
+    if (ch === "'" || ch === '"') {
+      const quotes = ch.repeat(3);
+      if (content.startsWith(quotes, i)) {
+        const close = content.indexOf(quotes, i + 3);
+        if (close === -1) break;
+        i = close + 3;
+      } else {
+        i = skipStringOrComment(content, i);
+      }
+      continue;
+    }
+    if (ch === '\\') {
+      i += content.startsWith('\r\n', i + 1) ? 3 : 2;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    else if (ch === '\n' && depth === 0) {
+      let first = i + 1;
+      while (content[first] === ' ' || content[first] === '\t') first += 1;
+      const start = content[first];
+      const deeper = first - (i + 1) > baseIndent;
+      if (start === '#' && !deeper) commentAt ??= i + 1;
+      else if (start !== undefined && start !== '\n' && start !== '\r' && start !== '#') {
+        if (!deeper) return commentAt ?? i + 1;
+        commentAt = undefined;
+      }
+      i = first;
+      continue;
+    }
+    i += 1;
   }
-  return end;
+  return commentAt ?? content.length;
 }
 
 function findFunctionBodyEndAfterSignature(content: string, afterNamePos: number): number {
@@ -673,8 +680,7 @@ function findFunctionBodyEndAfterSignature(content: string, afterNamePos: number
     pos = skipTsTypeAnnotation(content, pos + 1, '{');
     if (pos < 0) return -1;
   }
-  if (content[pos] !== '{') return -1;
-  return findBalancedBraceEnd(content, pos);
+  return skipBalancedDelimiter(content, pos, '{', '}');
 }
 
 function findFunctionScopeRanges(
@@ -744,13 +750,9 @@ function findFunctionScopeRanges(
     }
     if (content[pos] !== '=' || content[pos + 1] !== '>') continue;
     pos = skipWsAndComments(content, pos + 2);
-    if (content[pos] === '{') {
-      pushRange(m.index, findBalancedBraceEnd(content, pos));
-    } else {
-      // Expression-bodied arrow function: bound strictly to its own expression so we never swallow a subsequent block
-      const end = findExpressionArrowEnd(content, pos);
-      if (end > pos) pushRange(m.index, end);
-    }
+    // An expression-bodied arrow function is bound strictly to its own expression so we never swallow a subsequent block
+    const end = content[pos] === '{' ? skipBalancedDelimiter(content, pos, '{', '}') : findExpressionArrowEnd(content, pos);
+    if (end > pos) pushRange(m.index, end);
   }
 
   // 3. Python `def foo(...):`
@@ -862,7 +864,8 @@ function findClassScopeRanges(
             continue;
           }
           if (h === '{') {
-            pushRange(pos, findBalancedBraceEnd(content, p));
+            const end = skipBalancedDelimiter(content, p, '{', '}');
+            if (end >= 0) pushRange(pos, end);
             pos = p;
             break;
           }
@@ -892,6 +895,7 @@ export function applyEditHints(
   content: string,
   spans: readonly EditMatchSpan[],
   hints: EditHints | undefined,
+  scopes?: NamedScopes | undefined,
 ): EditMatchSpan[] {
   if (!hints || spans.length === 0) return [...spans];
   let filtered = [...spans];
@@ -908,12 +912,12 @@ export function applyEditHints(
     filtered = filtered.filter((s) => s.end <= idx);
   }
   if (hints.in_function) {
-    const ranges = findFunctionScopeRanges(content, hints.in_function);
+    const ranges = scopes?.functions ?? findFunctionScopeRanges(content, hints.in_function);
     if (ranges.length === 0) return [];
     filtered = filtered.filter((s) => ranges.some((r) => s.start >= r.start && s.end <= r.end));
   }
   if (hints.in_class) {
-    const ranges = findClassScopeRanges(content, hints.in_class);
+    const ranges = scopes?.classes ?? findClassScopeRanges(content, hints.in_class);
     if (ranges.length === 0) return [];
     filtered = filtered.filter((s) => ranges.some((r) => s.start >= r.start && s.end <= r.end));
   }
@@ -1142,6 +1146,7 @@ async function computeAstPatternEdit(
   replace: string,
   occurrence: EditOccurrence | undefined,
   hints: EditHints | undefined,
+  scopes: NamedScopes | undefined,
   warnings: string[],
 ): Promise<ComputeEditResult | null> {
   const astGrep = await loadAstGrep();
@@ -1169,7 +1174,7 @@ async function computeAstPatternEdit(
       replacement: substituteAstGrepTemplate(content, n, replace),
     };
   });
-  const hinted = applyEditHints(content, rawSpans, hints);
+  const hinted = applyEditHints(content, rawSpans, hints, scopes);
   if (rawSpans.length > 0 && hinted.length === 0) {
     return { status: 'not_found', replacements: 0, warnings, error: 'AST pattern matched, but all matches were excluded by hints.' };
   }
@@ -1222,9 +1227,11 @@ export async function computeSingleEdit(
   const whitespaceSensitive = spec.match?.whitespace_sensitive !== false;
   const multiline = spec.match?.multiline === true;
 
+  const scopes = await findNamedScopes(content, spec.path, { functionName: spec.hints?.in_function, className: spec.hints?.in_class });
+
   // 1. Structural `ast_pattern` via `@ast-grep/napi`
   if (mode === 'ast_pattern') {
-    const astRes = await computeAstPatternEdit(content, spec.path, find, replace, spec.occurrence, spec.hints, warnings);
+    const astRes = await computeAstPatternEdit(content, spec.path, find, replace, spec.occurrence, spec.hints, scopes, warnings);
     if (astRes) return astRes;
   }
 
@@ -1250,7 +1257,7 @@ export async function computeSingleEdit(
       }
     }
     if (matchedSpans.length > 0) {
-      const hinted = applyEditHints(content, matchedSpans, spec.hints);
+      const hinted = applyEditHints(content, matchedSpans, spec.hints, scopes);
       if (hinted.length === 0) {
         return { status: 'not_found', replacements: 0, warnings, error: 'AST symbol matched, but hints excluded all occurrences.' };
       }
@@ -1297,7 +1304,7 @@ export async function computeSingleEdit(
       });
       offset = matchEnd;
     }
-    const hinted = applyEditHints(content, spans, spec.hints);
+    const hinted = applyEditHints(content, spans, spec.hints, scopes);
     if (spans.length > 0 && hinted.length === 0) {
       return { status: 'not_found', replacements: 0, warnings, error: 'Regex matched, but hints excluded all matches.' };
     }
@@ -1314,7 +1321,7 @@ export async function computeSingleEdit(
       ? findWhitespaceNormalizedSpans(content, find, caseSensitive)
       : findExactSpans(content, find, caseSensitive);
 
-  const primaryHinted = applyEditHints(content, primaryRaw, spec.hints);
+  const primaryHinted = applyEditHints(content, primaryRaw, spec.hints, scopes);
   // Critical invariant: if primary matched before hints and hints eliminated all matches, NEVER fall back to whole-file fuzzy!
   if (primaryRaw.length > 0 && primaryHinted.length === 0) {
     return {
@@ -1345,7 +1352,7 @@ export async function computeSingleEdit(
     const adaptedFind = adaptLineEndings(find, dominantEol);
     if (adaptedFind !== find) {
       const eolRaw = findExactSpans(content, adaptedFind, caseSensitive);
-      const eolHinted = applyEditHints(content, eolRaw, spec.hints);
+      const eolHinted = applyEditHints(content, eolRaw, spec.hints, scopes);
       if (eolRaw.length > 0 && eolHinted.length === 0) {
         return {
           status: 'not_found',
@@ -1372,7 +1379,7 @@ export async function computeSingleEdit(
   // 5. Exact -> Whitespace-normalized fallback
   if (mode === 'exact' && whitespaceSensitive) {
     const wsRaw = findWhitespaceNormalizedSpans(content, find, caseSensitive);
-    const wsHinted = applyEditHints(content, wsRaw, spec.hints);
+    const wsHinted = applyEditHints(content, wsRaw, spec.hints, scopes);
     if (wsRaw.length > 0 && wsHinted.length === 0) {
       return {
         status: 'not_found',
@@ -1407,7 +1414,7 @@ export async function computeSingleEdit(
         end: w.endOffset,
         text: content.slice(w.startOffset, w.endOffset),
       }));
-      const hintedSpans = applyEditHints(content, windowSpans, spec.hints);
+      const hintedSpans = applyEditHints(content, windowSpans, spec.hints, scopes);
       const allowedKeys = new Set(hintedSpans.map((s) => `${s.start}:${s.end}`));
       candidateWindows = windows.filter((w) => allowedKeys.has(`${w.startOffset}:${w.endOffset}`));
     } else {

@@ -1,22 +1,27 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { redactLocalText } from '@goodvibes/redaction';
+import { settleContract } from './budget.ts';
 import {
   MAX_PROOF_PATHS,
   verifyWorkspaceArtifacts,
   type WorkspaceArtifactProof,
 } from './evidence.ts';
 import {
+  attemptWorkFolder,
   autoCommitContractWorktree,
   canonicalizeExistingDir,
-  filterNonDeletedWorktreePaths,
+  findLinkLeadingOut,
+  hashableChangedFiles,
   inspectGitWorktreeState,
   isSafeGitBranchName,
   isValidGitCommitSha,
+  pathFromProject,
   verifyGitHeadArtifacts,
 } from './git-helpers.ts';
 import {
   isFixRoundBudgetExhausted,
+  isPastFixing,
   isTerminalContractStatus,
   MAX_PENDING_LAUNCH_BUFFERS,
   safeParseJson,
@@ -35,6 +40,8 @@ import {
   type VerifyAttemptOptions,
   type VerifyAttemptResult,
 } from './types.ts';
+
+const ANOTHER_PICKED = 'Stopped, because another attempt was picked.';
 
 export interface ContractVerificationHost {
   readonly db: Database;
@@ -73,6 +80,8 @@ export interface ContractVerificationHost {
       readonly expectedAttemptEpoch?: number | undefined;
     },
   ): ContractAttemptRecord | null;
+  /** Ends the attempts of a contract that are still at work, except this one. */
+  stopAttempts(contractId: string, why: string, exceptAttemptId?: string): Promise<void>;
   resolveAuthoritativeProjectPath(projectId: string, suppliedProjectPath?: string): string | undefined;
   resolveAuthoritativeWorkspaceRoot(
     projectId: string,
@@ -269,6 +278,7 @@ export async function verifyWorktreeAttemptArtifactsImpl(
       input.pathsToVerify,
       input.expectedDigests,
       requireContainment,
+      input.attempt.projectFolder,
     );
     const postState = await inspectGitWorktreeState(wtCheck.safeWorktreePath, requireContainment);
     if (
@@ -290,6 +300,25 @@ export async function verifyWorktreeAttemptArtifactsImpl(
     };
   }
 
+/** Checked again inside the transaction, as the contract may have changed in the meantime. */
+function assertAttemptMayBeJudged(host: ContractVerificationHost, attempt: ContractAttemptRecord): void {
+  const current = host.db.query<{ status: string; fix_rounds: number | null; max_fix_rounds: number | null }, [string]>(
+    'SELECT status, fix_rounds, max_fix_rounds FROM mod_contracts WHERE id = ?',
+  ).get(attempt.contractId);
+  if (!current) throw new Error(`Contract not found: ${attempt.contractId}`);
+  if (current.status === 'cancelled') {
+    throw new Error(`Contract "${attempt.contractId}" is cancelled and cannot verify attempts`);
+  }
+  if (current.status === 'completed') {
+    throw new Error(`Contract "${attempt.contractId}" is already completed and cannot verify attempts`);
+  }
+  if (attempt.verificationStatus === 'failed' && isFixRoundBudgetExhausted(current.status, current.fix_rounds, current.max_fix_rounds)) {
+    throw new Error(
+      `Contract "${attempt.contractId}" has exhausted its fix-round budget (${current.fix_rounds ?? 0}/${current.max_fix_rounds ?? 3})`,
+    );
+  }
+}
+
   /**
    * Verify a Best-of-N attempt and transition its `verificationStatus` from `'pending'` to `'passed' | 'failed'`.
    * Runs `verifyWorkspaceArtifacts` when artifact paths are specified (or configured on the contract),
@@ -308,7 +337,7 @@ export function verifyAttemptImpl(
     if (detail.contract.status === 'completed') {
       throw new Error(`Contract "${attempt.contractId}" is already completed and cannot verify attempts`);
     }
-    if (isFixRoundBudgetExhausted(detail.contract.status, detail.contract.fixRounds, detail.contract.maxFixRounds)) {
+    if (isPastFixing(detail.contract, attempt)) {
       throw new Error(
         `Contract "${attempt.contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds})`,
       );
@@ -330,9 +359,10 @@ export function verifyAttemptImpl(
         throw new Error(`Combined artifact verification paths exceed maximum allowed count (${MAX_PROOF_PATHS})`);
       }
     }
+    const committedChanges = opts?.committedChanges === true && opts.precomputedProof !== undefined;
     const pathsToVerify = explicitFailed
       ? undefined
-      : (contractPaths || hasExplicitArtifactInputs
+      : (contractPaths || hasExplicitArtifactInputs || committedChanges
           ? [...new Set([...(contractPaths ?? []), ...(explicitPaths ?? []), ...digestKeys])]
           : undefined);
     if (pathsToVerify && pathsToVerify.length > MAX_PROOF_PATHS) {
@@ -346,7 +376,7 @@ export function verifyAttemptImpl(
           `Forbidden: attempt "${attempt.id}" has incomplete or invalid worktree/branch metadata and cannot be certified as "passed"`,
         );
       }
-      if (!pathsToVerify || pathsToVerify.length === 0) {
+      if ((!pathsToVerify || pathsToVerify.length === 0) && !committedChanges) {
         throw new Error(
           `Forbidden: cannot certify worktree-backed attempt "${attempt.id}" as "passed" without verified artifact paths (expectedArtifacts, touchedPaths, or expectedDigests)`,
         );
@@ -377,7 +407,7 @@ export function verifyAttemptImpl(
       host.resolveAuthoritativeWorkspaceRoot(detail.contract.projectId, attempt, opts.workspaceRoot);
     }
 
-    if (pathsToVerify && pathsToVerify.length > 0) {
+    if (pathsToVerify && (pathsToVerify.length > 0 || committedChanges)) {
       const workspaceRoot = host.resolveAuthoritativeWorkspaceRoot(
         detail.contract.projectId,
         attempt,
@@ -415,31 +445,7 @@ export function verifyAttemptImpl(
             `Attempt "${attempt.id}" state changed concurrently while verification was in flight; re-run verification`,
           );
         }
-        const current = host.db.query<{ status: string; fix_rounds: number | null; max_fix_rounds: number | null }, [string]>(
-          'SELECT status, fix_rounds, max_fix_rounds FROM mod_contracts WHERE id = ?',
-        ).get(attempt.contractId);
-        if (!current) throw new Error(`Contract not found: ${attempt.contractId}`);
-        if (current.status === 'cancelled') {
-          throw new Error(`Contract "${attempt.contractId}" is cancelled and cannot verify attempts`);
-        }
-        if (current.status === 'completed') {
-          throw new Error(`Contract "${attempt.contractId}" is already completed and cannot verify attempts`);
-        }
-        const maxFixRounds = current.max_fix_rounds ?? 3;
-        let fixRounds = current.fix_rounds ?? 0;
-        if (isFixRoundBudgetExhausted(current.status, fixRounds, maxFixRounds)) {
-          throw new Error(`Contract "${attempt.contractId}" has exhausted its fix-round budget (${fixRounds}/${maxFixRounds})`);
-        }
-        if (nextStatus === 'failed') {
-          fixRounds += 1;
-          if (fixRounds >= maxFixRounds) {
-            host.db.query("UPDATE mod_contracts SET fix_rounds = ?, status = 'failed', updated_at = ? WHERE id = ?")
-              .run(fixRounds, now, attempt.contractId);
-          } else {
-            host.db.query('UPDATE mod_contracts SET fix_rounds = ?, updated_at = ? WHERE id = ?')
-              .run(fixRounds, now, attempt.contractId);
-          }
-        }
+        assertAttemptMayBeJudged(host, attempt);
         host.db.query(`
           INSERT INTO mod_contract_proofs (
             id, contract_id, attempt_id, workspace_root, verified_head_sha, artifacts_json, decision_ids_json, verified, failure_code, created_at
@@ -464,6 +470,7 @@ export function verifyAttemptImpl(
               summary = COALESCE(?, summary)
           WHERE id = ?
         `).run(nextStatus, normalizedVerifiedHeadSha ?? null, evidenceSummary ?? null, attempt.id);
+        settleContract(host.db, attempt.contractId, nextStatus);
         host.bumpAttemptEpoch(attempt.id);
       }).immediate();
       const refreshed = host.getAttempt(attempt.id)!;
@@ -489,7 +496,6 @@ export function verifyAttemptImpl(
     const effectiveSummary = unknownDecisionId !== undefined
       ? `Referenced judgment decisionId not found in local decision log: ${redactLocalText(unknownDecisionId)}`
       : evidenceSummary;
-    const now = Date.now();
     host.db.transaction(() => {
       host.assertContractVerificationSnapshotUnchanged(attempt.contractId, opts?.expectedContractSnapshot);
       if (opts?.expectedAttemptEpoch !== undefined && host.getAttemptEpoch(attempt.id) !== opts.expectedAttemptEpoch) {
@@ -497,31 +503,7 @@ export function verifyAttemptImpl(
           `Attempt "${attempt.id}" state changed concurrently while verification was in flight; re-run verification`,
         );
       }
-      const current = host.db.query<{ status: string; fix_rounds: number | null; max_fix_rounds: number | null }, [string]>(
-        'SELECT status, fix_rounds, max_fix_rounds FROM mod_contracts WHERE id = ?',
-      ).get(attempt.contractId);
-      if (!current) throw new Error(`Contract not found: ${attempt.contractId}`);
-      if (current.status === 'cancelled') {
-        throw new Error(`Contract "${attempt.contractId}" is cancelled and cannot verify attempts`);
-      }
-      if (current.status === 'completed') {
-        throw new Error(`Contract "${attempt.contractId}" is already completed and cannot verify attempts`);
-      }
-      const maxFixRounds = current.max_fix_rounds ?? 3;
-      let fixRounds = current.fix_rounds ?? 0;
-      if (isFixRoundBudgetExhausted(current.status, fixRounds, maxFixRounds)) {
-        throw new Error(`Contract "${attempt.contractId}" has exhausted its fix-round budget (${fixRounds}/${maxFixRounds})`);
-      }
-      if (nextStatus === 'failed') {
-        fixRounds += 1;
-        if (fixRounds >= maxFixRounds) {
-          host.db.query("UPDATE mod_contracts SET fix_rounds = ?, status = 'failed', updated_at = ? WHERE id = ?")
-            .run(fixRounds, now, attempt.contractId);
-        } else {
-          host.db.query('UPDATE mod_contracts SET fix_rounds = ?, updated_at = ? WHERE id = ?')
-            .run(fixRounds, now, attempt.contractId);
-        }
-      }
+      assertAttemptMayBeJudged(host, attempt);
       host.db.query(`
         UPDATE mod_contract_attempts
         SET verification_status = ?,
@@ -529,6 +511,7 @@ export function verifyAttemptImpl(
             summary = COALESCE(?, summary)
         WHERE id = ?
       `).run(nextStatus, nextStatus, effectiveSummary ?? null, attempt.id);
+      settleContract(host.db, attempt.contractId, nextStatus);
       host.bumpAttemptEpoch(attempt.id);
     }).immediate();
     const refreshed = host.getAttempt(attempt.id)!;
@@ -569,9 +552,7 @@ export async function onPostTurnImpl(
 
     const detail = host.getContractDetail(attempt.contractId);
     if (!detail || isTerminalContractStatus(detail.contract.status)) return null;
-    if (isFixRoundBudgetExhausted(detail.contract.status, detail.contract.fixRounds, detail.contract.maxFixRounds)) {
-      return null;
-    }
+    if (isPastFixing(detail.contract, attempt)) return null;
 
     if (input.status !== 'completed') {
       // Immediately supersede any in-flight async verification for this attempt before failing.
@@ -611,7 +592,11 @@ export async function onPostTurnImpl(
       const hasWorktreeMeta = attempt.worktreePath !== undefined || attempt.branchName !== undefined;
       let verifiedHeadSha: string | undefined;
       let safeWorktreePath: string | undefined;
-      let diffTouchedPaths: readonly string[] = [];
+      let changedPaths: readonly string[] = [];
+      const isContractOver = (): boolean => {
+        const contract = host.getContractDetail(attempt.contractId)?.contract;
+        return !contract || isTerminalContractStatus(contract.status);
+      };
 
       if (hasWorktreeMeta) {
         if (!attempt.worktreePath || !attempt.branchName || !isSafeGitBranchName(attempt.branchName)) {
@@ -676,14 +661,7 @@ export async function onPostTurnImpl(
           requireProvisioner: true,
         });
         if (!isStillCurrent()) return null;
-        const postVerifyDetail = host.getContractDetail(attempt.contractId);
-        if (
-          !postVerifyDetail
-          || isTerminalContractStatus(postVerifyDetail.contract.status)
-          || isFixRoundBudgetExhausted(postVerifyDetail.contract.status, postVerifyDetail.contract.fixRounds, postVerifyDetail.contract.maxFixRounds)
-        ) {
-          return null;
-        }
+        if (isContractOver()) return null;
         if (!wtCheck.ok) {
           const safeReason = redactLocalText(wtCheck.reason);
           return host.failAttemptAndConsumeFixRound(
@@ -703,15 +681,7 @@ export async function onPostTurnImpl(
             branchName: attempt.branchName,
           });
         } catch (err) {
-          if (!isStillCurrent()) return null;
-          const postDiffDetail = host.getContractDetail(attempt.contractId);
-          if (
-            !postDiffDetail
-            || isTerminalContractStatus(postDiffDetail.contract.status)
-            || isFixRoundBudgetExhausted(postDiffDetail.contract.status, postDiffDetail.contract.fixRounds, postDiffDetail.contract.maxFixRounds)
-          ) {
-            return null;
-          }
+          if (!isStillCurrent() || isContractOver()) return null;
           const safeReason = redactLocalText(err instanceof Error ? err.message : String(err));
           return host.failAttemptAndConsumeFixRound(
             attempt.contractId,
@@ -720,15 +690,7 @@ export async function onPostTurnImpl(
             guardOpts,
           );
         }
-        if (!isStillCurrent()) return null;
-        const freshDetail = host.getContractDetail(attempt.contractId);
-        if (
-          !freshDetail
-          || isTerminalContractStatus(freshDetail.contract.status)
-          || isFixRoundBudgetExhausted(freshDetail.contract.status, freshDetail.contract.fixRounds, freshDetail.contract.maxFixRounds)
-        ) {
-          return null;
-        }
+        if (!isStillCurrent() || isContractOver()) return null;
         if (diff.clean === false) {
           return host.failAttemptAndConsumeFixRound(
             attempt.contractId,
@@ -773,31 +735,41 @@ export async function onPostTurnImpl(
           diffStat: diff.diffStat,
           unifiedDiff: diff.unifiedDiff,
         });
-        if (diff.touchedPaths && diff.touchedPaths.length > 0) {
-          diffTouchedPaths = filterNonDeletedWorktreePaths(wtCheck.safeWorktreePath, diff.touchedPaths);
+        changedPaths = diff.touchedPaths ?? [];
+        const linkLeadingOut = findLinkLeadingOut(safeWorktreePath, changedPaths);
+        if (linkLeadingOut !== undefined) {
+          return host.failAttemptAndConsumeFixRound(
+            attempt.contractId,
+            attempt.id,
+            { summary: `${summaryText}\n[It made a link that leads out of the project: ${redactLocalText(linkLeadingOut)}]`.slice(0, 600) },
+            guardOpts,
+          );
         }
       }
 
       if (!isStillCurrent()) return null;
       const activeDetail = host.getContractDetail(attempt.contractId);
-      if (
-        !activeDetail
-        || isTerminalContractStatus(activeDetail.contract.status)
-        || isFixRoundBudgetExhausted(activeDetail.contract.status, activeDetail.contract.fixRounds, activeDetail.contract.maxFixRounds)
-      ) {
-        return null;
-      }
+      if (!activeDetail || isTerminalContractStatus(activeDetail.contract.status)) return null;
 
       const digestKeys = input.expectedDigests ? Object.keys(input.expectedDigests) : [];
-      const artifactsToVerify = [...new Set([
+      const required = new Set([
         ...activeDetail.contract.expectedArtifacts,
         ...(input.touchedPaths ?? []),
-        ...diffTouchedPaths,
         ...digestKeys,
+      ]);
+      const changedFiles = safeWorktreePath
+        ? hashableChangedFiles(safeWorktreePath, changedPaths, MAX_PROOF_PATHS - required.size)
+        : [];
+      const artifactsToVerify = [...new Set([
+        ...required,
+        ...changedFiles.map((path) => pathFromProject(attempt.projectFolder, path)),
       ])];
+      const committedChanges = changedPaths.length > 0;
 
-      if (artifactsToVerify.length > 0) {
-        const workspaceRoot = attempt.worktreePath ?? projectPath;
+      if (artifactsToVerify.length > 0 || committedChanges) {
+        const workspaceRoot = attempt.worktreePath
+          ? attemptWorkFolder(attempt.worktreePath, attempt.projectFolder)
+          : projectPath;
         if (!workspaceRoot) {
           return host.failAttemptAndConsumeFixRound(
             attempt.contractId,
@@ -817,13 +789,17 @@ export async function onPostTurnImpl(
             );
           }
           const requireContainment = host.isOsContainmentRequired();
-          precomputedProof = await verifyGitHeadArtifacts(
-            safeWorktreePath,
-            verifiedHeadSha,
-            artifactsToVerify,
-            input.expectedDigests,
-            requireContainment,
-          );
+          precomputedProof = artifactsToVerify.length === 0
+            ? { verified: true, artifacts: [] }
+            : await verifyGitHeadArtifacts(
+                safeWorktreePath,
+                verifiedHeadSha,
+                [...required],
+                input.expectedDigests,
+                requireContainment,
+                attempt.projectFolder,
+                changedFiles,
+              );
           if (!isStillCurrent()) return null;
           const postHashState = await inspectGitWorktreeState(safeWorktreePath, requireContainment);
           if (!isStillCurrent()) return null;
@@ -849,6 +825,7 @@ export async function onPostTurnImpl(
             expectedDigests: input.expectedDigests,
             ...(verifiedHeadSha ? { verifiedHeadSha } : {}),
             ...(precomputedProof ? { precomputedProof } : {}),
+            committedChanges,
             expectedContractSnapshot: contractSnap,
             expectedAttemptEpoch: myEpoch,
           });
@@ -871,25 +848,18 @@ export async function onPostTurnImpl(
         return host.failAttemptAndConsumeFixRound(
           attempt.contractId,
           attempt.id,
-          { summary: `${summaryText}\n[artifact verification failed: worktree attempt produced no verifiable artifact paths]`.slice(0, 600) },
+          { summary: `${summaryText}\n[It changed nothing.]`.slice(0, 600) },
           guardOpts,
         );
       }
 
       const committed = host.db.transaction(() => {
         if (!isStillCurrent()) return false;
-        const current = host.db.query<{
-          status: string;
-          fix_rounds: number | null;
-          max_fix_rounds: number | null;
-        }, [string]>(
-          'SELECT status, fix_rounds, max_fix_rounds FROM mod_contracts WHERE id = ?',
-        ).get(attempt.contractId);
-        if (!current || isTerminalContractStatus(current.status)) return false;
-        if (isFixRoundBudgetExhausted(current.status, current.fix_rounds, current.max_fix_rounds)) return false;
+        if (isContractOver()) return false;
         host.db.query(
           "UPDATE mod_contract_attempts SET verification_status = 'passed' WHERE id = ? AND contract_id = ?",
         ).run(attempt.id, attempt.contractId);
+        settleContract(host.db, attempt.contractId, 'passed');
         host.bumpAttemptEpoch(attempt.id);
         return true;
       }).immediate();
@@ -910,7 +880,6 @@ export function pickWinnerImpl(
         'SELECT status, fix_rounds, max_fix_rounds, expected_artifacts_json FROM mod_contracts WHERE id = ?',
       ).get(contractId);
       if (!contractRow || isTerminalContractStatus(contractRow.status)) return false;
-      if (isFixRoundBudgetExhausted(contractRow.status, contractRow.fix_rounds, contractRow.max_fix_rounds)) return false;
       const target = host.db.query<{
         id: string;
         verification_status: string | null;
@@ -921,6 +890,10 @@ export function pickWinnerImpl(
       ).get(attemptId, contractId);
       if (!target) return false;
       if (target.verification_status === 'failed') return false;
+      if (
+        target.verification_status !== 'passed'
+        && isFixRoundBudgetExhausted(contractRow.status, contractRow.fix_rounds, contractRow.max_fix_rounds)
+      ) return false;
       const parsedExpected = safeParseJson<unknown>(contractRow.expected_artifacts_json, []);
       const expectedArtifacts = Array.isArray(parsedExpected)
         ? parsedExpected.filter((x): x is string => typeof x === 'string')
@@ -970,15 +943,18 @@ export async function pickWinnerWithMergeImpl(
       if (detail.contract.status === 'completed') {
         return { ok: false, merged: false, error: `Contract "${contractId}" is already completed` };
       }
-      if (isFixRoundBudgetExhausted(detail.contract.status, detail.contract.fixRounds, detail.contract.maxFixRounds)) {
+      const target = detail.attempts.find((a) => a.id === attemptId);
+      if (!target) return { ok: false, merged: false, error: `Attempt "${attemptId}" not found on contract "${contractId}"` };
+      if (
+        target.verificationStatus !== 'passed'
+        && isFixRoundBudgetExhausted(detail.contract.status, detail.contract.fixRounds, detail.contract.maxFixRounds)
+      ) {
         return {
           ok: false,
           merged: false,
           error: `Contract "${contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds}); amend the contract before picking a winner`,
         };
       }
-      const target = detail.attempts.find((a) => a.id === attemptId);
-      if (!target) return { ok: false, merged: false, error: `Attempt "${attemptId}" not found on contract "${contractId}"` };
       if (target.verificationStatus === 'failed') {
         return { ok: false, merged: false, error: `Attempt "${attemptId}" failed verification and cannot be picked as winner` };
       }
@@ -1086,13 +1062,6 @@ export async function pickWinnerWithMergeImpl(
         if (freshDetail.contract.status === 'completed') {
           return { ok: false, merged: false, error: `Contract "${contractId}" is already completed` };
         }
-        if (isFixRoundBudgetExhausted(freshDetail.contract.status, freshDetail.contract.fixRounds, freshDetail.contract.maxFixRounds)) {
-          return {
-            ok: false,
-            merged: false,
-            error: `Contract "${contractId}" has exhausted its fix-round budget (${freshDetail.contract.fixRounds}/${freshDetail.contract.maxFixRounds}); amend the contract before picking a winner`,
-          };
-        }
         const freshTarget = freshDetail.attempts.find((a) => a.id === attemptId);
         if (
           !freshTarget
@@ -1140,6 +1109,8 @@ export async function pickWinnerWithMergeImpl(
             error: `Contract "${contractId}" could not commit winner after merge`,
           };
         }
+        // Their folders go away below, so nothing may be at work in them any more.
+        await host.stopAttempts(contractId, ANOTHER_PICKED, attemptId);
         const cleanedWorktrees: string[] = [];
         for (const loser of freshDetail.attempts) {
           if (loser.id === attemptId || !loser.worktreePath || !loser.branchName) continue;
@@ -1176,7 +1147,9 @@ export async function pickWinnerWithMergeImpl(
       }
 
       const ok = pickWinnerImpl(host, contractId, attemptId, opts?.decisionId);
-      return ok ? { ok: true, merged: false } : { ok: false, merged: false };
+      if (!ok) return { ok: false, merged: false };
+      await host.stopAttempts(contractId, ANOTHER_PICKED, attemptId);
+      return { ok: true, merged: false };
     } finally {
       host.inFlightWinnerPicks.delete(contractId);
     }
@@ -1225,13 +1198,14 @@ export function verifyExecutionProofImpl(
     if (initial.status === 'completed') {
       throw new Error(`Contract "${input.contractId}" is already completed and cannot verify execution proof`);
     }
-    const initMax = initial.max_fix_rounds ?? 3;
-    const initRounds = initial.fix_rounds ?? 0;
-    if (isFixRoundBudgetExhausted(initial.status, initRounds, initMax)) {
-      throw new Error(`Contract "${input.contractId}" has exhausted its fix-round budget (${initRounds}/${initMax})`);
+    const attempt = input.attemptId !== undefined ? host.getAttempt(input.attemptId) : null;
+    const isOutOfRounds = (contract: { readonly status: string; readonly fix_rounds: number | null; readonly max_fix_rounds: number | null }): boolean =>
+      (!attempt || attempt.verificationStatus === 'failed')
+      && isFixRoundBudgetExhausted(contract.status, contract.fix_rounds, contract.max_fix_rounds);
+    if (isOutOfRounds(initial)) {
+      throw new Error(`Contract "${input.contractId}" has exhausted its fix-round budget (${initial.fix_rounds ?? 0}/${initial.max_fix_rounds ?? 3})`);
     }
 
-    const attempt = input.attemptId !== undefined ? host.getAttempt(input.attemptId) : null;
     if (input.attemptId !== undefined && !attempt) {
       throw new Error(`Attempt not found: ${redactLocalText(input.attemptId)}`);
     }
@@ -1311,23 +1285,8 @@ export function verifyExecutionProofImpl(
       if (current.status === 'completed') {
         throw new Error(`Contract "${input.contractId}" is already completed and cannot verify execution proof`);
       }
-      const maxFixRounds = current.max_fix_rounds ?? 3;
-      let fixRounds = current.fix_rounds ?? 0;
-      if (isFixRoundBudgetExhausted(current.status, fixRounds, maxFixRounds)) {
-        throw new Error(`Contract "${input.contractId}" has exhausted its fix-round budget (${fixRounds}/${maxFixRounds})`);
-      }
-
-      let exhausted = false;
-      if (!proof.verified) {
-        fixRounds += 1;
-        exhausted = fixRounds >= maxFixRounds;
-        if (exhausted) {
-          host.db.query("UPDATE mod_contracts SET fix_rounds = ?, status = 'failed', updated_at = ? WHERE id = ?")
-            .run(fixRounds, now, input.contractId);
-        } else {
-          host.db.query('UPDATE mod_contracts SET fix_rounds = ?, updated_at = ? WHERE id = ?')
-            .run(fixRounds, now, input.contractId);
-        }
+      if (isOutOfRounds(current)) {
+        throw new Error(`Contract "${input.contractId}" has exhausted its fix-round budget (${current.fix_rounds ?? 0}/${current.max_fix_rounds ?? 3})`);
       }
 
       host.db.query(`
@@ -1353,8 +1312,9 @@ export function verifyExecutionProofImpl(
         ).run(proof.verified ? 'passed' : 'failed', normalizedVerifiedHeadSha ?? null, input.attemptId, input.contractId);
         host.bumpAttemptEpoch(input.attemptId);
       }
+      const { fixRounds, maxFixRounds } = settleContract(host.db, input.contractId, proof.verified ? 'passed' : 'failed');
 
-      return { fixRounds, maxFixRounds, exhausted };
+      return { fixRounds, maxFixRounds, exhausted: !proof.verified && fixRounds >= maxFixRounds };
     }).immediate();
 
     return {

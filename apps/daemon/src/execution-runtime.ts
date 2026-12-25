@@ -33,7 +33,9 @@ import {
   isMarkedProductWorktree,
   listWorktrees,
   pruneHiddenCheckpoints,
+  resolveCheckpointFolders,
   resolveGitRepoRoot,
+  resolveSessionGitFolders,
   restoreHiddenCheckpoint,
   restoreMultiRepoCheckpointGroup,
   type SessionManagedWorktreeTarget,
@@ -116,7 +118,12 @@ export interface DaemonExecutionRuntime {
   readonly restoreTurnCheckpoints: (input: {
     readonly sessionId: string;
     readonly firstRemovedTurnId: string;
-  }) => Promise<{ readonly workspaceRestored: boolean; readonly safetyCheckpoints: readonly CheckpointRecord[] }>;
+  }) => Promise<{
+    readonly workspaceRestored: boolean;
+    readonly safetyCheckpoints: readonly CheckpointRecord[];
+    /** What the restore left alone because it is, or belongs to, another repository inside the project. */
+    readonly leftAlone?: readonly string[] | undefined;
+  }>;
   readonly cleanupSessionResources: (
     sessionId: string,
     existingBeforeDelete: SessionRecord | undefined,
@@ -368,23 +375,18 @@ export function createDaemonExecutionRuntime(
     const sess = daemon.sink.getSession(sessionId);
     if (!sess) return [];
 
-    const gitRepos: Array<{ readonly cwd: string; readonly projectId?: string | undefined }> = [];
-    const seenCanon = new Set<string>();
     const requireOs = (): boolean => daemon.policy.requiresOsContainment();
-    const addCandidate = async (dir: string, projectId?: string): Promise<void> => {
-      const repoRoot = await resolveGitRepoRoot(dir, { requireOsContainment: requireOs });
-      if (!repoRoot) return;
-      const canon = canonicalizePathSafe(repoRoot);
-      if (seenCanon.has(canon)) return;
-      seenCanon.add(canon);
-      gitRepos.push({ cwd: repoRoot, ...(projectId ? { projectId } : {}) });
-    };
-
-    await addCandidate(wsCtx.primaryCwd, sess.projectId);
-    for (const r of wsCtx.attachedRoots) {
-      if (r.readOnly === true) continue;
-      await addCandidate(r.worktreePath ?? r.path, r.projectId);
-    }
+    const candidates = [
+      { dir: wsCtx.primaryCwd, projectId: sess.projectId },
+      ...wsCtx.attachedRoots
+        .filter((r) => r.readOnly !== true)
+        .map((r) => ({ dir: r.worktreePath ?? r.path, projectId: r.projectId })),
+    ];
+    const folders = await resolveSessionGitFolders(candidates.map((c) => c.dir), { requireOsContainment: requireOs });
+    const gitRepos = folders.map((folder) => {
+      const projectId = candidates.find((c) => c.dir === folder.dir)?.projectId;
+      return { cwd: folder.path, ...(projectId ? { projectId } : {}) };
+    });
 
     if (gitRepos.length === 0) return [];
     const turnNumber = daemon.sink.listCheckpoints(sessionId).length + 1;
@@ -441,77 +443,54 @@ export function createDaemonExecutionRuntime(
     const primaryCwd = daemon.resolveSessionCwd(sessionId);
     const requireOs = (): boolean => daemon.policy.requiresOsContainment();
 
-    const allowedWritable = new Set<string>();
-    const registerWritableDir = async (dir: string): Promise<void> => {
-      allowedWritable.add(canonicalizePathSafe(dir));
-      const root = await resolveGitRepoRoot(dir, { requireOsContainment: requireOs });
-      if (root) {
-        allowedWritable.add(canonicalizePathSafe(root));
-      }
-    };
-    if (primaryCwd) {
-      await registerWritableDir(primaryCwd);
-    }
     const wsCtx = getSessionWorkspaceContext(sessionId);
-    if (wsCtx) {
-      for (const attached of wsCtx.attachedRoots) {
-        if (attached.readOnly === true) continue;
-        await registerWritableDir(attached.worktreePath ?? attached.path);
-      }
-    }
-
-    const resolveAllowedCheckpointCwd = async (cp: CheckpointRecord): Promise<string | null> => {
+    const folders = await resolveSessionGitFolders(
+      [
+        ...(primaryCwd ? [primaryCwd] : []),
+        ...(wsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path),
+      ],
+      { requireOsContainment: requireOs },
+    );
+    const placesOf = async (cp: CheckpointRecord): Promise<Array<{ readonly cwd: string; readonly checkpoint: CheckpointRecord }>> => {
       const candidate = cp.repoPath ?? primaryCwd;
-      if (!candidate) return null;
-      const repoRoot = await resolveGitRepoRoot(candidate, { requireOsContainment: requireOs });
-      const effective = repoRoot ?? candidate;
-      const canonCandidate = canonicalizePathSafe(candidate);
-      const canonEffective = canonicalizePathSafe(effective);
-      if (allowedWritable.size > 0 && !allowedWritable.has(canonCandidate) && !allowedWritable.has(canonEffective)) {
-        return null;
-      }
-      return effective;
+      if (!candidate) return [];
+      const found = await resolveCheckpointFolders(candidate, folders, { requireOsContainment: requireOs });
+      return found.map((cwd) => ({ cwd, checkpoint: cp }));
     };
 
     // If this turn produced a multi-repo checkpoint group, perform atomic two-phase restore across ALL repos
     const firstWithGroup = matchingTurnCps.find((c) => Boolean(c.groupId));
-    if (firstWithGroup?.groupId) {
-      const groupCps = daemon.sink.listCheckpointsByGroup(sessionId, firstWithGroup.groupId);
-      if (groupCps.length > 1) {
-        const entries: Array<{ readonly cwd: string; readonly checkpoint: CheckpointRecord }> = [];
-        for (const cp of groupCps) {
-          const cwd = await resolveAllowedCheckpointCwd(cp);
-          if (cwd) entries.push({ cwd, checkpoint: cp });
-        }
-        if (entries.length > 0) {
-          const restored = await restoreMultiRepoCheckpointGroup({
-            groupId: firstWithGroup.groupId,
-            entries,
-            forceFilesystemOnly: true,
-            requireOsContainment: requireOs,
-          });
-          return {
-            workspaceRestored: true,
-            safetyCheckpoints: restored.safetyCheckpoints,
-          };
-        }
-      }
-    }
-
-    const targetCp = matchingTurnCps[0]!;
-    const targetCwd = await resolveAllowedCheckpointCwd(targetCp);
-    if (!targetCwd) {
+    const groupCps = firstWithGroup?.groupId ? daemon.sink.listCheckpointsByGroup(sessionId, firstWithGroup.groupId) : [];
+    const targetCps = groupCps.length > 1 ? groupCps : [matchingTurnCps[0]!];
+    const entries: Array<{ readonly cwd: string; readonly checkpoint: CheckpointRecord }> = [];
+    for (const cp of targetCps) entries.push(...(await placesOf(cp)));
+    if (entries.length === 0) {
       return { workspaceRestored: false, safetyCheckpoints: [] };
     }
+    if (entries.length > 1 || groupCps.length > 1) {
+      const restored = await restoreMultiRepoCheckpointGroup({
+        groupId: firstWithGroup?.groupId ?? entries[0]!.checkpoint.id,
+        entries,
+        forceFilesystemOnly: true,
+        requireOsContainment: requireOs,
+      });
+      return {
+        workspaceRestored: true,
+        safetyCheckpoints: restored.safetyCheckpoints,
+        leftAlone: restored.leftAlone,
+      };
+    }
+
     const restoreRes = await restoreHiddenCheckpoint({
-      cwd: targetCwd,
-      checkpoint: targetCp,
+      cwd: entries[0]!.cwd,
+      checkpoint: entries[0]!.checkpoint,
       forceFilesystemOnly: true,
       requireOsContainment: requireOs,
     });
     return {
       workspaceRestored: true,
       safetyCheckpoints: restoreRes.safetyCheckpoint ? [restoreRes.safetyCheckpoint] : [],
+      leftAlone: restoreRes.leftAlone,
     };
   };
 

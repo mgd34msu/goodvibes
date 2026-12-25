@@ -19,11 +19,13 @@ import {
   type CloudflareAccessServiceTokenRecord,
   type CloudflareDnsRecord,
   type CloudflareKvNamespaceRecord,
+  type CloudflareOtherSettings,
   type CloudflareProvisionStep,
   type CloudflareQueueRecord,
   type CloudflareR2BucketRecord,
   type CloudflareSecretStorePort,
   type CloudflareSecretsStoreRecord,
+  type CloudflareTunnelConfig,
   type CloudflareTunnelIngressRule,
   type CloudflareTunnelRecord,
   type CloudflareZoneRecord,
@@ -59,6 +61,16 @@ export interface UpdatedTunnelConfigRollbackEntry {
   readonly hostname: string;
   readonly previousIngress: readonly CloudflareTunnelIngressRule[];
   readonly previousWarpRouting?: { readonly enabled: boolean } | undefined;
+  readonly previousOtherSettings?: CloudflareOtherSettings | undefined;
+}
+
+/** The configuration a changed tunnel had before, to be put back. */
+export function previousTunnelConfig(entry: UpdatedTunnelConfigRollbackEntry): CloudflareTunnelConfig {
+  return {
+    ingress: normalizeTunnelIngressForRestore(entry.previousIngress),
+    ...(entry.previousWarpRouting ? { warpRouting: entry.previousWarpRouting } : {}),
+    ...(entry.previousOtherSettings ? { otherSettings: entry.previousOtherSettings } : {}),
+  };
 }
 
 const DEFAULT_CATCH_ALL_INGRESS_RULE: CloudflareTunnelIngressRule = { service: 'http_status:404' };
@@ -180,10 +192,7 @@ export async function rollbackProvisionedResources(
   // 1c. Restore mutated ingress on reused tunnels BEFORE stripping Access
   for (const cfg of [...tracker.updatedTunnelConfigs].reverse()) {
     try {
-      await client.updateTunnelConfiguration(cfg.accountId, cfg.tunnelId, {
-        ingress: normalizeTunnelIngressForRestore(cfg.previousIngress),
-        ...(cfg.previousWarpRouting ? { warpRouting: cfg.previousWarpRouting } : {}),
-      });
+      await client.updateTunnelConfiguration(cfg.accountId, cfg.tunnelId, previousTunnelConfig(cfg));
       steps.push({
         name: 'rollback-tunnel-config',
         status: 'ok',
@@ -474,15 +483,11 @@ export async function configureTunnelIngress(
   const rule: CloudflareTunnelIngressRule = { hostname: validHost, service: serviceUrl };
   const catchAll: CloudflareTunnelIngressRule = { service: 'http_status:404' };
   let ingress: CloudflareTunnelIngressRule[] | undefined = [rule, catchAll];
-  let warpRouting: { readonly enabled: boolean } | undefined;
-  let previousCfg: {
-    readonly ingress: readonly CloudflareTunnelIngressRule[];
-    readonly warpRouting?: { readonly enabled: boolean } | undefined;
-  } | undefined;
+  let previousCfg: CloudflareTunnelConfig | undefined;
 
   if (!input.created) {
     try {
-      const currentCfg = await client.getTunnelConfiguration(input.accountId, input.tunnelId);
+      const currentCfg = await client.readTunnelConfiguration(input.accountId, input.tunnelId);
       previousCfg = currentCfg;
       const isCatchAll = (r: CloudflareTunnelIngressRule): boolean => r.hostname === undefined && r.path === undefined;
       const others = currentCfg.ingress.filter((r) => {
@@ -494,7 +499,6 @@ export async function configureTunnelIngress(
       });
       const existingFallback = currentCfg.ingress.find(isCatchAll) ?? catchAll;
       ingress = [rule, ...others, existingFallback];
-      warpRouting = currentCfg.warpRouting;
     } catch {
       ingress = undefined;
     }
@@ -509,10 +513,7 @@ export async function configureTunnelIngress(
     return { updated: false, retiredHostnameConfirmed: false, ingressBlocked: true };
   }
 
-  await client.updateTunnelConfiguration(input.accountId, input.tunnelId, {
-    ingress,
-    ...(warpRouting ? { warpRouting } : {}),
-  });
+  await client.updateTunnelConfiguration(input.accountId, input.tunnelId, { ...previousCfg, ingress });
   if (input.rollback) {
     input.rollback.updatedTunnelConfigs.push({
       accountId: input.accountId,
@@ -523,6 +524,7 @@ export async function configureTunnelIngress(
           ? normalizeTunnelIngressForRestore(previousCfg.ingress)
           : normalizeTunnelIngressForRestore([]),
       ...(!input.created && previousCfg?.warpRouting ? { previousWarpRouting: previousCfg.warpRouting } : {}),
+      ...(!input.created && previousCfg?.otherSettings ? { previousOtherSettings: previousCfg.otherSettings } : {}),
     });
   }
   const retiredHostnameConfirmed = Boolean(retireHost && retireHost !== validHost);

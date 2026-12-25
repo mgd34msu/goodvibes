@@ -6,6 +6,7 @@ import { z } from 'zod';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import { codemodeClassifyBattery, DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, withBatteryAbortSignal } from '../batteries.ts';
+import { toolFailureText } from '../exec-format.ts';
 import type { CoreToolDefinition, ToolExecutionContext, ToolRegistry } from '../index.ts';
 import { getToolJsonSchema } from '../index.ts';
 import { assertNoPluginImportMacros } from '../plugins/sandbox-worker.ts';
@@ -674,7 +675,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         const res = await tool.execute(parsed, subCtx);
         const fallbackSecrets = subCtx.secretValuesProvider?.();
         if (!res.ok) {
-          throw new Error(redactLocalText(res.error || res.output || `Tool "${name}" failed`, fallbackSecrets));
+          throw new Error(redactLocalText(toolFailureText(name, res), fallbackSecrets));
         }
         return redactLocalText(res.output, fallbackSecrets);
       };
@@ -713,6 +714,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         }
       }
 
+      const notes = (result.missingOutput ?? []).map((what) => `[Not all of the output is here: ${what}.]`);
       if (result.ok) {
         let totalStoreBytes = 0;
         for (const existingVal of Object.values(sessionStore)) {
@@ -721,10 +723,16 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
         for (const [k, v] of Object.entries(result.storeUpdates)) {
           if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
           const isNew = !(k in sessionStore);
-          if (isNew && Object.keys(sessionStore).length >= CODEMODE_MAX_STORE_KEYS) continue;
           const nextBytes = Buffer.byteLength(JSON.stringify(v) ?? 'null', 'utf8');
           const prevBytes = !isNew ? Buffer.byteLength(JSON.stringify(sessionStore[k]) ?? 'null', 'utf8') : 0;
-          if (totalStoreBytes - prevBytes + nextBytes > CODEMODE_MAX_STORE_TOTAL_BYTES) continue;
+          // Another script of the session may have filled the store in the meantime.
+          if (
+            (isNew && Object.keys(sessionStore).length >= CODEMODE_MAX_STORE_KEYS)
+            || totalStoreBytes - prevBytes + nextBytes > CODEMODE_MAX_STORE_TOTAL_BYTES
+          ) {
+            notes.push(`[store("${k}") was not kept: the store is full.]`);
+            continue;
+          }
           sessionStore[k] = v;
           totalStoreBytes = totalStoreBytes - prevBytes + nextBytes;
         }
@@ -739,18 +747,19 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       const extraSecrets = ctx.secretValuesProvider?.();
       const rawCombined = redactLocalText(sections.join('\n\n'), extraSecrets);
       const spilled = spillOverflowOutput(rawCombined, maxChars);
+      const output = [spilled.text, ...notes.map((note) => redactLocalText(note, extraSecrets))].filter(Boolean).join('\n\n');
 
       if (!result.ok) {
         return {
           ok: false,
-          output: spilled.text,
-          error: redactLocalText(result.error ?? 'codemode execution failed', extraSecrets),
+          output,
+          error: spillOverflowOutput(redactLocalText(result.error ?? 'codemode execution failed', extraSecrets), maxChars).text,
           ...(result.images.length > 0 ? { images: result.images } : {}),
         };
       }
       return {
         ok: true,
-        output: spilled.text || '(no output)',
+        output: output || '(no output)',
         ...(result.images.length > 0 ? { images: result.images } : {}),
         summary: `codemode ok${spilled.spillPath ? ' (spilled)' : ''}`,
       };

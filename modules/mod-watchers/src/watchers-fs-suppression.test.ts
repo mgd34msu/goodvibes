@@ -473,7 +473,7 @@ describe('mod-watchers native fs.watch, glob/directory watching, own-write suppr
       const ch1 = await nextChange1;
       expect(ch1.path).toBe('late.txt');
       expect(ch1.eventKind).toBe('created');
-      expect(internals1.liveHandles.get(w1.id)?.has(target1)).toBe(true);
+      expect(internals1.liveHandles.get(w1.id)?.has(ws)).toBe(true);
       reg1.clear();
 
       // Case 2: Existing regular file -> atomically replaced by symlink -> later replaced by real regular file
@@ -497,7 +497,7 @@ describe('mod-watchers native fs.watch, glob/directory watching, own-write suppr
       registries.push(reg2);
       const w2 = reg2.register({ workspaceRoot: ws, path: 'live.txt', kind: 'file', debounceMs: 0 });
       const internals2 = reg2 as unknown as WatcherInternals;
-      expect(internals2.liveHandles.get(w2.id)?.has(livePath)).toBe(true);
+      expect([...(internals2.liveHandles.get(w2.id)?.keys() ?? [])]).toEqual([ws]);
 
       // Atomically swap regular file with symlink to outside secret
       const tmpLink = join(ws, 'live.txt.linktmp');
@@ -524,7 +524,14 @@ describe('mod-watchers native fs.watch, glob/directory watching, own-write suppr
       const restoredEv = await nextChange2;
       expect(restoredEv.path).toBe('live.txt');
       expect(restoredEv.eventKind).toBe('created');
-      expect(internals2.liveHandles.get(w2.id)?.has(livePath)).toBe(true);
+
+      // An editor saves by putting a new file in the place of the old one: every save is reported, not only the first
+      for (const text of ['regular-v3\n', 'regular-v4\n']) {
+        nextChange2 = new Promise<WatcherChange>((r) => { resolve2 = r; });
+        writeFileSync(tmpReal, text);
+        renameSync(tmpReal, livePath);
+        expect((await nextChange2).eventKind).toBe('modified');
+      }
       reg2.clear();
 
       // Case 3: Degraded file watcher recovery when missing parent appears containing a symlink -> stays on parent fallback

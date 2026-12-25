@@ -3,14 +3,17 @@ import { randomUUID } from 'node:crypto';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   isTerminalContractStatus,
+  LAUNCHING_ATTEMPT,
   MAX_PENDING_LAUNCH_BUFFERS,
   PENDING_LAUNCH_BUFFER_TTL_MS,
   rowToAttempt,
   safeParseJson,
+  type AttemptPatch,
   type BufferedPostTurn,
   type BufferedSessionPatch,
   type ContractAttemptRecord,
   type ContractPostTurnInput,
+  type OpenAttempt,
   type PendingSessionAttemptPatch,
   type RawAttemptRow,
 } from './types.ts';
@@ -35,6 +38,7 @@ export class ContractAttemptStore {
     readonly model?: string | undefined;
     readonly sessionId?: string | undefined;
     readonly worktreePath?: string | undefined;
+    readonly projectFolder?: string | undefined;
     readonly branchName?: string | undefined;
     readonly summary: string;
     readonly answer?: string | undefined;
@@ -92,10 +96,10 @@ export class ContractAttemptStore {
       }
       this.db.query(`
         INSERT INTO mod_contract_attempts (
-          id, contract_id, label, driver_id, model, session_id, worktree_path, branch_name,
+          id, contract_id, label, driver_id, model, session_id, worktree_path, project_folder, branch_name,
           summary, answer, diff_stat, unified_diff, verification_status, score, winner, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
       `).run(
         id,
         input.contractId,
@@ -104,6 +108,7 @@ export class ContractAttemptStore {
         input.model ?? null,
         input.sessionId ?? null,
         input.worktreePath ?? null,
+        input.projectFolder ?? null,
         input.branchName ?? null,
         summary,
         answer,
@@ -252,6 +257,25 @@ export class ContractAttemptStore {
     return row ? rowToAttempt(row) : null;
   }
 
+  listOpenAttempts(): OpenAttempt[] {
+    return this.db.query<
+      { id: string; contract_id: string; session_id: string | null; worktree_path: string | null; goes_on: number },
+      [string]
+    >(`
+      SELECT a.id, a.contract_id, a.session_id, a.worktree_path, a.goes_on
+      FROM mod_contract_attempts a JOIN mod_contracts c ON c.id = a.contract_id
+      WHERE a.verification_status = 'pending' AND c.status NOT IN ('completed', 'cancelled')
+        AND (a.session_id IS NOT NULL OR a.summary = ?)
+      ORDER BY a.created_at ASC, a.rowid ASC
+    `).all(LAUNCHING_ATTEMPT).map((a) => ({
+      id: a.id,
+      contractId: a.contract_id,
+      ...(a.session_id !== null ? { sessionId: a.session_id } : {}),
+      ...(a.worktree_path !== null ? { worktreePath: a.worktree_path } : {}),
+      goesOn: a.goes_on === 1,
+    }));
+  }
+
   bindAttemptSession(attemptId: string, sessionId: string, summary?: string): ContractAttemptRecord | undefined {
     const bound = this.db.transaction(() => {
       const existing = this.db.query<{ id: string; project_id: string; status: string }, [string]>(
@@ -273,8 +297,11 @@ export class ContractAttemptStore {
         throw new Error(`Forbidden: session "${redactLocalText(sessionId)}" is already bound to attempt "${conflictingOwner.id}"`);
       }
       this.db.query(
-        'UPDATE mod_contract_attempts SET session_id = ?, summary = COALESCE(?, summary) WHERE id = ?',
+        'UPDATE mod_contract_attempts SET session_id = ?, goes_on = 1, summary = COALESCE(?, summary) WHERE id = ?',
       ).run(sessionId, summary !== undefined ? redactLocalText(summary) : null, attemptId);
+      this.db.query(
+        "UPDATE mod_contracts SET status = 'running', updated_at = ? WHERE status = 'failed' AND id = (SELECT contract_id FROM mod_contract_attempts WHERE id = ?)",
+      ).run(Date.now(), attemptId);
       return true;
     }).immediate();
     if (!bound) return undefined;
@@ -290,7 +317,7 @@ export class ContractAttemptStore {
     return row ? rowToAttempt(row) : undefined;
   }
 
-  updateAttempt(attemptId: string, patch: PendingSessionAttemptPatch): boolean {
+  updateAttempt(attemptId: string, patch: AttemptPatch): boolean {
     const existing = this.db.query<{ id: string; status: string }, [string]>(
       'SELECT a.id, c.status FROM mod_contract_attempts a JOIN mod_contracts c ON c.id = a.contract_id WHERE a.id = ?',
     ).get(attemptId);
@@ -303,6 +330,7 @@ export class ContractAttemptStore {
           diff_stat = COALESCE(?, diff_stat),
           unified_diff = COALESCE(?, unified_diff),
           worktree_path = COALESCE(?, worktree_path),
+          project_folder = COALESCE(?, project_folder),
           branch_name = COALESCE(?, branch_name),
           verification_status = COALESCE(?, verification_status),
           verified_head_sha = CASE WHEN ? = 1 THEN NULL ELSE verified_head_sha END
@@ -313,6 +341,7 @@ export class ContractAttemptStore {
       patch.diffStat !== undefined ? redactLocalText(patch.diffStat) : null,
       patch.unifiedDiff !== undefined ? redactLocalText(patch.unifiedDiff) : null,
       patch.worktreePath ?? null,
+      patch.projectFolder ?? null,
       patch.branchName ?? null,
       patch.verificationStatus ?? null,
       clearHeadSha,

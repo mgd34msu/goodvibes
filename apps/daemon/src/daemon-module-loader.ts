@@ -1,4 +1,4 @@
-import { lstatSync } from 'node:fs';
+import { lstatSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   defineModule,
@@ -23,25 +23,23 @@ import {
 import { createPreviewModule, type PreviewRegistry } from '@goodvibes/preview';
 import { createPtyModule, type PtyAccessContext, type PtyManager } from '@goodvibes/pty';
 import { redactLocalText } from '@goodvibes/redaction';
-import {
-  assertSafeWorkspaceDir,
-  buildSanitizedEnv,
-  runContained,
-} from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import { createSecretsModule, type EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
-  buildHardenedGitArgs,
-  buildHardenedGitEnv,
   createVcsGitModule,
   createWorktree,
   DEFAULT_CHECKPOINT_ROLLBACK_TURNS,
   diffWorktree,
+  execHardenedGit,
+  folderInRepository,
   getGitStatus,
   isMarkedProductWorktree,
   listWorktrees,
   mergeWorktreeBranch,
   removeManagedWorktree,
-  resolveGitRepoRoot,
+  resolveCheckpointFolders,
+  resolveSessionGitFolders,
+  restoreMultiRepoCheckpointGroup,
   type RollbackSyncResult,
 } from '@goodvibes/vcs-git';
 import {
@@ -66,6 +64,7 @@ import {
 } from './auth-principals.ts';
 import type { DaemonAuthoritySync } from './daemon-authority-sync.ts';
 import { canonicalizeWorktreePath } from './daemon-boot.ts';
+import { createContractAttemptSessions } from './contract-sessions.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type {
   ActiveDriverSessionEntry,
@@ -82,6 +81,7 @@ import { registerProviderRpcs } from './rpc-providers.ts';
 import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
+import { createProjectResolver } from './work-project.ts';
 
 export const REMOTE_ACCESS_OPT_IN_MODULES: ReadonlySet<string> = new Set([
   'mod-remote-access',
@@ -176,8 +176,15 @@ export function createContractWorktreeTools(deps: {
     return out;
   };
 
+  const findProjectFolder = async (projectPath: string): Promise<string | undefined> => {
+    const folder = await folderInRepository(projectPath, { requireOsContainment: requireGitOsContainment });
+    return folder.replace(/\/$/, '') || undefined;
+  };
+
   const contractWorktreeProvisioner: ContractWorktreeProvisioner = {
+    findProjectFolder,
     createWorktree: async (input) => {
+      const projectFolder = await findProjectFolder(input.projectPath);
       const safeContractSlug = input.contractId.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 32);
       const safeAttemptSlug = input.attemptId.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 32);
       const branchName = `gv/contract-${safeContractSlug}-${safeAttemptSlug}`;
@@ -189,8 +196,11 @@ export function createContractWorktreeTools(deps: {
         ownership: 'contract',
         requireOsContainment: requireGitOsContainment,
       });
+      // A project's folder that is not in the last commit yet is missing in the worktree.
+      if (projectFolder) mkdirSync(join(wt.path, projectFolder), { recursive: true });
       return {
         worktreePath: wt.path,
+        projectFolder,
         branchName: wt.branch,
         ...(wt.headSha ? { baseRef: wt.headSha } : {}),
       };
@@ -216,22 +226,10 @@ export function createContractWorktreeTools(deps: {
             error: `Invalid expectedHeadSha for branch "${input.branchName}"`,
           };
         }
-        const safeProjectPath = assertSafeWorkspaceDir(input.projectPath, 'projectPath');
-        const hardenedArgs = buildHardenedGitArgs(safeProjectPath, [
-          'rev-parse',
-          '--verify',
-          `${input.branchName}^{commit}`,
-        ]);
-        const hardenedEnv = buildHardenedGitEnv(buildSanitizedEnv(process.env));
-        const revRes = await runContained(['git', ...hardenedArgs], {
-          cwd: safeProjectPath,
-          workspaceRoot: safeProjectPath,
-          timeoutMs: 15_000,
-          env: hardenedEnv,
-          replaceEnv: true,
-          ...(requireGitOsContainment() ? { boundary: 'required' as const, useBubblewrap: true } : {}),
+        const revRes = await execHardenedGit(input.projectPath, ['rev-parse', '--verify', `${input.branchName}^{commit}`], {
+          requireOsContainment: requireGitOsContainment,
         });
-        const actualSha = revRes.exitCode === 0 ? revRes.stdout.trim().toLowerCase() : '';
+        const actualSha = revRes.ok ? revRes.stdout.trim().toLowerCase() : '';
         if (!actualSha || actualSha !== expectedSha) {
           return {
             ok: false,
@@ -603,12 +601,27 @@ export function populateOptInCatalog(deps: {
         pendingContextEdits.delete(trimmed);
       });
     },
+    contractAttemptSessions: createContractAttemptSessions({
+      sink,
+      engine,
+      fleet,
+      daemonCtx,
+      activeDriverSessions,
+      isStopped: () => live.daemonStopped || sink.isClosed(),
+    }),
     contractWorktreeProvisioner,
     resolveProjectPath: (projectId) => {
       const caller = requestPrincipalStorage.getStore();
       if (!isPrincipalAllowedProject(caller, projectId)) return undefined;
       return sink.listProjects().find((p) => p.id === projectId)?.path;
     },
+    listProjects: () => sink.listProjects(),
+    resolveProject: createProjectResolver({
+      listProjects: () => sink.listProjects(),
+      listSessions: () => sink.listSessions(),
+      getSession: (sessionId) => sink.getSession(sessionId),
+      resolveTargetProject: daemonCtx.resolveTargetProject,
+    }),
     defaultTriggerCwd: resolvePrimaryWorkspaceRoot,
     hasDecisionId: (id) => Boolean(decisionLog.get(id)),
     onContractsReady: (eng) => { live.contractsEngine = eng; },
@@ -622,7 +635,11 @@ export function populateOptInCatalog(deps: {
       ),
     workflowToolRunner: turnPipeline.runWorkflowToolInDaemon,
     workflowRemoteStepExecutor: daemonCtx.clusterBridges?.createWorkflowRemoteStepExecutor(),
-    onWorkflowsReady: (eng) => { daemonCtx.clusterBridges?.onWorkflowsReady(eng); },
+    onWorkflowsReady: (eng) => {
+      live.workflowsEngine = eng;
+      daemonCtx.clusterBridges?.onWorkflowsReady(eng);
+    },
+    whenToolsReady: (toolNames) => daemonCtx.whenToolsReady(toolNames),
     resolveWorkflowParentRunId: (sessionId) => {
       if (live.daemonStopped || sink.isClosed()) return undefined;
       const trimmed = sessionId.trim();
@@ -1223,36 +1240,17 @@ export async function registerCoreAndBuiltinModules(deps: {
                       throw new Error(`Cannot restore checkpoint while session "${sessionId}" is ${sess.status}`);
                     }
                     const expectedCwd = resolveSessionCwd(sessionId);
-                    const requireOs = (): boolean => policy.requiresOsContainment();
-                    const allowedWritableRoots = new Set<string>();
-                    const registerWritableRoot = async (dir: string): Promise<void> => {
-                      allowedWritableRoots.add(canonicalizeWorktreePath(dir));
-                      const repoRoot = await resolveGitRepoRoot(dir, { requireOsContainment: requireOs });
-                      if (repoRoot) {
-                        allowedWritableRoots.add(canonicalizeWorktreePath(repoRoot));
-                      }
-                    };
-                    if (expectedCwd) {
-                      await registerWritableRoot(expectedCwd);
-                    }
+                    const gitOptions = { requireOsContainment: (): boolean => policy.requiresOsContainment() };
                     const sessionWsCtx = daemonCtx.execution?.getSessionWorkspaceContext(sessionId);
-                    if (sessionWsCtx) {
-                      for (const attached of sessionWsCtx.attachedRoots) {
-                        if (attached.readOnly === true) continue;
-                        await registerWritableRoot(attached.worktreePath ?? attached.path);
-                      }
-                    }
-                    const canonicalRawCwd = rawCwd ? canonicalizeWorktreePath(rawCwd) : '';
-                    const resolvedRawRepoRoot = rawCwd
-                      ? await resolveGitRepoRoot(rawCwd, { requireOsContainment: requireOs })
-                      : null;
-                    const canonicalRawRepoRoot = resolvedRawRepoRoot
-                      ? canonicalizeWorktreePath(resolvedRawRepoRoot)
-                      : canonicalRawCwd;
-                    if (
-                      !canonicalRawCwd
-                      || (!allowedWritableRoots.has(canonicalRawCwd) && !allowedWritableRoots.has(canonicalRawRepoRoot))
-                    ) {
+                    const sessionFolders = await resolveSessionGitFolders(
+                      [
+                        ...(expectedCwd ? [expectedCwd] : []),
+                        ...(sessionWsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path),
+                      ],
+                      gitOptions,
+                    );
+                    const requestedDirs = rawCwd ? await resolveCheckpointFolders(rawCwd, sessionFolders, gitOptions) : [];
+                    if (requestedDirs.length === 0) {
                       throw new Error(`Forbidden: git.checkpoint.restore cwd must match session "${sessionId}" workspace or an attached writable repository`);
                     }
                     const trackedCp = sink.listCheckpoints(sessionId).find(
@@ -1261,22 +1259,17 @@ export async function registerCoreAndBuiltinModules(deps: {
                     if (!trackedCp) {
                       throw new Error(`Checkpoint "${checkpointId}" is not a verified checkpoint for session "${sessionId}"`);
                     }
-                    let effectiveRestoreCwd = resolvedRawRepoRoot ?? rawCwd;
-                    if (trackedCp.repoPath) {
-                      const canonicalCpPath = canonicalizeWorktreePath(trackedCp.repoPath);
-                      const resolvedCpRepoRoot = await resolveGitRepoRoot(trackedCp.repoPath, {
-                        requireOsContainment: requireOs,
-                      });
-                      const canonicalCpRepoRoot = resolvedCpRepoRoot
-                        ? canonicalizeWorktreePath(resolvedCpRepoRoot)
-                        : canonicalCpPath;
-                      if (!allowedWritableRoots.has(canonicalCpPath) && !allowedWritableRoots.has(canonicalCpRepoRoot)) {
-                        throw new Error(`Forbidden: checkpoint "${checkpointId}" repository is not a writable workspace of session "${sessionId}"`);
-                      }
-                      if (canonicalRawCwd !== canonicalCpPath && canonicalRawRepoRoot !== canonicalCpRepoRoot) {
-                        throw new Error(`Forbidden: git.checkpoint.restore cwd does not match checkpoint "${checkpointId}" repository`);
-                      }
-                      effectiveRestoreCwd = resolvedCpRepoRoot ?? trackedCp.repoPath;
+                    const checkpointDirs = trackedCp.repoPath
+                      ? await resolveCheckpointFolders(trackedCp.repoPath, sessionFolders, gitOptions)
+                      : requestedDirs;
+                    if (checkpointDirs.length === 0) {
+                      throw new Error(`Forbidden: checkpoint "${checkpointId}" repository is not a writable workspace of session "${sessionId}"`);
+                    }
+                    const restoreDirs = checkpointDirs.filter((dir) => requestedDirs.some(
+                      (asked) => asked === dir || asked.startsWith(`${dir}/`) || dir.startsWith(`${asked}/`),
+                    ));
+                    if (restoreDirs.length === 0) {
+                      throw new Error(`Forbidden: git.checkpoint.restore cwd does not match checkpoint "${checkpointId}" repository`);
                     }
                     const forceFsOnly = rec?.['forceFilesystemOnly'] === true;
                     const explicitRollbackTurns =
@@ -1321,13 +1314,36 @@ export async function registerCoreAndBuiltinModules(deps: {
                     const forwardedInput = rec
                       ? {
                           ...rec,
-                          cwd: effectiveRestoreCwd,
+                          cwd: restoreDirs[0]!,
                           ...(forceFsOnly || !hasLiveDriverRollback ? { forceFilesystemOnly: true } : {}),
                           ...(!forceFsOnly ? { rollbackTurns: effectiveRollbackTurns } : {}),
                         }
                       : input;
+                    // A checkpoint of 4.3.0 can cover several folders of the session: they are put back together or not at all.
+                    const restoreTogether = async (): Promise<RollbackSyncResult> => {
+                      const group = await restoreMultiRepoCheckpointGroup({
+                        ...gitOptions,
+                        groupId: trackedCp.groupId ?? trackedCp.id,
+                        entries: restoreDirs.map((cwd) => ({ cwd, checkpoint: trackedCp })),
+                        ...(forceFsOnly || !hasLiveDriverRollback
+                          ? { forceFilesystemOnly: true }
+                          : { rollbackDriver: async () => (await dsBeforeRestore?.session.rollback?.(effectiveRollbackTurns)) ?? false }),
+                      });
+                      for (const checkpoint of group.safetyCheckpoints) {
+                        ctx.publishEvent({ type: 'checkpoint.created', checkpoint }, sessionId);
+                      }
+                      const safetyCheckpoint = group.safetyCheckpoints[0];
+                      return {
+                        checkpointId,
+                        restoredCommitSha: trackedCp.commitSha,
+                        driverRolledBack: group.driverRolledBack,
+                        safetyCheckpointId: safetyCheckpoint?.id,
+                        safetyCheckpoint,
+                        leftAlone: group.leftAlone,
+                      };
+                    };
                     const innerHandler = reg.handler as (args: unknown) => Promise<RollbackSyncResult>;
-                    const res = await innerHandler(forwardedInput);
+                    const res = restoreDirs.length > 1 ? await restoreTogether() : await innerHandler(forwardedInput);
                     if (live.daemonStopped || sink.isClosed()) {
                       throw new Error('Daemon is shutting down');
                     }

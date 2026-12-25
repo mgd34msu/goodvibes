@@ -724,6 +724,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'triggers.grants.register': ADMIN_FORBIDDEN_RELAY,
   'triggers.grants.revoke': ADMIN_FORBIDDEN_RELAY,
   'triggers.list': SCOPED_READ_FORBIDDEN,
+  'triggers.setGrant': ADMIN_FORBIDDEN_RELAY,
   'triggers.stream.create': ADMIN_FORBIDDEN_RELAY,
   'triggers.stream.flush': SCOPED_EXEC_FORBIDDEN,
   'triggers.stream.push': SCOPED_EXEC_FORBIDDEN,

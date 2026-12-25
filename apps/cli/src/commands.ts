@@ -37,9 +37,11 @@ import { getAllTuiThemes, TUI_THEME_IDS, type TuiThemePalette } from './tui/them
 import { copyToClipboard } from './tui-helpers.ts';
 import {
   formatCheckpointLine,
+  formatLeftAlone,
   formatMultiRepoCheckpointList,
   formatUndoSummary,
   runTreeSlashCommand,
+  type RollbackAnswer,
 } from './tree-and-checkpoints.ts';
 
 export type SlashCommandCategory = 'session' | 'model' | 'permissions' | 'fleet' | 'workspace' | 'modules' | 'system';
@@ -194,6 +196,11 @@ export function redactCommandLineForHistory(line: string, registry: ReadonlyMap<
     masked[pos] = '[REDACTED]';
   }
   return redactLocalText(masked.join(' '));
+}
+
+function inProject(ctx: SlashCommandContext, projectId: string | undefined): string {
+  const project = ctx.client.getState().projects.find((p) => p.id === projectId);
+  return project ? `  in ${sanitizeDisplayText(project.name)}` : '';
 }
 
 async function callWithAutoEnable<T>(
@@ -470,6 +477,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           workspaceRestored?: boolean;
           restoredGroupId?: string;
           restoredRepos?: readonly string[];
+          leftAlone?: readonly string[];
         }>('session.rewind', {
           sessionId: ctx.sessionId,
           upToMessageId: anchor.id,
@@ -511,8 +519,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (lastUserIdx < 0) { ctx.write('No prior user prompt to retry.\n'); return; }
         const replacement = args.join(' ').trim();
         const prompt = replacement || msgs[lastUserIdx]!.content;
+        let rewound: RollbackAnswer | undefined;
         if (lastUserIdx > 0) {
-          await ctx.client.call('session.rewind', {
+          rewound = await ctx.client.call<RollbackAnswer>('session.rewind', {
             sessionId: ctx.sessionId,
             upToMessageId: msgs[lastUserIdx - 1]!.id,
             restoreWorkspace: !ctx.sshActive,
@@ -520,7 +529,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.client.loadSessionDetail(ctx.sessionId);
         }
         await ctx.client.call('turn.send', { sessionId: ctx.sessionId, content: prompt });
-        ctx.write(replacement ? 'Retrying with modified prompt...\n' : 'Retrying last prompt...\n');
+        ctx.write(`${replacement ? 'Retrying with modified prompt...\n' : 'Retrying last prompt...\n'}${formatLeftAlone(rewound)}`);
       },
     }),
     defineCommand({
@@ -1249,8 +1258,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
           const target = cps.find((c) => c.id === args[1] || c.commitSha.startsWith(args[1]!));
           if (!target) { ctx.write(`Checkpoint not found: ${sanitizeDisplayText(args[1])}\n`); return; }
-          await ctx.client.call('git.checkpoint.restore', { cwd: target.repoPath ?? resolveSessionCwd(), checkpoint: target });
-          ctx.write(`Restored checkpoint:${formatCheckpointLine(target)}\n`);
+          const res = await ctx.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? resolveSessionCwd(), checkpoint: target });
+          ctx.write(`Restored checkpoint:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
           return;
         }
         const cp = await ctx.client.call<CheckpointRecord>('git.checkpoint.create', {
@@ -1285,8 +1294,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ? st.projects.find((p) => p.id === activeSess.projectId)
           : undefined;
         const restoreCwd = target.repoPath ?? activeSess?.worktreePath ?? activeProj?.path ?? ctx.cwd;
-        await ctx.client.call('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target });
-        ctx.write(`Restored workspace to checkpoint:${formatCheckpointLine(target)}\n`);
+        const res = await ctx.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: restoreCwd, checkpoint: target });
+        ctx.write(`Restored workspace to checkpoint:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
       },
     }),
     defineCommand({
@@ -1302,11 +1311,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         if (args[0] === 'create' && args[1]) {
           const safe = args[1].replace(/[^a-zA-Z0-9._/-]/g, '-');
-          await ctx.client.call('git.worktree.create', {
-            repoRoot: ctx.cwd,
-            branchName: safe,
-            worktreePath: `${ctx.cwd}/../wt-${safe.replace(/\//g, '-')}`,
-          });
+          await ctx.client.call('git.worktree.create', { repoRoot: ctx.cwd, branchName: safe });
           ctx.write(`Created worktree for branch "${safe}".\n`);
           return;
         }
@@ -1717,7 +1722,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx,
             'mod-workflows',
             'workflows.start',
-            { workflowId },
+            { workflowId, from: { sessionId: ctx.sessionId } },
           );
           if (!wait) {
             ctx.write(`Started workflow run ${sanitizeDisplayText(started.runId)} [${sanitizeDisplayText(started.status)}]\n`);
@@ -1736,9 +1741,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('workflows');
           return;
         }
-        const res = await callWithAutoEnable<{ workflows: Array<{ id: string; name: string }> }>(ctx, 'mod-workflows', 'workflows.list', {});
+        const res = await callWithAutoEnable<{ workflows: Array<{ id: string; name: string; projectId?: string }> }>(ctx, 'mod-workflows', 'workflows.list', {});
         if (res.workflows.length === 0) { ctx.write('No workflows defined.\n'); return; }
-        for (const w of res.workflows) ctx.write(`  ${sanitizeDisplayText(w.id)}  ${sanitizeDisplayText(w.name)}\n`);
+        for (const w of res.workflows) ctx.write(`  ${sanitizeDisplayText(w.id)}  ${sanitizeDisplayText(w.name)}${inProject(ctx, w.projectId)}\n`);
       },
     }),
     defineCommand({
@@ -1762,9 +1767,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('schedules');
           return;
         }
-        const res = await callWithAutoEnable<{ schedules: Array<{ id: string; name: string; cron: string; enabled: boolean }> }>(ctx, 'mod-schedules', 'schedules.list', {});
+        const res = await callWithAutoEnable<{ schedules: Array<{ id: string; name: string; projectId?: string; cron: string; enabled: boolean }> }>(ctx, 'mod-schedules', 'schedules.list', {});
         if (res.schedules.length === 0) { ctx.write('No schedules configured.\n'); return; }
-        for (const s of res.schedules) ctx.write(`  [${s.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(s.cron)}  ${sanitizeDisplayText(s.name)}\n`);
+        for (const s of res.schedules) ctx.write(`  [${s.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(s.cron)}  ${sanitizeDisplayText(s.name)}${inProject(ctx, s.projectId)}\n`);
       },
     }),
     defineCommand({
@@ -2346,7 +2351,8 @@ export async function executeWriteQuit(
       new Set(
         files
           .filter((f) => f.worktreeStatus !== ' ' || f.indexStatus === '?')
-          .flatMap((f) => (f.oldPath ? [f.oldPath, f.path] : [f.path])),
+          // After `git mv` Git no longer knows the old name and would refuse it.
+          .flatMap((f) => (f.oldPath && f.worktreeStatus === 'R' ? [f.oldPath, f.path] : [f.path])),
       ),
     );
     if (pathsToStage.length > 0) {

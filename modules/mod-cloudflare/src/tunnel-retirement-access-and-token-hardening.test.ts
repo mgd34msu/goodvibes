@@ -380,6 +380,23 @@ describe('Cloudflare tunnel retirement, post-commit isolation, Access app/policy
         if (method === 'GET' && path.endsWith('/policies')) {
           return Response.json({ success: true, result: [] });
         }
+        if (method === 'GET' && path === '/accounts/acc_18/access/apps/app_18') {
+          return Response.json({
+            success: true,
+            result: {
+              id: 'app_18',
+              aud: 'aud_18',
+              created_at: '2026-01-02T03:04:05Z',
+              name: ACCESS_APP_NAME,
+              domain: 'Daemon.Example.COM',
+              type: 'saas',
+              session_duration: '15m',
+              custom_deny_message: 'Ask me first',
+              destinations: [{ type: 'public', uri: 'Daemon.Example.COM' }, { type: 'public', uri: 'other.example.com' }],
+              policies: [{ id: 'own_18', name: 'Own' }, { id: 'shared_18', name: 'Shared', reusable: true, precedence: 2 }],
+            },
+          });
+        }
         return Response.json({ success: true, result: [] });
       },
     });
@@ -414,8 +431,14 @@ describe('Cloudflare tunnel retirement, post-commit isolation, Access app/policy
       },
     });
     expect(putBodies).toHaveLength(1);
-    expect(putBodies[0]!['session_duration']).toBe('15m');
-    expect(putBodies[0]!['type']).toBe('saas');
+    expect(putBodies[0]).toEqual({
+      name: ACCESS_APP_NAME,
+      domain: 'daemon.example.com',
+      type: 'saas',
+      session_duration: '15m',
+      custom_deny_message: 'Ask me first',
+      destinations: [{ type: 'public', uri: 'daemon.example.com' }, { type: 'public', uri: 'other.example.com' }],
+    });
 
     // 3. D3-23: !input.appId with mismatched prefetchedApp domain throws CLOUDFLARE_ACCESS_APP_DOMAIN_MISMATCH (409)
     await expect(

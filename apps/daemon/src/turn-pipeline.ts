@@ -42,6 +42,7 @@ import {
   createCodemodeTools,
   EmbeddingProviderRegistry,
   RESERVED_BUILTIN_PROVIDER_IDS,
+  toolFailureText,
 } from '@goodvibes/tools-core';
 import {
   createWorktree,
@@ -58,6 +59,7 @@ import {
   stepSessionStorage,
   writeSessionCeiling,
 } from './auth-principals.ts';
+import { GO_ON_AFTER_RESTART, leftOff } from './after-restart.ts';
 import type {
   DaemonContext,
   NarrowSessionCeilingOverrides,
@@ -65,10 +67,11 @@ import type {
   SpawnDelegatedSessionResult,
 } from './daemon-context.ts';
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
+import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
+import { projectOfFolder } from './work-project.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
 const MAX_CONCURRENT_SUBAGENTS = 8;
-export const DEFAULT_WORKFLOW_STEP_TIMEOUT_MS = 600_000;
 
 export interface PausableTimerClock<THandle = unknown> {
   readonly now: () => number;
@@ -100,7 +103,7 @@ export function createPausableStepTimeout<THandle = ReturnType<typeof setTimeout
         setTimeout: (fn, ms) => setTimeout(fn, ms),
         clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
       };
-  let remainingMs = Math.max(1, Math.floor(Number.isFinite(budgetMs) && budgetMs > 0 ? budgetMs : DEFAULT_WORKFLOW_STEP_TIMEOUT_MS));
+  let remainingMs = Math.max(1, Math.floor(budgetMs));
   let paused = false;
   let disposed = false;
   let startedAt = effectiveClock.now();
@@ -640,6 +643,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
   };
 
+  /** A pushed folder belongs to its own project; outside every project it counts for the session that pushed it. */
+  const projectOfPush = (sessionId: string) => (pushedFolder: string): string | undefined =>
+    projectOfFolder(pushedFolder, sink.listProjects(), sink.listSessions())?.id ?? sink.getSession(sessionId)?.projectId;
+
   const wireLifecycleHooks = (): void => {
     // Wire SessionEngine lifecycle hooks to live `mod-hooks` (async pattern, command, HTTP, and prompt runners)
     engine.setLifecycleHooks({
@@ -887,7 +894,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         const ciCmd = hctx.rawCommand ?? hctx.callDetail;
         if (hctx.status === 'done' && cwd && hctx.toolName === 'exec' && ciCmd && live.ciWatchService) {
           const ciCwd = hctx.toolCwd ? resolve(cwd, hctx.toolCwd) : cwd;
-          void live.ciWatchService.autoMintFromCommand(ciCmd, ciCwd).catch(() => {});
+          void live.ciWatchService.autoMintFromCommand(ciCmd, ciCwd, { projectOf: projectOfPush(hctx.sessionId) }).catch(() => {});
         }
         if (live.observeService) {
           live.observeService.recordSpan({
@@ -1299,7 +1306,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               toolName: tool.name,
               summary: safeErrMsg.slice(0, 300),
             }).catch(() => {});
-            throw new Error(safeErrMsg);
+            throw new Error(redactLocalText(toolFailureText(tool.name, out), extraSecrets));
           }
           if (tool.name === 'exec' && live.ciWatchService) {
             const effObj = effectiveArgs && typeof effectiveArgs === 'object' && !Array.isArray(effectiveArgs)
@@ -1308,7 +1315,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             const rawCmd = typeof effObj?.['command'] === 'string' ? effObj['command'] : desc.command;
             const rawCwd = typeof effObj?.['cwd'] === 'string' && effObj['cwd'].trim() ? effObj['cwd'].trim() : undefined;
             if (rawCmd) {
-              void live.ciWatchService.autoMintFromCommand(rawCmd, rawCwd ? resolve(ctx.workspaceRoot, rawCwd) : ctx.workspaceRoot).catch(() => {});
+              void live.ciWatchService.autoMintFromCommand(
+                rawCmd,
+                rawCwd ? resolve(ctx.workspaceRoot, rawCwd) : ctx.workspaceRoot,
+                { projectOf: projectOfPush(ctx.sessionId) },
+              ).catch(() => {});
             }
           }
           const safeOut = redactLocalText(out.output, extraSecrets);
@@ -2162,6 +2173,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               if (live.daemonStopped || sink.isClosed()) return;
               harnessProviderService.ingestLiveUsage(driver.id, limits);
             },
+            onSignOfLife: () => noteSignOfLife(ctx.session.id),
             onToolCall: (tool) => {
               if (!isCurrentTurnActive()) return;
               engine.emitToolCall(ctx.session.id, ctx.turnId, tool);
@@ -2467,24 +2479,29 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     if (effectiveCallerSignal?.aborted || daemonShutdownAbort.signal.aborted || live.daemonStopped || sink.isClosed()) {
       throw new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'Daemon shutting down' : 'Workflow step cancelled');
     }
-    const rawStepTimeout = timeoutMs ?? step.timeoutMs ?? context?.timeoutMs ?? DEFAULT_WORKFLOW_STEP_TIMEOUT_MS;
-    const effectiveTimeoutMs =
+    const rawStepTimeout = timeoutMs ?? step.timeoutMs ?? context?.timeoutMs;
+    // Without a limit of its own a step works until it is done, or until it hangs.
+    const ownTimeoutMs =
       typeof rawStepTimeout === 'number' && Number.isFinite(rawStepTimeout) && rawStepTimeout > 0
         ? Math.floor(rawStepTimeout)
-        : DEFAULT_WORKFLOW_STEP_TIMEOUT_MS;
+        : undefined;
     const project = resolveTargetProject(context?.projectId, `run workflow step "${step.name}"`);
     const priorSummary = Object.entries(priorOutputs)
       .map(([k, v]) => `[${k}]: ${v.slice(0, 800)}`)
       .join('\n');
     const fullPrompt = priorSummary ? `Previous step outputs:\n${priorSummary}\n\nTask (${step.name}):\n${step.prompt}` : step.prompt;
     const safeFullPrompt = redactLocalText(fullPrompt, secretValuesProvider());
-    await runPreSessionHooks({
-      projectId: project.id,
-      title: `Workflow: ${step.name}`,
-      cwd: project.path,
-      source: 'workflow',
-    });
-    const sess = engine.createSession({ projectId: project.id, title: `Workflow: ${step.name}` });
+    const earlier = context?.continueIn ? sink.getSession(context.continueIn) : undefined;
+    const interrupted = earlier && earlier.status !== 'closed' ? earlier : undefined;
+    if (!interrupted) {
+      await runPreSessionHooks({
+        projectId: project.id,
+        title: `Workflow: ${step.name}`,
+        cwd: project.path,
+        source: 'workflow',
+      });
+    }
+    const sess = interrupted ?? engine.createSession({ projectId: project.id, title: `Workflow: ${step.name}` });
     context?.onSession?.(sess.id);
     stepSessionStorage.getStore()?.(sess.id);
     // Prevent workflow-generated turns from re-triggering `mod-triggers` in a loop
@@ -2499,6 +2516,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const stepUnattendedCaller = Boolean(context?.callerSessionId && isAutonomousSession(context.callerSessionId));
     if (!stepUnattendedCaller) {
       engine.setSessionInteractiveOwner(sess.id, true);
+    }
+    const { stillToCome, lastReply } = interrupted
+      ? leftOff(sink, interrupted)
+      : { stillToCome: false, lastReply: undefined };
+    if (lastReply?.deliveryState === 'sent') {
+      snapshotWorkflowRunExposure(context?.runId, sess.id, stepLineage);
+      return lastReply.content;
     }
     const stepClock: PausableTimerClock<unknown> = timerClock ?? {
       now: daemon.clockNow,
@@ -2526,21 +2550,29 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         safeCancelTurn();
         rejectStep(new Error(daemonShutdownAbort.signal.aborted || live.daemonStopped ? 'Daemon shutting down' : 'Workflow step cancelled'));
       };
-      const stepTimeout = createApprovalAwareStepTimeout({
-        sink,
-        sessionId: sess.id,
-        timeoutMs: effectiveTimeoutMs,
-        isStopped: () => live.daemonStopped,
-        clock: stepClock,
-        manualFeed: true,
-        onTimeout: () => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          safeCancelTurn();
-          rejectStep(new Error(`Workflow step "${step.name}" timed out`));
-        },
-      });
+      const stopStep = (why: string): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        safeCancelTurn();
+        rejectStep(new Error(`Workflow step "${step.name}" ${why}`));
+      };
+      const stepTimeout = ownTimeoutMs === undefined
+        ? watchForHang({
+            sessionId: sess.id,
+            getSession: (id) => (live.daemonStopped || sink.isClosed() ? undefined : sink.getSession(id)),
+            isTurnRunning: (id) => engine.isTurnRunning(id),
+            onHang: () => stopStep(TURN_HUNG),
+          })
+        : createApprovalAwareStepTimeout({
+            sink,
+            sessionId: sess.id,
+            timeoutMs: ownTimeoutMs,
+            isStopped: () => live.daemonStopped,
+            clock: stepClock,
+            manualFeed: true,
+            onTimeout: () => stopStep('timed out'),
+          });
       effectiveCallerSignal?.addEventListener('abort', onAbort, { once: true });
       daemonShutdownAbort.signal.addEventListener('abort', onAbort, { once: true });
       const unsub = sink.subscribe((envelope) => {
@@ -2570,8 +2602,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         onAbort();
         return;
       }
+      if (stillToCome) return;
       try {
-        engine.sendMessage(sess.id, safeFullPrompt, { explicitOwnerTurn: false });
+        engine.sendMessage(sess.id, lastReply ? GO_ON_AFTER_RESTART : safeFullPrompt, { explicitOwnerTurn: false });
       } catch (err) {
         if (!settled) {
           settled = true;

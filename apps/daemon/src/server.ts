@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import { existsSync, statSync, watch } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   unrefTimer,
   type DriverId,
@@ -41,6 +41,7 @@ import {
   createContainedKeychainRunner,
   ensurePrivateDir,
   hasOsContainmentBackend,
+  StandInFolders,
   verifyHomeCustody,
   writeFileAtomic,
 } from '@goodvibes/sandbox';
@@ -127,6 +128,7 @@ import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
+import { projectOfFolder } from './work-project.ts';
 
 export {
   bindDualStackLoopbackCallbackServer,
@@ -192,6 +194,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');
   sweepStaleWebSocketOutboxes();
+  StandInFolders.finishAbandoned();
 
   const cleanupRefs = createEmptyCleanupRefs();
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
@@ -217,6 +220,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     channelManager: null,
     peerLinksStore: null,
     triggersEngine: null,
+    workflowsEngine: null,
     ciWatchService: null,
     watchersRegistry: null,
     ownerProfileStore: null,
@@ -653,19 +657,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         }
       }
       if (hint?.cwd && hint.cwd.trim()) {
-        const resolvedHint = resolve(hint.cwd.trim());
-        let bestMatch: ProjectRecord | undefined;
-        let bestLen = -1;
-        for (const p of projects) {
-          const root = resolve(p.path);
-          if (resolvedHint === root || resolvedHint.startsWith(`${root}${sep}`)) {
-            if (root.length > bestLen) {
-              bestMatch = p;
-              bestLen = root.length;
-            }
-          }
-        }
-        if (bestMatch) return bestMatch;
+        const holding = projectOfFolder(hint.cwd, projects, sink.listSessions());
+        if (holding) return holding;
       }
       if (projects.length === 1) {
         return projects[0]!;
@@ -1155,6 +1148,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       clearCoreToolSession: (sid) => clearCoreToolSessionRef(sid),
     });
 
+    const started = Promise.withResolvers<void>();
     // Assemble typed DaemonContext shared cleanly across MCP manager, Turn pipeline, RPC modules, and HTTP router
     const daemonCtx: DaemonContext = {
       version: DAEMON_VERSION,
@@ -1265,6 +1259,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       connectAndPersistMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       reconnectMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       cancelMcpReconnect: () => {},
+      whenToolsReady: async (toolNames) => { await started.promise; await mcpManager.whenToolsReady(toolNames); },
       disposeMcpReconnectTimers: () => {},
       evictExternalDriverSessionsForMcpChange: async () => {},
       collectDriverMcpSpecs: () => [],
@@ -1489,6 +1484,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
     // Lift boot outbox drain hold ONLY now that hooks, opt-in modules, plugins, MCP servers, and HTTP/WS
     // listener are ready, then drain any recovered replay_safe outbox rows AND persisted queued prompts for idle sessions.
+    started.resolve();
     void engine.startOutboxDrain();
     for (const s of sink.listSessions()) {
       if (s.status === 'idle' && !pausedFleetSessions.has(s.id) && sink.listQueued(s.id).length > 0) {

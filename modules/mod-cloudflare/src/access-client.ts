@@ -24,12 +24,14 @@ import {
 } from './hostnames.ts';
 import {
   CloudflareControlPlaneError,
+  type CloudflareAccessAppChanges,
   type CloudflareAccessAppInput,
   type CloudflareAccessAppRecord,
   type CloudflareAccessCredentials,
   type CloudflareAccessIdentity,
   type CloudflareAccessJwtVerifyOptions,
   type CloudflareAccessJwtVerifyResult,
+  type CloudflareAccessPolicyChanges,
   type CloudflareAccessPolicyInput,
   type CloudflareAccessPolicyRecord,
   type CloudflareAccessPolicyRule,
@@ -307,6 +309,54 @@ export function validateAccessPolicyInput(input: CloudflareAccessPolicyInput): C
   };
 }
 
+function withAllowedEmail(
+  include: readonly CloudflareAccessPolicyRule[],
+  rawEmail: string,
+): readonly CloudflareAccessPolicyRule[] {
+  const wanted = validatePolicyRule({ email: { email: rawEmail } }, 'include');
+  const rules = include.filter((r) => r.everyone === undefined);
+  if (rules.some((r) => cleanString(r.email?.email).toLowerCase() === wanted.email?.email)) return rules;
+  const emails = rules.filter((r) => r.email !== undefined);
+  if (emails.length > 1) {
+    throw new CloudflareControlPlaneError(
+      `This policy names ${emails.length} email addresses, so it isn't clear which one to replace. Nothing was changed. Change it in the Cloudflare dashboard.`,
+      'CLOUDFLARE_ACCESS_POLICY_INVALID',
+      409,
+    );
+  }
+  return emails.length === 1 ? rules.map((r) => (r.email !== undefined ? wanted : r)) : [wanted, ...rules];
+}
+
+/** The policy as it is at Cloudflare with `changes` made to it. Only what `changes` names is checked and touched. */
+export function applyAccessPolicyChanges(
+  current: CloudflareAccessPolicyRecord,
+  changes: CloudflareAccessPolicyChanges,
+): CloudflareAccessPolicyInput {
+  // The parts that aren't changed may use kinds of rules GoodVibes doesn't know; these stand-ins keep them out of the check.
+  const checked = validateAccessPolicyInput({
+    name: changes.name ?? 'unchanged',
+    decision: changes.decision ?? 'allow',
+    precedence: changes.precedence,
+    include: changes.include ?? [{ any_valid_service_token: {} }],
+    exclude: changes.exclude,
+    require: changes.require,
+    sessionDuration: changes.sessionDuration,
+  });
+  const { id: _id, ...kept } = current;
+  void _id;
+  const include = changes.include !== undefined ? checked.include : current.include;
+  return {
+    ...kept,
+    ...(changes.name !== undefined ? { name: checked.name } : {}),
+    ...(changes.decision !== undefined ? { decision: checked.decision } : {}),
+    ...(changes.precedence !== undefined ? { precedence: checked.precedence } : {}),
+    include: changes.allowedEmail !== undefined ? withAllowedEmail(include, changes.allowedEmail) : include,
+    ...(changes.exclude !== undefined ? { exclude: checked.exclude ?? [] } : {}),
+    ...(changes.require !== undefined ? { require: checked.require ?? [] } : {}),
+    ...(checked.sessionDuration ? { sessionDuration: checked.sessionDuration } : {}),
+  };
+}
+
 export class CloudflareAccessManager {
   constructor(private readonly client: CloudflareApiClient) {}
 
@@ -338,8 +388,8 @@ export class CloudflareAccessManager {
     }
   }
 
-  async updateApp(accountId: string, appId: string, input: CloudflareAccessAppInput): Promise<CloudflareAccessAppRecord> {
-    return this.client.updateAccessApplication(accountId, appId, input);
+  async updateApp(accountId: string, appId: string, changes: CloudflareAccessAppChanges): Promise<CloudflareAccessAppRecord> {
+    return this.client.changeAccessApplication(accountId, appId, changes);
   }
 
   async deleteApp(accountId: string, appId: string): Promise<void> {
@@ -359,10 +409,10 @@ export class CloudflareAccessManager {
     accountId: string,
     appId: string,
     policyId: string,
-    input: CloudflareAccessPolicyInput,
+    changes: CloudflareAccessPolicyChanges,
   ): Promise<CloudflareAccessPolicyRecord> {
-    const validated = validateAccessPolicyInput(input);
-    return this.client.updateAccessPolicy(accountId, appId, policyId, validated);
+    const current = await this.client.readAccessPolicy(accountId, appId, policyId);
+    return this.client.updateAccessPolicy(accountId, appId, policyId, applyAccessPolicyChanges(current, changes));
   }
 
   async deletePolicy(accountId: string, appId: string, policyId: string): Promise<void> {
@@ -433,23 +483,14 @@ export class CloudflareAccessManager {
         );
       }
       previousApp = existingApp;
-      previousPolicies = await this.client.listAccessPolicies(accountId, existingApp.id);
+      previousPolicies = await this.client.readAccessPolicies(accountId, existingApp.id);
       if (existingApp.name === appName && existingApp.domain === domain) {
         // Skip redundant PUT when name and domain already match so custom Access app
         // attributes (session_duration, type, allowed_idps, etc.) are never silently reset.
         app = existingApp;
       } else {
-        const preservedType = pickPreservedAccessAppType(existingApp.type);
-        app = await this.client.updateAccessApplication(accountId, existingApp.id, {
-          name: appName,
-          domain,
-          ...(preservedType ? { type: preservedType } : {}),
-          ...(existingApp.sessionDuration ? { sessionDuration: existingApp.sessionDuration } : {}),
-          ...(existingApp.allowedIdps ? { allowedIdps: existingApp.allowedIdps } : {}),
-          ...(existingApp.autoRedirectToIdentity !== undefined
-            ? { autoRedirectToIdentity: existingApp.autoRedirectToIdentity }
-            : {}),
-        });
+        previousApp = await this.client.readAccessApplication(accountId, existingApp.id);
+        app = await this.client.changeAccessApplication(accountId, existingApp.id, { name: appName, domain });
         appMutated = true;
       }
     } else {
@@ -472,21 +513,12 @@ export class CloudflareAccessManager {
           );
         }
         previousApp = match;
-        previousPolicies = await this.client.listAccessPolicies(accountId, match.id);
+        previousPolicies = await this.client.readAccessPolicies(accountId, match.id);
         if (match.name === appName && match.domain === domain) {
           app = match;
         } else {
-          const preservedType = pickPreservedAccessAppType(match.type);
-          app = await this.client.updateAccessApplication(accountId, match.id, {
-            name: appName,
-            domain,
-            ...(preservedType ? { type: preservedType } : {}),
-            ...(match.sessionDuration ? { sessionDuration: match.sessionDuration } : {}),
-            ...(match.allowedIdps ? { allowedIdps: match.allowedIdps } : {}),
-            ...(match.autoRedirectToIdentity !== undefined
-              ? { autoRedirectToIdentity: match.autoRedirectToIdentity }
-              : {}),
-          });
+          previousApp = await this.client.readAccessApplication(accountId, match.id);
+          app = await this.client.changeAccessApplication(accountId, match.id, { name: appName, domain });
           appMutated = true;
         }
       } else {
@@ -496,13 +528,15 @@ export class CloudflareAccessManager {
     }
 
     try {
-      const existingPolicies = previousPolicies ?? (await this.client.listAccessPolicies(accountId, app.id));
+      const existingPolicies = previousPolicies ?? (await this.client.readAccessPolicies(accountId, app.id));
       const ensuredPolicies: CloudflareAccessPolicyRecord[] = [];
       const keptPolicyIds = new Set<string>();
       for (const desired of validatedPolicies) {
         const matchPolicy = existingPolicies.find((p) => !keptPolicyIds.has(p.id) && p.name === desired.name);
         if (matchPolicy) {
-          const updated = await this.client.updateAccessPolicy(accountId, app.id, matchPolicy.id, desired);
+          const { id: _id, ...kept } = matchPolicy;
+          void _id;
+          const updated = await this.client.updateAccessPolicy(accountId, app.id, matchPolicy.id, { ...kept, ...desired });
           ensuredPolicies.push(updated);
           keptPolicyIds.add(matchPolicy.id);
           if (updated.id) keptPolicyIds.add(updated.id);
@@ -570,6 +604,7 @@ export async function restoreAccessApplicationState(
         ...(previousApp.autoRedirectToIdentity !== undefined
           ? { autoRedirectToIdentity: previousApp.autoRedirectToIdentity }
           : {}),
+        ...(previousApp.otherSettings ? { otherSettings: previousApp.otherSettings } : {}),
       });
     } catch (err) {
       errors.push(`restore app "${previousApp.id}": ${err instanceof Error ? err.message : String(err)}`);
@@ -588,6 +623,7 @@ export async function restoreAccessApplicationState(
       ...(prev.exclude && prev.exclude.length > 0 ? { exclude: prev.exclude } : {}),
       ...(prev.require && prev.require.length > 0 ? { require: prev.require } : {}),
       ...(prev.sessionDuration ? { sessionDuration: prev.sessionDuration } : {}),
+      ...(prev.otherSettings ? { otherSettings: prev.otherSettings } : {}),
     };
     const existing = currentPolicies.find((p) => p.id === prev.id && !keptPolicyIds.has(p.id));
     if (existing) {

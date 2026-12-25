@@ -3491,7 +3491,7 @@ describe('mod-email', () => {
         internalDate: String(Date.now()),
         payload: { mimeType: 'text/plain', headers: [{ name: 'From', value: 'me@gmail.test' }, { name: 'Subject', value: id }], body: { data: 'aGk' } },
       });
-    }) as unknown as typeof fetch;
+    }) as typeof fetch;
     const svc = new EmailService(db, undefined, undefined, { secretStore: memorySecrets(), fetchImpl: fakeFetch });
     try {
       svc.accounts.registerAccount({

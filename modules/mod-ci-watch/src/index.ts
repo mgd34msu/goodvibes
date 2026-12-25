@@ -1,11 +1,25 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import {
+  defineModule,
+  projectAskedOrFrom,
+  StartedFromSchema,
+  unrefTimer,
+  type GoodVibesModule,
+  type ProjectResolver,
+  type StartedFrom,
+} from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CI_WATCH_MIGRATIONS } from './migrations.ts';
 import { GitHubForgeService, type GitHubCheckRun } from '@goodvibes/forge-github';
-import { detectCiPushInCommand, resolveGitPushTarget, type ResolvedGitPushTarget } from './auto-watch.ts';
+import {
+  detectCiPushInCommand,
+  readRemoteUrls,
+  remoteLeadsTo,
+  resolveGitPushTarget,
+  type ResolvedGitPushTarget,
+} from './auto-watch.ts';
 import {
   mapForgejoStatusToCiCheck,
   mapGitLabStatusToCiCheck,
@@ -70,7 +84,7 @@ export interface CiWebhookCheckEvent {
   readonly strictProjectScope?: boolean | undefined;
   /**
    * Set to `true` only when `checks` represents a complete snapshot of all checks for the ref
-   * (e.g. full pipeline or check-suite completion). Partial/single-check webhooks leave this
+   * (one suite or pipeline is not: others may still run). Partial/single-check webhooks leave this
    * false/omitted so a single fast passing job cannot prematurely auto-retire the watch.
    */
   readonly complete?: boolean | undefined;
@@ -191,6 +205,10 @@ function parseForgeKind(raw: string | null | undefined): CiForgeKind {
   return 'github';
 }
 
+function isPassedCheck(c: CiCheckRun): boolean {
+  return c.status === 'completed' && c.conclusion !== null && PASSING_CONCLUSIONS.has(c.conclusion);
+}
+
 function isFailingCheck(c: CiCheckRun): boolean {
   if (c.conclusion === null) return false;
   if (c.status === 'completed') {
@@ -299,6 +317,12 @@ export function selectLatestGitLabPipelineChecks(checks: readonly CiCheckRun[]):
   return best ? [best] : [];
 }
 
+/** Whether the event is about a pipeline that has taken the place of this one. */
+function isEarlierPipeline(name: string, event: readonly CiCheckRun[]): boolean {
+  const id = Number(GITLAB_PIPELINE_CHECK_NAME_RE.exec(name)?.[1]);
+  return event.some((c) => Number(GITLAB_PIPELINE_CHECK_NAME_RE.exec(c.name)?.[1]) > id);
+}
+
 export function formatFailingCheckSummary(
   checks: readonly CiCheckRun[],
   extraSecrets?: readonly string[],
@@ -322,7 +346,11 @@ function sanitizeCheckRuns(
   rawChecks: readonly CiCheckRun[],
   extraSecrets?: readonly string[],
 ): CiCheckRun[] {
-  return rawChecks.slice(0, MAX_CHECKS_PER_EVENT).map((c) => {
+  // With more than fit, those that failed or still run stay in.
+  const kept = rawChecks.length > MAX_CHECKS_PER_EVENT
+    ? [...rawChecks].sort((a, b) => Number(isPassedCheck(a)) - Number(isPassedCheck(b)))
+    : rawChecks;
+  return kept.slice(0, MAX_CHECKS_PER_EVENT).map((c) => {
     const boundedName = c.name.length > MAX_CHECK_NAME_CHARS * 4 ? c.name.slice(0, MAX_CHECK_NAME_CHARS * 4) : c.name;
     const boundedUrl = c.detailsUrl !== undefined && c.detailsUrl.length > MAX_CHECK_URL_CHARS * 2
       ? c.detailsUrl.slice(0, MAX_CHECK_URL_CHARS * 2)
@@ -384,6 +412,8 @@ export class CiWatchService {
   private readonly targets = new Map<string, CiWatchTarget>();
   private readonly continuations = new Map<string, CiContinuationRecord>();
   private readonly targetMutationRevs = new Map<string, number>();
+  /** The checks of a watch that webhooks have announced and that are not over yet. */
+  private readonly stillRunning = new Map<string, ReadonlySet<string>>();
   private readonly targetCheckSeqs = new Map<string, number>();
   private readonly targetAppliedCheckSeqs = new Map<string, number>();
   private readonly targetRowOrders = new Map<string, number>();
@@ -479,6 +509,7 @@ export class CiWatchService {
       this.targets.delete(removedId);
       this.targetRowOrders.delete(removedId);
       this.targetMutationRevs.delete(removedId);
+      this.stillRunning.delete(removedId);
       this.targetCheckSeqs.delete(removedId);
       this.targetAppliedCheckSeqs.delete(removedId);
       this.policyRevokedAtByTarget.delete(removedId);
@@ -719,6 +750,8 @@ export class CiWatchService {
     cwd: string,
     opts?: AddCiWatchOptions & {
       readonly resolveTarget?: ((cwd: string, detected: NonNullable<ReturnType<typeof detectCiPushInCommand>>) => Promise<ResolvedGitPushTarget | null>) | undefined;
+      /** The project of the folder that was pushed, when no project is named. */
+      readonly projectOf?: ((pushedFolder: string) => string | undefined) | undefined;
     },
   ): Promise<{ readonly minted: boolean; readonly target?: CiWatchTarget | undefined; readonly reason?: string | undefined }> {
     if (this.disposed) {
@@ -745,7 +778,7 @@ export class CiWatchService {
     if (!resolved) {
       return { minted: false, reason: 'Could not resolve GitHub origin remote or branch for push' };
     }
-    const requestedProjectId = opts?.projectId?.trim() || undefined;
+    const requestedProjectId = opts?.projectId?.trim() || opts?.projectOf?.(resolved.repoDir) || undefined;
     const matchingActive = [...this.targets.values()].filter(
       (t) =>
         t.retiredAt === undefined
@@ -753,11 +786,14 @@ export class CiWatchService {
         && t.owner === resolved.owner
         && t.repo === resolved.repo
         && t.ref === resolved.ref
-        && (requestedProjectId === undefined || t.projectId === requestedProjectId),
+        && (requestedProjectId === undefined || t.projectId === undefined || t.projectId === requestedProjectId),
     );
-    const existing = requestedProjectId === undefined
-      ? (matchingActive.find((t) => t.projectId === undefined) ?? matchingActive[0])
-      : matchingActive[0];
+    const matched = matchingActive.find((t) => t.projectId === requestedProjectId)
+      ?? matchingActive.find((t) => t.projectId === undefined)
+      ?? matchingActive[0];
+    const existing = matched && requestedProjectId !== undefined && matched.projectId === undefined
+      ? this.giveProject(matched, requestedProjectId)
+      : matched;
     if (existing) {
       // Invalidate any in-flight pre-push check(id) so stale pre-push results never overwrite/auto-retire the new push
       this.bumpTargetMutationRev(existing.id);
@@ -779,9 +815,31 @@ export class CiWatchService {
     }
     const target = this.add(resolved.owner, resolved.repo, resolved.ref, {
       ...opts,
+      projectId: requestedProjectId,
       autoRetire: opts?.autoRetire ?? true,
     });
     return { minted: true, target };
+  }
+
+  private giveProject(target: CiWatchTarget, projectId: string): CiWatchTarget {
+    const updated: CiWatchTarget = { ...target, projectId };
+    this.targets.set(target.id, updated);
+    this.persist(updated);
+    return updated;
+  }
+
+  /** Give each running watch that has no project yet the project that holds its repository. */
+  async assignProjects(projects: readonly { readonly id: string; readonly path: string }[]): Promise<void> {
+    const without = (): CiWatchTarget[] =>
+      [...this.targets.values()].filter((t) => t.retiredAt === undefined && t.projectId === undefined);
+    for (const project of projects) {
+      if (this.disposed || without().length === 0) return;
+      const remotes = await readRemoteUrls(project.path);
+      if (this.disposed) return;
+      for (const target of without()) {
+        if (remotes.some((url) => remoteLeadsTo(url, target.owner, target.repo))) this.giveProject(target, project.id);
+      }
+    }
   }
 
   list(includeRetired = false): CiWatchTarget[] {
@@ -799,6 +857,7 @@ export class CiWatchService {
     if (this.disposed) return false;
     const delMem = this.targets.delete(id);
     this.targetMutationRevs.delete(id);
+    this.stillRunning.delete(id);
     this.targetCheckSeqs.delete(id);
     this.targetAppliedCheckSeqs.delete(id);
     this.targetRowOrders.delete(id);
@@ -816,6 +875,7 @@ export class CiWatchService {
     this.targets.clear();
     this.continuations.clear();
     this.targetMutationRevs.clear();
+    this.stillRunning.clear();
     this.targetCheckSeqs.clear();
     this.targetAppliedCheckSeqs.clear();
     this.targetRowOrders.clear();
@@ -1015,25 +1075,30 @@ export class CiWatchService {
     let failing: string[];
     if (isCompleteSnapshot) {
       failing = [...new Set(eventFailing)].slice(0, MAX_FAILING_CHECKS_PER_TARGET);
+      this.stillRunning.delete(id);
     } else {
       const passedInEvent = new Set(
         checks
-          .filter((c) => c.status === 'completed' && c.conclusion !== null && PASSING_CONCLUSIONS.has(c.conclusion))
+          .filter(isPassedCheck)
           .map((c) => sanitizeAndRedactLogText(c.name, extraSecrets).slice(0, MAX_CHECK_NAME_CHARS)),
       );
       const merged = new Set<string>();
       for (const existingName of latest.failingChecks) {
         const redactedExisting = sanitizeAndRedactLogText(existingName, extraSecrets).slice(0, MAX_CHECK_NAME_CHARS);
-        if (!passedInEvent.has(redactedExisting)) merged.add(redactedExisting);
+        if (!passedInEvent.has(redactedExisting) && !isEarlierPipeline(redactedExisting, checks)) merged.add(redactedExisting);
       }
       for (const failedName of eventFailing) {
         merged.add(failedName);
       }
       failing = [...merged].slice(0, MAX_FAILING_CHECKS_PER_TARGET);
+      const running = new Set([...this.stillRunning.get(id) ?? []].filter((name) => !isEarlierPipeline(name, checks)));
+      for (const check of checks) {
+        if (check.status === 'completed') running.delete(check.name);
+        else if (running.size < MAX_CHECKS_PER_EVENT) running.add(check.name);
+      }
+      this.stillRunning.set(id, running);
     }
-    const allPassing = isCompleteSnapshot && checks.length > 0 && checks.every(
-      (c) => c.status === 'completed' && c.conclusion !== null && PASSING_CONCLUSIONS.has(c.conclusion),
-    );
+    const allPassing = isCompleteSnapshot && checks.length > 0 && checks.every(isPassedCheck);
     const lastStatus: CiWatchTarget['lastStatus'] = failing.length > 0
       ? 'failing'
       : allPassing
@@ -1128,6 +1193,29 @@ export class CiWatchService {
     return { matched, newlyFailing, checks: normalizedChecks };
   }
 
+  /**
+   * A webhook said that one suite or pipeline is over. That says nothing about the others, so the forge is asked
+   * for all of them; where it can't be asked, what the webhooks have told so far decides.
+   */
+  async checkAfterWebhook(
+    watches: readonly CiWatchTarget[],
+    finished: readonly CiCheckRun[],
+    report: (target: CiWatchTarget, checks: readonly CiCheckRun[], newlyFailing: boolean) => void,
+  ): Promise<void> {
+    await Promise.all(watches.map(async ({ id }) => {
+      try {
+        const { target, checks, newlyFailing } = await this.check(id);
+        report(target, checks, newlyFailing);
+      } catch {
+        const latest = this.targets.get(id);
+        if (this.disposed || !latest || latest.failingChecks.length > 0 || this.stillRunning.get(id)?.size) return;
+        this.bumpTargetMutationRev(id);
+        const { target, checks } = this.applyCheckResults(id, finished, { complete: true });
+        report(target, checks, false);
+      }
+    }));
+  }
+
   async check(id: string): Promise<{
     target: CiWatchTarget;
     checks: CiCheckRun[];
@@ -1194,8 +1282,18 @@ export function createCiWatchModule(
     readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly resolveSecretAsync?: ((key: string) => Promise<string | undefined>) | undefined;
     readonly screenUntrustedContent?: CiUntrustedContentScreener | undefined;
+    readonly resolveProject?: ProjectResolver | undefined;
+    readonly listProjects?: (() => readonly { readonly id: string; readonly path: string }[]) | undefined;
   },
 ): GoodVibesModule {
+  /** A repository may be watched from outside every project; then its own project is looked for instead. */
+  const projectOfPlace = (from: StartedFrom): string | undefined => {
+    try {
+      return options?.resolveProject?.(from);
+    } catch {
+      return undefined;
+    }
+  };
   let service: CiWatchService | null = typeof serviceOrFactory === 'function' ? null : serviceOrFactory;
   const getService = (): CiWatchService => {
     if (!service) service = typeof serviceOrFactory === 'function' ? serviceOrFactory() : serviceOrFactory;
@@ -1239,6 +1337,7 @@ export function createCiWatchModule(
         return svc;
       };
       options?.onReady?.(svc);
+      if (options?.listProjects) void svc.assignProjects(options.listProjects()).catch(() => {});
       const directDispatchFailure = (target: CiWatchTarget, checks: readonly CiCheckRun[]): void => {
         if (!options?.onFailure || svc.hasOnFailureCallback()) return;
         invokeOnFailure(options.onFailure, target, checks, () => !disposed && gen === generation);
@@ -1300,6 +1399,7 @@ export function createCiWatchModule(
         inputSchema: z.object({
           forge: z.enum(['github', 'gitlab', 'forgejo']).optional(),
           projectId: z.string().min(1).max(256).optional(),
+          from: StartedFromSchema.optional(),
           owner: z.string().min(1).max(256),
           repo: z.string().min(1).max(256),
           ref: z.string().min(1).max(256),
@@ -1309,7 +1409,16 @@ export function createCiWatchModule(
           policyRevision: z.string().min(1).max(128).optional(),
           maxRepairs: z.number().int().min(0).max(20).optional(),
         }),
-        handler: async (p) => assertActive().add(p.owner, p.repo, p.ref, p),
+        handler: async ({ from, ...p }) => {
+          const active = assertActive();
+          const projectId = p.projectId
+            ? projectAskedOrFrom(options?.resolveProject, p.projectId, undefined)
+            : from ? projectOfPlace(from) : undefined;
+          const target = active.add(p.owner, p.repo, p.ref, { ...p, projectId });
+          if (target.projectId !== undefined || !options?.listProjects) return target;
+          await active.assignProjects(options.listProjects());
+          return active.get(target.id) ?? target;
+        },
       });
       ctx.registerRpc({
         method: 'ci.watch.list',
@@ -1351,7 +1460,10 @@ export function createCiWatchModule(
           contractId: z.string().min(1).max(256).optional(),
           maxRepairs: z.number().int().min(0).max(20).optional(),
         }),
-        handler: async (p) => assertActive().autoMintFromCommand(p.command, p.cwd, p),
+        handler: async (p) => assertActive().autoMintFromCommand(p.command, p.cwd, {
+          ...p,
+          projectOf: (pushedFolder) => projectOfPlace({ cwd: pushedFolder }),
+        }),
       });
       ctx.registerRpc({
         method: 'ci.watch.ingestWebhook',

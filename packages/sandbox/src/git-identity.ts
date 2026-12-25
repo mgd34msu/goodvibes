@@ -1,0 +1,150 @@
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { runBackendSyncProbe } from './backends.ts';
+import { isPathAtOrInside, listStandInRoots, resolveRealOrParent } from './paths.ts';
+
+/** One line of a settings file that matters here: a name or email, or another file with its condition. */
+type Setting =
+  | { readonly key: string; readonly value: string }
+  | { readonly file: string; readonly condition: string | null };
+
+/** Git's own parser reads the files. It gets no environment that could lead it elsewhere. */
+const askGit = (args: readonly string[]): string | null => {
+  try {
+    const res = runBackendSyncProbe(
+      ['env', '-i', `PATH=${process.env['PATH'] ?? '/usr/bin:/bin'}`, 'HOME=/', 'git', '-C', '/', 'config', ...args],
+      { stdout: 'pipe', stderr: 'ignore' },
+    );
+    return res.exitCode === 0 ? new TextDecoder().decode(res.stdout) : null;
+  } catch {
+    return null;
+  }
+};
+
+const filesRead = new Map<string, { readonly stamp: string; readonly settings: readonly Setting[] }>();
+
+function readSettings(file: string, home: string): readonly Setting[] {
+  let stamp: string;
+  try {
+    const st = statSync(file);
+    if (!st.isFile()) return [];
+    stamp = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  } catch {
+    return [];
+  }
+  const before = filesRead.get(file);
+  if (before?.stamp === stamp) return before.settings;
+  const settings: Setting[] = [];
+  for (const entry of (askGit(['--file', file, '--no-includes', '-z', '--list']) ?? '').split('\0')) {
+    const cut = entry.indexOf('\n');
+    if (cut < 0) continue;
+    const key = entry.slice(0, cut);
+    const value = entry.slice(cut + 1);
+    if (/^(?:user|author|committer)\.(?:name|email)$/.test(key)) {
+      settings.push({ key, value });
+      continue;
+    }
+    const condition = key === 'include.path' ? null : /^includeif\.([^]*)\.path$/.exec(key)?.[1];
+    if (condition === undefined || /^~[^/]|^%\(/.test(value)) continue;
+    const path = value.startsWith('~/') ? join(home, value.slice(2)) : resolve(dirname(file), value);
+    settings.push({ file: path, condition: condition === null ? null : inOneSpelling(condition, file, home) });
+  }
+  filesRead.set(file, { stamp, settings });
+  return settings;
+}
+
+/** A folder condition by the real path of its folder: in the sandbox, that is the only one there is. */
+function inOneSpelling(condition: string, file: string, home: string): string {
+  const [, kind, pattern] = /^(gitdir(?:\/i)?:)([^]*)$/.exec(condition) ?? [];
+  if (!kind || !pattern) return condition;
+  try {
+    let path = pattern;
+    if (pattern.startsWith('~/')) path = `${home}/${pattern.slice(2)}`;
+    else if (pattern.startsWith('./')) path = `${dirname(resolveRealOrParent(file))}/${pattern.slice(2)}`;
+    const folder = folderOf(path);
+    if (!isAbsolute(folder)) return condition;
+    const real = resolveRealOrParent(folder);
+    return `${kind}${real === folder ? folder : real.replace(/[\\*?[]/g, '\\$&')}${path.slice(folder.length)}`;
+  } catch {
+    // A link that leads to itself.
+    return condition;
+  }
+}
+
+/** The folder a pattern begins with, up to where it leaves something open. */
+const folderOf = (pattern: string): string => {
+  const literal = pattern.split(/[\\*?[]/, 1)[0]!;
+  return literal.slice(0, literal.lastIndexOf('/'));
+};
+
+/** Whether the condition can be true for a project that a command sees: the others are nobody's business there. */
+function canApply(condition: string, shown: readonly string[]): boolean {
+  const [, ignoreCase, pattern] = /^gitdir(\/i)?:([^]*)$/.exec(condition) ?? [];
+  if (!pattern || !isAbsolute(pattern)) return true;
+  const folder = folderOf(pattern) || '/';
+  const same = ignoreCase ? true : undefined;
+  return shown.some((root) => isPathAtOrInside(root, folder, same) || isPathAtOrInside(folder, root, same));
+}
+
+const quoted = (value: string): string =>
+  `"${value.replace(/[\\"]/g, '\\$&').replace(/\n/g, '\\n').replace(/\t/g, '\\t')}"`;
+
+let systemFile: string | undefined;
+/** The settings of the computer, which every command can read. */
+const findSystemFile = (): string => {
+  systemFile ??= /^file:([^\0]+)\0/.exec(askGit(['--system', '--show-origin', '-z', '--name-only', '--list']) ?? '')?.[1] ?? '/etc/gitconfig';
+  return systemFile;
+};
+
+/** Where a person's own settings are, in the order Git reads them. */
+export function gitSettingsFiles(home: string): readonly string[] {
+  return [join(process.env['XDG_CONFIG_HOME']?.trim() || join(home, '.config'), 'git', 'config'), join(home, '.gitconfig')];
+}
+
+/**
+ * A folder with a Git settings file named `0` that holds only the name and email of the person: the ones Git uses in
+ * the folders shown to a command, with the conditions under which it uses them. Null if there are none.
+ * `asSystemFile` is for the place of the computer's settings file, which it then includes.
+ */
+export function gitIdentityFolder(home: string, shown: readonly string[], asSystemFile: boolean): string | null {
+  if (!home) return null;
+  const texts: string[] = [''];
+  const render = (file: string, above: readonly string[]): string => {
+    if (above.includes(file) || above.length >= 10) return '';
+    let text = '';
+    for (const setting of readSettings(file, home)) {
+      if ('key' in setting) {
+        const [section, name] = setting.key.split('.');
+        text += `[${section}]\n\t${name} = ${quoted(setting.value)}\n`;
+        continue;
+      }
+      if (setting.condition !== null && !canApply(setting.condition, shown)) continue;
+      const included = render(setting.file, [...above, file]);
+      if (setting.condition === null || included === '') text += included;
+      else text += `[includeIf ${quoted(setting.condition)}]\n\tpath = "${texts.push(included) - 1}"\n`;
+    }
+    return text;
+  };
+  const elsewhere = process.env['GIT_CONFIG_GLOBAL'];
+  const own = (elsewhere ? [elsewhere] : gitSettingsFiles(home)).map((file) => render(file, [])).join('');
+  if (own === '') return null;
+  texts[0] = asSystemFile ? `[include]\n\tpath = ${quoted(findSystemFile())}\n${own}` : own;
+
+  const root = listStandInRoots(home)[0];
+  if (!root) return null;
+  const all = join(dirname(root), 'git-identity');
+  const folder = join(all, createHash('sha256').update(texts.join('\0')).digest('hex').slice(0, 32));
+  if (existsSync(join(folder, '0'))) return folder;
+  let fresh = '';
+  try {
+    mkdirSync(all, { recursive: true, mode: 0o700 });
+    fresh = mkdtempSync(join(all, 'new-'));
+    texts.forEach((text, i) => writeFileSync(join(fresh, String(i)), text, { mode: 0o600 }));
+    renameSync(fresh, folder);
+    return folder;
+  } catch {
+    if (fresh) rmSync(fresh, { recursive: true, force: true });
+    return existsSync(join(folder, '0')) ? folder : null;
+  }
+}

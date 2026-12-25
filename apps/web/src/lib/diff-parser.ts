@@ -20,6 +20,36 @@ export interface ParsedDiffFile {
   readonly hunks: readonly ParsedDiffHunk[];
 }
 
+const QUOTED_NAME = /^"(?:[^"\\]|\\.)*"/;
+const ESCAPES: Readonly<Record<string, number>> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13 };
+
+/** A name as Git writes it: in quotes, with bytes as `\303`, when it holds more than plain characters. */
+function readGitName(written: string): string {
+  // Behind a name with a space in it Git puts a tab.
+  const field = written.replace(/\t$/, '');
+  if (!QUOTED_NAME.test(field)) return field;
+  const bytes: number[] = [];
+  for (const piece of field.slice(1, -1).match(/\\[0-7]{3}|\\.|[^\\]+/g) ?? []) {
+    if (piece.length === 4 && /^\\[0-7]{3}$/.test(piece)) bytes.push(Number.parseInt(piece.slice(1), 8));
+    else if (piece.startsWith('\\')) bytes.push(ESCAPES[piece[1]!] ?? piece.charCodeAt(1));
+    else bytes.push(...new TextEncoder().encode(piece));
+  }
+  return new TextDecoder().decode(Uint8Array.from(bytes));
+}
+
+/** The file of a `diff --git a/… b/…` line. Files without changed text (binary, mode, empty) have no other line with it. */
+function readFileOfHeader(line: string): string {
+  const names = line.slice('diff --git '.length);
+  const first = QUOTED_NAME.exec(names)?.[0];
+  const second = first !== undefined
+    ? names.slice(first.length + 1)
+    // Both names are the same unless the file was renamed, and then lines of its own say so.
+    : names.length % 2 === 1 && names.slice(2, (names.length - 1) / 2) === names.slice((names.length + 5) / 2)
+      ? names.slice((names.length + 1) / 2)
+      : /^.+? ("?b\/.+)$/.exec(names)?.[1] ?? names;
+  return readGitName(second).replace(/^b\//, '');
+}
+
 /** Parse a unified git diff string into structured per-file sections and per-hunk patches. */
 export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
   if (!diffText.trim()) return [];
@@ -81,8 +111,7 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
   for (const rawLine of diffText.split('\n')) {
     if (rawLine.startsWith('diff --git ')) {
       flush();
-      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(rawLine);
-      currentPath = m?.[2] ?? rawLine.slice(11);
+      currentPath = readFileOfHeader(rawLine);
       continue;
     }
     if (!activeHunkHeader && rawLine.startsWith('--- ')) {
@@ -92,9 +121,13 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
     }
     if (!activeHunkHeader && rawLine.startsWith('+++ ')) {
       newHeader = rawLine;
-      if (rawLine.startsWith('+++ b/')) currentPath = rawLine.slice(6);
+      const name = readGitName(rawLine.slice(4));
+      if (name.startsWith('b/')) currentPath = name.slice(2);
       else currentLines.push({ kind: 'meta', text: rawLine });
       continue;
+    }
+    if (!activeHunkHeader && (rawLine.startsWith('rename to ') || rawLine.startsWith('copy to '))) {
+      currentPath = readGitName(rawLine.slice(rawLine.indexOf(' to ') + 4));
     }
     if (!activeHunkHeader && (rawLine.startsWith('index ') || rawLine.startsWith('new file') || rawLine.startsWith('deleted file'))) {
       currentLines.push({ kind: 'meta', text: rawLine });

@@ -21,6 +21,8 @@ export interface DiffFileCardProps {
   readonly diffMode: 'head' | 'unstaged' | 'staged';
   readonly isStaged: boolean;
   readonly isUnstaged: boolean;
+  /** Git was not told of the file yet. */
+  readonly isNew?: boolean | undefined;
   readonly hasSendToChat: boolean;
   readonly workspaceRoot?: string | undefined;
   readonly onNotify?: ((msg: string, tone?: 'info' | 'success' | 'error') => void) | undefined;
@@ -41,6 +43,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
     diffMode,
     isStaged,
     isUnstaged,
+    isNew,
     hasSendToChat,
     workspaceRoot,
     onNotify,
@@ -107,6 +110,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
         <div className="gv-row">
           {isStaged && <span className="gv-pill gv-pill-ok" style={{ fontSize: 10 }}>staged</span>}
           {isUnstaged && <span className="gv-pill" style={{ fontSize: 10 }}>modified</span>}
+          {isNew && <span className="gv-pill" style={{ fontSize: 10 }}>new</span>}
           <span className="gv-text-success" style={{ fontSize: 11 }}>+{file.additions}</span>
           <span className="gv-text-danger" style={{ fontSize: 11 }}>-{file.deletions}</span>
           {isDesktopShell() && workspaceRoot && (

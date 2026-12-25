@@ -50,6 +50,7 @@ import {
   toolAttachments,
   toolFailureText,
 } from '@goodvibes/tools-core';
+import { removeOldSessionFolders, removeSessionFolder, sessionFolder, shareSessionFolder } from '@goodvibes/sandbox';
 import {
   createWorktree,
   removeManagedWorktree,
@@ -66,6 +67,7 @@ import {
   writeSessionCeiling,
 } from './auth-principals.ts';
 import { GO_ON_AFTER_RESTART, leftOff } from './after-restart.ts';
+import { isReadOnlySession } from './command-folder.ts';
 import type {
   ActiveDriverSessionEntry,
   DaemonContext,
@@ -342,8 +344,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   ensureTurnPipelineSchema(sink.db);
   const undelivered = new UndeliveredMessages(sink);
   sink.subscribe(({ event }) => {
-    if (event.type === 'session.deleted') void removeAttachmentFiles(dataDir, event.sessionId).catch(() => {});
+    if (event.type === 'session.deleted') {
+      void removeAttachmentFiles(dataDir, event.sessionId).catch(() => {});
+      void removeSessionFolder(event.sessionId, dataDir).catch(() => {});
+    } else if (event.type === 'session.created' && event.agent && event.session.parentSessionId) {
+      shareSessionFolder(event.session.parentSessionId, event.session.id, dataDir);
+    }
   });
+  void removeOldSessionFolders(
+    () => new Set(sink.db.query<{ id: string }, []>('SELECT id FROM sessions').all().map((row) => row.id)),
+    dataDir,
+  ).catch(() => {});
 
   const isAutonomousSession = (sid: string): boolean =>
     isTriggerOrigin(sid) && !engine.isSessionInteractiveOwner(sid);
@@ -452,7 +463,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
   // In-flight delegation slot reservations (prevents concurrency-cap TOCTOU across async worktree/hook awaits)
   const pendingDelegateReservations = new Set<string>();
-  const coreToolState = new CoreToolSessionState();
+  const coreToolState = new CoreToolSessionState({ folderOf: (sessionId) => sessionFolder(sessionId, dataDir) });
   const activeTurnSignalsByTurnId = new Map<string, AbortSignal>();
   const activeTurnSignalsBySessionId = new Map<string, { readonly turnId: string; readonly signal: AbortSignal }>();
 
@@ -2810,6 +2821,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       });
     }
     const sess = interrupted ?? engine.createSession({ projectId: project.id, title: `Workflow: ${step.name}` });
+    // The steps of a run find what the ones before them have put into `/tmp`.
+    const sharesWith = context?.callerSessionId ?? context?.runId;
+    if (sharesWith) shareSessionFolder(sharesWith, sess.id, dataDir);
     context?.onSession?.(sess.id);
     stepCallStorage.getStore()?.onSession?.(sess.id);
     // Prevent workflow-generated turns from re-triggering `mod-triggers` in a loop
@@ -2955,6 +2969,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       source: 'workflow-tool',
     });
     const sess = engine.createSession({ projectId: project.id, title: `Workflow tool: ${step.name}` });
+    shareSessionFolder(context.callerSessionId ?? context.runId, sess.id, dataDir);
     context.onSession?.(sess.id);
     stepCallStorage.getStore()?.onSession?.(sess.id);
     markTriggerOrigin(sess.id);
@@ -3041,6 +3056,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         workspaceRoot: project.path,
         ...(wfWsCtx && wfWsCtx.additionalWorkspaceRoots.length > 0 ? { additionalWorkspaceRoots: wfWsCtx.additionalWorkspaceRoots } : {}),
         ...(wfWsCtx && wfWsCtx.readOnlyWorkspaceRoots.length > 0 ? { readOnlyWorkspaceRoots: wfWsCtx.readOnlyWorkspaceRoots } : {}),
+        ...(isReadOnlySession({ engine, sink, policy }, sess.id) ? { isReadOnlySession: true } : {}),
         signal: combinedSignal,
         exposure,
         taintLedger: policy.taintLedger,

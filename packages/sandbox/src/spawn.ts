@@ -57,6 +57,8 @@ export interface ContainedRunOptions {
   readonly readOnlyCwd?: boolean | undefined;
   /** For programs of others, such as plugins: nothing of the repository around their folder is shown to them. */
   readonly ownFolderOnly?: boolean | undefined;
+  /** For the agent's own commands: see `wrapContainedCommand`. */
+  readonly sessionFolder?: string | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
   /** When true, use `options.env` as the complete environment (after dynamic-linker stripping) instead of merging over `process.env`. */
   readonly replaceEnv?: boolean | undefined;
@@ -176,7 +178,8 @@ export async function runContained(
       (process.platform === 'darwin' && detectSeatbeltPath() !== null)
       || (process.platform === 'linux' && detectBubblewrapPath() === null && detectLandlockBackend() !== null)
     );
-  const privateTmpDir = needsPrivateTmp ? mkdtempSync(join(tmpdir(), 'gv-sb-')) : undefined;
+  const madeTmpDir = needsPrivateTmp && !options.sessionFolder ? mkdtempSync(join(tmpdir(), 'gv-sb-')) : undefined;
+  const privateTmpDir = needsPrivateTmp && options.sessionFolder ? join(options.sessionFolder, 'tmp') : madeTmpDir;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
@@ -210,6 +213,7 @@ export async function runContained(
       extraRwBinds: options.extraRwBinds,
       readOnlyCwd: options.readOnlyCwd,
       ownFolderOnly: options.ownFolderOnly,
+      sessionFolder: options.sessionFolder,
       resourceLimits: options.resourceLimits,
     });
     const { cmd, sandboxedWithBwrap, sandboxBackend, containmentStatus, containmentWarning } = wrapped;
@@ -297,8 +301,8 @@ export async function runContained(
     if (timer) clearTimeout(timer);
     if (killTimer) clearTimeout(killTimer);
     if (onAbort) options.signal?.removeEventListener('abort', onAbort);
-    if (privateTmpDir) {
-      try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* ignore cleanup errors */ }
+    if (madeTmpDir) {
+      try { rmSync(madeTmpDir, { recursive: true, force: true }); } catch { /* ignore cleanup errors */ }
     }
   }
 }
@@ -368,6 +372,8 @@ export interface ContainedProcessOptions {
   readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
   readonly readOnlyCwd?: boolean | undefined;
+  /** For the agent's own commands: see `wrapContainedCommand`. */
+  readonly sessionFolder?: string | undefined;
   /** For a command that starts no other program by its name, such as Git runs of GoodVibes itself. */
   readonly noOtherPrograms?: boolean | undefined;
   readonly resourceLimits?: ContainmentResourceLimits | undefined;
@@ -429,7 +435,8 @@ export function spawnContainedProcess(
       (process.platform === 'darwin' && detectSeatbeltPath() !== null)
       || (process.platform === 'linux' && detectBubblewrapPath() === null && detectLandlockBackend() !== null)
     );
-  const privateTmpDir = needsPrivateTmp ? mkdtempSync(join(tmpdir(), 'gv-sb-proc-')) : undefined;
+  const madeTmpDir = needsPrivateTmp && !options.sessionFolder ? mkdtempSync(join(tmpdir(), 'gv-sb-proc-')) : undefined;
+  const privateTmpDir = needsPrivateTmp && options.sessionFolder ? join(options.sessionFolder, 'tmp') : madeTmpDir;
   let release: (() => readonly string[]) | undefined;
 
   try {
@@ -470,6 +477,7 @@ export function spawnContainedProcess(
           extraRoBinds: options.extraRoBinds,
           extraRwBinds: options.extraRwBinds,
           readOnlyCwd: options.readOnlyCwd,
+          sessionFolder: options.sessionFolder,
           noOtherPrograms: options.noOtherPrograms,
           resourceLimits: options.resourceLimits,
         })
@@ -518,8 +526,8 @@ export function spawnContainedProcess(
       procExited = true;
       exitedContainedProcesses.add(handle);
       for (const note of release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
-      if (privateTmpDir) {
-        try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      if (madeTmpDir) {
+        try { rmSync(madeTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
       }
     });
 
@@ -570,8 +578,8 @@ export function spawnContainedProcess(
     return handle;
   } catch (err) {
     release?.();
-    if (privateTmpDir) {
-      try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    if (madeTmpDir) {
+      try { rmSync(madeTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
     }
     throw err;
   }

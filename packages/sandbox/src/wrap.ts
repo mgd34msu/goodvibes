@@ -1,6 +1,6 @@
-import { existsSync, lstatSync, readdirSync, readlinkSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readlinkSync, statSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   ContainmentUnavailableError,
   type ContainmentResourceLimits,
@@ -14,6 +14,7 @@ import {
 import { gitIdentityFolder, gitSettingsFiles } from './git-identity.ts';
 import { buildLandlockWrappedCommand } from './landlock.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
+import { detectMountHelper, helperArgs, helperList, mountArgs, mountsOf, type Mount } from './mounts.ts';
 import { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 import {
   assertNotForbiddenSystemCwd,
@@ -23,6 +24,7 @@ import {
   escapesRelative,
   FORBIDDEN_SYSTEM_PREFIXES,
   FORBIDDEN_SYSTEM_ROOTS,
+  isInOneOf,
   isPathAtOrInside,
   isPathEqual,
   isPathStrictlyInside,
@@ -30,8 +32,8 @@ import {
   isV4GoodVibesWorktreePath,
   listGoodVibesProductHomes,
   matchesForbiddenSystemPath,
-  pathEntryLstat,
-  resolveRealOrParent,
+  pathEntryLstat as readPathEntry,
+  resolveRealOrParent as readRealPath,
   SEATBELT_DENIED_HOME_SUBPATHS,
   SEATBELT_WRITE_ONLY_DENIED_HOME_ENTRIES,
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
@@ -42,6 +44,7 @@ import {
   hasActiveResourceLimits,
   normalizeContainmentResourceLimits,
 } from './resource-limits.ts';
+import { foldersOfPerson, linksToFolders, sessionMounts } from './session-folder.ts';
 import { gitAccessFor, removePlanted } from './worktree-git.ts';
 
 export interface WrappedCommand {
@@ -85,6 +88,27 @@ function applyPostWrapResourceLimits(
   };
 }
 
+const depthOf = (path: string): number => {
+  let depth = 0;
+  for (let at = path.indexOf('/'); at >= 0; at = path.indexOf('/', at + 1)) depth += 1;
+  return depth;
+};
+
+/** Order for paths of which one can lie in another. */
+const shallowFirst = (a: string, b: string): number => depthOf(a) - depthOf(b) || (a < b ? -1 : a > b ? 1 : 0);
+
+/** Asks only once about each path. */
+function remembered<T>(ask: (path: string) => T): (path: string) => T {
+  const answers = new Map<string, T>();
+  return (path) => {
+    const known = answers.get(path);
+    if (known !== undefined || answers.has(path)) return known as T;
+    const answer = ask(path);
+    answers.set(path, answer);
+    return answer;
+  };
+}
+
 /**
  * Wrap an argv array with the available OS containment backend (Linux `bwrap`,
  * macOS Seatbelt `sandbox-exec`, or Linux Landlock fallback) and optional OS
@@ -106,6 +130,12 @@ export function wrapContainedCommand(
     readonly ownFolderOnly?: boolean | undefined;
     /** For a command that starts no other program by its name, such as Git runs of GoodVibes itself. */
     readonly noOtherPrograms?: boolean | undefined;
+    /**
+     * For the agent's own commands: the folder of `sessionFolder`, which holds what is `/tmp` for them. Unless `cwd` is
+     * read-only, they also see and write the home folder and the person's other folders as they are, except for what is
+     * protected. Wherever else they write, they get an error.
+     */
+    readonly sessionFolder?: string | undefined;
     readonly resourceLimits?: ContainmentResourceLimits | undefined;
   },
 ): WrappedCommand {
@@ -136,6 +166,16 @@ export function wrapContainedCommand(
     );
   }
   if (bwrap || seatbelt || landlock) {
+    if (bwrap) carryOverNewFiles();
+    // The same paths are asked for again and again while one command is prepared.
+    const pathEntryLstat = remembered(readPathEntry);
+    const resolveRealOrParent = remembered((path): string => {
+      const name = path.slice(path.lastIndexOf('/') + 1);
+      if (!bwrap || !isAbsolute(path) || name === '' || name === '.' || name === '..') return readRealPath(path);
+      const folder = dirname(path);
+      // Of an entry that is no link, only the folder it lies in can have another real path. (On macOS also its case.)
+      return pathEntryLstat(path)?.isSymbolicLink() ? readRealPath(path) : join(folder === '/' ? folder : resolveRealOrParent(folder), name);
+    });
     const realCwd = assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
     const rawHome = process.env['HOME']?.trim() || homedir();
     const realHome = rawHome ? resolveRealOrParent(rawHome) : '';
@@ -152,20 +192,11 @@ export function wrapContainedCommand(
       ...(realHome ? SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
       ...relocatedWriteDeniedEntries.map((e) => e.path),
     ];
-    // The same protected paths are asked for again and again while one command is prepared.
-    const realTargets = new Map<string, string>();
-    const realTargetOf = (path: string): string => {
-      const known = realTargets.get(path);
-      if (known !== undefined) return known;
-      const found = resolveRealOrParent(path);
-      realTargets.set(path, found);
-      return found;
-    };
     const expandBwrapTargets = (targets: readonly string[]): string[] =>
       targets.flatMap((d) => {
         const list = [d];
         try {
-          const resolved = realTargetOf(d);
+          const resolved = resolveRealOrParent(d);
           if (
             resolved !== d
             && !isProtectedCoverRoot(resolved)
@@ -222,6 +253,21 @@ export function wrapContainedCommand(
         extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.filter((git) => !git.writable).map((git) => git.path)],
       };
     }
+
+    const sessionFolder = options.ownFolderOnly ? undefined : options.sessionFolder;
+    const mayWriteAround = Boolean(sessionFolder)
+      && !options.readOnlyCwd
+      && !(options.extraRoBinds ?? []).some((path) => path.trim() !== '' && isPathAtOrInside(realCwd, resolveRealOrParent(path)));
+    // What lies in or above the folder of the command is there already.
+    const ownFolders = mayWriteAround ? foldersOfPerson(realHome).filter((path) => !isPathAtOrInside(path, realCwd)) : [];
+    const isInOwnFolder = (path: string): boolean => {
+      if (!ownFolders.some((folder) => isPathAtOrInside(path, folder))) return false;
+      // A worktree in GoodVibes' own folder, which stays closed.
+      if (expandedProductHomes.some((folder) => isPathAtOrInside(path, folder))) return false;
+      const real = resolveRealOrParent(path);
+      return real === path || ownFolders.some((folder) => isPathAtOrInside(real, folder));
+    };
+    const aroundToShow = around.filter((top) => !isInOwnFolder(top));
 
     if (bwrap) {
       // Read-only bind the directory (or safe tool-manager prefix) of argv[0] if it lives outside
@@ -292,6 +338,7 @@ export function wrapContainedCommand(
           if (!isBlockedSingleFileAutoBind(resolvedBin) && !isBlockedSingleFileAutoBind(realBin)) {
             for (const p of new Set([resolvedBin, realBin])) {
               const parentDir = dirname(p);
+              if (isInOwnFolder(p)) continue;
               if ((parentDir === '/tmp' || isBlockedAutoBindDir(parentDir)) && !seenRoBinds.has(p)) {
                 seenRoBinds.add(p);
                 addedRoBinds.push(p);
@@ -318,7 +365,7 @@ export function wrapContainedCommand(
             }
           }
           for (const candidate of candidates) {
-            if (seenRoBinds.has(candidate) || candidate === '/') continue;
+            if (seenRoBinds.has(candidate) || candidate === '/' || isInOwnFolder(candidate)) continue;
             const realCandidate = resolveRealOrParent(candidate);
             if (isBlockedAutoBindDir(candidate) || isBlockedAutoBindDir(realCandidate)) continue;
             if (!escapesRelative(relative(realCwd, candidate)) || !escapesRelative(relative(candidate, realCwd))) continue;
@@ -344,8 +391,12 @@ export function wrapContainedCommand(
 
       // The command is nearly always a shell, so the programs it starts by name have to be there too, read-only.
       const shownWritable = [realCwd, ...(options.extraRwBinds ?? []).filter((raw) => raw && existsSync(raw)).map((raw) => resolveRealOrParent(raw))];
-      for (const { at, source } of options.noOtherPrograms ? [] : programPlaces(process.env['PATH'], realHome)) {
+      const searchPath = ownFolders.length > 0
+        ? (process.env['PATH'] ?? '').split(delimiter).filter((folder) => !isAbsolute(folder) || !isInOwnFolder(folder)).join(delimiter)
+        : process.env['PATH'];
+      for (const { at, source } of options.noOtherPrograms ? [] : programPlaces(searchPath, realHome)) {
         if (source !== LINUXBREW_FOLDER && isBlockedAutoBindDir(source)) continue;
+        if (isInOwnFolder(at)) continue;
         if (addedRoBinds.some((root) => isPathAtOrInside(at, root))) continue;
         if (shownWritable.some((root) => isPathAtOrInside(at, root) || isPathAtOrInside(root, at))) continue;
         const isDenied = (path: string): boolean => expandedDeniedTargets.some((d) => isPathAtOrInside(path, d) || isPathAtOrInside(d, path));
@@ -426,7 +477,13 @@ export function wrapContainedCommand(
         const allowV4WorktreeRo =
           isV4GoodVibesWorktreePath(absRo, rawHome || realHome)
           && isV4GoodVibesWorktreePath(realRo, rawHome || realHome);
-        if (!isSafeExtraBind(absRo, false, allowV4WorktreeRo) || !isSafeExtraBind(realRo, false, allowV4WorktreeRo)) continue;
+        // Something protected may lie in it. In a folder that the command sees anyway it is covered there, and the rest has to
+        // stay read-only all the same.
+        const isInShownFolder = (path: string): boolean =>
+          [realCwd, ...ownFolders].some((folder) => isPathStrictlyInside(path, folder))
+          && !(realHome && isPathAtOrInside(realHome, path))
+          && !expandedDeniedTargets.some((denied) => isPathAtOrInside(path, denied));
+        if (![absRo, realRo].every((path) => isSafeExtraBind(path, false, allowV4WorktreeRo) || isInShownFolder(path))) continue;
         safeExtraRoPaths.push(realRo);
         if (!existsSync(rawRo) || seenRoBinds.has(realRo) || isPathEqual(realRo, realCwd)) continue;
         seenRoBinds.add(realRo);
@@ -435,6 +492,11 @@ export function wrapContainedCommand(
       const cwdIsReadOnly =
         Boolean(options.readOnlyCwd)
         || safeExtraRoPaths.some((ro) => isPathAtOrInside(realCwd, ro));
+      for (const folder of ownFolders) {
+        seenRwBinds.add(folder);
+        addedRwBinds.push(folder);
+        extraRwBindsArgs.push('--bind', folder, folder);
+      }
       for (const rawRw of options.extraRwBinds ?? []) {
         if (!rawRw || !existsSync(rawRw)) continue;
         const absRw = resolve(rawRw);
@@ -479,21 +541,15 @@ export function wrapContainedCommand(
         '.cargo/credentials', '.cargo/credentials.toml',
         '.config/git/config', '.config/git/credentials', '.config/hub',
       ]);
-      const hostBoundRoots = [...new Set([realCwd, ...addedRoBinds, ...addedRwBinds, ...around])];
-      const writableBoundRoots = cwdIsReadOnly
-        ? [...new Set(addedRwBinds)]
-        : [...new Set([realCwd, ...addedRwBinds])];
-      const isStrictlyInsideAnyRoot = (targetPath: string, roots: readonly string[]): boolean =>
-        roots.some((root) => {
-          const rel = relative(root, targetPath);
-          return rel !== '' && !escapesRelative(rel);
-        });
+      const hostBoundRoots: ReadonlySet<string> = new Set([realCwd, ...addedRoBinds, ...addedRwBinds, ...aroundToShow]);
+      const writableBoundRoots: ReadonlySet<string> = new Set(cwdIsReadOnly ? addedRwBinds : [realCwd, ...addedRwBinds]);
+      const isStrictlyInsideAnyRoot = (targetPath: string, roots: ReadonlySet<string>): boolean => isInOneOf(dirname(resolve(targetPath)), roots);
       const cwdIsNestedReadOnly = cwdIsReadOnly && isStrictlyInsideAnyRoot(realCwd, writableBoundRoots);
       // Partition read-only binds so any RO bind strictly inside realCwd (or extraRwBinds) —
       // including a read-only cwd nested inside an extraRwBinds ancestor — is emitted AFTER
       // `--bind realCwd realCwd` / `extraRwBindsArgs` (and overlay mounts) and BEFORE `sensitiveCovers`,
       // preventing writable root binds or intermediate overlays from overmounting nested RO binds.
-      const preRwRoBinds: string[] = around.flatMap((top) => ['--ro-bind', top, top]);
+      const preRwRoBinds: string[] = aroundToShow.flatMap((top) => ['--ro-bind', top, top]);
       const postRwRoBindPaths: string[] = [];
       for (const roPath of addedRoBinds) {
         if (isStrictlyInsideAnyRoot(roPath, writableBoundRoots)) {
@@ -505,7 +561,7 @@ export function wrapContainedCommand(
       if (cwdIsNestedReadOnly && !postRwRoBindPaths.some((p) => isPathEqual(p, realCwd))) {
         postRwRoBindPaths.push(realCwd);
       }
-      postRwRoBindPaths.sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
+      postRwRoBindPaths.sort(shallowFirst);
       const postRwRoBindPathSet = new Set<string>(postRwRoBindPaths);
       const existingNestedRoDirSet = new Set<string>();
       for (const roPath of postRwRoBindPaths) {
@@ -514,18 +570,8 @@ export function wrapContainedCommand(
           existingNestedRoDirSet.add(roPath);
         }
       }
-      const isInsideExistingNestedRoDir = (candidate: string): boolean => {
-        for (const roDir of existingNestedRoDirSet) {
-          if (isPathAtOrInside(candidate, roDir)) return true;
-        }
-        return false;
-      };
-      const isStrictlyInsideExistingNestedRoDir = (candidate: string): boolean => {
-        for (const roDir of existingNestedRoDirSet) {
-          if (isPathStrictlyInside(candidate, roDir)) return true;
-        }
-        return false;
-      };
+      const isInsideExistingNestedRoDir = (candidate: string): boolean => isInOneOf(candidate, existingNestedRoDirSet);
+      const isStrictlyInsideExistingNestedRoDir = (candidate: string): boolean => isStrictlyInsideAnyRoot(candidate, existingNestedRoDirSet);
       const nonexistentNestedRoPaths = [...new Set(
         safeExtraRoPaths.filter((roPath) =>
           isStrictlyInsideAnyRoot(roPath, writableBoundRoots)
@@ -533,7 +579,7 @@ export function wrapContainedCommand(
           && !isInsideExistingNestedRoDir(roPath)
           && pathEntryLstat(roPath) === null,
         ),
-      )].sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
+      )].sort(shallowFirst);
       const effectiveNonexistentNestedRoPaths: string[] = [];
       for (const roPath of nonexistentNestedRoPaths) {
         if (effectiveNonexistentNestedRoPaths.some((anc) => isPathAtOrInside(roPath, anc))) continue;
@@ -589,7 +635,7 @@ export function wrapContainedCommand(
       const addSpec = (spec: BwrapSensitiveSpec): void => {
         upsertSpec(spec);
         try {
-          const resolved = realTargetOf(spec.target);
+          const resolved = resolveRealOrParent(spec.target);
           if (resolved !== spec.target && !isRealTargetProtectedOrHomeAncestor(resolved)) {
             const origSt = pathEntryLstat(spec.target);
             const resolvedSt = pathEntryLstat(resolved);
@@ -606,7 +652,10 @@ export function wrapContainedCommand(
         }
       };
       if (realHome) {
+        const hasLibrary = pathEntryLstat(join(realHome, 'Library')) !== null;
         for (const subpath of SEATBELT_DENIED_HOME_SUBPATHS) {
+          // Only macOS has this folder. Without it, every command would see an empty one.
+          if (sessionFolder && !hasLibrary && subpath.startsWith('Library/')) continue;
           addSpec({
             target: join(realHome, subpath),
             alwaysCoverDir: ALWAYS_COVER_HOME_DIRS.has(subpath),
@@ -645,9 +694,7 @@ export function wrapContainedCommand(
         });
       }
       // Sort shallower targets first so deeper full-deny covers always mount on top of shallower read-only covers.
-      const sensitiveSpecs = [...sensitiveSpecMap.values()].sort(
-        (a, b) => a.target.split('/').length - b.target.split('/').length || a.target.localeCompare(b.target),
-      );
+      const sensitiveSpecs = [...sensitiveSpecMap.values()].sort((a, b) => shallowFirst(a.target, b.target));
       const sensitiveTargetSet = new Set(sensitiveSpecs.map((s) => s.target));
 
       // Linux VFS/bwrap hardening:
@@ -662,9 +709,6 @@ export function wrapContainedCommand(
       //    also overlaid with `--tmpfs` so `bwrap` neither fails on symlink mount destinations nor
       //    creates and leaves behind empty mountpoint files/directories on host `$HOME`.
       // 3. Never overlay a sensitive directory itself (e.g. `~/.goodvibes`, `~/.ssh`) with host children.
-      const isAtOrInsideAnyRoot = (targetPath: string, roots: readonly string[]): boolean =>
-        roots.some((root) => isPathAtOrInside(targetPath, root));
-
       // Identify non-symlink sensitive directory targets so we never overlay a sensitive directory with host children.
       const sensitiveDirCoverSet = new Set<string>();
       for (const spec of sensitiveSpecs) {
@@ -674,25 +718,24 @@ export function wrapContainedCommand(
           sensitiveDirCoverSet.add(spec.target);
         }
       }
-      const isInsideSensitiveDirCover = (candidate: string): boolean => {
-        for (const dirTarget of sensitiveDirCoverSet) {
-          if (isPathAtOrInside(candidate, dirTarget)) return true;
-        }
-        return false;
-      };
+      const isInsideSensitiveDirCover = (candidate: string): boolean => isInOneOf(candidate, sensitiveDirCoverSet);
 
       const overlayDirs = new Map<string, string | null>();
+      // Folders on the way to something protected that exist, as everything on that way does: a mount of the folder on
+      // itself is enough to keep it from being moved away.
+      const foldersOnTheWay = new Set<string>();
       const coveredSensitiveTargets = new Set<string>(sensitiveTargetSet);
       const isSensitivePathOrTarget = (candidate: string): boolean => {
         if (coveredSensitiveTargets.has(candidate)) return true;
-        return sensitiveSpecs.some(
-          (s) =>
-            !(
-              isRealCwdGoodVibesWorktree
-              && isWorktreeExemptProductHome(s.target, candidate, isV4GoodVibesWorktreePath(candidate, realHome))
-            )
-            && isPathAtOrInside(candidate, s.target),
-        );
+        for (let above = candidate; above !== dirname(above); above = dirname(above)) {
+          if (
+            sensitiveTargetSet.has(above)
+            && !(isRealCwdGoodVibesWorktree && isWorktreeExemptProductHome(above, candidate, isV4GoodVibesWorktreePath(candidate, realHome)))
+          ) {
+            return true;
+          }
+        }
+        return false;
       };
       const isForbiddenOverlaySourceDir = (realDir: string, lexicalCandidate: string): boolean => {
         const norm = realDir.length > 1 ? realDir.replace(/\/+$/, '') : realDir;
@@ -710,7 +753,7 @@ export function wrapContainedCommand(
         if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
           if (!realHome || !isPathAtOrInside(norm, realHome)) return true;
         }
-        if (!isAtOrInsideAnyRoot(norm, writableBoundRoots)) return true;
+        if (!isInOneOf(norm, writableBoundRoots)) return true;
         if (!isPathEqual(norm, lexicalCandidate) && isPathAtOrInside(lexicalCandidate, norm)) return true;
         if (isInsideSensitiveDirCover(norm) || isSensitivePathOrTarget(norm) || isInsideExistingNestedRoDir(norm)) return true;
         return false;
@@ -750,46 +793,30 @@ export function wrapContainedCommand(
           cur = next;
         }
 
-        let hasMissingOrSymlinkInChain = !targetSt || targetSt.isSymbolicLink();
-        let highestSymlink: string | null = null;
+        // Every folder on the way has to be a mount of its own, so that `mv <folder> <folder>.moved` fails. Where the
+        // next step is missing or a link, the folder is replaced: a mount on that step would create it for real, or
+        // would not be possible. That goes for the writable root (such as the home folder) too.
+        const isMissingOrLink = (st: ReturnType<typeof pathEntryLstat>): boolean => !st || st.isSymbolicLink();
+        let nextStep = targetSt;
         for (const anc of ancestors) {
           const ancSt = pathEntryLstat(anc);
-          if (!ancSt || ancSt.isSymbolicLink()) {
-            hasMissingOrSymlinkInChain = true;
-            if (ancSt?.isSymbolicLink()) highestSymlink = anc;
+          const source = ancSt ? resolveOverlaySourceDir(anc) : null;
+          if (isMissingOrLink(nextStep) || isMissingOrLink(ancSt) || source === null) {
+            if (!overlayDirs.has(anc)) overlayDirs.set(anc, source);
+          } else {
+            foldersOnTheWay.add(anc);
           }
-          // Every intermediate ancestor strictly inside writableBoundRoots becomes a --tmpfs mountpoint
-          // so Linux VFS blocks `mv <ancestor> <ancestor>.moved` with EBUSY!
-          if (!overlayDirs.has(anc)) {
-            overlayDirs.set(anc, !ancSt ? null : resolveOverlaySourceDir(anc));
-          }
+          nextStep = ancSt;
         }
-
-        if (highestSymlink !== null) {
-          const realParentOfChain = dirname(highestSymlink);
-          if (
-            !isProtectedCoverRoot(realParentOfChain)
-            && !isInsideSensitiveDirCover(realParentOfChain)
-            && isAtOrInsideAnyRoot(realParentOfChain, writableBoundRoots)
-            && !overlayDirs.has(realParentOfChain)
-          ) {
-            overlayDirs.set(realParentOfChain, resolveOverlaySourceDir(realParentOfChain));
-          }
-        }
-
-        // If the target or any intermediate ancestor is absent on host or a symlink, overlay the
-        // enclosing parent directory (including the writable root such as `$HOME`) so `bwrap`
-        // mounts onto tmpfs and NEVER leaves empty host mountpoint dirs/files behind!
-        if (hasMissingOrSymlinkInChain) {
-          const topParent = ancestors.length > 0 ? dirname(ancestors[ancestors.length - 1]!) : parentOfTarget;
-          if (
-            !isProtectedCoverRoot(topParent)
-            && !isInsideSensitiveDirCover(topParent)
-            && isAtOrInsideAnyRoot(topParent, writableBoundRoots)
-            && !overlayDirs.has(topParent)
-          ) {
-            overlayDirs.set(topParent, resolveOverlaySourceDir(topParent));
-          }
+        const topParent = ancestors.length > 0 ? dirname(ancestors[ancestors.length - 1]!) : parentOfTarget;
+        if (
+          isMissingOrLink(nextStep)
+          && !isProtectedCoverRoot(topParent)
+          && !isInsideSensitiveDirCover(topParent)
+          && isInOneOf(topParent, writableBoundRoots)
+          && !overlayDirs.has(topParent)
+        ) {
+          overlayDirs.set(topParent, resolveOverlaySourceDir(topParent));
         }
       };
 
@@ -804,7 +831,7 @@ export function wrapContainedCommand(
         // Also register overlay ancestors for symlink-resolved targets inside writableBoundRoots
         // (e.g. `~/.bashrc -> ~/dotfiles/bashrc` overlays `~/dotfiles` so `mv ~/dotfiles ...` returns EBUSY!).
         try {
-          const realTarget = realTargetOf(spec.target);
+          const realTarget = resolveRealOrParent(spec.target);
           if (
             realTarget !== spec.target
             && !isRealTargetProtectedOrHomeAncestor(realTarget)
@@ -829,9 +856,11 @@ export function wrapContainedCommand(
       for (const roPath of effectiveNonexistentNestedRoPaths) {
         registerOverlayAncestorsForTarget(roPath, null);
       }
-      const sortedParentOverlays = [...overlayDirs.keys()].sort(
-        (a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b),
-      );
+      // Together with the folders above it, the Git folder of a worktree could be replaced by another one.
+      if (ownFolders.length > 0) {
+        for (const { path } of gitFolders) registerOverlayAncestorsForTarget(path, pathEntryLstat(path));
+      }
+      const sortedParentOverlays = [...overlayDirs.keys()].sort(shallowFirst);
       const isDirectChildOfOverlay = (targetPath: string): boolean => overlayDirs.has(dirname(targetPath));
       const isInsideAnyOverlay = (targetPath: string): boolean =>
         sortedParentOverlays.some((overlayDir) => isPathStrictlyInside(targetPath, overlayDir));
@@ -847,24 +876,22 @@ export function wrapContainedCommand(
         return false;
       };
       const effectiveNonexistentNestedRoPathSet = new Set<string>(effectiveNonexistentNestedRoPaths);
-      const hasProtectedDescendant = (candidate: string): boolean => {
-        for (const target of coveredSensitiveTargets) {
-          if (isPathStrictlyInside(target, candidate)) return true;
-        }
-        for (const roPath of postRwRoBindPaths) {
-          if (isPathStrictlyInside(roPath, candidate)) return true;
-        }
-        for (const roPath of effectiveNonexistentNestedRoPaths) {
-          if (isPathStrictlyInside(roPath, candidate)) return true;
-        }
-        return false;
-      };
-      const overlayMounts: string[] = [];
+      // What gets a mount of its own, or none at all, and so isn't mounted as an entry of the folder it lies in.
+      const hasOwnMount = (path: string): boolean =>
+        overlayDirs.has(path)
+        || foldersOnTheWay.has(path)
+        || postRwRoBindPathSet.has(path)
+        || effectiveNonexistentNestedRoPathSet.has(path)
+        || coveredSensitiveTargets.has(path)
+        || (sessionFolder !== undefined && writableBoundRoots.has(path));
+      const overlayMounts: Mount[] = [];
       // Folders the command can't write to for real: it gets an error there instead of losing what it writes.
-      const readOnlyOverlays: string[] = [];
-      const standIns = sortedParentOverlays.length > 0 ? StandInFolders.open(rawHome) : null;
-      if (standIns) carryOverNewFiles();
-      for (const overlayDir of sortedParentOverlays) {
+      const closedFolders: string[] = [];
+      const addClosedFolder = (path: string): void => {
+        overlayMounts.push({ kind: 'tmpfs', source: '', path });
+        closedFolders.push(path);
+      };
+      const replacedFolders = sortedParentOverlays.map((overlayDir) => {
         const sourceDir = overlayDirs.get(overlayDir) ?? null;
         let realDir = sourceDir;
         if (!realDir && pathEntryLstat(overlayDir) === null) {
@@ -876,48 +903,44 @@ export function wrapContainedCommand(
         }
         // Re-validate against the finalized sensitive target set (including symlink-resolved targets).
         if (realDir && isForbiddenOverlaySourceDir(realDir, overlayDir)) realDir = null;
-        const standIn = realDir ? standIns?.addFolder(realDir, overlayDir) : null;
-        if (standIn) {
-          overlayMounts.push('--bind', standIn, overlayDir);
-        } else {
-          overlayMounts.push('--tmpfs', overlayDir);
-          readOnlyOverlays.push('--remount-ro', overlayDir);
-        }
+        return { overlayDir, sourceDir, realDir };
+      });
+      const standIns = replacedFolders.length > 0
+        ? StandInFolders.open(rawHome, replacedFolders.flatMap(({ overlayDir, realDir }) => (realDir ? [{ target: realDir, seenAt: overlayDir }] : [])))
+        : null;
+      for (const folder of foldersOnTheWay) {
+        if (overlayDirs.has(folder)) continue;
+        const source = resolveOverlaySourceDir(folder);
+        if (source) overlayMounts.push({ kind: 'bind', source, path: folder, folder: true });
+        else addClosedFolder(folder);
+      }
+      for (const { overlayDir, sourceDir, realDir } of replacedFolders) {
+        const standIn = standIns?.at(overlayDir);
+        if (standIn) overlayMounts.push({ kind: 'bind', source: standIn, path: overlayDir, folder: true });
+        else addClosedFolder(overlayDir);
         if (!sourceDir || !realDir) continue;
-        let children: string[] = [];
+        const places = sourceDir === overlayDir ? [overlayDir] : [overlayDir, sourceDir];
+        if (places.some((folder) => isInsideExistingNestedRoDir(folder) || isSensitivePathOrTarget(folder))) continue;
+        let children: Dirent[] = [];
         try {
-          children = readdirSync(sourceDir);
+          children = readdirSync(sourceDir, { withFileTypes: true });
         } catch {
           children = [];
         }
-        for (const name of children) {
-          const childMountPath = join(overlayDir, name);
-          const childHostPath = join(sourceDir, name);
-          if (
-            overlayDirs.has(childMountPath)
-            || overlayDirs.has(childHostPath)
-            || postRwRoBindPathSet.has(childMountPath)
-            || postRwRoBindPathSet.has(childHostPath)
-            || effectiveNonexistentNestedRoPathSet.has(childMountPath)
-            || effectiveNonexistentNestedRoPathSet.has(childHostPath)
-            || isInsideExistingNestedRoDir(childMountPath)
-            || isInsideExistingNestedRoDir(childHostPath)
-          ) continue;
-          if (
-            isSensitivePathOrTarget(childMountPath)
-            || isSensitivePathOrTarget(childHostPath)
-            || hasProtectedDescendant(childMountPath)
-            || hasProtectedDescendant(childHostPath)
-          ) continue;
-          const childSt = pathEntryLstat(childHostPath);
+        for (const child of children) {
+          const childMountPath = `${overlayDir}/${child.name}`;
+          const childHostPath = `${sourceDir}/${child.name}`;
+          if (hasOwnMount(childMountPath) || hasOwnMount(childHostPath)) continue;
+          // Some file systems don't say in the list what an entry is.
+          const childSt = child.isDirectory() || child.isFile() || child.isSymbolicLink() ? child : pathEntryLstat(childHostPath);
           if (!childSt) continue;
           if (childSt.isDirectory() || childSt.isFile()) {
             // `-try`: a temporary file of another program may be gone before the sandbox starts.
-            overlayMounts.push('--bind-try', childHostPath, childMountPath);
+            overlayMounts.push({ kind: 'bind-try', source: childHostPath, path: childMountPath, folder: childSt.isDirectory() });
           } else if (childSt.isSymbolicLink()) {
             const madeByRunningCommand = newFolderBehindLink(childHostPath);
             if (madeByRunningCommand) {
-              overlayMounts.push('--bind-try', madeByRunningCommand, childMountPath);
+              overlayMounts.push({ kind: 'bind-try', source: madeByRunningCommand, path: childMountPath });
               continue;
             }
             let safeLink = false;
@@ -935,7 +958,7 @@ export function wrapContainedCommand(
                 const linkTarget = sourceDir === overlayDir || isAbsolute(rawLink)
                   ? rawLink
                   : resolve(sourceDir, rawLink);
-                overlayMounts.push('--symlink', linkTarget, childMountPath);
+                overlayMounts.push({ kind: 'symlink', source: linkTarget, path: childMountPath });
               } catch {
                 // Skip unreadable symlink
               }
@@ -950,6 +973,7 @@ export function wrapContainedCommand(
         postRwRoBinds.push('--ro-bind', '/dev/null', roPath);
       }
 
+      const notThereYet = new Set<string>();
       for (const spec of sensitiveSpecs) {
         const { target, alwaysCoverDir, alwaysCoverFile, readOnlyCover } = spec;
         if (!isStrictlyInsideAnyRoot(target, hostBoundRoots)) continue;
@@ -963,7 +987,12 @@ export function wrapContainedCommand(
             !parentSt
             || parentSt.isDirectory()
             || (parentSt.isSymbolicLink() && overlayDirs.has(dirname(target)));
-          if (parentCanHoldChild && (alwaysCoverDir || alwaysCoverFile)) {
+          if (sessionFolder && !alwaysCoverDir && !alwaysCoverFile) {
+            // Nothing of that name would be carried over from a folder that is replaced, so the command gets an error when
+            // it tries to make it. Anywhere else there is nothing to protect yet: what it makes there is its own.
+            if (parentCanHoldChild && isDirectChildOfOverlay(target)) addCover(target, !target.endsWith('history'));
+            else notThereYet.add(target);
+          } else if (parentCanHoldChild && (alwaysCoverDir || alwaysCoverFile)) {
             addCover(target, alwaysCoverDir);
             const realTarget = resolveRealOrParent(target);
             const realTargetIsProtectedOrHomeAncestor =
@@ -1046,27 +1075,55 @@ export function wrapContainedCommand(
         }
       }
 
-      standIns?.begin(
-        [...overlayMounts, ...postRwRoBinds, ...sensitiveCovers],
-        [...coveredSensitiveTargets, ...postRwRoBindPaths, ...effectiveNonexistentNestedRoPaths],
-      );
+      const protectedPaths = [...coveredSensitiveTargets, ...postRwRoBindPaths, ...effectiveNonexistentNestedRoPaths]
+        .filter((path) => !notThereYet.has(path));
+      const boundFolders = mountsOf([
+        ...preRwRoBinds,
+        ...extraRwBindsArgs,
+        ...(cwdIsNestedReadOnly ? [] : [cwdIsReadOnly ? '--ro-bind' : '--bind', realCwd, realCwd]),
+      ]);
+      const covers = mountsOf([...postRwRoBinds, ...sensitiveCovers]);
+      const isShown = (path: string): boolean => isInOneOf(path, hostBoundRoots);
 
       // In place of the settings of the computer, so that every other setting still comes before it. Only where the
       // person's own settings files are covered it takes their place: Git gives up when it can't open them.
       const settingsAreCovered = realHome !== '' && gitSettingsFiles(realHome).some((file) => isStrictlyInsideAnyRoot(file, hostBoundRoots));
       const gitIdentity = gitIdentityFolder(realHome, [realCwd, ...addedRwBinds, ...safeExtraRoPaths, ...around], !settingsAreCovered);
-      const gitIdentityArgs = [
-        ...(gitIdentity ? ['--ro-bind', gitIdentity, '/run/goodvibes-git'] : []),
-        ...(settingsAreCovered
-          ? ['--setenv', 'GIT_CONFIG_GLOBAL', gitIdentity ? '/run/goodvibes-git/0' : '/dev/null']
-          : gitIdentity ? ['--setenv', 'GIT_CONFIG_SYSTEM', '/run/goodvibes-git/0'] : []),
-      ];
+      const gitIdentityMounts: readonly Mount[] = gitIdentity ? [{ kind: 'ro-bind', source: gitIdentity, path: '/run/goodvibes-git' }] : [];
+      const gitIdentityArgs = settingsAreCovered
+        ? ['--setenv', 'GIT_CONFIG_GLOBAL', gitIdentity ? '/run/goodvibes-git/0' : '/dev/null']
+        : gitIdentity ? ['--setenv', 'GIT_CONFIG_SYSTEM', '/run/goodvibes-git/0'] : [];
+
+      let mounts: readonly Mount[] = [...boundFolders, ...overlayMounts, ...covers, ...gitIdentityMounts];
+      let sessionArgs: readonly string[] = ['--tmpfs', '/tmp'];
+      if (sessionFolder) {
+        mounts = [
+          ...boundFolders.filter(({ path }) => !overlayDirs.has(path)),
+          ...overlayMounts,
+          ...covers,
+          ...gitIdentityMounts,
+          ...sessionMounts(sessionFolder),
+          ...(ownFolders.length > 0 ? linksToFolders([rawHome], isShown) : []),
+        ].map((mount) => ({ mount, depth: depthOf(mount.path) })).sort((a, b) => a.depth - b.depth).map(({ mount }) => mount);
+        closedFolders.push('/dev', '/', ...covers.filter(({ kind }) => kind === 'tmpfs').map(({ path }) => path));
+        sessionArgs = [
+          ...['TMPDIR', 'TEMP', 'TMP'].flatMap((name) => ['--setenv', name, '/tmp']),
+          // Where the home folder isn't there, programs that can't do without a cache get one for the session.
+          ...(realHome !== '' && isShown(realHome) ? [] : ['--setenv', 'XDG_CACHE_HOME', '/tmp/.cache', '--setenv', 'npm_config_cache', '/tmp/.npm']),
+        ];
+      }
+      let isReleased = false;
+      mounts = standIns?.begin(mounts, protectedPaths) ?? mounts;
+      const helper = sessionFolder && standIns ? detectMountHelper(bwrap) : null;
 
       return applyPostWrapResourceLimits(
         {
           ...(standIns || gitFolders.length > 0
             ? {
                 release: () => {
+                  // The folders may be another command's by now.
+                  if (isReleased) return [];
+                  isReleased = true;
                   removePlanted(gitFolders);
                   return standIns?.finish() ?? [];
                 },
@@ -1084,25 +1141,18 @@ export function wrapContainedCommand(
             '--ro-bind', '/etc', '/etc',
             '--proc', '/proc',
             '--dev', '/dev',
-            '--tmpfs', '/tmp',
-            ...preRwRoBinds,
-            ...extraRwBindsArgs,
-            ...(cwdIsNestedReadOnly ? [] : cwdIsReadOnly ? ['--ro-bind', realCwd, realCwd] : ['--bind', realCwd, realCwd]),
-            ...overlayMounts,
-            ...postRwRoBinds,
-            ...sensitiveCovers,
-            ...readOnlyOverlays,
+            ...sessionArgs,
+            ...(helper ? [] : [...mounts.flatMap(mountArgs), ...closedFolders.flatMap((path) => ['--remount-ro', path])]),
             ...gitIdentityArgs,
-            '--chdir', realCwd,
             '--unshare-pid',
             '--unshare-ipc',
             '--unshare-uts',
             '--new-session',
             '--die-with-parent',
-            '--cap-drop', 'ALL',
             ...(options.isolateNetwork ? ['--unshare-net'] : []),
-            '--',
-            ...effectiveArgv,
+            ...(helper && standIns
+              ? helperArgs(helper, standIns.keep(helperList(mounts, closedFolders)), realCwd, effectiveArgv)
+              : ['--chdir', realCwd, '--cap-drop', 'ALL', '--', ...effectiveArgv]),
           ],
           sandboxedWithBwrap: true,
           sandboxBackend: 'bwrap',
@@ -1112,6 +1162,7 @@ export function wrapContainedCommand(
       );
     }
     const gitIdentity = gitIdentityFolder(realHome, [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? []), ...around], false) ?? undefined;
+    const isSessionTmp = Boolean(sessionFolder && options.privateTmpDir === join(sessionFolder, 'tmp'));
     if (seatbelt) {
       const seatbeltRoFiles: string[] = [];
       const firstArg = argv[0];
@@ -1142,6 +1193,8 @@ export function wrapContainedCommand(
               extraRoFiles: seatbeltRoFiles,
               programFolders,
               gitIdentity,
+              ownFolders,
+              isSessionTmp,
               readOnlyCwd: options.readOnlyCwd,
             }),
             '--',
@@ -1176,6 +1229,8 @@ export function wrapContainedCommand(
               ...gitFolders.flatMap((git) => git.fixed.filter((path) => dirname(path) === git.path)),
             ],
             extraRwBinds: options.extraRwBinds,
+            ownFolders,
+            isSessionTmp,
             readOnlyCwd: options.readOnlyCwd,
             homeDir: rawHome,
             gitIdentity,

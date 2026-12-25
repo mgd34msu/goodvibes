@@ -17,6 +17,7 @@ import {
 } from '@goodvibes/driver-core';
 import { CredentialPoolManager } from '@goodvibes/driver-native';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
+import { sessionFolder } from '@goodvibes/sandbox';
 import {
   createPythonPtcTool,
   createRequestUserSecretTool,
@@ -244,6 +245,7 @@ export function createDaemonExecutionRuntime(
 
   const pythonPtc = new PythonPtcKernelManager({
     registry: daemon.tools,
+    folderOf: (sessionId) => sessionFolder(sessionId, daemon.dataDir),
     permissionMode: (sessionId) => {
       reclampSessionCeilingForLiveGlobal(
         daemon.sink,

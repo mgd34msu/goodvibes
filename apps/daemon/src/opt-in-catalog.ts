@@ -581,6 +581,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
   readonly runsWithoutAsking?: ((sessionId?: string) => boolean) | undefined;
   readonly requireOsContainment?: (() => boolean) | undefined;
+  /** What the user's own hooks and triggers have as `/tmp`, see `sessionFolder`. Undefined where nothing may be written. */
+  readonly commandFolder?: ((sessionId?: string) => string | undefined) | undefined;
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
@@ -948,6 +950,7 @@ export function createDefaultOptInCatalog(deps: {
         defaultCwd: resolveDefaultTriggerCwd,
         resolveProject: deps.resolveProject,
         projectFolder: (projectId) => deps.listProjects?.().find((p) => p.id === projectId)?.path,
+        commandFolder: deps.commandFolder,
         ...(deps.onPromptTrigger ? { onPromptTrigger: deps.onPromptTrigger } : {}),
         ...(deps.onTriggerBusEvent ? { onBusEvent: deps.onTriggerBusEvent } : {}),
       });
@@ -1155,6 +1158,7 @@ export function createDefaultOptInCatalog(deps: {
           judgmentPort: deps.judgmentPort,
           secretStore: resolvedSecretPort,
           requireOsContainment: deps.requireOsContainment,
+          commandFolder: deps.commandFolder,
         },
       ));
     }),

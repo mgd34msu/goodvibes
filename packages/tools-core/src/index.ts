@@ -1,4 +1,4 @@
-import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -12,6 +12,7 @@ import {
   assertWithinAnyWorkspace,
   assertWithinWorkspace,
   buildSanitizedEnv,
+  carryOverNewFiles,
   compileSafeRegex,
   ContainmentUnavailableError,
   fetchSafePublicText,
@@ -21,6 +22,7 @@ import {
   resolveSafePublicDestination,
   resolveSafeServiceDestination, resolveShellCommandArgv,
   runContained,
+  sessionFolder,
   wrapContainedCommand,
   writeFileAtomic,
   type DnsLookupFn,
@@ -354,11 +356,15 @@ export class CoreToolSessionState {
   readonly replHistory: ReplHistoryStore;
   readonly maxSessions: number;
   readonly maxExitedBgGlobal: number;
+  /** The folder a session's commands have as `/tmp`. */
+  readonly folderOf: (sessionId: string) => string | undefined;
 
   constructor(options?: {
     readonly maxSessions?: number | undefined;
     readonly maxExitedBgGlobal?: number | undefined;
+    readonly folderOf?: ((sessionId: string) => string | undefined) | undefined;
   }) {
+    this.folderOf = options?.folderOf ?? ((sessionId) => sessionFolder(sessionId));
     this.maxSessions = Math.max(1, Math.floor(options?.maxSessions ?? MAX_CORE_TOOL_STATE_SESSIONS));
     this.maxExitedBgGlobal = Math.max(1, Math.floor(options?.maxExitedBgGlobal ?? MAX_RETAINED_EXITED_BG_PROCESSES_GLOBAL));
     this.replHistory = new ReplHistoryStore(this.maxSessions);
@@ -1496,7 +1502,7 @@ export function createBuiltinCoreTools(options?: {
   }> = {
     name: 'exec',
     riskClass: 'exec',
-    description: 'Execute a shell command inside the workspace through the OS sandbox (bwrap on Linux, Seatbelt on macOS), unless the user has switched the sandbox off, with 4-level stream shaping.',
+    description: 'Execute a shell command inside the workspace through the OS sandbox (bwrap on Linux, Seatbelt on macOS), unless the user has switched the sandbox off, with 4-level stream shaping. It can write to the workspace, the rest of the user\'s folders and the temporary folder, which lasts as long as the session. Keys, sign-ins, shell start files and system folders stay closed: writing there is an error.',
     inputSchema: z.object({
       command: z.string().min(1).describe('Shell command to execute'),
       cwd: z.string().optional().describe('Optional working directory inside workspace'),
@@ -1539,6 +1545,7 @@ export function createBuiltinCoreTools(options?: {
           ...(binds.extraRwBinds.length > 0 ? { extraRwBinds: binds.extraRwBinds } : {}),
           ...(binds.extraRoBinds.length > 0 ? { extraRoBinds: binds.extraRoBinds } : {}),
           ...(binds.readOnlyCwd ? { readOnlyCwd: true } : {}),
+          ...(containment.useSandbox ? { sessionFolder: sessionState.folderOf(ctx.sessionId) } : {}),
           useBubblewrap: containment.useSandbox,
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
@@ -2390,7 +2397,7 @@ export function createBuiltinCoreTools(options?: {
   }> = {
     name: 'bg_exec',
     riskClass: 'exec',
-    description: 'Start, list, read output of, or stop background workspace processes (dev servers, watchers, long builds).',
+    description: 'Start, list, read output of, or stop background workspace processes (dev servers, watchers, long builds). They can write where exec can.',
     inputSchema: z.object({
       action: z.enum(['start', 'list', 'output', 'stop']),
       command: z.string().optional().describe('Shell command when action="start"'),
@@ -2416,6 +2423,8 @@ export function createBuiltinCoreTools(options?: {
       if (input.action === 'output') {
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
         if (!rec || rec.sessionId !== ctx.sessionId) return { ok: false, output: '', error: `Unknown background process: ${input.id ?? ''}` };
+        // What the process says it has written has to be there for the next tool.
+        carryOverNewFiles();
         return { ok: true, output: rec.getSnapshotOutput() || '(no output yet)', summary: rec.exitCode === null ? (rec.stopping ? 'stopping' : 'running') : `exit ${rec.exitCode}` };
       }
       if (input.action === 'stop') {
@@ -2458,8 +2467,8 @@ export function createBuiltinCoreTools(options?: {
       const safeCwd = assertWithinWorkspace(safeWorkspaceRoot, '.');
       const bgBinds = resolveContainedWorkspaceBinds(ctx, safeCwd, wsRoots);
       const id = `bg_${randomUUID().slice(0, 8)}`;
-      const bgTmpDir = mkdtempSync(join(tmpdir(), 'gv-bg-'));
-      let keepHostTmpDir = true;
+      const folder = sessionState.folderOf(ctx.sessionId);
+      const privateTmpDir = folder ? join(folder, 'tmp') : undefined;
       let release: (() => readonly string[]) | undefined;
       let wrapped: ReturnType<typeof wrapContainedCommand>;
       let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
@@ -2472,16 +2481,11 @@ export function createBuiltinCoreTools(options?: {
           ...(bgBinds.readOnlyCwd ? { readOnlyCwd: true } : {}),
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
-          privateTmpDir: bgTmpDir,
+          ...(folder ? { sessionFolder: folder, privateTmpDir } : {}),
         });
         release = wrapped.release;
-        // Under Linux bwrap, wrapContainedCommand mounts a fresh empty `--tmpfs /tmp` and does NOT
-        // bind the host privateTmpDir; pointing TMPDIR at the unmounted host path fails with ENOENT.
-        const effectiveTmpDir = wrapped.sandboxedWithBwrap ? '/tmp' : bgTmpDir;
-        if (wrapped.sandboxedWithBwrap) {
-          keepHostTmpDir = false;
-          try { rmSync(bgTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
-        }
+        // With bwrap the folder of the session is `/tmp`.
+        const effectiveTmpDir = wrapped.sandboxedWithBwrap ? '/tmp' : privateTmpDir ?? tmpdir();
         let spawnCmd: string[] = [...wrapped.cmd];
         if (!wrapped.sandboxedWithBwrap && process.platform !== 'win32') {
           const setsidBin = process.platform === 'linux' ? Bun.which('setsid') : null;
@@ -2512,9 +2516,6 @@ export function createBuiltinCoreTools(options?: {
         });
       } catch (err) {
         release?.();
-        if (keepHostTmpDir) {
-          try { rmSync(bgTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
-        }
         if (err instanceof ContainmentUnavailableError) {
           return {
             ok: false,
@@ -2524,11 +2525,6 @@ export function createBuiltinCoreTools(options?: {
           };
         }
         throw err;
-      }
-      if (keepHostTmpDir) {
-        void proc.exited.finally(() => {
-          try { rmSync(bgTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
-        });
       }
       const streamAbort = new AbortController();
       /** The begun line of each stream, kept back so that the two don't cut into each other's lines. */
@@ -2743,7 +2739,7 @@ export function createBuiltinCoreTools(options?: {
     todoTool as CoreToolDefinition,
     artifactsTool as CoreToolDefinition,
     bgExecTool as CoreToolDefinition,
-    createReplTool(sessionState.replHistory),
+    createReplTool(sessionState.replHistory, sessionState.folderOf),
     delegateTool as CoreToolDefinition,
     delegateWaitTool as CoreToolDefinition,
   ];

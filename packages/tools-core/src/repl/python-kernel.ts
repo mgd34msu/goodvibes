@@ -3,7 +3,9 @@ import { z } from 'zod';
 import { unrefTimer, type PermissionMode } from '@goodvibes/contracts';
 import type { PolicyDecision, PolicyGate, PolicyRequest } from '@goodvibes/policy';
 import {
+  carryOverNewFiles,
   ContainmentUnavailableError,
+  sessionFolder,
   spawnContainedProcess,
   stopChildGracefully,
   type ContainedProcessHandle,
@@ -269,6 +271,8 @@ export interface PythonPtcKernelManagerOptions {
   readonly pythonBin?: string | undefined;
   /** Defaults to `spawnContainedProcess` from `@goodvibes/sandbox`. */
   readonly spawnProcess?: PythonPtcSpawnProcessFn | undefined;
+  /** The folder a session's commands have as `/tmp`. */
+  readonly folderOf?: ((sessionId: string) => string | undefined) | undefined;
   readonly clock?: (() => number) | undefined;
 }
 
@@ -352,6 +356,7 @@ export class PythonPtcKernelManager {
   private readonly maxOutputBytes: number;
   private readonly pythonBin: string;
   private readonly spawnProcess: PythonPtcSpawnProcessFn;
+  private readonly folderOf: (sessionId: string) => string | undefined;
   private readonly clock: () => number;
 
   constructor(private readonly options: PythonPtcKernelManagerOptions) {
@@ -362,6 +367,7 @@ export class PythonPtcKernelManager {
     this.maxOutputBytes = Math.max(1_024, Math.floor(options.maxOutputBytes ?? DEFAULT_PTC_MAX_OUTPUT_BYTES));
     this.pythonBin = options.pythonBin?.trim() || 'python3';
     this.spawnProcess = options.spawnProcess ?? spawnContainedProcess;
+    this.folderOf = options.folderOf ?? ((sessionId) => sessionFolder(sessionId));
     this.clock = options.clock ?? (() => Date.now());
   }
 
@@ -638,6 +644,7 @@ export class PythonPtcKernelManager {
         ...(binds.extraRwBinds.length > 0 ? { extraRwBinds: binds.extraRwBinds } : {}),
         ...(binds.extraRoBinds.length > 0 ? { extraRoBinds: binds.extraRoBinds } : {}),
         ...(binds.readOnlyCwd ? { readOnlyCwd: true } : {}),
+        ...(containment.useSandbox ? { sessionFolder: this.folderOf(ctx.sessionId) } : {}),
         sandboxPolicy: containment.useSandbox ? 'contain' : 'host',
         boundary: containment.requireBoundary ? 'required' : 'host-allowed',
         isolateNetwork: containment.isolateNetwork,
@@ -796,6 +803,8 @@ export class PythonPtcKernelManager {
       return;
     }
 
+    // What the script has written so far has to be there for the tool it calls now, or for the next one after its answer.
+    carryOverNewFiles();
     if (channel === 'tool' && msg['method'] === 'tool.call') {
       const callId = msg['id'];
       const params = msg['params'];

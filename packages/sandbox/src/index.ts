@@ -117,6 +117,7 @@ export {
   type LinuxCgroupWrapResult,
   type WrapWithLinuxCgroupOptions,
 } from './linux-cgroup.ts';
+export { removeOldSessionFolders, removeSessionFolder, sessionFolder, shareSessionFolder } from './session-folder.ts';
 export {
   resolveShellCommandArgv,
   type ResolveShellCommandOptions,
@@ -140,7 +141,7 @@ export {
 } from './loopback-peer.ts';
 export { buildSeatbeltProfile } from './seatbelt.ts';
 export { buildLandlockWrappedCommand } from './landlock.ts';
-export { newFolderBehindLink, StandInFolders } from './new-files.ts';
+export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 export { planGitFilters, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
 export { MAX_LIST_PAGE_BYTES, namesNextPage, readAllPages, type ListPage } from './paged-list.ts';

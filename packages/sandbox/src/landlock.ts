@@ -22,6 +22,9 @@ import {
 } from './paths.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 
+/** Linux takes no single argument of 128 KiB or more. */
+const MAX_CONFIG_BYTES = 128 * 1024;
+
 const LANDLOCK_BUN_LAUNCHER = [
   'import { constants, fstatSync } from "node:fs";',
   'import { dlopen, FFIType, ptr } from "bun:ffi";',
@@ -151,6 +154,10 @@ export function buildLandlockWrappedCommand(
     readonly around?: readonly string[] | undefined;
     /** The folder of `gitIdentityFolder`. */
     readonly gitIdentity?: string | undefined;
+    /** The home folder and other folders of the person that a command may read and write, except for what is denied in them. */
+    readonly ownFolders?: readonly string[] | undefined;
+    /** `privateTmpDir` lies in GoodVibes' own folder, which stays closed otherwise. */
+    readonly isSessionTmp?: boolean | undefined;
     readonly noOtherPrograms?: boolean | undefined;
   },
 ): string[] {
@@ -526,7 +533,9 @@ export function buildLandlockWrappedCommand(
     ? options.privateTmpDir.trim()
     : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
   const tmpTarget = assertNotForbiddenSystemCwd(effectiveTmp, 'Landlock private temp directory');
-  if (existsSync(tmpTarget) && !overlapsDenied(tmpTarget)) {
+  if (options.isSessionTmp) {
+    rwSet.add(tmpTarget);
+  } else if (existsSync(tmpTarget) && !overlapsDenied(tmpTarget)) {
     grantRwExcludingSubtrees(tmpTarget, false);
   }
   if (existsSync('/dev/null')) rwSet.add('/dev/null');
@@ -549,7 +558,7 @@ export function buildLandlockWrappedCommand(
   }
 
   if (options.gitIdentity) roSet.add(options.gitIdentity);
-  const configJson = JSON.stringify({
+  const config = (): string => JSON.stringify({
     ro: [...roSet],
     rw: [...rwSet],
     abi: options.abiVersion,
@@ -557,6 +566,16 @@ export function buildLandlockWrappedCommand(
     // Git gives up when it can't open the person's own settings, so it gets others in their place.
     env: { GIT_CONFIG_GLOBAL: options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null' },
   });
+  const withoutOwnFolders = config();
+  for (const folder of options.ownFolders ?? []) {
+    const readable = new Set(roSet);
+    grantRwExcludingSubtrees(folder, false);
+    grantRo(folder, false);
+    for (const path of rwSet) if (!readable.has(path)) roSet.delete(path);
+  }
+  const withOwnFolders = config();
+  // A longer argument isn't possible. Without these folders a command that writes there gets an error.
+  const configJson = Buffer.byteLength(withOwnFolders) < MAX_CONFIG_BYTES ? withOwnFolders : withoutOwnFolders;
   const launcherPath = options.launcherPath?.trim() || process.execPath;
   return [launcherPath, '-e', LANDLOCK_BUN_LAUNCHER, '--', configJson, ...effectiveArgv];
 }

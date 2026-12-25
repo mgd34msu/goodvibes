@@ -95,6 +95,7 @@ import {
 } from './daemon-boot.ts';
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import { codexAccount, codexFolders, CodexSignIns } from './codex-sign-ins.ts';
+import { commandFolder } from './command-folder.ts';
 import { programProfileId, resolveTurnDriver, sessionProfileId } from './turn-driver.ts';
 import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
 import { applyEventRetentionPolicyFromSettings, startDaemonIdleMaintenanceTimer } from './daemon-storage.ts';
@@ -1179,7 +1180,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const pty = new PtyManager(
       (ev) => { sink.commit([{ event: ev }]); },
       secretValuesProvider,
-      { requireOsContainment: () => policy.requiresOsContainment(), resolveCallerContext: resolvePtyCallerContext },
+      {
+        requireOsContainment: () => policy.requiresOsContainment(),
+        commandFolder: (sessionId) => commandFolder({ engine, sink, policy, dataDir }, sessionId),
+        resolveCallerContext: resolvePtyCallerContext,
+      },
     );
     harnessProviderService.openTerminal = (program) => {
       const { ptyId, ended, printed, write, close } = pty.runProgram(program);

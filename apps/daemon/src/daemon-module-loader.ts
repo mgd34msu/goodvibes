@@ -62,6 +62,7 @@ import {
   type SessionScopeLookup,
   type WorkspaceContainmentTools,
 } from './auth-principals.ts';
+import { commandFolder } from './command-folder.ts';
 import type { DaemonAuthoritySync } from './daemon-authority-sync.ts';
 import { canonicalizeWorktreePath } from './daemon-boot.ts';
 import { createContractAttemptSessions } from './contract-sessions.ts';
@@ -504,6 +505,7 @@ export function populateOptInCatalog(deps: {
     dataDir,
     exposure,
     requireOsContainment: () => policy.requiresOsContainment(),
+    commandFolder: (sid) => commandFolder({ engine, sink, policy, dataDir }, sid),
     isNonOwnerSession: (sid) => engine.getSessionOverrides(sid)?.turnInputParty?.party === 'other',
     isKnownSession: (sid) => {
       const s = sink.getSession(sid);

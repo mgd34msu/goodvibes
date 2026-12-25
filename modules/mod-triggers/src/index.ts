@@ -90,6 +90,8 @@ export interface TriggerEngineOptions {
   readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
   readonly defaultCwd?: string | (() => string | undefined) | undefined;
   readonly projectFolder?: ((projectId: string) => string | undefined) | undefined;
+  /** What the commands have as `/tmp`, see `sessionFolder`. */
+  readonly commandFolder?: (() => string | undefined) | undefined;
   readonly maxConcurrentTriggerRuns?: number | undefined;
   readonly originSessionTtlMs?: number | undefined;
   readonly useBubblewrap?: boolean | undefined;
@@ -196,6 +198,7 @@ export class TriggerEngine {
   private readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
   private readonly defaultCwd?: string | (() => string | undefined) | undefined;
   private readonly projectFolder?: ((projectId: string) => string | undefined) | undefined;
+  private readonly commandFolder?: (() => string | undefined) | undefined;
   private readonly useBubblewrap?: boolean | undefined;
   private readonly boundary?: 'required' | 'host-allowed' | undefined;
   private readonly isolateNetwork?: boolean | undefined;
@@ -211,6 +214,7 @@ export class TriggerEngine {
     this.isNeverRun = options?.isNeverRun;
     this.defaultCwd = options?.defaultCwd;
     this.projectFolder = options?.projectFolder;
+    this.commandFolder = options?.commandFolder;
     this.useBubblewrap = options?.useBubblewrap;
     this.boundary = options?.boundary;
     this.isolateNetwork = options?.isolateNetwork;
@@ -483,6 +487,7 @@ export class TriggerEngine {
         pinnedAction,
         isNeverRun: this.isNeverRun,
         ...(defaultCwd !== undefined ? { defaultCwd } : {}),
+        sessionFolder: this.commandFolder?.(),
         ...(this.useBubblewrap !== undefined ? { useBubblewrap: this.useBubblewrap } : {}),
         ...(this.boundary !== undefined ? { boundary: this.boundary } : {}),
         ...(this.isolateNetwork !== undefined ? { isolateNetwork: this.isolateNetwork } : {}),

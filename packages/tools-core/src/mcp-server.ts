@@ -537,6 +537,7 @@ export class OperatorMcpServer {
         });
       }
       let policyIsolateNetwork: boolean | undefined;
+      let isReadOnlySession = false;
       if (this.options.policyCheck) {
         try {
           const decision = await this.options.policyCheck({
@@ -556,6 +557,7 @@ export class OperatorMcpServer {
             });
           }
           policyIsolateNetwork = decision.isolateNetwork;
+          isReadOnlySession = decision.isReadOnlySession === true;
         } catch (err) {
           return this.ok(id, {
             content: [{ type: 'text', text: `Policy check failed: ${err instanceof Error ? err.message : String(err)}` }],
@@ -600,6 +602,7 @@ export class OperatorMcpServer {
           workspaceRoot: resolvedWorkspaceRoot,
           ...(resolvedAdditionalRoots !== undefined ? { additionalWorkspaceRoots: resolvedAdditionalRoots } : {}),
           ...(resolvedReadOnlyRoots !== undefined ? { readOnlyWorkspaceRoots: resolvedReadOnlyRoots } : {}),
+          ...(isReadOnlySession ? { isReadOnlySession: true } : {}),
           signal: controller.signal,
           ...(this.options.exposure ? { exposure: this.options.exposure } : {}),
           ...(this.options.taintLedger ? { taintLedger: this.options.taintLedger } : {}),

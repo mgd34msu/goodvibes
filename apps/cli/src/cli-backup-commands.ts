@@ -33,63 +33,16 @@ import {
   isCloudMetadataHost,
   type ContainedKeychainCommandRunner,
 } from '@goodvibes/sandbox';
+import type {
+  BackupImportMode,
+  ExportEncryptedHomeBackupOptions,
+  ImportEncryptedHomeBackupOptions,
+  MasterKeyStorageMode,
+} from '@goodvibes/secrets';
 import { emitUsageError, resolveGoodVibesV4HomeFast } from './cli/args-parse.ts';
 import { readLiveDiscovery } from './cli-daemon-bootstrap.ts';
 import { readHiddenSecretFromTty } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
-
-export type BackupImportMode = 'migrate' | 'clone';
-
-export interface BackupExportOptionsLike {
-  readonly dataDir: string;
-  readonly outFile: string;
-  readonly passphrase: string;
-  readonly includeCodeIndexes?: boolean | undefined;
-  readonly allowWithoutLock?: boolean | undefined;
-  readonly secretsStoreOptions?: {
-    readonly keyStorage?: 'auto' | 'keychain' | 'dpapi' | 'file' | undefined;
-    readonly keychainRunner?: ContainedKeychainCommandRunner | undefined;
-  } | undefined;
-  readonly kdfN?: number | undefined;
-}
-
-export interface BackupExportResultLike {
-  readonly outFile: string;
-  readonly bytesWritten: number;
-  readonly entryCount: number;
-  readonly secretsExported: number;
-  readonly includedDatabases: readonly string[];
-  readonly includedFiles: readonly string[];
-  readonly outboxQuarantined: number;
-  readonly createdAt: number;
-}
-
-export interface BackupImportOptionsLike {
-  readonly inFile: string;
-  readonly targetDir: string;
-  readonly passphrase: string;
-  readonly mode: BackupImportMode;
-  readonly force?: boolean | undefined;
-  readonly keyStorage?: 'auto' | 'keychain' | 'dpapi' | 'file' | undefined;
-  readonly secretsStoreOptions?: {
-    readonly keychainRunner?: ContainedKeychainCommandRunner | undefined;
-  } | undefined;
-  readonly checkDatabase?: ((dbPath: string) => void | Promise<void>) | undefined;
-}
-
-export interface BackupImportResultLike {
-  readonly targetDir: string;
-  readonly mode: BackupImportMode;
-  readonly secretsImported: number;
-  readonly restoredDatabases: readonly string[];
-  readonly restoredFiles: readonly string[];
-  readonly newRuntimeEpoch: number;
-  readonly outboxQuarantined: number;
-  readonly droppedVec0Tables: readonly string[];
-  readonly rebuiltFtsTables: readonly string[];
-  readonly rotatedClusterNodeId?: string | undefined;
-  readonly clearedHostBoundTables: readonly string[];
-}
 
 export interface BackupCommandOptions {
   readonly cwd?: string | undefined;
@@ -104,7 +57,7 @@ export interface BackupCommandOptions {
   readonly fetchImpl?: typeof fetch | undefined;
   readonly readPassphraseImpl?: ((promptLabel: string) => Promise<string | null>) | undefined;
   readonly kdfN?: number | undefined;
-  readonly keyStorage?: 'auto' | 'keychain' | 'dpapi' | 'file' | undefined;
+  readonly keyStorage?: MasterKeyStorageMode | undefined;
   readonly keychainRunner?: ContainedKeychainCommandRunner | undefined;
 }
 
@@ -112,9 +65,9 @@ export function resolveBackupVaultOptions(
   keyStorage: BackupCommandOptions['keyStorage'],
   keychainRunnerOverride?: ContainedKeychainCommandRunner,
 ): {
-  readonly exportSecretsStoreOptions: BackupExportOptionsLike['secretsStoreOptions'];
-  readonly importKeyStorage?: 'auto' | 'keychain' | 'dpapi' | 'file' | undefined;
-  readonly importSecretsStoreOptions?: BackupImportOptionsLike['secretsStoreOptions'] | undefined;
+  readonly exportSecretsStoreOptions: ExportEncryptedHomeBackupOptions['secretsStoreOptions'];
+  readonly importKeyStorage?: MasterKeyStorageMode | undefined;
+  readonly importSecretsStoreOptions?: ImportEncryptedHomeBackupOptions['secretsStoreOptions'];
 } {
   if (keyStorage === 'file') {
     return {

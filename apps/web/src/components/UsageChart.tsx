@@ -125,7 +125,7 @@ export function UsageChart(props: {
       </div>
       <div className="gv-usage-days" aria-hidden="true">
         {slots.map(({ at }, index) => (slots.length - 1 - index) % labelEvery === 0 && (
-          <span key={at} style={{ left: `${(index + 0.5) / slots.length * 100}%` }}>{usageSlotName(at, request)}</span>
+          <span key={at} style={index < slots.length - 1 ? { left: `${(index + 0.5) / slots.length * 100}%` } : { right: 0 }}>{usageSlotName(at, request)}</span>
         ))}
       </div>
     </div>

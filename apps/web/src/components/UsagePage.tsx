@@ -346,16 +346,16 @@ function Tables({ measure, table, usage, view, onTable, onModel, onSetPrice, onO
         )}
         {table === 'slots' && (
           <table>
-            <thead><tr><th scope="col">{request.by === 'hour' ? 'Hour' : 'Day'}</th>{shown.map(({ program, name }) => <th key={program} scope="col">{name}</th>)}<th scope="col">Together</th></tr></thead>
+            <thead><tr><th scope="col">{request.by === 'hour' ? 'Hour' : 'Day'}</th><th scope="col">Together</th>{shown.map(({ program, name }) => <th key={program} scope="col">{name}</th>)}</tr></thead>
             <tbody>
               {[...view.slots].reverse().filter(({ byProgram }) => byProgram.size > 0).map(({ at, byProgram, figures }) => (
                 <tr key={at}>
-                  <th scope="row">{usageSlotName(at, request, true)}</th>
+                  <th scope="row" className="gv-usage-when">{usageSlotName(at, request, true)}</th>
+                  <td><strong>{usageText(measure, figures)}</strong></td>
                   {shown.map(({ program }) => {
                     const ofProgram = byProgram.get(program);
                     return <td key={program}>{ofProgram ? usageText(measure, ofProgram) : <span className="gv-muted">-</span>}</td>;
                   })}
-                  <td><strong>{usageText(measure, figures)}</strong></td>
                 </tr>
               ))}
             </tbody>
@@ -363,12 +363,16 @@ function Tables({ measure, table, usage, view, onTable, onModel, onSetPrice, onO
         )}
         {table === 'projects' && (
           <table>
-            <thead><tr><th scope="col">Project</th><th scope="col">Conversations</th>{amountHeads}</tr></thead>
+            <thead><tr><th scope="col">Project</th><th scope="col" className="gv-usage-roomy">Conversations</th>{amountHeads}</tr></thead>
             <tbody>
               {view.projects.map(({ key, name, folders, conversations, figures }) => (
                 <tr key={key}>
-                  <th scope="row" title={folders.join('\n')}>{name ?? 'No folder named'}<span className="gv-muted gv-usage-small">{folders.length > 1 ? `${folders.length} folders` : folders[0]}</span></th>
-                  <td>{conversations.toLocaleString()}</td>
+                  <th scope="row" title={folders.join('\n')}>
+                    {name ?? 'No folder named'}
+                    <span className="gv-muted gv-usage-small">{folders.length > 1 ? `${folders.length} folders` : folders[0]}</span>
+                    <span className="gv-muted gv-usage-small gv-usage-tight">{conversations.toLocaleString()} {conversations === 1 ? 'conversation' : 'conversations'}</span>
+                  </th>
+                  <td className="gv-usage-roomy">{conversations.toLocaleString()}</td>
                   {amounts(figures)}
                 </tr>
               ))}

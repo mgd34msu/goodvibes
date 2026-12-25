@@ -82,7 +82,9 @@ export function UsageModelDialog(props: {
 }) {
   const { usage, model, measure, hidden, programs, whole, machines, onSetPrice, onLeftOut, onError, onClose } = props;
   const { figures, slots, speeds } = usageOfModel(usage, model, hidden);
-  const bySpeed = usageSpeeds(measure, speeds);
+  /** Without any price, a chart of the cost would be empty. */
+  const shown = figures.unpriced === figures.requests ? 'tokens' : measure;
+  const bySpeed = usageSpeeds(shown, speeds);
   const used = programs.filter(({ program }) => slots.some(({ byProgram }) => byProgram.has(program)));
 
   const leaveOut = async (): Promise<void> => {
@@ -103,9 +105,10 @@ export function UsageModelDialog(props: {
             {model && <button type="button" className="gv-btn" onClick={onSetPrice}>Set a price</button>}
           </div>
         )}
-        <UsageChart measure={measure} request={usage.request} slots={slots} programs={programs} />
+        <strong>{shown === 'cost' ? 'Cost' : 'Tokens'} by {usage.request.by}</strong>
+        <UsageChart measure={shown} request={usage.request} slots={slots} programs={programs} />
         <strong>By kind</strong>
-        <Breakdown parts={usageKinds(measure, figures)} />
+        <Breakdown parts={usageKinds(shown, figures)} />
         {bySpeed.length > 0 && <><strong>By speed</strong><Breakdown parts={bySpeed} /></>}
         {model && (
           <div className="gv-row-wrap">

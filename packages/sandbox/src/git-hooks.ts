@@ -1,7 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import {
-  accessSync, closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeFileSync,
+  accessSync, closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync,
 } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { detectBubblewrapPath, runBackendSyncProbe } from './backends.ts';
@@ -9,7 +9,8 @@ import { readTextFileNoFollowSync } from './fs-safety.ts';
 import { pythonEnvironment, quote } from './git-filters.ts';
 import { explainHookName } from './git-identity.ts';
 import { isPathAtOrInside, listStandInRoots } from './paths.ts';
-import { foldersOfPerson, removeOldSessionFolders, sessionFolder } from './session-folder.ts';
+import { isProcessRunning, processName } from './process-start.ts';
+import { foldersOfPerson, removeOldSessionFolders, removeWithContents, sessionFolder } from './session-folder.ts';
 import { runContained, unrefTimer } from './spawn.ts';
 import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 
@@ -17,6 +18,9 @@ const homeFolder = (): string => process.env['HOME']?.trim() || homedir();
 
 /** All hooks of a commit see the same `/tmp`. In the private folder of the commit it has this name. */
 const FOR_ONE_COMMIT = 'commit';
+/** In the private folder of a commit: which process Git is, and where the scripts are when they lie in the repository. */
+const GIT_NOTE = 'git';
+const FOLDER_NOTE = 'scripts';
 
 /** The hooks Git runs around a commit, in its order. Every other hook of a repository stays off. */
 export const COMMIT_HOOKS = ['pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit'] as const;
@@ -195,16 +199,30 @@ export class CommitHookRun {
   /** Closed to everything that runs in a sandbox. */
   private readonly ownFolder: string;
   private readonly releases: NonNullable<WrappedCommand['release']>[] = [];
+  private readonly keepFor: NonNullable<WrappedCommand['keepFor']>[] = [];
   private pid: number | undefined;
   private isOver = false;
 
-  constructor(input: CommitHookInput) {
+  static async prepare(input: CommitHookInput): Promise<CommitHookRun> {
+    const root = privateFolders();
+    // Under Landlock the hooks see the real `/tmp`: what the ones of an earlier commit have there goes first.
+    if (!detectBubblewrapPath()) await Promise.all(removals.values());
+    return new CommitHookRun(input, root);
+  }
+
+  private constructor(input: CommitHookInput, root: string) {
     const { hooks, worktree, gitDir, gitFolder, contained } = input;
     this.programs = hooks.programs;
-    this.ownFolder = makePrivateFolder();
+    this.ownFolder = mkdtempSync(join(root, `${serviceName()}-`));
+    inUse.add(this.ownFolder);
     this.folder = this.ownFolder;
     try {
-      if (contained) this.folder = mkdtempSync(join(gitDir, 'gv-hooks-'));
+      if (contained) {
+        this.folder = join(gitDir, `gv-hooks-${randomUUID()}`);
+        // Noted first, so that it doesn't stay when the service is killed.
+        this.write(FOLDER_NOTE, this.folder, this.ownFolder);
+        mkdirSync(this.folder, { mode: 0o700 });
+      }
       const forNow = sessionFolder(FOR_ONE_COMMIT, this.ownFolder);
       if (!forNow) throw new Error('no folder could be made for their temporary files');
       this.sessionFolder = forNow;
@@ -274,6 +292,7 @@ export class CommitHookRun {
         sessionFolder: this.sessionFolder,
       });
       if (wrapped.release) this.releases.push(wrapped.release);
+      if (wrapped.keepFor) this.keepFor.push(wrapped.keepFor);
       if (wrapped.containmentStatus === 'active') {
         command = `${wrapped.sandboxBackend === 'landlock' ? 'BUN_BE_BUN=1 ' : ''}${wrapped.cmd.map(quote).join(' ')}`;
       }
@@ -298,7 +317,8 @@ rm -f ${at('running')}
   /** To be told once Git runs. */
   begun(pid: number): void {
     this.pid = pid;
-    this.write('git', String(pid), this.ownFolder);
+    this.write(GIT_NOTE, processName(pid) ?? '', this.ownFolder);
+    for (const keepFor of this.keepFor) keepFor(pid);
   }
 
   /** Never through a link: what runs in the sandbox may be able to put one there. */
@@ -390,7 +410,6 @@ rm -f ${at('running')}
   finish(): void {
     this.isOver = true;
     for (const note of this.releases.splice(0).flatMap((release) => release())) console.warn(`[goodvibes:sandbox] ${note}`);
-    if (this.folder !== this.ownFolder) rmSync(this.folder, { recursive: true, force: true });
     removePrivateFolder(this.ownFolder);
   }
 }
@@ -432,40 +451,50 @@ function signal(processes: readonly SeenProcess[], name: NodeJS.Signals): void {
   }
 }
 
-/** A folder that is covered in every sandbox: the scripts in it run outside, so nothing in there may write to them. */
-function makePrivateFolder(): string {
+let ownName: string | undefined;
+const serviceName = (): string => (ownName ??= processName(process.pid) ?? `${process.pid}-0`);
+
+/** The private folders of the commits that run now, and the ones that are being deleted. */
+const inUse = new Set<string>();
+const removals = new Map<string, Promise<void>>();
+
+/**
+ * Where every commit gets a private folder. It is covered in every sandbox: the scripts in there run outside, so nothing
+ * may write to them. Folders that were left behind are deleted from here on.
+ */
+function privateFolders(): string {
   const place = listStandInRoots(homeFolder())[0];
   if (!place) throw new Error('the folder of GoodVibes was not found');
   const root = join(dirname(place), 'commit-hooks');
   mkdirSync(root, { recursive: true, mode: 0o700 });
-  clearAbandoned(root);
-  return mkdtempSync(join(root, `${process.pid}-`));
+  for (const entry of readdirSync(root)) if (isAbandoned(root, entry)) removePrivateFolder(join(root, entry));
+  return root;
 }
 
-/** Nobody waits for that. What is still left goes before a later commit. */
-const removePrivateFolder = (folder: string): void => {
-  void removeOldSessionFolders(() => new Set(), folder).then(() => rm(folder, { recursive: true, force: true })).catch(() => {});
-};
-
-const isRunning = (pid: number): boolean => {
+const noteIn = (folder: string, name: string): string => {
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
+    return readFileSync(join(folder, name), 'utf8');
+  } catch {
+    return '';
   }
 };
 
-/** Removes what a service that was killed has left behind, once its commit has ended too. */
-function clearAbandoned(root: string): void {
-  for (const entry of readdirSync(root)) {
-    if (isRunning(Number.parseInt(entry, 10) || process.pid)) continue;
-    let git = 0;
-    try {
-      git = Number(readFileSync(join(root, entry, 'git'), 'utf8'));
-    } catch {
-      // It never came to the commit.
-    }
-    if (!git || !isRunning(git)) removePrivateFolder(join(root, entry));
-  }
+/** Left behind by a service that was killed, once its commit has ended too, or by one that couldn't delete all of it. */
+function isAbandoned(root: string, entry: string): boolean {
+  const folder = join(root, entry);
+  if (inUse.has(folder) || removals.has(folder)) return false;
+  if (isProcessRunning(entry) && !entry.startsWith(`${serviceName()}-`)) return false;
+  return !isProcessRunning(noteIn(folder, GIT_NOTE));
+}
+
+/** The commit that has ended doesn't wait for that. What can't be deleted now is tried again before a later one. */
+function removePrivateFolder(folder: string): void {
+  const remove = async (): Promise<void> => {
+    const inGit = noteIn(folder, FOLDER_NOTE);
+    if (inGit) await removeWithContents(inGit);
+    // What the hooks have in the real `/tmp` is only known from the list in here.
+    if (await removeOldSessionFolders(() => new Set(), folder)) await removeWithContents(folder);
+  };
+  inUse.delete(folder);
+  removals.set(folder, remove().catch(() => {}).finally(() => removals.delete(folder)));
 }

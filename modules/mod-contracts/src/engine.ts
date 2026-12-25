@@ -786,6 +786,13 @@ export class ContractEngine {
     void this.onPostTurn({ sessionId, status: 'cancelled', content: '' }).catch(() => {});
   }
 
+  /** The session of an attempt was deleted: without a verdict yet, the attempt ends with it. */
+  sessionDeleted(sessionId: string): void {
+    for (const attempt of this.listOpenAttempts()) {
+      if (attempt.sessionId === sessionId) this.stopAttempt(attempt.id, 'Stopped, because its session was deleted.');
+    }
+  }
+
   /** Ends the attempts of a contract that are still at work, except this one, and waits until they have ended. */
   async stopAttempts(contractId: string, why: string, exceptAttemptId?: string): Promise<void> {
     const stop = this.attemptSessions?.stop;

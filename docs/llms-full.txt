@@ -456,6 +456,7 @@ Keybindings are rebindable via `~/.goodvibes/v4/keybindings.json` with conflict 
 | `Shift+Arrows` | Keyboard text selection (`y` copy, `Esc` clear) |
 | `?` (empty composer) | Open Keyboard Shortcuts modal |
 | `y` / `a` / `w` / `n` (pending approval, empty composer) | Approve once / session / workspace / deny |
+| `Ctrl+S` or click (while the agent asks for a secret) | Go to the hidden field for the secret, and back to your message |
 | `Ctrl+D` (empty composer) | Exit TUI |
 
 ### Leader Chords (`Ctrl+G`)

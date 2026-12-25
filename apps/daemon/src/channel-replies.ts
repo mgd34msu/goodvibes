@@ -88,6 +88,19 @@ export class ChannelReplies {
     return this.answerIn(sessionId, cutOff ? this.sayCutOff(sessionId, cutOff) : this.chatOf(sessionId, LATER), send);
   }
 
+  /** Whether a chat waits for the reply to this message. */
+  isAwaited(sessionId: string, messageId: string): boolean {
+    return this.chatOf(sessionId, messageId) !== undefined;
+  }
+
+  /** The reply to this message was cut off by a restart and does not go on: the chat that waits for it is told. */
+  tellCutOff(sessionId: string, messageId: string, turnId: string): void {
+    const chat = this.chatOf(sessionId, messageId);
+    if (!chat) return;
+    this.forget(sessionId, messageId);
+    this.say(chat, '[GoodVibes] A restart cut off the reply, and it goes on only when you write again.', sessionId, turnId);
+  }
+
   /** Says what had been written of a reply that goes on now, and gives the chat it was to be said in. */
   private sayCutOff(sessionId: string, { to, reply }: CutOffReply): Chat | undefined {
     const asked = this.chatOf(sessionId, to.id);

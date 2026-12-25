@@ -94,7 +94,7 @@ export interface ProgramSwitch {
 export const CONTINUE_AFTER_RESTART: ProgramSwitch = {
   key: 'drivers.continueAfterRestart',
   label: 'Go on after a restart',
-  description: 'A reply of Claude Code, Codex or another program that an update, a crash or a restart cut off goes on by itself.',
+  description: 'A reply of Claude Code, Codex or another program, or one to a chat message, that an update, a crash or a restart cut off goes on by itself.',
   isOnByDefault: true,
 };
 

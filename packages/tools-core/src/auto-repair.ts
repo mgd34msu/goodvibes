@@ -471,9 +471,9 @@ function collectUnknownParametersWalk(
         }
         const fullKey = `${prefix}${key}`;
         if (closest) {
-          hints.push(`Unknown parameter '${fullKey}' for ${toolName}: it is not in the tool's schema and is likely ignored. Did you mean '${prefix}${closest}'?`);
+          hints.push(`${toolName} got the unknown parameter '${fullKey}', which is not in the tool's schema and is likely ignored. Did you mean '${prefix}${closest}'?`);
         } else {
-          hints.push(`Unknown parameter '${fullKey}' for ${toolName}: it is not in the tool's schema and is likely ignored. Accepted here: ${declared.join(', ')}.`);
+          hints.push(`${toolName} got the unknown parameter '${fullKey}', which is not in the tool's schema and is likely ignored. Accepted here: ${declared.join(', ')}.`);
         }
       }
     }

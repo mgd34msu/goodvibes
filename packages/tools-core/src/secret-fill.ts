@@ -100,12 +100,26 @@ const IN_SHELL: Readonly<Record<ShellPlace, (value: string) => string>> = {
   comment: () => '',
 };
 
+/** What is open at some place of a shell command, and what closes it. */
+interface OpenPart {
+  readonly place: ShellPlace;
+  readonly end: string;
+  /** Between `((` and `))`, where `<<` moves bits and starts no document. */
+  readonly isSum?: boolean;
+  /** How many `case` wait for their `esac`: a `)` after a pattern closes nothing. */
+  cases?: number;
+}
+
+const CASE_RE = /case[ \t]+(?:"[^"\n]*"|'[^'\n]*'|[^\s;&|()<>"'])+\s+in(?=\s)/y;
+const ESAC_RE = /esac(?![\w-])/y;
+
 /**
  * Writes values into a shell command so that a program gets exactly the value, whatever quotes, dollar signs
  * or spaces are in it, and none of it is ever run. `wrote` is told how each value ended up in the command.
  */
 export function fillShellCommand(command: string, values: Values, wrote?: (handle: string, form: string) => void): string {
-  const open: { readonly place: ShellPlace; readonly end: string }[] = [{ place: 'command', end: '' }];
+  const base: OpenPart = { place: 'command', end: '' };
+  const open: OpenPart[] = [base];
   const documents: { readonly end: string; readonly asIs: boolean; readonly tabs: boolean }[] = [];
   let out = '';
   let at = 0;
@@ -118,8 +132,15 @@ export function fillShellCommand(command: string, values: Values, wrote?: (handl
     return form;
   };
 
+  const isWordStart = (): boolean => /^$|[\s;&|()`]/.test(command[at - 1] ?? '');
+  const isAt = (pattern: RegExp): boolean => {
+    pattern.lastIndex = at;
+    return pattern.test(command);
+  };
+
   while (at < command.length) {
-    const { place, end } = open.at(-1) ?? { place: 'command', end: '' };
+    const part = open.at(-1) ?? base;
+    const { place, end } = part;
     HANDLE_AT_RE.lastIndex = at;
     const handle = command.startsWith(ONE_USE_SECRET_REF_PREFIX, at) ? HANDLE_AT_RE.exec(command)?.[0] : undefined;
     const value = handle === undefined ? undefined : values.get(handle);
@@ -130,7 +151,7 @@ export function fillShellCommand(command: string, values: Values, wrote?: (handl
     }
 
     const char = command[at] ?? '';
-    if (char === end) {
+    if (char === end && !(char === ')' && part.cases)) {
       open.pop();
       if (place === 'comment') continue;
       copy(1);
@@ -158,14 +179,14 @@ export function fillShellCommand(command: string, values: Values, wrote?: (handl
       open.push({ place: 'single', end: "'" });
       copy(1);
     } else if (char === '(') {
-      open.push({ place: 'command', end: ')' });
+      open.push({ place: 'command', end: ')', isSum: part.isSum || command[at - 1] === '(' });
       copy(1);
-    } else if (char === '#' && /^$|[\s;&|()`]/.test(command[at - 1] ?? '')) {
+    } else if (char === '#' && isWordStart()) {
       open.push({ place: 'comment', end: '\n' });
       copy(1);
     } else if (command.startsWith('<<<', at)) {
       copy(3);
-    } else if (command.startsWith('<<', at)) {
+    } else if (command.startsWith('<<', at) && !part.isSum) {
       const document = /^<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|((?:\\?[^\s;&|<>()'"\\])+))/.exec(command.slice(at, at + 300));
       if (document) {
         const [, dash, single, double, bare = ''] = document;
@@ -188,6 +209,10 @@ export function fillShellCommand(command: string, values: Values, wrote?: (handl
         }
       }
     } else {
+      if (isWordStart()) {
+        if (isAt(CASE_RE)) part.cases = (part.cases ?? 0) + 1;
+        else if (part.cases && isAt(ESAC_RE)) part.cases -= 1;
+      }
       copy(1);
     }
   }

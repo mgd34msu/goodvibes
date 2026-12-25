@@ -424,6 +424,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'git.unstage': SCOPED_WRITE_FORBIDDEN,
   'git.unstageHunk': SCOPED_WRITE_FORBIDDEN,
   'git.worktree.create': ADMIN_FORBIDDEN_RELAY,
+  'git.worktree.inspect': ADMIN_FORBIDDEN_RELAY,
   'git.worktree.list': SCOPED_READ_FORBIDDEN,
   'git.worktree.remove': ADMIN_FORBIDDEN_RELAY,
   'github.checks': SCOPED_NETWORK_FORBIDDEN,

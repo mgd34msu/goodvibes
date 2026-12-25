@@ -41,6 +41,8 @@ import {
   type PermissionMode,
   type ProgramRef,
   type SessionRecord,
+  worktreeName,
+  type WorktreeLoss,
 } from '@goodvibes/contracts';
 import { USAGE_PERIODS } from '@goodvibes/contracts/usage';
 import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
@@ -480,8 +482,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (delRes?.worktreePreserved) {
           const detail = delRes.warning
             ? sanitizeDisplayText(delRes.warning)
-            : `Preserved managed worktree ${sanitizeDisplayText(delRes.worktreePath ?? '')}${delRes.branchName ? ` (${sanitizeDisplayText(delRes.branchName)})` : ''} with unmerged work.`;
-          ctx.write(`Warning: ${detail}\n`);
+            : `Its worktree ${sanitizeDisplayText(delRes.worktreePath ?? '')}${delRes.branchName ? ` (${sanitizeDisplayText(delRes.branchName)})` : ''} stays, because it has work that is not merged.`;
+          ctx.write(`Warning: ${detail}\nThe Worktrees screen (/worktrees) can remove it anyway.\n`);
         }
       },
     }),
@@ -1385,8 +1387,16 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'remove' && args[1]) {
-          await ctx.client.call('git.worktree.remove', { repoRoot: projectFolder(ctx), worktreePath: args[1] });
-          ctx.write(`Removed worktree ${sanitizeDisplayText(args[1])}.\n`);
+          const worktree = { repoRoot: projectFolder(ctx), worktreePath: args[1] };
+          const loss = await ctx.client.call<WorktreeLoss>('git.worktree.inspect', worktree);
+          if (loss.lost.length > 0) {
+            ctx.write(`This is only in ${sanitizeDisplayText(worktreeName(loss))}, so it was not removed:\n`);
+            for (const line of loss.lost) ctx.write(`  ${sanitizeDisplayText(line)}\n`);
+            ctx.write('The Worktrees screen (/worktrees) can remove it anyway.\n');
+            return;
+          }
+          await ctx.client.call('git.worktree.remove', { ...worktree, confirmed: loss.state });
+          ctx.write(`Removed ${sanitizeDisplayText(worktreeName(loss))}.\n`);
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {

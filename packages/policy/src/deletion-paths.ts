@@ -3,6 +3,7 @@
  * when it leaves that open: a wildcard, a variable, or a list made by another command.
  */
 
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { deletionsInCode } from './code-deletions.ts';
@@ -127,6 +128,14 @@ export function findDeletions(req: DeletionRequest): Deletions {
     while (at < prog.args.length && prog.args[at]!.startsWith('-')) {
       if (prog.args[at] === '-C') cwd = resolve(cwd, prog.args[at + 1] ?? '.');
       at += prog.args[at] === '-C' || GIT_VALUE_OPTIONS.has(prog.args[at]!) ? 2 : 1;
+    }
+    if (prog.args[at] === 'worktree' && prog.args[at + 1] === 'remove') {
+      const worktrees = operandsOf(prog, at + 2);
+      named(worktrees, prog, cwd, machine);
+      // Git also takes the end of its path for a worktree that is somewhere else.
+      const elsewhere = machine ? undefined : worktrees.find(({ value }) => !/^[/~]/.test(value) && !existsSync(resolve(cwd, value)));
+      if (elsewhere) refused ??= isInUnknownFolder(elsewhere.value);
+      return;
     }
     const isClean = prog.args[at] === 'clean';
     if (prog.args[at] !== 'rm' && !isClean) return;

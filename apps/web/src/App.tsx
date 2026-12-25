@@ -62,6 +62,8 @@ export interface PreservedWorktreeSummary {
   readonly worktreePath: string;
   readonly branchName?: string | undefined;
   readonly reason?: string | undefined;
+  /** What would be lost with it. A daemon up to 4.4.0 gives only the reason. */
+  readonly lost?: readonly string[] | undefined;
 }
 
 export interface SessionDeleteRpcResult {
@@ -212,8 +214,8 @@ export function formatSessionDeleteOutcome(
 } {
   if (res?.worktreePreserved) {
     const fallback = res.worktreePath
-      ? `Deleted chat session, but preserved its managed worktree at ${res.worktreePath} because it has uncommitted changes or unmerged commits.`
-      : 'Deleted chat session, but preserved its managed worktree on disk because it has uncommitted changes or unmerged commits.';
+      ? `The chat is deleted. Its worktree at ${res.worktreePath} stays, because it has uncommitted files or unmerged commits.`
+      : 'The chat is deleted. Its worktree stays, because it has uncommitted files or unmerged commits.';
     return {
       preserved: true,
       message: res.warning?.trim() || fallback,
@@ -1919,7 +1921,7 @@ export function App() {
                 if (hostEpochRef.current !== reqEpoch) return;
                 if (activeSessionId === targetId) setActiveSessionId(undefined);
                 const outcome = formatSessionDeleteOutcome(res);
-                notify(outcome.message, 'info');
+                notify(outcome.preserved ? 'Deleted chat session' : outcome.message, 'info');
                 if (outcome.preserved) {
                   setPreservedWorktreeConfirm({
                     sessionId: targetId,
@@ -1941,9 +1943,11 @@ export function App() {
         <Suspense fallback={null}>
           <ConfirmDialog
             open
-            title="Discard Preserved Worktree?"
-            message={`${preservedWorktreeConfirm.warning}\n\nCancel to keep the preserved worktree safely on disk, or confirm to permanently discard its uncommitted changes and unmerged commits.`}
-            confirmLabel="Discard Worktree"
+            title="Remove the Chat's Worktree Too?"
+            message={preservedWorktreeConfirm.preservedWorktrees
+              ? 'The chat is deleted, and its worktree is still there. You can remove it together with its branch.'
+              : preservedWorktreeConfirm.warning}
+            confirmLabel="Remove Anyway"
             danger
             onCancel={() => setPreservedWorktreeConfirm(null)}
             onConfirm={async () => {
@@ -1965,9 +1969,9 @@ export function App() {
                   });
                   if (hostEpochRef.current !== reqEpoch) return;
                   if (res?.worktreeRemoved === true) {
-                    notify('Worktree discarded', 'info');
+                    notify('Removed the worktree', 'info');
                   } else {
-                    notify('Failed to discard preserved worktree: daemon did not confirm removal', 'error');
+                    notify('The worktree was not removed.', 'error');
                   }
                   return;
                 }
@@ -1980,16 +1984,27 @@ export function App() {
                   });
                   if (hostEpochRef.current !== reqEpoch) return;
                   if (res?.worktreeRemoved !== true) {
-                    notify(`Failed to discard preserved worktree at ${wt.worktreePath}`, 'error');
+                    notify(`The worktree at ${wt.worktreePath} was not removed.`, 'error');
                     return;
                   }
                 }
-                notify('Worktree discarded', 'info');
+                notify('Removed the worktree', 'info');
               } catch (err) {
                 if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
               }
             }}
-          />
+          >
+            {preservedWorktreeConfirm.preservedWorktrees?.map((wt) => (
+              <div key={wt.worktreePath} style={{ margin: '0 0 12px', fontSize: 13, overflowWrap: 'anywhere' }}>
+                {wt.lost?.length === 0
+                  ? `The worktree${wt.branchName ? ` on the branch "${wt.branchName}"` : ''} at ${wt.worktreePath} has ${wt.reason ?? 'unmerged commits'}, which are on another branch or a remote as well.`
+                  : `This is only in the worktree${wt.branchName ? ` on the branch "${wt.branchName}"` : ''} at ${wt.worktreePath}, and is lost for good:`}
+                <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                  {(wt.lost ?? (wt.reason ? [wt.reason] : [])).map((line) => <li key={line}>{line}</li>)}
+                </ul>
+              </div>
+            ))}
+          </ConfirmDialog>
         </Suspense>
       )}
 

@@ -38,7 +38,9 @@ const LIST_TIMEOUT_MS = 30_000;
 /** An agent can take long to read a conversation before it hands it over. */
 export const ACP_REOPEN_TIMEOUT_MS = 90_000;
 const REPLAY_LIMIT_MS = 2 * 60_000;
-/** Some agents answer first and hand the conversation over after that. */
+/** Some agents answer first and hand the conversation over after that. It has to begin within this time, */
+const REPLAY_START_MS = 3_000;
+/** and it is over when nothing has come for this long. */
 const REPLAY_QUIET_MS = 400;
 const MAX_ID_CHARS = 1_024;
 const MAX_FOLDER_CHARS = 4_096;
@@ -136,8 +138,13 @@ export async function openAcpConversations({ program, name, handshakeTimeoutMs, 
         listeners.set(id, (update) => replay.take(update));
         try {
           const setup = await request(loads ? 'session/load' : 'session/resume', { sessionId: id, ...folders, mcpServers: [] }, ACP_REOPEN_TIMEOUT_MS);
-          for (let quiet = 0; !isWithoutHistory && quiet < REPLAY_QUIET_MS && Date.now() < until; quiet = Date.now() - replay.heardAt) {
-            await new Promise<void>((done) => { unrefTimer(setTimeout(done, REPLAY_QUIET_MS - quiet)); });
+          const answeredAt = Date.now();
+          while (!isWithoutHistory) {
+            const { heardAt } = replay;
+            const isOverAt = heardAt === undefined ? answeredAt + REPLAY_START_MS : Math.max(heardAt, answeredAt) + REPLAY_QUIET_MS;
+            const left = Math.min(isOverAt, until) - Date.now();
+            if (left <= 0) break;
+            await new Promise<void>((done) => { unrefTimer(setTimeout(done, Math.min(left, REPLAY_QUIET_MS))); });
           }
           const read = replay.finish(currentModel(asRecord(isVersion2 ? setupFromVersion2(setup) : setup)));
           return read.messages.length === 0 && !loads ? { ...read, isWithoutHistory: true } : read;
@@ -162,7 +169,7 @@ const NOT_TYPED = /<(system-reminder|task-notification|local-command-stdout|loca
 
 /** Puts what an agent reports of a conversation back together. */
 export class Replay {
-  heardAt = Date.now();
+  heardAt: number | undefined;
   private readonly said = new StoredMessages();
   private readonly calls = new Map<string, AcpToolCallState>();
   private request: { readonly messageId: unknown; readonly blocks: unknown[] } | undefined;

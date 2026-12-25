@@ -1,0 +1,248 @@
+/** The mail in the terminal: what it asks for, and what its keys and clicks do. */
+import { basename, dirname } from 'node:path';
+import { readMailFile } from '@goodvibes/client-runtime';
+import { fileText } from '@goodvibes/contracts';
+import { openWithDesktop } from './full-table.ts';
+import { callAutoEnableRpc, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
+import { MAIL_FOLDERS, maxMailScroll, shownMails, type Mail, type MailFile, type MailFolder, type MailScreen, type OpenedMail } from './modals/mail.ts';
+import { saveToDownloads, writeToOpen } from './received-files.ts';
+import { collapseHome } from './splash.ts';
+import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
+import { deleteLastCodePoint } from './width.ts';
+
+type MailModal = Extract<ActiveWorkspaceModal, { kind: 'mail' }>;
+
+/** How many mails a folder lists, and how much of each; the whole text comes with opening it. */
+const LISTED = { limit: 200, previewChars: 180 };
+
+/** What the desktop has apps for. A program is not among them: it would run. */
+const FOR_THE_DESKTOP = /\.(?:pdf|docx?|xlsx?|pptx?|od[tsp]|rtf|epub|png|jpe?g|gif|webp|bmp|avif|heic|tiff?|mp3|m4a|aac|flac|wav|og[agv]|opus|mp4|m4v|mov|mkv|webm|avi|mpe?g)$/i;
+
+/** A longer text is read better in the saved file. */
+const MAX_TEXT_CHARS = 1_000_000;
+
+const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+function draw(actions: TuiSessionActions, screen: MailModal): void {
+  screen.change += 1;
+  actions.renderNow();
+}
+
+/** Say something in the window, or below the conversation when it has been closed. */
+function say(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, text: string, isError = false): void {
+  if (tui.closed) return;
+  if (tui.activeWorkspaceModal !== screen) {
+    actions.setTransientStatus(text);
+    return;
+  }
+  screen.notice = { text, isError };
+  draw(actions, screen);
+}
+
+async function loadMails(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal): Promise<void> {
+  const { folder } = screen;
+  try {
+    const { messages } = await callAutoEnableRpc<{ messages: Mail[] }>(tui, 'mod-email', 'email.list', { folder, ...LISTED });
+    if (screen.folder !== folder) return;
+    const selected = shownMails(screen)[screen.selectedIndex]?.id;
+    screen.mails = messages;
+    screen.selectedIndex = Math.max(0, shownMails(screen).findIndex(({ id }) => id === selected));
+    draw(actions, screen);
+  } catch (err) {
+    if (screen.folder !== folder) return;
+    screen.mails ??= [];
+    say(tui, actions, screen, messageOf(err), true);
+  }
+}
+
+export function openMailScreen(tui: TuiSessionState, actions: TuiSessionActions): void {
+  const screen: MailModal = {
+    kind: 'mail', change: 0, isSyncing: false, filesOnTheWay: new Set(),
+    folder: 'inbox', mails: undefined, query: '', selectedIndex: 0, opened: undefined, notice: undefined,
+  };
+  tui.activeWorkspaceModal = screen;
+  draw(actions, screen);
+  void loadMails(tui, actions, screen);
+}
+
+function showFolder(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, folder: MailFolder): void {
+  Object.assign(screen, { folder, mails: undefined, selectedIndex: 0, notice: undefined });
+  draw(actions, screen);
+  void loadMails(tui, actions, screen);
+}
+
+async function getNewMail(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal): Promise<void> {
+  if (screen.isSyncing) return;
+  screen.isSyncing = true;
+  say(tui, actions, screen, 'Getting new mail…');
+  try {
+    const { synced, mailboxes, failed } = await tui.client.call<{
+      synced: number; mailboxes: number; failed: ReadonlyArray<{ mailbox: string; error: string }>;
+    }>('email.sync', { limit: 15 }, { timeoutMs: 120_000 });
+    await loadMails(tui, actions, screen);
+    say(tui, actions, screen, [
+      mailboxes === 0 ? 'No email account is connected. Connect one in the web app under Personal, Mail.'
+        : synced === 0 ? 'No new mail' : `${synced} new mail${synced === 1 ? '' : 's'}`,
+      ...failed.map(({ mailbox, error }) => `Could not fetch mail for ${mailbox}: ${error}`),
+    ].join('. '), failed.length > 0);
+  } catch (err) {
+    say(tui, actions, screen, messageOf(err), true);
+  } finally {
+    screen.isSyncing = false;
+  }
+}
+
+async function openMail(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, listed: Mail): Promise<void> {
+  const loading: OpenedMail = { mail: listed, isLoading: true, fileIndex: 0, scroll: 0 };
+  screen.opened = loading;
+  screen.notice = undefined;
+  draw(actions, screen);
+  try {
+    const mail = await tui.client.call<Mail>('email.read', { id: listed.id });
+    if (screen.opened !== loading) return;
+    screen.opened = { ...loading, mail, isLoading: false };
+    draw(actions, screen);
+  } catch (err) {
+    if (screen.opened !== loading) return;
+    screen.opened = undefined;
+    say(tui, actions, screen, messageOf(err), true);
+  }
+}
+
+/** Get a file of a mail and do something with it, once at a time for each. */
+async function withFile(
+  tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, file: MailFile,
+  use: (bytes: Uint8Array) => Promise<string | undefined>,
+): Promise<void> {
+  if (screen.filesOnTheWay.has(file.id)) return;
+  screen.filesOnTheWay.add(file.id);
+  say(tui, actions, screen, `Fetching ${file.filename}…`);
+  try {
+    const said = await use(await readMailFile(tui.client, file.id));
+    if (said !== undefined) say(tui, actions, screen, said);
+  } catch (err) {
+    say(tui, actions, screen, messageOf(err), true);
+  } finally {
+    screen.filesOnTheWay.delete(file.id);
+  }
+}
+
+function openFile(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, mail: OpenedMail, file: MailFile): void {
+  void withFile(tui, actions, screen, file, async (bytes) => {
+    // Closed meanwhile
+    if (tui.activeWorkspaceModal !== screen || screen.opened !== mail) return undefined;
+    if (FOR_THE_DESKTOP.test(file.filename)) {
+      const path = await writeToOpen(file.id, file.filename, bytes);
+      return tui.deps.openFile?.(path) ?? openWithDesktop(path, tui.cwd)
+        ? `Opened ${file.filename}`
+        : `There is no desktop here to open ${file.filename}. Press s to save it.`;
+    }
+    const text = fileText(bytes, file.contentType);
+    if (text === undefined) return `${file.filename} holds no text that can be shown. Press s to save it.`;
+    screen.opened = {
+      ...mail,
+      scroll: 0,
+      shownFile: {
+        name: file.filename,
+        text: text.length > MAX_TEXT_CHARS ? `${text.slice(0, MAX_TEXT_CHARS)}\n\n[The file goes on. Save it to read the rest.]` : text,
+      },
+    };
+    screen.notice = undefined;
+    draw(actions, screen);
+    return undefined;
+  });
+}
+
+function handleOpenedKey(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, opened: OpenedMail, ev: ModalKeyEvent, nav: ModalNav): void {
+  const files = opened.shownFile ? [] : opened.mail.attachments ?? [];
+  const file = files[opened.fileIndex];
+  if ((nav === 'choose' || ev.name === 'return') && file) return openFile(tui, actions, screen, opened, file);
+  if (ev.char === 's' && !ev.ctrl && !ev.alt && file) {
+    void withFile(tui, actions, screen, file, async (bytes) => {
+      const path = await saveToDownloads(file.filename, bytes);
+      return `Saved as ${basename(path)} in ${collapseHome(dirname(path))}`;
+    });
+    return;
+  }
+  const maxScroll = maxMailScroll(screen, opened, tui.getSize());
+  const from = Math.min(opened.scroll, maxScroll);
+  // Up and down go through the files first and then through the text.
+  if (nav === 'move-up' && from === 0) opened.fileIndex = Math.max(0, opened.fileIndex - 1);
+  else if (nav === 'move-up') opened.scroll = from - 1;
+  else if (nav === 'move-down' && opened.fileIndex < files.length - 1) opened.fileIndex += 1;
+  else if (nav === 'move-down') opened.scroll = Math.min(maxScroll, from + 1);
+  else if (ev.name === 'pageup') opened.scroll = Math.max(0, from - 10);
+  else if (ev.name === 'pagedown') opened.scroll = Math.min(maxScroll, from + 10);
+  else if (ev.name === 'home') opened.scroll = 0;
+  else if (ev.name === 'end') opened.scroll = maxScroll;
+  else return;
+  draw(actions, screen);
+}
+
+export function searchMails(actions: TuiSessionActions, screen: MailModal, query: string): void {
+  Object.assign(screen, { query, selectedIndex: 0, notice: undefined });
+  draw(actions, screen);
+}
+
+export function handleMailKey(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, ev: ModalKeyEvent, nav: ModalNav): void {
+  if (screen.opened) return handleOpenedKey(tui, actions, screen, screen.opened, ev, nav);
+  const mails = shownMails(screen);
+  const move = (index: number): void => {
+    screen.selectedIndex = Math.max(0, Math.min(mails.length - 1, index));
+    screen.notice = undefined;
+    draw(actions, screen);
+  };
+  if (nav === 'move-up') return move(screen.selectedIndex - 1);
+  if (nav === 'move-down') return move(screen.selectedIndex + 1);
+  if (ev.name === 'pageup') return move(screen.selectedIndex - 10);
+  if (ev.name === 'pagedown') return move(screen.selectedIndex + 10);
+  if (ev.name === 'home') return move(0);
+  if (ev.name === 'end') return move(mails.length - 1);
+  if (ev.name === 'tab') {
+    const at = MAIL_FOLDERS.findIndex(({ id }) => id === screen.folder) + (ev.shift ? -1 : 1);
+    return showFolder(tui, actions, screen, MAIL_FOLDERS.at(at % MAIL_FOLDERS.length)!.id);
+  }
+  if (ev.ctrl && ev.name === 'r') return void getNewMail(tui, actions, screen);
+  if (ev.ctrl && ev.name === 'u') return searchMails(actions, screen, '');
+  if (nav === 'choose' || ev.name === 'return') {
+    const mail = mails[screen.selectedIndex];
+    if (mail) void openMail(tui, actions, screen, mail);
+  } else if (ev.name === 'backspace') searchMails(actions, screen, deleteLastCodePoint(screen.query));
+  else if (ev.char && !ev.ctrl && !ev.alt) searchMails(actions, screen, screen.query + ev.char);
+}
+
+/** Back from a file to its mail, from a mail to the list, and from a search to all mails. */
+export function leaveMailPart(actions: TuiSessionActions, screen: MailModal): boolean {
+  if (screen.opened?.shownFile) screen.opened = { ...screen.opened, shownFile: undefined, scroll: 0 };
+  else if (screen.opened) screen.opened = undefined;
+  else if (screen.query) screen.query = '';
+  else return false;
+  screen.notice = undefined;
+  draw(actions, screen);
+  return true;
+}
+
+export function handleMailHit(tui: TuiSessionState, actions: TuiSessionActions, hitId: string): boolean {
+  const screen = tui.activeWorkspaceModal;
+  if (screen?.kind !== 'mail') return false;
+  const folder = MAIL_FOLDERS.find(({ id }) => hitId === `tab:mail:${id}`);
+  if (folder) {
+    showFolder(tui, actions, screen, folder.id);
+    return true;
+  }
+  const [what, at] = hitId.split(':');
+  const index = Number(at);
+  if (what === 'mail') {
+    screen.selectedIndex = index;
+    handleMailKey(tui, actions, screen, { kind: 'key', name: 'return' }, 'choose');
+    return true;
+  }
+  if (what !== 'mail-file' || !screen.opened) return false;
+  // The first click chooses a file, the next one opens it.
+  if (screen.opened.fileIndex === index) handleMailKey(tui, actions, screen, { kind: 'key', name: 'return' }, 'choose');
+  else {
+    screen.opened.fileIndex = index;
+    draw(actions, screen);
+  }
+  return true;
+}

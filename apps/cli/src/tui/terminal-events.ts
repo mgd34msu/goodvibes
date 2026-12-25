@@ -44,6 +44,7 @@ import {
 import type { FullTable } from './cell-grid.ts';
 import { MAX_ROWS_TO_OPEN, searchedClosedRow } from './closed-matches.ts';
 import { openWithDesktop, writeFullTable } from './full-table.ts';
+import { handleMailHit, searchMails } from './mail-screen.ts';
 import { tableAsRecords } from './markdown-table.ts';
 import { filterPickerItems } from './palette.ts';
 import { clickProgramAccount, pasteIntoProgramAccounts } from './program-accounts.ts';
@@ -430,7 +431,7 @@ export function handleTerminalEvent(
             }
           } else if (handlePluginsPanelsMouseHit(tui, actions, hit.id)) {
             return;
-          } else if (handleHostsModalHit(tui, actions, hit.id) || handleImportHit(tui, actions, hit.id) || handleUsageHit(tui, actions, hit.id)) {
+          } else if (handleHostsModalHit(tui, actions, hit.id) || handleImportHit(tui, actions, hit.id) || handleMailHit(tui, actions, hit.id) || handleUsageHit(tui, actions, hit.id)) {
             return;
           } else if (tui.activeWorkspaceModal?.kind === 'model') {
             if (hit.id === 'tab:back') {
@@ -899,6 +900,8 @@ export function handleTerminalEvent(
         actions.renderNow();
       } else if (wm.kind === 'import') {
         searchImport(wm, wm.query + singleLinePaste);
+      } else if (wm.kind === 'mail') {
+        if (!wm.opened) searchMails(actions, wm, wm.query + singleLinePaste);
       } else if (wm.kind === 'settings' || wm.kind === 'sessions' || wm.kind === 'modules') {
         wm.query += singleLinePaste;
         wm.selectedIndex = 0;

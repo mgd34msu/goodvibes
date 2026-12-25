@@ -287,6 +287,19 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     ],
   },
   {
+    id: 'modal.mail',
+    title: 'Mail',
+    actions: [
+      { id: 'mail.open', label: 'Open a mail or a file', defaultBindings: ['enter'] },
+      { id: 'mail.save', label: 'Save a file', defaultBindings: ['s'], scope: 'opened' },
+      { id: 'mail.folder-next', label: 'Next folder', defaultBindings: ['tab'] },
+      { id: 'mail.folder-prev', label: 'Previous folder', defaultBindings: ['shift+tab'] },
+      { id: 'mail.sync', label: 'Get new mail', defaultBindings: ['ctrl+r'] },
+      { id: 'mail.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },
+      { id: 'mail.close', label: 'Back / close', defaultBindings: ['escape'] },
+    ],
+  },
+  {
     id: 'modal.usage',
     title: 'Usage',
     actions: [

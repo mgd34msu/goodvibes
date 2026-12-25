@@ -49,6 +49,12 @@ export interface StoredEmailAttachment extends ListedAttachment {
   readonly contentBase64: string;
 }
 
+/** An attachment with the file itself, or one piece of it. */
+export interface AttachmentPiece extends StoredEmailAttachment {
+  /** Where the next piece begins, when this is not the last. */
+  readonly nextOffset?: number | undefined;
+}
+
 export type EmailSenderFn = (msg: {
   readonly to: string;
   readonly subject: string;
@@ -76,6 +82,8 @@ export interface EmailTransportOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
+  /** Reads the text in an Office file. */
+  readonly officeText?: ((filename: string, bytes: Uint8Array) => Promise<string | undefined>) | undefined;
 }
 
 export const VALID_FOLDERS: ReadonlySet<EmailFolder> = new Set(EMAIL_FOLDERS);

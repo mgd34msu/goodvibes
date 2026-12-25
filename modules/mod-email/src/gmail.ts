@@ -1,4 +1,5 @@
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
+import { attachmentsInGmailMail } from './api-attachments.ts';
 import { isBoundedJsonOversizeOrParseError, type EmailFolder } from './headers-and-attachments.ts';
 import { extractCanonicalEmailAddress } from './inbound-supervisor.ts';
 import {
@@ -12,6 +13,7 @@ import {
 } from './mail-text.ts';
 import { stripHtmlToText } from './mime.ts';
 import { buildContainedUrl } from './pinned-transport.ts';
+import type { ReceivedAttachment } from './received-attachments.ts';
 
 /** Asks Gmail for one URL, with the authorization of the account it is for; it may take 15 seconds unless told otherwise. */
 export type GmailRequest = (url: string, maxMs?: number) => Promise<Response>;
@@ -73,8 +75,11 @@ export async function readGmailAddress(request: GmailRequest): Promise<string | 
 }
 
 export interface GmailMessagePart {
+  /** Where the part stands in its mail; the whole mail has an empty one. */
+  readonly partId?: string | undefined;
   readonly mimeType?: string | undefined;
   readonly filename?: string | undefined;
+  readonly headers?: ReadonlyArray<{ readonly name?: string; readonly value?: string }> | undefined;
   readonly body?: { readonly data?: string | undefined; readonly size?: number | undefined; readonly attachmentId?: string | undefined } | undefined;
   readonly parts?: readonly GmailMessagePart[] | undefined;
 }
@@ -123,13 +128,15 @@ interface GmailMessageJson {
   readonly historyId?: string;
   readonly internalDate?: string;
   readonly snippet?: string;
-  readonly payload?: GmailMessagePart & { readonly headers?: ReadonlyArray<{ readonly name?: string; readonly value?: string }> };
+  readonly payload?: GmailMessagePart;
 }
 
 export interface GmailMail extends Pick<GmailMessageJson, 'threadId' | 'historyId'> {
   /** The labels that decide where the mail lies. */
   readonly labels: readonly string[];
   readonly text: string;
+  /** What it has attached; undefined when only the outside of the mail could be read. */
+  readonly attachments?: readonly ReceivedAttachment[] | undefined;
   readonly receivedAt?: number | undefined;
   header(name: string): string | undefined;
 }
@@ -171,10 +178,12 @@ export async function fetchGmailMail(
   }
   let mail: GmailMessageJson | undefined;
   let text: string | undefined;
+  let attachments: ReceivedAttachment[] | undefined;
   let missing: MissingText | undefined;
   try {
     mail = (await readLongTextJson(resp, MAX_BASE64_BYTES)) as GmailMessageJson;
-    text = await extractGmailBody(mail?.payload, mail?.snippet, loadPart);
+    attachments = attachmentsInGmailMail(id, mail?.payload);
+    text =await extractGmailBody(mail?.payload, mail?.snippet, loadPart);
   } catch (err) {
     const fault = err instanceof MailTextError ? err : undefined;
     // An answer that broke off early, or a mail that can wait for a better moment
@@ -201,6 +210,7 @@ export async function fetchGmailMail(
     ...(historyId ? { historyId } : {}),
     labels: gmailFolderLabels(labelIds),
     text: text ?? noteMissing(snippet ?? '', missing),
+    ...(attachments ? { attachments } : {}),
     ...(receivedAt > 0 ? { receivedAt } : {}),
     header: (name) => payload?.headers?.find((h) => h.name?.toLowerCase() === name)?.value?.trim() || undefined,
   };

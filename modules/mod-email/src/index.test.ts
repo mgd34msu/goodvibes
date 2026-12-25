@@ -33,7 +33,7 @@ describe('mod-email', () => {
     }
   });
 
-  test('getAttachment forces taintLedger incomplete for binary/opaque/disguised/over-long attachments and retains full 35 KiB textual attachments', () => {
+  test('getAttachment forces taintLedger incomplete for binary/opaque/disguised/over-long attachments and retains full 35 KiB textual attachments', async () => {
     const db = new Database(':memory:');
     try {
       const exposure = new ExposureTracker();
@@ -54,7 +54,7 @@ describe('mod-email', () => {
         contentType: 'text/plain',
         contentBase64: Buffer.from(text35k, 'utf8').toString('base64'),
       });
-      svc.getAttachment(att35k.id, 'sess-35k');
+      await svc.getAttachment(att35k.id, 'sess-35k');
       expect(taintLedger.isIncomplete('sess-35k')).toBe(false);
       expect(taintLedger.getSources('sess-35k')[0]?.text).toContain(tail35k);
 
@@ -65,7 +65,7 @@ describe('mod-email', () => {
           contentType: 'text/plain',
           contentBase64: Buffer.from('b'.repeat(chars), 'utf8').toString('base64'),
         });
-        svc.getAttachment(huge.id, `sess-${chars}`);
+        await svc.getAttachment(huge.id, `sess-${chars}`);
         expect(taintLedger.isIncomplete(`sess-${chars}`)).toBe(true);
       }
 
@@ -75,7 +75,7 @@ describe('mod-email', () => {
         contentType: 'application/pdf',
         contentBase64: Buffer.from('%PDF-1.7 fake pdf content', 'utf8').toString('base64'),
       });
-      svc.getAttachment(pdfAtt.id, 'sess-pdf');
+      await svc.getAttachment(pdfAtt.id, 'sess-pdf');
       expect(exposure.isExposed('sess-pdf')).toBe(true);
       expect(taintLedger.hasSources('sess-pdf')).toBe(true);
       expect(taintLedger.isIncomplete('sess-pdf')).toBe(true);
@@ -86,7 +86,7 @@ describe('mod-email', () => {
         contentType: 'text/plain',
         contentBase64: Buffer.from([0x61, 0x00, 0x62, 0x63]).toString('base64'),
       });
-      svc.getAttachment(nulAtt.id, 'sess-nul');
+      await svc.getAttachment(nulAtt.id, 'sess-nul');
       expect(taintLedger.isIncomplete('sess-nul')).toBe(true);
 
       const badUtf8Att = svc.storeAttachment(msg.id, {
@@ -94,7 +94,7 @@ describe('mod-email', () => {
         contentType: 'text/plain',
         contentBase64: Buffer.from([0xff, 0xfe, 0x80, 0x81]).toString('base64'),
       });
-      svc.getAttachment(badUtf8Att.id, 'sess-badutf8');
+      await svc.getAttachment(badUtf8Att.id, 'sess-badutf8');
       expect(taintLedger.isIncomplete('sess-badutf8')).toBe(true);
 
       // 5. Truly empty 0-byte attachment does not spuriously mark incomplete
@@ -103,7 +103,7 @@ describe('mod-email', () => {
         contentType: 'text/plain',
         contentBase64: '',
       });
-      svc.getAttachment(emptyAtt.id, 'sess-empty');
+      await svc.getAttachment(emptyAtt.id, 'sess-empty');
       expect(taintLedger.isIncomplete('sess-empty')).toBe(false);
       expect(taintLedger.getSources('sess-empty')[0]?.text).toBe('empty.txt');
     } finally {

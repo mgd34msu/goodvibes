@@ -36,6 +36,7 @@ import {
 import { programOf } from '../program-models.ts';
 import { buildImportModal } from './modals/import-conversations.ts';
 import { buildProgramAccountsModal } from './modals/program-accounts.ts';
+import { buildMailModal } from './modals/mail.ts';
 import { buildUsageModal } from './modals/usage.ts';
 import { programAccountsOnScreen } from './program-accounts.ts';
 import { programServerOnScreen } from './program-sign-in.ts';
@@ -256,6 +257,7 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.panels.length}|${wm.selectedPanelIndex}|${wm.loading ? 1 : 0}|${wm.error ?? ''}|${wm.scrollOffset}|${wm.selectedActionIndex}|${wm.activeTabId ?? ''}|${wm.formEditing ? 1 : 0}|${JSON.stringify(wm.formValues)}|${wm.renderedPanel?.id ?? ''}:${wm.renderedPanel?.content?.length ?? 0}:${wm.renderedPanel?.structured?.text ?? ''}|${wm.statusNotice ?? ''}`;
     case 'hosts':
       return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.hosts.map((h) => `${h.id}:${h.active ? 1 : 0}:${h.routeTier}:${h.powerState}:${h.status}:${h.isDefault ? 1 : 0}`).join(',')}|${wm.confirmRemoveId ?? ''}|${wm.statusNotice ?? ''}|${wm.powerSummary ?? ''}|${wm.formField}|${wm.form.label}|${wm.form.url}|${wm.form.relayUrl}|${wm.form.routeTier}|${wm.form.isDefault ? 1 : 0}`;
+    case 'mail':
     case 'usage':
       return `${base}|${wm.change}`;
     case 'setup': {
@@ -641,6 +643,10 @@ function buildWorkspaceModalLayerUncached(
       tokens,
     });
     return { kind: 'surface', title: 'Hosts & Remote Daemons', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+  }
+  if (wm.kind === 'mail') {
+    const layer = buildMailModal(wm, { cols, rows, isLight, tokens });
+    return { kind: 'surface', title: 'Mail', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'usage') {
     const layer = buildUsageModal(wm, { cols, rows, isLight, tokens });

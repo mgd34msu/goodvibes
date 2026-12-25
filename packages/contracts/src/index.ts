@@ -610,6 +610,8 @@ export interface ModuleToolRegistration {
   readonly riskClass: RiskClass;
   readonly inputSchema: z.ZodTypeAny;
   readonly activityLabel?: ((input: unknown) => string) | undefined;
+  /** The tool puts a file into the project, under the name its input has in `path`. */
+  readonly writesPath?: boolean | undefined;
   readonly execute: (
     input: unknown,
     ctx: {
@@ -617,8 +619,16 @@ export interface ModuleToolRegistration {
       readonly workspaceRoot: string;
       readonly sessionId: string;
       readonly signal?: AbortSignal | undefined;
+      /** Puts a new file into the project, wherever the session may write. */
+      readonly saveFile?: ((path: string, bytes: Uint8Array) => { readonly ok: true } | { readonly ok: false; readonly error: string }) | undefined;
     },
-  ) => Promise<{ readonly output: string; readonly isError?: boolean; readonly detail?: string }>;
+  ) => Promise<{
+    readonly output: string;
+    readonly isError?: boolean;
+    readonly detail?: string;
+    /** Pictures and PDFs for the model to look at. */
+    readonly images?: ReadonlyArray<{ readonly mimeType: string; readonly dataBase64: string; readonly path?: string | undefined }> | undefined;
+  }>;
 }
 
 export interface ModuleEventFilter {

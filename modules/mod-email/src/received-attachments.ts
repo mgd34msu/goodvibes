@@ -19,6 +19,9 @@ export interface ReceivedAttachment {
   readonly place: AttachmentPlace;
 }
 
+/** What a mail has attached; it is looked up later where the mail service did not say at once. */
+export type MailAttachments = readonly ReceivedAttachment[] | 'not known';
+
 /** What was found attached to a mail that is stored already. */
 export interface AttachmentList {
   readonly attachments: readonly ReceivedAttachment[];

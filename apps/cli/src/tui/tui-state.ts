@@ -86,6 +86,7 @@ import type {
   SubscriptionAuthKind,
 } from './modals.ts';
 import type { ImportScreen } from './modals/import-conversations.ts';
+import type { MailScreen } from './modals/mail.ts';
 import type { UsageScreen } from './modals/usage.ts';
 import type { PickerItem } from './palette.ts';
 import {
@@ -340,6 +341,14 @@ export type ActiveWorkspaceModal =
         isDefault: boolean;
       };
     }
+  | (MailScreen & {
+      readonly kind: 'mail';
+      /** Goes up when something on it changes, which draws it again. */
+      change: number;
+      /** New mail is being fetched from the accounts. */
+      isSyncing: boolean;
+      readonly filesOnTheWay: Set<string>;
+    })
   | (UsageScreen & {
       readonly kind: 'usage';
       /** Goes up when something on it changes, which draws it again. */

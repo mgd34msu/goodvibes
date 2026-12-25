@@ -7,6 +7,7 @@ import type {
   EmailAccountProvider,
   EmailAccountRecord,
 } from './accounts.ts';
+import { attachmentView } from './attachment-view.ts';
 import {
   EMAIL_FOLDERS,
   MAX_ATTACHMENTS_PER_EMAIL,
@@ -78,6 +79,25 @@ export function createEmailModule(
           throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
         }
         return effectiveSessionId;
+      };
+      /** The session a tool runs in, or why it does not run there. */
+      const toolSession = (
+        tool: string,
+        toolCtx: { readonly sessionId?: string } | undefined,
+        what = 'read private owner data',
+      ): { readonly sessionId?: string | undefined; readonly refused?: { readonly output: string; readonly isError: true } } => {
+        const refused = (why: string) => ({ refused: { output: `Refused ${tool}: ${why}`, isError: true as const } });
+        const toolSessionId = normalizeEmailSessionId(toolCtx?.sessionId);
+        const callerSessionId = normalizeEmailSessionId(transport?.resolveCallerSessionId?.());
+        if (callerSessionId !== undefined && toolSessionId !== undefined && toolSessionId !== callerSessionId) {
+          return refused(`sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`);
+        }
+        const sessionId = toolSessionId ?? callerSessionId;
+        if (transport?.isNonOwnerSession?.(sessionId ?? '')) return refused(`non-owner / peer-exposed session cannot ${what}.`);
+        if (sessionId && getService().hasSessionVerifier() && !getService().isVerifiedSession(sessionId)) {
+          return refused(`unknown or closed sessionId "${sessionId}".`);
+        }
+        return { sessionId };
       };
       ctx.registerRpc({
         method: 'email.ingest',
@@ -164,30 +184,10 @@ export function createEmailModule(
         }),
         activityLabel: (input) => `Listing ${(input as { folder?: string }).folder ?? 'all'} emails`,
         execute: async (input, toolCtx) => {
-          const svc = getService();
-          const toolSessionId = normalizeEmailSessionId(toolCtx?.sessionId);
-          const callerSessionId = normalizeEmailSessionId(transport?.resolveCallerSessionId?.());
-          if (callerSessionId !== undefined && toolSessionId !== undefined && toolSessionId !== callerSessionId) {
-            return {
-              output: `Refused email_list: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
-              isError: true,
-            };
-          }
-          const effectiveSessionId = toolSessionId ?? callerSessionId;
-          if (transport?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-            return {
-              output: 'Refused email_list: non-owner / peer-exposed session cannot read private owner data.',
-              isError: true,
-            };
-          }
-          if (effectiveSessionId && svc.hasSessionVerifier() && !svc.isVerifiedSession(effectiveSessionId)) {
-            return {
-              output: `Refused email_list: unknown or closed sessionId "${effectiveSessionId}".`,
-              isError: true,
-            };
-          }
+          const { sessionId, refused } = toolSession('email_list', toolCtx);
+          if (refused) return refused;
           const p = input as { folder?: EmailFolder; limit?: number };
-          const msgs = svc.list(p.folder, p.limit ?? 20, effectiveSessionId);
+          const msgs = getService().list(p.folder, p.limit ?? 20, sessionId);
           return {
             output: msgs.map((m) => {
               const names = m.attachments?.map((a) => a.filename).join(', ');
@@ -204,30 +204,11 @@ export function createEmailModule(
         inputSchema: z.object({ id: z.string().min(1) }),
         activityLabel: (input) => `Reading email ${(input as { id?: string }).id ?? ''}`,
         execute: async (input, toolCtx) => {
+          const { sessionId, refused } = toolSession('email_read', toolCtx);
+          if (refused) return refused;
           const svc = getService();
-          const toolSessionId = normalizeEmailSessionId(toolCtx?.sessionId);
-          const callerSessionId = normalizeEmailSessionId(transport?.resolveCallerSessionId?.());
-          if (callerSessionId !== undefined && toolSessionId !== undefined && toolSessionId !== callerSessionId) {
-            return {
-              output: `Refused email_read: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
-              isError: true,
-            };
-          }
-          const effectiveSessionId = toolSessionId ?? callerSessionId;
-          if (transport?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-            return {
-              output: 'Refused email_read: non-owner / peer-exposed session cannot read private owner data.',
-              isError: true,
-            };
-          }
-          if (effectiveSessionId && svc.hasSessionVerifier() && !svc.isVerifiedSession(effectiveSessionId)) {
-            return {
-              output: `Refused email_read: unknown or closed sessionId "${effectiveSessionId}".`,
-              isError: true,
-            };
-          }
           const p = input as { id: string };
-          const m = svc.read(p.id, effectiveSessionId);
+          const m = svc.read(p.id, sessionId);
           const account = svc.accountOf(m);
           const head = [
             `From: ${m.fromAddr}`,
@@ -238,6 +219,45 @@ export function createEmailModule(
             ...(m.attachments ?? []).map((a) => `- [${a.id}] ${a.filename} (${a.contentType}, ${fileSizeText(a.sizeBytes)})`),
           ];
           return { output: `${head.join('\n')}\n\n${m.body}`, detail: m.subject };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'email_open_attachment',
+        description: 'Look at a file attached to an email: the text of a document, or the picture or PDF itself. Takes the ID that email_read lists (marks session exposed).',
+        riskClass: 'read',
+        inputSchema: z.object({
+          id: z.string().min(1).describe('ID of the attachment'),
+          offset: z.number().int().nonnegative().optional().describe('Where to go on in a long text'),
+        }),
+        activityLabel: () => 'Opening an email attachment',
+        execute: async (input, toolCtx) => {
+          const { sessionId, refused } = toolSession('email_open_attachment', toolCtx);
+          if (refused) return refused;
+          const { id, offset = 0 } = input as { id: string; offset?: number };
+          const file = await getService().openAttachment(id, sessionId, toolCtx?.signal);
+          return { ...(await attachmentView(file, offset, transport?.officeText)), detail: file.filename };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'email_save_attachment',
+        description: 'Save a file attached to an email as a new file in the project. Takes the ID that email_read lists (marks session exposed).',
+        riskClass: 'write',
+        writesPath: true,
+        inputSchema: z.object({
+          id: z.string().min(1).describe('ID of the attachment'),
+          path: z.string().min(1).describe('File path inside workspace; nothing may be there yet'),
+        }),
+        activityLabel: (input) => `Saving an email attachment as ${(input as { path?: string }).path ?? ''}`,
+        execute: async (input, toolCtx) => {
+          const { sessionId, refused } = toolSession('email_save_attachment', toolCtx);
+          if (refused) return refused;
+          if (!toolCtx?.saveFile) return { output: 'Files cannot be saved from here.', isError: true };
+          const { id, path } = input as { id: string; path: string };
+          const { filename, bytes } = await getService().openAttachment(id, sessionId, toolCtx.signal);
+          const saved = toolCtx.saveFile(path, bytes);
+          return saved.ok
+            ? { output: `Saved ${filename} (${fileSizeText(bytes.length)}) as ${path}`, detail: path }
+            : { output: saved.error, isError: true };
         },
       });
       ctx.registerTool?.({
@@ -256,29 +276,9 @@ export function createEmailModule(
           return `Sending email to ${to}${from ? ` from ${from}` : ''}`;
         },
         execute: async (input, toolCtx) => {
+          const { refused } = toolSession('email_send', toolCtx, 'send email on behalf of the owner');
+          if (refused) return refused;
           const svc = getService();
-          const toolSessionId = normalizeEmailSessionId(toolCtx?.sessionId);
-          const callerSessionId = normalizeEmailSessionId(transport?.resolveCallerSessionId?.());
-          if (callerSessionId !== undefined && toolSessionId !== undefined && toolSessionId !== callerSessionId) {
-            return {
-              output: `Refused email_send: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
-              isError: true,
-            };
-          }
-          const effectiveSessionId = toolSessionId ?? callerSessionId;
-          const sid = effectiveSessionId ?? '';
-          if (transport?.isNonOwnerSession?.(sid)) {
-            return {
-              output: 'Refused email_send: non-owner / peer-exposed session cannot send email on behalf of the owner.',
-              isError: true,
-            };
-          }
-          if (sid && svc.hasSessionVerifier() && !svc.isVerifiedSession(sid)) {
-            return {
-              output: `Refused email_send: unknown or closed sessionId "${sid}".`,
-              isError: true,
-            };
-          }
           const { from, ...mail } = input as { to: string; subject: string; body: string; from?: string };
           const accountId = from ? await svc.senderNamed(from) : undefined;
           const sent = await svc.send({ ...mail, ...(accountId ? { accountId } : {}) });
@@ -351,11 +351,15 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.attachments.get',
         riskClass: 'admin',
-        description: 'Download a stored email attachment (records untrusted exposure)',
-        inputSchema: z.object({ attachmentId: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
+        description: 'Download an email attachment, from the mail account when it was received (records untrusted exposure); a very large one comes in pieces, go on with offset = nextOffset',
+        inputSchema: z.object({
+          attachmentId: z.string().min(1),
+          offset: z.number().int().nonnegative().optional(),
+          sessionId: z.string().trim().min(1).optional(),
+        }),
         handler: async (p) => {
           const sessionId = assertOwnerSession('email.attachments.get', p.sessionId);
-          return getService().getAttachment(p.attachmentId, sessionId);
+          return getService().getAttachment(p.attachmentId, sessionId, p.offset);
         },
       });
       ctx.registerRpc({

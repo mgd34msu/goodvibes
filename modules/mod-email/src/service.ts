@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
+import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
-import { unrefTimer } from '@goodvibes/contracts';
+import { fileText, unrefTimer } from '@goodvibes/contracts';
 import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import type { ExposureTracker } from '@goodvibes/policy';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
@@ -79,6 +80,16 @@ import {
   type EmailAccountRecord,
   type SingleFlightEntry,
 } from './accounts.ts';
+import {
+  fetchGmailFile,
+  fetchOutlookFile,
+  findOutlookMail,
+  lookUpGmailAttachments,
+  mailApi,
+  outlookAttachments,
+  type AccountRequest,
+  type MailApi,
+} from './api-attachments.ts';
 import { emailStyleProfileBattery, imapRefusalReadingBattery } from './batteries.ts';
 import {
   fetchGmailMail,
@@ -103,13 +114,14 @@ import {
   VALID_FOLDERS,
   validateAttachmentsBatch,
   validateAttachmentSize,
+  type AttachmentPiece,
   type EmailFolder,
   type EmailMessageRecord,
   type EmailSenderFn,
   type EmailTransportOptions,
   type StoredEmailAttachment,
 } from './headers-and-attachments.ts';
-import { readImapAttachmentLists } from './imap-known-mail.ts';
+import { fetchImapFile, readImapAttachmentLists } from './imap-known-mail.ts';
 import { rereadOldImapMails, REREAD_TRIES } from './imap-reread.ts';
 import { appendDraftViaImap, fetchRecentViaImap, type ImapMailbox } from './imap.ts';
 import { extractCanonicalEmailAddress, InboundMailSupervisor } from './inbound-supervisor.ts';
@@ -118,7 +130,7 @@ import {
   decodeRfc2047,
   type MimeAttachmentSpec,
 } from './mime.ts';
-import { ATTACHMENT_TRIES, listOldAttachments, type OldMailLookUp } from './old-attachments.ts';
+import { ATTACHMENT_TRIES, listOldAttachments, type OldMail, type OldMailLookUp } from './old-attachments.ts';
 import {
   combineEmailSignals,
   MAIL_SESSION_DEADLINE_MS,
@@ -127,10 +139,26 @@ import {
 import {
   attachmentsOfMails,
   keepReceivedAttachments,
+  type AttachmentList,
+  type AttachmentPlace,
   type ListedAttachment,
+  type MailAttachments,
   type ReceivedAttachment,
 } from './received-attachments.ts';
 import { sendViaSmtp } from './smtp.ts';
+
+/** So much of a file goes into one answer; as a multiple of three it leaves pieces that fit together as base64 too. */
+const FILE_PIECE_BYTES = 24 * 1024 * 1024;
+/** The file opened last stays in memory this long, for its next piece or for saving it after a look. */
+const KEEP_OPENED_MS = 2 * 60_000;
+/** So much of a file is compared with what a session sends out later. */
+const MAX_COMPARED_BYTES = 192 * 1024;
+
+interface AttachmentRow extends ListedAttachment {
+  readonly contentBase64: string;
+  /** Where the file lies in the mail account, for one that is not stored here. */
+  readonly remotePlace: string | null;
+}
 
 /** The id under which a fetched mail is stored; the same mail always gets the same one. */
 function externalMailId(externalId: string): string {
@@ -162,6 +190,8 @@ export class EmailService {
   private readonly gmailChangesMissed = new Set<string>();
   /** What is being done for stored mails from before this version, and for which account. */
   private readonly catchingUp = new Set<string>();
+  private readonly openingFiles = new Map<string, SingleFlightEntry<Buffer>>();
+  private openedFile: { readonly id: string; readonly bytes: Buffer; readonly timer: ReturnType<typeof setTimeout> } | undefined;
   private autoSyncCursor = 0;
   private disposed = false;
 
@@ -354,6 +384,8 @@ export class EmailService {
     this.disposed = true;
     this.disposeController.abort(new Error('EmailService disposed'));
     this.supervisor.stop();
+    clearTimeout(this.openedFile?.timer);
+    this.openedFile = undefined;
   }
 
   private isUnresolvedSecretRef(value: string | undefined): boolean {
@@ -534,7 +566,7 @@ export class EmailService {
     readonly flags?: readonly string[] | undefined;
     readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
     /** What the mail has attached in the mail account. */
-    readonly received?: readonly ReceivedAttachment[] | undefined;
+    readonly received?: MailAttachments | undefined;
     /** Where the mail belongs; the inbox unless the mailbox says otherwise. */
     readonly folder?: EmailFolder | undefined;
   }): EmailMessageRecord {
@@ -586,8 +618,8 @@ export class EmailService {
     this.db.transaction(() => {
       this.db.query(
         `INSERT OR IGNORE INTO mod_emails
-         (id, folder, from_addr, to_addr, subject, body, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr, uid, flags_json, triage_status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, folder, from_addr, to_addr, subject, body, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr, uid, flags_json, triage_status, attachment_tries)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         finalId,
         folder,
@@ -604,9 +636,10 @@ export class EmailService {
         input.uid ?? null,
         input.flags ? JSON.stringify(input.flags) : null,
         isReceived ? 'new' : null,
+        input.received === 'not known' ? ATTACHMENT_TRIES : null,
       );
       for (const att of input.attachments ?? []) this.storeAttachment(finalId, att);
-      keepReceivedAttachments(this.db, finalId, input.received ?? []);
+      if (input.received !== undefined && input.received !== 'not known') keepReceivedAttachments(this.db, finalId, input.received);
     })();
 
     if (!isReceived) return this.readRawRow(finalId)!;
@@ -679,70 +712,136 @@ export class EmailService {
     return attachments;
   }
 
-  getAttachment(attachmentId: string, sessionId?: string): StoredEmailAttachment {
-    const normalizedSessionId = normalizeEmailSessionId(sessionId);
-    const r = this.db.query<
-      { id: string; email_id: string; filename: string; content_type: string; size_bytes: number; content_base64: string; created_at: number },
-      [string]
-    >('SELECT * FROM mod_email_attachments WHERE id = ?').get(attachmentId);
-    if (!r) throw new Error(`Email attachment not found: ${attachmentId}`);
-    if (normalizedSessionId && this.isVerifiedSession(normalizedSessionId)) {
-      this.exposure?.record(normalizedSessionId, 'email', `attachment:${r.filename}`);
-      const ct = r.content_type.trim().toLowerCase().split(';')[0] ?? '';
-      const fn = r.filename.trim().toLowerCase();
-      const isTextual =
-        ct.startsWith('text/')
-        || ct === 'application/json'
-        || ct === 'application/xml'
-        || ct === 'application/javascript'
-        || ct === 'application/x-javascript'
-        || ct.endsWith('+xml')
-        || ct.endsWith('+json')
-        || /\.(?:csv|md|markdown|txt|json|xml|html?|ya?ml|log|ics|tsv)$/i.test(fn);
-      const MAX_INLINE_TEXT_B64_CHARS = 256 * 1024;
-      // Opaque, unreadable or truncated attachments make `isIncomplete(sessionId)` true (fail closed).
-      let isPartial = false;
-      const buildIncompleteTaintText = (excerpt?: string): string => {
-        isPartial = true;
-        const safeName = r.filename.trim() || 'attachment';
-        return `${safeName}\n${excerpt?.trim() || `[opaque-attachment:${ct || 'application/octet-stream'}]`}`;
-      };
+  private attachmentRow(attachmentId: string): AttachmentRow {
+    const row = this.db.query<AttachmentRow, [string]>(
+      `SELECT id, email_id AS emailId, filename, content_type AS contentType, size_bytes AS sizeBytes, created_at AS createdAt,
+         content_base64 AS contentBase64, remote_place AS remotePlace
+       FROM mod_email_attachments WHERE id = ?`,
+    ).get(attachmentId);
+    if (!row) throw new Error(`Email attachment not found: ${attachmentId}`);
+    return row;
+  }
 
-      const cleanedB64 = r.content_base64.replace(/\s+/g, '');
-      let taintText: string;
-      if (cleanedB64.length === 0 && r.size_bytes === 0) {
-        taintText = r.filename.trim() || 'attachment';
-      } else if (!isTextual || cleanedB64.length === 0) {
-        taintText = buildIncompleteTaintText();
-      } else if (cleanedB64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleanedB64)) {
-        taintText = buildIncompleteTaintText();
-      } else if (cleanedB64.length > MAX_INLINE_TEXT_B64_CHARS) {
-        const prefixB64 = cleanedB64.slice(0, MAX_INLINE_TEXT_B64_CHARS - (MAX_INLINE_TEXT_B64_CHARS % 4));
-        const excerpt = Buffer.from(prefixB64, 'base64').toString('utf8').replace(/\0/g, '');
-        taintText = buildIncompleteTaintText(excerpt);
-      } else {
-        const rawBuf = Buffer.from(cleanedB64, 'base64');
-        if (rawBuf.includes(0) || r.size_bytes > rawBuf.length) {
-          taintText = buildIncompleteTaintText(rawBuf.toString('utf8').replace(/\0/g, ''));
-        } else {
-          try {
-            taintText = `${r.filename}\n${new TextDecoder('utf-8', { fatal: true }).decode(rawBuf)}`;
-          } catch {
-            taintText = buildIncompleteTaintText();
-          }
-        }
-      }
-      this.transport?.taintLedger?.recordRead(normalizedSessionId, 'email', `attachment:${r.filename}`, taintText, { isPartial });
+  /** The mailbox on an IMAP server that a mail came from, and what stands for it in the ids of its mails. */
+  private async imapMailboxOf(accountId: string): Promise<{ readonly mailbox: ImapMailbox; readonly externalScope: string } | undefined> {
+    const sockets = { dnsLookupFn: this.transport?.dnsLookupFn, socketFactory: this.transport?.imapSocketFactory };
+    if (accountId === 'default') {
+      const configured = await this.resolveDefaultImapConfigAsync();
+      return configured ? { mailbox: { ...configured, ...sockets }, externalScope: configured.host } : undefined;
     }
+    const account = this.accounts.getAccount(accountId);
+    if (account?.provider !== 'imap-smtp' || !account.imapHost) return undefined;
+    const creds = await this.accounts.readCredentialsAsync(accountId);
+    if (!creds?.username || !creds.password) return undefined;
     return {
-      id: r.id,
-      emailId: r.email_id,
-      filename: r.filename,
-      contentType: r.content_type,
-      sizeBytes: r.size_bytes,
-      contentBase64: r.content_base64,
-      createdAt: r.created_at,
+      mailbox: { host: account.imapHost, port: account.imapPort ?? 993, user: creds.username, pass: creds.password, ...sockets },
+      externalScope: accountId,
     };
+  }
+
+  private async apiRequestOf(accountId: string, provider: 'gmail-oauth' | 'msgraph-oauth', signal: AbortSignal): Promise<AccountRequest | undefined> {
+    if (accountId === 'default') return provider === 'gmail-oauth' ? this.configuredGmail() : undefined;
+    if (this.accounts.getAccount(accountId)?.provider !== provider) return undefined;
+    return this.accounts.accountRequest(accountId, provider, signal);
+  }
+
+  /** Get a file out of the mail account that its mail came from. */
+  private async fetchAttachment(row: AttachmentRow, place: AttachmentPlace, signal: AbortSignal): Promise<Buffer> {
+    if (place.in === 'outlook' && place.isLink) {
+      throw new Error(`"${row.filename}" is not in the mail, which only has a link to it. Open the mail in Outlook to follow it.`);
+    }
+    const mail = this.db.query<{ accountId: string | null; uid: number | null; messageId: string | null }, [string]>(
+      'SELECT account_id AS accountId, uid, message_id AS messageId FROM mod_emails WHERE id = ?',
+    ).get(row.emailId);
+    const accountId = mail?.accountId ?? 'default';
+    const messageId = mail?.messageId ?? null;
+    const notConnected = (): Error => new Error(`"${row.filename}" cannot be fetched: the email account of this mail is not connected any more.`);
+    const load = async (): Promise<Buffer | undefined> => {
+      if (place.in === 'imap') {
+        const source = await this.imapMailboxOf(accountId);
+        if (!source) throw notConnected();
+        const uid = mail?.uid ?? 0;
+        return fetchImapFile({ ...source.mailbox, signal }, {
+          uid,
+          messageId,
+          isNumberedBy: (numbering) => row.emailId === externalMailId(`imap:${source.externalScope}:${numbering}:${uid}`),
+        }, place);
+      }
+      const request = await this.apiRequestOf(accountId, place.in === 'gmail' ? 'gmail-oauth' : 'msgraph-oauth', signal);
+      if (!request) throw notConnected();
+      if (place.in === 'gmail') return fetchGmailFile(mailApi('Gmail', request, signal), place);
+      const index = (attachmentsOfMails(this.db, [row.emailId]).get(row.emailId) ?? []).findIndex((a) => a.id === row.id);
+      return fetchOutlookFile(mailApi('Outlook', request, signal), { place, filename: row.filename, index, messageId });
+    };
+    const bytes = await load();
+    if (!bytes) throw new Error(`"${row.filename}" is not in the email account any more.`);
+    return bytes;
+  }
+
+  /** The file itself: as it is stored here, or fetched from the mail account the moment somebody opens it. */
+  private async attachmentBytes(row: AttachmentRow, signal?: AbortSignal): Promise<Buffer> {
+    if (!row.remotePlace) return Buffer.from(row.contentBase64, 'base64');
+    let bytes = this.openedFile?.id === row.id ? this.openedFile.bytes : undefined;
+    if (!bytes) {
+      const place = JSON.parse(row.remotePlace) as AttachmentPlace;
+      bytes = await runSingleFlight(
+        this.openingFiles,
+        row.id,
+        (shared) => this.fetchAttachment(row, place, AbortSignal.any([this.disposeController.signal, shared])),
+        signal,
+      );
+      if (this.disposed) throw new Error('EmailService has been disposed');
+      // The size in the list came from the mail account, which counts some files larger than they are.
+      if (bytes.length !== row.sizeBytes) this.db.query('UPDATE mod_email_attachments SET size_bytes = ? WHERE id = ?').run(bytes.length, row.id);
+    }
+    clearTimeout(this.openedFile?.timer);
+    const timer = setTimeout(() => { this.openedFile = undefined; }, KEEP_OPENED_MS);
+    unrefTimer(timer);
+    this.openedFile = { id: row.id, bytes, timer };
+    return bytes;
+  }
+
+  /** Opening a file from a mail marks the session as externally exposed, with as much of the file as can be compared. */
+  private recordOpened(sessionId: string | undefined, row: AttachmentRow, bytes: Buffer): void {
+    const reader = normalizeEmailSessionId(sessionId);
+    if (!reader || !this.isVerifiedSession(reader)) return;
+    const type = row.contentType.trim().toLowerCase().split(';')[0] ?? '';
+    const isTextual = /^text\/|^application\/(?:json|xml|(?:x-)?javascript)$|\+(?:xml|json)$/.test(type)
+      || /\.(?:csv|md|markdown|txt|json|xml|html?|ya?ml|log|ics|tsv)$/i.test(row.filename.trim());
+    let end = Math.min(bytes.length, MAX_COMPARED_BYTES);
+    // Not in the middle of a character of up to four bytes
+    while (end < bytes.length && end > MAX_COMPARED_BYTES - 3 && (bytes[end]! & 0xc0) === 0x80) end -= 1;
+    const text = isTextual ? fileText(bytes.subarray(0, end), row.contentType)?.trim() : undefined;
+    // What is not read as text, or not to its end, counts as not known.
+    const isPartial = bytes.length > 0 && (!isTextual || bytes.length > MAX_COMPARED_BYTES || bytes.includes(0) || !isUtf8(bytes));
+    const name = row.filename.trim() || 'attachment';
+    const source = `attachment:${row.filename}`;
+    this.exposure?.record(reader, 'email', source);
+    this.transport?.taintLedger?.recordRead(reader, 'email', source, text ? `${name}\n${text}` : name, { isPartial });
+  }
+
+  /** An attachment with its file; a very large one comes in pieces, each from its `offset` on. */
+  async getAttachment(attachmentId: string, sessionId?: string, offset = 0): Promise<AttachmentPiece> {
+    const row = this.attachmentRow(attachmentId);
+    const bytes = await this.attachmentBytes(row);
+    this.recordOpened(sessionId, row, bytes);
+    const { id, emailId, filename, contentType, createdAt } = row;
+    const end = offset + FILE_PIECE_BYTES;
+    return {
+      id, emailId, filename, contentType, createdAt,
+      sizeBytes: bytes.length,
+      contentBase64: bytes.subarray(offset, end).toString('base64'),
+      ...(end < bytes.length ? { nextOffset: end } : {}),
+    };
+  }
+
+  /** The same for a session that works with the file itself. */
+  async openAttachment(attachmentId: string, sessionId?: string, signal?: AbortSignal): Promise<ListedAttachment & { readonly bytes: Buffer }> {
+    const row = this.attachmentRow(attachmentId);
+    const bytes = await this.attachmentBytes(row, signal);
+    this.recordOpened(sessionId, row, bytes);
+    const { id, emailId, filename, contentType, createdAt } = row;
+    return { id, emailId, filename, contentType, createdAt, sizeBytes: bytes.length, bytes };
   }
 
   getThread(threadId: string, sessionId?: string): EmailMessageRecord[] {
@@ -1102,6 +1201,7 @@ export class EmailService {
       } else if (delta.historyReset) {
         this.supervisor.saveCursor({ accountId, mailbox: 'INBOX', historyId: null });
       }
+      this.catchUpAttachments(accountId, this.gmailLookUp(externalId, accountId), isAccountChanged);
       if (delta.historyReset) this.gmailChangesMissed.add(accountId);
       if (this.gmailChangesMissed.has(accountId) || !this.gmailFoldersChecked.has(accountId)) {
         try {
@@ -1141,6 +1241,10 @@ export class EmailService {
       if (inbox.syncedUntil !== undefined) {
         this.supervisor.saveCursor({ accountId, mailbox: 'INBOX', historyId: inbox.syncedUntil });
       }
+      this.catchUpAttachments(accountId, this.apiLookUp(accountId, 'msgraph-oauth', async (api, mail) => {
+        const id = mail.messageId ? await findOutlookMail(api, mail.messageId) : undefined;
+        return id === undefined ? undefined : outlookAttachments(api, id);
+      }), isAccountChanged);
       return { synced, provider: 'msgraph-oauth' };
     }
     const creds = await this.accounts.readCredentialsAsync(accountId);
@@ -1252,6 +1356,37 @@ export class EmailService {
         return new Map([...lists].map(([{ mail }, list]) => [mail, list]));
       },
     }, isStopped);
+  }
+
+  /** Looks up mails in Gmail or Outlook, one after the other. */
+  private apiLookUp(
+    accountId: string,
+    provider: 'gmail-oauth' | 'msgraph-oauth',
+    lookUp: (api: MailApi, mail: OldMail) => Promise<readonly ReceivedAttachment[] | undefined>,
+  ): OldMailLookUp {
+    return {
+      isImap: false,
+      atOnce: 1,
+      pauseMs: 0,
+      lookUp: async (mails) => {
+        const { signal } = this.disposeController;
+        const request = await this.apiRequestOf(accountId, provider, signal);
+        if (!request) throw new Error(`The email account "${accountId}" is not connected any more`);
+        const found = new Map<OldMail, AttachmentList>();
+        for (const mail of mails) {
+          const attachments = await lookUp(mailApi(provider === 'gmail-oauth' ? 'Gmail' : 'Outlook', request, signal), mail);
+          if (attachments) found.set(mail, { attachments, hasText: true });
+        }
+        return found;
+      },
+    };
+  }
+
+  private gmailLookUp(externalId: (gmailId: string) => string, accountId: string): OldMailLookUp {
+    return this.apiLookUp(accountId, 'gmail-oauth', (api, mail) => lookUpGmailAttachments(api, {
+      receivedAt: mail.receivedAt,
+      isIt: (gmailId) => externalMailId(externalId(gmailId)) === mail.id,
+    }));
   }
 
   private catchUpAttachments(accountId: string, lookUp: OldMailLookUp, isStopped: () => boolean): void {
@@ -1368,19 +1503,25 @@ export class EmailService {
     };
   }
 
+  /** Asks Gmail for the mailbox set up in the settings; undefined when that is not one of Gmail. */
+  private async configuredGmail(): Promise<AccountRequest | undefined> {
+    const token = await this.lookupAsync('GMAIL_ACCESS_TOKEN');
+    if (!token) return undefined;
+    return (url, within) => pinnedEmailHttpsFetch(url, this.transport?.fetchImpl ?? fetch, this.transport?.dnsLookupFn, {
+      headers: { authorization: `Bearer ${token}` },
+      signal: within,
+    });
+  }
+
   /** Sync inbound mail from the IMAP or Gmail mailbox set up in the settings into the local inbox store. */
   async syncInbound(limit = 10): Promise<{ readonly synced: number; readonly provider: 'imap' | 'gmail' | 'none' }> {
     if (this.disposed) {
       throw new Error('EmailService has been disposed');
     }
-    const gmailToken = await this.lookupAsync('GMAIL_ACCESS_TOKEN');
+    const gmail = await this.configuredGmail();
     if (this.disposed) return { synced: 0, provider: 'none' };
-    const fetchImpl = this.transport?.fetchImpl ?? fetch;
-    if (gmailToken) {
-      const request: GmailRequest = (url, maxMs = 15_000) => pinnedEmailHttpsFetch(url, fetchImpl, this.transport?.dnsLookupFn, {
-        headers: { authorization: `Bearer ${gmailToken}` },
-        signal: combineEmailSignals(maxMs, this.disposeController.signal),
-      });
+    if (gmail) {
+      const request: GmailRequest = (url, maxMs = 15_000) => gmail(url, combineEmailSignals(maxMs, this.disposeController.signal));
       const listResp = await request(
         `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${Math.min(25, Math.max(1, limit))}`,
       );
@@ -1418,9 +1559,11 @@ export class EmailService {
           ...(mail.receivedAt !== undefined ? { receivedAt: mail.receivedAt } : {}),
           folder,
           flags: mail.labels,
+          received: mail.attachments ?? 'not known',
         });
         synced += 1;
       }
+      this.catchUpAttachments('default', this.gmailLookUp(externalId, 'default'), () => this.disposed);
       try {
         const input = {
           accountId: 'default',

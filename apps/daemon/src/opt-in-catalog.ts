@@ -1162,7 +1162,9 @@ export function createDefaultOptInCatalog(deps: {
     // Personal Ops & Channels
     entry('mod-email', async () => {
       const { createEmailModule } = await import('@goodvibes/mod-email');
+      const { officeTextIn } = await import('@goodvibes/documents/text-file');
       return wrapModuleWithWarmSecrets(createEmailModule(deps.db, deps.exposure, undefined, {
+        officeText: officeTextIn,
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,

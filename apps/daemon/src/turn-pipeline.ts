@@ -852,7 +852,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         if (
           hctx.status === 'done'
           && cwd
-          && (hctx.toolName === 'write' || hctx.toolName === 'edit' || hctx.toolName === 'multi_edit' || hctx.toolName === 'undo_edit')
+          && (hctx.toolName === 'write' || hctx.toolName === 'edit' || hctx.toolName === 'multi_edit' || hctx.toolName === 'undo_edit' || toolDef?.writesPath)
           && writePath
         ) {
           codeIndexSchedulers.get(resolve(cwd))?.notifyToolWrite({ path: writePath });
@@ -1251,7 +1251,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             throw new Error(thrownMsg);
           }
           const toolEndMs = Date.now();
-          if (out.ok && (tool.name === 'write' || tool.name === 'edit' || tool.name === 'multi_edit' || tool.name === 'undo_edit')) {
+          if (out.ok && (tool.name === 'write' || tool.name === 'edit' || tool.name === 'multi_edit' || tool.name === 'undo_edit' || tool.writesPath)) {
             const reindexInput = tool.name === 'undo_edit' && out.summary ? { path: out.summary } : effectiveArgs;
             codeIndexSchedulers.get(resolve(ctx.workspaceRoot))?.notifyToolWrite(reindexInput);
             const argPath = effectiveArgs && typeof effectiveArgs === 'object' && !Array.isArray(effectiveArgs)

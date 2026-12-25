@@ -961,6 +961,7 @@ describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
       'modal.resource',
       'modal.onboarding',
       'modal.hosts',
+      'modal.mail',
       'modal.usage',
     ];
     expect(MODAL_KEY_CONTEXTS.length).toBe(expectedModalContexts.length);

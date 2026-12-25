@@ -51,6 +51,7 @@ import {
 import { diffOutput, diffText, unrefTimer } from '@goodvibes/contracts';
 import { canOpenFolder, isNoAccessError, scanReadableFiles, unreadableInRipgrepMessages, unreadableNote } from './file-search.ts';
 import { decodeFileText, encodeFileText, encodingName, readableFileText, shownFileText, type FileEncoding } from './file-text.ts';
+import { writeNewFile } from './new-file.ts';
 import { contentAfter, isUnchangedSince, takeBackChange, undoEntry, type UndoEntry } from './undo-change.ts';
 
 export {
@@ -282,6 +283,8 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly uiResourceUri?: string | undefined;
   /** The folder of the only project whose sessions get this tool; without it every session does. */
   readonly project?: string | undefined;
+  /** A tool of a module that puts a file into the project, under the name its input has in `path`. */
+  readonly writesPath?: boolean | undefined;
   /** Human-readable activity label shown live in WebUI/Desktop/CLI. */
   describeActivity(input: TInput, context?: ToolActivityContext): { readonly label: string; readonly detail?: string | undefined; readonly command?: string | undefined; readonly targetPaths?: readonly string[] | undefined };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
@@ -2778,25 +2781,26 @@ export class ToolRegistry {
       riskClass: reg.riskClass,
       description: reg.description,
       inputSchema: reg.inputSchema,
-      describeActivity: (input) => ({
-        label: reg.activityLabel ? reg.activityLabel(input) : `Running ${reg.name}`,
-      }),
+      ...(reg.writesPath ? { writesPath: true } : {}),
+      describeActivity: (input) => {
+        const path = reg.writesPath ? (input as { readonly path?: unknown }).path : undefined;
+        return {
+          label: reg.activityLabel ? reg.activityLabel(input) : `Running ${reg.name}`,
+          ...(typeof path === 'string' ? { detail: path, targetPaths: [path] } : {}),
+        };
+      },
       execute: async (input, ctx) => {
-        const modCtx: {
-          readonly cwd: string;
-          readonly workspaceRoot: string;
-          readonly sessionId: string;
-          readonly signal: AbortSignal;
-        } = {
+        const res = await reg.execute(input, {
           cwd: ctx.workspaceRoot,
           workspaceRoot: ctx.workspaceRoot,
           sessionId: ctx.sessionId,
           signal: ctx.signal,
-        };
-        const res = await reg.execute(input, modCtx);
+          ...(reg.writesPath ? { saveFile: (path: string, bytes: Uint8Array) => writeNewFile(ctx, path, bytes) } : {}),
+        });
         return {
           ok: !res.isError,
           output: res.output,
+          ...(res.images && res.images.length > 0 ? { images: res.images } : {}),
           ...(res.detail ? { summary: res.detail } : {}),
           ...(res.isError ? { error: res.output || `${reg.name} failed` } : {}),
         };

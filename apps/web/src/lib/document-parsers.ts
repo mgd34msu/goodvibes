@@ -14,6 +14,7 @@ import { safeAtob } from './safe-browser.ts';
 
 export {
   DocumentSafetyLimitError,
+  MAX_DOCUMENT_BYTES,
   parseDocxDocument,
   parsePptxDocument,
   parseSafeZipArchive,

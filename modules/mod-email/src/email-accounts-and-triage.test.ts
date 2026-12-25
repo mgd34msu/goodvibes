@@ -233,7 +233,7 @@ describe('mod-email', () => {
       contentBase64: Buffer.from('%PDF-1.4').toString('base64'),
     });
     expect(svc.listEmailAttachments(thread[0]!.id).length).toBe(1);
-    const downloaded = svc.getAttachment(att.id, 'sess-att');
+    const downloaded = await svc.getAttachment(att.id, 'sess-att');
     expect(downloaded.filename).toBe('receipt.pdf');
     expect(exposure.isExposed('sess-att')).toBe(true);
 
@@ -1041,9 +1041,9 @@ describe('mod-email', () => {
         contentBase64: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]).toString('base64'),
       });
 
-      svc.getAttachment(txtAtt.id, 'sess-att-r4');
-      svc.getAttachment(csvAtt.id, 'sess-att-r4');
-      svc.getAttachment(pngAtt.id, 'sess-att-r4');
+      await svc.getAttachment(txtAtt.id, 'sess-att-r4');
+      await svc.getAttachment(csvAtt.id, 'sess-att-r4');
+      await svc.getAttachment(pngAtt.id, 'sess-att-r4');
 
       const sources = taintLedger.getSources('sess-att-r4');
       const txtSrc = sources.find((s) => s.origin === 'attachment:notes.txt');

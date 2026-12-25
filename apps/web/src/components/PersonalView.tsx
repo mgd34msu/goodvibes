@@ -1335,7 +1335,7 @@ export function PersonalView(props: {
                         {listsOwnMail ? `To: ${em.toAddr}` : `From: ${em.fromAddr}`}
                       </div>
                       <div>{em.body}</div>
-                      <MailAttachments attachments={em.attachments} />
+                      <MailAttachments client={client} attachments={em.attachments} onNotify={onNotify} />
                     </div>
                   ))
                 )}
@@ -1370,7 +1370,7 @@ export function PersonalView(props: {
                     <div className="gv-muted" style={{ fontSize: 12 }}>
                       From: {selectedEmail.fromAddr}{selectedEmail.toAddr ? ` · To: ${selectedEmail.toAddr}` : ''}
                     </div>
-                    <MailAttachments attachments={selectedEmail.attachments} />
+                    <MailAttachments client={client} attachments={selectedEmail.attachments} onNotify={onNotify} />
                     {selectedEmail.body.trim() ? (
                       <pre className="gv-code" style={{ whiteSpace: 'pre-wrap', maxHeight: 240, overflowY: 'auto' }}>{selectedEmail.body}</pre>
                     ) : (

@@ -455,7 +455,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     },
     onToolResult: ({ toolName, args, result, workspaceRoot: wsRoot }) => {
       if (!result.ok) return;
-      if (toolName === 'write' || toolName === 'edit' || toolName === 'multi_edit' || toolName === 'undo_edit') {
+      if (toolName === 'write' || toolName === 'edit' || toolName === 'multi_edit' || toolName === 'undo_edit' || tools.get(toolName)?.writesPath) {
         const reindexInput = toolName === 'undo_edit' && result.summary ? { path: result.summary } : args;
         codeIndexSchedulers.get(resolve(wsRoot))?.notifyToolWrite(reindexInput);
         const argPath = args && typeof args === 'object' && !Array.isArray(args)

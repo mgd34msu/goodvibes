@@ -8,15 +8,15 @@ import {
   parseListedMailboxes,
   quoteImapString,
 } from './imap-protocol.ts';
-import type { ImapMailbox } from './imap.ts';
-import { parseBodyStructure, selectBodyParts } from './mime.ts';
+import { readSectionPiece, type ImapMailbox } from './imap.ts';
+import { decodeTransferEncoding, parseBodyStructure, selectBodyParts } from './mime.ts';
 import {
   connectPinnedMailSocket,
   createLineSocketReader,
   resolveSafeMailDestination,
   type ImapResponseChunk,
 } from './pinned-transport.ts';
-import { attachmentsInImapMail, type AttachmentList } from './received-attachments.ts';
+import { attachmentsInImapMail, type AttachmentList, type AttachmentPlace } from './received-attachments.ts';
 
 export interface KnownMail {
   /** The number it had in the inbox, for as long as the server numbers its mails the way `uidValidity` stands for. */
@@ -136,6 +136,50 @@ async function readKnownMails<M extends KnownMail, T>(
   } finally {
     connection.end();
   }
+}
+
+/** A little less than the most a server may send at once. */
+const PIECE_BYTES = 200 * 1024;
+/** So many pieces are asked for before the first of them is here; a server far away is then not waited for each time. */
+const PIECES_AHEAD = 4;
+
+async function readSection({ send, answerTo }: Connection, uid: number, section: string): Promise<Buffer | undefined> {
+  const pieces: Buffer[] = [];
+  const asked: Array<{ readonly tag: string; readonly from: number }> = [];
+  let next = 0;
+  const askForNext = (): void => {
+    asked.push({ tag: send(`UID FETCH ${uid} (BODY.PEEK[${section}]<${next}.${PIECE_BYTES}>)`), from: next });
+    next += PIECE_BYTES;
+  };
+  askForNext();
+  for (let piece = asked.shift(); piece; piece = asked.shift()) {
+    const { isOk, status, chunks } = await answerTo(piece.tag);
+    if (!isOk) throw new Error(`The mail server did not send the file: ${status.replace(/^\S+\s+/, '')}`);
+    const sent = readSectionPiece(chunks, section);
+    if (!sent) return pieces.length === 0 ? undefined : Buffer.concat(pieces);
+    // Some servers send all of it, whatever they were asked for
+    if (sent.origin === undefined) return sent.bytes;
+    if (sent.origin !== piece.from) throw new Error('The mail server sent the wrong part of the file');
+    pieces.push(sent.bytes);
+    if (sent.bytes.length < PIECE_BYTES) return Buffer.concat(pieces);
+    // Bun closes an encrypted connection that is written to while it still hands over what came in, so that ends first.
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+    while (asked.length < PIECES_AHEAD) askForNext();
+  }
+  return undefined;
+}
+
+/** A file attached to a mail; undefined when it is not in the mail account any more. */
+export async function fetchImapFile(
+  mailbox: ImapMailbox,
+  mail: KnownMail,
+  place: Extract<AttachmentPlace, { in: 'imap' }>,
+): Promise<Buffer | undefined> {
+  const found = await readKnownMails(mailbox, [mail], async (connection, uid) => {
+    const raw = await readSection(connection, uid, place.section);
+    return raw && decodeTransferEncoding(raw, place.encoding);
+  });
+  return found.get(mail);
 }
 
 /** What the mails have attached. Those that are gone are missing from the answer. */

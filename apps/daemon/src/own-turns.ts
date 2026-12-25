@@ -3,7 +3,7 @@
  * waits for has ended.
  */
 import { randomUUID } from 'node:crypto';
-import { ownTurnText, unrefTimer, type DriverId, type MessageRecord } from '@goodvibes/contracts';
+import { MISSING_OWN_TURN_NOTE, ownTurnText, unrefTimer, type DriverId, type MessageRecord } from '@goodvibes/contracts';
 import type { DriverOwnTurn, DriverOwnTurnContent } from '@goodvibes/driver-core';
 import type { EventSink, OwnTurnOwner, OwnTurnRequest, SessionEngine, TurnExecutionContext } from '@goodvibes/kernel';
 import type { ActiveDriverSessionEntry } from './daemon-context.ts';
@@ -139,7 +139,7 @@ export class OwnTurns implements OwnTurnOwner {
 
   private sayMissing(sessionId: string, messageId: string, driverId: DriverId, isHeld: boolean): void {
     try {
-      this.engine.addNote({ sessionId, id: `own-turn-${messageId}`, tone: 'error', text: this.missingText(driverId, isHeld) });
+      this.engine.addNote({ sessionId, id: `${MISSING_OWN_TURN_NOTE}${messageId}`, tone: 'error', text: this.missingText(driverId, isHeld) });
     } catch { /* the store that fails here is the one the note would go to */ }
   }
 

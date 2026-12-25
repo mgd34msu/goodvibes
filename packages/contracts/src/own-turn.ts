@@ -30,6 +30,9 @@ export interface OwnTurnReason {
   readonly causes: readonly OwnTurnCause[];
 }
 
+/** How the id of a note begins that says that such a turn, or what the program did in it, is missing. */
+export const MISSING_OWN_TURN_NOTE = 'own-turn-';
+
 const MAX_NAME_CHARS = 80;
 const MAX_NAMED_CAUSES = 3;
 
@@ -89,6 +92,11 @@ export function ownTurnText({ causes }: OwnTurnReason, program: string): string 
     return [`${count} ${word}`];
   });
   return `${causes.length} ${kind}: ${counts.join(', ')}`;
+}
+
+/** What people read of a stored message. Of an own turn that is its line, not what the program was sent. */
+export function shownMessage({ content, ownTurn }: { readonly content: string; readonly ownTurn?: OwnTurnReason | undefined }): string {
+  return ownTurn && !ownTurn.isHeld ? ownTurnText(ownTurn, 'The program') : content;
 }
 
 /** The names the line leaves something out of, whole. */

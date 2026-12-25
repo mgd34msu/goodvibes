@@ -1,0 +1,86 @@
+import { useState, type ReactNode } from 'react';
+import { ChevronDown, ChevronRight, GitBranch, RotateCcw } from 'lucide-react';
+import type { MessageRecord, OwnTurnReason } from '@goodvibes/contracts';
+import { ownTurnDetail, ownTurnResult, shownMessage } from '@goodvibes/contracts/own-turn';
+
+const DOTS = { finished: 'done', failed: 'error', cancelled: '', update: 'running', unknown: '' } as const;
+
+/** Stands where a turn of the program would that could not be kept. */
+export function MissingTurnRow({ text }: { readonly text: string }) {
+  return (
+    <div className="gv-message-wrap">
+      <div className="gv-message gv-own-turn">
+        <span className="gv-own-turn-head">
+          <span className="gv-dot error" />
+          <span className="gv-own-turn-text">{text}</span>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/** Stands where a message of the user would, when the program went on by itself. */
+export function OwnTurnRow(props: {
+  readonly message: MessageRecord;
+  readonly ownTurn: OwnTurnReason;
+  readonly index: number;
+  readonly totalCount: number;
+  readonly isFolded: boolean;
+  readonly isSearchHit: boolean;
+  readonly branchActionBusy: boolean;
+  readonly trailingCard?: ReactNode | undefined;
+  readonly onRegisterRef: (messageId: string, el: HTMLElement | null) => void;
+  /** Goes to the row of the helper that this call started, when that row is loaded. */
+  readonly helperRow: (callId: string) => (() => void) | undefined;
+  readonly onForkAt: (msg: MessageRecord) => void;
+  readonly onRequestRewind: (msg: MessageRecord) => void;
+}) {
+  const { message, ownTurn, index, totalCount, isFolded, isSearchHit, branchActionBusy, trailingCard } = props;
+  const { onRegisterRef, helperRow, onForkAt, onRequestRewind } = props;
+  const [isOpen, setIsOpen] = useState(false);
+  const detail = ownTurnDetail(ownTurn);
+  const helpers = ownTurn.causes.flatMap(({ kind, callId, name = 'helper' }) => {
+    const onShow = kind === 'helper' && callId !== undefined ? helperRow(callId) : undefined;
+    return onShow ? [{ callId, name, onShow }] : [];
+  });
+  const line = (
+    <>
+      <span className={`gv-dot ${DOTS[ownTurnResult(ownTurn.causes)]}`} />
+      <span className="gv-own-turn-text">{shownMessage(message)}</span>
+    </>
+  );
+  return (
+    <div className={`gv-message-wrap ${isFolded ? 'gv-folded' : ''}`} data-message-index={index}>
+      <article
+        ref={(el) => onRegisterRef(message.id, el)}
+        aria-posinset={index + 1}
+        aria-setsize={totalCount}
+        className={`gv-message gv-own-turn ${isSearchHit ? 'search-match' : ''}`}
+      >
+        <div className="gv-own-turn-line">
+          {detail === undefined ? <span className="gv-own-turn-head">{line}</span> : (
+            <button type="button" className="gv-own-turn-head" aria-expanded={isOpen} onClick={() => setIsOpen((v) => !v)}>
+              {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              {line}
+            </button>
+          )}
+          {helpers.map(({ callId, name, onShow }) => (
+            <button key={callId} type="button" className="gv-btn" onClick={onShow}>
+              {helpers.length === 1 ? 'Show helper' : `Show ${name}`}
+            </button>
+          ))}
+          <div className="gv-msg-actions">
+            <button type="button" className="gv-icon-btn" title="Fork session from here" disabled={branchActionBusy} onClick={() => onForkAt(message)}>
+              <GitBranch size={13} />
+            </button>
+            <button type="button" className="gv-icon-btn" title="Rewind conversation to this point" onClick={() => onRequestRewind(message)}>
+              <RotateCcw size={13} />
+            </button>
+          </div>
+        </div>
+        {isOpen && detail !== undefined && <pre className="gv-code">{detail}</pre>}
+      </article>
+      {trailingCard}
+    </div>
+  );
+}

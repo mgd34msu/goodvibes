@@ -5,10 +5,10 @@
  */
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { DRIVER_IDS, HOME_FIELD, type DriverId } from '@goodvibes/contracts';
 import type { RecordingProgram } from '@goodvibes/contracts/usage';
-import { ANTIGRAVITY_APP_DATA_NAME } from '@goodvibes/driver-antigravity';
+import { antigravityProfilePaths } from '@goodvibes/driver-antigravity';
 import { accountEnv, expandHome, resolveIsolatedHarnessProfileDir } from '@goodvibes/driver-core';
 import { MuseAgentDriver } from '@goodvibes/driver-muse';
 import { OpenCodeAgentDriver } from '@goodvibes/driver-opencode';
@@ -52,9 +52,7 @@ function recordsOf({ driverId, acpAgentId, id, stored }: FormerAccount, dataDir:
     case 'claude-code':
       return of('claude-code', typed ? [expandHome(typed)] : claudeFolders(dataDir, id));
     case 'antigravity':
-      return of('antigravity', [
-        join(resolveIsolatedHarnessProfileDir('antigravity', dataDir, `p-${digest(id, 16)}`), 'gemini', ANTIGRAVITY_APP_DATA_NAME),
-      ]);
+      return of('antigravity', [antigravityProfilePaths(dataDir, id).appDataDir]);
     case 'opencode':
       return of('opencode', [new OpenCodeAgentDriver({ env: accountEnv(process.env, variables) }).recordFolders().account]);
     case 'muse':
@@ -97,18 +95,57 @@ export async function letGoOfFormerAccounts(
 }
 
 /**
- * Up to 4.2 a setting could name the one account that all conversations of a program ran on. Claude Code
- * goes on in its folder. Call before the accounts are read.
+ * Up to 4.3 a setting could name the one account that all conversations of a program ran on, and 4.4 made an
+ * account of it that more could be set for. The program goes on with it, in its folder. Call before the
+ * accounts are read.
  */
-export function takeOverNamedAccount({ dataDir, sink }: Pick<DaemonContext, 'dataDir' | 'sink'>): void {
+export function takeOverNamedAccounts({ dataDir, secrets, sink }: Pick<DaemonContext, 'dataDir' | 'secrets' | 'sink'>): void {
   const all = sink.getSetting<unknown>('drivers.profiles', undefined);
-  const named = sink.getSetting<unknown>('drivers.claude-code.profileId', undefined)
-    ?? (all && typeof all === 'object' ? (all as Readonly<Record<string, unknown>>)['claude-code'] : undefined);
-  const id = typeof named === 'string' ? named.trim() : '';
-  const folder = id && id !== 'default' ? claudeFolders(dataDir, id).find((known) => existsSync(known)) : undefined;
-  if (folder) {
-    sink.db.query("INSERT OR IGNORE INTO daemon_program_accounts (driver_id, acp_agent_id, account_json) VALUES ('claude-code', '', ?)")
-      .run(JSON.stringify({ fields: { [HOME_FIELD]: folder } } satisfies StoredAccount));
+  for (const driverId of ['claude-code', 'antigravity'] as const) {
+    const folderOf = (id: string): string | undefined => (driverId === 'claude-code'
+      ? claudeFolders(dataDir, id)
+      : [antigravityProfilePaths(dataDir, id).profileDir]).find((folder) => existsSync(folder));
+    const named = sink.getSetting<unknown>(`drivers.${driverId}.profileId`, undefined)
+      ?? (all && typeof all === 'object' ? (all as Readonly<Record<string, unknown>>)[driverId] : undefined);
+    const asked = typeof named === 'string' ? named.trim() : '';
+    if (asked && asked !== 'default' && folderOf(asked)) {
+      sink.db.query("INSERT OR IGNORE INTO daemon_program_accounts (driver_id, acp_agent_id, account_json) VALUES (?, '', ?)")
+        .run(driverId, JSON.stringify({ profile: asked } satisfies StoredAccount));
+    }
+    sink.deleteSetting(`drivers.${driverId}.profileId`);
+
+    const row = sink.db
+      .query<{ account_json: string }, [string]>("SELECT account_json FROM daemon_program_accounts WHERE driver_id = ? AND acp_agent_id = ''")
+      .get(driverId);
+    let stored: StoredAccount = {};
+    try {
+      if (row) stored = JSON.parse(row.account_json) as StoredAccount;
+    } catch {
+      // Said where the accounts are read.
+    }
+    const { profile, ...others } = stored;
+    if (profile === undefined) continue;
+    const names = accountSecretNames({ driverId }, stored);
+    const former = accountSecretNames({ driverId }, stored, profile);
+    let hasAll = true;
+    for (const [at, name] of names.entries()) {
+      const value = secrets.get(`drivers.account.${former[at]}`);
+      if (value) {
+        secrets.set(`drivers.account.${name}`, value, 'daemon-needed');
+        secrets.delete(`drivers.account.${former[at]}`);
+      } else {
+        // The store may be locked now and open at the next start.
+        hasAll &&= secrets.has(`drivers.account.${name}`);
+      }
+    }
+    if (driverId === 'antigravity') continue;
+    const folder = others.fields?.[HOME_FIELD]?.trim() ? undefined : folderOf(profile);
+    const next: StoredAccount = {
+      ...others,
+      ...(folder ? { fields: { ...others.fields, [HOME_FIELD]: folder } } : {}),
+      ...(hasAll ? {} : { profile }),
+    };
+    sink.db.query("UPDATE daemon_program_accounts SET account_json = ? WHERE driver_id = ? AND acp_agent_id = ''").run(JSON.stringify(next), driverId);
   }
-  for (const key of ['drivers.claude-code.profileId', 'drivers.antigravity.profileId', 'drivers.profiles']) sink.deleteSetting(key);
+  sink.deleteSetting('drivers.profiles');
 }

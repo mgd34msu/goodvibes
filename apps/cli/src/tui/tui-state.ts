@@ -33,6 +33,7 @@ import type {
   WorkspaceModalOptions,
 } from '../commands.ts';
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
+import { accountLoginName } from '../program-login.ts';
 import { programOf } from '../program-models.ts';
 import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
 import { attachedFilesNotice, readSentPrompt } from '../tui-helpers.ts';
@@ -86,6 +87,7 @@ import {
   type BracketedPasteTrackerState,
   type TerminalPalette,
 } from './palette-probe.ts';
+import type { ProgramAccountsScreen } from './program-accounts.ts';
 import type { MarkdownRow } from './markdown-table.ts';
 import { renderMarkdownRows, StreamingMarkdownRenderer } from './renderer.ts';
 import { BookmarkStore, SelectionManager, type ClipboardContent, type CopyOutcome } from './selection-clipboard.ts';
@@ -113,6 +115,7 @@ export const PASTE_INACTIVITY_TIMEOUT_MS = 10_000;
 export type { WorkspaceModalKind } from '../commands.ts';
 
 export type ActiveWorkspaceModal =
+  | ProgramAccountsScreen
   | {
       readonly kind: 'context';
       readonly sessionId?: string | undefined;
@@ -1424,7 +1427,7 @@ function drawReplyEnd(s: TuiSessionState, { usage, state, error }: ReplyEnd): re
 
 function programToSignInTo(s: TuiSessionState): string | undefined {
   const program = programOf(getActiveSession(s));
-  return program && (program.acpAgentId ?? program.driverId);
+  return program && accountLoginName({ driverId: program.driverId, acpAgentId: program.acpAgentId, profileId: program.accountId });
 }
 
 export function pruneTranscriptOverflow(s: TuiSessionState): void {

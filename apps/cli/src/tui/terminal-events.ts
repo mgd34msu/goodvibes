@@ -44,6 +44,7 @@ import { MAX_ROWS_TO_OPEN, searchedClosedRow } from './closed-matches.ts';
 import { openWithDesktop, writeFullTable } from './full-table.ts';
 import { tableAsRecords } from './markdown-table.ts';
 import { filterPickerItems } from './palette.ts';
+import { clickProgramAccount, pasteIntoProgramAccounts } from './program-accounts.ts';
 import { openProgramServer } from './program-sign-in.ts';
 import { getActiveSlashCompletions } from './render-frame.ts';
 import { copyToClipboard, readClipboard, SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
@@ -573,6 +574,8 @@ export function handleTerminalEvent(
                 }
               }
             }
+          } else if (tui.activeWorkspaceModal?.kind === 'program-accounts') {
+            clickProgramAccount(tui, actions, tui.activeWorkspaceModal, hit.id);
           } else if (tui.activeWorkspaceModal?.kind === 'program-server') {
             const idx = hit.id.startsWith('pserver:') ? Number.parseInt(hit.id.slice('pserver:'.length), 10) : -1;
             if (idx >= 0) {
@@ -873,6 +876,8 @@ export function handleTerminalEvent(
           wm.selectedIndex = 0;
         }
         actions.renderNow();
+      } else if (wm.kind === 'program-accounts') {
+        pasteIntoProgramAccounts(tui, actions, wm, singleLinePaste);
       } else if (wm.kind === 'program-server') {
         if (wm.mode === 'sign-in') {
           wm.codeDraft += singleLinePaste;

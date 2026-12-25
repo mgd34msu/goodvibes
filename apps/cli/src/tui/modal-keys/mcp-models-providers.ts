@@ -1114,7 +1114,12 @@ export function handleDriversModalKey(
         actions.setTransientStatus(`Driver switch error: ${err instanceof Error ? err.message : String(err)}`);
       });
   } else if (!ev.ctrl && !ev.alt) {
-    const setup = wm.drivers[wm.selectedIndex]?.setup;
+    const picked = wm.drivers[wm.selectedIndex];
+    if (ev.char === 'a' && picked && picked.id !== 'native') {
+      void actions.openWorkspaceModal('program-accounts', { initialQuery: picked.id });
+      return;
+    }
+    const setup = picked?.setup;
     const change = setup && driverSetupKeys(setup).find(({ key }) => key === ev.char);
     if (!change) return;
     wm.statusNotice = undefined;

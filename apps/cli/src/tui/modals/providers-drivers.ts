@@ -824,6 +824,7 @@ export function buildDriversModal(input: {
     hints: [
       ['↑↓', 'move'],
       ['⏎', 'switch driver'],
+      ...(focused && focused.id !== 'native' ? [['a', 'accounts and settings'] satisfies KitHint] : []),
       ...(focused?.setup ? driverSetupKeys(focused.setup).map(({ key, label }): [string, string] => [key, label]) : []),
       ['esc', 'close'],
     ],

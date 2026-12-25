@@ -118,6 +118,7 @@ export type WorkspaceModalKind =
   | 'model'
   | 'providers'
   | 'drivers'
+  | 'program-accounts'
   | 'permissions'
   | 'effort'
   | 'setup'

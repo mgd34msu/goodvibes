@@ -4,6 +4,9 @@ import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
   DRIVER_IDS,
+  FIRST_ACCOUNT,
+  HISTORY_AS_TEXT,
+  isHistoryTokens,
   isSignInLink,
   isSwitchOn,
   parseAutonomyLevel,
@@ -39,12 +42,14 @@ import {
   effortItems,
   loadPrograms,
   OPTIONS_ITEM,
+  pickedAccount,
   pickedProgramModel,
   pickModelOptions,
   programModelItems,
   programOf,
   programTitle,
   REFRESH_ITEM,
+  sessionAccounts,
   setSessionEffort,
   setSessionModel,
   SIGN_IN_ITEM,
@@ -95,6 +100,7 @@ import {
   sweepPaletteReplies,
   type OscReplyEvent,
 } from './palette-probe.ts';
+import { openProgramAccounts } from './program-accounts.ts';
 import { showProgramSetups } from './program-setups.ts';
 import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts';
 import { renderTuiFrame } from './render-frame.ts';
@@ -310,16 +316,18 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const pickProgramModel = async (program: ProgramChoice, forceRefresh = false): Promise<void> => {
     const session = getActiveSession(tui);
     const hostGen = tui.hostGen;
+    const accounts = await sessionAccounts(tui.client, session);
+    if (tui.closed || tui.hostGen !== hostGen) return;
     let list: ProgramModels | undefined;
     const picking = openModalPicker({
-      title: `${programTitle(program)}: models of your account`,
-      items: programModelItems(program, session, undefined, true),
+      title: `${programTitle(program, accounts)}: models of your account`,
+      items: programModelItems(program, session, undefined, true, undefined, accounts),
       placeholder: 'Filter models...',
     });
     const opened = tui.modalGen;
     const show = (isAsking: boolean, loadError?: string): void => {
       if (tui.closed || tui.modalGen !== opened || tui.modal?.kind !== 'picker') return;
-      const items = programModelItems(program, session, list, isAsking, loadError);
+      const items = programModelItems(program, session, list, isAsking, loadError, accounts);
       const focusedId = filterPickerItems(tui.modal.items, tui.modal.query)[tui.modal.selectedIndex]?.id;
       const kept = filterPickerItems(items, tui.modal.query).findIndex((item) => item.id === focusedId);
       tui.modal = { ...tui.modal, items, selectedIndex: Math.max(0, kept) };
@@ -332,8 +340,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const picked = await picking;
     if (!picked || tui.closed || tui.hostGen !== hostGen) return;
     if (picked.id === REFRESH_ITEM) return pickProgramModel(program, true);
+    const accountId = pickedAccount(picked);
+    if (accountId) return pickProgramModel({ ...program, accountId });
     if (picked.id === SIGN_IN_ITEM) {
-      await openWorkspaceModal('providers', { initialQuery: program.acpAgentId ?? program.driverId });
+      const { driverId, acpAgentId } = program;
+      await openWorkspaceModal('providers', {
+        initialQuery: acpAgentId ?? driverId,
+        ...(accounts.length > 1 ? { signInTo: { driverId, acpAgentId, profileId: program.accountId } } : {}),
+      });
       return;
     }
     if (picked.id === OPTIONS_ITEM) {
@@ -353,8 +367,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const choice = pickedProgramModel(picked);
     if (!choice) return;
     try {
-      const notice = await setSessionModel(tui.client, session, choice.modelId);
-      const changed = choice.modelId ? `Model set to "${choice.modelId}"` : `${programTitle(program)} uses its own default model`;
+      const notice = await setSessionModel(tui.client, session, choice.modelId, program.accountId);
+      const title = programTitle(program, accounts);
+      const isOther = program.accountId !== (session.accountId ?? FIRST_ACCOUNT);
+      const changed = choice.modelId ? `Model set to "${choice.modelId}"${isOther ? ` with ${title}` : ''}` : `${title} uses its own default model`;
       setTransientStatus(notice ? `${changed}. ${notice}` : changed);
     } catch (err) {
       setTransientStatus(`Model error: ${err instanceof Error ? err.message : String(err)}`);
@@ -1062,6 +1078,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         providersRes,
         mcpRes,
         programSwitches,
+        historyRes,
       ] = await Promise.all([
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'model.reasoningEffort' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'context.autoCompactThreshold' }).catch(() => null),
@@ -1092,6 +1109,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
             value: isSwitchOn(option, stored?.value) ? 'on' : 'off',
           };
         })),
+        tui.client.call<{ value?: unknown }>('settings.get', { key: HISTORY_AS_TEXT.key }).catch(() => null),
       ]);
       if (isStaleOpen()) return;
       tui.autonomyFallbackActive = Boolean(autonomyRes?.fallbackActive);
@@ -1135,6 +1153,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const authProvider = typeof authProviderRes?.value === 'string' && authProviderRes.value.trim()
         ? authProviderRes.value.trim()
         : 'openai';
+      const historyTokens = isHistoryTokens(historyRes?.value) ? historyRes.value : HISTORY_AS_TEXT.initial;
       const curAutonomy = getCurrentAutonomyLevel(tui);
       const themeChoices = ['auto', ...getAllTuiThemes(tui.dataDir).map((t) => t.id)];
       const entries: SettingsModalEntry[] = [
@@ -1186,6 +1205,25 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           choices: [...REASONING_EFFORTS],
         },
         ...programSwitches,
+        {
+          id: 'cycle:historyTokens',
+          category: 'Models',
+          label: `${HISTORY_AS_TEXT.label} (tokens)`,
+          description: HISTORY_AS_TEXT.description,
+          kind: 'cycle',
+          settingKey: HISTORY_AS_TEXT.key,
+          value: String(historyTokens),
+          choices: [...new Set([HISTORY_AS_TEXT.least, 4_000, 8_000, HISTORY_AS_TEXT.initial, 32_000, 48_000, HISTORY_AS_TEXT.most, historyTokens])]
+            .sort((a, b) => a - b).map(String),
+        },
+        {
+          id: 'open:program-accounts',
+          category: 'Models',
+          label: 'Accounts of Other Programs',
+          description: 'Claude Code, Codex and the other programs: their accounts, sign-in, settings, variables and models.',
+          kind: 'action',
+          value: 'Open',
+        },
         {
           id: 'cycle:authProvider',
           category: 'Models',
@@ -1578,6 +1616,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         }
       }
       renderNow();
+      return;
+    }
+
+    if (kind === 'program-accounts') {
+      openProgramAccounts(tui, actions, opts?.initialQuery);
       return;
     }
 
@@ -2140,6 +2183,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:model', label: 'Model Workspace (/model)', category: 'Modal', detail: 'Live models.dev & provider catalog with context windows and pricing' },
       { id: '__modal:providers', label: 'Providers & Auth (/providers)', category: 'Modal', detail: 'Configure API keys, OAuth sign-in, and refresh live models across 50+ providers' },
       { id: '__modal:driver', label: 'Drivers & Harnesses (/drivers)', category: 'Modal', detail: 'GoodVibes Native, Claude Code, Codex, OpenCode, Muse, ACP' },
+      { id: '__modal:program-accounts', label: 'Accounts of Other Programs', category: 'Modal', detail: 'Several Claude Code or Codex accounts, their settings, variables and models' },
       { id: '__modal:permissions', label: 'Permissions & Safety (/permissions)', category: 'Modal', detail: 'Remembered rules, hard-deny never-run patterns, and session exposure' },
       { id: '__modal:mode', label: 'Switch Permission Mode (/mode)', category: 'Modal', detail: PERMISSION_MODES.join(' · ') },
       { id: '__modal:effort', label: 'Set Reasoning Effort (/effort)', category: 'Modal', detail: REASONING_EFFORTS.join(' · ') },
@@ -2191,6 +2235,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:setup') { await openWorkspaceModal('setup'); return; }
     if (picked.id === '__modal:model') { await openWorkspaceModal('model'); return; }
     if (picked.id === '__modal:providers') { await openWorkspaceModal('providers'); return; }
+    if (picked.id === '__modal:program-accounts') { await openWorkspaceModal('program-accounts'); return; }
     if (picked.id === '__modal:permissions') { await openWorkspaceModal('permissions'); return; }
     if (picked.id === '__modal:diff') { await openWorkspaceModal('changes'); return; }
     if (picked.id === '__modal:blocks') { await openBlockActionsModal(); return; }

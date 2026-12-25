@@ -1,4 +1,4 @@
-import { inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
+import { accountTrouble, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
 import { holdsOnlyStarted } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
@@ -31,6 +31,9 @@ import {
   ONBOARDING_TOPICS,
   type SettingsLiveContext,
 } from './modals.ts';
+import { programOf } from '../program-models.ts';
+import { buildProgramAccountsModal } from './modals/program-accounts.ts';
+import { programAccountsOnScreen } from './program-accounts.ts';
 import { programServerOnScreen } from './program-sign-in.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
 import { getThemeTokens, isLightTuiTheme } from './themes.ts';
@@ -183,6 +186,8 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.providers.length}|${wm.providers.filter((p) => p.configured).length}|${wm.query}|${wm.filter}|${wm.selectedIndex}|${wm.mode}|${wm.keyDraft}|${wm.codeDraft}|${wm.setKeyTarget?.id ?? ''}|${wm.oauthInfo?.flowId ?? ''}:${wm.oauthInfo?.message ?? ''}:${wm.oauthInfo?.userCode ?? ''}|${wm.refreshing ? 1 : 0}|${wm.loadTicket}|${wm.statusNotice ?? ''}|${wm.showsEmail ? 1 : 0}|${JSON.stringify([wm.programSignIn, wm.providers.map((p) => p.program?.status)])}`;
     case 'drivers':
       return `${base}|${JSON.stringify(wm.drivers.map(({ id, installed, authenticated, signInUnknown, active, setup }) => [id, installed, authenticated, signInUnknown, active, setup]))}|${wm.selectedIndex}|${wm.statusNotice ?? ''}`;
+    case 'program-accounts':
+      return `${base}|${JSON.stringify(programAccountsOnScreen(s, wm))}`;
     case 'program-server':
       return `${base}|${wm.selectedIndex}|${JSON.stringify([wm.server, programServerOnScreen(s, wm).known, wm.programSignIn])}|${wm.codeDraft}|${wm.statusNotice ?? ''}`;
     case 'permissions': {
@@ -392,6 +397,10 @@ function buildWorkspaceModalLayerUncached(
       tokens,
     });
     return { kind: 'surface', title: 'Agent Drivers & Harnesses', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+  }
+  if (wm.kind === 'program-accounts') {
+    const layer = buildProgramAccountsModal({ cols, rows, ...programAccountsOnScreen(s, wm), isLight, tokens });
+    return { kind: 'surface', title: 'Accounts of Other Programs', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'program-server') {
     const layer = buildProgramServerModal({
@@ -659,6 +668,9 @@ export function renderTuiFrame(s: TuiSessionState): void {
       ? `[plugin:${sanitizeDisplayText(activePluginPrompt.pluginId)}] Prompt awaiting reply (${s.pendingPluginPrompts.length} pending): ${sanitizeDisplayText(activePluginPrompt.prompt).slice(0, 80)}`
       : undefined);
 
+  const program = programOf(cur);
+  const trouble = program && accountTrouble(st.programAccounts, { ...program, projectId: cur.projectId, hasBegun: true });
+
   const pluginStatuses = s.pluginStatusItems.size > 0
     ? [...s.pluginStatusItems.entries()].map(([key, text]) => ({ key, text }))
     : undefined;
@@ -720,6 +732,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
     fleetPaneOpen: s.fleetPaneOpen,
     fleetNodes: st.fleet.filter((n) => !n.isBackgroundService),
     ...(pluginWidgets ? { pluginWidgets } : {}),
+    ...(trouble ? { trouble: `${trouble} /model shows the accounts that can answer.` } : {}),
     modal: s.modal,
     search: { ...s.search, closedRows: closedMatches(s) },
     slashCompletions,

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Cpu, RefreshCw, Search, SlidersHorizontal, Sparkles, X } from 'lucide-react';
 import {
   groupProgramModels,
+  hasAccountChoice,
   loadProgramModels,
   unlistedProgramModel,
   type AccountChoice,
@@ -35,7 +36,7 @@ export function ProgramModelPicker(props: {
   const { driverId, acpAgentId } = props.program;
   const [lookedAt, setLookedAt] = useState<string>();
   const accountId = lookedAt ?? props.program.accountId;
-  const accounts = (props.accounts?.length ?? 0) > 1 ? props.accounts ?? [] : [];
+  const accounts = props.accounts && hasAccountChoice(props.accounts) ? props.accounts : [];
   const chosen = accounts.find(({ account }) => account.id === accountId);
   const programName = chosen?.account.name ?? props.programName;
   // What is set belongs to the account the conversation is with.

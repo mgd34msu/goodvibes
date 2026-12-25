@@ -206,7 +206,18 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     title: 'Agent Drivers & Harnesses',
     actions: [
       { id: 'drivers.select', label: 'Switch active driver', defaultBindings: ['enter'] },
+      { id: 'drivers.accounts', label: 'Open the accounts and settings of the program', defaultBindings: ['a'] },
       { id: 'drivers.close', label: 'Close Drivers', defaultBindings: ['escape'] },
+    ],
+  },
+  {
+    id: 'modal.program-accounts',
+    title: 'Accounts of Other Programs',
+    actions: [
+      { id: 'program-accounts.choose', label: 'Do what is selected / save what is typed', defaultBindings: ['enter'] },
+      { id: 'program-accounts.turn', label: 'Turn the selected account on or off', defaultBindings: ['space'] },
+      { id: 'program-accounts.clear', label: 'Empty the line that is typed in', defaultBindings: ['ctrl+u'] },
+      { id: 'program-accounts.back', label: 'Back / close', defaultBindings: ['escape'] },
     ],
   },
   {

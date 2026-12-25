@@ -1,11 +1,8 @@
 /** Everything that can be set for one account of an outside program. */
 import { useEffect, useState, type ReactNode } from 'react';
-import { changeProgramAccount, removeProgramAccount, signInRef, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { accountRemoval, changeProgramAccount, removeProgramAccount, signInRef, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   FIRST_ACCOUNT,
-  runningLine,
-  sameAccount,
-  sameProgram,
   type AccountChange,
   type ProgramAccountSettings,
 } from '@goodvibes/contracts/programs';
@@ -52,12 +49,6 @@ function Limits({ client, account }: { readonly client: GoodVibesClient; readonl
         )}
     </div>
   );
-}
-
-/** Whether signing out ends the sign-in of this account and of no other one. */
-function hasOwnSignIn(account: ProgramAccountSettings, accounts: readonly ProgramAccountSettings[]): boolean {
-  return account.folder !== undefined
-    && !accounts.some((other) => sameProgram(other, account) && !sameAccount(other, account) && other.folder === account.folder);
 }
 
 export function ProgramAccountPage(props: {
@@ -135,8 +126,7 @@ export function ProgramAccountPage(props: {
   const card = (title: string, content: ReactNode): ReactNode => (
     <div className="gv-card"><strong>{title}</strong>{content}</div>
   );
-  const canSignOutToo = !isFirst && hasOwnSignIn(account, accounts);
-  const folder = account.folder ? ` The folder ${account.folder} stays${canSignOutToo ? ', with the sign-in in it unless you also sign out' : ''}.` : '';
+  const removal = accountRemoval(account, accounts);
 
   return (
     <SignInDialogFrame title={account.name} onClose={close}>
@@ -215,13 +205,11 @@ export function ProgramAccountPage(props: {
       />
       <ConfirmDialog
         open={asks === 'remove'}
-        title={isFirst ? `Reset ${account.name}?` : `Remove ${account.name}?`}
-        message={isFirst
-          ? 'Its name, colour, settings, variables, stored keys and model list go back to the defaults. The sign-in and the conversations stay.'
-          : `${runningLine(account.running)} Its settings and stored keys are deleted. Its conversations stay, and another account can go on with them.${folder}`}
-        confirmLabel={isFirst ? 'Reset' : 'Remove'}
+        title={removal.title}
+        message={removal.message}
+        confirmLabel={removal.confirm}
         danger
-        {...(canSignOutToo ? { alternative: { label: 'Remove and sign out', onChoose: () => void remove(true) } } : {})}
+        {...(removal.canSignOut ? { alternative: { label: 'Remove and sign out', onChoose: () => void remove(true) } } : {})}
         onCancel={() => setAsks(undefined)}
         onConfirm={() => void remove(false)}
       />

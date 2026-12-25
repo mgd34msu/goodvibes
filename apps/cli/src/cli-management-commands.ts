@@ -24,6 +24,7 @@ import {
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import {
+  accountSettingKey,
   acpSelection,
   autonomyLevelToPermissionMode,
   DRIVER_IDS,
@@ -535,7 +536,10 @@ export async function handleDaemonManagementCommand(input: {
         (await client.call<{ value: unknown }>('settings.get', { key }).catch(() => ({ value: null }))).value;
       const defaultModel = await read('model.default');
       const { defaultDriver } = snapshot;
-      const driverModel = defaultDriver === 'native' ? undefined : await read(modelSettingKey(defaultDriver));
+      const account = defaultDriver === 'native' ? undefined : await read(accountSettingKey(defaultDriver));
+      const driverModel = defaultDriver === 'native'
+        ? undefined
+        : await read(modelSettingKey(defaultDriver, undefined, typeof account === 'string' ? account : undefined));
       out(parsed.output === 'json'
         ? `${JSON.stringify({ defaultModel, defaultDriver, ...(driverModel !== undefined ? { driverModel } : {}) })}\n`
         : `Default model: ${sanitizeDisplayText(String(defaultModel ?? '(auto)'))} · Default driver: ${sanitizeDisplayText(defaultDriver)}${

@@ -3,6 +3,7 @@ import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
   DRIVER_IDS,
+  HISTORY_AS_TEXT,
   parseAutonomyLevel,
   REASONING_EFFORTS,
   type AutonomyLevel,
@@ -208,7 +209,7 @@ export function activateSettingsEntry(
         });
     } else if (entry.settingKey) {
       const parsedVal =
-        entry.settingKey === 'context.autoCompactThreshold' || entry.settingKey === 'agent.maxToolRounds'
+        entry.settingKey === 'context.autoCompactThreshold' || entry.settingKey === 'agent.maxToolRounds' || entry.settingKey === HISTORY_AS_TEXT.key
           ? Number(nextChoice)
           : nextChoice;
       void tui.client.call('settings.set', { key: entry.settingKey, value: parsedVal })

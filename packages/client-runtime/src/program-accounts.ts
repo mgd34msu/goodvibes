@@ -6,7 +6,9 @@ import {
   isAccountOn,
   PROGRAM_NAMES,
   PUBLIC_AGENTS_URL,
+  runningLine,
   sameAccount,
+  sameProgram,
   type AccountChange,
   type AccountRef,
   type DriverId,
@@ -42,6 +44,35 @@ export async function changeProgramAccount(call: ProgramRpcCall, account: Accoun
 
 export async function removeProgramAccount(call: ProgramRpcCall, account: AccountRef, signOut: boolean): Promise<void> {
   await call('drivers.accounts.remove', { ...refParams(account), signOut }, { timeoutMs: ACCOUNTS_TIMEOUT_MS });
+}
+
+export interface AccountRemoval {
+  readonly title: string;
+  readonly message: string;
+  readonly confirm: string;
+  /** Signing out ends the sign-in of this account and of no other one. */
+  readonly canSignOut: boolean;
+}
+
+/** What is asked before an account goes. The first one of a program stays and gets its defaults back. */
+export function accountRemoval(account: ProgramAccountSettings, accounts: readonly ProgramAccountSettings[]): AccountRemoval {
+  if (account.id === FIRST_ACCOUNT) {
+    return {
+      title: `Reset ${account.name}?`,
+      message: 'Its name, colour, settings, variables, stored keys and model list go back to the defaults. The sign-in and the conversations stay.',
+      confirm: 'Reset',
+      canSignOut: false,
+    };
+  }
+  const canSignOut = account.folder !== undefined
+    && !accounts.some((other) => sameProgram(other, account) && !sameAccount(other, account) && other.folder === account.folder);
+  const folder = account.folder ? ` The folder ${account.folder} stays${canSignOut ? ', with the sign-in in it unless you also sign out' : ''}.` : '';
+  return {
+    title: `Remove ${account.name}?`,
+    message: `${runningLine(account.running)} Its settings and stored keys are deleted. Its conversations stay, and another account can go on with them.${folder}`,
+    confirm: 'Remove',
+    canSignOut,
+  };
 }
 
 // --- ACP agents --------------------------------------------------------------------------------------
@@ -128,6 +159,11 @@ export function accountChoices(
     };
   });
   return [...choices.filter(({ note }) => note === undefined), ...choices.filter(({ note }) => note !== undefined)];
+}
+
+/** Whether there is an account to choose, so also when the one of the conversation is gone. */
+export function hasAccountChoice(choices: readonly AccountChoice[]): boolean {
+  return choices.some(({ isCurrent }) => !isCurrent);
 }
 
 function accountBlocked(account: ProgramAccountSettings, projectId: string | undefined): string | undefined {

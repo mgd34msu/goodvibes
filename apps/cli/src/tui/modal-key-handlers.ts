@@ -44,6 +44,7 @@ import {
   handleThemeModalKey,
   toggleModuleEntry,
 } from './modal-keys/settings-modules.ts';
+import { handleProgramAccountsKey, leaveProgramAccounts } from './program-accounts.ts';
 import { cancelShownSignIn, handleProgramServerKey } from './program-sign-in.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
@@ -139,6 +140,10 @@ export function handleWorkspaceModalKey(
       wm.setKeyTarget = undefined;
       wm.oauthInfo = undefined;
       actions.renderNow();
+      return;
+    }
+    if (wm.kind === 'program-accounts' && !(ev.ctrl && ev.name === 'c')) {
+      leaveProgramAccounts(tui, actions, wm);
       return;
     }
     if (wm.kind === 'permissions' && wm.addingNeverRun && !(ev.ctrl && ev.name === 'c')) {
@@ -237,6 +242,9 @@ export function handleWorkspaceModalKey(
       return;
     case 'drivers':
       handleDriversModalKey(tui, actions, wm, ev, nav);
+      return;
+    case 'program-accounts':
+      handleProgramAccountsKey(tui, actions, wm, ev, nav);
       return;
     case 'program-server':
       handleProgramServerKey(tui, actions, wm, ev, nav);

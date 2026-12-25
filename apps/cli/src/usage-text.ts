@@ -30,7 +30,7 @@ export async function usageAsText(client: UsageClient, period: UsagePeriod): Pro
       const { amount, beside } = usageProgramWords('cost', program);
       return `${program.name}: ${amount}${beside ? ` (${beside})` : ''}`;
     })),
-    ...list('Models', models.slice(0, 10).map(({ model, figures }) => `${usageModelName(model)}: ${usageText('cost', figures)} (${usageText('tokens', figures)} tokens)`)),
+    ...list('Models', models.map(({ model, figures }) => `${usageModelName(model)}: ${usageText('cost', figures)} (${usageText('tokens', figures)} tokens)`)),
     ...list('Missing', usageGaps(usage.sources, request)),
     '',
   ].join('\n');

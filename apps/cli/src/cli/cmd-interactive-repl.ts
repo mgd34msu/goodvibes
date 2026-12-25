@@ -968,7 +968,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         writeInline(`Themes (plus "system" / "auto"):\n${lines.join('\n')}\n`);
       } else if (kind === 'sessions') {
         const { sessions, pendingSecretPrompts } = activeClient.getState();
-        writeInline(sessions.length === 0 ? 'No sessions found.\n' : `Sessions:\n${sessions.slice(0, 20).map((s) => `  ${s.id === state.activeSessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)} [${sanitizeDisplayText(s.driverId)}] ${sanitizeDisplayText(s.title)}${secretPromptIn(pendingSecretPrompts, s.id) ? ` · ${SECRET_WANTED}` : ''}`).join('\n')}\n`);
+        writeInline(sessions.length === 0 ? 'No sessions found.\n' : `Sessions:\n${sessions.map((s) => `  ${s.id === state.activeSessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)} [${sanitizeDisplayText(s.driverId)}] ${sanitizeDisplayText(s.title)}${secretPromptIn(pendingSecretPrompts, s.id) ? ` · ${SECRET_WANTED}` : ''}`).join('\n')}\n`);
       } else if (kind === 'modules') {
         if (parsed.sshTarget) {
           writeInline('Opt-in modules are disabled while --ssh remote-only isolation is active.\n');

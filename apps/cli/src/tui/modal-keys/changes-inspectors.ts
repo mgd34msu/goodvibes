@@ -737,9 +737,9 @@ export function handleInspectorModalKey(
     void refreshTask
       .then((fresh) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || inspectorRefreshTicketMap.get(wm) !== ticket) return;
-        showItems(wm, fresh.items);
+        showItems(wm, fresh);
         wm.primaryHint = fresh.primaryHint;
-        wm.statusNotice = doneNotice(`Refreshed (${fresh.items.length} items)`);
+        wm.statusNotice = fresh.problem === undefined ? doneNotice(`Refreshed (${fresh.items.length} items)`) : failure(fresh.problem, 'Refresh failed');
         actions.renderNow();
         followAccountCodes(tui, actions, wm);
         if (foundItems(wm)) void searchMemories(tui, actions, wm);
@@ -778,7 +778,7 @@ export function handleInspectorModalKey(
         if (tui.closed || tui.hostGen !== hostGen) return;
         const fresh = await loadResourceInspector(tui, 'skills');
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && inspectorRefreshTicketMap.get(wm) === ticket) {
-          showItems(wm, fresh.items);
+          showItems(wm, fresh);
           wm.statusNotice = doneNotice(`${focused.label}: ${actionLabel}`);
           actions.renderNow();
         }
@@ -818,7 +818,7 @@ export function handleInspectorModalKey(
           if (tui.closed || tui.hostGen !== hostGen) return;
           const fresh = await loadResourceInspector(tui, 'schedules');
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && inspectorRefreshTicketMap.get(wm) === ticket) {
-            showItems(wm, fresh.items);
+            showItems(wm, fresh);
             wm.statusNotice = doneNotice(`${focused.label}: ${nextEnabled ? 'enabled' : 'disabled'}`);
             actions.renderNow();
           }
@@ -946,7 +946,7 @@ export function handleInspectorModalKey(
       if (tui.closed || tui.hostGen !== hostGen) return;
       const fresh = await loadResourceInspector(tui, wm.resourceKind);
       if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && inspectorRefreshTicketMap.get(wm) === ticket) {
-        showItems(wm, fresh.items);
+        showItems(wm, fresh.problem === undefined ? fresh : { ...wm, items: wm.items.filter((item) => item !== focused) });
         wm.statusNotice = doneNotice(`Removed "${focused.label}"`);
         actions.renderNow();
       }

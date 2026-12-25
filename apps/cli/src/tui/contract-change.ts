@@ -174,9 +174,8 @@ function loadList(tui: TuiSessionState, actions: Actions, list: ContractChangeSc
   const { hostGen } = tui;
   const ticket = (inspectorRefreshTicketMap.get(list) ?? 0) + 1;
   inspectorRefreshTicketMap.set(list, ticket);
-  void loadResourceInspector(tui, 'work').then(({ items }) => {
-    // An empty answer is a machine that did not reply.
-    if (tui.closed || tui.hostGen !== hostGen || items.length === 0 || inspectorRefreshTicketMap.get(list) !== ticket) return;
+  void loadResourceInspector(tui, 'work').then(({ items, problem }) => {
+    if (tui.closed || tui.hostGen !== hostGen || problem !== undefined || inspectorRefreshTicketMap.get(list) !== ticket) return;
     const selected = filterInspectorItems(list.items, list.query)[list.selectedIndex]?.id;
     list.items = items;
     const shown = filterInspectorItems(items, list.query);
@@ -215,7 +214,7 @@ function save(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
   const isShown = whileShown(tui, screen);
   void tui.client.call('contracts.amend', { contractId, instruction, add, reword, dropIds }).then(async () => {
     const fresh = await loadResourceInspector(tui, 'work');
-    list.items = fresh.items;
+    if (fresh.problem === undefined) list.items = fresh.items;
     if (isShown()) backToList(tui, actions, screen, doneNotice('Changed the contract. It has new rounds.'));
   }).catch((err: unknown) => {
     screen.isSaving = false;

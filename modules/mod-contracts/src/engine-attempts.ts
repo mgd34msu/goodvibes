@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
+import { settleContract } from './budget.ts';
 import {
   isTerminalContractStatus,
   LAUNCHING_ATTEMPT,
@@ -282,7 +283,7 @@ export class ContractAttemptStore {
         'UPDATE mod_contract_attempts SET session_id = ?, goes_on = 1, summary = COALESCE(?, summary) WHERE id = ?',
       ).run(sessionId, summary ?? null, attemptId);
       this.db.query(
-        "UPDATE mod_contracts SET status = 'running', updated_at = ? WHERE status = 'failed' AND id = (SELECT contract_id FROM mod_contract_attempts WHERE id = ?)",
+        "UPDATE mod_contracts SET status = 'running', updated_at = ? WHERE status IN ('failed', 'stopped') AND id = (SELECT contract_id FROM mod_contract_attempts WHERE id = ?)",
       ).run(Date.now(), attemptId);
       return true;
     }).immediate();
@@ -300,12 +301,12 @@ export class ContractAttemptStore {
   }
 
   updateAttempt(attemptId: string, patch: AttemptPatch): boolean {
-    const existing = this.db.query<{ id: string; status: string }, [string]>(
-      'SELECT a.id, c.status FROM mod_contract_attempts a JOIN mod_contracts c ON c.id = a.contract_id WHERE a.id = ?',
+    const existing = this.db.query<{ contract_id: string; status: string }, [string]>(
+      'SELECT a.contract_id, c.status FROM mod_contract_attempts a JOIN mod_contracts c ON c.id = a.contract_id WHERE a.id = ?',
     ).get(attemptId);
     if (!existing || isTerminalContractStatus(existing.status)) return false;
     const clearHeadSha = patch.verificationStatus === 'pending' || patch.verificationStatus === 'failed' ? 1 : 0;
-    return this.db.query(`
+    const isChanged = this.db.query(`
       UPDATE mod_contract_attempts
       SET summary = COALESCE(?, summary),
           answer = COALESCE(?, answer),
@@ -331,6 +332,9 @@ export class ContractAttemptStore {
       clearHeadSha,
       attemptId,
     ).changes > 0;
+    // It is at work again, or could not be started at all.
+    if (patch.verificationStatus !== undefined) settleContract(this.db, existing.contract_id);
+    return isChanged;
   }
 
   updateAttemptBySession(sessionId: string, patch: PendingSessionAttemptPatch): boolean {

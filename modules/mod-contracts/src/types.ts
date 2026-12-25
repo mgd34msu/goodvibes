@@ -6,7 +6,7 @@ import type {
   WorkspaceArtifactProof,
 } from './evidence.ts';
 
-export type ContractStatus = 'draft' | 'running' | 'verifying' | 'completed' | 'failed' | 'cancelled';
+export type ContractStatus = 'draft' | 'running' | 'stopped' | 'verifying' | 'completed' | 'failed' | 'cancelled';
 export type ContractTaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
 
 export interface StructuredCriterion {

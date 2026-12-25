@@ -359,7 +359,7 @@ export class ContractEngine {
       this.db.query(`
         UPDATE mod_contracts
         SET criteria_json = ?, criteria_structured_json = ?, stakes = ?, fix_rounds = 0,
-            status = CASE WHEN status = 'failed' THEN 'running' ELSE status END,
+            status = CASE WHEN status = 'failed' THEN 'stopped' ELSE status END,
             updated_at = ?
         WHERE id = ? AND status NOT IN ('cancelled', 'completed')
       `).run(JSON.stringify(flatCriteria), JSON.stringify(after), newStakes, now, input.contractId);
@@ -374,6 +374,7 @@ export class ContractEngine {
           this.bumpAttemptEpoch(att.id);
         }
       }
+      settleContract(this.db, input.contractId);
       this.db.query(`
         INSERT INTO mod_contract_amendments (
           id, contract_id, instruction, notes_json, before_criteria_json, after_criteria_json, created_at
@@ -729,6 +730,7 @@ export class ContractEngine {
       readonly answer?: string | undefined;
       readonly diffStat?: string | undefined;
       readonly unifiedDiff?: string | undefined;
+      readonly isStopped?: boolean | undefined;
     },
     guards?: {
       readonly expectedContractSnapshot?: ContractVerificationSnapshot | undefined;
@@ -763,7 +765,7 @@ export class ContractEngine {
         attemptId,
         contractId,
       );
-      settleContract(this.db, contractId, 'failed');
+      settleContract(this.db, contractId, patch?.isStopped ? undefined : 'failed');
       this.bumpAttemptEpoch(attemptId);
       return true;
     }).immediate();
@@ -783,7 +785,7 @@ export class ContractEngine {
         WHERE id = ? AND verification_status = 'pending' RETURNING contract_id
       `).get(why.slice(0, 600), attemptId);
       if (!row) return false;
-      settleContract(this.db, row.contract_id, 'stopped');
+      settleContract(this.db, row.contract_id);
       this.bumpAttemptEpoch(attemptId);
       return true;
     }).immediate();

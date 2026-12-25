@@ -821,7 +821,8 @@ export function handleTerminalEvent(
     tui.pendingApprovalScopeConfirm = null;
     tui.selection.clear();
     tui.kbSelCursor = null;
-    const singleLinePaste = stripAllAnsi(ev.text).replace(/[\r\n]+/g, ' ');
+    // Many terminals send a line break as CR, which the cleaning would drop.
+    const singleLinePaste = stripAllAnsi(ev.text.replace(/[\r\n]+$/, '').replace(/[\r\n]+/g, ' '));
     if (tui.activeWorkspaceModal) {
       const wm = tui.activeWorkspaceModal;
       if (wm.kind === 'changes') {
@@ -900,7 +901,7 @@ export function handleTerminalEvent(
       actions.renderNow();
       return;
     }
-    tui.composer.insertPaste(stripAllAnsi(ev.text));
+    tui.composer.insertPaste(ev.text);
     actions.renderNow();
     return;
   }

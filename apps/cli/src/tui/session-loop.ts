@@ -4,6 +4,7 @@ import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
   DRIVER_IDS,
+  isSignInLink,
   isSwitchOn,
   parseAutonomyLevel,
   PERMISSION_MODES,
@@ -95,6 +96,7 @@ import {
   type OscReplyEvent,
 } from './palette-probe.ts';
 import { showProgramSetups } from './program-setups.ts';
+import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts';
 import { renderTuiFrame } from './render-frame.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
@@ -331,7 +333,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (!picked || tui.closed || tui.hostGen !== hostGen) return;
     if (picked.id === REFRESH_ITEM) return pickProgramModel(program, true);
     if (picked.id === SIGN_IN_ITEM) {
-      await openWorkspaceModal('providers', { initialQuery: program.driverId });
+      await openWorkspaceModal('providers', { initialQuery: program.acpAgentId ?? program.driverId });
       return;
     }
     if (picked.id === OPTIONS_ITEM) {
@@ -663,7 +665,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
   const loadProvidersForModal = async (): Promise<ProviderModalEntry[]> => {
-    const [provRes, catRes, drvRes] = await Promise.all([
+    const [provRes, catRes] = await Promise.all([
       tui.client.call<{
         providers: Array<{
           id: string;
@@ -679,7 +681,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         }>;
       }>('providers.list', {}).catch(() => ({ providers: [] })),
       tui.client.call<RpcModelCatalogResponse>('models.catalog', {}).catch(() => null),
-      tui.client.call<{ drivers?: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean; models?: readonly string[] }> }>('drivers.status', {}).catch(() => null),
     ]);
     const counts = new Map<string, number>();
     for (const m of (Array.isArray(catRes?.models) ? catRes.models : [])) {
@@ -708,48 +709,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         modelCount: counts.get(p.id.toLowerCase()) ?? defaultModels.length,
       };
     });
-    const addProgram = (
-      program: 'claude-code' | 'antigravity',
-      programName: string,
-      methods: ReadonlyArray<{ readonly name: string; readonly note: string; readonly method?: string }>,
-    ): void => {
-      const driver = drvRes?.drivers?.find((d) => d.id === program);
-      if (!driver) return;
-      for (const { name, note, method } of methods) {
-        entries.push({
-          id: method ? `${program}-${method}` : program,
-          displayName: `${programName} (${name})`,
-          configured: Boolean(driver.authenticated),
-          subscriptionProvider: program,
-          ...(method ? { signInMethod: method } : {}),
-          signInNote: note,
-          defaultModels: driver.models ?? [],
-          modelCount: driver.models?.length ?? 0,
-        });
-      }
-    };
-    addProgram('claude-code', 'Claude Code', [
-      { name: 'Claude subscription', note: 'your Claude plan: Pro, Max, Team or Enterprise' },
-      { name: 'Anthropic Console', note: 'API billing of an Anthropic Console account', method: 'console' },
-      { name: 'Single sign-on', note: 'your organization\'s sign-in', method: 'sso' },
-    ]);
-    if (drvRes?.drivers?.some((d) => d.id === 'antigravity' && d.installed)) {
-      const stored = await tui.client.call<{ secrets?: Array<{ key: string }> }>('secrets.list', {}).catch(() => null);
-      addProgram('antigravity', 'Antigravity', [
-        { name: 'Google account', note: 'a Google account, in your browser' },
-        ...(stored?.secrets?.some((s) => s.key === 'GEMINI_API_KEY')
-          ? [{ name: 'Gemini API key', note: 'your stored Gemini API key', method: 'gemini-api-key' }]
-          : []),
-        { name: 'Gemini Enterprise', note: 'a Google account with a Google Cloud project', method: 'oauth-business' },
-        { name: 'Agent Platform', note: 'a stored Google API key or a Google Cloud project', method: 'agent-platform' },
-      ]);
-    }
-    return entries;
+    const screen = tui.activeWorkspaceModal;
+    if (screen?.kind === 'providers') showProgramAccounts(tui, actions, screen);
+    return [...entries, ...knownProgramAccounts(tui)];
   };
 
   const openUrlInBrowserBestEffort = (url: string | undefined): void => {
     if (!url || process.env['GOODVIBES_TEST_ISOLATED'] === '1') return;
-    if (!/^https:\/\//i.test(url)) return;
+    if (!isSignInLink(url)) return;
     const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
     try {
       launchDetachedCommand([opener, url], { cwd: tui.cwd });
@@ -761,7 +728,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const startSubscriptionAuthFlow = (
     wm: Extract<ActiveWorkspaceModal, { kind: 'providers' }>,
     subProvider: SubscriptionAuthKind,
-    signInMethod?: string,
   ): void => {
     const hostGen = tui.hostGen;
     cancelActiveOAuthIfAny();
@@ -774,20 +740,17 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     void tui.client.call<{
       flowId: string;
       provider: SubscriptionAuthKind;
-      kind: 'pkce' | 'device-code' | 'harness';
+      kind: 'pkce' | 'device-code';
       status: string;
       authorizationUrl?: string;
       verificationUri?: string;
       userCode?: string;
       localCallbackListening?: boolean;
-      acceptsCode?: boolean;
       intervalSec?: number;
       expiresInSec?: number;
       message?: string;
     }>('auth.subscription.start', {
       provider: subProvider,
-      ...(signInMethod ? { method: signInMethod } : {}),
-      // The page a program opens can only return to it from a browser on its own machine.
       ...(tui.deps.sshActive || tui.client.getActiveRoute()?.kind !== 'loopback' ? { remote: true } : {}),
     })
       .then((started) => {
@@ -814,7 +777,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           localCallbackListening: started.localCallbackListening,
           expiresInSec: started.expiresInSec,
           message: started.message,
-          acceptsCode: started.acceptsCode,
         };
         wm.statusNotice = undefined;
         openUrlInBrowserBestEffort(started.authorizationUrl ?? started.verificationUri);
@@ -845,8 +807,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           void tui.client.call<{
             status: 'pending' | 'authorized' | 'error' | 'expired' | 'cancelled';
             message?: string;
-            authorizationUrl?: string;
-            acceptsCode?: boolean;
           }>('auth.subscription.status', { flowId: started.flowId })
             .then(async (st) => {
               if (
@@ -859,19 +819,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
               ) {
                 clearThisTimer();
                 return;
-              }
-              if (started.kind === 'harness' && st.status === 'pending') {
-                const isNewLink = st.authorizationUrl !== undefined && st.authorizationUrl !== wm.oauthInfo.authorizationUrl;
-                if (isNewLink || st.message !== wm.oauthInfo.message || st.acceptsCode !== wm.oauthInfo.acceptsCode) {
-                  wm.oauthInfo = {
-                    ...wm.oauthInfo,
-                    authorizationUrl: st.authorizationUrl,
-                    acceptsCode: st.acceptsCode,
-                    message: st.message,
-                  };
-                  if (isNewLink) openUrlInBrowserBestEffort(st.authorizationUrl);
-                  renderNow();
-                }
               }
               if (st.status === 'authorized') {
                 clearThisTimer();
@@ -1611,12 +1558,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         loadTicket: ++tui.modelCatalogLoadSeq,
       };
       tui.activeWorkspaceModal = nextProvModal;
+      showProgramAccounts(tui, actions, nextProvModal, opts?.signInTo);
       if (opts?.autoConfigure && initialQuery) {
         const matched = filterProviderModalEntries(providers, initialQuery, initialFilter)[0]
           ?? filterProviderModalEntries(providers, initialQuery, 'all')[0];
-        if (matched) {
+        if (matched && !matched.program) {
           if (matched.subscriptionProvider) {
-            startSubscriptionAuthFlow(nextProvModal, matched.subscriptionProvider, matched.signInMethod);
+            startSubscriptionAuthFlow(nextProvModal, matched.subscriptionProvider);
             return;
           }
           if (!matched.localOnly) {
@@ -1635,7 +1583,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     if (kind === 'drivers') {
       const res = await tui.client.call<{
-        drivers: Array<{ id: string; displayName: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean; models?: readonly string[] }>;
+        drivers: Array<{ id: string; displayName: string; installed: boolean; authenticated?: boolean; signInUnknown?: boolean; e2eTestingPaused?: boolean; models?: readonly string[] }>;
       }>('drivers.status', {}).catch(() => ({ drivers: [] }));
       if (isStaleOpen()) return;
       const curDriver = getActiveSession(tui).driverId;
@@ -2105,6 +2053,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.modal = null;
       tui.modalResolve = null;
       pendingModalResolver?.(null);
+      tui.programAccounts.clear();
       tui.resolvingApprovalIds.clear();
       tui.shownApprovalId = undefined;
       tui.shownApprovalAt = 0;
@@ -2379,6 +2328,19 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
   };
 
+  let borrower: { readonly onInput: (typed: string) => void; readonly onResize: () => void } | undefined;
+  const lendTerminal: TuiSessionActions['lendTerminal'] = (onInput, onResize) => {
+    borrower = { onInput, onResize };
+    tui.compositor.leave();
+    return () => {
+      borrower = undefined;
+      if (tui.closed) return;
+      tui.compositor.enter();
+      tui.compositor.invalidate();
+      renderNow();
+    };
+  };
+
   const openExternalEditorNow = (): void => {
     let edited: ReturnType<typeof openExternalEditor> = { ok: false, text: tui.composer.getExpandedText() };
     suspendTtyForChild(() => {
@@ -2618,6 +2580,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     triggerModelWorkspaceRefresh,
     loadProvidersForModal,
     startSubscriptionAuthFlow,
+    openInBrowser: openUrlInBrowserBestEffort,
+    lendTerminal,
     refreshGitDirty,
     refreshAutonomyFallback,
     resyncActiveSession,
@@ -2762,12 +2726,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const stdinUtf8Decoder = new StringDecoder('utf8');
   const onStdinData = (buf: Buffer | string): void => {
     const raw = typeof buf === 'string' ? buf : stdinUtf8Decoder.write(buf);
-    if (raw) {
+    if (raw && borrower) {
+      borrower.onInput(raw);
+    } else if (raw) {
       feedRawThroughOscFilter(raw, false);
     }
   };
 
   const onResize = (): void => {
+    borrower?.onResize();
     redrawStreamedReply(tui);
     rebuildTranscriptLines(tui);
     tui.compositor.invalidate();

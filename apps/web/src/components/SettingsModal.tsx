@@ -32,7 +32,7 @@ import { AutonomySlider } from './AutonomySlider.tsx';
 import { resolveProviderDisplayName } from './ModelPicker.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { ProgramSetupLine, useProgramSetups } from './ProgramSetup.tsx';
-import { ProgramSignInCard, useProgramSignIn, type SignInProgram } from './ProgramSignIn.tsx';
+import { ProgramAccounts } from './ProgramSignIn.tsx';
 import { ProgramSwitches } from './ProgramSwitches.tsx';
 import {
   SETTINGS_SEARCH_INDEX,
@@ -157,7 +157,6 @@ export function SettingsModal(props: {
   const [copilotFlow, setCopilotFlow] = useState<{ deviceCode: string; userCode: string; verificationUri: string } | null>(null);
   const [codexSubFlow, setCodexSubFlow] = useState<{ flowId: string; authorizationUrl: string; localCallbackListening?: boolean | undefined } | null>(null);
   const [codexSubCode, setCodexSubCode] = useState('');
-  const [hasGeminiKey, setHasGeminiKey] = useState(false);
   const [pairingBaseOrigin, setPairingBaseOrigin] = useState<string>(() => getDefaultPairingOrigin(client));
   const [pairCode, setPairCode] = useState('');
   const [pairQrSvg, setPairQrSvg] = useState('');
@@ -219,8 +218,6 @@ export function SettingsModal(props: {
     }
   };
 
-  const claudeSignIn = useProgramSignIn({ client, isOpen: open, program: 'claude-code', programName: 'Claude Code', onNotify });
-  const agySignIn = useProgramSignIn({ client, isOpen: open, program: 'antigravity', programName: 'Antigravity', onNotify });
   const programSetups = useProgramSetups({
     client,
     isShown: open && section === 'harnesses' && state.connection === 'connected',
@@ -229,17 +226,6 @@ export function SettingsModal(props: {
     onError: notifyRpcErr,
     onChanged: (driverId) => void refreshUsageOf(driverId),
   });
-  const signOutOfProgram = async (program: SignInProgram, programName: string): Promise<void> => {
-    const reqClient = client;
-    if (!reqClient) return;
-    const reqHostGen = hostGenRef.current;
-    try {
-      await callWithStepUp('auth.subscription.logout', { provider: program });
-      if (!isCurrentHost(reqClient, reqHostGen)) return;
-      await reqClient.refreshDrivers();
-      onNotify(`Signed out of ${programName}.`, 'info');
-    } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
-  };
 
   useEffect(() => {
     if (prevClientRef.current !== client) {
@@ -249,7 +235,6 @@ export function SettingsModal(props: {
       usageReqGenRef.current += 1;
       stopActiveAudio();
       cancelCodexSubFlow(false);
-      setHasGeminiKey(false);
       setConfirmSecurityAction(null);
       setModules([]);
       setProviders([]);
@@ -329,14 +314,8 @@ export function SettingsModal(props: {
   // The snapshot holds the drivers' status from when this client connected; ask again on opening.
   useEffect(() => {
     if (!open || !client || state.connection !== 'connected') return;
-    const refreshDrivers = async (): Promise<void> => {
-      try {
-        await client.refreshDrivers();
-      } catch {
-        // The list already shown stays.
-      }
-    };
-    void refreshDrivers();
+    // Without an answer the list already shown stays.
+    void client.openDrivers().catch(() => {});
   }, [open, client, state.connection]);
 
   const refreshUsage = async (forceRefresh = false): Promise<void> => {
@@ -377,9 +356,6 @@ export function SettingsModal(props: {
     }).catch(() => {});
     void client.call<{ providers: ProviderEntry[] }>('providers.list', {}).then((r) => {
       if (!cancelled) setProviders(r.providers);
-    }).catch(() => {});
-    void client.call<{ secrets?: Array<{ key: string }> }>('secrets.list', {}).then((r) => {
-      if (!cancelled) setHasGeminiKey(Boolean(r?.secrets?.some((s) => s.key === 'GEMINI_API_KEY')));
     }).catch(() => {});
     void client.call<{ rules: PolicyRuleEntry[] }>('permissions.rules.list', {}).then((r) => {
       if (!cancelled) setRules(r.rules);
@@ -758,7 +734,7 @@ export function SettingsModal(props: {
                           <span><strong>{d.displayName || d.id}</strong> ({d.id})</span>
                           <div className="gv-row">
                             <span className={`gv-pill ${d.installed ? 'gv-pill-ok' : ''}`}>{d.installed ? 'installed' : 'not found'}</span>
-                            <span className={`gv-pill ${d.authenticated ? 'gv-pill-ok' : ''}`}>{d.authenticated ? 'auth ok' : 'unauth'}</span>
+                            <span className={`gv-pill ${d.authenticated ? 'gv-pill-ok' : ''}`}>{d.authenticated ? 'auth ok' : d.signInUnknown ? 'sign-in not known' : 'unauth'}</span>
                           </div>
                         </div>
                         {setup && <ProgramSetupLine setup={setup} setups={programSetups} />}
@@ -792,8 +768,8 @@ export function SettingsModal(props: {
                   </div>
                 </div>
                 <SubscriptionCard
-                  title="OpenAI ChatGPT / Codex Subscription"
-                  description="Sign in via OpenAI OAuth PKCE (browser callback on localhost:1455 or callback URL/code paste)"
+                  title="ChatGPT subscription for GoodVibes' own agent"
+                  description="Apart from the sign-in of the program Codex. Returns to localhost:1455, or paste the address or code."
                   signedIn={providers.some((p) => p.id === 'openai-codex' && p.configured)}
                   signInLabel="Sign In with OpenAI"
                   onSignOut={async () => {
@@ -848,7 +824,6 @@ export function SettingsModal(props: {
                     authorizationUrl: codexSubFlow.authorizationUrl,
                     linkLabel: 'Open OpenAI Sign-In Link',
                     note: codexSubFlow.localCallbackListening ? ' · Listening on localhost:1455/auth/callback' : '',
-                    codeField: true,
                     placeholder: 'Paste callback URL or authorization code (if not auto-completed)...',
                   } : null}
                   onOpenLink={(url) => void openExternalUrl(url)}
@@ -881,34 +856,13 @@ export function SettingsModal(props: {
                   }}
                   onCancel={() => cancelCodexSubFlow(true)}
                 />
-                {state.drivers.some((d) => d.id === 'claude-code' && d.installed) && (
-                  <ProgramSignInCard
-                    signIn={claudeSignIn}
-                    title="Claude Code"
-                    description="Claude Code signs in by itself and keeps the sign-in. GoodVibes does not read it."
-                    signedIn={state.drivers.some((d) => d.id === 'claude-code' && d.authenticated)}
-                    signInLabel="Claude subscription"
-                    others={[
-                      { label: 'Anthropic Console', method: 'console' },
-                      { label: 'Single sign-on', method: 'sso' },
-                    ]}
-                    onSignOut={() => void signOutOfProgram('claude-code', 'Claude Code')}
-                  />
-                )}
-                {state.drivers.some((d) => d.id === 'antigravity' && d.installed) && (
-                  <ProgramSignInCard
-                    signIn={agySignIn}
-                    title="Antigravity"
-                    description="Antigravity keeps this sign-in apart from your own."
-                    signedIn={state.drivers.some((d) => d.id === 'antigravity' && d.authenticated)}
-                    signInLabel="Google account"
-                    others={[
-                      ...(hasGeminiKey ? [{ label: 'Gemini API key', method: 'gemini-api-key' }] : []),
-                      { label: 'Gemini Enterprise', method: 'oauth-business' },
-                      { label: 'Agent Platform', method: 'agent-platform' },
-                    ]}
-                    onSignOut={() => void signOutOfProgram('antigravity', 'Antigravity')}
-                  />
+                {client && (
+                  <>
+                    <span className="gv-muted" style={{ fontSize: 12 }}>
+                      Programs sign in by themselves and keep the sign-in. GoodVibes does not read it.
+                    </span>
+                    <ProgramAccounts client={client} drivers={state.drivers} onNotify={onNotify} />
+                  </>
                 )}
                 <div className="gv-card">
                   <div className="gv-row-between">

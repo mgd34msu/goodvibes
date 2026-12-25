@@ -45,8 +45,19 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
       { id: 'providers.remove-key', label: 'Remove stored API key', defaultBindings: ['ctrl+x'] },
       { id: 'providers.refresh', label: 'Refresh providers', defaultBindings: ['ctrl+r'] },
       { id: 'providers.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },
-      { id: 'providers.copy-code', label: 'Copy OAuth device code / URL', defaultBindings: ['ctrl+y'], scope: 'oauth-pending' },
+      { id: 'providers.copy-code', label: 'Copy the code or link of a sign-in', defaultBindings: ['ctrl+y'], scope: 'oauth-pending' },
+      { id: 'providers.email', label: 'Show the email of a signed-in program', defaultBindings: ['ctrl+e'] },
+      { id: 'providers.servers', label: 'Use the left out MCP servers of a program again', defaultBindings: ['ctrl+s'] },
       { id: 'providers.close', label: 'Close modal', defaultBindings: ['escape'] },
+    ],
+  },
+  {
+    id: 'modal.program-server',
+    title: 'MCP Server of a Program',
+    actions: [
+      { id: 'program-server.choose', label: 'Do what is selected', defaultBindings: ['enter'] },
+      { id: 'program-server.copy', label: 'Copy the link of a sign-in', defaultBindings: ['ctrl+y'], scope: 'sign-in' },
+      { id: 'program-server.close', label: 'Cancel the sign-in / close', defaultBindings: ['escape'] },
     ],
   },
   {

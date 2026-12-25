@@ -1,4 +1,5 @@
 import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
+import { endedForSignIn } from '@goodvibes/contracts/programs';
 import {
   safeGetSessionStorage,
   safeRemoveSessionStorage,
@@ -41,6 +42,18 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
       canRetry: true,
       canSwitchModel: true,
       canSignIn: false,
+    };
+  }
+
+  if (endedForSignIn(text)) {
+    return {
+      category: 'auth',
+      title: 'Sign-in needed',
+      guidance: text,
+      rawDetail: text,
+      canRetry: true,
+      canSwitchModel: false,
+      canSignIn: true,
     };
   }
 

@@ -4,7 +4,7 @@ import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { chmodPrivateFile, ensurePrivateDir } from '@goodvibes/sandbox';
 import { approvalExtraJson, readApprovalExtra } from './approval-extra.ts';
-import { CLAUDE_COST_MIGRATIONS,CLAUDE_COST_MIGRATIONS_NAMESPACE } from './claude-cost-migration.ts';
+import { CLAUDE_COST_MIGRATIONS, CLAUDE_COST_MIGRATIONS_NAMESPACE } from './claude-cost-migration.ts';
 import { detectFilesystemTypeForPath, isWalUnsafeFilesystem } from './home-lock.ts';
 import {
   CORE_MIGRATIONS,
@@ -1547,6 +1547,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'pty.output':
       case 'pty.exited':
       case 'settings.updated':
+      case 'settings.program_servers':
         break;
     }
   }

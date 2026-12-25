@@ -304,6 +304,7 @@ export class MuseAgentDriver implements AgentDriver {
     rollback: false,
     usageProbe: true,
   } as const;
+  readonly signInHelp = 'Start muse in a terminal and sign in there.';
 
   private lastUsage: DriverUsageLimits = {
     driverId: 'muse',

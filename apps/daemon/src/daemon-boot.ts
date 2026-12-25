@@ -8,17 +8,19 @@ import {
   type PermissionMode,
 } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { AcpAgentDriver,type AcpRunnerCeilingTask, type DynamicAcpRegistry } from '@goodvibes/driver-acp';
+import { AcpAccounts, AcpAgentDriver, type AcpRunnerCeilingTask, type DynamicAcpRegistry } from '@goodvibes/driver-acp';
 import { AntigravityAgentDriver } from '@goodvibes/driver-antigravity';
 import { ClaudeCodeAgentDriver } from '@goodvibes/driver-claude-code';
 import { CodexAgentDriver } from '@goodvibes/driver-codex';
 import {
   DriverRegistry,
   HarnessProviderService,
+  ProgramSignInNeededError,
   SteerNotPossibleError,
   SteerNotSentError,
   type AgentDriver,
   type DriverModelList,
+  type ProgramAccount,
 } from '@goodvibes/driver-core';
 import { MuseAgentDriver } from '@goodvibes/driver-muse';
 import {
@@ -69,6 +71,7 @@ import { createDaemonExecutionRuntime, isExecutionReservedHttpPath } from './exe
 export { isExecutionReservedHttpPath };
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { createDaemonShareAndRoomsService } from './share-and-rooms.ts';
+import { programProfileId } from './turn-driver.ts';
 
 const credentialPoolByRegistry = new WeakMap<DriverRegistry, CredentialPoolManager>();
 const acpRegistryByDriverRegistry = new WeakMap<DriverRegistry, DynamicAcpRegistry>();
@@ -932,11 +935,14 @@ export function createDaemonDrivers(deps: {
       },
     });
     const requireOsContainmentFn = () => policy.requiresOsContainment();
-    const assertBareAcpAllowed = (acpAgentId: string | undefined): void => {
+    const isBareAcpAllowed = (): boolean => {
       const isRestricted =
         managedPolicy?.allowedAcpAgents !== undefined
         || managedPolicy?.limits?.allowedAcpAgents !== undefined;
-      if (!acpAgentId && isRestricted && !isAcpAgentAllowed(managedPolicy, 'default')) {
+      return !isRestricted || isAcpAgentAllowed(managedPolicy, 'default');
+    };
+    const assertBareAcpAllowed = (acpAgentId: string | undefined): void => {
+      if (!acpAgentId && !isBareAcpAllowed()) {
         throw new Error(
           'Managed policy restricts allowedAcpAgents; bare "acp" sessions must specify an allowed acpAgentId.',
         );
@@ -945,28 +951,80 @@ export function createDaemonDrivers(deps: {
     claudeDriver = new ClaudeCodeAgentDriver({
       stateDir: dataDir,
       requireOsContainment: requireOsContainmentFn,
-      onAuthChanged: (profileId) => harnessProviderService.accountChanged('claude-code', profileId),
+      onAuthChanged: (profileId) => harnessProviderService.accountChanged('claude-code', { profileId }),
     });
     // Built per session, so the permission mode is clamped live and a session started from a channel gets a read-only ceiling.
     const baseAcpDriver = new AcpAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn });
-    const acpAgentDriver = (acpAgentId: string | undefined): AcpAgentDriver => {
+    const acpAgentDriver = (acpAgentId: string | undefined, extraEnv: Record<string, string> = {}): AcpAgentDriver => {
       const registry = acpRegistryByDriverRegistry.get(drivers);
-      return acpAgentId && registry
-        ? registry.createDriver(acpAgentId, { cwd: dataDir, requireOsContainment: requireOsContainmentFn })
-        : baseAcpDriver;
+      if (acpAgentId && registry) {
+        return registry.createDriver(acpAgentId, { cwd: dataDir, requireOsContainment: requireOsContainmentFn, extraEnv });
+      }
+      return new AcpAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn, extraEnv });
+    };
+    const acpAccounts = new AcpAccounts({
+      ...(dbPath !== ':memory:' ? { file: join(dataDir, 'acp-accounts.json') } : {}),
+      driverFor: acpAgentDriver,
+      secrets: {
+        get: (key) => secrets.get(key),
+        set: (key, value) => secrets.set(key, value, 'daemon-needed'),
+        delete: (key) => secrets.delete(key),
+      },
+      onChanged: (account) => harnessProviderService.accountChanged('acp', account),
+    });
+    const allowed = <T extends ProgramAccount>(account: T): T => {
+      assertBareAcpAllowed(account.acpAgentId);
+      return account;
     };
     const dynamicAcpDriver: AgentDriver = {
       id: baseAcpDriver.id,
       displayName: baseAcpDriver.displayName,
       capabilities: baseAcpDriver.capabilities,
       probeStatus: (probe) => acpAgentDriver(probe?.acpAgentId).probeStatus(),
-      probeModels: async (probe) => {
-        assertBareAcpAllowed(probe?.acpAgentId);
-        return acpAgentDriver(probe?.acpAgentId).probeModels();
+      probeAllAgents: async () => {
+        const listed = acpRegistryByDriverRegistry.get(drivers)?.listAgents() ?? [];
+        const profileId = programProfileId(sink, 'acp');
+        const agents = [...(isBareAcpAllowed() ? [undefined] : []), ...listed.map(({ acpAgentId }) => acpAgentId)];
+        const statuses = await Promise.all(agents.map((acpAgentId) => acpAgentDriver(acpAgentId).probeStatus()));
+        const seen = agents.flatMap((acpAgentId, at) => (statuses[at]?.installed ? [acpAccounts.seenSignIn({ acpAgentId, profileId })] : []));
+        const isSignedIn = seen.includes(true);
+        return {
+          id: 'acp',
+          displayName: baseAcpDriver.displayName,
+          installed: seen.length > 0,
+          authenticated: isSignedIn,
+          ...(!isSignedIn && seen.includes(undefined) ? { signInUnknown: true } : {}),
+          models: [],
+          capabilities: baseAcpDriver.capabilities,
+        };
       },
+      probeModels: async (account = {}) => {
+        try {
+          const list = await acpAccounts.driver(allowed(account)).probeModels();
+          acpAccounts.noteSignIn(account, true);
+          return list;
+        } catch (err) {
+          if (err instanceof ProgramSignInNeededError) acpAccounts.noteSignIn(account, false);
+          throw err;
+        }
+      },
+      authStatus: async (account = {}) => acpAccounts.authStatus(allowed(account)),
+      signInMethods: async (account = {}) => acpAccounts.signInMethods(allowed(account)),
+      startAuthLogin: async (options = {}) => acpAccounts.start(allowed(options)),
+      getAuthFlow: (flowId) => acpAccounts.getFlow(flowId),
+      answerAuthLogin: (flowId, answer) => acpAccounts.answer(flowId, answer),
+      cancelAuthLogin: (flowId) => acpAccounts.cancel(flowId),
+      logoutAuth: async (options = {}) => acpAccounts.signOut(allowed(options)),
+      forgetAccount: (account) => { acpAccounts.remove(account); },
+      dispose: () => { acpAccounts.dispose(); },
       startSession: async (sessionOpts) => {
-        const onModels = (list: DriverModelList): void =>
-          harnessProviderService.noteModels('acp', list, { acpAgentId: sessionOpts.acpAgentId });
+        const account: ProgramAccount = { acpAgentId: sessionOpts.acpAgentId, profileId: sessionOpts.profileId };
+        const forAccount = {
+          extraEnv: { ...acpAccounts.driver(account).ownVariables() },
+          onModels: (list: DriverModelList) => harnessProviderService.noteModels('acp', list, account),
+          onSignInSeen: (isSignedIn: boolean) => acpAccounts.noteSignIn(account, isSignedIn),
+          onInitialized: (answer: Readonly<Record<string, unknown>>) => acpAccounts.noteOpening(account, answer),
+        };
         const effMode = policy.clampPermissionMode(
           sessionOpts.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
         );
@@ -994,14 +1052,14 @@ export function createDaemonDrivers(deps: {
               ...(dynamicCeiling?.tools ? { tools: dynamicCeiling.tools } : {}),
               ...(sessionOpts.readOnlyWorkspaceRoots ? { readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots } : {}),
               requireOsContainment: requireOsContainmentFn,
-              onModels,
+              ...forAccount,
             },
           );
         }
         assertBareAcpAllowed(undefined);
         const sessionAcpDriver = new AcpAgentDriver({
           ...(dynamicCeiling ? { runnerCeiling: dynamicCeiling } : {}),
-          onModels,
+          ...forAccount,
           stateDir: dataDir,
           requireOsContainment: requireOsContainmentFn,
         });
@@ -1010,7 +1068,11 @@ export function createDaemonDrivers(deps: {
     };
     drivers.register(nativeDriver);
     drivers.register(claudeDriver);
-    drivers.register(new CodexAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn }));
+    drivers.register(new CodexAgentDriver({
+      stateDir: dataDir,
+      requireOsContainment: requireOsContainmentFn,
+      onAuthChanged: () => harnessProviderService.accountChanged('codex', {}),
+    }));
     drivers.register(new OpenCodeAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn }));
     drivers.register(new MuseAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn }));
     drivers.register(dynamicAcpDriver);
@@ -1019,7 +1081,7 @@ export function createDaemonDrivers(deps: {
       stateDir: dataDir,
       requireOsContainment: requireOsContainmentFn,
       readKey: (name) => secrets.resolveRefAsync(name).catch(() => undefined),
-      onAuthChanged: (profileId) => harnessProviderService.accountChanged('antigravity', profileId),
+      onAuthChanged: (profileId) => harnessProviderService.accountChanged('antigravity', { profileId }),
       onModels: (list, profileId) => harnessProviderService.noteModels('antigravity', list, { profileId }),
     }));
   }

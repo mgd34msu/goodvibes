@@ -82,6 +82,7 @@ import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { ModelChoices } from './model-choices.ts';
 import type { NextMessages } from './next-message.ts';
 import type { ProgramActivities } from './program-activity.ts';
+import type { ProgramServers } from './program-servers.ts';
 import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
@@ -166,17 +167,10 @@ export interface RunningDaemon {
   stop(): Promise<void>;
 }
 
-/** Subscriptions a program on this machine signs in to itself. */
-export const PROGRAM_SIGN_INS = ['claude-code', 'codex', 'antigravity'] as const;
-export type ProgramSignIn = (typeof PROGRAM_SIGN_INS)[number];
-export function isProgramSignIn(provider: string): provider is ProgramSignIn {
-  return (PROGRAM_SIGN_INS as readonly string[]).includes(provider);
-}
-
 export interface ActiveSubscriptionFlow {
   readonly flowId: string;
-  readonly provider: 'openai-codex' | 'github-copilot' | ProgramSignIn;
-  readonly kind: 'pkce' | 'device-code' | 'harness';
+  readonly provider: 'openai-codex' | 'github-copilot';
+  readonly kind: 'pkce' | 'device-code';
   status: 'pending' | 'authorized' | 'error' | 'expired' | 'cancelled';
   message?: string | undefined;
   authorizationUrl?: string | undefined;
@@ -191,9 +185,6 @@ export interface ActiveSubscriptionFlow {
   readonly codeVerifier?: string | undefined;
   readonly deviceCode?: string | undefined;
   readonly domain?: string | undefined;
-  readonly harnessFlowId?: string | undefined;
-  /** The program's sign-in page shows a code to paste. */
-  acceptsCode?: boolean | undefined;
   callbackServers?: Array<{ stop: (closeActive?: boolean) => void }> | undefined;
   callbackStopTimer?: ReturnType<typeof setTimeout> | undefined;
   timeoutTimer?: ReturnType<typeof setTimeout> | undefined;
@@ -259,6 +250,8 @@ export interface ActiveDriverSessionEntry {
   idleSince?: number | undefined;
   /** A server the agent started was found running when the program would have been closed for being idle. */
   hasServer?: boolean | undefined;
+  /** Sign-ins to MCP servers that this program is busy with. */
+  serverSignIns?: number | undefined;
   /** The program runs with other additional folders than the session has now. */
   hasOldFolders?: boolean | undefined;
   /** The user has stopped what the program did after its last reply. */
@@ -426,6 +419,8 @@ export interface DaemonContext {
   readonly harnessProviderService: HarnessProviderService;
   /** Installs and updates Claude Code and Antigravity. */
   readonly programSetups: ProgramSetups;
+  /** The MCP servers Codex and Claude Code have in their own settings. */
+  readonly programServers: ProgramServers;
   readonly fleet: FleetCoordinator;
   readonly pluginHost: DaemonPluginHost;
   readonly exposure: ExposureTracker;

@@ -109,6 +109,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     activeDriverSessions,
     idleDriverSessions,
     programActivities,
+    programServers,
     nextMessages,
     modelChoices,
     getTurnInjectionHistory,
@@ -836,7 +837,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const suggestion = nextMessages.after(p.sessionId, detail.messages.at(-1)?.id);
       const activity = programActivities.of(p.sessionId);
       return sanitizeSessionDetailForPrincipal(
-        { ...detail, ...(suggestion ? { suggestion } : {}), ...(activity ? { activity } : {}) },
+        {
+          ...detail,
+          ...(suggestion ? { suggestion } : {}),
+          ...(activity ? { activity } : {}),
+          // Part of the settings, which these callers do not see.
+          ...(isRestrictedDevicePrincipal(caller) ? {} : { programServers: [...programServers.list()] }),
+        },
         caller,
         buildExportRedactionContext(),
       );

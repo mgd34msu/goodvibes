@@ -130,6 +130,7 @@ import { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ModelChoices } from './model-choices.ts';
 import { NextMessages } from './next-message.ts';
 import { ProgramActivities } from './program-activity.ts';
+import { ProgramServers } from './program-servers.ts';
 import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { createDaemonJudgmentTools } from './judgment-wiring.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
@@ -988,7 +989,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     cleanupRefs.drivers = drivers;
     cleanupRefs.nativeDriver = nativeDriver;
     cleanupRefs.claudeDriver = claudeDriver;
-    harnessProviderService.stopSessions = (driverId, profileId) => programActivities.closeAccount(driverId, profileId);
+    harnessProviderService.stopSessions = (driverId, account) => programActivities.closeAccount(driverId, account);
     const modelChoices = new ModelChoices(sink, engine, harnessProviderService);
     engine.setNewSessionOptions(({ driverId, model, acpAgentId }) =>
       modelChoices.forNewSession({ driverId, acpAgentId: acpAgentId ?? (driverId === 'acp' ? acpSelection(model).acpAgentId : undefined) }, model));
@@ -1005,7 +1006,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         },
       );
     };
-    readDriverStatuses();
 
     const programSetups = new ProgramSetups((id) => drivers.get(id), {
       closeIdle: (driverId) => idleDriverSessions.closeIdle(driverId),
@@ -1021,6 +1021,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     });
     harnessProviderService.isUpdating = (driverId) => programSetups.busy(driverId) !== undefined;
     daemonShutdownAbort.signal.addEventListener('abort', () => programSetups.dispose(), { once: true });
+    const programServers = new ProgramServers(
+      sink,
+      drivers,
+      harnessProviderService,
+      activeDriverSessions,
+      resolveSessionCwd,
+      (servers) => { auth.broadcastCustomEvent({ type: 'settings.program_servers', programServers: servers }); },
+    );
+    daemonShutdownAbort.signal.addEventListener('abort', () => { void programServers.dispose(); }, { once: true });
 
     const assertSessionTurnDriverAllowed = async (session: SessionRecord, prompt: string): Promise<void> => {
       assertDriverAllowedByManagedPolicy(session.driverId);
@@ -1092,6 +1101,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       secretValuesProvider,
       { requireOsContainment: () => policy.requiresOsContainment(), resolveCallerContext: resolvePtyCallerContext },
     );
+    harnessProviderService.openTerminal = (program) => {
+      const { ptyId, ended, printed, write, close } = pty.runProgram(program);
+      return { ptyId, exited: ended, printed, write, close };
+    };
     const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); });
     const github = new GitHubForgeService({
       secretResolver: (k) => secrets.resolveRef(k),
@@ -1223,6 +1236,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       nativeDriver,
       harnessProviderService,
       programSetups,
+      programServers,
       fleet,
       pluginHost,
       exposure,
@@ -1325,6 +1339,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     };
     daemonCtxRef = daemonCtx;
     attachDistributedAndExecutionServices(daemonCtx, cleanupRefs);
+    // Only now is the list of ACP agents there.
+    readDriverStatuses();
 
     const mcpManager = createDaemonMcpManager(daemonCtx);
     daemonCtx.connectAndPersistMcpServer = mcpManager.connectAndPersistMcpServer;

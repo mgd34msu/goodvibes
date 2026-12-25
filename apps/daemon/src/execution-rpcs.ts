@@ -588,6 +588,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const execution = requireExecution();
       const removedFromRegistry = execution.acpRegistry.removeAgent(p.id);
       const removedFromDb = sink.removeAcpAgent(p.id.trim().toLowerCase());
+      daemon.drivers.get('acp')?.forgetAccount?.({ acpAgentId: p.id.trim().toLowerCase() });
       return { ok: true, removed: removedFromRegistry || removedFromDb };
     },
   });

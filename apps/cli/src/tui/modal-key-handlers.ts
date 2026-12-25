@@ -44,6 +44,7 @@ import {
   handleThemeModalKey,
   toggleModuleEntry,
 } from './modal-keys/settings-modules.ts';
+import { cancelShownSignIn, handleProgramServerKey } from './program-sign-in.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 export {
@@ -124,6 +125,10 @@ export function handleWorkspaceModalKey(
       wm.selectedIndex = 0;
       wm.statusNotice = undefined;
       actions.renderNow();
+      return;
+    }
+    if ((wm.kind === 'providers' || wm.kind === 'program-server') && wm.mode === 'sign-in' && !(ev.ctrl && ev.name === 'c')) {
+      cancelShownSignIn(tui, actions, wm);
       return;
     }
     if (wm.kind === 'providers' && (wm.mode === 'set-key' || wm.mode === 'oauth-pending') && !(ev.ctrl && ev.name === 'c')) {
@@ -232,6 +237,9 @@ export function handleWorkspaceModalKey(
       return;
     case 'drivers':
       handleDriversModalKey(tui, actions, wm, ev, nav);
+      return;
+    case 'program-server':
+      handleProgramServerKey(tui, actions, wm, ev, nav);
       return;
     case 'permissions':
       handlePermissionsModalKey(tui, actions, wm, ev, nav);

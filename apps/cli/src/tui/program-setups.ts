@@ -41,11 +41,13 @@ class Visit {
       this.show(setup);
       if (setup.job?.status === 'running') void this.follow(setup).catch((err) => this.say(err));
     }
-    const { drivers } = await this.client.call<{ drivers: ReadonlyArray<{ id: string; installed: boolean; authenticated?: boolean }> }>('drivers.status', {});
+    const { drivers } = await this.client.call<{
+      drivers: ReadonlyArray<{ id: string; installed: boolean; authenticated?: boolean; signInUnknown?: boolean }>;
+    }>('drivers.status', { refresh: true });
     if (this.isOver()) return;
     this.screen.drivers = this.screen.drivers.map((driver) => {
       const now = drivers.find(({ id }) => id === driver.id);
-      return now ? { ...driver, installed: now.installed, authenticated: now.authenticated } : driver;
+      return now ? { ...driver, installed: now.installed, authenticated: now.authenticated, signInUnknown: now.signInUnknown } : driver;
     });
     this.actions.renderNow();
   }

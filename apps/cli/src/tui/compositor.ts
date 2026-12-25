@@ -1217,16 +1217,21 @@ export function renderUserMessageCard(
 }
 
 /** Render a clean turn-failure block matching `main:turn-failure-row.ts`. */
-export function renderTurnFailureLines(message: string, theme: TuiThemePalette, noColor = false): string[] {
+export function renderTurnFailureLines(message: string, theme: TuiThemePalette, noColor = false, signInTo?: string): string[] {
   const safe = sanitizeDisplayText(message);
+  const ways: ReadonlyArray<readonly [command: string, label: string]> = [
+    ...(signInTo ? [[`/login ${sanitizeDisplayText(signInTo)}`, 'sign in'] as const] : []),
+    ['/retry', 'try again'],
+    ...(signInTo ? [] : [['/model', 'switch model'] as const]),
+  ];
   if (noColor || !theme.accent) {
-    return ['', `  ✕ ${safe}`, '    /retry try again  ·  /model switch model', ''];
+    return ['', `  ✕ ${safe}`, `    ${ways.map(([command, label]) => `${command} ${label}`).join('  ·  ')}`, ''];
   }
   const t = getThemeTokens(theme);
   return [
     '',
     `  ${hexToFgSgr(t.error, { bold: true })}✕ ${safe}\x1b[0m`,
-    `    ${renderKeycapPill('/retry', t, true)} ${hexToFgSgr(t.textFaint)}try again\x1b[0m   ${renderKeycapPill('/model', t, true)} ${hexToFgSgr(t.textFaint)}switch model\x1b[0m`,
+    `    ${ways.map(([command, label]) => `${renderKeycapPill(command, t, true)} ${hexToFgSgr(t.textFaint)}${label}\x1b[0m`).join('   ')}`,
     '',
   ];
 }

@@ -3,9 +3,8 @@
  * which page it was asked for, so that GoodVibes can show the page where the user is.
  */
 import { delimiter } from 'node:path';
-import { runCommand } from '@goodvibes/driver-core';
+import { askLocalPort, runCommand } from '@goodvibes/driver-core';
 import { AntigravityError } from './error.ts';
-import { askLocalPort } from './local-port.ts';
 
 const MARKER = 'goodvibes-sign-in-page';
 const HELPER_LIMIT_MS = 30_000;

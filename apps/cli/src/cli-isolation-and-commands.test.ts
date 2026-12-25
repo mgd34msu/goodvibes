@@ -12,6 +12,7 @@ import { handleDaemonManagementCommand, handleDoctorCommand } from './cli-manage
 import { runCli } from './cli.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts';
 import { handlePluginSubcommand } from './plugin-command.ts';
+import type { LineTerminal } from './program-login.ts';
 import { expandAtFileMentions } from './tui-helpers.ts';
 
 function makeTempDir(prefix: string): string {
@@ -599,15 +600,21 @@ describe('CLI surface hardening regressions (H1, H2, M1-M3, L1-L3, L10)', () => 
     } as unknown as GoodVibesClient;
     const slashMap = buildSlashCommandMap(createBuiltinSlashCommands());
 
-    await slashMap.get('login')!.run(
-      ['openai-codex'],
-      makeSlashCtx({ client: mockClient, sshActive: true, write: () => {} }),
-    );
-    await slashMap.get('login')!.run(
-      ['github-copilot'],
-      makeSlashCtx({ client: mockClient, sshActive: true, write: () => {} }),
-    );
-    expect(calls[0]).toEqual({ method: 'auth.subscription.start', params: { provider: 'openai-codex', remote: true } });
-    expect(calls[1]).toEqual({ method: 'auth.subscription.start', params: { provider: 'github-copilot', remote: true } });
+    const lines: LineTerminal = {
+      write: () => {},
+      ask: async () => undefined,
+      choose: async () => undefined,
+      untilStopped: (work) => work(new AbortController().signal),
+      isClosed: () => true,
+      isRemote: () => false,
+    };
+    const ctx = { ...makeSlashCtx({ client: mockClient, sshActive: true, write: () => {} }), lines };
+    await slashMap.get('login')!.run(['openai-codex'], ctx);
+    await slashMap.get('login')!.run(['github-copilot'], ctx);
+    const starts = calls.filter(({ method }) => method === 'auth.subscription.start');
+    expect(starts.map(({ params }) => params)).toEqual([
+      { provider: 'openai-codex', remote: true },
+      { provider: 'github-copilot', remote: true },
+    ]);
   });
 });

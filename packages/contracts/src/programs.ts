@@ -15,6 +15,7 @@ import {
 } from './model-options.ts';
 
 export * from './model-options.ts';
+export * from './program-sign-ins.ts';
 
 export const DRIVER_IDS = [
   'native',

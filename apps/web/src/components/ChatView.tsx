@@ -26,6 +26,7 @@ import {
   suggestedNextMessage,
   type ClientRuntimeState,
   type GoodVibesClient,
+  type ProgramAccountRef,
 } from '@goodvibes/client-runtime';
 import {
   acpSelection,
@@ -35,6 +36,7 @@ import {
   type ApprovalAnswer,
   type ApprovalScope,
   type DriverId,
+  type DriverStatusRecord,
   type MessageRecord,
   type ProgramCommands,
   type ReasoningEffort,
@@ -125,6 +127,9 @@ const ModelOptionsMenu = lazy(() =>
 const ProgramModelPicker = lazy(() =>
   import('./ProgramModelPicker.tsx').then((m) => ({ default: m.ProgramModelPicker })),
 );
+const ProgramSignInDialog = lazy(() =>
+  import('./ProgramSignIn.tsx').then((m) => ({ default: m.ProgramSignInDialog })),
+);
 const ScreenshotAnnotatorModal = lazy(() =>
   import('./ScreenshotAnnotatorModal.tsx').then((m) => ({ default: m.ScreenshotAnnotatorModal })),
 );
@@ -187,6 +192,13 @@ function readFileAsBase64(file: File): Promise<string> {
     };
     reader.readAsDataURL(file);
   });
+}
+
+function driverBadge({ e2eTestingPaused, installed, authenticated, signInUnknown }: DriverStatusRecord): string {
+  if (e2eTestingPaused) return 'paused';
+  if (!installed) return 'missing';
+  if (authenticated) return 'ready';
+  return signInUnknown ? 'installed' : 'unauth';
 }
 
 function StopButton({ isStopping: isBeingStopped, title, onStop }: {
@@ -282,7 +294,7 @@ export function ChatView(props: {
     ? (activeSessionId ? (stateProp.olderMessagesBySession?.[activeSessionId] ?? 0) : 0)
     : storeOlderCount;
   const isNewChat = olderCount === 0 && messages.every(holdsOnlyStarted);
-  const queued =stateProp
+  const queued = stateProp
     ? (activeSessionId ? (stateProp.queuedBySession[activeSessionId] ?? []) : [])
     : storeQueued;
   const lastUsage = stateProp
@@ -323,6 +335,7 @@ export function ChatView(props: {
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [signInAccount, setSignInAccount] = useState<ProgramAccountRef>();
   const [optionsOpen, setOptionsOpen] = useState(false);
   const optionsButtonRef = useRef<HTMLButtonElement | null>(null);
   const [acpAgents, setAcpAgents] = useState<readonly { readonly id: string; readonly displayName: string }[]>([]);
@@ -1304,6 +1317,11 @@ export function ChatView(props: {
     };
   }, [client, activeDriverId, activeSessionId]);
 
+  const signInToProgram = (): void => {
+    if (activeDriverId === 'native') onOpenSettings('providers');
+    else setSignInAccount({ driverId: activeDriverId, acpAgentId: selectedAcpAgentId || undefined });
+  };
+
   const greeting = useMemo(() => {
     const hour = new Date().getHours();
     if (hour < 12) return 'Good morning';
@@ -1617,7 +1635,7 @@ export function ChatView(props: {
               retrying={retryingTurn}
               onRetry={() => void handleRetryFailedTurn()}
               onSwitchModel={() => setModelPickerOpen(true)}
-              onSignIn={() => onOpenSettings('providers')}
+              onSignIn={signInToProgram}
             />
           );
         })()}
@@ -2133,6 +2151,7 @@ export function ChatView(props: {
                 aria-label="Session harness"
                 className="gv-composer-harness-select"
                 value={activeDriverId}
+                onFocus={() => { void client?.openDrivers().catch(() => {}); }}
                 onChange={(e) => {
                   const nextDriver = e.target.value as DriverId;
                   void (async () => {
@@ -2149,13 +2168,8 @@ export function ChatView(props: {
               >
                 {quickSwitchDrivers.map((id) => {
                   const st = drivers.find((d) => d.id === id);
-                  const badge = st?.e2eTestingPaused
-                    ? ' (paused)'
-                    : st
-                      ? ` (${st.installed ? (st.authenticated ? 'ready' : 'unauth') : 'missing'})`
-                      : '';
                   return (
-                    <option key={id} value={id}>{id}{badge}</option>
+                    <option key={id} value={id}>{id}{st ? ` (${driverBadge(st)})` : ''}</option>
                   );
                 })}
               </select>
@@ -2315,8 +2329,13 @@ export function ChatView(props: {
               setModelPickerOpen(false);
               setOptionsOpen(true);
             }}
-            onSignIn={() => onOpenSettings('providers')}
+            onSignIn={signInToProgram}
           />
+        </Suspense>
+      )}
+      {client && signInAccount && (
+        <Suspense fallback={null}>
+          <ProgramSignInDialog client={client} account={signInAccount} onNotify={onNotify} onClose={() => setSignInAccount(undefined)} />
         </Suspense>
       )}
 

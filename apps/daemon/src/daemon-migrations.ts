@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { acpSelection, DRIVER_IDS, modelSettingKey, type DriverId } from '@goodvibes/contracts';
 import { assertDriverModelCompatible, inferProviderFamily } from '@goodvibes/driver-core';
-import type { EventSink,SchemaMigrationResult, SchemaMigrationSpec } from '@goodvibes/kernel';
+import type { EventSink, SchemaMigrationResult, SchemaMigrationSpec } from '@goodvibes/kernel';
 
 export const DAEMON_MIGRATIONS_NAMESPACE = 'daemon';
 

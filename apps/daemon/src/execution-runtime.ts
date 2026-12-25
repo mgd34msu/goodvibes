@@ -459,7 +459,7 @@ export function createDaemonExecutionRuntime(
 
     // If this turn produced a multi-repo checkpoint group, perform atomic two-phase restore across ALL repos
     const firstWithGroup = matchingTurnCps.find((c) => Boolean(c.groupId));
-    const groupCps =firstWithGroup?.groupId ? daemon.sink.listCheckpointsByGroup(sessionId, firstWithGroup.groupId) : [];
+    const groupCps = firstWithGroup?.groupId ? daemon.sink.listCheckpointsByGroup(sessionId, firstWithGroup.groupId) : [];
     const targetCps = groupCps.length > 1 ? groupCps : [matchingTurnCps[0]!];
     const entries: Array<{ readonly cwd: string; readonly checkpoint: CheckpointRecord }> = [];
     for (const cp of targetCps) entries.push(...(await placesOf(cp)));

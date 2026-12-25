@@ -1,5 +1,21 @@
-import { rankProviders } from '@goodvibes/client-runtime';
-import { programSetupAction, programVersionLine, updateForTerminal, type ProgramSetup } from '@goodvibes/contracts';
+import { rankProviders, type ProgramAccountRef } from '@goodvibes/client-runtime';
+import {
+  ACCOUNT_STATE_LABELS,
+  PROGRAM_NAMES,
+  programAccountLine,
+  programServerNote,
+  programSetupAction,
+  programVersionLine,
+  updateForTerminal,
+  type ProgramAccountStatus,
+  type ProgramServer,
+  type ProgramServerAction,
+  type ProgramServerRef,
+  type ProgramSetup,
+  type ProgramSignIn,
+  type SignInField,
+  type SignInMethod,
+} from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { sanitizeDisplayText } from '../ansi-sanitize.ts';
 import type { SurfaceLayer } from '../cell-grid.ts';
@@ -273,7 +289,22 @@ export function buildMcpWorkspaceModal(input: {
 
 export type ProviderFilterTab = 'all' | 'subscriptions' | 'configured' | 'unconfigured';
 
-export type SubscriptionAuthKind = 'openai-codex' | 'github-copilot' | 'claude-code' | 'codex' | 'antigravity';
+export type SubscriptionAuthKind = 'openai-codex' | 'github-copilot';
+
+/** One way to sign in to an outside program, or the program alone when there is none from here. */
+export interface ProgramAccountEntry {
+  readonly account: ProgramAccountRef;
+  readonly status: ProgramAccountStatus;
+  readonly method?: SignInMethod | undefined;
+}
+
+/** The sign-in to an outside program that is on screen. */
+export interface ProgramSignInView {
+  readonly name: string;
+  readonly signIn: ProgramSignIn;
+  /** The fields of a form that are filled in; the next one is asked for. */
+  readonly filled: Readonly<Record<string, string>>;
+}
 
 export interface ProviderModalEntry {
   readonly id: string;
@@ -285,9 +316,7 @@ export interface ProviderModalEntry {
   readonly configured: boolean;
   readonly localOnly?: boolean | undefined;
   readonly subscriptionProvider?: SubscriptionAuthKind | undefined;
-  /** One of a program's own sign-in methods other than its usual one, and what it uses. */
-  readonly signInMethod?: string | undefined;
-  readonly signInNote?: string | undefined;
+  readonly program?: ProgramAccountEntry | undefined;
   readonly defaultModels: readonly string[];
   readonly modelCount?: number | undefined;
 }
@@ -295,15 +324,22 @@ export interface ProviderModalEntry {
 export interface ProviderOAuthModalState {
   readonly flowId: string;
   readonly provider: SubscriptionAuthKind;
-  readonly kind: 'pkce' | 'device-code' | 'harness';
+  readonly kind: 'pkce' | 'device-code';
   readonly authorizationUrl?: string | undefined;
   readonly verificationUri?: string | undefined;
   readonly userCode?: string | undefined;
   readonly localCallbackListening?: boolean | undefined;
   readonly expiresInSec?: number | undefined;
   readonly message?: string | undefined;
-  /** The program's sign-in page shows a code to paste here. */
-  readonly acceptsCode?: boolean | undefined;
+}
+
+function hasOwnSignIn(entry: ProviderModalEntry): boolean {
+  return entry.subscriptionProvider !== undefined || entry.program !== undefined;
+}
+
+/** The field a form asks for now. */
+export function fieldToFill({ signIn, filled }: ProgramSignInView): SignInField | undefined {
+  return signIn.step?.kind === 'form' ? signIn.step.fields.find(({ name }) => filled[name] === undefined) : undefined;
 }
 
 export function filterProviderModalEntries(
@@ -313,7 +349,7 @@ export function filterProviderModalEntries(
 ): ProviderModalEntry[] {
   const q = query.trim().toLowerCase();
   const base = providers.filter((p) => {
-    if (filter === 'subscriptions' && !p.subscriptionProvider) return false;
+    if (filter === 'subscriptions' && !hasOwnSignIn(p)) return false;
     if (filter === 'configured' && !p.configured) return false;
     if (filter === 'unconfigured' && p.configured) return false;
     if (!q) return true;
@@ -322,7 +358,7 @@ export function filterProviderModalEntries(
       p.id.toLowerCase().includes(q)
       || displayLabel.includes(q)
       || (p.apiKeyEnv ?? '').toLowerCase().includes(q)
-      || (p.subscriptionProvider ? 'subscription oauth login'.includes(q) : false)
+      || (hasOwnSignIn(p) ? 'subscription oauth login'.includes(q) : false)
       || (p.defaultModels ?? []).some((m) => m.toLowerCase().includes(q))
     );
   });
@@ -332,7 +368,7 @@ export function filterProviderModalEntries(
         id: p.id,
         displayName: p.displayName ?? p.id,
         configured: p.configured,
-        subscriptionProvider: Boolean(p.subscriptionProvider),
+        subscriptionProvider: hasOwnSignIn(p),
         entry: p,
       })),
       q,
@@ -354,7 +390,7 @@ export function filterProviderModalEntries(
       id.includes(q)
       || displayLabel.includes(q)
       || (p.apiKeyEnv ?? '').toLowerCase().includes(q)
-      || (p.subscriptionProvider ? 'subscription oauth login'.includes(q) : false)
+      || (hasOwnSignIn(p) ? 'subscription oauth login'.includes(q) : false)
     ) {
       directMatches.push(p);
     } else {
@@ -368,16 +404,83 @@ export function filterProviderModalEntries(
   ];
 }
 
+function programAccountLines({ status, method }: ProgramAccountEntry, showsEmail: boolean, tokens: TuiThemeTokens): InsetLine[] {
+  const isSignedIn = status.state === 'signed-in';
+  const said = (text: string): string => sanitizeDisplayText(text);
+  return [
+    { text: said(method ? `${status.name} (${method.label})` : status.name), style: { fg: tokens.text, bold: true } },
+    { text: said(programAccountLine(status)), style: { fg: isSignedIn ? tokens.success : tokens.warning } },
+    ...(status.email ? [{ text: showsEmail ? said(status.email) : 'Ctrl+E shows the email.', style: { fg: tokens.textMuted } }] : []),
+    ...(method?.description ? [{ text: said(method.description), style: { fg: tokens.textMuted } }] : []),
+    { text: '' },
+    ...(method ? [{ text: `Press Enter to sign in${isSignedIn ? ' with another account' : ''}.`, style: { fg: tokens.brand } }] : []),
+    ...(method ? [{ text: 'Running conversations of this account end then. They go on with your next message.', style: { fg: tokens.textFaint } }] : []),
+    ...(status.canSignOut ? [{ text: 'Ctrl+X signs out.', style: { fg: tokens.textFaint } }] : []),
+    ...(status.leftOutServers?.length
+      ? [{ text: said(`MCP servers not used in GoodVibes: ${status.leftOutServers.join(', ')}. Ctrl+S uses them again.`), style: { fg: tokens.textMuted } }]
+      : []),
+    ...(status.signIn?.isElsewhere ? [{ text: 'A sign-in is running on another device.', style: { fg: tokens.textMuted } }] : []),
+    ...(status.help ? [{ text: said(status.help), style: { fg: tokens.textMuted } }] : []),
+  ];
+}
+
+function programSignInHints(view: ProgramSignInView): KitHint[] {
+  const { step } = view.signIn;
+  switch (step?.kind) {
+    case 'page':
+      return step.needsConsent
+        ? [['⏎', 'open the page'], ['ctrl+y', 'copy link'], ['n', 'do not open it'], ['esc', 'cancel']]
+        : [...(step.bringsBack ? [['⏎', 'send'] as const] : []), ['ctrl+y', 'copy link'], ['esc', 'cancel']];
+    case 'code':
+      return [['ctrl+y', 'copy code'], ['esc', 'cancel']];
+    case 'form':
+      return [['⏎', 'next'], ['esc', 'cancel']];
+    default:
+      return [['esc', 'cancel']];
+  }
+}
+
+function programSignInLines(view: ProgramSignInView, typed: string, tokens: TuiThemeTokens): InsetLine[] {
+  const { name, signIn } = view;
+  const { step } = signIn;
+  const shown = typed ? '•'.repeat(Math.min(28, typed.length)) : '';
+  const field = fieldToFill(view);
+  const lines: InsetLine[] = [
+    { text: sanitizeDisplayText(`Signing in to ${name}`), style: { fg: tokens.text, bold: true } },
+    { text: sanitizeDisplayText(signIn.message ?? 'Starting the sign-in…'), style: { fg: tokens.brand } },
+  ];
+  if (step?.kind === 'page') {
+    if (step.bringsBack) {
+      lines.push({ text: `${step.bringsBack === 'code' ? 'Code from the page' : 'Address the browser ended on'}: ▏ ${shown}▌`, style: { fg: tokens.text } });
+    }
+    lines.push({ text: sanitizeDisplayText(step.url), style: { fg: tokens.textMuted } });
+  } else if (step?.kind === 'code') {
+    lines.push(
+      { text: `Page: ${sanitizeDisplayText(step.url)}`, style: { fg: tokens.textMuted } },
+      { text: `Code: ${sanitizeDisplayText(step.code)}`, style: { fg: tokens.success, bold: true } },
+    );
+  } else if (field) {
+    const label = sanitizeDisplayText(field.label);
+    lines.push(
+      { text: `${label}${field.isOptional ? ' (optional)' : ''}: ▏ ${field.isSecret ? shown : sanitizeDisplayText(typed)}▌`, style: { fg: tokens.text } },
+      ...(field.isStored ? [{ text: 'A value is stored. Enter keeps it.', style: { fg: tokens.textFaint } }] : []),
+    );
+  }
+  return lines;
+}
+
 export function buildProvidersModal(input: {
   readonly providers: readonly ProviderModalEntry[];
   readonly query: string;
   readonly filter: ProviderFilterTab;
   readonly selectedIndex: number;
-  readonly mode: 'browse' | 'set-key' | 'oauth-pending';
+  readonly mode: 'browse' | 'set-key' | 'oauth-pending' | 'sign-in';
   readonly keyDraft: string;
   readonly setKeyTarget?: { readonly id: string; readonly displayName: string; readonly apiKeyEnv?: string | undefined } | undefined;
   readonly codeDraft?: string | undefined;
   readonly oauthInfo?: ProviderOAuthModalState | undefined;
+  readonly programSignIn?: ProgramSignInView | undefined;
+  readonly showsEmail?: boolean | undefined;
   readonly refreshing?: boolean | undefined;
   readonly statusNotice?: string | undefined;
   readonly cols: number;
@@ -390,18 +493,20 @@ export function buildProvidersModal(input: {
   const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
   const focused = filtered[clamped];
   const configuredCount = input.providers.filter((p) => p.configured).length;
-  const subCount = input.providers.filter((p) => Boolean(p.subscriptionProvider)).length;
+  const subCount = input.providers.filter(hasOwnSignIn).length;
 
   const rows: KitRow[] = filtered.map((p, idx) => ({
     mark: p.configured ? '●' : '○',
     markFg: p.configured ? tokens.success : tokens.textFaint,
     label: p.id,
     desc: p.displayName ?? p.id,
-    right: p.subscriptionProvider
-      ? (p.configured ? 'sub · on' : 'OAuth sub')
-      : (p.modelCount && p.modelCount > 0 ? `${p.modelCount} ${p.modelCount === 1 ? 'model' : 'models'}` : p.configured ? 'ready' : 'off'),
-    rightFg: p.configured ? tokens.success : p.subscriptionProvider ? tokens.brand : tokens.textFaint,
-    muted: !p.configured && !p.subscriptionProvider,
+    right: p.program
+      ? ACCOUNT_STATE_LABELS[p.program.status.state]
+      : p.subscriptionProvider
+        ? (p.configured ? 'sub · on' : 'OAuth sub')
+        : (p.modelCount && p.modelCount > 0 ? `${p.modelCount} ${p.modelCount === 1 ? 'model' : 'models'}` : p.configured ? 'ready' : 'off'),
+    rightFg: p.configured ? tokens.success : hasOwnSignIn(p) ? tokens.brand : tokens.textFaint,
+    muted: !p.configured && !hasOwnSignIn(p),
     selected: idx === clamped,
     hitId: `prov:${idx}`,
   }));
@@ -411,11 +516,20 @@ export function buildProvidersModal(input: {
 
   const hints: KitHint[] = input.mode === 'set-key'
     ? [['⏎', 'save key'], ['esc', 'cancel']]
-    : input.mode === 'oauth-pending'
-      ? (input.oauthInfo?.kind === 'device-code'
-          ? [['ctrl+y', 'copy code'], ['esc', 'cancel']]
-          : [['⏎', 'submit code/url'], ['ctrl+y', 'copy url'], ['esc', 'cancel']])
-      : [['↑↓', 'move'], ['⏎', focused?.subscriptionProvider ? 'sign in' : 'configure'], ['ctrl+o', 'models'], ['ctrl+x', 'sign out'], ['esc', 'close']];
+    : input.mode === 'sign-in' && input.programSignIn
+      ? programSignInHints(input.programSignIn)
+      : input.mode === 'oauth-pending'
+        ? (input.oauthInfo?.kind === 'device-code'
+            ? [['ctrl+y', 'copy code'], ['esc', 'cancel']]
+            : [['⏎', 'submit code/url'], ['ctrl+y', 'copy url'], ['esc', 'cancel']])
+        : [
+            ['↑↓', 'move'],
+            ...(focused?.program && !focused.program.method ? [] : [['⏎', focused && hasOwnSignIn(focused) ? 'sign in' : 'configure'] as const]),
+            ['ctrl+o', 'models'],
+            ...(focused?.program && !focused.program.status.canSignOut ? [] : [['ctrl+x', 'sign out'] as const]),
+            ...(focused?.program?.status.email ? [['ctrl+e', 'email'] as const] : []),
+            ['esc', 'close'],
+          ];
 
   const frame = beginModal(input.cols, input.rows, {
     title: 'Providers & Auth',
@@ -457,6 +571,9 @@ export function buildProvidersModal(input: {
         { text: 'Stored encrypted in the local vault; Enter to save, Esc to cancel.', style: { fg: tokens.textFaint } },
       ];
     }
+    if (input.mode === 'sign-in' && input.programSignIn) {
+      return programSignInLines(input.programSignIn, input.codeDraft ?? '', tokens);
+    }
     if (input.mode === 'oauth-pending' && input.oauthInfo) {
       const oi = input.oauthInfo;
       if (oi.kind === 'device-code') {
@@ -472,17 +589,6 @@ export function buildProvidersModal(input: {
         : '';
       const rawCodeDraft = input.codeDraft ?? '';
       const maskedCode = rawCodeDraft.length > 0 ? '•'.repeat(Math.min(28, rawCodeDraft.length)) : '';
-      if (oi.kind === 'harness') {
-        return [
-          { text: oi.message ?? (urlDisplay ? 'Finish signing in on this page:' : 'Starting sign-in…'), style: { fg: tokens.brand, bold: true } },
-          ...(urlDisplay ? [{ text: urlDisplay, style: { fg: tokens.textMuted } }] : []),
-          ...(oi.acceptsCode ? [{ text: `Paste the code from the page: ▏ ${maskedCode}▌`, style: { fg: tokens.text } }] : []),
-          {
-            text: `${oi.acceptsCode ? 'Enter sends the code. ' : ''}${urlDisplay ? 'Ctrl+Y copies the link. ' : ''}Esc cancels.`,
-            style: { fg: tokens.textFaint },
-          },
-        ];
-      }
       return [
         { text: oi.localCallbackListening ? '● Browser sign-in open (listening on localhost:1455…)' : 'Open sign-in URL in browser, then paste callback URL/code:', style: { fg: tokens.brand, bold: true } },
         ...(urlDisplay ? [{ text: urlDisplay, style: { fg: tokens.textMuted } }] : []),
@@ -504,7 +610,7 @@ export function buildProvidersModal(input: {
         : []),
     ];
     if (submodeLines.length > 0) {
-      if (focused) {
+      if (focused && input.mode !== 'sign-in') {
         lines.push(
           { text: focused.displayName ?? focused.id, style: { fg: tokens.text, bold: true } },
           { text: `${focused.id}${focused.subscriptionProvider ? ' · OAuth subscription' : focused.protocol ? ` · ${focused.protocol}` : ''}`, style: { fg: tokens.brand } },
@@ -514,10 +620,20 @@ export function buildProvidersModal(input: {
         );
       }
       lines.push(...submodeLines);
+    } else if (focused?.program) {
+      lines.push(...programAccountLines(focused.program, input.showsEmail ?? false, tokens));
+      const previewModels = focused.defaultModels.slice(0, 3);
+      if (previewModels.length > 0) {
+        lines.push(
+          { text: '' },
+          { text: 'Featured models:', style: { fg: tokens.textMuted } },
+          ...previewModels.map((model) => ({ text: `  ${model}`, style: { fg: tokens.textFaint } })),
+        );
+      }
     } else if (focused) {
       lines.push(
         { text: focused.displayName ?? focused.id, style: { fg: tokens.text, bold: true } },
-        { text: `${focused.id}${focused.signInNote ? '' : focused.subscriptionProvider ? ' · OAuth subscription' : focused.protocol ? ` · ${focused.protocol}` : ''}`, style: { fg: tokens.brand } },
+        { text: `${focused.id}${focused.subscriptionProvider ? ' · OAuth subscription' : focused.protocol ? ` · ${focused.protocol}` : ''}`, style: { fg: tokens.brand } },
         { text: '' },
         { text: `Status: ${focused.configured ? '● signed in / configured' : '○ not configured'}`, style: { fg: focused.configured ? tokens.success : tokens.warning } },
       );
@@ -525,9 +641,7 @@ export function buildProvidersModal(input: {
         lines.push({
           text: focused.subscriptionProvider === 'openai-codex'
             ? 'Auth: OpenAI ChatGPT / Codex OAuth PKCE (browser sign-in)'
-            : focused.subscriptionProvider === 'github-copilot'
-              ? 'Auth: GitHub Copilot OAuth Device Flow'
-              : `Auth: ${focused.signInNote ?? 'the program\'s own sign-in'}`,
+            : 'Auth: GitHub Copilot OAuth Device Flow',
           style: { fg: tokens.textMuted },
         });
       } else if (focused.apiKeyEnv) {
@@ -551,9 +665,7 @@ export function buildProvidersModal(input: {
           text: focused.subscriptionProvider
             ? (focused.configured
                 ? 'Press Enter to re-authenticate, Ctrl+X to sign out, or Ctrl+O for models.'
-                : focused.signInNote
-                  ? 'Press Enter to sign in.'
-                  : 'Press Enter to start OAuth subscription sign-in.')
+                : 'Press Enter to start OAuth subscription sign-in.')
             : focused.localOnly
               ? 'Press Ctrl+R to probe local server, or Ctrl+O to browse models.'
               : 'Press Enter to set encrypted API key, Ctrl+X to remove, or Ctrl+O for models.',
@@ -572,7 +684,9 @@ export function buildProvidersModal(input: {
       curTop += 1;
     }
     if (submodeLines.length > 0 && curTop <= frame.bottom) {
-      const promptH = Math.min(Math.max(4, submodeLines.length + 2), frame.bottom - curTop + 1);
+      const room = frame.bottom - curTop + 1;
+      // The address of a sign-in page can take many rows.
+      const promptH = input.mode === 'sign-in' ? room : Math.min(Math.max(4, submodeLines.length + 2), room);
       const p = inset(frame.canvas, frame.l, curTop, innerW, promptH);
       insetLines(frame.canvas, p, p.l, p.top, submodeLines);
       const afterPromptTop = curTop + promptH + 1;
@@ -588,6 +702,51 @@ export function buildProvidersModal(input: {
   return finishModal(frame);
 }
 
+/** An MCP server of a program's own settings that needs a sign-in, opened from the line that says so. */
+export function buildProgramServerModal(input: {
+  readonly server: ProgramServerRef;
+  readonly known: ProgramServer | undefined;
+  readonly choices: readonly ProgramServerAction[];
+  readonly selectedIndex: number;
+  readonly programSignIn?: ProgramSignInView | undefined;
+  readonly codeDraft: string;
+  readonly statusNotice?: string | undefined;
+  readonly cols: number;
+  readonly rows: number;
+  readonly isLight?: boolean | undefined;
+  readonly tokens?: TuiThemeTokens | undefined;
+}): SurfaceLayer {
+  const tokens = resolveKitTokens(input.tokens, input.isLight);
+  const { programSignIn: view, choices } = input;
+  const program = PROGRAM_NAMES[input.server.driverId];
+  const frame = beginModal(input.cols, input.rows, {
+    title: 'MCP Server',
+    sub: sanitizeDisplayText(`${input.server.name} · ${program}`),
+    hints: view ? programSignInHints(view) : [...(choices.length > 0 ? [['↑↓', 'move'], ['⏎', 'choose']] satisfies KitHint[] : []), ['esc', 'close']],
+    height: fitModalPresetHeight(input.rows, 'standard'),
+    center: true,
+    tokens,
+    isLight: input.isLight,
+  });
+  const width = Math.max(1, frame.r - frame.l + 1);
+  const room = frame.bottom - frame.top + 1;
+  const lines: InsetLine[] = [
+    ...(input.statusNotice ? [{ text: input.statusNotice, style: { fg: tokens.warning, bold: true } }] : []),
+    ...(view
+      ? programSignInLines(view, input.codeDraft, tokens)
+      : [{ text: programServerNote(input.known, program) ?? `${program} works without this server until you sign in.`, style: { fg: tokens.text } }]),
+  ];
+  const listHeight = view ? 0 : choices.length + 1;
+  const p = inset(frame.canvas, frame.l, frame.top, width, Math.max(1, room - listHeight));
+  insetLines(frame.canvas, p, p.l, p.top, lines);
+  if (listHeight > 1) {
+    const selected = Math.min(choices.length - 1, input.selectedIndex);
+    const rows: KitRow[] = choices.map((choice, idx) => ({ label: choice.label, selected: idx === selected, hitId: `pserver:${idx}` }));
+    drawList(frame.canvas, { rows, top: frame.bottom - choices.length + 1, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+  }
+  return finishModal(frame);
+}
+
 // ---------------------------------------------------------------------------
 // 16. Drivers & Harnesses Modal (`/drivers`, `/driver`)
 // ---------------------------------------------------------------------------
@@ -597,6 +756,7 @@ export interface DriverModalEntry {
   readonly displayName: string;
   readonly installed: boolean;
   readonly authenticated?: boolean | undefined;
+  readonly signInUnknown?: boolean | undefined;
   readonly e2eTestingPaused?: boolean | undefined;
   readonly active?: boolean | undefined;
   readonly models?: readonly string[] | undefined;
@@ -688,7 +848,7 @@ export function buildDriversModal(input: {
             { text: `ID: ${focused.id}`, style: { fg: tokens.brand } },
             { text: '' },
             { text: `Installed: ${focused.installed ? 'yes' : 'no'}`, style: { fg: focused.installed ? tokens.success : tokens.warning } },
-            { text: `Authenticated: ${focused.authenticated ? 'yes' : 'not detected'}`, style: { fg: focused.authenticated ? tokens.success : tokens.textMuted } },
+            { text: `Authenticated: ${focused.authenticated ? 'yes' : focused.signInUnknown ? 'not known' : 'not detected'}`, style: { fg: focused.authenticated ? tokens.success : tokens.textMuted } },
             ...setupLines,
             ...(focused.active ? [{ text: 'Current active harness for this session.', style: { fg: tokens.brand } }] : []),
             ...(focused.e2eTestingPaused

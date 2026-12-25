@@ -4,7 +4,7 @@ import { mkdirSync, rmSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { DriverStatusRecord } from '@goodvibes/contracts';
+import type { DriverStatusRecord, SignInAnswer, SignInMethod } from '@goodvibes/contracts';
 import {
   AcpAgentDriver,
   AcpRequestError,
@@ -32,6 +32,7 @@ import {
 } from '@goodvibes/driver-core';
 import {
   ANTIGRAVITY_SIGN_IN_FIRST,
+  ANTIGRAVITY_SIGN_IN_METHODS,
   readAntigravitySettings,
   readAntigravityState,
   removeAntigravityState,
@@ -451,8 +452,13 @@ export class AntigravityAgentDriver implements AgentDriver {
     return this.flows.getFlow(flowId);
   }
 
-  submitAuthCode(flowId: string, code: string): Promise<DriverAuthFlowSnapshot> {
-    return this.flows.submitCode(flowId, code);
+  async signInMethods(): Promise<readonly SignInMethod[]> {
+    const hasKey = Boolean(await this.options.readKey?.('GEMINI_API_KEY'));
+    return ANTIGRAVITY_SIGN_IN_METHODS.filter(({ id }) => id !== 'gemini-api-key' || hasKey);
+  }
+
+  answerAuthLogin(flowId: string, answer: SignInAnswer): Promise<DriverAuthFlowSnapshot> {
+    return this.flows.submitCode(flowId, answer.kind === 'text' ? answer.text : '');
   }
 
   cancelAuthLogin(flowId: string): Promise<boolean> {

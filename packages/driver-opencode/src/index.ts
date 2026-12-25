@@ -203,6 +203,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
     usageProbe: false,
   } as const;
 
+  readonly signInHelp = 'Sign in to the model providers of OpenCode in a terminal: opencode auth login';
+
   private lastUsageLimits: DriverUsageLimits | undefined;
 
   constructor(private readonly options: OpenCodeDriverOptions = {}) {}

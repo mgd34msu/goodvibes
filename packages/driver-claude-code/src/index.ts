@@ -1,4 +1,4 @@
-import type { DriverStatusRecord } from '@goodvibes/contracts';
+import type { DriverStatusRecord, SignInAnswer, SignInMethod } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
   buildNonOwnerPartyEnv,
@@ -24,6 +24,7 @@ import {
 import type { spawnContainedProcess } from '@goodvibes/sandbox';
 import {
   checkClaudeAuthStatus,
+  CLAUDE_SIGN_IN_METHODS,
   ClaudeAuthFlowManager,
   logoutClaudeAuth,
   resolveClaudeProfileDir,
@@ -223,8 +224,12 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     return this.authFlows.getFlow(flowId);
   }
 
-  async submitAuthCode(flowId: string, code: string): Promise<DriverAuthFlowSnapshot> {
-    return this.authFlows.submitCode(flowId, code);
+  async signInMethods(): Promise<readonly SignInMethod[]> {
+    return CLAUDE_SIGN_IN_METHODS;
+  }
+
+  async answerAuthLogin(flowId: string, answer: SignInAnswer): Promise<DriverAuthFlowSnapshot> {
+    return this.authFlows.submitCode(flowId, answer.kind === 'text' ? answer.text : '');
   }
 
   async cancelAuthLogin(flowId: string): Promise<boolean> {

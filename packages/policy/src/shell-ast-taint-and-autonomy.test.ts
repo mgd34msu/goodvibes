@@ -4032,7 +4032,7 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         'mcp.servers.importProjectConfig',
         'mcp.servers.remove',
         'drivers.auth.start',
-        'drivers.auth.submitCode',
+        'drivers.auth.answer',
         'drivers.auth.logout',
         'auth.deviceFlow.start',
         'auth.deviceFlow.poll',

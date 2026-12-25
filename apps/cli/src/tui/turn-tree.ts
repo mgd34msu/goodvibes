@@ -76,7 +76,7 @@ const isSameWork = (a: AgentWork | undefined, b: AgentWork | undefined): boolean
 export function updateTurnTree(tree: TurnTree, message: MessageRecord, look: ReplyLook): void {
   const last = tree.source;
   if (last && last.message === message && last.look.thinking === look.thinking && last.look.showThinking === look.showThinking
-    && last.look.isPast === look.isPast && last.look.model === look.model
+    && last.look.isPast === look.isPast && last.look.model === look.model && last.look.programServers === look.programServers
     && [...last.uses].every(([id, work]) => isSameWork(work, look.workOf(id)))) return;
   const { events, uses, missing } = replyEvents(message, look, tree.cache);
   tree.events = events;

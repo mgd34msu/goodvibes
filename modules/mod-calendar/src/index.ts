@@ -410,8 +410,8 @@ interface RawIcsTime {
 
 export interface ParsedIcsEvent {
   readonly id?: string | undefined;
-  /** The id 4.3.0 gave a moved date when it read the file's times as UTC. */
-  readonly formerId?: string | undefined;
+  /** The ids older versions gave a moved date whose time they took for another one. */
+  readonly formerIds?: readonly string[] | undefined;
   readonly calendarId: string;
   readonly title: string;
   readonly startIso: string;
@@ -529,11 +529,14 @@ function createIcsEventReader(
         const safeRrule = rrule && rrule.length <= MAX_RRULE_LENGTH && !/[\r\n\0]/.test(rrule) && hasValidRruleInterval(rrule) ? rrule : '';
         const baseId = uid ? icsEventId(calendarId, uid, accountId) : undefined;
         const id = baseId && recurrenceId ? `${baseId}@${Date.parse(recurrenceId)}` : baseId;
-        const recurrenceAsUtc = recurrenceRaw ? parseIcsZonedDateTime(recurrenceRaw.value, recurrenceRaw.tzid)?.iso : undefined;
-        const formerId = baseId && recurrenceAsUtc ? `${baseId}@${Date.parse(recurrenceAsUtc)}` : undefined;
+        const formerIds = baseId && recurrenceRaw
+          ? times.formerRecurrenceIds(recurrenceRaw.value, recurrenceRaw.tzid)
+              .map((iso) => `${baseId}@${Date.parse(iso)}`)
+              .filter((former) => former !== id)
+          : [];
         return {
           ...(id ? { id } : {}),
-          ...(formerId && formerId !== id ? { formerId } : {}),
+          ...(formerIds.length > 0 ? { formerIds } : {}),
           calendarId,
           title: trimmedSummary,
           startIso: startParsed.iso,
@@ -2039,8 +2042,10 @@ export class CalendarStore {
       if (ev.id) storedIds.add(ev.id);
       try {
         storedIds.add(this.upsert({ ...ev, untrustedExternal, ...(subscriptionId ? { subscriptionId } : {}) }).id);
-        // The same moved date as 4.3.0 stored it, for a time it did not work out: without this it would show twice.
-        if (ev.formerId) this.db.query('DELETE FROM mod_calendar_events WHERE id = ? AND untrusted_external = 1').run(ev.formerId);
+        // The same moved date as an older version stored it, for a time it did not work out: without this it would show twice.
+        for (const formerId of ev.formerIds ?? []) {
+          this.db.query('DELETE FROM mod_calendar_events WHERE id = ? AND untrusted_external = 1').run(formerId);
+        }
         imported += 1;
       } catch {
         // Isolate malformed VEVENT (e.g. invalid RRULE/control characters/ownership collision)

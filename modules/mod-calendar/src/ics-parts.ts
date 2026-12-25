@@ -1,3 +1,5 @@
+import { CALENDAR_ZONE_LINE_RE } from './ics-times.ts';
+
 /** The largest calendar that is read from a feed or a file. */
 export const MAX_CALENDAR_BYTES = 32 * 1024 * 1024;
 export const MAX_CALENDAR_EVENTS = 100_000;
@@ -84,7 +86,7 @@ export interface IcsSurvey {
   readonly events: number;
   /** The UIDs in it, also of events that cannot be read. */
   readonly uids: ReadonlySet<string>;
-  /** The lines of its time zones, each zone once. */
+  /** The lines of its time zones, each zone once, and the one that names the zone of the calendar. */
   readonly zoneLines: readonly string[];
   /** Whether it is there from its first line to its last. */
   readonly whole: boolean;
@@ -117,6 +119,8 @@ export async function surveyIcs(pieces: readonly string[]): Promise<IcsSurvey> {
       }
     } else if (/^BEGIN:VEVENT$/i.test(line)) {
       events += 1;
+    } else if (CALENDAR_ZONE_LINE_RE.test(line)) {
+      zones.add(line);
     } else {
       const uid = /^UID(?:;[^:]*)?:(.*)$/i.exec(line)?.[1];
       if (uid !== undefined) uids.add(uid.trim());

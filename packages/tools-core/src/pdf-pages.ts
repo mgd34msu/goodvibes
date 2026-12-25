@@ -175,17 +175,27 @@ export function partsOfPages(file: PagesOfFile): PagePart[] {
   return parts;
 }
 
+const verb = (numbers: readonly number[], one: string, more: string): string => (numbers.length === 1 ? one : more);
+
+/** What the user is told of pages that are nothing to a model that reads only text. */
+export function noteOnScans(file: PagesOfFile): string | undefined {
+  const { unseen } = without(file);
+  if (file.hasPictures || unseen.length === 0) return undefined;
+  return `${capital(namedPages(unseen))} of "${file.name}" ${verb(unseen, 'is only a scan or a picture', 'are only scans or pictures')}. This model reads only text and does not see ${verb(unseen, 'it', 'them')}.`;
+}
+
 /** What the user is told of pages the model did not get, or not whole. */
 export function notesOnPages(file: PagesOfFile): string[] {
   const { name, choice: { pages, last, wanted, maxChars }, hasPictures } = file;
   const { unseen, onlyText } = without(file);
-  const verb = (numbers: readonly number[], one: string, more: string): string => (numbers.length === 1 ? one : more);
+  const scans = noteOnScans(file);
   return [
     ...(last < wanted ? [`"${name}" went to the model up to page ${last} of ${pages.length}, as more does not fit. The agent can read the rest.`] : []),
     ...(maxChars === undefined ? [] : [`Page ${last} of "${name}" is too long for the model, which got only its beginning.`]),
-    ...(unseen.length === 0 ? [] : [hasPictures
-      ? `${capital(namedPages(unseen))} of "${name}" ${verb(unseen, 'is', 'are')} only ${verb(unseen, 'a picture', 'pictures')} and did not go to the model, as no more pictures fit in. The agent can read ${verb(unseen, 'it', 'them')} next.`
-      : `${capital(namedPages(unseen))} of "${name}" ${verb(unseen, 'is only a scan or a picture', 'are only scans or pictures')}. This model reads only text and does not see ${verb(unseen, 'it', 'them')}.`]),
+    ...(hasPictures && unseen.length > 0
+      ? [`${capital(namedPages(unseen))} of "${name}" ${verb(unseen, 'is', 'are')} only ${verb(unseen, 'a picture', 'pictures')} and did not go to the model, as no more pictures fit in. The agent can read ${verb(unseen, 'it', 'them')} next.`]
+      : []),
+    ...(scans === undefined ? [] : [scans]),
     ...(onlyText.length === 0 ? [] : [`${capital(namedPages(onlyText))} of "${name}" went to the model only as text, as no more pictures fit in.`]),
   ];
 }

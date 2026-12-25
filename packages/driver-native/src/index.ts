@@ -196,6 +196,8 @@ export interface NativeDriverTurnCallbacks extends DriverTurnCallbacks {
    * summary has just made shorter; the id is that of its snapshot, or empty.
    */
   readonly onConversation?: ((messages: readonly ConversationMessage[], summaryId?: string) => void) | undefined;
+  /** The model that gave the reply before this one, as it was chosen; missing when that is not kept. */
+  readonly lastModel?: string | undefined;
   /** What the user is to know of files the model did not get, or not whole. */
   readonly onNote?: ((note: string) => void) | undefined;
 }
@@ -779,6 +781,7 @@ export class NativeAgentDriver implements AgentDriver {
     const trackedModifiedFiles = new Set<string>(cumulativeTracked.modified);
 
     let lastWarmEndpoint: { ep: NativeProviderEndpoint; model: string } | null = null;
+    let lastAnswering: string | undefined;
     // Always instantiate the lightweight PromptCacheWarmer (allocates zero timers when `enabled: false`)
     // so toggling `promptCache.warming.enabled` from false -> true or updating `budgetAlertUsd` activates
     // live warming on already-running sessions immediately.
@@ -1217,6 +1220,9 @@ export class NativeAgentDriver implements AgentDriver {
           return pinnedWireTools;
         };
 
+        const modelBefore = callbacks.lastModel ?? lastAnswering;
+        const isNewModel = (mdl: string): boolean =>
+          modelBefore !== undefined && mdl !== modelBefore && !(activeModel === modelBefore && expandedActive.includes(mdl));
         const saidNotes = new Set<string>();
         const sayNote = (note: string): void => {
           if (saidNotes.has(note)) return;
@@ -1325,11 +1331,13 @@ export class NativeAgentDriver implements AgentDriver {
               if (limits) {
                 try { callbacks.onUsageLimitsUpdate?.(limits); } catch { /* isolate observer errors */ }
               }
+              if (status < 200 || status >= 300) return;
+              lastAnswering = mdl;
               // What another form of the files would have left out is not said.
-              if (status >= 200 && status < 300) for (const note of notesOnFiles) sayNote(note);
+              for (const note of notesOnFiles) sayNote(note);
             },
             onPiece: callbacks.onSignOfLife,
-          }, () => this.modelFiles.send(fileTarget(mdl, ep, callSignal), messages, (msgs, notes) => {
+          }, () => this.modelFiles.send({ ...fileTarget(mdl, ep, callSignal), isNew: isNewModel(mdl) }, messages, (msgs, notes) => {
             notesOnFiles = notes;
             return callWithModelNames(msgs, toolList, runWireCall);
           }, callSignal));

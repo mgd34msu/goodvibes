@@ -9,6 +9,7 @@ import { pictureTypeOf, type EncodedPicture, type PictureLimits } from '@goodvib
 import {
   ATTACHMENT_PATH,
   choosePages,
+  noteOnScans,
   notesOnPages,
   pagesToDraw,
   partsOfPages,
@@ -31,6 +32,8 @@ export interface FileTarget {
   readonly model: string;
   readonly providerId: string;
   readonly kind: NativeProviderKind;
+  /** Another model gave the reply before this one. */
+  readonly isNew?: boolean | undefined;
   /** What it reads beside text, as far as that is known. */
   readonly inputs: () => Promise<ModelInputs>;
   /** How many tokens a conversation can have. */
@@ -78,11 +81,13 @@ interface Shown {
   readonly missing?: Reason | undefined;
   /** For the user. */
   readonly notes?: readonly string[] | undefined;
+  /** The one of them on pages a model that reads only text has nothing of. */
+  readonly noteOnScans?: string | undefined;
 }
 
 interface Request {
   readonly messages: readonly WireMessage[];
-  /** What the user is to know of the files the model gets now for the first time. */
+  /** What the user is to know of the files that came since the last reply, and after a change of the model of earlier ones. */
   readonly notes: readonly string[];
   readonly pictures: number;
   /** All files together, as base64. */
@@ -455,12 +460,14 @@ export class ModelFiles {
       }
     }
     const news = neededMessages(messages).flatMap(filesOf);
+    const earlier = target.isNew ? [...new Set(messages.flatMap(filesOf))].filter((file) => !news.includes(file)) : [];
     return {
       messages: messages.map((message) => withFiles(message, shown)),
       notes: [
         // Of a tool's files the agent says itself what it could not read.
         ...missingAmong(news.filter((file) => 'name' in file), shown).map(({ why, files: missing }) => `${quoted(missing)} did not go to the model. ${why.user}`),
         ...news.flatMap((file) => shown.get(file)?.notes ?? []),
+        ...earlier.flatMap((file) => shown.get(file)?.noteOnScans ?? []),
       ],
       pictures: most.pictures - left.pictures,
       size: most.size - left.size,
@@ -527,7 +534,7 @@ export class ModelFiles {
   }
 }
 
-const shownPages = (pages: PagesOfFile): Shown => ({ parts: partsOfPages(pages), notes: notesOnPages(pages) });
+const shownPages = (pages: PagesOfFile): Shown => ({ parts: partsOfPages(pages), notes: notesOnPages(pages), noteOnScans: noteOnScans(pages) });
 
 /** The message with its files as they are shown, and a sentence in the place of those that are not. */
 function withFiles(message: ConversationMessage, shown: ReadonlyMap<ModelFile, Shown>): WireMessage {

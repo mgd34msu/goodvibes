@@ -2385,7 +2385,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             onNote: (note) => sayNote(`files-${ctx.turnId}-${++notesOnFiles}`, note),
             userMessageId: ctx.userMessageId,
             assistantMessageId: ctx.assistantMessageId,
-            ...(driver.id === 'native' ? { userText: sink.getMessage(ctx.userMessageId)?.content ?? ctx.prompt } : {}),
+            ...(driver.id === 'native' ? {
+              userText: sink.getMessage(ctx.userMessageId)?.content ?? ctx.prompt,
+              lastModel: transcript.findLast((m) => m.role === 'assistant' && m.model !== undefined && m.id !== ctx.assistantMessageId)?.model,
+            } : {}),
             title: conversationTitle(sink.getSession(ctx.session.id)?.title ?? ctx.session.title, transcript),
             ...(ctx.continuation?.continuesReply ? { continuesCutOff: true } : {}),
             onPromptSent,

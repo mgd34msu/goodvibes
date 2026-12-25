@@ -1,4 +1,4 @@
-import { secretPromptIn } from '@goodvibes/client-runtime';
+import { secretEndText, secretPromptIn } from '@goodvibes/client-runtime';
 import type { OneUseSecretPromptRecord, SessionEvent } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import type { SecretPromptRow, TerminalEvent } from './compositor.ts';
@@ -56,7 +56,7 @@ function shownSecretField(tui: TuiSessionState): SecretField | undefined {
   if (entered) {
     if (!entered.submitting && !entered.over && !isWanted(entered)) {
       // It ended while there was no connection to hear of it.
-      entered.over = 'no longer wanted';
+      entered.over = secretEndText('cancelled');
       entered.draft = '';
     }
     return entered;
@@ -360,7 +360,7 @@ export function handleTuiSessionControlEvent(
     if (field) field.draft = '';
     if (field && fields.entered === field) {
       if (field.submitting) fields.entered = undefined;
-      else field.over = event.status === 'submitted' ? 'given somewhere else' : event.status === 'expired' ? 'the time ran out' : 'no longer wanted';
+      else field.over = secretEndText(event.status);
     }
     actions.renderNow();
     return true;

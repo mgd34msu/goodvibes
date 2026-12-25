@@ -230,6 +230,8 @@ export async function readHiddenSecretFromTty(
   out: (s: string) => void,
   stdinStream?: NodeJS.ReadableStream,
   signal?: AbortSignal,
+  /** Keeps spaces at the beginning and the end. */
+  isExact = false,
 ): Promise<string | null> {
   const inputStream = (stdinStream ?? process.stdin) as NodeJS.ReadableStream & {
     isTTY?: boolean;
@@ -266,7 +268,7 @@ export async function readHiddenSecretFromTty(
             return;
           }
           if (ch === '\r' || ch === '\n') {
-            cleanup(buf.trim());
+            cleanup(isExact ? buf : buf.trim());
             return;
           }
           if (ch === '\x7f' || ch === '\x08') {
@@ -296,7 +298,7 @@ export async function readHiddenSecretFromTty(
       resolveSecret(val);
     };
     const onError = (): void => finish(null);
-    rl.once('line', (line) => finish(line.trim()));
+    rl.once('line', (line) => finish(isExact ? line : line.trim()));
     rl.once('close', () => finish(null));
     inputStream.once('error', onError);
   });

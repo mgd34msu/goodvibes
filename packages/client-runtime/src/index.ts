@@ -24,6 +24,7 @@ export {
   elsewhereLine,
   isStopping,
   SECRET_WANTED,
+  secretEndText,
   secretPromptIn,
   suggestedNextMessage,
   type ApplyEventOptions,

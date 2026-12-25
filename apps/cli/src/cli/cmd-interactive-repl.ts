@@ -1,6 +1,15 @@
 import { join } from 'node:path';
 import { createInterface, emitKeypressEvents } from 'node:readline';
-import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient, type ProgramChoice } from '@goodvibes/client-runtime';
+import {
+  approvalChoices,
+  approvedText,
+  SECRET_WANTED,
+  secretEndText,
+  secretPromptIn,
+  unofferedApprovalText,
+  type GoodVibesClient,
+  type ProgramChoice,
+} from '@goodvibes/client-runtime';
 import {
   type ApprovalRecord,
   type ApprovalScope,
@@ -16,6 +25,7 @@ import {
   type AutonomyLevel,
   type DriverId,
   type FleetNodeRecord,
+  type OneUseSecretPromptRecord,
   type PermissionMode,
   type ProgramModels,
   type SessionRecord,
@@ -313,7 +323,27 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const shown = activeClient.getState().approvals.find((a) => a.sessionId === state.activeSessionId);
     return shown?.questions?.length ? shown : undefined;
   };
-  const renderPendingApprovalsForActiveSession = (): void => {
+  /** The secrets this window says the agent wants, by the id of the request. */
+  const shownSecrets = new Map<string, string>();
+  /** Requests answered here of which the client's state doesn't know yet that they are over. */
+  const answeredSecrets = new Set<string>();
+  /** The request whose secret is being typed. */
+  let typedSecret: { readonly promptId: string; isOver: boolean } | undefined;
+  const wantedSecret = (): OneUseSecretPromptRecord | undefined => secretPromptIn(
+    activeClient.getState().pendingSecretPrompts.filter(({ id }) => !answeredSecrets.has(id)),
+    state.activeSessionId,
+  );
+  const showSecretRequest = (prompt: OneUseSecretPromptRecord): void => {
+    const label = sanitizeDisplayText(prompt.label);
+    shownSecrets.set(prompt.id, label);
+    const about = prompt.description ? ` · ${sanitizeDisplayText(prompt.description)}` : '';
+    writeInline(`\nSecret wanted: ${label}${about}\nPress Enter on an empty line to type it, hidden.\n`);
+  };
+  /** Shows what the open session waits for: approvals, answers and secrets. */
+  const renderWaitingRequests = (): void => {
+    for (const prompt of activeClient.getState().pendingSecretPrompts) {
+      if (secretPromptIn([prompt], state.activeSessionId)) showSecretRequest(prompt);
+    }
     const pending = activeClient.getState().approvals.filter((a) => a.sessionId === state.activeSessionId);
     if (pending.length === 0) return;
     const theme = getEffectiveTheme();
@@ -350,6 +380,25 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (state.activeModeOverride === undefined) {
         state.activeAutonomyLevel = undefined;
       }
+      return;
+    }
+    if (env.event.type === 'secret_prompt.requested') {
+      const { prompt } = env.event;
+      if (prompt.status !== 'pending' || shownSecrets.has(prompt.id) || !secretPromptIn([prompt], state.activeSessionId)) return;
+      showSecretRequest(prompt);
+      repaintPromptFn?.();
+      return;
+    }
+    if (env.event.type === 'secret_prompt.resolved') {
+      const { promptId, status } = env.event;
+      const label = shownSecrets.get(promptId);
+      shownSecrets.delete(promptId);
+      answeredSecrets.delete(promptId);
+      if (label === undefined) return;
+      const isTyping = typedSecret?.promptId === promptId;
+      if (isTyping && typedSecret) typedSecret.isOver = true;
+      writeInline(`\n${label}: ${secretEndText(status)}.${isTyping ? ' Press Enter to go back to your message.' : ''}\n`);
+      repaintPromptFn?.();
       return;
     }
     if (env.sessionId && env.sessionId !== state.activeSessionId) return;
@@ -472,7 +521,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
 
   // Render & seed grace-window timestamps for any pre-existing pending approvals on the active
   // session (e.g., `--resume`, `--continue`, or attaching to a session already waiting approval)
-  renderPendingApprovalsForActiveSession();
+  renderWaitingRequests();
 
   // If a positional prompt was passed to `goodvibes "<prompt>"`, dispatch it right away!
   if (parsed.prompt?.trim()) {
@@ -617,7 +666,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const listeners = stdin.rawListeners('data') as Array<(...args: unknown[]) => void>;
       stdin.removeAllListeners('data');
       try {
-        return await readHiddenSecretFromTty(question, writeInline, stdin, signal) ?? undefined;
+        return await readHiddenSecretFromTty(question, writeInline, stdin, signal, true) ?? undefined;
       } finally {
         for (const listener of listeners) stdin.on('data', listener);
         if (!rlClosed) stdin.resume();
@@ -677,6 +726,34 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       },
       isClosed: () => rlClosed,
       isRemote: () => isReachedOverSsh() || activeClient.getActiveRoute()?.kind !== 'loopback',
+    };
+
+    /** Lets the person type a secret the agent asked for. */
+    const typeSecret = async (prompt: OneUseSecretPromptRecord): Promise<void> => {
+      const label = sanitizeDisplayText(prompt.label);
+      const field = { promptId: prompt.id, isOver: false };
+      let value: string | undefined;
+      typedSecret = field;
+      writeInline('Enter alone goes back to your message, Ctrl+C refuses.\n');
+      await lineTerminal.untilStopped(async (signal) => {
+        value = await askLine(label, { isHidden: true, signal });
+      });
+      typedSecret = undefined;
+      if (field.isOver || rlClosed) return;
+      if (value !== '') {
+        answeredSecrets.add(prompt.id);
+        shownSecrets.delete(prompt.id);
+        try {
+          if (value === undefined) await activeClient.call('secretPrompt.cancel', { promptId: prompt.id });
+          else await activeClient.call('secretPrompt.submit', { promptId: prompt.id, value });
+          writeInline(value === undefined ? '[Refused]\n' : '[Secret sent]\n');
+        } catch (err) {
+          answeredSecrets.delete(prompt.id);
+          writeInlineErr(`That didn't reach the agent: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+        }
+      }
+      const next = wantedSecret();
+      if (next) showSecretRequest(next);
     };
 
     const liveHistory: string[] = [...persistedHistory];
@@ -840,8 +917,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         const lines = getAllTuiThemes(dataDir).map((t) => `  ${sanitizeDisplayText(t.id).padEnd(18)} ${sanitizeDisplayText(t.name)}`);
         writeInline(`Themes (plus "system" / "auto"):\n${lines.join('\n')}\n`);
       } else if (kind === 'sessions') {
-        const sessions = activeClient.getState().sessions;
-        writeInline(sessions.length === 0 ? 'No sessions found.\n' : `Sessions:\n${sessions.slice(0, 20).map((s) => `  ${s.id === state.activeSessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)} [${sanitizeDisplayText(s.driverId)}] ${sanitizeDisplayText(s.title)}`).join('\n')}\n`);
+        const { sessions, pendingSecretPrompts } = activeClient.getState();
+        writeInline(sessions.length === 0 ? 'No sessions found.\n' : `Sessions:\n${sessions.slice(0, 20).map((s) => `  ${s.id === state.activeSessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)} [${sanitizeDisplayText(s.driverId)}] ${sanitizeDisplayText(s.title)}${secretPromptIn(pendingSecretPrompts, s.id) ? ` · ${SECRET_WANTED}` : ''}`).join('\n')}\n`);
       } else if (kind === 'modules') {
         if (parsed.sshTarget) {
           writeInline('Opt-in modules are disabled while --ssh remote-only isolation is active.\n');
@@ -898,7 +975,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         activeTools.clear();
         inlineDeltaDedup.reset();
         mdStream.reset();
-        renderPendingApprovalsForActiveSession();
+        renderWaitingRequests();
       },
       getTheme: () => getEffectiveTheme(),
       setTheme: (nextTheme) => { state.themeId = nextTheme; },
@@ -964,7 +1041,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         if (nextSid) {
           buildCmdContext().setSessionId(nextSid);
         } else {
-          renderPendingApprovalsForActiveSession();
+          renderWaitingRequests();
         }
         await activeClient.call<{ tools?: unknown[] }>('tools.list', {}).catch(() => null);
       }),
@@ -1655,6 +1732,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         safePrompt();
         return;
       }
+      const prompt = line.trim() === '' ? wantedSecret() : undefined;
+      if (prompt) {
+        await typeSecret(prompt);
+        safePrompt();
+        return;
+      }
       try {
         await executeSharedInteractiveLine(line, {
           out: writeInline,
@@ -1737,6 +1820,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     rl.on('close', () => {
       rlClosed = true;
       lineAsked?.take(undefined);
+      // The hidden field of `--accessible` reads by itself.
+      if (typedSecret) runningCommand?.abort();
       if (pendingAccessibleLineResolver) {
         const resolve = pendingAccessibleLineResolver;
         pendingAccessibleLineResolver = null;

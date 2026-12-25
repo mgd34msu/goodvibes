@@ -243,6 +243,10 @@ function sanitizeSecretPromptRecord(prompt: OneUseSecretPromptRecord): OneUseSec
 /** What the lists of sessions say of one whose agent waits for a secret. */
 export const SECRET_WANTED = 'Waiting for a secret';
 
+/** How a request for a secret ended that wasn't answered in this window. */
+export const secretEndText = (status: Exclude<OneUseSecretPromptRecord['status'], 'pending'>): string =>
+  ({ submitted: 'given somewhere else', expired: 'the time ran out', cancelled: 'no longer wanted' })[status];
+
 /** The first secret that is asked for in a session, by its agent or by one that agent started. */
 export function secretPromptIn(
   prompts: readonly OneUseSecretPromptRecord[],

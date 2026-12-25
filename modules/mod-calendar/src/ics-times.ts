@@ -1,5 +1,6 @@
+import { computerTimeZone } from '@goodvibes/contracts';
 import { isValidIanaTimeZone, parseIcsZonedDateTime, utcToZonedWallClock } from './timezone.ts';
-import { COMMON_TIME_ZONES, resolveTimeZoneName, systemTimeZone } from './zone-names.ts';
+import { COMMON_TIME_ZONES, resolveTimeZoneName } from './zone-names.ts';
 
 const DAY_MS = 86_400_000;
 const WEEKDAYS: Readonly<Record<string, number>> = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6 };
@@ -180,7 +181,7 @@ function matchZone(changes: readonly ZoneChange[], year: number, localTimeZone: 
  * no zone, or one that nothing explains.
  */
 export function createIcsTimeReader(unfoldedLines: readonly string[], localTimeZone?: string): IcsTimeReader {
-  const localZone = localTimeZone && isValidIanaTimeZone(localTimeZone) ? localTimeZone.trim() : systemTimeZone();
+  const localZone = localTimeZone && isValidIanaTimeZone(localTimeZone) ? localTimeZone.trim() : computerTimeZone();
   let zoneBlocks: Map<string, ZoneBlock> | undefined;
   const byName = new Map<string, string | null>();
   const byRules = new Map<string, string | null>();

@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, userTimeZone, type GoodVibesModule } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CALENDAR_MIGRATIONS } from './migrations.ts';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
@@ -56,7 +56,6 @@ import {
   utcToZonedWallClock,
   zonedWallClockToUtcMs,
 } from './timezone.ts';
-import { systemTimeZone } from './zone-names.ts';
 
 export * from './accounts.ts';
 export * from './caldav.ts';
@@ -1467,8 +1466,7 @@ export class CalendarStore {
 
   /** The owner's time zone: the one in their profile, else that of this computer. */
   localTimeZone(): string {
-    const zone = this.options?.getTimeZone?.()?.trim();
-    return zone && isValidIanaTimeZone(zone) ? zone : systemTimeZone();
+    return userTimeZone(this.options?.getTimeZone?.());
   }
 
   private mapRow(r: CalendarEventRow): CalendarEventRecord {

@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import { MOD_SCHEDULES_DDL } from '@goodvibes/contracts';
+import { isTimeZone, MOD_SCHEDULES_DDL } from '@goodvibes/contracts';
 import type { SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_SCHEDULES_V1_DDL = `
@@ -40,6 +40,18 @@ const PROJECT_IN_USE_SQL = `
 /** Before the first message anywhere, it is the project that was opened last. */
 const PROJECT_OPENED_LAST_SQL = 'SELECT id FROM projects WHERE created_at <= ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1';
 
+const PROFILE_ZONE_SQL = 'SELECT timezone FROM mod_owner_profile WHERE id = 1';
+
+/**
+ * Up to 4.4.0 a cron schedule without a time zone went by UTC when the profile had none, and one that had not run yet
+ * did not say so. Its times are taken as run up to when it was made.
+ */
+const SINCE_IN_UTC_SQL = `
+  UPDATE mod_schedules
+  SET last_fired_slot_key = strftime('%Y-%m-%dT%H:%M', COALESCE(last_fired_utc_ms, last_run_at, created_at - 60000) / 1000, 'unixepoch') || '@UTC'
+  WHERE kind = 'cron' AND COALESCE(timezone, '') = '' AND COALESCE(last_fired_slot_key, '') = ''
+`;
+
 export const MOD_SCHEDULES_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -77,6 +89,16 @@ export const MOD_SCHEDULES_MIGRATIONS: readonly SchemaMigrationSpec[] = [
           : inUse.get(schedule.created_at)?.project_id ?? opened.get(schedule.created_at)?.id;
         if (projectId) give.run(projectId, schedule.id);
       }
+    },
+  },
+  {
+    version: 3,
+    name: 'mod_schedules_v3_former_clock',
+    checksumSource: `${PROFILE_ZONE_SQL}\n${SINCE_IN_UTC_SQL}`,
+    up(db: Database): void {
+      const hasProfile = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mod_owner_profile'").get() !== null;
+      const zone = hasProfile ? db.query<{ timezone: string | null }, []>(PROFILE_ZONE_SQL).get()?.timezone?.trim() : undefined;
+      if (!zone || !isTimeZone(zone)) db.query(SINCE_IN_UTC_SQL).run();
     },
   },
 ];

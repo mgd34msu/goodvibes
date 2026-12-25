@@ -7,7 +7,7 @@ import { createInitialClientState, GoodVibesClient, type ClientRuntimeState } fr
 import type { EventEnvelope, SessionRecord } from '@goodvibes/contracts';
 import { startDaemon } from '@goodvibes/daemon';
 import { EventSink } from '@goodvibes/kernel';
-import { loadLimitedPluginInSandbox } from '@goodvibes/tools-core';
+import { bundleLimitedPluginSource, capturePluginDirectorySnapshot, loadLimitedPluginInSandbox } from '@goodvibes/tools-core';
 import { runCli } from './cli.ts';
 import { parseCliArgs } from './cli-args.ts';
 import { handleDoctorCommand } from './cli-management-commands.ts';
@@ -1246,5 +1246,48 @@ describe('TUI Plugins & Panels modals, plugin.changed, and setStatus/setWidget s
     expect(built.entry).toBe('index.js');
     const outBundle = JSON.parse(readFileSync(join(outDir, 'goodvibes-bundle.json'), 'utf8')) as Record<string, unknown>;
     expect(outBundle['minRuntimeVersion']).toBe('4.4.0');
+  });
+
+  // How Bun names and writes what a style sheet uses is not documented, and can change with its version.
+  test('a style sheet gets the pictures and fonts of the plugin\'s folder and no address outside, built or not', async () => {
+    const srcDir = makeTmp('gv-style-sheet-');
+    const files = {
+      'manifest.json': JSON.stringify({ id: 'styled', name: 'styled', version: '1.0.0', description: 'x', main: 'index.js', capabilities: [] }),
+      'index.js': 'import "./css/a.css";\nexport default { activate() {} };',
+      'css/a.css': `@import "https://example.com/a.css";
+@import url(https://example.com/b.css) layer(low);
+@import "./b.css" screen;
+@font-face { font-family: own; src: url("../fonts/own%20font.WOFF2?v=1#iefix"), url(https://example.com/c.woff2), url(../fonts/own.eot); }
+.a { background: image-set("../img/dot.png" 1x), url(//example.com/d.png); mask: url(#here); }`,
+      'css/b.css': '.b { background: url(../img/dot.png) }',
+      'fonts/own font.WOFF2': 'FONT',
+      'fonts/own.eot': 'EOT',
+      'img/dot.png': 'DOT',
+    };
+    for (const [name, text] of Object.entries(files)) {
+      mkdirSync(join(srcDir, name, '..'), { recursive: true });
+      writeFileSync(join(srcDir, name), text);
+    }
+    const outDir = join(makeTmp('gv-style-sheet-out-'), 'dist');
+    const built = await buildPluginPackage({ srcDir, outDir });
+    const unbuilt = await bundleLimitedPluginSource(srcDir, 'index.js', { snapshot: capturePluginDirectorySnapshot(srcDir) });
+    for (const css of [readFileSync(join(outDir, 'index.css'), 'utf8'), unbuilt.css ?? '']) {
+      expect([...new Set(css.match(/"data:[^"]*"/g))]).toEqual([
+        '"data:image/png;base64,RE9U"',
+        '"data:font/woff2;base64,Rk9OVA==#iefix"',
+        '"data:,"',
+      ]);
+      expect(css).toContain('url("#here")');
+      expect(css).not.toContain('example.com');
+    }
+    for (const { leftOut } of [built, unbuilt]) {
+      expect(leftOut.map(({ address }) => address)).toEqual([
+        'https://example.com/a.css',
+        'https://example.com/b.css',
+        'https://example.com/c.woff2',
+        '../fonts/own.eot',
+        '//example.com/d.png',
+      ]);
+    }
   });
 });

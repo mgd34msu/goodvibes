@@ -4,6 +4,8 @@ import {
   ACCOUNT_STATE_LABELS,
   CONNECTION_FORMAT_NAMES,
   connectionKeyLine,
+  isSigningIn,
+  isSignInOver,
   KEEPS_CONVERSATIONS,
   keyHoldLine,
   mcpServerAfterCallsLine,
@@ -214,6 +216,7 @@ export function buildMcpWorkspaceModal(input: {
   const signInLine = focused && mcpServerSignInLine(focused);
   const isForSignIn = focused !== undefined && offersSignIn(focused);
   const isForKey = focused?.needsKey !== undefined;
+  const isElsewhere = focused !== undefined && isSigningIn(focused) && focused.signIn?.isElsewhere === true;
   const isNeedy = (s: McpWorkspaceServerEntry): boolean => mcpServerNeedLabel(s) !== undefined;
   const whatToPress = isForSignIn
     ? `Press Enter to sign in${isForKey ? ', or Ctrl+E to give it a key' : ''}.`
@@ -222,7 +225,7 @@ export function buildMcpWorkspaceModal(input: {
   const frame = beginModal(input.cols, input.rows, {
     title: 'MCP Workspace',
     hints: [
-      ['⏎', isForSignIn ? 'sign in' : isForKey ? 'key' : 'reconnect'],
+      ...(isElsewhere ? [] : [['⏎', isForSignIn ? 'sign in' : isForKey ? 'key' : 'reconnect']] satisfies KitHint[]),
       ...(signInLine && !isForSignIn && !isForKey ? [['ctrl+x', 'sign out']] satisfies KitHint[] : []),
       ...(input.servers.some((s) => s.changedTools) ? [['ctrl+t', 'use changed tools']] satisfies KitHint[] : []),
       ['ctrl+n', 'add'], ['ctrl+e', isForSignIn && isForKey ? 'key' : 'edit'], ['ctrl+d', 'del'], ['ctrl+o', 'import'], ['ctrl+r', 'reload'], ['esc', 'close'],
@@ -298,7 +301,7 @@ export function buildMcpWorkspaceModal(input: {
               ? [
                   { text: '' },
                   { text: sanitizeModalInput(signInLine), style: { fg: signInFg } },
-                  { text: whatToPress, style: { fg: tokens.textFaint } },
+                  ...(isElsewhere ? [] : [{ text: whatToPress, style: { fg: tokens.textFaint } }]),
                 ]
               : []),
             ...(afterCallsLine ? [{ text: '' }, { text: afterCallsLine, style: { fg: tokens.brand } }] : []),
@@ -506,22 +509,27 @@ export function filterProviderModalEntries(
   ];
 }
 
+function isSignInElsewhere({ signIn }: ProgramAccountStatus): boolean {
+  return signIn?.isElsewhere === true && !isSignInOver(signIn);
+}
+
 function programAccountLines({ status, method }: ProgramAccountEntry, showsEmail: boolean, tokens: TuiThemeTokens): InsetLine[] {
   const isSignedIn = status.state === 'signed-in';
   const said = (text: string): string => sanitizeDisplayText(text);
+  const offersSignInHere = method !== undefined && !isSignInElsewhere(status);
   return [
     { text: said(method ? `${status.name} (${method.label})` : status.name), style: { fg: tokens.text, bold: true } },
     { text: said(programAccountLine(status)), style: { fg: isSignedIn ? tokens.success : tokens.warning } },
     ...(status.email ? [{ text: showsEmail ? said(status.email) : 'Ctrl+E shows the email.', style: { fg: tokens.textMuted } }] : []),
     ...(method?.description ? [{ text: said(method.description), style: { fg: tokens.textMuted } }] : []),
     { text: '' },
-    ...(method ? [{ text: `Press Enter to sign in${isSignedIn ? ' with another account' : ''}.`, style: { fg: tokens.brand } }] : []),
-    ...(method ? [{ text: 'Running conversations of this account end then. They go on with your next message.', style: { fg: tokens.textFaint } }] : []),
+    ...(isSignInElsewhere(status) ? [{ text: 'A sign-in is running on another device.', style: { fg: tokens.textMuted } }] : []),
+    ...(offersSignInHere ? [{ text: `Press Enter to sign in${isSignedIn ? ' with another account' : ''}.`, style: { fg: tokens.brand } }] : []),
+    ...(offersSignInHere ? [{ text: 'Running conversations of this account end then. They go on with your next message.', style: { fg: tokens.textFaint } }] : []),
     ...(status.canSignOut ? [{ text: 'Ctrl+X signs out.', style: { fg: tokens.textFaint } }] : []),
     ...(status.leftOutServers?.length
       ? [{ text: said(`MCP servers not used in GoodVibes: ${status.leftOutServers.join(', ')}. Ctrl+S uses them again.`), style: { fg: tokens.textMuted } }]
       : []),
-    ...(status.signIn?.isElsewhere ? [{ text: 'A sign-in is running on another device.', style: { fg: tokens.textMuted } }] : []),
     ...(status.help ? [{ text: said(status.help), style: { fg: tokens.textMuted } }] : []),
   ];
 }
@@ -675,7 +683,7 @@ export function buildProvidersModal(input: {
             : [['⏎', 'submit code/url'], ['ctrl+y', 'copy url'], ['esc', 'cancel']])
         : [
             ['↑↓', 'move'],
-            ...(focused?.program && !focused.program.method
+            ...(focused?.program && (!focused.program.method || isSignInElsewhere(focused.program.status))
               ? []
               : [['⏎', focused?.connection ? (focused.connection === 'new' ? 'add' : 'open') : focused && hasOwnSignIn(focused) ? 'sign in' : 'configure'] as const]),
             ['ctrl+o', 'models'],

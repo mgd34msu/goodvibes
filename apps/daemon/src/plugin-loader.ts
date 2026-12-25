@@ -472,7 +472,7 @@ export class DaemonPluginHost {
     this.getPolicyGate = options.getPolicyGate;
     this.secretResolver = options.secretResolver;
     this.secretValuesProvider = options.secretValuesProvider;
-    this.logs = new PluginLogs(options.onNewLogLine);
+    this.logs = new PluginLogs(options.dataDir, options.onNewLogLine);
     this.onUiNotify = options.onUiNotify;
     this.onUiPrompt = options.onUiPrompt;
     this.uiPromptTimeoutMs = Math.max(100, Math.min(300_000, Math.floor(options.uiPromptTimeoutMs ?? DEFAULT_UI_PROMPT_TIMEOUT_MS)));
@@ -2500,6 +2500,10 @@ export class DaemonPluginHost {
 
   logOf(pluginId: string): PluginLog {
     return this.logs.of(pluginId);
+  }
+
+  clearLog(pluginId: string): void {
+    this.logs.clear(pluginId);
   }
 
   /**

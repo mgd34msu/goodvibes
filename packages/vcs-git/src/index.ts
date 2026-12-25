@@ -3,7 +3,7 @@ import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mk
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type CheckpointRecord, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type CheckpointRecord, type GoodVibesModule, unrefTimer, type WorktreeLoss } from '@goodvibes/contracts';
 import {
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
@@ -14,6 +14,7 @@ import {
   isV4GoodVibesWorktreePath,
   planGitFilters,
   runContained,
+  runGitAlsoOutsideSparse,
   spawnContainedProcess,
 } from '@goodvibes/sandbox';
 import {
@@ -28,9 +29,11 @@ import { findNameBytes, isDamagedName, joinNames, listNameBytes, moveFile, onNam
 import { findHunkBytes, HUNK_PLACE, readPatchName, writePatchName, type PatchName } from './hunk-patch.ts';
 import { createNestedRepositoryLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 import { UserCommits, type UserCommitOptions } from './commits.ts';
-import { describeSubmoduleWork, findWorkOnlyInSubmodules, type SubmoduleWork } from './submodules.ts';
-export { buildHardenedGitArgs, buildHardenedGitEnv, GitHardeningError };
-export { countCommitsOnlyHere, hidesFromStatus, inspectSubmodules, type SubmoduleWork } from './submodules.ts';
+import { canBeSparse, keepLeftOutFiles, updateIndex } from './sparse-checkout.ts';
+import { describeSubmoduleWork, filesHiddenFromStatus, findWorkNotInStatus, type SubmoduleWork } from './submodules.ts';
+import { inspectWorktreeLoss, type LinkedWorktree } from './worktree-loss.ts';
+export { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, GitHardeningError };
+export { countCommitsOnlyHere, filesHiddenFromStatus, inspectSubmodules, type SubmoduleWork } from './submodules.ts';
 export * from './handoff-bundle.ts';
 export * from './multi-repo-checkpoints.ts';
 export * from './checkpoint-folders.ts';
@@ -62,6 +65,8 @@ export interface GitWorktreeInfo {
   readonly markedByProduct?: boolean | undefined;
   readonly ownership?: ManagedWorktreeKind | undefined;
   readonly locked?: boolean | undefined;
+  /** What was written down when it was locked. */
+  readonly lockReason?: string | undefined;
 }
 
 export interface RollbackSyncResult {
@@ -316,8 +321,9 @@ function worktreeAdminDir(worktreePath: string, expectedCommonGitDir?: string): 
   }
 }
 
-function isWorktreeLockedInCommonDir(worktreePath: string, commonGitDir: string | undefined): boolean {
-  if (!commonGitDir) return false;
+/** The Git folder of a linked worktree that has lost its own files or its `.git` file: the one that names it. */
+function worktreeAdminDirInCommonDir(worktreePath: string, commonGitDir: string | undefined): string | null {
+  if (!commonGitDir) return null;
   let realTarget: string;
   try {
     realTarget = realpathSync(worktreePath);
@@ -328,17 +334,16 @@ function isWorktreeLockedInCommonDir(worktreePath: string, commonGitDir: string 
   let names: string[];
   try {
     const st = lstatSync(worktreesDir);
-    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    if (st.isSymbolicLink() || !st.isDirectory()) return null;
     names = readdirSync(worktreesDir);
   } catch {
-    return false;
+    return null;
   }
   for (const name of names) {
     const adminDir = join(worktreesDir, name);
     try {
       const st = lstatSync(adminDir);
       if (st.isSymbolicLink() || !st.isDirectory()) continue;
-      try { lstatSync(join(adminDir, 'locked')); } catch { continue; }
       const gitdirPath = join(adminDir, 'gitdir');
       const content = readRegularSmallWorktreeFile(gitdirPath);
       if (content === null) continue;
@@ -348,13 +353,13 @@ function isWorktreeLockedInCommonDir(worktreePath: string, commonGitDir: string 
       let realBackWorktreeDir = backWorktreeDir;
       try { realBackWorktreeDir = realpathSync(backWorktreeDir); } catch { /* may be partially deleted */ }
       if (realBackWorktreeDir === realTarget || backWorktreeDir === realTarget) {
-        return true;
+        return adminDir;
       }
     } catch {
       continue;
     }
   }
-  return false;
+  return null;
 }
 
 function inferDefaultWorktreeOwnership(branchName?: string): ManagedWorktreeKind {
@@ -573,12 +578,20 @@ export async function prepareGit(
   return { hardenedArgs: [...filters.flags, ...args], filters };
 }
 
-export async function execHardenedGit(
-  cwd: string,
-  args: readonly string[],
-  options?: GitExecOptions,
-): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number; truncated: boolean }> {
+interface GitExecResult {
+  readonly ok: boolean;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitCode: number;
+  readonly truncated: boolean;
+}
+
+export async function execHardenedGit(cwd: string, args: readonly string[], options?: GitExecOptions): Promise<GitExecResult> {
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
+  return runGitAlsoOutsideSparse(args, () => discoverRepoLayout(safeCwd).gitDir, (these) => execGitOnce(safeCwd, these, options));
+}
+
+async function execGitOnce(safeCwd: string, args: readonly string[], options: GitExecOptions | undefined): Promise<GitExecResult> {
   const hookRun = options?.hookRun;
   const requireContainment = isContainmentRequired(options);
   const effectiveUseBubblewrap = isContainmentRequested(options);
@@ -644,8 +657,7 @@ export async function execHardenedGit(
       stderr: 'pipe',
       sandboxPolicy: 'contain',
       boundary: requireContainment ? 'required' : 'host-allowed',
-      noOtherPrograms: !filters.active && !hookRun,
-      ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
+      noOtherPrograms: !filters.active && !hookRun,      ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
       ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
       ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
     });
@@ -883,28 +895,31 @@ export async function resolveGitRepoRoot(
  */
 const UNSAVED_FILES = ['-c', 'status.showUntrackedFiles=normal', '-c', 'core.quotepath=false', 'status', '--ignore-submodules=dirty', '--porcelain', '-z'] as const;
 
-export function countPorcelainZEntries(stdout: string): number {
-  let count = 0;
+/** The files in what `git status --porcelain -z` says. After a rename it is the new name. */
+export function porcelainZPaths(stdout: string): string[] {
+  const paths: string[] = [];
   const entries = stdout.split('\0');
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i];
     if (!entry || entry.length < 4) continue;
-    count += 1;
+    paths.push(entry.slice(3));
     const indexStatus = entry[0] ?? ' ';
     const worktreeStatus = entry[1] ?? ' ';
     if (indexStatus === 'R' || indexStatus === 'C' || worktreeStatus === 'R' || worktreeStatus === 'C') {
       i += 1;
     }
   }
-  return count;
+  return paths;
 }
+
+export const countPorcelainZEntries = (stdout: string): number => porcelainZPaths(stdout).length;
 
 /** What keeps a worktree from being cleaned up, as part of a sentence: "it has …". */
 export function describeUnsavedWork(report: WorktreeSafetyReport): string {
   if (report.error) return `unable to verify worktree is clean (${report.error})`;
   const parts = [
-    ...(report.dirtyFilesCount > 0 ? [`${report.dirtyFilesCount} uncommitted/untracked file(s)`] : []),
-    ...(report.unmergedCommitsCount > 0 ? [`${report.unmergedCommitsCount} unmerged commit(s)`] : []),
+    ...(report.dirtyFilesCount > 0 ? [`${report.dirtyFilesCount} uncommitted ${report.dirtyFilesCount === 1 ? 'file' : 'files'}`] : []),
+    ...(report.unmergedCommitsCount > 0 ? [`${report.unmergedCommitsCount} unmerged ${report.unmergedCommitsCount === 1 ? 'commit' : 'commits'}`] : []),
     ...(report.submodules ?? []).map(describeSubmoduleWork),
   ];
   return parts.join(' and ') || 'unmerged work detected';
@@ -965,11 +980,11 @@ export async function inspectWorktreeSafety(
   let targetCommitSpec: string | undefined;
 
   if (wtExists) {
-    const [statusRes, symBranchRes, wtHeadRes, submodulesRes] = await Promise.all([
+    const [statusRes, symBranchRes, wtHeadRes, notInStatus] = await Promise.all([
       git(safeWorktreePath, UNSAVED_FILES, { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
       git(safeWorktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], c),
       git(safeWorktreePath, ['rev-parse', '--verify', 'HEAD'], c),
-      findWorkOnlyInSubmodules(safeWorktreePath, c).catch((err: unknown) => err instanceof Error ? err : new Error(String(err))),
+      findWorkNotInStatus(safeWorktreePath, c).catch((err: unknown) => err instanceof Error ? err : new Error(String(err))),
     ]);
     if (!statusRes.ok || statusRes.truncated) {
       return {
@@ -1003,7 +1018,7 @@ export async function inspectWorktreeSafety(
         error: `Unable to resolve worktree HEAD: ${(wtHeadRes.stderr || wtHeadRes.stdout).trim() || `exit ${wtHeadRes.exitCode}`}`,
       };
     }
-    if (submodulesRes instanceof Error) {
+    if (notInStatus instanceof Error) {
       return {
         worktreePath: safeWorktreePath,
         ...(effectiveBranch ? { branchName: effectiveBranch } : {}),
@@ -1013,10 +1028,11 @@ export async function inspectWorktreeSafety(
         unmergedCommitsCount: 0,
         hasUnmergedWork: true,
         safeToDelete: false,
-        error: submodulesRes.message,
+        error: notInStatus.message,
       };
     }
-    submodules = submodulesRes;
+    dirtyFilesCount += notInStatus.files.length;
+    submodules = notInStatus.submodules;
     targetCommitSpec = wtHeadRes.stdout.trim();
   } else if (effectiveBranch && effectiveBranch !== 'detached') {
     let safeBranch: string;
@@ -1279,7 +1295,7 @@ export async function listWorktrees(cwd: string, containment?: VcsContainmentOpt
   }
   if (!res.ok) return [];
   const entries: GitWorktreeInfo[] = [];
-  let current: { path?: string; head?: string; branch?: string; locked?: boolean } = {};
+  let current: { path?: string; head?: string; branch?: string; locked?: boolean; lockReason?: string } = {};
   const flush = (): void => {
     if (current.path !== undefined && current.path.length > 0) {
       const isMain = entries.length === 0;
@@ -1295,7 +1311,7 @@ export async function listWorktrees(cwd: string, containment?: VcsContainmentOpt
         isMain,
         markedByProduct: ownership !== null,
         ...(ownership !== null ? { ownership } : {}),
-        ...(current.locked ? { locked: true } : {}),
+        ...(current.locked ? { locked: true, ...(current.lockReason ? { lockReason: current.lockReason } : {}) } : {}),
       });
     }
     current = {};
@@ -1308,7 +1324,10 @@ export async function listWorktrees(cwd: string, containment?: VcsContainmentOpt
     if (record.startsWith('worktree ')) current.path = record.slice('worktree '.length);
     else if (record.startsWith('HEAD ')) current.head = record.slice('HEAD '.length);
     else if (record.startsWith('branch ')) current.branch = record.slice('branch '.length).replace(/^refs\/heads\//, '');
-    else if (record === 'locked' || record.startsWith('locked ')) current.locked = true;
+    else if (record === 'locked' || record.startsWith('locked ')) {
+      current.locked = true;
+      current.lockReason = record.slice('locked '.length).trim();
+    }
   }
   flush();
   return entries;
@@ -1395,69 +1414,88 @@ export async function createWorktree(input: {
   };
 }
 
+const NO_SUCH_WORKTREE = (path: string): string => `There is no worktree of this repository at ${path}`;
+const OPEN_HERE = (path: string): string => `The folder that is open here is in the worktree ${path}. Remove it from another folder of the project`;
+
+/** The linked worktree at `target` of the repository, together with the other ones. `target` is a checked path. */
+async function findLinkedWorktree(repoRoot: string, target: string, c: VcsContainmentOptions): Promise<LinkedWorktree | undefined> {
+  const all = await listWorktrees(repoRoot, c);
+  const worktree = all.find((wt) => {
+    try {
+      return !wt.isMain && assertSafeWorkspaceDir(wt.path, 'worktreePath') === target;
+    } catch {
+      return false;
+    }
+  });
+  if (!worktree) return undefined;
+  const isItsOwn = worktreeAdminDir(target, resolveRepoCommonGitDir(repoRoot)) !== null;
+  return { worktree, folder: isItsOwn ? 'own' : isThere(target) ? 'foreign' : 'gone', others: all.filter((wt) => wt !== worktree) };
+}
+
+/**
+ * What the removal of a linked worktree takes away, for the question before it. `branchGoesToo` is for a worktree that
+ * GoodVibes made with a branch of its own.
+ */
+export async function inspectWorktreeRemoval(
+  repoRoot: string,
+  worktreePath: string,
+  options?: VcsContainmentOptions & { readonly branchGoesToo?: boolean | undefined },
+): Promise<WorktreeLoss> {
+  const c = pickContainment(options);
+  const safeRepoRoot = assertSafeWorkspaceDir(repoRoot, 'repoRoot');
+  const target = assertSafeWorkspaceDir(worktreePath, 'worktreePath');
+  const found = await findLinkedWorktree(safeRepoRoot, target, c);
+  if (!found) throw new Error(NO_SUCH_WORKTREE(target));
+  if (isPathEqualOrInside(safeRepoRoot, target)) throw new Error(OPEN_HERE(target));
+  return inspectWorktreeLoss(safeRepoRoot, found, { ...c, branchGoesToo: options?.branchGoesToo });
+}
+
+/** Removes the worktree that a person was shown with `inspectWorktreeRemoval`, unless something else would be lost by now. */
+async function removeConfirmedWorktree(repoRoot: string, worktreePath: string, state: string, c: VcsContainmentOptions): Promise<void> {
+  const loss = await inspectWorktreeRemoval(repoRoot, worktreePath, c);
+  if (loss.state !== state) throw new Error('The worktree has changed since you were asked. Nothing was removed. Look at what is in it now.');
+  await removeWorktree(repoRoot, worktreePath, true, { ...c, evenLocked: true });
+}
+
+/**
+ * Removes a linked worktree. Without `force` only when nothing is lost with it. `evenLocked` is for a person who was
+ * told that it is locked.
+ */
 export async function removeWorktree(
   repoRoot: string,
   worktreePath: string,
   force = false,
-  containment?: VcsContainmentOptions,
+  options?: VcsContainmentOptions & { readonly evenLocked?: boolean | undefined },
 ): Promise<void> {
-  const c = pickContainment(containment);
+  const c = pickContainment(options);
   const safeRepoRoot = assertSafeWorkspaceDir(repoRoot, 'repoRoot');
   const target = assertSafeWorkspaceDir(worktreePath, 'worktreePath');
-  if (target === safeRepoRoot) {
-    throw new Error('Refused to remove main repository root as a worktree');
+  if (isPathEqualOrInside(safeRepoRoot, target)) throw new Error(OPEN_HERE(target));
+  const found = await findLinkedWorktree(safeRepoRoot, target, c);
+  if (!found) throw new Error(NO_SUCH_WORKTREE(target));
+  if (!force) {
+    const { lost } = await inspectWorktreeLoss(safeRepoRoot, found, c);
+    if (lost.length > 0) throw new Error(`The worktree ${target} was not removed, because this is only there: ${lost.join('; ')}`);
   }
-  const expectedCommonGitDir = resolveRepoCommonGitDir(safeRepoRoot);
-  const adminDir = worktreeAdminDir(target, expectedCommonGitDir);
-  if (!force && existsSync(target)) {
-    const [files, submodules] = await Promise.all([
-      git(target, UNSAVED_FILES, { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES }),
-      findWorkOnlyInSubmodules(target, c),
-    ]);
-    if (!files.ok || files.truncated) {
-      throw new Error(`git worktree remove failed: unable to verify clean worktree '${target}'${files.ok ? '' : `: ${files.stderr.trim()}`}`);
-    }
-    if (files.stdout.length > 0) {
-      throw new Error(`git worktree remove failed: '${target}' contains modified or untracked files, use --force to delete it`);
-    }
-    if (submodules.length > 0) {
-      throw new Error(`git worktree remove failed: '${target}' has ${submodules.map(describeSubmoduleWork).join(' and ')}, use --force to delete it`);
-    }
+  if (found.worktree.locked && !options?.evenLocked) {
+    throw new Error(`The worktree ${target} was not removed, because it is locked${found.worktree.lockReason ? `: ${found.worktree.lockReason}` : ''}`);
   }
-  // In the sandbox Git cannot delete the folder without write access to the one around it, so that happens here.
-  if (isContainmentRequested(c)) {
-    const worktrees = await listWorktrees(safeRepoRoot, c);
-    const matched = worktrees.find((wt) => {
-      try {
-        return !wt.isMain && assertSafeWorkspaceDir(wt.path, 'worktreePath') === target;
-      } catch {
-        return false;
-      }
-    });
-    if (!matched) {
-      throw new Error(`git worktree remove failed: '${target}' is not a working tree`);
-    }
-    if (
-      matched.locked === true
-      || (adminDir !== null && (() => { try { lstatSync(join(adminDir, 'locked')); return true; } catch { return false; } })())
-      || (adminDir === null && isWorktreeLockedInCommonDir(target, expectedCommonGitDir))
-    ) {
-      throw new Error(`git worktree remove failed: '${target}' is locked`);
-    }
-    rmSync(target, { recursive: true, force: true });
-    if (adminDir !== null) {
-      // `git worktree prune` would also take every other worktree whose folder is away at the moment, on a disk that is not there.
-      rmSync(adminDir, { recursive: true, force: true });
-      return;
-    }
-    const pruneRes = await git(safeRepoRoot, ['worktree', 'prune'], c);
-    if (!pruneRes.ok) {
-      throw new Error(`git worktree remove prune failed: ${pruneRes.stderr || pruneRes.stdout}`);
-    }
+  // In the sandbox Git cannot delete the folder without write access to the one around it, so that happens here. It
+  // doesn't remove a worktree at all when something else is in its place by now.
+  if (isContainmentRequested(c) || found.folder !== 'own') {
+    const adminDir = worktreeAdminDirInCommonDir(target, resolveRepoCommonGitDir(safeRepoRoot));
+    if (adminDir === null) throw new Error(`The worktree ${target} was not removed, because what Git keeps about it was not found`);
+    if (found.folder === 'own') rmSync(target, { recursive: true, force: true });
+    // `git worktree prune` would also take every other worktree whose folder is away at the moment, on a disk that is not there.
+    rmSync(adminDir, { recursive: true, force: true });
     return;
   }
-  // Without it Git keeps every worktree that has submodules, also when nothing is only in them.
-  const res = await git(safeRepoRoot, ['worktree', 'remove', '--force', '--', target], { ...c, filesWorktree: target });
+  // Without `--force` Git keeps every worktree that has submodules, also when nothing is only in them. A second one is for a locked worktree.
+  const res = await git(
+    safeRepoRoot,
+    ['worktree', 'remove', '--force', ...(options?.evenLocked ? ['--force'] : []), '--', target],
+    { ...c, filesWorktree: target },
+  );
   if (!res.ok) {
     throw new Error(`git worktree remove failed: ${res.stderr || res.stdout}`);
   }
@@ -1833,27 +1871,16 @@ export async function removeManagedWorktree(
   const c = pickContainment(opts);
   const safeRepoRoot = assertSafeWorkspaceDir(repoRoot, 'repoRoot');
   const safeWorktreePath = assertSafeWorkspaceDir(worktreePath, 'worktreePath');
-  if (safeWorktreePath === safeRepoRoot) {
-    throw new Error('Refused to remove main repository root as a worktree');
-  }
+  if (isPathEqualOrInside(safeRepoRoot, safeWorktreePath)) throw new Error(OPEN_HERE(safeWorktreePath));
   const expectedCommonGitDir = resolveRepoCommonGitDir(safeRepoRoot);
   if (expectedCommonGitDir === undefined || !isMarkedProductWorktree(safeWorktreePath, expectedCommonGitDir)) {
     throw new Error(
-      `Refused to remove unmanaged worktree "${safeWorktreePath}": missing ${PRODUCT_WORKTREE_MARKER_FILE} marker`,
+      `GoodVibes did not make the worktree "${safeWorktreePath}", so it is only removed when you confirm it in the list of worktrees`,
     );
   }
 
-  const worktrees = await listWorktrees(safeRepoRoot, c);
-  const matched = worktrees.find((wt) => {
-    try {
-      return !wt.isMain && assertSafeWorkspaceDir(wt.path, 'worktreePath') === safeWorktreePath;
-    } catch {
-      return false;
-    }
-  });
-  if (!matched) {
-    throw new Error(`Worktree "${safeWorktreePath}" is not a registered non-main worktree of "${safeRepoRoot}"`);
-  }
+  const matched = (await findLinkedWorktree(safeRepoRoot, safeWorktreePath, c))?.worktree;
+  if (!matched) throw new Error(NO_SUCH_WORKTREE(safeWorktreePath));
 
   let branchToDelete: string | undefined;
   if (opts?.deleteBranch) {
@@ -2421,6 +2448,7 @@ export async function createHiddenCheckpoint(input: {
     if (readTreeRes && !readTreeRes.ok) {
       throw new Error(`Checkpoint read-tree failed: ${readTreeRes.stderr || readTreeRes.stdout}`);
     }
+    await keepLeftOutFiles(safeCwd, c, indexExecOpts, true);
     let addRes = await git(safeCwd, ['add', '-A'], indexExecOpts);
     if (!addRes.ok) {
       // Git refuses the whole project over one repository inside it that has no commit yet.
@@ -2518,6 +2546,7 @@ export async function restoreHiddenCheckpoint(input: {
   }
   const targetFiles: string[] = [];
   const targetGitlinkSet = new Set<string>();
+  const targetContent = new Map<string, string>();
   for (const rawEntry of targetTreeRes.stdout.split('\0')) {
     if (!rawEntry) continue;
     const tabIdx = rawEntry.indexOf('\t');
@@ -2530,8 +2559,9 @@ export async function restoreHiddenCheckpoint(input: {
     if (!isSafeRepoRelativePath(absRoot, relTarget)) {
       throw new Error(`Checkpoint restore refused unsafe target path: "${relTarget}"`);
     }
-    const [mode, objType] = meta.split(' ');
+    const [mode, objType, sha] = meta.split(' ');
     targetFiles.push(relTarget);
+    targetContent.set(relTarget, `${mode} ${sha}`);
     if (mode === '160000' || objType === 'commit') {
       targetGitlinkSet.add(relTarget);
     }
@@ -2540,7 +2570,7 @@ export async function restoreHiddenCheckpoint(input: {
 
   const trackedRes = await git(
     safeCwd,
-    ['-c', 'core.quotepath=false', 'ls-files', '--stage', '-z'],
+    ['-c', 'core.quotepath=false', 'ls-files', '-v', '--stage', '-z'],
     { ...c, maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES },
   );
   if (!trackedRes.ok) {
@@ -2558,12 +2588,16 @@ export async function restoreHiddenCheckpoint(input: {
     const meta = rawEntry.slice(0, tabIdx);
     const relPath = rawEntry.slice(tabIdx + 1);
     if (!relPath) continue;
-    const [mode] = meta.split(' ');
+    const [, mode] = meta.split(' ');
     trackedBefore.push(relPath);
     if (mode === '160000') {
       trackedGitlinkSet.add(relPath);
     }
   }
+  // Files that a sparse checkout leaves out stay out. One that was changed there when it was saved comes back.
+  const staysOut = canBeSparse(safeCwd)
+    ? [...filesHiddenFromStatus(safeCwd, trackedRes.stdout).leftOut].flatMap(([path, content]) => (targetContent.get(path) === content ? [path] : []))
+    : [];
 
   let untrackedBefore: string[] = [];
   if (input.cleanUntracked !== false) {
@@ -2736,13 +2770,8 @@ export async function restoreHiddenCheckpoint(input: {
         }
       }
       // `checkout-index -f` would clear a folder out of a file's way, so these files leave the temporary index.
-      const skipped = [...notPutBack];
-      for (let i = 0; i < skipped.length; i += 500) {
-        const dropRes = await git(safeCwd, ['update-index', '--force-remove', '--', ...skipped.slice(i, i + 500)], indexExecOpts);
-        if (!dropRes.ok) {
-          throw new Error(`Checkpoint restore update-index failed: ${dropRes.stderr || dropRes.stdout}`);
-        }
-      }
+      await updateIndex(safeCwd, ['--force-remove', '--'], [...notPutBack].map((path) => [path]), indexExecOpts);
+      await updateIndex(safeCwd, ['--skip-worktree', '--'], staysOut.flatMap((path) => (notPutBack.has(path) ? [] : [[path]])), indexExecOpts);
 
       // 5. Checkout target tree into working directory using the isolated temporary GIT_INDEX_FILE
       //    so the user's real `.git/index` (staged hunks/files) is NEVER clobbered and subdirectory
@@ -2860,6 +2889,7 @@ async function readStagedFolder(cwd: string, folder: string, c: VcsContainmentOp
     const tree = await must(['write-tree', `--prefix=${folder}`], c);
     await must(['read-tree', `--prefix=${folder}`, tree], indexOpts);
   }
+  await keepLeftOutFiles(cwd, c, indexOpts, false);
 }
 
 /** Commit what is staged in `cwd`. What is staged elsewhere in the repository stays staged. Hooks run only with a `hookRun`. */
@@ -3190,6 +3220,7 @@ export function createVcsGitModule(options?: {
         'git.unstageHunk',
         'git.worktree.list',
         'git.worktree.create',
+        'git.worktree.inspect',
         'git.worktree.remove',
         'git.checkpoint.create',
         'git.checkpoint.restore',
@@ -3260,12 +3291,26 @@ export function createVcsGitModule(options?: {
       ctx.registerRpc({
         method: 'git.worktree.remove',
         riskClass: 'write',
-        description: 'Remove a GoodVibes-managed git worktree',
-        inputSchema: z.object({ repoRoot: z.string().min(1), worktreePath: z.string().min(1), force: z.boolean().optional() }),
+        description: 'Remove a git worktree that nothing is lost with, or the one that a person confirmed as `git.worktree.inspect` described it',
+        inputSchema: z.object({
+          repoRoot: z.string().min(1),
+          worktreePath: z.string().min(1),
+          force: z.boolean().optional(),
+          /** The `state` that `git.worktree.inspect` gave with what the person saw and confirmed. */
+          confirmed: z.string().min(1).optional(),
+        }),
         handler: async (input) => {
-          await removeManagedWorktree(input.repoRoot, input.worktreePath, { ...containment, force: input.force ?? false });
+          if (input.confirmed !== undefined) await removeConfirmedWorktree(input.repoRoot, input.worktreePath, input.confirmed, containment);
+          else await removeManagedWorktree(input.repoRoot, input.worktreePath, { ...containment, force: input.force ?? false });
           return { ok: true };
         },
+      });
+      ctx.registerRpc({
+        method: 'git.worktree.inspect',
+        riskClass: 'read',
+        description: 'Tell what would be lost with a git worktree: files, commits and work in its submodules',
+        inputSchema: z.object({ repoRoot: z.string().min(1), worktreePath: z.string().min(1) }),
+        handler: async (input) => inspectWorktreeRemoval(input.repoRoot, input.worktreePath, containment),
       });
       ctx.registerRpc({
         method: 'git.checkpoint.create',

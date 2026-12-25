@@ -1,13 +1,16 @@
-import { existsSync, lstatSync, readdirSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { ContainmentUnavailableError } from './backends.ts';
+import type { GitCommand } from './git-command.ts';
+import { landlockArgs, type LandlockEntry, type LandlockHelper } from './landlock-helper.ts';
 import {
   assertNotForbiddenSystemCwd,
   collectRelocatedSensitiveEnvPaths,
   collectRelocatedWriteDeniedEnvPaths,
   ensurePrivateSafeTmpCwd,
   escapesRelative,
+  FolderSet,
   FORBIDDEN_SYSTEM_PREFIXES,
   FORBIDDEN_SYSTEM_ROOTS,
   isPathAtOrInside,
@@ -16,11 +19,13 @@ import {
   isProtectedCoverRoot,
   isV4GoodVibesWorktreePath,
   listGoodVibesProductHomes,
+  remembered,
   resolveRealOrParent,
   SEATBELT_DENIED_HOME_SUBPATHS,
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
+import type { SharedTmp } from './session-folder.ts';
 
 /** Linux takes no single argument of 128 KiB or more. */
 const MAX_CONFIG_BYTES = 128 * 1024;
@@ -123,6 +128,7 @@ const LANDLOCK_BUN_LAUNCHER = [
   '    }',
   '  }',
   '}',
+  'if (cfg.first) libc.setenv(Buffer.from("PATH\\0"), Buffer.from(cfg.first + ":" + (process.env.PATH || "") + "\\0"), 1);',
   'for (const [k, v] of Object.entries(cfg.env || {})) libc.setenv(Buffer.from(k + "\\0"), Buffer.from(v + "\\0"), 1);',
   'libc.unsetenv(Buffer.from("BUN_BE_BUN\\0"));',
   'const argvBufs = cmd.map((s) => Buffer.from(String(s) + "\\0"));',
@@ -160,6 +166,14 @@ export function buildLandlockWrappedCommand(
     /** `privateTmpDir` lies in GoodVibes' own folder, which stays closed otherwise. */
     readonly isSessionTmp?: boolean | undefined;
     readonly noOtherPrograms?: boolean | undefined;
+    /** The `git` that comes before the real one. */
+    readonly gitCommand?: GitCommand | null | undefined;
+    /** Does what Landlock can't allow. Without it, nothing can be made, deleted or renamed beside something closed. */
+    readonly helper?: LandlockHelper | null | undefined;
+    /** Only with `helper`: Git folders that are open although they lie in a closed one, except for what is fixed in them. */
+    readonly gitFoldersInFixed?: readonly { readonly path: string; readonly fixed: readonly string[] }[] | undefined;
+    /** Only with `helper`: what the commands of a session have in `/tmp`. */
+    readonly shared?: SharedTmp | undefined;
   },
 ): string[] {
   if (options.isolateNetwork) {
@@ -215,15 +229,17 @@ export function buildLandlockWrappedCommand(
     throw new Error(`Refused to sandbox command with working directory inside sensitive path (${realCwd}).`);
   }
 
+  // A worktree in GoodVibes' own folder is open, although that folder is closed.
+  const isIn = (all: FolderSet, others: FolderSet, path: string, isV4Wt: boolean): boolean =>
+    (isV4Wt && !expandedProductHomes.includes(path) ? others : all).holds(path);
+  const withoutProductHomes = (paths: readonly string[]): FolderSet => new FolderSet(paths.filter((path) => !expandedProductHomes.some((home) => isPathEqual(path, home))));
+  const denied = new FolderSet(expandedDenied);
+  const deniedButHomes = withoutProductHomes(expandedDenied);
+  const writeDenied = new FolderSet(expandedWriteDenied);
+  const writeDeniedButHomes = withoutProductHomes(expandedWriteDenied);
   const overlapsDenied = (candidate: string, allowV4WorktreeRo = false): boolean =>
-    expandedDenied.some((d) => {
-      if (isWorktreeExemptProductHome(d, candidate, allowV4WorktreeRo)) {
-        return false;
-      }
-      return !escapesRelative(relative(d, candidate)) || !escapesRelative(relative(candidate, d));
-    });
-  const overlapsWriteDenied = (candidate: string): boolean =>
-    expandedWriteDenied.some((d) => !escapesRelative(relative(d, candidate)) || !escapesRelative(relative(candidate, d)));
+    isIn(denied, deniedButHomes, candidate, allowV4WorktreeRo) || denied.hasOneIn(candidate);
+  const overlapsWriteDenied = (candidate: string): boolean => writeDenied.holds(candidate) || writeDenied.hasOneIn(candidate);
 
   const isSafeLandlockExtra = (candidate: string, isWritable: boolean, allowV4WorktreeRo = false): boolean => {
     const norm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
@@ -399,28 +415,49 @@ export function buildLandlockWrappedCommand(
   const effectiveRoExclusions = cwdIsReadOnly ? [...safeExtraRoPaths, realCwd] : safeExtraRoPaths;
   const rwSet = new Set<string>();
   const rwExclusions = [...expandedWriteDenied, ...effectiveRoExclusions];
-  const isAtOrInsideAnyExclusion = (candidate: string, isV4Wt: boolean): boolean => {
-    if (effectiveRoExclusions.some((ro) => isPathAtOrInside(candidate, ro))) return true;
-    if (
-      expandedWriteDenied.some(
-        (d) => !isWorktreeExemptProductHome(d, candidate, isV4Wt) && isPathAtOrInside(candidate, d),
-      )
-    ) {
-      return true;
+  const readOnly = new FolderSet(effectiveRoExclusions);
+  const isAtOrInsideAnyExclusion = (candidate: string, isV4Wt: boolean): boolean =>
+    readOnly.holds(candidate) || isIn(writeDenied, writeDeniedButHomes, candidate, isV4Wt);
+  const hasStrictExclusionInside = (rootDir: string): boolean => readOnly.hasOneIn(rootDir) || writeDenied.hasOneIn(rootDir);
+  /** Folders with something closed in them, and which names in each: `never`, or `later` for a folder that is missing. */
+  const held = new Map<string, Map<string, 'never' | 'later'>>();
+  const hold = (folder: string, closed: readonly string[]): void => {
+    if (held.has(folder)) return;
+    const names = new Map<string, 'never' | 'later'>();
+    const inMissing = new Map<string, string[]>();
+    held.set(folder, names);
+    for (const path of closed) {
+      if (!isPathStrictlyInside(path, folder)) continue;
+      const [name = ''] = relative(folder, path).split('/');
+      const child = join(folder, name);
+      if (child === path || lstatSync(child, { throwIfNoEntry: false })) names.set(name, 'never');
+      else if (names.get(name) !== 'never') {
+        names.set(name, 'later');
+        inMissing.set(child, [...(inMissing.get(child) ?? []), path]);
+      }
     }
-    return false;
+    for (const [child, paths] of inMissing) if (names.get(relative(folder, child)) === 'later') hold(child, paths);
   };
-  const hasStrictExclusionInside = (rootDir: string, isV4Wt: boolean): boolean => {
-    if (effectiveRoExclusions.some((ro) => isPathStrictlyInside(ro, rootDir))) return true;
-    if (
-      expandedWriteDenied.some(
-        (d) => !isWorktreeExemptProductHome(d, rootDir, isV4Wt) && isPathStrictlyInside(d, rootDir),
-      )
-    ) {
-      return true;
+  /** What lies in a folder, except for links that lead out of it or back to it: these must not get any rights. */
+  const entriesOf = remembered((folder: string): readonly { readonly child: string; readonly childReal: string; readonly entry: Dirent }[] => {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(folder, { withFileTypes: true });
+    } catch {
+      return [];
     }
-    return false;
-  };
+    const real = resolveRealOrParent(folder);
+    return entries.flatMap((entry) => {
+      const child = join(folder, entry.name);
+      try {
+        // Of an entry that is no link, only the folder it lies in can have another real path.
+        const childReal = entry.isSymbolicLink() ? resolveRealOrParent(child) : join(real, entry.name);
+        return isPathStrictlyInside(childReal, folder) ? [{ child, childReal, entry }] : [];
+      } catch {
+        return [];
+      }
+    });
+  });
   const grantRwExcludingSubtrees = (
     rootDir: string,
     isV4Wt: boolean,
@@ -429,7 +466,7 @@ export function buildLandlockWrappedCommand(
     if (isAtOrInsideAnyExclusion(rootDir, isV4Wt)) {
       return;
     }
-    if (!hasStrictExclusionInside(rootDir, isV4Wt)) {
+    if (!hasStrictExclusionInside(rootDir)) {
       rwSet.add(rootDir);
       return;
     }
@@ -437,47 +474,14 @@ export function buildLandlockWrappedCommand(
       // Fail closed: never grant union-additive RW to a root that still contains excluded subtrees.
       return;
     }
+    hold(rootDir, [...effectiveRoExclusions, ...expandedWriteDenied.filter((d) => !isWorktreeExemptProductHome(d, rootDir, isV4Wt))]);
     // Landlock rules are strictly union-additive along the path hierarchy: when a writable root
     // contains a sensitive path or nested read-only root, grant RW only to non-excluded sibling
     // subtrees (recursing down intermediate directories containing excluded descendants).
-    let entries: string[] = [];
-    try {
-      entries = readdirSync(rootDir);
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const child = join(rootDir, entry);
-      let childLstat: ReturnType<typeof lstatSync>;
-      try {
-        childLstat = lstatSync(child);
-      } catch {
-        continue;
-      }
-      let childReal: string;
-      try {
-        childReal = resolveRealOrParent(child);
-      } catch {
-        continue;
-      }
-      const relToRoot = relative(rootDir, childReal);
-      if (!relToRoot || escapesRelative(relToRoot)) {
-        // Never grant RW to symlink targets outside `rootDir` or pointing back to `rootDir` itself.
-        continue;
-      }
-      if (
-        isAtOrInsideAnyExclusion(child, isV4Wt)
-        || isAtOrInsideAnyExclusion(childReal, isV4Wt)
-      ) {
-        continue;
-      }
-      if (
-        hasStrictExclusionInside(child, isV4Wt)
-        || hasStrictExclusionInside(childReal, isV4Wt)
-      ) {
-        if (childLstat.isSymbolicLink() || !childLstat.isDirectory()) {
-          continue;
-        }
+    for (const { child, childReal, entry } of entriesOf(rootDir)) {
+      if (isAtOrInsideAnyExclusion(child, isV4Wt) || (childReal !== child && isAtOrInsideAnyExclusion(childReal, isV4Wt))) continue;
+      if (hasStrictExclusionInside(child) || (childReal !== child && hasStrictExclusionInside(childReal))) {
+        if (!entry.isDirectory()) continue;
         grantRwExcludingSubtrees(childReal, isV4Wt, depthRemaining - 1);
       } else {
         rwSet.add(childReal);
@@ -485,32 +489,28 @@ export function buildLandlockWrappedCommand(
     }
   };
 
+  /** Everything in a Git folder except for what is fixed. The folders on the way to that are looked after. */
+  const grantGitFolder = (folder: string, fixed: readonly string[]): void => {
+    const inside = fixed.filter((path) => isPathStrictlyInside(path, folder));
+    if (inside.length === 0) {
+      rwSet.add(folder);
+      return;
+    }
+    hold(folder, inside);
+    for (const entry of readdirSync(folder, { withFileTypes: true })) {
+      const path = join(folder, entry.name);
+      if (!entry.isSymbolicLink() && !inside.includes(path)) grantGitFolder(path, inside);
+    }
+  };
+
   // Grant RO access to a folder, or to its non-sensitive children if it contains denied targets.
   const grantRo = (root: string, isV4Wt: boolean): void => {
-    const deniedStrictlyInside = expandedDenied.some(
-      (d) => !isWorktreeExemptProductHome(d, root, isV4Wt) && isPathStrictlyInside(d, root),
-    );
-    if (!deniedStrictlyInside) {
+    if (!denied.hasOneIn(root)) {
       roSet.add(root);
       return;
     }
-    let entries: string[] = [];
-    try {
-      entries = readdirSync(root);
-    } catch {
-      entries = [];
-    }
-    for (const entry of entries) {
-      const child = join(root, entry);
-      let childReal: string;
-      try {
-        childReal = resolveRealOrParent(child);
-      } catch {
-        continue;
-      }
-      const relToRoot = relative(root, childReal);
-      if (!relToRoot || escapesRelative(relToRoot)) continue;
-      if (!overlapsDenied(child, isV4Wt) && !overlapsDenied(childReal, isV4Wt)) {
+    for (const { child, childReal } of entriesOf(root)) {
+      if (!overlapsDenied(child, isV4Wt) && (childReal === child || !overlapsDenied(childReal, isV4Wt))) {
         roSet.add(childReal);
       }
     }
@@ -523,14 +523,7 @@ export function buildLandlockWrappedCommand(
     grantRwExcludingSubtrees(realCwd, isRealCwdGoodVibesWorktree);
     // When realCwd had only nested extraRoBinds excluded (no sensitive read-denied subtrees),
     // keep realCwd readable so directory listings and reads inside realCwd succeed.
-    if (
-      !rwSet.has(realCwd)
-      && !expandedDenied.some(
-        (d) => !isWorktreeExemptProductHome(d, realCwd, isRealCwdGoodVibesWorktree) && isPathStrictlyInside(d, realCwd),
-      )
-    ) {
-      roSet.add(realCwd);
-    }
+    if (!rwSet.has(realCwd) && !denied.hasOneIn(realCwd)) roSet.add(realCwd);
   }
   const effectiveTmp = options.privateTmpDir?.trim()
     ? options.privateTmpDir.trim()
@@ -555,26 +548,59 @@ export function buildLandlockWrappedCommand(
       continue;
     }
     grantRwExcludingSubtrees(realRw, false);
-    if (!rwSet.has(realRw) && !expandedDenied.some((d) => isPathStrictlyInside(d, realRw))) {
+    if (!rwSet.has(realRw) && !denied.hasOneIn(realRw)) {
       roSet.add(realRw);
     }
   }
 
   if (options.gitIdentity) roSet.add(options.gitIdentity);
+  for (const path of options.gitCommand?.readable ?? []) roSet.add(path);
+  for (const path of options.gitCommand?.writable ?? []) rwSet.add(path);
+  // Git gives up when it can't open the person's own settings, so it gets others in their place.
+  const globalGitSettings = options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null';
   const config = (): string => JSON.stringify({
     ro: [...roSet],
     rw: [...rwSet],
     abi: options.abiVersion,
     tmpdir: tmpTarget,
-    // Git gives up when it can't open the person's own settings, so it gets others in their place.
-    env: { GIT_CONFIG_GLOBAL: options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null' },
+    env: { GIT_CONFIG_GLOBAL: globalGitSettings },
+    ...(options.gitCommand ? { first: options.gitCommand.folder } : {}),
   });
-  const withoutOwnFolders = config();
+  const withoutOwnFolders = options.helper ? '' : config();
   for (const folder of options.ownFolders ?? []) {
     const readable = new Set(roSet);
     grantRwExcludingSubtrees(folder, false);
     grantRo(folder, false);
     for (const path of rwSet) if (!readable.has(path)) roSet.delete(path);
+  }
+  if (options.helper) {
+    for (const git of options.gitFoldersInFixed ?? []) {
+      if (isSafeLandlockExtra(git.path, true)) grantGitFolder(git.path, git.fixed);
+    }
+    const isReadable = (path: string): boolean => [...roSet].some((root) => isPathAtOrInside(path, root));
+    const list: LandlockEntry[] = [
+      ['abi', String(options.abiVersion)],
+      ['tmpdir', tmpTarget],
+      ['set', `GIT_CONFIG_GLOBAL=${globalGitSettings}`],
+      ...(options.gitCommand ? [['first', options.gitCommand.folder] as const] : []),
+      ...[...roSet].map((path) => [path === '/proc' ? 'read' : 'ro', path] as const),
+      ...[...rwSet].map((path) => ['rw', path] as const),
+      ...[...held].flatMap(([folder, names]) => [
+        ['held', folder] as const,
+        ...(isReadable(folder) ? [] : [['unread', ''] as const]),
+        ...[...names].map(([name, kind]) => [kind, name] as const),
+      ]),
+      ...(options.shared
+        ? [
+            ['list', options.shared.path] as const,
+            ['shared', options.shared.path] as const,
+            ['names', options.shared.names] as const,
+            ['pool', options.shared.pool] as const,
+            ...(options.shared.poolInTmp ? [['brief', options.shared.poolInTmp] as const] : []),
+          ]
+        : []),
+    ];
+    return landlockArgs(options.helper, list, effectiveArgv);
   }
   const withOwnFolders = config();
   // A longer argument isn't possible. Without these folders a command that writes there gets an error.

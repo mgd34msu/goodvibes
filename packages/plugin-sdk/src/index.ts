@@ -386,7 +386,7 @@ export interface PluginStructuredPanelContent {
   /**
    * Optional bounded HTML fragment (<= 128 KiB), served ONLY via the daemon
    * opaque-origin sandboxed route and NEVER rendered raw in the parent DOM.
-   * The style sheets the plugin imports are put into it.
+   * The style sheets the plugin imports are put into it, with the pictures and fonts they use.
    */
   readonly uiHtml?: string | undefined;
 }

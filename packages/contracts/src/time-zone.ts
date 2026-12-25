@@ -51,7 +51,7 @@ function clockIn(zone: string): Intl.DateTimeFormat {
 }
 
 /** What the clock shows in a time zone, as if it were UTC. */
-function clockTime(at: number, zone: string): number {
+export function clockTime(at: number, zone: string): number {
   const shown: Record<string, number> = {};
   for (const part of clockIn(zone).formatToParts(at)) shown[part.type] = Number(part.value);
   return Date.UTC(shown['year']!, shown['month']! - 1, shown['day']!, shown['hour']!, shown['minute']!, shown['second']!);
@@ -63,13 +63,33 @@ export function calendarDayIn(zone: string, at: Date): CalendarDay {
   return { year: clock.getUTCFullYear(), month: clock.getUTCMonth() + 1, day: clock.getUTCDate() };
 }
 
+/**
+ * The moment at which the clock in a time zone shows a time, which is given as if it were UTC. A time the clock shows
+ * twice is the first one. One that it skips is as much later as the clock goes forward.
+ */
+export function momentIn(zone: string, clock: number): number {
+  // The clock is off from UTC by one amount before and by another after a change, so both are tried.
+  const candidates = [clock - 24 * 3600_000, clock + 24 * 3600_000]
+    .map((at) => clock - (clockTime(at, zone) - at))
+    .sort((a, b) => a - b);
+  const exact = candidates.find((at) => clockTime(at, zone) === clock);
+  return exact ?? candidates.at(-1)!;
+}
+
 /** The first moment of a day in a time zone, in milliseconds. Where the clock skips midnight, the day begins later. */
 export function startOfDayIn(zone: string, { year, month, day }: CalendarDay): number {
-  const midnight = Date.UTC(year, month - 1, day);
-  // The clock is off from UTC by one amount before and by another after a change, so both are tried.
-  const candidates = [midnight - 24 * 3600_000, midnight + 24 * 3600_000]
-    .map((at) => midnight - (clockTime(at, zone) - at))
-    .sort((a, b) => a - b);
-  const exact = candidates.find((at) => clockTime(at, zone) === midnight);
-  return exact ?? candidates.at(-1)!;
+  return momentIn(zone, Date.UTC(year, month - 1, day));
+}
+
+const SAYS_ITS_ZONE = /z$|\b(?:utc?|gmt|[ecmp][sd]t)\b|:\d\d(?:\.\d+)?\s*[+-]\d\d/i;
+
+/** The moment a written date and time mean, or NaN. Without an offset they are those on the clock in `zone`. */
+export function momentOfText(text: string, zone: string): number {
+  const written = text.trim();
+  // `Date.parse` takes the 30th of February for the 2nd of March.
+  const day = /^\d{4}-\d\d-\d\d/.exec(written)?.[0];
+  if (day && !(Date.parse(day) >= 0 && new Date(day).toISOString().startsWith(day))) return Number.NaN;
+  if (SAYS_ITS_ZONE.test(written)) return Date.parse(written);
+  const clock = [`${written}Z`, `${written} UTC`].map(Date.parse).find((ms) => !Number.isNaN(ms));
+  return clock === undefined ? Number.NaN : momentIn(zone, clock);
 }

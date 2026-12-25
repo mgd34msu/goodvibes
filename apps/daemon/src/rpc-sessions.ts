@@ -31,6 +31,7 @@ import {
   type SessionRecord,
   type ToolActivitySummary,
 } from '@goodvibes/contracts';
+import { drawPdfPart, pdfPageSizes, pdfWords } from '@goodvibes/documents/pdf';
 import {
   COMPACT_COMMAND,
   programCommand,
@@ -89,13 +90,14 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { pictureToShow, withAttachedFiles } from './attachment-files.ts';
+import { pictureToShow, shownFile, withAttachedFiles } from './attachment-files.ts';
 import { changeLevelOf } from './chat-level.ts';
 import { packTranscript, storeRestored, storeSummary, undoSummary } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-v2.ts';
 import { withoutLargeFiles } from './large-files.ts';
 import { storedConversation, withFileTexts } from './model-conversation.ts';
+import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './opt-in-catalog.ts';
 import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
@@ -607,6 +609,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(p.title !== undefined ? { title: p.title } : {}),
         ...(p.upToMessageId !== undefined ? { upToMessageId: p.upToMessageId } : {}),
       });
+      await linkSeenFiles(dataDir, p.sessionId, forked.id);
       exposure.inherit(p.sessionId, forked.id);
       policy.taintLedger.inherit(p.sessionId, forked.id);
       if (isTriggerOrigin(p.sessionId)) {
@@ -786,9 +789,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (cleanup && cleanup.preservedWorktrees.length > 0) {
         const primary = cleanup.preservedWorktrees[0]!;
         const extraCount = cleanup.preservedWorktrees.length - 1;
-        const extraNote = extraCount > 0 ? ` (and ${extraCount} additional managed worktree(s))` : '';
-        const branchNote = primary.branchName ? ` on branch "${primary.branchName}"` : '';
-        const warning = `Preserved managed worktree "${primary.worktreePath}"${branchNote}${extraNote} because it has ${primary.reason}. Merge or remove it manually, or pass forceDeleteWorktree: true to force deletion.`;
+        const extraNote = extraCount === 0 ? '' : extraCount === 1 ? ' Another worktree of the chat stays as well.' : ` ${extraCount} other worktrees of the chat stay as well.`;
+        const branchNote = primary.branchName ? ` on the branch "${primary.branchName}"` : '';
+        const why = primary.lost.length > 0 ? `this is only there: ${primary.lost.join('; ')}` : `it has ${primary.reason}`;
+        const warning = `The chat is deleted. Its worktree ${primary.worktreePath}${branchNote} stays, because ${why}.${extraNote}`;
         return {
           ok: true,
           deleted: true,
@@ -930,22 +934,71 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     },
   });
 
+  const attachmentInput = z.object({
+    sessionId: z.string().min(1),
+    messageId: z.string().min(1),
+    attachmentId: z.string().min(1),
+  });
+  const attachmentOf = (p: z.infer<typeof attachmentInput>): AttachmentRecord => {
+    const message = sink.getMessage(p.messageId);
+    const file = message?.sessionId === p.sessionId ? message.attachments?.find(({ id }) => id === p.attachmentId) : undefined;
+    if (!file?.dataBase64) throw new Error('This file is no longer attached to the message.');
+    return file;
+  };
+  const attachedFile = (p: z.infer<typeof attachmentInput>): Promise<string> =>
+    shownFile(dataDir, p.sessionId, `${p.messageId}\n${p.attachmentId}`, () => attachmentOf(p));
+
   ctx.registerRpc({
     method: 'session.attachedPicture',
     riskClass: 'read',
     description: 'Fetch one page of a picture attached to a message as PNG or JPEG, for clients that cannot show its kind',
-    inputSchema: z.object({
-      sessionId: z.string().min(1),
-      messageId: z.string().min(1),
-      attachmentId: z.string().min(1),
-      page: z.number().int().positive().optional(),
+    inputSchema: attachmentInput.extend({ page: z.number().int().positive().optional() }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      return pictureToShow(dataDir, p.sessionId, attachmentOf(p), p.page ?? 1);
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.attachedPdf',
+    riskClass: 'read',
+    description: 'Say how many pages a PDF attached to a message has, and how large each is in points',
+    inputSchema: attachmentInput,
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      return { pages: await pdfPageSizes(await attachedFile(p)) };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.attachedPdfPage',
+    riskClass: 'read',
+    description: 'Fetch a page of a PDF attached to a message as a picture, drawn that many pixels wide, or a part of it',
+    inputSchema: attachmentInput.extend({
+      page: z.number().int().positive(),
+      width: z.number().int().positive(),
+      part: z.object({
+        x: z.number().int().nonnegative(),
+        y: z.number().int().nonnegative(),
+        width: z.number().int().positive(),
+        height: z.number().int().positive(),
+      }).optional(),
     }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
-      const message = sink.getMessage(p.messageId);
-      const file = message?.sessionId === p.sessionId ? message.attachments?.find(({ id }) => id === p.attachmentId) : undefined;
-      if (!file?.dataBase64) throw new Error('This file is no longer attached to the message.');
-      return pictureToShow(dataDir, p.sessionId, file, p.page ?? 1);
+      const { mimeType, bytes } = await drawPdfPart(await attachedFile(p), p);
+      return { mimeType, dataBase64: Buffer.from(bytes).toString('base64') };
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.attachedPdfWords',
+    riskClass: 'read',
+    description: 'Fetch the words on some pages of a PDF attached to a message with their places, or on fewer pages when they hold very much',
+    inputSchema: attachmentInput.extend({ first: z.number().int().positive(), last: z.number().int().positive() }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      return { pages: await pdfWords(await attachedFile(p), p.first, p.last) };
     },
   });
 
@@ -1607,7 +1660,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           `Compaction denied by plugin hook: ${pluginPreCompact.reason ?? 'blocked by pre-compact hook'}`,
         );
       }
-      const sourceMsgs = await withFileTexts(dataDir, p.sessionId, storedConversation(sink, p.sessionId));
+      const sourceMsgs = await withFileTexts(dataDir, p.sessionId, storedConversation(sink, dataDir, p.sessionId));
       const maxChars = p.maxChars ?? 16_000;
       const now = Date.now();
       // An edit that names its message by position counts the messages on screen, and can be about one still to come.
@@ -1758,7 +1811,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error(`Cannot commit compaction: session "${p.sessionId}" transcript changed concurrently`);
         }
         if (snapshotId) nativeDriver?.compactionSnapshots.keepTranscript(snapshotId, packTranscript(sink, p.sessionId));
-        storeSummary(sink, p.sessionId, stored, compacted, snapshotId ?? `cmp_${now}`);
+        storeSummary(sink, dataDir, p.sessionId, stored, compacted, snapshotId ?? `cmp_${now}`);
         await evictCachedDriver(p.sessionId);
         if (live.hooksEngine) {
           await live.hooksEngine.dispatchAsync('post-compact', 'manual', {
@@ -1810,7 +1863,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!nativeDriver || session.driverId !== 'native') return {};
       return nativeDriver.contextUse(
         { id: session.id, model: sessionOrDefaultModel(sink, session) },
-        () => withFileTexts(dataDir, session.id, storedConversation(sink, session.id)),
+        () => withFileTexts(dataDir, session.id, storedConversation(sink, dataDir, session.id)),
       );
     },
   });
@@ -2518,7 +2571,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         throw new Error(`Cannot commit compaction restore for session "${p.sessionId}": status changed to "${liveSess.status}"`);
       }
       const closing = idleDriverSessions.closeOf(p.sessionId);
-      storeRestored(sink, p.sessionId, restoredMessages, snap.before.filter((m) => m.role !== 'system'), snap.snapshotId);
+      storeRestored(sink, dataDir, p.sessionId, restoredMessages, snap.before.filter((m) => m.role !== 'system'), snap.snapshotId);
       await closing;
       await nativeDriver.evictSession(p.sessionId).catch(() => {});
       return { ok: true, snapshotId: snap.snapshotId, restoredMessages: restoredCount };

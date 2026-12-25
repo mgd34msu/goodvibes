@@ -2029,7 +2029,8 @@ export class CompactionSnapshotStore {
     const snapshot: CompactionSnapshot = {
       ...input,
       snapshotId: generateCompactionSnapshotId(input.timestamp),
-      before: structuredClone(input.before),
+      // The files are large, and are kept with the messages, which a summary is undone from.
+      before: structuredClone(input.before.map(({ images: _images, attachments: _attachments, ...message }) => message)),
     };
     this.keep(snapshot);
     this.pruneOverflow();

@@ -1,6 +1,6 @@
 import { constants, existsSync, readlinkSync, realpathSync } from 'node:fs';
 import { runBackendSyncProbe } from './backends.ts';
-import { BUN_HELPER, PERL_HELPER, PERL_WATCHER } from './mount-helper.ts';
+import { BUN_HELPER, BUN_START, PERL_HELPER, PERL_WATCHER } from './mount-helper.ts';
 
 /** One thing a command sees in its sandbox. */
 export interface Mount {
@@ -93,23 +93,27 @@ const CALLS: Readonly<Partial<Record<NodeJS.Architecture, Calls>>> = {
   x64: {
     arch: 0xc000003e,
     numbers: {
-      read: 0, open: 2, close: 3, rt_sigprocmask: 14, execve: 59, wait4: 61, rename: 82, mkdir: 83, rmdir: 84, creat: 85, unlink: 87, chmod: 90, capset: 126,
-      prctl: 157, mount: 165, umount2: 166, exit_group: 231, inotify_add_watch: 254, openat: 257, mkdirat: 258, newfstatat: 262, unlinkat: 263, renameat: 264, fchmodat: 268, faccessat: 269,
-      ppoll: 271, unshare: 272, signalfd4: 289, inotify_init1: 294, setns: 308, process_vm_readv: 310, renameat2: 316, seccomp: 317,
+      read: 0, write: 1, open: 2, close: 3, rt_sigaction: 13, rt_sigprocmask: 14, ioctl: 16, connect: 42, sendmsg: 46, recvmsg: 47, bind: 49, socketpair: 53, execve: 59, wait4: 61,
+      kill: 62, fcntl: 72, flock: 73, ftruncate: 77, chdir: 80, rename: 82, mkdir: 83, rmdir: 84, creat: 85, link: 86, unlink: 87, symlink: 88, chmod: 90, fchmod: 91, umask: 95, setpgid: 109, getppid: 110,
+      capset: 126, mknod: 133, prctl: 157, mount: 165, umount2: 166, llistxattr: 195, getdents64: 217, exit_group: 231, inotify_add_watch: 254, openat: 257, mkdirat: 258, mknodat: 259, newfstatat: 262, unlinkat: 263,
+      renameat: 264, linkat: 265, symlinkat: 266, readlinkat: 267, fchmodat: 268, faccessat: 269, ppoll: 271, unshare: 272, utimensat: 280, signalfd4: 289, dup3: 292, pipe2: 293,
+      inotify_init1: 294, prlimit64: 302, setns: 308, process_vm_readv: 310, renameat2: 316, seccomp: 317, statx: 332,
     },
   },
   arm64: {
     arch: 0xc00000b7,
     numbers: {
-      inotify_init1: 26, inotify_add_watch: 27, mkdirat: 34, unlinkat: 35, renameat: 38, umount2: 39, mount: 40, faccessat: 48, fchmodat: 53, openat: 56, close: 57, read: 63, ppoll: 73,
-      signalfd4: 74, newfstatat: 79, capset: 91, exit_group: 94, unshare: 97, rt_sigprocmask: 135, prctl: 167, execve: 221, wait4: 260, setns: 268, process_vm_readv: 270,
-      renameat2: 276, seccomp: 277,
+      llistxattr: 12, dup3: 24, fcntl: 25, inotify_init1: 26, inotify_add_watch: 27, ioctl: 29, flock: 32, mknodat: 33, mkdirat: 34, unlinkat: 35, symlinkat: 36, linkat: 37, renameat: 38, umount2: 39, mount: 40,
+      ftruncate: 46, faccessat: 48, chdir: 49, fchmod: 52, fchmodat: 53, openat: 56, close: 57, pipe2: 59, getdents64: 61, read: 63, write: 64, ppoll: 73, signalfd4: 74, readlinkat: 78, newfstatat: 79, utimensat: 88,
+      capset: 91, exit_group: 94, unshare: 97, kill: 129, rt_sigaction: 134, rt_sigprocmask: 135, setpgid: 154, umask: 166, prctl: 167, getppid: 173, socketpair: 199, bind: 200,
+      connect: 203, sendmsg: 211, recvmsg: 212, execve: 221, wait4: 260, prlimit64: 261, setns: 268, process_vm_readv: 270, renameat2: 276, seccomp: 277, statx: 291,
     },
   },
 };
 /** The same on every kind of processor. */
 const NEW_CALLS: Readonly<Record<string, number>> = {
-  open_tree: 428, move_mount: 429, pidfd_open: 434, close_range: 436, openat2: 437, pidfd_getfd: 438, mount_setattr: 442, fchmodat2: 452,
+  pidfd_send_signal: 424, open_tree: 428, move_mount: 429, pidfd_open: 434, close_range: 436, openat2: 437, pidfd_getfd: 438, mount_setattr: 442, landlock_create_ruleset: 444, landlock_add_rule: 445,
+  landlock_restrict_self: 446, fchmodat2: 452,
 };
 
 const numbersOf = (calls: Calls): string =>
@@ -117,23 +121,27 @@ const numbersOf = (calls: Calls): string =>
 
 const LEAVE_OR_MOVE = ['unlink', 'rmdir', 'unlinkat', 'rename', 'renameat', 'renameat2'];
 /** For a folder that is read-only for the command. Of the calls that open a file, only the ones that may make it. */
-const MAKE = ['mkdir', 'mkdirat', 'chmod', 'fchmodat', 'fchmodat2', 'creat', 'openat2'];
+const MAKE = ['mkdir', 'mkdirat', 'creat', 'openat2'];
+const CHANGE_MODE = ['chmod', 'fchmodat', 'fchmodat2'];
 const OPEN: Readonly<Record<string, number>> = { open: 1, openat: 2 };
 
-/** A filter that sends the calls the helper answers to it. Every other call goes on without a detour. */
-function filterFor({ arch, numbers }: Calls, mayMake: boolean): string {
+/**
+ * A filter that sends these calls to the helper that answers them, and each opening of a file with one of these flags.
+ * Every other call goes on without a detour.
+ */
+function filterFor({ arch, numbers }: Calls, names: readonly string[], openFlags: number): string {
   const all: Readonly<Record<string, number>> = { ...numbers, ...NEW_CALLS };
   const steps: number[][] = [];
   const [LOAD, IF_EQUAL, IF_SET, RETURN] = [0x20, 0x15, 0x45, 0x06];
   const [ALLOW, ASK] = [0x7fff0000, 0x7fc00000];
   steps.push([LOAD, 0, 0, 4], [IF_EQUAL, 1, 0, arch], [RETURN, 0, 0, ALLOW], [LOAD, 0, 0, 0]);
-  for (const name of [...LEAVE_OR_MOVE, ...(mayMake ? MAKE : [])]) {
+  for (const name of names) {
     const number = all[name];
     if (number !== undefined) steps.push([IF_EQUAL, 0, 1, number], [RETURN, 0, 0, ASK]);
   }
-  for (const [name, flags] of mayMake ? Object.entries(OPEN) : []) {
+  for (const [name, flags] of openFlags ? Object.entries(OPEN) : []) {
     const number = all[name];
-    if (number !== undefined) steps.push([IF_EQUAL, 0, 4, number], [LOAD, 0, 0, 16 + 8 * flags], [IF_SET, 0, 1, 0o100], [RETURN, 0, 0, ASK], [RETURN, 0, 0, ALLOW]);
+    if (number !== undefined) steps.push([IF_EQUAL, 0, 4, number], [LOAD, 0, 0, 16 + 8 * flags], [IF_SET, 0, 1, openFlags], [RETURN, 0, 0, ASK], [RETURN, 0, 0, ALLOW]);
   }
   steps.push([RETURN, 0, 0, ALLOW]);
   const code = Buffer.alloc(steps.length * 8);
@@ -144,6 +152,14 @@ function filterFor({ arch, numbers }: Calls, mayMake: boolean): string {
     code.writeUInt32LE(value, i * 8 + 4);
   });
   return code.toString('hex');
+}
+
+/** What the helper for Landlock needs on this kind of processor: the numbers, and the filter for all it answers. */
+export function callsForLandlock(): { readonly numbers: string; readonly filter: string } | null {
+  const calls = CALLS[process.arch];
+  if (!calls) return null;
+  const more = ['link', 'linkat', 'symlink', 'symlinkat', 'mknod', 'mknodat', 'bind', 'connect'];
+  return { numbers: numbersOf(calls), filter: filterFor(calls, [...LEAVE_OR_MOVE, ...MAKE, ...more], constants.O_CREAT | constants.O_WRONLY | constants.O_RDWR) };
 }
 
 export interface MountHelper {
@@ -180,7 +196,7 @@ interface Fixed {
 function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
   const rights = ['CAP_SYS_ADMIN', 'CAP_SETPCAP', 'CAP_SYS_CHROOT', 'CAP_SYS_PTRACE'].flatMap((right) => ['--cap-add', right]);
   const numbers = numbersOf(calls);
-  const watcher = language === 'perl' ? PERL_WATCHER : '';
+  const program = language === 'perl' ? PERL_WATCHER : BUN_HELPER;
   return {
     before: [
       ...firstMounts(),
@@ -192,9 +208,12 @@ function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
       '--as-pid-1',
       '--cap-drop', 'ALL', ...rights,
       '--',
-      ...(language === 'perl' ? [PERL, '-e', PERL_HELPER, '--'] : [BUN_AT, '-e', BUN_HELPER, '--']),
+      ...(language === 'perl' ? [PERL, '-e', PERL_HELPER, '--'] : [BUN_AT, '-e', BUN_START, '--']),
     ],
-    after: { making: [numbers, filterFor(calls, true), watcher], moving: [numbers, filterFor(calls, false), watcher] },
+    after: {
+      making: [numbers, filterFor(calls, [...LEAVE_OR_MOVE, ...MAKE, ...CHANGE_MODE], constants.O_CREAT), program],
+      moving: [numbers, filterFor(calls, LEAVE_OR_MOVE, 0), program],
+    },
   };
 }
 

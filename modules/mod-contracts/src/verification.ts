@@ -105,7 +105,7 @@ export async function verifyManagedWorktreeStateImpl(
     readonly provisioner?: ContractWorktreeProvisioner | undefined;
     readonly requireProvisioner?: boolean | undefined;
   }): Promise<
-    | { readonly ok: true; readonly safeWorktreePath: string; readonly headSha?: string | undefined }
+    | { readonly ok: true; readonly safeWorktreePath: string; readonly headSha?: string | undefined; readonly projectPath?: string | undefined }
     | { readonly ok: false; readonly reason: string }
   > {
     const { attempt } = input;
@@ -132,8 +132,8 @@ export async function verifyManagedWorktreeStateImpl(
       };
     }
     let resolvedHeadSha: string | undefined;
+    let projectPath = input.projectPath;
     if (effectiveProvisioner?.verifyWorktree) {
-      let projectPath: string | undefined;
       try {
         projectPath = host.resolveAuthoritativeProjectPath(input.projectId, input.projectPath);
       } catch (err) {
@@ -188,7 +188,7 @@ export async function verifyManagedWorktreeStateImpl(
       }
     }
 
-    const gitState = await inspectGitWorktreeState(safeWorktreePath, host.isOsContainmentRequired());
+    const gitState = await inspectGitWorktreeState(safeWorktreePath, host.isOsContainmentRequired(), projectPath);
     if (!gitState.isGitRepo) {
       return {
         ok: false,
@@ -231,6 +231,7 @@ export async function verifyManagedWorktreeStateImpl(
       ok: true,
       safeWorktreePath,
       headSha: resolvedHeadSha,
+      projectPath,
     };
   }
 
@@ -280,7 +281,7 @@ export async function verifyWorktreeAttemptArtifactsImpl(
       requireContainment,
       input.attempt.projectFolder,
     );
-    const postState = await inspectGitWorktreeState(wtCheck.safeWorktreePath, requireContainment);
+    const postState = await inspectGitWorktreeState(wtCheck.safeWorktreePath, requireContainment, wtCheck.projectPath);
     if (
       !postState.isGitRepo
       || !postState.clean
@@ -639,6 +640,7 @@ export async function onPostTurnImpl(
           attempt.branchName,
           `Contract attempt ${attempt.id}: ${attempt.label}`,
           host.isOsContainmentRequired(),
+          projectPath,
         );
         if (!isStillCurrent()) return null;
         if (!autoCommitRes.ok) return fail(`Worktree auto-commit failed: ${autoCommitRes.reason}`);
@@ -737,7 +739,7 @@ export async function onPostTurnImpl(
                 changedFiles,
               );
           if (!isStillCurrent()) return null;
-          const postHashState = await inspectGitWorktreeState(safeWorktreePath, requireContainment);
+          const postHashState = await inspectGitWorktreeState(safeWorktreePath, requireContainment, projectPath);
           if (!isStillCurrent()) return null;
           if (
             !postHashState.isGitRepo

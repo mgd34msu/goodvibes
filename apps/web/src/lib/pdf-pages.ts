@@ -1,0 +1,348 @@
+/** The pages of an attached PDF, as the service draws and reads them: fetched as they are looked at, and kept while they are near. */
+import type { PdfWords } from '@goodvibes/documents/pdf';
+
+export type { PdfWords };
+
+/** As wide as a page is while its words are placed on it; the shown page makes it larger or smaller. */
+export const WORDS_WIDTH = 1000;
+/** The words that are looked at come soon, all others in fewer requests. */
+const PAGES_IN_VIEW = 4;
+const PAGES_AT_ONCE = 50;
+/** The service draws two at a time. */
+const MAX_RUNNING = 2;
+/** So many pages before and after the ones in view keep their pictures. */
+const KEPT_AROUND = 12;
+/** A picture made for a little more room is still sharp. */
+const MAX_SHRINKING = 1.5;
+
+export interface Part {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+/** A picture of a page that is `width` pixels wide, or of a part of it. */
+export interface PageWant {
+  readonly page: number;
+  readonly width: number;
+  /** What is in view, and what to draw around it as well. */
+  readonly part?: { readonly inView: Part; readonly drawn: Part } | undefined;
+}
+
+export interface PagePicture {
+  readonly url: string;
+  readonly width: number;
+  readonly part?: Part | undefined;
+}
+
+export type AskForPdf = <T>(method: 'session.attachedPdf' | 'session.attachedPdfPage' | 'session.attachedPdfWords', params: Record<string, unknown>) => Promise<T>;
+
+const holds = (whole: Part, part: Part): boolean =>
+  part.x >= whole.x && part.y >= whole.y && part.x + part.width <= whole.x + whole.width && part.y + part.height <= whole.y + whole.height;
+
+const problemOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** What is known of a file, whoever looks at it. */
+export interface ReadPdf {
+  /** How wide and high each page is, in points; missing until it is known. */
+  sizes?: ReadonlyArray<readonly [number, number]> | undefined;
+  readonly words: Map<number, readonly PdfWords[]>;
+}
+
+export class PdfPages {
+  /** Why it cannot be shown at all. */
+  problem: string | undefined;
+  readonly pictures = new Map<number, PagePicture>();
+  /** What is in view of a page that is too large to be drawn as a whole. */
+  readonly parts = new Map<number, PagePicture>();
+  /** Why a page cannot be drawn. */
+  readonly problems = new Map<number, string>();
+  /** Counts the changes, for those who show them. */
+  version = 0;
+
+  private wanted: readonly PageWant[] = [];
+  private inView: readonly [number, number] = [1, 1];
+  /** Pages whose words could not be read. */
+  private readonly unreadable = new Set<number>();
+  private readonly running = new Set<string>();
+  private readonly listeners = new Set<() => void>();
+  private ask: AskForPdf | undefined;
+
+  constructor(readonly read: ReadPdf) {}
+
+  readonly subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+
+  readonly getVersion = (): number => this.version;
+
+  /** Whom to ask; nobody while there is no connection. What failed is tried again. */
+  connect(ask: AskForPdf | undefined): void {
+    this.ask = ask;
+    if (!ask) return;
+    this.problem = undefined;
+    this.problems.clear();
+    this.unreadable.clear();
+    this.changed();
+    this.next();
+  }
+
+  /** What is looked at, the most wanted first. */
+  want(wanted: readonly PageWant[], inView: readonly [number, number]): void {
+    this.wanted = wanted;
+    this.inView = inView;
+    for (const page of this.pictures.keys()) {
+      if (page < inView[0] - KEPT_AROUND || page > inView[1] + KEPT_AROUND) this.pictures.delete(page);
+    }
+    for (const page of this.parts.keys()) if (page < inView[0] || page > inView[1]) this.parts.delete(page);
+    this.next();
+  }
+
+  private changed(): void {
+    this.version += 1;
+    for (const listener of this.listeners) listener();
+  }
+
+  private isThere({ page, width, part }: PageWant): boolean {
+    if (this.problems.has(page)) return true;
+    if (!part) {
+      const picture = this.pictures.get(page);
+      return picture !== undefined && picture.width >= width && picture.width <= width * MAX_SHRINKING;
+    }
+    const kept = this.parts.get(page);
+    return kept?.part !== undefined && kept.width === width && holds(kept.part, part.inView);
+  }
+
+  private next(): void {
+    if (!this.ask || this.problem !== undefined) return;
+    const count = this.read.sizes?.length;
+    if (count === undefined) {
+      this.run('sizes', async (ask) => {
+        this.read.sizes = (await ask<{ pages: ReadonlyArray<readonly [number, number]> }>('session.attachedPdf', {})).pages;
+      }, (problem) => { this.problem = problem; });
+      return;
+    }
+    const isInView = ({ page }: PageWant): boolean => page >= this.inView[0] && page <= this.inView[1];
+    this.draw(this.wanted.filter(isInView));
+    this.fetchWords(this.inView[0], this.inView[1], count, PAGES_IN_VIEW);
+    this.draw(this.wanted.filter((want) => !isInView(want)));
+    // The words of all pages are fetched, so that the browser finds them.
+    if (![...this.running].some((name) => name.startsWith('page'))) this.fetchWords(1, count, count, PAGES_AT_ONCE);
+  }
+
+  private draw(wants: readonly PageWant[]): void {
+    for (const want of wants) {
+      if (this.running.size >= MAX_RUNNING) return;
+      if (this.isThere(want)) continue;
+      const { page, width, part } = want;
+      this.run(`page ${page}${part ? ' part' : ''}`, async (ask) => {
+        const { mimeType, dataBase64 } = await ask<{ mimeType: string; dataBase64: string }>(
+          'session.attachedPdfPage',
+          { page, width, ...(part ? { part: part.drawn } : {}) },
+        );
+        const url = `data:${mimeType};base64,${dataBase64}`;
+        if (part) this.parts.set(page, { url, width, part: part.drawn });
+        else this.pictures.set(page, { url, width });
+      }, (problem) => { this.problems.set(page, problem); });
+    }
+  }
+
+  /** The words of the first pages among these that are still missing. */
+  private fetchWords(from: number, to: number, count: number, atOnce: number): void {
+    const { words: known } = this.read;
+    if (this.running.size >= MAX_RUNNING || this.running.has('words')) return;
+    const isMissing = (page: number): boolean => !known.has(page) && !this.unreadable.has(page);
+    let first = Math.max(from, 1);
+    while (first <= to && !isMissing(first)) first += 1;
+    if (first > Math.min(to, count)) return;
+    let last = first;
+    const most = Math.min(count, first + atOnce - 1);
+    while (last < most && isMissing(last + 1)) last += 1;
+    this.run('words', async (ask) => {
+      const { pages } = await ask<{ pages: ReadonlyArray<readonly PdfWords[]> }>('session.attachedPdfWords', { first, last });
+      for (const [i, words] of pages.entries()) known.set(first + i, words);
+      if (pages.length === 0) known.set(first, []);
+    }, () => {
+      // The pages are shown without them.
+      for (let page = first; page <= last; page += 1) this.unreadable.add(page);
+    });
+  }
+
+  private run(name: string, work: (ask: AskForPdf) => Promise<void>, failed: (problem: string) => void): void {
+    const { ask } = this;
+    if (!ask || this.running.has(name)) return;
+    this.running.add(name);
+    work(ask).catch((err: unknown) => {
+      // What failed because the connection ended is asked for again.
+      if (this.ask === ask) failed(problemOf(err));
+    }).finally(() => {
+      this.running.delete(name);
+      this.changed();
+      this.next();
+    });
+  }
+}
+
+/** Where the pages stand below each other, in pixels. */
+export interface PageLayout {
+  readonly widths: readonly number[];
+  readonly heights: readonly number[];
+  readonly tops: readonly number[];
+  readonly height: number;
+}
+
+/** Between two pages, and around them. */
+export const PAGE_GAP = 10;
+const PIXELS_PER_POINT = 96 / 72;
+
+/** At 100 % a page is as large as on paper, or as wide as there is room for it. */
+export function layoutOf(sizes: ReadonlyArray<readonly [number, number]>, room: number, zoom: number): PageLayout {
+  const widths: number[] = [];
+  const heights: number[] = [];
+  const tops: number[] = [];
+  let top = PAGE_GAP;
+  for (const [width, height] of sizes) {
+    const shown = Math.max(1, Math.round(Math.min(room - 2 * PAGE_GAP, width * PIXELS_PER_POINT) * zoom));
+    widths.push(shown);
+    heights.push(Math.max(1, Math.round(shown * height / width)));
+    tops.push(top);
+    top += heights.at(-1)! + PAGE_GAP;
+  }
+  return { widths, heights, tops, height: top };
+}
+
+/** The page at this height, counted from 1: the last that begins above it. */
+export function pageAt({ tops }: PageLayout, y: number): number {
+  let low = 0;
+  let high = tops.length - 1;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (tops[middle]! <= y) low = middle;
+    else high = middle - 1;
+  }
+  return low + 1;
+}
+
+/** So many pixels are drawn of a whole page at most; of a larger one, what is in view is drawn as well. */
+const WHOLE_PAGE_PIXELS = 4_000_000;
+
+/** What to draw of a page for the screen, when `inView` of it can be seen, in pixels of the page as it is laid out. */
+export function wantsFor(page: number, width: number, height: number, density: number, inView: Part | undefined): PageWant[] {
+  const sharp = Math.max(1, Math.round(width * density));
+  const most = Math.floor(Math.sqrt(WHOLE_PAGE_PIXELS * width / height));
+  if (sharp <= most) return [{ page, width: sharp }];
+  const whole: PageWant = { page, width: Math.max(1, most) };
+  if (!inView || inView.width <= 0 || inView.height <= 0) return [whole];
+  const scale = sharp / width;
+  const sharpHeight = Math.max(1, Math.round(height * scale));
+  const within = (from: number, to: number, end: number): readonly [number, number] => {
+    const start = Math.min(end - 1, Math.max(0, Math.floor(from)));
+    return [start, Math.max(1, Math.min(end, Math.ceil(to)) - start)];
+  };
+  const partOf = (margin: number): Part => {
+    const [x, partWidth] = within((inView.x - inView.width * margin) * scale, (inView.x + inView.width * (1 + margin)) * scale, sharp);
+    const [y, partHeight] = within((inView.y - inView.height * margin) * scale, (inView.y + inView.height * (1 + margin)) * scale, sharpHeight);
+    return { x, y, width: partWidth, height: partHeight };
+  };
+  return [whole, { page, width: sharp, part: { inView: partOf(0), drawn: partOf(0.25) } }];
+}
+
+/** The letters of an ordinary font take so much of the height of their row. */
+const FONT_OF_ROW = 0.87;
+const MEASURED_FONT = 100;
+let measuring: CanvasRenderingContext2D | null | undefined;
+
+function widthOf(text: string): number {
+  if (measuring === undefined) {
+    measuring = document.createElement('canvas').getContext('2d');
+    if (measuring) measuring.font = `${MEASURED_FONT}px sans-serif`;
+  }
+  return measuring ? measuring.measureText(text).width : text.length * MEASURED_FONT / 2;
+}
+
+/** Puts the words where they stand on the page, unseen, to be selected, copied and found. */
+export function placeWords(layer: HTMLElement, words: readonly PdfWords[]): void {
+  const placed = document.createDocumentFragment();
+  const scale = WORDS_WIDTH / 10_000;
+  for (const [text, x, y, length, height, degrees, isLineEnd] of words) {
+    const span = document.createElement('span');
+    span.textContent = isLineEnd ? `${text}\n` : text;
+    span.dir = 'auto';
+    const font = Math.max(1, height * scale * FONT_OF_ROW);
+    const usual = widthOf(text.trimEnd()) * font / MEASURED_FONT;
+    const { style } = span;
+    style.left = `${x * scale}px`;
+    style.top = `${y * scale}px`;
+    style.fontSize = `${font}px`;
+    style.lineHeight = `${height * scale}px`;
+    style.transform = `${degrees ? `rotate(${degrees}deg) ` : ''}scaleX(${usual > 0 ? length * scale / usual : 1})`;
+    placed.append(span);
+  }
+  layer.replaceChildren(placed);
+}
+
+interface Point {
+  readonly x: number;
+  readonly y: number;
+}
+
+const within = (value: number, from: number, to: number): number => Math.max(from + 1, Math.min(to - 1, value));
+
+const nearestIn = ({ left, right, top, bottom }: DOMRect, { x, y }: Point): Point => ({ x: within(x, left, right), y: within(y, top, bottom) });
+
+const isWord = (target: Element | null): target is HTMLElement => target?.parentElement?.className === 'gv-pdf-words';
+
+/** The place in the text that the browser shows at a point. */
+function textAt({ x, y }: Point): readonly [Node, number] | undefined {
+  if ('caretPositionFromPoint' in document) {
+    const place = document.caretPositionFromPoint(x, y);
+    return place ? [place.offsetNode, place.offset] : undefined;
+  }
+  const range = (document as Document).caretRangeFromPoint(x, y);
+  return range ? [range.startContainer, range.startOffset] : undefined;
+}
+
+/**
+ * Selects from the empty places of the pages in `box`. Only the words can be selected there, as the browser would
+ * select up to what comes at an empty place in the document, which can be far away. So it starts nothing there itself.
+ */
+export function selectFromEmptyPlaces(box: HTMLElement): () => void {
+  let from: { readonly pressed: Point; readonly text?: readonly [Node, number] | undefined } | undefined;
+  const isEmptyPlace = (target: EventTarget | null): boolean =>
+    target instanceof Element && box.contains(target) && target.closest('.gv-pdf-page') !== null && !isWord(target);
+  const pressed = ({ target, button, shiftKey, pointerType, clientX: x, clientY: y }: PointerEvent): void => {
+    from = undefined;
+    if (button !== 0 || shiftKey || pointerType !== 'mouse' || !isEmptyPlace(target)) return;
+    document.getSelection()?.removeAllRanges();
+    from = { pressed: { x, y } };
+  };
+  const moved = ({ buttons, clientX: x, clientY: y }: PointerEvent): void => {
+    if (!from) return;
+    if ((buttons & 1) === 0) {
+      from = undefined;
+      return;
+    }
+    const seen = box.getBoundingClientRect();
+    box.scrollBy(0, Math.min(0, y - seen.top) + Math.max(0, y - seen.bottom));
+    const point = nearestIn(seen, { x, y });
+    const word = document.elementFromPoint(point.x, point.y);
+    if (!isWord(word)) return;
+    const start = from.text ?? textAt(nearestIn(word.getBoundingClientRect(), from.pressed));
+    const end = textAt(point);
+    from = { ...from, text: start };
+    if (start && end) document.getSelection()?.setBaseAndExtent(...start, ...end);
+  };
+  const tapped = ({ target }: MouseEvent): void => {
+    if (matchMedia('(pointer: coarse)').matches && isEmptyPlace(target)) document.getSelection()?.removeAllRanges();
+  };
+  window.addEventListener('pointerdown', pressed, true);
+  window.addEventListener('pointermove', moved);
+  box.addEventListener('click', tapped);
+  return () => {
+    window.removeEventListener('pointerdown', pressed, true);
+    window.removeEventListener('pointermove', moved);
+    box.removeEventListener('click', tapped);
+  };
+}

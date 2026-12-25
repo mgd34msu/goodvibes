@@ -66,7 +66,7 @@ function rowsOf({ log, problem }: PluginLogView, width: number): readonly LogRow
   const note = log.dropped > 0
     ? `${log.dropped === 1 ? '1 older line is' : `${log.dropped} older lines are`} not kept.`
     : log.lines.length === 0
-      ? 'Nothing has been written since the service was started.'
+      ? 'Nothing has been written yet.'
       : undefined;
   const rows = [
     ...(note ? wrapAnsiLine(note, width).map((text) => ({ text, level: NOTE })) : []),

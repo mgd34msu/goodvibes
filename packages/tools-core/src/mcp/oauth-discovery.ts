@@ -13,7 +13,7 @@ import {
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
-import { unrefTimer } from '@goodvibes/contracts';
+import { isThisComputer, unrefTimer } from '@goodvibes/contracts';
 
 function formatSafeOAuthError(json: Record<string, unknown>): string {
   const errCode = typeof json['error'] === 'string' ? json['error'].trim() : '';
@@ -243,7 +243,7 @@ async function resolveSafeOAuthDestination(rawUrl: string, opts?: OAuthFetchOpti
           : {}),
     });
   }
-  if (opts?.allowHttp && (hostLower === '127.0.0.1' || hostLower === 'localhost' || hostLower === '::1' || hostLower === '[::1]')) {
+  if (opts?.allowHttp && isThisComputer(hostLower)) {
     return resolveSafeServiceDestination(rawUrl, 'MCP OAuth loopback URL', {
       allowQuery: true,
       preserveTrailingSlash: true,
@@ -574,7 +574,7 @@ const FORBIDDEN_REDIRECT_SCHEMES = new Set(['javascript:', 'data:', 'file:', 'vb
  * Validate an OAuth 2.1 / RFC 6749 §3.1.2 `redirect_uri`:
  * - Must be a valid absolute URL with no `#fragment` and no embedded credentials (`username`/`password`).
  * - Forbids dangerous schemes (`javascript:`, `data:`, `file:`, `vbscript:`, `blob:`).
- * - Allows `https:` (excluding cloud metadata hosts), loopback `http:` (`127.0.0.1`, `[::1]`, `localhost`),
+ * - Allows `https:` (excluding cloud metadata hosts), loopback `http:` (127.0.0.0/8, `[::1]`, `localhost`),
  *   or an explicitly allowlisted native URI scheme.
  */
 export function validateMcpOAuthRedirectUri(
@@ -602,7 +602,6 @@ export function validateMcpOAuthRedirectUri(
     throw new Error(`Refused unsafe OAuth redirect_uri scheme "${proto}".`);
   }
   const host = parsed.hostname.toLowerCase();
-  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
   if (proto === 'https:') {
     if (!host || isCloudMetadataHost(host)) {
       throw new Error(`Refused cloud metadata or empty host in OAuth redirect_uri: "${trimmed}".`);
@@ -610,7 +609,7 @@ export function validateMcpOAuthRedirectUri(
     return trimmed;
   }
   if (proto === 'http:') {
-    if (!isLoopback) {
+    if (!isThisComputer(host)) {
       throw new Error(`Refused non-loopback http:// OAuth redirect_uri "${trimmed}" (expected https: or loopback http:).`);
     }
     return trimmed;
@@ -666,11 +665,10 @@ export function buildMcpOAuthPkceAuthorization(params: {
     throw new Error(`Refused authorization_endpoint with userinfo or fragment "${params.asMetadata.authorization_endpoint}".`);
   }
   const authHost = url.hostname.toLowerCase();
-  const isLoopback = authHost === '127.0.0.1' || authHost === 'localhost' || authHost === '::1' || authHost === '[::1]';
   if (isCloudMetadataHost(authHost)) {
     throw new Error(`Refused cloud metadata authorization_endpoint "${params.asMetadata.authorization_endpoint}".`);
   }
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && (isLoopback || params.plainHttpHosts?.has(authHost)))) {
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && (isThisComputer(authHost) || params.plainHttpHosts?.has(authHost)))) {
     throw new Error(`Refused unsafe authorization_endpoint scheme "${url.protocol}" (expected https: or loopback http:).`);
   }
   url.searchParams.set('response_type', 'code');

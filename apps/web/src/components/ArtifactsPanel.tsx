@@ -282,6 +282,7 @@ export function ArtifactsPanel(props: {
                         kind={activeDocKind}
                         title={active.title.replace(/^Attachment:\s*/i, '')}
                         dataBase64OrUri={active.content}
+                        attached={active.source && { client, messageId: active.messageId, ...active.source }}
                         onDownload={() => downloadArtifact(active)}
                       />
                     </Suspense>

@@ -1,0 +1,228 @@
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut } from 'lucide-react';
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { AttachmentRecord } from '@goodvibes/contracts';
+import {
+  layoutOf,
+  pageAt,
+  PdfPages,
+  placeWords,
+  selectFromEmptyPlaces,
+  wantsFor,
+  WORDS_WIDTH,
+  type AskForPdf,
+  type PagePicture,
+  type PageWant,
+  type Part,
+  type PdfWords,
+  type ReadPdf,
+} from '../lib/pdf-pages.ts';
+import { useIsConnected } from './AttachedPicture.tsx';
+import '../styles/pdf.css';
+
+/** A large file with many pages takes long on a slow computer. */
+const READ_TIMEOUT_MS = 5 * 60_000;
+const ZOOMS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4];
+
+export interface AttachedPdf {
+  readonly client: GoodVibesClient | null | undefined;
+  readonly sessionId: string;
+  readonly messageId: string;
+  readonly attachment: AttachmentRecord;
+}
+
+/** What was read of a file stays while its message is on the page. */
+const read = new WeakMap<AttachmentRecord, ReadPdf>();
+
+function readOf(attachment: AttachmentRecord): ReadPdf {
+  const known = read.get(attachment) ?? { words: new Map() };
+  read.set(attachment, known);
+  return known;
+}
+
+const PageOfPdf = memo(function PageOfPdf({ number, width, height, picture, part, words, problem }: {
+  readonly number: number;
+  readonly width: number;
+  readonly height: number;
+  readonly picture: PagePicture | undefined;
+  readonly part: PagePicture | undefined;
+  readonly words: readonly PdfWords[] | undefined;
+  readonly problem: string | undefined;
+}) {
+  const layer = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    if (layer.current && words) placeWords(layer.current, words);
+  }, [words]);
+  const scale = part?.part ? width / part.width : 1;
+  return (
+    <section className="gv-pdf-page" aria-label={`Page ${number}`} style={{ width, height }}>
+      {picture && <img src={picture.url} alt="" draggable={false} style={{ width, height }} />}
+      {part?.part && (
+        <img
+          src={part.url}
+          alt=""
+          draggable={false}
+          style={{ left: part.part.x * scale, top: part.part.y * scale, width: part.part.width * scale, height: part.part.height * scale }}
+        />
+      )}
+      {problem !== undefined && <p className="gv-pdf-problem">This page can't be shown here: {problem}</p>}
+      <div ref={layer} className="gv-pdf-words" style={{ width: WORDS_WIDTH, height: WORDS_WIDTH * height / width, transform: `scale(${width / WORDS_WIDTH})` }} />
+    </section>
+  );
+});
+
+/** What can be seen of the box with the pages, in its own pixels; on a phone the page around it can be enlarged. */
+function seenOf(box: HTMLElement): Part {
+  const place = box.getBoundingClientRect();
+  const screen = window.visualViewport;
+  const [left, top] = [screen?.offsetLeft ?? 0, screen?.offsetTop ?? 0];
+  const [right, bottom] = [left + (screen?.width ?? window.innerWidth), top + (screen?.height ?? window.innerHeight)];
+  const [x, y] = [Math.max(place.left, left), Math.max(place.top, top)];
+  return {
+    x: x - place.left + box.scrollLeft,
+    y: y - place.top + box.scrollTop,
+    width: Math.min(place.left + box.clientWidth, right) - x,
+    height: Math.min(place.top + box.clientHeight, bottom) - y,
+  };
+}
+
+/** The pages of an attached PDF below each other, with their text to be selected and searched. */
+export function PdfViewer({ client, sessionId, messageId, attachment }: AttachedPdf) {
+  const [pdf] = useState(() => new PdfPages(readOf(attachment)));
+  const version = useSyncExternalStore(pdf.subscribe, pdf.getVersion, pdf.getVersion);
+  const isConnected = useIsConnected();
+  const [room, setRoom] = useState(0);
+  const [zoom, setZoom] = useState(1);
+  const [current, setCurrent] = useState(1);
+  const box = useRef<HTMLDivElement | null>(null);
+  /** What stands at the top of the box: a page, and how far into it. */
+  const place = useRef({ page: 1, into: 0 });
+
+  useEffect(() => {
+    if (!client || !isConnected) return undefined;
+    const ask: AskForPdf = (method, params) =>
+      client.call(method, { sessionId, messageId, attachmentId: attachment.id, ...params }, { timeoutMs: READ_TIMEOUT_MS });
+    pdf.connect(ask);
+    return () => pdf.connect(undefined);
+  }, [client, isConnected, pdf, sessionId, messageId, attachment.id]);
+
+  const { sizes } = pdf.read;
+  const layout = useMemo(() => (sizes && room > 0 ? layoutOf(sizes, room, zoom) : undefined), [sizes, room, zoom]);
+
+  const look = useCallback((): void => {
+    const shown = box.current;
+    if (!shown || !layout) return;
+    const top = pageAt(layout, shown.scrollTop);
+    place.current = { page: top, into: (shown.scrollTop - layout.tops[top - 1]!) / layout.heights[top - 1]! };
+    setCurrent(pageAt(layout, shown.scrollTop + shown.clientHeight / 2));
+    const seen = seenOf(shown);
+    if (seen.width <= 0 || seen.height <= 0) {
+      pdf.want([], [top, top]);
+      return;
+    }
+    const [first, last] = [pageAt(layout, seen.y), pageAt(layout, seen.y + seen.height)];
+    const density = window.devicePixelRatio * (window.visualViewport?.scale ?? 1);
+    const wants: PageWant[] = [];
+    for (let page = first; page <= last; page += 1) {
+      const [width, height, start] = [layout.widths[page - 1]!, layout.heights[page - 1]!, layout.tops[page - 1]!];
+      const [left, from] = [Math.max(0, seen.x - Math.max(0, (Math.max(shown.clientWidth, width) - width) / 2)), Math.max(0, seen.y - start)];
+      const inView = { x: left, y: from, width: Math.min(width, left + seen.width) - left, height: Math.min(height, seen.y + seen.height - start) - from };
+      wants.push(...wantsFor(page, width, height, density, inView));
+    }
+    for (const page of [last + 1, first - 1]) {
+      if (page >= 1 && page <= layout.widths.length) wants.push(...wantsFor(page, layout.widths[page - 1]!, layout.heights[page - 1]!, density, undefined));
+    }
+    pdf.want(wants, [first, last]);
+  }, [pdf, layout]);
+
+  useLayoutEffect(() => {
+    const shown = box.current;
+    if (!shown) return undefined;
+    const measure = (): void => setRoom(shown.clientWidth);
+    measure();
+    const watcher = new ResizeObserver(measure);
+    watcher.observe(shown);
+    return () => watcher.disconnect();
+  }, []);
+
+  useEffect(() => (box.current ? selectFromEmptyPlaces(box.current) : undefined), []);
+
+  // The same place stays in view when the pages become larger or smaller.
+  useLayoutEffect(() => {
+    const shown = box.current;
+    if (!shown || !layout) return;
+    const { page, into } = place.current;
+    shown.scrollTop = page === 1 && into <= 0 ? 0 : layout.tops[page - 1]! + into * layout.heights[page - 1]!;
+    shown.scrollLeft = (shown.scrollWidth - shown.clientWidth) / 2;
+    look();
+  }, [layout, look]);
+
+  useEffect(() => {
+    let frame = 0;
+    const soon = (): void => {
+      if (frame === 0) frame = requestAnimationFrame(() => { frame = 0; look(); });
+    };
+    const screen = window.visualViewport;
+    // Whatever scrolls, in the box or around it.
+    window.addEventListener('scroll', soon, { capture: true, passive: true });
+    window.addEventListener('resize', soon);
+    screen?.addEventListener('resize', soon);
+    screen?.addEventListener('scroll', soon);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener('scroll', soon, { capture: true });
+      window.removeEventListener('resize', soon);
+      screen?.removeEventListener('resize', soon);
+      screen?.removeEventListener('scroll', soon);
+    };
+  }, [look]);
+
+  const pages = useMemo(() => layout?.widths.map((width, i) => (
+    <PageOfPdf
+      key={i}
+      number={i + 1}
+      width={width}
+      height={layout.heights[i]!}
+      picture={pdf.pictures.get(i + 1)}
+      part={pdf.parts.get(i + 1)}
+      words={pdf.read.words.get(i + 1)}
+      problem={pdf.problems.get(i + 1)}
+    />
+  )), [pdf, layout, version]);
+
+  if (pdf.problem !== undefined) {
+    return <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>This PDF can't be shown here: {pdf.problem}</div>;
+  }
+  const count = sizes?.length;
+  const goTo = (page: number): void => {
+    if (box.current && layout) box.current.scrollTop = page === 1 ? 0 : layout.tops[page - 1]!;
+  };
+  const zoomAt = ZOOMS.indexOf(zoom);
+  return (
+    <div className="gv-dest-stack" style={{ gap: 8 }}>
+      <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 6 }}>
+        <div className="gv-row" style={{ gap: 6 }}>
+          <button type="button" className="gv-btn" aria-label="Previous PDF page" disabled={current <= 1} onClick={() => goTo(current - 1)}>
+            <ChevronLeft size={12} /> Prev
+          </button>
+          <span className="gv-pill gv-mono">{count === undefined ? 'Opening…' : `Page ${current} of ${count}`}</span>
+          <button type="button" className="gv-btn" aria-label="Next PDF page" disabled={current >= (count ?? 1)} onClick={() => goTo(current + 1)}>
+            Next <ChevronRight size={12} />
+          </button>
+        </div>
+        <div className="gv-row" style={{ gap: 6 }}>
+          <button type="button" className="gv-btn" aria-label="Zoom out PDF" disabled={zoomAt <= 0} onClick={() => setZoom(ZOOMS[zoomAt - 1] ?? zoom)}>
+            <ZoomOut size={12} />
+          </button>
+          <span className="gv-pill gv-mono">{Math.round(zoom * 100)}%</span>
+          <button type="button" className="gv-btn" aria-label="Zoom in PDF" disabled={zoomAt >= ZOOMS.length - 1} onClick={() => setZoom(ZOOMS[zoomAt + 1] ?? zoom)}>
+            <ZoomIn size={12} />
+          </button>
+        </div>
+      </div>
+      <div ref={box} className="gv-pdf-pages" data-testid="pdf-pages" tabIndex={0} role="region" aria-label={attachment.name}>
+        {pages}
+      </div>
+    </div>
+  );
+}

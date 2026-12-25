@@ -14,7 +14,7 @@ import {
   writeFileSync,
   type Stats,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 
 export interface AntigravityProfilePaths {
   readonly profileDir: string;
@@ -188,13 +188,19 @@ function nameUserSkills(geminiDir: string, userGeminiDir: string): void {
 
 /**
  * Up to 4.3 `agy` got an absolute `--app-data-dir`, which it joined beneath the Gemini folder, so that is where
- * its data with the sign-in lies. Returns whether it was brought from there now.
+ * its data with the sign-in lies. Should such a version come back, a link leads it to where they are now. Returns
+ * whether it was brought from there now.
  */
 export function takeOverFormerData({ profileDir, geminiDir, appDataDir }: AntigravityProfilePaths): boolean {
   if (existsSync(appDataDir)) return false;
   const before = join(geminiDir, profileDir, 'app-data');
   if (!existsSync(before)) return false;
   renameSync(before, appDataDir);
+  try {
+    symlinkSync(relative(dirname(before), appDataDir), before);
+  } catch (err) {
+    logFailure('A version of GoodVibes before 4.4 has to sign in to Antigravity again', err);
+  }
   return true;
 }
 

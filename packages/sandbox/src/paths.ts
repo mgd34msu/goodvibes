@@ -189,6 +189,41 @@ export function isInOneOf(path: string, folders: ReadonlySet<string>): boolean {
   }
 }
 
+/** Asks only once about each path. */
+export function remembered<T>(ask: (path: string) => T): (path: string) => T {
+  const answers = new Map<string, T>();
+  return (path) => {
+    const known = answers.get(path);
+    if (known !== undefined || answers.has(path)) return known as T;
+    const answer = ask(path);
+    answers.set(path, answer);
+    return answer;
+  };
+}
+
+/** Folders to compare many paths with. Only for real paths on Linux, where capital letters matter. */
+export class FolderSet {
+  private readonly folders: ReadonlySet<string>;
+  private readonly above = new Set<string>();
+
+  constructor(folders: readonly string[]) {
+    this.folders = new Set(folders.map((folder) => resolve(folder)));
+    for (const folder of this.folders) {
+      for (let at = dirname(folder); !this.above.has(at); at = dirname(at)) this.above.add(at);
+    }
+  }
+
+  /** Whether a path is one of them or lies in one. */
+  holds(path: string): boolean {
+    return isInOneOf(path, this.folders);
+  }
+
+  /** Whether one of them lies in this folder. */
+  hasOneIn(folder: string): boolean {
+    return this.above.has(folder);
+  }
+}
+
 export function escapesRelative(rel: string): boolean {
   return rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel);
 }

@@ -1195,6 +1195,11 @@ export function listInstalledBundles(ecosystemDir: string): InstalledBundleRecei
   return listInstalledBundleRecords(ecosystemDir).map((entry) => entry.receipt);
 }
 
+/** The file with the last lines of a plugin's log. It goes when no bundle of that name is installed any more. */
+export function pluginLogFile(dataDir: string, pluginId: string): string {
+  return join(dataDir, 'plugin-logs', `${encodeURIComponent(pluginId)}.jsonl`);
+}
+
 export interface UninstallBundleOptions {
   readonly kind?: BundleKind | undefined;
   readonly trustStore?: PluginTrustStore | undefined;

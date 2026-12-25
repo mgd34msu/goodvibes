@@ -135,10 +135,10 @@ export async function handlePreDaemonMcpAndPluginCommand(input: {
           },
           fn,
         ),
-      reloadRunningService: async () => {
-        if (parsed.standalone || !(await readLiveDiscovery(dataDir))) return;
-        await invokeOneShotDaemonRpc({ method: 'plugins.reload', params: {}, standalone: false, dataDir, requireLiveDaemon: true });
-      },
+      callRunningService: async <T>(method: string, params: Record<string, unknown>) =>
+        (await readLiveDiscovery(dataDir))
+          ? { result: await invokeOneShotDaemonRpc<T>({ method, params, standalone: false, dataDir, requireLiveDaemon: true }) }
+          : undefined,
     });
   }
 

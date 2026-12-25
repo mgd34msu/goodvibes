@@ -1,3 +1,5 @@
+import { commitHooksLine, commitRunLine } from '@goodvibes/client-runtime';
+import type { CommitRun, CommitState } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { BookmarkRecord } from '../selection-clipboard.ts';
 import { formatSemanticDiffChip, type SemanticDiffSummary } from '../semantic-diff.ts';
@@ -74,7 +76,33 @@ export function isUnstaging(scope: ChangesViewScope, file: ChangedFileEntry): bo
   return file.toUnstage.length > 0 && (scope === 'staged' || file.toStage.length === 0);
 }
 
-const changesHints = (scope: ChangesViewScope, focused: ChangedFileEntry | undefined): readonly KitHint[] => [
+/** What the window says about a commit and the Git hooks around it. */
+export interface CommitView {
+  /** The commit that is being made. */
+  readonly run?: CommitRun | undefined;
+  /** What the hooks have printed, or Git, in place of the lines of a file. */
+  readonly report?: readonly string[] | undefined;
+  /** What there is to know about the hooks before a commit. */
+  readonly hooksNote?: string | undefined;
+  /** There are hooks that run once the folder is trusted. */
+  readonly canTrust?: boolean | undefined;
+}
+
+export function commitViewOf(wm: {
+  readonly commitRun?: CommitRun | undefined;
+  readonly commitReport?: readonly string[] | undefined;
+  readonly commitState?: CommitState | undefined;
+}): CommitView {
+  const { commitRun: run, commitReport: report, commitState: state } = wm;
+  return { run, report, hooksNote: state ? commitHooksLine(state) : undefined, canTrust: Boolean(state?.hooks.length) && !state?.isTrusted };
+}
+
+/** Whether there is a hook to stop. */
+export const canStopCommit = (run: CommitRun | undefined): boolean => Boolean(run && (run.hook || run.isStopping));
+
+const changesHints = (scope: ChangesViewScope, focused: ChangedFileEntry | undefined, commit: CommitView | undefined): readonly KitHint[] => [
+  ...(canStopCommit(commit?.run) ? [['x', commit?.run?.isStopping ? 'stop now' : 'stop hook'] as const] : []),
+  ...(commit?.canTrust ? [['t', 'trust folder'] as const] : []),
   ['tab', 'scope'],
   ['s', focused && isUnstaging(scope, focused) ? 'unstage' : 'stage'],
   ['r', 'revert'],
@@ -88,16 +116,45 @@ const changesHints = (scope: ChangesViewScope, focused: ChangedFileEntry | undef
 
 const linesMissing = (file: ChangedFileEntry): string => (file.isCut ? 'Loading…' : file.noLines ?? 'No lines to show.');
 
+/** The line that says what was done, what went wrong, or what is being done. */
+const noticeOf = (input: { readonly statusNotice?: string | undefined; readonly commit?: CommitView | undefined }): string | undefined =>
+  (input.commit?.run ? `• ${commitRunLine(input.commit.run)}` : input.statusNotice);
+
+/** The notice above the list of a narrow window: one row where there is little room, at most three. */
+function narrowNoticeRows(notice: string | undefined, width: number, room: number): string[] {
+  if (!notice || room < 1) return [];
+  const most = Math.max(1, Math.min(3, Math.floor(room / 5)));
+  const rows = wrapLines(sanitizeModalInput(notice), width);
+  return rows.length > most ? [...rows.slice(0, most - 1), clipText(rows.slice(most - 1).join(' '), width)] : rows;
+}
+
 /** What stands above the changed lines of a file, as rows. */
-function headOfFile(focused: ChangedFileEntry, notice: string | undefined, width: number): { text: string; kind: 'notice' | 'path' | 'meta' }[] {
+function headOfFile(focused: ChangedFileEntry | undefined, notice: string | undefined, width: number): { text: string; kind: 'notice' | 'path' | 'meta' }[] {
+  const rows = (text: string, most: number): string[] => wrapLines(sanitizeModalInput(text), width).slice(0, most);
+  const head = notice ? [...rows(notice, 3), ''].map((text) => ({ text, kind: 'notice' as const })) : [];
+  if (!focused) return head;
   const sem = focused.semanticDiff ? formatSemanticDiffChip(focused.semanticDiff) : '';
   const state = focused.staged ? 'staged' : focused.partlyStaged ? 'partly staged' : 'unstaged';
   const meta = [`+${focused.added} / -${focused.removed}`, state, focused.what, focused.reviewed ? 'reviewed' : '', sem].filter(Boolean).join(' · ');
-  const rows = (text: string, most: number): string[] => wrapLines(sanitizeModalInput(text), width).slice(0, most);
   return [
-    ...(notice ? [...rows(notice, 3), ''].map((text) => ({ text, kind: 'notice' as const })) : []),
+    ...head,
     ...rows(focused.path, 2).map((text) => ({ text, kind: 'path' as const })),
     ...[...rows(meta, 3), ''].map((text) => ({ text, kind: 'meta' as const })),
+  ];
+}
+
+/** What is being typed, at the bottom of the window. */
+function draftRows(
+  input: { readonly commentDraft?: string | undefined; readonly commitDraft?: string | undefined; readonly commit?: CommitView | undefined },
+  width: number,
+): { text: string; isNote: boolean }[] {
+  const { commentDraft, commitDraft, commit } = input;
+  return [
+    ...(commentDraft !== undefined ? [{ text: `Comment draft: ${sanitizeModalInput(commentDraft)}▏`, isNote: false }] : []),
+    ...(commitDraft !== undefined && commit?.hooksNote
+      ? wrapLines(sanitizeModalInput(commit.hooksNote), width).slice(0, 3).map((text) => ({ text, isNote: true }))
+      : []),
+    ...(commitDraft !== undefined ? [{ text: `Commit message: ${sanitizeModalInput(commitDraft)}▏`, isNote: false }] : []),
   ];
 }
 
@@ -110,26 +167,30 @@ export function measureChangesDiffMaxScroll(input: {
   readonly commentDraft?: string | undefined;
   readonly commitDraft?: string | undefined;
   readonly statusNotice?: string | undefined;
+  readonly commit?: CommitView | undefined;
   readonly cols: number;
   readonly rows: number;
 }): { readonly max: number; readonly page: number } {
   const clamped = input.files.length > 0 ? Math.max(0, Math.min(input.files.length - 1, input.selectedIndex)) : 0;
-  const focused = input.files[clamped];
-  const hunks = focused?.hunks;
-  if (!focused || !hunks || hunks.length <= 1) return { max: 0, page: 1 };
+  const selected = input.files[clamped];
+  const report = input.commit?.report;
+  const focused = report ? undefined : selected;
+  const hunks = report ?? focused?.hunks;
+  if (!hunks || hunks.length <= 1) return { max: 0, page: 1 };
 
   const layout = computeModalFrameLayout(input.cols, input.rows, {
-    hints: changesHints(input.scope, focused),
+    hints: changesHints(input.scope, selected, input.commit),
     height: fitModalPresetHeight(input.rows, 'workspace'),
     center: true,
   });
   const bodyTop = layout.top + 2;
-  const draftCount = (input.commentDraft !== undefined ? 1 : 0) + (input.commitDraft !== undefined ? 1 : 0);
+  const innerW = layout.r - layout.l + 1;
+  const draftCount = draftRows(input, innerW).length;
   const draftStartY = draftCount > 0 ? Math.max(layout.top, layout.bottom - draftCount + 1) : layout.bottom + 1;
   const listBottom = Math.min(layout.bottom, draftCount > 0 ? draftStartY - 1 : layout.bottom);
   if (bodyTop > listBottom) return { max: 0, page: 1 };
 
-  const innerW = layout.r - layout.l + 1;
+  const notice = noticeOf(input);
   const twoCol = input.cols >= NARROW_MODAL_BREAKPOINT && innerW >= 72;
   let roomLines = 1;
   let wrapW = Math.max(1, innerW - 4);
@@ -140,10 +201,9 @@ export function measureChangesDiffMaxScroll(input: {
     const insetH = Math.max(0, listBottom - bodyTop + 1);
     const insetRoom = Math.max(0, insetH - 2);
     wrapW = Math.max(1, insetW - 4);
-    roomLines = Math.max(1, insetRoom - headOfFile(focused, input.statusNotice, wrapW).length);
+    roomLines = Math.max(1, insetRoom - headOfFile(focused, notice, wrapW).length);
   } else {
-    let curTop = bodyTop;
-    if (input.statusNotice && curTop <= listBottom) curTop += 1;
+    const curTop = bodyTop + narrowNoticeRows(notice, innerW, listBottom - bodyTop + 1).length;
     const availH = Math.max(0, listBottom - curTop + 1);
     if (availH >= 7) {
       const fileCount = Math.max(1, input.files.length);
@@ -171,6 +231,7 @@ export function buildChangesModal(input: {
   readonly commentDraft?: string | undefined;
   readonly commitDraft?: string | undefined;
   readonly statusNotice?: string | undefined;
+  readonly commit?: CommitView | undefined;
   /** Why the changes could not be read. */
   readonly problem?: string | undefined;
   readonly isLoading?: boolean | undefined;
@@ -181,7 +242,10 @@ export function buildChangesModal(input: {
 }): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
   const clamped = input.files.length > 0 ? Math.max(0, Math.min(input.files.length - 1, input.selectedIndex)) : 0;
-  const focused = input.files[clamped];
+  const selected = input.files[clamped];
+  const report = input.commit?.report;
+  const focused = report ? undefined : selected;
+  const notice = noticeOf(input);
   const totalAdded = input.files.reduce((sum, f) => sum + f.added, 0);
   const totalRemoved = input.files.reduce((sum, f) => sum + f.removed, 0);
   const subLabel = input.files.length > 0
@@ -190,7 +254,7 @@ export function buildChangesModal(input: {
   const frame = beginModal(input.cols, input.rows, {
     title: 'Changes & Diff Review',
     sub: subLabel,
-    hints: changesHints(input.scope, focused),
+    hints: changesHints(input.scope, selected, input.commit),
     height: fitModalPresetHeight(input.rows, 'workspace'),
     center: true,
     tokens,
@@ -210,9 +274,7 @@ export function buildChangesModal(input: {
 
   const bodyTop = frame.top + 2;
 
-  const draftLines: string[] = [];
-  if (input.commentDraft !== undefined) draftLines.push(`Comment draft: ${sanitizeModalInput(input.commentDraft)}▏`);
-  if (input.commitDraft !== undefined) draftLines.push(`Commit message: ${sanitizeModalInput(input.commitDraft)}▏`);
+  const draftLines = draftRows(input, frame.r - frame.l + 1);
   const draftStartY = draftLines.length > 0 ? Math.max(frame.top, frame.bottom - draftLines.length + 1) : frame.bottom + 1;
   const listBottom = Math.min(frame.bottom, draftLines.length > 0 ? draftStartY - 1 : frame.bottom);
 
@@ -228,7 +290,7 @@ export function buildChangesModal(input: {
         hitId: `file:${idx}`,
       }));
 
-  const notice = input.statusNotice ? noticeLine(input.statusNotice, tokens) : undefined;
+  const noticeStyle = input.commit?.run ? { fg: tokens.info, bold: true } : noticeLine(notice ?? '', tokens).style;
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   if (bodyTop <= listBottom) {
     if (twoCol) {
@@ -240,17 +302,15 @@ export function buildChangesModal(input: {
 
       const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(0, listBottom - bodyTop + 1));
       const detail: InsetLine[] = [];
-      if (!focused && notice) detail.push(notice, { text: '' });
-      if (focused) {
-        const width = Math.max(1, p.r - p.l + 1);
-        const styles = { notice: notice?.style, path: { fg: tokens.text, bold: true }, meta: { fg: tokens.brand } };
-        for (const { text, kind } of headOfFile(focused, input.statusNotice, width)) detail.push({ text, style: styles[kind] });
-        if (focused.hunks && focused.hunks.length > 0) {
-          const room = Math.max(1, p.bottom - p.top + 1 - detail.length);
-          detail.push(...diffRows(focused.hunks, input.diffScrollOffset ?? 0, width, room, tokens));
-        } else {
-          detail.push({ text: linesMissing(focused), style: { fg: tokens.textFaint } });
-        }
+      const width = Math.max(1, p.r - p.l + 1);
+      const styles = { notice: noticeStyle, path: { fg: tokens.text, bold: true }, meta: { fg: tokens.brand } };
+      for (const { text, kind } of headOfFile(focused, notice, width)) detail.push({ text, style: styles[kind] });
+      const lines = report ?? focused?.hunks;
+      if (lines && lines.length > 0) {
+        const room = Math.max(1, p.bottom - p.top + 1 - detail.length);
+        detail.push(...diffRows(lines, input.diffScrollOffset ?? 0, width, room, tokens, Boolean(report)));
+      } else if (focused) {
+        detail.push({ text: linesMissing(focused), style: { fg: tokens.textFaint } });
       } else if (input.problem) {
         detail.push({ text: sanitizeModalInput(input.problem), style: { fg: tokens.error } });
       } else if (input.recentCommits && input.recentCommits.length > 0) {
@@ -264,12 +324,12 @@ export function buildChangesModal(input: {
     } else {
       let curTop = bodyTop;
       const innerW = Math.max(1, frame.r - frame.l + 1);
-      if (notice && curTop <= listBottom) {
-        frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
+      for (const row of narrowNoticeRows(notice, innerW, listBottom - bodyTop + 1)) {
+        frame.canvas.put(frame.l, curTop, row, noticeStyle);
         curTop += 1;
       }
       const availH = Math.max(0, listBottom - curTop + 1);
-      if (focused && availH >= 7) {
+      if ((focused || report) && availH >= 7) {
         const listH = Math.max(3, Math.min(Math.max(3, fileRows.length), Math.floor(availH * 0.4)));
         const narrowListBottom = Math.min(listBottom, curTop + listH - 1);
         const res = drawList(frame.canvas, { rows: fileRows, top: curTop, bottom: narrowListBottom, x0: frame.l, x1: frame.r });
@@ -279,12 +339,12 @@ export function buildChangesModal(input: {
         if (diffH >= 3) {
           const p = inset(frame.canvas, frame.l, diffTop, innerW, diffH);
           const width = Math.max(1, p.r - p.l + 1);
-          const detail: InsetLine[] = [
-            { text: clipText(`${focused.path} (+${focused.added}/-${focused.removed}${focused.what ? ` · ${focused.what}` : ''})`, width), style: { fg: tokens.brand, bold: true } },
-          ];
-          if (focused.hunks && focused.hunks.length > 0) {
-            detail.push(...diffRows(focused.hunks, input.diffScrollOffset ?? 0, width, Math.max(1, p.bottom - p.top), tokens));
-          } else {
+          const title = focused ? `${focused.path} (+${focused.added}/-${focused.removed}${focused.what ? ` · ${focused.what}` : ''})` : 'Output of the commit';
+          const detail: InsetLine[] = [{ text: clipText(title, width), style: { fg: tokens.brand, bold: true } }];
+          const lines = report ?? focused?.hunks;
+          if (lines && lines.length > 0) {
+            detail.push(...diffRows(lines, input.diffScrollOffset ?? 0, width, Math.max(1, p.bottom - p.top), tokens, Boolean(report)));
+          } else if (focused) {
             detail.push({ text: linesMissing(focused), style: { fg: tokens.textFaint } });
           }
           insetLines(frame.canvas, p, p.l, p.top, detail);
@@ -299,7 +359,7 @@ export function buildChangesModal(input: {
   draftLines.forEach((line, idx) => {
     const dy = draftStartY + idx;
     if (dy > 0 && dy <= frame.bottom && dy < frame.canvas.height - 1) {
-      frame.canvas.put(frame.l, dy, clipText(line, Math.max(1, frame.r - frame.l + 1)), { fg: tokens.warning, bold: true });
+      frame.canvas.put(frame.l, dy, clipText(line.text, Math.max(1, frame.r - frame.l + 1)), line.isNote ? { fg: tokens.textMuted } : { fg: tokens.warning, bold: true });
     }
   });
   return finishModal(frame);

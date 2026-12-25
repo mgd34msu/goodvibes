@@ -108,11 +108,6 @@ export function openCodeTurnFailure(detail: string): Error {
   );
 }
 
-/** The error of a reply that took longer than a turn may. */
-export function openCodeTimeLimitError(limitMs: number): Error {
-  return new Error(`OpenCode was not done after ${Math.round(limitMs / 6_000) / 10} minutes, so its reply was stopped.`);
-}
-
 export function pause(ms: number): Promise<void> {
   return new Promise((resolve) => { unrefTimer(setTimeout(resolve, ms)); });
 }
@@ -548,6 +543,36 @@ export async function forkOpenCodeSessionHttp(input: {
   await discardBody(ruled);
   if (!ruled.ok) return undefined;
   return { sessionId, messageIds: new Map(copied.map((id, index) => [own[index]!, id])) };
+}
+
+/**
+ * What a call was given that OpenCode 1 asks about; `asked` is what the question says of the call. The question
+ * goes out a moment before the message has the input, so it is read from there and not from the events so far.
+ */
+export async function readOpenCodeCallInput(
+  server: OpenCodeServer,
+  sessionId: string,
+  asked: unknown,
+  signal: AbortSignal,
+): Promise<Record<string, unknown> | undefined> {
+  const { messageID, callID } = asRecord(asked) ?? {};
+  if (typeof messageID !== 'string' || typeof callID !== 'string') return undefined;
+  try {
+    const path = `/session/${encodeSafePathSegment(sessionId, 'sessionId')}/message/${encodeSafePathSegment(messageID, 'messageID')}`;
+    const response = await requestOpenCode(server, 'GET', path, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(OPENCODE_REQUEST_TIMEOUT_MS)]),
+    });
+    if (!response.ok) {
+      await discardBody(response);
+      return undefined;
+    }
+    const parts = asRecord(await readBoundedJsonStrict(response, MAX_MESSAGES_JSON_BYTES, 'OpenCode message'))?.['parts'];
+    const call = Array.isArray(parts) ? parts.map(asRecord).find((part) => part?.['callID'] === callID) : undefined;
+    const input = asRecord(asRecord(call?.['state'])?.['input']);
+    return input && Object.keys(input).length > 0 ? input : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Undefined when the server does not list the messages, or lists one without an id. */

@@ -11,6 +11,7 @@ import {
   PLUGIN_PANEL_SLOTS,
   SAFE_PLUGIN_CAPABILITIES,
 } from '@goodvibes/plugin-sdk';
+import { pathInStyleSheet } from './style-sheets.ts';
 import {
   type CapturedPluginDirectorySnapshot,
   readRegularFileNoFollow,
@@ -1104,6 +1105,20 @@ function resolveBundledNpmImport(
   );
 }
 
+/** What went wrong in `Bun.build`, with the file and line: its own message only says that the bundle failed. */
+export function bundleErrorText(err: unknown): string {
+  const errors: readonly unknown[] = err instanceof AggregateError && err.errors.length > 0 ? err.errors : [err];
+  return errors
+    .map((each) => {
+      if (each instanceof BuildMessage && each.position) {
+        const { file, line, column } = each.position;
+        return `${file.replace(/^(?:[a-z0-9-]+:)?\/plugin\//i, '')}:${line}:${column}: ${each.message}`;
+      }
+      return each instanceof Error || each instanceof BuildMessage ? each.message : String(each);
+    })
+    .join('; ');
+}
+
 /**
  * Pre-validate entry and all transitive imports inside `pluginDir`, then bundle in-memory
  * to CommonJS (`target: 'browser'`, `env: 'disable'`) exclusively from the validated source cache
@@ -1112,12 +1127,14 @@ function resolveBundledNpmImport(
  * By default (`bundleNpm: false`), only relative imports inside `pluginDir` and the virtual
  * `@goodvibes/plugin-sdk` specifier are allowed. When `bundleNpm: true` is explicitly opted in,
  * bare npm specifiers are resolved strictly inside canonical `<pluginDir>/node_modules/`.
+ *
+ * The style sheets the plugin imports come back as one, in `css`.
  */
 export async function bundleLimitedPluginSource(
   pluginDir: string,
   entryRelativePath = 'index.js',
   options?: BundleLimitedPluginOptions,
-): Promise<{ readonly code: string; readonly files: readonly string[] }> {
+): Promise<{ readonly code: string; readonly css?: string | undefined; readonly files: readonly string[] }> {
   const rootReal = realpathSync(resolve(pluginDir));
   const snapshot = options?.snapshot;
   const bundleNpm = options?.bundleNpm === true;
@@ -1152,7 +1169,7 @@ export async function bundleLimitedPluginSource(
   }
 
   const entryExt = posix.extname(normEntry).toLowerCase();
-  if (!ALLOWED_PLUGIN_EXTENSIONS.has(entryExt)) {
+  if (!ALLOWED_PLUGIN_EXTENSIONS.has(entryExt) || entryExt === '.css') {
     throw new Error(`Unsupported plugin entry extension "${entryExt}"`);
   }
 
@@ -1216,14 +1233,15 @@ export async function bundleLimitedPluginSource(
       }
       const source = bytes.toString('utf8');
       const ext = posix.extname(relPosix).toLowerCase();
-      if (ext !== '.json') {
+      const isScript = ext !== '.json' && ext !== '.css';
+      if (isScript) {
         // AST-validate BEFORE Bun.Transpiler or Bun.build ever sees untrusted plugin source.
         assertNoPluginImportMacros(source, ext, relPosix);
       }
       virtualSourceCache.set(vPath, source);
       validatedVirtualFiles.add(vPath);
       relPosixList.push(relPosix);
-      if (ext === '.json') continue;
+      if (!isScript) continue;
 
       const transpiler = new Bun.Transpiler({
         loader: loaderForExt(ext),
@@ -1255,14 +1273,15 @@ export async function bundleLimitedPluginSource(
       const bytes = readRegularFileNoFollow(file, MAX_LIMITED_PLUGIN_FILE_BYTES);
       const source = bytes.toString('utf8');
       const ext = extname(file).toLowerCase();
-      if (ext !== '.json') {
+      const isScript = ext !== '.json' && ext !== '.css';
+      if (isScript) {
         // Triple-parser macro guard BEFORE Bun.Transpiler or Bun.build ever sees untrusted source (including every node_modules file).
         assertNoPluginImportMacros(source, ext, relPosix);
       }
       virtualSourceCache.set(vPath, source);
       validatedVirtualFiles.add(vPath);
       relPosixList.push(relPosix);
-      if (ext === '.json') continue;
+      if (!isScript) continue;
 
       const transpiler = new Bun.Transpiler({
         loader: loaderForExt(ext),
@@ -1296,6 +1315,29 @@ export async function bundleLimitedPluginSource(
     return toVirtualPath(resolvedRel);
   };
 
+  /** What a style sheet imports is only known while Bun reads it, so such a sheet is taken in then. */
+  const takeImportedStyleSheet = (vPath: string): void => {
+    const relPosix = fromVirtualPath(vPath);
+    if (posix.extname(relPosix).toLowerCase() !== '.css') {
+      throw new Error(`Sandboxed plugin style sheet refused: it imports "${relPosix}", which is not a style sheet.`);
+    }
+    if (virtualSourceCache.has(vPath)) return;
+    if (bundleNpm && virtualSourceCache.size >= maxBundledFiles) {
+      throw new Error(
+        `Sandboxed plugin npm bundle refused: exceeded maximum bundled file count (${maxBundledFiles} files).`,
+      );
+    }
+    const bytes = snapshot
+      ? snapshot.fileContents[relPosix]
+      : readRegularFileNoFollow(resolve(rootReal, relPosix), MAX_LIMITED_PLUGIN_FILE_BYTES);
+    if (!bytes || bytes.byteLength > MAX_LIMITED_PLUGIN_FILE_BYTES) {
+      throw new Error(`Plugin file "${relPosix}" exceeds ${MAX_LIMITED_PLUGIN_FILE_BYTES} byte limit or was not captured in snapshot.`);
+    }
+    virtualSourceCache.set(vPath, bytes.toString('utf8'));
+    validatedVirtualFiles.add(vPath);
+    relPosixList.push(relPosix);
+  };
+
   let pluginRejection: Error | undefined;
   const captureReject = (err: unknown): never => {
     const error = err instanceof Error ? err : new Error(String(err));
@@ -1326,11 +1368,24 @@ export async function bundleLimitedPluginSource(
                 if (args.path === virtualEntry) {
                   return { path: virtualEntry, namespace: 'confined' };
                 }
-                assertNotNativeAddonPath(args.path);
-                if (args.path === 'bun' || URL_SCHEME_RE.test(args.path) || isDisallowedBuiltinSpecifier(args.path)) {
+                const fromStyleSheet = /\.css$/i.test(args.importer);
+                const wanted = fromStyleSheet ? pathInStyleSheet(args.path, args.kind === 'import-rule') : args.path;
+                if (wanted === undefined) return { path: args.path, external: true };
+                assertNotNativeAddonPath(wanted);
+                if (wanted === 'bun' || URL_SCHEME_RE.test(wanted) || isDisallowedBuiltinSpecifier(wanted)) {
                   throw new Error(`Sandboxed plugin import refused: disallowed scheme or builtin "${args.path}".`);
                 }
                 const importer = args.importer || virtualEntry;
+                if (fromStyleSheet) {
+                  if (args.kind !== 'import-rule') {
+                    throw new Error(
+                      `The style sheet "${fromVirtualPath(importer)}" uses "${args.path}". Build the plugin with "goodvibes plugin build", which puts pictures into the sheet.`,
+                    );
+                  }
+                  const sheet = resolveVirtualImport(importer, wanted);
+                  takeImportedStyleSheet(sheet);
+                  return { path: sheet, namespace: 'confined' };
+                }
                 const resolved = resolveVirtualImport(importer, args.path);
                 return { path: resolved, namespace: 'confined' };
               } catch (err) {
@@ -1354,7 +1409,7 @@ export async function bundleLimitedPluginSource(
               const ext = posix.extname(args.path).toLowerCase();
               return {
                 contents,
-                loader: ext === '.json' ? 'json' : loaderForExt(ext),
+                loader: ext === '.json' ? 'json' : ext === '.css' ? 'css' : loaderForExt(ext),
               };
             });
             build.onLoad({ filter: /.*/ }, (args) => {
@@ -1366,7 +1421,7 @@ export async function bundleLimitedPluginSource(
     });
   } catch (err) {
     if (pluginRejection) throw pluginRejection;
-    throw err;
+    throw new Error(`Failed to bundle sandboxed plugin: ${bundleErrorText(err)}`);
   }
 
   if (!built.success || built.outputs.length === 0) {
@@ -1375,13 +1430,14 @@ export async function bundleLimitedPluginSource(
     throw new Error(`Failed to bundle sandboxed plugin: ${msgs || 'unknown build error'}`);
   }
   const code = await built.outputs[0]!.text();
+  const css = await built.outputs.find((output) => output.path.endsWith('.css'))?.text();
   if (bundleNpm) {
-    const codeBytes = Buffer.byteLength(code, 'utf8');
+    const codeBytes = Buffer.byteLength(code, 'utf8') + Buffer.byteLength(css ?? '', 'utf8');
     if (codeBytes > maxBundledBytes) {
       throw new Error(
         `Sandboxed plugin npm bundle refused: bundled output (${codeBytes} bytes) exceeds maximum size (${maxBundledBytes} bytes).`,
       );
     }
   }
-  return { code, files: relPosixList };
+  return { code, ...(css !== undefined ? { css } : {}), files: relPosixList };
 }

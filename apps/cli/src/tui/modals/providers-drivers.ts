@@ -1,16 +1,27 @@
 import { basename } from 'node:path';
-import { rankProviders, type ProgramAccountRef } from '@goodvibes/client-runtime';
+import { rankProviders } from '@goodvibes/client-runtime';
 import {
   ACCOUNT_STATE_LABELS,
-  FIRST_ACCOUNT,
+  CONNECTION_FORMAT_NAMES,
+  connectionKeyLine,
+  isSigningIn,
   KEEPS_CONVERSATIONS,
+  keyHoldLine,
+  mcpServerAfterCallsLine,
+  mcpServerSignInLine,
+  offersSignIn,
   PROGRAM_NAMES,
   programAccountLine,
   programServerNote,
   programSetupAction,
   programVersionLine,
   updateForTerminal,
+  type Connection,
+  type KeyHold,
+  type McpServerAfterCalls,
+  type McpServerSignIn,
   type ProgramAccountStatus,
+  type ProgramRef,
   type ProgramServer,
   type ProgramServerAction,
   type ProgramServerRef,
@@ -49,7 +60,7 @@ import { noticeLine } from './notice.ts';
 // 5. Two-Column MCP Workspace Modal
 // ---------------------------------------------------------------------------
 
-export interface McpWorkspaceServerEntry {
+export interface McpWorkspaceServerEntry extends McpServerSignIn {
   readonly id: string;
   readonly transport: 'stdio' | 'http' | 'sse';
   readonly scope: 'project' | 'global';
@@ -58,11 +69,11 @@ export interface McpWorkspaceServerEntry {
   readonly status: 'connected' | 'reconnecting' | 'offline' | 'disconnected' | 'error';
   readonly toolCount: number;
   readonly target: string;
-  readonly oauthConnected?: boolean | undefined;
   readonly lastError?: string | undefined;
   readonly lastAttemptAt?: number | undefined;
   readonly nextRetryAt?: number | undefined;
   readonly attemptCount?: number | undefined;
+  readonly afterCalls?: McpServerAfterCalls | undefined;
   /** New and changed tools, not used before the user says so. */
   readonly changedTools?: readonly string[] | undefined;
 }
@@ -96,12 +107,14 @@ export function filterMcpServers(
 }
 
 export function buildMcpWorkspaceModal(input: {
-  readonly mode: 'browse' | 'form';
+  readonly mode: 'browse' | 'form' | 'sign-in';
   readonly servers: readonly McpWorkspaceServerEntry[];
   readonly query: string;
   readonly selectedIndex: number;
   readonly confirmRemoveId?: string | undefined;
   readonly statusNotice?: string | undefined;
+  readonly programSignIn?: ProgramSignInView | undefined;
+  readonly codeDraft?: string | undefined;
   readonly form?: {
     readonly editingId?: string | undefined;
     readonly name: string;
@@ -171,12 +184,34 @@ export function buildMcpWorkspaceModal(input: {
     }
     return finishModal(frame);
   }
+  if (input.mode === 'sign-in' && input.programSignIn) {
+    const frame = beginModal(input.cols, input.rows, {
+      title: 'MCP Workspace',
+      hints: programSignInHints(input.programSignIn),
+      height: fitModalPresetHeight(input.rows, 'standard'),
+      center: true,
+      tokens,
+      isLight: input.isLight,
+    });
+    const p = inset(frame.canvas, frame.l, frame.top, Math.max(1, frame.r - frame.l + 1), Math.max(1, frame.bottom - frame.top + 1));
+    insetLines(frame.canvas, p, p.l, p.top, [
+      ...(input.statusNotice ? [{ text: input.statusNotice, style: { fg: tokens.warning, bold: true } }] : []),
+      ...programSignInLines(input.programSignIn, input.codeDraft ?? '', tokens),
+    ]);
+    return finishModal(frame);
+  }
 
   const filtered = filterMcpServers(input.servers, input.query);
+  const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
+  const focused = filtered[clamped];
+  const signInLine = focused && mcpServerSignInLine(focused);
+  const isForSignIn = focused !== undefined && offersSignIn(focused);
+  const afterCallsLine = mcpServerAfterCallsLine(focused?.afterCalls);
   const frame = beginModal(input.cols, input.rows, {
     title: 'MCP Workspace',
     hints: [
-      ['⏎', 'reconnect'],
+      ['⏎', isForSignIn ? 'sign in' : 'reconnect'],
+      ...(signInLine && !isForSignIn ? [['ctrl+x', 'sign out']] satisfies KitHint[] : []),
       ...(input.servers.some((s) => s.changedTools) ? [['ctrl+t', 'use changed tools']] satisfies KitHint[] : []),
       ['ctrl+n', 'add'], ['ctrl+e', 'edit'], ['ctrl+d', 'del'], ['ctrl+o', 'import'], ['ctrl+r', 'reload'], ['esc', 'close'],
     ],
@@ -188,34 +223,38 @@ export function buildMcpWorkspaceModal(input: {
   searchRow(frame, frame.top, input.query, 'Filter MCP servers by id or target', `${filtered.length} servers`);
 
   const bodyTop = frame.top + 2;
-  const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
-  const focused = filtered[clamped];
+  /** What keeps a server from being used, as one word or two. */
+  const obstacleOf = (s: McpWorkspaceServerEntry): string | undefined =>
+    isSigningIn(s) ? 'signing in' : s.needsSignIn ? 'sign-in needed' : s.status === 'connected' ? undefined : s.status;
   const rows: KitRow[] = filtered.length === 0
     ? [{ label: 'No MCP servers configured. Press Ctrl+N to add or Ctrl+O to import .mcp.json.', muted: true }]
-    : filtered.map((s, idx) => ({
-        mark: s.status === 'connected'
-          ? '●'
-          : s.status === 'reconnecting'
-            ? '◐'
-            : s.status === 'offline' || s.status === 'error'
-              ? '✕'
-              : '○',
-        markFg: s.status === 'connected'
-          ? tokens.success
-          : s.status === 'reconnecting'
-            ? tokens.warning
-            : s.status === 'offline' || s.status === 'error'
-              ? tokens.error
-              : tokens.textFaint,
-        label: s.id,
-        desc: `${s.transport} · ${mcpProjectText(s)}`,
-        right: s.status !== 'connected'
-          ? s.status
-          : s.changedTools?.length ? `${s.toolCount} tools, ${s.changedTools.length} new` : `${s.toolCount} tools`,
-        selected: idx === clamped,
-        danger: input.confirmRemoveId === s.id,
-        hitId: `mcp:${idx}`,
-      }));
+    : filtered.map((s, idx) => {
+        const obstacle = obstacleOf(s);
+        return {
+          mark: !obstacle
+            ? '●'
+            : s.needsSignIn || s.status === 'reconnecting'
+              ? '◐'
+              : s.status === 'offline' || s.status === 'error'
+                ? '✕'
+                : '○',
+          markFg: !obstacle
+            ? tokens.success
+            : s.needsSignIn || s.status === 'reconnecting'
+              ? tokens.warning
+              : s.status === 'offline' || s.status === 'error'
+                ? tokens.error
+                : tokens.textFaint,
+          label: s.id,
+          desc: `${s.transport} · ${mcpProjectText(s)}`,
+          right: obstacle
+            ?? (s.changedTools?.length ? `${s.toolCount} tools, ${s.changedTools.length} new` : `${s.toolCount} tools`),
+          selected: idx === clamped,
+          danger: input.confirmRemoveId === s.id,
+          hitId: `mcp:${idx}`,
+        };
+      });
+  const signInFg = focused?.signIn?.state === 'failed' ? tokens.error : isForSignIn ? tokens.warning : tokens.success;
 
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   if (twoCol) {
@@ -228,9 +267,9 @@ export function buildMcpWorkspaceModal(input: {
       ? [{ text: `⚠ Remove "${focused.id}"? Press y or Enter to confirm, or n / Esc to cancel.`, style: { fg: tokens.error, bold: true } }, { text: '' }]
       : [];
     const focusedStatusFg = focused
-      ? focused.status === 'connected'
+      ? !obstacleOf(focused)
         ? tokens.success
-        : focused.status === 'reconnecting'
+        : focused.needsSignIn || focused.status === 'reconnecting'
           ? tokens.warning
           : focused.status === 'offline' || focused.status === 'error'
             ? tokens.error
@@ -242,19 +281,26 @@ export function buildMcpWorkspaceModal(input: {
       ...(focused
         ? [
             { text: focused.id, style: { fg: tokens.text, bold: true } },
-            { text: `${focused.transport} · ${focused.status}`, style: { fg: focusedStatusFg } },
+            { text: `${focused.transport} · ${obstacleOf(focused) ?? focused.status}`, style: { fg: focusedStatusFg } },
+            ...(signInLine
+              ? [
+                  { text: '' },
+                  { text: sanitizeModalInput(signInLine), style: { fg: signInFg } },
+                  { text: isForSignIn ? 'Press Enter to sign in.' : 'Press Ctrl+X to sign out.', style: { fg: tokens.textFaint } },
+                ]
+              : []),
+            ...(afterCallsLine ? [{ text: '' }, { text: afterCallsLine, style: { fg: tokens.brand } }] : []),
             { text: '' },
             { text: `Used in: ${focused.otherProject ? sanitizeModalInput(focused.otherProject) : mcpProjectText(focused)}`, style: { fg: tokens.textMuted } },
             { text: `Target: ${redactLocalText(focused.target)}`, style: { fg: tokens.textMuted } },
             { text: `Tools discovered: ${focused.toolCount}`, style: { fg: tokens.textMuted } },
-            ...(focused.oauthConnected ? [{ text: 'OAuth: connected', style: { fg: tokens.success } }] : []),
-            ...(focused.status !== 'connected' && focused.lastError
+            ...(focused.lastError && !focused.needsSignIn
               ? [
                   { text: '' },
                   { text: `Error: ${redactLocalText(focused.lastError)}`, style: { fg: tokens.error } },
                 ]
               : []),
-            ...(focused.status !== 'connected' && focused.attemptCount !== undefined && focused.attemptCount > 0
+            ...(focused.status !== 'connected' && !focused.needsSignIn && focused.attemptCount !== undefined && focused.attemptCount > 0
               ? [
                   {
                     text: focused.nextRetryAt
@@ -264,7 +310,7 @@ export function buildMcpWorkspaceModal(input: {
                   },
                 ]
               : []),
-            ...(focused.status !== 'connected'
+            ...(focused.status !== 'connected' && !isForSignIn
               ? [{ text: 'Press Enter to reconnect now.', style: { fg: tokens.textFaint } }]
               : []),
             ...(focused.changedTools
@@ -296,10 +342,19 @@ export function buildMcpWorkspaceModal(input: {
       frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
       curTop += 1;
     }
-    if (focused && focused.status !== 'connected' && focused.lastError && curTop <= frame.bottom) {
-      const errBanner = `✕ ${focused.id} (${focused.status}): ${redactLocalText(focused.lastError)}`;
-      frame.canvas.put(frame.l, curTop, clipText(errBanner, innerW), { fg: tokens.error });
-      curTop += 1;
+    const say = (text: string, fg: TuiThemeTokens['text']): void => {
+      // Two rows stay for the list.
+      const room = Math.max(1, frame.bottom - curTop - 1);
+      for (const line of wrapLines(sanitizeModalInput(text), innerW).slice(0, room)) {
+        if (curTop > frame.bottom) break;
+        frame.canvas.put(frame.l, curTop, clipText(line, innerW), { fg });
+        curTop += 1;
+      }
+    };
+    if (focused && signInLine) say(`${focused.id}: ${signInLine}`, signInFg);
+    if (focused && afterCallsLine) say(`${focused.id}: ${afterCallsLine}`, tokens.brand);
+    if (focused?.lastError && !focused.needsSignIn) {
+      say(`✕ ${focused.id} (${focused.status}): ${redactLocalText(focused.lastError)}`, tokens.error);
     }
     const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);
@@ -317,7 +372,7 @@ export type SubscriptionAuthKind = 'openai-codex' | 'github-copilot';
 
 /** One way to sign in to an outside program, or the program alone when there is none from here. */
 export interface ProgramAccountEntry {
-  readonly account: ProgramAccountRef;
+  readonly account: ProgramRef;
   readonly status: ProgramAccountStatus;
   readonly method?: SignInMethod | undefined;
 }
@@ -338,11 +393,19 @@ export interface ProviderModalEntry {
   readonly apiKeyEnv?: string | undefined;
   readonly altApiKeyEnv?: string | undefined;
   readonly configured: boolean;
+  readonly hold?: KeyHold | undefined;
   readonly localOnly?: boolean | undefined;
   readonly subscriptionProvider?: SubscriptionAuthKind | undefined;
   readonly program?: ProgramAccountEntry | undefined;
+  /** A proxy or model server of the person's own; `new` is the row that adds one. */
+  readonly connection?: Connection | 'new' | undefined;
   readonly defaultModels: readonly string[];
   readonly modelCount?: number | undefined;
+}
+
+/** The row that adds a connection. `problem`: why `providers.json` can't be read. */
+export function newConnectionEntry(problem: string | undefined): ProviderModalEntry {
+  return { id: ' new', displayName: problem ?? 'a proxy or model server of your own', connection: 'new', configured: false, defaultModels: [] };
 }
 
 export interface ProviderOAuthModalState {
@@ -373,6 +436,7 @@ export function filterProviderModalEntries(
 ): ProviderModalEntry[] {
   const q = query.trim().toLowerCase();
   const base = providers.filter((p) => {
+    if (p.connection === 'new') return filter === 'all' && 'add a connection proxy model server'.includes(q);
     if (filter === 'subscriptions' && !hasOwnSignIn(p)) return false;
     if (filter === 'configured' && !p.configured) return false;
     if (filter === 'unconfigured' && p.configured) return false;
@@ -399,7 +463,7 @@ export function filterProviderModalEntries(
     ).map((r) => r.entry);
 
   if (!q) {
-    return toRankable(base);
+    return [...base.filter(({ connection }) => connection), ...toRankable(base.filter(({ connection }) => !connection))];
   }
 
   const exactMatches: ProviderModalEntry[] = [];
@@ -445,6 +509,41 @@ function programAccountLines({ status, method }: ProgramAccountEntry, showsEmail
       : []),
     ...(status.signIn?.isElsewhere ? [{ text: 'A sign-in is running on another device.', style: { fg: tokens.textMuted } }] : []),
     ...(status.help ? [{ text: said(status.help), style: { fg: tokens.textMuted } }] : []),
+  ];
+}
+
+function holdOf({ connection, hold }: ProviderModalEntry): KeyHold | undefined {
+  return typeof connection === 'object' ? connection.hold : hold;
+}
+
+function providerStatusLine(entry: ProviderModalEntry, tokens: TuiThemeTokens): InsetLine {
+  const hold = holdOf(entry);
+  if (hold) {
+    return { text: `Status: ● ${entry.subscriptionProvider ? 'sign-in' : 'key'} ${keyHoldLine(hold)}`, style: { fg: tokens.warning } };
+  }
+  return {
+    text: `Status: ${entry.configured ? '● signed in / configured' : '○ not configured'}`,
+    style: { fg: entry.configured ? tokens.success : tokens.warning },
+  };
+}
+
+function connectionLines(connection: Connection | 'new', entry: ProviderModalEntry, tokens: TuiThemeTokens): InsetLine[] {
+  if (connection === 'new') {
+    return [
+      { text: 'Connections', style: { fg: tokens.text, bold: true } },
+      { text: 'Proxies and model servers of your own: on this computer, in your network or on the internet. Their models are in the model picker.', style: { fg: tokens.textMuted } },
+      { text: '' },
+      { text: 'Press Enter to add one.', style: { fg: tokens.brand } },
+    ];
+  }
+  const said = (text: string): string => sanitizeDisplayText(text);
+  return [
+    { text: said(connection.name), style: { fg: tokens.text, bold: true } },
+    { text: said(connection.address), style: { fg: tokens.brand } },
+    { text: said(`${CONNECTION_FORMAT_NAMES[connection.format]} · ${connectionKeyLine(connection)}`), style: { fg: entry.configured && !connection.hold ? tokens.textMuted : tokens.warning } },
+    ...(connection.problem ? [{ text: said(`Not used: ${connection.problem}`), style: { fg: tokens.warning } }] : []),
+    { text: '' },
+    { text: `Press Enter to test, change or remove it${entry.configured ? ', or Ctrl+O for its models' : ''}.`, style: { fg: tokens.brand } },
   ];
 }
 
@@ -516,26 +615,38 @@ export function buildProvidersModal(input: {
   const filtered = filterProviderModalEntries(input.providers, input.query, input.filter);
   const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
   const focused = filtered[clamped];
+  const providerCount = input.providers.filter((p) => p.connection !== 'new').length;
   const configuredCount = input.providers.filter((p) => p.configured).length;
   const subCount = input.providers.filter(hasOwnSignIn).length;
+  const foundCount = filtered.filter((p) => p.connection !== 'new').length;
 
-  const rows: KitRow[] = filtered.map((p, idx) => ({
-    mark: p.configured ? '●' : '○',
-    markFg: p.configured ? tokens.success : tokens.textFaint,
-    // The id of a further account of a program is a number that says nothing.
-    ...((p.program?.account.profileId ?? FIRST_ACCOUNT) === FIRST_ACCOUNT
-      ? { label: p.id, desc: p.displayName ?? p.id }
-      : { label: p.displayName }),
-    right: p.program
-      ? ACCOUNT_STATE_LABELS[p.program.status.state]
-      : p.subscriptionProvider
-        ? (p.configured ? 'sub · on' : 'OAuth sub')
-        : (p.modelCount && p.modelCount > 0 ? `${p.modelCount} ${p.modelCount === 1 ? 'model' : 'models'}` : p.configured ? 'ready' : 'off'),
-    rightFg: p.configured ? tokens.success : hasOwnSignIn(p) ? tokens.brand : tokens.textFaint,
-    muted: !p.configured && !hasOwnSignIn(p),
-    selected: idx === clamped,
-    hitId: `prov:${idx}`,
-  }));
+  const rows: KitRow[] = filtered.map((p, idx) => {
+    const place = { selected: idx === clamped, hitId: `prov:${idx}` };
+    if (p.connection === 'new') {
+      return { ...place, mark: '+', markFg: tokens.brand, label: 'Add a connection…', desc: sanitizeDisplayText(p.displayName) };
+    }
+    const modelCount = p.modelCount && p.modelCount > 0 ? `${p.modelCount} ${p.modelCount === 1 ? 'model' : 'models'}` : undefined;
+    const hold = holdOf(p);
+    return {
+      ...place,
+      mark: p.configured ? '●' : '○',
+      markFg: hold ? tokens.warning : p.configured ? tokens.success : tokens.textFaint,
+      ...(p.connection
+        ? { label: sanitizeDisplayText(p.connection.name), desc: sanitizeDisplayText(p.connection.address) }
+        : { label: p.id, desc: p.displayName ?? p.id }),
+      right: p.connection?.problem
+        ? 'not used'
+        : hold
+          ? keyHoldLine(hold)
+          : p.program
+            ? ACCOUNT_STATE_LABELS[p.program.status.state]
+            : p.subscriptionProvider
+              ? (p.configured ? 'sub · on' : 'OAuth sub')
+              : modelCount ?? (p.configured ? 'ready' : 'off'),
+      rightFg: hold ? tokens.warning : p.configured ? tokens.success : hasOwnSignIn(p) ? tokens.brand : tokens.textFaint,
+      muted: !p.configured && !hasOwnSignIn(p),
+    };
+  });
   if (rows.length === 0) {
     rows.push({ label: 'No providers match the active filter.', muted: true });
   }
@@ -550,16 +661,18 @@ export function buildProvidersModal(input: {
             : [['⏎', 'submit code/url'], ['ctrl+y', 'copy url'], ['esc', 'cancel']])
         : [
             ['↑↓', 'move'],
-            ...(focused?.program && !focused.program.method ? [] : [['⏎', focused && hasOwnSignIn(focused) ? 'sign in' : 'configure'] as const]),
+            ...(focused?.program && !focused.program.method
+              ? []
+              : [['⏎', focused?.connection ? (focused.connection === 'new' ? 'add' : 'open') : focused && hasOwnSignIn(focused) ? 'sign in' : 'configure'] as const]),
             ['ctrl+o', 'models'],
-            ...(focused?.program && !focused.program.status.canSignOut ? [] : [['ctrl+x', 'sign out'] as const]),
+            ...(focused?.connection || (focused?.program && !focused.program.status.canSignOut) ? [] : [['ctrl+x', 'sign out'] as const]),
             ...(focused?.program?.status.email ? [['ctrl+e', 'email'] as const] : []),
             ['esc', 'close'],
           ];
 
   const frame = beginModal(input.cols, input.rows, {
     title: 'Providers & Auth',
-    sub: `${configuredCount} of ${input.providers.length} configured${input.refreshing ? ' · refreshing…' : ''}`,
+    sub: `${configuredCount} of ${providerCount} configured${input.refreshing ? ' · refreshing…' : ''}`,
     hints,
     height: fitModalPresetHeight(input.rows, 'workspace'),
     center: true,
@@ -567,17 +680,17 @@ export function buildProvidersModal(input: {
     isLight: input.isLight,
   });
 
-  searchRow(frame, frame.top, input.query, 'Search providers, subscriptions, or env keys', `${filtered.length} ${filtered.length === 1 ? 'provider' : 'providers'}`);
+  searchRow(frame, frame.top, input.query, 'Search providers, subscriptions, or env keys', `${foundCount} ${foundCount === 1 ? 'provider' : 'providers'}`);
   if (frame.top + 2 <= frame.bottom) {
     drawTabs(
       frame.canvas,
       frame.l,
       frame.top + 2,
       [
-        { id: 'pfilt:all', label: `all (${input.providers.length})`, active: input.filter === 'all' },
+        { id: 'pfilt:all', label: `all (${providerCount})`, active: input.filter === 'all' },
         { id: 'pfilt:subscriptions', label: `subscriptions (${subCount})`, active: input.filter === 'subscriptions' },
         { id: 'pfilt:configured', label: `ready (${configuredCount})`, active: input.filter === 'configured' },
-        { id: 'pfilt:unconfigured', label: `off (${input.providers.length - configuredCount})`, active: input.filter === 'unconfigured' },
+        { id: 'pfilt:unconfigured', label: `off (${providerCount - configuredCount})`, active: input.filter === 'unconfigured' },
         { id: 'prefresh', label: input.refreshing ? '⟳ refreshing' : '↻ refresh', active: Boolean(input.refreshing) },
       ],
       frame.r,
@@ -639,11 +752,13 @@ export function buildProvidersModal(input: {
           { text: focused.displayName ?? focused.id, style: { fg: tokens.text, bold: true } },
           { text: `${focused.id}${focused.subscriptionProvider ? ' · OAuth subscription' : focused.protocol ? ` · ${focused.protocol}` : ''}`, style: { fg: tokens.brand } },
           { text: '' },
-          { text: `Status: ${focused.configured ? '● signed in / configured' : '○ not configured'}`, style: { fg: focused.configured ? tokens.success : tokens.warning } },
+          providerStatusLine(focused, tokens),
           { text: '' },
         );
       }
       lines.push(...submodeLines);
+    } else if (focused?.connection) {
+      lines.push(...connectionLines(focused.connection, focused, tokens));
     } else if (focused?.program) {
       lines.push(...programAccountLines(focused.program, input.showsEmail ?? false, tokens));
       const previewModels = focused.defaultModels.slice(0, 3);
@@ -659,7 +774,7 @@ export function buildProvidersModal(input: {
         { text: focused.displayName ?? focused.id, style: { fg: tokens.text, bold: true } },
         { text: `${focused.id}${focused.subscriptionProvider ? ' · OAuth subscription' : focused.protocol ? ` · ${focused.protocol}` : ''}`, style: { fg: tokens.brand } },
         { text: '' },
-        { text: `Status: ${focused.configured ? '● signed in / configured' : '○ not configured'}`, style: { fg: focused.configured ? tokens.success : tokens.warning } },
+        providerStatusLine(focused, tokens),
       );
       if (focused.subscriptionProvider) {
         lines.push({

@@ -1,5 +1,6 @@
 import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
+import type { SessionRecord } from '@goodvibes/contracts';
 import type { ContractAttemptSessions } from '@goodvibes/mod-contracts';
 import { GO_ON_AFTER_RESTART, leftOff } from './after-restart.ts';
 import type { ActiveDriverSessionEntry, DaemonContext } from './daemon-context.ts';
@@ -14,15 +15,31 @@ export function createContractAttemptSessions(deps: {
   readonly fleet: FleetCoordinator;
   readonly daemonCtx: Pick<DaemonContext, 'markDelegatedChild' | 'whenToolsReady'>;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
+  readonly pausedSessions: Set<string>;
+  readonly delegationDepth: ReadonlyMap<string, number>;
+  /** The session that started the workflow a session works on a step of. */
+  readonly workflowCallerOf: (sessionId: string) => string | undefined;
   readonly isStopped: () => boolean;
 }): ContractAttemptSessions {
-  const { sink, engine, fleet, daemonCtx, activeDriverSessions } = deps;
+  const { sink, engine, fleet, daemonCtx, activeDriverSessions, pausedSessions } = deps;
+  const showAtWork = (session: SessionRecord): void => {
+    daemonCtx.markDelegatedChild(session.id, 1);
+    fleet.upsertNode({
+      id: `sub_${session.id}`,
+      sessionId: session.id,
+      kind: 'subagent',
+      driverId: session.driverId,
+      label: session.title,
+      status: 'running',
+      isBackgroundService: false,
+    });
+  };
   return {
     ready: () => daemonCtx.whenToolsReady([]),
     state: (sessionId) => {
       const session = sink.getSession(sessionId);
       if (!session || session.status === 'closed') return { at: 'gone' };
-      const { stillToCome, lastReply } = leftOff(sink, session);
+      const { stillToCome, lastReply } = leftOff(engine, session);
       if (stillToCome) return { at: 'work' };
       if (!lastReply) return { at: 'gone' };
       if (lastReply.deliveryState !== 'sent' && lastReply.deliveryState !== 'failed') return { at: 'interrupted' };
@@ -36,22 +53,18 @@ export function createContractAttemptSessions(deps: {
     goOn: (sessionId) => {
       const session = sink.getSession(sessionId);
       if (!session) throw new Error('Its session is gone.');
-      daemonCtx.markDelegatedChild(sessionId, 1);
-      fleet.upsertNode({
-        id: `sub_${sessionId}`,
-        sessionId,
-        kind: 'subagent',
-        driverId: session.driverId,
-        label: session.title,
-        status: 'running',
-        isBackgroundService: false,
-      });
+      showAtWork(session);
       engine.sendMessage(sessionId, GO_ON_AFTER_RESTART, { explicitOwnerTurn: false });
     },
+    isPaused: (sessionId) => pausedSessions.has(sessionId),
+    // A copy of a session also has a parent, but was started by the user.
+    startedBy: (sessionId) => (deps.delegationDepth.has(sessionId) ? sink.getSession(sessionId)?.parentSessionId : undefined)
+      ?? deps.workflowCallerOf(sessionId),
     stop: async (sessionId) => {
       if (deps.isStopped()) return false;
       const session = sink.getSession(sessionId);
-      if (!session || (!session.activeTurnId && session.status !== 'suspended')) return false;
+      const wasPaused = pausedSessions.delete(sessionId);
+      if (!session || (!session.activeTurnId && session.status !== 'suspended' && !wasPaused)) return false;
       try {
         // Also keeps messages that wait in the session from starting it again
         fleet.interruptNode(`sub_${sessionId}`);

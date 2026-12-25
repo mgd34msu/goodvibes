@@ -18,7 +18,7 @@ import { useDeepLinks, type PendingApprovalActionState } from '../app/useDeepLin
 import { decodeBase64Bytes, parseSafeZipArchive } from '../lib/document-parsers.ts';
 import { encodeKeyboardEventToVt, feedGhosttyWasmExports } from '../lib/ghostty-terminal-backend.ts';
 import { CloudflareOperatorPanel } from './CloudflareOperatorPanel.tsx';
-import { CredentialsAndAcpPanel } from './CredentialsAndAcpPanel.tsx';
+import { AcpAgentsPanel } from './AcpAgentsPanel.tsx';
 import { DaemonOpsPanel } from './DaemonOpsPanel.tsx';
 import { EcosystemOpsPanel } from './EcosystemOpsPanel.tsx';
 import { McpAppFrame, parseMcpServerNameFromToolName } from './McpAppFrame.tsx';
@@ -88,19 +88,6 @@ const STRICT_DAEMON_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
     kind: z.string().min(1).optional(),
     publicKeyPem: z.string().min(1).optional(),
     requireCodeDigests: z.boolean().optional(),
-  }).strict(),
-  'providers.credentials.add': z.object({
-    providerId: z.string().trim().min(1).max(64),
-    slotId: z.string().trim().min(1).max(64).optional(),
-    label: z.string().trim().min(1).max(128).optional(),
-    secret: z.string().min(1),
-    priority: z.number().int().min(0).max(10_000).optional(),
-  }).strict(),
-  'providers.credentials.rotate': z.object({
-    providerId: z.string().trim().min(1).max(64),
-    slotId: z.string().trim().min(1).max(64).optional(),
-    sessionId: z.string().min(1).optional(),
-    reason: z.string().max(256).optional(),
   }).strict(),
   'acp.agents.install': z.object({
     id: z.string().trim().min(1).max(64).optional(),
@@ -825,25 +812,21 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     await act(async () => { root.unmount(); });
   });
 
-  test('PluginsManagerTab uses confirmed/publicKeyPem; CredentialsAndAcpPanel uses secret/registryUrl and reports daemon activeSlotId', async () => {
+  test('PluginsManagerTab uses confirmed/publicKeyPem; AcpAgentsPanel uses registryUrl', async () => {
     const { rootEl } = installMiniDom();
-    const notifications: string[] = [];
     const client = new SchemaValidatingClient({
       'plugins.status': () => ({ plugins: [{ id: 'p1', name: 'P1', version: '1.0.0', state: 'active', trustTier: 'limited', capabilities: [] }] }),
       'plugins.bundles.list': () => ({ bundles: [] }),
       'plugins.trust.list': () => ({ records: [] }),
       'plugins.verify': () => ({ valid: true, ok: true }),
       'plugins.trust.set': () => ({ ok: true }),
-      'providers.credentials.add': () => ({ ok: true, slot: { providerId: 'openai', slotId: 'backup-1' } }),
-      'providers.credentials.list': () => ({ slots: [{ providerId: 'openai', slotId: 'slot-a', label: 'Primary' }] }),
-      'providers.credentials.rotate': () => ({ ok: true, activeSlotId: 'slot-b' }),
       'acp.agents.install': () => ({ ok: true, installed: [{ id: 'goose' }] }),
     });
 
     const root = createRoot(toDomContainer(rootEl));
     await act(async () => {
       root.render(
-        <PluginsManagerTab client={client} connected onNotify={(m) => notifications.push(m)} />,
+        <PluginsManagerTab client={client} connected onNotify={() => {}} />,
       );
       await flushMicrotasks();
     });
@@ -864,7 +847,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
 
     await act(async () => {
       root.render(
-        <CredentialsAndAcpPanel client={client} connected onNotify={(m) => notifications.push(m)} />,
+        <AcpAgentsPanel client={client} connected onNotify={() => {}} />,
       );
       await flushMicrotasks();
     });
@@ -894,23 +877,6 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       && Array.isArray(c.params?.['args'])
       && (c.params?.['args'] as unknown[])[0] === 'acp'
     ))).toBe(true);
-
-    const keyInput = rootEl.querySelector('input[aria-label="Provider credential API key"]')!;
-    await act(async () => {
-      changeInput(keyInput, 'gv-pool-test-credential-value');
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      clickBtnByText(rootEl, 'Add Pool Slot');
-      await flushMicrotasks();
-    });
-    expect(client.calls.some((c) => c.method === 'providers.credentials.add' && c.params?.['secret'] === 'gv-pool-test-credential-value')).toBe(true);
-
-    await act(async () => {
-      clickBtnByText(rootEl, 'Rotate Pool');
-      await flushMicrotasks();
-    });
-    expect(notifications.some((n) => n.includes('slot-b'))).toBe(true);
 
     await act(async () => { root.unmount(); });
   });

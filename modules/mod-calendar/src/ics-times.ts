@@ -1,5 +1,6 @@
+import { computerTimeZone } from '@goodvibes/contracts';
 import { isValidIanaTimeZone, parseIcsZonedDateTime, utcToZonedWallClock } from './timezone.ts';
-import { COMMON_TIME_ZONES, resolveTimeZoneName, systemTimeZone } from './zone-names.ts';
+import { COMMON_TIME_ZONES, resolveTimeZoneName } from './zone-names.ts';
 
 const DAY_MS = 86_400_000;
 const WEEKDAYS: Readonly<Record<string, number>> = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6 };
@@ -12,12 +13,14 @@ export interface IcsTime {
 }
 
 export interface IcsTimeReader {
-  /** Read a DTSTART or DTEND. A time without a zone is on the local clock, or on that of `floatingZone`. */
+  /** Read a DTSTART or DTEND. A time without a zone is on the clock of the calendar, or on that of `floatingZone`. */
   read(raw: string, tzid?: string, floatingZone?: string): IcsTime | null;
   /** Read an EXDATE or RDATE: next to an all-day start only its date counts, else it is in the start's zone unless it names one. */
   readListedDate(raw: string, tzid: string | undefined, start: IcsTime | null): IcsTime | null;
   /** Read a RECURRENCE-ID. The date it replaces may have been a time although the event is all-day now, and the other way round. */
   readRecurrenceId(raw: string, tzid: string | undefined, start: IcsTime | null): IcsTime | null;
+  /** The times older versions took a RECURRENCE-ID for: 4.3.0 read it as UTC, 4.4.0 did not know the zone of the calendar. */
+  formerRecurrenceIds(raw: string, tzid: string | undefined): readonly string[];
 }
 
 /** One STANDARD or DAYLIGHT part of a VTIMEZONE. Its times are on the clock that was in use before the change. */
@@ -175,12 +178,25 @@ function matchZone(changes: readonly ZoneChange[], year: number, localTimeZone: 
   }));
 }
 
+/** The line in which a calendar names the zone of all its times that have none of their own. */
+export const CALENDAR_ZONE_LINE_RE = /^X-WR-TIMEZONE(?:;[^:]*)?:(.*)$/i;
+
+function readCalendarZone(unfoldedLines: readonly string[]): string | undefined {
+  for (const line of unfoldedLines) {
+    const zone = resolveTimeZoneName(CALENDAR_ZONE_LINE_RE.exec(line.trim())?.[1]);
+    if (zone) return zone;
+  }
+  return undefined;
+}
+
 /**
- * Reads the dates and times of one iCalendar file as the file means them. `localTimeZone` is the clock for times that name
- * no zone, or one that nothing explains.
+ * Reads the dates and times of one iCalendar file as the file means them. Times that name no zone, or one that nothing
+ * explains, are on the clock of the zone the calendar names for itself, else on that of `localTimeZone`.
  */
 export function createIcsTimeReader(unfoldedLines: readonly string[], localTimeZone?: string): IcsTimeReader {
-  const localZone = localTimeZone && isValidIanaTimeZone(localTimeZone) ? localTimeZone.trim() : systemTimeZone();
+  const ownerZone = localTimeZone && isValidIanaTimeZone(localTimeZone) ? localTimeZone.trim() : computerTimeZone();
+  const calendarZone = readCalendarZone(unfoldedLines);
+  const localZone = calendarZone ?? ownerZone;
   let zoneBlocks: Map<string, ZoneBlock> | undefined;
   const byName = new Map<string, string | null>();
   const byRules = new Map<string, string | null>();
@@ -230,5 +246,8 @@ export function createIcsTimeReader(unfoldedLines: readonly string[], localTimeZ
       start?.dateOnly && !tzid && !/Z$/i.test(raw.trim())
         ? read(raw.trim().slice(0, 8))
         : read(raw, tzid, start && !start.dateOnly ? start.timeZone ?? 'UTC' : undefined),
+    formerRecurrenceIds: (raw, tzid) =>
+      [parseIcsZonedDateTime(raw, tzid), calendarZone && !tzid ? parseIcsZonedDateTime(raw, ownerZone) : null]
+        .flatMap((time) => (time ? [time.iso] : [])),
   };
 }

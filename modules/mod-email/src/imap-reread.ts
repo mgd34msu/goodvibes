@@ -46,7 +46,7 @@ function isSameMail(stored: OldMail, found: ImapFetchedMessage): boolean {
     : !found.messageId && isHeader(found.fromAddr, stored.fromAddr) && isHeader(found.subject, stored.subject);
 }
 
-function pause(ms: number, signal: AbortSignal): Promise<void> {
+export function pause(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     const done = (): void => {
       clearTimeout(timer);

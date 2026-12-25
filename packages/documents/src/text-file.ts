@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { rename, rm, stat, writeFile } from 'node:fs/promises';
 import { MAX_DOCUMENT_BYTES } from './archive.ts';
 import { officeKindOf } from './office-text.ts';
+import type { OfficeKind } from './office.ts';
 import type { OfficeTextAnswer, OfficeTextRequest } from './office-text-worker-entry.ts';
 
 const TIMEOUT_MS = 15_000;
@@ -45,26 +46,39 @@ async function readText(request: OfficeTextRequest): Promise<string> {
   }
 }
 
-async function extract(request: OfficeTextRequest, textPath: string): Promise<string | undefined> {
+async function inTurn<T>(work: () => Promise<T>): Promise<T> {
   if (active >= MAX_AT_ONCE) await new Promise<void>((resolve) => { waiting.push(resolve); });
   else active += 1;
+  try {
+    return await work();
+  } finally {
+    const next = waiting.shift();
+    if (next) next();
+    else active -= 1;
+  }
+}
+
+async function extract(path: string, kind: OfficeKind, textPath: string): Promise<string | undefined> {
   const pending = `${textPath}.part`;
   try {
-    if ((await stat(request.path)).size > MAX_DOCUMENT_BYTES) return undefined;
-    await writeFile(pending, await readText(request), { mode: 0o600 });
+    if ((await stat(path)).size > MAX_DOCUMENT_BYTES) return undefined;
+    await writeFile(pending, await readText({ file: path, kind }), { mode: 0o600 });
     await rename(pending, textPath);
     return textPath;
   } catch (err) {
     await rm(pending, { force: true }).catch(() => {});
     const oldest = failed.keys().next();
     if (failed.size >= MAX_REMEMBERED && !oldest.done) failed.delete(oldest.value);
-    failed.set(request.path, err instanceof RejectedDocument ? Infinity : Date.now() + RETRY_AFTER_MS);
+    failed.set(path, err instanceof RejectedDocument ? Infinity : Date.now() + RETRY_AFTER_MS);
     return undefined;
-  } finally {
-    const next = waiting.shift();
-    if (next) next();
-    else active -= 1;
   }
+}
+
+/** The text of a `.docx`, `.xlsx` or `.pptx` that is not kept as a file; `undefined` when there is none. */
+export async function officeTextIn(name: string, bytes: Uint8Array): Promise<string | undefined> {
+  const kind = officeKindOf(name);
+  if (!kind || bytes.byteLength > MAX_DOCUMENT_BYTES) return undefined;
+  return inTurn(() => readText({ file: bytes, kind })).catch(() => undefined);
 }
 
 /** The file with the text of a `.docx`, `.xlsx` or `.pptx`, made if it is not there; `undefined` when there is none. */
@@ -76,7 +90,7 @@ export async function officeTextFile(path: string): Promise<string | undefined> 
   if ((failed.get(path) ?? 0) > Date.now()) return undefined;
   const known = running.get(path);
   if (known) return known;
-  const made = extract({ path, kind }, textPath).finally(() => running.delete(path));
+  const made = inTurn(() => extract(path, kind, textPath)).finally(() => running.delete(path));
   running.set(path, made);
   return made;
 }

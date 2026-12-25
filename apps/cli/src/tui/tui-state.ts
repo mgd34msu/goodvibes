@@ -13,6 +13,8 @@ import {
   type ApprovalRecord,
   type AttachmentRecord,
   type AutonomyLevel,
+  type CommitRun,
+  type CommitState,
   type MessageRecord,
   type NextMessageSuggestion,
   type PermissionMode,
@@ -35,7 +37,6 @@ import type {
   WorkspaceModalOptions,
 } from '../commands.ts';
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
-import { accountLoginName } from '../program-login.ts';
 import { programOf } from '../program-models.ts';
 import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
 import { folderOfSession, folderOfSessionHere } from '../session-folder.ts';
@@ -85,7 +86,10 @@ import type {
   SettingsModalEntry,
   SubscriptionAuthKind,
 } from './modals.ts';
+import type { ConnectionScreen } from './connections.ts';
 import type { ImportScreen } from './modals/import-conversations.ts';
+import type { MailScreen } from './modals/mail.ts';
+import type { PluginLogView } from './modals/plugin-log.ts';
 import type { UsageScreen } from './modals/usage.ts';
 import type { PickerItem } from './palette.ts';
 import {
@@ -93,6 +97,7 @@ import {
   type BracketedPasteTrackerState,
   type TerminalPalette,
 } from './palette-probe.ts';
+import type { ContractChangeScreen } from './contract-change.ts';
 import type { ProgramAccountsScreen } from './program-accounts.ts';
 import type { MarkdownRow } from './markdown-table.ts';
 import { renderMarkdownRows, StreamingMarkdownRenderer } from './renderer.ts';
@@ -121,6 +126,8 @@ export type { WorkspaceModalKind } from '../commands.ts';
 
 export type ActiveWorkspaceModal =
   | ProgramAccountsScreen
+  | ConnectionScreen
+  | ContractChangeScreen
   | {
       readonly kind: 'context';
       readonly sessionId?: string | undefined;
@@ -143,6 +150,12 @@ export type ActiveWorkspaceModal =
       commentDraft: string;
       commitMode: boolean;
       commitDraft: string;
+      /** The hooks of this repository, and whether they run. */
+      commitState?: CommitState | undefined;
+      /** The commit that is being made. */
+      commitRun?: CommitRun | undefined;
+      /** What the hooks or Git printed about the last commit, until another file is looked at. */
+      commitReport?: readonly string[] | undefined;
       comments: Array<{ readonly path: string; readonly comment: string }>;
       isLoading?: boolean | undefined;
       /** Why the changes could not be read. */
@@ -156,7 +169,9 @@ export type ActiveWorkspaceModal =
     }
   | {
       readonly kind: 'mcp';
-      mode: 'browse' | 'form';
+      mode: 'browse' | 'form' | 'sign-in';
+      codeDraft: string;
+      programSignIn?: ProgramSignInView | undefined;
       servers: McpWorkspaceServerEntry[];
       query: string;
       selectedIndex: number;
@@ -240,7 +255,11 @@ export type ActiveWorkspaceModal =
       deleteHint?: string | undefined;
       items: ResourceInspectorItem[];
       query: string;
+      /** What the daemon found for a query, best match first, as far as it is read. */
+      found?: { readonly query: string; readonly items: readonly ResourceInspectorItem[]; readonly total: number } | undefined;
       selectedIndex: number;
+      /** The selected item is open to be read whole, from this row on. */
+      readFrom?: number | undefined;
       statusNotice?: string | undefined;
     }
   | {
@@ -305,6 +324,8 @@ export type ActiveWorkspaceModal =
       selectedIndex: number;
       confirmAction?: PluginConfirmAction | undefined;
       statusNotice?: string | undefined;
+      /** Of the selected row, or of the one whose log is open. */
+      log?: PluginLogView | undefined;
     }
   | {
       readonly kind: 'panels';
@@ -338,6 +359,14 @@ export type ActiveWorkspaceModal =
         isDefault: boolean;
       };
     }
+  | (MailScreen & {
+      readonly kind: 'mail';
+      /** Goes up when something on it changes, which draws it again. */
+      change: number;
+      /** New mail is being fetched from the accounts. */
+      isSyncing: boolean;
+      readonly filesOnTheWay: Set<string>;
+    })
   | (UsageScreen & {
       readonly kind: 'usage';
       /** Goes up when something on it changes, which draws it again. */
@@ -1496,7 +1525,7 @@ function drawReplyEnd(s: TuiSessionState, { usage, state, error }: ReplyEnd): re
 
 function programToSignInTo(s: TuiSessionState): string | undefined {
   const program = programOf(getActiveSession(s));
-  return program && accountLoginName({ driverId: program.driverId, acpAgentId: program.acpAgentId, profileId: program.accountId });
+  return program?.acpAgentId ?? program?.driverId;
 }
 
 export function pruneTranscriptOverflow(s: TuiSessionState): void {

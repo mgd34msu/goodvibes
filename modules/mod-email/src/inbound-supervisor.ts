@@ -38,6 +38,8 @@ export interface InboundTriageNotice {
   readonly subject: string;
   readonly matchedExpectationIds: readonly string[];
   readonly receivedAt: number;
+  /** The `Message-ID` the mail carries, the same on every machine that fetches it. */
+  readonly messageId?: string | undefined;
 }
 
 export interface InboundMailSupervisorOptions {
@@ -353,6 +355,7 @@ export class InboundMailSupervisor {
     readonly receivedAt: number;
     /** When the mail reached the mailbox, where that differs from the date it carries. */
     readonly arrivedAt?: number | undefined;
+    readonly messageId?: string | undefined;
   }): InboundTriageNotice {
     const arrivedAt = msg.arrivedAt ?? msg.receivedAt;
     const now = Date.now();
@@ -386,6 +389,7 @@ export class InboundMailSupervisor {
       subject: msg.subject,
       matchedExpectationIds: matchedIds,
       receivedAt: msg.receivedAt,
+      ...(msg.messageId ? { messageId: msg.messageId } : {}),
     };
     if (matchedIds.length > 0) {
       this.onNotice?.(notice);

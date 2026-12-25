@@ -4,7 +4,8 @@ import { officeText } from './office-text.ts';
 import type { OfficeKind } from './office.ts';
 
 export interface OfficeTextRequest {
-  readonly path: string;
+  /** Where the file is, or the file itself. */
+  readonly file: string | Uint8Array;
   readonly kind: OfficeKind;
 }
 
@@ -20,7 +21,8 @@ self.onmessage = ({ data }) => {
   const fail = (isRejected: boolean) => (err: unknown): void => {
     self.postMessage({ error: err instanceof Error ? err.message : String(err), isRejected });
   };
-  void readFile(data.path).then(
+  const { file } = data;
+  void (typeof file === 'string' ? readFile(file) : Promise.resolve(file)).then(
     (bytes) => officeText(data.kind, bytes).then((text) => self.postMessage({ text }), fail(true)),
     fail(false),
   );

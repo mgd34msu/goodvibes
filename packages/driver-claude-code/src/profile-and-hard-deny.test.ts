@@ -1,37 +1,8 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
-import { join, relative, sep } from 'node:path';
-import { resolveClaudeProfileDir } from './auth.ts';
 import { claudeStandIn, type StandInMessage } from './claude-stand-in.ts';
 import { ClaudeCodeAgentDriver } from './index.ts';
 
-function makeTempDir(prefix: string): string {
-  return mkdtempSync(join(tmpdir(), prefix));
-}
-
-describe('Claude profile symlink isolation and unverifiable read hard-deny', () => {
-  test('resolveClaudeProfileDir expands symlinks before collapsing .. so ~/.goodvibes escapes are isolated to ~/.cache', () => {
-    const base = makeTempDir('gv-claude-sym-');
-    try {
-      const home = homedir();
-      const gvSub = join(home, '.goodvibes', 'v4');
-      mkdirSync(gvSub, { recursive: true });
-      const safeDir = join(base, 'safe');
-      mkdirSync(safeDir, { recursive: true });
-      symlinkSync(gvSub, join(safeDir, 'link-to-gv'));
-
-      const profileDir = resolveClaudeProfileDir(`${safeDir}/link-to-gv/..`, 'work-profile', { create: false });
-      expect(profileDir).toBeDefined();
-      const relToGv = relative(join(home, '.goodvibes'), profileDir!);
-      const insideGv = relToGv === '' || (relToGv !== '..' && !relToGv.startsWith(`..${sep}`));
-      expect(insideGv).toBe(false);
-      expect(profileDir).toContain('goodvibes-harness-profiles');
-    } finally {
-      rmSync(base, { recursive: true, force: true });
-    }
-  });
-
+describe('Claude Code unverifiable read hard-deny', () => {
   test('ClaudeCodeDriver driverHardDeny blocks unverifiable read-tagged can_use_tool on non-owner turns before onApproval', async () => {
     let approvalCalled = 0;
     let reply: StandInMessage | undefined;

@@ -20,16 +20,22 @@ export type WorkspaceTrustAnswer =
   /** `isRefused`: the user has said now or earlier that the folder is not trusted. */
   | { readonly isRefused: boolean };
 
-async function trustOf(client: GoodVibesClient, path: string): Promise<'trusted' | 'untrusted' | 'unknown' | undefined> {
+interface FolderTrust {
+  /** What is trusted is the project, whichever folder in it the window was started in. */
+  readonly folder: string;
+  readonly status?: 'trusted' | 'untrusted' | 'unknown' | undefined;
+}
+
+async function trustOf(client: GoodVibesClient, path: string): Promise<FolderTrust> {
   const check = await client
-    .call<{ status?: 'trusted' | 'untrusted' | 'unknown' }>('workspace.trust.status', { path })
+    .call<{ path?: string; status?: FolderTrust['status'] }>('workspace.trust.status', { path, orProjectAbove: true })
     .catch(() => null);
-  return check?.status;
+  return { folder: check?.path ?? path, status: check?.status };
 }
 
 /** Whether the user has said that this folder is not trusted. */
 export async function isFolderRefused(client: GoodVibesClient, path: string): Promise<boolean> {
-  return await trustOf(client, path) === 'untrusted';
+  return (await trustOf(client, path)).status === 'untrusted';
 }
 
 /** The keyboard as the terminal gives it: whole lines, which it shows itself. */
@@ -170,24 +176,18 @@ export async function askWorkspaceTrust(input: {
   const isRealTtyInput = options.stdin === undefined
     ? Boolean(process.stdin.isTTY && process.stdout.isTTY)
     : Boolean(inputStream.isTTY);
-  const hasRepoLocalSkills =
-    existsSync(join(cwd, '.goodvibes', 'skills'))
-    || existsSync(join(cwd, '.agents', 'skills'));
 
-  if (
-    !isInteractiveTty
-    || parsed.sshTarget
-    || parsed.trust
-    || parsed.resumeSessionId
-    || parsed.continueLast
-    || !(isRealTtyInput || hasRepoLocalSkills)
-  ) {
+  if (!isInteractiveTty || parsed.sshTarget || parsed.trust || parsed.resumeSessionId || parsed.continueLast) {
     return { isRefused: false };
   }
-  const known = await trustOf(client, cwd);
-  if (known !== 'unknown') return { isRefused: known === 'untrusted' };
+  const { folder, status } = await trustOf(client, cwd);
+  if (status !== 'unknown') return { isRefused: status === 'untrusted' };
+  const hasRepoLocalSkills =
+    existsSync(join(folder, '.goodvibes', 'skills'))
+    || existsSync(join(folder, '.agents', 'skills'));
+  if (!isRealTtyInput && !hasRepoLocalSkills) return { isRefused: false };
 
-  const question = `Trust workspace ${sanitizeDisplayText(cwd)}? [Y/n] `;
+  const question = `Trust workspace ${sanitizeDisplayText(folder)}? [Y/n] `;
   let typed: YesNoAnswer;
   if (!typedAhead && inputStream.readableEnded) {
     out(question);
@@ -200,12 +200,12 @@ export async function askWorkspaceTrust(input: {
   const hasEnded = typed === 'ended';
   const trusted = typed !== 'ended' && ['', 'y', 'yes'].includes(typed.answer.trim().toLowerCase());
   if (hasEnded && !typedAhead) out('\n');
-  await client.call('workspace.trust.set', { path: cwd, trusted }).catch(() => {});
+  await client.call('workspace.trust.set', { path: folder, trusted }).catch(() => {});
   if (!parsed.quiet) {
     out(
       trusted
-        ? `Trusted workspace ${sanitizeDisplayText(cwd)} (repo-local skills enabled).\n`
-        : `Kept workspace ${sanitizeDisplayText(cwd)} restricted (repo-local skills inactive).\n`,
+        ? `Trusted workspace ${sanitizeDisplayText(folder)} (repo-local skills enabled, Git hooks run on commits).\n`
+        : `Kept workspace ${sanitizeDisplayText(folder)} restricted (repo-local skills and Git hooks inactive).\n`,
     );
   }
   return hasEnded || inputStream.readableEnded ? { exitCode: 0 } : { isRefused: !trusted };

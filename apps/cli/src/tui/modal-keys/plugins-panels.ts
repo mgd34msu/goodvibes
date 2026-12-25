@@ -1,5 +1,4 @@
 import { programCommandSummary, type ProgramCommands } from '@goodvibes/contracts';
-import type { PluginTrustTier } from '@goodvibes/tools-core';
 import {
   extractPluginPanelsFromList,
   formatPluginPanelActionResult,
@@ -19,10 +18,13 @@ import {
   extractPanelInteractiveTargets,
   filterPluginManagerItems,
   getPanelKey,
+  TRUST_TIERS,
   type PluginBundleSummaryEntry,
   type PluginModalEntry,
   type PluginPanelModalEntry,
+  type PluginTrustChoice,
 } from '../modals/plugins-panels.ts';
+import { followSelectedLog, handleLogKey, openLog } from '../plugin-log.ts';
 import {
   appendTextToTranscript,
   showNote,
@@ -31,7 +33,7 @@ import {
   type TuiSessionState,
 } from '../tui-state.ts';
 import { deleteLastCodePoint } from '../width.ts';
-import type { ModalKeyEvent, ModalNav } from './loaders.ts';
+import { listStep, type ModalKeyEvent, type ModalNav } from './loaders.ts';
 
 const MAX_PLUGIN_STATUS_SLOTS = 16;
 const MAX_PLUGIN_WIDGET_SLOTS = 8;
@@ -299,7 +301,7 @@ export async function openPluginsWorkspaceModal(
 ): Promise<void> {
   const data = await loadPluginsAndBundles(tui);
   if (isStaleOpen()) return;
-  tui.activeWorkspaceModal = {
+  const wm: Extract<ActiveWorkspaceModal, { kind: 'plugins' }> = {
     kind: 'plugins',
     plugins: [...data.plugins],
     bundles: [...data.bundles],
@@ -307,6 +309,8 @@ export async function openPluginsWorkspaceModal(
     selectedIndex: 0,
     statusNotice: data.problem,
   };
+  tui.activeWorkspaceModal = wm;
+  followSelectedLog(tui, actions, wm);
   actions.renderNow();
 }
 
@@ -352,6 +356,7 @@ export async function refreshActivePluginModal(
     const items = filterPluginManagerItems(wm.plugins, wm.bundles, wm.query);
     if (items.length === 0) wm.selectedIndex = 0;
     else if (wm.selectedIndex >= items.length) wm.selectedIndex = items.length - 1;
+    followSelectedLog(tui, actions, wm);
     actions.renderNow();
     return;
   }
@@ -374,12 +379,77 @@ export async function refreshActivePluginModal(
   }
 }
 
-function nextSafeTrustTier(currentTier: string): PluginTrustTier {
-  const lower = currentTier.toLowerCase();
-  return lower === 'untrusted' ? 'limited' : 'untrusted';
+/** Sets the tier that is selected; the service ties it to the installed files and starts or stops the plugin. */
+function setTrust(tui: TuiSessionState, actions: TuiSessionActions, wm: Extract<ActiveWorkspaceModal, { kind: 'plugins' }>, choice: PluginTrustChoice): void {
+  const { hostGen } = tui;
+  const { pluginId, pluginKind: kind = 'plugin', selectedTier: tier } = choice;
+  const name = `"${sanitizeDisplayText(pluginId)}"`;
+  wm.confirmAction = undefined;
+  if (tier === choice.currentTier) {
+    actions.renderNow();
+    return;
+  }
+  const done = tier === 'untrusted' ? `${name} is not trusted any more` : `${name} is ${tier} now`;
+  wm.statusNotice = `Setting the trust of ${name}…`;
+  actions.renderNow();
+  void tui.client
+    .call<{
+      readonly plugins?: ReadonlyArray<{ readonly id: string; readonly kind?: string; readonly state: string; readonly reason?: string }>;
+    }>('plugins.trust.set', { id: pluginId, kind, tier, ...(tier === 'trusted' ? { confirmed: true } : {}) })
+    .then(async (res) => {
+      if (tui.closed || tui.hostGen !== hostGen) return;
+      await actions.refreshPluginCommands?.();
+      if (tui.activeWorkspaceModal !== wm) return;
+      const now = (Array.isArray(res?.plugins) ? res.plugins : [])
+        .find((p) => p.id === pluginId && (p.kind ?? 'plugin') === kind);
+      wm.statusNotice = tier !== 'untrusted' && now !== undefined && now.state !== 'active'
+        ? failedNotice(`${done}, but it does not run: ${sanitizeDisplayText(now.reason ?? now.state)}`)
+        : doneNotice(done);
+      await refreshActivePluginModal(tui, actions);
+    })
+    .catch((err) => {
+      if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+      wm.statusNotice = sanitizeDisplayText(failure(err, `The trust of ${name} was not changed`));
+      actions.renderNow();
+    });
+}
+
+function handleTrustChoiceKey(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  wm: Extract<ActiveWorkspaceModal, { kind: 'plugins' }>,
+  choice: PluginTrustChoice,
+  ev: ModalKeyEvent,
+  nav: ModalNav,
+): void {
+  if (nav === 'choose' || ev.name === 'return' || ev.name === 'enter') {
+    setTrust(tui, actions, wm, choice);
+    return;
+  }
+  const step = nav === 'move-up' || ev.name === 'up' ? -1 : nav === 'move-down' || ev.name === 'down' ? 1 : 0;
+  if (step === 0) return;
+  const at = TRUST_TIERS.findIndex(({ tier }) => tier === choice.selectedTier);
+  const next = TRUST_TIERS[(at + step + TRUST_TIERS.length) % TRUST_TIERS.length];
+  if (next) wm.confirmAction = { ...choice, selectedTier: next.tier };
+  actions.renderNow();
 }
 
 export function handlePluginsModalKey(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  wm: Extract<ActiveWorkspaceModal, { kind: 'plugins' }>,
+  ev: ModalKeyEvent,
+  nav: ModalNav,
+): void {
+  if (wm.log?.isOpen) {
+    handleLogKey(tui, actions, wm.log, ev, nav);
+    return;
+  }
+  handlePluginListKey(tui, actions, wm, ev, nav);
+  followSelectedLog(tui, actions, wm);
+}
+
+function handlePluginListKey(
   tui: TuiSessionState,
   actions: TuiSessionActions,
   wm: Extract<ActiveWorkspaceModal, { kind: 'plugins' }>,
@@ -392,58 +462,32 @@ export function handlePluginsModalKey(
   // What failed is told until the next key.
   if (isFailure(wm.statusNotice)) wm.statusNotice = undefined;
 
+  if (wm.confirmAction?.kind === 'trust') {
+    handleTrustChoiceKey(tui, actions, wm, wm.confirmAction, ev, nav);
+    return;
+  }
   if (wm.confirmAction) {
     const pending = wm.confirmAction;
     if (ev.name === 'return' || ev.name === 'enter' || (!ev.ctrl && !ev.alt && ev.char?.toLowerCase() === 'y')) {
       wm.confirmAction = undefined;
       const hostGen = tui.hostGen;
-      if (pending.kind === 'unload') {
-        wm.statusNotice = `Unloading "${sanitizeDisplayText(pending.pluginId)}"…`;
-        actions.renderNow();
-        void tui.client
-          .call<Record<string, unknown>>('plugins.unload', { id: pending.pluginId })
-          .then(async () => {
-            if (tui.closed || tui.hostGen !== hostGen) return;
-            await actions.refreshPluginCommands?.();
-            if (tui.activeWorkspaceModal === wm) {
-              wm.statusNotice = doneNotice(`Unloaded "${sanitizeDisplayText(pending.pluginId)}"`);
-              await refreshActivePluginModal(tui, actions);
-            }
-          })
-          .catch((err) => {
-            if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-            wm.statusNotice = sanitizeDisplayText(failure(err, 'Unload failed'));
-            actions.renderNow();
-          });
-      } else {
-        const tier: PluginTrustTier = pending.targetTier ?? 'limited';
-        const kind = pending.pluginKind ?? 'plugin';
-        const name = `"${sanitizeDisplayText(pending.pluginId)}"`;
-        const done = tier === 'untrusted' ? `${name} is not trusted any more` : `${name} is trusted as ${tier}`;
-        wm.statusNotice = `Setting the trust of ${name}…`;
-        actions.renderNow();
-        // The service ties the trust to the installed files and starts or stops the plugin.
-        void tui.client
-          .call<{
-            readonly plugins?: ReadonlyArray<{ readonly id: string; readonly kind?: string; readonly state: string; readonly reason?: string }>;
-          }>('plugins.trust.set', { id: pending.pluginId, kind, tier })
-          .then(async (res) => {
-            if (tui.closed || tui.hostGen !== hostGen) return;
-            await actions.refreshPluginCommands?.();
-            if (tui.activeWorkspaceModal !== wm) return;
-            const now = (Array.isArray(res?.plugins) ? res.plugins : [])
-              .find((p) => p.id === pending.pluginId && (p.kind ?? 'plugin') === kind);
-            wm.statusNotice = tier !== 'untrusted' && now !== undefined && now.state !== 'active'
-              ? failedNotice(`${done}, but it does not run: ${sanitizeDisplayText(now.reason ?? now.state)}`)
-              : doneNotice(done);
+      wm.statusNotice = `Unloading "${sanitizeDisplayText(pending.pluginId)}"…`;
+      actions.renderNow();
+      void tui.client
+        .call<Record<string, unknown>>('plugins.unload', { id: pending.pluginId })
+        .then(async () => {
+          if (tui.closed || tui.hostGen !== hostGen) return;
+          await actions.refreshPluginCommands?.();
+          if (tui.activeWorkspaceModal === wm) {
+            wm.statusNotice = doneNotice(`Unloaded "${sanitizeDisplayText(pending.pluginId)}"`);
             await refreshActivePluginModal(tui, actions);
-          })
-          .catch((err) => {
-            if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-            wm.statusNotice = sanitizeDisplayText(failure(err, `The trust of ${name} was not changed`));
-            actions.renderNow();
-          });
-      }
+          }
+        })
+        .catch((err) => {
+          if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+          wm.statusNotice = sanitizeDisplayText(failure(err, 'Unload failed'));
+          actions.renderNow();
+        });
       return;
     }
     if (!ev.ctrl && !ev.alt && ev.char?.toLowerCase() === 'n') {
@@ -454,6 +498,16 @@ export function handlePluginsModalKey(
     return;
   }
 
+  if (ev.name === 'pageup' || ev.name === 'home') {
+    wm.selectedIndex = Math.max(0, clamped - listStep(ev));
+    actions.renderNow();
+    return;
+  }
+  if (ev.name === 'pagedown' || ev.name === 'end') {
+    wm.selectedIndex = Math.min(Math.max(0, items.length - 1), clamped + listStep(ev));
+    actions.renderNow();
+    return;
+  }
   if (nav === 'move-up' || ev.name === 'up') {
     if (items.length > 0) wm.selectedIndex = (clamped - 1 + items.length) % items.length;
     actions.renderNow();
@@ -464,15 +518,8 @@ export function handlePluginsModalKey(
     actions.renderNow();
     return;
   }
-  if (ev.ctrl && ev.name === 'r') {
-    wm.statusNotice = 'Refreshing plugins…';
-    actions.renderNow();
-    void refreshActivePluginModal(tui, actions).then((problem) => {
-      if (!tui.closed && tui.activeWorkspaceModal === wm) {
-        wm.statusNotice = problem ?? doneNotice('Refreshed plugins');
-        actions.renderNow();
-      }
-    });
+  if (nav === 'choose' || ev.name === 'return' || ev.name === 'enter') {
+    if (wm.log) openLog(actions, wm.log);
     return;
   }
   if (ev.ctrl && ev.name === 'u') {
@@ -481,59 +528,60 @@ export function handlePluginsModalKey(
     actions.renderNow();
     return;
   }
-  if (wm.query.length === 0 && !ev.ctrl && !ev.alt && ev.char) {
-    const ch = ev.char.toLowerCase();
-    if (ch === 'r') {
-      const hostGen = tui.hostGen;
-      wm.statusNotice = 'Reloading plugins…';
-      actions.renderNow();
-      void tui.client
-        .call<Record<string, unknown>>('plugins.reload', {})
-        .then(async (res) => {
-          if (tui.closed || tui.hostGen !== hostGen) return;
-          const summary = summarizePluginsReloadResponse(res);
-          await actions.refreshPluginCommands?.();
-          if (tui.activeWorkspaceModal === wm) {
-            const text = `Reloaded ${summary.count ?? 0} plugin(s)`;
-            wm.statusNotice = summary.failedCount > 0 ? failedNotice(`${text} (${summary.failedCount} failed)`) : doneNotice(text);
-            await refreshActivePluginModal(tui, actions);
-          }
-        })
-        .catch((err) => {
-          if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-          wm.statusNotice = sanitizeDisplayText(failure(err, 'Reload failed'));
-          actions.renderNow();
-        });
-      return;
+  if (ev.ctrl && ev.name === 'r') {
+    const hostGen = tui.hostGen;
+    wm.statusNotice = 'Reloading plugins…';
+    actions.renderNow();
+    void tui.client
+      .call<Record<string, unknown>>('plugins.reload', {})
+      .then(async (res) => {
+        if (tui.closed || tui.hostGen !== hostGen) return;
+        const summary = summarizePluginsReloadResponse(res);
+        await actions.refreshPluginCommands?.();
+        if (tui.activeWorkspaceModal !== wm) return;
+        const text = `Reloaded ${summary.count ?? 0} plugin(s)`;
+        wm.statusNotice = summary.failedCount > 0 ? failedNotice(`${text} (${summary.failedCount} failed)`) : doneNotice(text);
+        const problem = await refreshActivePluginModal(tui, actions);
+        if (!problem || tui.closed || tui.activeWorkspaceModal !== wm) return;
+        wm.statusNotice = problem;
+        actions.renderNow();
+      })
+      .catch((err) => {
+        if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+        wm.statusNotice = sanitizeDisplayText(failure(err, 'Reload failed'));
+        actions.renderNow();
+      });
+    return;
+  }
+  if (ev.ctrl && ev.name === 'd') {
+    if (focused?.entryKind === 'plugin') {
+      wm.confirmAction = { kind: 'unload', pluginId: focused.plugin.id };
+    } else {
+      wm.statusNotice = 'Select a runtime plugin to unload';
     }
-    if (ch === 'u') {
-      if (focused?.entryKind === 'plugin') {
-        wm.confirmAction = { kind: 'unload', pluginId: focused.plugin.id };
-      } else {
-        wm.statusNotice = 'Select a runtime plugin to unload';
-      }
-      actions.renderNow();
-      return;
+    actions.renderNow();
+    return;
+  }
+  if (ev.ctrl && ev.name === 't') {
+    if (focused) {
+      const target = focused.entryKind === 'plugin' ? focused.plugin : focused.bundle;
+      const currentTier = TRUST_TIERS.find(({ tier }) => tier === target.trustTier)?.tier ?? 'untrusted';
+      wm.confirmAction = {
+        kind: 'trust',
+        pluginId: target.id,
+        ...(target.kind ? { pluginKind: target.kind } : {}),
+        currentTier,
+        selectedTier: currentTier,
+      };
+    } else {
+      wm.statusNotice = 'Select a plugin or bundle to set its trust';
     }
-    if (ch === 't') {
-      if (focused) {
-        const target = focused.entryKind === 'plugin' ? focused.plugin : focused.bundle;
-        wm.confirmAction = {
-          kind: 'trust',
-          pluginId: target.id,
-          ...(target.kind ? { pluginKind: target.kind } : {}),
-          targetTier: nextSafeTrustTier(target.trustTier),
-        };
-      } else {
-        wm.statusNotice = 'Select a plugin or bundle to update trust tier';
-      }
-      actions.renderNow();
-      return;
-    }
-    if (ch === 'p') {
-      void actions.openWorkspaceModal('panels');
-      return;
-    }
+    actions.renderNow();
+    return;
+  }
+  if (ev.ctrl && ev.name === 'p') {
+    void actions.openWorkspaceModal('panels');
+    return;
   }
   if (ev.name === 'backspace') {
     wm.query = deleteLastCodePoint(wm.query);
@@ -613,6 +661,11 @@ export function handlePanelsModalKey(
     return;
   }
 
+  if ((ev.name === 'home' || ev.name === 'end') && wm.panels.length > 1) {
+    wm.selectedPanelIndex = ev.name === 'home' ? 0 : wm.panels.length - 1;
+    renderSelectedPluginPanel(tui, actions, wm);
+    return;
+  }
   if (nav === 'move-up' || ev.name === 'up') {
     if (wm.panels.length > 1) {
       wm.selectedPanelIndex = (wm.selectedPanelIndex - 1 + wm.panels.length) % wm.panels.length;
@@ -742,10 +795,18 @@ export function handlePluginsPanelsMouseHit(
   actions: TuiSessionActions,
   hitId: string,
 ): boolean {
+  if (hitId.startsWith('trust:') && tui.activeWorkspaceModal?.kind === 'plugins') {
+    const choice = tui.activeWorkspaceModal.confirmAction;
+    const clicked = TRUST_TIERS.find(({ tier }) => hitId === `trust:${tier}`);
+    if (clicked && choice?.kind === 'trust') setTrust(tui, actions, tui.activeWorkspaceModal, { ...choice, selectedTier: clicked.tier });
+    return true;
+  }
   if (hitId.startsWith('plugin:') && tui.activeWorkspaceModal?.kind === 'plugins') {
     const idx = Number.parseInt(hitId.slice('plugin:'.length), 10);
     if (Number.isFinite(idx) && idx >= 0) {
+      if (tui.activeWorkspaceModal.confirmAction?.kind === 'trust') tui.activeWorkspaceModal.confirmAction = undefined;
       tui.activeWorkspaceModal.selectedIndex = idx;
+      followSelectedLog(tui, actions, tui.activeWorkspaceModal);
       actions.renderNow();
     }
     return true;

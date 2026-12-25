@@ -1,6 +1,14 @@
 import { relative, resolve } from 'node:path';
-import { readWholeList } from '@goodvibes/client-runtime';
-import { parseDiffLines, unrefTimer } from '@goodvibes/contracts';
+import { contractRounds, readWholeList, unchangeableReason, type ChangeableContract } from '@goodvibes/client-runtime';
+import {
+  parseDiffLines,
+  SCHEDULES_AND_WATCHERS,
+  scheduleTimeText,
+  unrefTimer,
+  type ListedSchedule,
+  type McpServerAfterCalls,
+  type McpServerSignIn,
+} from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { runContained } from '@goodvibes/sandbox';
 import type { ResourceInspectorModalKind } from '../../commands.ts';
@@ -26,6 +34,12 @@ import { sessionFolder, type ActiveWorkspaceModal, type TuiSessionActions, type 
 export type ModalKeyEvent = Extract<TerminalEvent, { kind: 'key' }>;
 export type ModalNav = ReturnType<KeybindingsManager['translateNavigation']>;
 
+/** How far a key goes through a list: Home and End to its first and last entry, however many there are. */
+export function listStep(ev: ModalKeyEvent): number {
+  if (ev.name === 'home' || ev.name === 'end') return Number.POSITIVE_INFINITY;
+  return ev.name === 'pageup' || ev.name === 'pagedown' ? 5 : 1;
+}
+
 function safeFormatIsoTime(ts: unknown): string {
   const d = new Date(typeof ts === 'number' || typeof ts === 'string' ? ts : NaN);
   if (Number.isNaN(d.getTime())) return '--:--:--';
@@ -43,18 +57,18 @@ export function projectFolder(tui: TuiSessionState): string {
   return projects.find((project) => project.id === projectId)?.path ?? tui.cwd;
 }
 
-interface RpcMcpServer {
+interface RpcMcpServer extends McpServerSignIn {
   readonly id: string;
   readonly project?: string | undefined;
   readonly transport?: string | undefined;
   readonly toolCount?: number | undefined;
   readonly status?: string | undefined;
   readonly target?: string | undefined;
-  readonly oauthConnected?: boolean | undefined;
   readonly lastError?: string | undefined;
   readonly lastAttemptAt?: number | undefined;
   readonly nextRetryAt?: number | undefined;
   readonly attemptCount?: number | undefined;
+  readonly afterCalls?: McpServerAfterCalls | undefined;
   readonly changedTools?: readonly string[] | undefined;
 }
 
@@ -63,6 +77,14 @@ export async function readMcpServers(tui: TuiSessionState): Promise<McpWorkspace
   const listed = await tui.client.call<{ servers?: RpcMcpServer[] }>('mcp.servers.list', {});
   const here = projectFolder(tui);
   return (listed.servers ?? []).map((srv) => mapRpcMcpServerEntry(srv, here));
+}
+
+/** The selected server stays selected. */
+export function showMcpServers(wm: Extract<ActiveWorkspaceModal, { kind: 'mcp' }>, servers: McpWorkspaceServerEntry[]): void {
+  const selected = filterMcpServers(wm.servers, wm.query)[wm.selectedIndex]?.id;
+  wm.servers = servers;
+  const at = filterMcpServers(servers, wm.query).findIndex((srv) => srv.id === selected);
+  if (at !== -1) wm.selectedIndex = at;
 }
 
 const MCP_REFRESH_MS = 3_000;
@@ -85,10 +107,7 @@ export function keepMcpModalUpToDate(
     void readMcpServers(tui)
       .then((servers) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.mcpLoadSeq !== mcpLoadSeq || tui.activeWorkspaceModal !== wm) return;
-        const selected = filterMcpServers(wm.servers, wm.query)[wm.selectedIndex]?.id;
-        wm.servers = servers;
-        const at = filterMcpServers(servers, wm.query).findIndex((srv) => srv.id === selected);
-        if (at !== -1) wm.selectedIndex = at;
+        showMcpServers(wm, servers);
         renderNow();
       })
       .catch(() => {})
@@ -127,7 +146,10 @@ function mapRpcMcpServerEntry(
     status,
     toolCount: srv.toolCount ?? 0,
     target: redactLocalText(srv.target ?? ''),
-    ...(srv.oauthConnected ? { oauthConnected: true } : {}),
+    needsSignIn: srv.needsSignIn,
+    signedIn: srv.signedIn,
+    signIn: srv.signIn,
+    afterCalls: srv.afterCalls,
     ...(typeof srv.lastError === 'string' && srv.lastError.length > 0
       ? { lastError: redactLocalText(srv.lastError) }
       : {}),
@@ -207,6 +229,22 @@ function channelItem(c: ChannelProfileEntry): ResourceInspectorItem {
   };
 }
 
+export interface MemoryEntry {
+  readonly id: string;
+  readonly title: string;
+  readonly content: string;
+}
+
+export function memoryItem(m: MemoryEntry): ResourceInspectorItem {
+  return {
+    id: m.id,
+    label: m.title,
+    desc: m.id,
+    status: 'ok',
+    detailLines: [m.content, '', `ID: ${m.id}`, 'Press Ctrl+D to delete this memory.'],
+  };
+}
+
 export async function loadResourceInspector(
   tui: TuiSessionState,
   resourceKind: ResourceInspectorModalKind,
@@ -220,19 +258,18 @@ export async function loadResourceInspector(
 }> {
   switch (resourceKind) {
     case 'memory': {
-      const res = await callAutoEnableRpc<{ memories?: Array<{ id: string; title: string; content: string }> }>(tui, 'mod-memory', 'memory.list', {}).catch(() => ({ memories: [] }));
-      const list = Array.isArray(res?.memories) ? res.memories : [];
+      const list = await readWholeList(async (offset) => {
+        const res = await callAutoEnableRpc<{ memories: MemoryEntry[]; total?: number }>(
+          tui, 'mod-memory', 'memory.list', { limit: 500, offset },
+        );
+        // A daemon up to 4.4.0 gives no total, and always the first 500
+        return { items: res.memories, total: res.total ?? 0 };
+      }).catch(() => []);
       return {
         title: 'Persistent Memory',
         emptyMessage: 'No memories saved yet. Use /memory save <title> :: <content>.',
         deleteHint: 'delete',
-        items: list.map((m) => ({
-          id: m.id,
-          label: m.title,
-          desc: m.id,
-          status: 'ok' as const,
-          detailLines: [m.content, '', `ID: ${m.id}`, 'Press Ctrl+D to delete this memory.'],
-        })),
+        items: list.map(memoryItem),
       };
     }
     case 'knowledge': {
@@ -339,21 +376,37 @@ export async function loadResourceInspector(
       };
     }
     case 'schedules': {
-      const res = await callAutoEnableRpc<{ schedules?: Array<{ id: string; name: string; projectId?: string; cron: string; enabled: boolean }> }>(tui, 'mod-schedules', 'schedules.list', {}).catch(() => ({ schedules: [] }));
+      const res = await callAutoEnableRpc<{
+        schedules?: Array<ListedSchedule & { id: string; name: string; projectId?: string; enabled: boolean }>;
+        defaultTimeZone?: string;
+        areOn?: boolean;
+      }>(tui, 'mod-schedules', 'schedules.list', {}).catch(() => undefined);
       const list = Array.isArray(res?.schedules) ? res.schedules : [];
+      const areOff = res?.areOn === false;
       return {
-        title: 'Cron Schedules',
-        emptyMessage: 'No cron schedules configured.',
+        title: 'Schedules',
+        emptyMessage: 'No schedules configured.',
         primaryHint: 'toggle on/off',
         deleteHint: 'delete',
-        items: list.map((s) => ({
-          id: s.id,
-          label: s.name,
-          desc: `${s.cron} · ${projectName(tui, s.projectId) ?? 'project used last'}`,
-          right: s.enabled ? 'on' : 'off',
-          status: s.enabled ? ('ok' as const) : ('off' as const),
-          detailLines: [`Cron: ${s.cron}`, `Runs in: ${projectName(tui, s.projectId) ?? 'the project used last'}`, `Status: ${s.enabled ? 'enabled' : 'disabled'}`, `ID: ${s.id}`, '', 'Press Enter to toggle enabled state, or Ctrl+D to delete.'],
-        })),
+        items: list.map((s) => {
+          const when = scheduleTimeText(s, res?.defaultTimeZone);
+          return {
+            id: s.id,
+            label: s.name,
+            desc: `${when} · ${projectName(tui, s.projectId) ?? 'project used last'}`,
+            right: s.enabled ? 'on' : 'off',
+            status: s.enabled ? ('ok' as const) : ('off' as const),
+            detailLines: [
+              `When: ${when}`,
+              `Runs in: ${projectName(tui, s.projectId) ?? 'the project used last'}`,
+              `Status: ${s.enabled ? 'enabled' : 'disabled'}`,
+              ...(areOff ? [`${SCHEDULES_AND_WATCHERS.whenOff} You turn them on in Settings.`] : []),
+              `ID: ${s.id}`,
+              '',
+              'Press Enter to toggle enabled state, or Ctrl+D to delete.',
+            ],
+          };
+        }),
       };
     }
     case 'channels': {
@@ -463,18 +516,27 @@ export async function loadResourceInspector(
       };
     }
     case 'work': {
-      const res = await callAutoEnableRpc<{ contracts?: Array<{ id: string; title: string; status: string }> }>(tui, 'mod-contracts', 'contracts.list', {}).catch(() => ({ contracts: [] }));
+      const res = await callAutoEnableRpc<{ contracts?: ChangeableContract[] }>(tui, 'mod-contracts', 'contracts.list', {}).catch(() => ({ contracts: [] }));
       const list = Array.isArray(res?.contracts) ? res.contracts : [];
       return {
         title: 'Work Contracts',
         emptyMessage: 'No autonomous work contracts yet. Use /work create <title> :: <goal>.',
+        primaryHint: 'open contract',
         items: list.map((c) => ({
           id: c.id,
           label: c.title,
           desc: c.id,
           right: c.status,
           status: c.status === 'active' || c.status === 'completed' ? ('ok' as const) : ('warn' as const),
-          detailLines: [`Status: ${c.status}`, `Contract ID: ${c.id}`],
+          detailLines: [
+            `Status: ${c.status}, ${contractRounds(c)}`,
+            `Goal: ${c.goal}`,
+            '',
+            c.structuredCriteria.length > 0 ? 'Criteria:' : 'No criteria.',
+            ...c.structuredCriteria.map(({ text }) => `- ${text}`),
+            '',
+            unchangeableReason(c) ?? 'Press Enter to run or change the contract. A change gives it new rounds.',
+          ],
         })),
       };
     }

@@ -265,6 +265,7 @@ const DISALLOWED_REPLICATED_SECRET_PREFIXES: readonly string[] = [
   'peer_link.',
   'oidc.',
   'provider.pool.',
+  'provider.connection.',
 ];
 
 const DISALLOWED_REPLICATED_SECRET_SUFFIXES: readonly string[] = [
@@ -286,7 +287,7 @@ const DISALLOWED_REPLICATED_SECRET_EXACT: ReadonlySet<string> = new Set([
  * blocks daemon-internal (`GOODVIBES_*`), local-vault namespaces (`payments.*`, `email.*`,
  * `calendar.*`, `channels.*`, `hooks.*`, `browser.*`, `mcp.*`, `remote.*`, `cluster.*`,
  * `cloudflare.*`, `CLOUDFLARE_*`, `OP_*`, `OTEL_*`, `push.*`, `HOME_ASSISTANT_*`,
- * `HOMEASSISTANT_*`, `HA_*`, `oidc.*`, `provider.pool.*`), daemon webhook/signing secrets,
+ * `HOMEASSISTANT_*`, `HA_*`, `oidc.*`, `provider.pool.*`, `provider.connection.*`), daemon webhook/signing secrets,
  * prototype keys, and malformed syntax.
  */
 export function isReplicableConfigSecretKey(secretKey: unknown): secretKey is string {

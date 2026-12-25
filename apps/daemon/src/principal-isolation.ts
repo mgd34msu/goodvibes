@@ -84,6 +84,7 @@ export const RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS = new Set<EventDomain>(['pty
 export const GUEST_VIEW_RPC_METHODS = new Set<string>([
   'shell.snapshot',
   'session.detail',
+  'session.file',
   'rooms.get',
   'rooms.list',
   'daemon.health',
@@ -142,7 +143,6 @@ export const USER_NON_ADMIN_DENIED_PREFIXES = [
   'hooks.',
   'ha.',
   'acp.',
-  'providers.credentials.',
   'secretPrompt.',
   'contracts.',
   'kanban.',
@@ -1045,6 +1045,8 @@ export function sanitizeGitRpcOutputForPrincipal<T>(
         ...rec,
         path: `[workspace]/${basename(rec['path']) || 'worktree'}`,
       };
+    } else if (method === 'git.commit.state' && typeof rec['trustFolder'] === 'string') {
+      out = { ...rec, trustFolder: `[workspace]/${basename(rec['trustFolder'])}` };
     } else if (method === 'git.checkpoint.create' && 'repoPath' in rec) {
       const { repoPath: _rp, ...rest } = rec;
       out = rest;

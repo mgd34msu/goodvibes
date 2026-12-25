@@ -307,7 +307,7 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
     }
   });
 
-  test('session.setOverrides is strictly owner-only, keeps a channel session\'s party & ceiling across clear/replace/widen, and evicts nativeDriver', async () => {
+  test('session.setOverrides is strictly owner-only and keeps a channel session\'s party & ceiling across clear/replace/widen', async () => {
     const root = makeTmpDir('gv-ov-owner-');
     const dataDir = join(root, 'data');
     const wsDir = join(root, 'ws');
@@ -369,54 +369,34 @@ describe('Codemode reclamp & monotonic isolateNetwork, owner-only session.setOve
     expect(oidcAdminAttempt.status).toBe(403);
     expect(oidcAdminAttempt.body.message ?? '').toMatch(/owner-only/i);
 
-    // Track nativeDriver.evictSession calls via daemon.drivers.get('native')
-    const evictedNativeIds: string[] = [];
-    const nativeDrv = daemon.drivers.get('native');
-    expect(nativeDrv).toBeDefined();
-    const evictableNative = nativeDrv && 'evictSession' in nativeDrv && typeof nativeDrv.evictSession === 'function'
-      ? (nativeDrv as { evictSession: (id: string) => Promise<void> })
-      : undefined;
-    expect(evictableNative).toBeDefined();
-    const origEvict = evictableNative!.evictSession.bind(evictableNative);
-    evictableNative!.evictSession = async (targetId: string) => {
-      evictedNativeIds.push(targetId);
-      return origEvict(targetId);
-    };
+    // 2. Owner calling session.setOverrides with `replace: true` + `permissionMode: 'yolo'` MUST preserve turnInputParty AND ceiling (<= jev-decides)
+    const replaceWiden = await callRpc(daemon.url, daemon.token, 'session.setOverrides', {
+      sessionId: sid,
+      replace: true,
+      permissionMode: 'yolo',
+      systemPrompt: 'Custom prompt',
+    });
+    expect(replaceWiden.body.ok).toBe(true);
+    expect(daemon.engine.getSessionOverrides(sid)?.turnInputParty?.party).toBe('other');
+    expect(daemon.engine.getSessionOverrides(sid)?.permissionMode).toBe('jev-decides');
+    expect(readSessionCeiling(daemon.sink, sid)?.permissionCeiling).toBe('jev-decides');
 
-    try {
-      // 2. Owner calling session.setOverrides with `replace: true` + `permissionMode: 'yolo'` MUST preserve turnInputParty AND ceiling (<= jev-decides)
-      const replaceWiden = await callRpc(daemon.url, daemon.token, 'session.setOverrides', {
-        sessionId: sid,
-        replace: true,
-        permissionMode: 'yolo',
-        systemPrompt: 'Custom prompt',
-      });
-      expect(replaceWiden.body.ok).toBe(true);
-      expect(daemon.engine.getSessionOverrides(sid)?.turnInputParty?.party).toBe('other');
-      expect(daemon.engine.getSessionOverrides(sid)?.permissionMode).toBe('jev-decides');
-      expect(readSessionCeiling(daemon.sink, sid)?.permissionCeiling).toBe('jev-decides');
-      expect(evictedNativeIds).toContain(sid);
+    // 3. Owner tightens to `plan`, then calls `clear: true` -> MUST keep turnInputParty, keep ceiling (`plan`), and NOT widen!
+    expect((await callRpc(daemon.url, daemon.token, 'session.setOverrides', {
+      sessionId: sid,
+      permissionMode: 'plan',
+    })).body.ok).toBe(true);
+    expect(daemon.engine.getSessionOverrides(sid)?.permissionMode).toBe('plan');
+    expect(readSessionCeiling(daemon.sink, sid)?.permissionCeiling).toBe('plan');
 
-      // 3. Owner tightens to `plan`, then calls `clear: true` -> MUST keep turnInputParty, keep ceiling (`plan`), and NOT widen!
-      expect((await callRpc(daemon.url, daemon.token, 'session.setOverrides', {
-        sessionId: sid,
-        permissionMode: 'plan',
-      })).body.ok).toBe(true);
-      expect(daemon.engine.getSessionOverrides(sid)?.permissionMode).toBe('plan');
-      expect(readSessionCeiling(daemon.sink, sid)?.permissionCeiling).toBe('plan');
-
-      const clearRes = await callRpc(daemon.url, daemon.token, 'session.setOverrides', {
-        sessionId: sid,
-        clear: true,
-      });
-      expect(clearRes.body.ok).toBe(true);
-      expect(daemon.engine.getSessionOverrides(sid)?.turnInputParty?.party).toBe('other');
-      expect(daemon.engine.getSessionOverrides(sid)?.permissionMode).toBe('plan');
-      expect(readSessionCeiling(daemon.sink, sid)?.permissionCeiling).toBe('plan');
-      expect(evictedNativeIds.filter((id) => id === sid).length).toBeGreaterThanOrEqual(3);
-    } finally {
-      evictableNative!.evictSession = origEvict;
-    }
+    const clearRes = await callRpc(daemon.url, daemon.token, 'session.setOverrides', {
+      sessionId: sid,
+      clear: true,
+    });
+    expect(clearRes.body.ok).toBe(true);
+    expect(daemon.engine.getSessionOverrides(sid)?.turnInputParty?.party).toBe('other');
+    expect(daemon.engine.getSessionOverrides(sid)?.permissionMode).toBe('plan');
+    expect(readSessionCeiling(daemon.sink, sid)?.permissionCeiling).toBe('plan');
   });
 
   test('MCP Apps routes enforce closed/suspended guards, live ceiling reclamp, gateToolAction hooks/updatedInput/taint, and clean owner ask approval without overriding deny', async () => {

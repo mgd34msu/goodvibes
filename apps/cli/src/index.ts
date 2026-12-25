@@ -13,5 +13,7 @@ const typedAhead = takeKeyboardAtOnce(argv);
 const { cleanLogOutput } = await import('@goodvibes/redaction');
 cleanLogOutput();
 const { runCli } = await import('./cli/runner.ts');
+const { outputWritten } = await import('./cli/output-written.ts');
 const code = await runCli({ argv, typedAhead });
+await outputWritten();
 process.exit(code);

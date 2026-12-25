@@ -1,4 +1,5 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
@@ -133,7 +134,7 @@ export async function probeRelayReachability(
   try {
     const resp = await requester(dest.url, dest.addresses, {
       method: 'GET',
-      headers: { accept: 'application/json', 'user-agent': 'GoodVibes-Relay-Probe/4.0' },
+      headers: { accept: 'application/json', 'user-agent': `GoodVibes-Relay-Probe/${GOODVIBES_VERSION}` },
       signal: AbortSignal.timeout(timeoutMs),
     });
     const latencyMs = Math.max(0, now() - start);

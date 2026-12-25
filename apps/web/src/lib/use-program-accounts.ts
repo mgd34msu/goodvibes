@@ -42,7 +42,7 @@ export function useProgramAccounts(client: GoodVibesClient, live: readonly Progr
   return {
     // What the service has sent since is newer than the answer.
     accounts: answer && (live === undefined || answer.live === live) ? answer.list.accounts : live,
-    shortening: answer?.list.shortening ?? {},
+    shortening: answer?.list.shortening,
     machine: answer?.list.machine,
     problem,
     read,

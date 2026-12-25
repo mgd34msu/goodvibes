@@ -4,13 +4,11 @@ import { parseRetryAfterMs } from './retry.ts';
 /**
  * Header-based live rate-limit usage tracker for `NativeAgentDriver`:
  * Captures `anthropic-ratelimit-*`, `openai-ratelimit-*`, `x-ratelimit-*`, `ratelimit-*`,
- * and `retry-after` headers observed on provider HTTP responses per `(providerId, slotId?)`
- * and synthesizes `DriverUsageLimits` snapshots for `NativeAgentDriver.probeUsage()`.
+ * and `retry-after` headers observed on a provider's HTTP responses and synthesizes `DriverUsageLimits` snapshots for `NativeAgentDriver.probeUsage()`.
  */
 
 export interface ProviderRateLimitSnapshot {
   readonly providerId: string;
-  readonly slotId?: string | undefined;
   readonly updatedAt: number;
   readonly statusCode?: number | undefined;
   readonly windows: readonly DriverUsageWindow[];
@@ -204,56 +202,42 @@ export class HeaderRateLimitTracker {
     this.now = options?.now ?? (() => Date.now());
   }
 
-  private keyFor(providerId: string, slotId?: string): string {
-    const p = providerId.trim().toLowerCase() || 'unknown';
-    const s = slotId?.trim().toLowerCase();
-    return s ? `${p}::${s}` : p;
-  }
-
   /** Record rate-limit headers from an observed HTTP response and return a live `DriverUsageLimits` if any headers matched. */
   recordResponseHeaders(
     providerId: string,
     headers: Headers,
     statusCode?: number,
-    slotId?: string,
   ): DriverUsageLimits | undefined {
     const now = this.now();
     const normalizedProvider = providerId.trim().toLowerCase() || 'provider';
     const windows = extractRateLimitWindowsFromHeaders(normalizedProvider, headers, statusCode, now);
     if (windows.length === 0) return undefined;
 
-    const labeledWindows = slotId?.trim()
-      ? windows.map((w) => ({ ...w, label: `${w.label} [${slotId.trim()}]` }))
-      : windows;
-    const key = this.keyFor(normalizedProvider, slotId);
-    if (this.snapshots.size >= this.maxEntries && !this.snapshots.has(key)) {
+    if (this.snapshots.size >= this.maxEntries && !this.snapshots.has(normalizedProvider)) {
       const oldest = this.snapshots.keys().next().value;
       if (oldest !== undefined) this.snapshots.delete(oldest);
     }
-    this.snapshots.set(key, {
+    this.snapshots.set(normalizedProvider, {
       providerId: normalizedProvider,
-      ...(slotId?.trim() ? { slotId: slotId.trim() } : {}),
       updatedAt: now,
       ...(statusCode !== undefined ? { statusCode } : {}),
-      windows: labeledWindows,
+      windows,
     });
     return {
       driverId: 'native',
       available: true,
       partial: true,
-      summary: labeledWindows.map((w) => `${w.label}: ${w.usedPct}%`).join(' · '),
-      windows: labeledWindows,
+      summary: windows.map((w) => `${w.label}: ${w.usedPct}%`).join(' · '),
+      windows,
     };
   }
 
-  /** Return all fresh snapshots (optionally filtered by `providerId` / `slotId`). */
+  /** Return all fresh snapshots (optionally only that of `providerId`). */
   getSnapshots(filter?: {
     readonly providerId?: string | undefined;
-    readonly slotId?: string | undefined;
   }): readonly ProviderRateLimitSnapshot[] {
     const now = this.now();
     const targetProv = filter?.providerId?.trim().toLowerCase();
-    const targetSlot = filter?.slotId?.trim().toLowerCase();
     const out: ProviderRateLimitSnapshot[] = [];
     for (const [k, snap] of this.snapshots.entries()) {
       if (now - snap.updatedAt > this.maxAgeMs) {
@@ -261,7 +245,6 @@ export class HeaderRateLimitTracker {
         continue;
       }
       if (targetProv && snap.providerId !== targetProv) continue;
-      if (targetSlot && (snap.slotId?.toLowerCase() ?? '') !== targetSlot) continue;
       out.push(snap);
     }
     return out;
@@ -270,7 +253,6 @@ export class HeaderRateLimitTracker {
   /** Build a `DriverUsageLimits` payload for `NativeAgentDriver.probeUsage()`. */
   toDriverUsageLimits(filter?: {
     readonly providerId?: string | undefined;
-    readonly slotId?: string | undefined;
   }): DriverUsageLimits {
     const fresh = this.getSnapshots(filter);
     const windows = fresh.flatMap((s) => s.windows);

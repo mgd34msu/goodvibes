@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppWindow, RefreshCw, ShieldAlert } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { isTauriDesktop } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeAtob } from '../lib/safe-browser.ts';
@@ -541,7 +542,7 @@ export function McpAppFrame(props: McpAppFrameProps) {
               id: requestId,
               result: {
                 protocolVersion: '2026-01-26',
-                hostInfo: { name: 'goodvibes-web', version: '4.1' },
+                hostInfo: { name: 'goodvibes-web', version: GOODVIBES_VERSION },
                 capabilities: {
                   resources: true,
                   tools: true,

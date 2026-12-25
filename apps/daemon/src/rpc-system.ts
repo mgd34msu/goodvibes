@@ -20,6 +20,7 @@ import {
   PROGRAM_SWITCHES,
   PURCHASE_WAIT,
   ReasoningEffortSchema,
+  SCHEDULES_AND_WATCHERS,
   type AutonomyLevel,
   type DriverId,
   type ModuleContext,
@@ -55,9 +56,10 @@ import {
 import type { DaemonContext, PhoneCommandResultRecord } from './daemon-context.ts';
 import { buildDaemonPerfMetricsSnapshot, buildTransportMetricsSnapshot } from './daemon-perf.ts';
 import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, validateEventRetentionSetting } from './daemon-storage.ts';
+import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
 import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
-import { discoverProjectSkills, projectFolderFor } from './work-project.ts';
+import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './work-project.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
   'owner.',
@@ -260,17 +262,29 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       name: z.string().min(1),
       path: z.string().min(1),
       defaultBranch: z.string().optional(),
+      /** Work starts in this folder: the project there already is for it, or for a folder above it, is used as it is. */
+      orProjectAbove: z.boolean().optional(),
     }),
     handler: async (p) => {
-      const upserted = engine.upsertProject({
+      const path = validateWorkspacePath(p.path);
+      const existing = p.orProjectAbove ? projectToStartIn(path, sink) : undefined;
+      const upserted = engine.upsertProject(existing ?? {
         name: p.name,
-        path: validateWorkspacePath(p.path),
+        path,
         ...(p.id !== undefined ? { id: p.id } : {}),
         ...(p.defaultBranch !== undefined ? { defaultBranch: p.defaultBranch } : {}),
       });
       discoverProjectSkills(daemon);
-      return upserted;
+      return { ...upserted, ...(existing && !isSameFolder(existing.path, path) ? { startIn: path } : {}) };
     },
+  });
+
+  ctx.registerRpc({
+    method: 'project.findSame',
+    riskClass: 'read',
+    description: 'Find the project that is the same as one on another of the user\'s machines, by its repository',
+    inputSchema: z.object({ project: HandoffProjectSchema }),
+    handler: async (p) => ({ projectId: (await findSameProject(daemon, p.project))?.id }),
   });
 
   ctx.registerRpc({
@@ -323,9 +337,12 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     description: 'Check one-time workspace folder trust status (trusted, untrusted, or unknown)',
     inputSchema: z.object({
       path: z.string().min(1),
+      /** Work starts in this folder: it is about the project there already is for it, or for a folder above it. */
+      orProjectAbove: z.boolean().optional(),
     }),
     handler: async (p) => {
-      const resolvedPath = validateWorkspacePath(p.path);
+      const folder = validateWorkspacePath(p.path);
+      const resolvedPath = (p.orProjectAbove ? projectToStartIn(folder, sink)?.path : undefined) ?? folder;
       const status = sink.getWorkspaceTrust(resolvedPath);
       return {
         path: resolvedPath,
@@ -338,7 +355,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'workspace.trust.set',
     riskClass: 'admin',
-    description: 'Persist one-time workspace folder trust decision and activate or restrict repo-local skills',
+    description: 'Persist one-time workspace folder trust decision and activate or restrict its repo-local skills and the Git hooks on the user\'s commits',
     inputSchema: z.object({
       path: z.string().min(1),
       trusted: z.boolean(),
@@ -389,21 +406,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     }),
   });
 
-  // An external program is left running: it takes the new level at its next turn (turn-pipeline.ts).
-  const reclampAndEvictForGlobalPermissionChange = async (): Promise<void> => {
-    const reclampedSessions = reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
-    const toStop: Array<{ readonly session: DriverSession }> = [];
-    for (const [sid, active] of [...activeDriverSessions.entries()]) {
-      if (active.session.driverId === 'native' && reclampedSessions.has(sid)) {
-        if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
-        toStop.push(active);
-      }
-    }
-    for (const active of toStop) {
-      await active.session.stop().catch(() => {});
-    }
-  };
-
   ctx.registerRpc({
     method: 'permissions.setMode',
     riskClass: 'admin',
@@ -414,8 +416,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       const clampedAutonomy = policy.clampAutonomyLevel(permissionModeToAutonomyLevel(clampedMode));
       sink.setSetting('autonomy.level', clampedAutonomy);
       const mode = engine.setPermissionMode(clampedMode, clampedAutonomy);
-      // Re-clamp dynamic session ceilings and evict affected native driver sessions
-      await reclampAndEvictForGlobalPermissionChange();
+      // Replies that run go on: GoodVibes' own agent has the new level from its next action, another program from its
+      // next turn (turn-pipeline.ts).
+      reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
       notifySettingChanged('permissions.mode', clampedMode);
       notifySettingChanged('autonomy.level', clampedAutonomy);
       syncClusterSetting('permissions.mode', clampedMode);
@@ -661,7 +664,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       const spec = getAutonomyLevelSpec(clampedLevel);
       const clampedMode = policy.clampPermissionMode(spec.permissionMode);
       engine.setPermissionMode(clampedMode, clampedLevel);
-      await reclampAndEvictForGlobalPermissionChange();
+      reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
       notifySettingChanged('autonomy.level', clampedLevel);
       notifySettingChanged('permissions.mode', clampedMode);
       syncClusterSetting('autonomy.level', clampedLevel);
@@ -1069,7 +1072,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         sink.deleteSetting('permissions.mode');
       }
       if (p.key === 'permissions.mode' || p.key === 'autonomy.level') {
-        await reclampAndEvictForGlobalPermissionChange();
+        reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
       }
       if (p.key === 'update.releasesUrl') {
         if (autoUpdater.isEnabled()) {
@@ -1233,7 +1236,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         const clampedLevel = policy.clampAutonomyLevel(parsed);
         const clampedMode = policy.clampPermissionMode(autonomyLevelToPermissionMode(clampedLevel));
         engine.setPermissionMode(clampedMode, clampedLevel);
-        await reclampAndEvictForGlobalPermissionChange();
+        reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
         notifySettingChanged(p.key, clampedLevel);
         notifySettingChanged('permissions.mode', clampedMode);
         syncClusterSetting(p.key, clampedLevel);
@@ -1247,7 +1250,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         const clampedAutonomy = policy.clampAutonomyLevel(permissionModeToAutonomyLevel(clampedMode));
         sink.setSetting('autonomy.level', clampedAutonomy);
         engine.setPermissionMode(clampedMode, clampedAutonomy);
-        await reclampAndEvictForGlobalPermissionChange();
+        reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
         notifySettingChanged(p.key, clampedMode);
         notifySettingChanged('autonomy.level', clampedAutonomy);
         syncClusterSetting(p.key, clampedMode);
@@ -1287,12 +1290,10 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         }
         const nextDefault = engine.setDefaultModel(p.value, p.key);
         notifySettingChanged(p.key, nextDefault);
-        // The accounts are those of this computer, and another one of the group has its own.
-        if (p.key.endsWith('.account')) daemon.programAccounts.announce();
-        else syncClusterSetting(p.key, nextDefault);
+        syncClusterSetting(p.key, nextDefault);
         return { ok: true };
       }
-      if ([...PROGRAM_SWITCHES, ...USAGE_SWITCHES].some((option) => option.key === p.key) && p.value !== null && typeof p.value !== 'boolean') {
+      if ([...PROGRAM_SWITCHES, ...USAGE_SWITCHES, SCHEDULES_AND_WATCHERS].some((option) => option.key === p.key) && p.value !== null && typeof p.value !== 'boolean') {
         throw new Error(`${p.key} must be true or false`);
       }
       if (p.key === HISTORY_AS_TEXT.key && p.value !== null && !isHistoryTokens(p.value)) {

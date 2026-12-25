@@ -1,12 +1,14 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { isPathAtOrInside, listStandInRoots, resolveRealOrParent } from './paths.ts';
 
-/** One line of a settings file that matters here: a name or email, or another file with its condition. */
+/** One line of a settings file that matters here: a name or email, a hook, or another file with its condition. */
 type Setting =
   | { readonly key: string; readonly value: string }
+  | { readonly hook: string }
   | { readonly file: string; readonly condition: string | null };
 
 /** Git's own parser reads the files. It gets no environment that could lead it elsewhere. */
@@ -43,6 +45,11 @@ function readSettings(file: string, home: string): readonly Setting[] {
     const value = entry.slice(cut + 1);
     if (/^(?:user|author|committer)\.(?:name|email)$/.test(key)) {
       settings.push({ key, value });
+      continue;
+    }
+    const hook = /^hook\.([^]+)\.event$/.exec(key)?.[1];
+    if (hook !== undefined) {
+      settings.push({ hook });
       continue;
     }
     const condition = key === 'include.path' ? null : /^includeif\.([^]*)\.path$/.exec(key)?.[1];
@@ -97,9 +104,35 @@ const findSystemFile = (): string => {
   return systemFile;
 };
 
+/** Whether Git leaves out the settings of the computer in this environment, and whatever stands in their place. */
+export const isWithoutSystemGitSettings = (env: Readonly<Record<string, string | undefined>>): boolean =>
+  !/^(?:|0+|false|no|off)$/i.test(env['GIT_CONFIG_NOSYSTEM'] ?? '');
+
 /** Where a person's own settings are, in the order Git reads them. */
 export function gitSettingsFiles(home: string): readonly string[] {
   return [join(process.env['XDG_CONFIG_HOME']?.trim() || join(home, '.config'), 'git', 'config'), join(home, '.gitconfig')];
+}
+
+/**
+ * Flags that keep Git from running the hooks in the person's own settings (`hook.<name>.command`): `core.hooksPath` is
+ * only about hooks in files. They are for Git runs in the environment of `buildHardenedGitEnv`.
+ */
+export function withoutPersonalHooks(home = process.env['HOME']?.trim() || homedir()): readonly string[] {
+  const names = new Set<string>();
+  const seen = new Set<string>();
+  const look = (file: string): void => {
+    if (seen.has(file)) return;
+    seen.add(file);
+    for (const setting of readSettings(file, home)) {
+      if ('hook' in setting) names.add(setting.hook);
+      else if ('file' in setting) look(setting.file);
+    }
+  };
+  gitSettingsFiles(home).forEach(look);
+  return [...names].flatMap((name) => name.includes('=')
+    // With -c, the name would end at the first "=". That variable is always there, as 0.
+    ? [`--config-env=hook.${name}.enabled=GIT_TERMINAL_PROMPT`]
+    : ['-c', `hook.${name}.event=`, '-c', `hook.${name}.enabled=false`]);
 }
 
 /**
@@ -114,6 +147,7 @@ export function gitIdentityFolder(home: string, shown: readonly string[], asSyst
     if (above.includes(file) || above.length >= 10) return '';
     let text = '';
     for (const setting of readSettings(file, home)) {
+      if ('hook' in setting) continue;
       if ('key' in setting) {
         const [section, name] = setting.key.split('.');
         text += `[${section}]\n\t${name} = ${quoted(setting.value)}\n`;

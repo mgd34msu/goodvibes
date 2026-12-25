@@ -31,11 +31,11 @@ describe('Claude Code sign-in and the end of GoodVibes', () => {
     });
 
     // Flow 1 starts cleanly
-    const flow1 = await manager.startLogin({ profileId: 'p1', remote: true });
+    const flow1 = await manager.startLogin({ remote: true });
     expect(spawnCount).toBe(1);
 
-    // Second startLogin for same profile waits inside withProfileLock on cancel(flow1)
-    const racingStart = manager.startLogin({ profileId: 'p1', remote: true });
+    // A second one waits until the first is stopped
+    const racingStart = manager.startLogin({ remote: true });
     await waitFirstKill;
 
     // Trigger dispose() while flow1 teardown is still pending
@@ -47,7 +47,7 @@ describe('Claude Code sign-in and the end of GoodVibes', () => {
 
     // Must never have spawned a second auth subprocess after dispose
     expect(spawnCount).toBe(1);
-    await expect(manager.startLogin({ profileId: 'p1', remote: true })).rejects.toThrow(/disposed/i);
+    await expect(manager.startLogin({ remote: true })).rejects.toThrow(/disposed/i);
     await expect(manager.submitCode(flow1.flowId, '123456')).rejects.toThrow(/disposed/i);
   });
 });

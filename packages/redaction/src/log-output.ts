@@ -1,5 +1,5 @@
 import { formatWithOptions } from 'node:util';
-import { redactLocalText } from './index.ts';
+import { redactLogText } from './index.ts';
 
 const METHODS = ['log', 'info', 'warn', 'error', 'debug', 'trace'] as const;
 
@@ -18,7 +18,7 @@ function cleanLine(args: readonly unknown[]): string {
   } catch {
     // The vault cannot be read right now: the line is still written, without what only the vault knows.
   }
-  return redactLocalText(formatWithOptions({ colors: false }, ...args), values);
+  return redactLogText(formatWithOptions({ colors: false }, ...args), { secretValues: values });
 }
 
 /**

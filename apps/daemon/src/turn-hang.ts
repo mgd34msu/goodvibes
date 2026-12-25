@@ -20,12 +20,14 @@ export function noteSignOfLife(sessionId: string): void {
 
 /**
  * Notices a turn in which nothing happens any more. However long the work takes, it goes on as long as there is
- * output, a tool at work, or something it waits for: an answer of the user, a wake-up, or its turn among the others.
+ * output, a tool at work, or something it waits for: an answer of the user, a wake-up, the end of a pause, or its turn
+ * among the others.
  */
 export function watchForHang(options: {
   readonly sessionId: string;
   readonly getSession: (sessionId: string) => SessionRecord | undefined;
   readonly isTurnRunning: (sessionId: string) => boolean;
+  readonly isPaused: (sessionId: string) => boolean;
   readonly onHang: () => void;
 }): TurnHangWatch {
   const { sessionId } = options;
@@ -36,7 +38,7 @@ export function watchForHang(options: {
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   const waitsOrWorks = (): boolean => {
-    if (toolsAtWork.size > 0) return true;
+    if (toolsAtWork.size > 0 || options.isPaused(sessionId)) return true;
     const session = options.getSession(sessionId);
     if (session?.status === 'waiting_approval' || session?.status === 'suspended') return true;
     return Boolean(session?.activeTurnId) && !options.isTurnRunning(sessionId);

@@ -399,8 +399,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       if (!detail) {
         throw new Error(`Session not found during handoff export: ${sessionId}`);
       }
-      // The other machine has accounts of its own.
-      const { worktreePath: _wt, accountId: _account, ...sessionNoHostPath } = detail.session;
+      const { worktreePath: _wt, ...sessionNoHostPath } = detail.session;
       const attachedWorkspaces = daemon.sink.listSessionWorkspaces(sessionId);
       const safeWorkspaceRoots = attachedWorkspaces.length > 0
         ? attachedWorkspaces.map((r) => {

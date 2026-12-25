@@ -3,6 +3,7 @@ import { base64UrlEncode } from '../relay-crypto.ts';
 import {
   DEFAULT_MAX_RELAY_MESSAGE_BYTES,
   MAX_RELAY_CONTROL_FRAME_BYTES,
+  RELAY_PIPE_BYTES_PER_SECOND,
   RELAY_PROTOCOL_VERSION,
   decodeDaemonPipeFrame,
   encodeDaemonPipeFrame,
@@ -23,7 +24,6 @@ const DEFAULT_CONTROL_FRAMES_PER_SOCKET_PER_MIN = 300;
 const DEFAULT_MAX_BAD_CONTROL_FRAMES_PER_SOCKET = 5;
 const DEFAULT_MAX_PENDING_DAEMON_CONTROL_FRAMES = 256;
 const DEFAULT_MAX_BUFFERED_BYTES_PER_IP = 16 * 1024 * 1024;
-const DEFAULT_MAX_PIPE_FORWARD_BYTES_PER_WINDOW = 16 * 1024 * 1024;
 const DEFAULT_MAX_PIPE_FORWARD_FRAMES_PER_WINDOW = 4_096;
 const MIN_PIPE_FORWARD_FRAME_CHARGE_BYTES = 256;
 const DEFAULT_PIPE_FORWARD_WINDOW_MS = 1_000;
@@ -189,7 +189,7 @@ export class RelayServer {
     this.maxPipeForwardBytesPerSec = Math.max(
       MIN_PIPE_FORWARD_FRAME_CHARGE_BYTES,
       this.maxMessageBytes + 16,
-      options?.maxPipeForwardBytesPerSec ?? DEFAULT_MAX_PIPE_FORWARD_BYTES_PER_WINDOW,
+      options?.maxPipeForwardBytesPerSec ?? RELAY_PIPE_BYTES_PER_SECOND,
     );
     this.maxPipeForwardFramesPerSec = Math.max(
       1,

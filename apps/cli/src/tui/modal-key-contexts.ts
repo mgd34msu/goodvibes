@@ -79,13 +79,16 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     id: 'modal.mcp',
     title: 'MCP Workspace',
     actions: [
+      { id: 'mcp.connect', label: 'Sign in to the MCP server, or reconnect it', defaultBindings: ['enter'] },
+      { id: 'mcp.sign-out', label: 'Sign out of the MCP server', defaultBindings: ['ctrl+x'] },
+      { id: 'mcp.copy', label: 'Copy the link of a sign-in', defaultBindings: ['ctrl+y'], scope: 'sign-in' },
       { id: 'mcp.add', label: 'Add MCP server', defaultBindings: ['ctrl+n'] },
       { id: 'mcp.edit', label: 'Edit MCP server', defaultBindings: ['ctrl+e'] },
       { id: 'mcp.delete', label: 'Remove MCP server', defaultBindings: ['ctrl+d', 'delete'] },
       { id: 'mcp.import', label: 'Import .mcp.json', defaultBindings: ['ctrl+o'] },
       { id: 'mcp.reload', label: 'Reload MCP servers', defaultBindings: ['ctrl+r'] },
       { id: 'mcp.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },
-      { id: 'mcp.close', label: 'Close MCP modal', defaultBindings: ['escape'] },
+      { id: 'mcp.close', label: 'Cancel the sign-in / close MCP modal', defaultBindings: ['escape'] },
       { id: 'mcp.confirm-delete', label: 'Confirm server removal', defaultBindings: ['y', 'enter'], scope: 'confirm' },
       { id: 'mcp.cancel-delete', label: 'Cancel server removal', defaultBindings: ['n', 'escape'], scope: 'confirm' },
       { id: 'mcp.form-save', label: 'Save MCP server form', defaultBindings: ['enter'], scope: 'form' },
@@ -168,11 +171,11 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     id: 'modal.plugins',
     title: 'Plugins Manager',
     actions: [
-      { id: 'plugins.reload', label: 'Reload all plugins', defaultBindings: ['r'] },
-      { id: 'plugins.unload', label: 'Unload selected plugin', defaultBindings: ['u'] },
-      { id: 'plugins.trust', label: 'Cycle plugin trust tier', defaultBindings: ['t'] },
-      { id: 'plugins.open-panels', label: 'Open Plugin Panels', defaultBindings: ['p'] },
-      { id: 'plugins.refresh', label: 'Refresh plugin status', defaultBindings: ['ctrl+r'] },
+      { id: 'plugins.log', label: 'Open the log of the selected plugin', defaultBindings: ['enter'] },
+      { id: 'plugins.reload', label: 'Reload all plugins', defaultBindings: ['ctrl+r'] },
+      { id: 'plugins.unload', label: 'Unload selected plugin', defaultBindings: ['ctrl+d'] },
+      { id: 'plugins.trust', label: 'Set how far the selected plugin is trusted', defaultBindings: ['ctrl+t'] },
+      { id: 'plugins.open-panels', label: 'Open Plugin Panels', defaultBindings: ['ctrl+p'] },
       { id: 'plugins.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },
       { id: 'plugins.close', label: 'Close Plugins', defaultBindings: ['escape'] },
     ],
@@ -239,6 +242,25 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     ],
   },
   {
+    id: 'modal.connection',
+    title: 'Connections',
+    actions: [
+      { id: 'connection.choose', label: 'Do what is selected / save what is typed', defaultBindings: ['enter'] },
+      { id: 'connection.clear', label: 'Empty the line that is typed in', defaultBindings: ['ctrl+u'] },
+      { id: 'connection.back', label: 'Back to the providers', defaultBindings: ['escape'] },
+    ],
+  },
+  {
+    id: 'modal.contract-change',
+    title: 'Work Contract',
+    actions: [
+      { id: 'contract-change.choose', label: 'Do what is selected / keep what is typed', defaultBindings: ['enter'] },
+      { id: 'contract-change.drop', label: 'Drop or keep the selected criterion', defaultBindings: ['ctrl+d', 'delete'] },
+      { id: 'contract-change.clear', label: 'Empty the line that is typed in', defaultBindings: ['ctrl+u'] },
+      { id: 'contract-change.back', label: 'Back to the contracts', defaultBindings: ['escape'] },
+    ],
+  },
+  {
     id: 'modal.shortcuts',
     title: 'Keyboard Shortcuts Help',
     actions: [
@@ -254,6 +276,7 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     title: 'Resource Inspector',
     actions: [
       { id: 'resource.primary', label: 'Run primary item action', defaultBindings: ['enter'] },
+      { id: 'resource.open', label: 'Open the item with its whole text', defaultBindings: ['right'] },
       { id: 'resource.delete', label: 'Delete selected item', defaultBindings: ['ctrl+d', 'delete'] },
       { id: 'resource.refresh', label: 'Refresh items', defaultBindings: ['ctrl+r'] },
       { id: 'resource.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },
@@ -284,6 +307,19 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
       { id: 'hosts.confirm-delete', label: 'Confirm host removal', defaultBindings: ['y', 'enter'], scope: 'confirm' },
       { id: 'hosts.cancel-delete', label: 'Cancel host removal', defaultBindings: ['n', 'escape'], scope: 'confirm' },
       { id: 'hosts.form-save', label: 'Save host profile form', defaultBindings: ['enter', 'ctrl+s'], scope: 'form' },
+    ],
+  },
+  {
+    id: 'modal.mail',
+    title: 'Mail',
+    actions: [
+      { id: 'mail.open', label: 'Open a mail or a file', defaultBindings: ['enter'] },
+      { id: 'mail.save', label: 'Save a file', defaultBindings: ['s'], scope: 'opened' },
+      { id: 'mail.folder-next', label: 'Next folder', defaultBindings: ['tab'] },
+      { id: 'mail.folder-prev', label: 'Previous folder', defaultBindings: ['shift+tab'] },
+      { id: 'mail.sync', label: 'Get new mail', defaultBindings: ['ctrl+r'] },
+      { id: 'mail.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },
+      { id: 'mail.close', label: 'Back / close', defaultBindings: ['escape'] },
     ],
   },
   {

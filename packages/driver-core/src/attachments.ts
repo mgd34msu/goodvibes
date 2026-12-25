@@ -37,10 +37,11 @@ export function attachedText(dataBase64: string): string | undefined {
 /** Where the files of a message are from, which is the user's when it has no `role`: those of a reply came from a tool. */
 export const whoAttached = (role?: string): string => (role === 'assistant' ? 'A tool gave' : 'The user attached');
 
-/** What the model reads about something attached: where it lies, and where its text does when it is a document. */
-function attachmentNote({ name, mimeType, path, textPath }: AttachmentRecord, role?: string): string {
+/** What the model reads about something attached: where it lies, and where what was made of it does. */
+function attachmentNote({ name, mimeType, path, textPath, originalPath }: AttachmentRecord, role?: string): string {
   const what = `${whoAttached(role)} the ${mimeType.startsWith('image/') ? 'picture' : 'file'} "${name}"`;
   if (!path) return `[${what}, but it could not be stored.]`;
+  if (originalPath) return `[${what}: ${originalPath} – to look at: ${path}]`;
   return `[${what}: ${path}${textPath ? ` – its text alone: ${textPath}` : ''}]`;
 }
 

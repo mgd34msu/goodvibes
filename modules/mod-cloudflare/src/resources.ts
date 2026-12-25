@@ -1,13 +1,21 @@
 import { assertSafeServiceBaseUrlResolved, type DnsLookupFn } from '@goodvibes/sandbox';
 import {
   ACCESS_APP_NAME,
+  ACCESS_OPERATORS_POLICY_NAME,
   ACCESS_SERVICE_TOKEN_NAME,
+  ACCESS_SERVICE_TOKEN_POLICY_NAME,
   CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY,
   CLOUDFLARE_TUNNEL_TOKEN_KEY,
   DNS_RECORD_COMMENT,
+  GOODVIBES_POLICY_NAMES,
 } from './constants.ts';
-import { CloudflareAccessManager, restoreAccessApplicationState, validateAccessPolicyInput } from './access-client.ts';
-import type { CloudflareApiClient } from './client.ts';
+import {
+  CloudflareAccessManager,
+  restoreAccessApplicationState,
+  validateAccessPolicyInput,
+  type CloudflareAccessPoliciesBefore,
+} from './access-client.ts';
+import { withCatchAllRule, withTunnelIngressRule, type CloudflareApiClient } from './client.ts';
 import { assertValidHostname, cleanString, hostnameBelongsToZone, isPlaceholderHostname, normalizeHostname } from './hostnames.ts';
 import { assertAllowedCloudflareSecretRef, extractVaultSecretKey, formatVaultSecretRef } from './token-resolvers.ts';
 import {
@@ -15,7 +23,6 @@ import {
   type CloudflareAccessAppRecord,
   type CloudflareAccessCredentials,
   type CloudflareAccessPolicyInput,
-  type CloudflareAccessPolicyRecord,
   type CloudflareAccessServiceTokenRecord,
   type CloudflareDnsRecord,
   type CloudflareKvNamespaceRecord,
@@ -46,15 +53,6 @@ export interface UpdatedDnsRollbackEntry {
   readonly previousComment?: string | undefined;
 }
 
-export interface DeletedDnsRollbackEntry {
-  readonly zoneId: string;
-  readonly name: string;
-  readonly content: string;
-  readonly proxied: boolean;
-  readonly ttl?: number | undefined;
-  readonly comment?: string | undefined;
-}
-
 export interface UpdatedTunnelConfigRollbackEntry {
   readonly accountId: string;
   readonly tunnelId: string;
@@ -67,33 +65,22 @@ export interface UpdatedTunnelConfigRollbackEntry {
 /** The configuration a changed tunnel had before, to be put back. */
 export function previousTunnelConfig(entry: UpdatedTunnelConfigRollbackEntry): CloudflareTunnelConfig {
   return {
-    ingress: normalizeTunnelIngressForRestore(entry.previousIngress),
+    ingress: withCatchAllRule(entry.previousIngress),
     ...(entry.previousWarpRouting ? { warpRouting: entry.previousWarpRouting } : {}),
     ...(entry.previousOtherSettings ? { otherSettings: entry.previousOtherSettings } : {}),
   };
 }
 
-const DEFAULT_CATCH_ALL_INGRESS_RULE: CloudflareTunnelIngressRule = { service: 'http_status:404' };
-
-/**
- * Normalize tunnel ingress rules before a revert or rollback `PUT` so they always end with a
- * valid Cloudflare catch-all rule (e.g., `[{ service: 'http_status:404' }]` when prior ingress
- * was empty or lacked a trailing catch-all), ensuring unprotected daemon rules are always removed.
- */
-export function normalizeTunnelIngressForRestore(
-  ingress: readonly CloudflareTunnelIngressRule[],
-): CloudflareTunnelIngressRule[] {
-  const isCatchAll = (r: CloudflareTunnelIngressRule): boolean => r.hostname === undefined && r.path === undefined;
-  const nonCatchAll = ingress.filter((r) => !isCatchAll(r));
-  const existingCatchAll = ingress.find(isCatchAll) ?? DEFAULT_CATCH_ALL_INGRESS_RULE;
-  return [...nonCatchAll, existingCatchAll];
+/** The rule GoodVibes makes for a hostname. One with a path on the same hostname is the user's own. */
+export function isOwnIngressRule(rule: CloudflareTunnelIngressRule, hostnames: ReadonlySet<string>): boolean {
+  return !rule.path && hostnames.has(normalizeHostname(rule.hostname));
 }
 
 export interface UpdatedAccessAppRollbackEntry {
   readonly accountId: string;
   readonly appId: string;
   readonly previousApp: CloudflareAccessAppRecord;
-  readonly previousPolicies: readonly CloudflareAccessPolicyRecord[];
+  readonly previousPolicies: CloudflareAccessPoliciesBefore;
   readonly appMutated?: boolean | undefined;
 }
 
@@ -101,7 +88,6 @@ export interface ProvisionRollbackTracker {
   createdTunnel?: { readonly accountId: string; readonly tunnelId: string } | undefined;
   readonly createdDnsRecords: Array<{ readonly zoneId: string; readonly recordId: string; readonly name: string }>;
   readonly updatedDnsRecords: UpdatedDnsRollbackEntry[];
-  readonly deletedDnsRecords: DeletedDnsRollbackEntry[];
   readonly adoptedDnsRecords: Array<{ readonly zoneId: string; readonly recordId: string; readonly name: string }>;
   readonly updatedTunnelConfigs: UpdatedTunnelConfigRollbackEntry[];
   createdAccessApp?: { readonly accountId: string; readonly appId: string; readonly hostname?: string | undefined } | undefined;
@@ -118,7 +104,6 @@ export function createRollbackTracker(): ProvisionRollbackTracker {
   return {
     createdDnsRecords: [],
     updatedDnsRecords: [],
-    deletedDnsRecords: [],
     adoptedDnsRecords: [],
     updatedTunnelConfigs: [],
     updatedAccessApps: [],
@@ -134,13 +119,11 @@ export async function rollbackProvisionedResources(
   client: CloudflareApiClient,
   tracker: ProvisionRollbackTracker,
   secretStore?: CloudflareSecretStorePort,
-  options?: {
-    readonly onRetiredDnsRecreated?: ((entry: DeletedDnsRollbackEntry, recreatedId: string) => void) | undefined;
-  },
 ): Promise<CloudflareProvisionStep[]> {
   const steps: CloudflareProvisionStep[] = [];
 
-  // Strict reverse creation order:
+  // Strict reverse creation order. No DNS record has to be made anew: the one of a previous hostname is deleted only
+  // after everything is saved, and nothing is rolled back from then on.
   // 1a. Delete newly created public DNS CNAME records FIRST (before stripping Zero Trust Access)
   let dnsOrIngressRollbackFailed = false;
   for (const dns of [...tracker.createdDnsRecords].reverse()) {
@@ -192,7 +175,7 @@ export async function rollbackProvisionedResources(
   // 1c. Restore mutated ingress on reused tunnels BEFORE stripping Access
   for (const cfg of [...tracker.updatedTunnelConfigs].reverse()) {
     try {
-      await client.updateTunnelConfiguration(cfg.accountId, cfg.tunnelId, previousTunnelConfig(cfg));
+      await client.updateTunnelConfiguration(cfg.accountId, cfg.tunnelId, previousTunnelConfig(cfg), cfg.previousIngress);
       steps.push({
         name: 'rollback-tunnel-config',
         status: 'ok',
@@ -205,36 +188,6 @@ export async function rollbackProvisionedResources(
         name: 'rollback-tunnel-config',
         status: 'warning',
         message: `Failed to restore Tunnel ingress configuration for tunnel ${cfg.tunnelId}: ${err instanceof Error ? err.message : String(err)}`,
-      });
-    }
-  }
-
-  // 1d. Recreate any retired previous DNS CNAME records deleted during hostname rotation
-  for (const dns of [...tracker.deletedDnsRecords].reverse()) {
-    try {
-      const recreated = await client.createDnsRecord({
-        zoneId: dns.zoneId,
-        type: 'CNAME',
-        name: dns.name,
-        content: dns.content,
-        proxied: dns.proxied,
-        ...(dns.ttl !== undefined ? { ttl: dns.ttl } : { ttl: 1 }),
-        ...(dns.comment !== undefined ? { comment: dns.comment } : {}),
-      });
-      if (recreated.id) {
-        options?.onRetiredDnsRecreated?.(dns, recreated.id);
-      }
-      steps.push({
-        name: 'rollback-retired-dns-record',
-        status: 'ok',
-        message: `Recreated retired DNS record ${dns.name} -> ${dns.content}.`,
-        resourceId: recreated.id,
-      });
-    } catch (err) {
-      steps.push({
-        name: 'rollback-retired-dns-record',
-        status: 'warning',
-        message: `Failed to recreate retired DNS record ${dns.name}: ${err instanceof Error ? err.message : String(err)}`,
       });
     }
   }
@@ -451,6 +404,8 @@ export async function rollbackProvisionedResources(
 export interface ConfigureTunnelIngressOutcome {
   readonly updated: boolean;
   readonly retiredHostnameConfirmed: boolean;
+  /** The tunnel has rules of the user's own for the previous hostname. */
+  readonly keepsRetiredHostname?: boolean | undefined;
   readonly ingressBlocked?: boolean | undefined;
 }
 
@@ -480,62 +435,53 @@ export async function configureTunnelIngress(
   }
 
   const validHost = assertValidHostname(daemonHostname, 'daemonHostname');
-  const rule: CloudflareTunnelIngressRule = { hostname: validHost, service: serviceUrl };
-  const catchAll: CloudflareTunnelIngressRule = { service: 'http_status:404' };
-  let ingress: CloudflareTunnelIngressRule[] | undefined = [rule, catchAll];
+  const retiredHosts = new Set(retireHost && retireHost !== validHost ? [retireHost] : []);
   let previousCfg: CloudflareTunnelConfig | undefined;
 
   if (!input.created) {
     try {
-      const currentCfg = await client.readTunnelConfiguration(input.accountId, input.tunnelId);
-      previousCfg = currentCfg;
-      const isCatchAll = (r: CloudflareTunnelIngressRule): boolean => r.hostname === undefined && r.path === undefined;
-      const others = currentCfg.ingress.filter((r) => {
-        if (isCatchAll(r)) return false;
-        const rHost = normalizeHostname(r.hostname);
-        if (rHost === validHost) return false;
-        if (retireHost && retireHost !== validHost && rHost === retireHost) return false;
-        return true;
-      });
-      const existingFallback = currentCfg.ingress.find(isCatchAll) ?? catchAll;
-      ingress = [rule, ...others, existingFallback];
+      previousCfg = await client.readTunnelConfiguration(input.accountId, input.tunnelId);
     } catch {
-      ingress = undefined;
+      input.steps.push({
+        name: 'zero-trust-tunnel-config',
+        status: 'warning',
+        message: `Existing Tunnel ingress rules could not be read; left unchanged to avoid overwriting unrelated hostnames.`,
+      });
+      return { updated: false, retiredHostnameConfirmed: false, ingressBlocked: true };
     }
   }
+  const others = (previousCfg?.ingress ?? []).filter((r) => !isOwnIngressRule(r, retiredHosts));
+  const ingress = withTunnelIngressRule(others, { hostname: validHost, service: serviceUrl });
 
-  if (!ingress) {
-    input.steps.push({
-      name: 'zero-trust-tunnel-config',
-      status: 'warning',
-      message: `Existing Tunnel ingress rules could not be read; left unchanged to avoid overwriting unrelated hostnames.`,
-    });
-    return { updated: false, retiredHostnameConfirmed: false, ingressBlocked: true };
-  }
-
-  await client.updateTunnelConfiguration(input.accountId, input.tunnelId, { ...previousCfg, ingress });
+  await client.updateTunnelConfiguration(
+    input.accountId,
+    input.tunnelId,
+    { ...previousCfg, ingress },
+    others.filter((r) => !isOwnIngressRule(r, new Set([validHost]))),
+  );
   if (input.rollback) {
     input.rollback.updatedTunnelConfigs.push({
       accountId: input.accountId,
       tunnelId: input.tunnelId,
       hostname: validHost,
-      previousIngress:
-        !input.created && previousCfg
-          ? normalizeTunnelIngressForRestore(previousCfg.ingress)
-          : normalizeTunnelIngressForRestore([]),
-      ...(!input.created && previousCfg?.warpRouting ? { previousWarpRouting: previousCfg.warpRouting } : {}),
-      ...(!input.created && previousCfg?.otherSettings ? { previousOtherSettings: previousCfg.otherSettings } : {}),
+      previousIngress: previousCfg?.ingress ?? [],
+      ...(previousCfg?.warpRouting ? { previousWarpRouting: previousCfg.warpRouting } : {}),
+      ...(previousCfg?.otherSettings ? { previousOtherSettings: previousCfg.otherSettings } : {}),
     });
   }
-  const retiredHostnameConfirmed = Boolean(retireHost && retireHost !== validHost);
+  // With rules of the user's own on it the previous hostname stays reachable, with its DNS record and the Access app that guards it.
+  const keepsRetiredHost = others.some((r) => retiredHosts.has(normalizeHostname(r.hostname)));
+  const retiredHostnameConfirmed = retiredHosts.size > 0 && !keepsRetiredHost;
   input.steps.push({
     name: 'zero-trust-tunnel-config',
     status: 'ok',
-    message: retiredHostnameConfirmed
-      ? `Configured Tunnel ingress for ${validHost} -> ${serviceUrl} and retired previous hostname ${retireHost}.`
-      : `Configured Tunnel ingress for ${validHost} -> ${serviceUrl}.`,
+    message: retiredHosts.size === 0
+      ? `Configured Tunnel ingress for ${validHost} -> ${serviceUrl}.`
+      : keepsRetiredHost
+        ? `Configured Tunnel ingress for ${validHost} -> ${serviceUrl} and removed its rule for ${retireHost}. Your own rules for ${retireHost} stay.`
+        : `Configured Tunnel ingress for ${validHost} -> ${serviceUrl} and retired previous hostname ${retireHost}.`,
   });
-  return { updated: true, retiredHostnameConfirmed };
+  return { updated: true, retiredHostnameConfirmed, keepsRetiredHostname: keepsRetiredHost };
 }
 
 export interface PersistVaultTokenResult {
@@ -601,6 +547,7 @@ export interface EnsureTunnelOutcome {
   readonly ingressUpdated: boolean;
   readonly ingressBlocked?: boolean | undefined;
   readonly retiredHostnameConfirmed: boolean;
+  readonly keepsRetiredHostname?: boolean | undefined;
   readonly serviceUrl?: string | undefined;
   readonly tokenRef?: string | undefined;
   /** Publicly returned token ONLY when `returnGeneratedSecrets` is true. */
@@ -741,6 +688,7 @@ export async function ensureTunnel(
     ingressUpdated: ingressOutcome.updated,
     ...(ingressOutcome.ingressBlocked ? { ingressBlocked: true } : {}),
     retiredHostnameConfirmed: ingressOutcome.retiredHostnameConfirmed,
+    keepsRetiredHostname: ingressOutcome.keepsRetiredHostname,
     ...(serviceUrl ? { serviceUrl } : {}),
     ...(tokenRef ? { tokenRef } : {}),
     ...(input.returnGeneratedSecrets ? { token } : {}),
@@ -931,6 +879,8 @@ export async function ensureAccess(
     readonly allowedEmails?: readonly string[] | undefined;
     readonly allowedDomains?: readonly string[] | undefined;
     readonly policies?: readonly CloudflareAccessPolicyInput[] | undefined;
+    /** The policies GoodVibes made for its app earlier. */
+    readonly ownPolicyIds?: readonly string[] | undefined;
     readonly zone?: CloudflareZoneRecord | undefined;
     readonly skipVaultTokenWrite?: boolean | undefined;
     readonly persist: boolean;
@@ -1002,17 +952,14 @@ export async function ensureAccess(
   if (identityRules.length > 0) {
     prevalidatedExtraPolicies.push(
       validateAccessPolicyInput({
-        name: 'GoodVibes Authorized Operators',
+        name: ACCESS_OPERATORS_POLICY_NAME,
         decision: 'allow',
         precedence: 2,
         include: identityRules,
       }),
     );
   }
-  const reservedGoodVibesPolicyNames = new Set([
-    'goodvibes service token',
-    'goodvibes authorized operators',
-  ]);
+  const reservedGoodVibesPolicyNames = new Set([...GOODVIBES_POLICY_NAMES].map((name) => name.toLowerCase()));
   const seenExtraPolicyNames = new Set<string>(
     prevalidatedExtraPolicies.map((p) => p.name.trim().toLowerCase()),
   );
@@ -1206,7 +1153,7 @@ export async function ensureAccess(
   // 3. Build desired policies (service token non_identity + prevalidated operator/custom policies)
   const desiredPolicies: CloudflareAccessPolicyInput[] = [
     validateAccessPolicyInput({
-      name: 'GoodVibes Service Token',
+      name: ACCESS_SERVICE_TOKEN_POLICY_NAME,
       decision: 'non_identity',
       precedence: 1,
       include: [{ service_token: { token_id: serviceToken.id } }],
@@ -1220,6 +1167,12 @@ export async function ensureAccess(
     appId: explicitAppId || undefined,
     appName: ACCESS_APP_NAME,
     policies: desiredPolicies,
+    ownPolicyIds: input.ownPolicyIds,
+    // What this call says nothing about stays. An empty list says: nobody anymore.
+    dropsPolicy: (policy) =>
+      policy.name === ACCESS_OPERATORS_POLICY_NAME
+        ? input.allowedEmails !== undefined || input.allowedDomains !== undefined
+        : input.policies !== undefined,
     prefetchedApp,
   });
 

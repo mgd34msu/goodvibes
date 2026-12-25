@@ -106,7 +106,7 @@ describe('ModelCatalogService (models.dev + live provider refresh + disk TTL cac
     expect(gpt.inputPerMTok).toBe(2.5);
     expect(gpt.outputPerMTok).toBe(10);
     expect(gpt.pricingTier).toBe('paid');
-    expect(gpt.capabilities).toEqual({ toolCalling: true, reasoning: true, multimodal: true });
+    expect(gpt.capabilities).toEqual({ toolCalling: true, reasoning: true, multimodal: true, pictures: true, pdfs: false });
 
     const freeLlama = parsed.find((m) => m.provider === 'together')!;
     expect(freeLlama.pricingTier).toBe('free');

@@ -1,5 +1,6 @@
 import { isSecretContent, NAME_CORE_SRC, nameStrength, SPACED_KEY_RE, type NameStrength } from './credential-names.ts';
 import { headerReferenceEnd, isEmptyContent, isReference, MAX_REFERENCE_CHARS, type ValueSite } from './references.ts';
+import { readSentence } from './sentences.ts';
 import { overlapsMergedIntervals, type Interval, type RedactionSpan } from './spans.ts';
 import { HEADER_END_RE, TextScan } from './text-scan.ts';
 
@@ -22,10 +23,6 @@ function isNameChar(code: number): boolean {
   return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 45;
 }
 
-function isLetter(ch: string | undefined): boolean {
-  return ch !== undefined && /[A-Za-z]/.test(ch);
-}
-
 /**
  * True when the quote at `quoteAt` ends the text the name stands in (`'Password: '`) and so starts no value:
  * an odd number of such quotes stands before it on its line, and code or the end of the line comes after it.
@@ -33,9 +30,7 @@ function isLetter(ch: string | undefined): boolean {
 function endsSurroundingText({ text, scan, nameStart }: ValueSite, quoteAt: number, quote: string): boolean {
   const after = text[quoteAt + quote.length];
   if (after !== undefined && !/[)\],;}\s+.:<>?|&"'`\\]/.test(after)) return false;
-  const count = scan.quotesBefore(quote, nameStart, (i) =>
-    !(quote.length === 1 && text[i - 1] === '\\') && !(quote === "'" && isLetter(text[i - 1]) && isLetter(text[i + 1])));
-  return count % 2 === 1;
+  return scan.isInQuotes(quote, nameStart);
 }
 
 /** What may join a value to a further one in quotes: `process.env.KEY ?? "..."`, `"Bearer " + "..."`. */
@@ -169,6 +164,16 @@ export function collectAssignmentSpans(
     if (resume >= text.length) break;
     NAME_RE.lastIndex = Math.max(resume, match.index + 1);
   }
+}
+
+/** The same for a value whose name stands in the field before it: `name: DB_PASSWORD`, `value: ...`. `nameStart` is where `value` starts. */
+export function collectValueSpans(
+  scan: TextScan,
+  { name, strength, nameStart, at }: { readonly name: string; readonly strength: NameStrength; readonly nameStart: number; readonly at: number },
+  outSpans: RedactionSpan[],
+): void {
+  if (at >= scan.text.length) return;
+  readValue({ site: { text: scan.text, scan, name, nameStart, delimiter: ':', tight: false }, strength, isQuoted: true, at }, at, outSpans);
 }
 
 function isHidden({ site, strength }: FoundName, content: string, isTemplate = false): boolean {
@@ -371,7 +376,13 @@ function readUnquoted(found: FoundName, at: number, outSpans: RedactionSpan[]): 
     if (stop > at && !goesOn && isReference(site, at, stop)) return { end: stop, resume: at, isReference: true };
   }
   if (!isSecretContent(found.strength, site.name, text.slice(at, end))) return { end, resume: at, isReference: true };
-  outSpans.push({ start: at, end, replacement: '[REDACTED]', priority: 60 });
+  // `Missing token: check your settings`
+  const sentence = site.delimiter === ':' && !site.tight && !found.isQuoted ? readSentence(site.scan, site.name, site.nameStart, at) : undefined;
+  if (sentence) {
+    if (sentence.value) outSpans.push({ ...sentence.value, replacement: '[REDACTED]', priority: 60 });
+    return { end: at, resume: at, isReference: true };
+  }
+  outSpans.push({ start: at, end: site.scan.isLog ? site.scan.endInQuotes(site.nameStart, at, end) : end, replacement: '[REDACTED]', priority: 60 });
   // `password: firstpassword: second`: what ends in a name again may have its own value behind it.
   return { end, resume: /[:=]/.test(text[end - 1]!) ? at : end };
 }

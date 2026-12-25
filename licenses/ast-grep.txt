@@ -1,0 +1,45 @@
+What the search by code structure holds
+=======================================
+
+@ast-grep/napi 0.42.1, https://github.com/ast-grep/ast-grep/tree/0.42.1
+  Copyright (c) 2022 Herrington Darkholme
+  Copyright (c) 2020 N-API for Rust
+  MIT.txt
+
+It is a native library built from Rust. These crates are in it, each at https://crates.io/crates/ and its name, all
+used here under MIT.txt unless another license is named:
+
+  aho-corasick 1.1.4, globset 0.4.18, ignore 0.4.25, memchr 2.8.0, walkdir 2.5.0
+                                       Copyright (c) 2015 Andrew Gallant
+  anyhow 1.0.102, dyn-clone 1.0.20, itoa 1.0.17, ref-cast 1.0.25, serde_yaml 0.9.34, target-triple 1.0.0,
+  thiserror 2.0.18, unsafe-libyaml 0.2.11, zmij 1.0.21
+                                       Copyright (c) David Tolnay
+  bit-set 0.10.0, bit-vec 0.9.1        Copyright (c) 2023-2026 The Rust Project Developers
+  bitflags 2.11.0, log 0.4.29, regex 1.12.3, regex-automata 0.4.14, regex-syntax 0.8.10
+                                       Copyright (c) 2014 The Rust Project Developers
+  bstr 1.12.1                          Copyright (c) 2018-2019 Andrew Gallant
+  cfg-if 1.0.4                         Copyright (c) 2014 Alex Crichton
+  crossbeam-deque 0.8.6, crossbeam-epoch 0.9.18, crossbeam-utils 0.8.21
+                                       Copyright (c) 2019 The Crossbeam Project Developers
+  ctor 0.8.0, dtor 0.3.0               Copyright (c) Matt Mastracci
+  equivalent 1.0.2, indexmap 2.13.0    Copyright (c) 2016-2023 the contributors to indexmap
+  futures 0.3.32 and its parts (channel, core, executor, io, sink, task, util)
+                                       Copyright (c) 2016 Alex Crichton, Copyright (c) 2017 The Tokio Authors
+  hashbrown 0.16.1                     Copyright (c) 2016 Amanieu d'Antras
+  libloading 0.9.0                     Copyright (c) 2015, Simonas Kazlauskas. ISC.txt
+  napi 3.8.4, napi-sys 3.2.1           Copyright (c) LongYinan, Nathan Sobo
+  nohash-hasher 0.2.0                  Copyright 2018 Parity Technologies (UK) Ltd.
+  pin-project-lite 0.2.17              Copyright (c) Taiki Endo
+  rustc-hash 2.1.1                     Copyright (c) The Rust Project Developers
+  ryu 1.0.23                           Copyright (c) David Tolnay. Apache-2.0.txt
+  same-file 1.0.6                      Copyright (c) 2017 Andrew Gallant
+  schemars 1.2.1                       Copyright (c) 2019 Graham Esau
+  serde, serde_core 1.0.228, serde_json 1.0.149
+                                       Copyright (c) Erick Tryzelaar, David Tolnay
+  slab 0.4.12                          Copyright (c) 2019 Carl Lerche
+  streaming-iterator 0.1.9             Copyright (c) 2016 Steven Fackler
+  tree-sitter 0.26.8, tree-sitter-language 0.1.7
+                                       Copyright (c) 2018 Max Brunsfeld
+  tree-sitter-css 0.25.0               Copyright (c) 2018 Max Brunsfeld
+  tree-sitter-html 0.23.2, tree-sitter-javascript 0.25.0, tree-sitter-typescript 0.23.2
+                                       Copyright (c) 2014-2017 Max Brunsfeld, Amaan Qureshi

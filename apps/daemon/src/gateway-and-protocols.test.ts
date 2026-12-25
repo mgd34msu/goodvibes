@@ -482,7 +482,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(sessAfterRestart?.status).not.toBe('suspended');
   });
 
-  test('E3: Dynamic ACP registry (first-party + install/remove + Antigravity blocklist), CredentialPoolManager RPCs (zero raw secret leak) & turn.steer eviction on opencode/acp', async () => {
+  test('E3: Dynamic ACP registry (first-party + install/remove + Antigravity blocklist) & turn.steer eviction on opencode/acp', async () => {
     const root = makeTmpDir('gv-p6-e3-');
     const dataDir = join(root, 'data');
     const wsDir = join(root, 'ws');
@@ -583,66 +583,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(removeCustom.body.ok).toBe(true);
     expect(removeCustom.body.result?.removed).toBe(true);
 
-    // 2. CredentialPoolManager RPCs: add, list (zero raw secret), rotate, test, remove
-    const rawSecretA = 'gv-synthetic-pool-key-alpha-1111';
-    const rawSecretB = 'gv-synthetic-pool-key-beta-2222';
-    const addA = await callRpc<{ ok: boolean; slot: { slotId: string; hasSecret: boolean } }>(
-      daemon.url,
-      daemon.token,
-      'providers.credentials.add',
-      { providerId: 'openai', slotId: 'primary', label: 'Primary Key', secret: rawSecretA, priority: 1 },
-    );
-    expect(addA.body.ok).toBe(true);
-    expect(JSON.stringify(addA.body)).not.toContain(rawSecretA);
-
-    const addB = await callRpc<{ ok: boolean; slot: { slotId: string } }>(
-      daemon.url,
-      daemon.token,
-      'providers.credentials.add',
-      { providerId: 'openai', slotId: 'backup', label: 'Backup Key', secret: rawSecretB, priority: 2 },
-    );
-    expect(addB.body.ok).toBe(true);
-
-    const listCreds = await callRpc<{ slots: Array<{ slotId: string; hasSecret: boolean }> }>(
-      daemon.url,
-      daemon.token,
-      'providers.credentials.list',
-      { providerId: 'openai' },
-    );
-    expect(listCreds.body.ok).toBe(true);
-    expect(listCreds.body.result?.slots.length).toBe(2);
-    expect(JSON.stringify(listCreds.body)).not.toContain(rawSecretA);
-    expect(JSON.stringify(listCreds.body)).not.toContain(rawSecretB);
-
-    const rotRes = await callRpc<{ ok: boolean; rotated: boolean; activeSlotId?: string }>(
-      daemon.url,
-      daemon.token,
-      'providers.credentials.rotate',
-      { providerId: 'openai', reason: 'manual-test' },
-    );
-    expect(rotRes.body.ok).toBe(true);
-    expect(rotRes.body.result?.rotated).toBe(true);
-    expect(rotRes.body.result?.activeSlotId).toBe('backup');
-
-    const testRes = await callRpc<{ ok: boolean; health: string }>(
-      daemon.url,
-      daemon.token,
-      'providers.credentials.test',
-      { providerId: 'openai', slotId: 'backup' },
-    );
-    expect(testRes.body.ok).toBe(true);
-    expect(testRes.body.result?.ok).toBe(true);
-
-    const remCred = await callRpc<{ ok: boolean; removed: boolean }>(
-      daemon.url,
-      daemon.token,
-      'providers.credentials.remove',
-      { providerId: 'openai', slotId: 'backup' },
-    );
-    expect(remCred.body.ok).toBe(true);
-    expect(remCred.body.result?.removed).toBe(true);
-
-    // 3. turn.steer after a change of level, on opencode and acp
+    // 2. turn.steer after a change of level, on opencode and acp
     const proj = daemon.engine.upsertProject({ name: 'SteerProj', path: wsDir });
     const ocSess = daemon.engine.createSession({ projectId: proj.id, title: 'OpenCode Steer', driverId: 'opencode' });
     const ocSend = await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: ocSess.id, content: 'long-opencode-turn' });

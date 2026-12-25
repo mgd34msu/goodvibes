@@ -722,6 +722,8 @@ export async function executeHeadlessRun(
     let sendResolved = false;
     let targetTurnId: string | undefined;
     let queuedMessageId: string | undefined;
+    /** What the reply said before the user paused it elsewhere. */
+    let beforePause = '';
     let modelTurnsObserved = 0;
     const activeToolWave = new Set<string>();
     const settledToolCalls = new Set<string>();
@@ -1282,7 +1284,7 @@ export async function executeHeadlessRun(
         }
         answerByFlag(env.event.approval);
       } else if (env.event.type === 'turn.completed') {
-        const finalContent = env.event.content ?? '';
+        const finalContent = beforePause + (env.event.content ?? '');
         const failEarly = (stopReason: HeadlessStopReason, msg: string, content?: string): void => {
           finishAfterCancellingChildren(exitCodeForStopReason(stopReason), () => {
             if (parsed.output === 'json' || parsed.output === 'stream-json') {
@@ -1354,8 +1356,12 @@ export async function executeHeadlessRun(
           }
         }
         settleParentCompletion(finalContent);
-      } else if (env.event.type === 'turn.cancelled' && env.event.isSteered) {
-        // Stopped for an instruction sent from elsewhere, it goes on with that in the next turn.
+      } else if (env.event.type === 'turn.cancelled' && (env.event.isSteered || env.event.isPaused)) {
+        // Stopped for an instruction sent from elsewhere, or paused there, it goes on in the next turn.
+        if (env.event.isPaused && env.event.partialContent) {
+          beforePause += `${env.event.partialContent}\n\n`;
+          if (parsed.output === 'text' && emittedTextDelta) out('\n\n');
+        }
         targetTurnId = queuedMessageId = undefined;
       } else if (env.event.type === 'turn.cancelled') {
         const partialContent = env.event.partialContent;
@@ -1465,7 +1471,7 @@ export async function executeHeadlessRun(
         runningChildSessions.delete(env.sessionId);
         maybeFinishAfterChildSettled();
       } else if (env.event.type === 'turn.cancelled') {
-        if (env.event.isSteered) return;
+        if (env.event.isSteered || env.event.isPaused) return;
         runningChildSessions.delete(env.sessionId);
         childFailures.push(`${env.sessionId}: cancelled`);
         maybeFinishAfterChildSettled();

@@ -10,6 +10,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { toScriptValue } from '@goodvibes/redaction';
 import { loadLimitedPluginInSandbox } from './quickjs-loader.ts';
 import { PluginTierRefusalError } from './trust.ts';
 import type {
@@ -59,7 +60,7 @@ function resolveWorkerWorkspaceRoot(): string | undefined {
 }
 
 function post(msg: WorkerToMainMessage): void {
-  self.postMessage(msg);
+  self.postMessage(toScriptValue(msg));
 }
 
 function serializeError(err: unknown): { readonly error: string; readonly refusal?: SerializedTierRefusal | undefined } {

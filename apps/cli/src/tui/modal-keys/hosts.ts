@@ -19,7 +19,7 @@ import {
 import { doneNotice, failedNotice, failure } from '../modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
 import { deleteLastCodePoint } from '../width.ts';
-import type { ModalKeyEvent, ModalNav } from './loaders.ts';
+import { listStep, type ModalKeyEvent, type ModalNav } from './loaders.ts';
 
 function deriveHostProfileId(label: string, url: string): string {
   const fromLabel = label
@@ -374,15 +374,13 @@ export function handleHostsModalKey(
 
   const filtered = filterHostModalEntries(wm.hosts, wm.query);
   if (nav === 'move-up' || ev.name === 'pageup' || ev.name === 'home') {
-    const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
+    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
     wm.statusNotice = undefined;
     actions.renderNow();
     return;
   }
   if (nav === 'move-down' || ev.name === 'pagedown' || ev.name === 'end') {
-    const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
-    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + step);
+    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + listStep(ev));
     wm.statusNotice = undefined;
     actions.renderNow();
     return;

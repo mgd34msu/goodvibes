@@ -188,6 +188,35 @@ describe('mod-ci-watch', () => {
     }
   });
 
+  test('a late event of an older GitLab pipeline starts no repair, also after a restart, and a failure of the newest does', async () => {
+    const db = new Database(':memory:');
+    try {
+      const before = new CiWatchService(undefined, db);
+      before.add('acme', 'app', 'main', { forge: 'gitlab', autoRetire: false });
+      const event = (id: number, status: string, conclusion: string | null, mergeRequest?: number) => ({
+        forge: 'gitlab' as const,
+        owner: 'acme',
+        repo: 'app',
+        ref: 'main',
+        pipeline: { id, mergeRequest },
+        checks: [{ name: `gitlab-pipeline-${id}`, status, conclusion }],
+      });
+      before.ingestWebhookCheckEvent(event(101, 'in_progress', null));
+      before.ingestWebhookCheckEvent(event(102, 'in_progress', null, 7));
+      expect(before.ingestWebhookCheckEvent(event(100, 'completed', 'failure')).newlyFailing).toEqual([]);
+      before.dispose();
+
+      const after = new CiWatchService(undefined, db);
+      expect(after.ingestWebhookCheckEvent(event(100, 'completed', 'cancelled')).newlyFailing).toEqual([]);
+      expect(after.list()[0]!.lastStatus).toBe('pending');
+      // Number 102 ran for the merge request and says nothing about the branch
+      expect(after.ingestWebhookCheckEvent(event(101, 'completed', 'failure')).newlyFailing).toHaveLength(1);
+      after.dispose();
+    } finally {
+      db.close();
+    }
+  });
+
   test('incremental webhook adds and clears failing checks and hands the failing target to onFailure', async () => {
     const db = new Database(':memory:');
     try {

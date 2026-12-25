@@ -239,11 +239,11 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
     'Example: goodvibes run "Summarize git status" --output json --max-turns 5',
   ].join('\n'),
   trust: [
-    'goodvibes trust [path] — Trust a workspace folder once to activate its repo-local skills',
+    'goodvibes trust [path] — Trust a workspace folder once to activate its repo-local skills and to run its Git hooks on your commits',
     'Example: goodvibes trust .',
   ].join('\n'),
   untrust: [
-    'goodvibes untrust [path] — Mark a workspace folder as untrusted (keeps repo-local skills inactive)',
+    'goodvibes untrust [path] — Mark a workspace folder as untrusted (keeps repo-local skills and Git hooks inactive)',
     'Example: goodvibes untrust .',
   ].join('\n'),
   workflows: [

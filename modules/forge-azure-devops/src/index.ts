@@ -1,14 +1,14 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, type ListPage, readListPage, sayMorePages } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
   isRestrictedHost,
+  MAX_LIST_CURSOR_CHARS,
   MAX_LIST_PAGE_BYTES,
   pinnedHttpRequestAnyAddress,
-  readAllPages,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
   type DnsLookupFn,
@@ -38,6 +38,8 @@ export interface AzureDevOpsSecretStorePort {
   set(key: string, value: string, scope?: 'daemon-needed' | 'surface-local'): void;
 }
 
+type AzureDevOpsPullRequestStatus = 'active' | 'abandoned' | 'completed' | 'all';
+
 export type AzureDevOpsFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 const AZDO_SEGMENT_RE = /^[A-Za-z0-9._ -]{1,128}$/;
@@ -45,6 +47,8 @@ const AZDO_PR_STATUSES: ReadonlySet<string> = new Set(['active', 'abandoned', 'c
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
 const MAX_AZDO_RESPONSE_BYTES = 2 * 1024 * 1024;
 const AZDO_PRS_PER_PAGE = 100;
+/** So many work items are listed by their latest change, the others by their number. */
+const AZDO_LATEST_CHANGES = 1_000;
 const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 
@@ -222,11 +226,11 @@ export class AzureDevOpsForgeService {
     return { url: new URL(safeBase), addresses: [] };
   }
 
-  /** `readPage` picks what is needed out of a page of a list. */
+  /** `readPage` picks what is needed out of a page of a list, or out of an answer that is shown with a link to `webBase`. */
   private async request<T>(
     path: string,
     init?: { readonly method?: string; readonly body?: unknown },
-    readPage?: (json: unknown) => T,
+    readPage?: (json: unknown, webBase: string) => T,
   ): Promise<T> {
     const { value: pat, fromVault: patFromVault } = this.resolveSecret('AZURE_DEVOPS_PAT');
     const vaultHasBase = Boolean(this.options?.hasVaultKey?.('AZURE_DEVOPS_API_BASE'));
@@ -300,7 +304,7 @@ export class AzureDevOpsForgeService {
         throw new Error(`Azure DevOps API failed: HTTP ${resp.status}`);
       }
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_AZDO_RESPONSE_BYTES, 'Azure DevOps response');
-      return readPage ? readPage(json) : json as T;
+      return readPage ? readPage(json, baseUrl) : json as T;
     } catch (err) {
       throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [pat, basicAuth]));
     }
@@ -319,8 +323,19 @@ export class AzureDevOpsForgeService {
     organization: string,
     project: string,
     repository: string,
-    status: 'active' | 'abandoned' | 'completed' | 'all' = 'active',
+    status: AzureDevOpsPullRequestStatus = 'active',
   ): Promise<AzureDevOpsPullRequest[]> {
+    return [...(await this.pageOfPullRequests(organization, project, repository, status)).items];
+  }
+
+  /** One page of the pull requests, or without a cursor all of them. */
+  async pageOfPullRequests(
+    organization: string,
+    project: string,
+    repository: string,
+    status: AzureDevOpsPullRequestStatus = 'active',
+    cursor?: string,
+  ): Promise<ListPage<AzureDevOpsPullRequest>> {
     const org = assertSegment(organization, 'organization');
     const proj = assertSegment(project, 'project');
     const repo = assertSegment(repository, 'repository');
@@ -328,23 +343,29 @@ export class AzureDevOpsForgeService {
       throw new Error(`Invalid Azure DevOps PR status: "${String(status)}"`);
     }
     const path = `/${org}/${proj}/_apis/git/repositories/${repo}/pullrequests?searchCriteria.status=${encodeURIComponent(status)}&$top=${AZDO_PRS_PER_PAGE}&api-version=7.1`;
-    return readAllPages((page) => this.request(page === 1 ? path : `${path}&$skip=${(page - 1) * AZDO_PRS_PER_PAGE}`, {}, (data) => {
-      const values = isRecord(data) && Array.isArray(data['value']) ? data['value'].filter(isRecord) : [];
-      const items = values.map((r) => {
-        const createdBy = isRecord(r['createdBy']) ? r['createdBy'] : {};
-        return {
-          pullRequestId: Number(r['pullRequestId'] ?? 0),
-          title: String(r['title'] ?? ''),
-          status: String(r['status'] ?? ''),
-          url: String(r['url'] ?? ''),
-          sourceRefName: String(r['sourceRefName'] ?? ''),
-          targetRefName: String(r['targetRefName'] ?? ''),
-          createdBy: String(createdBy['displayName'] ?? createdBy['uniqueName'] ?? ''),
-        };
+    return readListPage(cursor, (page) => {
+      if (!/^\d{0,9}$/.test(page)) throw new Error('Invalid cursor for the pull requests of Azure DevOps');
+      const skip = Number(page);
+      return this.request(skip === 0 ? path : `${path}&$skip=${skip}`, {}, (data, webBase) => {
+        const values = isRecord(data) && Array.isArray(data['value']) ? data['value'].filter(isRecord) : [];
+        const items = values.map((r) => {
+          const createdBy = isRecord(r['createdBy']) ? r['createdBy'] : {};
+          const pullRequestId = Number(r['pullRequestId'] ?? 0);
+          return {
+            pullRequestId,
+            title: String(r['title'] ?? ''),
+            status: String(r['status'] ?? ''),
+            // The address in the answer is that of the API.
+            url: `${webBase}/${org}/${proj}/_git/${repo}/pullrequest/${pullRequestId}`,
+            sourceRefName: String(r['sourceRefName'] ?? ''),
+            targetRefName: String(r['targetRefName'] ?? ''),
+            createdBy: String(createdBy['displayName'] ?? createdBy['uniqueName'] ?? ''),
+          };
+        });
+        // Azure DevOps names no next page: there is one as long as the pages are full.
+        return { items, nextCursor: values.length >= AZDO_PRS_PER_PAGE ? String(skip + AZDO_PRS_PER_PAGE) : undefined };
       });
-      // Azure DevOps names no next page: there is one as long as the pages are full.
-      return { items, more: values.length >= AZDO_PRS_PER_PAGE };
-    }), (pr) => pr.pullRequestId);
+    }, (pr) => pr.pullRequestId);
   }
 
   async createPullRequest(input: {
@@ -361,7 +382,7 @@ export class AzureDevOpsForgeService {
     const repo = assertSegment(input.repository, 'repository');
     const sourceRefName = normalizeGitRef(input.sourceBranch);
     const targetRefName = normalizeGitRef(input.targetBranch);
-    const raw = await this.request<unknown>(
+    return this.request(
       `/${org}/${proj}/_apis/git/repositories/${repo}/pullrequests?api-version=7.1`,
       {
         method: 'POST',
@@ -372,63 +393,73 @@ export class AzureDevOpsForgeService {
           ...(input.description !== undefined ? { description: input.description } : {}),
         },
       },
+      (raw, webBase) => {
+        const r = isRecord(raw) ? raw : {};
+        const createdBy = isRecord(r['createdBy']) ? r['createdBy'] : {};
+        const pullRequestId = Number(r['pullRequestId'] ?? 0);
+        return {
+          pullRequestId,
+          title: String(r['title'] ?? input.title),
+          status: String(r['status'] ?? 'active'),
+          url: `${webBase}/${org}/${proj}/_git/${repo}/pullrequest/${pullRequestId}`,
+          sourceRefName: String(r['sourceRefName'] ?? sourceRefName),
+          targetRefName: String(r['targetRefName'] ?? targetRefName),
+          createdBy: String(createdBy['displayName'] ?? createdBy['uniqueName'] ?? ''),
+        };
+      },
     );
-    const r = isRecord(raw) ? raw : {};
-    const createdBy = isRecord(r['createdBy']) ? r['createdBy'] : {};
-    return {
-      pullRequestId: Number(r['pullRequestId'] ?? 0),
-      title: String(r['title'] ?? input.title),
-      status: String(r['status'] ?? 'active'),
-      url: String(r['url'] ?? ''),
-      sourceRefName: String(r['sourceRefName'] ?? sourceRefName),
-      targetRefName: String(r['targetRefName'] ?? targetRefName),
-      createdBy: String(createdBy['displayName'] ?? createdBy['uniqueName'] ?? ''),
-    };
   }
 
-  async listWorkItems(
+  /** One page of the work items, `top` of them. Without `top` and a cursor, all of them. */
+  async pageOfWorkItems(
     organization: string,
     project: string,
-    options?: { readonly top?: number | undefined; readonly state?: string | undefined },
-  ): Promise<AzureDevOpsWorkItem[]> {
+    options?: { readonly top?: number | undefined; readonly state?: string | undefined; readonly cursor?: string | undefined },
+  ): Promise<ListPage<AzureDevOpsWorkItem>> {
     const org = assertSegment(organization, 'organization');
     const proj = assertSegment(project, 'project');
-    const top = Math.max(1, Math.min(200, Math.floor(options?.top ?? 50)));
+    const top = Math.max(1, Math.min(200, Math.floor(options?.top ?? 200)));
     const safeState = options?.state?.trim();
     if (safeState && !/^[A-Za-z0-9 _-]{1,64}$/.test(safeState)) {
       throw new Error(`Invalid Azure DevOps work item state: "${safeState}"`);
     }
-    const stateClause = safeState ? ` AND [System.State] = '${safeState}'` : '';
-    const wiql = `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project${stateClause} ORDER BY [System.ChangedDate] DESC`;
-    const queryRes = await this.request<unknown>(
-      `/${org}/${proj}/_apis/wit/wiql?$top=${top}&api-version=7.1`,
-      { method: 'POST', body: { query: wiql } },
-    );
-    const refs = isRecord(queryRes) && Array.isArray(queryRes['workItems'])
-      ? queryRes['workItems'].filter(isRecord)
-      : [];
-    const ids = refs
-      .map((r) => Number(r['id'] ?? 0))
-      .filter((id) => Number.isInteger(id) && id > 0)
-      .slice(0, top);
-    if (ids.length === 0) return [];
+    const from = `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project${safeState ? ` AND [System.State] = '${safeState}'` : ''}`;
+    return readListPage(options?.cursor ?? (options?.top === undefined ? undefined : ''), async (cursor) => {
+      // A query has no pages and ends at 20,000 items. The latest changes come first, by counting them again on each
+      // page; what is older comes from the highest number down, each page from the last number on.
+      const [, order, at] = /^(changed|below):(\d{1,10})$/.exec(cursor || 'changed:0') ?? [];
+      const byChange = order === 'changed';
+      const start = Number(at);
+      if (at === undefined || (byChange && start >= AZDO_LATEST_CHANGES)) throw new Error('Invalid cursor for the work items of Azure DevOps');
+      const queryRes = await this.request<unknown>(
+        `/${org}/${proj}/_apis/wit/wiql?$top=${byChange ? start + top : top}&api-version=7.1`,
+        { method: 'POST', body: { query: byChange ? `${from} ORDER BY [System.ChangedDate] DESC` : `${from} AND [System.Id] < ${start} ORDER BY [System.Id] DESC` } },
+      );
+      const ids = (isRecord(queryRes) && Array.isArray(queryRes['workItems']) ? queryRes['workItems'].filter(isRecord) : [])
+        .map((r) => Number(r['id'] ?? 0))
+        .filter((id) => Number.isInteger(id) && id > 0)
+        .slice(byChange ? start : 0)
+        .slice(0, top);
+      if (ids.length === 0) return { items: [] };
 
-    const batchRes = await this.request<unknown>(
-      `/${org}/${proj}/_apis/wit/workitems?ids=${ids.join(',')}&api-version=7.1`,
-    );
-    const items = isRecord(batchRes) && Array.isArray(batchRes['value'])
-      ? batchRes['value'].filter(isRecord)
-      : [];
-    return items.map((item) => {
-      const fields = isRecord(item['fields']) ? item['fields'] : {};
-      return {
-        id: Number(item['id'] ?? 0),
-        title: String(fields['System.Title'] ?? ''),
-        state: String(fields['System.State'] ?? ''),
-        workItemType: String(fields['System.WorkItemType'] ?? ''),
-        url: String(item['url'] ?? ''),
-      };
-    });
+      const items = await this.request(
+        `/${org}/${proj}/_apis/wit/workitems?ids=${ids.join(',')}&fields=System.Title,System.State,System.WorkItemType&errorPolicy=omit&api-version=7.1`,
+        {},
+        (data, webBase) => (isRecord(data) && Array.isArray(data['value']) ? data['value'].filter(isRecord) : []).map((item) => {
+          const fields = isRecord(item['fields']) ? item['fields'] : {};
+          const id = Number(item['id'] ?? 0);
+          return {
+            id,
+            title: String(fields['System.Title'] ?? ''),
+            state: String(fields['System.State'] ?? ''),
+            workItemType: String(fields['System.WorkItemType'] ?? ''),
+            url: `${webBase}/${org}/${proj}/_workitems/edit/${id}`,
+          };
+        }),
+      );
+      const next = !byChange ? `below:${Math.min(...ids)}` : start + top < AZDO_LATEST_CHANGES ? `changed:${start + top}` : `below:${2 ** 31 - 1}`;
+      return { items, nextCursor: ids.length === top ? next : undefined };
+    }, (item) => item.id);
   }
 }
 
@@ -496,24 +527,25 @@ export function createAzureDevOpsForgeModule(
       ctx.registerRpc({
         method: 'azdo.prs.list',
         riskClass: 'network',
-        description: 'List Azure DevOps Git pull requests',
+        description: 'List Azure DevOps Git pull requests: all of them, or page by page with cursor (empty for the first page, then nextCursor)',
         inputSchema: z.object({
           organization: z.string().min(1).max(128),
           project: z.string().min(1).max(128),
           repository: z.string().min(1).max(128),
           status: z.enum(['active', 'abandoned', 'completed', 'all']).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           const sid = assertOwnerSession('azdo.prs.list', p.sessionId);
-          const pullRequests = await service.listPullRequests(p.organization, p.project, p.repository, p.status ?? 'active');
+          const { items: pullRequests, nextCursor } = await service.pageOfPullRequests(p.organization, p.project, p.repository, p.status ?? 'active', p.cursor);
           if (pullRequests.length > 0) {
             const summary = pullRequests
               .map((pr) => `#${pr.pullRequestId} [${pr.status}] ${pr.title} (${pr.sourceRefName}->${pr.targetRefName})`)
               .join('\n');
             recordRead(sid, `azdo:${p.organization.trim()}/${p.project.trim()}/${p.repository.trim()}`, summary);
           }
-          return { pullRequests };
+          return { pullRequests, nextCursor };
         },
       });
 
@@ -540,24 +572,25 @@ export function createAzureDevOpsForgeModule(
       ctx.registerRpc({
         method: 'azdo.workItems.list',
         riskClass: 'network',
-        description: 'Query Azure DevOps work items via WIQL',
+        description: 'Query Azure DevOps work items via WIQL: all of them, or top at a time with cursor (empty for the first page, then nextCursor)',
         inputSchema: z.object({
           organization: z.string().min(1).max(128),
           project: z.string().min(1).max(128),
           top: z.number().int().min(1).max(200).optional(),
           state: z.string().min(1).max(64).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
           const sid = assertOwnerSession('azdo.workItems.list', p.sessionId);
-          const workItems = await service.listWorkItems(p.organization, p.project, { top: p.top, state: p.state });
+          const { items: workItems, nextCursor } = await service.pageOfWorkItems(p.organization, p.project, p);
           if (workItems.length > 0) {
             const summary = workItems
               .map((w) => `#${w.id} [${w.workItemType}/${w.state}] ${w.title}`)
               .join('\n');
             recordRead(sid, `azdo:wit:${p.organization.trim()}/${p.project.trim()}`, summary);
           }
-          return { workItems };
+          return { workItems, nextCursor };
         },
       });
 
@@ -594,13 +627,14 @@ export function createAzureDevOpsForgeModule(
 
       ctx.registerTool?.({
         name: 'azdo_prs',
-        description: 'List Azure DevOps pull requests for organization/project/repository.',
+        description: 'List Azure DevOps pull requests for organization/project/repository, 100 at a time.',
         riskClass: 'network',
         inputSchema: z.object({
           organization: z.string().min(1).max(128),
           project: z.string().min(1).max(128),
           repository: z.string().min(1).max(128),
           status: z.enum(['active', 'abandoned', 'completed', 'all']).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
         }),
         activityLabel: (i) =>
           `Listing Azure DevOps PRs (${(i as { organization?: string }).organization ?? ''}/${(i as { project?: string }).project ?? ''})`
@@ -627,9 +661,10 @@ export function createAzureDevOpsForgeModule(
               isError: true,
             };
           }
-          const p = i as { organization: string; project: string; repository: string; status?: 'active' | 'abandoned' | 'completed' | 'all' };
-          const prs = await service.listPullRequests(p.organization, p.project, p.repository, p.status ?? 'active');
-          const output = prs.map((x) => `- #${x.pullRequestId} [${x.status}] ${x.title}`).join('\n') || '(no PRs)';
+          const p = i as { organization: string; project: string; repository: string; status?: AzureDevOpsPullRequestStatus; cursor?: string };
+          const page = await service.pageOfPullRequests(p.organization, p.project, p.repository, p.status ?? 'active', p.cursor ?? '');
+          const prs = page.items;
+          const output = (prs.map((x) => `- #${x.pullRequestId} [${x.status}] ${x.title}`).join('\n') || '(no PRs)') + sayMorePages(page);
           if (effectiveSessionId) recordRead(effectiveSessionId, `azdo:${p.organization.trim()}/${p.project.trim()}/${p.repository.trim()}`, output);
           return { output, detail: `${prs.length} PRs` };
         },
@@ -637,13 +672,14 @@ export function createAzureDevOpsForgeModule(
 
       ctx.registerTool?.({
         name: 'azdo_work_items',
-        description: 'List Azure DevOps work items for organization/project.',
+        description: 'List Azure DevOps work items for organization/project, the latest changes first, top (default 50) at a time.',
         riskClass: 'network',
         inputSchema: z.object({
           organization: z.string().min(1).max(128),
           project: z.string().min(1).max(128),
           top: z.number().int().min(1).max(200).optional(),
           state: z.string().min(1).max(64).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
         }),
         activityLabel: (i) =>
           `Listing Azure DevOps work items (${(i as { organization?: string }).organization ?? ''}/${(i as { project?: string }).project ?? ''})`
@@ -670,9 +706,10 @@ export function createAzureDevOpsForgeModule(
               isError: true,
             };
           }
-          const p = i as { organization: string; project: string; top?: number; state?: string };
-          const items = await service.listWorkItems(p.organization, p.project, { top: p.top, state: p.state });
-          const output = items.map((w) => `- #${w.id} [${w.workItemType}/${w.state}] ${w.title}`).join('\n') || '(no work items)';
+          const p = i as { organization: string; project: string; top?: number; state?: string; cursor?: string };
+          const page = await service.pageOfWorkItems(p.organization, p.project, { ...p, top: p.top ?? 50 });
+          const items = page.items;
+          const output = (items.map((w) => `- #${w.id} [${w.workItemType}/${w.state}] ${w.title}`).join('\n') || '(no work items)') + sayMorePages(page);
           if (effectiveSessionId) recordRead(effectiveSessionId, `azdo:wit:${p.organization.trim()}/${p.project.trim()}`, output);
           return { output, detail: `${items.length} work items` };
         },

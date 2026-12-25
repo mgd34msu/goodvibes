@@ -1,6 +1,6 @@
 import { isIPv6 } from 'node:net';
 import type { PermissionMode } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactLocalText, roundLongNumbers } from '@goodvibes/redaction';
 import {
   containsOneUseSecretRef,
   dereferenceSecretRefArgs,
@@ -327,7 +327,8 @@ function isMultipleOf(value: number, divisor: number): boolean {
   return remainder <= Number.EPSILON * 64 * Math.abs(value);
 }
 
-function validateFieldValue(key: string, val: unknown, schema: Record<string, unknown>): string | undefined {
+function validateFieldValue(key: string, given: unknown, schema: Record<string, unknown>): string | undefined {
+  const val = roundLongNumbers(given);
   const defErr = validateFieldSchemaDefinition(key, schema);
   if (defErr) return defErr;
 

@@ -3,7 +3,9 @@
  * and the files that are kept in the conversation.
  */
 import { isDeepStrictEqual } from 'node:util';
-import { MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
+import { fileSizeText, MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
+import { mediaTypeOf } from '@goodvibes/documents/pictures';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import type { ReadImage, ToolFile } from '../index.ts';
 
 export interface McpToolResult {
@@ -19,6 +21,7 @@ const PDF = 'application/pdf';
 const EXTENSIONS: Readonly<Record<string, string>> = {
   'image/jpeg': 'jpg',
   'image/svg+xml': 'svg',
+  'image/x-icon': 'ico',
   'audio/mpeg': 'mp3',
   'audio/x-wav': 'wav',
   'text/plain': 'txt',
@@ -31,22 +34,6 @@ const asRecord = (value: unknown): Readonly<Record<string, unknown>> =>
 const textOf = (value: unknown): string => (typeof value === 'string' ? value : '');
 
 const plainMime = (value: unknown): string => textOf(value).split(';', 1)[0]!.trim().toLowerCase();
-
-/** The kinds of picture every provider reads, told by how they begin: servers name some of them wrongly. */
-function pictureType(bytes: Buffer): string | undefined {
-  const starts = (...codes: number[]): boolean => codes.every((code, at) => bytes[at] === code);
-  if (starts(0x89, 0x50, 0x4e, 0x47)) return 'image/png';
-  if (starts(0xff, 0xd8, 0xff)) return 'image/jpeg';
-  if (starts(0x47, 0x49, 0x46, 0x38)) return 'image/gif';
-  if (starts(0x52, 0x49, 0x46, 0x46) && bytes.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
-  return undefined;
-}
-
-function sizeText(bytes: number): string {
-  if (bytes < 1_024) return `${bytes} bytes`;
-  if (bytes < 1_024 * 1_024) return `${Math.round(bytes / 1_024)} KB`;
-  return `${(bytes / (1_024 * 1_024)).toFixed(1)} MB`;
-}
 
 /** The text of bytes that are one, whatever type the server gave them. */
 function textIn(bytes: Buffer): string | undefined {
@@ -73,7 +60,7 @@ function isSaidAlready(structured: unknown, texts: readonly string[]): boolean {
   return texts.some((text) => {
     if (!/^\s*[[{]/.test(text)) return false;
     try {
-      return isDeepStrictEqual(JSON.parse(text), structured);
+      return isDeepStrictEqual(parseJsonExactly(text), structured);
     } catch {
       return false;
     }
@@ -96,8 +83,10 @@ export function readMcpToolResult(toolName: string, raw: unknown): McpToolResult
       texts.push(`[The tool gave an empty ${kind}${givenName ? `: ${givenName}` : ''}.]`);
       return;
     }
-    const picture = pictureType(bytes);
-    const mimeType = picture ?? (givenType || 'application/octet-stream');
+    // Servers name some kinds wrongly, or not at all.
+    const seenType = mediaTypeOf(bytes);
+    const picture = seenType === PDF ? undefined : seenType;
+    const mimeType = seenType ?? (givenType || 'application/octet-stream');
     const text = picture || kind === 'sound' ? undefined : textIn(bytes);
     const name = givenName || newName(mimeType);
     if (text !== undefined && mimeType !== PDF) {
@@ -106,7 +95,7 @@ export function readMcpToolResult(toolName: string, raw: unknown): McpToolResult
       texts.push(givenName ? `[File: ${givenName}]\n${text}` : text);
       return;
     }
-    const what = `${name}, ${mimeType}, ${sizeText(bytes.byteLength)}`;
+    const what = `${name}, ${mimeType}, ${fileSizeText(bytes.byteLength)}`;
     if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
       texts.push(`[The tool gave a ${kind}: ${what}. It is too large to be kept.]`);
       return;
@@ -137,7 +126,7 @@ export function readMcpToolResult(toolName: string, raw: unknown): McpToolResult
         break;
       case 'resource_link': {
         const name = textOf(item['title']) || textOf(item['name']);
-        const about = [mimeType, typeof item['size'] === 'number' ? sizeText(item['size']) : ''].filter(Boolean).join(', ');
+        const about = [mimeType, typeof item['size'] === 'number' ? fileSizeText(item['size']) : ''].filter(Boolean).join(', ');
         texts.push(`[Link: ${[name, textOf(item['uri'])].filter(Boolean).join(' ')}${about ? ` (${about})` : ''}]${textOf(item['description']) ? ` ${textOf(item['description'])}` : ''}`);
         break;
       }

@@ -54,6 +54,8 @@ export const MODEL_NEVER_CAPABILITIES: ReadonlySet<string> = new Set([
   'mcp.servers.add',
   'mcp.servers.importProjectConfig',
   'mcp.servers.remove',
+  'mcp.servers.signIn',
+  'mcp.servers.signOut',
   'modules.setEnabled',
   'daemon.update.install',
   'daemon.stop',

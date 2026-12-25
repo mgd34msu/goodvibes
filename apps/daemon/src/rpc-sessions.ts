@@ -10,7 +10,6 @@ import {
   AutonomyLevelSchema,
   autonomyLevelToPermissionMode,
   DriverIdSchema,
-  FIRST_ACCOUNT,
   foldedSearchTerms,
   foldSearchText,
   HandoffSecurityStateSchema,
@@ -67,7 +66,6 @@ import {
   resolveSessionGitFolders,
   restoreHiddenCheckpoint,
   restoreMultiRepoCheckpointGroup,
-  SingleRepoRestoreRollbackError,
 } from '@goodvibes/vcs-git';
 import {
   assertPrincipalCanAccessSession,
@@ -91,14 +89,17 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { withAttachedFiles } from './attachment-files.ts';
+import { pictureToShow, withAttachedFiles } from './attachment-files.ts';
+import { changeLevelOf } from './chat-level.ts';
 import { packTranscript, storeRestored, storeSummary, undoSummary } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-v2.ts';
+import { withoutLargeFiles } from './large-files.ts';
 import { storedConversation, withFileTexts } from './model-conversation.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './opt-in-catalog.ts';
-import { programAsking, resolveTurnDriver, sessionOrDefaultModel, sessionProfileId } from './turn-driver.ts';
+import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
+import { programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 
 export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
   const {
@@ -193,12 +194,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     return validateWorkspacePath(rawWorktreePath);
   };
 
-  const assertAccountUsable = (driverId: DriverId, acpAgentId: string | undefined, id: string | undefined, projectId: string): void => {
-    if (id === undefined || id === FIRST_ACCOUNT || driverId === 'native') return;
-    const refusal = programAccounts.refusal(driverId, { ...(driverId === 'acp' ? { acpAgentId } : {}), profileId: id }, projectId);
-    if (refusal) throw new Error(refusal);
-  };
-
   ctx.registerRpc({
     method: 'session.create',
     riskClass: 'write',
@@ -210,8 +205,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       driverId: DriverIdSchema.optional(),
       model: z.string().optional(),
       acpAgentId: z.string().trim().min(1).max(64).optional(),
-      /** The account of the program; without it the one last picked. */
-      accountId: z.string().trim().min(1).max(64).optional(),
       worktreePath: z.string().optional(),
       branchName: z.string().optional(),
       permissionMode: PermissionModeSchema.optional(),
@@ -240,7 +233,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const requestedDriverId = p.driverId ?? sink.getSetting<DriverId>('drivers.default', 'native');
       assertDriverAllowedByManagedPolicy(requestedDriverId);
-      assertAccountUsable(requestedDriverId, p.acpAgentId ?? acpSelection(p.model).acpAgentId, p.accountId, p.projectId);
       const project = sink.listProjects().find((pr) => pr.id === p.projectId);
       if (!project) {
         throw new Error(`Project not found: ${p.projectId}`);
@@ -265,7 +257,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
         ...(p.branchName !== undefined ? { branchName: p.branchName } : {}),
         ...(p.acpAgentId !== undefined ? { acpAgentId: p.acpAgentId } : {}),
-        ...(p.accountId !== undefined && requestedDriverId !== 'native' ? { accountId: p.accountId } : {}),
       });
       if (p.parentSessionId !== undefined) {
         exposure.inherit(p.parentSessionId, created.id);
@@ -319,15 +310,16 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error(`Session "${p.sessionId}" is closed and cannot tighten ceiling`);
         }
         const beforeOverrides = engine.getSessionOverrides(p.sessionId);
-        daemon.narrowSessionCeiling(p.sessionId, undefined, {
-          ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
-          ...(p.turnInputParty !== undefined ? { turnInputParty: p.turnInputParty } : {}),
+        changeLevelOf(daemon, p.sessionId, () => {
+          daemon.narrowSessionCeiling(p.sessionId, undefined, {
+            ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
+            ...(p.turnInputParty !== undefined ? { turnInputParty: p.turnInputParty } : {}),
+          });
         });
         const afterOverrides = engine.getSessionOverrides(p.sessionId);
-        const overridesChanged =
-          JSON.stringify(beforeOverrides ?? null) !== JSON.stringify(afterOverrides ?? null);
-        // An external program is left running: its next turn applies what changed (turn-pipeline.ts).
-        if (overridesChanged) {
+        // A running reply goes on at the new level. Only one that was written by the user ends when somebody else
+        // writes in the session; an external program is left running, and its next turn applies that.
+        if (afterOverrides?.turnInputParty?.party !== beforeOverrides?.turnInputParty?.party) {
           const active = activeDriverSessions.get(p.sessionId);
           if (active?.session.driverId === 'native') {
             activeDriverSessions.delete(p.sessionId);
@@ -365,29 +357,30 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       replace: z.boolean().optional(),
       clear: z.boolean().optional(),
     }),
-    handler: async (p) => {
-      let evictedDriver: { readonly session: { stop: () => Promise<void> } } | undefined;
-      const result = await withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
-        assertSessionScope(p.sessionId);
-        const existing = sink.getSession(p.sessionId);
-        if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
-        if (existing.status === 'closed') {
-          throw new Error(`Session "${p.sessionId}" is closed and cannot modify overrides`);
-        }
-        if (
-          !p.clear
-          && p.permissionMode !== undefined
-          && p.autonomyLevel !== undefined
-          && autonomyLevelToPermissionMode(p.autonomyLevel) !== p.permissionMode
-        ) {
-          throw new Error(
-            `Conflicting session override: permissionMode="${p.permissionMode}" does not match autonomyLevel="${p.autonomyLevel}"`,
-          );
-        }
-        const previous = engine.getSessionOverrides(p.sessionId);
-        const preservedOtherParty =
-          previous?.turnInputParty?.party === 'other' ? previous.turnInputParty : undefined;
-        const isNonOwnerSession = preservedOtherParty !== undefined;
+    // Neither a running reply nor an external program is stopped: a level counts from the agent's next action, the
+    // rest from the next turn (turn-pipeline.ts).
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      assertSessionScope(p.sessionId);
+      const existing = sink.getSession(p.sessionId);
+      if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
+      if (existing.status === 'closed') {
+        throw new Error(`Session "${p.sessionId}" is closed and cannot modify overrides`);
+      }
+      if (
+        !p.clear
+        && p.permissionMode !== undefined
+        && p.autonomyLevel !== undefined
+        && autonomyLevelToPermissionMode(p.autonomyLevel) !== p.permissionMode
+      ) {
+        throw new Error(
+          `Conflicting session override: permissionMode="${p.permissionMode}" does not match autonomyLevel="${p.autonomyLevel}"`,
+        );
+      }
+      const previous = engine.getSessionOverrides(p.sessionId);
+      const preservedOtherParty =
+        previous?.turnInputParty?.party === 'other' ? previous.turnInputParty : undefined;
+      const isNonOwnerSession = preservedOtherParty !== undefined;
+      changeLevelOf(daemon, p.sessionId, () => {
         let deletedCeiling = false;
         if (p.clear) {
           if (isNonOwnerSession) {
@@ -444,22 +437,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         if (!deletedCeiling) {
           reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
         }
-        // Evict any cached DriverSession synchronously inside the lock, then await slow stop() + nativeDriver
-        // eviction outside the lock so concurrent `turn.send` calls see persisted overrides immediately.
-        // An external program is left running: its next turn applies what changed (turn-pipeline.ts).
-        const active = activeDriverSessions.get(p.sessionId);
-        if (active?.session.driverId === 'native') {
-          activeDriverSessions.delete(p.sessionId);
-          evictedDriver = active;
-        }
-        return { ok: true, previous: previous ?? null };
       });
-      if (evictedDriver) {
-        await evictedDriver.session.stop().catch(() => {});
-      }
-      await nativeDriver?.evictSession(p.sessionId).catch(() => {});
-      return result;
-    },
+      return { ok: true, previous: previous ?? null };
+    }),
   });
 
   ctx.registerRpc({
@@ -477,8 +457,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         value: z.union([z.string().max(300), z.boolean(), z.null()]),
       })).max(32).optional(),
       acpAgentId: z.string().trim().min(1).max(64).nullable().optional(),
-      /** Another account of the program. */
-      accountId: z.string().trim().min(1).max(64).optional(),
       worktreePath: z.string().optional(),
       branchName: z.string().optional(),
     }),
@@ -519,26 +497,18 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const programChanges = nextDriverId !== existing.driverId || (nextDriverId === 'acp' && p.acpAgentId !== undefined);
       const before = modelChoices.programOf(existing);
       const nextAgentId = p.acpAgentId ?? (programChanges ? undefined : before.acpAgentId);
-      assertAccountUsable(nextDriverId, nextAgentId, p.accountId, existing.projectId);
-      const isOtherProgram = nextDriverId !== existing.driverId || nextAgentId !== before.acpAgentId;
-      const nextAccountId = p.accountId ?? (isOtherProgram ? engine.accountInUse(nextDriverId, nextAgentId) ?? null : undefined);
-      const nextProfileId = nextAccountId === undefined
-        ? before.profileId
-        : sessionProfileId(sink, { driverId: nextDriverId, accountId: nextAccountId ?? undefined }, nextDriverId);
       const nextModel = programChanges && p.model === undefined
-        ? engine.rememberedModel(nextDriverId, p.acpAgentId ?? undefined, nextProfileId) ?? null
+        ? engine.rememberedModel(nextDriverId, p.acpAgentId ?? undefined) ?? null
         : p.model;
-      const moved = programChanges || nextModel !== undefined || nextProfileId !== before.profileId
+      const moved = programChanges || nextModel !== undefined
         ? modelChoices.move(existing, {
             driverId: nextDriverId,
             model: (nextModel === undefined ? existing.model : nextModel) ?? undefined,
             acpAgentId: nextAgentId,
-            profileId: nextProfileId,
           })
         : undefined;
       const updated = engine.updateSession(p.sessionId, {
         ...p,
-        accountId: nextDriverId === 'native' ? null : nextAccountId,
         options: moved && !sameValues(moved.options, existing.options) ? moved.options : undefined,
         ...(nextModel !== undefined ? { model: nextModel } : {}),
         ...(safeWorktreePath !== undefined ? { worktreePath: safeWorktreePath } : {}),
@@ -691,12 +661,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       let workspaceRestored = false;
       let leftAlone: readonly string[] = [];
-      let safetyCheckpointsToRecord: readonly import('@goodvibes/contracts').CheckpointRecord[] = [];
       if (p.restoreWorkspace && expectedRemovedCount > 0 && firstRemovedTurnId) {
         const restored = await daemon.execution?.restoreTurnCheckpoints({ sessionId: p.sessionId, firstRemovedTurnId });
         if (restored) {
           workspaceRestored = restored.workspaceRestored;
-          safetyCheckpointsToRecord = restored.safetyCheckpoints;
           leftAlone = restored.leftAlone ?? [];
         }
       }
@@ -706,9 +674,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const liveSess = sink.getSession(p.sessionId);
       if (!liveSess) {
         throw new Error(`Session "${p.sessionId}" was deleted during rewind`);
-      }
-      for (const safetyCp of safetyCheckpointsToRecord) {
-        sink.recordCheckpoint(safetyCp);
       }
       if (liveSess.status !== 'idle' || liveSess.activeTurnId) {
         throw new Error(`Cannot commit rewind for session "${p.sessionId}": status changed to "${liveSess.status}"`);
@@ -856,6 +821,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       maxChars: z.number().int().positive().optional(),
       /** With `maxChars`: only messages before this one, without queue and checkpoints. */
       before: z.string().min(1).optional(),
+      /** Without the contents of large files, which `session.file` has. */
+      filesLater: z.boolean().optional(),
     }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
@@ -870,6 +837,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       return sanitizeSessionDetailForPrincipal(
         {
           ...detail,
+          ...(p.filesLater ? { messages: detail.messages.map(withoutLargeFiles), queued: detail.queued.map(withoutLargeFiles) } : {}),
           ...(suggestion ? { suggestion } : {}),
           ...(activity ? { activity } : {}),
           // Part of the settings, which these callers do not see.
@@ -881,6 +849,24 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         caller,
         buildExportRedactionContext(),
       );
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.file',
+    riskClass: 'read',
+    description: 'Fetch the contents of a file in a message that came without them',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      messageId: z.string().min(1),
+      fileId: z.string().min(1),
+    }),
+    handler: (p) => {
+      assertSessionScope(p.sessionId);
+      const message = sink.getMessage(p.messageId);
+      const file = message?.sessionId === p.sessionId ? message.attachments?.find((a) => a.id === p.fileId) : undefined;
+      if (file?.dataBase64 === undefined) throw new Error(`This message has no such file: ${p.fileId}`);
+      return cleanRpcOutputForPrincipal({ dataBase64: file.dataBase64 }, requestPrincipalStorage.getStore(), buildExportRedactionContext());
     },
   });
 
@@ -903,8 +889,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     const acpAgentId = driver.id === 'acp'
       ? engine.getSessionOverrides(session.id)?.acpAgentId ?? acpSelection(session.model).acpAgentId
       : undefined;
-    const profileId = sessionProfileId(sink, session, driver.id, acpAgentId);
-    const commands = idleDriverSessions.commandsOf(session.id, cwd, driver.id, { acpAgentId, profileId });
+    const commands = idleDriverSessions.commandsOf(session.id, cwd, driver.id, acpAgentId);
     return {
       program: programAsking(driver.id),
       commands,
@@ -942,6 +927,25 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         requestPrincipalStorage.getStore(),
         buildExportRedactionContext(),
       );
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.attachedPicture',
+    riskClass: 'read',
+    description: 'Fetch one page of a picture attached to a message as PNG or JPEG, for clients that cannot show its kind',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      messageId: z.string().min(1),
+      attachmentId: z.string().min(1),
+      page: z.number().int().positive().optional(),
+    }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      const message = sink.getMessage(p.messageId);
+      const file = message?.sessionId === p.sessionId ? message.attachments?.find(({ id }) => id === p.attachmentId) : undefined;
+      if (!file?.dataBase64) throw new Error('This file is no longer attached to the message.');
+      return pictureToShow(dataDir, p.sessionId, file, p.page ?? 1);
     },
   });
 
@@ -1095,7 +1099,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     inputSchema: z.object({ sessionId: z.string().min(1), turnId: z.string().min(1).optional() }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
-      if (p.turnId !== undefined && sink.getSession(p.sessionId)?.activeTurnId !== p.turnId) return { ok: true, cancelled: false };
+      const isIt = p.turnId === undefined || sink.getSession(p.sessionId)?.activeTurnId === p.turnId || engine.isCutOffByPause(p.sessionId, p.turnId);
+      if (!isIt) return { ok: true, cancelled: false };
       // A program can take some seconds to end; the session shows it until then.
       return { ok: true, cancelled: programActivities.stop(p.sessionId).cancelled };
     },
@@ -1388,10 +1393,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const primaryCwd = resolveSessionCwd(p.sessionId);
       if (!primaryCwd) throw new Error(`Session "${p.sessionId}" has no workspace directory`);
-      const checkpoints = sink.listCheckpoints(p.sessionId);
-      const cpIdx = checkpoints.findIndex((c) => c.id === p.checkpointId);
-      if (cpIdx < 0) throw new Error(`Checkpoint not found: ${p.checkpointId}`);
-      const checkpoint = checkpoints[cpIdx]!;
+      const checkpoint = sink.listCheckpoints(p.sessionId).find((c) => c.id === p.checkpointId);
+      if (!checkpoint) throw new Error(`Checkpoint not found: ${p.checkpointId}`);
       const requireOs = (): boolean => policy.requiresOsContainment();
 
       const wsCtx = daemon.execution?.getSessionWorkspaceContext(p.sessionId);
@@ -1400,12 +1403,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         { requireOsContainment: requireOs },
       );
 
-      const groupCheckpoints = checkpoint.groupId && p.singleRepoOnly !== true
-        ? sink.listCheckpointsByGroup(p.sessionId, checkpoint.groupId)
-        : [];
-
       const resolvedEntries: Array<{ readonly cwd: string; readonly checkpoint: import('@goodvibes/contracts').CheckpointRecord }> = [];
-      for (const cp of groupCheckpoints.length > 1 ? groupCheckpoints : [checkpoint]) {
+      for (const cp of p.singleRepoOnly === true ? [checkpoint] : checkpointsMadeWith(sink, checkpoint)) {
         const dirs = await resolveCheckpointFolders(cp.repoPath ?? primaryCwd, sessionFolders, { requireOsContainment: requireOs });
         if (dirs.length === 0) {
           throw new Error(`Forbidden: checkpoint "${cp.id}" repository is not a writable workspace of session "${p.sessionId}"`);
@@ -1415,22 +1414,19 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const cwd = resolvedEntries[0]!.cwd;
 
       const priorMsgs = sink.listMessages(p.sessionId);
-      const inferredTurns = Math.max(1, checkpoints.length - cpIdx);
       const takenBack = p.forceFilesystemOnly === true
         ? undefined
-        : turnsToTakeBack(priorMsgs, {
-            ...(p.rollbackTurns === undefined && checkpoint.turnId ? { turnId: checkpoint.turnId } : {}),
-            turns: p.rollbackTurns ?? inferredTurns,
-          });
-      const turns = takenBack?.turns ?? p.rollbackTurns ?? inferredTurns;
+        : turnsToTakeBack(priorMsgs, p.rollbackTurns === undefined ? checkpoint : { turns: p.rollbackTurns });
+      // Undefined when only the files go back.
+      const turns = p.forceFilesystemOnly === true ? undefined : takenBack?.turns ?? p.rollbackTurns;
 
       const ds = activeDriverSessions.get(p.sessionId);
-      const rollbackDriverFn = p.forceFilesystemOnly !== true && ds?.session.rollback
+      const rollbackDriverFn = turns !== undefined && ds?.session.rollback
         ? () => ds.session.rollback!(turns, firstPromptOfLastTurns(priorMsgs, turns))
         : undefined;
 
+      const keepSafetyCheckpoints = keepInSession({ sink, live }, p.sessionId);
       let driverRolledBack = false;
-      let safetyCheckpointsToCommit: readonly import('@goodvibes/contracts').CheckpointRecord[] = [];
       let responsePayload: Record<string, unknown>;
 
       if (resolvedEntries.length > 1) {
@@ -1438,10 +1434,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           groupId: checkpoint.groupId ?? checkpoint.id,
           entries: resolvedEntries,
           rollbackDriver: rollbackDriverFn,
+          keepSafetyCheckpoints,
           requireOsContainment: requireOs,
         });
         driverRolledBack = multiRes.driverRolledBack;
-        safetyCheckpointsToCommit = multiRes.safetyCheckpoints;
         const primaryEntry = multiRes.restored.find((r) => r.checkpoint.id === checkpoint.id) ?? multiRes.restored[0]!;
         const primarySafety = multiRes.safetyCheckpoints[0];
         responsePayload = {
@@ -1460,39 +1456,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           leftAlone: multiRes.leftAlone,
         };
       } else {
-        let result: Awaited<ReturnType<typeof restoreHiddenCheckpoint>>;
-        try {
-          result = await restoreHiddenCheckpoint({
-            cwd,
-            checkpoint,
-            rollbackDriver: rollbackDriverFn,
-            requireOsContainment: requireOs,
-          });
-        } catch (err) {
-          if (
-            err instanceof SingleRepoRestoreRollbackError
-            && !err.rolledBack
-            && err.safetyCheckpoint
-            && !live.daemonStopped
-            && !sink.isClosed()
-          ) {
-            try {
-              sink.commit([
-                {
-                  event: { type: 'checkpoint.created' as const, checkpoint: err.safetyCheckpoint },
-                  sessionId: p.sessionId,
-                },
-              ]);
-            } catch {
-              // Best-effort safety checkpoint recording so manual recovery remains possible
-            }
-          }
-          throw err;
-        }
+        const result = await restoreHiddenCheckpoint({
+          cwd,
+          checkpoint,
+          rollbackDriver: rollbackDriverFn,
+          keepSafetyCheckpoints,
+          requireOsContainment: requireOs,
+        });
         driverRolledBack = result.driverRolledBack;
-        if (result.safetyCheckpoint) {
-          safetyCheckpointsToCommit = [result.safetyCheckpoint];
-        }
         responsePayload = { ok: true, ...result };
       }
 
@@ -1503,18 +1474,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!liveSess) {
         throw new Error(`Session "${p.sessionId}" was deleted during checkpoint restore`);
       }
-      if (safetyCheckpointsToCommit.length > 0) {
-        sink.commit(
-          safetyCheckpointsToCommit.map((safetyCp) => ({
-            event: { type: 'checkpoint.created' as const, checkpoint: safetyCp },
-            sessionId: p.sessionId,
-          })),
-        );
-      }
       if (liveSess.status !== 'idle' || Boolean(liveSess.activeTurnId)) {
         throw new Error(`Cannot commit checkpoint restore for session "${p.sessionId}": status changed to "${liveSess.status}"`);
       }
-      const shouldEvictDriverSession = p.forceFilesystemOnly !== true && !driverRolledBack;
+      const shouldEvictDriverSession = turns !== undefined && !driverRolledBack;
       const liveDs = activeDriverSessions.get(p.sessionId);
       const closing = shouldEvictDriverSession ? idleDriverSessions.closeOf(p.sessionId) : undefined;
       if (takenBack) {

@@ -121,7 +121,8 @@ function hasSystemFilters(cwd: string, env: Readonly<Record<string, string>>): P
   return systemFilters.any;
 }
 
-const quote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
+/** A value as one word for the shell. */
+export const quote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 const isTrue = (value: string | undefined): boolean => value !== undefined && /^(?:true|yes|on|[1-9]\d*)$/i.test(value.trim());
 
 /** A program file, and not just any file that `.git/config` names to have it shown in the sandbox. */
@@ -144,7 +145,7 @@ function isProgramFile(path: string): boolean {
 }
 
 /** The top of the Python environment a program belongs to: it needs the libraries that lie there. */
-function pythonEnvironment(program: string): string | undefined {
+export function pythonEnvironment(program: string): string | undefined {
   const top = dirname(dirname(program));
   return existsSync(join(top, 'pyvenv.cfg')) ? top : undefined;
 }

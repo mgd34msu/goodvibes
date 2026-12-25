@@ -1,3 +1,4 @@
+import { isLongNumber, parseJsonExactly } from '@goodvibes/redaction';
 import { walkShellCommand, type WalkedProgram } from './command-walk.ts';
 import { matchesBoolLongOpt, matchLongOpt } from './fetch-write-flags.ts';
 import {
@@ -347,7 +348,7 @@ function addJson(fields: Fields, text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed.startsWith('{')) return false;
   try {
-    const parsed: unknown = JSON.parse(trimmed);
+    const parsed = parseJsonExactly(trimmed);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
     for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
       addField(fields, key, value);
@@ -373,6 +374,10 @@ function extractLeaves(value: unknown, out: string[], depth = 0): void {
   }
   if (typeof value === 'number') {
     out.push(String(value));
+    return;
+  }
+  if (isLongNumber(value)) {
+    out.push(value.rawJSON);
     return;
   }
   if (Array.isArray(value)) {
@@ -1185,7 +1190,7 @@ function analyzeHttpie(program: string, args: readonly string[], out: ShellSendR
       const json = /^([^:=@]+):=(.*)$/s.exec(item);
       if (json) {
         if (json[1]!.includes('[') || json[1]!.includes(']')) { readable = false; continue; }
-        try { addField(fields, json[1]!, JSON.parse(json[2]!)); } catch { readable = false; }
+        try { addField(fields, json[1]!, parseJsonExactly(json[2]!)); } catch { readable = false; }
         continue;
       }
       const query = /^([^:=@]+)==(.*)$/s.exec(item);

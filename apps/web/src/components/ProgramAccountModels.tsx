@@ -35,8 +35,7 @@ export function ProgramAccountModels(props: {
 
   useEffect(() => {
     const turn = ++asked.current;
-    const program = { driverId: account.driverId, acpAgentId: account.acpAgentId, accountId: account.id };
-    lastProgramModels(programCallOf(client), program, true).then(
+    lastProgramModels(programCallOf(client), { driverId: account.driverId, acpAgentId: account.acpAgentId }, true).then(
       (next) => {
         if (asked.current !== turn) return;
         setList(next);
@@ -45,7 +44,7 @@ export function ProgramAccountModels(props: {
       (err: unknown) => { if (asked.current === turn) setProblem(errMsg(err)); },
     );
     return () => { asked.current += 1; };
-  }, [client, account.driverId, account.acpAgentId, account.id, wanted]);
+  }, [client, account.driverId, account.acpAgentId, wanted]);
 
   const save = async (models: AccountModels): Promise<boolean> => {
     setSaving(true);

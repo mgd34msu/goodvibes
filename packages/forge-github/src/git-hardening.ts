@@ -2,6 +2,7 @@ import { accessSync, closeSync, constants as fsConstants, lstatSync, openSync, r
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
+import { withoutPersonalHooks } from '@goodvibes/sandbox';
 
 const MAX_GIT_CONFIG_BYTES = 512 * 1024;
 const MAX_GITFILE_BYTES = 8 * 1024;
@@ -1732,6 +1733,7 @@ export function buildHardenedGitArgs(
   const allowHttpsProtocol = options?.allowHttpsProtocol === true;
   const hardenedFlags: string[] = [
     ...STATIC_HARDENED_GIT_FLAGS,
+    ...withoutPersonalHooks(),
     '-c', allowHttpsProtocol ? 'protocol.https.allow=always' : 'protocol.https.allow=never',
   ];
 

@@ -1153,6 +1153,12 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
         url: workerMesh.url,
       });
       expect(connectRes.body['ok']).toBe(true);
+      // The worker has the project
+      workerCluster.group.onEnvelope((env) => {
+        if (env.kind !== 'project.ask') return;
+        const { askId } = env.payload as { askId: string };
+        workerCluster.group.sendEnvelope('project.answer', { askId, projectId: 'proj_there' }, env.senderId);
+      });
 
       // Spawn remote delegated subagent by capability
       const spawnRes = await callRpc(daemon.url, ownerAuth, 'delegate.spawn', {

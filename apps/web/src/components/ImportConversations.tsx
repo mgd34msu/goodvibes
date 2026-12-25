@@ -109,7 +109,7 @@ export function ImportConversations(props: {
     }
   };
 
-  const { rows, programs, choices, hasMore } = view;
+  const { rows, programs, hasMore } = view;
   const asking = programs.filter(({ isAsking }) => isAsking).map(({ name }) => name);
   const missing = programs.filter(({ isNotInstalled }) => isNotInstalled).map(({ name }) => name);
   const pickable = rows.filter((row) => canImport(row) && !importing.has(row.key));
@@ -149,7 +149,7 @@ export function ImportConversations(props: {
           </select>
           <select className="gv-select" aria-label="Program" value={program ?? ''} onChange={(e) => setProgram(e.target.value || undefined)}>
             <option value="">All programs</option>
-            {choices.map(({ key, name }) => <option key={key} value={key}>{name}</option>)}
+            {programs.map(({ key, name }) => <option key={key} value={key}>{name}</option>)}
           </select>
         </div>
 

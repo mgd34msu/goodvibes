@@ -1,8 +1,9 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, spyOn, test } from 'bun:test';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
 import type { AgentDriver } from '@goodvibes/driver-core';
 import {
   ClusterJobLeaseManager,
@@ -143,6 +144,8 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       });
 
       const workerExposure = new ExposureTracker();
+      const limits = new Map<string, object>();
+      const unattended: string[] = [];
       const daemonPort: ClusterBridgeDaemonPort = {
         sink: daemon.sink,
         engine: daemon.engine,
@@ -155,16 +158,18 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         clockNow: () => Date.now(),
         assertDriverAllowedByManagedPolicy: () => {},
         resolveTargetProject: () => proj,
-        narrowSessionCeiling: () => {},
+        narrowSessionCeiling: (sessionId, _source, limit) => { limits.set(sessionId, { ...limits.get(sessionId), ...limit }); },
         releaseDelegatedChild: () => {},
         markDelegatedChild: () => {},
         isTriggerOrigin: () => false,
-        markTriggerOrigin: () => {},
+        markTriggerOrigin: (sessionId) => { unattended.push(sessionId); },
         runPreSessionHooks: async () => () => {},
         delegationDepth: new Map<string, number>(),
+      whenToolsReady: async () => {},
         programActivities: { showElsewhere: () => {} },
         live: {
           daemonStopped: false,
+          ciWatchService: null,
           ownerProfileStore: null,
           optInRuntimes: {
             remoteAccess: null,
@@ -205,10 +210,17 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
           leaseTtlMs: 30_000,
           method: 'delegate.spawn',
           params: {
+            projectId: proj.id,
             title: 'Remote Analysis',
             prompt: 'analyze-cluster-task',
             driverId: 'native',
             permissionCeiling: 'plan',
+            startedFrom: {
+              exposure: [{ surface: 'web', origin: 'https://read.example.test' }],
+              turnInputParty: { party: 'other', who: 'somebody' },
+              isTriggerOrigin: true,
+              isInteractiveOwner: false,
+            },
           },
           permissionCeiling: 'plan',
           issuedAt: Date.now(),
@@ -216,6 +228,11 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         sendMeshExecutionFrame(ownerCluster.group, delegateClaim, 'worker-node-1');
 
         await waitForCondition(() => receivedResults.some((r) => r.jobId === 'cjob_test_1'));
+        // The agent is held to the rules of the session that started it.
+        const agentHere = daemon.sink.listSessions().find((s) => s.title === 'Remote Analysis')!;
+        expect(workerExposure.get(agentHere.id)).toMatchObject([{ surface: 'web', origin: 'https://read.example.test' }]);
+        expect(limits.get(agentHere.id)).toMatchObject({ permissionMode: 'plan', turnInputParty: { party: 'other', who: 'somebody' } });
+        expect(unattended).toEqual([agentHere.id]);
         const delegateResult = receivedResults.find((r) => r.jobId === 'cjob_test_1')!;
         expect(delegateResult.ok).toBe(true);
         expect(delegateResult.fencingEpoch).toBe(1);
@@ -234,6 +251,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
           leaseTtlMs: 30_000,
           method: 'workflows.executeStep',
           params: {
+            projectId: proj.id,
             runId: 'run1',
             stepId: 'step1',
             stepName: 'Remote Step',
@@ -338,9 +356,11 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       markTriggerOrigin: () => {},
       runPreSessionHooks: async () => () => {},
       delegationDepth: new Map<string, number>(),
+      whenToolsReady: async () => {},
       programActivities: { showElsewhere: () => {} },
       live: {
         daemonStopped: false,
+        ciWatchService: null,
         ownerProfileStore: null,
         optInRuntimes: {
           remoteAccess: null,
@@ -417,6 +437,11 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       expect(admission.ok).toBe(true);
       if (!admission.ok) throw new Error(admission.reason);
       expect(workerCluster.group.joinFromAdmissionBundle({ nodeKeys: workerKeys, bundle: admission.bundle }).ok).toBe(true);
+      workerCluster.group.onEnvelope(({ kind, senderId, payload }) => {
+        if (kind !== 'project.ask') return;
+        const { askId } = payload as { readonly askId: string };
+        workerCluster.group.sendEnvelope('project.answer', { askId, projectId: 'proj_there' }, senderId);
+      });
 
       // 3. Partition network & advance clock past 60s -> worker becomes stale; heal & emit mesh heartbeat -> owner refreshes liveness!
       mesh.setPartition('owner-node-life', 'worker-node-life', true);
@@ -530,12 +555,21 @@ test('a machine that joins a group keeps its never-run rules and gets those of t
 });
 
 describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent caps, and approval-pausable workflow timeouts', () => {
-  test('owner job.claim includes projectId/projectName/projectPath and multi-project worker resolves by id -> path -> name or fails closed', async () => {
+  test('work for another machine is done in the same repository there, wherever it lies, and never in another project', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-cluster-proj-id-'));
     const alphaDir = join(dir, 'alpha');
+    const alphaThere = join(dir, 'there', 'renamed');
     const betaDir = join(dir, 'beta');
+    const betaThere = join(dir, 'there', 'beta');
     mkdirSync(alphaDir, { recursive: true });
     mkdirSync(betaDir, { recursive: true });
+    mkdirSync(betaThere, { recursive: true });
+    const git = (...args: string[]): void => {
+      execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', ...args], { cwd: alphaDir, stdio: 'pipe' });
+    };
+    git('init', '-q');
+    git('commit', '-q', '--allow-empty', '-m', 'start');
+    git('clone', '-q', alphaDir, alphaThere);
 
     const ownerDaemon = await startDaemon({
       host: '127.0.0.1',
@@ -597,9 +631,11 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       markTriggerOrigin: () => {},
       runPreSessionHooks: async () => () => {},
       delegationDepth: new Map<string, number>(),
+      whenToolsReady: async () => {},
       programActivities: { showElsewhere: () => {} },
       live: {
         daemonStopped: false,
+        ciWatchService: null,
         ownerProfileStore: null,
         optInRuntimes: {
           remoteAccess: null,
@@ -627,8 +663,9 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
 
     try {
       const ownerProj = ownerDaemon.engine.upsertProject({ name: 'Project Alpha', path: alphaDir });
-      const workerProjAlpha = workerDaemon.engine.upsertProject({ name: 'Project Alpha', path: alphaDir });
-      const workerProjBeta = workerDaemon.engine.upsertProject({ name: 'Project Beta', path: betaDir });
+      const ownerProjBeta = ownerDaemon.engine.upsertProject({ name: 'Project Beta', path: betaDir });
+      const workerProjAlpha = workerDaemon.engine.upsertProject({ name: 'Renamed', path: alphaThere });
+      const workerProjBeta = workerDaemon.engine.upsertProject({ name: 'Project Beta', path: betaThere });
       // Make Beta the most recently updated session on the worker so any silent fallback would pick Beta!
       workerDaemon.engine.createSession({ projectId: workerProjBeta.id, title: 'Recent Beta Session' });
 
@@ -660,11 +697,16 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
           capturedClaims.push(env.payload as JobClaimFrame);
         }
       });
-      const receivedResults: JobResultFrame[] = [];
+      const results = new Map<string, PromiseWithResolvers<JobResultFrame>>();
+      const resultOf = (jobId: string): PromiseWithResolvers<JobResultFrame> => {
+        const result = results.get(jobId) ?? Promise.withResolvers<JobResultFrame>();
+        results.set(jobId, result);
+        return result;
+      };
       const unsubResultSpy = ownerCluster.group.onEnvelope((env) => {
-        if (env.kind === 'job.result' && env.payload && typeof env.payload === 'object') {
-          receivedResults.push(env.payload as JobResultFrame);
-        }
+        if (env.kind !== 'job.result') return;
+        const result = env.payload as JobResultFrame;
+        resultOf(result.jobId).resolve(result);
       });
 
       const ownerBridges = createDaemonClusterBridges(() => makePort(ownerDaemon, ownerProj));
@@ -673,7 +715,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       workerBridges.onClusterReady(workerCluster);
 
       try {
-        // 1. Owner delegates to worker: job.claim MUST include projectId, projectName, projectPath and the level, High not Medium
+        // 1. The job names the project by the id it has over there, and carries the level, High not Medium
         ownerDaemon.sink.setSetting('autonomy.level', 'high');
         const spawned = await ownerBridges.trySpawnRemoteDelegatedSession({
           projectId: ownerProj.id,
@@ -685,65 +727,15 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
         await waitForCondition(() => capturedClaims.some((c) => c.method === 'delegate.spawn'));
         const emittedClaim = capturedClaims.find((c) => c.method === 'delegate.spawn')!;
         const emittedParams = emittedClaim.params as Record<string, unknown> | undefined;
-        expect(emittedParams?.['projectId']).toBe(ownerProj.id);
-        expect(emittedParams?.['projectName']).toBe('Project Alpha');
-        expect(emittedParams?.['projectPath']).toBe(alphaDir);
+        expect(emittedParams?.['projectId']).toBe(workerProjAlpha.id);
 
-        await waitForCondition(() => receivedResults.some((r) => r.jobId === emittedClaim.jobId));
-        const res1 = receivedResults.find((r) => r.jobId === emittedClaim.jobId)!;
-        expect(res1.ok).toBe(true);
-        // Matched Project Alpha on the worker (NOT recent Beta!)
+        expect((await resultOf(emittedClaim.jobId).promise).ok).toBe(true);
+        // The other project there was used last
         const workerAlphaSess = workerDaemon.sink.listSessions().find((s) => s.title === 'Owner Delegate Task');
         expect(workerAlphaSess?.projectId).toBe(workerProjAlpha.id);
         expect(narrowedOnWorker).toEqual([{ permissionMode: 'jev-decides', autonomyLevel: 'high' }]);
 
-        // 2. Match by projectId when path/name differ
-        sendMeshExecutionFrame(ownerCluster.group, {
-          kind: 'job.claim',
-          jobId: 'cjob_by_id',
-          sessionId: 'os_1',
-          ownerNodeId: 'owner-proj-node',
-          workerNodeId: 'worker-proj-node',
-          fencingEpoch: 1,
-          leaseTtlMs: 30_000,
-          method: 'delegate.spawn',
-          params: {
-            projectId: workerProjAlpha.id,
-            projectPath: '/nonexistent/owner/path',
-            projectName: 'Nonexistent Name',
-            title: 'Matched By ID',
-            prompt: 'id-task',
-          },
-          issuedAt: Date.now(),
-        }, 'worker-proj-node');
-        await waitForCondition(() => receivedResults.some((r) => r.jobId === 'cjob_by_id'));
-        expect(receivedResults.find((r) => r.jobId === 'cjob_by_id')?.ok).toBe(true);
-        expect(workerDaemon.sink.listSessions().find((s) => s.title === 'Matched By ID')?.projectId).toBe(workerProjAlpha.id);
-
-        // 3. Match by projectName when id and path differ
-        sendMeshExecutionFrame(ownerCluster.group, {
-          kind: 'job.claim',
-          jobId: 'cjob_by_name',
-          sessionId: 'os_2',
-          ownerNodeId: 'owner-proj-node',
-          workerNodeId: 'worker-proj-node',
-          fencingEpoch: 1,
-          leaseTtlMs: 30_000,
-          method: 'delegate.spawn',
-          params: {
-            projectId: 'proj_other_machine',
-            projectPath: '/other/machine/alpha',
-            projectName: 'Project Alpha',
-            title: 'Matched By Name',
-            prompt: 'name-task',
-          },
-          issuedAt: Date.now(),
-        }, 'worker-proj-node');
-        await waitForCondition(() => receivedResults.some((r) => r.jobId === 'cjob_by_name'));
-        expect(receivedResults.find((r) => r.jobId === 'cjob_by_name')?.ok).toBe(true);
-        expect(workerDaemon.sink.listSessions().find((s) => s.title === 'Matched By Name')?.projectId).toBe(workerProjAlpha.id);
-
-        // 4. Multi-project worker with NO match MUST fail closed (never silently fall back to recent Beta!)
+        // 2. A job of a machine with an earlier version, which sends the name it has itself, is not done in another project of that name
         sendMeshExecutionFrame(ownerCluster.group, {
           kind: 'job.claim',
           jobId: 'cjob_unmatched',
@@ -755,47 +747,35 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
           method: 'delegate.spawn',
           params: {
             projectId: 'proj_unknown',
-            projectPath: '/unknown/repo',
-            projectName: 'Unknown Repo',
+            projectPath: '/unknown/beta',
+            projectName: 'Project Beta',
             title: 'Should Fail Closed',
             prompt: 'unmatched-task',
           },
           issuedAt: Date.now(),
         }, 'worker-proj-node');
-        await waitForCondition(() => receivedResults.some((r) => r.jobId === 'cjob_unmatched'));
-        const unmatchedRes = receivedResults.find((r) => r.jobId === 'cjob_unmatched')!;
-        expect(unmatchedRes.ok).toBe(false);
-        expect(unmatchedRes.error).toContain('none of the worker\'s 2 registered projects match');
-        expect(workerDaemon.sink.listSessions().some((s) => s.title === 'Should Fail Closed')).toBe(false);
+        expect(await resultOf('cjob_unmatched').promise).toMatchObject({ ok: false, error: expect.stringContaining('"Project Beta" (/unknown/beta) is not open there') });
 
-        // 5. Multi-project worker with omitted project identity MUST also fail closed
-        sendMeshExecutionFrame(ownerCluster.group, {
-          kind: 'job.claim',
-          jobId: 'cjob_omitted_multi',
-          sessionId: 'os_4',
-          ownerNodeId: 'owner-proj-node',
-          workerNodeId: 'worker-proj-node',
-          fencingEpoch: 1,
-          leaseTtlMs: 30_000,
-          method: 'delegate.spawn',
-          params: {
-            title: 'Should Fail Omitted Multi',
-            prompt: 'omitted-task',
-          },
-          issuedAt: Date.now(),
-        }, 'worker-proj-node');
-        await waitForCondition(() => receivedResults.some((r) => r.jobId === 'cjob_omitted_multi'));
-        const omittedRes = receivedResults.find((r) => r.jobId === 'cjob_omitted_multi')!;
-        expect(omittedRes.ok).toBe(false);
-        expect(omittedRes.error).toContain('omitted project identity');
-
-        // 6. A schedule does not run in a project of the leading machine that only has the same name and path
+        // 3. Neither an agent nor a schedule works in a project without Git that only has the same name
+        const sessionsHere = ownerDaemon.sink.listSessions().length;
+        await expect(ownerBridges.trySpawnRemoteDelegatedSession({
+          projectId: ownerProjBeta.id, title: 'Should Not Start', prompt: 'beta', targetNodeId: 'worker-proj-node',
+        })).rejects.toThrow(/Nothing was started/);
         const answers: unknown[] = [];
         const unsubAnswers = ownerCluster.group.onEnvelope((env) => { if (env.kind === 'project.answer') answers.push(env.payload); });
         const leads = spyOn(ownerCluster.group.roles, 'holder').mockReturnValue('worker-proj-node');
-        expect(await ownerBridges.startOnLeader({ project: ownerProj, title: 'Schedule: Nightly', prompt: 'nightly', signal: undefined })).toBeNull();
+        expect(await ownerBridges.startOnLeader({ project: ownerProjBeta, title: 'Schedule: Nightly', prompt: 'nightly', signal: undefined })).toBeNull();
         expect(answers).toEqual([{ askId: expect.any(String) }]);
-        expect(workerDaemon.sink.listSessions().some((s) => s.title === 'Schedule: Nightly')).toBe(false);
+        // In the same place it is the same, unless one of the two has Git
+        const there = realpathSync(betaThere);
+        const placeThere = there.startsWith(`${realpathSync(homedir())}/`) ? { inHome: relative(realpathSync(homedir()), there) } : { path: there };
+        for (const [sent, projectId] of [
+          [{}, undefined], [placeThere, workerProjBeta.id], [{ ...placeThere, inRepository: '' }, undefined],
+        ] as const) {
+          expect(await workerDaemon.registry.invoke('project.findSame', { project: { name: ownerProjBeta.name, ...sent } })).toMatchObject({ ok: true, result: { projectId } });
+        }
+        expect(ownerDaemon.sink.listSessions()).toHaveLength(sessionsHere);
+        expect(workerDaemon.sink.listSessions().map((s) => s.title).sort()).toEqual(['Owner Delegate Task', 'Recent Beta Session']);
         leads.mockRestore();
         unsubAnswers();
       } finally {

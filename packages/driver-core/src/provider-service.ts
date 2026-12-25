@@ -20,7 +20,7 @@ import { ProgramSignIns } from './program-sign-ins.ts';
 
 /**
  * Harness Provider Service lifted from `main@0793f5bee:harnesses/provider-service.ts`:
- * - Generation-guarded per-`(driverId, profileId)` usage cache (5m TTL) and the programs' own model lists
+ * - Generation-guarded usage cache of each program (5m TTL) and the programs' own model lists
  * - In-flight probe coalescing so concurrent UI/RPC callers never stampede vendor CLIs
  * - Never negative-caches transient `probeFailed` or `unauthenticated` usage snapshots
  * - Ingests streamed partial usage updates (e.g., Claude `rate_limit_event`, Muse `usage/changed`)
@@ -34,9 +34,8 @@ const PROGRAM_MODELS_TTL_MS = 15 * 60_000;
 /** A program that gave no list is not asked again before this, unless the user asks. */
 const PROGRAM_MODELS_RETRY_MS = 30_000;
 
-/** Which account of a program, and for an ACP agent which agent. */
+/** The account of a program, and for ACP of which agent. */
 export interface ProgramAccount {
-  readonly profileId?: string | undefined;
   readonly acpAgentId?: string | undefined;
 }
 
@@ -47,11 +46,11 @@ interface CachedUsageEntry {
 }
 
 export class HarnessProviderService {
-  private readonly usageCache = new Map<string, CachedUsageEntry>();
-  private readonly inflightUsage = new Map<string, Promise<DriverUsageLimits>>();
-  private readonly generations = new Map<string, number>();
-  private readonly usageProbeSeq = new Map<string, number>();
-  private readonly subscriptions = new Map<string, boolean>();
+  private readonly usageCache = new Map<DriverId, CachedUsageEntry>();
+  private readonly inflightUsage = new Map<DriverId, Promise<DriverUsageLimits>>();
+  private readonly generations = new Map<DriverId, number>();
+  private readonly usageProbeSeq = new Map<DriverId, number>();
+  private readonly subscriptions = new Map<DriverId, boolean>();
   private readonly savedLists: SavedModelLists;
   /** The lists that were read since the start; a saved one is shown, and the program asked again. */
   private readonly askedModels = new Set<string>();
@@ -83,52 +82,40 @@ export class HarnessProviderService {
     this.savedLists = new SavedModelLists(options?.modelsFile);
   }
 
-  private cacheKey(driverId: DriverId, profileId?: string): string {
-    return `${driverId}:${profileId?.trim() || 'default'}`;
+  /** Evicts cached usage AND in-flight probes on auth state transitions. */
+  invalidate(driverId: DriverId): void {
+    this.generations.set(driverId, (this.generations.get(driverId) ?? 0) + 1);
+    this.usageProbeSeq.set(driverId, (this.usageProbeSeq.get(driverId) ?? 0) + 1);
+    this.usageCache.delete(driverId);
+    this.inflightUsage.delete(driverId);
   }
 
-  getGeneration(driverId: DriverId, profileId?: string): number {
-    return this.generations.get(this.cacheKey(driverId, profileId)) ?? 0;
+  /** Whether a subscription pays for a program, once it has said so since the start. Asks nobody. */
+  isSubscription(driverId: DriverId): boolean | undefined {
+    return this.subscriptions.get(driverId) ?? (this.usageCache.get(driverId)?.usage.windows.length ? true : undefined);
   }
 
-  /** Bump generation and evict cached usage AND in-flight probes on auth state transitions. */
-  invalidate(driverId: DriverId, profileId?: string): number {
-    const key = this.cacheKey(driverId, profileId);
-    const nextGen = (this.generations.get(key) ?? 0) + 1;
-    this.generations.set(key, nextGen);
-    this.usageProbeSeq.set(key, (this.usageProbeSeq.get(key) ?? 0) + 1);
-    this.usageCache.delete(key);
-    this.inflightUsage.delete(key);
-    return nextGen;
-  }
-
-  /** Whether a subscription pays for an account, once its program has said so since the start. Asks nobody. */
-  isSubscription(driverId: DriverId, profileId?: string): boolean | undefined {
-    const key = this.cacheKey(driverId, profileId);
-    return this.subscriptions.get(key) ?? (this.usageCache.get(key)?.usage.windows.length ? true : undefined);
-  }
-
-  /** Another account is signed in, or none: the earlier one's list goes, and the program is asked again. */
+  /** Somebody else is signed in, or nobody: the earlier account's list goes, and the program is asked again. */
   accountChanged(driverId: DriverId, account: ProgramAccount): void {
-    this.invalidate(driverId, account.profileId);
-    this.subscriptions.delete(this.cacheKey(driverId, account.profileId));
-    const key = this.accountKey(driverId, account);
+    this.invalidate(driverId);
+    this.subscriptions.delete(driverId);
+    const key = programKey(driverId, account.acpAgentId);
     this.savedLists.delete(key);
     this.askAgain(key);
     this.refreshModels(driverId, account);
   }
 
   /** The program itself is another one now, after an installation or update; the account is the same. */
-  programUpdated(driverId: DriverId, profileId?: string): void {
-    this.invalidate(driverId, profileId);
-    this.askAgain(this.accountKey(driverId, { profileId }));
-    this.refreshModels(driverId, { profileId });
+  programUpdated(driverId: DriverId): void {
+    this.invalidate(driverId);
+    this.askAgain(programKey(driverId));
+    this.refreshModels(driverId, {});
   }
 
   /** The account is set up in another way: what is known of it is asked for again when somebody looks. */
   accountSetAnew(driverId: DriverId, account: ProgramAccount): void {
-    this.invalidate(driverId, account.profileId);
-    this.askAgain(this.accountKey(driverId, account));
+    this.invalidate(driverId);
+    this.askAgain(programKey(driverId, account.acpAgentId));
   }
 
   private askAgain(key: string): void {
@@ -143,12 +130,11 @@ export class HarnessProviderService {
   }
 
   /** Ingest a streamed/partial usage update from an active harness turn into cache without clobbering full snapshots or extending stale window TTLs. */
-  ingestLiveUsage(driverId: DriverId, usage: DriverUsageLimits, profileId?: string): void {
+  ingestLiveUsage(driverId: DriverId, usage: DriverUsageLimits): void {
     if (!usage.available) return;
-    const key = this.cacheKey(driverId, profileId);
-    const gen = this.generations.get(key) ?? 0;
+    const gen = this.generations.get(driverId) ?? 0;
     const now = this.now();
-    const existing = this.usageCache.get(key);
+    const existing = this.usageCache.get(driverId);
     if (
       existing
       && existing.generation === gen
@@ -167,7 +153,7 @@ export class HarnessProviderService {
       const rebuiltSummary = mergedWindows.length > 0
         ? mergedWindows.map((w) => `${w.label}: ${w.usedPct}%`).join(' · ')
         : (existing.usage.summary ?? usage.summary);
-      this.usageCache.set(key, {
+      this.usageCache.set(driverId, {
         usage: {
           ...existing.usage,
           windows: mergedWindows,
@@ -181,7 +167,7 @@ export class HarnessProviderService {
       });
       return;
     }
-    this.usageCache.set(key, {
+    this.usageCache.set(driverId, {
       usage,
       cachedAt: now,
       generation: gen,
@@ -191,7 +177,7 @@ export class HarnessProviderService {
   /** Probe usage with 5m TTL, in-flight coalescing, generation guard, and zero negative caching on transient failures. */
   async getUsage(
     driverId: DriverId,
-    options?: { readonly profileId?: string | undefined; readonly forceRefresh?: boolean | undefined },
+    options?: { readonly forceRefresh?: boolean | undefined },
   ): Promise<DriverUsageLimits> {
     const driver = this.getDriver(driverId);
     if (!driver || !driver.probeUsage) {
@@ -202,13 +188,12 @@ export class HarnessProviderService {
         windows: [],
       };
     }
-    const key = this.cacheKey(driverId, options?.profileId);
     const now = this.now();
-    const cached = this.usageCache.get(key);
+    const cached = this.usageCache.get(driverId);
     if (
       !options?.forceRefresh
       && cached
-      && cached.generation === (this.generations.get(key) ?? 0)
+      && cached.generation === (this.generations.get(driverId) ?? 0)
       && !cached.usage.partial
       && now - cached.cachedAt < HARNESS_USAGE_CACHE_TTL_MS
     ) {
@@ -216,7 +201,7 @@ export class HarnessProviderService {
     }
 
     if (!options?.forceRefresh) {
-      const existing = this.inflightUsage.get(key);
+      const existing = this.inflightUsage.get(driverId);
       if (existing) return existing;
     }
 
@@ -224,21 +209,21 @@ export class HarnessProviderService {
       return cached?.usage ?? { driverId, available: false, summary: `${driver.displayName} is being updated.`, windows: [] };
     }
 
-    const startGen = this.generations.get(key) ?? 0;
-    const probeSeq = (this.usageProbeSeq.get(key) ?? 0) + 1;
-    this.usageProbeSeq.set(key, probeSeq);
+    const startGen = this.generations.get(driverId) ?? 0;
+    const probeSeq = (this.usageProbeSeq.get(driverId) ?? 0) + 1;
+    this.usageProbeSeq.set(driverId, probeSeq);
     const promise = (async (): Promise<DriverUsageLimits> => {
       try {
-        const result = await driver.probeUsage!({ profileId: options?.profileId });
+        const result = await driver.probeUsage!();
         // Never cache stale-generation or superseded-probe results or transient probe failures / unauthenticated snapshots
         if (
-          (this.generations.get(key) ?? 0) === startGen
-          && this.usageProbeSeq.get(key) === probeSeq
+          (this.generations.get(driverId) ?? 0) === startGen
+          && this.usageProbeSeq.get(driverId) === probeSeq
           && result.available
           && !result.probeFailed
           && !result.unauthenticated
         ) {
-          this.usageCache.set(key, {
+          this.usageCache.set(driverId, {
             usage: result,
             cachedAt: this.now(),
             generation: startGen,
@@ -255,22 +240,18 @@ export class HarnessProviderService {
         };
       }
     })().finally(() => {
-      if (this.inflightUsage.get(key) === promise) {
-        this.inflightUsage.delete(key);
+      if (this.inflightUsage.get(driverId) === promise) {
+        this.inflightUsage.delete(driverId);
       }
     });
 
-    this.inflightUsage.set(key, promise);
+    this.inflightUsage.set(driverId, promise);
     return promise;
-  }
-
-  private accountKey(driverId: DriverId, account?: ProgramAccount): string {
-    return `${programKey(driverId, account?.acpAgentId)} ${account?.profileId?.trim() || 'default'}`;
   }
 
   /** The list known now; the program is not started. */
   savedModels(driverId: DriverId, account?: ProgramAccount): ProgramModels {
-    const key = this.accountKey(driverId, account);
+    const key = programKey(driverId, account?.acpAgentId);
     const list = this.savedLists.get(key);
     const failure = this.modelFailures.get(key);
     const age = list && this.askedModels.has(key) ? this.now() - list.checkedAt : Number.POSITIVE_INFINITY;
@@ -295,7 +276,7 @@ export class HarnessProviderService {
     const driver = this.getDriver(driverId);
     // After an update the program is asked in any case.
     if (!driver?.probeModels || this.isUpdating?.(driverId)) return this.savedModels(driverId, options);
-    const key = this.accountKey(driverId, options);
+    const key = programKey(driverId, options?.acpAgentId);
     const running = this.modelRequests.get(key);
     if (running) return running;
     if (!options?.forceRefresh) {
@@ -312,7 +293,7 @@ export class HarnessProviderService {
 
   /** Keeps what a running session says its program offers. */
   noteModels(driverId: DriverId, reported: DriverModelList, account?: ProgramAccount): void {
-    const key = this.accountKey(driverId, account);
+    const key = programKey(driverId, account?.acpAgentId);
     const saved = this.savedLists.get(key);
     if (reported.models.length === 0 && !reported.options?.length) return;
     // An agent can name only the model in use, or none, while it is still reading its list.
@@ -331,11 +312,7 @@ export class HarnessProviderService {
     const generation = this.modelGenerations.get(key) ?? 0;
     let problem: ProgramModels['problem'];
     try {
-      const list = await driver.probeModels!({
-        profileId: account?.profileId,
-        acpAgentId: account?.acpAgentId,
-        forceRefresh,
-      });
+      const list = await driver.probeModels!({ acpAgentId: account?.acpAgentId, forceRefresh });
       if (list.models.length > 0 || list.options?.length) {
         // The account changed while the program answered: this list may be the earlier account's.
         if ((this.modelGenerations.get(key) ?? 0) !== generation) return this.getModels(driver.id, account);
@@ -371,7 +348,7 @@ export class HarnessProviderService {
     const status = await driver.probeStatus(account).catch(() => undefined);
     const name = status?.displayName ?? driver.displayName;
     if (status && !status.installed) return { reason: 'not-installed', message: `${name} is not installed.` };
-    const auth = await driver.authStatus?.({ profileId: account?.profileId, acpAgentId: account?.acpAgentId }).catch(() => undefined);
+    const auth = await driver.authStatus?.({ acpAgentId: account?.acpAgentId }).catch(() => undefined);
     if (!(auth ? auth.loggedIn || auth.isUnknown || auth.isNotNeeded : status?.authenticated ?? true)) {
       return { reason: 'not-signed-in', message: `${name} is not signed in.` };
     }
@@ -392,7 +369,7 @@ export class HarnessProviderService {
     const driver = this.getDriver(driverId);
     if (!driver) throw new Error(`There is no program "${driverId}".`);
     const account = accountOf(wanted);
-    const key = this.accountKey(driverId, account);
+    const key = programKey(driverId, account.acpAgentId);
     const found = await driver.probeStatus(account);
     const shared = {
       driverId,
@@ -409,7 +386,7 @@ export class HarnessProviderService {
     const auth: DriverAuthStatus = under
       ? { driverId, loggedIn: false, supported: true, isUnknown: true }
       : await driver.authStatus?.(account) ?? { driverId, loggedIn: found.authenticated, supported: false };
-    if (auth.loggedIn && auth.supported) this.subscriptions.set(this.cacheKey(driverId, account.profileId), auth.subscriptionType !== undefined);
+    if (auth.loggedIn && auth.supported) this.subscriptions.set(driverId, auth.subscriptionType !== undefined);
     const methods = under ? [] : await driver.signInMethods?.(account) ?? [];
     const help = auth.help ?? driver.signInHelp;
     const latest = this.signIns.of(key, device);
@@ -442,7 +419,7 @@ export class HarnessProviderService {
     if (this.isUpdating?.(driverId)) throw new Error(`${driver.displayName} is being updated. Sign in when that is done.`);
     const account = accountOf(options);
     return this.signIns.start({
-      key: this.accountKey(driverId, account),
+      key: programKey(driverId, account.acpAgentId),
       driverId,
       account,
       method: options.method ?? (await driver.signInMethods?.(account))?.[0]?.id ?? '',
@@ -456,7 +433,7 @@ export class HarnessProviderService {
         cancel: async (flowId) => await driver.cancelAuthLogin?.(flowId) ?? false,
       },
       begin: () => {
-        this.invalidate(driverId, account.profileId);
+        this.invalidate(driverId);
         return start({
           ...account,
           method: options.method,
@@ -470,11 +447,11 @@ export class HarnessProviderService {
 
   /** Comes back when no sign-in changes the account any more, so that a conversation can begin on it. */
   async accountReady(driverId: DriverId, account: ProgramAccount): Promise<void> {
-    await this.signIns.untilOver(this.accountKey(driverId, account));
+    await this.signIns.untilOver(programKey(driverId, account.acpAgentId));
   }
 
   isSigningIn(driverId: DriverId, account: ProgramAccount): boolean {
-    return this.signIns.isUnderway(this.accountKey(driverId, account));
+    return this.signIns.isUnderway(programKey(driverId, account.acpAgentId));
   }
 
   async signOut(driverId: DriverId, account: ProgramAccount): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }> {
@@ -487,6 +464,6 @@ export class HarnessProviderService {
   }
 }
 
-function accountOf({ profileId, acpAgentId }: ProgramAccount): ProgramAccount {
-  return { ...(profileId?.trim() ? { profileId: profileId.trim() } : {}), ...(acpAgentId?.trim() ? { acpAgentId: acpAgentId.trim() } : {}) };
+function accountOf({ acpAgentId }: ProgramAccount): ProgramAccount {
+  return acpAgentId?.trim() ? { acpAgentId: acpAgentId.trim() } : {};
 }

@@ -67,7 +67,7 @@ export function interpolateHexRgb(startHex: string, endHex: string, factor: numb
   };
 }
 
-function collapseHome(dir: string, env: Readonly<Record<string, string | undefined>> = process.env): string {
+export function collapseHome(dir: string, env: Readonly<Record<string, string | undefined>> = process.env): string {
   const home = (env['HOME'] ?? '').replace(/\/+$/, '');
   if (!home) return dir;
   if (dir === home) return '~';

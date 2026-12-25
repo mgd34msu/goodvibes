@@ -170,10 +170,11 @@ describe('regressions', () => {
         { method: 'ci.watch.autoMint', params: { command: 'git push origin main', cwd: outsideRepo } },
         { method: 'git.diff', params: { cwd: registeredRepo, filePath: '../outside-secret.txt' } },
         { method: 'git.diff', params: { cwd: registeredRepo, filePath: join(dir, 'outside-secret.txt') } },
-        { method: 'git.diff', params: { cwd: registeredRepo, filePath: ':(top)../outside-secret.txt' } },
+        { method: 'git.diff', params: { cwd: registeredRepo, filePath: ':(top)/../../outside-secret.txt' } },
         { method: 'git.stage', params: { cwd: registeredRepo, paths: ['tracked.txt', '../outside-secret.txt'] } },
         { method: 'git.unstage', params: { cwd: registeredRepo, paths: ['../outside-secret.txt'] } },
         { method: 'git.revertFile', params: { cwd: registeredRepo, filePath: '../outside-secret.txt' } },
+        { method: 'git.revertFile', params: { cwd: registeredRepo, filePath: 'tracked.txt', oldPath: '../outside-secret.txt' } },
       ];
 
       for (const tc of blockedCases) {

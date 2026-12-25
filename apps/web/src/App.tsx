@@ -360,6 +360,7 @@ export function App() {
     readonly status: 'unknown' | 'untrusted';
   } | null>(null);
   const [workspaceTrustBusy, setWorkspaceTrustBusy] = useState(false);
+  const [workspaceTrustChanges, setWorkspaceTrustChanges] = useState(0);
   const [dismissedUntrustedPaths, setDismissedUntrustedPaths] = useState<readonly string[]>(() => {
     try {
       const raw = JSON.parse(safeGetLocalStorage('gv_dismissed_untrusted_workspaces') ?? '[]') as unknown;
@@ -990,29 +991,26 @@ export function App() {
     };
   }, [activeClientState, activeEnvId, activeProject?.path, connection, dismissedUntrustedPaths]);
 
-  const handleWorkspaceTrustDecision = useCallback(async (trusted: boolean): Promise<void> => {
-    const currentPrompt = workspaceTrustPrompt;
-    if (!currentPrompt || !clientRef.current) return;
+  const decideWorkspaceTrust = useCallback(async (path: string, trusted: boolean): Promise<void> => {
+    if (!clientRef.current) return;
     const reqEpoch = hostEpochRef.current;
     setWorkspaceTrustBusy(true);
     try {
-      await callWithStepUp('workspace.trust.set', {
-        path: currentPrompt.path,
-        trusted,
-      });
+      await callWithStepUp('workspace.trust.set', { path, trusted });
       if (hostEpochRef.current !== reqEpoch) return;
       if (!trusted) {
         setDismissedUntrustedPaths((prev) => {
-          const next = prev.includes(currentPrompt.path) ? prev : [...prev.slice(-63), currentPrompt.path];
+          const next = prev.includes(path) ? prev : [...prev.slice(-63), path];
           safeSetLocalStorage('gv_dismissed_untrusted_workspaces', JSON.stringify(next));
           return next;
         });
       }
-      setWorkspaceTrustPrompt(null);
+      setWorkspaceTrustPrompt((prompt) => (prompt?.path === path ? null : prompt));
+      setWorkspaceTrustChanges((count) => count + 1);
       notify(
         trusted
-          ? `Trusted workspace ${currentPrompt.path} — repo-local skills activated`
-          : `Kept workspace ${currentPrompt.path} restricted — repo-local skills remain inactive`,
+          ? `Trusted workspace ${path} — repo-local skills activated, Git hooks run on commits`
+          : `Kept workspace ${path} restricted — repo-local skills and Git hooks remain inactive`,
         trusted ? 'success' : 'info',
       );
     } catch (err) {
@@ -1024,7 +1022,8 @@ export function App() {
         setWorkspaceTrustBusy(false);
       }
     }
-  }, [callWithStepUp, notify, workspaceTrustPrompt]);
+  }, [callWithStepUp, notify]);
+  const trustFolder = useCallback((folder: string): Promise<void> => decideWorkspaceTrust(folder, true), [decideWorkspaceTrust]);
 
   const ensureSession = useCallback(async (): Promise<string | undefined> => {
     const client = clientRef.current;
@@ -1584,14 +1583,14 @@ export function App() {
             >
               <span>
                 <strong>Trust workspace {workspaceTrustPrompt.path}?</strong>{' '}
-                Repo-local skills stay inactive until you trust this folder once.
+                Its repo-local skills and Git hooks stay inactive until you trust this folder once.
               </span>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
                   disabled={workspaceTrustBusy}
-                  onClick={() => void handleWorkspaceTrustDecision(true)}
+                  onClick={() => void decideWorkspaceTrust(workspaceTrustPrompt.path, true)}
                 >
                   {workspaceTrustBusy ? 'Saving…' : 'Trust Folder'}
                 </button>
@@ -1599,7 +1598,7 @@ export function App() {
                   type="button"
                   className="gv-btn"
                   disabled={workspaceTrustBusy}
-                  onClick={() => void handleWorkspaceTrustDecision(false)}
+                  onClick={() => void decideWorkspaceTrust(workspaceTrustPrompt.path, false)}
                 >
                   Keep Restricted
                 </button>
@@ -1814,6 +1813,8 @@ export function App() {
                   activeSessionId={activeSessionId}
                   onClose={() => setInspectorOpen(false)}
                   onNotify={notify}
+                  trustChanges={workspaceTrustChanges}
+                  onTrustFolder={trustFolder}
                   onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
                   onSendToChat={(text) => {
                     const reqEpoch = hostEpochRef.current;

@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, unrefTimer } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -51,6 +51,12 @@ export interface HomeAssistantClientOptions {
 export type HaFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 const MAX_HA_RESPONSE_BYTES = 2 * 1024 * 1024;
+/** All states come in one answer, some hundred bytes each. */
+const MAX_HA_STATES_BYTES = 32 * 1024 * 1024;
+/** Devices the agent gets at a time. */
+const AGENT_DEVICE_ROWS = 60;
+/** Home Assistant tells which room a device is in only through a template. */
+const ROOMS_TEMPLATE = '{% set ns = namespace(rooms=[]) %}{% for a in areas() %}{% set ns.rooms = ns.rooms + [[area_name(a), area_entities(a)]] %}{% endfor %}{{ ns.rooms | to_json }}';
 // Tokens must never be unresolved secret references of any URI scheme (op://, secret://, goodvibes://, vault://, aws-sm://, custom://, etc.) or env:/file: refs.
 const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-z][a-z0-9+.-]*:\/\/|(?:env|file):)/i;
 // URLs legitimately use http:// or https://, so only non-HTTP(S) URI schemes or env:/file: refs are external secret references.
@@ -306,6 +312,9 @@ function assertSafeHaEntityId(val: string): string {
   }
   return val;
 }
+
+/** What the rooms template gives: each room's name with the entity_ids in it. */
+const roomListSchema = z.array(z.tuple([z.string(), z.array(z.string())]));
 
 function isHomeAssistantState(value: unknown): value is HomeAssistantEntityState {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -741,11 +750,37 @@ export class HomeAssistantClient {
           await resp.body?.cancel().catch(() => {});
           throw new Error(`Home Assistant states failed: HTTP ${resp.status}`);
         }
-        const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
+        const json = await readBoundedJsonStrict(resp, MAX_HA_STATES_BYTES, 'Home Assistant response');
         this.assertRequestActive(signal, gen);
         const states = Array.isArray(json) ? json.filter(isHomeAssistantState) : [];
         this.recordStateRead(sessionId, 'states', states);
         return states;
+      } catch (err) {
+        throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
+      }
+    });
+  }
+
+  /** The room each entity is in, by entity_id. Rejects when the token may not read it: that takes an administrator's token. */
+  async listRooms(sessionId?: string): Promise<ReadonlyMap<string, string>> {
+    this.assertNotDisposed();
+    return this.withRequestSignal(async (signal, gen) => {
+      const { baseUrl, token } = await this.getConfigAsync();
+      this.assertRequestActive(signal, gen);
+      try {
+        const resp = await this.haRequest(baseUrl, '/api/template', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+          body: JSON.stringify({ template: ROOMS_TEMPLATE }),
+        }, signal, gen);
+        if (!resp.ok) {
+          await resp.body?.cancel().catch(() => {});
+          throw new Error(`Home Assistant rooms failed: HTTP ${resp.status}`);
+        }
+        const json = roomListSchema.parse(await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response'));
+        this.assertRequestActive(signal, gen);
+        this.recordResponseRead(sessionId, 'rooms', json);
+        return new Map(json.flatMap(([room, ids]) => ids.map((id) => [id, room] as const)));
       } catch (err) {
         throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
       }
@@ -886,6 +921,52 @@ export class HomeAssistantClient {
     this.disposed = true;
     this.clear();
   }
+}
+
+function countsByName(names: Iterable<string>): string {
+  const counts = new Map<string, number>();
+  for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
+  return [...counts].sort((a, b) => b[1] - a[1]).map(([name, count]) => `${name} ${count}`).join(', ');
+}
+
+/** One page of the entities that fit the search, with what the agent needs to find the others. */
+function describeDevicesForAgent(
+  states: readonly HomeAssistantEntityState[],
+  rooms: ReadonlyMap<string, string> | null,
+  ask: { readonly search?: string | undefined; readonly offset?: number | undefined },
+): { readonly output: string; readonly detail: string } {
+  const text = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
+  const terms = foldedSearchTerms(ask.search ?? '');
+  const found = terms.length === 0 ? states : states.filter((s) => holdsEveryTerm(
+    foldSearchText([s.entity_id, text(s.attributes?.['friendly_name']), rooms?.get(s.entity_id) ?? '', text(s.attributes?.['device_class'])].join('\n')),
+    terms,
+  ));
+  const offset = ask.offset ?? 0;
+  const page = found.slice(offset, offset + AGENT_DEVICE_ROWS);
+  const lines: string[] = [];
+  if (terms.length > 0) lines.push(`${found.length} of ${states.length} entities match the search.`);
+  if (states.length > 0 && (terms.length === 0 || found.length === 0)) {
+    lines.push(`${states.length} entities by kind: ${countsByName(states.map((s) => s.entity_id.split('.')[0] ?? ''))}.`);
+    if (rooms) {
+      lines.push(rooms.size > 0
+        ? `By room: ${countsByName(states.map((s) => rooms.get(s.entity_id) ?? 'no room'))}.`
+        : 'No entity is assigned to a room.');
+    }
+  }
+  if (!rooms) lines.push('Rooms could not be read; reading them takes an access token of a Home Assistant administrator.');
+  if (page.length < found.length) {
+    lines.push(page.length === 0
+      ? `Offset ${offset} is behind the last of ${found.length}.`
+      : `Listed here: ${offset + 1} to ${offset + page.length} of ${found.length}.${offset + page.length < found.length ? ` More with offset ${offset + page.length}, or with a search.` : ''}`);
+  }
+  for (const s of page) {
+    const about = [text(s.attributes?.['friendly_name']), rooms?.get(s.entity_id) ?? ''].filter(Boolean).join(', ');
+    lines.push(`- ${s.entity_id}${about ? ` (${about})` : ''}: ${s.state}`);
+  }
+  return {
+    output: states.length === 0 ? '(no entities)' : lines.join('\n'),
+    detail: terms.length > 0 ? `${found.length} of ${states.length} entities` : `${states.length} entities`,
+  };
 }
 
 export function createHomeAssistantModule(
@@ -1046,11 +1127,14 @@ export function createHomeAssistantModule(
       });
       ctx.registerTool?.({
         name: 'ha_list_states',
-        description: 'List Home Assistant entity states.',
+        description: `List Home Assistant entities with name, room and state, ${AGENT_DEVICE_ROWS} at a time. Without a search it also tells how many there are of each kind and in each room.`,
         riskClass: 'network',
-        inputSchema: z.object({}),
+        inputSchema: z.object({
+          search: z.string().max(256).optional().describe('Words from the name, room, kind or entity_id, such as "kitchen light". Every word has to occur.'),
+          offset: z.number().int().nonnegative().optional().describe('How many entities to skip, to read on after the ones already listed.'),
+        }),
         activityLabel: () => 'Reading Home Assistant states',
-        execute: async (_i, toolCtx) => {
+        execute: async (i, toolCtx) => {
           const active = activeClient();
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
             return {
@@ -1058,8 +1142,11 @@ export function createHomeAssistantModule(
               isError: true,
             };
           }
-          const states = await active.listStates(toolCtx.sessionId);
-          return { output: states.slice(0, 60).map((s) => `- ${s.entity_id}: ${s.state}`).join('\n') || '(no entities)', detail: `${states.length} entities` };
+          const [states, rooms] = await Promise.all([
+            active.listStates(toolCtx.sessionId),
+            active.listRooms(toolCtx.sessionId).catch(() => null),
+          ]);
+          return describeDevicesForAgent(states, rooms, i as { search?: string; offset?: number });
         },
       });
       ctx.registerTool?.({

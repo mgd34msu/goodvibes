@@ -910,6 +910,11 @@ export class WorkflowEngine {
     return this.runs.find((r) => r.runId === runId) ?? null;
   }
 
+  /** The session that started a run, if one did. */
+  callerOf(runId: string): string | undefined {
+    return this.runs.find((r) => r.runId === runId)?.callerSessionId;
+  }
+
   cancelRun(runId: string): boolean {
     const ctrl = this.activeControllers.get(runId);
     if (ctrl) {

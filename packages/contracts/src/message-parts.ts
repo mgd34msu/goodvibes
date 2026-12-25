@@ -1,4 +1,4 @@
-import type { AttachmentRecord } from './core-records.ts';
+import type { AttachmentRecord, ToolActivitySummary } from './core-records.ts';
 import type { MessagePart } from './transcript.ts';
 
 /**
@@ -55,6 +55,12 @@ export function withToolAttachments(
 ): AttachmentRecord[] {
   const again = new Set(brought.map((file) => file.id));
   return [...(earlier ?? []).filter((file) => !again.has(file.id)), ...brought];
+}
+
+/** A call with what it says of itself while it runs; without `progress` it says nothing more. */
+export function withProgress(call: ToolActivitySummary, progress?: string, since?: number): ToolActivitySummary {
+  const { progress: _before, progressSince: _since, ...rest } = call;
+  return { ...rest, ...(progress ? { progress } : {}), ...(progress && since !== undefined ? { progressSince: since } : {}) };
 }
 
 const RULE_NOTE = 'rule_';

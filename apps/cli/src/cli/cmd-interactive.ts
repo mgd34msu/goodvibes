@@ -1,4 +1,3 @@
-import { basename } from 'node:path';
 import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   permissionModeToAutonomyLevel,
@@ -35,7 +34,14 @@ import {
   parseSshTarget,
   SshToolShimClient,
 } from '../ssh-remote.ts';
-import { folderOfSession, folderOfSessionHere, projectOfSession } from '../session-folder.ts';
+import {
+  folderOfSession,
+  folderOfSessionHere,
+  inStartFolder,
+  placeOfSession,
+  projectToStartIn,
+  type StartedIn,
+} from '../session-folder.ts';
 import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
@@ -60,7 +66,7 @@ export interface RunInteractiveCliSessionInput {
   readonly activeClient: GoodVibesClient;
   readonly snapshot: ShellSnapshot;
   readonly lifecycle: DaemonSessionLifecycleState;
-  readonly project: { readonly id: string };
+  readonly project: StartedIn;
   readonly session: SessionRecord;
   readonly activeAutonomyLevel: AutonomyLevel | undefined;
   readonly activeModeOverride: PermissionMode | undefined;
@@ -103,7 +109,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
   const embeddedDaemon = lifecycle.embeddedDaemon;
 
   const state: InteractiveMutableState = {
-    activeProjectId: project.id,
+    startedIn: project,
     activeSessionId: session.id,
     activeAutonomyLevel: input.activeAutonomyLevel,
     activeModeOverride: input.activeModeOverride,
@@ -146,16 +152,13 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     const stillExists = peerSessions.some((s) => s.id === state.activeSessionId);
     let nextSid: string | undefined = stillExists ? state.activeSessionId : undefined;
     if (!stillExists) {
-      const peerProj = await activeClient.call<{ id: string }>('project.upsert', {
-        name: basename(cwd) || 'workspace',
-        path: cwd,
-      }).catch(() => null);
+      const peerProj = await projectToStartIn(activeClient, cwd).catch(() => null);
       if (peerProj?.id) {
-        state.activeProjectId = peerProj.id;
+        state.startedIn = peerProj;
       }
       const candidateSession = peerSessions[0]
         ?? (await activeClient.call<SessionRecord>('session.create', {
-          projectId: state.activeProjectId,
+          ...inStartFolder(state.startedIn),
           title: 'Terminal session',
         }).catch(() => null));
       if (candidateSession?.id) {
@@ -164,8 +167,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       }
     } else {
       const matchedPeerSession = peerSessions.find((s) => s.id === state.activeSessionId);
-      if (matchedPeerSession?.projectId) {
-        state.activeProjectId = matchedPeerSession.projectId;
+      if (matchedPeerSession?.projectId && matchedPeerSession.projectId !== state.startedIn.id) {
+        state.startedIn = { id: matchedPeerSession.projectId, path: folderOfSession(activeClient, matchedPeerSession.id, cwd) };
       }
     }
     if (nextSid) {
@@ -532,6 +535,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             ...(c.pluginId ? { pluginId: c.pluginId } : {}),
           }))
       : [];
+    let noteAfterExit: string | undefined;
     await runFullScreenTuiSession({
       client: activeClient,
       cwd,
@@ -569,7 +573,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
             buildContext: () => ({
               client: activeClient,
               sessionId: io.getSessionId(),
-              projectId: projectOfSession(activeClient, io.getSessionId(), state.activeProjectId),
+              ...placeOfSession(activeClient, io.getSessionId(), state.startedIn),
               cwd: folderOf(io.getSessionId()),
               dataDir,
               sshActive: Boolean(parsed.sshTarget),
@@ -660,7 +664,10 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
                 await io.refreshTools?.();
               }),
               refreshStatus: () => {},
-              exit: () => io.exitTui(),
+              exit: (note) => {
+                noteAfterExit = note;
+                io.exitTui();
+              },
             }),
           });
         } catch (err) {
@@ -702,6 +709,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       removeHostProfile: (id) => hostController.removeHostProfile(id),
       ...(parsed.sshTarget ? {} : { usageMachines: () => usageMachines.list() }),
     });
+    if (noteAfterExit) out(noteAfterExit);
     return 0;
   }
     return await runInlineReplSession({

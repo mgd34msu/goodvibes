@@ -40,6 +40,7 @@ import {
   type ProviderModalEntry,
   type SettingsModalEntry,
 } from './modals.ts';
+import { buildImportModal } from './modals/import-conversations.ts';
 import { runFullScreenTuiSession, type FullScreenTuiController } from './session-loop.ts';
 import type { SurfaceHitTarget } from './surface-kit.ts';
 import { getAllTuiThemes, resolveTuiTheme } from './themes.ts';
@@ -450,6 +451,31 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
             activeSessionId: 's1',
             query: '日本語',
             selectedIndex: 0,
+            cols,
+            rows,
+          }),
+        },
+      ],
+    },
+    {
+      name: 'import',
+      states: [
+        {
+          stateLabel: 'populated+problem+delete',
+          build: (cols, rows) => buildImportModal({
+            screen: {
+              project: { name: 'Shop 日本語 🚀', path: '/work/shop' },
+              view: {
+                rows: Array.from({ length: 40 }, (_, i) => ({
+                  key: `codex\n${i}`, id: String(i), title: `Conversation 日本語 🚀 ${i}`, cwd: `/work/日本語/${'folder/'.repeat(12)}${i}`, lastUsedAt: i * 86_400_000,
+                  source: { driverId: 'codex', name: 'Codex' }, canDelete: true, isWithoutHistory: i % 2 === 0,
+                })),
+                programs: [{ key: 'codex', name: 'Codex', isAsking: false, isNotInstalled: false, problem: 'Codex 日本語 does not list its conversations, a newer version does.' }],
+                isAsking: true, isAnswered: true, hasMore: true,
+              },
+              isAllFolders: true, program: 'codex', query: '日本語', selectedKey: 'codex\n2', picked: new Map(), importing: new Set(), failures: new Map(),
+              deletingKey: 'codex\n2', notice: undefined, revision: 0,
+            },
             cols,
             rows,
           }),
@@ -881,6 +907,7 @@ describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
       'modal.permissions',
       'modal.approval',
       'modal.sessions',
+      'modal.import',
       'modal.modules',
       'modal.plugins',
       'modal.panels',

@@ -1,5 +1,5 @@
 import { rankProviders } from '@goodvibes/client-runtime';
-import { programSetupAction, programVersionLine, updateForTerminal, type ProgramSetup } from '@goodvibes/contracts';
+import { KEEPS_CONVERSATIONS, programSetupAction, programVersionLine, updateForTerminal, type ProgramSetup } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { sanitizeDisplayText } from '../ansi-sanitize.ts';
 import type { SurfaceLayer } from '../cell-grid.ts';
@@ -619,6 +619,10 @@ export function driverSetupKeys(setup: ProgramSetup): ReadonlyArray<{
   ];
 }
 
+/** Whether "Import conversations" can ask it; what is not installed has none. ACP agents are asked one by one. */
+export const keepsConversations = ({ id, installed }: Pick<DriverModalEntry, 'id' | 'installed'>): boolean =>
+  id === 'acp' || (installed && KEEPS_CONVERSATIONS.some((known) => known === id));
+
 function driverSetupLines(setup: ProgramSetup, tokens: TuiThemeTokens): InsetLine[] {
   const { problem, job } = setup;
   const terminalCommand = updateForTerminal(setup);
@@ -665,6 +669,7 @@ export function buildDriversModal(input: {
       ['↑↓', 'move'],
       ['⏎', 'switch driver'],
       ...(focused?.setup ? driverSetupKeys(focused.setup).map(({ key, label }): [string, string] => [key, label]) : []),
+      ...(focused && keepsConversations(focused) ? [['o', 'import conversations'] as const] : []),
       ['esc', 'close'],
     ],
     height: fitModalPresetHeight(input.rows, 'standard'),

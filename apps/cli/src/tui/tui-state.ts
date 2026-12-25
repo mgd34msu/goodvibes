@@ -76,6 +76,7 @@ import type {
   SettingsModalEntry,
   SubscriptionAuthKind,
 } from './modals.ts';
+import type { ImportScreen } from './modals/import-conversations.ts';
 import type { PickerItem } from './palette.ts';
 import {
   createBracketedPasteTrackerState,
@@ -261,6 +262,7 @@ export type ActiveWorkspaceModal =
       query: string;
       selectedIndex: number;
     }
+  | ImportScreen
   | {
       readonly kind: 'modules';
       modules: ModuleModalEntry[];

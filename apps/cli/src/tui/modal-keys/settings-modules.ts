@@ -502,6 +502,10 @@ export function handleSessionsModalKey(
     actions.renderNow();
     return;
   }
+  if (ev.ctrl && ev.name === 'o') {
+    void actions.openWorkspaceModal('import');
+    return;
+  }
   if (ev.ctrl && ev.name === 'n') {
     actions.closeModal(null);
     tui.lineChain = tui.lineChain

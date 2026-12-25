@@ -5,6 +5,9 @@ import type { DriverId } from './programs.ts';
  * Without zod, like `programs.ts`.
  */
 
+/** The programs GoodVibes can ask for their conversations, beside the ACP agents. */
+export const KEEPS_CONVERSATIONS: readonly DriverId[] = ['claude-code', 'codex', 'opencode', 'muse'];
+
 /** A program that can be asked for its conversations, with the account they belong to. */
 export interface ConversationSource {
   readonly driverId: DriverId;
@@ -52,6 +55,12 @@ export interface ConversationImport {
   readonly imported: ReadonlyArray<{ readonly id: string; readonly sessionId: string }>;
   readonly failed: ReadonlyArray<{ readonly id: string; readonly reason: string }>;
 }
+
+const IMPORT_NOTE = 'imported-';
+
+/** The id of the note that says at the beginning of an imported conversation what of it is not here. */
+export const importNoteId = (sessionId: string): string => `${IMPORT_NOTE}${sessionId}`;
+export const isImportNote = (note: { readonly id: string }): boolean => note.id.startsWith(IMPORT_NOTE);
 
 /** What a list calls a conversation its program has no title for. */
 export const UNTITLED_CONVERSATION = 'Untitled conversation';

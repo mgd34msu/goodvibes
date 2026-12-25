@@ -1,3 +1,4 @@
+import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 import { DriverIdSchema, type ConversationImport, type ConversationPage, type ConversationSource, type ModuleContext } from '@goodvibes/contracts';
 import type { DaemonContext } from './daemon-context.ts';
@@ -17,7 +18,6 @@ const CONVERSATION = {
 
 /** The conversations other programs have: listing them, importing some, deleting one. */
 export function registerConversationRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
-  const { sink } = daemon;
   const conversations = new ProgramConversations(daemon);
 
   ctx.registerRpc({
@@ -31,18 +31,14 @@ export function registerConversationRpcs(ctx: ModuleContext, daemon: DaemonConte
   ctx.registerRpc({
     method: 'conversations.list',
     riskClass: 'read',
-    description: 'List the conversations a program has in the folder of a project, or in all folders, newest first',
+    description: 'List the conversations a program has in a folder, or in all folders, newest first',
     inputSchema: z.object({
       ...PROGRAM,
-      projectId: z.string().min(1).optional(),
+      cwd: CONVERSATION.cwd.refine(isAbsolute, 'The folder must be a full path').optional(),
       search: z.string().max(200).optional(),
       cursor: z.string().max(65_536).optional(),
     }),
-    handler: async ({ projectId, search, cursor, ...program }): Promise<ConversationPage> => {
-      const project = projectId === undefined ? undefined : sink.listProjects().find(({ id }) => id === projectId);
-      if (projectId !== undefined && !project) throw new Error(`Project not found: ${projectId}`);
-      return conversations.list(program, { cwd: project?.path, search, cursor });
-    },
+    handler: async ({ cwd, search, cursor, ...program }): Promise<ConversationPage> => conversations.list(program, { cwd, search, cursor }),
   });
 
   ctx.registerRpc({

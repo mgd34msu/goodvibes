@@ -45,6 +45,7 @@ import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import { loadManagedPolicy, PolicyGate, type ManagedPolicy } from '@goodvibes/policy';
 import { detectContainmentCapabilities, stripDynamicLinkerEnv } from '@goodvibes/sandbox';
 import { CLI_VERSION, emitUsageError, type ParsedCliArgs } from './cli-args.ts';
+import { runImportConversations } from './cli-import-conversations.ts';
 import {
   loadPersistedPolicyState,
   readLiveDiscovery,
@@ -686,8 +687,9 @@ export async function handleDaemonManagementCommand(input: {
       out(`${exportIsTty ? stripAllAnsi(res.content) : res.content}\n`);
       return 0;
     }
+    if (sub === 'import') return runImportConversations(parsed, client, cwd, out, errOut);
     if (sub !== undefined && sub !== 'list') {
-      return emitUsageError(`Unknown sessions subcommand "${sub}". Usage: goodvibes sessions [list|show <id>|resume <id>|export <id> [json|markdown] [file]]`, parsed.output, out, errOut);
+      return emitUsageError(`Unknown sessions subcommand "${sub}". Usage: goodvibes sessions [list|show <id>|resume <id>|export <id> [json|markdown] [file]|import [<program> [<id>...]] [--all]]`, parsed.output, out, errOut);
     }
     const sessions = snapshot.sessions;
     if (parsed.output === 'json') { out(`${JSON.stringify({ sessions }, null, 2)}\n`); return 0; }

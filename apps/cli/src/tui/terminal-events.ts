@@ -16,6 +16,7 @@ import { stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
 import { MAX_COMPOSER_IMAGE_BYTES, MAX_COMPOSER_IMAGES, trackPasteFloodGuard } from './composer.ts';
 import type { TerminalEvent } from './compositor.ts';
+import { handleImportHit, searchImport } from './import-screen.ts';
 import {
   activateSettingsEntry,
   getSettingsTopics,
@@ -423,7 +424,7 @@ export function handleTerminalEvent(
             }
           } else if (handlePluginsPanelsMouseHit(tui, actions, hit.id)) {
             return;
-          } else if (handleHostsModalHit(tui, actions, hit.id)) {
+          } else if (handleHostsModalHit(tui, actions, hit.id) || handleImportHit(tui, actions, hit.id)) {
             return;
           } else if (tui.activeWorkspaceModal?.kind === 'model') {
             if (hit.id === 'tab:back') {
@@ -873,6 +874,8 @@ export function handleTerminalEvent(
         wm.query += singleLinePaste;
         wm.selectedIndex = 0;
         actions.renderNow();
+      } else if (wm.kind === 'import') {
+        searchImport(wm, wm.query + singleLinePaste);
       } else if (wm.kind === 'settings' || wm.kind === 'sessions' || wm.kind === 'modules') {
         wm.query += singleLinePaste;
         wm.selectedIndex = 0;

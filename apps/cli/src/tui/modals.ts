@@ -62,6 +62,7 @@ export {
   buildProvidersModal,
   type DriverModalEntry,
   driverSetupKeys,
+  keepsConversations,
   buildDriversModal,
   type PermissionsTab,
   type PermissionRuleEntry,

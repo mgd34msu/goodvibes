@@ -8,6 +8,7 @@ import { basename, resolve } from 'node:path';
 import {
   acpModel,
   findAnsweringModel,
+  importNoteId,
   PROGRAM_NAMES,
   programKey,
   titleFrom,
@@ -320,7 +321,7 @@ export class ProgramConversations {
         session,
         messages,
         toolOutputs,
-        ...(note ? { note: { id: randomUUID(), sessionId, tone: 'plain', text: note, createdAt: startedAt } satisfies SessionNote } : {}),
+        ...(note ? { note: { id: importNoteId(sessionId), sessionId, tone: 'plain', text: note, createdAt: startedAt } satisfies SessionNote } : {}),
       },
       () => {
         idleDriverSessions.conversations.takeOver(sessionId, programKey(driverId, acpAgentId), {

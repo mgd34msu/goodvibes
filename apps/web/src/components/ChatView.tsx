@@ -21,6 +21,7 @@ import {
   backgroundWorkLine,
   chooseProgramModel,
   createInitialClientState,
+  elsewhereLine,
   isStopping,
   newIdempotencyKey,
   suggestedNextMessage,
@@ -59,6 +60,7 @@ import {
   useBackgroundWorkLine,
   useConnectionState,
   useDriverState,
+  useElsewhereLine,
   useHasCursor,
   useIsStopping,
   useOlderMessageCount,
@@ -281,6 +283,7 @@ export function ChatView(props: {
   const storeSuggestion = useSuggestedNextMessage(effectiveStore, activeSessionId);
   const storeIsStopping = useIsStopping(effectiveStore, activeSessionId);
   const storeBackgroundWork = useBackgroundWorkLine(effectiveStore, activeSessionId);
+  const storeElsewhere = useElsewhereLine(effectiveStore, activeSessionId);
 
   const connection = stateProp ? stateProp.connection : storeConnection;
   const sessions = stateProp ? stateProp.sessions : storeSessions;
@@ -314,6 +317,9 @@ export function ChatView(props: {
   const backgroundWork = stateProp
     ? (activeSessionId ? backgroundWorkLine(stateProp, activeSessionId) : undefined)
     : storeBackgroundWork;
+  const elsewhere = stateProp
+    ? (activeSessionId ? elsewhereLine(stateProp, activeSessionId) : undefined)
+    : storeElsewhere;
   /** The reply whose suggestion the user has put aside. */
   const [dismissedSuggestion, setDismissedSuggestion] = useState<string>();
 
@@ -1884,6 +1890,11 @@ export function ChatView(props: {
           phrase={wakePhrase}
           onDisable={() => setWakeSettingsInStorage(false)}
         />
+        {elsewhere !== undefined && (
+          <div className="gv-background-work" role="status">
+            <span className="gv-truncate" title={elsewhere}>{elsewhere}</span>
+          </div>
+        )}
         {backgroundWork !== undefined && !isTurnActive && (
           <div className="gv-background-work" role="status">
             <span className="gv-truncate" title={backgroundWork}>{backgroundWork}</span>

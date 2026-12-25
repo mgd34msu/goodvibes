@@ -594,7 +594,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const programActivities = new ProgramActivities(engine, sink, activeDriverSessions, idleDriverSessions, (event) => {
       cleanupRefs.auth?.broadcastCustomEvent({ ...event });
     });
-    const cutOffWork = new CutOffWork(engine, sink, idleDriverSessions.conversations);
+    const cutOffWork = new CutOffWork(
+      engine,
+      sink,
+      idleDriverSessions.conversations,
+      (sessionId) => daemonCtxRef?.clusterBridges?.isJobOfAnother(sessionId) === true,
+    );
     const nextMessages = new NextMessages(sink);
     const provenance = createSessionProvenanceTracker({ sink, live });
     const codeIndexStores = new Map<string, CodeIndexStore>();
@@ -1201,6 +1206,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       getPersistentTurnInjectionHistory: () => persistentTurnInjectionHistory,
       secretValuesProvider,
       isSurfaceLeader,
+      startOnLeader: async (run) => await daemonCtxRef?.clusterBridges?.startOnLeader(run) ?? null,
       resolveTargetProject,
       resolveSessionCwd,
       runPreSessionHooks,
@@ -1539,9 +1545,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       // (protecting both non-closed sessions AND unmerged Work Contract attempt worktrees!)
       const activeWorktrees = new Set<string>(getProtectedContractWorktreePaths());
       for (const s of sink.listSessions()) {
-        if (s.status !== 'closed' && s.worktreePath) {
-          activeWorktrees.add(resolve(s.worktreePath));
-          activeWorktrees.add(canonicalizeWorktreePath(s.worktreePath));
+        if (s.status === 'closed') continue;
+        for (const { worktreePath } of [s, ...sink.listSessionWorkspaces(s.id)]) {
+          if (!worktreePath) continue;
+          activeWorktrees.add(resolve(worktreePath));
+          activeWorktrees.add(canonicalizeWorktreePath(worktreePath));
         }
       }
       for (const proj of sink.listProjects()) {

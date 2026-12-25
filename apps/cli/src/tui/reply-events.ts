@@ -431,8 +431,8 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
     const inner: LaneEvent[] = [];
     const steps = new Map(run.steps.map((s) => [s.id, s]));
     const isOver = (s: WorkflowStepView): boolean => !isLive || s.status === 'done' || s.status === 'failed' || s.status === 'skipped';
-    /** A running step that waits for an answer on another machine, where its work and the card are. */
-    const waitsElsewhere = (s: WorkflowStepView): boolean => s.waitsOn !== undefined && !isOver(s);
+    /** A step that waits for an answer on another machine, where its work and the card are, or to be stopped there. */
+    const waitsElsewhere = (s: WorkflowStepView): boolean => s.waitsOn !== undefined;
     const hasLane = (s: WorkflowStepView): boolean =>
       s.kind !== 'approval' && !waitsElsewhere(s) && (s.startedAt !== undefined || s.status === 'done' || s.status === 'running');
 

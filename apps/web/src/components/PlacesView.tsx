@@ -98,6 +98,7 @@ interface ClusterStatusSnapshot {
   readonly mesh: {
     readonly listening: { readonly host: string; readonly port: number; readonly url: string } | null;
     readonly connectedPeers: readonly string[];
+    readonly waitingPeers?: readonly string[] | undefined;
   };
   readonly workerCount: number;
 }
@@ -809,6 +810,22 @@ export function PlacesView(props: {
     }, 3_000);
     return () => clearInterval(timer);
   }, [waitsForAccountCode, client]);
+
+  // The links to the other machines come and go by themselves.
+  const showsMeshLinks = tab === 'infra' && state.connection === 'connected' && clusterStatus?.group.inGroup === true;
+  useEffect(() => {
+    if (!showsMeshLinks || !client) return undefined;
+    const reqClient = client;
+    const reqHostGen = hostGenRef.current;
+    const timer = setInterval(() => {
+      const reqGen = loadGenRef.current;
+      void reqClient.call<ClusterStatusSnapshot>('cluster.status', {}).then((st) => {
+        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'infra') return;
+        setClusterStatus(st);
+      }).catch(() => {});
+    }, 5_000);
+    return () => clearInterval(timer);
+  }, [showsMeshLinks, client]);
 
   const enableMod = async (modId: string): Promise<void> => {
     const reqClient = client;
@@ -2776,11 +2793,15 @@ export function PlacesView(props: {
                             Connect Peer
                           </button>
                         </div>
-                        {clusterStatus && clusterStatus.mesh.connectedPeers.length > 0 && (
+                        {clusterStatus && clusterStatus.mesh.connectedPeers.length + (clusterStatus.mesh.waitingPeers?.length ?? 0) > 0 && (
                           <div className="gv-row-wrap" style={{ gap: 6, fontSize: 11 }}>
-                            {clusterStatus.mesh.connectedPeers.map((pid) => (
-                              <span key={pid} className="gv-row" style={{ gap: 4 }}>
-                                <code className="gv-pill gv-pill-ok">{pid}</code>
+                            {[...clusterStatus.mesh.connectedPeers, ...(clusterStatus.mesh.waitingPeers ?? [])].map((pid) => (
+                              <span key={pid} className="gv-row-wrap" style={{ gap: 4 }}>
+                                {clusterStatus.mesh.connectedPeers.includes(pid) ? (
+                                  <code className="gv-pill gv-pill-ok">{pid}</code>
+                                ) : (
+                                  <span className="gv-pill gv-pill-warn"><code>{pid}</code> can&apos;t be reached right now. Trying again.</span>
+                                )}
                                 <button
                                   type="button"
                                   className="gv-btn"

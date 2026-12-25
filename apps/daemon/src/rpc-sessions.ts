@@ -1945,11 +1945,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       includeGit: z.boolean().optional(),
       markReadOnly: z.boolean().optional(),
       version: z.union([z.literal(1), z.literal(2)]).optional(),
+      /** Leaves a session here that waits for its work to finish before it moves. */
+      stay: z.literal(true).optional(),
     }).refine(
-      (data) => Boolean(data.peerId || data.linkId || data.targetUrl),
+      (data) => Boolean(data.peerId || data.linkId || data.targetUrl || data.stay),
       { message: 'session.handoff requires peerId, linkId, or targetUrl' },
     ),
-    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+    handler: async function handOver(p): Promise<{ readonly ok: boolean; readonly handedOff: boolean; readonly waiting?: boolean }> { return withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
       if (caller?.sessionId) {
@@ -1958,6 +1960,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (caller && !isAdminPrincipal(caller)) {
         throw new Error(`Forbidden: principal "${toPrincipalKey(caller)}" requires admin scope for session.handoff`);
       }
+      if (p.stay) return { ok: daemon.handoffV2?.waiting.cancel(p.sessionId) === true, handedOff: false };
       if (p.peerId && p.linkId && p.peerId !== p.linkId) {
         throw new Error('session.handoff received conflicting peerId and linkId values');
       }
@@ -1976,11 +1979,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const detail = sink.getSessionDetail(p.sessionId);
       if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
-      if (detail.session.status !== 'idle' || detail.session.activeTurnId) {
+      const waiting = p.version === 2 ? daemon.handoffV2?.waiting : undefined;
+      const mustWait = detail.session.status !== 'closed' && detail.session.status !== 'suspended' && waiting?.isWorking(p.sessionId) === true;
+      if (!mustWait && (detail.session.status !== 'idle' || detail.session.activeTurnId)) {
         throw new Error(`Cannot hand off session "${p.sessionId}" while status is "${detail.session.status}"`);
       }
 
       // Resolve target peer link & outbound credential server-side BEFORE building/sending the bundle
+      let peerLabel: string | undefined;
       let resolvedLinkId: string | undefined;
       let resolvedToken: string | undefined = (p.targetBearerToken ?? p.bearerToken)?.trim() || undefined;
       if (resolvedPeerRef) {
@@ -2000,6 +2006,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error(`Active peer link not found: ${resolvedPeerRef}`);
         }
         resolvedLinkId = matchedLink.id;
+        peerLabel = matchedLink.label;
         if (!resolvedToken) {
           for (const candidateKey of peerOutboundTokenCandidateKeys({ id: matchedLink.id })) {
             const val = (await secrets.resolveRefAsync(candidateKey, {}).catch(() => undefined))?.trim();
@@ -2045,6 +2052,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error(
             'session.handoff with targetUrl requires a non-empty targetBearerToken (or bearerToken) to authenticate against the target daemon',
           );
+        }
+        if (mustWait) {
+          waiting!.moveWhenDone(p.sessionId, peerLabel ?? new URL(p.targetUrl!).host, async () => (await handOver(p)).handedOff);
+          return { ok: true, version: 2, sourceSessionId: detail.session.id, handedOff: false, waiting: true };
         }
         const effectiveIncludeGit = p.includeGit ?? p.includeDiff !== false;
         const v2Res = await daemon.handoffV2.sendChunkedHandoffV2({
@@ -2179,7 +2190,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         hasDiff: Boolean(gitDiff),
         remote: remoteResult,
       };
-    }),
+    }); },
   });
 
   ctx.registerRpc({

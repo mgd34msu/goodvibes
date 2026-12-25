@@ -1417,7 +1417,9 @@ export function attachDistributedAndExecutionServices(
   daemonCtx: DaemonContext,
   cleanupRefs?: { execution: DaemonContext['execution'] } | undefined,
 ): void {
-  daemonCtx.clusterBridges = createDaemonClusterBridges(() => daemonCtx);
+  const clusterBridges = createDaemonClusterBridges(() => daemonCtx);
+  daemonCtx.clusterBridges = clusterBridges;
+  daemonCtx.programActivities.stopElsewhere = clusterBridges.stopElsewhere;
   daemonCtx.handoffV2 = createDaemonHandoffV2Service(daemonCtx);
   daemonCtx.shareAndRooms = createDaemonShareAndRoomsService(daemonCtx);
   daemonCtx.oidcAuth = createDaemonOidcAuthService(daemonCtx);

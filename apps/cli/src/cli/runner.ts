@@ -107,6 +107,11 @@ async function handleEarlyCliCommandsLazy(input: {
     return { kind: 'exit', exitCode };
   }
 
+  if (parsed.command === 'service' && parsed.subArgs[0]?.toLowerCase() === 'refresh') {
+    const { refreshService } = await import('../service-refresh.ts');
+    return { kind: 'exit', exitCode: await refreshService(dataDir, (text) => out(`${text}\n`)) };
+  }
+
   if (parsed.command === 'service') {
     const { handleServiceSubcommand } = await import('../subcommands.ts');
     const exitCode = await handleServiceSubcommand(parsed.subArgs, cwd, out, errOut, {

@@ -1,0 +1,101 @@
+/** What a user gives an MCP server so that it lets them in: a key for an address, variables for a local program. */
+import type { McpServerKey, McpServerVariable } from '@goodvibes/contracts';
+import { buildSanitizedEnv } from '@goodvibes/sandbox';
+
+export interface McpKeyChange {
+  readonly value: string;
+  /** The header it is sent in; without one it is sent as `Authorization: Bearer …`. */
+  readonly header?: string | undefined;
+}
+
+export interface McpVariableChange {
+  readonly value: string;
+  /** Not a secret: the user sees its value again. */
+  readonly isShown?: boolean | undefined;
+}
+
+type Values = Readonly<Record<string, string>>;
+
+const HEADER_NAME_RE = /^[\w!#$%&'*+.^`|~-]+$/;
+/** The connection sets these itself. */
+const OWN_HEADER_RE = /^(?:accept|connection|content-(?:length|type)|host|mcp-(?:method|name|param-.*|protocol-version|session-id)|transfer-encoding)$/i;
+const VARIABLE_NAME_RE = /^[A-Za-z_]\w*$/;
+/** Headers that hold a key by their name, for servers from an `.mcp.json` or an earlier version. */
+const KEY_HEADER_RE = /key|token|secret|auth|passw|credential|cookie/i;
+const HAS_SCHEME_RE = /^[A-Za-z][\w-]* +\S/;
+
+export function isAuthorization(header: string | undefined): boolean {
+  return header?.toLowerCase() === 'authorization';
+}
+
+/** The header that holds the key of a server, if it has one. `saved`: the one the user gave it in. */
+export function keyHeaderOf(headers: Values | undefined, saved?: string): string | undefined {
+  const names = Object.keys(headers ?? {});
+  return (saved ? names.find((name) => name === saved) : undefined) ?? names.find(isAuthorization) ?? names.find((name) => KEY_HEADER_RE.test(name));
+}
+
+/** The key as the user sees it: where it is sent, never the key itself. */
+export function shownKey(headers: Values | undefined, saved?: string): McpServerKey | undefined {
+  const header = keyHeaderOf(headers, saved);
+  if (!header) return undefined;
+  return isAuthorization(header) && HAS_SCHEME_RE.test(headers?.[header] ?? '') ? {} : { header };
+}
+
+/** The headers with another key, or without one; the others stay. */
+export function withKey(headers: Values | undefined, saved: string | undefined, key: McpKeyChange | null): { readonly headers: Record<string, string>; readonly header?: string } {
+  const old = keyHeaderOf(headers, saved);
+  const others = Object.entries(headers ?? {}).filter(([name]) => name !== old);
+  if (!key) return { headers: Object.fromEntries(others) };
+  const value = key.value.trim();
+  if (!value) throw new Error('The key is empty.');
+  if (/[\r\n\0]/.test(value)) throw new Error('The key has more than one line.');
+  const header = key.header?.trim() || 'Authorization';
+  if (!HEADER_NAME_RE.test(header)) throw new Error(`"${header}" is not the name of a header.`);
+  if (OWN_HEADER_RE.test(header)) throw new Error(`The header "${header}" is not free for a key.`);
+  const sent = key.header?.trim() || HAS_SCHEME_RE.test(value) ? value : `Bearer ${value}`;
+  return {
+    headers: { ...Object.fromEntries(others.filter(([name]) => name.toLowerCase() !== header.toLowerCase())), [header]: sent },
+    header,
+  };
+}
+
+/** The headers without what a sign-in is sent in. */
+export function withoutAuthorization(headers: Values): Record<string, string> {
+  return Object.fromEntries(Object.entries(headers).filter(([name]) => !isAuthorization(name)));
+}
+
+/** The names, as they are saved, of the variables that are there and no secret. */
+export function shownNames(saved: string | null | undefined, env: Values | undefined): readonly string[] {
+  return (saved ? JSON.parse(saved) as readonly string[] : []).filter((name) => env?.[name] !== undefined);
+}
+
+/** The variables of a program as the user sees them. */
+export function shownVariables(env: Values | undefined, shown: readonly string[]): McpServerVariable[] {
+  return Object.entries(env ?? {}).map(([name, value]) => (shown.includes(name) ? { name, value } : { name }));
+}
+
+/** The variables with some of them set or removed, and the names of those that are no secret. */
+export function withVariables(
+  env: Values | undefined,
+  shown: readonly string[],
+  changes: Readonly<Record<string, McpVariableChange | null>>,
+): { readonly env: Record<string, string>; readonly shown: readonly string[] } {
+  const next = new Map(Object.entries(env ?? {}));
+  const open = new Set(shown);
+  for (const [name, change] of Object.entries(changes)) {
+    open.delete(name);
+    if (!change) {
+      next.delete(name);
+      continue;
+    }
+    if (!VARIABLE_NAME_RE.test(name)) throw new Error(`"${name}" is not the name of a variable.`);
+    if (buildSanitizedEnv({}, { [name]: change.value })[name] === undefined) {
+      throw new Error(`MCP servers do not get the variable "${name}" in GoodVibes: it could change what else the program loads.`);
+    }
+    if (/^(?:TMPDIR|TEMP|TMP)$/.test(name)) throw new Error(`GoodVibes sets "${name}" itself: each MCP server has a temporary folder of its own.`);
+    if (change.value.includes('\0')) throw new Error(`The value of "${name}" can't be given to a program.`);
+    next.set(name, change.value);
+    if (change.isShown) open.add(name);
+  }
+  return { env: Object.fromEntries(next), shown: [...open].filter((name) => next.has(name)) };
+}

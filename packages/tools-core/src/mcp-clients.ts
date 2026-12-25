@@ -173,14 +173,16 @@ export class McpHttpRedirectError extends Error {
 }
 
 export class McpUnauthorizedError extends Error {
-  readonly status = 401;
+  /** 403: what the user is signed in to does not reach as far as the request. */
+  readonly status: 401 | 403;
   readonly challenge: BearerChallenge | undefined;
 
-  constructor(serverId: string, challenge: BearerChallenge | undefined) {
+  constructor(serverId: string, challenge: BearerChallenge | undefined, status: 401 | 403 = 401) {
     super(
-      `MCP HTTP "${serverId}" requires authorization (HTTP 401)${challenge?.error ? `: ${challenge.error}` : ''}`,
+      `MCP HTTP "${serverId}" requires authorization (HTTP ${status})${challenge?.error ? `: ${challenge.error}` : ''}`,
     );
     this.name = 'McpUnauthorizedError';
+    this.status = status;
     this.challenge = challenge;
   }
 }
@@ -573,8 +575,8 @@ abstract class McpClientBase {
     this.config.onToolsChanged?.();
   }
 
-  protected refused(challenge: BearerChallenge | undefined): McpUnauthorizedError {
-    const why = new McpUnauthorizedError(this.config.id, challenge);
+  protected refused(challenge: BearerChallenge | undefined, status?: 401 | 403): McpUnauthorizedError {
+    const why = new McpUnauthorizedError(this.config.id, challenge, status);
     this.config.onUnauthorized?.(why);
     return why;
   }
@@ -1521,7 +1523,7 @@ export class McpHttpSseClient extends McpClientBase {
       }
       if (!r.ok || !r.body) {
         await cancelResponseBody(r);
-        throw new Error(`MCP HTTP+SSE "${this.config.id}" stream open failed: HTTP ${r.status}`);
+        throw Object.assign(new Error(`MCP HTTP+SSE "${this.config.id}" stream open failed: HTTP ${r.status}`), { status: r.status });
       }
       return r;
     };
@@ -2224,6 +2226,14 @@ export class McpHttpClient extends McpClientBase {
         return this.request(method, params, { ...internalOpts, allowOAuthRetry: false });
       }
       throw this.refused(challenge);
+    }
+
+    if (resp.status === 403) {
+      const challenge = parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? '');
+      if (challenge?.error === 'insufficient_scope') {
+        await cancelResponseBody(resp);
+        throw this.refused(challenge, 403);
+      }
     }
 
     if (resp.status === 404 && sessionAtSend && !isInit && internalOpts?.allowSessionRenew !== false) {

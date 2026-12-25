@@ -53,7 +53,7 @@ Every management slash command opens a live, borderless two-column modal instead
 | `/diff`, `/changes` | **Changes & Diff Review** | Inspect working/staged/HEAD/session diffs, stage/unstage, revert hunks/files, add inline review comments, and commit. In a folder you trust (`t`) Git hooks run on your commits; the window shows which one runs and stops it (`x`). See [Git hooks](security.md#git-execution-hardening-goodvibesvcs-git) |
 | `/context`, `/compact` | **Context & Compaction** | Inspect token usage breakdown, trigger compaction, or restore a saved compaction snapshot. With another agent program, `/compact` lets that program shorten its own conversation |
 | `/usage` (`/cost`) | **Usage** | Cost and tokens of the past 24 hours, 7, 30 or 90 days by program, model, day, project and conversation; own prices (`p`); leave a program out (`Space`) or a model (`x`). See [Usage History](providers-and-models.md#usage-history) |
-| `/mcp` | **MCP Workspace** | Browse, add (`Ctrl+N`), edit (`Ctrl+E`), remove (`Ctrl+D`), import `.mcp.json` (`Ctrl+O`), and reload (`Ctrl+R`) MCP servers; sign in to a server that asks for it (`Enter`) and sign out (`Ctrl+X`) |
+| `/mcp` | **MCP Workspace** | Browse, add (`Ctrl+N`), edit (`Ctrl+E`), remove (`Ctrl+D`), import `.mcp.json` (`Ctrl+O`), and reload (`Ctrl+R`) MCP servers; sign in to a server or give it a key when it asks for it (`Enter`), and sign out (`Ctrl+X`) |
 | `/modules` | **Opt-In Modules** | Search and live-toggle all 37 opt-in modules |
 | `/sessions` (`/ls`) | **Sessions** | Search, inspect branch/message metadata, switch sessions, create a new session (`Ctrl+N`), or import conversations of another agent program (`Ctrl+O`) |
 | `/theme` (`/themes`) | **Theme Picker** | Live-preview 14 bundled themes (`goodvibes-dark`, `goodvibes-neon`, `dracula`, `nord`, `catppuccin`, `tokyo-night`, `gruvbox`, `solarized-dark`, `solarized-light`, `one-dark`, `monokai`, `rosepine`, `github-dark`, `github-light`) plus `auto` / `system` terminal palette probing |
@@ -119,7 +119,7 @@ Every modal with a live search box routes **all printable characters directly in
 - **All search modals:** `Ctrl+U` clears search · `Esc` clears/steps back/closes · `↑/↓` / `PgUp/PgDn` / `Home/End` navigate · `Enter` activates
 - **Model Workspace:** `Tab` / `Shift+Tab` cycle tier (`all`/`free`/`paid`/`subscription`) · `Ctrl+G` cycle grouping · `Ctrl+A` toggle ready-only · `Ctrl+R` force live refresh · `Ctrl+P` jump to Providers & Auth
 - **Providers & Auth:** `Tab` cycle tabs (`all`/`subscriptions`/`ready`/`off`) · `Ctrl+O` jump to Model Workspace · `Ctrl+R` refresh · `Ctrl+X` sign out / remove key · `Ctrl+Y` copy OAuth URL or device code
-- **MCP Workspace:** `Enter` sign in to the server, or reconnect it · `Ctrl+X` sign out · `Ctrl+Y` copy the link of a sign-in · `Ctrl+N` add · `Ctrl+E` edit · `Ctrl+D`/`Del` remove · `Ctrl+O` import `.mcp.json` · `Ctrl+R` reload · `Ctrl+T` use new or changed tools of a server
+- **MCP Workspace:** `Enter` sign in to the server, give it the key it needs, or reconnect it · `Ctrl+X` sign out · `Ctrl+Y` copy the link of a sign-in · `Ctrl+N` add · `Ctrl+E` edit, with its key or variables · `Ctrl+D`/`Del` remove, also a key or variable in the form · `Ctrl+O` import `.mcp.json` · `Ctrl+R` reload · `Ctrl+T` use new or changed tools of a server
 - **Bookmarks & Resource Inspectors:** `Ctrl+D`/`Del` remove · `Ctrl+R` refresh
 
 ---

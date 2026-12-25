@@ -1,4 +1,4 @@
-import { offersSignIn, splitCommandLine, type DriverId } from '@goodvibes/contracts';
+import { mcpServerSignInLine, offersSignIn, splitCommandLine, type DriverId, type McpServerSignIn } from '@goodvibes/contracts';
 import { setSessionModel } from '../../program-models.ts';
 import {
   driverSetupKeys,
@@ -7,6 +7,7 @@ import {
   filterProviderModalEntries,
   keepsConversations,
   resolveModelWorkspaceView,
+  type McpWorkspaceServerEntry,
   type ModelCategoryFilter,
   type ModelGroupBy,
   type NeverRunEntry,
@@ -14,6 +15,17 @@ import {
   type ProviderFilterTab,
 } from '../modals.ts';
 import { openConnection } from '../connections.ts';
+import {
+  canRemoveMcpField,
+  changeMcpField,
+  eraseInMcpField,
+  mcpFormAccess,
+  mcpFormFields,
+  mcpFormOf,
+  NEW_MCP_FORM,
+  removeMcpField,
+  switchMcpSecret,
+} from '../mcp-form.ts';
 import { doneNotice, failedNotice, failure } from '../modals/notice.ts';
 import { changeProgram } from '../program-setups.ts';
 import { handleSignInKey, signInToMcp, signInToProgram, signOutOfMcp, signOutOfProgramAccount, useProgramServersAgain } from '../program-sign-in.ts';
@@ -39,6 +51,58 @@ import {
   reconcileProviderSelection,
   tellOutcome,
 } from './loaders.ts';
+
+type McpScreen = Extract<ActiveWorkspaceModal, { kind: 'mcp' }>;
+
+/** Opens the form of a server, at the key when it wants one. */
+function editMcpServer(actions: TuiSessionActions, wm: McpScreen, server: McpWorkspaceServerEntry): void {
+  bumpMcpFormGen(wm);
+  wm.mode = 'form';
+  wm.editingId = server.id;
+  wm.form = mcpFormOf(server);
+  wm.formField = server.needsKey ? mcpFormFields(wm.form).indexOf('key') : 0;
+  wm.statusNotice = MCP_REDACTED_MARKER_RE.test(server.target)
+    ? 'Part of the target is redacted here. Type it in full if you change it'
+    : undefined;
+  actions.renderNow();
+}
+
+function reconnectMcp(tui: TuiSessionState, actions: TuiSessionActions, wm: McpScreen, id: string): void {
+  const opKey = `mcp:reconnect:${id}`;
+  if (isModalInFlight(wm, opKey)) return;
+  const hostGen = tui.hostGen;
+  const ticket = ++tui.mcpLoadSeq;
+  setModalInFlight(wm, opKey, true);
+  wm.statusNotice = `Reconnecting MCP server "${id}"…`;
+  actions.renderNow();
+  void tui.client.call<{ id: string; toolNames?: readonly string[]; afterCalls?: boolean }>('mcp.servers.reconnect', { id })
+    .then(async (res) => {
+      if (tui.closed || tui.hostGen !== hostGen) return;
+      const servers = await readMcpServers(tui).catch(() => []);
+      if (tui.closed || tui.hostGen !== hostGen) return;
+      const count = Array.isArray(res?.toolNames) ? res.toolNames.length : 0;
+      // When it waits for running calls, its row says so.
+      const msg = res?.afterCalls ? undefined : `Reconnected MCP server "${id}" (${count} tool${count === 1 ? '' : 's'})`;
+      if (tui.activeWorkspaceModal === wm && tui.mcpLoadSeq === ticket) {
+        wm.servers = servers;
+        const nextFiltered = filterMcpServers(wm.servers, wm.query);
+        wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
+        wm.statusNotice = msg && doneNotice(msg);
+      }
+      if (msg) actions.setTransientStatus(msg);
+      actions.renderNow();
+    })
+    .catch(async (err) => {
+      if (tui.closed || tui.hostGen !== hostGen) return;
+      const servers = await readMcpServers(tui).catch(() => null);
+      if (tui.closed || tui.hostGen !== hostGen) return;
+      if (tui.activeWorkspaceModal === wm && servers && tui.mcpLoadSeq === ticket) wm.servers = servers;
+      tellOutcome(tui, actions, wm, failedNotice, `MCP reconnect failed: ${err instanceof Error ? err.message : String(err)}`);
+    })
+    .finally(() => {
+      setModalInFlight(wm, opKey, false);
+    });
+}
 
 export function handleMcpModalKey(
   tui: TuiSessionState,
@@ -97,17 +161,21 @@ export function handleMcpModalKey(
     return;
   }
   if (wm.mode === 'form') {
-    if (ev.name === 'tab') {
-      wm.formField = ((wm.formField + (ev.shift ? 3 : 1)) % 4) as 0 | 1 | 2 | 3;
+    const fields = mcpFormFields(wm.form);
+    const field = fields[wm.formField];
+    if (ev.name === 'tab' || ev.name === 'up' || ev.name === 'down') {
+      const isBack = ev.name === 'up' || (ev.name === 'tab' && ev.shift);
+      wm.formField = (wm.formField + (isBack ? fields.length - 1 : 1)) % fields.length;
       actions.renderNow();
-    } else if (ev.name === 'up') {
-      wm.formField = ((wm.formField + 3) % 4) as 0 | 1 | 2 | 3;
+    } else if (typeof field === 'number' && (ev.name === 'left' || ev.name === 'right')) {
+      wm.form = switchMcpSecret(wm.form, field);
       actions.renderNow();
-    } else if (ev.name === 'down') {
-      wm.formField = ((wm.formField + 1) % 4) as 0 | 1 | 2 | 3;
+    } else if ((ev.name === 'delete' || (ev.ctrl && ev.name === 'd')) && canRemoveMcpField(wm.form, field)) {
+      wm.form = removeMcpField(wm.form, field);
+      if (!isModalInFlight(wm, 'mcp:save')) wm.statusNotice = undefined;
       actions.renderNow();
-    } else if ((ev.char === ' ' || ev.name === 'left' || ev.name === 'right') && (wm.formField === 1 || wm.formField === 2)) {
-      if (wm.formField === 1) {
+    } else if ((ev.char === ' ' || ev.name === 'left' || ev.name === 'right') && (field === 'scope' || field === 'transport')) {
+      if (field === 'scope') {
         const saved = wm.servers.find((srv) => srv.id === wm.editingId)?.otherProject;
         const choices = [
           ...(saved ? [{ scope: 'project' as const, otherProject: saved }] : []),
@@ -121,7 +189,7 @@ export function handleMcpModalKey(
         const transports: ReadonlyArray<'stdio' | 'http' | 'sse'> = ['stdio', 'http', 'sse'];
         const idx = transports.indexOf(wm.form.transport);
         const delta = ev.name === 'left' ? transports.length - 1 : 1;
-        wm.form.transport = transports[(idx + delta) % transports.length]!;
+        wm.form = { ...wm.form, transport: transports[(idx + delta) % transports.length]! };
       }
       actions.renderNow();
     } else if (ev.name === 'return') {
@@ -139,11 +207,19 @@ export function handleMcpModalKey(
         const isProgram = transport === 'stdio';
         const targetChanged = !before || before.target !== target || (before.transport === 'stdio') !== isProgram;
         const projectChanged = scope !== before?.scope || otherProject !== before.otherProject;
-        if (before && id === before.id && !projectChanged && transport === before.transport && !targetChanged) {
+        const wanted = mcpFormAccess(wm.form);
+        if ('problem' in wanted) {
+          tellOutcome(tui, actions, wm, failedNotice, wanted.problem);
+          return;
+        }
+        const { access } = wanted;
+        if (before && id === before.id && !projectChanged && transport === before.transport && !targetChanged && Object.keys(access).length === 0) {
           wm.mode = 'browse';
           wm.editingId = undefined;
           wm.statusNotice = `Nothing changed for "${id}"`;
-          actions.renderNow();
+          // It may take what it has by now.
+          if (before.needsKey) reconnectMcp(tui, actions, wm, id);
+          else actions.renderNow();
           return;
         }
         if (targetChanged && MCP_REDACTED_MARKER_RE.test(target)) {
@@ -161,9 +237,10 @@ export function handleMcpModalKey(
           ...(!targetChanged ? {} : isProgram ? { command: splitCommandLine(target) } : { url: target }),
           ...(projectChanged ? { project: scope === 'global' ? '' : projectFolder(tui) } : {}),
           ...(!before && isProgram && scope === 'project' ? { cwd: projectFolder(tui) } : {}),
+          ...access,
         };
         // The old connection is kept until the new one works.
-        void tui.client.call<{ notKept?: readonly string[]; needsSignIn?: boolean }>('mcp.servers.add', {
+        void tui.client.call<{ notKept?: readonly string[] } & McpServerSignIn>('mcp.servers.add', {
           ...rpcPayload,
           ...(!editingId ? {} : editingId === id ? { replace: true } : { renames: editingId }),
         })
@@ -172,10 +249,11 @@ export function handleMcpModalKey(
             if (tui.closed || tui.hostGen !== hostGen) return;
             const listed = await readMcpServers(tui).catch(() => null);
             if (tui.closed || tui.hostGen !== hostGen) return;
-            const done = editingId ? 'Updated' : saved?.needsSignIn ? 'Saved' : 'Connected & saved';
+            const need = saved && mcpServerSignInLine(saved);
+            const done = editingId ? 'Updated' : need ? 'Saved' : 'Connected & saved';
             const msg = `${done} MCP server "${id}" for ${mcpProjectText({ scope, otherProject })}${
               notKept.length > 0 ? `. Its ${notKept.join(' and ')} belonged to the old target and were removed` : ''
-            }${saved?.needsSignIn ? '. It needs a sign-in' : ''}`;
+            }${need ? `. ${need}` : ''}`;
             if (tui.activeWorkspaceModal === wm) {
               if (listed) {
                 wm.servers = listed;
@@ -187,8 +265,9 @@ export function handleMcpModalKey(
                     scope,
                     otherProject,
                     transport,
-                    status: saved?.needsSignIn ? 'reconnecting' : 'connected',
+                    status: need ? 'reconnecting' : 'connected',
                     needsSignIn: saved?.needsSignIn,
+                    needsKey: saved?.needsKey,
                     toolCount: 0,
                     target: redactMcpTargetForDisplay(transport, target),
                   },
@@ -218,13 +297,12 @@ export function handleMcpModalKey(
       }
       actions.renderNow();
     } else if (ev.name === 'backspace') {
-      if (wm.formField === 0) wm.form.name = deleteLastCodePoint(wm.form.name);
-      else if (wm.formField === 3) wm.form.target = deleteLastCodePoint(wm.form.target);
+      wm.form = eraseInMcpField(wm.form, field);
       if (!isModalInFlight(wm, 'mcp:save')) wm.statusNotice = undefined;
       actions.renderNow();
     } else if (ev.char && !ev.ctrl && !ev.alt) {
-      if (wm.formField === 0) wm.form.name += ev.char;
-      else if (wm.formField === 3) wm.form.target += ev.char;
+      const { char } = ev;
+      wm.form = changeMcpField(wm.form, field, (typed) => typed + char);
       if (!isModalInFlight(wm, 'mcp:save')) wm.statusNotice = undefined;
       actions.renderNow();
     }
@@ -256,44 +334,9 @@ export function handleMcpModalKey(
     }
     const cur = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
     if (!cur) return;
-    if (offersSignIn(cur)) {
-      signInToMcp(tui, actions, wm, cur.id);
-      return;
-    }
-    const opKey = `mcp:reconnect:${cur.id}`;
-    if (isModalInFlight(wm, opKey)) return;
-    const hostGen = tui.hostGen;
-    const ticket = ++tui.mcpLoadSeq;
-    setModalInFlight(wm, opKey, true);
-    wm.statusNotice = `Reconnecting MCP server "${cur.id}"…`;
-    actions.renderNow();
-    void tui.client.call<{ id: string; toolNames?: readonly string[]; afterCalls?: boolean }>('mcp.servers.reconnect', { id: cur.id })
-      .then(async (res) => {
-        if (tui.closed || tui.hostGen !== hostGen) return;
-        const servers = await readMcpServers(tui).catch(() => []);
-        if (tui.closed || tui.hostGen !== hostGen) return;
-        const count = Array.isArray(res?.toolNames) ? res.toolNames.length : 0;
-        // When it waits for running calls, its row says so.
-        const msg = res?.afterCalls ? undefined : `Reconnected MCP server "${cur.id}" (${count} tool${count === 1 ? '' : 's'})`;
-        if (tui.activeWorkspaceModal === wm && tui.mcpLoadSeq === ticket) {
-          wm.servers = servers;
-          const nextFiltered = filterMcpServers(wm.servers, wm.query);
-          wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
-          wm.statusNotice = msg && doneNotice(msg);
-        }
-        if (msg) actions.setTransientStatus(msg);
-        actions.renderNow();
-      })
-      .catch(async (err) => {
-        if (tui.closed || tui.hostGen !== hostGen) return;
-        const servers = await readMcpServers(tui).catch(() => null);
-        if (tui.closed || tui.hostGen !== hostGen) return;
-        if (tui.activeWorkspaceModal === wm && servers && tui.mcpLoadSeq === ticket) wm.servers = servers;
-        tellOutcome(tui, actions, wm, failedNotice, `MCP reconnect failed: ${err instanceof Error ? err.message : String(err)}`);
-      })
-      .finally(() => {
-        setModalInFlight(wm, opKey, false);
-      });
+    if (offersSignIn(cur)) signInToMcp(tui, actions, wm, cur.id);
+    else if (cur.needsKey) editMcpServer(actions, wm, cur);
+    else reconnectMcp(tui, actions, wm, cur.id);
   } else if (ev.ctrl && ev.name === 'x') {
     const cur = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
     if (!cur?.signedIn || offersSignIn(cur)) return;
@@ -332,7 +375,7 @@ export function handleMcpModalKey(
     bumpMcpFormGen(wm);
     wm.mode = 'form';
     wm.editingId = undefined;
-    wm.form = { name: '', scope: 'project', transport: 'stdio', target: '' };
+    wm.form = NEW_MCP_FORM;
     wm.formField = 0;
     actions.renderNow();
   } else if (ev.ctrl && ev.name === 'e') {
@@ -342,17 +385,7 @@ export function handleMcpModalKey(
       return;
     }
     const cur = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
-    if (cur) {
-      bumpMcpFormGen(wm);
-      wm.mode = 'form';
-      wm.editingId = cur.id;
-      wm.form = { name: cur.id, scope: cur.scope, otherProject: cur.otherProject, transport: cur.transport, target: cur.target };
-      wm.formField = 0;
-      if (MCP_REDACTED_MARKER_RE.test(cur.target)) {
-        wm.statusNotice = 'Part of the target is redacted here. Type it in full if you change it';
-      }
-      actions.renderNow();
-    }
+    if (cur) editMcpServer(actions, wm, cur);
   } else if (ev.name === 'delete' || (ev.ctrl && ev.name === 'd')) {
     clearModalConfirm(wm);
     if (wm.query.length > 0 && ev.name === 'delete') {

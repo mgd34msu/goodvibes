@@ -68,6 +68,7 @@ import { loadConversationTotal } from './conversation-total.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import { showVersions, versionEntries } from './goodvibes-update.ts';
 import { openImportScreen } from './import-screen.ts';
+import { NEW_MCP_FORM } from './mcp-form.ts';
 import {
   loadResourceInspector,
   openChangesModal,
@@ -1571,7 +1572,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         query: '',
         selectedIndex: 0,
         formField: 0,
-        form: { name: '', scope: 'project', transport: 'stdio', target: '' },
+        form: NEW_MCP_FORM,
       };
       tui.activeWorkspaceModal = wm;
       keepMcpModalUpToDate(tui, wm, renderNow);

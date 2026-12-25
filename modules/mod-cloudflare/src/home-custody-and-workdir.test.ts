@@ -744,7 +744,7 @@ describe('mod-cloudflare', () => {
 
     expect(sentBodies.length).toBe(0);
 
-    // TXT with omitted proxied defaults to false when it is made, and an update leaves it as it is
+    // TXT with omitted proxied is never proxied, also when the record was another type before
     const createdTxt = await client.createDnsRecord({
       zoneId: 'zone_p32',
       type: 'TXT',
@@ -760,7 +760,7 @@ describe('mod-cloudflare', () => {
       content: 'txt-val-2',
     });
     expect(updatedTxt.proxied).toBe(false);
-    expect(sentBodies[1]?.body).not.toHaveProperty('proxied');
+    expect(sentBodies[1]?.body['proxied']).toBe(false);
 
     // Non-TXT (CNAME) with omitted proxied still defaults to true
     const createdCname = await client.createDnsRecord({

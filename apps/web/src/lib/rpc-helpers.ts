@@ -2,6 +2,15 @@ export function errMsg(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** An answer as text, all of it: IDs that the next step needs may stand at its end. */
+export function previewJson(value: unknown): string {
+  try {
+    return JSON.stringify(value, null, 2) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
 export function isRpcNotFound(err: unknown): boolean {
   const msg = errMsg(err).toLowerCase();
   return msg.includes('unknown rpc') || msg.includes('unknown method') || msg.includes('method not found');

@@ -10,6 +10,7 @@ import {
   type DocumentArtifactKind,
 } from '../lib/document-parsers.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeAtob, safeCopyText } from '../lib/safe-browser.ts';
 import { pdfOfMessage } from '../lib/shown-pdf.ts';
 import { HighlightedCodeBlock } from '../lib/syntax.tsx';
@@ -163,6 +164,17 @@ export function ArtifactsPanel(props: {
     onNotify(`Downloaded ${a.download}`, 'success');
   };
 
+  /** The contents of a large file can still be on their way. */
+  const downloadWhole = async (art: SessionArtifact): Promise<void> => {
+    const message = art.source?.attachment.dataLeftOut ? messages.find(({ id }) => id === art.messageId) : undefined;
+    try {
+      const whole = client && message ? extractSessionArtifacts([await client.wholeMessage(message)]).find(({ id }) => id === art.id) : art;
+      if (whole) downloadArtifact(whole);
+    } catch (err) {
+      onNotify(errMsg(err), 'error');
+    }
+  };
+
   const svgDataUri = active && active.language === 'svg' && active.content.trim().startsWith('<svg')
     ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(active.content)}`
     : null;
@@ -171,7 +183,9 @@ export function ArtifactsPanel(props: {
     active && (active.language === 'pdf' || active.language === 'docx' || active.language === 'xlsx' || active.language === 'pptx')
       ? active.language
       : null;
-  const isDocDataUri = Boolean(activeDocKind && active && /^data:[^;,]+;base64,/i.test(active.content));
+  // The service draws the pages of a PDF, so its contents need not be here.
+  const canShowDocument = active !== undefined && (/^data:[^;,]+;base64,/i.test(active.content)
+    || (activeDocKind === 'pdf' && active.source?.attachment.dataLeftOut === true));
 
   const modal = (
     <div ref={backdropRef} className="gv-modal-backdrop" onClick={onClose}>
@@ -262,7 +276,7 @@ export function ArtifactsPanel(props: {
                     >
                       <Copy size={12} /> Copy
                     </button>
-                    <button type="button" className="gv-btn gv-btn-accent" onClick={() => downloadArtifact(active)}>
+                    <button type="button" className="gv-btn gv-btn-accent" onClick={() => void downloadWhole(active)}>
                       <Download size={12} /> Download
                     </button>
                   </div>
@@ -277,14 +291,14 @@ export function ArtifactsPanel(props: {
                     <div className="gv-card" style={{ alignItems: 'center', justifyContent: 'center', padding: 16 }}>
                       <AttachedPicture key={active.id} client={client} messageId={active.messageId} {...picture} maxHeight="60vh" />
                     </div>
-                  ) : isDocDataUri && activeDocKind ? (
+                  ) : canShowDocument && activeDocKind ? (
                     <Suspense fallback={<div className="gv-card gv-muted">Loading {activeDocKind.toUpperCase()} viewer…</div>}>
                       <DocumentArtifactViewer
                         kind={activeDocKind}
                         title={active.title.replace(/^Attachment:\s*/i, '')}
                         dataBase64OrUri={active.content}
                         pdf={active.source && pdfOfMessage(client, active.source.sessionId, active.messageId, active.source.attachment)}
-                        onDownload={() => downloadArtifact(active)}
+                        onDownload={() => void downloadWhole(active)}
                       />
                     </Suspense>
                   ) : attachedText !== undefined ? (

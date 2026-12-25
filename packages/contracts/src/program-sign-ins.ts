@@ -12,6 +12,12 @@ export const MAX_SIGN_IN_CODE_CHARS = 256;
 export const MAX_SIGN_IN_FIELDS = 16;
 export const MAX_SIGN_IN_ANSWER_CHARS = 16_384;
 
+/** Whether the host of an address, as `URL` writes it, is this computer: `localhost`, 127.0.0.0/8 or `::1`. */
+export function isThisComputer(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === 'localhost' || host === '[::1]' || host === '::1' || /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
 /** One of the ways a program offers to sign in. */
 export interface SignInMethod {
   readonly id: string;

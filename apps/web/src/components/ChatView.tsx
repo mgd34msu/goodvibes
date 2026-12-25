@@ -179,7 +179,7 @@ function readFileAsBase64(file: File): Promise<string> {
     reader.onload = () => {
       const result = typeof reader.result === 'string' ? reader.result : '';
       const comma = result.indexOf(',');
-      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+      resolve(comma >= 0 ? result.slice(comma + 1) : '');
     };
     reader.readAsDataURL(file);
   });
@@ -905,18 +905,20 @@ export function ChatView(props: {
     const maxBytes = 8 * 1024 * 1024;
     const maxTotalBytes = 10 * 1024 * 1024;
     let totalBytes = attachments.reduce((sum, a) => sum + a.sizeBytes, 0);
-    for (const file of Array.from(fileList).slice(0, 8)) {
+    const skipped = new Map<string, string[]>();
+    const skip = (file: File, reason: string): void => {
+      skipped.set(reason, [...(skipped.get(reason) ?? []), file.name]);
+    };
+    for (const file of Array.from(fileList)) {
       if (file.size > maxBytes) {
-        onNotify(`Skipped ${file.name}: exceeds 8 MB attachment limit`, 'error');
+        skip(file, 'larger than 8 MB');
         continue;
       }
       if (totalBytes + file.size > maxTotalBytes) {
-        onNotify(`Skipped ${file.name}: combined attachments exceed 10 MB limit`, 'error');
+        skip(file, 'one message takes 10 MB of files');
         continue;
       }
       totalBytes += file.size;
-      const id = `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      const isImage = file.type.startsWith('image/');
       const lowerName = file.name.toLowerCase();
       const docMime = file.type === 'application/pdf' || lowerName.endsWith('.pdf')
         ? 'application/pdf'
@@ -927,42 +929,21 @@ export function ChatView(props: {
             : lowerName.endsWith('.pptx')
               ? 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
               : '';
-      if (isImage || docMime) {
-        const dataBase64 = await readFileAsBase64(file).catch(() => '');
-        const label = docMime === 'application/pdf' ? 'PDF' : docMime ? 'Document' : 'Image';
-        next.push({
-          id,
-          name: file.name,
-          mimeType: docMime || file.type,
-          sizeBytes: file.size,
-          ...(dataBase64 ? { dataBase64 } : {}),
-          textPreview: `[${label}: ${file.name} (${Math.max(1, Math.round(file.size / 1024))} KB)]`,
-        });
-      } else {
-        const text = await file.text().catch(() => '');
-        next.push({ id, name: file.name, mimeType: file.type || 'text/plain', sizeBytes: file.size, textPreview: text.slice(0, 16_000) });
+      const dataBase64 = await readFileAsBase64(file).catch(() => undefined);
+      if (dataBase64 === undefined) {
+        skip(file, 'could not be read');
+        continue;
       }
+      next.push({
+        id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        name: file.name,
+        mimeType: docMime || file.type || 'text/plain',
+        sizeBytes: file.size,
+        dataBase64,
+      });
     }
     if (next.length > 0) setAttachments((prev) => [...prev, ...next]);
-  };
-
-  const buildOutboundPayload = (text: string, attachments: readonly DraftFile[]): {
-    readonly prompt: string;
-    readonly wireAttachments: Array<{ readonly id: string; readonly name: string; readonly mimeType: string; readonly sizeBytes: number; readonly dataBase64?: string | undefined }>;
-  } => {
-    const wireAttachments = attachments.map((a) => ({
-      id: a.id,
-      name: a.name,
-      mimeType: a.mimeType,
-      sizeBytes: a.sizeBytes,
-      ...(a.dataBase64 ? { dataBase64: a.dataBase64 } : {}),
-    }));
-    const textBlocks = attachments
-      .filter((a) => !a.dataBase64)
-      .map((a) => `<attachment name="${a.name}">\n${a.textPreview}\n</attachment>`);
-    const prompt = [text.trim(), ...textBlocks].filter(Boolean).join('\n\n')
-      || (wireAttachments.length > 0 ? `Attached ${wireAttachments.map((a) => a.name).join(', ')}` : '');
-    return { prompt, wireAttachments };
+    for (const [reason, names] of skipped) onNotify(`Skipped ${names.join(', ')}: ${reason}`, 'error');
   };
 
   const handleSend = async (steer = false): Promise<void> => {
@@ -975,21 +956,21 @@ export function ChatView(props: {
     const reqHostGen = hostGenRef.current;
     const isCurrent = (): boolean =>
       !unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
-    let isOut = false;
+    let done: 'message' | 'command' | undefined;
     try {
       if (!steer && raw.startsWith('/')) {
         if (raw === '/model') {
-          isOut = true;
+          done = 'command';
           setModelPickerOpen(true);
           return;
         }
         if (raw === '/export' || raw.startsWith('/export ')) {
-          isOut = true;
+          done = 'command';
           await handleExportSession(raw.includes('json') ? 'json' : 'markdown');
           return;
         }
-        isOut = await onSlashCommand(raw);
-        if (isOut || !isCurrent()) return;
+        if (await onSlashCommand(raw)) done = 'command';
+        if (done || !isCurrent()) return;
         // An outside program has commands of its own, and answers itself when it does not know one.
         const own = activeSessionId
           ? await reqClient.call<ProgramCommands>('session.commands', { sessionId: activeSessionId }).catch(() => undefined)
@@ -1000,22 +981,21 @@ export function ChatView(props: {
           return;
         }
       }
-      const { prompt, wireAttachments } = buildOutboundPayload(sending.text, sending.files);
       if (connection !== 'connected') onNotify('No connection. Your message goes out once it is back.', 'info');
       const sid = await onEnsureSession();
       if (!sid || !isCurrent()) return;
       const isSteer = steer && isTurnActive;
       await callWithStepUp(isSteer ? 'turn.steer' : 'turn.send', {
         sessionId: sid,
-        content: prompt,
-        ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
+        content: raw || `Attached ${sending.files.map((file) => file.name).join(', ')}`,
+        ...(sending.files.length > 0 ? { attachments: sending.files } : {}),
       }, { idempotencyKey: newIdempotencyKey() });
-      isOut = true;
+      done = 'message';
       if (isSteer && isCurrent()) onNotify('Steered active turn', 'info');
     } catch (err) {
       if (isCurrent()) notifyRpcErr(err);
     } finally {
-      endSending(sending, isOut);
+      endSending(sending, done);
     }
   };
 
@@ -2354,7 +2334,6 @@ export function ChatView(props: {
                   mimeType: 'image/png',
                   sizeBytes: approxBytes,
                   dataBase64,
-                  textPreview: `[Image: ${name}]`,
                 },
               ]);
               setPendingScreenshot(null);

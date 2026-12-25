@@ -32,6 +32,18 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
   const text = rawError.trim() || 'Unknown turn error';
   const lower = text.slice(0, MAX_CLASSIFY_CHARS).toLowerCase();
 
+  if (lower.startsWith('your message with the attached files is too large')) {
+    return {
+      category: 'context-length',
+      title: 'Message too large',
+      guidance: text,
+      rawDetail: text,
+      canRetry: true,
+      canSwitchModel: true,
+      canSignIn: false,
+    };
+  }
+
   if (
     /\b(401|403|unauthorized|invalid[_\s-]?api[_\s-]?key|authentication|not logged in|oauth|token expired|missing\b[^\n]{0,80}api[_\s-]?key)\b/.test(lower)
   ) {

@@ -32,7 +32,7 @@ export { displayPath } from './tool-display.ts';
 export { offeredEffort } from '@goodvibes/contracts';
 export { limitResetText, usedUpUntil } from './limits.ts';
 export { readTaskList, showTaskList } from './task-list.ts';
-export { attachedImages, withAttachmentPaths, type AttachedImage } from './attachments.ts';
+export { attachedImages, attachedText, withAttachmentPaths, type AttachedImage } from './attachments.ts';
 export {
   backgroundWorkLabel,
   bringsResult,

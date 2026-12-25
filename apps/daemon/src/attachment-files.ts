@@ -1,10 +1,22 @@
-/** What the user attached, as files that Claude Code, Codex and other outside programs can open. */
+/**
+ * What the user attached, for the one who is to read it: Claude Code, Codex and other outside programs get files they
+ * can open, GoodVibes' own agent the text of each file in the message.
+ */
 import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import { rm, stat, writeFile } from 'node:fs/promises';
+import { readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AttachmentRecord } from '@goodvibes/contracts';
 import { officeTextFile } from '@goodvibes/documents/text-file';
+import { attachedText, withAttachmentPaths } from '@goodvibes/driver-core';
+
+/** Up to this size an outside program gets a text in the message too, and need not open the file. */
+const SHORT_TEXT_BYTES = 16_000;
+
+interface MessageWithFiles {
+  readonly content: string;
+  readonly attachments?: readonly AttachmentRecord[] | undefined;
+}
 
 const fileSafe = (text: string): string => text.replace(/[^\p{L}\p{N}._-]+/gu, '_').slice(-120);
 
@@ -22,7 +34,7 @@ export async function saveAttachmentFiles(
   attachments: readonly AttachmentRecord[],
 ): Promise<AttachmentRecord[]> {
   return Promise.all(attachments.map(async (attachment) => {
-    if (!attachment.dataBase64) return attachment;
+    if (attachment.dataBase64 === undefined) return attachment;
     const bytes = Buffer.from(attachment.dataBase64, 'base64');
     const hash = createHash('sha256').update(bytes).digest('hex').slice(0, 16);
     const path = join(attachmentFilesDir(dataDir, sessionId), `${hash}-${fileSafe(attachment.name)}`);
@@ -31,6 +43,66 @@ export async function saveAttachmentFiles(
     const textPath = await officeTextFile(path);
     return { ...attachment, path, ...(textPath ? { textPath } : {}) };
   }));
+}
+
+/** Whether a model takes the file itself. A drawing in SVG is a text. */
+function isPictureOrPdf({ mimeType }: AttachmentRecord): boolean {
+  const type = mimeType.split(';', 1)[0]!.trim().toLowerCase();
+  return type === 'application/pdf' || (type.startsWith('image/') && type !== 'image/svg+xml');
+}
+
+function textBlock(name: string, text: string): string {
+  return `<attachment name="${name}">\n${text}\n</attachment>`;
+}
+
+/** A message for GoodVibes' own agent: the text of every attached file is in it, only pictures and PDFs stay attached. */
+export async function withAttachedTexts<M extends MessageWithFiles>(dataDir: string, sessionId: string, message: M): Promise<M> {
+  const attachments = message.attachments ?? [];
+  const isToRead = (a: AttachmentRecord): boolean => a.dataBase64 !== undefined && !isPictureOrPdf(a);
+  const files = attachments.filter(isToRead);
+  if (files.length === 0) return message;
+  const blocks = await Promise.all(files.map(async (file) => {
+    const text = attachedText(file.dataBase64 ?? '') ?? await officeText(dataDir, sessionId, file);
+    return text === undefined
+      ? `[The user attached the file "${file.name}", but it holds no text that can be read.]`
+      : textBlock(file.name, text);
+  }));
+  return {
+    ...message,
+    content: [message.content, ...blocks].filter(Boolean).join('\n\n'),
+    attachments: attachments.filter((a) => !isToRead(a)),
+  };
+}
+
+async function officeText(dataDir: string, sessionId: string, file: AttachmentRecord): Promise<string | undefined> {
+  const [saved] = await saveAttachmentFiles(dataDir, sessionId, [file]);
+  return saved?.textPath ? readFile(saved.textPath, 'utf8') : undefined;
+}
+
+/** A message for an outside program: it names the file of everything attached, and holds the short texts. */
+export async function withAttachedFiles(
+  dataDir: string,
+  sessionId: string,
+  text: string,
+  attachments: readonly AttachmentRecord[],
+): Promise<{ readonly text: string; readonly files: readonly AttachmentRecord[] }> {
+  const files = await saveAttachmentFiles(dataDir, sessionId, attachments);
+  // Older messages hold the text of a file in their own, and only its name beside it.
+  const named = files.filter((file) => file.path !== undefined || !text.includes(`<attachment name="${file.name}">`));
+  const texts = files.flatMap((file) => {
+    if (file.dataBase64 === undefined || file.sizeBytes > SHORT_TEXT_BYTES || isPictureOrPdf(file)) return [];
+    const short = attachedText(file.dataBase64);
+    return short === undefined ? [] : [textBlock(file.name, short)];
+  });
+  return { files, text: [withAttachmentPaths(text, named), ...texts].filter(Boolean).join('\n\n') };
+}
+
+/** An earlier message for an outside program that did not get it. Its files come first: a long message is cut at its end. */
+export async function withEarlierFiles<M extends MessageWithFiles>(dataDir: string, sessionId: string, message: M): Promise<M> {
+  const files = await saveAttachmentFiles(dataDir, sessionId, (message.attachments ?? []).filter((a) => a.dataBase64 !== undefined));
+  return files.length === 0
+    ? message
+    : { ...message, content: [withAttachmentPaths('', files), message.content].filter(Boolean).join('\n\n') };
 }
 
 export async function removeAttachmentFiles(dataDir: string, sessionId: string): Promise<void> {

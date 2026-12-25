@@ -30,7 +30,6 @@ import {
   programCommand,
   SteerNotPossibleError,
   SteerNotSentError,
-  withAttachmentPaths,
   type DriverCommand,
 } from '@goodvibes/driver-core';
 import {
@@ -85,7 +84,7 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { saveAttachmentFiles } from './attachment-files.ts';
+import { withAttachedFiles, withAttachedTexts } from './attachment-files.ts';
 import { firstPromptOfLastTurns } from './driver-reopen.ts';
 import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-v2.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
@@ -943,7 +942,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     inputSchema: z.object({
       sessionId: z.string().min(1),
       content: z.string().min(1),
-      attachments: z.array(AttachmentRecordSchema).max(16).optional(),
+      attachments: z.array(AttachmentRecordSchema).optional(),
     }),
     // Serialize admission + active-turn registration only; `engine.sendMessage` returns synchronously
     // without awaiting LLM turn completion, so `turn.cancel` and `turn.steer` can never deadlock.
@@ -1067,7 +1066,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     inputSchema: z.object({
       sessionId: z.string().min(1),
       content: z.string().min(1),
-      attachments: z.array(AttachmentRecordSchema).max(16).optional(),
+      attachments: z.array(AttachmentRecordSchema).optional(),
     }),
     handler: async (p) => {
      // Counted from before any wait: a Stop from here on also holds for this steer.
@@ -1143,7 +1142,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const takesAttachments = ds !== undefined && ds.session.driverId !== 'native';
       if (session?.status === 'running' && ds?.session.steer && (takesAttachments || !safeAttachments || safeAttachments.length === 0)) {
-        const files = safeAttachments ? await saveAttachmentFiles(dataDir, p.sessionId, safeAttachments) : [];
         const preSteerHook = await runPreTurnHooksForSteer({
           sessionId: p.sessionId,
           cwd: resolveSessionCwd(p.sessionId),
@@ -1152,8 +1150,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         if (!preSteerHook.allowed) {
           throw new Error(preSteerHook.reason ?? 'Steer blocked by pre-turn hook');
         }
-        assertNotStopped();
         const hookedContent = redactLocalText(preSteerHook.prompt, secretValuesProvider());
+        const steered = await withAttachedFiles(dataDir, p.sessionId, hookedContent, safeAttachments ?? []);
+        assertNotStopped();
         const liveSessAfterHook = sink.getSession(p.sessionId);
         if (!liveSessAfterHook) {
           throw new Error(`Session not found: ${p.sessionId}`);
@@ -1187,7 +1186,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           await liveDsAfterHook.session.stop().catch(() => {});
         } else if (liveSessAfterHook.status === 'running' && liveDsAfterHook?.session.steer) {
           try {
-            await liveDsAfterHook.session.steer(withAttachmentPaths(hookedContent, files), files, true);
+            await liveDsAfterHook.session.steer(steered.text, steered.files, true);
             inPlaceSteerDelivered = true;
           } catch (err) {
             // Only a steer that cannot join the running turn becomes a message of its own.
@@ -1847,8 +1846,16 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           && nativeDriver.listProviders().some((pr) => pr.configured),
         );
         try {
+          // The summary is written from the text of attached files too. A message that is kept stays as it was.
+          const readable = await Promise.all(sourceMsgs.map((m) => withAttachedTexts(dataDir, p.sessionId, m)));
+          const withoutTexts = (m: CompactableMessage): CompactableMessage => {
+            const at = m.id === undefined ? -1 : sourceMsgs.findIndex((source) => source.id === m.id);
+            const source = sourceMsgs[at];
+            if (!source?.attachments) return m;
+            return { ...m, attachments: source.attachments, content: m.content === readable[at]?.content ? source.content : m.content };
+          };
           const outcome = await cm.run({
-            messages: sourceMsgs,
+            messages: readable,
             trigger: 'manual',
             strategy: 'autocompact',
             preferDistiller: true,
@@ -1885,7 +1892,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
                 }
               : {}),
           });
-          compacted = outcome.messages;
+          compacted = outcome.messages.map(withoutTexts);
           snapshotId = outcome.snapshot?.snapshotId;
           strategyUsed = outcome.strategy;
           if (focusNote) {

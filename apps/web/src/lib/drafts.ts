@@ -6,8 +6,7 @@ export interface DraftFile {
   readonly name: string;
   readonly mimeType: string;
   readonly sizeBytes: number;
-  readonly dataBase64?: string | undefined;
-  readonly textPreview: string;
+  readonly dataBase64: string;
 }
 
 /** What is on its way, and the client that sends it. */
@@ -96,17 +95,18 @@ function moveDraft(from: string, to: string): void {
   }));
 }
 
-/** The message is out, or it failed and stays. It may stand in another session's box than it began in: there was none yet. */
-export function endSending(sending: Sending, isOut: boolean): void {
+/**
+ * The draft may stand in another session's box than it began in: there was none yet.
+ * @param done what went out; a command takes no files along, and what failed stays as it is
+ */
+export function endSending(sending: Sending, done: 'message' | 'command' | undefined): void {
   for (const [key, draft] of drafts) {
     if (draft.sending !== sending) continue;
-    change(key, ({ text, files }) => (isOut
-      ? {
-        // More may have been typed or attached by now.
-        text: text.startsWith(sending.text) ? text.slice(sending.text.length).trimStart() : text,
-        files: files.filter((file) => !sending.files.includes(file)),
-      }
-      : { text, files }));
+    change(key, ({ text, files }) => ({
+      // More may have been typed or attached by now.
+      text: done && text.startsWith(sending.text) ? text.slice(sending.text.length).trimStart() : text,
+      files: done === 'message' ? files.filter((file) => !sending.files.includes(file)) : files,
+    }));
     return;
   }
 }

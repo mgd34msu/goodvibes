@@ -775,6 +775,23 @@ export class CompactionQualityError extends Error {
   }
 }
 
+/** A message with attached files that the model cannot take in full. */
+export class MessageTooLargeError extends Error {
+  /** By its size alone, before the model was asked. */
+  readonly isCertain: boolean;
+
+  /** @param limit how much the model takes, where that is known */
+  constructor(model: string, tokens: number, limit: number | undefined) {
+    const isCertain = limit !== undefined && tokens > limit;
+    const sizes = isCertain
+      ? `: it is about ${tokens.toLocaleString('en-US')} tokens long, and the model takes ${limit.toLocaleString('en-US')}`
+      : '';
+    super(`Your message with the attached files is too large for ${model}${sizes}. Attach less, or use a model that takes more.`);
+    this.name = 'MessageTooLargeError';
+    this.isCertain = isCertain;
+  }
+}
+
 export class DistillerUnavailableError extends Error {
   readonly code = 'DISTILLER_UNAVAILABLE';
   constructor(message = 'Compaction distiller LLM is unavailable') {

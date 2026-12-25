@@ -9,6 +9,7 @@ import {
   PermissionModeSchema,
   unrefTimer,
   type DriverId,
+  type ProjectRecord,
 } from '@goodvibes/contracts';
 import type {
   ClusterJobLeaseManager,
@@ -217,20 +218,14 @@ export class JobsHere {
     const model = textOf(params['model']);
     const title = textOf(params['title']) ?? `Cluster job ${frame.jobId}`;
     const isSchedule = params['origin'] === 'schedule';
-    let project: { readonly id: string; readonly path: string };
+    const project = projectOfJob(daemon, params);
     if (isSchedule) {
-      // The other machine has asked for the project before, so it is this one or none.
-      const asked = daemon.sink.listProjects().find((p) => p.id === textOf(params['projectId']));
-      if (!asked) throw new Error('The project of the schedule is not there any more.');
-      project = asked;
-      await daemon.runPreSessionHooks({ projectId: asked.id, title, cwd: asked.path, source: 'schedule' });
+      await daemon.runPreSessionHooks({ projectId: project.id, title, cwd: project.path, source: 'schedule' });
       if (job.isOver || this.isClosing()) return;
       if (job.isStopped) {
         this.finish(job, false, undefined, 'Stopped');
         return;
       }
-    } else {
-      project = resolveJobProject(daemon, params, `execute remote cluster job "${frame.jobId}"`);
     }
     const session = daemon.engine.createSession({
       projectId: project.id,
@@ -296,7 +291,7 @@ export class JobsHere {
   private async runStep(job: JobHere, params: Readonly<Record<string, unknown>>): Promise<void> {
     const { daemon } = this;
     const { frame } = job;
-    const project = resolveJobProject(daemon, params, `execute remote workflow step "${frame.jobId}"`);
+    const project = projectOfJob(daemon, params);
     const record = (value: unknown): Record<string, unknown> | undefined =>
       value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
     const { runId, stepId, stepName, kind, prompt, toolName, timeoutMs } = params;
@@ -530,52 +525,19 @@ function textOf(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
-/** The project here that a job names by its id, its folder or its name. */
-function resolveJobProject(
-  daemon: ClusterBridgeDaemonPort,
-  params: Readonly<Record<string, unknown>>,
-  contextLabel: string,
-): { readonly id: string; readonly name: string; readonly path: string } {
-  const wantId = textOf(params['projectId']);
-  const rawPath = textOf(params['projectPath']);
-  const wantPath = rawPath ? resolve(rawPath) : undefined;
-  const wantName = textOf(params['projectName']);
+/**
+ * The project here that a job is for. The machine that sends it has asked for its id before; one with an earlier version
+ * sends the id and folder it has itself. Never another project: the work would be done in the wrong place.
+ */
+function projectOfJob(daemon: ClusterBridgeDaemonPort, params: Readonly<Record<string, unknown>>): ProjectRecord {
+  const id = textOf(params['projectId']);
+  const folder = textOf(params['projectPath']);
   const projects = daemon.sink.listProjects();
-  if (projects.length === 0) {
-    return daemon.resolveTargetProject(wantId, contextLabel);
-  }
-  if (wantId) {
-    const byId = projects.find((p) => p.id === wantId);
-    if (byId) return byId;
-  }
-  if (wantPath) {
-    const byPath = projects.find((p) => resolve(p.path) === wantPath);
-    if (byPath) return byPath;
-  }
-  if (wantName) {
-    const byName = projects.filter((p) => p.name === wantName);
-    if (byName.length === 1) return byName[0]!;
-    if (byName.length > 1) {
-      throw new Error(
-        `Cannot ${contextLabel}: multiple worker projects match claimed projectName "${wantName}"; specify a matching projectId or projectPath`,
-      );
-    }
-  }
-  if (projects.length === 1) {
-    return projects[0]!;
-  }
-  // Never fall back to the project that was used last: the work would happen in the wrong place
-  if (wantId || wantPath || wantName) {
-    const described = [
-      wantId ? `projectId="${wantId}"` : null,
-      wantPath ? `projectPath="${wantPath}"` : null,
-      wantName ? `projectName="${wantName}"` : null,
-    ].filter(Boolean).join(', ');
-    throw new Error(
-      `Cannot ${contextLabel}: none of the worker's ${projects.length} registered projects match claimed project identity (${described})`,
-    );
-  }
-  throw new Error(
-    `Cannot ${contextLabel}: worker has ${projects.length} registered projects and claimed job omitted project identity (projectId/projectPath/projectName)`,
-  );
+  const found = projects.find((p) => p.id === id) ?? (folder ? projects.find((p) => resolve(p.path) === resolve(folder)) : undefined);
+  if (found) return found;
+  const name = textOf(params['projectName']);
+  if (!id && !folder) throw new Error('It was not said there which project this is for.');
+  throw new Error(name
+    ? `The project "${name}"${folder ? ` (${folder})` : ''} is not open there. Open it there first, and update GoodVibes on the machine this was sent from.`
+    : 'The project is not there any more.');
 }

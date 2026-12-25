@@ -56,6 +56,7 @@ import {
 import type { DaemonContext, PhoneCommandResultRecord } from './daemon-context.ts';
 import { buildDaemonPerfMetricsSnapshot, buildTransportMetricsSnapshot } from './daemon-perf.ts';
 import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, validateEventRetentionSetting } from './daemon-storage.ts';
+import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
 import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
 import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './work-project.ts';
@@ -275,6 +276,14 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       discoverProjectSkills(daemon);
       return { ...upserted, ...(existing && !isSameFolder(existing.path, path) ? { startIn: path } : {}) };
     },
+  });
+
+  ctx.registerRpc({
+    method: 'project.findSame',
+    riskClass: 'read',
+    description: 'Find the project that is the same as one on another of the user\'s machines, by its repository',
+    inputSchema: z.object({ project: HandoffProjectSchema }),
+    handler: async (p) => ({ projectId: (await findSameProject(daemon, p.project))?.id }),
   });
 
   ctx.registerRpc({

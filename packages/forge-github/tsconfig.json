@@ -8,6 +8,7 @@
   "references": [
     { "path": "../contracts" },
     { "path": "../redaction" },
-    { "path": "../sandbox" }
+    { "path": "../sandbox" },
+    { "path": "../vcs-git" }
   ]
 }

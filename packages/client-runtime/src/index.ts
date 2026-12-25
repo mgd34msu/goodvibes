@@ -5,6 +5,7 @@ export * from './pool.ts';
 export * from './ranking.ts';
 export * from './mobile-adapter.ts';
 export * from './whole-list.ts';
+export * from './left-alone.ts';
 
 export {
   applyEnvelope,

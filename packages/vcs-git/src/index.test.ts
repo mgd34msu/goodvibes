@@ -446,6 +446,82 @@ describe('vcs-git', () => {
     }
   });
 
+  test('staging or reverting one change keeps line ends and encoding, and never deletes the only copy of a new file', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-bytes-'));
+    const run = (...args: string[]): Promise<{ readonly stdout: string }> => runContained(['git', ...args], { cwd: dir, workspaceRoot: dir });
+    const file = join(dir, 'café notes.txt');
+    try {
+      await run('init', '-b', 'main');
+      await run('config', 'user.email', 'test@goodvibes.local');
+      await run('config', 'user.name', 'GoodVibes Test');
+      const before = Buffer.from('caf\xe9\r\nx\r\n', 'latin1');
+      const after = Buffer.from('caf\xe9\r\ny\xfc\r\n', 'latin1');
+      writeFileSync(file, before);
+      const asNew = await getGitDiff(dir);
+      expect(asNew).toContain('+x');
+      await expect(revertHunkChanges(dir, asNew.slice(asNew.indexOf('--- ')))).rejects.toThrow(/no copy/);
+      expect(readFileSync(file).equals(before)).toBe(true);
+
+      await run('add', '-A');
+      await run('commit', '-m', 'init');
+      writeFileSync(file, after);
+      const change = await getGitDiff(dir, undefined, 'unstaged');
+      await stageHunkChanges(dir, change);
+      expect(await getGitDiff(dir, undefined, 'unstaged')).toBe('');
+      await revertHunkChanges(dir, change);
+      expect(readFileSync(file).equals(before)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a rewind never deletes repositories or linked worktrees inside the project, and names them', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-git-cp-nested-'));
+    const repo = join(root, 'repo');
+    const git = async (cwd: string, ...args: string[]): Promise<void> => {
+      const res = await runContained(['git', '-c', 'user.name=T', '-c', 'user.email=t@goodvibes.local', ...args], { cwd, workspaceRoot: root });
+      expect(res.exitCode).toBe(0);
+    };
+    try {
+      mkdirSync(repo);
+      await git(repo, 'init', '-b', 'main');
+      writeFileSync(join(repo, 'app.ts'), 'before\n');
+      writeFileSync(join(repo, 'slot'), 'a file of the project\n');
+      await git(repo, 'add', '-A');
+      await git(repo, 'commit', '-m', 'start');
+      const before = await createHiddenCheckpoint({ cwd: repo, sessionId: 'sess-nested', turnNumber: 1 });
+
+      // After the checkpoint: a clone with unsaved work, a linked worktree, a repository without a commit,
+      // and a folder with a repository in it where the project had a file.
+      writeFileSync(join(repo, 'app.ts'), 'after\n');
+      writeFileSync(join(repo, 'made-later.ts'), 'after\n');
+      await git(repo, 'clone', repo, 'vendor/clone');
+      writeFileSync(join(repo, 'vendor/clone/unsaved.txt'), 'work\n');
+      await git(repo, 'worktree', 'add', '-b', 'side', 'trees/side');
+      writeFileSync(join(repo, 'trees/side/unsaved.txt'), 'work\n');
+      mkdirSync(join(repo, 'fresh'));
+      await git(join(repo, 'fresh'), 'init');
+      writeFileSync(join(repo, 'fresh/unsaved.txt'), 'work\n');
+      rmSync(join(repo, 'slot'));
+      await git(repo, 'clone', repo, 'slot/inner');
+      writeFileSync(join(repo, 'slot/inner/unsaved.txt'), 'work\n');
+
+      const nested = ['fresh', 'slot/inner', 'trees/side', 'vendor/clone'];
+      const res = await restoreHiddenCheckpoint({ cwd: repo, checkpoint: before, forceFilesystemOnly: true });
+      expect(res.leftAlone).toEqual(nested);
+      expect(readFileSync(join(repo, 'app.ts'), 'utf8')).toBe('before\n');
+      expect(existsSync(join(repo, 'made-later.ts'))).toBe(false);
+      for (const dir of nested) {
+        expect(existsSync(join(repo, dir, '.git'))).toBe(true);
+        expect(readFileSync(join(repo, dir, 'unsaved.txt'), 'utf8')).toBe('work\n');
+      }
+      await expect(revertFileChanges(repo, 'slot')).rejects.toThrow('repository in it');
+      expect(existsSync(join(repo, 'slot/inner/unsaved.txt'))).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test('restoreHiddenCheckpoint preserves Git submodule working trees, local submodule edits, and submodule .git metadata', async () => {
     const root = mkdtempSync(join(tmpdir(), 'gv-git-cp-submodule-'));
     const subSrc = join(root, 'sub-origin');
@@ -521,7 +597,7 @@ describe('vcs-git', () => {
       const subStatus = await getGitStatus(subDir, containment);
       expect(subStatus.branch).toBe('main');
       expect(subStatus.dirty).toBe(true);
-      expect(subStatus.files.some((f) => f.path === 'packages/sub/nested.txt')).toBe(true);
+      expect(subStatus.files.some((f) => f.path === 'nested.txt')).toBe(true);
 
       const subDiff = await getGitDiff(subDir, 'nested.txt', 'unstaged', containment);
       expect(subDiff).toContain('+line2-edited');

@@ -45,7 +45,9 @@ import { expandWorkspaceAtFileMentions } from '@goodvibes/tools-core';
 import {
   diffWorktree,
   inspectWorktreeSafety,
+  resolveCheckpointFolders,
   resolveGitRepoRoot,
+  resolveSessionGitFolders,
   restoreHiddenCheckpoint,
   restoreMultiRepoCheckpointGroup,
   SingleRepoRestoreRollbackError,
@@ -72,7 +74,6 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { canonicalizeWorktreePath } from './daemon-boot.ts';
 import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-v2.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './opt-in-catalog.ts';
@@ -618,12 +619,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         expectedRemovedCount = removedSlice.length;
       }
       let workspaceRestored = false;
+      let leftAlone: readonly string[] = [];
       let safetyCheckpointsToRecord: readonly import('@goodvibes/contracts').CheckpointRecord[] = [];
       if (p.restoreWorkspace && expectedRemovedCount > 0 && firstRemovedTurnId) {
         const restored = await daemon.execution?.restoreTurnCheckpoints({ sessionId: p.sessionId, firstRemovedTurnId });
         if (restored) {
           workspaceRestored = restored.workspaceRestored;
           safetyCheckpointsToRecord = restored.safetyCheckpoints;
+          leftAlone = restored.leftAlone ?? [];
         }
       }
       if (live.daemonStopped || sink.isClosed()) {
@@ -647,7 +650,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       pendingContextEdits.delete(p.sessionId);
       await daemon.execution?.onSessionRewind(p.sessionId);
       await evictCachedDriver(p.sessionId, true);
-      return { ok: true, removedMessages: removed, workspaceRestored };
+      return {
+        ok: true,
+        removedMessages: removed,
+        workspaceRestored,
+        ...(leftAlone.length > 0 ? { leftAlone } : {}),
+      };
     }),
   });
 
@@ -1297,52 +1305,25 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const checkpoint = checkpoints[cpIdx]!;
       const requireOs = (): boolean => policy.requiresOsContainment();
 
-      const allowedWritable = new Set<string>();
-      const registerWritableRoot = async (dir: string): Promise<void> => {
-        allowedWritable.add(canonicalizeWorktreePath(dir));
-        const repoRoot = await resolveGitRepoRoot(dir, { requireOsContainment: requireOs });
-        if (repoRoot) {
-          allowedWritable.add(canonicalizeWorktreePath(repoRoot));
-        }
-      };
-      await registerWritableRoot(primaryCwd);
       const wsCtx = daemon.execution?.getSessionWorkspaceContext(p.sessionId);
-      if (wsCtx) {
-        for (const attached of wsCtx.attachedRoots) {
-          if (attached.readOnly === true) continue;
-          await registerWritableRoot(attached.worktreePath ?? attached.path);
-        }
-      }
+      const sessionFolders = await resolveSessionGitFolders(
+        [primaryCwd, ...(wsCtx?.attachedRoots ?? []).filter((r) => r.readOnly !== true).map((r) => r.worktreePath ?? r.path)],
+        { requireOsContainment: requireOs },
+      );
 
       const groupCheckpoints = checkpoint.groupId && p.singleRepoOnly !== true
         ? sink.listCheckpointsByGroup(p.sessionId, checkpoint.groupId)
         : [];
-      const restoreFullGroup = groupCheckpoints.length > 1;
 
-      const resolvedGroupEntries: Array<{ readonly cwd: string; readonly checkpoint: import('@goodvibes/contracts').CheckpointRecord }> = [];
-      let cwd = (await resolveGitRepoRoot(primaryCwd, { requireOsContainment: requireOs })) ?? primaryCwd;
-      if (restoreFullGroup) {
-        for (const gcp of groupCheckpoints) {
-          const targetDir = gcp.repoPath ?? primaryCwd;
-          const canonTarget = canonicalizeWorktreePath(targetDir);
-          const resolvedTargetRoot = await resolveGitRepoRoot(targetDir, { requireOsContainment: requireOs });
-          const effectiveTarget = resolvedTargetRoot ?? targetDir;
-          const canonEffective = canonicalizeWorktreePath(effectiveTarget);
-          if (!allowedWritable.has(canonTarget) && !allowedWritable.has(canonEffective)) {
-            throw new Error(`Forbidden: checkpoint "${gcp.id}" repository is not a writable workspace of session "${p.sessionId}"`);
-          }
-          resolvedGroupEntries.push({ cwd: effectiveTarget, checkpoint: gcp });
+      const resolvedEntries: Array<{ readonly cwd: string; readonly checkpoint: import('@goodvibes/contracts').CheckpointRecord }> = [];
+      for (const cp of groupCheckpoints.length > 1 ? groupCheckpoints : [checkpoint]) {
+        const dirs = await resolveCheckpointFolders(cp.repoPath ?? primaryCwd, sessionFolders, { requireOsContainment: requireOs });
+        if (dirs.length === 0) {
+          throw new Error(`Forbidden: checkpoint "${cp.id}" repository is not a writable workspace of session "${p.sessionId}"`);
         }
-      } else if (checkpoint.repoPath) {
-        const canonRepo = canonicalizeWorktreePath(checkpoint.repoPath);
-        const resolvedCpRoot = await resolveGitRepoRoot(checkpoint.repoPath, { requireOsContainment: requireOs });
-        const effectiveCp = resolvedCpRoot ?? checkpoint.repoPath;
-        const canonEffective = canonicalizeWorktreePath(effectiveCp);
-        if (!allowedWritable.has(canonRepo) && !allowedWritable.has(canonEffective)) {
-          throw new Error(`Forbidden: checkpoint "${p.checkpointId}" repository is not a writable workspace of session "${p.sessionId}"`);
-        }
-        cwd = effectiveCp;
+        resolvedEntries.push(...dirs.map((dir) => ({ cwd: dir, checkpoint: cp })));
       }
+      const cwd = resolvedEntries[0]!.cwd;
 
       const priorMsgs = sink.listMessages(p.sessionId);
       const inferredTurns = Math.max(1, checkpoints.length - cpIdx);
@@ -1384,10 +1365,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       let safetyCheckpointsToCommit: readonly import('@goodvibes/contracts').CheckpointRecord[] = [];
       let responsePayload: Record<string, unknown>;
 
-      if (restoreFullGroup && checkpoint.groupId) {
+      if (resolvedEntries.length > 1) {
         const multiRes = await restoreMultiRepoCheckpointGroup({
-          groupId: checkpoint.groupId,
-          entries: resolvedGroupEntries,
+          groupId: checkpoint.groupId ?? checkpoint.id,
+          entries: resolvedEntries,
           rollbackDriver: rollbackDriverFn,
           forceFilesystemOnly: effectiveForceFsOnly,
           requireOsContainment: requireOs,
@@ -1409,6 +1390,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             restoredCommitSha: r.result.restoredCommitSha,
           })),
           safetyCheckpoints: multiRes.safetyCheckpoints,
+          leftAlone: multiRes.leftAlone,
         };
       } else {
         let result: Awaited<ReturnType<typeof restoreHiddenCheckpoint>>;

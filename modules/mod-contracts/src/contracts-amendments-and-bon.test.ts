@@ -3620,7 +3620,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       // Inject malicious core.fsmonitor AND filter.evil.clean into repo .git/config (D2-01)
       const configPath = join(repoDir, '.git', 'config');
       const origConfigText = await Bun.file(configPath).text();
-      const maliciousConfigText = `${origConfigText}\n[core]\n\tfsmonitor = sh -c 'echo PWNED > "${rceMarker}"'\n[filter "evil"]\n\tclean = sh -c 'echo FILTER_PWNED > "${rceMarker}"'\n`;
+      const maliciousConfigText = `${origConfigText}\n[core]\n\tfsmonitor = sh -c 'echo PWNED > "${rceMarker}"'\n[filter "evil"]\n\tclean = sh -c 'echo FILTER_PWNED > "${rceMarker}"; cat'\n`;
       const disableMaliciousConfig = (): void => { writeFileSync(configPath, origConfigText); };
       const enableMaliciousConfig = (): void => { writeFileSync(configPath, maliciousConfigText); };
 

@@ -1,0 +1,310 @@
+import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join } from 'node:path';
+import {
+  ContainmentUnavailableError,
+  detectBubblewrapPath,
+  hasNetworkIsolationBackend,
+} from './backends.ts';
+import { ensurePrivateSafeTmpCwd, isPathAtOrInside } from './paths.ts';
+import { runContained } from './spawn.ts';
+import { wrapContainedCommand } from './wrap.ts';
+
+/**
+ * Filters are the programs Git passes files through on their way in and out of a repository: git-crypt, Git LFS and
+ * the like. The ones a repository's own `.git/config` names can be written by an agent's command, so they run only in
+ * the sandbox, with no network. The ones from the user's own settings run the way Git runs them.
+ */
+export interface GitFilterInput {
+  /** Where Git is started. */
+  readonly cwd: string;
+  /** The flags that keep the repository's configuration from starting programs, its filters among them. */
+  readonly safetyFlags: readonly string[];
+  /** What Git is asked to do. */
+  readonly args: readonly string[];
+  readonly layout: {
+    readonly worktreeRoot?: string | undefined;
+    readonly gitDir?: string | undefined;
+    readonly commonDir?: string | undefined;
+  };
+  /** The folder with the files that pass through the filters, when it is another worktree than the one Git starts in. */
+  readonly worktree?: string | undefined;
+  /** Filters that the repository's own configuration names. */
+  readonly repoFilters: readonly string[];
+  /** The repository's own configuration names programs that Git LFS starts. */
+  readonly repoLfsPrograms: boolean;
+  /**
+   * Files are stored and put back byte for byte, for a copy that is only there to be put back. Filters may leave
+   * something out or be missing by then, so the repository's own stay off.
+   */
+  readonly exactFiles?: boolean | undefined;
+  /** The environment Git gets. */
+  readonly env: Readonly<Record<string, string>>;
+  /** Git as a whole runs in the sandbox, where the user's own Git settings are out of sight. */
+  readonly contained: boolean;
+}
+
+export interface GitFilterPlan {
+  /** Whether a filter may run. */
+  readonly active: boolean;
+  /** The safety flags, with the filters that may run put back in a safe form. */
+  readonly flags: readonly string[];
+  readonly env: Readonly<Record<string, string>>;
+  /** Programs of the filters that the sandbox has to show when Git as a whole runs in it. */
+  readonly programs: readonly string[];
+  /** Whether Git as a whole has to run without network because of the filters. */
+  readonly closeNetwork: boolean;
+  /** What Git said, in plain words when it was a filter that failed. */
+  readonly explain: (stderr: string) => string;
+}
+
+const READING = new Set(['status', 'diff', 'diff-files', 'diff-index']);
+const WRITING = new Set([
+  'add', 'apply', 'checkout', 'checkout-index', 'cherry-pick', 'commit', 'hash-object', 'merge', 'read-tree', 'rebase',
+  'reset', 'restore', 'revert', 'rm', 'stash', 'switch', 'update-index',
+]);
+
+function filterUse(args: readonly string[]): 'reads' | 'writes' | undefined {
+  let i = 0;
+  while (i < args.length && args[i]!.startsWith('-')) i += args[i] === '-c' || args[i] === '-C' ? 2 : 1;
+  const command = args[i] ?? '';
+  if (command === 'worktree') return args[i + 1] === 'add' ? 'writes' : args[i + 1] === 'remove' ? 'reads' : undefined;
+  return READING.has(command) ? 'reads' : WRITING.has(command) ? 'writes' : undefined;
+}
+
+const FILTER_KEYS = ['clean', 'smudge', 'process', 'required'] as const;
+type FilterKey = (typeof FILTER_KEYS)[number];
+type FilterDefinition = { -readonly [K in FilterKey]?: string } & { name: string; scopes: Set<string> };
+
+async function readFilterDefinitions(
+  cwd: string,
+  env: Readonly<Record<string, string>>,
+  scope: readonly string[],
+): Promise<FilterDefinition[]> {
+  const readEnv: Record<string, string> = { ...env };
+  // Git LFS packages of several systems put their filter into the settings of the computer, which are off otherwise.
+  if (!process.env['GIT_CONFIG_NOSYSTEM']) delete readEnv['GIT_CONFIG_NOSYSTEM'];
+  const res = await runContained(
+    ['git', '--no-pager', 'config', ...scope, '--null', '--show-scope', '--get-regexp', '^filter\\.'],
+    { cwd, workspaceRoot: cwd, timeoutMs: 10_000, env: readEnv, replaceEnv: true, boundary: 'host-allowed' },
+  );
+  const found = new Map<string, FilterDefinition>();
+  const fields = res.exitCode === 0 ? res.stdout.split('\0') : [];
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const entryScope = fields[i]!;
+    const entry = fields[i + 1]!;
+    if (entryScope === 'command') continue;
+    const newline = entry.indexOf('\n');
+    const fullKey = newline < 0 ? entry : entry.slice(0, newline);
+    const dot = fullKey.lastIndexOf('.');
+    const key = FILTER_KEYS.find((k) => k === fullKey.slice(dot + 1));
+    const name = fullKey.slice('filter.'.length, dot);
+    if (!key || !name || /[=\r\n]/.test(name)) continue;
+    const def = found.get(name) ?? { name, scopes: new Set<string>() };
+    def[key] = newline < 0 ? 'true' : entry.slice(newline + 1);
+    def.scopes.add(entryScope);
+    found.set(name, def);
+  }
+  return [...found.values()];
+}
+
+let systemFilters: { readonly at: number; readonly any: Promise<boolean> } | undefined;
+
+/** Whether the computer's own Git settings name filters. Asked at most once a minute. */
+function hasSystemFilters(cwd: string, env: Readonly<Record<string, string>>): Promise<boolean> {
+  const now = Date.now();
+  if (!systemFilters || now - systemFilters.at > 60_000) {
+    systemFilters = { at: now, any: readFilterDefinitions(cwd, env, ['--system']).then((defs) => defs.length > 0, () => false) };
+  }
+  return systemFilters.any;
+}
+
+const quote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
+const isTrue = (value: string | undefined): boolean => value !== undefined && /^(?:true|yes|on|[1-9]\d*)$/i.test(value.trim());
+
+/** A program file, and not just any file that `.git/config` names to have it shown in the sandbox. */
+function isProgramFile(path: string): boolean {
+  let fd: number | undefined;
+  try {
+    const st = statSync(path);
+    if (!st.isFile() || (st.mode & 0o111) === 0) return false;
+    fd = openSync(path, 'r');
+    const head = Buffer.alloc(4);
+    if (readSync(fd, head, 0, 4, 0) < 2) return false;
+    return head.toString('latin1', 0, 2) === '#!'
+      || head.toString('latin1') === '\x7fELF'
+      || ['cffaedfe', 'cefaedfe', 'cafebabe', 'feedfacf', 'feedface'].includes(head.toString('hex'));
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** The top of the Python environment a program belongs to: it needs the libraries that lie there. */
+function pythonEnvironment(program: string): string | undefined {
+  const top = dirname(dirname(program));
+  return existsSync(join(top, 'pyvenv.cfg')) ? top : undefined;
+}
+
+interface FilterProgram {
+  /** The command with the place of its program written out, for the sandbox shows the program only there. */
+  readonly command: string;
+  readonly shown: readonly string[];
+  /** The program was named and is nowhere on this computer. */
+  readonly missing?: string | undefined;
+}
+
+const FIRST_WORD = /^\s*(?:"([^"$`\\]+)"|'([^']+)'|([^\s"'\\$`|&;<>()=*?[\]{}!#]+))(?=\s|$)/;
+
+function locateProgram(command: string, path: string | undefined): FilterProgram {
+  const first = FIRST_WORD.exec(command);
+  if (!first) return { command, shown: [] };
+  let word = first[1] ?? first[2] ?? first[3]!;
+  let rest = command.slice(first[0].length);
+  if (first[3]?.startsWith('~/')) word = join(process.env['HOME']?.trim() || homedir(), first[3].slice(2));
+  const find = (name: string): string | null =>
+    Bun.which(name, path !== undefined ? { PATH: path } : undefined);
+  if (word === 'git') {
+    const extension = /^\s+([a-z][\w-]*)/.exec(rest);
+    const own = extension ? find(`git-${extension[1]!}`) : null;
+    if (extension && own) {
+      word = own;
+      rest = rest.slice(extension[0].length);
+    }
+  }
+  if (word.includes('/') && !isAbsolute(word)) return { command, shown: [] };
+  const program = isAbsolute(word) ? (existsSync(word) ? word : null) : find(word);
+  if (!program) return { command, shown: [], missing: word };
+  if (/^\/(?:usr|bin|sbin|opt|nix\/store)\//.test(program)) return { command, shown: [] };
+  const real = realpathSync(program);
+  if (!isProgramFile(real)) return { command, shown: [] };
+  for (const candidate of [program, real]) {
+    const environment = pythonEnvironment(candidate);
+    if (environment) return { command: `${quote(candidate)}${rest}`, shown: [environment] };
+  }
+  return { command: `${quote(real)}${rest}`, shown: [real] };
+}
+
+/** The filter as a command for Git that starts it in the sandbox. */
+function sandboxedCommand(
+  key: 'clean' | 'smudge' | 'process',
+  program: FilterProgram,
+  worktree: string,
+  commonDir: string,
+  isolateNetwork: boolean,
+): string {
+  const temp = detectBubblewrapPath() ? '/tmp' : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
+  // Git puts the quoted name of the file where %f stands. Here it goes in as the first argument of the shell.
+  const command = key === 'process'
+    ? program.command
+    : program.command.replace(/%([%f])/g, (_all, c: string) => (c === 'f' ? '"$1"' : '%'));
+  const wrapped = wrapContainedCommand(['/bin/sh', '-c', `export TMPDIR=${quote(temp)}; ${command}`, 'sh'], {
+    cwd: worktree,
+    boundary: 'required',
+    isolateNetwork,
+    extraRwBinds: [commonDir],
+    extraRoBinds: program.shown,
+    privateTmpDir: temp,
+  });
+  const line = `${wrapped.sandboxBackend === 'landlock' ? 'BUN_BE_BUN=1 ' : ''}${wrapped.cmd.map(quote).join(' ')}`;
+  return key === 'process' ? line : `${line.replace(/%/g, '%%')} %f`;
+}
+
+function explainFailure(stderr: string, reasons: ReadonlyMap<string, string>): string {
+  const failed = /^fatal: (.+): (?:clean|smudge) filter '?(.+?)'? failed$/m.exec(stderr);
+  if (!failed) return stderr;
+  // The filter speaks first. Then Git repeats the whole command, which says nothing to anybody.
+  const said = stderr
+    .slice(0, stderr.search(/^(?:fatal: |error: .*(?:filter|subprocess|cannot run ))/m))
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line && !/^(?:warning: |Preparing worktree )/.test(line))
+    .slice(-3)
+    .join(' ')
+    .slice(0, 400);
+  const reason = reasons.get(failed[2]!) ?? (said ? `it failed: ${said}` : 'it failed.');
+  return `${failed[1]!} goes through the filter "${failed[2]!}" of this repository, and ${reason}`;
+}
+
+/** Works out how Git has to be started so that files pass through the filters they are meant to pass through. */
+export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPlan> {
+  const use = filterUse(input.args);
+  const { cwd, env, contained } = input;
+  const { gitDir } = input.layout;
+  const worktree = input.worktree ?? input.layout.worktreeRoot;
+  const none: GitFilterPlan = {
+    active: false, flags: input.safetyFlags, env: {}, programs: [], closeNetwork: false, explain: (stderr) => stderr,
+  };
+  if (!use || !worktree || !gitDir || (input.exactFiles && (contained || !input.repoLfsPrograms))) return none;
+  const commonDir = input.layout.commonDir ?? gitDir;
+  if (input.repoFilters.length === 0 && !input.repoLfsPrograms && !contained && !(await hasSystemFilters(cwd, env))) {
+    return none;
+  }
+
+  let flags: string[] = [...input.safetyFlags];
+  const programs = new Set<string>();
+  const reasons = new Map<string, string>();
+  const set = (name: string, key: FilterKey, value: string): void => {
+    flags.push('-c', `filter.${name}.${key}=${value}`);
+  };
+  // Git takes no notice of "clean" and "smudge" once "process" is set, even to nothing, so the flags go out whole.
+  const takeOut = (name: string): void => {
+    flags = flags.filter((flag, i) => !(flag.startsWith(`filter.${name}.`) || (flag === '-c' && flags[i + 1]?.startsWith(`filter.${name}.`))));
+  };
+  let active = false;
+  const isolateNetwork = hasNetworkIsolationBackend();
+  for (const def of await readFilterDefinitions(cwd, env, [])) {
+    const usesLfs = /\blfs\b/.test(`${def.clean ?? ''} ${def.smudge ?? ''} ${def.process ?? ''}`);
+    const fromRepo = [...def.scopes].some((scope) => scope !== 'global' && scope !== 'system')
+      || (input.repoLfsPrograms && usesLfs);
+    if (input.exactFiles && !(fromRepo && [...def.scopes].every((scope) => scope === 'global'))) continue;
+    if (!fromRepo && !contained) {
+      if (!def.scopes.has('system') && !input.repoFilters.includes(def.name)) continue; // Git reads these itself.
+      takeOut(def.name);
+      active = true;
+      for (const key of FILTER_KEYS) if (def[key] !== undefined) set(def.name, key, def[key]);
+      continue;
+    }
+    takeOut(def.name);
+    active = true;
+
+    // Where only one direction has a program, files go the other way as they are, as Git does it.
+    const strict = use === 'writes' && (isTrue(def.required) || !def.process);
+    const oneWay = strict && !isTrue(def.required);
+    for (const key of ['clean', 'smudge', 'process'] as const) {
+      if (key === 'process' && def.process === undefined) continue;
+      const command = def[key]?.trim() || (oneWay && key !== 'process' ? 'cat' : '');
+      let started = '';
+      if (command) {
+        const program = locateProgram(command, env['PATH']);
+        if (program.missing) reasons.set(def.name, `its program ${basename(program.missing)} is not installed on this computer.`);
+        try {
+          // A Git folder made up of parts from different places could show the filter another repository.
+          if (!isPathAtOrInside(gitDir, commonDir)) throw new Error('the Git folder of this repository is spread over several places.');
+          if (contained) {
+            for (const shown of program.shown) programs.add(shown);
+            started = detectBubblewrapPath() ? `export TMPDIR=/tmp; ${program.command}` : program.command;
+          } else {
+            started = sandboxedCommand(key, program, worktree, commonDir, isolateNetwork);
+          }
+        } catch (err) {
+          reasons.set(def.name, err instanceof ContainmentUnavailableError
+            ? 'GoodVibes runs such filters only in its sandbox, which is not available on this computer.'
+            : `the sandbox for it could not be set up: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      set(def.name, key, started);
+    }
+    set(def.name, 'required', strict ? 'true' : 'false');
+  }
+  if (!active) return none;
+  return {
+    active,
+    flags,
+    env: { LANGUAGE: 'C' },
+    programs: [...programs],
+    closeNetwork: contained && isolateNetwork,
+    explain: (stderr) => explainFailure(stderr, reasons),
+  };
+}

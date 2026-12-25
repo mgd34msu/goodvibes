@@ -6,7 +6,9 @@ import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
   isRestrictedHost,
+  MAX_LIST_PAGE_BYTES,
   pinnedHttpRequestAnyAddress,
+  readAllPages,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
   type DnsLookupFn,
@@ -42,6 +44,7 @@ const AZDO_SEGMENT_RE = /^[A-Za-z0-9._ -]{1,128}$/;
 const AZDO_PR_STATUSES: ReadonlySet<string> = new Set(['active', 'abandoned', 'completed', 'all']);
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
 const MAX_AZDO_RESPONSE_BYTES = 2 * 1024 * 1024;
+const AZDO_PRS_PER_PAGE = 100;
 const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 
@@ -219,7 +222,12 @@ export class AzureDevOpsForgeService {
     return { url: new URL(safeBase), addresses: [] };
   }
 
-  private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown }): Promise<T> {
+  /** `readPage` picks what is needed out of a page of a list. Redaction looks at so many values only and drops the rest. */
+  private async request<T>(
+    path: string,
+    init?: { readonly method?: string; readonly body?: unknown },
+    readPage?: (json: unknown) => T,
+  ): Promise<T> {
     const { value: pat, fromVault: patFromVault } = this.resolveSecret('AZURE_DEVOPS_PAT');
     const vaultHasBase = Boolean(this.options?.hasVaultKey?.('AZURE_DEVOPS_API_BASE'));
     const rawVaultBase = this.options?.vaultSecretResolver
@@ -291,8 +299,8 @@ export class AzureDevOpsForgeService {
         await resp.body?.cancel().catch(() => {});
         throw new Error(`Azure DevOps API failed: HTTP ${resp.status}`);
       }
-      const json = await readBoundedJsonStrict(resp, MAX_AZDO_RESPONSE_BYTES, 'Azure DevOps response');
-      return redactValue(json, 'local', { secretValues: [pat, basicAuth] }) as T;
+      const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_AZDO_RESPONSE_BYTES, 'Azure DevOps response');
+      return redactValue(readPage ? readPage(json) : json, 'local', { secretValues: [pat, basicAuth] }) as T;
     } catch (err) {
       throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [pat, basicAuth]));
     }
@@ -319,22 +327,24 @@ export class AzureDevOpsForgeService {
     if (typeof status !== 'string' || !AZDO_PR_STATUSES.has(status)) {
       throw new Error(`Invalid Azure DevOps PR status: "${redactLocalText(String(status))}"`);
     }
-    const data = await this.request<unknown>(
-      `/${org}/${proj}/_apis/git/repositories/${repo}/pullrequests?searchCriteria.status=${encodeURIComponent(status)}&api-version=7.1`,
-    );
-    const items = isRecord(data) && Array.isArray(data['value']) ? data['value'].filter(isRecord) : [];
-    return items.map((r) => {
-      const createdBy = isRecord(r['createdBy']) ? r['createdBy'] : {};
-      return {
-        pullRequestId: Number(r['pullRequestId'] ?? 0),
-        title: String(r['title'] ?? ''),
-        status: String(r['status'] ?? ''),
-        url: String(r['url'] ?? ''),
-        sourceRefName: String(r['sourceRefName'] ?? ''),
-        targetRefName: String(r['targetRefName'] ?? ''),
-        createdBy: String(createdBy['displayName'] ?? createdBy['uniqueName'] ?? ''),
-      };
-    });
+    const path = `/${org}/${proj}/_apis/git/repositories/${repo}/pullrequests?searchCriteria.status=${encodeURIComponent(status)}&$top=${AZDO_PRS_PER_PAGE}&api-version=7.1`;
+    return readAllPages((page) => this.request(page === 1 ? path : `${path}&$skip=${(page - 1) * AZDO_PRS_PER_PAGE}`, {}, (data) => {
+      const values = isRecord(data) && Array.isArray(data['value']) ? data['value'].filter(isRecord) : [];
+      const items = values.map((r) => {
+        const createdBy = isRecord(r['createdBy']) ? r['createdBy'] : {};
+        return {
+          pullRequestId: Number(r['pullRequestId'] ?? 0),
+          title: String(r['title'] ?? ''),
+          status: String(r['status'] ?? ''),
+          url: String(r['url'] ?? ''),
+          sourceRefName: String(r['sourceRefName'] ?? ''),
+          targetRefName: String(r['targetRefName'] ?? ''),
+          createdBy: String(createdBy['displayName'] ?? createdBy['uniqueName'] ?? ''),
+        };
+      });
+      // Azure DevOps names no next page: there is one as long as the pages are full.
+      return { items, more: values.length >= AZDO_PRS_PER_PAGE };
+    }), (pr) => pr.pullRequestId);
   }
 
   async createPullRequest(input: {

@@ -11,6 +11,7 @@ import {
   type WorkspaceArtifactProof,
 } from './evidence.ts';
 import {
+  attemptWorkFolder,
   canonicalizeExistingDir,
   resolveRequireOsContainment,
 } from './git-helpers.ts';
@@ -23,6 +24,7 @@ import {
   safeParseJson,
   StaleVerificationError,
   toStructuredCriteria,
+  type AttemptPatch,
   type BufferedPostTurn,
   type BufferedSessionPatch,
   type ContractAmendmentRecord,
@@ -578,7 +580,7 @@ export class ContractEngine {
     return this.attempts.bindAttemptSession(attemptId, sessionId, summary);
   }
 
-  updateAttempt(attemptId: string, patch: PendingSessionAttemptPatch): boolean {
+  updateAttempt(attemptId: string, patch: AttemptPatch): boolean {
     return this.attempts.updateAttempt(attemptId, patch);
   }
 
@@ -760,7 +762,7 @@ export class ContractEngine {
 
   /**
    * Resolve the authoritative workspace root for verification/proofs:
-   * - Bound attempt `worktreePath` takes precedence when present.
+   * - The project's folder in the bound attempt's worktree takes precedence when present.
    * - Otherwise the contract's registered project path (`resolveProjectPath(contract.projectId)`).
    * - Rejects any caller-supplied `suppliedWorkspaceRoot` that does not canonicalize equal to that root.
    */
@@ -770,7 +772,10 @@ export class ContractEngine {
     suppliedWorkspaceRoot?: string,
   ): string {
     if (attempt?.worktreePath) {
-      const safeWorktree = canonicalizeExistingDir(attempt.worktreePath, 'Contract attempt worktree');
+      const safeWorktree = canonicalizeExistingDir(
+        attemptWorkFolder(attempt.worktreePath, attempt.projectFolder),
+        'Contract attempt worktree',
+      );
       if (suppliedWorkspaceRoot !== undefined) {
         let safeSupplied: string;
         try {

@@ -1,14 +1,23 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runContained } from '@goodvibes/sandbox';
 import {
+  commitStaged,
+  createHiddenCheckpoint,
   createWorktree,
+  getGitStatus,
   inspectWorktreeSafety,
   mergeWorktreeBranch,
   pruneOrphanManagedWorktrees,
+  removeManagedWorktree,
+  resolveCheckpointFolders,
   resolveGitRepoRoot,
+  resolveSessionGitFolders,
+  restoreHiddenCheckpoint,
+  revertFileChanges,
+  stageFiles,
 } from './index.ts';
 
 async function initRepo(dir: string): Promise<void> {
@@ -40,6 +49,45 @@ describe('resolveGitRepoRoot & inspectWorktreeSafety', () => {
     }
   });
 
+  test('in a folder of a larger repository, status, revert, commit and rewind leave everything outside it alone', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'gv-vcs-folder-'));
+    const repo = join(base, 'monorepo');
+    const folder = join(repo, 'packages', 'app');
+    const outside = join(repo, 'README.md');
+    try {
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(join(folder, 'README.md'), 'inside\n');
+      await initRepo(repo);
+      const before = await createHiddenCheckpoint({ cwd: folder, sessionId: 'sess-folder', turnNumber: 1 });
+
+      writeFileSync(outside, 'my work outside\n');
+      writeFileSync(join(folder, 'README.md'), 'changed inside\n');
+      writeFileSync(join(folder, 'new.txt'), 'new\n');
+      await runContained(['git', 'add', 'README.md'], { cwd: repo, workspaceRoot: repo });
+
+      expect((await getGitStatus(folder)).files.map((f) => f.path).sort()).toEqual(['README.md', 'new.txt']);
+      await revertFileChanges(folder, 'README.md');
+      expect(readFileSync(join(folder, 'README.md'), 'utf8')).toBe('inside\n');
+      expect(readFileSync(outside, 'utf8')).toBe('my work outside\n');
+
+      await stageFiles(folder, ['new.txt']);
+      await commitStaged(folder, 'only the folder');
+      const committed = await runContained(['git', 'show', '--name-only', '--format='], { cwd: repo, workspaceRoot: repo });
+      expect(committed.stdout.trim()).toBe('packages/app/new.txt');
+      const stillStaged = await runContained(['git', 'diff', '--cached', '--name-only'], { cwd: repo, workspaceRoot: repo });
+      expect(stillStaged.stdout.trim()).toBe('README.md');
+
+      // A checkpoint of 4.3.0 names the whole repository; only the session's folder is put back.
+      const folders = await resolveSessionGitFolders([folder]);
+      expect(await resolveCheckpointFolders(repo, folders)).toEqual([realpathSync(folder)]);
+      await restoreHiddenCheckpoint({ cwd: folder, checkpoint: before, forceFilesystemOnly: true });
+      expect(existsSync(join(folder, 'new.txt'))).toBe(false);
+      expect(readFileSync(outside, 'utf8')).toBe('my work outside\n');
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   test('inspectWorktreeSafety detects dirty files, unmerged commits, merged branches, and detached unmerged commits', async () => {
     const base = mkdtempSync(join(tmpdir(), 'gv-vcs-safety-'));
     const repo = join(base, 'repo');
@@ -64,8 +112,11 @@ describe('resolveGitRepoRoot & inspectWorktreeSafety', () => {
       expect(cleanReport.dirtyFilesCount).toBe(0);
       expect(cleanReport.unmergedCommitsCount).toBe(0);
 
-      // 2. Untracked file makes it unsafe
+      // 2. Untracked file makes it unsafe, also when Git is set to leave untracked files out of its status
+      await runContained(['git', 'config', 'status.showUntrackedFiles', 'no'], { cwd: repo, workspaceRoot: repo });
       writeFileSync(join(wtPath, 'draft.txt'), 'uncommitted work\n', 'utf8');
+      await expect(removeManagedWorktree(repo, wtPath)).rejects.toThrow('untracked files');
+      expect(existsSync(join(wtPath, 'draft.txt'))).toBe(true);
       const dirtyReport = await inspectWorktreeSafety(repo, wtPath, 'gv/subagent-safety-1');
       expect(dirtyReport.safeToDelete).toBe(false);
       expect(dirtyReport.dirty).toBe(true);

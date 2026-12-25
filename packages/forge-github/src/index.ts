@@ -9,9 +9,15 @@ import {
   assertSafeServiceBaseUrl,
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
+  type GitFilterInput,
+  hasOsContainmentBackend,
   isRestrictedHost,
   isV4GoodVibesWorktreePath,
+  MAX_LIST_PAGE_BYTES,
+  namesNextPage,
   pinnedHttpRequestAnyAddress,
+  planGitFilters,
+  readAllPages,
   readBoundedJsonStrict,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
@@ -19,6 +25,7 @@ import {
   spawnContainedProcess,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
+import { commitStaged } from '@goodvibes/vcs-git';
 import { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, ForgeGitHardeningError } from './git-hardening.ts';
 
 export { ForgeGitHardeningError };
@@ -650,6 +657,7 @@ export class GitHubForgeService {
     path: string,
     init: { readonly method?: string | undefined; readonly body?: string | undefined },
     label: string,
+    maxBytes = MAX_GITHUB_RESPONSE_BYTES,
   ): Promise<{ readonly data: T; readonly headers: Headers }> {
     const targetUrl = `${this.apiBaseUrl}${path}`;
     const useRealTransport = this.fetchImpl === fetch;
@@ -694,7 +702,7 @@ export class GitHubForgeService {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`${label} failed: HTTP ${resp.status}`);
     }
-    const data = (await readBoundedJsonStrict(resp, MAX_GITHUB_RESPONSE_BYTES, label)) as T;
+    const data = (await readBoundedJsonStrict(resp, maxBytes, label)) as T;
     return { data, headers: resp.headers };
   }
 
@@ -723,14 +731,25 @@ export class GitHubForgeService {
         : Boolean(this.requireOsContainment);
     const effectiveUseBubblewrap = requireContainment || this.useBubblewrap;
     const allowHttpsProtocol = options?.allowHttpsProtocol ?? false;
-    const hardenedArgs = buildHardenedGitArgs(safeCwd, args, {
+    const gitEnv = buildHardenedGitEnv(buildSanitizedEnv(process.env), { allowHttpsProtocol });
+    let repository: Pick<GitFilterInput, 'layout' | 'repoFilters' | 'repoLfsPrograms'> = { layout: {}, repoFilters: [], repoLfsPrograms: false };
+    const safetyFlags = buildHardenedGitArgs(safeCwd, [], {
       allowHttpsProtocol,
       ...(options?.pinnedCurloptResolves !== undefined
         ? { pinnedCurloptResolves: options.pinnedCurloptResolves }
         : {}),
+      onRepository: (found) => { repository = found; },
     });
-    const sanitizedBase = buildSanitizedEnv(process.env);
-    const hardenedEnv = buildHardenedGitEnv(sanitizedBase, { allowHttpsProtocol });
+    const filters = await planGitFilters({
+      cwd: safeCwd,
+      safetyFlags,
+      args,
+      env: gitEnv,
+      contained: requireContainment || (effectiveUseBubblewrap && hasOsContainmentBackend()),
+      ...repository,
+    });
+    const hardenedArgs = [...filters.flags, ...args];
+    const hardenedEnv = { ...gitEnv, ...filters.env };
     const maxBytes = maxOutputBytes ?? 256 * 1024;
 
     if (effectiveUseBubblewrap) {
@@ -762,6 +781,8 @@ export class GitHubForgeService {
         sandboxPolicy: 'contain',
         boundary: requireContainment ? 'required' : 'host-allowed',
         ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
+        ...(filters.programs.length > 0 ? { extraRoBinds: filters.programs } : {}),
+        ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
       });
 
       const readerKillController = new AbortController();
@@ -787,7 +808,7 @@ export class GitHubForgeService {
         return {
           exitCode,
           stdout: stdoutRes.text,
-          stderr: stderrRes.text,
+          stderr: exitCode === 0 ? stderrRes.text : filters.explain(stderrRes.text),
           truncated: stdoutRes.truncated || stderrRes.truncated,
         };
       } finally {
@@ -796,7 +817,7 @@ export class GitHubForgeService {
       }
     }
 
-    return runContained(['git', ...hardenedArgs], {
+    const res = await runContained(['git', ...hardenedArgs], {
       cwd: safeCwd,
       workspaceRoot: safeCwd,
       env: hardenedEnv,
@@ -807,25 +828,28 @@ export class GitHubForgeService {
       boundary: 'host-allowed',
       useBubblewrap: false,
     });
+    return res.exitCode === 0 ? res : { ...res, stderr: filters.explain(res.stderr) };
   }
 
+  /** Commit the folder `cwd`: all of its changes, or only those that are staged. What is staged elsewhere stays staged. */
   async commit(cwd: string, message: string, stageAll = true): Promise<{ sha: string }> {
     const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
-    const cleanMsg = message.trim();
-    if (!cleanMsg) {
+    if (!message.trim()) {
       throw new Error('Commit message cannot be empty');
     }
     if (stageAll) {
-      const add = await this.runHardenedGit(safeCwd, ['add', '-A']);
+      const add = await this.runHardenedGit(safeCwd, ['add', '-A', '--', '.']);
       if (add.exitCode !== 0) throw new Error(`git add failed: ${redactLocalText(add.stderr, this.secretValues())}`);
     }
-    const c = await this.runHardenedGit(safeCwd, ['commit', '--no-gpg-sign', '-m', cleanMsg]);
-    if (c.exitCode !== 0) throw new Error(`git commit failed: ${redactLocalText(c.stderr || c.stdout, this.secretValues())}`);
-    const rev = await this.runHardenedGit(safeCwd, ['rev-parse', 'HEAD']);
-    if (rev.exitCode !== 0 || rev.truncated) {
-      throw new Error(`git rev-parse HEAD failed: ${redactLocalText(rev.stderr || rev.stdout, this.secretValues())}`);
+    try {
+      const { sha } = await commitStaged(safeCwd, message, {
+        requireOsContainment: this.requireOsContainment,
+        useBubblewrap: this.useBubblewrap,
+      });
+      return { sha };
+    } catch (err) {
+      throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), this.secretValues()));
     }
-    return { sha: rev.stdout.trim() };
   }
 
   async push(cwd: string, remote = 'origin', branch?: string): Promise<{ ok: true; output: string }> {
@@ -944,26 +968,26 @@ export class GitHubForgeService {
 
   async listPullRequests(owner: string, repo: string, state: 'open' | 'closed' | 'all' = 'open'): Promise<GitHubPullRequest[]> {
     const safeState = encodeURIComponent(safeGitHubState(state));
-    const list = await this.requestJson<Array<{
-      number: number;
-      title: string;
-      state: string;
-      html_url: string;
-      head?: { ref?: string };
-      base?: { ref?: string };
-    }>>(
-      `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/pulls?state=${safeState}`,
-      {},
-      'GitHub PR list',
-    );
-    return list.map((pr) => ({
-      number: pr.number,
-      title: pr.title,
-      state: pr.state,
-      url: pr.html_url,
-      headBranch: pr.head?.ref ?? '',
-      baseBranch: pr.base?.ref ?? '',
-    }));
+    const path = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/pulls?state=${safeState}&per_page=100`;
+    return readAllPages(async (page) => {
+      const { data: list, headers } = await this.requestJsonWithHeaders<Array<{
+        number: number;
+        title: string;
+        state: string;
+        html_url: string;
+        head?: { ref?: string };
+        base?: { ref?: string };
+      }>>(page === 1 ? path : `${path}&page=${page}`, {}, 'GitHub PR list', MAX_LIST_PAGE_BYTES);
+      const items = list.map((pr) => ({
+        number: pr.number,
+        title: pr.title,
+        state: pr.state,
+        url: pr.html_url,
+        headBranch: pr.head?.ref ?? '',
+        baseBranch: pr.base?.ref ?? '',
+      }));
+      return { items, more: namesNextPage(headers) };
+    }, (pr) => pr.number);
   }
 
   async getChecks(owner: string, repo: string, ref: string): Promise<GitHubCheckRun[]> {

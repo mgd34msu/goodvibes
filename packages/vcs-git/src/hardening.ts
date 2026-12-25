@@ -1372,6 +1372,7 @@ interface ConfigNeutralizationFindings {
   readonly httpExtraHeaders: Set<string>;
   readonly httpFollowRedirects: Set<string>;
   readonly pagerCommands: Set<string>;
+  lfsPrograms: boolean;
   diffExternal: boolean;
   gpgProgram: boolean;
   objectFormatSha256: boolean;
@@ -1521,6 +1522,8 @@ function inspectConfigFileRecursive(
       if (entry.key === 'smudge' || entry.key === 'clean' || entry.key === 'process' || entry.key === 'required') {
         findings.filters.add(assertNeutralizableSubsection(entry.subsection, 'filter', normalized));
       }
+    } else if (entry.section === 'lfs' && /^(?:extension|customtransfer)\./i.test(entry.subsection ?? '')) {
+      findings.lfsPrograms = true;
     } else if (entry.section === 'hook') {
       if (entry.subsection !== undefined) {
         if (entry.key === 'command' || entry.key === 'event') {
@@ -1697,6 +1700,13 @@ function inspectConfigFileRecursive(
   }
 }
 
+/** What the configuration files of a repository say about filters, see `planGitFilters`. */
+export interface RepositoryFilters {
+  readonly layout: DiscoveredRepoLayout;
+  readonly repoFilters: readonly string[];
+  readonly repoLfsPrograms: boolean;
+}
+
 /**
  * Build hardened git argv that neutralizes repo-local hooks (both `core.hooksPath` and Git 2.55+
  * `hook.<name>.{event,command,enabled}`), fsmonitor, SSH/ext helpers, credential helpers (including
@@ -1711,6 +1721,7 @@ function inspectConfigFileRecursive(
 export function buildHardenedGitArgs(
   repoRoot: string | undefined,
   args: readonly string[],
+  onRepository?: (found: RepositoryFilters) => void,
 ): string[] {
   const hardenedFlags: string[] = [...STATIC_HARDENED_GIT_FLAGS];
 
@@ -1744,6 +1755,7 @@ export function buildHardenedGitArgs(
       httpExtraHeaders: new Set<string>(),
       httpFollowRedirects: new Set<string>(),
       pagerCommands: new Set<string>(),
+      lfsPrograms: false,
       diffExternal: false,
       gpgProgram: false,
       objectFormatSha256: false,
@@ -1894,6 +1906,7 @@ export function buildHardenedGitArgs(
     for (const cmd of [...findings.pagerCommands].sort()) {
       hardenedFlags.push('-c', `pager.${cmd}=false`);
     }
+    onRepository?.({ layout, repoFilters: [...findings.filters], repoLfsPrograms: findings.lfsPrograms });
   }
 
   return [...hardenedFlags, ...args];

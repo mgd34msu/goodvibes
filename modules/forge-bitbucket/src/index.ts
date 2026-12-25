@@ -6,7 +6,9 @@ import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
   isRestrictedHost,
+  MAX_LIST_PAGE_BYTES,
   pinnedHttpRequestAnyAddress,
+  readAllPages,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
   type DnsLookupFn,
@@ -198,7 +200,12 @@ export class BitbucketForgeService {
     return { url: new URL(safeBase), addresses: [] };
   }
 
-  private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown }): Promise<T> {
+  /** `readPage` picks what is needed out of a page of a list. Redaction looks at so many values only and drops the rest. */
+  private async request<T>(
+    path: string,
+    init?: { readonly method?: string; readonly body?: unknown },
+    readPage?: (json: unknown) => T,
+  ): Promise<T> {
     const { value: token, fromVault: tokenFromVault } = this.resolveSecret('BITBUCKET_TOKEN');
     const vaultHasBase = Boolean(this.options?.hasVaultKey?.('BITBUCKET_API_BASE'));
     const rawVaultBase = this.options?.vaultSecretResolver
@@ -269,8 +276,8 @@ export class BitbucketForgeService {
         await resp.body?.cancel().catch(() => {});
         throw new Error(`Bitbucket API failed: HTTP ${resp.status}`);
       }
-      const json = await readBoundedJsonStrict(resp, MAX_BB_RESPONSE_BYTES, 'Bitbucket response');
-      return redactValue(json, 'local', { secretValues: [token] }) as T;
+      const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_BB_RESPONSE_BYTES, 'Bitbucket response');
+      return redactValue(readPage ? readPage(json) : json, 'local', { secretValues: [token] }) as T;
     } catch (err) {
       throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [token]));
     }
@@ -291,25 +298,27 @@ export class BitbucketForgeService {
     if (typeof state !== 'string' || !BITBUCKET_PR_STATES.has(state)) {
       throw new Error(`Invalid Bitbucket PR state: "${redactLocalText(String(state))}"`);
     }
-    const qs = state === 'ALL' ? '' : `?state=${encodeURIComponent(state)}`;
-    const data = await this.request<unknown>(`/repositories/${ws}/${repo}/pullrequests${qs}`);
-    const values = isRecord(data) && Array.isArray(data['values']) ? data['values'].filter(isRecord) : [];
-    return values.map((r) => {
-      const links = isRecord(r['links']) ? r['links'] : {};
-      const html = isRecord(links['html']) ? links['html'] : {};
-      const src = isRecord(r['source']) && isRecord(r['source']['branch']) ? r['source']['branch'] : {};
-      const dst = isRecord(r['destination']) && isRecord(r['destination']['branch']) ? r['destination']['branch'] : {};
-      const author = isRecord(r['author']) ? r['author'] : {};
-      return {
-        id: Number(r['id'] ?? 0),
-        title: String(r['title'] ?? ''),
-        state: String(r['state'] ?? ''),
-        webUrl: String(html['href'] ?? ''),
-        sourceBranch: String(src['name'] ?? ''),
-        targetBranch: String(dst['name'] ?? ''),
-        author: String(author['display_name'] ?? author['nickname'] ?? ''),
-      };
-    });
+    const path = `/repositories/${ws}/${repo}/pullrequests?${state === 'ALL' ? '' : `state=${encodeURIComponent(state)}&`}pagelen=50`;
+    return readAllPages((page) => this.request(page === 1 ? path : `${path}&page=${page}`, {}, (data) => {
+      const values = isRecord(data) && Array.isArray(data['values']) ? data['values'].filter(isRecord) : [];
+      const items = values.map((r) => {
+        const links = isRecord(r['links']) ? r['links'] : {};
+        const html = isRecord(links['html']) ? links['html'] : {};
+        const src = isRecord(r['source']) && isRecord(r['source']['branch']) ? r['source']['branch'] : {};
+        const dst = isRecord(r['destination']) && isRecord(r['destination']['branch']) ? r['destination']['branch'] : {};
+        const author = isRecord(r['author']) ? r['author'] : {};
+        return {
+          id: Number(r['id'] ?? 0),
+          title: String(r['title'] ?? ''),
+          state: String(r['state'] ?? ''),
+          webUrl: String(html['href'] ?? ''),
+          sourceBranch: String(src['name'] ?? ''),
+          targetBranch: String(dst['name'] ?? ''),
+          author: String(author['display_name'] ?? author['nickname'] ?? ''),
+        };
+      });
+      return { items, more: isRecord(data) && Boolean(data['next']) };
+    }), (pr) => pr.id);
   }
 
   async createPullRequest(input: {

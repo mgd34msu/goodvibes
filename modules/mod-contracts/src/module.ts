@@ -26,6 +26,7 @@ import {
   type WorkspaceArtifactProof,
 } from './evidence.ts';
 import {
+  attemptWorkFolder,
   canonicalizeExistingDir,
   isSafeGitBranchName,
 } from './git-helpers.ts';
@@ -401,9 +402,13 @@ export function createContractsModule(
             } else if (!isAdmin) {
               throw new Error('Forbidden: attaching worktreePath or branchName via contracts.attempts.add requires admin scope or verified managed worktree');
             }
+            const projectFolder = projectPath
+              ? await options?.worktreeProvisioner?.findProjectFolder?.(projectPath)
+              : undefined;
             return assertActive().addAttempt({
               ...p,
               worktreePath: safeWorktreePath,
+              projectFolder,
               branchName: p.branchName,
             });
           }
@@ -600,6 +605,7 @@ export function createContractsModule(
                 }
                 const updatedWt = eng.updateAttempt(preAttempt.id, {
                   worktreePath: provisionedWorktree.worktreePath,
+                  projectFolder: provisionedWorktree.projectFolder,
                   branchName: provisionedWorktree.branchName,
                 });
                 if (!updatedWt) {
@@ -611,8 +617,11 @@ export function createContractsModule(
                   );
                 }
               }
+              const workFolder = provisionedWorktree
+                ? attemptWorkFolder(provisionedWorktree.worktreePath, provisionedWorktree.projectFolder)
+                : undefined;
               const candidatePrompt = provisionedWorktree
-                ? `${prompt}\n\nIsolated Git Worktree: You are running in branch "${provisionedWorktree.branchName}" (${provisionedWorktree.worktreePath}). Commit your changes cleanly on this branch before finishing (any remaining clean uncommitted edits will also be auto-committed before verification).`
+                ? `${prompt}\n\nIsolated Git Worktree: You are running in branch "${provisionedWorktree.branchName}" (${workFolder}). Commit your changes cleanly on this branch before finishing (any remaining clean uncommitted edits will also be auto-committed before verification).`
                 : prompt;
               const spawned = await options.launchAttempt({
                 projectId: detail.contract.projectId,
@@ -625,8 +634,8 @@ export function createContractsModule(
                 worktree: false,
                 ...(provisionedWorktree
                   ? {
-                      cwd: provisionedWorktree.worktreePath,
-                      worktreePath: provisionedWorktree.worktreePath,
+                      cwd: workFolder,
+                      worktreePath: workFolder,
                       branchName: provisionedWorktree.branchName,
                     }
                   : {}),

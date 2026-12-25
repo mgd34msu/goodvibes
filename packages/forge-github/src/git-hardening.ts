@@ -1339,6 +1339,7 @@ interface ConfigNeutralizationFindings {
   readonly httpExtraHeaders: Set<string>;
   readonly httpFollowRedirects: Set<string>;
   readonly pagerCommands: Set<string>;
+  lfsPrograms: boolean;
   diffExternal: boolean;
   gpgProgram: boolean;
   objectFormatSha256: boolean;
@@ -1488,6 +1489,8 @@ function inspectConfigFileRecursive(
       if (entry.key === 'smudge' || entry.key === 'clean' || entry.key === 'process' || entry.key === 'required') {
         findings.filters.add(assertNeutralizableSubsection(entry.subsection, 'filter', normalized));
       }
+    } else if (entry.section === 'lfs' && /^(?:extension|customtransfer)\./i.test(entry.subsection ?? '')) {
+      findings.lfsPrograms = true;
     } else if (entry.section === 'hook' && entry.subsection !== undefined) {
       if (entry.key === 'command' || entry.key === 'event') {
         const sub = assertNeutralizableSubsection(entry.subsection, 'hook', normalized);
@@ -1713,6 +1716,12 @@ export interface BuildHardenedGitArgsOptions {
    * DNS-rebinding TOCTOU between JS validation and `git-remote-https`.
    */
   readonly pinnedCurloptResolves?: readonly string[] | undefined;
+  /** What the configuration files of the repository say about filters, see `planGitFilters`. */
+  readonly onRepository?: ((found: {
+    readonly layout: DiscoveredRepoLayout;
+    readonly repoFilters: readonly string[];
+    readonly repoLfsPrograms: boolean;
+  }) => void) | undefined;
 }
 
 export function buildHardenedGitArgs(
@@ -1756,6 +1765,7 @@ export function buildHardenedGitArgs(
       httpExtraHeaders: new Set<string>(),
       httpFollowRedirects: new Set<string>(),
       pagerCommands: new Set<string>(),
+      lfsPrograms: false,
       diffExternal: false,
       gpgProgram: false,
       objectFormatSha256: false,
@@ -1906,6 +1916,7 @@ export function buildHardenedGitArgs(
     for (const cmd of [...findings.pagerCommands].sort()) {
       hardenedFlags.push('-c', `pager.${cmd}=false`);
     }
+    options?.onRepository?.({ layout, repoFilters: [...findings.filters], repoLfsPrograms: findings.lfsPrograms });
   }
 
   // Append caller-verified DNS pins AFTER `-c http.curloptResolve=` has cleared any inherited

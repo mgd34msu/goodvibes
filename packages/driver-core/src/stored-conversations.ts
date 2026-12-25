@@ -56,7 +56,7 @@ export interface StoredConversations {
   readonly isWithoutHistory?: boolean | undefined;
   /** Newest first. Without `cwd` those of all folders. `limit` is how many are wanted at once. */
   list(options: { readonly cwd?: string | undefined; readonly cursor?: string | undefined; readonly limit: number }): Promise<StoredConversationPage>;
-  read(conversation: { readonly id: string; readonly cwd: string }): Promise<StoredConversation>;
+  read(conversation: Pick<ProgramConversation, 'id' | 'cwd' | 'additionalFolders'>): Promise<StoredConversation>;
   delete?(conversation: { readonly id: string }): Promise<void>;
   /** The program has ended or does not answer any more: for the next request it has to be opened again. */
   isOver?(): boolean;

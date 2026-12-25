@@ -1,5 +1,12 @@
 /** `goodvibes sessions import`: the conversations the other programs have, listed and imported by their ids. */
-import { conversationProgramKey, conversationTitle, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
+import {
+  additionalFoldersText,
+  conversationProgramKey,
+  conversationTitle,
+  newIdempotencyKey,
+  pickedConversation,
+  type GoodVibesClient,
+} from '@goodvibes/client-runtime';
 import type { ConversationImport, ConversationPage, ConversationSource, ListedConversation } from '@goodvibes/contracts';
 import { emitUsageError, IMPORT_USAGE, type ParsedCliArgs } from './cli-args.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
@@ -67,9 +74,7 @@ export async function runImportConversations(
     const missing = wanted.filter((id) => !found.some((row) => row.id === id));
     const answer: ConversationImport = found.length === 0 ? { imported: [], failed: [] } : await client.call<ConversationImport>('conversations.import', {
       ...accountOf(source),
-      conversations: found.map(({ id, cwd: folder, title, lastUsedAt }) => ({
-        id, cwd: folder, ...(title ? { title } : {}), ...(lastUsedAt === undefined ? {} : { lastUsedAt }),
-      })),
+      conversations: found.map(pickedConversation),
     }, { timeoutMs: 0, idempotencyKey: newIdempotencyKey() });
     const failed = [...answer.failed, ...missing.map((id) => ({ id, reason: problem ?? `${source.name} has no conversation with this id.` }))];
     if (isJson) {
@@ -93,7 +98,7 @@ export async function runImportConversations(
   for (const row of rows) {
     const at = row.lastUsedAt === undefined ? '' : new Date(row.lastUsedAt).toLocaleString();
     const state = row.sessionId ? `already here: ${row.sessionId}` : row.isFolderGone ? 'its folder no longer exists' : undefined;
-    out(`${[row.program, row.id, at, conversationTitle(row), row.cwd, ...(state ? [`[${state}]`] : [])].map(sanitizeDisplayText).join('  ')}\n`);
+    out(`${[row.program, row.id, at, conversationTitle(row), row.cwd, additionalFoldersText(row) ?? [], state ? `[${state}]` : []].flat().map(sanitizeDisplayText).join('  ')}\n`);
   }
   if (rows.length === 0 && problems.length < lists.length) say(parsed.showAll ? 'No conversations.' : `No conversations in ${cwd}. With --all you see those of all folders.`);
   for (const problem of problems) complain(problem);

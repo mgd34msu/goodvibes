@@ -70,7 +70,7 @@
 .gv-import-main:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 
 .gv-import-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.gv-import-about { display: flex; gap: 10px; min-width: 0; font-size: var(--text-xs); }
+.gv-import-about { display: flex; gap: 10px; min-width: 0; font-size: var(--text-xs); overflow-wrap: anywhere; }
 .gv-import-about > span:not(.gv-truncate) { flex-shrink: 0; }
 /* A long folder is cut at its beginning. */
 .gv-import-folder { direction: rtl; text-align: left; }

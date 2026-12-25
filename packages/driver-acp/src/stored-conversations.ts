@@ -3,7 +3,7 @@
  * said in it comes once more as reports, without times.
  */
 import { basename, isAbsolute } from 'node:path';
-import { titleFrom, unrefTimer, type AttachmentRecord, type ProgramConversation } from '@goodvibes/contracts';
+import { MAX_ADDITIONAL_FOLDERS, titleFrom, unrefTimer, type AttachmentRecord, type ProgramConversation } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   AskedProgram,
@@ -45,6 +45,7 @@ const MAX_FOLDER_CHARS = 4_096;
 
 const words = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() ? value.trim() : undefined);
 const announces = (group: Json | null, what: string): boolean => group?.[what] === true || asRecord(group?.[what]) !== null;
+const isFolderPath = (value: unknown): value is string => typeof value === 'string' && isAbsolute(value) && value.length <= MAX_FOLDER_CHARS;
 
 export interface AskedAcpAgent {
   readonly program: AcpSubprocessLike;
@@ -64,6 +65,7 @@ export async function openAcpConversations({ program, name, handshakeTimeoutMs, 
     request: (method) => (method === 'session/request_permission' ? { outcome: { outcome: 'cancelled' } } : undefined),
   });
   let isVersion2 = false;
+  let takesFolders = false;
   /** When each conversation was used last, which is all an agent tells of its times. */
   const lastUsed = new Map<string, number>();
 
@@ -84,11 +86,21 @@ export async function openAcpConversations({ program, name, handshakeTimeoutMs, 
     const id = session?.['sessionId'];
     const cwd = session?.['cwd'];
     if (typeof id !== 'string' || !id.trim() || id.length > MAX_ID_CHARS) return undefined;
-    if (typeof cwd !== 'string' || !isAbsolute(cwd) || cwd.length > MAX_FOLDER_CHARS) return undefined;
+    if (!isFolderPath(cwd)) return undefined;
     if (basename(cwd).startsWith(MODEL_LIST_FOLDER)) return undefined;
+    const others = session?.['additionalDirectories'];
+    const additionalFolders = takesFolders && Array.isArray(others)
+      ? [...new Set(others.filter(isFolderPath))].filter((folder) => folder !== cwd).slice(0, MAX_ADDITIONAL_FOLDERS)
+      : [];
     const lastUsedAt = Date.parse(String(session?.['updatedAt'] ?? ''));
     if (Number.isFinite(lastUsedAt)) lastUsed.set(id, lastUsedAt);
-    return { id, title: titleFrom(words(session?.['title']) ?? ''), cwd, ...(Number.isFinite(lastUsedAt) ? { lastUsedAt } : {}) };
+    return {
+      id,
+      title: titleFrom(words(session?.['title']) ?? ''),
+      cwd,
+      ...(additionalFolders.length > 0 ? { additionalFolders } : {}),
+      ...(Number.isFinite(lastUsedAt) ? { lastUsedAt } : {}),
+    };
   };
 
   try {
@@ -98,6 +110,7 @@ export async function openAcpConversations({ program, name, handshakeTimeoutMs, 
     const abilities = asRecord((answer && isVersion2 ? answerFromVersion2(answer) : answer)?.['agentCapabilities']);
     const sessions = asRecord(abilities?.['sessionCapabilities']);
     if (!announces(sessions, 'list')) throw cannotList();
+    takesFolders = announces(sessions, 'additionalDirectories');
     const loads = abilities?.['loadSession'] === true;
     if (!loads && !announces(sessions, 'resume')) {
       throw new CannotListConversationsError(`${name} lists its conversations, but cannot open one again.`);
@@ -116,12 +129,13 @@ export async function openAcpConversations({ program, name, handshakeTimeoutMs, 
           ...(next ? { cursor: next } : {}),
         };
       },
-      read: async ({ id, cwd }): Promise<StoredConversation> => {
+      read: async ({ id, cwd, additionalFolders = [] }): Promise<StoredConversation> => {
         const replay = new Replay(cwd, lastUsed.get(id), isVersion2 ? new ReportsFromVersion2() : undefined);
         const until = Date.now() + REPLAY_LIMIT_MS;
+        const folders = { cwd, ...(takesFolders && additionalFolders.length > 0 ? { additionalDirectories: additionalFolders } : {}) };
         listeners.set(id, (update) => replay.take(update));
         try {
-          const setup = await request(loads ? 'session/load' : 'session/resume', { sessionId: id, cwd, mcpServers: [] }, ACP_REOPEN_TIMEOUT_MS);
+          const setup = await request(loads ? 'session/load' : 'session/resume', { sessionId: id, ...folders, mcpServers: [] }, ACP_REOPEN_TIMEOUT_MS);
           for (let quiet = 0; !isWithoutHistory && quiet < REPLAY_QUIET_MS && Date.now() < until; quiet = Date.now() - replay.heardAt) {
             await new Promise<void>((done) => { unrefTimer(setTimeout(done, REPLAY_QUIET_MS - quiet)); });
           }

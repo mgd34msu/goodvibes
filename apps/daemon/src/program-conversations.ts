@@ -59,6 +59,8 @@ interface OpenProgram {
   endsUnused?: boolean;
 }
 
+type Picked = Pick<ProgramConversation, 'id' | 'cwd' | 'additionalFolders' | 'lastUsedAt'> & { readonly title?: string | undefined };
+
 const keyOf = (program: Program): string => `${programKey(program.driverId, program.acpAgentId)} ${program.profileId ?? ''}`;
 
 async function isFolder(path: string): Promise<boolean> {
@@ -130,10 +132,7 @@ export class ProgramConversations {
   }
 
   /** Takes over the conversations picked. One that fails does not keep the others from coming. */
-  async import(
-    program: Program,
-    picked: ReadonlyArray<Pick<ProgramConversation, 'id' | 'cwd' | 'lastUsedAt'> & { readonly title?: string | undefined }>,
-  ): Promise<ConversationImport> {
+  async import(program: Program, picked: readonly Picked[]): Promise<ConversationImport> {
     this.daemon.assertDriverAllowedByManagedPolicy(program.driverId);
     const key = programKey(program.driverId, program.acpAgentId);
     const imported: Array<ConversationImport['imported'][number]> = [];
@@ -271,14 +270,12 @@ export class ProgramConversations {
 
   // --- Taking one over -----------------------------------------------------------------------------------
 
-  private async takeOver(
-    program: Program,
-    picked: Pick<ProgramConversation, 'id' | 'cwd' | 'lastUsedAt'> & { readonly title?: string | undefined },
-    modelsOf: () => Promise<readonly ProgramModel[]>,
-  ): Promise<string> {
+  private async takeOver(program: Program, picked: Picked, modelsOf: () => Promise<readonly ProgramModel[]>): Promise<string> {
     const { sink, live, idleDriverSessions } = this.daemon;
     if (!await isFolder(picked.cwd)) throw new Error(`The folder ${picked.cwd} no longer exists.`);
-    const read = await this.ask(program, picked.cwd, (conversations) => conversations.read({ id: picked.id, cwd: picked.cwd }));
+    const { additionalFolders, unusable } = await usableFolders(picked.additionalFolders ?? []);
+    const read = await this.ask(program, picked.cwd, (conversations) =>
+      conversations.read({ id: picked.id, cwd: picked.cwd, additionalFolders }));
     if (read.messages.length === 0 && !read.isWithoutHistory) throw new Error('Nothing was said in this conversation.');
     const folder = validateWorkspacePath(read.cwd ?? picked.cwd);
     if (!await isFolder(folder)) throw new Error(`The folder ${folder} no longer exists.`);
@@ -323,12 +320,16 @@ export class ProgramConversations {
         title,
         driverId,
         ...(model ? { model } : {}),
+        workspaceRoots: additionalFolders.filter((path) => path !== folder).map((path) => {
+          const projectId = this.projectAt(path)?.id;
+          return { path, ...(projectId ? { projectId } : {}), role: 'attached', attachedAt: now };
+        }),
         status: 'idle',
         activeTurnId: null,
         createdAt: startedAt,
         updatedAt: messages.at(-1)?.updatedAt ?? startedAt,
       };
-      const note = this.whatIsMissing(program, read);
+      const note = this.whatIsMissing(program, read, unusable);
       sink.importSession(
         {
           ...(isNewProject ? { project } : {}),
@@ -377,15 +378,37 @@ export class ProgramConversations {
     return harnessProviderService.getModels(driverId, account).then((list) => list.models, () => []);
   }
 
-  private whatIsMissing(program: Program, read: StoredConversation): string | undefined {
+  private whatIsMissing(program: Program, read: StoredConversation, folders: readonly string[]): string | undefined {
     const name = this.nameOf(program);
+    const missing: string[] = [];
     if (read.isWithoutHistory) {
-      return `${name} knows this conversation, but does not hand over what was said in it. It goes on from there.`;
+      missing.push(`${name} knows this conversation, but does not hand over what was said in it. It goes on from there.`);
+    } else if (read.leftOut > 0) {
+      const count = read.leftOut === 1 ? 'The oldest message is' : `The ${read.leftOut.toLocaleString('en-US')} oldest messages are`;
+      missing.push(`${count} not shown here, because the conversation is very long. ${name} still has all of it.`);
     }
-    if (read.leftOut === 0) return undefined;
-    const count = read.leftOut === 1 ? 'The oldest message is' : `The ${read.leftOut.toLocaleString('en-US')} oldest messages are`;
-    return `${count} not shown here, because the conversation is very long. ${name} still has all of it.`;
+    if (folders.length > 0) {
+      missing.push(`It also worked in ${folders.join(', ')}. ${folders.length === 1 ? 'That folder no longer exists' : 'Those folders no longer exist'} or cannot be used here.`);
+    }
+    return missing.join(' ') || undefined;
   }
+}
+
+/** The folders a session can have beside its own, and the ones among them that are gone or not permitted. */
+async function usableFolders(paths: readonly string[]): Promise<{ readonly additionalFolders: readonly string[]; readonly unusable: readonly string[] }> {
+  const additionalFolders = new Set<string>();
+  const unusable: string[] = [];
+  for (const path of paths) {
+    let folder: string | undefined;
+    try {
+      folder = validateWorkspacePath(path);
+    } catch {
+      // Not permitted.
+    }
+    if (folder !== undefined && await isFolder(folder)) additionalFolders.add(folder);
+    else unusable.push(path);
+  }
+  return { additionalFolders: [...additionalFolders], unusable };
 }
 
 async function withMissingFolders(rows: readonly ListedConversation[]): Promise<readonly ListedConversation[]> {

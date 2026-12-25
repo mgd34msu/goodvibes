@@ -24,8 +24,13 @@ export interface ProgramConversation {
   readonly title: string;
   /** The folder it works in. */
   readonly cwd: string;
+  /** Other folders it works in as well. */
+  readonly additionalFolders?: readonly string[] | undefined;
   readonly lastUsedAt?: number | undefined;
 }
+
+/** So many additional folders a conversation can have. */
+export const MAX_ADDITIONAL_FOLDERS = 32;
 
 export interface ListedConversation extends ProgramConversation {
   /** The GoodVibes conversation it already is. */

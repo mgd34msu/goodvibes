@@ -11,6 +11,8 @@ test('a conversation of another program is imported whole and only once, and goe
   const dataDir = mkdtempSync(join(tmpdir(), 'gv-import-'));
   const cwd = join(dataDir, 'shop');
   mkdirSync(cwd);
+  const garden = join(dataDir, 'garden');
+  mkdirSync(garden);
   const opened: DriverSessionOptions[] = [];
   const driver: AgentDriver = {
     id: 'codex',
@@ -51,7 +53,7 @@ test('a conversation of another program is imported whole and only once, and goe
   const client = new GoodVibesClient({ wsUrl: daemon.wsUrl, token: daemon.token, reconnect: false });
   try {
     await client.connect();
-    const conversations = [{ id: 'lamp', cwd }, { id: 'broken', cwd }];
+    const conversations = [{ id: 'lamp', cwd, additionalFolders: [garden, join(dataDir, 'gone')] }, { id: 'broken', cwd }];
     const answers = await Promise.all([1, 2].map(() => client.call<ConversationImport>('conversations.import', { driverId: 'codex', conversations })));
     const sessionId = answers[0]!.imported[0]!.sessionId;
     for (const answer of answers) {
@@ -68,7 +70,7 @@ test('a conversation of another program is imported whole and only once, and goe
     client.subscribeEvents(({ event }) => { if (event.type === 'turn.completed') done.resolve(); });
     await client.call('turn.send', { sessionId, content: 'And brighter' });
     await done.promise;
-    expect(opened).toMatchObject([{ sessionId, cwd, resumeSessionId: 'lamp' }]);
+    expect(opened).toMatchObject([{ sessionId, cwd, resumeSessionId: 'lamp', additionalWorkspaceRoots: [garden] }]);
     expect(sink.listMessages(sessionId).map(({ content }) => content)).toEqual(['Make the lamp green', 'It is green now.', 'And brighter', 'Brighter.']);
 
     // An import that the service was stopped in the middle of: nobody finds it, and the next start clears it away.

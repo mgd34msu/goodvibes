@@ -1,5 +1,6 @@
 /** Draws "Import conversations": the conversations of the other programs, in one list. */
 import {
+  additionalFoldersText,
   conversationTitle,
   lastUsedText,
   type ConversationList,
@@ -177,7 +178,10 @@ export function buildImportModal(input: {
           { text: sanitizeDisplayText(conversationTitle(focused)), style: { fg: tokens.text, bold: true } },
           { text: sanitizeDisplayText(focused.source.name), style: { fg: tokens.brand } },
           ...(focused.lastUsedAt === undefined ? [] : [{ text: `Last used ${new Date(focused.lastUsedAt).toLocaleString()}`, style: { fg: tokens.textMuted } }]),
-          { text: folderText(focused.cwd, p.r - p.l + 1), style: { fg: tokens.textMuted } },
+          ...[focused.cwd, ...(focused.additionalFolders ?? [])].flatMap((folder, idx) => [
+            ...(idx === 1 ? [{ text: 'Also works in', style: { fg: tokens.textFaint } }] : []),
+            { text: folderText(folder, p.r - p.l + 1), style: { fg: tokens.textMuted } },
+          ]),
           ...(note ? [{ text: '' }, { text: sanitizeDisplayText(note), style: { fg: screen.failures.has(focused.key) ? tokens.warning : tokens.textFaint } }] : []),
         ]
       : [];
@@ -188,7 +192,8 @@ export function buildImportModal(input: {
     frame.hintRight = scrollCountText(res.above, res.below);
     if (focused && isRoomBelow) {
       frame.canvas.put(frame.l, frame.bottom - 1, folderText(focused.cwd, innerWidth), { fg: tokens.textMuted });
-      if (note) frame.canvas.put(frame.l, frame.bottom, clipText(sanitizeDisplayText(note), innerWidth), { fg: tokens.textFaint });
+      const below = [note, additionalFoldersText(focused)].filter(Boolean).join(' · ');
+      if (below) frame.canvas.put(frame.l, frame.bottom, clipText(sanitizeDisplayText(below), innerWidth), { fg: tokens.textFaint });
     }
   }
   return finishModal(frame);

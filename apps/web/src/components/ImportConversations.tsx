@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Search, Trash2, X } from 'lucide-react';
 import {
+  additionalFoldersText,
   ConversationList,
   conversationTitle,
   lastUsedText,
@@ -245,6 +246,7 @@ const ImportRow = memo(function ImportRow(props: {
 }) {
   const { row, isPicked, isImporting, failure, onPress, onPick, onDelete } = props;
   const title = conversationTitle(row);
+  const folders = additionalFoldersText(row);
   const isOffered = canImport(row) && !isImporting;
   const note = row.sessionId ? 'Already here'
     : row.isFolderGone ? 'Its folder no longer exists'
@@ -273,6 +275,7 @@ const ImportRow = memo(function ImportRow(props: {
             {row.lastUsedAt !== undefined && <span title={new Date(row.lastUsedAt).toLocaleString()}>{lastUsedText(row.lastUsedAt)}</span>}
             <span className="gv-truncate gv-import-folder" title={row.cwd}><bdi>{row.cwd}</bdi></span>
           </span>
+          {folders && <span className="gv-import-about gv-muted">{folders}</span>}
           {note && <span className="gv-import-about gv-muted">{note}</span>}
           {failure && <span className="gv-import-about gv-text-danger">Not imported: {failure}</span>}
         </span>

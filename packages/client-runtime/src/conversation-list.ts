@@ -69,6 +69,20 @@ export function conversationTitle({ title }: Pick<ListedConversation, 'title'>):
   return title || UNTITLED_CONVERSATION;
 }
 
+/** The other folders a conversation works in. They come with it, so the user sees them before picking it. */
+export function additionalFoldersText({ additionalFolders = [] }: Pick<ListedConversation, 'additionalFolders'>): string | undefined {
+  return additionalFolders.length > 0 ? `Also works in ${additionalFolders.join(', ')}` : undefined;
+}
+
+/** What `conversations.import` wants to know of a conversation that was picked. */
+export const pickedConversation = ({ id, cwd, additionalFolders, title, lastUsedAt }: ListedConversation) => ({
+  id,
+  cwd,
+  ...(additionalFolders ? { additionalFolders } : {}),
+  ...(title ? { title } : {}),
+  ...(lastUsedAt === undefined ? {} : { lastUsedAt }),
+});
+
 /** When a conversation was used last, short. */
 export function lastUsedText(at: number | undefined, now = Date.now()): string {
   if (at === undefined) return '';
@@ -158,9 +172,7 @@ export class ConversationList {
       try {
         const answer = await this.call('conversations.import', {
           ...paramsOf(source),
-          conversations: picked.map(({ id, cwd, title, lastUsedAt }) => ({
-            id, cwd, ...(title ? { title } : {}), ...(lastUsedAt === undefined ? {} : { lastUsedAt }),
-          })),
+          conversations: picked.map(pickedConversation),
         }, { timeoutMs: 0, idempotencyKey: newIdempotencyKey() }) as ConversationImport;
         for (const row of picked) {
           const sessionId = answer.imported.find(({ id }) => id === row.id)?.sessionId;

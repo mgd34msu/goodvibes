@@ -268,6 +268,14 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     turnId: z.string(),
     tool: ToolActivitySummarySchema,
   }),
+  /** A call that still runs says how far it is. */
+  z.object({
+    type: z.literal('turn.tool_progress'),
+    sessionId: z.string(),
+    turnId: z.string(),
+    callId: z.string(),
+    progress: z.string(),
+  }),
   z.object({
     type: z.literal('turn.tool_result'),
     sessionId: z.string(),
@@ -430,6 +438,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'queue.dequeued':
       return 'queue';
     case 'turn.tool_call':
+    case 'turn.tool_progress':
     case 'turn.tool_result':
     case 'workflow.updated':
       return 'tools';

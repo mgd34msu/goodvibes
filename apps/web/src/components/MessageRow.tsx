@@ -116,6 +116,7 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
           <span className="gv-pill">{tool.status}</span>
         </span>
       </button>
+      {tool.status === 'running' && tool.progress && <div className="gv-tool-progress">{tool.progress}</div>}
       {expanded && (tool.detail || tool.error) && (
         <div className="gv-tool-detail">
           {tool.detail && <pre className="gv-code"><AnsiText text={tool.detail} /></pre>}

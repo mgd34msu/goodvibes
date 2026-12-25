@@ -1431,6 +1431,17 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         }
         break;
       }
+      case 'turn.tool_progress': {
+        const msgRow = this.db.query<{ id: string; tools_json: string | null }, [string, string]>(
+          'SELECT id, tools_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = \'assistant\' LIMIT 1',
+        ).get(event.sessionId, event.turnId);
+        if (msgRow?.tools_json) {
+          const tools = (JSON.parse(msgRow.tools_json) as ToolActivitySummary[])
+            .map((tool) => (tool.callId === event.callId && tool.status === 'running' ? { ...tool, progress: event.progress } : tool));
+          this.db.query('UPDATE messages SET tools_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(tools), now, msgRow.id);
+        }
+        break;
+      }
       case 'turn.tool_result': {
         const msgRow = this.db.query<{ id: string; tools_json: string | null; attachments_json: string | null }, [string, string]>(
           'SELECT id, tools_json, attachments_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = \'assistant\' LIMIT 1',
@@ -1444,7 +1455,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           const tools: ToolActivitySummary[] = msgRow.tools_json ? JSON.parse(msgRow.tools_json) as ToolActivitySummary[] : [];
           const idx = tools.findIndex((t) => t.callId === event.callId);
           if (idx >= 0) {
-            const existing = tools[idx]!;
+            const { progress: _over, ...existing } = tools[idx]!;
             tools[idx] = {
               ...existing,
               status: event.status,

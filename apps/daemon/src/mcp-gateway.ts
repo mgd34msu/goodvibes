@@ -21,6 +21,7 @@ import {
   reclampSessionCeilingForLiveGlobal,
 } from './auth-principals.ts';
 import type { DaemonContext, McpClientEntry } from './daemon-context.ts';
+import { GatewayCalls, type GatewayCallContext } from './mcp-gateway-calls.ts';
 import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers } from './http/shared.ts';
@@ -229,6 +230,13 @@ function extractBearerGatewayToken(req: Request): string | null {
   return tok.startsWith(MCP_GATEWAY_TOKEN_PREFIX) ? tok : null;
 }
 
+/** What the program itself calls the call: Codex says it as `callId`, Claude Code as the ID of its tool use. */
+function callIdOfProgram(meta: unknown): string | undefined {
+  if (!meta || typeof meta !== 'object') return undefined;
+  const { callId, 'claudecode/toolUseId': toolUseId, tool_use_id: otherToolUseId } = meta as Record<string, unknown>;
+  return [callId, toolUseId, otherToolUseId].find((id): id is string => typeof id === 'string' && id !== '');
+}
+
 function readToolNameSuffix(registeredToolName: string, serverName: string): string {
   const colonPrefix = `mcp:${serverName}:`;
   if (registeredToolName.startsWith(colonPrefix)) {
@@ -245,6 +253,7 @@ export class McpUpstreamGateway {
   private readonly tokensByDigestHex = new Map<string, GatewayTokenRecord>();
   private readonly serverSecretEpochs = new Map<string, number>();
   private readonly activeSseStreams = new Map<string, GatewaySseStream>();
+  private readonly calls = new GatewayCalls();
   private globalSecretEpoch = 0;
 
   constructor(private readonly daemon: DaemonContext) {}
@@ -478,7 +487,7 @@ export class McpUpstreamGateway {
   private async handleGatewayJsonRpc(
     record: GatewayTokenRecord,
     rpcReq: JsonRpcRequest,
-    signal: AbortSignal,
+    { signal, onProgress }: GatewayCallContext,
   ): Promise<Response> {
     const id = rpcReq.id ?? null;
     const method = typeof rpcReq.method === 'string' ? rpcReq.method : '';
@@ -598,12 +607,20 @@ export class McpUpstreamGateway {
       if (!parsedArgs.success) {
         return jsonRpcError(id, -32602, `Invalid arguments: ${parsedArgs.error.message}`);
       }
+      const { activeTurnId } = sess;
+      const shownCallId = callIdOfProgram(params['_meta']);
+      const isShown = activeTurnId !== null && shownCallId !== undefined;
+      const tellProgress = (said: string): void => {
+        onProgress?.(said);
+        if (isShown) this.daemon.engine.emitToolProgress(record.sessionId, activeTurnId, shownCallId, said);
+      };
       const res = await tool.execute(parsedArgs.data, {
         sessionId: record.sessionId,
         workspaceRoot,
         ...(wsCtx?.additionalWorkspaceRoots ? { additionalWorkspaceRoots: wsCtx.additionalWorkspaceRoots } : {}),
         ...(wsCtx?.readOnlyWorkspaceRoots ? { readOnlyWorkspaceRoots: wsCtx.readOnlyWorkspaceRoots } : {}),
         signal,
+        ...(onProgress || isShown ? { onProgress: tellProgress } : {}),
         exposure: this.daemon.exposure,
         taintLedger: this.daemon.policy.taintLedger,
         requireOsContainment: this.daemon.policy.requiresOsContainment(),
@@ -901,7 +918,15 @@ export class McpUpstreamGateway {
       return Response.json({ ok: false, code: 'UNAUTHORIZED', message: rechecked.reason }, { status: 401 });
     }
 
-    const rpcResp = await this.handleGatewayJsonRpc(rechecked.record, rpcBody as JsonRpcRequest, req.signal);
+    const asked = rpcBody as JsonRpcRequest;
+    const program = rechecked.record.tokenDigest.toString('hex');
+    if (asked.method === 'notifications/cancelled') {
+      this.calls.cancel(program, asked.params);
+      return new Response(null, { status: 202 });
+    }
+    const rpcResp = asked.method === 'tools/call'
+      ? await this.calls.run(program, asked, req, parsed.suffix === '', (ctx) => this.handleGatewayJsonRpc(rechecked.record, asked, ctx))
+      : await this.handleGatewayJsonRpc(rechecked.record, asked, { signal: req.signal });
     if (parsed.suffix === '/messages') {
       const streamId = helpers.url.searchParams.get('sessionId')?.trim();
       if (streamId) {

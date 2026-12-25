@@ -9,6 +9,7 @@ import {
   type QuickJsIntrinsics,
   type QuickJsReadOptions,
 } from '../quickjs-values.ts';
+import { stopsScriptClock } from '../script-clock.ts';
 
 /**
  * Isolated QuickJS-WASM Worker for `codemode` execution,
@@ -234,7 +235,9 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
   runtime.setMaxStackSize(256 * 1024);
 
   const interruptView = params.interruptBuf ? new Int32Array(params.interruptBuf) : undefined;
-  const deadline = Date.now() + Math.max(50, params.timeoutMs);
+  let deadline = Date.now() + Math.max(50, params.timeoutMs);
+  let clockStoppingCalls = 0;
+  let isClockStopped = false;
   let timedOut = false;
   let aborted = false;
   let hostOom = false;
@@ -248,7 +251,7 @@ export async function executeCodemodeInQuickJS(params: CodemodeRunParams): Promi
       if (code === CODEMODE_INTERRUPT_ABORTED) { aborted = true; return true; }
       if (code === CODEMODE_INTERRUPT_TIMEOUT) { timedOut = true; return true; }
     }
-    if (Date.now() >= deadline) {
+    if (!isClockStopped && Date.now() >= deadline) {
       timedOut = true;
       return true;
     }
@@ -991,6 +994,8 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
           try { deferred.dispose(); } catch { /* disposed or OOM */ }
         }
       };
+      const stopsClock = stopsScriptClock(name);
+      if (stopsClock) clockStoppingCalls += 1;
       const p = Promise.resolve()
         .then(() => params.callTool(name, argsObj))
         .then((res) => {
@@ -1019,6 +1024,7 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         })
         .finally(() => {
           pendingHostPromises.delete(p);
+          if (stopsClock) clockStoppingCalls -= 1;
         });
       pendingHostPromises.add(p);
       return deferred.handle;
@@ -1150,18 +1156,22 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         }
         if (checkStopped() || timedOut || aborted) break;
         if (pendingHostPromises.size === 0) break;
-        const remainingMs = Math.max(1, deadline - Date.now());
+        const waitsSince = Date.now();
+        const remainingMs = Math.max(1, deadline - waitsSince);
+        isClockStopped = clockStoppingCalls > 0;
         let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
         let pollTimer: ReturnType<typeof setInterval> | undefined;
         try {
           await Promise.race([
             ...pendingHostPromises,
             new Promise<void>((resolveStop) => {
-              deadlineTimer = setTimeout(() => {
-                timedOut = true;
-                resolveStop();
-              }, remainingMs);
-              unrefTimer(deadlineTimer);
+              if (!isClockStopped) {
+                deadlineTimer = setTimeout(() => {
+                  timedOut = true;
+                  resolveStop();
+                }, remainingMs);
+                unrefTimer(deadlineTimer);
+              }
               if (interruptView) {
                 pollTimer = setInterval(() => {
                   if (checkStopped()) resolveStop();
@@ -1173,6 +1183,8 @@ function safeCoerceToNumber(value: unknown, fallback: number): number {
         } finally {
           if (deadlineTimer) clearTimeout(deadlineTimer);
           if (pollTimer) clearInterval(pollTimer);
+          if (isClockStopped) deadline += Date.now() - waitsSince;
+          isClockStopped = false;
         }
         checkStopped();
       }

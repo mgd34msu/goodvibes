@@ -2496,6 +2496,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 countedCalls.add(tool.callId);
               }
             },
+            onToolProgress: (callId, progress) => {
+              if (isCurrentTurnActive()) engine.emitToolProgress(ctx.session.id, ctx.turnId, callId, progress);
+            },
             onToolResult: (callId, status, detail, error, output) => {
               if (!isCurrentTurnActive()) return undefined;
               const p = engine.emitToolResultWithHooks(ctx.session.id, ctx.turnId, callId, status, detail, error, output);
@@ -3044,6 +3047,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         ...(wfWsCtx && wfWsCtx.additionalWorkspaceRoots.length > 0 ? { additionalWorkspaceRoots: wfWsCtx.additionalWorkspaceRoots } : {}),
         ...(wfWsCtx && wfWsCtx.readOnlyWorkspaceRoots.length > 0 ? { readOnlyWorkspaceRoots: wfWsCtx.readOnlyWorkspaceRoots } : {}),
         signal: combinedSignal,
+        onProgress: (said) => engine.emitToolProgress(sess.id, turnId, callId, said),
         exposure,
         taintLedger: policy.taintLedger,
         judgmentPort: live.currentJudgmentPort,

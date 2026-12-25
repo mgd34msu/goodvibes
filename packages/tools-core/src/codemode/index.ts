@@ -9,6 +9,7 @@ import { toolFailureText } from '../exec-format.ts';
 import type { CoreToolDefinition, ToolExecutionContext, ToolRegistry } from '../index.ts';
 import { getToolJsonSchema } from '../index.ts';
 import { assertNoPluginImportMacros } from '../plugins/sandbox-worker.ts';
+import { ScriptClock } from '../script-clock.ts';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { keepScriptFiles } from '../tool-files.ts';
 import {
@@ -292,7 +293,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
     const finish = (result: CodemodeExecutionResult): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(hardTimer);
+      hardLimit.stop();
       if (graceTimer !== undefined) {
         clearTimeout(graceTimer);
         graceTimer = undefined;
@@ -322,10 +323,9 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
       if (typeof graceTimer.unref === 'function') graceTimer.unref();
     };
 
-    const hardTimer = setTimeout(() => {
+    const hardLimit = new ScriptClock(timeoutMs + 250, () => {
       forceStop(CODEMODE_INTERRUPT_TIMEOUT, `codemode execution timed out after ${timeoutMs}ms`, true, false);
-    }, timeoutMs + 250);
-    if (typeof hardTimer.unref === 'function') hardTimer.unref();
+    });
 
     const onAbort = (): void => {
       forceStop(CODEMODE_INTERRUPT_ABORTED, 'codemode execution aborted', false, true);
@@ -392,6 +392,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         }
         inFlightToolCalls += 1;
         totalWorkerToolCalls += 1;
+        hardLimit.callStarted(msg.name);
         void Promise.resolve()
           .then(() => effectiveCallTool(msg.name, msg.args))
           .then(
@@ -429,6 +430,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
           )
           .finally(() => {
             inFlightToolCalls = Math.max(0, inFlightToolCalls - 1);
+            hardLimit.callEnded(msg.name);
           });
       }
     };
@@ -597,7 +599,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
     description: 'Execute TypeScript/JavaScript orchestration code inside an isolated QuickJS-WASM sandbox with access to workspace tools, BM25 searchTools, and branch-scoped KV store.',
     inputSchema: z.object({
       code: z.string().min(1).describe('TypeScript/JavaScript body executed inside async QuickJS sandbox (no imports/exports)'),
-      timeout_ms: z.number().int().positive().optional().describe('Execution timeout in ms (clamped to [1000, settings.timeoutMs])'),
+      timeout_ms: z.number().int().positive().optional().describe('Execution timeout in ms, not counting the time calls to MCP servers take (clamped to [1000, settings.timeoutMs])'),
       max_output_tokens: z.number().int().positive().optional().describe('Output token budget (clamped to [500, settings.maxOutputTokens])'),
       replay_run_id: z.string().optional().describe('Only to replay an earlier run: its run ID (cm_...). Omit for a new run.'),
     }),

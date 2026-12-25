@@ -13,6 +13,8 @@ export interface PageEditor<Visit> {
   readonly label: string;
   readonly help?: string | undefined;
   readonly isHidden?: boolean | undefined;
+  /** What Enter does with it, when that is not to save it. */
+  readonly enter?: string | undefined;
   /** What it held when it was opened. */
   readonly before: string;
   text: string;
@@ -52,6 +54,7 @@ export function pagesOnScreen<Page, Visit>({ selectedIndex, editor, statusNotice
       label: editor.label,
       help: editor.help,
       isHidden: editor.isHidden === true,
+      enter: editor.enter,
       text: editor.text,
       problem: editor.problemOf?.(editor.text),
     },

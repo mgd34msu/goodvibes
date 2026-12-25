@@ -14,8 +14,8 @@ import {
 } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedSchedule } from '@goodvibes/contracts/schedules';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient } from '@goodvibes/client-runtime';
-import { relayBase64UrlDecode, relayBase64UrlEncode } from '@goodvibes/client-runtime';
+import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient, MessagingChannel } from '@goodvibes/client-runtime';
+import { channelListener, relayBase64UrlDecode, relayBase64UrlEncode, typedAccountIds } from '@goodvibes/client-runtime';
 import { localhostAddress } from '../lib/address-settings.ts';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
@@ -324,19 +324,7 @@ export function PlacesView(props: {
   const [schCron, setSchCron] = useState('0 9 * * *');
   const [schPrompt, setSchPrompt] = useState('');
 
-  const [channels, setChannels] = useState<Array<{
-    id: string;
-    kind: string;
-    label: string;
-    target: string;
-    enabled: boolean;
-    projectId?: string | undefined;
-    listenerActive?: boolean | undefined;
-    allowedSenderIds?: readonly string[] | undefined;
-    quarantineNonOwner?: boolean | undefined;
-    accountRequired?: boolean | undefined;
-    accountCode?: string | undefined;
-  }>>([]);
+  const [channels, setChannels] = useState<MessagingChannel[]>([]);
   const channelsRef = useRef(channels);
   channelsRef.current = channels;
   const [channelDlq, setChannelDlq] = useState<ChannelDlqItemView[]>([]);
@@ -1447,20 +1435,11 @@ export function PlacesView(props: {
               mattermost: 'Format: <serverUrl>|<channelId> (with MATTERMOST_TOKEN in Secrets) or an HTTPS webhook URL.',
               irc: 'TLS-only ircs://<host>[:6697]/#<channel>.',
             };
-            const getListenerMethods = (c: { kind: string; target: string }): { readonly start: string; readonly stop: string; readonly label: string } | null => {
-              const isUrl = /^https?:\/\//i.test(c.target.trim());
-              if (c.kind === 'telegram' && !isUrl) return { start: 'channels.telegram.startPolling', stop: 'channels.telegram.stopPolling', label: 'Polling' };
-              if (c.kind === 'slack' && !isUrl) return { start: 'channels.slack.startSocket', stop: 'channels.slack.stopSocket', label: 'Socket' };
-              if (c.kind === 'discord' && !isUrl) return { start: 'channels.discord.startGateway', stop: 'channels.discord.stopGateway', label: 'Gateway' };
-              if (c.kind === 'ntfy') return { start: 'channels.ntfy.startSubscriber', stop: 'channels.ntfy.stopSubscriber', label: 'Stream' };
-              return null;
-            };
             // The user's account IDs are saved on the channel itself and count from that moment.
             const saveAccountIds = async (c: (typeof channels)[number]): Promise<void> => {
               const draft = channelAllowedSendersById[c.id];
               if (draft === undefined) return;
-              // A phone number may be written with spaces.
-              const ids = draft.split(c.kind === 'whatsapp' ? ',' : /[,\s]+/).map((s) => s.trim()).filter((s) => s.length > 0);
+              const ids = typedAccountIds(c.kind, draft);
               if (ids.join(',') === (c.allowedSenderIds ?? []).join(',')) {
                 dropAccountDraft(c.id);
                 return;
@@ -1544,7 +1523,7 @@ export function PlacesView(props: {
                   {channels.length === 0 ? (
                     <div className="gv-muted" style={{ fontSize: 12 }}>No channels configured yet.</div>
                   ) : channels.map((c) => {
-                    const listenerMethods = getListenerMethods(c);
+                    const listenerMethods = channelListener(c);
                     const isTelegramListener = Boolean(listenerMethods) && c.kind === 'telegram';
                     const channelAllowedDraft = channelAllowedSendersById[c.id] ?? (c.allowedSenderIds ?? []).join(', ');
                     const senderIdsInput = (

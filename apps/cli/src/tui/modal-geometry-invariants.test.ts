@@ -978,6 +978,7 @@ describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
       'modal.program-server',
       'modal.program-accounts',
       'modal.connection',
+      'modal.channel',
       'modal.contract-change',
       'modal.changes',
       'modal.mcp',

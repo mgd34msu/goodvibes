@@ -485,10 +485,10 @@ export function createDaemonChannelBridge(deps: {
 
   /** What the user can do about a chat for which no project was found. */
   const howToGiveProject = (channelProjectId: string | undefined): string => {
-    if (channelProjectId) return 'The project of this channel is no longer in GoodVibes. Choose another one for it in the web app under Places, Channels, then write again.';
+    if (channelProjectId) return 'The project of this channel is no longer in GoodVibes. Choose another one for it under Channels, in the web app or the terminal app, then write again.';
     return sink.listProjects().length === 0
       ? 'There is no project in GoodVibes yet. Add one in the app, then write again.'
-      : 'GoodVibes can\'t tell which of your projects this chat is for. Choose one for the channel in the web app under Places, Channels, then write again.';
+      : 'GoodVibes can\'t tell which of your projects this chat is for. Choose one for the channel under Channels, in the web app or the terminal app, then write again.';
   };
 
   /** The messages of one account in one channel arrive one after the other. */

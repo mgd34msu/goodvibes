@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   assertSafeServiceBaseUrl,
@@ -31,9 +31,12 @@ import {
   resolveVertexProjectId,
   resolveWellKnownAdcPath,
 } from './cloud-auth.ts';
+import { ConnectionListError, readConnectionModels } from './connection-check.ts';
+import { loadCustomProviders } from './connection-file.ts';
 import { ProviderHttpError } from './retry.ts';
 import {
   asRecord,
+  canReach,
   defaultResolveEndpointAsync,
   isUnresolvedSecretRef,
   lookupCredential,
@@ -226,56 +229,40 @@ function subscriptionWindow(entry: Record<string, unknown>): number | undefined 
     .find((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
 }
 
-/** Load optional user-defined custom providers from `~/.goodvibes/v4/providers.json`. */
-export function loadCustomProviders(customProvidersPath: string | undefined): BuiltinProviderSpec[] {
-    const path = customProvidersPath;
-    if (!path || !existsSync(path)) return [];
-    try {
-      const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
-      const list = Array.isArray(parsed)
-        ? parsed
-        : (parsed && typeof parsed === 'object' && Array.isArray((parsed as { providers?: unknown }).providers)
-          ? (parsed as { providers: unknown[] }).providers
-          : []);
-      const out: BuiltinProviderSpec[] = [];
-      const seenIds = new Set<string>();
-      for (const item of list) {
-        if (!item || typeof item !== 'object') continue;
-        const r = item as Record<string, unknown>;
-        const id = typeof r['id'] === 'string' ? r['id'].trim().toLowerCase() : '';
-        const baseUrl = typeof r['defaultBaseUrl'] === 'string' ? r['defaultBaseUrl'].trim() : typeof r['baseUrl'] === 'string' ? r['baseUrl'].trim() : '';
-        if (!id || !baseUrl) continue;
-        // Reject custom IDs that collide with built-in providers, reserved `multi`, duplicates, or contain `/`, `:`, or whitespace.
-        if (
-          id === 'multi'
-          || BUILTIN_PROVIDER_MAP.has(id)
-          || seenIds.has(id)
-          || /[\\/\s:]/.test(id)
-        ) {
-          continue;
-        }
-        let safeBase: string;
-        try {
-          safeBase = assertSafeServiceBaseUrl(baseUrl, `Custom provider "${id}" baseUrl`);
-        } catch {
-          continue;
-        }
-        seenIds.add(id);
-        out.push({
-          id,
-          displayName: typeof r['displayName'] === 'string' ? r['displayName'] : id,
-          protocol: r['protocol'] === 'anthropic' ? 'anthropic' : (r['protocol'] === 'gemini' || r['protocol'] === 'google') ? 'gemini' : 'openai',
-          defaultBaseUrl: safeBase,
-          apiKeyEnv: typeof r['apiKeyEnv'] === 'string' ? r['apiKeyEnv'] : undefined,
-          defaultModels: Array.isArray(r['defaultModels']) ? r['defaultModels'].filter((m): m is string => typeof m === 'string') : [`${id}/default`],
-          localOnly: r['localOnly'] === true,
-        });
-      }
-      return out;
-    } catch {
-      return [];
-    }
+/** The key of a connection: the one that was typed in, or else the one its file entry names. */
+export async function connectionKey(
+  spec: BuiltinProviderSpec,
+  env: Readonly<Record<string, string | undefined>>,
+  ctx: Pick<ProviderDiscoveryContext, 'secretResolver' | 'secretResolverAsync'>,
+): Promise<string | undefined> {
+  return (await lookupCredentialAsync(spec.keySecret, env, ctx.secretResolverAsync, ctx.secretResolver))
+    ?? lookupCredentialAsync(spec.apiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver);
+}
+
+/** The models a connection lists and the ones that were typed in. Throws when there is a list that can't be read. */
+async function discoverConnectionModels(
+  ctx: ProviderDiscoveryContext,
+  spec: BuiltinProviderSpec,
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<string[]> {
+  try {
+    const listed = await readConnectionModels(
+      { address: spec.defaultBaseUrl, format: spec.protocol, key: await connectionKey(spec, env, ctx) },
+      { fetchImpl: ctx.fetchImpl, dnsLookupFn: ctx.dnsLookupFn },
+    );
+    const models = listed.map(({ id, window }) => ({ id: `${spec.id}/${id}`, window }));
+    ctx.onContextWindows?.(models.flatMap(({ id, window }) => (window === undefined ? [] : [[id, window] as const])));
+    return [...new Set([...models.map(({ id }) => id), ...spec.defaultModels])];
+  } catch (error) {
+    if (error instanceof ConnectionListError && error.hasNoList && spec.defaultModels.length > 0) return [...spec.defaultModels];
+    throw error;
   }
+}
+
+/** Tells the list of a connection from the one it had with another address or with other names typed in. */
+export function connectionMark(spec: Pick<BuiltinProviderSpec, 'defaultBaseUrl' | 'protocol' | 'defaultModels'>): string {
+  return createHash('sha256').update(JSON.stringify([spec.defaultBaseUrl, spec.protocol, spec.defaultModels])).digest('hex').slice(0, 24);
+}
 
 /** The service of a subscription has no model list at all, as opposed to one that could not be read just now. */
 export class NoModelListError extends Error {
@@ -314,6 +301,7 @@ export async function discoverProviderModelsLive(
     const spec = BUILTIN_PROVIDER_MAP.get(providerId.toLowerCase())
       ?? loadCustomProviders(ctx.customProvidersPath).find((p) => p.id === providerId.toLowerCase());
     if (!spec) return [];
+    if (spec.isConnection) return discoverConnectionModels(ctx, spec, env);
     if (SUBSCRIPTION_PROVIDERS.has(spec.id)) return discoverSubscriptionModels(ctx, spec, env);
     const rawBaseUrl = (spec.baseUrlEnv && Object.hasOwn(env, spec.baseUrlEnv) ? env[spec.baseUrlEnv]?.trim() : undefined) || spec.defaultBaseUrl;
     const apiKey =
@@ -586,14 +574,14 @@ export async function resolveLiveProviderEndpoint(
     if (custom) {
       // Operator-configured custom providers (`providers.json`) ALWAYS take precedence
       // over third-party plugin providers (`ctx.resolveEndpoint`).
-      const apiKey =
-        (await lookupCredentialAsync(custom.apiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver))
-        ?? (custom.localOnly ? 'local' : undefined);
+      const apiKey = (await connectionKey(custom, env, ctx)) ?? (custom.localOnly ? 'local' : undefined);
       ep = {
         kind: custom.protocol === 'anthropic' ? 'anthropic' : custom.protocol === 'gemini' ? 'google' : 'custom',
         baseUrl: custom.defaultBaseUrl,
         apiKey,
+        isConnection: true,
         ...(custom.localOnly ? { localOnly: true } : {}),
+        ...(apiKey === undefined && !custom.apiKeyEnv ? { isKeyless: true } : {}),
       };
     } else {
       customResolved = ctx.resolveEndpoint?.(model);
@@ -665,12 +653,7 @@ export async function resolveLiveProviderEndpoint(
       || (provider === 'github-copilot' && Boolean(ep?.apiKey))
     );
     if (ep && !deferBaseUrlValidation) {
-      const willConnect = Boolean(ep.apiKey)
-        || Boolean(ep.awsSigV4)
-        || hasBedrockSigV4
-        || fromCustomResolver
-        || isSpecLocal
-        || ep.kind === 'ollama';
+      const willConnect = canReach(ep) || hasBedrockSigV4 || fromCustomResolver;
       if (willConnect) {
         const dest = await resolveSafeServiceDestination(ep.baseUrl, `Provider endpoint for "${model}"`, {
           ...(ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : {}),
@@ -818,22 +801,30 @@ export function listProvidersWithStatus(
       (env['GOOGLE_APPLICATION_CREDENTIALS']?.trim() && existsSync(env['GOOGLE_APPLICATION_CREDENTIALS'].trim()))
       || existsSync(resolveWellKnownAdcPath(env)),
     );
-    const formatProvider = (p: BuiltinProviderSpec, isCustom: boolean): ProviderWithStatus => {
+    const formatProvider = (p: BuiltinProviderSpec): ProviderWithStatus => {
       const key = lookupCredential(p.apiKeyEnv, env, ctx.secretResolver)
         || lookupCredential(p.altApiKeyEnv, env, ctx.secretResolver);
       const hasKey = Boolean(
         key
-        || (p.localOnly && (isCustom || Boolean(p.baseUrlEnv && Object.hasOwn(env, p.baseUrlEnv) && env[p.baseUrlEnv])))
+        || (p.localOnly && p.baseUrlEnv && Object.hasOwn(env, p.baseUrlEnv) && env[p.baseUrlEnv])
         || ((p.id === 'amazon-bedrock' || p.id === 'amazon-bedrock-mantle') && hasAwsSigV4)
         || (p.id === 'anthropic-vertex' && hasGoogleAdc),
       );
       return { ...p, configured: hasKey, ...subscriptionAccount(p.id, key) };
     };
     return [
-      ...BUILTIN_PROVIDERS.map((p) => formatProvider(p, false)),
-      ...loadCustomProviders(ctx.customProvidersPath).map((p) => formatProvider(p, true)),
+      ...BUILTIN_PROVIDERS.map(formatProvider),
+      ...loadCustomProviders(ctx.customProvidersPath).map((p) => connectionStatus(
+        p,
+        Boolean(lookupCredential(p.keySecret, env, ctx.secretResolver) ?? lookupCredential(p.apiKeyEnv, env, ctx.secretResolver)),
+      )),
     ];
   }
+
+/** A connection waits for a key only where its file entry names one that isn't set. */
+function connectionStatus(spec: BuiltinProviderSpec, hasKey: boolean): ProviderWithStatus {
+  return { ...spec, configured: hasKey || spec.localOnly === true || !spec.apiKeyEnv, account: connectionMark(spec) };
+}
 
 /** Async provider status discovery honoring async external secret resolvers such as 1Password `op://`. */
 export async function listProvidersWithStatusAsync(
@@ -852,25 +843,21 @@ export async function listProvidersWithStatusAsync(
     (env['GOOGLE_APPLICATION_CREDENTIALS']?.trim() && existsSync(env['GOOGLE_APPLICATION_CREDENTIALS'].trim()))
     || existsSync(resolveWellKnownAdcPath(env)),
   );
-  const formatProvider = async (
-    p: BuiltinProviderSpec,
-    isCustom: boolean,
-  ): Promise<ProviderWithStatus> => {
+  const formatProvider = async (p: BuiltinProviderSpec): Promise<ProviderWithStatus> => {
     const primaryKey = await lookupCredentialAsync(p.apiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver);
     const altKey = primaryKey
       ? primaryKey
       : await lookupCredentialAsync(p.altApiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver);
     const hasKey = Boolean(
       altKey
-      || (p.localOnly && (isCustom || Boolean(p.baseUrlEnv && Object.hasOwn(env, p.baseUrlEnv) && env[p.baseUrlEnv])))
+      || (p.localOnly && p.baseUrlEnv && Object.hasOwn(env, p.baseUrlEnv) && env[p.baseUrlEnv])
       || ((p.id === 'amazon-bedrock' || p.id === 'amazon-bedrock-mantle') && hasAwsSigV4)
       || (p.id === 'anthropic-vertex' && hasGoogleAdc),
     );
     return { ...p, configured: hasKey, ...subscriptionAccount(p.id, altKey) };
   };
-  const custom = loadCustomProviders(ctx.customProvidersPath);
   return Promise.all([
-    ...BUILTIN_PROVIDERS.map((p) => formatProvider(p, false)),
-    ...custom.map((p) => formatProvider(p, true)),
+    ...BUILTIN_PROVIDERS.map(formatProvider),
+    ...loadCustomProviders(ctx.customProvidersPath).map(async (p) => connectionStatus(p, Boolean(await connectionKey(p, env, ctx)))),
   ]);
 }

@@ -35,8 +35,9 @@ import {
 } from './modals.ts';
 import { programOf } from '../program-models.ts';
 import { buildImportModal } from './modals/import-conversations.ts';
-import { buildProgramAccountsModal } from './modals/program-accounts.ts';
+import { buildPagesModal } from './modals/pages.ts';
 import { buildUsageModal } from './modals/usage.ts';
+import { connectionOnScreen } from './connections.ts';
 import { programAccountsOnScreen } from './program-accounts.ts';
 import { programServerOnScreen } from './program-sign-in.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
@@ -221,6 +222,8 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${JSON.stringify(wm.drivers.map(({ id, installed, authenticated, signInUnknown, active, setup }) => [id, installed, authenticated, signInUnknown, active, setup]))}|${wm.selectedIndex}|${wm.statusNotice ?? ''}`;
     case 'program-accounts':
       return `${base}|${JSON.stringify(programAccountsOnScreen(s, wm))}`;
+    case 'connection':
+      return `${base}|${JSON.stringify(connectionOnScreen(wm))}`;
     case 'program-server':
       return `${base}|${wm.selectedIndex}|${JSON.stringify([wm.server, programServerOnScreen(s, wm).known, wm.programSignIn])}|${wm.codeDraft}|${wm.statusNotice ?? ''}`;
     case 'permissions': {
@@ -439,8 +442,14 @@ function buildWorkspaceModalLayerUncached(
     return { kind: 'surface', title: 'Agent Drivers & Harnesses', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'program-accounts') {
-    const layer = buildProgramAccountsModal({ cols, rows, ...programAccountsOnScreen(s, wm), isLight, tokens });
-    return { kind: 'surface', title: 'Accounts of Other Programs', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+    const name = 'Accounts of Other Programs';
+    const layer = buildPagesModal({ name, cols, rows, ...programAccountsOnScreen(s, wm), isLight, tokens });
+    return { kind: 'surface', title: name, query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+  }
+  if (wm.kind === 'connection') {
+    const name = 'Connections';
+    const layer = buildPagesModal({ name, cols, rows, ...connectionOnScreen(wm), isLight, tokens });
+    return { kind: 'surface', title: name, query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'program-server') {
     const layer = buildProgramServerModal({

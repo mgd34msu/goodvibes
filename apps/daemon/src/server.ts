@@ -4,6 +4,7 @@ import { existsSync, statSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   acpSelection,
+  DriverIdSchema,
   FIRST_ACCOUNT,
   isSwitchOn,
   LOOK_FOR_UPDATES,
@@ -13,7 +14,7 @@ import {
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { ProgramSetups, stopLeftoverPrograms } from '@goodvibes/driver-core';
-import type { DecisionRouterTier } from '@goodvibes/driver-native';
+import { parseLocalEnvEndpoints, type DecisionRouterTier } from '@goodvibes/driver-native';
 import { PausedSessions, type FleetCoordinator } from '@goodvibes/fleet';
 import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
 import { SqliteDecisionLog } from '@goodvibes/judgment';
@@ -54,6 +55,7 @@ import {
 import { EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
   McpToolPinStore,
+  RESERVED_BUILTIN_PROVIDER_IDS,
   ToolRegistry,
   type CodeIndexReindexScheduler,
   type CodeIndexStore,
@@ -95,6 +97,7 @@ import {
 } from './daemon-boot.ts';
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import { codexAccount, codexFolders, CodexSignIns } from './codex-sign-ins.ts';
+import { Connections } from './connections.ts';
 import { programProfileId, resolveTurnDriver, sessionProfileId } from './turn-driver.ts';
 import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
 import { applyEventRetentionPolicyFromSettings, startDaemonIdleMaintenanceTimer } from './daemon-storage.ts';
@@ -1032,6 +1035,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     cleanupRefs.drivers = drivers;
     cleanupRefs.nativeDriver = nativeDriver;
     cleanupRefs.claudeDriver = claudeDriver;
+    const connections = nativeDriver && new Connections(join(dataDir, 'providers.json'), secrets, nativeDriver, (id) =>
+      RESERVED_BUILTIN_PROVIDER_IDS.has(id)
+      || DriverIdSchema.safeParse(id).success
+      || parseLocalEnvEndpoints(process.env).some((endpoint) => endpoint.id === id)
+      || pluginHost.listProviders().some(({ name }) => name.toLowerCase() === id));
     harnessProviderService.stopSessions = (driverId, account) => programActivities.closeAccount(driverId, account);
     const codexSignIns = new CodexSignIns({
       who: async (id) => {
@@ -1321,6 +1329,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       registry,
       drivers,
       nativeDriver,
+      connections,
       harnessProviderService,
       programSetups,
       programServers,

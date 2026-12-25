@@ -13,6 +13,7 @@ import {
   type PermissionsTab,
   type ProviderFilterTab,
 } from '../modals.ts';
+import { openConnection } from '../connections.ts';
 import { changeProgram } from '../program-setups.ts';
 import { handleSignInKey, signInToProgram, signOutOfProgramAccount, useProgramServersAgain } from '../program-sign-in.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
@@ -597,6 +598,8 @@ export function handleProvidersModalKey(
 ): void {
   const filtered = filterProviderModalEntries(wm.providers, wm.query, wm.filter);
   const focused = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
+  /** What has models: not the row that adds a connection. */
+  const provider = focused?.connection === 'new' ? undefined : focused;
   if (wm.mode === 'set-key') {
     if (ev.name === 'return') {
       const val = wm.keyDraft.trim();
@@ -777,6 +780,7 @@ export function handleProvidersModalKey(
     return;
   }
   if (ev.ctrl && ev.name === 'x' && focused) {
+    if (focused.connection) return;
     const targetId = focused.id;
     const opKey = `prov:rm:${targetId}`;
     if (isModalInFlight(wm, opKey)) return;
@@ -876,7 +880,7 @@ export function handleProvidersModalKey(
   }
   if (ev.ctrl && ev.name === 'o') {
     clearModalConfirm(wm);
-    void actions.openWorkspaceModal('model', focused ? { initialQuery: focused.id } : undefined).catch((err) => {
+    void actions.openWorkspaceModal('model', provider ? { initialQuery: provider.id } : undefined).catch((err) => {
       if (!tui.closed) actions.setTransientStatus(`Modal error: ${err instanceof Error ? err.message : String(err)}`);
     });
     return;
@@ -884,15 +888,15 @@ export function handleProvidersModalKey(
   if (ev.ctrl && ev.name === 'r') {
     clearModalConfirm(wm);
     const hostGen = tui.hostGen;
-    const focusedId = focused?.id;
+    const focusedId = provider?.id;
     const ticket = ++tui.modelCatalogLoadSeq;
     wm.loadTicket = ticket;
     wm.refreshing = true;
-    wm.statusNotice = focused ? `⟳ Refreshing live models for ${focused.displayName}…` : '⟳ Refreshing live models…';
+    wm.statusNotice = provider ? `⟳ Refreshing live models for ${provider.displayName}…` : '⟳ Refreshing live models…';
     actions.renderNow();
     void tui.client.call<RpcModelCatalogResponse>('models.refresh', {
       force: true,
-      ...(focused ? { providerId: focused.id } : {}),
+      ...(provider ? { providerId: provider.id } : {}),
     })
       .then(async () => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
@@ -902,7 +906,7 @@ export function handleProvidersModalKey(
           wm.providers = updated;
           reconcileProviderSelection(wm, currentFocusedId ?? focusedId);
           wm.refreshing = false;
-          wm.statusNotice = focused ? `✓ Refreshed ${focused.displayName}` : '✓ Refreshed all configured providers';
+          wm.statusNotice = provider ? `✓ Refreshed ${provider.displayName}` : '✓ Refreshed all configured providers';
           actions.renderNow();
         }
       })
@@ -939,7 +943,9 @@ export function handleProvidersModalKey(
   } else if (nav === 'choose' || ev.name === 'return') {
     clearModalConfirm(wm);
     if (!focused) return;
-    if (focused.program) {
+    if (focused.connection) {
+      openConnection(tui, actions, wm, focused.connection);
+    } else if (focused.program) {
       signInToProgram(tui, actions, wm, focused);
     } else if (focused.subscriptionProvider) {
       actions.startSubscriptionAuthFlow(wm, focused.subscriptionProvider);

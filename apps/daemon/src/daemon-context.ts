@@ -71,6 +71,7 @@ import type { DaemonAuthManager, WorkspaceContainmentTools } from './auth-princi
 import type { DaemonAutoUpdater, DaemonAutoUpdaterOptions } from './auto-updater.ts';
 import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
 import type { DaemonClusterBridges } from './cluster-bridges.ts';
+import type { Connections } from './connections.ts';
 import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
 import type { DaemonHandoffV2Service } from './handoff-v2.ts';
@@ -443,6 +444,8 @@ export interface DaemonContext {
   readonly registry: ModuleRegistry;
   readonly drivers: DriverRegistry;
   readonly nativeDriver: NativeAgentDriver | undefined;
+  /** The proxies and model servers the user added, for GoodVibes' own agent. */
+  readonly connections: Connections | undefined;
   readonly harnessProviderService: HarnessProviderService;
   /** Installs and updates Claude Code and Antigravity. */
   readonly programSetups: ProgramSetups;

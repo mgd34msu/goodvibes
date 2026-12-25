@@ -24,6 +24,7 @@ import {
   collectEndpointSecrets,
   deduplicateToolCallIds,
   deleteHeaderCaseInsensitive,
+  errorInAnswer,
   fetchProviderOnce,
   finiteNumber,
   nonNegativeFiniteNumber,
@@ -34,6 +35,7 @@ import {
   MAX_SSE_TOTAL_STREAM_BYTES,
   MAX_STREAM_THINKING_BLOCKS,
   MAX_STREAM_TOOL_CALLS,
+  mayLackFinalEvent,
   nonEmptyString,
   notePieceOfAnswer,
   readSseLines,
@@ -46,6 +48,14 @@ import {
   type ParsedLlmResponse,
   type ThinkingBlockRecord,
 } from './wire-shared.ts';
+
+/** The connections that take their key as `Authorization: Bearer`, as was found out by asking. */
+const BEARER_ADDRESSES = new Set<string>();
+
+function setKeyHeader(headers: Record<string, string>, key: string, isBearer: boolean): void {
+  deleteHeaderCaseInsensitive(headers, isBearer ? 'x-api-key' : 'authorization');
+  setHeaderCaseInsensitive(headers, isBearer ? 'authorization' : 'x-api-key', isBearer ? `Bearer ${key}` : key);
+}
 
 function decodeBedrockEventStreamHeaders(headerBytes: Uint8Array, decoder: TextDecoder): Map<string, string> {
   const headers = new Map<string, string>();
@@ -649,6 +659,9 @@ export async function callAnthropic(
   } else {
     const v1Base = /\/v1$/i.test(base) ? base : `${base}/v1`;
     anthropicUrl = `${v1Base}/messages`;
+    if (endpoint.isConnection && endpoint.apiKey && BEARER_ADDRESSES.has(base) && !hasHeaderCaseInsensitive(headers, 'authorization')) {
+      setKeyHeader(headers, endpoint.apiKey, true);
+    }
   }
 
   const allSecrets = collectEndpointSecrets(endpoint, secretValues);
@@ -690,7 +703,7 @@ export async function callAnthropic(
 
   return withRetry(
     async (): Promise<ParsedLlmResponse> => {
-      const resp = await fetchProviderOnce(
+      const request = (): Promise<Response> => fetchProviderOnce(
         fetchImpl,
         anthropicUrl,
         buildAnthropicInit,
@@ -700,6 +713,24 @@ export async function callAnthropic(
           ...(endpoint.resolvedAddresses ? { resolvedAddresses: endpoint.resolvedAddresses } : {}),
         },
       );
+      let resp: Response;
+      try {
+        resp = await request();
+      } catch (error) {
+        const isRefused = error instanceof ProviderHttpError && (error.statusCode === 401 || error.statusCode === 403);
+        if (!isRefused || !endpoint.isConnection || !endpoint.apiKey || hasHeaderCaseInsensitive(endpoint.headers ?? {}, 'authorization')) throw error;
+        // Not every proxy for this format takes the key the way Anthropic does.
+        const isBearer = BEARER_ADDRESSES.has(base);
+        setKeyHeader(headers, endpoint.apiKey, !isBearer);
+        try {
+          resp = await request();
+        } catch {
+          setKeyHeader(headers, endpoint.apiKey, isBearer);
+          throw error;
+        }
+        if (isBearer) BEARER_ADDRESSES.delete(base);
+        else BEARER_ADDRESSES.add(base);
+      }
 
       let text = '';
       let accumulatedChars = 0;
@@ -981,8 +1012,9 @@ export async function callAnthropic(
 
       const classified = await classifyResponseStream(resp);
       if (classified.kind === 'sse' && classified.stream) {
-        await readSseLines(classified.stream, handleAnthropicEvent);
-        if (!sawMessageStop && finishReason === undefined) {
+        await readSseLines(classified.stream, handleAnthropicEvent, { isFinished: () => sawMessageStop });
+        const hasAnswer = text !== '' || toolCalls.length > 0 || [...activeBlocks.values()].some((block) => block.kind === 'tool_use');
+        if (!sawMessageStop && finishReason === undefined && !(hasAnswer && mayLackFinalEvent(endpoint))) {
           throw new ProviderHttpError(`${anthropicLabel} stream ended prematurely before completion`, { statusCode: 502 });
         }
         for (const remaining of activeBlocks.values()) finalizeBlock(remaining);
@@ -1023,7 +1055,8 @@ export async function callAnthropic(
         }
         finishReason = typeof json.stop_reason === 'string' ? json.stop_reason : undefined;
         if (!Array.isArray(json.content)) {
-          throw new ProviderHttpError(`${anthropicLabel} returned missing or malformed content array`, { statusCode: 502 });
+          const said = errorInAnswer(asRecord(rawJson) ?? {}, allSecrets);
+          throw new ProviderHttpError(said ? `${anthropicLabel} error: ${said}` : `${anthropicLabel} returned missing or malformed content array`, { statusCode: 502 });
         }
         for (const rawBlock of Array.isArray(json.content) ? json.content : []) {
           const blockRec = asRecord(rawBlock);

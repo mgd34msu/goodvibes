@@ -60,6 +60,7 @@ export const SETTINGS_SEARCH_INDEX: ReadonlyArray<{
 }> = [
   { section: 'harnesses', title: 'Default Harness & Per-Provider CLI Routing', keywords: 'harness driver claude codex opencode muse acp antigravity subscription routing quota usage tool rounds maxToolRounds unlimited' },
   { section: 'providers', title: 'Native Providers & Reasoning Effort', keywords: 'provider api key openai anthropic gemini ollama groq deepseek reasoning effort' },
+  { section: 'providers', title: 'Connections', keywords: 'connection proxy model server local address base url custom provider openai compatible' },
   { section: 'permissions', title: 'Permission Mode, Decisions System (Jev) & Fallbacks', keywords: 'permission mode jev system one decision model fallback endpoint keyless local never-run rules' },
   { section: 'voice', title: 'Voice TTS & STT Settings', keywords: 'voice speech audio tts stt microphone whisper elevenlabs synthesize transcribe' },
   { section: 'remote', title: 'Remote Pairing & QR Code', keywords: 'remote pair qr code mobile phone device token handoff' },
@@ -86,6 +87,8 @@ export interface ProviderEntry {
   readonly defaultModels?: readonly string[] | undefined;
   readonly apiKeyEnv?: string | undefined;
   readonly configured: boolean;
+  /** A proxy or model server the user added. */
+  readonly isConnection?: boolean | undefined;
 }
 
 export interface PolicyRuleEntry {

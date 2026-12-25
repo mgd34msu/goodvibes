@@ -48,6 +48,23 @@ export interface NativeProviderEndpoint {
   readonly vertexRegion?: string | undefined;
   readonly resolvedAddresses?: readonly string[] | undefined;
   readonly localOnly?: boolean | undefined;
+  /** A connection of `providers.json`. */
+  readonly isConnection?: boolean | undefined;
+  /** It takes requests without a key. */
+  readonly isKeyless?: boolean | undefined;
+}
+
+/** Whether a request can be sent: there is a key, or none is needed. */
+export function canReach(endpoint: NativeProviderEndpoint): boolean {
+  return Boolean(endpoint.apiKey || endpoint.awsSigV4 || endpoint.localOnly || endpoint.isKeyless) || endpoint.kind === 'ollama';
+}
+
+/**
+ * Proxies and local servers often leave out the event that ends a reply. Theirs is whole when the stream
+ * ends in order; one that breaks off ends with an error.
+ */
+export function mayLackFinalEvent(endpoint: NativeProviderEndpoint): boolean {
+  return endpoint.isConnection === true || endpoint.localOnly === true;
 }
 
 export interface ThinkingBlockRecord {
@@ -615,10 +632,15 @@ export function compactConversationHistory(
   ];
 }
 
+/** Reads until the stream ends, or until its last event where a server then leaves the connection open. */
 export async function readSseLines(
   stream: ReadableStream<Uint8Array>,
   onData: (data: string) => void,
-  options?: { readonly maxTotalBytes?: number | undefined },
+  options?: {
+    readonly maxTotalBytes?: number | undefined;
+    /** The last event has come. */
+    readonly isFinished?: (() => boolean) | undefined;
+  },
 ): Promise<{ readonly sawDone: boolean }> {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
@@ -849,6 +871,11 @@ export async function readSseLines(
       if (buf.length > MAX_SSE_BUFFER_BYTES) {
         throw new Error(`Provider SSE stream exceeded ${MAX_SSE_BUFFER_BYTES} byte buffer cap`);
       }
+      if (sawDone || options?.isFinished?.()) {
+        finished = true;
+        await reader.cancel().catch(() => {});
+        break;
+      }
     }
     return { sawDone };
   } catch (err) {
@@ -1034,6 +1061,43 @@ export function classifyOpenAiErrorStatus(err?: { readonly status?: unknown; rea
   return 500;
 }
 
+const MAX_ERROR_TEXT_CHARS = 400;
+const ERROR_TEXT_FIELDS = ['error', 'message', 'msg', 'detail', 'details', 'error_description', 'title'];
+
+function errorTextIn(value: unknown, depth = 0): string | undefined {
+  if (typeof value === 'string') return value.trim() || undefined;
+  if (Array.isArray(value)) return errorTextIn(value[0], depth + 1);
+  const record = depth > 4 ? null : asRecord(value);
+  if (!record) return undefined;
+  for (const field of ERROR_TEXT_FIELDS) {
+    const text = errorTextIn(record[field], depth + 1);
+    if (text) return text;
+  }
+  return undefined;
+}
+
+/** What an error answer says, wherever a proxy puts it: in one of several fields, in an HTML page or as plain text. */
+export function readableErrorBody(body: string): string | undefined {
+  const written = body.trim();
+  if (written.startsWith('<')) {
+    const page = /<title[^>]*>([^<]+)</i.exec(written) ?? /<h1[^>]*>([^<]+)</i.exec(written);
+    return page?.[1]?.replace(/\s+/g, ' ').trim().slice(0, MAX_ERROR_TEXT_CHARS) || undefined;
+  }
+  let text: string | undefined;
+  try {
+    text = errorTextIn(JSON.parse(written));
+  } catch {
+    // Plain text
+  }
+  return (text ?? written).slice(0, MAX_ERROR_TEXT_CHARS) || undefined;
+}
+
+/** What a proxy says in an answer that is none, sent as a success and without the `error` the formats have. */
+export function errorInAnswer(answer: Readonly<Record<string, unknown>>, secretValues: readonly string[]): string | undefined {
+  const text = errorTextIn({ message: answer['message'], msg: answer['msg'], detail: answer['detail'] });
+  return text === undefined ? undefined : redactKnownValues(text, secretValues).slice(0, MAX_ERROR_TEXT_CHARS);
+}
+
 export async function buildHttpError(
   label: string,
   resp: Response,
@@ -1045,7 +1109,8 @@ export async function buildHttpError(
   const safeBody = redactKnownValues(rawBody, secretValues);
   const retryAfterMs = parseRetryAfterMs(resp.headers.get('retry-after'));
   const errorCode = extractErrorCodeFromBody(safeBody);
-  return new ProviderHttpError(`${label} HTTP ${resp.status}: ${safeBody.slice(0, 400)}`, {
+  const shown = safeBody.trimStart().startsWith('<') ? readableErrorBody(safeBody) ?? 'a web page' : safeBody.slice(0, MAX_ERROR_TEXT_CHARS);
+  return new ProviderHttpError(`${label} HTTP ${resp.status}: ${shown}`, {
     statusCode: resp.status,
     body: safeBody,
     retryAfterMs,

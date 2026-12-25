@@ -32,6 +32,7 @@ import {
   setWakeSettingsInStorage,
 } from '../lib/voice/wake-settings.ts';
 import { AutonomySlider } from './AutonomySlider.tsx';
+import { Connections } from './Connections.tsx';
 import { ImportButton } from './ImportButton.tsx';
 import { resolveProviderDisplayName } from './ModelPicker.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
@@ -445,10 +446,10 @@ export function SettingsModal(props: {
   const q =search.trim().toLowerCase();
   const filteredModules = modules.filter((m) => !q || m.name.toLowerCase().includes(q) || m.description.toLowerCase().includes(q) || m.id.includes(q));
   const filteredProviders = providers.filter(
-    (p) => !q
+    (p) => !p.isConnection && (!q
       || resolveProviderDisplayName(p).toLowerCase().includes(q)
       || p.id.toLowerCase().includes(q)
-      || (p.defaultModels ?? []).some((m) => m.toLowerCase().includes(q)),
+      || (p.defaultModels ?? []).some((m) => m.toLowerCase().includes(q))),
   );
 
   const activeMeta = SETTINGS_SECTION_META[section];
@@ -933,6 +934,18 @@ export function SettingsModal(props: {
                     </div>
                   )}
                 </div>
+                {client && (
+                  <Connections
+                    client={client}
+                    onNotify={onNotify}
+                    onChanged={() => {
+                      const reqHostGen = hostGenRef.current;
+                      void client.call<{ providers: ProviderEntry[] }>('providers.list', {}).then((r) => {
+                        if (isCurrentHost(client, reqHostGen)) setProviders(r.providers);
+                      }).catch(() => {});
+                    }}
+                  />
+                )}
                 <div className="gv-card">
                   <strong>Built-In Native Providers ({filteredProviders.length})</strong>
                   {filteredProviders.map((p) => (

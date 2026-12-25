@@ -90,11 +90,13 @@ import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './tool-batch.ts';
 import { ToolPictures } from './tool-pictures.ts';
 import { executeToolCallRound } from './tool-round-executor.ts';
 import {
+  canReach,
   compactConversationHistory,
   deduplicateToolCallIds,
   failToolCallsFromTruncatedMessage,
   isAbortLikeError,
   isTruncatedStopReason,
+  isUnresolvedSecretRef,
   lookupCredentialAsync,
   MAX_COMPLETION_REPAIR_ROUNDS,
   parseLocalEnvEndpoints,
@@ -116,19 +118,39 @@ import {
   type RotateEndpointPoolSlotResult,
 } from './credential-pool.ts';
 import { HeaderRateLimitTracker } from './usage-probe.ts';
-import { callOpenAiCompatible } from './wire-openai-chat.ts';
+import { callOpenAiCompatible, forgetRefusedFields } from './wire-openai-chat.ts';
 import { callOpenAiResponses } from './wire-openai-responses.ts';
 import { callAnthropic } from './wire-anthropic.ts';
 import { callGemini } from './wire-gemini.ts';
 import {
+  connectionKey,
+  connectionMark,
   discoverProviderModelsLive,
   listProvidersWithStatus,
   listProvidersWithStatusAsync,
-  loadCustomProviders,
   resolveLiveProviderEndpoint,
   type ProviderDiscoveryContext,
 } from './provider-discovery.ts';
+import type { ConnectionNet, ListedModel } from './connection-check.ts';
+import { loadCustomProviders } from './connection-file.ts';
 
+export {
+  connectionKeyName,
+  connectionKeyPart,
+  readConnectionFile,
+  removeConnection,
+  writeConnection,
+  type ConnectionEntry,
+} from './connection-file.ts';
+export {
+  askConnection,
+  checkConnection,
+  keyProblem,
+  readConnectionModels,
+  type CheckedConnection,
+  type ConnectionNet,
+  type ListedModel,
+} from './connection-check.ts';
 export {
   BUILTIN_PROVIDER_MAP,
   BUILTIN_PROVIDERS,
@@ -586,6 +608,38 @@ export class NativeAgentDriver implements AgentDriver {
     return discoverProviderModelsLive(this.discoveryContext(), providerId);
   }
 
+  /** How an address is asked that is no provider yet. */
+  connectionNet(): ConnectionNet {
+    return { fetchImpl: this.options.fetchImpl, dnsLookupFn: this.options.dnsLookupFn };
+  }
+
+  /** The key of a connection as it is set up, if it has one. */
+  async connectionKey(id: string): Promise<string | undefined> {
+    const spec = this.loadCustomProviders().find((p) => p.id === id);
+    return spec && connectionKey(spec, this.options.env ?? process.env, this.options);
+  }
+
+  /** A key as it was typed in: itself, or what a reference into a password manager leads to. */
+  async typedKey(typed: string): Promise<string | undefined> {
+    return isUnresolvedSecretRef(typed)
+      ? lookupCredentialAsync(typed, {}, this.options.secretResolverAsync, this.options.secretResolver)
+      : typed;
+  }
+
+  /** Takes over what was just read of a connection, so that its models are there at once, or forgets one that is gone. */
+  connectionChanged(id: string, listed: readonly ListedModel[] = []): void {
+    this.providerHealth.clearProvider(id);
+    forgetRefusedFields();
+    const spec = this.loadCustomProviders().find((p) => p.id === id);
+    if (!spec || listed.length === 0) {
+      this.modelCatalog.forgetList(id);
+      return;
+    }
+    this.modelCatalog.keepList(id, listed.map((model) => `${id}/${model.id}`), connectionMark(spec));
+    this.contextWindows.recordProviderReportedWindows(listed.flatMap(({ id: model, window }) =>
+      (window === undefined ? [] : [[`${id}/${model}`, window] as const])));
+  }
+
   /** Return lowercased IDs of configured custom providers (including GOODVIBES_LOCAL_ENDPOINTS) for prefix parsing. */
   private getCustomProviderIds(): ReadonlySet<string> {
     const env = this.options.env ?? process.env;
@@ -767,9 +821,7 @@ export class NativeAgentDriver implements AgentDriver {
         if (!freshEp || warmSignal.aborted || closed || turnInFlight || currentAbort !== null || lastWarmEndpoint !== initial) {
           return { cacheHit: false };
         }
-        const isWarmEndpointReady =
-          Boolean(freshEp.apiKey) || Boolean(freshEp.awsSigV4) || Boolean(freshEp.localOnly) || Boolean(resolvedFresh?.fromCustomResolver);
-        if (!isWarmEndpointReady) return { cacheHit: false };
+        if (!canReach(freshEp) && !resolvedFresh?.fromCustomResolver) return { cacheHit: false };
         const ep = freshEp;
         if (ep.kind !== 'anthropic') return { cacheHit: false };
         lastWarmEndpoint = { ep: freshEp, model: mdl };
@@ -994,7 +1046,7 @@ export class NativeAgentDriver implements AgentDriver {
           const { ep, slotId: candSlotId } = bindPoolCredential(cand, rawEp, candCustomIds);
           const candPrefix = parseProviderModel(cand, candCustomIds).provider ?? '';
           const spec = BUILTIN_PROVIDER_MAP.get(candPrefix) ?? candCustomProviders.find((p) => p.id.toLowerCase() === candPrefix);
-          const isReady = Boolean(ep.apiKey) || Boolean(ep.awsSigV4) || fromCustomResolver || Boolean(spec?.localOnly) || ep.kind === 'ollama';
+          const isReady = canReach(ep) || fromCustomResolver;
           if (isReady) {
             const provKey = normalizeHealthProviderKey(candPrefix || ep.kind);
             const heldUnhealthy = this.providerHealth.getProviderStatus(provKey) !== undefined;
@@ -1918,13 +1970,9 @@ export class NativeAgentDriver implements AgentDriver {
                     continue;
                   }
                   const { ep: rawFbEp, fromCustomResolver: fbFromCustomResolver } = fbResolved;
-                  const fbCustomProviders = this.loadCustomProviders();
-                  const fbCustomIds = new Set(fbCustomProviders.map((p) => p.id.toLowerCase()));
+                  const fbCustomIds = new Set(this.loadCustomProviders().map((p) => p.id.toLowerCase()));
                   const { ep: fbEp, slotId: fbSlotId } = bindPoolCredential(fbModel, rawFbEp, fbCustomIds);
-                  const fbPrefix = parseProviderModel(fbModel, fbCustomIds).provider ?? '';
-                  const fbSpec = BUILTIN_PROVIDER_MAP.get(fbPrefix) ?? fbCustomProviders.find((p) => p.id.toLowerCase() === fbPrefix);
-                  const fbReady = Boolean(fbEp.apiKey) || Boolean(fbEp.awsSigV4) || fbFromCustomResolver || Boolean(fbSpec?.localOnly) || fbEp.kind === 'ollama';
-                  if (!fbReady) {
+                  if (!canReach(fbEp) && !fbFromCustomResolver) {
                     failedModelsThisTurn.add(fbModel);
                     fallbackErrors.push(`${fbModel}: missing credentials`);
                     continue;

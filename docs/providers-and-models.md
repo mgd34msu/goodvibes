@@ -14,9 +14,21 @@ GoodVibes v4.4.0 supports **54 built-in native providers**, custom user-defined 
 3. **Local loopback runtime probing**: Discovers running local models on **Ollama** (`127.0.0.1:11434`), **LM Studio** (`127.0.0.1:1234`), **llama.cpp** (`127.0.0.1:8080`), **vLLM** (`127.0.0.1:8000`), and **SGLang** (`127.0.0.1:30000`) (`free` / local tier — never misclassified as paid subscriptions).
 4. **On-demand refresh**: Press `Ctrl+R` inside `/model` or `/providers`, or click **Refresh** in WebUI / Desktop.
 
-### Custom Providers (`~/.goodvibes/v4/providers.json`)
+### Connections to Your Own Proxies and Model Servers
 
-Add private gateways, self-hosted inference servers, or OpenAI/Anthropic/Gemini-compatible endpoints in `~/.goodvibes/v4/providers.json` (JSON array or `{ "providers": [...] }`):
+A proxy (LiteLLM and others) or a model server of your own is a connection. In the web app connections are under **Settings → Providers → Connections**, in the terminal app at the top of `/providers`. **Add a connection** needs an address on this computer, in your network or on the internet, and a key if the server wants one:
+
+- The address may be written short (`localhost:4000`) or copied from an example request. GoodVibes finds out the format (OpenAI, Anthropic or Gemini) and adds `/v1` where it is needed.
+- When you save, GoodVibes reads the list of models of the address and says how many there are, or why it could not read them. Type in the names of the models if there is no list. A connection is also saved when its server does not answer.
+- Its models are in the model picker at once, as `<id>/<model>`. The id is made from the name when you add the connection and stays when you change the name.
+- **Test** asks the server whether it answers and takes the key. **Edit** and **Remove** are beside it. Removing one deletes its key. Conversations with its models stay.
+- The key is stored encrypted, not in the file.
+
+The agent lists connections with `connections_list`, and adds, changes and removes them with `connections_change`. The second one counts as a network action at your autonomy level.
+
+### The File of the Connections (`~/.goodvibes/v4/providers.json`)
+
+Connections are kept in `~/.goodvibes/v4/providers.json` (JSON array or `{ "providers": [...] }`). You can also write them there yourself. They then show up in the settings, and fields GoodVibes does not know stay as they are:
 
 ```json
 {
@@ -34,8 +46,9 @@ Add private gateways, self-hosted inference servers, or OpenAI/Anthropic/Gemini-
 ```
 
 - Supported `protocol` values: `"openai"` (default), `"anthropic"`, or `"gemini"`.
-- Set `"localOnly": true` for loopback-only servers.
-- Custom provider IDs must not collide with built-in provider IDs, the reserved `multi` prefix, or contain `/`, `:`, or whitespace. All base URLs pass canonical service-URL SSRF validation.
+- `apiKeyEnv` names an environment variable or a stored key. Leave it out if the server needs no key. A key that you type in the settings is used instead of it.
+- An id must not be that of a built-in provider or `multi`, and must not contain `/`, `:`, or whitespace. An entry that can't be used is shown in the settings with the reason.
+- The address must be `http` or `https`. Addresses that give out the credentials of a cloud machine are refused.
 
 ### Provider-First Navigation & Separated Search
 

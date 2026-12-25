@@ -85,6 +85,7 @@ import type {
   SettingsModalEntry,
   SubscriptionAuthKind,
 } from './modals.ts';
+import type { ConnectionScreen } from './connections.ts';
 import type { ImportScreen } from './modals/import-conversations.ts';
 import type { UsageScreen } from './modals/usage.ts';
 import type { PickerItem } from './palette.ts';
@@ -122,6 +123,7 @@ export type { WorkspaceModalKind } from '../commands.ts';
 
 export type ActiveWorkspaceModal =
   | ProgramAccountsScreen
+  | ConnectionScreen
   | {
       readonly kind: 'context';
       readonly sessionId?: string | undefined;

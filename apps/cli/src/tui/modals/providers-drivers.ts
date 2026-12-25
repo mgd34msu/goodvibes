@@ -2,6 +2,8 @@ import { basename } from 'node:path';
 import { rankProviders, type ProgramAccountRef } from '@goodvibes/client-runtime';
 import {
   ACCOUNT_STATE_LABELS,
+  CONNECTION_FORMAT_NAMES,
+  connectionKeyLine,
   FIRST_ACCOUNT,
   KEEPS_CONVERSATIONS,
   PROGRAM_NAMES,
@@ -10,6 +12,7 @@ import {
   programSetupAction,
   programVersionLine,
   updateForTerminal,
+  type Connection,
   type ProgramAccountStatus,
   type ProgramServer,
   type ProgramServerAction,
@@ -350,8 +353,15 @@ export interface ProviderModalEntry {
   readonly localOnly?: boolean | undefined;
   readonly subscriptionProvider?: SubscriptionAuthKind | undefined;
   readonly program?: ProgramAccountEntry | undefined;
+  /** A proxy or model server of the person's own; `new` is the row that adds one. */
+  readonly connection?: Connection | 'new' | undefined;
   readonly defaultModels: readonly string[];
   readonly modelCount?: number | undefined;
+}
+
+/** The row that adds a connection. `problem`: why `providers.json` can't be read. */
+export function newConnectionEntry(problem: string | undefined): ProviderModalEntry {
+  return { id: ' new', displayName: problem ?? 'a proxy or model server of your own', connection: 'new', configured: false, defaultModels: [] };
 }
 
 export interface ProviderOAuthModalState {
@@ -382,6 +392,7 @@ export function filterProviderModalEntries(
 ): ProviderModalEntry[] {
   const q = query.trim().toLowerCase();
   const base = providers.filter((p) => {
+    if (p.connection === 'new') return filter === 'all' && 'add a connection proxy model server'.includes(q);
     if (filter === 'subscriptions' && !hasOwnSignIn(p)) return false;
     if (filter === 'configured' && !p.configured) return false;
     if (filter === 'unconfigured' && p.configured) return false;
@@ -408,7 +419,7 @@ export function filterProviderModalEntries(
     ).map((r) => r.entry);
 
   if (!q) {
-    return toRankable(base);
+    return [...base.filter(({ connection }) => connection), ...toRankable(base.filter(({ connection }) => !connection))];
   }
 
   const exactMatches: ProviderModalEntry[] = [];
@@ -454,6 +465,26 @@ function programAccountLines({ status, method }: ProgramAccountEntry, showsEmail
       : []),
     ...(status.signIn?.isElsewhere ? [{ text: 'A sign-in is running on another device.', style: { fg: tokens.textMuted } }] : []),
     ...(status.help ? [{ text: said(status.help), style: { fg: tokens.textMuted } }] : []),
+  ];
+}
+
+function connectionLines(connection: Connection | 'new', entry: ProviderModalEntry, tokens: TuiThemeTokens): InsetLine[] {
+  if (connection === 'new') {
+    return [
+      { text: 'Connections', style: { fg: tokens.text, bold: true } },
+      { text: 'Proxies and model servers of your own: on this computer, in your network or on the internet. Their models are in the model picker.', style: { fg: tokens.textMuted } },
+      { text: '' },
+      { text: 'Press Enter to add one.', style: { fg: tokens.brand } },
+    ];
+  }
+  const said = (text: string): string => sanitizeDisplayText(text);
+  return [
+    { text: said(connection.name), style: { fg: tokens.text, bold: true } },
+    { text: said(connection.address), style: { fg: tokens.brand } },
+    { text: said(`${CONNECTION_FORMAT_NAMES[connection.format]} · ${connectionKeyLine(connection)}`), style: { fg: entry.configured ? tokens.textMuted : tokens.warning } },
+    ...(connection.problem ? [{ text: said(`Not used: ${connection.problem}`), style: { fg: tokens.warning } }] : []),
+    { text: '' },
+    { text: `Press Enter to test, change or remove it${entry.configured ? ', or Ctrl+O for its models' : ''}.`, style: { fg: tokens.brand } },
   ];
 }
 
@@ -525,26 +556,38 @@ export function buildProvidersModal(input: {
   const filtered = filterProviderModalEntries(input.providers, input.query, input.filter);
   const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
   const focused = filtered[clamped];
+  const providerCount = input.providers.filter((p) => p.connection !== 'new').length;
   const configuredCount = input.providers.filter((p) => p.configured).length;
   const subCount = input.providers.filter(hasOwnSignIn).length;
+  const foundCount = filtered.filter((p) => p.connection !== 'new').length;
 
-  const rows: KitRow[] = filtered.map((p, idx) => ({
-    mark: p.configured ? '●' : '○',
-    markFg: p.configured ? tokens.success : tokens.textFaint,
-    // The id of a further account of a program is a number that says nothing.
-    ...((p.program?.account.profileId ?? FIRST_ACCOUNT) === FIRST_ACCOUNT
-      ? { label: p.id, desc: p.displayName ?? p.id }
-      : { label: p.displayName }),
-    right: p.program
-      ? ACCOUNT_STATE_LABELS[p.program.status.state]
-      : p.subscriptionProvider
-        ? (p.configured ? 'sub · on' : 'OAuth sub')
-        : (p.modelCount && p.modelCount > 0 ? `${p.modelCount} ${p.modelCount === 1 ? 'model' : 'models'}` : p.configured ? 'ready' : 'off'),
-    rightFg: p.configured ? tokens.success : hasOwnSignIn(p) ? tokens.brand : tokens.textFaint,
-    muted: !p.configured && !hasOwnSignIn(p),
-    selected: idx === clamped,
-    hitId: `prov:${idx}`,
-  }));
+  const rows: KitRow[] = filtered.map((p, idx) => {
+    const place = { selected: idx === clamped, hitId: `prov:${idx}` };
+    if (p.connection === 'new') {
+      return { ...place, mark: '+', markFg: tokens.brand, label: 'Add a connection…', desc: sanitizeDisplayText(p.displayName) };
+    }
+    const modelCount = p.modelCount && p.modelCount > 0 ? `${p.modelCount} ${p.modelCount === 1 ? 'model' : 'models'}` : undefined;
+    return {
+      ...place,
+      mark: p.configured ? '●' : '○',
+      markFg: p.configured ? tokens.success : tokens.textFaint,
+      ...(p.connection
+        ? { label: sanitizeDisplayText(p.connection.name), desc: sanitizeDisplayText(p.connection.address) }
+        // The id of a further account of a program is a number that says nothing.
+        : (p.program?.account.profileId ?? FIRST_ACCOUNT) === FIRST_ACCOUNT
+          ? { label: p.id, desc: p.displayName ?? p.id }
+          : { label: p.displayName }),
+      right: p.connection?.problem
+        ? 'not used'
+        : p.program
+          ? ACCOUNT_STATE_LABELS[p.program.status.state]
+          : p.subscriptionProvider
+            ? (p.configured ? 'sub · on' : 'OAuth sub')
+            : modelCount ?? (p.configured ? 'ready' : 'off'),
+      rightFg: p.configured ? tokens.success : hasOwnSignIn(p) ? tokens.brand : tokens.textFaint,
+      muted: !p.configured && !hasOwnSignIn(p),
+    };
+  });
   if (rows.length === 0) {
     rows.push({ label: 'No providers match the active filter.', muted: true });
   }
@@ -559,16 +602,18 @@ export function buildProvidersModal(input: {
             : [['⏎', 'submit code/url'], ['ctrl+y', 'copy url'], ['esc', 'cancel']])
         : [
             ['↑↓', 'move'],
-            ...(focused?.program && !focused.program.method ? [] : [['⏎', focused && hasOwnSignIn(focused) ? 'sign in' : 'configure'] as const]),
+            ...(focused?.program && !focused.program.method
+              ? []
+              : [['⏎', focused?.connection ? (focused.connection === 'new' ? 'add' : 'open') : focused && hasOwnSignIn(focused) ? 'sign in' : 'configure'] as const]),
             ['ctrl+o', 'models'],
-            ...(focused?.program && !focused.program.status.canSignOut ? [] : [['ctrl+x', 'sign out'] as const]),
+            ...(focused?.connection || (focused?.program && !focused.program.status.canSignOut) ? [] : [['ctrl+x', 'sign out'] as const]),
             ...(focused?.program?.status.email ? [['ctrl+e', 'email'] as const] : []),
             ['esc', 'close'],
           ];
 
   const frame = beginModal(input.cols, input.rows, {
     title: 'Providers & Auth',
-    sub: `${configuredCount} of ${input.providers.length} configured${input.refreshing ? ' · refreshing…' : ''}`,
+    sub: `${configuredCount} of ${providerCount} configured${input.refreshing ? ' · refreshing…' : ''}`,
     hints,
     height: fitModalPresetHeight(input.rows, 'workspace'),
     center: true,
@@ -576,17 +621,17 @@ export function buildProvidersModal(input: {
     isLight: input.isLight,
   });
 
-  searchRow(frame, frame.top, input.query, 'Search providers, subscriptions, or env keys', `${filtered.length} ${filtered.length === 1 ? 'provider' : 'providers'}`);
+  searchRow(frame, frame.top, input.query, 'Search providers, subscriptions, or env keys', `${foundCount} ${foundCount === 1 ? 'provider' : 'providers'}`);
   if (frame.top + 2 <= frame.bottom) {
     drawTabs(
       frame.canvas,
       frame.l,
       frame.top + 2,
       [
-        { id: 'pfilt:all', label: `all (${input.providers.length})`, active: input.filter === 'all' },
+        { id: 'pfilt:all', label: `all (${providerCount})`, active: input.filter === 'all' },
         { id: 'pfilt:subscriptions', label: `subscriptions (${subCount})`, active: input.filter === 'subscriptions' },
         { id: 'pfilt:configured', label: `ready (${configuredCount})`, active: input.filter === 'configured' },
-        { id: 'pfilt:unconfigured', label: `off (${input.providers.length - configuredCount})`, active: input.filter === 'unconfigured' },
+        { id: 'pfilt:unconfigured', label: `off (${providerCount - configuredCount})`, active: input.filter === 'unconfigured' },
         { id: 'prefresh', label: input.refreshing ? '⟳ refreshing' : '↻ refresh', active: Boolean(input.refreshing) },
       ],
       frame.r,
@@ -655,6 +700,8 @@ export function buildProvidersModal(input: {
         );
       }
       lines.push(...submodeLines);
+    } else if (focused?.connection) {
+      lines.push(...connectionLines(focused.connection, focused, tokens));
     } else if (focused?.program) {
       lines.push(...programAccountLines(focused.program, input.showsEmail ?? false, tokens));
       const previewModels = focused.defaultModels.slice(0, 3);

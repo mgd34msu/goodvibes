@@ -18,7 +18,6 @@ import {
   removeProgramAccount,
   signInRef,
   signOutOfProgram,
-  type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import {
   ACCOUNT_STATE_LABELS,
@@ -49,9 +48,21 @@ import {
   type PublicAgent,
 } from '@goodvibes/contracts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
-import type { AccountsEditorView, AccountsLine, AccountsRow, AccountsView } from './modals/program-accounts.ts';
+import type { PageLine } from './modals/pages.ts';
+import {
+  escapeOnPage,
+  pagesOnScreen,
+  PagesVisit,
+  pressOnPage,
+  rowOfHit,
+  typeOnPage,
+  type PageEditor,
+  type Pages,
+  type PagesOnScreen,
+  type Row as PagesRow,
+  type View as PagesView,
+} from './pages.ts';
 import { getActiveSession, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
-import { deleteLastCodePoint } from './width.ts';
 
 type AccountPage =
   | { readonly at: 'list' | 'programs' | 'agents' }
@@ -60,43 +71,23 @@ type AccountPage =
   | { readonly at: 'variable' | 'new-variable'; readonly account: AccountRef; readonly name: string }
   | { readonly at: 'model'; readonly account: AccountRef; readonly model: string };
 
-interface Editor {
-  readonly label: string;
-  readonly help?: string | undefined;
-  readonly isHidden?: boolean | undefined;
-  /** What it held when it was opened. */
-  readonly before: string;
-  text: string;
-  /** Esc was pressed once with something typed. */
-  isLeaving?: boolean | undefined;
-  readonly problemOf?: ((text: string) => string | undefined) | undefined;
-  readonly save: (visit: AccountsVisit, text: string) => void;
-}
-
 interface UsageWindow {
   readonly label: string;
   readonly usedPct?: number | undefined;
 }
 
-export interface ProgramAccountsScreen {
+export interface ProgramAccountsScreen extends Pages<AccountPage, AccountsVisit> {
   readonly kind: 'program-accounts';
-  /** The pages gone through to the one shown, each with the row that was selected on it. */
-  readonly path: Array<{ readonly page: AccountPage; selectedIndex: number }>;
-  selectedIndex: number;
   answer?: { readonly list: ProgramAccountList; readonly live: readonly ProgramAccountSettings[] | undefined } | undefined;
   readonly statuses: Map<string, ProgramAccountStatus>;
   readonly limits: Map<string, readonly UsageWindow[]>;
   readonly models: Map<string, ProgramModels>;
   agents?: readonly PublicAgent[] | undefined;
-  search: string;
-  editor?: Editor | undefined;
-  statusNotice?: string | undefined;
 }
 
-type Row = AccountsRow & { readonly run?: ((visit: AccountsVisit) => void) | undefined };
-interface View extends Omit<AccountsView, 'rows'> {
-  readonly rows: readonly Row[];
-}
+type Editor = PageEditor<AccountsVisit>;
+type Row = PagesRow<AccountsVisit>;
+type View = PagesView<AccountsVisit>;
 type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal' | 'openWorkspaceModal'>;
 
 const keyOf = (account: AccountRef): string => programAccountKey(signInRef(account));
@@ -107,37 +98,13 @@ function accountsNow(tui: TuiSessionState, { answer }: ProgramAccountsScreen): r
   return (answer && (live === undefined || answer.live === live) ? answer.list.accounts : live) ?? [];
 }
 
-/** One visit to the screen; it has ended when another screen or another host is shown. */
-class AccountsVisit {
-  private readonly client: TuiSessionState['client'];
-  private readonly hostGen: number;
-
-  constructor(
-    readonly tui: TuiSessionState,
-    readonly actions: Actions,
-    readonly screen: ProgramAccountsScreen,
-  ) {
-    this.client = tui.client;
-    this.hostGen = tui.hostGen;
+class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccountsScreen> {
+  constructor(tui: TuiSessionState, private readonly actions: Actions, screen: ProgramAccountsScreen) {
+    super(tui, actions.renderNow, screen);
   }
 
-  readonly call: ProgramRpcCall = (method, params, options) => this.client.call(method, params, options);
-
-  readonly isOver = (): boolean =>
-    this.tui.closed || this.tui.hostGen !== this.hostGen || this.tui.activeWorkspaceModal !== this.screen;
-
-  say(text: string | undefined): void {
-    if (this.isOver()) return;
-    this.screen.statusNotice = text;
-    this.actions.renderNow();
-  }
-
-  /** Does something the service may refuse, and says so then. */
-  attempt(work: () => Promise<unknown>, said?: string): void {
-    void work().then(
-      () => { if (said) this.say(said); },
-      (err: unknown) => this.say(err instanceof Error ? err.message : String(err)),
-    );
+  protected leave(): void {
+    this.actions.closeModal(null);
   }
 
   get accounts(): readonly ProgramAccountSettings[] {
@@ -175,13 +142,9 @@ class AccountsVisit {
     if (!this.isOver()) this.actions.renderNow();
   }
 
-  open(page: AccountPage, selectedIndex = 0): void {
+  override open(page: AccountPage, selectedIndex = 0): void {
     const { screen } = this;
-    const shown = screen.path.at(-1);
-    if (shown) shown.selectedIndex = screen.selectedIndex;
-    screen.path.push({ page, selectedIndex });
-    screen.selectedIndex = selectedIndex;
-    this.clear();
+    super.open(page, selectedIndex);
     if (page.at === 'account') {
       if (this.accounts.find((account) => sameAccount(account, page.account))?.isOn) {
         void this.readStatus(page.account).catch(() => {});
@@ -192,32 +155,6 @@ class AccountsVisit {
     } else if (page.at === 'agents') {
       this.attempt(async () => { screen.agents = await loadPublicAgents(this.call).then((agents) => agents.filter(({ command }) => command)); });
     }
-    this.actions.renderNow();
-  }
-
-  /** Goes back `pages` pages; from the first one the screen closes. */
-  back(pages = 1): void {
-    const { path } = this.screen;
-    if (path.length <= pages) {
-      this.actions.closeModal(null);
-      return;
-    }
-    path.splice(-pages);
-    this.screen.selectedIndex = path.at(-1)?.selectedIndex ?? 0;
-    this.clear();
-    this.actions.renderNow();
-  }
-
-  private clear(): void {
-    this.screen.editor = undefined;
-    this.screen.search = '';
-    this.screen.statusNotice = undefined;
-  }
-
-  edit(editor: Omit<Editor, 'text'>): void {
-    this.screen.statusNotice = undefined;
-    this.screen.editor = { ...editor, text: editor.before };
-    this.actions.renderNow();
   }
 
   /** The editor stays open until the service has taken the change. */
@@ -341,7 +278,7 @@ function accountView(tui: TuiSessionState, screen: ProgramAccountsScreen, accoun
   const { projectId } = getActiveSession(tui);
   const project = tui.client.getState().projects.find(({ id }) => id === projectId);
   const isFirst = account.id === FIRST_ACCOUNT;
-  const lines: AccountsLine[] = account.isOn
+  const lines: PageLine[] = account.isOn
     ? [
         ...(status ? [{ text: [programAccountLine(status), status.version ? `Version ${status.version}` : ''].filter(Boolean).join('. ') }] : []),
         ...(limits.length > 0
@@ -769,28 +706,8 @@ function shownView(tui: TuiSessionState, screen: ProgramAccountsScreen): View {
 
 // --- The screen --------------------------------------------------------------------------------------
 
-/** What is drawn; everything that can change on the screen is in it. */
-export function programAccountsOnScreen(tui: TuiSessionState, screen: ProgramAccountsScreen): {
-  readonly view: AccountsView;
-  readonly machine: string | undefined;
-  readonly selectedIndex: number;
-  readonly editor: AccountsEditorView | undefined;
-  readonly notice: string | undefined;
-} {
-  const { editor } = screen;
-  return {
-    view: shownView(tui, screen),
-    machine: screen.answer?.list.machine,
-    selectedIndex: screen.selectedIndex,
-    editor: editor && {
-      label: editor.label,
-      help: editor.help,
-      isHidden: editor.isHidden === true,
-      text: editor.text,
-      problem: editor.problemOf?.(editor.text),
-    },
-    notice: screen.statusNotice,
-  };
+export function programAccountsOnScreen(tui: TuiSessionState, screen: ProgramAccountsScreen): PagesOnScreen & { readonly machine: string | undefined } {
+  return { ...pagesOnScreen(screen, shownView(tui, screen)), machine: screen.answer?.list.machine };
 }
 
 /** `wanted`: the program whose first account is selected. */
@@ -819,35 +736,8 @@ export function openProgramAccounts(tui: TuiSessionState, actions: Actions, want
 
 /** Esc: out of the line that is typed in, then a page back. */
 export function leaveProgramAccounts(tui: TuiSessionState, actions: Actions, screen: ProgramAccountsScreen): void {
-  const { editor } = screen;
-  if (editor && editor.text !== editor.before && !editor.isLeaving) {
-    editor.isLeaving = true;
-    screen.statusNotice = 'Esc again drops what you typed. Enter keeps it.';
-  } else if (editor) {
-    screen.editor = undefined;
-    screen.statusNotice = undefined;
-  } else if (screen.search) {
-    screen.search = '';
-    screen.selectedIndex = 0;
-  } else {
-    new AccountsVisit(tui, actions, screen).back();
-    return;
-  }
-  actions.renderNow();
-}
-
-export function typeInProgramAccounts(actions: Actions, screen: ProgramAccountsScreen, text: string, isSearchable: boolean): void {
-  if (screen.editor) {
-    screen.editor.text += text;
-    screen.editor.isLeaving = false;
-  } else if (isSearchable) {
-    screen.search += text;
-    screen.selectedIndex = 0;
-  } else {
-    return;
-  }
-  screen.statusNotice = undefined;
-  actions.renderNow();
+  if (escapeOnPage(screen)) actions.renderNow();
+  else new AccountsVisit(tui, actions, screen).back();
 }
 
 export function handleProgramAccountsKey(
@@ -857,58 +747,22 @@ export function handleProgramAccountsKey(
   ev: ModalKeyEvent,
   nav: ModalNav,
 ): void {
-  const { editor } = screen;
   const visit = new AccountsVisit(tui, actions, screen);
-  if (editor) {
-    if (ev.name === 'return') {
-      if (editor.problemOf?.(editor.text)) return;
-      if (editor.text === editor.before && editor.before) screen.editor = undefined;
-      else editor.save(visit, editor.text);
-    } else if (ev.name === 'backspace') {
-      editor.text = deleteLastCodePoint(editor.text);
-    } else if (ev.ctrl && ev.name === 'u') {
-      editor.text = '';
-    } else if (ev.char && !ev.ctrl && !ev.alt) {
-      typeInProgramAccounts(actions, screen, ev.char, false);
-      return;
-    }
-    actions.renderNow();
-    return;
-  }
-
-  const { rows, search } = shownView(tui, screen);
-  const last = Math.max(0, rows.length - 1);
-  const selected = Math.min(last, screen.selectedIndex);
-  if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
-    screen.selectedIndex = Math.max(0, selected - (ev.name === 'home' ? last : ev.name === 'pageup' ? 5 : 1));
-  } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
-    screen.selectedIndex = Math.min(last, selected + (ev.name === 'end' ? last : ev.name === 'pagedown' ? 5 : 1));
-  } else if (nav === 'choose' || ev.name === 'return') {
-    screen.selectedIndex = selected;
-    screen.statusNotice = undefined;
-    rows[selected]?.run?.(visit);
-  } else if (ev.name === 'backspace' && screen.search) {
-    screen.search = deleteLastCodePoint(screen.search);
-    screen.selectedIndex = 0;
-  } else if (ev.char === ' ' && screen.path.at(-1)?.page.at === 'list') {
-    const account = visit.accounts[selected];
+  if (ev.char === ' ' && !screen.editor && screen.path.at(-1)?.page.at === 'list') {
+    const account = visit.accounts[screen.selectedIndex];
     if (account) visit.turn(account, !account.isOn);
-  } else if (ev.char && !ev.ctrl && !ev.alt) {
-    typeInProgramAccounts(actions, screen, ev.char, search !== undefined);
-    return;
-  } else {
     return;
   }
-  actions.renderNow();
+  if (pressOnPage(screen, shownView(tui, screen), visit, ev, nav)) actions.renderNow();
 }
 
 export function pasteIntoProgramAccounts(tui: TuiSessionState, actions: Actions, screen: ProgramAccountsScreen, text: string): void {
-  typeInProgramAccounts(actions, screen, text, shownView(tui, screen).search !== undefined);
+  if (typeOnPage(screen, text, shownView(tui, screen).search !== undefined)) actions.renderNow();
 }
 
 export function clickProgramAccount(tui: TuiSessionState, actions: Actions, screen: ProgramAccountsScreen, hitId: string): void {
-  const at = hitId.startsWith('paccount:') ? Number.parseInt(hitId.slice('paccount:'.length), 10) : Number.NaN;
-  if (screen.editor || !Number.isInteger(at)) return;
+  const at = rowOfHit(hitId);
+  if (screen.editor || at === undefined) return;
   screen.selectedIndex = at;
   handleProgramAccountsKey(tui, actions, screen, { kind: 'key', name: 'return' }, 'choose');
 }

@@ -832,11 +832,57 @@ export class ModelCatalogService {
     return this.now() - cached.fetchedAt >= cached.ttlMs;
   }
 
-  /** The saved list of a provider; that of a subscription only while the account it belongs to is signed in. */
+  /**
+   * The saved list of a provider; that of a subscription only while the account it belongs to is signed in,
+   * that of a connection only while it leads to the same address.
+   */
   private savedList(provider: ProviderWithStatus): ProviderModelsCacheFile | undefined {
     const saved = this.loadProviderCacheFromDisk(provider.id);
-    if (!saved || !SUBSCRIPTION_PROVIDERS.has(provider.id.toLowerCase())) return saved;
+    if (!saved || !(provider.isConnection || SUBSCRIPTION_PROVIDERS.has(provider.id.toLowerCase()))) return saved;
     return provider.configured && saved.account === provider.account ? saved : undefined;
+  }
+
+  private nextProviderSeq(pid: string): number {
+    const next = (this.providerRefreshSeq.get(pid) ?? 0) + 1;
+    this.providerRefreshSeq.set(pid, next);
+    return next;
+  }
+
+  private saveList(pid: string, list: Pick<ProviderModelsCacheFile, 'models' | 'account'>, seq: number): ProviderModelsCacheFile {
+    this.providerLastCommittedSeq.set(pid, seq);
+    const entry: ProviderModelsCacheFile = {
+      version: 1,
+      fetchedAt: this.now(),
+      ttlMs: PROVIDER_MODELS_TTL_MS,
+      models: list.models,
+      ...(list.account ? { account: list.account } : {}),
+    };
+    this.providerCaches.set(pid, entry);
+    const path = this.getProviderCachePath(pid);
+    if (path) {
+      try { atomicWriteJson(path, entry); } catch { /* non-fatal */ }
+    }
+    return entry;
+  }
+
+  /** Takes over a list that was just read, so that its models are there at once. */
+  keepList(providerId: string, models: readonly string[], account: string): void {
+    this.hydrateFromDisk();
+    const pid = providerId.toLowerCase();
+    const { fetchedAt } = this.saveList(pid, { models: [...models], account }, this.nextProviderSeq(pid));
+    this.lastReports.set(pid, { providerId: pid, count: models.length, source: 'live', added: 0, removed: 0, listedAt: fetchedAt });
+  }
+
+  /** Drops what is known about the models of a provider that is gone or was changed. */
+  forgetList(providerId: string): void {
+    const pid = providerId.toLowerCase();
+    this.providerLastCommittedSeq.set(pid, this.nextProviderSeq(pid));
+    this.providerCaches.delete(pid);
+    this.lastReports.delete(pid);
+    const path = this.getProviderCachePath(pid);
+    if (path) {
+      try { rmSync(path, { force: true }); } catch { /* non-fatal */ }
+    }
   }
 
   /** Build the unified merged catalog synchronously from memory/disk caches + built-in defaults (instant, zero network). */
@@ -1248,12 +1294,6 @@ export class ModelCatalogService {
     let totalRemoved = 0;
     let refreshedProviders = 0;
 
-    const nextProviderSeq = (pid: string): number => {
-      const next = (this.providerRefreshSeq.get(pid) ?? 0) + 1;
-      this.providerRefreshSeq.set(pid, next);
-      return next;
-    };
-
     const refreshOneProvider = async (spec: ProviderWithStatus): Promise<void> => {
       const pid = spec.id.toLowerCase();
       const subscription = SUBSCRIPTION_PROVIDERS.has(pid);
@@ -1276,7 +1316,7 @@ export class ModelCatalogService {
           return;
         }
       }
-      const mySeq = nextProviderSeq(pid);
+      const mySeq = this.nextProviderSeq(pid);
       const runProvider = (async (): Promise<void> => {
         try {
           const discovered = await this.options.discoverProviderModels(pid);
@@ -1289,6 +1329,7 @@ export class ModelCatalogService {
           const defaultsSet = new Set(spec.defaultModels.map((m) => qualifyModel(pid, m).toLowerCase()));
           const isOnlyFallbackDefaults =
             !subscription
+            && !spec.isConnection
             && unique.length === spec.defaultModels.length
             && unique.every((m) => defaultsSet.has(m.toLowerCase()));
           // Never cache fallback defaultModels with a 1-hour TTL or overwrite an existing richer cache
@@ -1313,20 +1354,7 @@ export class ModelCatalogService {
           for (const m of prevSet) if (!nextSet.has(m)) removed += 1;
           totalAdded += added;
           totalRemoved += removed;
-          this.providerLastCommittedSeq.set(pid, mySeq);
-          const nowTs = this.now();
-          const entry: ProviderModelsCacheFile = {
-            version: 1,
-            fetchedAt: nowTs,
-            ttlMs: PROVIDER_MODELS_TTL_MS,
-            models: unique,
-            ...(spec.account ? { account: spec.account } : {}),
-          };
-          this.providerCaches.set(pid, entry);
-          const path = this.getProviderCachePath(pid);
-          if (path) {
-            try { atomicWriteJson(path, entry); } catch { /* non-fatal */ }
-          }
+          const { fetchedAt: nowTs } = this.saveList(pid, { models: unique, account: spec.account }, mySeq);
           refreshedProviders += 1;
           this.lastReports.set(pid, {
             providerId: pid,
@@ -1416,7 +1444,7 @@ export class ModelCatalogService {
               return;
             }
           }
-          const mySeq = nextProviderSeq(pid);
+          const mySeq = this.nextProviderSeq(pid);
           const runLocal = (async (): Promise<void> => {
             try {
               // Resolve secret references (`op://`, `secret://`, `goodvibes://`, `env:`, `file:`, etc.)
@@ -1464,19 +1492,7 @@ export class ModelCatalogService {
               for (const m of prevSet) if (!nextSet.has(m)) removed += 1;
               totalAdded += added;
               totalRemoved += removed;
-              this.providerLastCommittedSeq.set(pid, mySeq);
-              const nowTs = this.now();
-              const entry: ProviderModelsCacheFile = {
-                version: 1,
-                fetchedAt: nowTs,
-                ttlMs: PROVIDER_MODELS_TTL_MS,
-                models: unique,
-              };
-              this.providerCaches.set(pid, entry);
-              const path = this.getProviderCachePath(pid);
-              if (path) {
-                try { atomicWriteJson(path, entry); } catch { /* non-fatal */ }
-              }
+              const { fetchedAt: nowTs } = this.saveList(pid, { models: unique }, mySeq);
               refreshedProviders += 1;
               updatedLocalIds.add(pid);
               this.lastReports.set(pid, {

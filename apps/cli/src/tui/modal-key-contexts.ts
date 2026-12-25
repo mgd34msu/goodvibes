@@ -239,6 +239,15 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     ],
   },
   {
+    id: 'modal.connection',
+    title: 'Connections',
+    actions: [
+      { id: 'connection.choose', label: 'Do what is selected / save what is typed', defaultBindings: ['enter'] },
+      { id: 'connection.clear', label: 'Empty the line that is typed in', defaultBindings: ['ctrl+u'] },
+      { id: 'connection.back', label: 'Back to the providers', defaultBindings: ['escape'] },
+    ],
+  },
+  {
     id: 'modal.shortcuts',
     title: 'Keyboard Shortcuts Help',
     actions: [

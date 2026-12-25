@@ -12,12 +12,16 @@ export interface BuiltinProviderSpec {
   readonly altApiKeyEnv?: string | undefined;
   readonly defaultModels: readonly string[];
   readonly localOnly?: boolean | undefined;
+  /** A connection of `providers.json`: it can do without a key, and its replies may leave out what proxies leave out. */
+  readonly isConnection?: boolean | undefined;
+  /** The name the key of a connection is stored under. */
+  readonly keySecret?: string | undefined;
 }
 
 /** A provider as it stands on this machine: whether it has a key or a sign-in, and for a subscription whose. */
 export type ProviderWithStatus = BuiltinProviderSpec & {
   readonly configured: boolean;
-  /** Tells a subscription's accounts apart, so the list of one is never shown for another. */
+  /** Tells a subscription's accounts apart, and what a connection was set to, so the list of one is never shown for another. */
   readonly account?: string | undefined;
 };
 

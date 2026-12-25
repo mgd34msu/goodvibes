@@ -1,5 +1,5 @@
 import { StringDecoder } from 'node:string_decoder';
-import { approvalDetailLabel, type ProgramChoice } from '@goodvibes/client-runtime';
+import { approvalDetailLabel, loadConnections, type ProgramChoice } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
@@ -75,9 +75,11 @@ import {
   openPluginsWorkspaceModal,
   refreshPluginCommandsLive,
 } from './modal-keys/plugins-panels.ts';
+import { openConnection } from './connections.ts';
 import { followAccountCodes } from './modal-keys/channel-account-code.ts';
 import {
   filterProviderModalEntries,
+  newConnectionEntry,
   resolveModelWorkspaceView,
   type CompactionHistoryEntry,
   type DriverModalEntry,
@@ -692,7 +694,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
   const loadProvidersForModal = async (): Promise<ProviderModalEntry[]> => {
-    const [provRes, catRes] = await Promise.all([
+    const [provRes, catRes, connections] = await Promise.all([
       tui.client.call<{
         providers: Array<{
           id: string;
@@ -704,17 +706,32 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           altApiKeyEnv?: string;
           configured: boolean;
           localOnly?: boolean;
+          isConnection?: boolean;
           defaultModels?: readonly string[];
         }>;
       }>('providers.list', {}).catch(() => ({ providers: [] })),
       tui.client.call<RpcModelCatalogResponse>('models.catalog', {}).catch(() => null),
+      // A host of an older version has none, and through the relay they are not told.
+      loadConnections((method, params) => tui.client.call(method, params)).catch(() => undefined),
     ]);
     const counts = new Map<string, number>();
     for (const m of (Array.isArray(catRes?.models) ? catRes.models : [])) {
       const k = m.provider.toLowerCase();
       counts.set(k, (counts.get(k) ?? 0) + 1);
     }
-    const entries: ProviderModalEntry[] = provRes.providers.map((p) => {
+    const hasConnections = Array.isArray(connections?.connections);
+    const own: ProviderModalEntry[] = !connections || !hasConnections ? [] : [
+      newConnectionEntry(connections.problem),
+      ...connections.connections.map((connection) => ({
+        id: connection.id,
+        displayName: connection.name,
+        connection,
+        configured: connection.problem === undefined && connection.key !== 'missing',
+        defaultModels: connection.models,
+        modelCount: counts.get(connection.id.toLowerCase()) ?? 0,
+      })),
+    ];
+    const entries: ProviderModalEntry[] = provRes.providers.filter((p) => !hasConnections || !p.isConnection).map((p) => {
       const subKind: SubscriptionAuthKind | undefined =
         p.id === 'openai-codex'
           ? 'openai-codex'
@@ -738,7 +755,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     });
     const screen = tui.activeWorkspaceModal;
     if (screen?.kind === 'providers') showProgramAccounts(tui, actions, screen);
-    return [...entries, ...knownProgramAccounts(tui)];
+    return [...own, ...entries, ...knownProgramAccounts(tui)];
   };
 
   const openUrlInBrowserBestEffort = (url: string | undefined): void => {
@@ -1589,6 +1606,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       if (opts?.autoConfigure && initialQuery) {
         const matched = filterProviderModalEntries(providers, initialQuery, initialFilter)[0]
           ?? filterProviderModalEntries(providers, initialQuery, 'all')[0];
+        if (matched?.connection) {
+          openConnection(tui, actions, nextProvModal, matched.connection);
+          return;
+        }
         if (matched && !matched.program) {
           if (matched.subscriptionProvider) {
             startSubscriptionAuthFlow(nextProvModal, matched.subscriptionProvider);

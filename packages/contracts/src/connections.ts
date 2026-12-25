@@ -1,0 +1,111 @@
+/**
+ * Connections: the proxies and model servers a person added, as the service and its clients see them.
+ * Without zod, so the web app's first load stays small.
+ */
+
+/** The wire formats a connection can speak. */
+export const CONNECTION_FORMATS = ['openai', 'anthropic', 'gemini'] as const;
+export type ConnectionFormat = (typeof CONNECTION_FORMATS)[number];
+
+export const CONNECTION_FORMAT_NAMES: Readonly<Record<ConnectionFormat, string>> = {
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  gemini: 'Gemini',
+};
+
+export const MAX_CONNECTION_NAME_CHARS = 64;
+export const MAX_CONNECTION_MODELS = 500;
+
+/** Where the key of a connection comes from: kept by GoodVibes, a variable the file names, or it has none. */
+export type ConnectionKey = 'stored' | 'variable' | 'missing' | 'none';
+
+export interface Connection {
+  /** What the names of its models begin with. An entry of the file that can't be used has a mark made of what it holds instead, `#…`. */
+  readonly id: string;
+  readonly name: string;
+  readonly address: string;
+  readonly format: ConnectionFormat;
+  readonly key: ConnectionKey;
+  /** The variable or stored name the file gives for the key. */
+  readonly keyName?: string | undefined;
+  /** The names of models that were typed in, as the address takes them. */
+  readonly models: readonly string[];
+  /** Why an entry written by hand can't be used. */
+  readonly problem?: string | undefined;
+}
+
+export interface ConnectionList {
+  readonly connections: readonly Connection[];
+  /** Why `providers.json` can't be read. */
+  readonly problem?: string | undefined;
+}
+
+/** What came out when the list of models of an address was read. */
+export interface ConnectionCheck {
+  /** The address as it has to be, with `/v1` where it is needed. */
+  readonly address: string;
+  readonly format: ConnectionFormat;
+  /** The models in the list, as the address calls them. */
+  readonly models: readonly string[];
+  /** Why the list could not be read. */
+  readonly problem?: string | undefined;
+  /** It asks for a key, or refused the one it got. */
+  readonly needsKey?: boolean | undefined;
+}
+
+export interface ConnectionInput {
+  /** Missing for a new one. */
+  readonly id?: string | undefined;
+  readonly name: string;
+  readonly address: string;
+  /** Missing: whichever the address speaks. */
+  readonly format?: ConnectionFormat | undefined;
+  /** Missing: as it is. `null`: none. */
+  readonly key?: string | null | undefined;
+  readonly models?: readonly string[] | undefined;
+}
+
+export interface SavedConnection {
+  readonly connection: Connection;
+  readonly check: ConnectionCheck;
+}
+
+export interface ConnectionTest {
+  readonly works: boolean;
+  /** What was found out, in a sentence. */
+  readonly message: string;
+}
+
+/** What a check found out, in a sentence or two. */
+export function connectionCheckLine({ models, problem, needsKey }: Pick<ConnectionCheck, 'models' | 'problem' | 'needsKey'>, typed: readonly string[] = []): string {
+  if (problem === undefined) return models.length === 1 ? 'It has 1 model.' : `It has ${models.length} models.`;
+  return needsKey || typed.length > 0 ? problem : `${problem} Type in the names of its models to use it.`;
+}
+
+/** Names typed in a field, one per line or with commas between them. */
+export function typedModels(text: string): readonly string[] {
+  return [...new Set(text.split(/[\n,]/).map((name) => name.trim()).filter(Boolean))];
+}
+
+/** The name of a connection that was given none: where it is. */
+export function connectionNameOf(address: string): string {
+  const [, host] = /^(?:[a-z][a-z0-9+.-]*:\/\/)?([^/?#\s]+)/i.exec(address.trim()) ?? [];
+  return (host ?? '').slice(0, MAX_CONNECTION_NAME_CHARS);
+}
+
+/** What is known about the key of a connection, in a few words. */
+export function connectionKeyLine({ key, keyName }: Pick<Connection, 'key' | 'keyName'>): string {
+  switch (key) {
+    case 'stored': return 'key stored';
+    case 'variable': return `key from ${keyName ?? 'a variable'}`;
+    case 'missing': return `no key: ${keyName ?? 'its variable'} is not set`;
+    case 'none': return 'no key';
+  }
+}
+
+/** What is wrong with a name. */
+export function connectionNameProblem(name: string): string | undefined {
+  const typed = name.trim();
+  if (!typed) return 'Type a name.';
+  return typed.length > MAX_CONNECTION_NAME_CHARS ? `A name has at most ${MAX_CONNECTION_NAME_CHARS} characters.` : undefined;
+}

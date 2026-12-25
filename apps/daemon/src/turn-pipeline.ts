@@ -81,7 +81,8 @@ import { projectFolderOf, projectOfFolder } from './work-project.ts';
 import { instructionsHash, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
 import { asHistory } from './own-turns.ts';
 import { conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel, sessionProfileId } from './turn-driver.ts';
-import { attachmentFilesDir, earlierMessages, removeAttachmentFiles, withAttachedFiles, withAttachedTexts } from './attachment-files.ts';
+import { connectionTools } from './rpc-connections.ts';
+import { attachmentFilesDir, earlierMessages,removeAttachmentFiles, withAttachedFiles, withAttachedTexts } from './attachment-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
@@ -1119,6 +1120,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       return store;
     };
     tools.registerAll(createCodebaseTools(getCodeIndexForWorkspace));
+    if (daemon.connections) tools.registerAll(connectionTools(daemon.connections));
 
     // QuickJS-WASM codemode tools routed through full `engine.gateToolAction` (hooks, turnInputParty, goodvibesHomes, PolicyGate)
     tools.registerAll(

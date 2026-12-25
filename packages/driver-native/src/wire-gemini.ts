@@ -14,11 +14,13 @@ import {
   asRecord,
   classifyResponseStream,
   collectEndpointSecrets,
+  errorInAnswer,
   fetchProviderOnce,
   nonNegativeFiniteNumber,
   MAX_ACCUMULATED_RESPONSE_CHARS,
   MAX_NON_SSE_RESPONSE_BYTES,
   MAX_STREAM_TOOL_CALLS,
+  mayLackFinalEvent,
   nonEmptyString,
   readSseLines,
   readWireJsonResponse,
@@ -398,7 +400,7 @@ export async function callGemini(
           if (!parsedRec) return;
           consumeChunk(parsedRec, false);
         });
-        if (!sawTerminalResponse) {
+        if (!sawTerminalResponse && !((text !== '' || toolCalls.length > 0) && mayLackFinalEvent(endpoint))) {
           throw new ProviderHttpError('Gemini stream ended without a finish reason; the answer may be truncated', { statusCode: 502 });
         }
       } else {
@@ -428,7 +430,8 @@ export async function callGemini(
           }
           consumeChunk(jsonRec, true);
           if (!Array.isArray(jsonRec['candidates']) && asRecord(jsonRec['promptFeedback']) === null) {
-            throw new ProviderHttpError('Gemini returned a JSON response missing candidates and promptFeedback', { statusCode: 502 });
+            const said = errorInAnswer(jsonRec, allSecrets);
+            throw new ProviderHttpError(said ? `Gemini error: ${said}` : 'Gemini returned a JSON response missing candidates and promptFeedback', { statusCode: 502 });
           }
         }
       }

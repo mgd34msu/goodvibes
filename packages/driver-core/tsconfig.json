@@ -8,7 +8,6 @@
   "references": [
     { "path": "../contracts" },
     { "path": "../policy" },
-    { "path": "../redaction" },
     { "path": "../sandbox" }
   ]
 }

@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { unrefTimer, type DriverStatusRecord } from '@goodvibes/contracts';
+import { unrefTimer, type DriverStatusRecord, type SignInAnswer, type SignInMethod } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
   buildCodexHarnessEnv,
@@ -15,21 +15,28 @@ import {
   resolveHarnessBinary,
   resolveSafeProbeCwd,
   sessionAutonomyLevel,
+  SignInFlows,
   spawnExternalProgram,
   type AgentDriver,
+  type DriverAuthFlowSnapshot,
   type DriverAuthStatus,
   type DriverModelList,
   type DriverSession,
   type DriverSessionOptions,
+  type DriverSignInOptions,
   type DriverUsageLimits,
+  type ProgramRecordFolders,
+  type SignInRun,
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
 import { CodexAppServer, type CodexSubprocessLike } from './app-server.ts';
 import { CodexConversation } from './conversation.ts';
 import { record, type Fields } from './fields.ts';
-import { listCodexModels } from './models.ts';
+import { readCodexModels, type CodexRequest } from './models.ts';
 import { codexPermissionsForLevel } from './permissions.ts';
+import { ServerSignInEnds, signInToCodexServer } from './server-sign-in.ts';
+import { CODEX_SIGN_IN_METHODS, CODEX_TOO_OLD, codexAuthStatus, codexSignIn, isTooOld, withOwnServer } from './sign-in.ts';
 import { CodexStoredConversations } from './stored-conversations.ts';
 import { codexUsageLimits } from './usage-limits.ts';
 
@@ -51,9 +58,12 @@ export interface CodexDriverOptions {
   readonly spawnImpl?: CodexSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
+  /** Another account is signed in now. */
+  readonly onAuthChanged?: (() => void) | undefined;
 }
 
 const START_TIMEOUT_MS = 15_000;
+const SIGN_OUT_TIMEOUT_MS = 30_000;
 const QUESTION_TIMEOUT_MS = 8_000;
 const MODELS_TIMEOUT_MS = 20_000;
 const FRESH_MODELS_WAIT_MS = 3_000;
@@ -71,6 +81,11 @@ export class CodexAgentDriver implements AgentDriver {
     rollback: true,
     usageProbe: true,
   } as const;
+
+  private readonly signIns = new SignInFlows();
+  /** What Codex last said of its account. */
+  private isSignedIn: boolean | undefined;
+  private refreshing: Promise<unknown> | undefined;
 
   constructor(private readonly options: CodexDriverOptions = {}) {}
 
@@ -111,14 +126,14 @@ export class CodexAgentDriver implements AgentDriver {
 
   /** Starts Codex, asks it, and ends it again. Throws when it does not start or answer. */
   private async askAppServer<T>(
-    ask: (request: (method: string, params: Fields) => Promise<unknown>) => Promise<T>,
+    ask: (request: CodexRequest) => Promise<T>,
     timeoutMs = QUESTION_TIMEOUT_MS,
   ): Promise<T> {
     const program = this.spawnAppServer(resolveSafeProbeCwd());
     const server = new CodexAppServer(program);
     try {
       await server.initialize(timeoutMs);
-      return await ask((method, params) => server.request(method, params, { timeoutMs }));
+      return await ask((method, params, limitMs = timeoutMs) => server.request(method, params, { timeoutMs: limitMs }));
     } finally {
       await server.close();
       await stopChildGracefully(program, { graceMs: 250, forcedExitMs: 2_000 });
@@ -126,36 +141,120 @@ export class CodexAgentDriver implements AgentDriver {
   }
 
   async authStatus(): Promise<DriverAuthStatus> {
-    const answer = await this.askAppServer(async (request) => record(await request('account/read', {}))).catch(() => undefined);
-    if (!answer) return { driverId: 'codex', loggedIn: this.hasSignInFile(), supported: false };
-    const { loggedIn, email, planType } = record(answer['account']) ?? answer;
-    return {
-      driverId: 'codex',
-      loggedIn: typeof loggedIn === 'boolean' ? loggedIn : typeof email === 'string' && email.trim() !== '',
-      supported: true,
-      ...(typeof email === 'string' ? { email } : {}),
-      ...(typeof planType === 'string' ? { subscriptionType: planType } : {}),
+    const answer = await this.askAppServer(async (request) => record(await request('account/read', { refreshToken: false }))).catch(() => undefined);
+    return answer
+      ? this.noteAccount(answer)
+      : { driverId: 'codex', loggedIn: false, supported: false, isUnknown: true, detail: 'Codex did not answer when asked for its account.' };
+  }
+
+  private noteAccount(answer: Fields): DriverAuthStatus {
+    const status = codexAuthStatus(answer);
+    this.isSignedIn = status.loggedIn || status.isNotNeeded === true;
+    return status;
+  }
+
+  /** Several clients can ask at once. */
+  async refreshStatus(): Promise<void> {
+    // Isolated tests never ask a real `codex`: only a given one answers there.
+    const mayAsk = Boolean(this.options.spawnImpl) || process.env['GOODVIBES_TEST_ISOLATED'] !== '1';
+    if (!mayAsk || !this.installedBinary()) return;
+    this.refreshing ??= this.authStatus().finally(() => { this.refreshing = undefined; });
+    await this.refreshing;
+  }
+
+  async signInMethods(): Promise<readonly SignInMethod[]> {
+    return CODEX_SIGN_IN_METHODS;
+  }
+
+  async startAuthLogin(options: DriverSignInOptions = {}): Promise<DriverAuthFlowSnapshot> {
+    const method = CODEX_SIGN_IN_METHODS.find(({ id }) => id === (options.method ?? 'chatgpt'));
+    if (!method) throw new Error(`Codex has no sign-in "${options.method}".`);
+    const signIn = codexSignIn({
+      method: method.id,
+      remote: options.remote === true,
+      startProgram: () => this.spawnAppServer(resolveSafeProbeCwd()),
+      stopSessions: async () => options.stopSessions?.(),
+    });
+    return this.signIns.start(method.id, 'Starting Codex…', async (stage) => {
+      await signIn(stage);
+      this.isSignedIn = true;
+      this.options.onAuthChanged?.();
+    });
+  }
+
+  getAuthFlow(flowId: string): DriverAuthFlowSnapshot | undefined {
+    return this.signIns.get(flowId);
+  }
+
+  answerAuthLogin(flowId: string, answer: SignInAnswer): Promise<DriverAuthFlowSnapshot> {
+    return this.signIns.answer(flowId, answer);
+  }
+
+  cancelAuthLogin(flowId: string): Promise<boolean> {
+    return this.signIns.cancel(flowId);
+  }
+
+  async logoutAuth(options: Pick<DriverSignInOptions, 'stopSessions'> = {}): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }> {
+    await options.stopSessions?.();
+    try {
+      await this.askAppServer((request) => request('account/logout', {}), SIGN_OUT_TIMEOUT_MS);
+      this.isSignedIn = false;
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, detail: isTooOld(err) ? CODEX_TOO_OLD : err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /** The folder counts, because a project can have servers of its own. */
+  signInToServer(name: string, { remote, cwd }: { readonly remote: boolean; readonly cwd: string }): SignInRun {
+    return async (stage) => {
+      const ends = new ServerSignInEnds();
+      await withOwnServer(
+        () => this.spawnAppServer(cwd),
+        stage.signal,
+        (method, params) => { if (method === 'mcpServer/oauthLogin/completed') ends.note(params); },
+        (server) => signInToCodexServer({ server, ends, name, remote }, stage),
+      );
     };
+  }
+
+  dispose(): void {
+    void this.signIns.dispose();
+  }
+
+  recordFolders(): ProgramRecordFolders {
+    return { account: codexHomeDir(this.env), others: [] };
   }
 
   private hasSignInFile(): boolean {
     return existsSync(join(codexHomeDir(this.env), 'auth.json'));
   }
 
+  private installedBinary(): string | null {
+    const program = this.options.binaryPath ?? 'codex';
+    return this.options.spawnImpl ? program : resolveHarnessBinary(program, { env: this.options.env });
+  }
+
   async probeModels(): Promise<DriverModelList> {
     const startedAt = Date.now();
     return this.askAppServer(async (request) => {
       const answer = record(await request('account/read', {}));
+      if (answer) this.noteAccount(answer);
       const account = record(answer?.['account']);
       if (!account && answer?.['requiresOpenaiAuth'] === true) {
         throw new ProgramSignInNeededError('Codex is not signed in.');
       }
-      let models = await listCodexModels(request);
+      let offer = await readCodexModels(request);
       // Codex reads its account's list online while it starts; until then it answers with an earlier one.
       if (account?.['type'] === 'chatgpt' && await this.hasReadModelsSince(startedAt)) {
-        models = await listCodexModels(request);
+        offer = await readCodexModels(request);
       }
-      return { models, ...(typeof account?.['email'] === 'string' ? { account: account['email'] } : {}) };
+      const { models, defaultModel } = offer;
+      return {
+        models,
+        options: models.find(({ id }) => id === defaultModel)?.options,
+        ...(typeof account?.['email'] === 'string' ? { account: account['email'] } : {}),
+      };
     }, MODELS_TIMEOUT_MS);
   }
 
@@ -197,18 +296,16 @@ export class CodexAgentDriver implements AgentDriver {
     return new CodexStoredConversations(server, end);
   }
 
-  private installedBinary(): string | null {
-    const program = this.options.binaryPath ?? 'codex';
-    return this.options.spawnImpl ? program : resolveHarnessBinary(program, { env: this.options.env });
-  }
-
   async probeStatus(): Promise<DriverStatusRecord> {
     const binaryPath = this.installedBinary();
+    // Codex can keep a sign-in elsewhere than in its file, so a missing file says nothing.
+    const isSignedIn = this.isSignedIn ?? (this.options.spawnImpl || this.hasSignInFile() ? true : undefined);
     return {
       id: 'codex',
       displayName: this.displayName,
       installed: Boolean(binaryPath),
-      authenticated: Boolean(binaryPath) && (Boolean(this.options.spawnImpl) || this.hasSignInFile()),
+      authenticated: Boolean(binaryPath) && isSignedIn === true,
+      ...(binaryPath && isSignedIn === undefined ? { signInUnknown: true } : {}),
       ...(binaryPath ? { binaryPath } : {}),
       models: [],
       capabilities: this.capabilities,

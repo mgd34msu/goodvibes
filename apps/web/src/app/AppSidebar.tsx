@@ -23,6 +23,7 @@ import { ImportButton } from '../components/ImportButton.tsx';
 import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
 import { Spark } from '../components/Spark.tsx';
 import type { PluginWidgetEntry } from '../lib/plugin-ui-state.ts';
+import { isInputMethodKey } from '../lib/safe-browser.ts';
 import type { Destination } from './routes-and-cluster.ts';
 
 const AppAccountMenu = lazy(() =>
@@ -131,6 +132,7 @@ export const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarS
           value={renameText}
           onChange={(e) => onChangeRenameText(e.target.value)}
           onKeyDown={async (e) => {
+            if (isInputMethodKey(e)) return;
             if (e.key === 'Enter' && renameText.trim()) {
               e.stopPropagation();
               await onCommitRename(s.id);

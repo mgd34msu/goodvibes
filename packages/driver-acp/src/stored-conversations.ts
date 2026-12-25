@@ -28,6 +28,7 @@ import {
   messageChunkText,
 } from './protocol.ts';
 import { answerFromVersion2, ReportsFromVersion2, requestToVersion2, setupFromVersion2, speaksVersion2 } from './protocol-v2.ts';
+import { offeredModels } from './session-settings.ts';
 import { acpFinalStatus, acpToolOutput, mergeAcpToolCall, type AcpToolCallState } from './tool-display.ts';
 
 type Json = Readonly<Record<string, unknown>>;
@@ -53,12 +54,10 @@ export interface AskedAcpAgent {
   readonly program: AcpSubprocessLike;
   readonly name: string;
   readonly handshakeTimeoutMs?: number | undefined;
-  /** The model a conversation is on, from the answer to its opening. */
-  readonly currentModel: (setup: Record<string, unknown> | null) => string | undefined;
 }
 
 /** Asks an agent that was just started which conversations it has. It takes the agent over, and ends it. */
-export async function openAcpConversations({ program, name, handshakeTimeoutMs, currentModel }: AskedAcpAgent): Promise<StoredConversations> {
+export async function openAcpConversations({ program, name, handshakeTimeoutMs }: AskedAcpAgent): Promise<StoredConversations> {
   const listeners = new Map<string, (update: Json) => void>();
   const agent = new AskedProgram(program, {
     notice: (method, params) => {
@@ -146,7 +145,7 @@ export async function openAcpConversations({ program, name, handshakeTimeoutMs, 
             if (left <= 0) break;
             await new Promise<void>((done) => { unrefTimer(setTimeout(done, Math.min(left, REPLAY_QUIET_MS))); });
           }
-          const read = replay.finish(currentModel(asRecord(isVersion2 ? setupFromVersion2(setup) : setup)));
+          const read = replay.finish(offeredModels(asRecord(isVersion2 ? setupFromVersion2(setup) : setup) ?? {}).current);
           return read.messages.length === 0 && !loads ? { ...read, isWithoutHistory: true } : read;
         } finally {
           listeners.delete(id);

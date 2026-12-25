@@ -1,5 +1,5 @@
 import type { DriverId } from '@goodvibes/contracts';
-import { scrubInlineCredentials, type ObservedExternalProcess } from './remote-proxy.ts';
+import type { ObservedExternalProcess } from './remote-proxy.ts';
 
 interface HarnessMatchSpec {
   readonly driverId: DriverId;
@@ -190,7 +190,7 @@ function matchHarnessFromTokens(tokens: readonly string[]): { readonly spec: Har
  * strips all environment variable assignments, CLI flags, flag values, URLs, and arbitrary
  * arguments, keeping only the executable token and at most one safe bare subcommand token.
  */
-export function sanitizeObservedCommandSummary(rawCmd: string, redactText?: (text: string) => string): string {
+export function sanitizeObservedCommandSummary(rawCmd: string): string {
   const tokens = tokenizeCommandLine(rawCmd.trim());
   if (tokens.length === 0) return '';
   const matched = matchHarnessFromTokens(tokens);
@@ -198,28 +198,23 @@ export function sanitizeObservedCommandSummary(rawCmd: string, redactText?: (tex
   if (execIdx < 0 || execIdx >= tokens.length) {
     return '';
   }
-  const execTok = scrubInlineCredentials(tokens[execIdx]!, redactText);
+  const execTok = tokens[execIdx]!;
   const nextTok = tokens[execIdx + 1];
-  const safeNextTok =
-    nextTok !== undefined
+  const isSafeSubcommand = nextTok !== undefined
     && !ENV_ASSIGNMENT_RE.test(nextTok)
-    && SAFE_HARNESS_SUBCOMMANDS.has(nextTok.toLowerCase())
-      ? scrubInlineCredentials(nextTok, redactText)
-      : undefined;
-  const summary = safeNextTok !== undefined ? `${execTok} ${safeNextTok}` : execTok;
-  return scrubInlineCredentials(summary, redactText).slice(0, 120);
+    && SAFE_HARNESS_SUBCOMMANDS.has(nextTok.toLowerCase());
+  return (isSafeSubcommand ? `${execTok} ${nextTok}` : execTok).slice(0, 120);
 }
 
 /**
  * Parse `ps -eo pid,command` (or `ps -axo pid=,command=`) output to detect
  * external CLI coding harnesses running outside GoodVibes's own process tree.
  * Matches only the actual executable (`argv[0]` or runtime-launched harness script)
- * and redacts/strips CLI arguments so host command-line secrets are never exposed.
+ * and strips CLI arguments: what another program was started with is none of ours.
  */
 export function detectObservedExternalProcesses(
   psOutput: string,
   excludePids: ReadonlySet<number> = new Set([process.pid]),
-  redactText?: (text: string) => string,
 ): ObservedExternalProcess[] {
   const out: ObservedExternalProcess[] = [];
   for (const rawLine of psOutput.split(/\r?\n/)) {
@@ -237,7 +232,7 @@ export function detectObservedExternalProcesses(
       out.push({
         pid,
         driverId: matched.spec.driverId,
-        command: sanitizeObservedCommandSummary(cmd, redactText),
+        command: sanitizeObservedCommandSummary(cmd),
         label: `${matched.spec.label} (pid ${pid})`,
       });
     }

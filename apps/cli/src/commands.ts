@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient, type ProgramAccountRef } from '@goodvibes/client-runtime';
 import {
   type ApprovalRecord,
   type ApprovalScope,
@@ -17,8 +17,8 @@ import {
   type PermissionMode,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { USAGE_PERIODS } from '@goodvibes/contracts/usage';
 import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
-import { redactLocalText } from '@goodvibes/redaction';
 import { isDisallowedSshDriverSetting } from './cli-daemon-bootstrap.ts';
 import {
   CliMultiHostController,
@@ -31,6 +31,14 @@ import {
   summarizePluginsReloadResponse,
 } from './plugin-command.ts';
 import { runPanelsSlashCommand } from './plugin-ui-events.ts';
+import {
+  namedProgram,
+  programLoginName,
+  signInToProgramInLines,
+  signInToSubscriptionInLines,
+  SUBSCRIPTION_LOGINS,
+  type LineTerminal,
+} from './program-login.ts';
 import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -45,6 +53,7 @@ import {
   runTreeSlashCommand,
   type RollbackAnswer,
 } from './tree-and-checkpoints.ts';
+import { usageAsText, usagePeriodOf } from './usage-text.ts';
 
 export type SlashCommandCategory = 'session' | 'model' | 'permissions' | 'fleet' | 'workspace' | 'modules' | 'system';
 
@@ -123,6 +132,7 @@ export type WorkspaceModalKind =
   | 'plugins'
   | 'panels'
   | 'hosts'
+  | 'usage'
   | 'help'
   | ResourceInspectorModalKind;
 
@@ -130,6 +140,8 @@ export interface WorkspaceModalOptions {
   readonly initialQuery?: string | undefined;
   readonly initialTab?: string | undefined;
   readonly autoConfigure?: boolean | undefined;
+  /** A program whose sign-in starts with the screen. */
+  readonly signInTo?: ProgramAccountRef | undefined;
 }
 
 export interface SlashCommandContext {
@@ -149,6 +161,8 @@ export interface SlashCommandContext {
   readonly onAutonomyChanged?: ((level: AutonomyLevel, mode: PermissionMode) => Promise<void> | void) | undefined;
   readonly openPalette?: (() => Promise<void>) | undefined;
   readonly openWorkspaceModal?: ((kind: WorkspaceModalKind, opts?: WorkspaceModalOptions) => Promise<void> | void) | undefined;
+  /** Where the terminal has no screens. */
+  readonly lines?: LineTerminal | undefined;
   readonly clearScreen?: (() => void) | undefined;
   readonly pushUndoPrompt?: (prompt: string) => void;
   readonly popUndoPrompt?: () => string | undefined;
@@ -172,7 +186,7 @@ export interface SlashCommandDef {
 }
 
 /** The session a command works on, with the program that answers it. */
-function answeredSession(ctx: SlashCommandContext): Pick<SessionRecord, 'id' | 'driverId' | 'model'> {
+function answeredSession(ctx: SlashCommandContext): Pick<SessionRecord, 'id' | 'driverId' | 'model' | 'options'> {
   return ctx.client.getState().sessions.find((session) => session.id === ctx.sessionId) ?? { id: ctx.sessionId, driverId: 'native' };
 }
 
@@ -185,25 +199,28 @@ export function defineCommand(cmd: SlashCommandDef): SlashCommandDef {
 
 const SENSITIVE_FLAG_INLINE_RE = /(--(?:[a-z-]+-)?(?:token|api-key|password|passwd|passphrase|secret|private-key))(\s*=\s*|\s+)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)/gi;
 
-/** Redact sensitive positional arguments and credential flags (including quoted multi-word values) before writing a command line into history or logs. */
+/**
+ * The line as the input history keeps it: a message as it was written, a slash command without the
+ * secret arguments and credential flags (including quoted multi-word values) it was given.
+ */
 export function redactCommandLineForHistory(line: string, registry: ReadonlyMap<string, SlashCommandDef>): string {
   const trimmed = line.trim();
+  if (!trimmed.startsWith('/')) return trimmed;
   const flagRedacted = trimmed.replace(SENSITIVE_FLAG_INLINE_RE, (_m, flag: string, sep: string) =>
     sep.includes('=') ? `${flag}=[REDACTED]` : `${flag} [REDACTED]`,
   );
-  if (!trimmed.startsWith('/')) return redactLocalText(flagRedacted);
   const tokens = flagRedacted.split(/\s+/);
   const name = tokens[0]!.slice(1).toLowerCase();
   const def = registry.get(name);
   if (!def?.secretArgIndices || def.secretArgIndices.length === 0) {
-    return redactLocalText(flagRedacted);
+    return flagRedacted;
   }
   const masked = [...tokens];
   const minSecretPos = Math.min(...def.secretArgIndices) + 1;
   for (let pos = minSecretPos; pos < masked.length; pos += 1) {
     masked[pos] = '[REDACTED]';
   }
-  return redactLocalText(masked.join(' '));
+  return masked.join(' ');
 }
 
 function inProject(ctx: SlashCommandContext, projectId: string | undefined): string {
@@ -598,33 +615,27 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       },
     }),
     defineCommand({
-      name: 'cost',
-      aliases: ['usage'],
+      name: 'usage',
+      aliases: ['cost'],
       category: 'session',
-      summary: 'Show session and 7-day token/cost usage summary',
-      usage: '/cost [windowHours]',
+      summary: 'Tokens and cost over time, by program, model, project and conversation',
+      usage: `/usage [${USAGE_PERIODS.join('|')}]`,
+      complete: (a) => (a.length <= 1 ? USAGE_PERIODS : []),
       async run(args, ctx) {
-        const last = ctx.client.getState().lastUsageBySession[ctx.sessionId];
-        if (last) {
-          ctx.write(`Last turn: ${last.inputTokens} in / ${last.outputTokens} out${last.costUsd !== undefined ? ` ($${last.costUsd.toFixed(4)})` : ''}\n`);
+        const words = args.join(' ');
+        const period = usagePeriodOf(words);
+        if (words && !period) {
+          ctx.write(`Usage: /usage [${USAGE_PERIODS.join('|')}]\n`);
+          return;
         }
-        const windowHours = args[0] ? Math.max(1, Number.parseInt(args[0], 10) || 168) : 168;
-        const summary = await callWithAutoEnable<{
-          totalInputTokens: number;
-          totalOutputTokens: number;
-          totalCostUsd: number;
-          byModel: Array<{ model: string; turns: number; costUsd: number }>;
-        }>(ctx, 'mod-observe', 'observe.summary', { windowHours });
-        ctx.write(`Window (${windowHours}h): ${summary.totalInputTokens.toLocaleString()} in / ${summary.totalOutputTokens.toLocaleString()} out · $${summary.totalCostUsd.toFixed(4)}\n`);
-        for (const m of summary.byModel.slice(0, 10)) {
-          ctx.write(`  ${sanitizeDisplayText(m.model)}: ${m.turns} turns ($${m.costUsd.toFixed(4)})\n`);
-        }
+        if (ctx.openWorkspaceModal) await ctx.openWorkspaceModal('usage', { initialQuery: period });
+        else ctx.write(await usageAsText(ctx.client, period ?? '30d'));
       },
     }),
     defineCommand({
       name: 'export',
       category: 'session',
-      summary: 'Export the active session as redacted Markdown or JSON',
+      summary: 'Export the active session as Markdown or JSON, without your home folder, user name and profile',
       usage: '/export [markdown|json]',
       complete: (a) => (a.length <= 1 ? ['markdown', 'json'] : []),
       async run(args, ctx) {
@@ -919,9 +930,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write('Usage: /model <provider/model|default>\n');
           return;
         }
-        await setSessionModel(ctx.client, answeredSession(ctx), model === 'default' ? undefined : model);
+        const notice = await setSessionModel(ctx.client, answeredSession(ctx), model === 'default' ? undefined : model);
         ctx.refreshStatus?.();
         ctx.write(model === 'default' ? 'Session model reset to default.\n' : `Session model set to "${sanitizeDisplayText(model)}".\n`);
+        if (notice) ctx.write(`${notice}\n`);
       },
     }),
     defineCommand({
@@ -1969,78 +1981,37 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'login',
       category: 'model',
-      summary: 'Sign in to a subscription (OpenAI Codex, GitHub Copilot, Claude, Antigravity) or store an API key',
-      usage: '/login [openai-codex|github-copilot|claude-code|antigravity|<provider>|<ENV_KEY> <value>]',
+      summary: 'Sign in to a subscription or a program (ChatGPT, GitHub Copilot, Claude Code, Codex, Antigravity, ACP agents) or store an API key',
+      usage: '/login [openai-codex|github-copilot|claude-code|codex|antigravity|<ACP agent>|<provider>|<ENV_KEY> <value>]',
       secretArgIndices: [1],
-      complete: (a) => (a.length <= 1 ? ['openai-codex', 'github-copilot', 'claude-code', 'antigravity', 'openai', 'anthropic', 'google', 'openrouter'] : []),
+      complete: (a) => (a.length <= 1 ? ['openai-codex', 'github-copilot', 'claude-code', 'codex', 'antigravity', 'openai', 'anthropic', 'google', 'openrouter'] : []),
       async run(args, ctx) {
-        const rawTarget = args[0]?.trim();
-        if (!rawTarget && ctx.openWorkspaceModal) {
-          await ctx.openWorkspaceModal('providers', { initialTab: 'subscriptions' });
+        const target = args[0]?.trim();
+        if (!target) {
+          await ctx.openWorkspaceModal?.('providers', { initialTab: 'subscriptions' });
           return;
         }
-        const target = rawTarget || 'github-copilot';
         const lower = target.toLowerCase();
         if (args[1]) {
           await ctx.client.call('secrets.set', { key: target, value: args.slice(1).join(' ') });
           ctx.write(`Stored encrypted credential "${sanitizeDisplayText(target)}".\n`);
           return;
         }
-        if (ctx.openWorkspaceModal) {
-          const aliasMap: Readonly<Record<string, string>> = {
-            codex: 'openai-codex',
-            chatgpt: 'openai-codex',
-            'openai-codex': 'openai-codex',
-            copilot: 'github-copilot',
-            'github-copilot': 'github-copilot',
-            claude: 'claude-code',
-            'claude-code': 'claude-code',
-            antigravity: 'antigravity',
-            agy: 'antigravity',
-          };
-          const resolved = aliasMap[lower] ?? target;
-          const isSub = resolved === 'openai-codex' || resolved === 'github-copilot' || resolved === 'claude-code' || resolved === 'antigravity';
-          await ctx.openWorkspaceModal('providers', {
-            initialQuery: resolved,
-            ...(isSub ? { initialTab: 'subscriptions' } : {}),
-            autoConfigure: true,
+        const subscription = SUBSCRIPTION_LOGINS[lower];
+        const program = subscription ? undefined : await namedProgram(ctx.client, programLoginName(lower)).catch(() => undefined);
+        const { lines } = ctx;
+        const isRemote = ctx.sshActive === true || lines?.isRemote() === true;
+        if (lines && subscription) {
+          await signInToSubscriptionInLines(ctx.client, subscription, lines, isRemote);
+        } else if (lines && program) {
+          await signInToProgramInLines(ctx.client, program, lines, isRemote);
+        } else {
+          await ctx.openWorkspaceModal?.('providers', {
+            initialQuery: subscription ?? program?.acpAgentId ?? program?.driverId ?? target,
+            ...(subscription || program ? { initialTab: 'subscriptions' } : {}),
+            ...(program ? { signInTo: program } : { autoConfigure: true }),
           });
-          return;
         }
-        if (lower === 'github-copilot') {
-          const flow = await ctx.client.call<{ flowId?: string; userCode?: string; verificationUri?: string; expiresInSec?: number }>('auth.subscription.start', {
-            provider: 'github-copilot',
-            ...(ctx.sshActive ? { remote: true } : {}),
-          });
-          const flowSuffix = flow.flowId ? ` (flow ${sanitizeDisplayText(flow.flowId)})` : '';
-          ctx.write(`Open ${sanitizeDisplayText(flow.verificationUri ?? '')} and enter code: ${sanitizeDisplayText(flow.userCode ?? '')} (expires in ${flow.expiresInSec ?? 900}s)${flowSuffix}\n`);
-          return;
-        }
-        if (lower === 'openai-codex' || lower === 'codex' || lower === 'chatgpt') {
-          const flow = await ctx.client.call<{ authorizationUrl?: string; flowId: string }>('auth.subscription.start', {
-            provider: 'openai-codex',
-            ...(ctx.sshActive ? { remote: true } : {}),
-          });
-          ctx.write(`Open ${sanitizeDisplayText(flow.authorizationUrl ?? '')} to sign in to OpenAI ChatGPT / Codex subscription (flow ${sanitizeDisplayText(flow.flowId)}).\n`);
-          return;
-        }
-        if (lower === 'antigravity' || lower === 'agy') {
-          const flow = await ctx.client.call<{ authorizationUrl?: string; flowId: string; status: string; message?: string }>('auth.subscription.start', {
-            provider: 'antigravity',
-            ...(ctx.sshActive ? { remote: true } : {}),
-          });
-          let state = flow;
-          // Antigravity prints its link only once it has started.
-          for (let asked = 0; !state.authorizationUrl && state.status === 'pending' && asked < 60; asked++) {
-            await new Promise<void>((done) => setTimeout(done, 1_000));
-            state = { ...flow, ...(await ctx.client.call<{ status: string; authorizationUrl?: string; message?: string }>('auth.subscription.status', { flowId: flow.flowId })) };
-          }
-          ctx.write(state.authorizationUrl
-            ? `Open ${sanitizeDisplayText(state.authorizationUrl)} to sign in to Antigravity (flow ${sanitizeDisplayText(flow.flowId)}).\n`
-            : `${sanitizeDisplayText(state.message ?? 'Antigravity did not give a sign-in link.')}\n`);
-          return;
-        }
-        ctx.write('Usage: /login [openai-codex|github-copilot|claude-code|antigravity]  OR  /login <ENV_KEY> <value>\n');
       },
     }),
     defineCommand({

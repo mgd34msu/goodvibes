@@ -1,7 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
-import { redactLocalText } from '@goodvibes/redaction';
 
 export type ShareLinkRole = 'view' | 'comment' | 'participate';
 
@@ -186,7 +185,6 @@ export class ShareLinkStore {
   constructor(
     private readonly db: Database,
     private readonly nowFn: () => number = () => Date.now(),
-    private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
   ) {
     runSchemaMigrations(this.db, 'mod-remote-access-share-links', MOD_SHARE_LINKS_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
@@ -195,7 +193,6 @@ export class ShareLinkStore {
 
   createShareLink(input: CreateShareLinkInput): CreateShareLinkResult {
     const now = this.nowFn();
-    const extraSecrets = this.getExtraSecrets?.();
     const sessionId = input.sessionId.trim();
     if (!sessionId || sessionId.length > 256) {
       throw new Error('Share link sessionId must be 1..256 characters');
@@ -208,7 +205,7 @@ export class ShareLinkStore {
     if (!isShareLinkRole(role)) {
       throw new Error(`Invalid share link role: ${String(role)}`);
     }
-    const createdBy = redactLocalText(input.createdBy.trim(), extraSecrets);
+    const createdBy = input.createdBy.trim();
     if (!createdBy || createdBy.length > 256) {
       throw new Error('Share link createdBy must be 1..256 characters');
     }

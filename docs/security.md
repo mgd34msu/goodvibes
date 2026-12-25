@@ -26,19 +26,22 @@ GoodVibes v4.3.0 enforces defense in depth across its spine, drivers, tools, dae
 - **Sanitized Child Environments**: For GoodVibes' own agent, tools and MCP servers, strips ambient secret environment variables and dynamic-linker / runtime injection variables (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `BASH_ENV`, `NODE_OPTIONS`). External programs (Claude Code, Codex, OpenCode, Muse, ACP agents) get your own environment.
 - **Canonical Containment Enforcement**: Core shell tools and out-of-process stdio MCP servers of GoodVibes' own agent route through `wrapContainedCommand` / `runContained`, enforced via AST checks in `scripts/architecture-check.ts`. External programs run without the sandbox unless a managed policy requires OS containment, in which case they are contained or do not start.
 
-### `StreamingSecretScrubber` & 3-Tier Redaction (`@goodvibes/redaction`)
+### Passwords & Keys: Readable in Your Work, Hidden in Logs (`@goodvibes/redaction`)
 
-- **`StreamingSecretScrubber`**: Uses an O(|text|) Aho-Corasick automaton over registered exact secrets with bounded lookahead holdback (`4096` chars) and ANSI escape awareness so secrets split across chunk boundaries or interleaved with terminal escape codes are scrubbed cleanly across tool outputs, SSE/WebSocket streams, and PTY sessions.
-- **3-Tier Deterministic Redaction**:
-  - `local`: Masks verified credentials, inline secrets, and Luhn+IIN payment cards ONLY — strictly idempotent and never hiding `/home/<user>` or collapsing normal terminal/tool output to `[REDACTED]`.
-  - `export`: `local` + owner-profile and home-path/username anonymization (used for session export and `support-bundle`).
+- **The agent reads and writes what is there**: A password, key or card number in a file, a command's output, a web page, a mail or your message reaches the agent as it is, and it can use it like any other text. The conversation, exported sessions, shared links and hand-offs to another machine hold the same text.
+- **Logs are cleaned**: The service's log output, telemetry and traces, and support bundles have passwords, keys, tokens and payment card numbers replaced by `[REDACTED]`.
+- **Deterministic tiers**:
+  - `local`: Masks verified credentials, inline secrets, and Luhn+IIN payment cards ONLY — strictly idempotent and never hiding `/home/<user>` or collapsing normal text to `[REDACTED]`.
+  - `export`: Takes out the home folder, the user name and the owner profile (used for exported sessions and shared links). Passwords stay readable, so treat an export as you treat the session itself.
+  - `log`: `local` + `export` (used for traces and `support-bundle`).
   - `telemetry`: Metadata and counters only (withholds free-text content).
+- **GoodVibes' own keys**: Error texts of services GoodVibes calls with a stored key never show that key, and the vault never hands a stored value to the agent.
 - **Tokenized Payments (`mod-payments`)**: Stores tokenized payment references only — never raw PAN or CVV values.
 
 ### Write-Only Encrypted Vault & OS Keychain Custody (`@goodvibes/secrets`)
 
 - **AAD-Bound AES-256-GCM v2 Vault (`~/.goodvibes/v4/secrets.enc`)**: Every stored entry is encrypted with per-entry AAD (`['goodvibes.secrets.v1', secretKey]`) inside an outer AAD-bound envelope (`goodvibes.secrets.v2`) to prevent cross-key ciphertext substitution, persisted with atomic temp-file + rename writes and cross-process SQLite write locking (`secrets.lock.sqlite`).
-- **OS Keychain Master-Key Custody**: Automatically stores the 32-byte master key in the platform OS keychain — **macOS Keychain**, **Linux Secret Service**, or **Windows DPAPI** — writing only a non-secret SHA-256 fingerprint (`secrets.key.meta`) on disk and securely wiping and unlinking plaintext `secrets.key` on migration (with `0600` file fallback on headless/isolated hosts).
+- **OS Keychain Master-Key Custody**: Automatically stores the 32-byte master key in the platform OS keychain — **macOS Keychain**, **Linux Secret Service**, or **Windows DPAPI** — writing only a non-secret SHA-256 fingerprint (`secrets.key.meta`) on disk and securely wiping and unlinking plaintext `secrets.key` on migration (with `0600` file fallback on headless/isolated hosts and for a service that cannot reach the keychain).
 - **Write-Only RPC Surface & Scope Registry**: Daemon RPC exposes `secrets.set`, `secrets.list` (metadata only), and `secrets.delete` — secret values are never returned in plaintext over RPC. Every key is classified in `CredentialScopeRegistry` (**148** declared keys across `daemon-needed` vs `surface-local`, enforced by `scripts/credential-scope-check.ts`). External secret references (such as `op://` via `secrets-1password`) resolve lazily without copying plaintext into disk config.
 
 ### Git Execution Hardening (`@goodvibes/vcs-git`)

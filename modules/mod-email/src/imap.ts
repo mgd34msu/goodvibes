@@ -1,6 +1,6 @@
 import type * as net from 'node:net';
 import type * as tls from 'node:tls';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import type { DnsLookupFn } from '@goodvibes/sandbox';
 import {
   formatDecodedAddressHeader,
@@ -149,12 +149,12 @@ export async function appendDraftViaImap(config: {
     io.sendLine(appendHeader.commandLine);
     const cont = await io.readImapUntilContinuationOrTag('A3');
     if (!cont.ready) {
-      throw new Error(`IMAP APPEND rejected: ${redactLocalText(cont.lines[cont.lines.length - 1] ?? 'no continuation', [config.pass])}`);
+      throw new Error(`IMAP APPEND rejected: ${redactKnownValues(cont.lines[cont.lines.length - 1] ?? 'no continuation', [config.pass])}`);
     }
     sock.write(`${normalizedRaw}\r\n`);
     const appendLines = await io.readImapUntilTag('A3');
     if (!/^A3 OK\b/i.test(appendLines[appendLines.length - 1] ?? '')) {
-      throw new Error(`IMAP APPEND failed: ${redactLocalText(appendLines[appendLines.length - 1] ?? 'unknown error', [config.pass])}`);
+      throw new Error(`IMAP APPEND failed: ${redactKnownValues(appendLines[appendLines.length - 1] ?? 'unknown error', [config.pass])}`);
     }
     if (!io.isClosed()) {
       try { io.sendLine('A9 LOGOUT'); } catch { /* ignore */ }
@@ -318,7 +318,7 @@ async function fetchViaImap(config: ImapMailbox & {
     const selLines = await io.readImapUntilTag('A2');
     const selStatusLine = selLines[selLines.length - 1] ?? '';
     if (!/^A2\s+OK\b/i.test(selStatusLine)) {
-      throw new Error(`IMAP SELECT INBOX failed: ${redactLocalText(selStatusLine || 'missing tagged response', [config.pass])}`);
+      throw new Error(`IMAP SELECT INBOX failed: ${redactKnownValues(selStatusLine || 'missing tagged response', [config.pass])}`);
     }
     const selMeta = parseImapSelectMetadata(selLines);
     const notReached = new Set(config.uids);
@@ -421,7 +421,7 @@ async function fetchViaImap(config: ImapMailbox & {
           const uidChunks = await io.readImapChunksUntilTag(tag);
           const uidStatusLine = collectDiscoveredUids(uidChunks, tag);
           if (!new RegExp(`^${tag}\\s+OK\\b`, 'i').test(uidStatusLine)) {
-            throw new Error(`IMAP FETCH failed: ${redactLocalText(uidStatusLine || 'missing tagged response', [config.pass])}`);
+            throw new Error(`IMAP FETCH failed: ${redactKnownValues(uidStatusLine || 'missing tagged response', [config.pass])}`);
           }
           winStart = winEnd + 1;
         }
@@ -430,7 +430,7 @@ async function fetchViaImap(config: ImapMailbox & {
         const uidChunks = await io.readImapChunksUntilTag('A2U');
         const uidStatusLine = collectDiscoveredUids(uidChunks, 'A2U');
         if (!/^A2U\s+OK\b/i.test(uidStatusLine)) {
-          throw new Error(`IMAP FETCH failed: ${redactLocalText(uidStatusLine || 'missing tagged response', [config.pass])}`);
+          throw new Error(`IMAP FETCH failed: ${redactKnownValues(uidStatusLine || 'missing tagged response', [config.pass])}`);
         }
       }
       targetUids = [...discoveredUids].sort((a, b) => a - b).slice(0, maxFetch);
@@ -507,7 +507,7 @@ async function fetchViaImap(config: ImapMailbox & {
                 const s = await fallbackIo.readImapUntilTag('A2');
                 const sStatus = s[s.length - 1] ?? '';
                 if (!/^A2\s+OK\b/i.test(sStatus)) {
-                  throw new Error(`IMAP SELECT INBOX failed during fallback: ${redactLocalText(sStatus || 'missing tagged response', [config.pass])}`);
+                  throw new Error(`IMAP SELECT INBOX failed during fallback: ${redactKnownValues(sStatus || 'missing tagged response', [config.pass])}`);
                 }
                 const fallbackSelMeta = parseImapSelectMetadata(s);
                 if (
@@ -585,7 +585,7 @@ async function fetchViaImap(config: ImapMailbox & {
               }
               if (!/^A3\s+OK\b/i.test(singleStatusLine)) {
                 transientErr = new Error(
-                  `IMAP FETCH failed during fallback: ${redactLocalText(singleStatusLine || 'missing tagged response', [config.pass])}`,
+                  `IMAP FETCH failed during fallback: ${redactKnownValues(singleStatusLine || 'missing tagged response', [config.pass])}`,
                 );
                 break;
               }
@@ -772,7 +772,7 @@ async function fetchViaImap(config: ImapMailbox & {
     }
     pushCurrent();
     if (!/^A3\s+OK\b/i.test(fetchStatusLine)) {
-      throw new Error(`IMAP FETCH failed: ${redactLocalText(fetchStatusLine || 'missing tagged response', [config.pass])}`);
+      throw new Error(`IMAP FETCH failed: ${redactKnownValues(fetchStatusLine || 'missing tagged response', [config.pass])}`);
     }
 
     const answered = new Set(rawRecords.map((r) => r.uid));

@@ -601,7 +601,6 @@ describe('mod-calendar', () => {
         }) as unknown as typeof fetch,
         undefined,
         undefined,
-        undefined,
         ac1.signal,
       );
 
@@ -644,7 +643,6 @@ describe('mod-calendar', () => {
           await dnsGate;
           return [{ address: '20.190.151.1' }];
         },
-        undefined,
         undefined,
         ac2.signal,
       );

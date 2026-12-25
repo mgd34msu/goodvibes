@@ -317,6 +317,8 @@ describe('component parity & defect regression proofs', () => {
         initialTab="approvals"
         focusApprovalId="apr_7"
         onSelectSession={noop}
+        usageMachines={[]}
+        onOpenConversation={noop}
         onNotify={noop}
       />,
     );
@@ -604,6 +606,8 @@ describe('component parity & defect regression proofs', () => {
         state={unavailableState}
         initialTab="approvals"
         onSelectSession={noop}
+        usageMachines={[]}
+        onOpenConversation={noop}
         onNotify={noop}
       />,
     );
@@ -641,6 +645,8 @@ describe('component parity & defect regression proofs', () => {
         state={isolatedState}
         initialTab="approvals"
         onSelectSession={noop}
+        usageMachines={[]}
+        onOpenConversation={noop}
         onNotify={noop}
       />,
     );

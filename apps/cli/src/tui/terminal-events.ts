@@ -45,6 +45,7 @@ import { MAX_ROWS_TO_OPEN, searchedClosedRow } from './closed-matches.ts';
 import { openWithDesktop, writeFullTable } from './full-table.ts';
 import { tableAsRecords } from './markdown-table.ts';
 import { filterPickerItems } from './palette.ts';
+import { openProgramServer } from './program-sign-in.ts';
 import { getActiveSlashCompletions } from './render-frame.ts';
 import { copyToClipboard, readClipboard, SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
 import {
@@ -72,6 +73,7 @@ import {
   type TuiSessionState,
 } from './tui-state.ts';
 import { withBlockText } from './tool-outputs.ts';
+import { handleUsageHit } from './usage-screen.ts';
 import type { PaintedWorkTreeBlock, WorkTreeKeyAction } from './work-tree.ts';
 
 const APPROVAL_KEY_GRACE_MS = 600;
@@ -198,6 +200,8 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
     openFullTable(tui, actions, action.openTable);
   } else if (action.openProcessId) {
     actions.setTransientStatus(`Background process "${action.openProcessId}"`);
+  } else if (action.openServer) {
+    openProgramServer(tui, actions, action.openServer);
   } else {
     if (action.scrollToRow !== undefined) scrollToTreeRow(tui, action.scrollToRow);
     if (!action.handled) return false;
@@ -424,7 +428,7 @@ export function handleTerminalEvent(
             }
           } else if (handlePluginsPanelsMouseHit(tui, actions, hit.id)) {
             return;
-          } else if (handleHostsModalHit(tui, actions, hit.id) || handleImportHit(tui, actions, hit.id)) {
+          } else if (handleHostsModalHit(tui, actions, hit.id) || handleImportHit(tui, actions, hit.id) || handleUsageHit(tui, actions, hit.id)) {
             return;
           } else if (tui.activeWorkspaceModal?.kind === 'model') {
             if (hit.id === 'tab:back') {
@@ -570,6 +574,12 @@ export function handleTerminalEvent(
                   actions.renderNow();
                 }
               }
+            }
+          } else if (tui.activeWorkspaceModal?.kind === 'program-server') {
+            const idx = hit.id.startsWith('pserver:') ? Number.parseInt(hit.id.slice('pserver:'.length), 10) : -1;
+            if (idx >= 0) {
+              tui.activeWorkspaceModal.selectedIndex = idx;
+              handleWorkspaceModalKey(tui, actions, { kind: 'key', name: 'return' }, 'choose');
             }
           } else if (tui.activeWorkspaceModal?.kind === 'permissions') {
             if (tui.activeWorkspaceModal.addingNeverRun) {
@@ -760,6 +770,7 @@ export function handleTerminalEvent(
         if (fHit.id === 'autonomy') safeOpenModal('autonomy');
         else if (fHit.id === 'changes') safeOpenModal('changes');
         else if (fHit.id === 'context') safeOpenModal('context');
+        else if (fHit.id === 'usage') safeOpenModal('usage');
         else if (fHit.id === 'model') safeOpenModal('model');
         else if (fHit.id === 'palette') {
           void actions.openCommandPalette().catch((err) => {
@@ -858,13 +869,18 @@ export function handleTerminalEvent(
       } else if (wm.kind === 'providers') {
         if (wm.mode === 'set-key') {
           wm.keyDraft += singleLinePaste;
-        } else if (wm.mode === 'oauth-pending') {
+        } else if (wm.mode === 'oauth-pending' || wm.mode === 'sign-in') {
           wm.codeDraft += singleLinePaste;
         } else if (wm.mode === 'browse') {
           wm.query += singleLinePaste;
           wm.selectedIndex = 0;
         }
         actions.renderNow();
+      } else if (wm.kind === 'program-server') {
+        if (wm.mode === 'sign-in') {
+          wm.codeDraft += singleLinePaste;
+          actions.renderNow();
+        }
       } else if (wm.kind === 'permissions') {
         if (wm.addingNeverRun) {
           wm.neverRunDraft += singleLinePaste;

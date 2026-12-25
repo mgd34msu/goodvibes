@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { chmodSync, closeSync, constants, existsSync, lstatSync, openSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, join, posix, resolve } from 'node:path';
-import { ensurePrivateDir, verifyHomeCustody, writeFileAtomic } from '@goodvibes/sandbox';
+import { ensurePrivateDir, finishHomeReplacement, verifyHomeCustody, writeFileAtomic } from '@goodvibes/sandbox';
 
 // ---------------------------------------------------------------------------
 // OS Filesystem Detection (Pure-Node `/proc/self/mountinfo` Inspector)
@@ -306,12 +306,15 @@ export function acquireHomeSingleWriterLock(dataDir: string, options?: AcquireHo
     throw new HomeLockUnavailableError(resolvedDir, err instanceof Error ? err.message : String(err));
   }
 
+  let step = 'write owner claim';
   try {
     writeAdvisoryClaimAtomic(claimPath, { pid: process.pid, claimedAt: Date.now() });
+    step = 'finish the backup import that was cut off';
+    finishHomeReplacement(canonicalDir);
   } catch (err) {
     try { db.exec('ROLLBACK;'); } catch { /* ignore */ }
     try { db.close(); } catch { /* ignore */ }
-    throw new HomeLockUnavailableError(resolvedDir, `Failed to write owner claim: ${err instanceof Error ? err.message : String(err)}`);
+    throw new HomeLockUnavailableError(resolvedDir, `Failed to ${step}: ${err instanceof Error ? err.message : String(err)}`);
   }
 
   const record: ActiveLocalClaim = { db, claimPath, count: 1 };

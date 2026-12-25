@@ -29,7 +29,7 @@ goodvibes --standalone       # Isolated ephemeral in-process daemon (no shared s
 - **Links**: A web or mail link in a reply opens when you click it.
 - **Tables**: Drawn as boxes up to the full width of the terminal, with long text wrapped inside its cells. When a table has more columns than fit, the last column says how many are missing (`+3`), and `Open full table` under it opens the whole table as a temporary Markdown file, or inside the app over SSH. Copying a selection leaves out borders and copies each table row once, with every column.
 - **Code & Changes**: An edit shows what it changed right under its row: the file's own line numbers, removed and added lines on red and green, and the exact words that changed picked out brighter. The first 12 lines are shown, and `→` or a click on `show all` opens the rest. Reads and command output stay closed until opened, unless the call failed. Code in replies has line numbers and its language on a light tint, and long blocks fold. Copying gives only the code, without numbers or marks. Tool output is kept with the session up to a size limit, with secrets removed.
-- **Borderless Composer & Status Footer**: Multi-line input box with `@file` completion, text and image paste (`Ctrl+V`), bracketed paste folding, Autonomy Slider pill (`Shift+Tab`), context usage indicator, active model, and Command Palette hint (`Ctrl+K`).
+- **Borderless Composer & Status Footer**: Multi-line input box with `@file` completion, text and image paste (`Ctrl+V`), bracketed paste folding, Autonomy Slider pill (`Shift+Tab`), context usage indicator, what the conversation cost so far (a click opens the usage history), active model, and Command Palette hint (`Ctrl+K`).
 
 ---
 
@@ -42,18 +42,19 @@ Every management slash command opens a live, borderless two-column modal instead
 | Command | Modal | What You Can Do |
 | --- | --- | --- |
 | `/settings` (`/config`) | **Settings** | Fixed-height two-pane settings across Autonomy, Models, Appearance, Context, Workspace, Extensions, Automation, and System with inline sliders & toggles |
-| `/model` (`/models`) | **Model Workspace** | Provider-first browser (`Multi-Provider Synthetic`, configured, and catalog providers), strict separated search, live `Ctrl+R` refresh, and automatic `model.default` persistence. With another agent program, the models that program lists for your account |
-| `/providers`, `/login` | **Providers & Auth** | Subscription OAuth sign-in (`openai-codex`, `github-copilot`, `claude-code`, `antigravity`), encrypted API key entry across all 54 built-in + custom providers, local runtime probes, and live refresh |
+| `/model` (`/models`) | **Model Workspace** | Provider-first browser (`Multi-Provider Synthetic`, configured, and catalog providers), strict separated search, live `Ctrl+R` refresh, and automatic `model.default` persistence. With another agent program, the models that program lists for your account, and under **Model options…** what can be set for the one in use |
+| `/providers`, `/login` | **Providers & Auth** | Subscription OAuth sign-in (`openai-codex`, `github-copilot`), the sign-ins of other agent programs (`claude-code`, `antigravity`, `codex`, ACP agents), encrypted API key entry across all 54 built-in + custom providers, local runtime probes, and live refresh |
 | `/drivers`, `/driver` | **Agent Drivers & Harnesses** | Switch between GoodVibes Native and external CLI harnesses (`claude-code`, `codex`, `opencode`, `muse`, `acp`, `antigravity`) with automatic `drivers.default` persistence; install (`i`) and update (`u`) Claude Code and Antigravity; import a program's conversations (`o`) |
 | `/autonomy`, `/mode` | **Autonomy Slider** | 6-stop Autonomy Slider (`off`, `low`, `medium`, `high`, `max`, `yolo`) with explicit YOLO confirmation |
 | `/permissions`, `/rules`, `/exposure` | **Permissions & Safety** | Inspect/revoke durable allow/deny rules, add/remove `never-run` hard-deny patterns, and clear session taint exposure |
 | `/diff`, `/changes` | **Changes & Diff Review** | Inspect working/staged/HEAD/session diffs, stage/unstage, revert hunks/files, add inline review comments, and commit |
 | `/context`, `/compact` | **Context & Compaction** | Inspect token usage breakdown, trigger compaction, or restore a saved compaction snapshot. With another agent program, `/compact` lets that program shorten its own conversation |
+| `/usage` (`/cost`) | **Usage** | Cost and tokens of the past 24 hours, 7, 30 or 90 days by program, model, day, project and conversation; own prices (`p`); leave a program out (`Space`) or a model (`x`). See [Usage History](providers-and-models.md#usage-history) |
 | `/mcp` | **MCP Workspace** | Browse, add (`Ctrl+N`), edit (`Ctrl+E`), remove (`Ctrl+D`), import `.mcp.json` (`Ctrl+O`), and reload (`Ctrl+R`) MCP servers |
 | `/modules` | **Opt-In Modules** | Search and live-toggle all 37 opt-in modules |
 | `/sessions` (`/ls`) | **Sessions** | Search, inspect branch/message metadata, switch sessions, create a new session (`Ctrl+N`), or import conversations of another agent program (`Ctrl+O`) |
 | `/theme` (`/themes`) | **Theme Picker** | Live-preview 14 bundled themes (`goodvibes-dark`, `goodvibes-neon`, `dracula`, `nord`, `catppuccin`, `tokyo-night`, `gruvbox`, `solarized-dark`, `solarized-light`, `one-dark`, `monokai`, `rosepine`, `github-dark`, `github-light`) plus `auto` / `system` terminal palette probing |
-| `/effort` | **Reasoning Effort** | Set persisted `model.reasoningEffort` (`none`, `low`, `medium`, `high`, `max`). With another agent program, the levels its model has, kept for that program |
+| `/effort` | **Reasoning Effort** | Set persisted `model.reasoningEffort` (`none`, `low`, `medium`, `high`, `max`). With another agent program, the levels its model has, kept for this conversation and as the last choice for that model |
 | `/setup` (`/onboarding`) | **Onboarding & Setup Wizard** | Guided first-run provider, model, and workspace setup |
 | `/bookmarks` | **Bookmarks & Saved Blocks** | Browse, copy, and manage saved transcript snippets |
 | `/help` (`/?`) | **Keyboard Shortcuts** | Two-column reference of all navigation, Work Tree, and slash shortcuts |
@@ -61,7 +62,7 @@ Every management slash command opens a live, borderless two-column modal instead
 
 ### Additional Daily-Driver & Power Slash Commands
 
-- **Session & Turn Control**: `/new`, `/clear`, `/switch` (`/resume`), `/rename`, `/delete`, `/fork`, `/tree`, `/undo`, `/redo`, `/retry`, `/rewind`, `/steer`, `/queue`, `/copy`, `/cost` (`/usage`), `/export`, `/search`
+- **Session & Turn Control**: `/new`, `/clear`, `/switch` (`/resume`), `/rename`, `/delete`, `/fork`, `/tree`, `/undo`, `/redo`, `/retry`, `/rewind`, `/steer`, `/queue`, `/copy`, `/export`, `/search`
 - **Fleet & Multi-Host**: `/fleet`, `/agent`, `/delegate`, `/hosts` (`/host` — list discovered cluster hosts or switch the active daemon host)
 - **Workspace & Checkpoints**: `/checkpoint [create|list|restore <id>]`, `/rollback <checkpointId>`, `/worktrees`
 - **Permissions & Secrets**: `/approve <id>`, `/deny <id>`, `/secret` (sensitive arguments are automatically redacted from command history)
@@ -121,7 +122,7 @@ Every modal with a live search box routes **all printable characters directly in
 
 ## Inline Shell Commands, `@file` Mentions & `--ssh` Isolation
 
-- **`!<command>`** — Runs `<command>` through the OS sandbox (`runContained`), displays redacted output, and attaches a bounded `<shell_context>` block to your next prompt (when `--ssh` is active, executes on the remote SSH host).
+- **`!<command>`** — Runs `<command>` through the OS sandbox (`runContained`), displays its output, and attaches a bounded `<shell_context>` block to your next prompt (when `--ssh` is active, executes on the remote SSH host).
 - **`!!<command>`** — Runs `<command>` locally without attaching its output to the next prompt.
 - **`@path/to/file`** — Autocompletes workspace paths on `Tab` and expands safe in-workspace file contents into the turn.
 - **`--ssh <destination>` Remote-Only Isolation** — Restricts sessions to the `native` driver so all tools run remotely over SSH and disables local-only actions (`/diff`, `/checkpoint`, `/worktrees`, `/delegate`, `/mcp`, `/modules`, `/hosts`, `/reload`) that would otherwise touch the local machine.

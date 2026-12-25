@@ -2,13 +2,11 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
 
 export interface CheckinStoreOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
-  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
 }
 
 export interface CheckinRecord {
@@ -36,10 +34,6 @@ export class CheckinStore {
         created_at INTEGER NOT NULL
       );
     `);
-  }
-
-  private extraSecrets(): readonly string[] | undefined {
-    return this.options?.getExtraSecrets?.();
   }
 
   hasSessionsTable(): boolean {
@@ -105,23 +99,19 @@ export class CheckinStore {
     readonly sessionId?: string | undefined;
   }): CheckinRecord {
     this.assertWritable(input.sessionId);
-    const trimmedNote = input.note.trim();
-    if (!trimmedNote) throw new Error('Check-in note cannot be empty');
-    if (trimmedNote.length > MAX_CHECKIN_NOTE_CHARS) {
+    const note = input.note.trim();
+    if (!note) throw new Error('Check-in note cannot be empty');
+    if (note.length > MAX_CHECKIN_NOTE_CHARS) {
       throw new Error(`Check-in note exceeds maximum length (${MAX_CHECKIN_NOTE_CHARS} chars)`);
     }
-    const extra = this.extraSecrets();
-    const note = redactLocalText(trimmedNote, extra);
-    if (!note) throw new Error('Check-in note cannot be empty');
     if (input.energy !== undefined && (!Number.isInteger(input.energy) || input.energy < 1 || input.energy > 10)) {
       throw new Error('energy must be an integer between 1 and 10');
     }
     const id = `chk_${randomUUID().slice(0, 10)}`;
-    const trimmedMood = input.mood?.trim();
-    if (trimmedMood && trimmedMood.length > MAX_CHECKIN_MOOD_CHARS) {
+    const mood = input.mood?.trim() || undefined;
+    if (mood && mood.length > MAX_CHECKIN_MOOD_CHARS) {
       throw new Error(`Check-in mood exceeds maximum length (${MAX_CHECKIN_MOOD_CHARS} chars)`);
     }
-    const mood = trimmedMood ? redactLocalText(trimmedMood, extra) : undefined;
     const createdAt = Date.now();
     this.db.query('INSERT INTO mod_checkins (id, mood, energy, note, created_at) VALUES (?, ?, ?, ?, ?)')
       .run(id, mood ?? null, input.energy ?? null, note, createdAt);

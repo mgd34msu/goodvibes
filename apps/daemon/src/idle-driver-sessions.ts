@@ -132,14 +132,17 @@ export class IdleDriverSessions {
   }
 
   /**
-   * The session's additional folders are others now, which a program only learns when it starts. One at
-   * work goes on without them until that work is done.
+   * The session's additional folders are others now, which an agent only learns when it starts. One at
+   * work goes on with the old ones until that work is done; the next reply has the new ones.
    */
   async foldersChanged(sessionId: string): Promise<void> {
     const entry = this.sessions.get(sessionId);
     if (!entry) return;
     entry.hasOldFolders = true;
-    if (entry.session.driverId !== 'native' && await this.hasSomethingToLose(sessionId, entry)) return;
+    const isBusy = entry.session.driverId === 'native'
+      ? await this.isWorking(sessionId, entry)
+      : await this.hasSomethingToLose(sessionId, entry);
+    if (isBusy) return;
     if (this.sessions.get(sessionId) === entry) await this.close(sessionId, entry);
   }
 
@@ -194,7 +197,7 @@ export class IdleDriverSessions {
   /** Whether closing the program would cut something off. */
   private async isWorking(sessionId: string, entry: ActiveDriverSessionEntry): Promise<boolean> {
     const hasWork = await Promise.resolve(entry.session.hasBackgroundWork?.()).catch(() => false);
-    if (hasWork || this.sink.isClosed()) return Boolean(hasWork);
+    if (hasWork || entry.serverSignIns || this.sink.isClosed()) return Boolean(hasWork || entry.serverSignIns);
     // A program that waits for an answer is not idle.
     return this.sink.listApprovals(true).some((approval) => approval.sessionId === sessionId)
       || Boolean(this.sink.getSession(sessionId)?.activeTurnId);

@@ -158,9 +158,12 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
     const sink2 = new EventSink(dbPath);
     try {
       expect(sink2.getActiveSuspension('sess_dur')?.id).toBe(suspId);
-      const consumed = sink2.consumeTurnSignal('sess_dur', 'approval_ready', 2_100);
-      expect(consumed?.deliveredAt).toBe(2_100);
-      expect(sink2.consumeTurnSignal('sess_dur', 'approval_ready', 2_200)).toBeUndefined();
+      const repeat = { sessionId: 'sess_dur', signalName: 'approval_ready', idempotencyKey: 'idem-sig-1', payload: {} };
+      const { signal } = sink2.recordTurnSignal(repeat);
+      expect(signal.deliveredAt).toBeUndefined();
+      expect(sink2.markTurnSignalDelivered(signal.id, 2_100)).toBe(true);
+      expect(sink2.markTurnSignalDelivered(signal.id, 2_200)).toBe(false);
+      expect(sink2.recordTurnSignal(repeat).signal.deliveredAt).toBe(2_100);
 
       const resumed = sink2.resumeSuspension(suspId, { resumedAt: 2_200, resumedBy: 'signal', signalName: 'approval_ready' });
       expect(resumed?.status).toBe('resumed');
@@ -173,7 +176,7 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
     }
   });
 
-  test('codemode journal redacts secret values before persistence', () => {
+  test('codemode journal keeps a result as it was, so a resumed script gets the same text', () => {
     const secretVal = 'super_secret_runtime_credential_998877';
     const sink = new EventSink(':memory:', {
       secretValuesProvider: () => [secretVal],
@@ -194,11 +197,11 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
         exposureFlagsJson: JSON.stringify(['web']),
         taintEntriesJson: JSON.stringify([{ source: 'web' }]),
       });
-      expect(entry.resultJson).not.toContain(secretVal);
+      expect(entry.resultJson).toContain(secretVal);
 
       const loaded = sink.listCodemodeJournalEntries(run.id);
       expect(loaded).toHaveLength(1);
-      expect(loaded[0]?.resultJson).not.toContain(secretVal);
+      expect(loaded[0]?.resultJson).toBe(entry.resultJson);
 
       const done = sink.completeCodemodeRun(run.id, 'completed', 5_000);
       expect(done?.status).toBe('completed');
@@ -208,11 +211,8 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
     }
   });
 
-  test('non-linear message trees, branch switching with WAL delta scrub + exposure preservation, summaries & legacy linear fallback', () => {
-    const secretVal = 'branch_switch_secret_value_445566';
-    const sink = new EventSink(':memory:', {
-      secretValuesProvider: () => [secretVal],
-    });
+  test('non-linear message trees, branch switching with exposure preservation, summaries & legacy linear fallback', () => {
+    const sink = new EventSink(':memory:');
     try {
       // 1. Legacy linear session (active_leaf_id IS NULL) keeps 100% linear ordering
       createBaseSession(sink, 'sess_legacy');
@@ -247,7 +247,7 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       sink.appendMessage({ id: 'm2b', sessionId: 'sess_tree', parentId: 'm1', branchId: 'branch_b', role: 'assistant', content: 'answer B', deliveryState: 'sent', createdAt: 130, updatedAt: 130 });
       expect(sink.listMessages('sess_tree').map((m) => m.id)).toEqual(['m1', 'm2b']);
 
-      // Emit a live streaming delta containing a secret on an active streaming turn, then switch branch to m3a!
+      // Emit a live streaming delta on an active streaming turn, then switch branch to m3a!
       sink.commit([
         {
           sessionId: 'sess_tree',
@@ -255,30 +255,25 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
         },
         {
           sessionId: 'sess_tree',
-          event: { type: 'turn.delta', sessionId: 'sess_tree', turnId: 't_abort', assistantMessageId: 'm_stream', delta: `leaked ${secretVal}` },
+          event: { type: 'turn.delta', sessionId: 'sess_tree', turnId: 't_abort', assistantMessageId: 'm_stream', delta: 'half an answer' },
         },
       ]);
 
       const switched = sink.switchSessionBranch('sess_tree', 'm3a');
       expect(switched.previousLeafId).toBe('m_stream');
       expect(switched.activeLeafId).toBe('m3a');
-      expect(switched.scrubbedDeltaCount).toBeGreaterThanOrEqual(1);
       expect(sink.listMessages('sess_tree').map((m) => m.id)).toEqual(['m1', 'm2a', 'm3a']);
 
-      // Verify WAL delta event was scrubbed and monotonic exposure was preserved!
-      const deltaRows = sink.db.query<{ payload_json: string }, [string]>(
-        "SELECT payload_json FROM events WHERE session_id = ? AND type = 'turn.delta'",
-      ).all('sess_tree');
-      expect(deltaRows.every((r) => !r.payload_json.includes(secretVal))).toBe(true);
+      // Monotonic exposure was preserved!
       expect(sink.listExposures().some((e) => e.sessionId === 'sess_tree' && e.origin === 'https://untrusted.example')).toBe(true);
 
       const summary = sink.saveBranchSummary({
         sessionId: 'sess_tree',
         branchId: 'branch_b',
         leafMessageId: 'm2b',
-        summary: `Explored branch B with ${secretVal}`,
+        summary: 'Explored branch B',
       });
-      expect(summary.summary).not.toContain(secretVal);
+      expect(summary.summary).toBe('Explored branch B');
       expect(sink.listBranchSummaries('sess_tree')).toHaveLength(1);
 
       const tree = sink.getSessionTree('sess_tree');
@@ -339,11 +334,10 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
     }
   });
 
-  test('non-linear tree turns preserve streamed content, cancelTurn/deleteSession scrub off-branch streams, forkSession remaps parentIds, and rewind preserves sibling branches', async () => {
+  test('non-linear tree turns preserve streamed content, cancelTurn settles off-branch streams, forkSession remaps parentIds, and rewind preserves sibling branches', async () => {
     const secretVal = 'branched_turn_secret_value_778899';
     const sink = new EventSink(':memory:', { secretValuesProvider: () => [secretVal] });
     const engine = new SessionEngine(sink);
-    engine.setSecretValuesProvider(() => [secretVal]);
     let turnId = '';
     engine.setTurnExecutor(async (ctx) => {
       turnId = ctx.turnId;
@@ -390,10 +384,9 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       }
       expect(forked.activeLeafId).toBe(forkedMsgs[forkedMsgs.length - 1]!.id);
 
-      // What a call gave back is kept whole but for secrets, and goes with a copy of the session
+      // What a call gave back is kept whole, and goes with a copy of the session
       const kept = sink.getToolOutputs(sess.id, turnId, ['call_1']);
-      expect(kept[0]?.text).toMatch(/^first\nkey=.*\nlast$/);
-      expect(kept[0]?.text).not.toContain(secretVal);
+      expect(kept[0]?.text).toBe(`first\nkey=${secretVal}\nlast`);
       expect(asstMsg.tools?.[0]?.output).toMatchObject({ kind: 'text', lines: 3 });
       const forkedTurnId = forkedMsgs.at(-1)!.turnId!;
       expect(sink.getToolOutputs(forked.id, forkedTurnId, ['call_1'])).toEqual(kept);
@@ -408,7 +401,7 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       expect(sink.getMessage('m2b')?.content).toBe('ans B');
       expect(sink.listBranchSummaries(sess.id).map((s) => s.leafMessageId)).toEqual(['m2b']);
 
-      // Simulate off-branch orphan streaming turn containing a split-chunk secret, then cancelTurn & deleteSession
+      // Simulate off-branch orphan streaming turn, then cancelTurn & deleteSession
       sink.commit([
         {
           sessionId: sess.id,
@@ -417,15 +410,15 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       ]);
       // Switch active_leaf_id back to m2a so m_orphan_stream is OFF the active branch!
       sink.db.query('UPDATE sessions SET active_leaf_id = ? WHERE id = ?').run('m2a', sess.id);
-      engine.emitDelta(sess.id, 't_orphan', 'm_orphan_stream', `part1 ${secretVal.slice(0, 10)}`);
-      engine.emitDelta(sess.id, 't_orphan', 'm_orphan_stream', `${secretVal.slice(10)} part2`);
+      engine.emitDelta(sess.id, 't_orphan', 'm_orphan_stream', 'part1 ');
+      engine.emitDelta(sess.id, 't_orphan', 'm_orphan_stream', 'part2');
 
       expect(engine.cancelTurn(sess.id)).toBe(true);
       const settledOrphan = sink.getMessage('m_orphan_stream');
       expect(settledOrphan?.deliveryState).toBe('cancelled');
-      expect(settledOrphan?.content).not.toContain(secretVal);
+      expect(settledOrphan?.content).toBe('part1 part2');
 
-      // Delete parent session: child forked session's parentSessionId is unlinked, overrides deleted, and streaming deltas scrubbed
+      // Delete parent session: child forked session's parentSessionId is unlinked and overrides deleted
       sink.setSetting(`session.overrides.${sess.id}`, { model: 'gpt-test' });
       sink.deleteSession(sess.id);
       expect(sink.hasSetting(`session.overrides.${sess.id}`)).toBe(false);
@@ -855,23 +848,18 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
     }
   });
 
-  test('end-to-end durable suspension via real turns settles streaming messages, scrubs secrets, denies pending approvals, updates fleet_nodes, and unblocks runEventRetentionPass on both cancelTurn and resumeSuspension', async () => {
-    const dynamicSecret = 'gv_dynamic_susp_secret_9876543210abcdef';
-    const secretHalf1 = dynamicSecret.slice(0, 18);
-    const secretHalf2 = dynamicSecret.slice(18);
+  test('end-to-end durable suspension via real turns settles streaming messages, denies pending approvals, updates fleet_nodes, and unblocks runEventRetentionPass on both cancelTurn and resumeSuspension', async () => {
     const sink = new EventSink(':memory:', {
-      secretValuesProvider: () => [dynamicSecret],
       retentionPolicy: { maxAgeDays: 1, archiveEnabled: false },
     });
     const engine = new SessionEngine(sink);
-    engine.setSecretValuesProvider(() => [dynamicSecret]);
     engine.setPermissionMode('ask');
 
     try {
       const proj = engine.upsertProject({ name: 'DurableE2E', path: '/tmp/durable-e2e' });
 
       // ---------------------------------------------------------------------
-      // Case 1: Real turn emits split secret deltas, requests approval, suspends while in-flight, then cancelTurn()
+      // Case 1: Real turn emits deltas, requests approval, suspends while in-flight, then cancelTurn()
       // ---------------------------------------------------------------------
       const sessInFlight = engine.createSession({ projectId: proj.id, title: 'InFlight Suspend Cancel' });
       let pendingGatePromise: Promise<{ readonly allowed: boolean; readonly reason: string }> | undefined;
@@ -879,8 +867,8 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       const turnReady = new Promise<void>((resolve) => { releaseTurnReady = resolve; });
 
       engine.setTurnExecutor(async (ctx) => {
-        engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `aurora_inflight_prefix ${secretHalf1}`);
-        engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `${secretHalf2} aurora_inflight_suffix`);
+        engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, 'aurora_inflight_prefix ');
+        engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, 'aurora_inflight_suffix');
         pendingGatePromise = engine.gateToolAction({
           sessionId: ctx.session.id,
           turnId: ctx.turnId,
@@ -924,19 +912,17 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       const inFlightAsst = sink.listMessages(sessInFlight.id).find((m) => m.role === 'assistant');
       expect(inFlightAsst).toBeDefined();
       expect(inFlightAsst?.deliveryState).not.toBe('streaming');
-      expect(inFlightAsst?.content).not.toContain(dynamicSecret);
-      expect(inFlightAsst?.content).toContain('aurora_inflight_prefix');
-      expect(inFlightAsst?.content).toContain('aurora_inflight_suffix');
+      expect(inFlightAsst?.content).toContain('aurora_inflight_prefix aurora_inflight_suffix');
 
       // ---------------------------------------------------------------------
-      // Case 2: Real turn emits secret deltas, suspends, returns, has pending approval, then cancelTurn()
+      // Case 2: Real turn emits deltas, suspends, returns, has pending approval, then cancelTurn()
       // ---------------------------------------------------------------------
       const sessPostCancel = engine.createSession({ projectId: proj.id, title: 'PostReturn Suspend Cancel' });
       let suspendedTurnId = '';
       engine.setTurnExecutor(async (ctx) => {
         suspendedTurnId = ctx.turnId;
-        engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `borealis_prefix ${secretHalf1}`);
-        engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `${secretHalf2} borealis_suffix`);
+        engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, 'borealis_prefix ');
+        engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, 'borealis_suffix');
         sink.commit([{
           sessionId: ctx.session.id,
           event: {
@@ -984,18 +970,16 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
       expect(sink.listFleetNodes().find((n) => n.id === `session:${sessPostCancel.id}`)?.status).toBe('idle');
       const postCancelAsst = sink.listMessages(sessPostCancel.id).find((m) => m.role === 'assistant');
       expect(postCancelAsst?.deliveryState).not.toBe('streaming');
-      expect(postCancelAsst?.content).not.toContain(dynamicSecret);
-      expect(postCancelAsst?.content).toContain('borealis_prefix');
-      expect(postCancelAsst?.content).toContain('borealis_suffix');
+      expect(postCancelAsst?.content).toContain('borealis_prefix borealis_suffix');
 
       // ---------------------------------------------------------------------
-      // Case 3: Real turn emits split secret + FTS keyword, suspends, returns, then resumeSuspension()
+      // Case 3: Real turn emits FTS keyword, suspends, returns, then resumeSuspension()
       // ---------------------------------------------------------------------
       const sessResume = engine.createSession({ projectId: proj.id, title: 'Suspend Resume E2E' });
       let resumeSuspId = '';
       engine.setTurnExecutor(async (ctx) => {
-        engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `celestial_resume_token ${secretHalf1}`);
-        engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `${secretHalf2} nebula_tail`);
+        engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, 'celestial_resume_token ');
+        engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, 'nebula_tail');
         const s = sink.suspendTurn({
           sessionId: ctx.session.id,
           turnId: ctx.turnId,
@@ -1023,21 +1007,13 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
 
       const resumeAsst = sink.listMessages(sessResume.id).find((m) => m.role === 'assistant');
       expect(resumeAsst?.deliveryState).toBe('sent');
-      expect(resumeAsst?.content).not.toContain(dynamicSecret);
-      expect(resumeAsst?.content).toContain('celestial_resume_token');
-      expect(resumeAsst?.content).toContain('nebula_tail');
+      expect(resumeAsst?.content).toContain('celestial_resume_token nebula_tail');
 
       // FTS5 index MUST contain the settled assistant message (not missing due to stuck 'streaming'!)
       const ftsHits = sink.db
         .query<{ message_id: string }, [string]>('SELECT message_id FROM messages_fts WHERE messages_fts MATCH ?')
         .all('celestial_resume_token');
       expect(ftsHits.map((r) => r.message_id)).toEqual([resumeAsst!.id]);
-
-      // Zero persisted WAL event rows may contain the dynamic secret
-      const leakedEvents = sink.db
-        .query<{ cnt: number }, [string]>('SELECT COUNT(*) AS cnt FROM events WHERE INSTR(payload_json, ?) > 0')
-        .get(dynamicSecret)?.cnt ?? -1;
-      expect(leakedEvents).toBe(0);
 
       // Zero streaming rows across the entire DB -> runEventRetentionPass MUST be unblocked!
       const totalStreaming = sink.db

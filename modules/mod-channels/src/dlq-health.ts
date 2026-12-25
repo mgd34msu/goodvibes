@@ -1,7 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
-import { redactLocalText } from '@goodvibes/redaction';
 
 const MOD_CHANNELS_DLQ_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_channel_dlq (
@@ -55,10 +54,7 @@ const MAX_DLQ_ROWS = 1_000;
 const MAX_DLQ_TEXT_CHARS = 32_768;
 
 export class ChannelDeadLetterStore {
-  constructor(
-    private readonly db: Database,
-    private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
-  ) {
+  constructor(private readonly db: Database) {
     runSchemaMigrations(this.db, 'mod-channels-dlq', MOD_CHANNELS_DLQ_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
     });
@@ -73,22 +69,21 @@ export class ChannelDeadLetterStore {
   }): ChannelDeadLetterRecord {
     const id = `dlq_${randomUUID().slice(0, 10)}`;
     const now = Date.now();
-    const extra = this.getExtraSecrets?.();
-    const safeText = redactLocalText(input.text, extra).slice(0, MAX_DLQ_TEXT_CHARS);
-    const safeErr = redactLocalText(input.errorReason, extra).slice(0, 500);
+    const text = input.text.slice(0, MAX_DLQ_TEXT_CHARS);
+    const errorReason = input.errorReason.slice(0, 500);
     const targetHash = hashChannelTarget(input.rawTarget);
     this.db.query(
       `INSERT INTO mod_channel_dlq (id, channel_id, original_target, original_target_hash, text, error_reason, attempts, status, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, 1, 'queued', ?, ?)`,
-    ).run(id, input.channelId, input.maskedTarget, targetHash, safeText, safeErr, now, now);
+    ).run(id, input.channelId, input.maskedTarget, targetHash, text, errorReason, now, now);
     this.pruneOverflow();
     return {
       id,
       channelId: input.channelId,
       originalTarget: input.maskedTarget,
       originalTargetHash: targetHash,
-      text: safeText,
-      errorReason: safeErr,
+      text,
+      errorReason,
       attempts: 1,
       status: 'queued',
       createdAt: now,
@@ -161,7 +156,7 @@ export class ChannelDeadLetterStore {
 
   recordReplayFailure(id: string, reason: string): void {
     this.db.query("UPDATE mod_channel_dlq SET attempts = attempts + 1, error_reason = ?, updated_at = ? WHERE id = ? AND status = 'queued'")
-      .run(redactLocalText(reason, this.getExtraSecrets?.()).slice(0, 500), Date.now(), id);
+      .run(reason.slice(0, 500), Date.now(), id);
   }
 
   discard(id: string): boolean {
@@ -294,10 +289,7 @@ const HEALTH_ALERT_REPEAT_MS = 6 * 60 * 60_000;
  * - Suppresses repeat alerts for 6 hours per degraded channel.
  */
 export class ChannelHealthWatcher {
-  constructor(
-    private readonly db: Database,
-    private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
-  ) {
+  constructor(private readonly db: Database) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_channel_health (
         channel_id TEXT PRIMARY KEY,
@@ -348,7 +340,7 @@ export class ChannelHealthWatcher {
   ): ChannelHealthAnnouncement | null {
     const prev = this.get(channelId);
     const failures = (prev?.consecutiveFailures ?? 0) + 1;
-    const safeErr = redactLocalText(errorReason, this.getExtraSecrets?.()).slice(0, 300);
+    const lastError = errorReason.slice(0, 300);
     const shouldAlert = !prev?.lastAlertedAt || (nowMs - prev.lastAlertedAt >= HEALTH_ALERT_REPEAT_MS);
     const fallbackChannel = otherHealthyChannelIds.find((id) => id !== channelId);
 
@@ -362,14 +354,14 @@ export class ChannelHealthWatcher {
          last_error = excluded.last_error,
          last_alerted_at = excluded.last_alerted_at,
          updated_at = excluded.updated_at`,
-    ).run(channelId, failures, safeErr, newAlertedAt, nowMs);
+    ).run(channelId, failures, lastError, newAlertedAt, nowMs);
 
     if (shouldAlert && fallbackChannel) {
       return {
         failedChannelId: channelId,
         notifyChannelId: fallbackChannel,
         kind: 'degraded',
-        message: `Channel "${channelId}" failed (${failures}×): ${safeErr}`,
+        message: `Channel "${channelId}" failed (${failures}×): ${lastError}`,
       };
     }
     return null;

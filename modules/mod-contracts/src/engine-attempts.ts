@@ -1,6 +1,5 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { redactLocalText } from '@goodvibes/redaction';
 import {
   isTerminalContractStatus,
   LAUNCHING_ATTEMPT,
@@ -48,11 +47,11 @@ export class ContractAttemptStore {
     readonly score?: number | undefined;
   }): ContractAttemptRecord {
     const id = `att_${randomUUID().slice(0, 10)}`;
-    const label = redactLocalText(input.label.trim());
-    const summary = redactLocalText(input.summary.trim());
-    const answer = input.answer !== undefined ? redactLocalText(input.answer) : null;
-    const diffStat = input.diffStat !== undefined ? redactLocalText(input.diffStat) : null;
-    const unifiedDiff = input.unifiedDiff !== undefined ? redactLocalText(input.unifiedDiff) : null;
+    const label = input.label.trim();
+    const summary = input.summary.trim();
+    const answer = input.answer ?? null;
+    const diffStat = input.diffStat ?? null;
+    const unifiedDiff = input.unifiedDiff ?? null;
     const verStatus = input.verificationStatus ?? 'pending';
     const createdAt = Date.now();
     const row = this.db.transaction(() => {
@@ -83,7 +82,7 @@ export class ContractAttemptStore {
           const sessionProjectId = this.getSessionProjectId(input.sessionId)?.trim();
           if (!sessionProjectId || sessionProjectId !== exists.project_id) {
             throw new Error(
-              `Forbidden: session "${redactLocalText(input.sessionId)}" does not belong to contract project "${exists.project_id}"`,
+              `Forbidden: session "${input.sessionId}" does not belong to contract project "${exists.project_id}"`,
             );
           }
         }
@@ -91,7 +90,7 @@ export class ContractAttemptStore {
           'SELECT id FROM mod_contract_attempts WHERE session_id = ?',
         ).get(input.sessionId);
         if (existingOwner) {
-          throw new Error(`Forbidden: session "${redactLocalText(input.sessionId)}" is already bound to attempt "${existingOwner.id}"`);
+          throw new Error(`Forbidden: session "${input.sessionId}" is already bound to attempt "${existingOwner.id}"`);
         }
       }
       this.db.query(`
@@ -186,29 +185,6 @@ export class ContractAttemptStore {
     return this.expectedLaunchSessions.has(sessionId) || this.activeLaunchCount > 0;
   }
 
-  sanitizePostTurnForBuffer(input: ContractPostTurnInput): ContractPostTurnInput {
-    return {
-      sessionId: input.sessionId,
-      status: input.status,
-      content: redactLocalText(input.content),
-      ...(input.projectPath !== undefined ? { projectPath: redactLocalText(input.projectPath) } : {}),
-      ...(input.touchedPaths !== undefined ? { touchedPaths: input.touchedPaths.map((p) => redactLocalText(p)) } : {}),
-      ...(input.expectedDigests !== undefined ? { expectedDigests: input.expectedDigests } : {}),
-    };
-  }
-
-  private sanitizeSessionPatch(patch: PendingSessionAttemptPatch): PendingSessionAttemptPatch {
-    return {
-      ...(patch.summary !== undefined ? { summary: redactLocalText(patch.summary) } : {}),
-      ...(patch.answer !== undefined ? { answer: redactLocalText(patch.answer) } : {}),
-      ...(patch.diffStat !== undefined ? { diffStat: redactLocalText(patch.diffStat) } : {}),
-      ...(patch.unifiedDiff !== undefined ? { unifiedDiff: redactLocalText(patch.unifiedDiff) } : {}),
-      ...(patch.worktreePath !== undefined ? { worktreePath: patch.worktreePath } : {}),
-      ...(patch.branchName !== undefined ? { branchName: patch.branchName } : {}),
-      ...(patch.verificationStatus !== undefined ? { verificationStatus: patch.verificationStatus } : {}),
-    };
-  }
-
   private triggerBufferedPostTurnReplay(sessionId: string): boolean {
     this.pruneExpiredLaunchBuffers();
     const bufferedEntry = this.pendingPostTurns.get(sessionId);
@@ -286,7 +262,7 @@ export class ContractAttemptStore {
         const sessionProjectId = this.getSessionProjectId(sessionId)?.trim();
         if (!sessionProjectId || sessionProjectId !== existing.project_id) {
           throw new Error(
-            `Forbidden: session "${redactLocalText(sessionId)}" does not belong to contract project "${existing.project_id}"`,
+            `Forbidden: session "${sessionId}" does not belong to contract project "${existing.project_id}"`,
           );
         }
       }
@@ -294,11 +270,11 @@ export class ContractAttemptStore {
         'SELECT id FROM mod_contract_attempts WHERE session_id = ? AND id != ?',
       ).get(sessionId, attemptId);
       if (conflictingOwner) {
-        throw new Error(`Forbidden: session "${redactLocalText(sessionId)}" is already bound to attempt "${conflictingOwner.id}"`);
+        throw new Error(`Forbidden: session "${sessionId}" is already bound to attempt "${conflictingOwner.id}"`);
       }
       this.db.query(
         'UPDATE mod_contract_attempts SET session_id = ?, goes_on = 1, summary = COALESCE(?, summary) WHERE id = ?',
-      ).run(sessionId, summary !== undefined ? redactLocalText(summary) : null, attemptId);
+      ).run(sessionId, summary ?? null, attemptId);
       this.db.query(
         "UPDATE mod_contracts SET status = 'running', updated_at = ? WHERE status = 'failed' AND id = (SELECT contract_id FROM mod_contract_attempts WHERE id = ?)",
       ).run(Date.now(), attemptId);
@@ -336,10 +312,10 @@ export class ContractAttemptStore {
           verified_head_sha = CASE WHEN ? = 1 THEN NULL ELSE verified_head_sha END
       WHERE id = ?
     `).run(
-      patch.summary !== undefined ? redactLocalText(patch.summary) : null,
-      patch.answer !== undefined ? redactLocalText(patch.answer) : null,
-      patch.diffStat !== undefined ? redactLocalText(patch.diffStat) : null,
-      patch.unifiedDiff !== undefined ? redactLocalText(patch.unifiedDiff) : null,
+      patch.summary ?? null,
+      patch.answer ?? null,
+      patch.diffStat ?? null,
+      patch.unifiedDiff ?? null,
       patch.worktreePath ?? null,
       patch.projectFolder ?? null,
       patch.branchName ?? null,
@@ -360,7 +336,6 @@ export class ContractAttemptStore {
         return false;
       }
       const prev = this.pendingSessionPatches.get(sessionId)?.patch;
-      const safePatch = this.sanitizeSessionPatch(patch);
       this.pendingSessionPatches.delete(sessionId);
       this.pendingSessionPatches.set(sessionId, {
         bufferedAt: now,
@@ -372,13 +347,13 @@ export class ContractAttemptStore {
           ...(prev?.worktreePath !== undefined ? { worktreePath: prev.worktreePath } : {}),
           ...(prev?.branchName !== undefined ? { branchName: prev.branchName } : {}),
           ...(prev?.verificationStatus !== undefined ? { verificationStatus: prev.verificationStatus } : {}),
-          ...(safePatch.summary !== undefined ? { summary: safePatch.summary } : {}),
-          ...(safePatch.answer !== undefined ? { answer: safePatch.answer } : {}),
-          ...(safePatch.diffStat !== undefined ? { diffStat: safePatch.diffStat } : {}),
-          ...(safePatch.unifiedDiff !== undefined ? { unifiedDiff: safePatch.unifiedDiff } : {}),
-          ...(safePatch.worktreePath !== undefined ? { worktreePath: safePatch.worktreePath } : {}),
-          ...(safePatch.branchName !== undefined ? { branchName: safePatch.branchName } : {}),
-          ...(safePatch.verificationStatus !== undefined ? { verificationStatus: safePatch.verificationStatus } : {}),
+          ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
+          ...(patch.answer !== undefined ? { answer: patch.answer } : {}),
+          ...(patch.diffStat !== undefined ? { diffStat: patch.diffStat } : {}),
+          ...(patch.unifiedDiff !== undefined ? { unifiedDiff: patch.unifiedDiff } : {}),
+          ...(patch.worktreePath !== undefined ? { worktreePath: patch.worktreePath } : {}),
+          ...(patch.branchName !== undefined ? { branchName: patch.branchName } : {}),
+          ...(patch.verificationStatus !== undefined ? { verificationStatus: patch.verificationStatus } : {}),
         },
       });
       while (this.pendingSessionPatches.size > MAX_PENDING_LAUNCH_BUFFERS) {
@@ -402,10 +377,10 @@ export class ContractAttemptStore {
           verified_head_sha = CASE WHEN ? = 1 THEN NULL ELSE verified_head_sha END
       WHERE id = ?
     `).run(
-      patch.summary !== undefined ? redactLocalText(patch.summary) : null,
-      patch.answer !== undefined ? redactLocalText(patch.answer) : null,
-      patch.diffStat !== undefined ? redactLocalText(patch.diffStat) : null,
-      patch.unifiedDiff !== undefined ? redactLocalText(patch.unifiedDiff) : null,
+      patch.summary ?? null,
+      patch.answer ?? null,
+      patch.diffStat ?? null,
+      patch.unifiedDiff ?? null,
       patch.worktreePath ?? null,
       patch.branchName ?? null,
       patch.verificationStatus ?? null,

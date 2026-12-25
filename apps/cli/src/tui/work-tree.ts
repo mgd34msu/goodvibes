@@ -1,4 +1,4 @@
-import type { ToolOutputInfo } from '@goodvibes/contracts';
+import type { ProgramServerRef, ToolOutputInfo } from '@goodvibes/contracts';
 import { readRegularPrivateFile, writePrivateJsonAtomic } from '../private-state-file.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import {
@@ -162,6 +162,8 @@ export type LaneEvent =
       /** It has no mark on its lane: thinking that ended. */
       readonly unmarked?: boolean | undefined;
       readonly processId?: string | undefined;
+      /** The MCP server that this row says needs a sign-in. */
+      readonly server?: ProgramServerRef | undefined;
     }
   | ({ readonly kind: 'spawn'; readonly parent: string; readonly lane: string } & LaneName)
   /** A lane drawn as one row of its parent. */
@@ -397,6 +399,7 @@ export interface PaintedWorkTreeBlock {
   readonly folded?: boolean | undefined;
   readonly agentId?: string | undefined;
   readonly processId?: string | undefined;
+  readonly server?: ProgramServerRef | undefined;
   /** The turn or agent this row is part of; `←` on a closed row folds that. */
   readonly ownerId?: string | undefined;
   /** The calls a shared row stands for, and whether they are listed under it. */
@@ -793,7 +796,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
         { text: arg ? `${name} ` : name, fg: nameColor, bold: isRunning },
         { text: arg, fg: tokens.text, bold: isFocused },
       ];
-      enter = processId ? 'open' : opens ? (isExpanded ? 'close' : 'open') : undefined;
+      enter = processId || ev.server ? 'open' : opens ? (isExpanded ? 'close' : 'open') : undefined;
       rawContent = arg ? `${name} ${arg}` : name;
     } else if (ev.kind !== 'merge' && ev.label) {
       left = [{ text: ev.label, fg: tokens.text }];
@@ -838,6 +841,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
         ...(isFolded ? { folded: true } : {}),
         ...(agentId ? { agentId } : {}),
         ...(processId ? { processId } : {}),
+        ...(ev.kind === 'bead' && ev.server ? { server: ev.server } : {}),
         ...(ownerId ? { ownerId } : {}),
         ...(ev.kind === 'bead' && ev.members ? { members: ev.members } : {}),
         ...(ev.kind === 'bead' && isExpanded && enter ? { open: true } : {}),
@@ -859,6 +863,7 @@ export interface WorkTreeKeyAction {
   readonly bookmarkBlock?: PaintedWorkTreeBlock | undefined;
   readonly openAgentId?: string | undefined;
   readonly openProcessId?: string | undefined;
+  readonly openServer?: ProgramServerRef | undefined;
   readonly openTable?: FullTable | undefined;
   /** Code in a reply was folded or unfolded, so replies outside a turn's tree have to be drawn again. */
   readonly redrawReplies?: boolean | undefined;
@@ -1084,6 +1089,7 @@ export class WorkTreeFocusController {
     if (key.name === 'return' && current) {
       if (current.agentId) return { handled: true, openAgentId: current.agentId };
       if (current.processId) return { handled: true, openProcessId: current.processId };
+      if (current.server) return { handled: true, openServer: current.server };
       if (current.kind === 'turn' || current.kind === 'lane') {
         const currentlyFolded = current.folded ?? this.folded.has(current.id);
         this.setFolded(current.id, !currentlyFolded);

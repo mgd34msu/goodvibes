@@ -1,7 +1,6 @@
 import type { ApprovalRecord, AutonomyLevel, FleetNodeRecord, PermissionMode, QueuedMessageRecord } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { approvalChoices, approvalDetailLabel } from '@goodvibes/client-runtime';
-import { redactLocalText } from '@goodvibes/redaction';
 import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import {
@@ -949,6 +948,8 @@ export interface CompositorHeaderState {
   readonly version?: string | undefined;
   readonly where?: string | undefined;
   readonly contextPercent?: number | undefined;
+  /** What the session used since it began, in a few words. */
+  readonly conversationTotal?: string | undefined;
   readonly fallbackActive?: boolean | undefined;
   readonly throbberText?: string | undefined;
   readonly throbberElapsedMs?: number | undefined;
@@ -959,7 +960,7 @@ export interface CompositorHeaderState {
 }
 
 export interface FooterHitTarget {
-  readonly id: 'autonomy' | 'changes' | 'context' | 'model' | 'palette' | 'fleet';
+  readonly id: 'autonomy' | 'changes' | 'context' | 'usage' | 'model' | 'palette' | 'fleet';
   readonly row: number;
   readonly startCol: number;
   readonly endCol: number;
@@ -1218,16 +1219,21 @@ export function renderUserMessageCard(
 }
 
 /** Render a clean turn-failure block matching `main:turn-failure-row.ts`. */
-export function renderTurnFailureLines(message: string, theme: TuiThemePalette, noColor = false): string[] {
+export function renderTurnFailureLines(message: string, theme: TuiThemePalette, noColor = false, signInTo?: string): string[] {
   const safe = sanitizeDisplayText(message);
+  const ways: ReadonlyArray<readonly [command: string, label: string]> = [
+    ...(signInTo ? [[`/login ${sanitizeDisplayText(signInTo)}`, 'sign in'] as const] : []),
+    ['/retry', 'try again'],
+    ...(signInTo ? [] : [['/model', 'switch model'] as const]),
+  ];
   if (noColor || !theme.accent) {
-    return ['', `  ✕ ${safe}`, '    /retry try again  ·  /model switch model', ''];
+    return ['', `  ✕ ${safe}`, `    ${ways.map(([command, label]) => `${command} ${label}`).join('  ·  ')}`, ''];
   }
   const t = getThemeTokens(theme);
   return [
     '',
     `  ${hexToFgSgr(t.error, { bold: true })}✕ ${safe}\x1b[0m`,
-    `    ${renderKeycapPill('/retry', t, true)} ${hexToFgSgr(t.textFaint)}try again\x1b[0m   ${renderKeycapPill('/model', t, true)} ${hexToFgSgr(t.textFaint)}switch model\x1b[0m`,
+    `    ${ways.map(([command, label]) => `${renderKeycapPill(command, t, true)} ${hexToFgSgr(t.textFaint)}${label}\x1b[0m`).join('   ')}`,
     '',
   ];
 }
@@ -1299,8 +1305,7 @@ export function buildScreenFrame(
   const wrapApprovalText = (raw: string, width: number): string[] => {
     const safeW = Math.max(6, width);
     const out: string[] = [];
-    const normalized = redactLocalText(raw).replace(/\r\n?/g, '\n');
-    for (const part of normalized.split('\n')) {
+    for (const part of raw.split(/\r\n?|\n/)) {
       const clean = sanitizeDisplayText(part);
       if (!clean) continue;
       for (const seg of wrapAnsiLine(clean, safeW)) {
@@ -1743,6 +1748,9 @@ export function buildScreenFrame(
     const pct = Math.max(0, Math.min(100, Math.round(state.header.contextPercent)));
     const ctxColor = pct >= 80 ? tokens.error : pct >= 65 ? tokens.warning : tokens.textFaint;
     rightCandidates.push({ priority: 3, rendered: `${fg(ctxColor)}context ${pct}%${rst}` });
+  }
+  if (state.header.conversationTotal) {
+    rightCandidates.push({ priority: 1, rendered: `${fg(tokens.textFaint)}${state.header.conversationTotal}${rst}` });
   }
   rightCandidates.push({ priority: 4, rendered: `${fg(tokens.textFaint)}model ${truncateDisplay(safeModelLabel, 28)}${rst}` });
   rightCandidates.push({ priority: 5, rendered: `${renderKeycapPill('ctrl+k', tokens, colorOn)} ${fg(tokens.textFaint)}menu${rst}` });
@@ -2214,6 +2222,7 @@ export function buildScreenFrame(
     const pct = Math.max(0, Math.min(100, Math.round(state.header.contextPercent)));
     addFooterRange('context', `context ${pct}%`);
   }
+  if (state.header.conversationTotal) addFooterRange('usage', state.header.conversationTotal);
   addFooterRange('model', `model ${truncateDisplay(safeModelLabel, 28)}`);
   addFooterRange('palette', 'ctrl+k', 'menu');
   if (state.header.activeFleetCount > 0) {

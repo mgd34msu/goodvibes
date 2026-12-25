@@ -2,7 +2,6 @@ import type * as net from 'node:net';
 import type * as tls from 'node:tls';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { UntrustedContentLedger } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
 import type { DnsLookupFn } from '@goodvibes/sandbox';
 import type { EmailSecretStorePort } from './accounts.ts';
 import {
@@ -24,17 +23,6 @@ export type EmailFolder = (typeof EMAIL_FOLDERS)[number];
 export function isForeignMail(row: { readonly id: string; readonly folder: string }): boolean {
   return row.folder === 'inbox' || row.folder === 'archive' || row.id.startsWith('ext_');
 }
-
-/** Whether the person can have written a stored mail; those are kept as written, passwords in the text included. */
-export function isOwnMail(mail: { readonly folder: string; readonly flags?: readonly string[] | undefined }): boolean {
-  return mail.folder === 'sent' || mail.folder === 'drafts' || (mail.flags ?? []).some((f) => f === 'SENT' || f === 'DRAFT');
-}
-
-/**
- * Who wrote a mail. The person's own words are sent and kept as they are, only card numbers are masked in what is
- * kept; what an agent writes goes out and is kept without anything secret.
- */
-export type MailAuthor = 'person' | 'agent';
 
 export interface EmailMessageRecord {
   readonly id: string;
@@ -80,7 +68,6 @@ export interface EmailTransportOptions {
   readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly warmSecrets?: (() => Promise<void>) | undefined;
   readonly secretStore?: EmailSecretStorePort | undefined;
-  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
@@ -234,19 +221,13 @@ export function isBoundedJsonOversizeOrParseError(err: unknown): boolean {
   return /exceeded \d+ byte limit/i.test(msg);
 }
 
-/** Checks an attachment. `hide` takes out of its name what may not be sent or kept; by default everything secret. */
-export function validateAttachmentSize(
-  att: MimeAttachmentSpec,
-  extraSecrets?: readonly string[],
-  hide?: (text: string) => string,
-): {
+export function validateAttachmentSize(att: MimeAttachmentSpec): {
   readonly filename: string;
   readonly contentType: string;
   readonly cleanB64: string;
   readonly sizeBytes: number;
 } {
-  const rawFilename = assertNoHeaderInjection(att.filename, 'attachment filename');
-  const filename = sanitizeMimeFilename(redactLocalText(rawFilename, extraSecrets));
+  const filename = sanitizeMimeFilename(assertNoHeaderInjection(att.filename, 'attachment filename'));
   const contentType = sanitizeMimeContentType(assertNoHeaderInjection(att.contentType || 'application/octet-stream', 'attachment content-type'));
   if (/\0/.test(att.contentBase64)) {
     throw new Error(`Email attachment "${filename}" contains invalid control characters in base64 content`);
@@ -264,14 +245,10 @@ export function validateAttachmentSize(
   if (sizeBytes > MAX_ATTACHMENT_BYTES) {
     throw new Error(`Email attachment "${filename}" exceeds maximum allowed size (${MAX_ATTACHMENT_BYTES} bytes)`);
   }
-  return { filename: hide ? sanitizeMimeFilename(hide(rawFilename)) : filename, contentType, cleanB64, sizeBytes };
+  return { filename, contentType, cleanB64, sizeBytes };
 }
 
-export function validateAttachmentsBatch(
-  attachments: readonly MimeAttachmentSpec[],
-  extraSecrets?: readonly string[],
-  hide?: (text: string) => string,
-): Array<{
+export function validateAttachmentsBatch(attachments: readonly MimeAttachmentSpec[]): Array<{
   readonly filename: string;
   readonly contentType: string;
   readonly cleanB64: string;
@@ -288,7 +265,7 @@ export function validateAttachmentsBatch(
   }> = [];
   let totalBytes = 0;
   for (const att of attachments) {
-    const v = validateAttachmentSize(att, extraSecrets, hide);
+    const v = validateAttachmentSize(att);
     totalBytes += v.sizeBytes;
     if (totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
       throw new Error(

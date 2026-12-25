@@ -21,8 +21,7 @@ import type {
   TurnSuspensionStatus,
   TurnUsage,
 } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
-import { cleanMessageParts, deleteNotes, deleteOrphanNotes } from './transcript-projection.ts';
+import { deleteNotes, deleteOrphanNotes } from './transcript-projection.ts';
 
 // ---------------------------------------------------------------------------
 // Shared Row Mappers
@@ -449,26 +448,11 @@ export function recordTurnSignalInDb(
   });
 }
 
-export function consumeTurnSignalInDb(
-  db: Database,
-  sessionId: string,
-  signalName: string,
-  deliveredAt = Date.now(),
-): TurnSignalRecord | undefined {
-  return db.transaction(() => {
-    const row = db.query<RawTurnSignalRow, [string, string]>(
-      'SELECT * FROM turn_signals WHERE session_id = ? AND signal_name = ? AND delivered_at IS NULL ORDER BY created_at ASC, rowid ASC LIMIT 1',
-    ).get(sessionId, signalName);
-    if (!row) return undefined;
-    const res = db.query(
-      'UPDATE turn_signals SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL',
-    ).run(deliveredAt, row.id);
-    if (res.changes === 0) return undefined;
-    return {
-      ...rowToTurnSignal(row),
-      deliveredAt,
-    };
-  })();
+/** Keeps that this signal has woken what waited for it. False when it had done so before. */
+export function markTurnSignalDeliveredInDb(db: Database, signalId: string, deliveredAt = Date.now()): boolean {
+  return db.query(
+    'UPDATE turn_signals SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL',
+  ).run(deliveredAt, signalId).changes > 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -498,10 +482,7 @@ export interface AppendCodemodeJournalEntryInput {
 export interface CodemodeJournalStore {
   createCodemodeRun(input: CreateCodemodeRunInput): CodemodeRunRecord;
   getCodemodeRun(runId: string): CodemodeRunRecord | undefined;
-  appendCodemodeJournalEntry(
-    input: AppendCodemodeJournalEntryInput,
-    secretValues?: readonly string[],
-  ): CodemodeJournalEntry;
+  appendCodemodeJournalEntry(input: AppendCodemodeJournalEntryInput): CodemodeJournalEntry;
   listCodemodeJournalEntries(runId: string): CodemodeJournalEntry[];
   completeCodemodeRun(
     runId: string,
@@ -560,11 +541,7 @@ export function getCodemodeRunInDb(db: Database, runId: string): CodemodeRunReco
   return row ? rowToCodemodeRun(row) : undefined;
 }
 
-export function appendCodemodeJournalEntryInDb(
-  db: Database,
-  input: AppendCodemodeJournalEntryInput,
-  secretValues?: readonly string[],
-): CodemodeJournalEntry {
+export function appendCodemodeJournalEntryInDb(db: Database, input: AppendCodemodeJournalEntryInput): CodemodeJournalEntry {
   const run = getCodemodeRunInDb(db, input.runId);
   if (input.sessionId !== undefined && (!run || run.sessionId !== input.sessionId)) {
     throw new Error(`Codemode run "${input.runId}" does not belong to session "${input.sessionId}"`);
@@ -573,7 +550,6 @@ export function appendCodemodeJournalEntryInDb(
     assertSessionNotClosedInDb(db, run.sessionId);
   }
   const createdAt = input.createdAt ?? Date.now();
-  const redactedResultJson = redactLocalText(input.resultJson, secretValues);
   db.query(`
     INSERT INTO codemode_journal (run_id, seq, tool_name, args_hash, result_json, exposure_flags_json, taint_entries_json, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -582,7 +558,7 @@ export function appendCodemodeJournalEntryInDb(
     input.seq,
     input.toolName,
     input.argsHash,
-    redactedResultJson,
+    input.resultJson,
     input.exposureFlagsJson ?? null,
     input.taintEntriesJson ?? null,
     createdAt,
@@ -592,7 +568,7 @@ export function appendCodemodeJournalEntryInDb(
     seq: input.seq,
     toolName: input.toolName,
     argsHash: input.argsHash,
-    resultJson: redactedResultJson,
+    resultJson: input.resultJson,
     ...(input.exposureFlagsJson !== undefined ? { exposureFlagsJson: input.exposureFlagsJson } : {}),
     ...(input.taintEntriesJson !== undefined ? { taintEntriesJson: input.taintEntriesJson } : {}),
     createdAt,
@@ -668,7 +644,6 @@ export interface SessionMessageTree {
 export interface SwitchSessionBranchResult {
   readonly previousLeafId?: string | undefined;
   readonly activeLeafId: string;
-  readonly scrubbedDeltaCount: number;
 }
 
 export interface SaveBranchSummaryInput {
@@ -848,69 +823,10 @@ export function getSessionTreeInDb(db: Database, sessionId: string): SessionMess
   };
 }
 
-export function scrubStreamingDeltasForSessionInDb(
-  db: Database,
-  sessionId: string,
-  secretValues?: readonly string[],
-): number {
-  const streamingMsgs = db.query<
-    { id: string; turn_id: string | null; content: string; thinking: string | null },
-    [string]
-  >(
-    "SELECT id, turn_id, content, thinking FROM messages WHERE session_id = ? AND delivery_state = 'streaming'",
-  ).all(sessionId);
-  if (streamingMsgs.length === 0) return 0;
-
-  const deltaRows = db.query<{ seq: number; payload_json: string }, [string]>(
-    "SELECT seq, payload_json FROM events WHERE session_id = ? AND type IN ('turn.delta', 'turn.thinking_delta')",
-  ).all(sessionId);
-  const updateEventPayload = db.query('UPDATE events SET payload_json = ? WHERE seq = ?');
-  const updateMsgCancelled = db.query(
-    "UPDATE messages SET content = ?, thinking = ?, delivery_state = 'cancelled', updated_at = ? WHERE id = ?",
-  );
-
-  const now = Date.now();
-  let scrubbedDeltaCount = 0;
-  for (const m of streamingMsgs) {
-    const safeContent = redactLocalText(m.content, secretValues);
-    const safeThinking = m.thinking ? redactLocalText(m.thinking, secretValues) : m.thinking;
-    if (safeContent !== m.content || safeThinking !== m.thinking) {
-      cleanMessageParts(db, m.id, (text) => redactLocalText(text, secretValues));
-    }
-    updateMsgCancelled.run(safeContent, safeThinking ?? null, now, m.id);
-    for (const evRow of deltaRows) {
-      try {
-        const parsed = JSON.parse(evRow.payload_json) as {
-          turnId?: string;
-          assistantMessageId?: string;
-          delta?: string;
-        };
-        if (
-          parsed.assistantMessageId === m.id
-          && (!m.turn_id || parsed.turnId === m.turn_id)
-          && typeof parsed.delta === 'string'
-        ) {
-          parsed.delta = '[REDACTED]';
-          updateEventPayload.run(JSON.stringify(parsed), evRow.seq);
-          scrubbedDeltaCount += 1;
-        }
-      } catch {
-        // ignore malformed row
-      }
-    }
-  }
-  return scrubbedDeltaCount;
-}
-
-export function saveBranchSummaryInDb(
-  db: Database,
-  input: SaveBranchSummaryInput,
-  secretValues?: readonly string[],
-): BranchSummaryRecord {
+export function saveBranchSummaryInDb(db: Database, input: SaveBranchSummaryInput): BranchSummaryRecord {
   assertSessionNotClosedInDb(db, input.sessionId);
   const id = input.id?.trim() || `bs_${randomUUID().slice(0, 12)}`;
   const createdAt = input.createdAt ?? Date.now();
-  const safeSummary = redactLocalText(input.summary, secretValues);
   db.query(`
     INSERT INTO branch_summaries (id, session_id, branch_id, leaf_message_id, summary, created_at)
     VALUES (?, ?, ?, ?, ?, ?)
@@ -918,13 +834,13 @@ export function saveBranchSummaryInDb(
       branch_id = excluded.branch_id,
       leaf_message_id = excluded.leaf_message_id,
       summary = excluded.summary
-  `).run(id, input.sessionId, input.branchId, input.leafMessageId, safeSummary, createdAt);
+  `).run(id, input.sessionId, input.branchId, input.leafMessageId, input.summary, createdAt);
   return {
     id,
     sessionId: input.sessionId,
     branchId: input.branchId,
     leafMessageId: input.leafMessageId,
-    summary: safeSummary,
+    summary: input.summary,
     createdAt,
   };
 }
@@ -1180,14 +1096,12 @@ export interface SessionTreeAndDurableBridge {
       readonly afterProjections?: (() => void) | undefined;
     } | null,
   ) => void;
-  readonly getEffectiveSecrets: (secretValues?: readonly string[]) => readonly string[] | undefined;
 }
 
 export function rewindSessionMessagesWithBridge(
   bridge: SessionTreeAndDurableBridge,
   sessionId: string,
   upToMessageId: string | null,
-  secretValues?: readonly string[],
 ): number {
   bridge.flushStreamingDeltas();
   let removedCount = 0;
@@ -1196,64 +1110,16 @@ export function rewindSessionMessagesWithBridge(
     if (!sess) throw new Error(`Session not found: ${sessionId}`);
     if (sess.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
     if (sess.status === 'suspended') throw new Error(`Session "${sessionId}" is suspended`);
-    let deletedStreaming: Array<{ id: string; turn_id: string | null; content: string; thinking: string | null }>;
     if (upToMessageId !== null) {
       const target = computeRewindTargetIdsInDb(bridge.db, sessionId, upToMessageId);
       if (!target.found) throw new Error(`Message not found in session: ${upToMessageId}`);
       removedCount = target.idsToDelete.length;
-      if (target.idsToDelete.length > 0) {
-        const delSet = new Set(target.idsToDelete);
-        deletedStreaming = bridge.db.query<
-          { id: string; turn_id: string | null; content: string; thinking: string | null },
-          [string]
-        >(
-          "SELECT id, turn_id, content, thinking FROM messages WHERE session_id = ? AND delivery_state = 'streaming'",
-        ).all(sessionId).filter((m) => delSet.has(m.id));
-      } else {
-        deletedStreaming = [];
-      }
     } else {
-      deletedStreaming = bridge.db.query<
-        { id: string; turn_id: string | null; content: string; thinking: string | null },
-        [string]
-      >(
-        "SELECT id, turn_id, content, thinking FROM messages WHERE session_id = ? AND delivery_state = 'streaming'",
-      ).all(sessionId);
       removedCount = bridge.db.query<{ c: number }, [string]>(
         'SELECT COUNT(*) AS c FROM messages WHERE session_id = ?',
       ).get(sessionId)?.c ?? 0;
     }
     bridge.purgeSessionDeltaTracking(sessionId);
-    if (deletedStreaming.length > 0) {
-      const secrets = bridge.getEffectiveSecrets(secretValues);
-      const selectDeltaEvents = bridge.db.query<{ seq: number; payload_json: string }, [string]>(
-        "SELECT seq, payload_json FROM events WHERE session_id = ? AND type IN ('turn.delta', 'turn.thinking_delta')",
-      );
-      const updateEventPayload = bridge.db.query('UPDATE events SET payload_json = ? WHERE seq = ?');
-      let cachedDeltaRows: Array<{ seq: number; payload_json: string }> | undefined;
-      for (const m of deletedStreaming) {
-        const safeContent = redactLocalText(m.content, secrets);
-        const safeThinking = m.thinking ? redactLocalText(m.thinking, secrets) : m.thinking;
-        if (safeContent !== m.content || (m.thinking && safeThinking !== m.thinking)) {
-          if (!cachedDeltaRows) cachedDeltaRows = selectDeltaEvents.all(sessionId);
-          for (const evRow of cachedDeltaRows) {
-            try {
-              const parsed = JSON.parse(evRow.payload_json) as { turnId?: string; assistantMessageId?: string; delta?: string };
-              if (
-                parsed.assistantMessageId === m.id
-                && (!m.turn_id || parsed.turnId === m.turn_id)
-                && typeof parsed.delta === 'string'
-              ) {
-                parsed.delta = '[REDACTED]';
-                updateEventPayload.run(JSON.stringify(parsed), evRow.seq);
-              }
-            } catch {
-              // ignore malformed row
-            }
-          }
-        }
-      }
-    }
     return {
       events: [{
         sessionId,
@@ -1269,47 +1135,16 @@ export function rewindSessionMessagesWithBridge(
   return removedCount;
 }
 
-function settleStreamingMessagesForSuspensionInDb(
+/** The replies still being written in a session are written so far: nothing is added to them any more. */
+function settleStreamingMessagesInDb(
   db: Database,
   sessionId: string,
   targetState: 'sent' | 'cancelled',
-  secretValues?: readonly string[],
   now = Date.now(),
 ): MessageRecord[] {
-  const rows = db.query<RawMessageRowWithTree, [string]>(
-    "SELECT * FROM messages WHERE session_id = ? AND delivery_state = 'streaming' ORDER BY created_at ASC, rowid ASC",
-  ).all(sessionId);
-  if (rows.length === 0) return [];
-  const selectDeltaEvents = db.query<{ seq: number; payload_json: string }, [string]>(
-    "SELECT seq, payload_json FROM events WHERE session_id = ? AND type IN ('turn.delta', 'turn.thinking_delta')",
-  );
-  const updateEventPayload = db.query('UPDATE events SET payload_json = ? WHERE seq = ?');
-  const updateMsg = db.query('UPDATE messages SET content = ?, thinking = ?, delivery_state = ?, updated_at = ? WHERE id = ?');
-  let cachedDeltaRows: Array<{ seq: number; payload_json: string }> | undefined;
-  const settled: MessageRecord[] = [];
-  for (const r of rows) {
-    const safeContent = redactLocalText(r.content, secretValues);
-    const safeThinking = r.thinking !== null ? redactLocalText(r.thinking, secretValues) : null;
-    let partsJson = r.parts_json ?? null;
-    if (safeContent !== r.content || (r.thinking !== null && safeThinking !== r.thinking)) {
-      partsJson = cleanMessageParts(db, r.id, (text) => redactLocalText(text, secretValues));
-      if (!cachedDeltaRows) cachedDeltaRows = selectDeltaEvents.all(sessionId);
-      for (const evRow of cachedDeltaRows) {
-        try {
-          const parsed = JSON.parse(evRow.payload_json) as { turnId?: string; assistantMessageId?: string; delta?: string };
-          if (parsed.assistantMessageId === r.id && (!r.turn_id || parsed.turnId === r.turn_id) && typeof parsed.delta === 'string') {
-            parsed.delta = '[REDACTED]';
-            updateEventPayload.run(JSON.stringify(parsed), evRow.seq);
-          }
-        } catch {
-          // ignore malformed row
-        }
-      }
-    }
-    updateMsg.run(safeContent, safeThinking, targetState, now, r.id);
-    settled.push(rowToMessageWithTree({ ...r, content: safeContent, thinking: safeThinking, parts_json: partsJson, delivery_state: targetState, updated_at: now }));
-  }
-  return settled;
+  return db.query<RawMessageRowWithTree, [string, number, string]>(
+    "UPDATE messages SET delivery_state = ?, updated_at = ? WHERE session_id = ? AND delivery_state = 'streaming' RETURNING *",
+  ).all(targetState, now, sessionId).map(rowToMessageWithTree);
 }
 
 export function buildFleetTransitionEventInDb(
@@ -1351,13 +1186,7 @@ export function suspendTurnWithBridge(bridge: SessionTreeAndDurableBridge, input
     if (sess.status === 'closed') throw new Error(`Session "${input.sessionId}" is closed`);
     rec = suspendTurnInDb(bridge.db, input);
     bridge.purgeSessionDeltaTracking(input.sessionId);
-    const settledMsgs = settleStreamingMessagesForSuspensionInDb(
-      bridge.db,
-      input.sessionId,
-      'sent',
-      bridge.getEffectiveSecrets(),
-      rec.createdAt,
-    );
+    const settledMsgs = settleStreamingMessagesInDb(bridge.db, input.sessionId, 'sent', rec.createdAt);
     const events: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = settledMsgs.map((message) => ({
       sessionId: rec!.sessionId,
       event: { type: 'message.upserted', message },
@@ -1400,13 +1229,7 @@ export function resumeSuspensionWithBridge(
     if (!rec) return null;
     const now = rec.resumedAt ?? Date.now();
     bridge.purgeSessionDeltaTracking(rec.sessionId);
-    const settledMsgs = settleStreamingMessagesForSuspensionInDb(
-      bridge.db,
-      rec.sessionId,
-      'sent',
-      bridge.getEffectiveSecrets(),
-      now,
-    );
+    const settledMsgs = settleStreamingMessagesInDb(bridge.db, rec.sessionId, 'sent', now);
     const events: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = settledMsgs.map((message) => ({
       sessionId: rec!.sessionId,
       event: { type: 'message.upserted', message },
@@ -1503,7 +1326,6 @@ export function switchSessionBranchWithBridge(
   bridge: SessionTreeAndDurableBridge,
   sessionId: string,
   targetLeafId: string,
-  secretValues?: readonly string[],
 ): SwitchSessionBranchResult {
   bridge.flushStreamingDeltas();
   let result: SwitchSessionBranchResult | undefined;
@@ -1517,14 +1339,10 @@ export function switchSessionBranchWithBridge(
     ).get(sessionId, targetLeafId);
     if (!exists) throw new Error(`Message not found in session: ${targetLeafId}`);
     bridge.purgeSessionDeltaTracking(sessionId);
-    const scrubbedDeltaCount = scrubStreamingDeltasForSessionInDb(
-      bridge.db,
-      sessionId,
-      bridge.getEffectiveSecrets(secretValues),
-    );
     const previousLeafId = session.activeLeafId;
     const now = Date.now();
-    result = { ...(previousLeafId ? { previousLeafId } : {}), activeLeafId: targetLeafId, scrubbedDeltaCount };
+    settleStreamingMessagesInDb(bridge.db, sessionId, 'cancelled', now);
+    result = { ...(previousLeafId ? { previousLeafId } : {}), activeLeafId: targetLeafId };
     return {
       events: [{
         sessionId,

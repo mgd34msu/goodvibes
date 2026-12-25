@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { basename, join } from 'node:path';
 import { z } from 'zod';
@@ -27,12 +27,10 @@ import {
   type ThreadHandoffBundleV2,
 } from '@goodvibes/contracts';
 import type { ContextEditEntry } from '@goodvibes/driver-native';
-import { cleanMessage, moveParts } from './clean-messages.ts';
+import { cleanMessage } from './clean-messages.ts';
 import { STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 import {
   redactExportText,
-  redactLocalText,
-  redactTextPreservingLines,
   redactValue,
   type ExportRedactionContext,
 } from '@goodvibes/redaction';
@@ -142,8 +140,6 @@ export interface DaemonHandoffV2Service {
     readonly sessionId: string;
     readonly targetProjectId?: string | undefined;
     readonly includeGit?: boolean | undefined;
-    readonly scrubOnSecretFallback?: boolean | undefined;
-    readonly extraSecrets?: readonly string[] | undefined;
   }) => Promise<HandoffEnvelopeV2>;
   readonly sendChunkedHandoffV2: (input: {
     readonly sessionId: string;
@@ -152,7 +148,6 @@ export interface DaemonHandoffV2Service {
     readonly bearerToken: string;
     readonly targetProjectId?: string | undefined;
     readonly includeGit?: boolean | undefined;
-    readonly scrubOnSecretFallback?: boolean | undefined;
     readonly chunkBytes?: number | undefined;
   }) => Promise<{
     readonly handoffId: string;
@@ -175,14 +170,7 @@ function sha256Hex(data: Buffer | Uint8Array | string): string {
   return createHash('sha256').update(data).digest('hex');
 }
 
-function buildHandoffExportRedactionContext(
-  daemon: DaemonContext,
-  extraSecrets?: readonly string[],
-): ExportRedactionContext {
-  const baseSecrets = daemon.secretValuesProvider();
-  const allSecrets = extraSecrets && extraSecrets.length > 0
-    ? [...baseSecrets, ...extraSecrets]
-    : baseSecrets;
+function buildHandoffExportRedactionContext(daemon: DaemonContext): ExportRedactionContext {
   let currentUser: string | undefined;
   try {
     currentUser = userInfo().username;
@@ -190,7 +178,6 @@ function buildHandoffExportRedactionContext(
     /* ignore */
   }
   return {
-    secretValues: allSecrets,
     profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
     homeDirectory: homedir(),
     ...(currentUser ? { userName: currentUser } : {}),
@@ -327,7 +314,6 @@ async function captureGitStateForSession(
   repoDir: string,
   checkpoints: readonly CheckpointRecord[],
   exportCtx: ExportRedactionContext,
-  scrubOnSecretFallback: boolean,
 ): Promise<{
   readonly git?: HandoffGitState | undefined;
   readonly gitBundleBase64?: string | undefined;
@@ -340,14 +326,6 @@ async function captureGitStateForSession(
       warnings: ['Project directory is not a Git repository; no Git history or working tree changes were transferred.'],
     };
   }
-
-  // Pass a credential-only redaction context (vault secrets + built-in credential detectors)
-  // to git bundle/working-tree scanning so local OS usernames/emails in git commit headers never
-  // cause false-positive secret blocks, while real API keys, tokens, PEMs, JWTs, passwords,
-  // cards, and vault secrets still fail closed.
-  const gitRedactionCtx: ExportRedactionContext = {
-    secretValues: exportCtx.secretValues,
-  };
 
   const warnings: string[] = [];
   const revSpecs: string[] = ['HEAD'];
@@ -410,48 +388,28 @@ async function captureGitStateForSession(
     const bundleRes = await createGitBundle(repoRoot, {
       outFile: tmpBundlePath,
       revRange: revSpecs,
-      scrubOnSecretFallback,
-      redactionContext: gitRedactionCtx,
       requireOsContainment: requireOs,
     });
     if (bundleRes.warnings && bundleRes.warnings.length > 0) {
       warnings.push(...bundleRes.warnings);
     }
-    if (bundleRes.scrubbedFallback) {
-      warnings.push('Secrets were detected in Git history; fell back to a scrubbed patch instead of a full Git bundle.');
-    }
 
-    const snapshot = await captureWorkingTreeSnapshot(repoRoot, {
-      scrubOnSecretFallback,
-      redactionContext: gitRedactionCtx,
-      requireOsContainment: requireOs,
-    });
-    let gitBundleBase64: string | undefined;
-    let bundleSha256 = bundleRes.bundleSha256;
-    let bundleByteLength = bundleRes.bundleByteLength;
-    if (bundleRes.bundlePath && existsSync(bundleRes.bundlePath)) {
-      const rawBytes = readFileSync(bundleRes.bundlePath);
-      gitBundleBase64 = rawBytes.toString('base64');
-      bundleSha256 = sha256Hex(rawBytes);
-      bundleByteLength = rawBytes.byteLength;
-    } else if (!bundleSha256) {
-      bundleSha256 = sha256Hex(Buffer.alloc(0));
-      bundleByteLength = 0;
-    }
+    const snapshot = await captureWorkingTreeSnapshot(repoRoot, { requireOsContainment: requireOs });
+    const gitBundleBase64 = readFileSync(bundleRes.bundlePath).toString('base64');
 
     const git: HandoffGitState = {
       baseSha: bundleRes.baseSha,
       headSha: bundleRes.headSha,
       branchName: bundleRes.branchName,
-      bundleSha256,
-      bundleByteLength,
+      bundleSha256: bundleRes.bundleSha256,
+      bundleByteLength: bundleRes.bundleByteLength,
       checkpoints: safeCheckpoints,
       ...(snapshot.workingTreePatch ? { workingTreePatch: snapshot.workingTreePatch } : {}),
       ...(snapshot.stagedPatch ? { stagedPatch: snapshot.stagedPatch } : {}),
       ...(snapshot.unstagedPatch ? { unstagedPatch: snapshot.unstagedPatch } : {}),
       untrackedFiles: [...snapshot.untrackedFiles],
     };
-    return { git, ...(gitBundleBase64 ? { gitBundleBase64 } : {}), warnings };
+    return { git, gitBundleBase64, warnings };
   } finally {
     for (const tmpRef of tempCheckpointRefs) {
       try {
@@ -521,8 +479,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
     if (!rootDetail) {
       throw new Error(`Session not found: ${input.sessionId}`);
     }
-    const exportCtx = buildHandoffExportRedactionContext(daemon, input.extraSecrets);
-    const scrubFallback = input.scrubOnSecretFallback === true;
+    const exportCtx = buildHandoffExportRedactionContext(daemon);
     const includeGit = input.includeGit !== false;
     const allSessions = daemon.sink.listSessions();
     const subagentGitBundles: Record<string, string> = {};
@@ -538,13 +495,12 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
     const toolOutputs: NonNullable<HandoffEnvelopeV2['toolOutputs']> = {};
     const notes: NonNullable<HandoffEnvelopeV2['notes']> = {};
     let shownCharsLeft = MAX_HANDOFF_SHOWN_CHARS;
-    const cleanLines = (text: string): string => redactExportText(redactTextPreservingLines(text, exportCtx.secretValues), exportCtx);
 
     /** Take along what a session shows besides its messages, as far as there is room. */
     const exportShown = (sessionId: string, messages: readonly MessageRecord[]): void => {
       const keptNotes: NonNullable<HandoffEnvelopeV2['notes']>[string] = [];
       for (const note of [...daemon.sink.getSessionDetail(sessionId)?.notes ?? []].reverse()) {
-        const text = cleanLines(note.text);
+        const text = redactExportText(note.text, exportCtx);
         if (text.length > shownCharsLeft) break;
         shownCharsLeft -= text.length;
         keptNotes.unshift({ ...note, text });
@@ -555,7 +511,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         const callIds = (tools ?? []).filter((t) => t.output).map((t) => t.callId);
         if (!turnId || callIds.length === 0 || shownCharsLeft <= 0) continue;
         for (const { callId, text: kept } of daemon.sink.getToolOutputs(sessionId, turnId, callIds)) {
-          const text = cleanLines(kept);
+          const text = redactExportText(kept, exportCtx);
           if (text.length > shownCharsLeft) continue;
           shownCharsLeft -= text.length;
           outputs.push({ turnId, callId, text });
@@ -597,7 +553,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         exportCtx,
       ) as ThreadHandoffBundleV2['session'];
       const sourceMessages = daemon.sink.listMessages(sessionId);
-      const fullMessages = sourceMessages.map((m) => cleanMessage(m, { tier: 'export', ctx: exportCtx }));
+      const fullMessages = sourceMessages.map((m) => cleanMessage(m, exportCtx));
       exportShown(sessionId, sourceMessages);
       const contextEdits = toHandoffContextEdits(daemon.pendingContextEdits.get(sessionId), exportCtx);
       const queued = daemon.sink.listQueued(sessionId).map((q) => ({
@@ -616,7 +572,6 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
             repoDir,
             detail.checkpoints,
             exportCtx,
-            scrubFallback,
           );
           for (const w of captured.warnings) addExportWarning(w);
           if (captured.git) {
@@ -750,7 +705,6 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
     const requireOs = (): boolean => daemon.policy.requiresOsContainment();
     const targetRepoRoot = await resolveGitRepoRoot(project.path, { requireOsContainment: requireOs });
     const isGitRepo = targetRepoRoot !== null;
-    const secretVals = daemon.secretValuesProvider();
     const now = daemon.clockNow();
     const commitWarnings: string[] = [];
 
@@ -825,14 +779,11 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       const effectiveDriver: DriverId = requestedDriver ?? daemon.sink.getSetting<DriverId>('drivers.default', 'native');
       daemon.assertDriverAllowedByManagedPolicy(effectiveDriver);
 
-      const safeTitle = redactLocalText(
-        depth === 0 ? `${node.session.title} (handoff v2)` : node.session.title,
-        secretVals,
-      );
+      const title = depth === 0 ? `${node.session.title} (handoff v2)` : node.session.title;
 
       await daemon.runPreSessionHooks({
         projectId: project.id,
-        title: safeTitle,
+        title,
         cwd: project.path,
         driverId: effectiveDriver,
         ...(node.session.model ? { model: node.session.model } : {}),
@@ -915,7 +866,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       const created = daemon.engine.createSession({
         projectId: project.id,
         ...(localParentSessionId ? { parentSessionId: localParentSessionId } : {}),
-        title: safeTitle,
+        title,
         driverId: effectiveDriver,
         ...(node.session.model ? { model: node.session.model } : {}),
         ...(quarantineWorktreePath ? { worktreePath: quarantineWorktreePath } : {}),
@@ -947,41 +898,35 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       }
 
       const batch: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [];
-      const clean = (text: string): string => redactLocalText(text, secretVals);
       const outputs = (validated.toolOutputs?.[node.session.id] ?? []).map((o) => ({
         ...o,
-        text: boundToolOutput({ kind: 'text', text: redactTextPreservingLines(o.text, secretVals) }).text,
+        text: boundToolOutput({ kind: 'text', text: o.text }).text,
       }));
       const arrivedOutputs = new Set(outputs.map((o) => callKey(o.turnId, o.callId)));
       const messageIds = new Map<string, string>();
       /** Its messages, once the agents they started have sessions here. */
       const arrivedMessages = (): typeof batch => node.messages.map((m, msgIdx) => {
-        const rawContent = m.role === 'system' ? `[Transferred system note] ${m.content}` : m.content;
-        const content = clean(rawContent);
-        const thinking = m.thinking ? clean(m.thinking) : undefined;
         const tools = m.tools?.map(({ output, ...call }) => ({
           ...call,
           ...(output && arrivedOutputs.has(callKey(m.turnId, call.callId)) ? { output } : {}),
         }));
-        const parts = m.role === 'assistant' && m.parts
-          ? moveParts(m, { content, thinking }, redactValue(m.parts, 'local', { secretValues: secretVals }) as MessagePart[], clean)
-          : undefined;
+        const parts = m.role === 'assistant' ? m.parts : undefined;
         const id = `ho2_${now}_${depth}_${msgIdx}_${randomBytes(2).toString('hex')}`;
         messageIds.set(m.id, id);
         const message: MessageRecord = {
           id,
           sessionId: created.id,
           role: m.role === 'assistant' ? 'assistant' : 'user',
-          content,
+          content: m.role === 'system' ? `[Transferred system note] ${m.content}` : m.content,
           deliveryState: m.deliveryState === 'failed' ? 'failed'
             : m.deliveryState === 'cancelled' || m.deliveryState === 'streaming' ? 'cancelled' : 'sent',
-          ...(thinking ? { thinking } : {}),
-          ...(tools ? { tools: redactValue(tools, 'local', { secretValues: secretVals }) as MessageRecord['tools'] } : {}),
-          ...(m.attachments ? { attachments: redactValue(m.attachments, 'local', { secretValues: secretVals }) as MessageRecord['attachments'] } : {}),
+          ...(m.thinking ? { thinking: m.thinking } : {}),
+          ...(tools ? { tools } : {}),
+          ...(m.attachments ? { attachments: m.attachments } : {}),
           ...(parts ? { parts: linkParts(parts, arrivedSessionIds, now) } : {}),
           ...(m.usage ? { usage: m.usage } : {}),
-          ...(m.model ? { model: clean(m.model) } : {}),
-          ...(m.error ? { error: clean(m.error) } : {}),
+          ...(m.model ? { model: m.model } : {}),
+          ...(m.error ? { error: m.error } : {}),
           ...(m.turnId ? { turnId: m.turnId } : {}),
           createdAt: m.createdAt ?? (now + msgIdx),
           updatedAt: m.updatedAt ?? m.createdAt ?? (now + msgIdx),
@@ -992,7 +937,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         const { afterMessageId: sentAfter, ...rest } = note;
         const afterMessageId = sentAfter ? messageIds.get(sentAfter) : undefined;
         if (sentAfter && !afterMessageId) return [];
-        const text = redactTextPreservingLines(note.text, secretVals).slice(0, MAX_SESSION_NOTE_CHARS);
+        const text = note.text.slice(0, MAX_SESSION_NOTE_CHARS);
         return [{
           sessionId: created.id,
           event: { type: 'session.noted', note: { ...rest, sessionId: created.id, text, ...(afterMessageId ? { afterMessageId } : {}) } },
@@ -1008,9 +953,9 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
           ...(e.targetIndex !== undefined ? { targetIndex: e.targetIndex } : {}),
           operation: e.operation,
           ...(e.replacementContent !== undefined
-            ? { replacementContent: redactLocalText(e.replacementContent, secretVals) }
+            ? { replacementContent: e.replacementContent }
             : {}),
-          ...(e.reason !== undefined ? { reason: redactLocalText(e.reason, secretVals) } : {}),
+          ...(e.reason !== undefined ? { reason: e.reason } : {}),
           createdAt: e.createdAt,
           sequence: e.sequence ?? i,
         }));
@@ -1028,7 +973,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
               ...q,
               id: `ho2q_${now}_${depth}_${qIdx}`,
               sessionId: created.id,
-              content: redactLocalText(q.content, secretVals),
+              content: q.content,
             },
           },
         });
@@ -1068,7 +1013,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
               checkpoint: {
                 id: localCpId,
                 sessionId: created.id,
-                label: redactLocalText(cp.label, secretVals),
+                label: cp.label,
                 refName: localRefName,
                 commitSha: sha,
                 ...(quarantineWorktreePath ? { repoPath: quarantineWorktreePath } : {}),
@@ -1095,7 +1040,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         sessionId: created.id,
         kind: depth === 0 ? 'session' : 'subagent',
         driverId: effectiveDriver,
-        label: safeTitle,
+        label: title,
         status: 'idle',
         isBackgroundService: false,
       });
@@ -1153,8 +1098,6 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       sessionId: input.sessionId,
       targetProjectId: input.targetProjectId,
       includeGit: input.includeGit,
-      scrubOnSecretFallback: input.scrubOnSecretFallback,
-      extraSecrets: [trimmedBearer],
     });
     let payloadBuf = Buffer.from(JSON.stringify(envelope), 'utf8');
     // The conversation goes before what is shown beside it.
@@ -1609,12 +1552,11 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
             getPrincipalRedactionContext(
               liveAuth.principal,
               buildDefaultExportRedactionContext({
-                secretValues: daemon.secretValuesProvider(),
                 profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
               }),
             ),
           )
-        : redactLocalText(rawMsg, daemon.secretValuesProvider());
+        : rawMsg;
       return withCors(
         Response.json(
           { ok: false, code: 'HANDOFF_IMPORT_FAILED', message: safeMsg },

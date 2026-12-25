@@ -2,7 +2,6 @@
  * Reference-counted work signals (`activeTurns`, `activeRemoteSessions`,
  * `activeClusterWork`, `activeSchedules`) plus named work holds.
  */
-import { redactLocalText } from '@goodvibes/redaction';
 import type { WorkSignalKind, WorkSignalsSnapshot } from './types.ts';
 
 interface KeyedSignalEntry {
@@ -76,7 +75,7 @@ export class WorkSignalTracker {
       state.anonymousStartedAt = null;
       state.anonymousCapped = false;
     } else {
-      state.anonymousReason = reason?.trim() ? redactLocalText(reason.trim()) : null;
+      state.anonymousReason = reason?.trim() || null;
       if (prevAnonymousCount === 0 || safeCount > prevAnonymousCount || state.anonymousStartedAt === null) {
         state.anonymousStartedAt = this.now();
         state.anonymousCapped = false;
@@ -88,7 +87,7 @@ export class WorkSignalTracker {
   /** Increment a work-signal category (idempotent per `id` when `id` is supplied). */
   increment(kind: WorkSignalKind, id?: string, reason?: string): number {
     const state = this.categories[kind];
-    const cleanReason = reason?.trim() ? redactLocalText(reason.trim()) : undefined;
+    const cleanReason = reason?.trim() || undefined;
     if (id !== undefined && id.trim().length > 0) {
       const key = id.trim();
       const existing = state.keyed.get(key);
@@ -147,7 +146,7 @@ export class WorkSignalTracker {
   holdNamed(id: string, reason: string, evictableIds?: Set<string>): boolean {
     const key = id.trim();
     if (!key) return false;
-    const cleanReason = redactLocalText(reason.trim() || 'work running');
+    const cleanReason = reason.trim() || 'work running';
     const existing = this.namedHolds.get(key);
     if (!existing && this.namedHolds.size >= MAX_NAMED_HOLDS && evictableIds && evictableIds.size > 0) {
       for (const candidate of this.namedHolds.keys()) {
@@ -267,7 +266,7 @@ export class WorkSignalTracker {
     return earliest;
   }
 
-  /** Human-readable redacted reasons for all active uncapped work signals. */
+  /** Human-readable reasons for all active uncapped work signals. */
   activeReasons(excludedNamedIds?: ReadonlySet<string>): string[] {
     const reasons: string[] = [];
     for (const kind of WORK_SIGNAL_KINDS) {

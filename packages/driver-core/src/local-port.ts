@@ -6,6 +6,7 @@ export interface LocalRequest {
   readonly method: 'GET' | 'POST';
   /** The path with its query, as it stands in an address. */
   readonly path: string;
+  readonly host?: '127.0.0.1' | '::1' | undefined;
   readonly headers?: Readonly<Record<string, string>> | undefined;
   readonly body?: string | undefined;
 }
@@ -20,7 +21,7 @@ export function askLocalPort(port: number, request: LocalRequest, signal: AbortS
       reject(signal.reason);
       return;
     }
-    const socket = connect({ host: '127.0.0.1', port });
+    const socket = connect({ host: request.host ?? '127.0.0.1', port });
     const chunks: Buffer[] = [];
     let size = 0;
     const fail = (err: unknown): void => {

@@ -6,9 +6,16 @@ import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { DecisionLog } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
-import { MOD_OBSERVE_MIGRATIONS } from './migrations.ts';
 import { platformDecisionRegistry } from '@goodvibes/policy';
-import { redactExportText, redactLocalText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
+import { redactLogText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
+import {
+  clampTokenCount,
+  MAX_RECORDED_COST_USD,
+  MAX_RECORDED_TOKENS_PER_TURN,
+  recordedCost,
+  UsageLedger,
+  type ReplyUsage,
+} from '@goodvibes/usage-history/ledger';
 import {
   computeJudgmentAccuracy,
   computeJudgmentDrift,
@@ -22,6 +29,7 @@ import {
   type JudgmentVolumeMonitorSettings,
   type JudgmentVolumeMonitorSettingsPatch,
 } from './judgment-monitors.ts';
+import { MOD_OBSERVE_MIGRATIONS } from './migrations.ts';
 import {
   buildOtlpDeltaMetricsPayload,
   buildOtlpTracesPayload,
@@ -52,7 +60,8 @@ export interface UsageSummary {
     readonly turns: number;
     readonly inputTokens: number;
     readonly outputTokens: number;
-    readonly costUsd: number;
+    /** Missing when it is not known for any of the turns. */
+    readonly costUsd?: number | undefined;
   }>;
 }
 
@@ -99,20 +108,12 @@ function safeParseAttributes(raw: string | null | undefined): Record<string, str
   }
 }
 
-const MAX_RECORDED_TOKENS_PER_TURN = 1_000_000_000;
-const MAX_RECORDED_COST_USD = 1_000_000;
-const MAX_USAGE_LEDGER_ROWS = 50_000;
 const MAX_OBSERVE_EPOCH_MS = 8_640_000_000_000_000;
 const MAX_DRIFT_WINDOW_MS = 365 * 86_400_000;
 
 function normalizeFiniteTimestampMs(value: number, fallbackMs: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallbackMs;
   return Math.max(0, Math.min(MAX_OBSERVE_EPOCH_MS, Math.floor(value)));
-}
-
-function clampTokenCount(value: number): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
-  return Math.max(0, Math.min(MAX_RECORDED_TOKENS_PER_TURN, Math.floor(value)));
 }
 
 function clampObserveInt(value: number | undefined, fallback: number, min: number, max: number): number {
@@ -125,8 +126,8 @@ export class ObserveService {
   private readonly getDecisionLog?: (() => DecisionLog | undefined) | undefined;
   private readonly onVolumeAlert?: ((alert: JudgmentVolumeAlert) => void) | undefined;
   readonly otlp: OtlpExporter;
+  private readonly ledger: UsageLedger;
   private disposed = false;
-  private usageWriteCount = 0;
   private volumeMonitor: JudgmentVolumeMonitor | null = null;
   private volumeMonitorLog: DecisionLog | null = null;
   private volumeSettings: JudgmentVolumeMonitorSettings = {
@@ -148,6 +149,8 @@ export class ObserveService {
     this.getDecisionLog = opts.decisionLog;
     this.onVolumeAlert = opts.onVolumeAlert;
 
+    // First, for it takes over the ledger this module kept.
+    this.ledger = new UsageLedger(db);
     runSchemaMigrations(this.db, 'mod-observe', MOD_OBSERVE_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
     });
@@ -287,70 +290,27 @@ export class ObserveService {
     }
   }
 
-  recordUsage(input: {
-    readonly sessionId: string;
-    readonly driverId: string;
-    readonly model: string;
-    readonly inputTokens: number;
-    readonly outputTokens: number;
-    readonly cacheReadTokens?: number | undefined;
-    readonly costUsd?: number | undefined;
-  }): { readonly id: string } {
+  recordUsage(input: ReplyUsage): { readonly id: string } {
     if (this.disposed) {
       return { id: '' };
     }
-    const id = `usg_${randomUUID().slice(0, 10)}`;
-    const recordedAt = Date.now();
-    const extra = this.getExtraSecrets?.();
-    const safeSessionId = redactLocalText(input.sessionId.trim(), extra).slice(0, 256) || 'unknown';
-    const safeDriverId = redactLocalText(input.driverId.trim(), extra).slice(0, 128) || 'unknown';
-    const safeModel = redactLocalText(input.model.trim(), extra).slice(0, 256) || 'unknown';
-    const safeInputTokens = clampTokenCount(input.inputTokens);
-    const safeOutputTokens = clampTokenCount(input.outputTokens);
-    const safeCacheTokens = clampTokenCount(input.cacheReadTokens ?? 0);
-    const safeCostUsd = Math.max(0, Math.min(MAX_RECORDED_COST_USD, Number.isFinite(input.costUsd) ? input.costUsd! : 0));
-    this.db.query(`
-      INSERT INTO mod_usage_ledger (id, session_id, driver_id, model, input_tokens, output_tokens, cache_read_tokens, cost_usd, recorded_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      id,
-      safeSessionId,
-      safeDriverId,
-      safeModel,
-      safeInputTokens,
-      safeOutputTokens,
-      safeCacheTokens,
-      safeCostUsd,
-      recordedAt,
-    );
-    this.usageWriteCount += 1;
-    if (this.usageWriteCount % 128 === 0) {
-      const totalRows = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_usage_ledger').get()?.c ?? 0;
-      if (totalRows > MAX_USAGE_LEDGER_ROWS) {
-        const excess = totalRows - MAX_USAGE_LEDGER_ROWS;
-        this.db.query(
-          `DELETE FROM mod_usage_ledger WHERE id IN (
-             SELECT id FROM mod_usage_ledger ORDER BY recorded_at ASC, rowid ASC LIMIT ?
-           )`,
-        ).run(excess);
-      }
-    }
-    if (!this.disposed && this.otlp.getConfig().enabled) {
+    const { id, recordedAt } = this.ledger.recordUsage(input);
+    if (this.otlp.getConfig().enabled) {
       this.otlp.enqueue(
         'metrics',
         this.buildOtlpDeltaMetricsPayload({
           startMs: recordedAt,
           endMs: recordedAt,
-          inputTokens: safeInputTokens,
-          outputTokens: safeOutputTokens,
-          costUsd: safeCostUsd,
+          inputTokens: clampTokenCount(input.inputTokens),
+          outputTokens: clampTokenCount(input.outputTokens),
+          costUsd: recordedCost(input.costUsd),
         }),
       );
     }
     return { id };
   }
 
-  private buildExportRedactionContext(): ExportRedactionContext {
+  private buildLogRedactionContext(): ExportRedactionContext {
     let currentUser: string | undefined;
     try { currentUser = userInfo().username; } catch { /* ignore */ }
     return {
@@ -391,13 +351,13 @@ export class ObserveService {
         attributes: {},
       };
     }
-    const redactionCtx = this.buildExportRedactionContext();
+    const redactionCtx = this.buildLogRedactionContext();
     const record: ObserveSpanRecord = {
       id: `spn_${randomUUID().slice(0, 10)}`,
       traceId: validTraceId,
       spanId: validSpanId,
       ...(validParentSpanId ? { parentSpanId: validParentSpanId } : {}),
-      name: redactExportText(input.name, redactionCtx).slice(0, 128),
+      name: redactLogText(input.name, redactionCtx).slice(0, 128),
       kind: input.kind,
       startTimeMs,
       endTimeMs,
@@ -511,7 +471,7 @@ export class ObserveService {
         SUM(CAST(output_tokens AS REAL)) AS total_out,
         SUM(CAST(cache_read_tokens AS REAL)) AS total_cache,
         SUM(CAST(cost_usd AS REAL)) AS total_cost
-      FROM mod_usage_ledger
+      FROM usage_ledger
       WHERE recorded_at >= ?
     `).get(cutoff);
 
@@ -524,21 +484,20 @@ export class ObserveService {
              SUM(CAST(output_tokens AS REAL)) AS out,
              SUM(CAST(cache_read_tokens AS REAL)) AS cache,
              SUM(CAST(cost_usd AS REAL)) AS cost
-      FROM mod_usage_ledger
+      FROM usage_ledger
       WHERE recorded_at >= ?
       GROUP BY model
       ORDER BY cost DESC, model ASC
       LIMIT 100
     `).all(cutoff);
 
-    const extra = this.getExtraSecrets?.();
     const safeNum = (v: number | null | undefined): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
     const byModel = rows.map((r) => ({
-      model: redactLocalText(r.model, extra),
+      model: r.model,
       turns: r.turns,
       inputTokens: safeNum(r.inp),
       outputTokens: safeNum(r.out),
-      costUsd: Math.round(safeNum(r.cost) * 1_000_000) / 1_000_000,
+      ...(r.cost !== null ? { costUsd: Math.round(safeNum(r.cost) * 1_000_000) / 1_000_000 } : {}),
     }));
 
     const totalInputTokens = safeNum(totals?.total_inp);
@@ -559,7 +518,7 @@ export class ObserveService {
   /** Export a secret-scrubbed, owner-anonymized diagnostic support bundle. */
   exportSupportBundle(note?: string): Record<string, unknown> {
     const raw = {
-      version: '4.3.0',
+      version: GOODVIBES_VERSION,
       generatedAt: new Date().toISOString(),
       platform: platform(),
       osRelease: release(),
@@ -568,7 +527,7 @@ export class ObserveService {
       usage7d: this.summary(168),
       otlp: this.getOtlpStatus(),
     };
-    return redactValue(raw, 'export', this.buildExportRedactionContext()) as Record<string, unknown>;
+    return redactValue(raw, 'log', this.buildLogRedactionContext()) as Record<string, unknown>;
   }
 
   private buildOtlpDeltaMetricsPayload(params: OtlpDeltaMetricsParams): Record<string, unknown> {
@@ -576,7 +535,7 @@ export class ObserveService {
       params,
       this.otlp.getConfig().serviceName,
       GOODVIBES_VERSION,
-      this.buildExportRedactionContext(),
+      this.buildLogRedactionContext(),
     );
   }
 
@@ -766,7 +725,6 @@ export function createObserveModule(
     setup(ctx) {
       const storageNs = ctx.getStorageNamespace?.();
       storageNs?.registerOwnedTables([
-        'mod_usage_ledger',
         'mod_observe_spans',
         'mod_observe_otlp_config',
         'mod_observe_volume_budgets',
@@ -793,6 +751,8 @@ export function createObserveModule(
           inputTokens: z.number().int().min(0).max(MAX_RECORDED_TOKENS_PER_TURN),
           outputTokens: z.number().int().min(0).max(MAX_RECORDED_TOKENS_PER_TURN),
           cacheReadTokens: z.number().int().min(0).max(MAX_RECORDED_TOKENS_PER_TURN).optional(),
+          cacheWriteTokens: z.number().int().min(0).max(MAX_RECORDED_TOKENS_PER_TURN).optional(),
+          thinkingTokens: z.number().int().min(0).max(MAX_RECORDED_TOKENS_PER_TURN).optional(),
           costUsd: z.number().finite().min(0).max(MAX_RECORDED_COST_USD).optional(),
         }),
         handler: async (p) => requireActiveSvc().recordUsage(p),
@@ -903,7 +863,7 @@ export function createObserveModule(
       ctx.registerRpc({
         method: 'support.bundle',
         riskClass: 'read',
-        description: 'Generate an export-tier redacted diagnostic support bundle',
+        description: 'Generate a diagnostic support bundle without passwords, home folder and user name',
         inputSchema: z.object({ note: z.string().max(1000).optional() }).optional(),
         handler: async (p) => ({ bundle: requireActiveSvc().exportSupportBundle(p?.note) }),
       });

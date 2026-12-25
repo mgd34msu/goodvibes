@@ -1,6 +1,3 @@
-import { cardShape, isInRowOfFours, luhnValid } from './card-numbers.ts';
-import { redactLocalText } from './index.ts';
-
 /**
  * Shared structural guard interface matching `mod-browser`'s `CardFieldGuard`.
  * Lives in the core `@goodvibes/redaction` spine so the daemon, `mod-payments`,
@@ -33,109 +30,18 @@ const MASK_SEP_CHAR = '[\\s\\u00A0.\\-\\u2010-\\u2015\\u2212_+/|,\\u00AD\\u200B-
 const MASK_SEP_ATOM = `(?:%(?:25)?(?:20|2[dDbBfFcCeE]|5[fF]|7[cC])|${MASK_SEP_CHAR})`;
 const MASKED_DIGITS_ONLY_RE = new RegExp(`^(?:\\d|${MASK_SEP_ATOM})+$`, 'iu');
 const DIGIT_RUN_RE = new RegExp(`\\d(?:${MASK_SEP_ATOM}{0,3}\\d)*`, 'giu');
-const MASK_SEP_RUN_RE = new RegExp(`(?:${MASK_SEP_ATOM})+`, 'giu');
-/** Leaves out what no card starts with, but times and article numbers do. */
-const CARD_ISSUER_RE = /^(?:[03-6]|2[2-7]|8[12]|9792)/;
-/** Between two numbers these set them apart; `-` and the like join them. */
-const SPACE_LIKE_RE = /[\s,|]|%(?:25)?(?:20|2c|7c)/i;
 
 function stripPanDelimitersToDigits(raw: string): string {
   return raw.replace(PERCENT_SEP_RE, '').replace(/[^\d]/g, '');
 }
 
-interface DigitSegment {
-  readonly start: number;
-  readonly end: number;
-  readonly digits: string;
-}
-
-function splitDigitRunSegments(run: string): DigitSegment[] {
-  const segs: DigitSegment[] = [];
-  MASK_SEP_RUN_RE.lastIndex = 0;
-  let cursor = 0;
-  let m: RegExpExecArray | null;
-  while ((m = MASK_SEP_RUN_RE.exec(run)) !== null) {
-    if (m.index > cursor) {
-      const seg = run.slice(cursor, m.index);
-      if (/^\d+$/.test(seg)) {
-        segs.push({ start: cursor, end: m.index, digits: seg });
-      }
-    }
-    cursor = m.index + m[0].length;
-  }
-  if (cursor < run.length) {
-    const seg = run.slice(cursor);
-    if (/^\d+$/.test(seg)) {
-      segs.push({ start: cursor, end: run.length, digits: seg });
-    }
-  }
-  return segs;
-}
-
-function redactDigitRunPans(
-  input: string,
-  longDigitSecrets: readonly string[],
-): string {
-  const spans: Array<{ readonly start: number; readonly end: number }> = [];
-  for (const match of input.matchAll(DIGIT_RUN_RE)) {
-    const run = match[0];
-    const matchStart = match.index ?? 0;
+/** Hides the given card numbers however their digits are grouped. */
+function redactDigitRunPans(input: string, longDigitSecrets: readonly string[]): string {
+  if (longDigitSecrets.length === 0) return input;
+  return input.replace(DIGIT_RUN_RE, (run) => {
     const digits = stripPanDelimitersToDigits(run);
-    if (digits.length < 12) continue;
-    if (longDigitSecrets.some((s) => digits.includes(s))) {
-      spans.push({ start: matchStart, end: matchStart + run.length });
-      continue;
-    }
-    if (digits.length < 13) continue;
-    const segs = splitDigitRunSegments(run);
-    const breakBefore = (i: number): string => (i > 0 && i < segs.length ? run.slice(segs[i - 1]!.end, segs[i]!.start) : '');
-    let previousEnd = -1;
-    for (let i = 0; i < segs.length; i += 1) {
-      if (!CARD_ISSUER_RE.test(segs[i]!.digits)) continue;
-      let accDigits = '';
-      let joined = true;
-      const lengths: number[] = [];
-      for (let j = i; j < segs.length; j += 1) {
-        if (j > i) {
-          if (/[\r\n]/.test(breakBefore(j))) break;
-          if (SPACE_LIKE_RE.test(breakBefore(j))) joined = false;
-        }
-        accDigits += segs[j]!.digits;
-        lengths.push(segs[j]!.digits.length);
-        if (accDigits.length > 19) break;
-        const shape = cardShape(lengths, joined);
-        if (!shape || !luhnValid(accDigits)) continue;
-        // `0.4111...` is a number with a fraction, and `402-4111111-...` a longer number.
-        if (j === i && breakBefore(i) === '.') continue;
-        if (shape === 'joined' && [breakBefore(i), breakBefore(j + 1)].some((part) => part !== '' && !SPACE_LIKE_RE.test(part))) continue;
-        const { start } = segs[i]!;
-        const { end } = segs[j]!;
-        if (isInRowOfFours(run, start, end, breakBefore(i + 1), previousEnd)) continue;
-        previousEnd = end;
-        spans.push({ start: matchStart + start, end: matchStart + end });
-      }
-    }
-  }
-  if (spans.length === 0) return input;
-  spans.sort((a, b) => a.start - b.start || a.end - b.end);
-  const merged: Array<{ start: number; end: number }> = [];
-  for (const s of spans) {
-    const prev = merged[merged.length - 1];
-    if (!prev || s.start > prev.end) {
-      merged.push({ start: s.start, end: s.end });
-    } else if (s.end > prev.end) {
-      prev.end = s.end;
-    }
-  }
-  let out = '';
-  let cursor = 0;
-  for (const iv of merged) {
-    if (iv.start > cursor) out += input.slice(cursor, iv.start);
-    out += '[REDACTED_CARD_FIELD]';
-    cursor = iv.end;
-  }
-  if (cursor < input.length) out += input.slice(cursor);
-  return out;
+    return longDigitSecrets.some((s) => digits.includes(s)) ? '[REDACTED_CARD_FIELD]' : run;
+  });
 }
 
 function safeDecodePercentRun(run: string): string {
@@ -211,7 +117,7 @@ function digitRuns(text: string): Array<{ readonly run: string; readonly digits:
 }
 
 /**
- * Payment-grade live card material redactor.
+ * Hides the card data that is filled into a page or stored for payments, and nothing else.
  * - Longest-first literal stripping + `digitRuns` mask-separator containment (spaces, NBSP, dots,
  *   ASCII/Unicode dashes, minus sign, underscores, and mixed masks).
  * - Standalone short-digit CVV regex that NEVER corrupts prices like `$41.23` or `742.00`.
@@ -396,7 +302,6 @@ export class CardMaterialRedactor implements CardFieldGuard {
 
   redact(text: string, sessionId?: string, pageId?: string): string {
     if (!text) return text;
-    let out = redactLocalText(text);
     const secrets = this.collectSecrets(sessionId, pageId);
     const longDigitSecrets: string[] = [];
     const literalSecrets: string[] = [];
@@ -428,7 +333,7 @@ export class CardMaterialRedactor implements CardFieldGuard {
       return cur;
     };
 
-    out = applyRedactionPass(out);
+    let out = applyRedactionPass(text);
     if (/%[0-9a-fA-F]{2}/.test(out)) {
       const decoded = safeDecodePercent(out);
       if (decoded !== out) {

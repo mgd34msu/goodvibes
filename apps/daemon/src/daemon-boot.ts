@@ -6,19 +6,21 @@ import type { AsyncLocalStorage } from 'node:async_hooks';
 import {
   unrefTimer,
   type PermissionMode,
-  type ProgramModel,
 } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { AcpAgentDriver,type AcpRunnerCeilingTask, type DynamicAcpRegistry } from '@goodvibes/driver-acp';
+import { AcpAccounts, AcpAgentDriver, type AcpRunnerCeilingTask, type DynamicAcpRegistry } from '@goodvibes/driver-acp';
 import { AntigravityAgentDriver } from '@goodvibes/driver-antigravity';
 import { ClaudeCodeAgentDriver } from '@goodvibes/driver-claude-code';
 import { CodexAgentDriver } from '@goodvibes/driver-codex';
 import {
   DriverRegistry,
   HarnessProviderService,
+  ProgramSignInNeededError,
   SteerNotPossibleError,
   SteerNotSentError,
   type AgentDriver,
+  type DriverModelList,
+  type ProgramAccount,
 } from '@goodvibes/driver-core';
 import { MuseAgentDriver } from '@goodvibes/driver-muse';
 import {
@@ -35,7 +37,6 @@ import {
 } from '@goodvibes/fleet';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import { isAcpAgentAllowed, type ExposureTracker, type ManagedPolicy, type PolicyGate } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
 import type { EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
@@ -70,6 +71,8 @@ import { createDaemonExecutionRuntime, isExecutionReservedHttpPath } from './exe
 export { isExecutionReservedHttpPath };
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { createDaemonShareAndRoomsService } from './share-and-rooms.ts';
+import { programProfileId } from './turn-driver.ts';
+import { ownPrices } from './usage-history.ts';
 
 const credentialPoolByRegistry = new WeakMap<DriverRegistry, CredentialPoolManager>();
 const acpRegistryByDriverRegistry = new WeakMap<DriverRegistry, DynamicAcpRegistry>();
@@ -842,6 +845,7 @@ export function createDaemonDrivers(deps: {
       compactionSnapshotDir: dbPath !== ':memory:' ? join(dataDir, 'compaction-snapshots') : undefined,
       contextWindowOverridesPath: dbPath !== ':memory:' ? join(dataDir, 'context-window-overrides.json') : undefined,
       modelCatalogCacheDir: dbPath !== ':memory:' ? join(dataDir, 'cache') : undefined,
+      ownPrices: () => ownPrices(sink),
       cacheConfig: { enabled: cacheEnabled, stableTtl },
       promptCacheWarming: livePromptCacheWarming,
       ...(promptCacheWarmingBudgetAlertUsd !== undefined ? { promptCacheWarmingBudgetAlertUsd } : {}),
@@ -933,11 +937,14 @@ export function createDaemonDrivers(deps: {
       },
     });
     const requireOsContainmentFn = () => policy.requiresOsContainment();
-    const assertBareAcpAllowed = (acpAgentId: string | undefined): void => {
+    const isBareAcpAllowed = (): boolean => {
       const isRestricted =
         managedPolicy?.allowedAcpAgents !== undefined
         || managedPolicy?.limits?.allowedAcpAgents !== undefined;
-      if (!acpAgentId && isRestricted && !isAcpAgentAllowed(managedPolicy, 'default')) {
+      return !isRestricted || isAcpAgentAllowed(managedPolicy, 'default');
+    };
+    const assertBareAcpAllowed = (acpAgentId: string | undefined): void => {
+      if (!acpAgentId && !isBareAcpAllowed()) {
         throw new Error(
           'Managed policy restricts allowedAcpAgents; bare "acp" sessions must specify an allowed acpAgentId.',
         );
@@ -946,32 +953,81 @@ export function createDaemonDrivers(deps: {
     claudeDriver = new ClaudeCodeAgentDriver({
       stateDir: dataDir,
       requireOsContainment: requireOsContainmentFn,
-      onAuthChanged: (profileId) => harnessProviderService.accountChanged('claude-code', profileId),
+      onAuthChanged: (profileId) => harnessProviderService.accountChanged('claude-code', { profileId }),
     });
     // Built per session, so the permission mode is clamped live and a session started from a channel gets a read-only ceiling.
     const baseAcpDriver = new AcpAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn });
-    const acpAgentDriver = (acpAgentId: string | undefined): AcpAgentDriver => {
+    const acpAgentDriver = (acpAgentId: string | undefined, extraEnv: Record<string, string> = {}): AcpAgentDriver => {
       const registry = acpRegistryByDriverRegistry.get(drivers);
-      return acpAgentId && registry
-        ? registry.createDriver(acpAgentId, { cwd: dataDir, requireOsContainment: requireOsContainmentFn })
-        : baseAcpDriver;
+      if (acpAgentId && registry) {
+        return registry.createDriver(acpAgentId, { cwd: dataDir, requireOsContainment: requireOsContainmentFn, extraEnv });
+      }
+      return new AcpAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn, extraEnv });
+    };
+    const acpAccounts = new AcpAccounts({
+      ...(dbPath !== ':memory:' ? { file: join(dataDir, 'acp-accounts.json') } : {}),
+      driverFor: acpAgentDriver,
+      secrets: {
+        get: (key) => secrets.get(key),
+        set: (key, value) => secrets.set(key, value, 'daemon-needed'),
+        delete: (key) => secrets.delete(key),
+      },
+      onChanged: (account) => harnessProviderService.accountChanged('acp', account),
+    });
+    const allowed = <T extends ProgramAccount>(account: T): T => {
+      assertBareAcpAllowed(account.acpAgentId);
+      return account;
     };
     const dynamicAcpDriver: AgentDriver = {
       id: baseAcpDriver.id,
       displayName: baseAcpDriver.displayName,
       capabilities: baseAcpDriver.capabilities,
       probeStatus: (probe) => acpAgentDriver(probe?.acpAgentId).probeStatus(),
-      probeModels: async (probe) => {
-        assertBareAcpAllowed(probe?.acpAgentId);
-        return acpAgentDriver(probe?.acpAgentId).probeModels();
+      probeAllAgents: async () => {
+        const listed = acpRegistryByDriverRegistry.get(drivers)?.listAgents() ?? [];
+        const profileId = programProfileId(sink, 'acp');
+        const agents = [...(isBareAcpAllowed() ? [undefined] : []), ...listed.map(({ acpAgentId }) => acpAgentId)];
+        const statuses = await Promise.all(agents.map((acpAgentId) => acpAgentDriver(acpAgentId).probeStatus()));
+        const seen = agents.flatMap((acpAgentId, at) => (statuses[at]?.installed ? [acpAccounts.seenSignIn({ acpAgentId, profileId })] : []));
+        const isSignedIn = seen.includes(true);
+        return {
+          id: 'acp',
+          displayName: baseAcpDriver.displayName,
+          installed: seen.length > 0,
+          authenticated: isSignedIn,
+          ...(!isSignedIn && seen.includes(undefined) ? { signInUnknown: true } : {}),
+          models: [],
+          capabilities: baseAcpDriver.capabilities,
+        };
       },
-      openConversations: async (asked) => {
-        assertBareAcpAllowed(asked.acpAgentId);
-        return acpAgentDriver(asked.acpAgentId).openConversations(asked);
+      openConversations: async (asked) => acpAccounts.driver(allowed(asked)).openConversations(asked),
+      probeModels: async (account = {}) => {
+        try {
+          const list = await acpAccounts.driver(allowed(account)).probeModels();
+          acpAccounts.noteSignIn(account, true);
+          return list;
+        } catch (err) {
+          if (err instanceof ProgramSignInNeededError) acpAccounts.noteSignIn(account, false);
+          throw err;
+        }
       },
+      authStatus: async (account = {}) => acpAccounts.authStatus(allowed(account)),
+      signInMethods: async (account = {}) => acpAccounts.signInMethods(allowed(account)),
+      startAuthLogin: async (options = {}) => acpAccounts.start(allowed(options)),
+      getAuthFlow: (flowId) => acpAccounts.getFlow(flowId),
+      answerAuthLogin: (flowId, answer) => acpAccounts.answer(flowId, answer),
+      cancelAuthLogin: (flowId) => acpAccounts.cancel(flowId),
+      logoutAuth: async (options = {}) => acpAccounts.signOut(allowed(options)),
+      forgetAccount: (account) => { acpAccounts.remove(account); },
+      dispose: () => { acpAccounts.dispose(); },
       startSession: async (sessionOpts) => {
-        const onModels = (models: readonly ProgramModel[]): void =>
-          harnessProviderService.noteModels('acp', models, { acpAgentId: sessionOpts.acpAgentId });
+        const account: ProgramAccount = { acpAgentId: sessionOpts.acpAgentId, profileId: sessionOpts.profileId };
+        const forAccount = {
+          extraEnv: { ...acpAccounts.driver(account).ownVariables() },
+          onModels: (list: DriverModelList) => harnessProviderService.noteModels('acp', list, account),
+          onSignInSeen: (isSignedIn: boolean) => acpAccounts.noteSignIn(account, isSignedIn),
+          onInitialized: (answer: Readonly<Record<string, unknown>>) => acpAccounts.noteOpening(account, answer),
+        };
         const effMode = policy.clampPermissionMode(
           sessionOpts.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
         );
@@ -999,14 +1055,14 @@ export function createDaemonDrivers(deps: {
               ...(dynamicCeiling?.tools ? { tools: dynamicCeiling.tools } : {}),
               ...(sessionOpts.readOnlyWorkspaceRoots ? { readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots } : {}),
               requireOsContainment: requireOsContainmentFn,
-              onModels,
+              ...forAccount,
             },
           );
         }
         assertBareAcpAllowed(undefined);
         const sessionAcpDriver = new AcpAgentDriver({
           ...(dynamicCeiling ? { runnerCeiling: dynamicCeiling } : {}),
-          onModels,
+          ...forAccount,
           stateDir: dataDir,
           requireOsContainment: requireOsContainmentFn,
         });
@@ -1015,7 +1071,11 @@ export function createDaemonDrivers(deps: {
     };
     drivers.register(nativeDriver);
     drivers.register(claudeDriver);
-    drivers.register(new CodexAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn }));
+    drivers.register(new CodexAgentDriver({
+      stateDir: dataDir,
+      requireOsContainment: requireOsContainmentFn,
+      onAuthChanged: () => harnessProviderService.accountChanged('codex', {}),
+    }));
     drivers.register(new OpenCodeAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn }));
     drivers.register(new MuseAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn }));
     drivers.register(dynamicAcpDriver);
@@ -1024,8 +1084,8 @@ export function createDaemonDrivers(deps: {
       stateDir: dataDir,
       requireOsContainment: requireOsContainmentFn,
       readKey: (name) => secrets.resolveRefAsync(name).catch(() => undefined),
-      onAuthChanged: (profileId) => harnessProviderService.accountChanged('antigravity', profileId),
-      onModels: (models, profileId) => harnessProviderService.noteModels('antigravity', models, { profileId }),
+      onAuthChanged: (profileId) => harnessProviderService.accountChanged('antigravity', { profileId }),
+      onModels: (list, profileId) => harnessProviderService.noteModels('antigravity', list, { profileId }),
     }));
   }
 
@@ -1078,7 +1138,6 @@ export function createDaemonFleetCoordinator(deps: {
   readonly programActivities: ProgramActivities;
   readonly delegatedChildSessions: Set<string>;
   readonly sessionMutationLocks: Map<string, Promise<void>>;
-  readonly secretValuesProvider: () => readonly string[];
   readonly releaseDelegatedChild: (sessionId: string) => void;
   readonly resolveSessionCwd: (sessionId: string) => string | undefined;
   readonly assertSessionTurnDriverAllowed: DaemonContext['assertSessionTurnDriverAllowed'];
@@ -1103,7 +1162,6 @@ export function createDaemonFleetCoordinator(deps: {
     programActivities,
     delegatedChildSessions,
     sessionMutationLocks,
-    secretValuesProvider,
     releaseDelegatedChild,
     resolveSessionCwd,
     assertSessionTurnDriverAllowed,
@@ -1112,8 +1170,8 @@ export function createDaemonFleetCoordinator(deps: {
   } = deps;
 
   const fleet = new FleetCoordinator(sink, {
-    redactText: (t) => redactLocalText(t, secretValuesProvider()),
     ...(onRemoteControl ? { onRemoteControl } : {}),
+    pausedSessions: pausedFleetSessions,
     onStopNode: (node) => {
       if (node.sessionId) {
         pausedFleetSessions.delete(node.sessionId);
@@ -1191,10 +1249,9 @@ export function createDaemonFleetCoordinator(deps: {
         await assertSessionTurnDriverAllowed(sess, message);
         assertNotStopped();
         const steerOpts = { explicitOwnerTurn: true };
-        const safeMessage = redactLocalText(message, secretValuesProvider());
         if (pausedFleetSessions.has(targetSessionId)) {
           // Priority-enqueue at position 0 (rather than tail) while paused
-          engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
+          engine.steerMessage(targetSessionId, message, undefined, steerOpts);
           return true;
         }
         const ds = activeDriverSessions.get(targetSessionId);
@@ -1219,13 +1276,13 @@ export function createDaemonFleetCoordinator(deps: {
             if (live.daemonStopped || sink.isClosed()) return false;
             const liveAfterStop = sink.getSession(targetSessionId);
             if (!liveAfterStop || liveAfterStop.status === 'closed') return false;
-            engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
+            engine.steerMessage(targetSessionId, message, undefined, steerOpts);
             return true;
           }
           // Mirror rpc-sessions.ts: commit steerMessage (priority enqueue + cancel) BEFORE awaiting slow stop()
           // so lower-priority queued turns cannot drain ahead of this steer while the drifted driver exits.
           try {
-            engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
+            engine.steerMessage(targetSessionId, message, undefined, steerOpts);
           } catch (err) {
             await ds.session.stop().catch(() => {});
             throw err;
@@ -1238,17 +1295,17 @@ export function createDaemonFleetCoordinator(deps: {
           const hookRes = await runPreTurnHooksForSteer({
             sessionId: targetSessionId,
             cwd: resolveSessionCwd(targetSessionId),
-            prompt: safeMessage,
+            prompt: message,
           });
           if (!hookRes.allowed) {
             throw new Error(hookRes.reason ?? 'Steer blocked by pre-turn hook');
           }
-          const hookedMessage = redactLocalText(hookRes.prompt, secretValuesProvider());
+          const hookedMessage = hookRes.prompt;
           if (live.daemonStopped || sink.isClosed()) return false;
           const liveSess = sink.getSession(targetSessionId);
           if (!liveSess || liveSess.status === 'closed') return false;
           if (pausedFleetSessions.has(targetSessionId)) {
-            engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
+            engine.steerMessage(targetSessionId, message, undefined, steerOpts);
             return true;
           }
           assertNotStopped();
@@ -1271,7 +1328,7 @@ export function createDaemonFleetCoordinator(deps: {
             }
             if (liveSess.status !== 'idle') {
               try {
-                engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
+                engine.steerMessage(targetSessionId, message, undefined, steerOpts);
               } catch (err) {
                 await liveDs.session.stop().catch(() => {});
                 throw err;
@@ -1315,14 +1372,14 @@ export function createDaemonFleetCoordinator(deps: {
           }
           if (!live.daemonStopped && !sink.isClosed() && sink.getSession(targetSessionId)) {
             assertNotStopped();
-            // Pass unhooked `safeMessage` on fallback because SessionEngine runs `onPreTurn` hooks
-            engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
+            // Pass unhooked `message` on fallback because SessionEngine runs `onPreTurn` hooks
+            engine.steerMessage(targetSessionId, message, undefined, steerOpts);
             return true;
           }
           return false;
         }
         // Interrupt running/waiting_approval turns at priority position 0, or start turn if idle
-        engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
+        engine.steerMessage(targetSessionId, message, undefined, steerOpts);
         return true;
       });
     },
@@ -1363,11 +1420,7 @@ export function createDaemonFleetCoordinator(deps: {
           for (const member of chain) own.add(member);
         }
       }
-      const observed = detectObservedExternalProcesses(
-        lines.join('\n'),
-        own,
-        (text) => redactLocalText(text, secretValuesProvider()),
-      );
+      const observed = detectObservedExternalProcesses(lines.join('\n'), own);
       fleet.syncObservedExternalProcesses(observed);
     } catch {
       // Best-effort process observation

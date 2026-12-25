@@ -664,6 +664,7 @@ function makeMockClient(
     onEvent: () => noop,
     subscribe: () => noop,
     getState: () => EMPTY_STATE,
+    openDrivers: async () => {},
   } as unknown as GoodVibesClient;
 }
 
@@ -763,7 +764,9 @@ describe('H2 & L11: Plugin providers without displayName & ModelPicker search fi
             currentModel="claude-retired-1"
             onClose={noop}
             onSelectModel={(modelId) => { picked.push(modelId); }}
-            onChangeEffort={noop}
+            options={undefined}
+            onChooseOption={noop}
+            onOpenOptions={noop}
             onSignIn={noop}
           />,
         );

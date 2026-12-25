@@ -1,5 +1,6 @@
 /** One reply of Codex, from the message to its end, put together from the notices about it. */
 import { randomUUID } from 'node:crypto';
+import { signInNeededText } from '@goodvibes/contracts';
 import {
   isRateLimitOrQuotaError,
   readTaskList,
@@ -15,6 +16,8 @@ import { codexItemLabel, codexItemOutcome, codexItemOutput, isCodexWorkItem } fr
 import { isCodexLimitError, type CodexAccountLimits } from './usage-limits.ts';
 
 const MAX_REPLY_CHARS = 4 * 1024 * 1024;
+
+const needsSignIn = (error: Fields | undefined): boolean => error?.['codexErrorInfo'] === 'unauthorized';
 
 /** With its reply, stopped by the user, or with an error. */
 export type CodexTurnEnd = 'done' | 'cancelled' | Error;
@@ -36,7 +39,7 @@ export class CodexTurn {
   private content = '';
   private usage: DriverTurnUsage | undefined;
   /** The last error Codex does not get over by itself; the end of the turn can say less. */
-  private lastError: { readonly reason: string | undefined; readonly isLimit: boolean } | undefined;
+  private lastError: { readonly reason: string | undefined; readonly isLimit: boolean; readonly needsSignIn: boolean } | undefined;
 
   constructor(
     readonly callbacks: DriverTurnCallbacks,
@@ -112,6 +115,7 @@ export class CodexTurn {
     if (status === 'interrupted' || status === 'cancelled') return 'cancelled';
     if (status !== 'failed') return 'done';
     const error = ended['error'] ?? params['error'];
+    if (this.lastError?.needsSignIn || needsSignIn(record(error))) return new Error(signInNeededText('Codex'));
     const reason = this.lastError?.reason ?? words(error) ?? words(record(error)?.['message']) ?? 'Codex could not answer and did not say why.';
     const isLimit = this.lastError?.isLimit || isCodexLimitError(record(error)) || isRateLimitOrQuotaError(reason);
     return isLimit ? limits.reachedError(codexErrorText(reason)) : new Error(codexErrorText(reason));
@@ -149,7 +153,7 @@ export class CodexTurn {
     const message = words(error?.['message']);
     const reason = words(error?.['additionalDetails']) ?? message;
     if (!willRetry) {
-      this.lastError = { reason, isLimit: isCodexLimitError(error) };
+      this.lastError = { reason, isLimit: isCodexLimitError(error), needsSignIn: needsSignIn(error) };
       return;
     }
     // Codex counts at the end of its text: "Reconnecting... 2/5".

@@ -28,6 +28,7 @@ import {
 } from '../lib/desktop-bridge.ts';
 import { savePushDeviceId } from '../lib/push-client.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { isInputMethodKey } from '../lib/safe-browser.ts';
 import {
   encodeWebAuthnStepUpAssertion,
   extractStepUpPrompt,
@@ -205,6 +206,7 @@ export function CommandPalette(props: {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
+              if (isInputMethodKey(e)) return;
               if (e.key === 'Escape') {
                 if (e.defaultPrevented || !isTopmostModal(dialogRef.current)) return;
                 e.preventDefault();
@@ -1450,7 +1452,7 @@ export function PluginPromptModal(props: {
             value={inputValue}
             onChange={(e) => setInputValue(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') {
+              if (e.key === 'Enter' && !isInputMethodKey(e)) {
                 e.preventDefault();
                 void submit(inputValue, false);
               }

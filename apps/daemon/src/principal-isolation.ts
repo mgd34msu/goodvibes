@@ -15,8 +15,8 @@ import {
 } from '@goodvibes/contracts';
 import type { FleetReadFilterOptions } from '@goodvibes/fleet';
 import type { EventSink } from '@goodvibes/kernel';
-import { redactExportText, redactLocalText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
-import { cleanAgentRun, cleanMessage, cleanValue, type Cleaning } from './clean-messages.ts';
+import { redactExportText, type ExportRedactionContext } from '@goodvibes/redaction';
+import { cleanAgentRun, cleanMessage, cleanValue } from './clean-messages.ts';
 import { resolveRpcAuthPolicy } from './rpc-auth-policy.ts';
 
 export type ResolvedAuthSource = 'token' | 'continuation' | 'cloudflare-jwt' | 'share-link' | 'oidc';
@@ -723,11 +723,7 @@ export function sanitizeSnapshotForPrincipal(
     };
   }
 
-  const effectiveCtx = getPrincipalRedactionContext(principal, redactionContext);
-  if (isRestricted) {
-    return redactValue(out, 'export', effectiveCtx) as ReturnType<EventSink['getShellSnapshot']>;
-  }
-  return redactValue(out, 'local', { secretValues: effectiveCtx.secretValues }) as ReturnType<EventSink['getShellSnapshot']>;
+  return cleanRpcOutputForPrincipal(out, principal, redactionContext);
 }
 
 export function sanitizeEventEnvelopeForPrincipal(
@@ -835,7 +831,7 @@ export function sanitizeEventEnvelopeForPrincipal(
   }
   const effectiveCtx = getPrincipalRedactionContext(principal, redactionContext);
   if (sanitizedEvent.type === 'message.upserted') {
-    const message = cleanMessage(sanitizedEvent.message, { tier: 'export', ctx: effectiveCtx });
+    const message = cleanMessage(sanitizedEvent.message, effectiveCtx);
     return { ...envelope, event: { ...sanitizedEvent, message } };
   }
 
@@ -846,6 +842,7 @@ export function sanitizeEventEnvelopeForPrincipal(
     case 'pty.exited':
     case 'preview.updated':
     case 'settings.updated':
+    case 'settings.program_servers':
       return null;
     case 'fleet.upserted': {
       const node = sanitizedEvent.node;
@@ -919,7 +916,7 @@ export function sanitizeEventEnvelopeForPrincipal(
   const sanitizedEnvelope: EventEnvelope = sanitizedEvent === envelope.event
     ? envelope
     : { ...envelope, event: sanitizedEvent };
-  return redactValue(sanitizedEnvelope, 'export', effectiveCtx) as EventEnvelope;
+  return cleanValue(sanitizedEnvelope, effectiveCtx);
 }
 
 export function buildFleetReadFilterForPrincipal(
@@ -948,9 +945,7 @@ export function buildFleetReadFilterForPrincipal(
     principalKey: principal ? toPrincipalKey(principal) : 'owner',
     ...(principal?.sessionId ? { sessionId: principal.sessionId } : {}),
     ...(allowedSessionIds !== undefined ? { allowedSessionIds } : {}),
-    redactText: isRestricted
-      ? (text: string) => redactExportText(text, effectiveCtx)
-      : (text: string) => redactLocalText(text, effectiveCtx.secretValues),
+    ...(isRestricted ? { redactText: (text: string) => redactExportText(text, effectiveCtx) } : {}),
   };
 }
 
@@ -959,23 +954,8 @@ export function sanitizeSessionRecordForPrincipal(
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
 ): SessionRecord {
-  const stripPaths = shouldStripHostPathsForPrincipal(principal);
-  const isRestricted = isRestrictedDevicePrincipal(principal);
-  const stripped: SessionRecord = stripPaths ? stripSessionHostPaths(session) : session;
-  const effectiveCtx = getPrincipalRedactionContext(principal, redactionContext);
-  if (isRestricted) {
-    return redactValue(stripped, 'export', effectiveCtx) as SessionRecord;
-  }
-  return redactValue(stripped, 'local', { secretValues: effectiveCtx.secretValues }) as SessionRecord;
-}
-
-function cleaningFor(
-  principal: AuthPrincipal | undefined,
-  redactionContext: ExportRedactionContext | undefined,
-  isExport = isRestrictedDevicePrincipal(principal),
-): Cleaning {
-  const ctx = getPrincipalRedactionContext(principal, redactionContext);
-  return isExport ? { tier: 'export', ctx } : { tier: 'local', ctx: { secretValues: ctx.secretValues } };
+  const stripped = shouldStripHostPathsForPrincipal(principal) ? stripSessionHostPaths(session) : session;
+  return cleanRpcOutputForPrincipal(stripped, principal, redactionContext);
 }
 
 /** A session as it is sent to a connection. `isExport` cleans it as for a file that leaves this machine. */
@@ -983,24 +963,25 @@ export function sanitizeSessionDetailForPrincipal(
   detail: SessionDetailSnapshot,
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
-  isExport?: boolean,
+  isExport = isRestrictedDevicePrincipal(principal),
 ): SessionDetailSnapshot {
+  if (!isExport) return detail;
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
-  const cleaning = cleaningFor(principal, redactionContext, isExport);
+  const ctx = getPrincipalRedactionContext(principal, redactionContext);
   const { session, messages, queued, checkpoints, agents, notes, suggestion, activity, ...rest } = detail;
   return {
     ...rest,
-    ...(suggestion ? { suggestion: cleanValue(suggestion, cleaning) } : {}),
-    ...(activity ? { activity: cleanValue(activity, cleaning) } : {}),
-    session: cleanValue(stripPaths ? stripSessionHostPaths(session) : session, cleaning),
-    messages: messages.map((m) => cleanMessage(m, cleaning)),
-    queued: queued.map((q) => cleanValue(q, cleaning)),
+    ...(suggestion ? { suggestion: cleanValue(suggestion, ctx) } : {}),
+    ...(activity ? { activity: cleanValue(activity, ctx) } : {}),
+    session: cleanValue(stripPaths ? stripSessionHostPaths(session) : session, ctx),
+    messages: messages.map((m) => cleanMessage(m, ctx)),
+    queued: queued.map((q) => cleanValue(q, ctx)),
     checkpoints: checkpoints.map((cp) => {
       const { repoPath: _rp, ...restCp } = cp;
-      return cleanValue(stripPaths ? restCp : cp, cleaning);
+      return cleanValue(stripPaths ? restCp : cp, ctx);
     }),
-    ...(agents ? { agents: agents.map((run) => cleanAgentRun(run, cleaning)) } : {}),
-    ...(notes ? { notes: notes.map((note) => cleanValue(note, cleaning)) } : {}),
+    ...(agents ? { agents: agents.map((run) => cleanAgentRun(run, ctx)) } : {}),
+    ...(notes ? { notes: notes.map((note) => cleanValue(note, ctx)) } : {}),
   };
 }
 
@@ -1009,8 +990,9 @@ export function sanitizeAgentRunsForPrincipal(
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
 ): AgentRunRecord[] {
-  const cleaning = cleaningFor(principal, redactionContext);
-  return runs.map((run) => cleanAgentRun(run, cleaning));
+  if (!isRestrictedDevicePrincipal(principal)) return [...runs];
+  const ctx = getPrincipalRedactionContext(principal, redactionContext);
+  return runs.map((run) => cleanAgentRun(run, ctx));
 }
 
 export function sanitizeDriverStatusesForPrincipal<T extends { readonly binaryPath?: string | undefined }>(
@@ -1021,23 +1003,17 @@ export function sanitizeDriverStatusesForPrincipal<T extends { readonly binaryPa
   const out = shouldStripHostPathsForPrincipal(principal)
     ? statuses.map(({ binaryPath: _bp, ...rest }) => rest as T)
     : statuses;
-  const effectiveCtx = getPrincipalRedactionContext(principal, redactionContext);
-  if (isRestrictedDevicePrincipal(principal)) {
-    return redactValue(out, 'export', effectiveCtx) as readonly T[];
-  }
-  return redactValue(out, 'local', { secretValues: effectiveCtx.secretValues }) as readonly T[];
+  return cleanRpcOutputForPrincipal(out, principal, redactionContext);
 }
 
-export function redactRpcOutputForPrincipal<T>(
+/** For a device with limited rights, an answer without this machine's paths and the owner's details. */
+export function cleanRpcOutputForPrincipal<T>(
   value: T,
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
 ): T {
-  const effectiveCtx = getPrincipalRedactionContext(principal, redactionContext);
-  if (isRestrictedDevicePrincipal(principal)) {
-    return redactValue(value, 'export', effectiveCtx) as T;
-  }
-  return redactValue(value, 'local', { secretValues: effectiveCtx.secretValues }) as T;
+  if (!isRestrictedDevicePrincipal(principal)) return value;
+  return cleanValue(value, getPrincipalRedactionContext(principal, redactionContext));
 }
 
 export function sanitizeGitRpcOutputForPrincipal<T>(
@@ -1083,5 +1059,5 @@ export function sanitizeGitRpcOutputForPrincipal<T>(
       }
     }
   }
-  return redactRpcOutputForPrincipal(out as T, principal, redactionContext);
+  return cleanRpcOutputForPrincipal(out as T, principal, redactionContext);
 }

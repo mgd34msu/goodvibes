@@ -5,7 +5,6 @@ import type {
   CodemodeRunStatus,
 } from '@goodvibes/contracts';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
 import type { CodemodeToolCaller } from './sandbox-worker.ts';
 
 // ---------------------------------------------------------------------------
@@ -39,10 +38,7 @@ export interface AppendCodemodeJournalEntryInput {
 export interface CodemodeJournalPort {
   createCodemodeRun(input: CreateCodemodeRunInput): CodemodeRunRecord | Promise<CodemodeRunRecord>;
   getCodemodeRun(runId: string): CodemodeRunRecord | undefined | Promise<CodemodeRunRecord | undefined>;
-  appendCodemodeJournalEntry(
-    input: AppendCodemodeJournalEntryInput,
-    secretValues?: readonly string[],
-  ): CodemodeJournalEntry | Promise<CodemodeJournalEntry>;
+  appendCodemodeJournalEntry(input: AppendCodemodeJournalEntryInput): CodemodeJournalEntry | Promise<CodemodeJournalEntry>;
   listCodemodeJournalEntries(
     runId: string,
   ): readonly CodemodeJournalEntry[] | Promise<readonly CodemodeJournalEntry[]>;
@@ -138,7 +134,7 @@ export function hashCodemodeScript(code: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// Redacted Envelope & Exposure/Taint Records
+// Envelope & Exposure/Taint Records
 // ---------------------------------------------------------------------------
 
 interface RecordedExposureFlag {
@@ -155,26 +151,6 @@ interface RecordedTaintEntry {
 type JournalResultEnvelope =
   | { readonly ok: true; readonly value: unknown }
   | { readonly ok: false; readonly error: string };
-
-function redactUnknownValue(value: unknown, secretValues?: readonly string[], depth = 0): unknown {
-  if (depth > 24 || value === null || value === undefined) return value;
-  if (typeof value === 'string') {
-    return redactLocalText(value, secretValues);
-  }
-  if (typeof value === 'number' || typeof value === 'boolean') return value;
-  if (Array.isArray(value)) {
-    return value.map((item) => redactUnknownValue(item, secretValues, depth + 1));
-  }
-  if (typeof value === 'object') {
-    const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      out[k] = redactUnknownValue(v, secretValues, depth + 1);
-    }
-    return out;
-  }
-  return redactLocalText(String(value), secretValues);
-}
 
 function parseExposureFlags(json: string | undefined): readonly RecordedExposureFlag[] {
   if (!json) return [];
@@ -274,7 +250,6 @@ export interface CodemodeReplayControllerOptions {
   readonly strictScriptHash?: boolean | undefined;
   readonly exposure?: ExposureTracker | undefined;
   readonly taintLedger?: UntrustedContentLedger | undefined;
-  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   readonly liveCallTool: CodemodeToolCaller;
 }
 
@@ -292,9 +267,9 @@ export interface CodemodeReplayController {
 
 /**
  * Prepare a deterministic recording/replay controller for a `codemode` execution:
- * - Fresh run: creates a `codemode_runs` record and journals every redacted tool result +
+ * - Fresh run: creates a `codemode_runs` record and journals every tool result +
  *   exposure/taint delta sequentially by `seq`.
- * - Replay run (`replayRunId`): serves committed redacted entries sequentially by `seq`,
+ * - Replay run (`replayRunId`): serves committed entries sequentially by `seq`,
  *   fails closed (`CodemodeReplayDivergenceError`) on any `toolName` or `argsHash` mismatch,
  *   re-records `ExposureTracker` & `UntrustedContentLedger` entries on every replayed step,
  *   and transitions seamlessly to live tool execution at the first uncommitted `seq`.
@@ -371,23 +346,19 @@ export async function createCodemodeReplayController(
     childRunForked = true;
     activeWriteRunId = child.id;
     if (copyCommittedPrefix) {
-      const extraSecrets = options.secretValuesProvider?.();
       for (let i = 0; i < committedBySeq.size; i += 1) {
         const entry = committedBySeq.get(i);
         if (!entry) break;
-        await options.journal.appendCodemodeJournalEntry(
-          {
-            runId: child.id,
-            sessionId: options.sessionId,
-            seq: entry.seq,
-            toolName: entry.toolName,
-            argsHash: entry.argsHash,
-            resultJson: entry.resultJson,
-            ...(entry.exposureFlagsJson !== undefined ? { exposureFlagsJson: entry.exposureFlagsJson } : {}),
-            ...(entry.taintEntriesJson !== undefined ? { taintEntriesJson: entry.taintEntriesJson } : {}),
-          },
-          extraSecrets,
-        );
+        await options.journal.appendCodemodeJournalEntry({
+          runId: child.id,
+          sessionId: options.sessionId,
+          seq: entry.seq,
+          toolName: entry.toolName,
+          argsHash: entry.argsHash,
+          resultJson: entry.resultJson,
+          ...(entry.exposureFlagsJson !== undefined ? { exposureFlagsJson: entry.exposureFlagsJson } : {}),
+          ...(entry.taintEntriesJson !== undefined ? { taintEntriesJson: entry.taintEntriesJson } : {}),
+        });
       }
     }
     return activeWriteRunId;
@@ -466,49 +437,37 @@ export async function createCodemodeReplayController(
       liveErrorMsg = err instanceof Error ? err.message : String(err);
     }
 
-    const extraSecrets = options.secretValuesProvider?.();
     const newExposures: RecordedExposureFlag[] = (options.exposure?.get(options.sessionId) ?? [])
       .filter((e) => !beforeExposures.has(`${e.surface}\0${e.origin}`))
-      .map((e) => ({
-        surface: redactLocalText(e.surface, extraSecrets),
-        origin: redactLocalText(e.origin, extraSecrets),
-      }));
+      .map((e) => ({ surface: e.surface, origin: e.origin }));
     const newTaints: RecordedTaintEntry[] = (options.taintLedger?.getSources(options.sessionId) ?? [])
       .filter((s) => !beforeTaintIds.has(s.id))
-      .map((s) => ({
-        surface: redactLocalText(s.surface, extraSecrets),
-        origin: redactLocalText(s.origin, extraSecrets),
-        text: redactLocalText(s.text, extraSecrets),
-      }));
+      .map((s) => ({ surface: s.surface, origin: s.origin, text: s.text }));
 
-    const safeEnvelope: JournalResultEnvelope = liveOk
-      ? { ok: true, value: redactUnknownValue(liveValue, extraSecrets) }
-      : { ok: false, error: redactLocalText(liveErrorMsg, extraSecrets) };
+    const envelope: JournalResultEnvelope = liveOk
+      ? { ok: true, value: liveValue }
+      : { ok: false, error: liveErrorMsg };
 
-    const redactedResultJson = redactLocalText(JSON.stringify(safeEnvelope), extraSecrets);
     const exposureFlagsJson = newExposures.length > 0 ? JSON.stringify(newExposures) : undefined;
-    const taintEntriesJson = newTaints.length > 0 ? redactLocalText(JSON.stringify(newTaints), extraSecrets) : undefined;
+    const taintEntriesJson = newTaints.length > 0 ? JSON.stringify(newTaints) : undefined;
     const targetRunId = await ensureWritableRunId(true);
 
-    await options.journal.appendCodemodeJournalEntry(
-      {
-        runId: targetRunId,
-        sessionId: options.sessionId,
-        seq,
-        toolName: name,
-        argsHash,
-        resultJson: redactedResultJson,
-        ...(exposureFlagsJson !== undefined ? { exposureFlagsJson } : {}),
-        ...(taintEntriesJson !== undefined ? { taintEntriesJson } : {}),
-      },
-      extraSecrets,
-    );
+    await options.journal.appendCodemodeJournalEntry({
+      runId: targetRunId,
+      sessionId: options.sessionId,
+      seq,
+      toolName: name,
+      argsHash,
+      resultJson: JSON.stringify(envelope),
+      ...(exposureFlagsJson !== undefined ? { exposureFlagsJson } : {}),
+      ...(taintEntriesJson !== undefined ? { taintEntriesJson } : {}),
+    });
 
     liveSteps += 1;
-    if (!safeEnvelope.ok) {
-      throw new Error(safeEnvelope.error);
+    if (!envelope.ok) {
+      throw new Error(envelope.error);
     }
-    return safeEnvelope.value;
+    return envelope.value;
   };
 
   const callTool: CodemodeToolCaller = async (name, args) => {
@@ -576,10 +535,7 @@ export class InMemoryCodemodeJournal implements CodemodeJournalPort {
     return this.runs.get(runId);
   }
 
-  appendCodemodeJournalEntry(
-    input: AppendCodemodeJournalEntryInput,
-    secretValues?: readonly string[],
-  ): CodemodeJournalEntry {
+  appendCodemodeJournalEntry(input: AppendCodemodeJournalEntryInput): CodemodeJournalEntry {
     const run = this.runs.get(input.runId);
     const list = this.entriesByRun.get(input.runId);
     if (!run || !list) {
@@ -596,9 +552,9 @@ export class InMemoryCodemodeJournal implements CodemodeJournalPort {
       seq: input.seq,
       toolName: input.toolName,
       argsHash: input.argsHash,
-      resultJson: redactLocalText(input.resultJson, secretValues),
+      resultJson: input.resultJson,
       ...(input.exposureFlagsJson !== undefined ? { exposureFlagsJson: input.exposureFlagsJson } : {}),
-      ...(input.taintEntriesJson !== undefined ? { taintEntriesJson: redactLocalText(input.taintEntriesJson, secretValues) } : {}),
+      ...(input.taintEntriesJson !== undefined ? { taintEntriesJson: input.taintEntriesJson } : {}),
       createdAt: input.createdAt ?? Date.now(),
     };
     list.push(entry);

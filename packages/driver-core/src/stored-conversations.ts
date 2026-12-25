@@ -76,8 +76,6 @@ export class ProgramNotInstalledError extends Error {
 
 const MAX_KEPT_CHARS = 64 * 1024 * 1024;
 const MAX_LABEL_CHARS = 200;
-/** As many as a message of GoodVibes can have. */
-const MAX_ATTACHMENTS = 32;
 
 interface MessageUnderWay {
   readonly role: StoredMessage['role'];
@@ -111,10 +109,9 @@ export class StoredMessages {
 
   constructor(private readonly maxChars = MAX_KEPT_CHARS) {}
 
-  user(sent: string, at: number | undefined, attached: readonly AttachmentRecord[] = []): void {
+  user(sent: string, at: number | undefined, attachments: readonly AttachmentRecord[] = []): void {
     const content = asWritten(sent);
-    if (!content.trim() && attached.length === 0) return;
-    const attachments = attached.slice(0, MAX_ATTACHMENTS);
+    if (!content.trim() && attachments.length === 0) return;
     const message = this.begin('user', at, attachments);
     message.content = content;
     this.firstRequest ||= titleFrom(content);

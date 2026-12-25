@@ -12,13 +12,15 @@ import {
 import { discoverAcpPresets } from '@goodvibes/driver-core';
 import type { NativePriorHistoryMessage } from '@goodvibes/driver-native';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
-import { redactExportText, redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactExportText } from '@goodvibes/redaction';
 import { assertWithinWorkspace } from '@goodvibes/sandbox';
 import { assertNoUnconsumedSecretRefs } from '@goodvibes/tools-core';
+import { withAttachedTexts } from './attachment-files.ts';
 import {
   assertPrincipalCanAccessSession,
   authorizePrincipalSessionScope,
   buildDefaultExportRedactionContext,
+  cleanRpcOutputForPrincipal,
   createSessionScopeLookup,
   getPrincipalRedactionContext,
   isAdminPrincipal,
@@ -29,14 +31,13 @@ import {
   isRestrictedDevicePrincipal,
   isSessionScopedPrincipal,
   reclampSessionCeilingForLiveGlobal,
-  redactRpcOutputForPrincipal,
   requestPrincipalStorage,
   shouldStripHostPathsForPrincipal,
   validateWorkspacePath,
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { readBoundedRedactedMcpResource } from './mcp-gateway.ts';
+import { readBoundedMcpResource } from './mcp-gateway.ts';
 
 // ---------------------------------------------------------------------------
 // Daemon Execution RPCs (Multi-Repo Workspaces, Durable Signals, Session Trees,
@@ -58,15 +59,12 @@ function sanitizeWorkspaceRootForCaller(
   };
 }
 
-function buildAutoBranchSummary(
-  messages: readonly { readonly role: string; readonly content: string }[],
-  secretValues: readonly string[],
-): string {
+function buildAutoBranchSummary(messages: readonly { readonly role: string; readonly content: string }[]): string {
   if (messages.length === 0) return 'Empty branch (0 messages).';
   const recent = messages.slice(-6);
   const parts = recent.map((m) => {
-    const clean = redactLocalText(m.content, secretValues).replace(/\s+/g, ' ').trim();
-    const clipped = clean.length > 140 ? `${clean.slice(0, 140)}...` : clean;
+    const oneLine = m.content.replace(/\s+/g, ' ').trim();
+    const clipped = oneLine.length > 140 ? `${oneLine.slice(0, 140)}...` : oneLine;
     return `${m.role}: ${clipped || '(no text)'}`;
   });
   return `Branch (${messages.length} message${messages.length === 1 ? '' : 's'}): ${parts.join(' | ')}`.slice(0, 1200);
@@ -81,11 +79,9 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     nativeDriver,
     pendingContextEdits,
     sessionMutationLocks,
-    secretValuesProvider,
   } = daemon;
   const sessionScopeLookup = createSessionScopeLookup(sink, daemon.fleet);
   const buildExportRedactionContext = () => buildDefaultExportRedactionContext({
-    secretValues: secretValuesProvider(),
     profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
   });
 
@@ -293,34 +289,37 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
       if (sess.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
 
-      const safePayload = p.payload !== undefined
-        ? redactValue(p.payload, 'local', { secretValues: secretValuesProvider() })
-        : {};
+      const payload = p.payload ?? {};
       const recorded = sink.recordTurnSignal({
         sessionId: p.sessionId,
         signalName: p.signalName,
-        payload: safePayload,
+        payload,
         ...(p.idempotencyKey ? { idempotencyKey: p.idempotencyKey } : {}),
         createdAt: daemon.clockNow(),
       });
 
       let resumed = false;
       let resumedSuspensionId: string | undefined;
-      const activeSusp = sink.getActiveSuspension(p.sessionId);
+      // A signal that has woken a wait already is not for the next one: its sender only repeats it.
+      const isRepeated = recorded.signal.deliveredAt !== undefined;
+      const activeSusp = isRepeated ? undefined : sink.getActiveSuspension(p.sessionId);
       if (
         activeSusp
         && activeSusp.status === 'suspended'
         && (!activeSusp.signalName || activeSusp.signalName === p.signalName)
       ) {
-        sink.consumeTurnSignal(p.sessionId, p.signalName, daemon.clockNow());
+        sink.markTurnSignalDelivered(recorded.signal.id, daemon.clockNow());
         const execution = requireExecution();
         const resumeRes = await execution.resumeSuspendedTurn(activeSusp, {
           resumedBy: 'signal',
           signalName: p.signalName,
-          signalPayload: safePayload,
+          signalPayload: payload,
         });
         resumed = resumeRes.resumed;
         if (resumed) resumedSuspensionId = activeSusp.id;
+      } else if (!isRepeated && daemon.externalProtocols?.signalBeforeWait(p.sessionId, p.signalName, payload)) {
+        sink.markTurnSignalDelivered(recorded.signal.id, daemon.clockNow());
+        resumed = true;
       }
 
       return {
@@ -346,13 +345,11 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
       const tree = sink.getSessionTree(p.sessionId);
       const summaries = sink.listBranchSummaries(p.sessionId);
-      const caller = requestPrincipalStorage.getStore();
-      const payload = { ...tree, summaries };
-      const redactionCtx = getPrincipalRedactionContext(caller, buildExportRedactionContext());
-      if (isRestrictedDevicePrincipal(caller)) {
-        return redactValue(payload, 'export', redactionCtx);
-      }
-      return redactValue(payload, 'local', { secretValues: redactionCtx.secretValues });
+      return cleanRpcOutputForPrincipal(
+        { ...tree, summaries },
+        requestPrincipalStorage.getStore(),
+        buildExportRedactionContext(),
+      );
     },
   });
 
@@ -376,17 +373,17 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       }
 
       // Non-destructive branch switch preserves monotonic exposure & taint (never clears exposure/taintLedger)
-      const switched = sink.switchSessionBranch(p.sessionId, p.targetLeafId, secretValuesProvider());
+      const switched = sink.switchSessionBranch(p.sessionId, p.targetLeafId);
 
       // Invalidate daemon pendingContextEdits & tear down stateful Python PTC kernel
       pendingContextEdits.delete(p.sessionId);
       await daemon.execution?.pythonPtc.teardownSession(p.sessionId).catch(() => {});
 
       // Rebuild driver-native history (also invalidating CompactionManager & context edits).
-      const activeMessages = sink.listMessages(p.sessionId);
-      const rebuiltHistory: NativePriorHistoryMessage[] = activeMessages
+      const activeMessages = await Promise.all(sink.listMessages(p.sessionId)
         .filter((m) => (m.role === 'user' || m.role === 'assistant') && !holdsOnlyStarted(m))
-        .map((m) => ({
+        .map((m) => withAttachedTexts(daemon.dataDir, p.sessionId, m)));
+      const rebuiltHistory: NativePriorHistoryMessage[] = activeMessages.map((m) => ({
           id: m.id,
           role: m.role === 'assistant' ? 'assistant' : 'user',
           content: m.content,
@@ -424,7 +421,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
   ctx.registerRpc({
     method: 'session.branch.summarize',
     riskClass: 'write',
-    description: 'Save or generate a redacted summary for a conversation branch in a session tree',
+    description: 'Save or generate a summary for a conversation branch in a session tree',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       branchId: z.string().min(1).optional(),
@@ -446,11 +443,10 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         throw new Error(`Leaf message "${targetLeafId}" not found in session "${p.sessionId}"`);
       }
       const branchId = p.branchId?.trim() || targetNode.branchId || 'main';
-      const secrets = secretValuesProvider();
 
       let summaryText: string;
       if (typeof p.summary === 'string' && p.summary.trim().length > 0) {
-        summaryText = redactLocalText(p.summary.trim(), secrets);
+        summaryText = p.summary.trim();
       } else {
         // Walk from targetLeafId to root to gather messages on this branch
         const byId = new Map(tree.nodes.map((n) => [n.message.id, n]));
@@ -463,20 +459,17 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           cur = cur.parentId ? byId.get(cur.parentId) : undefined;
         }
         chain.reverse();
-        summaryText = buildAutoBranchSummary(chain, secrets);
+        summaryText = buildAutoBranchSummary(chain);
       }
 
-      const saved = sink.saveBranchSummary(
-        {
-          sessionId: p.sessionId,
-          branchId,
-          leafMessageId: targetLeafId,
-          summary: summaryText,
-          createdAt: daemon.clockNow(),
-        },
-        secrets,
-      );
-      return redactRpcOutputForPrincipal(
+      const saved = sink.saveBranchSummary({
+        sessionId: p.sessionId,
+        branchId,
+        leafMessageId: targetLeafId,
+        summary: summaryText,
+        createdAt: daemon.clockNow(),
+      });
+      return cleanRpcOutputForPrincipal(
         { ok: true, summary: saved },
         requestPrincipalStorage.getStore(),
         buildExportRedactionContext(),
@@ -600,6 +593,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const execution = requireExecution();
       const removedFromRegistry = execution.acpRegistry.removeAgent(p.id);
       const removedFromDb = sink.removeAcpAgent(p.id.trim().toLowerCase());
+      daemon.drivers.get('acp')?.forgetAccount?.({ acpAgentId: p.id.trim().toLowerCase() });
       return { ok: true, removed: removedFromRegistry || removedFromDb };
     },
   });
@@ -768,9 +762,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           signal: daemon.daemonShutdownAbort.signal,
         });
         if (!gate.allowed) {
-          throw new Error(
-            redactLocalText(`Policy denied mcp.apps.readResource: ${gate.reason}`, secretValuesProvider()),
-          );
+          throw new Error(`Policy denied mcp.apps.readResource: ${gate.reason}`);
         }
         if (gate.updatedInput && Object.prototype.hasOwnProperty.call(gate.updatedInput, 'uri')) {
           const rewrittenUri = gate.updatedInput['uri'];
@@ -800,17 +792,13 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       }
       assertNoUnconsumedSecretRefs({ uri: effectiveUri }, `MCP App readResource "${p.serverName}"`);
       const caller = requestPrincipalStorage.getStore();
-      const redactionCtx = getPrincipalRedactionContext(caller, buildExportRedactionContext());
-      const isRestricted = isRestrictedDevicePrincipal(caller);
-      const redactAppText = (raw: string): string =>
-        isRestricted
-          ? redactExportText(raw, redactionCtx)
-          : redactLocalText(raw, redactionCtx.secretValues);
-      const readOut = await readBoundedRedactedMcpResource({
+      const redactionCtx = isRestrictedDevicePrincipal(caller)
+        ? getPrincipalRedactionContext(caller, buildExportRedactionContext())
+        : undefined;
+      const readOut = await readBoundedMcpResource({
         client: entry.client,
         uri: effectiveUri,
-        redactText: redactAppText,
-        secretValues: redactionCtx.secretValues,
+        ...(redactionCtx ? { cleanText: (raw: string) => redactExportText(raw, redactionCtx) } : {}),
       });
       if (!readOut.ok) {
         if (readOut.code === 'PAYLOAD_TOO_LARGE') {
@@ -955,9 +943,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         }
         if (gate.needsApproval) throw new Error(approvalNeeded);
         if (!gate.allowed) {
-          throw new Error(
-            redactLocalText(`Policy blocked MCP App tool "${p.toolName}": ${gate.reason}`, secretValuesProvider()),
-          );
+          throw new Error(`Policy blocked MCP App tool "${p.toolName}": ${gate.reason}`);
         }
         effectiveArgs = gate.updatedInput ? { ...gate.updatedInput } : argsObj;
         isolateNetwork = gate.isolateNetwork === true;
@@ -1007,15 +993,13 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         signal: daemon.daemonShutdownAbort.signal,
         exposure: daemon.exposure,
         taintLedger: policy.taintLedger,
-        secretValuesProvider,
         requireOsContainment: policy.requiresOsContainment(),
         ...(isolateNetwork ? { isolateNetwork: true } : {}),
       });
-      const secretVals = secretValuesProvider();
       return {
         ok: out.ok,
-        output: redactLocalText(out.output, secretVals),
-        ...(out.error ? { error: redactLocalText(out.error, secretVals) } : {}),
+        output: out.output,
+        ...(out.error ? { error: out.error } : {}),
         exposedMarked,
       };
     },
@@ -1061,13 +1045,13 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
   });
 
   // =========================================================================
-  // One-Use Interactive `secret-ref:` Prompts (`secretPrompt.submit` / `cancel`)
+  // Secrets the agent asks the user for (`secretPrompt.submit` / `cancel`)
   // =========================================================================
 
   ctx.registerRpc({
     method: 'secretPrompt.submit',
     riskClass: 'admin',
-    description: 'Submit a one-use secret for a pending interactive secret prompt (owner-only, never idempotency-cached or persisted)',
+    description: 'Submit the secret of a pending interactive secret prompt, which the agent gets as the answer of its tool (owner-only, never idempotency-cached)',
     inputSchema: z.object({
       promptId: z.string().min(1),
       value: z.string().min(1),
@@ -1096,7 +1080,6 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         ok: true,
         promptId: p.promptId,
         status: 'submitted' as const,
-        expiresAt: resolved.expiresAt,
         savedToVault,
       };
     },

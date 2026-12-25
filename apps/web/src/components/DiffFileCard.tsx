@@ -2,6 +2,7 @@ import { memo, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, ExternalLink, FolderOpen, MessageSquarePlus, RotateCcw } from 'lucide-react';
 import { isDesktopShell, openWorkspaceFile, revealInFileManager } from '../lib/desktop-bridge.ts';
 import type { ParsedDiffFile, ParsedDiffHunk, ParsedDiffLine } from '../lib/diff-parser.ts';
+import { isInputMethodKey } from '../lib/safe-browser.ts';
 
 const LARGE_DIFF_THRESHOLD = 300;
 const DIFF_WINDOW_SIZE = 160;
@@ -251,6 +252,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                         value={hunkCommentText}
                         onChange={(e) => setHunkCommentText(e.target.value)}
                         onKeyDown={(e) => {
+                          if (isInputMethodKey(e)) return;
                           if (e.key === 'Escape') {
                             setCommentingHunkId(null);
                           } else if (e.key === 'Enter' && hunkCommentText.trim()) {

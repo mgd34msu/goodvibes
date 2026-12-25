@@ -110,6 +110,8 @@ export interface DynamicAcpLaunchOptions {
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   readonly onModels?: AcpDriverOptions['onModels'];
+  readonly onSignInSeen?: AcpDriverOptions['onSignInSeen'];
+  readonly onInitialized?: AcpDriverOptions['onInitialized'];
 }
 
 export const FIRST_PARTY_ACP_ADAPTERS: readonly AcpRegistryAgentDescriptor[] = Object.freeze([
@@ -483,6 +485,8 @@ export class DynamicAcpRegistry {
       ...(filteredRwBinds.length > 0 ? { extraRwBinds: filteredRwBinds } : {}),
       ...(launchOpts.handshakeTimeoutMs !== undefined ? { handshakeTimeoutMs: launchOpts.handshakeTimeoutMs } : {}),
       ...(launchOpts.onModels ? { onModels: launchOpts.onModels } : {}),
+      ...(launchOpts.onSignInSeen ? { onSignInSeen: launchOpts.onSignInSeen } : {}),
+      ...(launchOpts.onInitialized ? { onInitialized: launchOpts.onInitialized } : {}),
       ...(launchOpts.spawnImpl ?? this.options.spawnImpl ? { spawnImpl: launchOpts.spawnImpl ?? this.options.spawnImpl } : {}),
       ...(launchOpts.spawnContainedImpl ?? this.options.spawnContainedImpl
         ? { spawnContainedImpl: launchOpts.spawnContainedImpl ?? this.options.spawnContainedImpl }

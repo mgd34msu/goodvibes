@@ -4,7 +4,7 @@ import { homedir, userInfo } from 'node:os';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, MOD_OWNER_PROFILE_DDL, unrefTimer } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { redactExportText, redactLocalText } from '@goodvibes/redaction';
+import { redactExportText } from '@goodvibes/redaction';
 import { postalAddressBattery, profilePersonLineBattery } from './batteries.ts';
 
 export * from './batteries.ts';
@@ -166,8 +166,6 @@ export interface SanitizeLegacyProfileMarkdownOptions {
   readonly includeIdentity?: boolean | undefined;
   /** Optional known owner identity strings (e.g. displayName, aliases, email, phone) to strip when `includeIdentity` is false. */
   readonly identityValues?: readonly string[] | undefined;
-  /** Optional extra secret values to redact before returning. */
-  readonly secretValues?: readonly string[] | undefined;
 }
 
 function lineContainsKnownIdentity(line: string, identityValues: readonly string[]): boolean {
@@ -203,16 +201,16 @@ export function sanitizeLegacyProfileMarkdown(
   if (disclosure === 'closed') {
     return '';
   }
-  const redacted = redactLocalText(markdown, options?.secretValues).replace(/\r\n?/g, '\n');
-  if (!redacted.trim()) {
+  const text = markdown.replace(/\r\n?/g, '\n');
+  if (!text.trim()) {
     return '';
   }
   if (options?.includeIdentity === true) {
-    return redacted.trim();
+    return text.trim();
   }
 
   const identityValues = options?.identityValues ?? [];
-  const rawLines = redacted.split('\n');
+  const rawLines = text.split('\n');
   const kept: Array<{ readonly text: string; readonly headingLevel: number | null }> = [];
   let suppressedHeadingLevel: number | null = null;
   let activeFence: { readonly char: '`' | '~'; readonly length: number } | null = null;
@@ -443,7 +441,6 @@ export interface OwnerProfileStoreOptions {
   /** Optional trusted caller session resolver (e.g. continuation-scoped or active-turn session) that cannot be spoofed via params. */
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
-  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
 }
 
 export class OwnerProfileStore {
@@ -515,10 +512,6 @@ export class OwnerProfileStore {
     }
   }
 
-  private extraSecrets(): readonly string[] | undefined {
-    return this.options?.getExtraSecrets?.();
-  }
-
   /**
    * Change the given fields only: a field left out keeps its stored value, an empty one is cleared.
    * The name is needed for the first save.
@@ -532,10 +525,9 @@ export class OwnerProfileStore {
     readonly sessionId?: string | undefined;
   }): OwnerProfile {
     this.assertWritable(input.sessionId);
-    const extra = this.extraSecrets();
     const stored = this.get();
     const field = (value: string | undefined, kept: string | undefined): string | undefined =>
-      value === undefined ? kept : (redactLocalText(value.trim(), extra) || undefined);
+      value === undefined ? kept : (value.trim() || undefined);
     const displayName = field(input.displayName, stored?.displayName);
     if (!displayName) throw new Error('displayName cannot be empty');
     const email = field(input.email, stored?.email);
@@ -543,7 +535,7 @@ export class OwnerProfileStore {
     const timezone = field(input.timezone, stored?.timezone);
     const aliases = input.aliases === undefined
       ? [...(stored?.aliases ?? [])]
-      : [...new Set(input.aliases.map((a) => redactLocalText(a.trim(), extra)).filter(Boolean))];
+      : [...new Set(input.aliases.map((a) => a.trim()).filter(Boolean))];
     const updatedAt = Date.now();
     this.db.query(`
       INSERT INTO mod_owner_profile (id, display_name, email, phone, timezone, aliases_json, updated_at)
@@ -596,16 +588,15 @@ export class OwnerProfileStore {
     readonly sessionId?: string | undefined;
   }): OwnerProfileNote {
     this.assertWritable(input.sessionId);
-    const extra = this.extraSecrets();
     const id = `onote_${randomUUID().slice(0, 10)}`;
-    const text = redactLocalText(input.text.trim(), extra);
+    const text = input.text.trim();
     if (!text) throw new Error('Owner note text cannot be empty');
     const isAddress = input.section === 'addresses' || isPostalAddressText(text);
     const defaultDisclosure: OwnerDisclosurePolicy = input.section === 'preferences' ? 'open' : 'closed';
     // Postal addresses and `addresses` section notes are ALWAYS forced to `closed` disclosure (cannot be overridden to `open`).
     // All non-preference sections (`relationships`, `routines`, `work`, `general`, `addresses`) default to `closed`.
     const disclosure: OwnerDisclosurePolicy = isAddress ? 'closed' : (input.disclosure ?? defaultDisclosure);
-    const provenance = input.provenance ? redactLocalText(input.provenance.trim(), extra) : undefined;
+    const provenance = input.provenance?.trim();
     const createdAt = Date.now();
     this.db.query(
       'INSERT INTO mod_owner_profile_notes (id, section, text, disclosure, provenance, created_at) VALUES (?, ?, ?, ?, ?, ?)',
@@ -766,7 +757,6 @@ export class OwnerProfileStore {
     return sanitizeLegacyProfileMarkdown(markdown, effectiveDisclosure, {
       includeIdentity: restricted ? false : options?.includeIdentity,
       identityValues,
-      secretValues: this.extraSecrets(),
     });
   }
 
@@ -804,10 +794,9 @@ export class OwnerProfileStore {
     text: string,
     options?: { readonly signal?: AbortSignal | undefined },
   ): Promise<{ readonly isProfileFact: boolean; readonly isPostalAddress: boolean; readonly postalAddressUncertain?: boolean | undefined }> {
-    const safeText = redactLocalText(text, this.extraSecrets());
-    let isPostalAddress = isPostalAddressText(safeText);
+    let isPostalAddress = isPostalAddressText(text);
     let postalAddressUncertain = false;
-    let isProfileFact = safeText.trim().length >= 8;
+    let isProfileFact = text.trim().length >= 8;
     const port = this.options?.judgmentPort?.();
     if (port) {
       const controller = new AbortController();
@@ -825,7 +814,7 @@ export class OwnerProfileStore {
         try {
           const p = await profilePersonLineBattery.run(
             port,
-            { line: safeText },
+            { line: text },
             { site: 'mod-owner-profile.person-line', signal: controller.signal },
           );
           if (p.readings.is_profile_fact.outcome === 'act') {
@@ -835,7 +824,7 @@ export class OwnerProfileStore {
         try {
           const a = await postalAddressBattery.run(
             port,
-            { text: safeText },
+            { text },
             { site: 'mod-owner-profile.postal-address', signal: controller.signal },
           );
           if (a.readings.is_postal_address.outcome === 'act') {
@@ -875,12 +864,10 @@ export class OwnerProfileStore {
   anonymizeForExport(text: string): string {
     let osUser: string | undefined;
     try { osUser = userInfo().username; } catch { /* ignore */ }
-    const extra = this.extraSecrets();
     return redactExportText(text, {
       homeDirectory: homedir(),
       ...(osUser ? { userName: osUser } : {}),
       profileValues: this.exportMaskValues(),
-      ...(extra ? { secretValues: extra } : {}),
     });
   }
 }

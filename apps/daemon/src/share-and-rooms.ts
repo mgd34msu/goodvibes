@@ -14,17 +14,16 @@ import {
   type RoomRecord,
 } from '@goodvibes/contracts';
 import type { ShareLinkStore } from '@goodvibes/mod-remote-access';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import {
   assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
+  cleanRpcOutputForPrincipal,
   intersectPermissionModes,
   isAdminPrincipal,
   isAllowedWsOrigin,
   isOwnerPrincipal,
   isPrincipalAllowedProject,
   isPrincipalAllowedSession,
-  isRestrictedDevicePrincipal,
   isWorkspaceScopedAdminPrincipal,
   makeRoomForSessionEntry,
   reclampSessionCeilingForLiveGlobal,
@@ -200,7 +199,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
   const getShareStore = async (): Promise<ShareLinkStore> => {
     if (!shareStore) {
       const { ShareLinkStore: ShareLinkStoreCtor } = await import('@goodvibes/mod-remote-access');
-      shareStore = new ShareLinkStoreCtor(daemon.sink.db, daemon.clockNow, daemon.secretValuesProvider);
+      shareStore = new ShareLinkStoreCtor(daemon.sink.db, daemon.clockNow);
     }
     return shareStore;
   };
@@ -312,20 +311,14 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     return true;
   };
 
-  const sanitizeRoomOutput = <T>(value: T, caller: AuthPrincipal | undefined): T => {
-    const secretVals = daemon.secretValuesProvider();
-    if (isRestrictedDevicePrincipal(caller)) {
-      return redactValue(
-        value,
-        'export',
-        buildDefaultExportRedactionContext({
-          secretValues: secretVals,
-          profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
-        }),
-      ) as T;
-    }
-    return redactValue(value, 'local', { secretValues: secretVals }) as T;
-  };
+  const sanitizeRoomOutput = <T>(value: T, caller: AuthPrincipal | undefined): T =>
+    cleanRpcOutputForPrincipal(
+      value,
+      caller,
+      buildDefaultExportRedactionContext({
+        profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
+      }),
+    );
 
   const handleShareRedeem: DaemonShareAndRoomsService['handleShareRedeem'] = async (req, helpers) => {
     const { url, originCheckOpts, isHttpsRequest, withCors, resolveClientIp } = helpers;
@@ -426,7 +419,6 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     };
     registerPrincipalRedactionProvider(guestPrincipal, () =>
       buildDefaultExportRedactionContext({
-        secretValues: daemon.secretValuesProvider(),
         profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
       }),
     );
@@ -707,7 +699,6 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         const now = daemon.clockNow();
         const roomId = `room_${randomUUID().slice(0, 12)}`;
         const creator = callerToParticipantIdentity(caller);
-        const safeTitle = redactLocalText(p.title, daemon.secretValuesProvider());
         const ceiling: PermissionMode = daemon.policy.clampPermissionMode(p.permissionCeiling ?? 'ask');
 
         if (p.sessionId) {
@@ -722,7 +713,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           roomId,
           project?.id ?? p.projectId ?? null,
           p.sessionId ?? null,
-          safeTitle,
+          p.title,
           creator.principalId,
           p.guestAccessRole ?? null,
           ceiling,
@@ -828,7 +819,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           throw new Error('Forbidden: view-only guest cannot join room as an active participant');
         }
         const identity = callerToParticipantIdentity(caller);
-        const displayName = redactLocalText(p.displayName ?? identity.displayName, daemon.secretValuesProvider());
+        const displayName = p.displayName ?? identity.displayName;
         const now = daemon.clockNow();
         const existing = loaded.participantsWithSessions.find((x) => x.principalId === identity.principalId);
         const participantId = existing?.id ?? `rp_${randomUUID().slice(0, 12)}`;
@@ -920,7 +911,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
         daemon.assertDriverAllowedByManagedPolicy(p.driverId);
 
         const defaultName = p.driverId === 'claude-code' ? 'claude' : p.driverId;
-        const displayName = redactLocalText(p.displayName ?? defaultName, daemon.secretValuesProvider());
+        const displayName = p.displayName ?? defaultName;
         const agentPrincipalId = `agent:${p.driverId}:${displayName.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')}`;
         let backingSessionId = p.sessionId;
         if (backingSessionId) {
@@ -1053,8 +1044,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
 
         const now = daemon.clockNow();
         const sender = callerToParticipantIdentity(caller);
-        const safeContent = redactLocalText(p.content, daemon.secretValuesProvider());
-        const mentions = extractMentions(safeContent);
+        const mentions = extractMentions(p.content);
         const messageId = `rm_${randomUUID().slice(0, 12)}`;
 
         daemon.sink.db.query(`
@@ -1066,7 +1056,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           sender.principalId,
           sender.kind,
           sender.displayName,
-          safeContent,
+          p.content,
           mentions.length > 0 ? JSON.stringify(mentions) : null,
           p.replyToMessageId ?? null,
           now,
@@ -1079,7 +1069,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           senderId: sender.principalId,
           senderKind: sender.kind,
           senderDisplayName: sender.displayName,
-          content: safeContent,
+          content: p.content,
           ...(mentions.length > 0 ? { mentions } : {}),
           ...(p.replyToMessageId ? { replyToMessageId: p.replyToMessageId } : {}),
           createdAt: now,
@@ -1170,14 +1160,14 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
                 mentionedBy: sender.principalId,
                 sessionId: targetSessionId,
                 driverId: agentDriver,
-                prompt: safeContent,
+                prompt: p.content,
                 at: now,
               },
             }]);
 
             const sent = daemon.engine.sendMessage(
               targetSessionId,
-              `[Room "${loaded.room.title}" | ${sender.displayName}]: ${safeContent}`,
+              `[Room "${loaded.room.title}" | ${sender.displayName}]: ${p.content}`,
               { explicitOwnerTurn: true },
             );
             triggeredAgents.push({

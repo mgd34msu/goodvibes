@@ -144,8 +144,6 @@ describe('Execution schemas: multi-repo workspaces, session trees, durable execu
       id: 'sp_1',
       sessionId: 'sess_1',
       label: 'Enter deployment OTP',
-      allowedToolName: 'browser.secretFill',
-      allowedHost: 'deploy.example.com',
       expiresAt: 1_700_000_300_000,
       createdAt: 1_700_000_000_000,
     });

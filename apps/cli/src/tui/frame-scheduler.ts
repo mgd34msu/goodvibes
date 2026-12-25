@@ -190,6 +190,7 @@ export function isStreamingOnlyStateDelta(
     || prev.checkpointsBySession !== next.checkpointsBySession
     || prev.pendingSecretPrompts !== next.pendingSecretPrompts
     || prev.suspendedBySession !== next.suspendedBySession
+    || prev.programServers !== next.programServers
     || prev.lastSignalBySession !== next.lastSignalBySession
     || prev.lastError !== next.lastError
     || prev.needsResync !== next.needsResync

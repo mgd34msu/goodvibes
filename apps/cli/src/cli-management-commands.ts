@@ -588,8 +588,9 @@ export async function handleDaemonManagementCommand(input: {
       for (const group of groupProgramModels(list?.models ?? [])) {
         if (group.name) out(`${sanitizeDisplayText(group.name)}:\n`);
         for (const model of group.models) {
-          const levels = model.effortLevels?.length ? `  [${model.effortLevels.join(', ')}]` : '';
-          out(`${sanitizeDisplayText(model.id).padEnd(34)} ${sanitizeDisplayText(`${model.displayName}${levels}`)}\n`);
+          const options = (model.options ?? []).map((option) =>
+            option.kind === 'choice' ? `${option.name}: ${option.choices.map(({ name }) => name).join(', ')}` : option.name);
+          out(`${sanitizeDisplayText(model.id).padEnd(34)} ${sanitizeDisplayText(`${model.displayName}${options.length > 0 ? `  [${options.join('; ')}]` : ''}`)}\n`);
         }
       }
       if (list?.problem) errOut(`${sanitizeDisplayText(list.problem.message)}${list.models.length > 0 ? ' This is the last list it gave.' : ''}\n`);
@@ -1168,22 +1169,9 @@ export async function handleAcpCommand(input: {
         }
         return true;
       },
-      async cancelSession(sid) {
-        const tracked = activeAcpTurns.get(sid);
-        if (tracked) {
-          await tracked.cancelRemote();
-          return;
-        }
-        await client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
-      },
-      async closeSession(sid) {
-        const tracked = activeAcpTurns.get(sid);
-        if (tracked) {
-          await tracked.cancelRemote();
-          return;
-        }
-        await client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
-      },
+      // The session may work for the web app or another client too: only what this editor sent is taken back.
+      cancelSession: async (sid) => activeAcpTurns.get(sid)?.cancelRemote(),
+      closeSession: async (sid) => activeAcpTurns.get(sid)?.cancelRemote(),
       async runPrompt(sid, prompt, onDelta, onToolUpdate, extra) {
         return new Promise((resolveTurn, rejectTurn) => {
           let done = false;
@@ -1193,19 +1181,23 @@ export async function handleAcpCommand(input: {
           let turnSendAcked = false;
           let queueDeleteSent = false;
           let turnCancelSent = false;
+          let markSent = (): void => {};
+          const sent = new Promise<void>((r) => { markSent = r; });
 
           const dispatchRemoteCancel = async (): Promise<void> => {
             cancelRequested = true;
-            if (done || !turnSendAcked) return;
+            // Only the answer to the message tells which turn or queued message is this editor's.
+            if (!turnSendAcked) await sent;
+            if (done) return;
             if (queuedMessageId && !targetTurnId) {
               if (queueDeleteSent) return;
               queueDeleteSent = true;
               await client!.call('queue.delete', { sessionId: sid, itemId: queuedMessageId }).catch(() => {});
               return;
             }
-            if (turnCancelSent) return;
+            if (turnCancelSent || !targetTurnId) return;
             turnCancelSent = true;
-            await client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
+            await client!.call('turn.cancel', { sessionId: sid, turnId: targetTurnId }).catch(() => {});
           };
 
           const entry = {
@@ -1270,7 +1262,7 @@ export async function handleAcpCommand(input: {
                 targetTurnId = env.event.turnId;
                 if (cancelRequested && !turnCancelSent) {
                   turnCancelSent = true;
-                  void client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
+                  void client!.call('turn.cancel', { sessionId: sid, turnId: targetTurnId }).catch(() => {});
                 }
               } else if (env.event.type === 'queue.deleted' && env.event.itemId === queuedMessageId) {
                 if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'cancelled' }); }
@@ -1395,12 +1387,9 @@ export async function handleAcpCommand(input: {
               processEnvelope(buffered);
             }
             bufferedEnvelopes.length = 0;
-            if (cancelRequested && !done) {
-              void dispatchRemoteCancel();
-            }
           }).catch((e) => {
             if (!done) { done = true; cleanup(); rejectTurn(e instanceof Error ? e : new Error(String(e))); }
-          });
+          }).finally(markSent);
         });
       },
     },

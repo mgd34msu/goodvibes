@@ -14,7 +14,7 @@ import {
   resolveClaudeProfileDir,
   type ClaudeSubprocessLike,
 } from './index.ts';
-import { ProgramSignInNeededError } from '@goodvibes/driver-core';
+import { ProgramSignInNeededError, thinkingLevels } from '@goodvibes/driver-core';
 import { claudeStandIn } from './claude-stand-in.ts';
 import { normalizeClaudeResetsAt } from './capabilities.ts';
 
@@ -140,9 +140,8 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     await Promise.resolve();
     await Promise.resolve();
     const updated = authMgr.getFlow(flow.flowId);
-    expect(updated?.acceptsCode).toBe(true);
-    expect(updated?.authUrl).toBe('https://claude.ai/oauth/authorize?state=xyz');
-    expect(updated?.status).toBe('awaiting_code');
+    expect(updated?.step).toEqual({ kind: 'page', url: 'https://claude.ai/oauth/authorize?state=xyz', bringsBack: 'code' });
+    expect(updated?.status).toBe('waiting');
 
     await authMgr.submitCode(flow.flowId, 'CODE-12345');
     expect(submittedLines).toEqual(['CODE-12345\n']);
@@ -178,9 +177,8 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
       const localFlow = await localMgr.startLogin({ method: 'claudeai', profileId: 'work', remote: false });
       // The link Claude Code opened leads to a page with a code, so a code is taken.
       expect(localMgr.getFlow(localFlow.flowId)).toMatchObject({
-        authUrl: 'https://claude.ai/oauth/authorize?state=posix_watch',
-        acceptsCode: true,
-        status: 'awaiting_code',
+        step: { kind: 'page', url: 'https://claude.ai/oauth/authorize?state=posix_watch', bringsBack: 'code' },
+        status: 'waiting',
       });
       // Claude Code can have saved an account although the sign-in was cancelled.
       expect(changed).toEqual([]);
@@ -191,7 +189,7 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
   });
 
   test('Claude Code answers for its models, thinking levels, commands and limits without being sent a message', async () => {
-    const efforts = ['low', 'medium', 'high', 'max'];
+    const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
     const claude = claudeStandIn({
       answers: {
         initialize: {
@@ -202,9 +200,10 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
           agents: [],
           account: { email: 'u@example.com', subscriptionType: 'Claude Max Subscription', tokenSource: 'claude.ai', apiProvider: 'firstParty' },
           models: [
-            { value: 'default', displayName: 'Default (recommended)', description: 'Opus' },
-            { value: 'opus[1m]', resolvedModel: 'claude-opus-5-6[1m]', displayName: 'Opus (1M context)', description: '', supportsEffort: true, supportedEffortLevels: efforts },
+            { value: 'default', resolvedModel: 'claude-sonnet-5-6', displayName: 'Default (recommended)', description: 'Sonnet' },
+            { value: 'opus[1m]', resolvedModel: 'claude-opus-5-6[1m]', displayName: 'Opus (1M context)', description: '', supportsEffort: true, supportedEffortLevels: efforts, supportsFastMode: true },
             { value: 'sonnet', resolvedModel: 'claude-sonnet-5-6', displayName: 'Sonnet', description: '', supportsEffort: true, supportedEffortLevels: efforts },
+            { value: 'sonnet[1m]', resolvedModel: 'claude-sonnet-5-6[1m]', displayName: 'Sonnet (1M context)', description: '', supportsEffort: true, supportedEffortLevels: efforts },
             { value: 'haiku', displayName: 'Haiku', description: '' },
           ],
         },
@@ -228,14 +227,16 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     });
     const driver = new ClaudeCodeAgentDriver({ binaryPath: 'claude', spawnImpl: () => claude });
     const [list, usage] = await Promise.all([driver.probeModels(), driver.probeUsage()]);
-    expect(list).toEqual({
-      account: 'u@example.com',
-      models: [
-        { id: 'opus[1m]', displayName: 'Opus (1M context)', answersAs: 'claude-opus-5-6[1m]', effortLevels: efforts, effortCap: 'high' },
-        { id: 'sonnet', displayName: 'Sonnet', answersAs: 'claude-sonnet-5-6', effortLevels: efforts, effortCap: 'medium' },
-        { id: 'haiku', displayName: 'Haiku' },
-      ],
-    });
+    expect(list.models.map(({ answersAs }) => answersAs)).toEqual(['claude-opus-5-6[1m]', 'claude-sonnet-5-6', undefined]);
+    expect(list.account).toBe('u@example.com');
+    // A window of a million tokens is an option of the model, unless the model only comes with it.
+    expect(list.models.map(({ id, options = [] }) => [id, ...options.map((option) => option.id)])).toEqual([
+      ['opus[1m]', 'thinking', 'speed', 'ultracode'],
+      ['sonnet', 'thinking', 'contextWindow', 'ultracode'],
+      ['haiku', 'thinks'],
+    ]);
+    expect(list.options?.map(({ id }) => id)).toEqual(['thinking', 'ultracode']);
+    expect(list.models.map(({ options }) => thinkingLevels(options)?.cap)).toEqual(['high', 'medium', undefined]);
     expect(usage.windows).toEqual([
       { label: 'session', usedPct: 1, durationMinutes: 300, resetsAt: '2026-12-12T00:00:00.000Z' },
       { label: 'weekly', usedPct: 18, durationMinutes: 10_080, resetsAt: '2026-12-18T00:00:00.000Z' },
@@ -893,17 +894,17 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     });
     const splitFlow = await splitMgr.startLogin({ method: 'claudeai', remote: true });
     for (let i = 0; i < 6; i++) await Promise.resolve();
-    // Chunk 1 ended mid-URL without whitespace/newline: must still be awaiting_url, not truncated!
-    expect(splitMgr.getFlow(splitFlow.flowId)?.authUrl).toBeUndefined();
-    expect(splitMgr.getFlow(splitFlow.flowId)?.status).toBe('awaiting_url');
+    // Chunk 1 ended mid-URL without whitespace/newline: must still be starting, not truncated!
+    expect(splitMgr.getFlow(splitFlow.flowId)?.step).toBeUndefined();
+    expect(splitMgr.getFlow(splitFlow.flowId)?.status).toBe('starting');
 
     // Enqueue remainder + newline: full un-truncated URL captured
     splitCtrl.enqueue(enc.encode('&code_challenge=xyz\n'));
     for (let i = 0; i < 6; i++) await Promise.resolve();
-    expect(splitMgr.getFlow(splitFlow.flowId)?.authUrl).toBe(
-      'https://claude.ai/oauth/authorize?client_id=abc&state=123&code_challenge=xyz',
-    );
-    expect(splitMgr.getFlow(splitFlow.flowId)?.status).toBe('awaiting_code');
+    expect(splitMgr.getFlow(splitFlow.flowId)?.step).toMatchObject({
+      url: 'https://claude.ai/oauth/authorize?client_id=abc&state=123&code_challenge=xyz',
+    });
+    expect(splitMgr.getFlow(splitFlow.flowId)?.status).toBe('waiting');
     await splitMgr.dispose();
 
     // 2. Remote mode: trailing URL without newline is flushed cleanly on stream EOF
@@ -928,8 +929,8 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     });
     const eofFlow = await eofMgr.startLogin({ method: 'claudeai', remote: true });
     for (let i = 0; i < 6; i++) await Promise.resolve();
-    expect(eofMgr.getFlow(eofFlow.flowId)?.authUrl).toBe('https://claude.ai/oauth/authorize?state=eof_only');
-    expect(eofMgr.getFlow(eofFlow.flowId)?.status).toBe('awaiting_code');
+    expect(eofMgr.getFlow(eofFlow.flowId)?.step).toMatchObject({ url: 'https://claude.ai/oauth/authorize?state=eof_only' });
+    expect(eofMgr.getFlow(eofFlow.flowId)?.status).toBe('waiting');
     await eofMgr.dispose();
 
     // 3. Local POSIX mode: stdout/stderr URL must NEVER clobber the authoritative BROWSER helper URL
@@ -962,8 +963,8 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
       });
       const localFlow = await localMgr.startLogin({ method: 'claudeai', remote: false });
       for (let i = 0; i < 6; i++) await Promise.resolve();
-      expect(localMgr.getFlow(localFlow.flowId)?.authUrl).toBe(authoritativeUrl);
-      expect(localMgr.getFlow(localFlow.flowId)?.status).toBe('pending');
+      expect(localMgr.getFlow(localFlow.flowId)?.step).toEqual({ kind: 'page', url: authoritativeUrl });
+      expect(localMgr.getFlow(localFlow.flowId)?.status).toBe('waiting');
       await localMgr.dispose();
     }
   });

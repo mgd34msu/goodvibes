@@ -10,115 +10,6 @@ import {
   type JudgmentPort,
 } from '@goodvibes/judgment';
 import { registerDecisionBatteries } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
-
-function isTextLikeMime(mime: unknown): boolean {
-  if (typeof mime !== 'string') return false;
-  const baseMime = (mime.split(';', 1)[0] ?? '').trim().toLowerCase();
-  return (
-    baseMime.startsWith('text/')
-    || baseMime === 'application/json'
-    || baseMime === 'application/xml'
-    || baseMime === 'application/javascript'
-    || baseMime === 'application/typescript'
-    || baseMime === 'application/x-yaml'
-    || baseMime === 'application/yaml'
-    || baseMime === 'image/svg+xml'
-    || baseMime.endsWith('+json')
-    || baseMime.endsWith('+xml')
-  );
-}
-
-function redactSnapshotMediaEntry(
-  entry: unknown,
-  extraSecrets: readonly string[] | undefined,
-  redactInlineTextBase64: boolean,
-): unknown {
-  if (typeof entry === 'string') {
-    return redactLocalText(entry, extraSecrets);
-  }
-  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-    return entry;
-  }
-  const rec = { ...(entry as Record<string, unknown>) };
-  for (const field of ['path', 'name', 'filename', 'label', 'url', 'uri', 'text', 'summary', 'description'] as const) {
-    if (typeof rec[field] === 'string') {
-      rec[field] = redactLocalText(rec[field], extraSecrets);
-    }
-  }
-  if (redactInlineTextBase64 && typeof rec['dataBase64'] === 'string' && rec['dataBase64'].length > 0) {
-    const rawMediaType = typeof rec['mediaType'] === 'string' && rec['mediaType'].trim().length > 0 ? rec['mediaType'] : undefined;
-    const rawMimeType = typeof rec['mimeType'] === 'string' && rec['mimeType'].trim().length > 0 ? rec['mimeType'] : undefined;
-    const mime = rawMediaType ?? rawMimeType;
-    if (isTextLikeMime(mime) || mime === undefined) {
-      try {
-        const decoded = Buffer.from(rec['dataBase64'], 'base64').toString('utf8');
-        const redacted = redactLocalText(decoded, extraSecrets);
-        rec['dataBase64'] = Buffer.from(redacted, 'utf8').toString('base64');
-      } catch {
-        delete rec['dataBase64'];
-      }
-    }
-  }
-  return rec;
-}
-
-function redactCompactableMessage<T extends CompactableMessage>(
-  msg: T,
-  extraSecrets?: readonly string[],
-): T {
-  const cloned = structuredClone(msg);
-  cloned.content = redactLocalText(cloned.content, extraSecrets);
-  if (cloned.toolCalls) {
-    cloned.toolCalls = cloned.toolCalls.map((tc) => ({
-      ...tc,
-      arguments: redactLocalText(tc.arguments, extraSecrets),
-    }));
-  }
-  const thinkingBlocks: unknown = Reflect.get(cloned, 'thinkingBlocks');
-  if (Array.isArray(thinkingBlocks)) {
-    Reflect.set(
-      cloned,
-      'thinkingBlocks',
-      thinkingBlocks.map((tb: unknown) => {
-        if (tb && typeof tb === 'object' && !Array.isArray(tb)) {
-          const tbRec = { ...(tb as Record<string, unknown>) };
-          if (typeof tbRec['thinking'] === 'string') {
-            const originalThinking = tbRec['thinking'];
-            const redactedThinking = redactLocalText(originalThinking, extraSecrets);
-            tbRec['thinking'] = redactedThinking;
-            if (redactedThinking !== originalThinking) {
-              delete tbRec['signature'];
-            }
-          }
-          return tbRec;
-        }
-        return tb;
-      }),
-    );
-  }
-  const images: unknown = Reflect.get(cloned, 'images');
-  if (Array.isArray(images)) {
-    Reflect.set(
-      cloned,
-      'images',
-      images.map((img: unknown) =>
-        redactSnapshotMediaEntry(img, extraSecrets, true),
-      ),
-    );
-  }
-  const attachments: unknown = Reflect.get(cloned, 'attachments');
-  if (Array.isArray(attachments)) {
-    Reflect.set(
-      cloned,
-      'attachments',
-      attachments.map((att: unknown) =>
-        redactSnapshotMediaEntry(att, extraSecrets, true),
-      ),
-    );
-  }
-  return cloned;
-}
 
 function isCompactionAbortError(err: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) return true;
@@ -775,6 +666,23 @@ export class CompactionQualityError extends Error {
   }
 }
 
+/** A message with attached files that the model cannot take in full. */
+export class MessageTooLargeError extends Error {
+  /** By its size alone, before the model was asked. */
+  readonly isCertain: boolean;
+
+  /** @param limit how much the model takes, where that is known */
+  constructor(model: string, tokens: number, limit: number | undefined) {
+    const isCertain = limit !== undefined && tokens > limit;
+    const sizes = isCertain
+      ? `: it is about ${tokens.toLocaleString('en-US')} tokens long, and the model takes ${limit.toLocaleString('en-US')}`
+      : '';
+    super(`Your message with the attached files is too large for ${model}${sizes}. Attach less, or use a model that takes more.`);
+    this.name = 'MessageTooLargeError';
+    this.isCertain = isCertain;
+  }
+}
+
 export class DistillerUnavailableError extends Error {
   readonly code = 'DISTILLER_UNAVAILABLE';
   constructor(message = 'Compaction distiller LLM is unavailable') {
@@ -1170,7 +1078,6 @@ const MIN_ENTRY_CHARS = 160;
 export function buildJudgedViews(
   sourceMessages: readonly CompactableMessage[],
   compactedMessages: readonly CompactableMessage[],
-  extraSecrets?: readonly string[],
 ): { readonly source: string; readonly written: string; readonly compacted: string } {
   // Track all source indices for each serialized message so repeated tail messages keep their real index
   const sourceJsonToIndices = new Map<string, number[]>();
@@ -1196,7 +1103,7 @@ export function buildJudgedViews(
       minSourceIdx = sourceIdx + 1;
       compactedParts.push(`[message #${sourceIdx + 1} carried unchanged]`);
     } else {
-      const line = `[${m.role}] ${redactLocalText(m.content, extraSecrets)}`;
+      const line = `[${m.role}] ${m.content}`;
       writtenParts.push(line);
       compactedParts.push(line);
     }
@@ -1206,11 +1113,10 @@ export function buildJudgedViews(
   const perEntryCap = Math.max(MIN_ENTRY_CHARS, Math.floor(VIEW_BUDGET_CHARS / totalEntries));
 
   const sourceLines = sourceMessages.map((m, idx) => {
-    const redactedContent = redactLocalText(m.content, extraSecrets);
     const toolsSummary = m.toolCalls && m.toolCalls.length > 0
-      ? ` [toolCalls: ${m.toolCalls.map((t) => `${t.name}(${redactLocalText(t.arguments, extraSecrets).slice(0, 120)})`).join(', ')}]`
+      ? ` [toolCalls: ${m.toolCalls.map((t) => `${t.name}(${t.arguments.slice(0, 120)})`).join(', ')}]`
       : '';
-    return `#${idx + 1} [${m.role}${m.toolName ? `:${m.toolName}` : ''}] ${clipHeadTail(`${redactedContent}${toolsSummary}`, perEntryCap)}`;
+    return `#${idx + 1} [${m.role}${m.toolName ? `:${m.toolName}` : ''}] ${clipHeadTail(`${m.content}${toolsSummary}`, perEntryCap)}`;
   });
   let source = sourceLines.join('\n');
   if (source.length > VIEW_BUDGET_CHARS / 2) {
@@ -1245,8 +1151,6 @@ export async function scoreCompactionQuality(input: {
   readonly tokensAfter: number;
   readonly judgmentPort?: JudgmentPort | undefined;
   readonly signal?: AbortSignal | undefined;
-  readonly extraSecrets?: readonly string[] | undefined;
-  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
 }): Promise<CompactionQualityScore> {
   const compressionRatio = input.tokensBefore > 0
     ? Math.max(0, (input.tokensBefore - input.tokensAfter) / input.tokensBefore)
@@ -1292,8 +1196,7 @@ export async function scoreCompactionQuality(input: {
 
   try {
     throwIfCompactionAborted(input.signal);
-    const extraSecrets = input.extraSecrets ?? input.secretValuesProvider?.();
-    const views = buildJudgedViews(input.sourceMessages, input.compactedMessages, extraSecrets);
+    const views = buildJudgedViews(input.sourceMessages, input.compactedMessages);
     const [retRun, fidRes] = await Promise.all([
       COMPACTION_RETENTION_BATTERY.run(input.judgmentPort, { source: views.source, compacted: views.compacted }, {
         ...(input.signal ? { signal: input.signal } : {}),
@@ -1349,8 +1252,6 @@ export interface StructuredCompactionOptions {
   readonly lineageEntries?: readonly string[] | undefined;
   readonly judgmentPort?: JudgmentPort | undefined;
   readonly signal?: AbortSignal | undefined;
-  readonly extraSecrets?: readonly string[] | undefined;
-  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
 }
 
 const FAILED_TOOL_RESULT_RE =
@@ -1603,11 +1504,7 @@ export async function compactStructured(
   const sections: string[] = [COMPACTION_HANDOFF_HEADER];
   const included: string[] = ['handoff-header'];
 
-  const extraSecrets = options.extraSecrets ?? options.secretValuesProvider?.();
-  const safeReinjected = options.reinjectedInstructions !== undefined
-    ? redactLocalText(options.reinjectedInstructions, extraSecrets)
-    : undefined;
-  const reinjectedSection = formatBoundedReinjectedSection(safeReinjected, bodyBudgetCharsCap);
+  const reinjectedSection = formatBoundedReinjectedSection(options.reinjectedInstructions, bodyBudgetCharsCap);
   if (reinjectedSection) {
     sections.push(reinjectedSection);
     included.push('reinjected-instructions');
@@ -1615,8 +1512,7 @@ export async function compactStructured(
 
   const firstUser = older.find((m) => m.role === 'user');
   if (firstUser) {
-    const safeFirstTask = redactLocalText(stripReinjectedInstructions(firstUser.content), extraSecrets);
-    sections.push(`## Current Task\n${clipHeadTail(safeFirstTask, Math.min(400, Math.floor(summaryBudgetCapChars * 0.25)))}`);
+    sections.push(`## Current Task\n${clipHeadTail(stripReinjectedInstructions(firstUser.content), Math.min(400, Math.floor(summaryBudgetCapChars * 0.25)))}`);
     included.push('current-task');
   }
 
@@ -1630,7 +1526,7 @@ export async function compactStructured(
   const recentConvCandidates = convCandidates.slice(-24);
   for (let i = recentConvCandidates.length - 1; i >= 0; i -= 1) {
     const m = recentConvCandidates[i]!;
-    const clean = redactLocalText(stripReinjectedInstructions(m.content), extraSecrets).trim();
+    const clean = stripReinjectedInstructions(m.content).trim();
     if (!clean) continue;
     let keep = true;
     if (options.judgmentPort && callsUsed < 12 && clean.length < 4_000) {
@@ -1673,7 +1569,7 @@ export async function compactStructured(
   let toolChars = 0;
   const maxToolChars = Math.min(budgets.toolResultsBudget * 4, Math.floor(summaryBudgetCapChars * 0.25));
   for (const m of toolCandidates.slice(-16)) {
-    const clean = redactLocalText(m.content, extraSecrets).trim();
+    const clean = m.content.trim();
     if (!clean) continue;
     let keep = true;
     if (options.judgmentPort && callsUsed < 24 && clean.length < 4_000) {
@@ -1713,7 +1609,7 @@ export async function compactStructured(
     );
     for (const m of problemCandidates.slice(-6)) {
       if (callsUsed >= 24) break;
-      const clean = redactLocalText(stripReinjectedInstructions(m.content), extraSecrets).trim();
+      const clean = stripReinjectedInstructions(m.content).trim();
       if (!clean || clean.length >= 4_000) continue;
       throwIfCompactionAborted(options.signal);
       callsUsed += 1;
@@ -1749,7 +1645,7 @@ export async function compactStructured(
     );
     for (const m of depCandidates.slice(-6)) {
       if (callsUsed >= 24) break;
-      const clean = redactLocalText(stripReinjectedInstructions(m.content), extraSecrets).trim();
+      const clean = stripReinjectedInstructions(m.content).trim();
       if (!clean || clean.length >= 4_000) continue;
       throwIfCompactionAborted(options.signal);
       callsUsed += 1;
@@ -1780,19 +1676,18 @@ export async function compactStructured(
 
   const trackedSection = formatBoundedTrackedFilesSection(messages, options, bodyBudgetCharsCap);
   if (trackedSection) {
-    sections.push(redactLocalText(trackedSection, extraSecrets));
+    sections.push(trackedSection);
     included.push('tracked-files');
   }
 
   if (options.lineageEntries && options.lineageEntries.length > 0) {
-    sections.push(`## Session Lineage\n${redactLocalText(options.lineageEntries.slice(-8).join(' -> '), extraSecrets)}`);
+    sections.push(`## Session Lineage\n${options.lineageEntries.slice(-8).join(' -> ')}`);
     included.push('session-lineage');
   }
 
-  const rawSummary = redactLocalText(sections.join('\n\n'), extraSecrets);
   // Fit the structured summary into the budget remaining after `tail` so unsummarized recent
   // `tail` messages are NEVER silently dropped.
-  const summary = fitSummaryTextToTokenBudget(rawSummary, tail, bodyBudget);
+  const summary = fitSummaryTextToTokenBudget(sections.join('\n\n'), tail, bodyBudget);
   const summaryMsgs: CompactableMessage[] = [{ role: 'user', content: summary }];
   const combinedNonSystem = assembleSummaryAndTail(summaryMsgs, tail);
 
@@ -1840,13 +1735,12 @@ export async function distillConversation(
     throw new NothingToCompactError('No older turns available to distill');
   }
 
-  const extraSecrets = options.extraSecrets ?? options.secretValuesProvider?.();
   const reserved = Math.min(DISTILLER_RESERVED_TOKENS, Math.floor(options.contextWindow / 2));
   const maxTranscriptChars = Math.max(4_000, (options.contextWindow - reserved) * 4);
   const formattedLines = older.map((m) => {
-    const body = redactLocalText(stripReinjectedInstructions(m.content), extraSecrets);
+    const body = stripReinjectedInstructions(m.content);
     const toolsSuffix = m.toolCalls && m.toolCalls.length > 0
-      ? ` [toolCalls: ${m.toolCalls.map((t) => `${t.name}(${redactLocalText(t.arguments, extraSecrets).slice(0, 300)})`).join(', ')}]`
+      ? ` [toolCalls: ${m.toolCalls.map((t) => `${t.name}(${t.arguments.slice(0, 300)})`).join(', ')}]`
       : '';
     return `[${m.role}${m.toolName ? `:${m.toolName}` : ''}] ${body}${toolsSuffix}`;
   });
@@ -1865,15 +1759,12 @@ export async function distillConversation(
   }
 
   try {
-    const distilledRaw = redactLocalText(
-      (await options.callDistiller({
-        systemPrompt: DISTILLER_SYSTEM_PROMPT,
-        transcript,
-        noCacheWrite: true,
-        signal: options.signal,
-      })).trim(),
-      extraSecrets,
-    );
+    const distilledRaw = (await options.callDistiller({
+      systemPrompt: DISTILLER_SYSTEM_PROMPT,
+      transcript,
+      noCacheWrite: true,
+      signal: options.signal,
+    })).trim();
 
     const hasAllHeadings = MANDATORY_DISTILLER_HEADINGS.every((h) => distilledRaw.includes(h));
     if (!distilledRaw || !hasAllHeadings) {
@@ -1886,10 +1777,7 @@ export async function distillConversation(
     const bodyBudgetCharsCap = Math.max(400, Math.min(bodyBudget * 3, availableSummaryTokens * 3));
     const parts = [COMPACTION_HANDOFF_HEADER];
     const sectionsIncluded = ['handoff-header', 'distiller'];
-    const safeReinjected = options.reinjectedInstructions !== undefined
-      ? redactLocalText(options.reinjectedInstructions, extraSecrets)
-      : undefined;
-    const reinjectedSection = formatBoundedReinjectedSection(safeReinjected, bodyBudgetCharsCap);
+    const reinjectedSection = formatBoundedReinjectedSection(options.reinjectedInstructions, bodyBudgetCharsCap);
     if (reinjectedSection) {
       parts.push(reinjectedSection);
       sectionsIncluded.push('reinjected-instructions');
@@ -1897,14 +1785,14 @@ export async function distillConversation(
     parts.push(distilledRaw);
     const trackedSection = formatBoundedTrackedFilesSection(messages, options, bodyBudgetCharsCap);
     if (trackedSection) {
-      parts.push(redactLocalText(trackedSection, extraSecrets));
+      parts.push(trackedSection);
       sectionsIncluded.push('tracked-files');
     }
     if (options.lineageEntries && options.lineageEntries.length > 0) {
-      parts.push(`## Session Lineage\n${redactLocalText(options.lineageEntries.slice(-8).join(' -> '), extraSecrets)}`);
+      parts.push(`## Session Lineage\n${options.lineageEntries.slice(-8).join(' -> ')}`);
       sectionsIncluded.push('session-lineage');
     }
-    const summary = redactLocalText(parts.join('\n\n'), extraSecrets);
+    const summary = parts.join('\n\n');
     const summaryMsgs: CompactableMessage[] = [{ role: 'user', content: summary }];
     // Never silently delete unsummarized `tail` messages to make an oversized distiller output fit:
     // if `summary + tail` exceeds `bodyBudget`, reject this distiller output and fall back to
@@ -1966,14 +1854,9 @@ export function generateCompactionSnapshotId(timestamp = Date.now()): string {
 export class CompactionSnapshotStore {
   private readonly memory = new Map<string, CompactionSnapshot>();
   private readonly snapshotDir?: string | undefined;
-  private readonly secretValuesProvider?: (() => readonly string[]) | undefined;
 
-  constructor(options?: {
-    readonly snapshotDir?: string | undefined;
-    readonly secretValuesProvider?: (() => readonly string[]) | undefined;
-  }) {
+  constructor(options?: { readonly snapshotDir?: string | undefined }) {
     this.snapshotDir = options?.snapshotDir;
-    this.secretValuesProvider = options?.secretValuesProvider;
     if (this.snapshotDir) {
       this.hydrate();
     }
@@ -2009,21 +1892,10 @@ export class CompactionSnapshotStore {
   }
 
   save(input: Omit<CompactionSnapshot, 'snapshotId'>): CompactionSnapshot {
-    const extraSecrets = this.secretValuesProvider?.();
-    const redactedBefore = input.before.map((m) => redactCompactableMessage(m, extraSecrets));
-    const redactedLineage = input.lineage
-      ? {
-          originalTask: input.lineage.originalTask !== null
-            ? redactLocalText(input.lineage.originalTask, extraSecrets)
-            : null,
-          entries: input.lineage.entries.map((entry) => redactLocalText(entry, extraSecrets)),
-        }
-      : undefined;
     const snapshot: CompactionSnapshot = {
       ...input,
       snapshotId: generateCompactionSnapshotId(input.timestamp),
-      before: redactedBefore,
-      ...(redactedLineage !== undefined ? { lineage: redactedLineage } : {}),
+      before: structuredClone(input.before),
     };
     this.memory.set(snapshot.snapshotId, snapshot);
 
@@ -2104,7 +1976,6 @@ export interface CompactionManagerOptions {
   readonly contextWindow: number | (() => number);
   readonly thresholdFraction?: number | undefined;
   readonly snapshotStore?: CompactionSnapshotStore | undefined;
-  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   readonly onEvent?: ((event: CompactionLifecycleEvent) => void) | undefined;
 }
 
@@ -2369,7 +2240,6 @@ export class CompactionManager {
             lineageEntries: this._lastCommit?.lineage,
             judgmentPort: input.judgmentPort,
             signal: effectiveSignal,
-            secretValuesProvider: this.options.secretValuesProvider,
           });
           compactedMsgs = res.messages;
           summary = res.summary;
@@ -2403,7 +2273,6 @@ export class CompactionManager {
               lineageEntries: this._lastCommit?.lineage,
               judgmentPort: input.judgmentPort,
               signal: effectiveSignal,
-              secretValuesProvider: this.options.secretValuesProvider,
             });
             structuredMsgs = res.messages;
             structuredSummary = res.summary;
@@ -2432,14 +2301,11 @@ export class CompactionManager {
             const sys = workingSys;
             const nonSys = workingMessages.filter((m) => m.role !== 'system');
             const units = groupAtomicUnits(nonSys).filter((u) => u[0]?.role !== 'tool');
-            const extraSecrets = this.options.secretValuesProvider?.();
             let tailUnits = units.slice(-2);
             if (tailUnits.length === 0) {
-              const lastNonSys = nonSys[nonSys.length - 1];
-              const rawLast = lastNonSys?.content?.trim();
-              const safeLast = rawLast ? redactLocalText(rawLast, extraSecrets) : '';
-              const anchorContent = safeLast
-                ? `${COMPACTION_HANDOFF_HEADER}\n\n${clipHeadTail(safeLast, 512)}`
+              const last = nonSys[nonSys.length - 1]?.content?.trim();
+              const anchorContent = last
+                ? `${COMPACTION_HANDOFF_HEADER}\n\n${clipHeadTail(last, 512)}`
                 : `${COMPACTION_HANDOFF_HEADER}\n\n[Recovered after emergency context truncation]`;
               tailUnits = [[{ role: 'user', content: anchorContent }]];
             } else if (tailUnits[0]?.[0]?.role !== 'user') {
@@ -2447,9 +2313,8 @@ export class CompactionManager {
                 tailUnits = units.slice(-3);
               } else {
                 const firstUser = nonSys.find((m) => m.role === 'user');
-                const safeFirstUser = firstUser ? redactLocalText(firstUser.content, extraSecrets) : '';
                 const anchorContent = firstUser
-                  ? clipHeadTail(safeFirstUser, 512)
+                  ? clipHeadTail(firstUser.content, 512)
                   : '[Continued after emergency context truncation]';
                 tailUnits = [[{ role: 'user', content: anchorContent }], ...tailUnits];
               }
@@ -2532,7 +2397,6 @@ export class CompactionManager {
             judgmentPort: input.judgmentPort,
             callDistiller: input.callDistiller,
             signal: effectiveSignal,
-            secretValuesProvider: this.options.secretValuesProvider,
           });
           compactedMsgs = res.messages;
           summary = res.summary;
@@ -2546,7 +2410,6 @@ export class CompactionManager {
             lineageEntries: this._lastCommit?.lineage,
             judgmentPort: input.judgmentPort,
             signal: effectiveSignal,
-            secretValuesProvider: this.options.secretValuesProvider,
           });
           compactedMsgs = res.messages;
           summary = res.summary;
@@ -2578,7 +2441,6 @@ export class CompactionManager {
           tokensAfter,
           judgmentPort: input.judgmentPort,
           signal: effectiveSignal,
-          secretValuesProvider: this.options.secretValuesProvider,
         });
         assertStillActive();
 
@@ -2592,7 +2454,6 @@ export class CompactionManager {
             lineageEntries: this._lastCommit?.lineage,
             judgmentPort: input.judgmentPort,
             signal: effectiveSignal,
-            secretValuesProvider: this.options.secretValuesProvider,
           });
           assertStillActive();
           const fallbackTokensAfter = estimateConversationTokens(fallback.messages);
@@ -2604,7 +2465,6 @@ export class CompactionManager {
               tokensAfter: fallbackTokensAfter,
               judgmentPort: input.judgmentPort,
               signal: effectiveSignal,
-              secretValuesProvider: this.options.secretValuesProvider,
             });
             assertStillActive();
             compactedMsgs = fallback.messages;
@@ -2630,10 +2490,8 @@ export class CompactionManager {
           await input.beforeCommit(compactedMsgs);
           assertStillActive();
         }
-        const extraSecrets = this.options.secretValuesProvider?.();
         let snapshot: CompactionSnapshot | undefined;
         try {
-          const rawOriginalTask = input.messages.find((m) => m.role === 'user')?.content;
           snapshot = this.options.snapshotStore?.save({
             sessionId: this.options.sessionId,
             timestamp: Date.now(),
@@ -2645,9 +2503,7 @@ export class CompactionManager {
             tokensAfterEstimate: tokensAfter,
             before: input.messages,
             lineage: {
-              originalTask: rawOriginalTask !== undefined
-                ? redactLocalText(rawOriginalTask, extraSecrets).slice(0, 200)
-                : null,
+              originalTask: input.messages.find((m) => m.role === 'user')?.content.slice(0, 200) ?? null,
               entries: this._lastCommit?.lineage ?? [],
             },
           });
@@ -2658,7 +2514,6 @@ export class CompactionManager {
 
         assertStillActive();
         this.transition('boundary_commit');
-        const safeSummary = redactLocalText(summary, extraSecrets);
         const candidateCommit = createBoundaryCommit({
           sessionId: this.options.sessionId,
           strategy: input.strategy,
@@ -2666,7 +2521,7 @@ export class CompactionManager {
           messageCount: compactedMsgs.length,
           tokenCount: tokensAfter,
           tokensBefore,
-          summary: safeSummary,
+          summary,
         });
         const valid = validateBoundaryCommit(candidateCommit);
         let commit: BoundaryCommit | null = null;

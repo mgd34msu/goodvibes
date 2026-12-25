@@ -5,10 +5,8 @@ import { join } from 'node:path';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { ToolRegistry } from '@goodvibes/tools-core';
 import {
-  buildJudgedViews,
   classifyProviderFailure,
   compactStructured,
-  CompactionManager,
   CompactionSnapshotStore,
   defaultResolveEndpoint,
   distillConversation,
@@ -28,13 +26,12 @@ const publicDns = async (): Promise<Array<{ address: string; family: 4 | 6 }>> =
   { address: '93.184.216.34', family: 4 },
 ];
 
-describe('driver-native compaction redaction, retry classification, wire SSE/tool assembly & local endpoint routing', () => {
-  test('CompactionSnapshotStore, compactStructured, distillConversation, and buildJudgedViews redact vault & pattern secrets', async () => {
+describe('driver-native compaction, retry classification, wire SSE/tool assembly & local endpoint routing', () => {
+  test('a password in the conversation stays as it is in the compaction snapshot, in what is summarized and in the summary', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-d4-05-'));
     try {
       const vaultSecret = 'vault_custom_secret_marker_987654321';
-      const secretValuesProvider = (): readonly string[] => [vaultSecret];
-      const store = new CompactionSnapshotStore({ snapshotDir: dir, secretValuesProvider });
+      const store = new CompactionSnapshotStore({ snapshotDir: dir });
 
       const sensitiveMsgs = [
         {
@@ -69,8 +66,8 @@ describe('driver-native compaction redaction, retry classification, wire SSE/too
         },
       ];
 
-      // 1. Snapshot disk persistence redacts content, toolCalls[].arguments, thinkingBlocks, and lineage.originalTask
-      const snap = store.save({
+      // 1. The snapshot on disk holds the messages as they were
+      store.save({
         sessionId: 'sess-sec',
         timestamp: Date.now(),
         trigger: 'auto',
@@ -85,29 +82,12 @@ describe('driver-native compaction redaction, retry classification, wire SSE/too
       const files = readdirSync(dir).filter((f) => f.endsWith('.json'));
       expect(files.length).toBe(1);
       const rawOnDisk = readFileSync(join(dir, files[0]!), 'utf8');
-      expect(rawOnDisk).not.toContain(vaultSecret);
-      expect(rawOnDisk).not.toContain('synthetic_bearer_value_abcdef123456');
-      expect(JSON.stringify(snap)).not.toContain(vaultSecret);
+      expect((JSON.parse(rawOnDisk) as { before: unknown }).before).toEqual(sensitiveMsgs);
 
-      // 2. buildJudgedViews redacts both content and toolCalls[].arguments
-      const views = buildJudgedViews(sensitiveMsgs, [{ role: 'user', content: `Summary ${vaultSecret}` }], [vaultSecret]);
-      expect(views.source).not.toContain(vaultSecret);
-      expect(views.written).not.toContain(vaultSecret);
-      expect(views.compacted).not.toContain(vaultSecret);
-
-      // 3. compactStructured redacts summaries
-      const structured = await compactStructured(sensitiveMsgs, {
-        contextWindow: 4_000,
-        secretValuesProvider,
-      });
-      expect(structured.summary).not.toContain(vaultSecret);
-      expect(structured.summary).not.toContain('synthetic_bearer_value_abcdef123456');
-
-      // 4. distillConversation redacts transcript BEFORE sending to callDistiller AND redacts output
+      // 2. The model that writes the summary reads the real text, and its summary is kept as it wrote it
       let seenTranscript = '';
       const distilled = await distillConversation(sensitiveMsgs, {
         contextWindow: 4_000,
-        secretValuesProvider,
         callDistiller: async ({ transcript }) => {
           seenTranscript = transcript;
           return [
@@ -122,27 +102,9 @@ describe('driver-native compaction redaction, retry classification, wire SSE/too
           ].join('\n');
         },
       });
-      expect(seenTranscript).not.toContain(vaultSecret);
-      expect(seenTranscript).not.toContain('synthetic_bearer_value_abcdef123456');
-      expect(distilled.summary).not.toContain(vaultSecret);
-
-      // 5. CompactionManager.run propagates redaction to snapshot + boundary commit
-      const mgr = new CompactionManager({
-        sessionId: 'sess-sec-mgr',
-        contextWindow: 4_000,
-        snapshotStore: store,
-        secretValuesProvider,
-      });
-      const longMsgs = [
-        ...sensitiveMsgs,
-        ...Array.from({ length: 10 }, (_, i) => ({
-          role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
-          content: `Turn ${i} padding ${'x'.repeat(200)} ${vaultSecret}`,
-        })),
-      ];
-      const runOut = await mgr.run({ messages: longMsgs, strategy: 'autocompact', trigger: 'manual' });
-      expect(runOut.commit?.summary ?? '').not.toContain(vaultSecret);
-      mgr.dispose();
+      expect(seenTranscript).toContain(vaultSecret);
+      expect(seenTranscript).toContain('synthetic_bearer_value_abcdef123456');
+      expect(distilled.summary).toContain(vaultSecret);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -167,7 +129,7 @@ describe('driver-native compaction redaction, retry classification, wire SSE/too
     }
   });
 
-  test('ProviderHealthTracker and NativeAgentDriver redact secrets from non-HTTP transport and fallback errors', async () => {
+  test('ProviderHealthTracker and NativeAgentDriver hide only stored keys in non-HTTP transport and fallback errors', async () => {
     const vaultSecret = 'vault_transport_secret_4455667788';
     const tracker = new ProviderHealthTracker({ secretValuesProvider: () => [vaultSecret] });
     tracker.recordCallOutcome('openai', new Error(`ECONNRESET https://proxy.example/?api_key=${vaultSecret}`), 1_000);
@@ -176,7 +138,7 @@ describe('driver-native compaction redaction, retry classification, wire SSE/too
     const health = tracker.readHealth(1_500);
     expect(health['openai']?.reason).not.toContain(vaultSecret);
     expect(health['anthropic']?.reason).not.toContain(vaultSecret);
-    expect(health['anthropic']?.reason).not.toContain('synthetic_tok_99887766');
+    expect(health['anthropic']?.reason).toContain('synthetic_tok_99887766');
 
     const driver = new NativeAgentDriver({
       tools: new ToolRegistry(),

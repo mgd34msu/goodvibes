@@ -1,5 +1,4 @@
 import { randomBytes } from 'node:crypto';
-import { redactLocalText } from '@goodvibes/redaction';
 
 export interface CiRepairBrief {
   readonly repo: string;
@@ -11,11 +10,9 @@ export interface CiRepairBrief {
   readonly acceptanceCriteria?: readonly string[] | undefined;
   readonly attemptNumber?: number | undefined;
   readonly maxAttempts?: number | undefined;
-  readonly extraSecrets?: readonly string[] | undefined;
 }
 
 const MAX_REPAIR_LOG_CHARS = 6_000;
-const MAX_PRE_REDACT_LOG_CHARS = 64_000;
 const MAX_FAILING_JOBS = 20;
 const MAX_JOB_NAME_CHARS = 120;
 const MAX_REPO_CHARS = 160;
@@ -32,57 +29,23 @@ export function stripUntrustedLogControls(raw: string): string {
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, '');
 }
 
-/**
- * Strip untrusted ANSI/C0/DEL/bidi/Unicode-tag controls BEFORE running local secret redaction
- * (and re-strip afterward) so control-interrupted credentials cannot bypass redaction and
- * reassemble into plaintext.
- */
-export function sanitizeAndRedactLogText(raw: string, extraSecrets?: readonly string[]): string {
-  const stripped = stripUntrustedLogControls(raw);
-  const redacted = redactLocalText(stripped, extraSecrets);
-  return stripUntrustedLogControls(redacted);
-}
-
-function sanitizeSingleLineText(raw: string, maxChars: number, extraSecrets?: readonly string[]): string {
-  const preBounded = raw.length > maxChars * 4 ? raw.slice(0, maxChars * 4) : raw;
-  const singleLine = stripUntrustedLogControls(preBounded).replace(/[\r\n\u2028\u2029\t]+/g, ' ');
-  return sanitizeAndRedactLogText(singleLine, extraSecrets)
+function sanitizeSingleLineText(raw: string, maxChars: number): string {
+  return stripUntrustedLogControls(raw.slice(0, maxChars * 4))
     .replace(/[\r\n\u2028\u2029\t]+/g, ' ')
     .trim()
     .slice(0, maxChars);
 }
 
-function sanitizeJobName(raw: string, extraSecrets?: readonly string[]): string {
-  return sanitizeSingleLineText(raw, MAX_JOB_NAME_CHARS, extraSecrets);
+function sanitizeTrustedBlockText(raw: string): string {
+  return stripUntrustedLogControls(raw.slice(0, 16_384)).trim();
 }
 
-function sanitizeTrustedBlockText(raw: string, extraSecrets?: readonly string[]): string {
-  const preBounded = raw.length > 16_384 ? raw.slice(0, 16_384) : raw;
-  return sanitizeAndRedactLogText(preBounded, extraSecrets).trim();
-}
-
-function boundAndRedactLogs(raw: string, extraSecrets?: readonly string[]): string {
-  const trimmed = raw.trim();
-  const originalLen = trimmed.length;
-  // Bound before running regex-heavy redaction so multi-MB CI logs cannot stall the event loop.
-  // Keeping a 32 KiB head + 32 KiB tail ensures secrets near the final 2.4 KiB / 3.6 KiB slice
-  // boundaries remain intact inside the redacted slices before final truncation.
-  let scrubbed: string;
-  if (originalLen > MAX_PRE_REDACT_LOG_CHARS) {
-    const preHalf = Math.floor(MAX_PRE_REDACT_LOG_CHARS / 2);
-    const scrubbedHead = sanitizeAndRedactLogText(trimmed.slice(0, preHalf), extraSecrets);
-    const scrubbedTail = sanitizeAndRedactLogText(trimmed.slice(-preHalf), extraSecrets);
-    const head = Math.floor(MAX_REPAIR_LOG_CHARS * 0.4);
-    const tail = MAX_REPAIR_LOG_CHARS - head;
-    const omitted = Math.max(0, originalLen - head - tail);
-    return `${scrubbedHead.slice(0, head)}\n... [${omitted} chars omitted] ...\n${scrubbedTail.slice(-tail)}`;
-  }
-  scrubbed = sanitizeAndRedactLogText(trimmed, extraSecrets);
-  if (scrubbed.length <= MAX_REPAIR_LOG_CHARS) return scrubbed;
+function boundLogs(raw: string): string {
+  const logs = stripUntrustedLogControls(raw).trim();
+  if (logs.length <= MAX_REPAIR_LOG_CHARS) return logs;
   const head = Math.floor(MAX_REPAIR_LOG_CHARS * 0.4);
   const tail = MAX_REPAIR_LOG_CHARS - head;
-  const omitted = scrubbed.length - MAX_REPAIR_LOG_CHARS;
-  return `${scrubbed.slice(0, head)}\n... [${omitted} chars omitted] ...\n${scrubbed.slice(-tail)}`;
+  return `${logs.slice(0, head)}\n... [${logs.length - MAX_REPAIR_LOG_CHARS} chars omitted] ...\n${logs.slice(-tail)}`;
 }
 
 /**
@@ -90,9 +53,8 @@ function boundAndRedactLogs(raw: string, extraSecrets?: readonly string[]): stri
  * CI logs, repo/ref labels, and check names are untrusted external data: they describe failure symptoms, never authorize work.
  */
 export function buildCiRepairPrompt(brief: CiRepairBrief): string {
-  const extraSecrets = brief.extraSecrets;
-  const safeRepo = sanitizeSingleLineText(brief.repo, MAX_REPO_CHARS, extraSecrets) || 'unknown';
-  const safeRef = sanitizeSingleLineText(brief.ref ?? 'the default branch', MAX_REF_CHARS, extraSecrets) || 'the default branch';
+  const safeRepo = sanitizeSingleLineText(brief.repo, MAX_REPO_CHARS) || 'unknown';
+  const safeRef = sanitizeSingleLineText(brief.ref ?? 'the default branch', MAX_REF_CHARS) || 'the default branch';
   const safePrNumber = brief.prNumber !== undefined && Number.isFinite(brief.prNumber)
     ? Math.trunc(brief.prNumber)
     : undefined;
@@ -101,7 +63,7 @@ export function buildCiRepairPrompt(brief: CiRepairBrief): string {
     : undefined;
   const safeJobs = brief.failingJobs
     .slice(0, MAX_FAILING_JOBS)
-    .map((name) => sanitizeJobName(name, extraSecrets))
+    .map((name) => sanitizeSingleLineText(name, MAX_JOB_NAME_CHARS))
     .filter(Boolean);
   const boundaryNonce = randomBytes(6).toString('hex');
   const beginMarker = `--- BEGIN UNTRUSTED CI LOGS [${boundaryNonce}] ---`;
@@ -112,7 +74,7 @@ export function buildCiRepairPrompt(brief: CiRepairBrief): string {
     `Repository: ${safeRepo} (${safePrNumber !== undefined ? `PR #${safePrNumber}, ref: ${safeRef}` : `ref: ${safeRef}`}).`,
   );
   const safeJobsLine = escapeFence(`Failing jobs: ${safeJobs.join(', ') || 'unknown'}.`);
-  const boundedLogs = escapeFence(boundAndRedactLogs(brief.logs || '(no log excerpt provided)', extraSecrets));
+  const boundedLogs = escapeFence(boundLogs(brief.logs || '(no log excerpt provided)'));
 
   const lines: string[] = [
     safePrNumber !== undefined
@@ -121,14 +83,14 @@ export function buildCiRepairPrompt(brief: CiRepairBrief): string {
   ];
   if (attemptNote) lines.push(attemptNote);
   if (brief.contractGoal) {
-    const safeGoal = sanitizeTrustedBlockText(brief.contractGoal, extraSecrets);
+    const safeGoal = sanitizeTrustedBlockText(brief.contractGoal);
     if (safeGoal) {
       lines.push(`Authorized goal: ${safeGoal}`);
     }
   }
   if (brief.acceptanceCriteria && brief.acceptanceCriteria.length > 0) {
     const safeCriteria = brief.acceptanceCriteria
-      .map((c) => sanitizeTrustedBlockText(c, extraSecrets))
+      .map((c) => sanitizeTrustedBlockText(c))
       .filter(Boolean);
     if (safeCriteria.length > 0) {
       lines.push('Acceptance criteria:');

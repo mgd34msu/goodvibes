@@ -1,5 +1,5 @@
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactPaymentCards } from '@goodvibes/redaction';
 import { confirmationBattery } from './batteries.ts';
 import type { CardMaterialStore } from './card-material.ts';
 import type { CardFieldGuard } from './card-redaction.ts';
@@ -48,7 +48,6 @@ export class BrowserCheckoutDriver {
     private readonly redactor: CardFieldGuard,
     private readonly cardStore: CardMaterialStore,
     private readonly judgmentPort?: () => JudgmentPort | undefined,
-    private readonly getExtraSecrets?: () => readonly string[],
     private readonly answerTiming?: OrderAnswerTiming,
   ) {}
 
@@ -575,7 +574,7 @@ export class BrowserCheckoutDriver {
       return { status: 'refused', evaluatedBy: 'deterministic', reason: 'Browser engine does not support interactive submit actions.' };
     }
 
-    const scrub = (raw: string): string => this.redactor.redact(redactLocalText(raw, this.getExtraSecrets?.()), sessionId, pageId);
+    const scrub = (raw: string): string => this.redactor.redact(redactPaymentCards(raw), sessionId, pageId);
 
     try {
       let act: {

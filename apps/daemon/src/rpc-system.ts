@@ -21,18 +21,20 @@ import {
   type ModuleContext,
   type PermissionMode,
   unrefTimer,
+  USAGE_SWITCHES,
 } from '@goodvibes/contracts';
 import { assertProviderDriverCompatible, type DriverSession } from '@goodvibes/driver-core';
 import { MAX_CONFIGURABLE_TOOL_ROUNDS } from '@goodvibes/driver-native';
 import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
 import { validateRelayUrl } from './opt-in-ports.ts';
 import { findLocalCalibrationRecord, gateRegistry, platformDecisionRegistry } from '@goodvibes/policy';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactValue } from '@goodvibes/redaction';
 import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved } from '@goodvibes/sandbox';
 import {
   assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
   buildFleetReadFilterForPrincipal,
+  cleanRpcOutputForPrincipal,
   getPrincipalAllowedSessionIds,
   isAdminPrincipal, isPeerPrincipal,
   isRestrictedDevicePrincipal,
@@ -221,6 +223,13 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     createContainedOptInModule,
   } = daemon;
 
+  /** Settings and permission rules as a device with limited rights gets them. */
+  const withoutSecretsAndIdentity = <T>(value: T): T =>
+    redactValue(value, 'log', buildDefaultExportRedactionContext({
+      secretValues: secretValuesProvider(),
+      profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
+    })) as T;
+
   ctx.registerRpc({
     method: 'shell.snapshot',
     riskClass: 'read',
@@ -231,7 +240,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         await sink.getShellSnapshotAsync(),
         requestPrincipalStorage.getStore(),
         buildDefaultExportRedactionContext({
-          secretValues: secretValuesProvider(),
           profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
         }),
       ),
@@ -418,13 +426,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     handler: async () => {
       const caller = requestPrincipalStorage.getStore();
       const raw = { rules: policy.listRules() };
-      if (isRestrictedDevicePrincipal(caller)) {
-        return redactValue(raw, 'export', buildDefaultExportRedactionContext({
-          secretValues: secretValuesProvider(),
-          profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
-        })) as typeof raw;
-      }
-      return redactValue(raw, 'local', { secretValues: secretValuesProvider() }) as typeof raw;
+      return isRestrictedDevicePrincipal(caller) ? withoutSecretsAndIdentity(raw) : raw;
     },
   });
 
@@ -477,13 +479,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     handler: async () => {
       const caller = requestPrincipalStorage.getStore();
       const raw = { patterns: policy.listNeverRunPatterns() };
-      if (isRestrictedDevicePrincipal(caller)) {
-        return redactValue(raw, 'export', buildDefaultExportRedactionContext({
-          secretValues: secretValuesProvider(),
-          profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
-        })) as typeof raw;
-      }
-      return redactValue(raw, 'local', { secretValues: secretValuesProvider() }) as typeof raw;
+      return isRestrictedDevicePrincipal(caller) ? withoutSecretsAndIdentity(raw) : raw;
     },
   });
 
@@ -526,14 +522,11 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         throw new Error(`Forbidden: continuation token is scoped to session "${caller.sessionId}" and cannot access session "${p.sessionId}"`);
       }
       assertPrincipalCanAccessSession(caller, sink.getSession(p.sessionId), 'inspect exposure for session');
-      const raw = { sessionId: p.sessionId, exposures: exposure.get(p.sessionId) };
-      if (isRestrictedDevicePrincipal(caller)) {
-        return redactValue(raw, 'export', buildDefaultExportRedactionContext({
-          secretValues: secretValuesProvider(),
-          profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
-        })) as typeof raw;
-      }
-      return redactValue(raw, 'local', { secretValues: secretValuesProvider() }) as typeof raw;
+      return cleanRpcOutputForPrincipal(
+        { sessionId: p.sessionId, exposures: exposure.get(p.sessionId) },
+        caller,
+        buildDefaultExportRedactionContext({ profileValues: live.ownerProfileStore?.exportMaskValues() ?? [] }),
+      );
     },
   });
 
@@ -896,17 +889,13 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     const ownerDeviceId = caller?.kind === 'device'
       ? caller.deviceId
       : trackedOwnerDeviceId;
-    const safeOutput = p.output !== undefined
-      ? redactValue(p.output, 'local', { secretValues: secretValuesProvider() })
-      : undefined;
-    const safeError = p.error !== undefined ? redactLocalText(p.error, secretValuesProvider()) : undefined;
     const persisted = phoneCommandStore.recordResult({
       commandId: p.commandId,
       deviceId: ownerDeviceId,
       command: pending?.command ?? stored!.command,
       ok: p.ok,
-      ...(safeOutput !== undefined ? { output: safeOutput } : {}),
-      ...(safeError !== undefined ? { error: safeError } : {}),
+      ...(p.output !== undefined ? { output: p.output } : {}),
+      ...(p.error !== undefined ? { error: p.error } : {}),
       completedAt: nowMs,
     });
     const record: PhoneCommandResultRecord = persisted.record;
@@ -977,29 +966,10 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         throw new Error(`Forbidden: restricted principal "${callerId}" cannot read restricted setting "${p.key}"`);
       }
       const rawValue = sink.getSetting<unknown>(p.key, null);
-      const safeValue = restricted
-        ? redactValue(rawValue, 'export', buildDefaultExportRedactionContext({
-            secretValues: secretValuesProvider(),
-            profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
-          }))
-        : redactValue(rawValue, 'local', { secretValues: secretValuesProvider() });
-      let value: unknown = safeValue;
-      // A fallback's `secretKey` is the NAME of a stored key, not a key. An unrestricted caller gets it back so
-      // that saving the list it read leaves every entry as it was.
-      if (!restricted && p.key === 'decision.fallbacks' && Array.isArray(rawValue) && Array.isArray(safeValue)) {
-        const stored = rawValue as readonly unknown[];
-        value = (safeValue as readonly unknown[]).map((entry, index) => {
-          const source = stored[index];
-          const secretKey = source && typeof source === 'object' ? (source as Record<string, unknown>)['secretKey'] : undefined;
-          return entry && typeof entry === 'object' && typeof secretKey === 'string' && isAllowedDecisionSecretKey(secretKey)
-            ? { ...entry, secretKey }
-            : entry;
-        });
-      }
       return {
         key: p.key,
         exists: sink.hasSetting(p.key),
-        value,
+        value: restricted ? withoutSecretsAndIdentity(rawValue) : rawValue,
       };
     },
   });
@@ -1311,7 +1281,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         syncClusterSetting(p.key, nextDefault);
         return { ok: true };
       }
-      if (PROGRAM_SWITCHES.some((option) => option.key === p.key) && p.value !== null && typeof p.value !== 'boolean') {
+      if ([...PROGRAM_SWITCHES, ...USAGE_SWITCHES].some((option) => option.key === p.key) && p.value !== null && typeof p.value !== 'boolean') {
         throw new Error(`${p.key} must be true or false`);
       }
       if (p.key === 'model.reasoningEffort') {
@@ -1771,7 +1741,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       const allowedSessionIds = getPrincipalAllowedSessionIds(caller, sink);
       const readFilter = buildFleetReadFilterForPrincipal(
         caller,
-        buildDefaultExportRedactionContext({ secretValues: secretValuesProvider(), profileValues: live.ownerProfileStore?.exportMaskValues() ?? [] }),
+        buildDefaultExportRedactionContext({ profileValues: live.ownerProfileStore?.exportMaskValues() ?? [] }),
         allowedSessionIds,
       );
       const { nodes, aggregate } = fleet.listProcessNodesForPrincipal(includeBackground, readFilter);

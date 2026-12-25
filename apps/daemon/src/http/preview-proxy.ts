@@ -6,7 +6,7 @@ import {
 } from '@goodvibes/client-runtime/sandbox-html';
 import { unrefTimer } from '@goodvibes/contracts';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
-import { redactExportText, redactLocalText } from '@goodvibes/redaction';
+import { redactExportText } from '@goodvibes/redaction';
 import {
   buildDefaultExportRedactionContext,
   getPrincipalRedactionContext,
@@ -496,11 +496,11 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
       );
     }
 
-    const buildExportRedactionFallback = () =>
-      buildDefaultExportRedactionContext({
-        secretValues: daemon.secretValuesProvider(),
-        profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
-      });
+    const textFor = (text: string): string => isRestrictedDevicePrincipal(principal)
+      ? redactExportText(text, getPrincipalRedactionContext(principal, buildDefaultExportRedactionContext({
+          profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
+        })))
+      : text;
 
     let rendered: Awaited<ReturnType<typeof daemon.pluginHost.renderPanel>>;
     try {
@@ -515,12 +515,9 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
           ),
         );
       }
-      const safeErrMsg = isRestrictedDevicePrincipal(principal)
-        ? redactExportText(msg, getPrincipalRedactionContext(principal, buildExportRedactionFallback()))
-        : redactLocalText(msg, daemon.secretValuesProvider());
       return withPanelHtmlSandbox(
         Response.json(
-          { ok: false, code: 'PANEL_RENDER_ERROR', message: safeErrMsg },
+          { ok: false, code: 'PANEL_RENDER_ERROR', message: textFor(msg) },
           { status: 500 },
         ),
       );
@@ -536,12 +533,9 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
       );
     }
 
-    const safeHtml = isRestrictedDevicePrincipal(principal)
-      ? redactExportText(rawUiHtml, getPrincipalRedactionContext(principal, buildExportRedactionFallback()))
-      : redactLocalText(rawUiHtml, daemon.secretValuesProvider());
     let hardenedHtml: string;
     try {
-      hardenedHtml = stripDangerousSandboxedHtml(safeHtml);
+      hardenedHtml = stripDangerousSandboxedHtml(textFor(rawUiHtml));
     } catch (err) {
       if (err instanceof SandboxedHtmlTooLargeError) {
         return withPanelHtmlSandbox(

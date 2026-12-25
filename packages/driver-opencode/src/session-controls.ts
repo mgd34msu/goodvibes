@@ -13,11 +13,13 @@ import {
   partitionWorkspaceBinds,
   sessionAutonomyLevel,
   SteerNotPossibleError,
+  thinkingOption,
   type DriverModelInfo,
   type DriverSessionOptions,
   type DriverTurnUsage,
   type DriverUsageLimits,
   type DriverUsageWindow,
+  type ModelOption,
 } from '@goodvibes/driver-core';
 import { readBoundedJsonStrict, readBoundedTextStrict } from '@goodvibes/sandbox';
 
@@ -265,25 +267,22 @@ function modelsOfProvider(provider: Record<string, unknown> | null): readonly Dr
     const model = asRecord(value);
     const id = text(model?.['id']) ?? key;
     if (!model || !id) return [];
-    const levels = Object.keys(asRecord(model['variants']) ?? {});
     return [{
       id: `${providerId}/${id}`,
       displayName: text(model['name']) ?? id,
       providerId,
       ...(providerName ? { providerName } : {}),
-      ...(levels.length > 0 ? { effortLevels: levels } : {}),
+      options: variantOption(Object.keys(asRecord(model['variants']) ?? {})),
     }];
   });
 }
 
-/** The thinking level to send: only one that the list names for this model. */
-export function thinkingLevelFor(
-  effort: string | undefined,
-  model: string | undefined,
-  models: readonly DriverModelInfo[],
-): string | undefined {
-  if (!effort || !model) return undefined;
-  return models.find(({ id }) => id === model)?.effortLevels?.includes(effort) ? effort : undefined;
+/** The choice that leaves the variant to OpenCode, which does not say which one it takes. */
+export const LEFT_TO_OPENCODE = 'default';
+
+/** The variants of a model, which are its thinking levels. */
+export function variantOption(variants: readonly string[]): readonly ModelOption[] {
+  return variants.length > 0 ? thinkingOption([LEFT_TO_OPENCODE, ...variants], { default: LEFT_TO_OPENCODE }) : [];
 }
 
 /** What the turn has used, with one more request to the model. OpenCode counts the cache and thinking apart. */
@@ -291,11 +290,15 @@ export function addOpenCodeStepUsage(total: DriverTurnUsage | undefined, tokens:
   const used = asRecord(tokens);
   const cache = asRecord(used?.['cache']);
   const fromCache = count(cache?.['read']);
+  const toCache = count(cache?.['write']);
+  const thinking = count(used?.['reasoning']);
   const costUsd = typeof cost === 'number' && Number.isFinite(cost) && cost >= 0 ? cost : undefined;
   return {
-    inputTokens: (total?.inputTokens ?? 0) + count(used?.['input']) + fromCache + count(cache?.['write']),
-    outputTokens: (total?.outputTokens ?? 0) + count(used?.['output']) + count(used?.['reasoning']),
+    inputTokens: (total?.inputTokens ?? 0) + count(used?.['input']) + fromCache + toCache,
+    outputTokens: (total?.outputTokens ?? 0) + count(used?.['output']) + thinking,
     cacheReadTokens: (total?.cacheReadTokens ?? 0) + fromCache,
+    cacheWriteTokens: (total?.cacheWriteTokens ?? 0) + toCache,
+    thinkingTokens: (total?.thinkingTokens ?? 0) + thinking,
     ...(costUsd !== undefined || total?.costUsd !== undefined ? { costUsd: (total?.costUsd ?? 0) + (costUsd ?? 0) } : {}),
   };
 }

@@ -4,16 +4,14 @@ import type { ModuleContext } from '@goodvibes/contracts';
 import { createWorkflowsModule } from './index.ts';
 
 describe('mod-workflows workflows.executeStep RPC', () => {
-  test('executes prompt and tool workflow steps cleanly and redacts secrets', async () => {
+  test('executes prompt and tool workflow steps cleanly', async () => {
     const db = new Database(':memory:');
     const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
-    const secretVal = 'wf_secret_token_987654321';
 
     const mod = createWorkflowsModule(
       db,
-      async (step, priorOutputs) => `prompt:${step.id}:${step.prompt}:prev=${priorOutputs['s1'] ?? 'none'}:${secretVal}`,
+      async (step, priorOutputs) => `prompt:${step.id}:${step.prompt}:prev=${priorOutputs['s1'] ?? 'none'}`,
       {
-        getExtraSecrets: () => [secretVal],
         toolRunner: async (step) => `tool:${step.toolName}:${JSON.stringify(step.toolInput ?? {})}`,
       },
     );
@@ -38,9 +36,7 @@ describe('mod-workflows workflows.executeStep RPC', () => {
         prompt: 'Summarize checks',
         priorOutputs: { s1: 'passed' },
       });
-      expect(typeof promptOut).toBe('string');
-      expect(promptOut as string).toContain('prompt:s2:Summarize checks:prev=passed');
-      expect(promptOut as string).not.toContain(secretVal);
+      expect(promptOut).toBe('prompt:s2:Summarize checks:prev=passed');
 
       const toolOut = await execStep!({
         runId: 'wfrun_1',

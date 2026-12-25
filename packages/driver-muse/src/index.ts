@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import type { ApprovalQuestion, ApprovalScope, AttachmentRecord, DriverStatusRecord, RiskClass } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
@@ -19,7 +19,6 @@ import {
   NdjsonLineBuffer,
   COMPACT_COMMAND,
   isCompactCommand,
-  offeredEffort,
   partitionWorkspaceBinds,
   answerValues,
   askQuestions,
@@ -37,8 +36,10 @@ import {
   PROGRAM_STOP_GRACE_MS,
   ProgramNotInstalledError,
   SteerNotPossibleError,
+  usableChoice,
   type AgentDriver,
   type DriverApprovalRequest,
+  type DriverChoice,
   type DriverModelInfo,
   type DriverModelList,
   type DriverSession,
@@ -48,6 +49,7 @@ import {
   type DriverTurnUsage,
   type DriverUsageLimits,
   type ExternalProgramOptions,
+  type ProgramRecordFolders,
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
@@ -308,6 +310,7 @@ export class MuseAgentDriver implements AgentDriver {
     rollback: false,
     usageProbe: true,
   } as const;
+  readonly signInHelp = 'Start muse in a terminal and sign in there.';
 
   private lastUsage: DriverUsageLimits = {
     driverId: 'muse',
@@ -316,7 +319,16 @@ export class MuseAgentDriver implements AgentDriver {
     windows: [],
   };
 
+  /** Muse's own folder, once a session has named it. */
+  private home: string | undefined;
+
   constructor(private readonly options: MuseDriverOptions = {}) {}
+
+  recordFolders(): ProgramRecordFolders {
+    const { env } = this.options;
+    const usual = join(getEnvCaseInsensitive(env, 'HOME') || getEnvCaseInsensitive(env, 'USERPROFILE') || homedir(), '.muse');
+    return { account: this.home ?? usual, others: [usual] };
+  }
 
   async probeStatus(): Promise<DriverStatusRecord> {
     if (this.options.statusRunImpl) {
@@ -458,6 +470,7 @@ export class MuseAgentDriver implements AgentDriver {
     const streamAbort = new AbortController();
     let museSessionId = '';
     let activeModel = sessionOpts.model;
+    let chosen: DriverChoice = sessionOpts;
     /** Muse's models, read when a thinking level is chosen: only they say which levels there are. */
     let models: readonly DriverModelInfo[] = [];
     let pendingAbortedTurnStarts = 0;
@@ -691,6 +704,12 @@ export class MuseAgentDriver implements AgentDriver {
           reject(writeRes.error);
         }
       });
+    };
+
+    const readModels = async (): Promise<void> => {
+      const { reasoningEffort } = chosen;
+      if (!reasoningEffort || reasoningEffort === 'none' || models.length > 0) return;
+      models = museModels(await request('model/list', {}, 5_000).catch(() => null));
     };
 
     const evaluateMuseApproval = async (approvalId: string, params: Record<string, unknown>): Promise<{
@@ -1466,6 +1485,8 @@ export class MuseAgentDriver implements AgentDriver {
       if (schemaVersion !== undefined && schemaVersion !== 1) {
         throw new Error(`This Muse version speaks protocol ${String(schemaVersion)}; GoodVibes supports 1.`);
       }
+      const museHome = initResult?.['museHome'];
+      if (typeof museHome === 'string' && isAbsolute(museHome)) this.home = museHome;
       const initialized = writeMsg({ jsonrpc: '2.0', method: 'initialized' });
       if (!initialized.ok) throw initialized.error;
       const grantedCapabilities = Array.isArray(initResult?.['grantedCapabilities'])
@@ -1542,9 +1563,7 @@ export class MuseAgentDriver implements AgentDriver {
           });
         }
       }
-      if (sessionOpts.reasoningEffort && sessionOpts.reasoningEffort !== 'none') {
-        models = museModels(await request('model/list', {}, 5_000).catch(() => null));
-      }
+      await readModels();
       if (disconnected) {
         throw new Error(`Muse CLI disconnected during startup${disconnectSuffix()}`);
       }
@@ -1722,10 +1741,11 @@ export class MuseAgentDriver implements AgentDriver {
               pendingAbortedTurnStarts = Math.max(0, pendingAbortedTurnStarts - 1);
             }
           };
-          const reasoningEffort = offeredEffort(
-            sessionOpts.reasoningEffort,
-            models.find(({ id }) => activeModel !== undefined && normalizeMuseModelId(id) === normalizeMuseModelId(activeModel))?.effortLevels,
+          const { effort: reasoningEffort, refused } = usableChoice(
+            chosen,
+            models.find(({ id }) => activeModel !== undefined && normalizeMuseModelId(id) === normalizeMuseModelId(activeModel))?.options,
           );
+          if (refused.length > 0) safeInvokeCallback(() => { callbacks.onOptionsRefused?.(refused); });
           void request(
             isCompaction ? 'session/compact' : 'turn/start',
             isCompaction ? { sessionId: museSessionId } : {
@@ -1866,7 +1886,11 @@ export class MuseAgentDriver implements AgentDriver {
           input: museInput(prompt, attachments),
         });
       },
-      setModel: async (model: string) => {
+      setOptions: async (next: DriverChoice) => {
+        chosen = next;
+        await readModels();
+      },
+      setModel: async (model: string, next: DriverChoice = chosen) => {
         if (closed || stopping || disconnected) {
           throw new Error(
             disconnected && !closed && !stopping
@@ -1882,6 +1906,8 @@ export class MuseAgentDriver implements AgentDriver {
           model: { modelId: cleanModel, providerId: 'meta' },
         });
         activeModel = model;
+        chosen = next;
+        await readModels();
       },
       interrupt: async () => {
         if (closed || stopping || disconnected) {

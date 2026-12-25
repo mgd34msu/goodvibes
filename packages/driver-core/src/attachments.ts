@@ -1,4 +1,4 @@
-import type { AttachmentRecord } from '@goodvibes/contracts';
+import { fileText, type AttachmentRecord } from '@goodvibes/contracts';
 
 export interface AttachedImage {
   readonly name: string;
@@ -27,6 +27,11 @@ export function attachedImages(attachments: readonly AttachmentRecord[] | undefi
     if (!a.dataBase64 || !IMAGE_TYPES.has(stated)) return [];
     return [{ name: a.name, mimeType: imageTypeOf(a.dataBase64) ?? stated, dataBase64: a.dataBase64, path: a.path }];
   });
+}
+
+/** The text in an attached file, or `undefined` when it holds something else. */
+export function attachedText(dataBase64: string): string | undefined {
+  return fileText(Buffer.from(dataBase64, 'base64'));
 }
 
 /** What the model reads about something attached: where it lies, and where its text does when it is a document. */

@@ -8,9 +8,8 @@ import { redactExportText, type ExportRedactionContext } from '@goodvibes/redact
  * SECURITY & CONSISTENCY INVARIANTS:
  * - Opt-in `'global'` and `'project'` scopes ONLY — private `'session'` memories NEVER replicate
  *   and NEVER emit tombstones.
- * - Export passes every emitted string field through `redactExportText` and NEVER emits vectors.
- * - Ingest enforces `assertNoRawSecretInReplica` fail-closed on every field, rejects smuggled
- *   foreign vectors, preserves `written_by`/provenance (NEVER promoting untrusted/peer/agent
+ * - Export takes the home folder, the user name and the profile out of every text field and NEVER emits vectors.
+ * - Ingest rejects smuggled foreign vectors, preserves `written_by`/provenance (NEVER promoting untrusted/peer/agent
  *   memories to `'owner'`), resolves conflicts deterministically via LWW `(lamport_rev, origin_node_id)`
  *   with delete-beats-write at equal `lamport_rev`, and invalidates local vectors so the receiving
  *   node re-embeds with its own local `EmbeddingProvider`.
@@ -72,7 +71,6 @@ export interface IngestReplicatedMemoryOptions {
    */
   readonly authenticatedSenderId?: string | undefined;
   readonly vec0Available?: boolean | undefined;
-  readonly extraSecrets?: readonly string[] | undefined;
 }
 
 export interface IngestReplicatedTombstoneOptions {
@@ -114,28 +112,6 @@ const VALID_REVIEW_STATES: ReadonlySet<string> = new Set([
   'contradicted',
 ]);
 
-const RAW_SECRET_PATTERNS: readonly RegExp[] = [
-  /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/,
-  /\bsk-(?:live|test|proj|ant-api03)-[A-Za-z0-9_-]{12,}\b/,
-  /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/,
-  /\bsk-[A-Za-z0-9]{20,}\b/,
-  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
-  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
-  /\bglpat-[A-Za-z0-9_-]{16,}\b/,
-  /\bxox[baprs]-[A-Za-z0-9-]{16,}\b/,
-  /\bxapp-[0-9]+-[A-Za-z0-9-]+-[0-9]+-[A-Za-z0-9]+\b/,
-  /\bAIza[0-9A-Za-z_-]{30,}\b/,
-  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
-  /\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b/,
-  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
-  /\b\d{6,12}:[A-Za-z0-9_-]{30,}\b/,
-  /\b(?:https?|wss?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?|smtps?|imaps?):\/\/[^/\s:@]+:[^/\s@]+@/i,
-  /\b(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{16,}/i,
-  /\bgv(?:dev|rc|cont|peer)_[A-Za-z0-9_-]{6,}\b/,
-  /\bgvj1-[A-Za-z0-9-]{6,}\b/i,
-  /\bgv_[A-Za-z0-9_-]{6,}\b/,
-];
-
 const UNTRUSTED_PROVENANCE_PREFIX_RE =
   /^(?:agent|peer|untrusted|channel|web|email|mcp|tool|external|webhook|ci|browser|replicated):/i;
 
@@ -152,52 +128,6 @@ function isValidOriginNodeId(raw: unknown): raw is string {
   );
 }
 
-/**
- * Fail-closed raw-secret assertion for replicated memory payloads (matching `mod-cluster`'s
- * `assertNoRawSecretInReplica` invariant).
- */
-export function assertNoRawSecretInReplica(
-  path: string,
-  value: unknown,
-  extraSecrets?: readonly string[],
-): void {
-  const visit = (currentPath: string, node: unknown, depth: number): void => {
-    if (depth > 16) {
-      throw new Error(`Replicated memory "${currentPath}" exceeds max nesting depth`);
-    }
-    if (typeof node === 'string') {
-      for (const pattern of RAW_SECRET_PATTERNS) {
-        if (pattern.test(node)) {
-          throw new Error(`Raw credential literal refused in replicated memory "${currentPath}"`);
-        }
-      }
-      if (extraSecrets) {
-        for (const secret of extraSecrets) {
-          if (secret.length >= 6 && node.includes(secret)) {
-            throw new Error(`Vault secret literal refused in replicated memory "${currentPath}"`);
-          }
-        }
-      }
-      return;
-    }
-    if (Array.isArray(node)) {
-      for (let i = 0; i < node.length; i += 1) {
-        visit(`${currentPath}[${i}]`, node[i], depth + 1);
-      }
-      return;
-    }
-    if (node && typeof node === 'object') {
-      const rec = node as Record<string, unknown>;
-      for (const k of Object.getOwnPropertyNames(rec)) {
-        if (PROTOTYPE_KEYS.has(k.trim().toLowerCase())) {
-          throw new Error(`Prototype pollution key "${k}" refused in replicated memory "${currentPath}"`);
-        }
-        visit(`${currentPath}.${k}`, rec[k], depth + 1);
-      }
-    }
-  };
-  visit(path, value, 0);
-}
 
 function computeContentRevision(title: string, content: string, tags: readonly string[]): string {
   return createHash('sha256')
@@ -536,7 +466,7 @@ export function exportReplicableMemories(
 
 /**
  * Ingest a replicated memory entry using LWW `(lamport_rev, origin_node_id)` conflict resolution.
- * Enforces `assertNoRawSecretInReplica`, refuses private `'session'` scope and smuggled vectors,
+ * Refuses private `'session'` scope and smuggled vectors,
  * preserves `written_by`/provenance (never promoting non-owner memory to `'owner'`), and clears
  * any stale vector row so the receiving node re-embeds locally.
  */
@@ -574,15 +504,6 @@ export function ingestReplicatedMemory(
   if (!Number.isSafeInteger(entry.lamportRev) || entry.lamportRev < 0) {
     throw new Error(`Invalid lamportRev ${String(entry.lamportRev)} for replicated memory "${id}"`);
   }
-
-  // Enforce raw-secret rejection fail-closed across every text field.
-  assertNoRawSecretInReplica(`memory.${id}.title`, entry.title, options?.extraSecrets);
-  assertNoRawSecretInReplica(`memory.${id}.content`, entry.content, options?.extraSecrets);
-  assertNoRawSecretInReplica(`memory.${id}.tags`, entry.tags, options?.extraSecrets);
-  assertNoRawSecretInReplica(`memory.${id}.provenance`, entry.provenance, options?.extraSecrets);
-  if (entry.scopeId !== undefined) assertNoRawSecretInReplica(`memory.${id}.scopeId`, entry.scopeId, options?.extraSecrets);
-  if (entry.staleReason !== undefined) assertNoRawSecretInReplica(`memory.${id}.staleReason`, entry.staleReason, options?.extraSecrets);
-  if (entry.writtenBy !== undefined) assertNoRawSecretInReplica(`memory.${id}.writtenBy`, entry.writtenBy, options?.extraSecrets);
 
   const safeTitle = entry.title.trim().slice(0, 512);
   const safeContent = entry.content.trim().slice(0, 32_768);

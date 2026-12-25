@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test';
+import type { DriverAuthFlowSnapshot } from '@goodvibes/driver-core';
+import { answerCodex } from './codex-stand-in.ts';
 import { CodexAgentDriver, normalizeCodexModelId, type CodexSubprocessLike } from './index.ts';
 
 function makeStubCodex(onReq: (msg: Record<string, unknown>, send: (obj: Record<string, unknown>) => void) => void): CodexSubprocessLike {
@@ -19,7 +21,7 @@ function makeStubCodex(onReq: (msg: Record<string, unknown>, send: (obj: Record<
         const text = typeof data === 'string' ? data : new TextDecoder().decode(data);
         for (const line of text.split('\n')) {
           if (!line.trim()) continue;
-          onReq(JSON.parse(line) as Record<string, unknown>, send);
+          answerCodex(JSON.parse(line) as Record<string, unknown>, send, onReq);
         }
         return text.length;
       },
@@ -77,7 +79,7 @@ describe('Codex CLI approvalPolicy, requestUserInput, acceptForSession & live pr
         } else if (method === 'model/list') {
           send({ jsonrpc: '2.0', id, result: { data: [{ id: 'gpt-5-codex', displayName: 'GPT-5 Codex' }] } });
         } else if (method === 'account/read') {
-          send({ jsonrpc: '2.0', id, result: { account: { loggedIn: true, email: 'c@example.com', planType: 'plus' } } });
+          send({ jsonrpc: '2.0', id, result: { account: { type: 'chatgpt', email: 'c@example.com', planType: 'plus' }, requiresOpenaiAuth: true } });
         } else if (method === 'account/rateLimits/read') {
           send({ jsonrpc: '2.0', id, result: { rateLimits: { primary: { usedPercent: 31 }, secondary: { usedPercent: 12 } } } });
         }
@@ -256,6 +258,8 @@ describe('Codex CLI approvalPolicy, requestUserInput, acceptForSession & live pr
     let turnStartCount = 0;
     let sendCodex!: (o: Record<string, unknown>) => void;
     let resolveSecondTurnStart!: () => void;
+    let onSecondTurnStart!: () => void;
+    const secondTurnStart = new Promise<void>((resolve) => { onSecondTurnStart = resolve; });
     let staleApprovalDeclined = false;
     let turn2ApprovalCalled = 0;
     const staleCodexDriver = new CodexAgentDriver({
@@ -277,6 +281,7 @@ describe('Codex CLI approvalPolicy, requestUserInput, acceptForSession & live pr
             send({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'trn_ended_1', status: 'interrupted' } } });
           } else {
             resolveSecondTurnStart = () => send({ jsonrpc: '2.0', id, result: { turn: { id: 'trn_live_2' } } });
+            onSecondTurnStart();
           }
         }
       }),
@@ -297,7 +302,7 @@ describe('Codex CLI approvalPolicy, requestUserInput, acceptForSession & live pr
       },
       new AbortController().signal,
     );
-    await Promise.resolve();
+    await secondTurnStart;
     sendCodex({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { turnId: 'trn_ended_1', delta: 'STALE' } });
     sendCodex({ jsonrpc: '2.0', id: 'stale_req_1', method: 'item/commandExecution/requestApproval', params: { turnId: 'trn_ended_1', itemId: 'i_stale', command: 'rm -rf /tmp/bad' } });
     sendCodex({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'trn_ended_1', status: 'interrupted' } } });
@@ -358,17 +363,78 @@ describe('Codex CLI approvalPolicy, requestUserInput, acceptForSession & live pr
     const { join } = await import('node:path');
     const fakeHome = mkdtempSync(join(tmpdir(), 'gv-codex-home-'));
     try {
-      mkdirSync(join(fakeHome, '.codex'), { recursive: true });
-      writeFileSync(join(fakeHome, '.codex', 'auth.json'), '{}', 'utf8');
       const ciHomeDriver = new CodexAgentDriver({
         binaryPath: process.execPath,
         env: { home: fakeHome },
       });
+      expect(await ciHomeDriver.probeStatus()).toMatchObject({ authenticated: false, signInUnknown: true });
+      mkdirSync(join(fakeHome, '.codex'), { recursive: true });
+      writeFileSync(join(fakeHome, '.codex', 'auth.json'), '{}', 'utf8');
       const st = await ciHomeDriver.probeStatus();
       expect(st.authenticated).toBe(true);
     } finally {
       rmSync(fakeHome, { recursive: true, force: true });
     }
+  });
+
+  test('signs in in the browser, with a code when the browser is elsewhere, and with a key that no error repeats', async () => {
+    const asked: Array<Record<string, unknown>> = [];
+    let account: Record<string, unknown> | null = null;
+    let changes = 0;
+    let notify: (message: Record<string, unknown>) => void = () => {};
+    const driver = new CodexAgentDriver({
+      onAuthChanged: () => { changes += 1; },
+      spawnImpl: () => makeStubCodex((msg, send) => {
+        notify = send;
+        const { id, method } = msg;
+        const params = (msg['params'] ?? {}) as Record<string, unknown>;
+        if (method === 'initialize') send({ id, result: {} });
+        else if (method === 'account/read') send({ id, result: { account, requiresOpenaiAuth: true } });
+        else if (method === 'account/login/start') {
+          asked.push(params);
+          if (params['type'] === 'chatgpt') {
+            // Codex can say that a sign-in is over before it has said which one it began.
+            account = { type: 'chatgpt', email: 'c@example.com', planType: 'plus' };
+            send({ method: 'account/login/completed', params: { loginId: 'login_1', success: true, error: null } });
+            send({ id, result: { type: 'chatgpt', loginId: 'login_1', authUrl: 'https://auth.example.com/start' } });
+          } else if (params['type'] === 'chatgptDeviceCode') {
+            send({ id, result: { type: 'chatgptDeviceCode', loginId: 'login_2', verificationUrl: 'https://auth.example.com/device', userCode: 'ABCD-1234' } });
+          } else if (params['apiKey'] === 'key-that-works') {
+            account = { type: 'apiKey' };
+            send({ id, result: { type: 'apiKey' } });
+          } else send({ id, error: { code: -32600, message: `Incorrect API key provided: ${String(params['apiKey'])}` } });
+        } else if (method === 'account/login/cancel') {
+          asked.push(params);
+          send({ id, result: { status: 'canceled' } });
+        }
+      }),
+    });
+    const until = async (flowId: string, status: string): Promise<DriverAuthFlowSnapshot> => {
+      for (;;) {
+        const flow = driver.getAuthFlow(flowId);
+        if (flow?.status === status) return flow;
+        await new Promise((resolve) => { setImmediate(resolve); });
+      }
+    };
+
+    await until((await driver.startAuthLogin({ method: 'chatgpt' })).flowId, 'signed-in');
+    expect(changes).toBe(1);
+    expect(await driver.authStatus()).toMatchObject({ loggedIn: true, email: 'c@example.com', subscriptionType: 'plus' });
+
+    const withCode = await driver.startAuthLogin({ method: 'chatgpt', remote: true });
+    expect((await until(withCode.flowId, 'waiting')).step).toEqual({ kind: 'code', url: 'https://auth.example.com/device', code: 'ABCD-1234' });
+    notify({ method: 'account/login/completed', params: { loginId: 'login_1', success: true, error: null } });
+    expect(await driver.cancelAuthLogin(withCode.flowId)).toBe(true);
+    expect(asked.at(-1)).toEqual({ loginId: 'login_2' });
+
+    const withKey = await driver.startAuthLogin({ method: 'api-key' });
+    await until(withKey.flowId, 'waiting');
+    const refused = driver.answerAuthLogin(withKey.flowId, { kind: 'form', values: { apiKey: 'key-that-is-wrong' } });
+    await expect(refused).rejects.toThrow(/^Codex did not take this API key\.$/);
+    await driver.answerAuthLogin(withKey.flowId, { kind: 'form', values: { apiKey: 'key-that-works' } });
+    await until(withKey.flowId, 'signed-in');
+    expect(changes).toBe(2);
+    expect(await driver.authStatus()).toMatchObject({ loggedIn: true, detail: 'with an API key' });
   });
 
   test('C--4: normalizeCodexModelId strips openai-codex/, openai:, openai-codex: across thread/start and turn/start, and after setModel', async () => {

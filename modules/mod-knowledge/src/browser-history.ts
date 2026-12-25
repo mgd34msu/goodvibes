@@ -15,7 +15,7 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
-import { sanitizeHistoryTitle, sanitizeHistoryUrl } from '@goodvibes/redaction';
+import { readHistoryUrl } from '@goodvibes/redaction';
 
 /**
  * Local browser history & bookmark discovery and safe read-only ingestion
@@ -364,7 +364,6 @@ function readChromiumBookmarks(
   limit: number,
   sinceMs = 0,
   maxBytes = MAX_BOOKMARKS_FILE_BYTES,
-  extraSecrets?: readonly string[],
 ): BrowserHistoryEntry[] {
   const entries: BrowserHistoryEntry[] = [];
   try {
@@ -376,7 +375,7 @@ function readChromiumBookmarks(
       if (!node || typeof node !== 'object' || entries.length >= MAX_BOOKMARK_WALK_ENTRIES || depth > 32) return;
       const obj = node as Record<string, unknown>;
       if (obj['type'] === 'url' && typeof obj['url'] === 'string') {
-        const clean = sanitizeHistoryUrl(obj['url'], extraSecrets);
+        const clean = readHistoryUrl(obj['url']);
         if (clean) {
           const lastVisitAt = typeof obj['date_added'] === 'string'
             ? chromeTimestampToUnixMs(Number(obj['date_added']))
@@ -387,7 +386,7 @@ function readChromiumBookmarks(
             entries.push({
               url: clean.url,
               domain: clean.domain,
-              title: sanitizeHistoryTitle(typeof obj['name'] === 'string' ? obj['name'] : undefined, clean.domain, extraSecrets),
+              title: (typeof obj['name'] === 'string' && obj['name'].trim()) || clean.domain,
               visitCount: 1,
               lastVisitAt,
               source: 'bookmark',
@@ -634,7 +633,6 @@ function readSafariBookmarks(
   limit: number,
   sinceMs = 0,
   maxBytes = MAX_BOOKMARKS_FILE_BYTES,
-  extraSecrets?: readonly string[],
 ): BrowserHistoryEntry[] {
   const entries: BrowserHistoryEntry[] = [];
   try {
@@ -646,7 +644,7 @@ function readSafariBookmarks(
       if (!node || typeof node !== 'object' || entries.length >= MAX_BOOKMARK_WALK_ENTRIES || depth > 32) return;
       const obj = node as Record<string, unknown>;
       if (obj['WebBookmarkType'] === 'WebBookmarkTypeLeaf' && typeof obj['URLString'] === 'string') {
-        const clean = sanitizeHistoryUrl(obj['URLString'], extraSecrets);
+        const clean = readHistoryUrl(obj['URLString']);
         if (clean) {
           const uriDict = obj['URIDictionary'] && typeof obj['URIDictionary'] === 'object'
             ? (obj['URIDictionary'] as Record<string, unknown>)
@@ -667,7 +665,7 @@ function readSafariBookmarks(
             entries.push({
               url: clean.url,
               domain: clean.domain,
-              title: sanitizeHistoryTitle(rawTitle, clean.domain, extraSecrets),
+              title: rawTitle,
               visitCount: 1,
               lastVisitAt: added,
               source: 'bookmark',
@@ -693,7 +691,6 @@ export function readBrowserProfileEntries(
     readonly limit?: number | undefined;
     readonly sinceMs?: number | undefined;
     readonly maxFileBytes?: number | undefined;
-    readonly extraSecrets?: readonly string[] | undefined;
   },
 ): BrowserHistoryEntry[] {
   const rawLimit = typeof opts?.limit === 'number' && Number.isFinite(opts.limit) ? opts.limit : 200;
@@ -706,7 +703,6 @@ export function readBrowserProfileEntries(
     : undefined;
   const maxDbBytes = rawMaxBytes !== undefined ? Math.min(rawMaxBytes, MAX_BROWSER_DB_BYTES) : MAX_BROWSER_DB_BYTES;
   const maxBookmarksBytes = rawMaxBytes !== undefined ? Math.min(rawMaxBytes, MAX_BOOKMARKS_FILE_BYTES) : MAX_BOOKMARKS_FILE_BYTES;
-  const extraSecrets = opts?.extraSecrets;
   const results: BrowserHistoryEntry[] = [];
 
   if (profile.historyDbPath && existsSync(profile.historyDbPath)) {
@@ -720,12 +716,12 @@ export function readBrowserProfileEntries(
           return rows.flatMap((r) => {
             const ts = chromeTimestampToUnixMs(r.last_visit_time);
             if (sinceMs > 0 && ts < sinceMs) return [];
-            const clean = sanitizeHistoryUrl(r.url, extraSecrets);
+            const clean = readHistoryUrl(r.url);
             if (!clean) return [];
             return [{
               url: clean.url,
               domain: clean.domain,
-              title: sanitizeHistoryTitle(r.title, clean.domain, extraSecrets),
+              title: r.title?.trim() || clean.domain,
               visitCount: Math.max(1, r.visit_count || 1),
               lastVisitAt: ts,
               source: 'history' as const,
@@ -742,12 +738,12 @@ export function readBrowserProfileEntries(
           for (const r of rows) {
             const ts = r.last_visit_date ? Math.floor(r.last_visit_date / 1000) : 0;
             if (sinceMs > 0 && ts < sinceMs) continue;
-            const clean = sanitizeHistoryUrl(r.url, extraSecrets);
+            const clean = readHistoryUrl(r.url);
             if (!clean) continue;
             out.push({
               url: clean.url,
               domain: clean.domain,
-              title: sanitizeHistoryTitle(r.title, clean.domain, extraSecrets),
+              title: r.title?.trim() || clean.domain,
               visitCount: Math.max(1, r.visit_count ?? 1),
               lastVisitAt: ts,
               source: 'history',
@@ -771,12 +767,12 @@ export function readBrowserProfileEntries(
               if (!b.url) continue;
               const ts = b.date_added ? Math.floor(b.date_added / 1000) : 0;
               if (sinceMs > 0 && (ts === 0 || ts < sinceMs)) continue;
-              const clean = sanitizeHistoryUrl(b.url, extraSecrets);
+              const clean = readHistoryUrl(b.url);
               if (!clean) continue;
               out.push({
                 url: clean.url,
                 domain: clean.domain,
-                title: sanitizeHistoryTitle(b.btitle ?? b.ptitle, clean.domain, extraSecrets),
+                title: (b.btitle ?? b.ptitle)?.trim() || clean.domain,
                 visitCount: 1,
                 lastVisitAt: ts,
                 source: 'bookmark',
@@ -803,12 +799,12 @@ export function readBrowserProfileEntries(
         return rows.flatMap((r) => {
           const ts = safariTimestampToUnixMs(r.visit_time);
           if (sinceMs > 0 && ts < sinceMs) return [];
-          const clean = sanitizeHistoryUrl(r.url, extraSecrets);
+          const clean = readHistoryUrl(r.url);
           if (!clean) return [];
           return [{
             url: clean.url,
             domain: clean.domain,
-            title: sanitizeHistoryTitle(r.title, clean.domain, extraSecrets),
+            title: r.title?.trim() || clean.domain,
             visitCount: Math.max(1, r.visit_count || 1),
             lastVisitAt: ts,
             source: 'history' as const,
@@ -824,9 +820,9 @@ export function readBrowserProfileEntries(
 
   if (profile.bookmarksPath && existsSync(profile.bookmarksPath)) {
     if (profile.family === 'safari') {
-      results.push(...readSafariBookmarks(profile.bookmarksPath, profile.browser, limit, sinceMs, maxBookmarksBytes, extraSecrets));
+      results.push(...readSafariBookmarks(profile.bookmarksPath, profile.browser, limit, sinceMs, maxBookmarksBytes));
     } else if (profile.family === 'chromium') {
-      results.push(...readChromiumBookmarks(profile.bookmarksPath, profile.browser, limit, sinceMs, maxBookmarksBytes, extraSecrets));
+      results.push(...readChromiumBookmarks(profile.bookmarksPath, profile.browser, limit, sinceMs, maxBookmarksBytes));
     }
   }
 

@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactPaymentCards } from '@goodvibes/redaction';
 import { MOD_PAYMENTS_CHECKOUT_MIGRATIONS, MOD_PAYMENTS_VAULT_MIGRATIONS } from './migrations.ts';
 import { paymentReplyBattery, securityCodeReplyBattery } from './batteries.ts';
 import type { CardMaterialStore } from './card-material.ts';
@@ -133,8 +133,8 @@ export function assertNoRawCardOrCvv(value: string, field: string): void {
  * Defense-in-depth sanitizer for confirmed real-money ledger entries so a completed charge
  * can never fail to persist into `mod_payment_ledger` due to PAN/CVV-like patterns.
  */
-export function sanitizePaymentLedgerText(value: string, extraSecrets?: readonly string[]): string {
-  const cleaned = stripInvisibleFormatChars(redactLocalText(value, extraSecrets));
+export function sanitizePaymentLedgerText(value: string): string {
+  const cleaned = stripInvisibleFormatChars(redactPaymentCards(value));
   return hideCardData(cleaned.replace(/\[REDACTED_CVV\]/gi, '[REDACTED_CODE]')).trim();
 }
 
@@ -177,7 +177,6 @@ export class PurchaseWindowManager {
     private readonly cardStore?: CardMaterialStore,
     private readonly judgmentPort?: () => JudgmentPort | undefined,
     private readonly redactor?: CardFieldGuard,
-    private readonly getExtraSecrets?: () => readonly string[],
   ) {
     runSchemaMigrations(this.db, 'mod-payments-checkout', MOD_PAYMENTS_CHECKOUT_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
@@ -255,8 +254,7 @@ export class PurchaseWindowManager {
     const expiresAt = now + Math.max(60_000, Math.min(input.ttlMs ?? 15 * 60_000, 60 * 60_000));
     const currency = normalizeCurrencyCode(input.currency);
     const merchantDomain = input.merchantDomain.trim().toLowerCase();
-    const rawMerchantName = redactLocalText(input.merchantName.trim(), this.getExtraSecrets?.());
-    const merchantName = this.redactor ? this.redactor.redact(rawMerchantName) : rawMerchantName;
+    const merchantName = this.withoutCards(input.merchantName.trim());
     const sessionId = input.sessionId?.trim() || undefined;
     const itemDigest = input.itemDigest
       ?? (input.item !== undefined ? computeVerificationItemDigest(input.item, input.quantity ?? 1) : undefined);
@@ -354,13 +352,14 @@ export class PurchaseWindowManager {
     return rawTotal <= 0 ? 0 : Math.ceil(rawTotal * 100 - 1e-9) / 100;
   }
 
+  private withoutCards(text: string, sessionId?: string): string {
+    const masked = redactPaymentCards(text);
+    return this.redactor ? this.redactor.redact(masked, sessionId) : masked;
+  }
+
   recordJournal(windowId: string, sessionId: string, phase: string, detail: string): CheckoutJournalEntry {
     const id = `pjn_${randomUUID().slice(0, 10)}`;
-    const extra = this.getExtraSecrets?.();
-    const scrubbed = this.redactor
-      ? this.redactor.redact(redactLocalText(detail, extra), sessionId)
-      : redactLocalText(detail, extra);
-    const safeDetail = scrubbed.slice(0, 500);
+    const safeDetail = this.withoutCards(detail, sessionId).slice(0, 500);
     const createdAt = Date.now();
     this.db.query(
       'INSERT INTO mod_payment_checkout_journal (id, window_id, session_id, phase, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)',
@@ -419,15 +418,14 @@ export class PurchaseWindowManager {
     ) {
       throw new Error('Refused opening payment window containing live card material.');
     }
-    const extra = this.getExtraSecrets?.();
-    const merchantName = redactLocalText(input.merchantName.trim(), extra);
+    const merchantName = input.merchantName.trim();
     const merchantDomain = extractCanonicalHostname(input.merchantDomain);
     if (!merchantDomain || !registrableDomain(merchantDomain)) {
       throw new Error(
         `Refused opening payment window: invalid merchantDomain "${input.merchantDomain}" (must be a valid registrable DNS hostname or HTTP(S) URL; IP literals, bare public suffixes, and malformed domains are refused).`,
       );
     }
-    const summary = redactLocalText(input.summary.trim(), extra);
+    const summary = input.summary.trim();
 
     this.db.query(
       `INSERT INTO mod_payment_windows
@@ -513,10 +511,7 @@ export class PurchaseWindowManager {
     const existingWin = note ? this.getWindow(windowId) : null;
     const now = Date.now();
     const terminal = TERMINAL_WINDOW_STATES.has(toState);
-    const extra = this.getExtraSecrets?.();
-    const safeNote = note
-      ? (this.redactor ? this.redactor.redact(redactLocalText(note, extra), existingWin?.sessionId) : redactLocalText(note, extra))
-      : null;
+    const safeNote = note ? this.withoutCards(note, existingWin?.sessionId) : null;
     const placeholders = allowedFrom.map(() => '?').join(', ');
     const res = this.db.query(
       `UPDATE mod_payment_windows
@@ -782,15 +777,10 @@ export class PurchaseWindowManager {
 
     // H-7: Build external-LLM reply payloads from invisible-stripped text AND redact both 3-4 digit
     // unarmed CVVs and 5-8 digit 3DS bank OTP codes (contiguous or space/dash-grouped) before judgmentPort.
-    const scrubReplyForJudgment = (cleanedInput: string, sessionId: string): string => {
-      const extra = this.getExtraSecrets?.();
-      const base = this.redactor
-        ? this.redactor.redact(redactLocalText(cleanedInput, extra), sessionId)
-        : redactLocalText(cleanedInput, extra);
-      return base
+    const scrubReplyForJudgment = (cleanedInput: string, sessionId: string): string =>
+      this.withoutCards(cleanedInput, sessionId)
         .replace(OTP_GROUPED_DIGITS_RE, '[REDACTED_CODE]')
         .replace(OTP_OR_CVV_DIGITS_RE, '[REDACTED_CODE]');
-    };
 
     // Security code step
     if (active.state === 'awaiting_security_code') {
@@ -896,10 +886,9 @@ export class PurchaseWindowManager {
 
     const port = this.judgmentPort?.();
     if (port) {
-      const extra = this.getExtraSecrets?.();
       const scrubbedReply = scrubReplyForJudgment(cleanedApprovalReply, active.sessionId);
       const rawSummary = `${active.merchantName} ${formatMinorUnits(active.totalMinor, active.currency)} — ${active.summary}`;
-      const scrubbedSummary = this.redactor ? this.redactor.redact(redactLocalText(rawSummary, extra), active.sessionId) : redactLocalText(rawSummary, extra);
+      const scrubbedSummary = this.withoutCards(rawSummary, active.sessionId);
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(new Error('Payment reply classification timed out')), 15_000);
       unrefTimer(timer);

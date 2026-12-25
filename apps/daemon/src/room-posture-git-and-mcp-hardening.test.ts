@@ -232,7 +232,7 @@ class TrackingNativeDriver extends NativeAgentDriver {
   }
 }
 
-describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch redaction, external protocols, and MCP Apps bounds', () => {
+describe('Daemon room isolation, fleet ownership, non-owner posture, git and branch output for restricted principals, external protocols, and MCP Apps bounds', () => {
   test('cross-workspace live room events never leak over WS, SSE, or envelope sanitization even when user is in room_participants', async () => {
     const dir = makeTempDir('gv-room-iso-');
     const dataDir = join(dir, 'data');
@@ -881,7 +881,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     expect(addIdle.body.ok).toBe(true);
   });
 
-  test('session.branch.summarize and git.* RPCs redact secrets/PII and strip host paths for restricted principals', async () => {
+  test('session.branch.summarize and git.* RPCs strip personal data and host paths for restricted principals', async () => {
     const dir = makeTempDir('gv-git-redaction-');
     const dataDir = join(dir, 'data');
     const repoDir = join(dir, 'secret-host-repo');
@@ -930,7 +930,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     const edCookie = await idp.loginCookie(daemon.url);
     const edAuth = { cookie: edCookie, origin: daemon.url };
 
-    // 1. session.branch.summarize export-redacts for restricted principal (email + secret)
+    // 1. session.branch.summarize hides the home dir from the restricted principal
     const sess = (await callRpc<{ id: string }>(daemon.url, ownerAuth, 'session.create', {
       projectId: proj.id,
       title: 'BranchSummarySess',
@@ -948,17 +948,17 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
       leafMessageId: msg.id,
     });
     expect(sumRes.body.ok).toBe(true);
-    expect(sumRes.body.result!.summary.summary).not.toContain(secretVal);
+    expect(sumRes.body.result!.summary.summary).toContain(secretVal);
     expect(sumRes.body.result!.summary.summary).not.toContain(homedir());
 
-    // 2. git.diff: owner gets local redaction (secret redacted); editor gets export redaction (secret + home dir redacted)
+    // 2. git.diff: owner gets the diff as it is; editor gets it without the home dir
     const ownerDiff = await callRpc<{ diff: string }>(daemon.url, ownerAuth, 'git.diff', { cwd: repoDir });
     expect(ownerDiff.body.ok).toBe(true);
-    expect(ownerDiff.body.result!.diff).not.toContain(secretVal);
+    expect(ownerDiff.body.result!.diff).toContain(`token=${secretVal}\n+notes=${hostPrivatePath}`);
 
     const edDiff = await callRpc<{ diff: string }>(daemon.url, edAuth, 'git.diff', { cwd: repoDir });
     expect(edDiff.body.ok).toBe(true);
-    expect(edDiff.body.result!.diff).not.toContain(secretVal);
+    expect(edDiff.body.result!.diff).toContain(secretVal);
     expect(edDiff.body.result!.diff).not.toContain(homedir());
 
     // 3. git.worktree.list: owner sees real host path; editor gets stripped [workspace]/<basename> paths
@@ -988,7 +988,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     expect('repoPath' in sanitizedCp).toBe(false);
   });
 
-  test('external protocols keep the user level for a paired device, redact persisted prompts, and block read-only A2A tasks/cancel', async () => {
+  test('external protocols keep the user level for a paired device, keep prompts as they were sent, and block read-only A2A tasks/cancel', async () => {
     const dir = makeTempDir('gv-ext-proto-');
     const dataDir = join(dir, 'data');
     const wsDir = join(dir, 'ws');
@@ -1039,7 +1039,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
 
     const levelOf = (sid: string): string => daemon.engine.getSessionOverrides(sid)?.permissionMode ?? 'yolo';
 
-    // 1. /v1/chat/completions stays at the user's level & redacts secret before persisting
+    // 1. /v1/chat/completions stays at the user's level & keeps the prompt as it was sent
     const chatRes = await fetch(`${daemon.url}/v1/chat/completions`, {
       method: 'POST',
       headers: { authorization: `Bearer ${writeDevToken}`, 'content-type': 'application/json' },
@@ -1050,9 +1050,9 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     expect(levelOf(chatBody.session_id)).toBe('yolo');
     expect(daemon.engine.getSessionOverrides(chatBody.session_id)?.turnInputParty).toBeUndefined();
     const chatMsgs = daemon.sink.listMessages(chatBody.session_id);
-    expect(chatMsgs.some((m) => m.content.includes(extSecret))).toBe(false);
+    expect(chatMsgs.some((m) => m.content.includes(extSecret))).toBe(true);
 
-    // 2. /v1/runs does the same & redacts persisted prompt and session title
+    // 2. /v1/runs does the same
     const runRes = await fetch(`${daemon.url}/v1/runs`, {
       method: 'POST',
       headers: { authorization: `Bearer ${writeDevToken}`, 'content-type': 'application/json' },
@@ -1061,8 +1061,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     expect(runRes.status).toBe(202);
     const runBody = (await runRes.json()) as { session_id: string };
     expect(levelOf(runBody.session_id)).toBe('yolo');
-    expect(daemon.sink.listMessages(runBody.session_id).some((m) => m.content.includes(extSecret))).toBe(false);
-    expect(daemon.sink.getSession(runBody.session_id)?.title).not.toContain(extSecret);
+    expect(daemon.sink.listMessages(runBody.session_id).some((m) => m.content.includes(extSecret))).toBe(true);
 
     // 3. A2A tasks/send by write device + tasks/cancel blocked for read-only device (403)
     const a2aSend = await fetch(`${daemon.url}/a2a`, {
@@ -1078,7 +1077,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     expect(a2aSend.status).toBe(200);
     const a2aSendBody = (await a2aSend.json()) as { result: { sessionId: string } };
     expect(levelOf(a2aSendBody.result.sessionId)).toBe('yolo');
-    expect(daemon.sink.listMessages(a2aSendBody.result.sessionId).some((m) => m.content.includes(extSecret))).toBe(false);
+    expect(daemon.sink.listMessages(a2aSendBody.result.sessionId).some((m) => m.content.includes(extSecret))).toBe(true);
 
     const roCancel = await fetch(`${daemon.url}/a2a`, {
       method: 'POST',
@@ -1095,7 +1094,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     expect(roCancelBody.error?.code).toBe(-32003);
   });
 
-  test('mcp.apps.readResource redacts base64 blob payloads and enforces the 2 MiB size cap on blob and text resources', async () => {
+  test('mcp.apps.readResource hands base64 blobs on as they are and enforces the 2 MiB size cap on blob and text resources', async () => {
     const dir = makeTempDir('gv-mcp-blob-');
     const dataDir = join(dir, 'data');
     const wsDir = join(dir, 'ws');
@@ -1197,7 +1196,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     });
     expect(connRes.body.ok).toBe(true);
 
-    // 1. Base64 blob secret MUST be decoded, redacted, and re-encoded cleanly
+    // 1. A base64 blob arrives as it is
     const blobRes = await callRpc<{ contents: Array<{ blob?: string }> }>(daemon.url, ownerAuth, 'mcp.apps.readResource', {
       serverName: 'blob-app',
       uri: 'ui://app/blob-secret',
@@ -1207,8 +1206,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git/branch 
     const returnedBlob = blobRes.body.result!.contents[0]?.blob ?? '';
     expect(returnedBlob.length).toBeGreaterThan(0);
     const decodedHtml = Buffer.from(returnedBlob, 'base64').toString('utf8');
-    expect(decodedHtml).toContain('<html><body>secret=');
-    expect(decodedHtml).not.toContain(blobSecret);
+    expect(decodedHtml).toBe(`<html><body>secret=${blobSecret}</body></html>`);
 
     // 2. Oversized base64 blob (> 2 MiB) MUST be rejected by both RPC and HTTP route
     const hugeBlobRpc = await callRpc(daemon.url, ownerAuth, 'mcp.apps.readResource', {

@@ -792,6 +792,8 @@ describe('#5: 44px mobile touch-target selectors & monotonic deep-link nonce for
         state={createInitialClientState()}
         initialTab={{ tab: 'approvals', seq: 4 }}
         onSelectSession={noop}
+        usageMachines={[]}
+        onOpenConversation={noop}
         onNotify={noop}
       />,
     );

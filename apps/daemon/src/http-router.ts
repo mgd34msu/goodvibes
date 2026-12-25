@@ -33,6 +33,9 @@ import {
 } from './http/shared.ts';
 import { createWebhookRouteHandlers } from './http/webhooks.ts';
 
+/** How long a connection may be silent while nobody works on an answer for it. */
+const IDLE_SECONDS = 10;
+
 export {
   isLoopbackPeerSameUid,
   LOCAL_BOOTSTRAP_HEADER,
@@ -631,9 +634,14 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       // Allow up to MAX_HANDOFF_V2_BYTES (64 MiB) for `/api/handoff/upload`; all other routes
       // enforce strict bounded stream reads at MAX_RPC_BODY_BYTES (2 MiB) or 16 KiB.
       maxRequestBodySize: MAX_HANDOFF_V2_BYTES,
-      fetch(req, srv) {
+      idleTimeout: IDLE_SECONDS,
+      async fetch(req, srv) {
         const reqIp = srv.requestIP(req);
-        return handleHttpRequest(req, {
+        // Bun counts a connection as idle while a request without a body is worked on, and while a stream is silent.
+        // With a body it does so only until that has arrived.
+        const hasBody = req.headers.has('transfer-encoding') || Number(req.headers.get('content-length') ?? 0) > 0;
+        if (!hasBody) srv.timeout(req, 0);
+        const response = await handleHttpRequest(req, {
           boundPort: srv.port ?? requestedPort,
           remoteAddress: reqIp?.address ?? '',
           remotePort: reqIp?.port,
@@ -642,6 +650,9 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
             ...(opts.headers ? { headers: opts.headers } : {}),
           }),
         });
+        // The limit stays with the connection, which may be kept for further requests.
+        if (response) srv.timeout(req, response.headers.get('content-type')?.startsWith('text/event-stream') ? 0 : IDLE_SECONDS);
+        return response;
       },
       websocket: rpcSseWs.createBunWebsocketHandler(),
     });

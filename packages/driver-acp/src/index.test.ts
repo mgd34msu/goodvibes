@@ -88,19 +88,15 @@ describe('driver-acp', () => {
 
   test('an agent of protocol version 2 ends its reply with a report, after it has answered the prompt', async () => {
     const received: string[] = [];
-    let isSignedIn = false;
     const driver = new AcpAgentDriver({
       command: ['fake-acp'],
       spawnImpl: () => createFakeAcpProcess((msg, emit) => {
         const report = (update: Record<string, unknown>): void => emit({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-2', update } });
         received.push(String(msg['method']));
         if (msg['method'] === 'initialize') {
-          emit({ jsonrpc: '2.0', id: msg['id'], result: { protocolVersion: 2, info: { name: 'fake' }, authMethods: [{ methodId: 'browser', name: 'Browser' }], capabilities: { session: {} } } });
-        } else if (msg['method'] === 'auth/login') {
-          isSignedIn = true;
-          emit({ jsonrpc: '2.0', id: msg['id'], result: {} });
+          emit({ jsonrpc: '2.0', id: msg['id'], result: { protocolVersion: 2, info: { name: 'fake' }, capabilities: { session: {} } } });
         } else if (msg['method'] === 'session/new') {
-          emit({ jsonrpc: '2.0', id: msg['id'], ...(isSignedIn ? { result: { sessionId: 'acp-2' } } : { error: { code: -32000, message: 'Sign in' } }) });
+          emit({ jsonrpc: '2.0', id: msg['id'], result: { sessionId: 'acp-2' } });
         } else if (msg['method'] === 'session/prompt') {
           emit({ jsonrpc: '2.0', id: msg['id'], result: { messageId: 'user-1' } });
           report({ sessionUpdate: 'state_update', state: 'running' });
@@ -113,7 +109,7 @@ describe('driver-acp', () => {
     const session = await driver.startSession({ sessionId: 's2', cwd: '/tmp' });
     const callbacks = { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true };
     expect((await session.sendTurn('Hi', callbacks, new AbortController().signal)).content).toBe('One two');
-    expect(received).toEqual(['initialize', 'session/new', 'auth/login', 'session/new', 'session/prompt']);
+    expect(received).toEqual(['initialize', 'session/new', 'session/prompt']);
     await session.stop();
   });
 
@@ -694,7 +690,11 @@ describe('driver-acp', () => {
                   if (method === 'initialize') {
                     emit({ jsonrpc: '2.0', id: msg['id'], result: { protocolVersion: 1 } });
                   } else if (method === 'session/new') {
-                    emit({ jsonrpc: '2.0', id: msg['id'], result: { sessionId: 'acp-r12' } });
+                    const options = [{ value: 'low' }, { value: 'high' }];
+                    emit({ jsonrpc: '2.0', id: msg['id'], result: {
+                      sessionId: 'acp-r12',
+                      configOptions: [{ id: 'thought_level', category: 'thought_level', type: 'select', currentValue: 'low', options }],
+                    } });
                   } else if (method === 'session/set_config_option' && params['configId'] === 'model') {
                     if (crashMethod === 'model_config') {
                       closeStdout();

@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { answerCodex } from './codex-stand-in.ts';
 import { CodexAgentDriver, type CodexSubprocessLike } from './index.ts';
 
 function createCodexStub(onMessage: (msg: Record<string, unknown>, send: (obj: Record<string, unknown>) => void) => void): {
@@ -32,7 +33,7 @@ function createCodexStub(onMessage: (msg: Record<string, unknown>, send: (obj: R
           if (!line.trim()) continue;
           const parsed = JSON.parse(line) as Record<string, unknown>;
           received.push(parsed);
-          onMessage(parsed, send);
+          answerCodex(parsed, send, onMessage);
         }
       },
     },
@@ -82,6 +83,8 @@ describe('CodexAgentDriver interrupt approval abort, the model list, and callbac
     const waitInterruptSeen = new Promise<void>((r) => {
       interruptSeen = r;
     });
+    let onTurnStart!: () => void;
+    const turnStarted = new Promise<void>((resolve) => { onTurnStart = resolve; });
 
     const driver = new CodexAgentDriver({
       binaryPath: '/usr/bin/codex',
@@ -93,6 +96,7 @@ describe('CodexAgentDriver interrupt approval abort, the model list, and callbac
             send({ jsonrpc: '2.0', id: msg['id'], result: { thread: { id: 'thr_1' } } });
           } else if (msg['method'] === 'turn/start') {
             send({ jsonrpc: '2.0', id: msg['id'], result: { turn: { id: 'turn_1' } } });
+            onTurnStart();
           } else if (msg['method'] === 'turn/interrupt') {
             send({ jsonrpc: '2.0', id: msg['id'], result: {} });
             interruptSeen();
@@ -137,9 +141,7 @@ describe('CodexAgentDriver interrupt approval abort, the model list, and callbac
       new AbortController().signal,
     );
 
-    // Wait for turn/start to settle so activeTurnId is populated
-    await Promise.resolve();
-    await Promise.resolve();
+    await turnStarted;
 
     // Send an in-flight command approval request
     stub.send({
@@ -196,6 +198,7 @@ describe('CodexAgentDriver interrupt approval abort, the model list, and callbac
     let turns = 0;
     let interrupts = 0;
     let onInterrupt = (): void => {};
+    let onTurnStart = (): void => {};
     const driver = new CodexAgentDriver({
       binaryPath: '/usr/bin/codex',
       spawnImpl: () => {
@@ -206,6 +209,7 @@ describe('CodexAgentDriver interrupt approval abort, the model list, and callbac
             turns += 1;
             // The first one is stopped before Codex has given it an id.
             if (turns > 1) send({ id, result: { turn: { id: `turn_${turns}` } } });
+            onTurnStart();
           } else if (method === 'turn/interrupt') {
             interrupts += 1;
             expect((params as Record<string, unknown>)['turnId']).toBe(`turn_${turns}`);
@@ -224,7 +228,9 @@ describe('CodexAgentDriver interrupt approval abort, the model list, and callbac
     let isSettled = false;
     const taken = new Promise<void>((resolve) => { onInterrupt = resolve; });
     const press = new AbortController();
+    const begun = new Promise<void>((resolve) => { onTurnStart = resolve; });
     const first = session.sendTurn('one', callbacks, press.signal).finally(() => { isSettled = true; });
+    await begun;
     press.abort();
     const started = stub.received.find(({ method }) => method === 'turn/start');
     stub.send({ id: started?.['id'], result: { turn: { id: 'turn_1' } } });
@@ -236,7 +242,9 @@ describe('CodexAgentDriver interrupt approval abort, the model list, and callbac
 
     const takenAgain = new Promise<void>((resolve) => { onInterrupt = resolve; });
     // A stopped reply does not count toward maxTurns.
+    const begunAgain = new Promise<void>((resolve) => { onTurnStart = resolve; });
     const second = session.sendTurn('two', callbacks, new AbortController().signal);
+    await begunAgain;
     const stopped = session.interrupt!();
     await takenAgain;
     await session.interrupt!({ isForced: true });

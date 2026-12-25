@@ -619,6 +619,21 @@ export function assertNotGoodVibesProductHome(resolvedPath: string, label = 'pat
 }
 
 /**
+ * Whether a path is one of GoodVibes' own databases, or one of SQLite's files beside it. The service must not open
+ * these by itself, not even to read: closing any handle on them drops the locks SQLite holds on them in this process.
+ * The next program that opens the database then takes it for unused and deletes the log the service still writes to.
+ */
+export function isGoodVibesDatabaseFile(path: string): boolean {
+  if (!/\.(?:db|sqlite)(?:-wal|-shm|-journal)?$/i.test(path)) return false;
+  try {
+    assertNotGoodVibesProductHome(path);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/**
  * Resolve `rawPath` through symlinks and reject system root directories, system subtrees,
  * and shared world-writable temp roots (`/tmp`, `/private/tmp`, `/var/tmp`, `/private/var/tmp`, `/dev/shm`)
  * so no sandbox backend can overmount host system or shared temp paths.

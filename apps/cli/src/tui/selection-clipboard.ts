@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { redactLocalText } from '@goodvibes/redaction';
 import { spawnContainedProcess } from '@goodvibes/sandbox';
 import { readRegularPrivateFile, writePrivateJsonAtomic, writePrivateTextAtomic } from '../private-state-file.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
@@ -510,7 +509,7 @@ export class BookmarkStore {
       this.save(data);
       return { bookmarked: false };
     }
-    const safeLabel = sanitizeDisplayText(redactLocalText(label)).slice(0, 120);
+    const safeLabel = sanitizeDisplayText(label).slice(0, 120);
     const rec: BookmarkRecord = { key, label: safeLabel, createdAt: new Date().toISOString() };
     data.items.unshift(rec);
     this.save(data);
@@ -528,10 +527,9 @@ export class BookmarkStore {
 
   saveToFile(rawContent: string, ext = 'txt', key?: string): string {
     const safeExt = /^[a-z0-9]{1,8}$/i.test(ext) ? ext.toLowerCase() : 'txt';
-    const sanitized = redactLocalText(rawContent);
-    const slug = createHash('sha256').update(key ?? sanitized).digest('hex').slice(0, 12);
+    const slug = createHash('sha256').update(key ?? rawContent).digest('hex').slice(0, 12);
     const outPath = join(this.savedDir, `block-${slug}.${safeExt}`);
-    writePrivateTextAtomic(outPath, sanitized, 'saved block');
+    writePrivateTextAtomic(outPath, rawContent, 'saved block');
     if (key) {
       const data = this.load();
       const idx = data.items.findIndex((i) => i.key === key);
@@ -539,13 +537,13 @@ export class BookmarkStore {
         const existing = data.items[idx]!;
         data.items[idx] = {
           ...existing,
-          label: sanitizeDisplayText(redactLocalText(existing.label)).slice(0, 120),
+          label: sanitizeDisplayText(existing.label).slice(0, 120),
           savedPath: outPath,
         };
       } else {
         data.items.unshift({
           key,
-          label: sanitizeDisplayText(redactLocalText(sanitized.trim().split('\n', 1)[0] ?? '')).slice(0, 80) || key,
+          label: sanitizeDisplayText(rawContent.trim().split('\n', 1)[0] ?? '').slice(0, 80) || key,
           savedPath: outPath,
           createdAt: new Date().toISOString(),
         });

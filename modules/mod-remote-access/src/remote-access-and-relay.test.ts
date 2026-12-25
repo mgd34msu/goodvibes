@@ -2260,10 +2260,9 @@ describe('mod-remote-access', () => {
       }
     }
 
-    // 8. [P2-5] dispatchPush redacts title, body, AND nested input.data using getExtraSecrets
+    // 8. [P2-5] dispatchPush gives the user's own device title, body, AND nested input.data as they are
     {
       const db = new Database(':memory:');
-      const dynamicSecret = 'dyn_push_vault_secret_alpha_991122';
       const delivered: Array<{ title: string; body: string; data?: Readonly<Record<string, unknown>> | undefined }> = [];
       const svc = new RemoteAccessService(
         db,
@@ -2272,22 +2271,19 @@ describe('mod-remote-access', () => {
           delivered.push(payload);
           return { delivered: true };
         },
-        { getExtraSecrets: () => [dynamicSecret] },
       );
       try {
         const offer = svc.createPairingCode();
         const paired = svc.redeemPairingCode({ code: offer.code, deviceName: 'Phone', principalId: 'owner' });
         svc.registerPushSubscription({ deviceId: paired.device.id, endpoint: 'https://push.example.test/sub1' });
-        await svc.dispatchPush({
-          deviceId: paired.device.id,
-          title: `Alert ${dynamicSecret}`,
-          body: `Token=${dynamicSecret}`,
-          data: { nested: { secret: dynamicSecret, note: `Bearer ${dynamicSecret}` }, safe: 'ok' },
-        });
+        const push = {
+          title: 'Turn finished',
+          body: `password=${['Zq', 'pass', '1', 'wort'].join('')}`,
+          data: { nested: { note: `Bearer ${['tok', 'push', '991122'].join('_')}` }, safe: 'ok' },
+        };
+        await svc.dispatchPush({ deviceId: paired.device.id, ...push });
         expect(delivered.length).toBe(1);
-        const serialized = JSON.stringify(delivered[0]);
-        expect(serialized).not.toContain(dynamicSecret);
-        expect((delivered[0]?.data as { safe?: string })?.safe).toBe('ok');
+        expect(delivered[0]).toMatchObject(push);
       } finally {
         svc.dispose();
         db.close();

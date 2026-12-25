@@ -1,8 +1,9 @@
 import { Suspense, lazy, useMemo, useRef, useState } from 'react';
 import { Copy, Download, ExternalLink, FileCode2, FolderOpen, X } from 'lucide-react';
-import type { MessageRecord } from '@goodvibes/contracts';
+import { fileText, type MessageRecord } from '@goodvibes/contracts';
 import { isDesktopShell, openWorkspaceFile, revealInFileManager } from '../lib/desktop-bridge.ts';
 import {
+  decodeBase64Bytes,
   detectDocumentKind,
   getDocumentMimeType,
   type DocumentArtifactKind,
@@ -79,6 +80,13 @@ export function extractSessionArtifacts(messages: readonly MessageRecord[]): Ses
   return out;
 }
 
+/** What an attached file says that has no viewer of its own. */
+function textOfAttachment(artifact: SessionArtifact): string | undefined {
+  if (!artifact.isAttachment || artifact.language !== 'text' || !artifact.content.startsWith('data:')) return undefined;
+  const bytes = decodeBase64Bytes(artifact.content);
+  return (bytes && fileText(bytes)) ?? 'This file holds no text that can be shown.';
+}
+
 export function ArtifactsPanel(props: {
   readonly open: boolean;
   readonly messages: readonly MessageRecord[];
@@ -96,9 +104,10 @@ export function ArtifactsPanel(props: {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useModalFocusTrap({ open, backdropRef, dialogRef, portalTarget, layer: 'default', onEscape: onClose });
 
-  if (!open) return null;
-
   const active = artifacts.find((a) => a.id === selectedId) ?? artifacts[artifacts.length - 1];
+  const attachedText = useMemo(() => (open && active ? textOfAttachment(active) : undefined), [open, active]);
+
+  if (!open) return null;
 
   const downloadArtifact = (art: SessionArtifact): void => {
     const dataUriMatch = art.isAttachment ? /^data:([^;,]+);base64,([\s\S]+)$/i.exec(art.content) : null;
@@ -141,7 +150,8 @@ export function ArtifactsPanel(props: {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = safeName.endsWith(`.${ext}`) ? safeName : `${safeName}.${ext}`;
+    // An attached file keeps the ending it came with.
+    a.download = safeName.endsWith(`.${ext}`) || (dataUriMatch && ext === 'txt' && /\.\w+$/.test(safeName)) ? safeName : `${safeName}.${ext}`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     onNotify(`Downloaded ${a.download}`, 'success');
@@ -239,7 +249,7 @@ export function ArtifactsPanel(props: {
                       type="button"
                       className="gv-btn"
                       onClick={() => {
-                        void safeCopyText(active.content).then((ok) => {
+                        void safeCopyText(attachedText ?? active.content).then((ok) => {
                           onNotify(
                             ok ? 'Copied artifact' : 'Clipboard unavailable in this browser context',
                             ok ? 'info' : 'error',
@@ -273,6 +283,8 @@ export function ArtifactsPanel(props: {
                         onDownload={() => downloadArtifact(active)}
                       />
                     </Suspense>
+                  ) : attachedText !== undefined ? (
+                    <pre className="gv-attached-text">{attachedText}</pre>
                   ) : (
                     <HighlightedCodeBlock code={active.content} language={active.language} />
                   )}

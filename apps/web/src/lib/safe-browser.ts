@@ -135,6 +135,14 @@ export function safeBase64UrlToUint8Array(base64Url: string): Uint8Array<ArrayBu
   }
 }
 
+/**
+ * A key that belongs to the input method for Japanese, Chinese or Korean: Enter then confirms a word, and the arrows
+ * choose one. Safari says so only by the key code 229.
+ */
+export function isInputMethodKey({ nativeEvent }: { readonly nativeEvent: KeyboardEvent }): boolean {
+  return nativeEvent.isComposing || nativeEvent.keyCode === 229;
+}
+
 export function isMobileViewport(maxWidthPx = 960): boolean {
   if (typeof window === 'undefined') return false;
   if (typeof window.matchMedia === 'function') {

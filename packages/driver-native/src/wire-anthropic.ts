@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { REASONING_BUDGET_TOKENS } from './provider-catalog.ts';
 import { documentedMaxOutput, normalizedAnthropicCapKey } from './catalog.ts';
@@ -36,7 +36,6 @@ import {
   MAX_STREAM_TOOL_CALLS,
   nonEmptyString,
   notePieceOfAnswer,
-  providerCostOrFallback,
   readSseLines,
   readWireJsonResponse,
   setHeaderCaseInsensitive,
@@ -798,6 +797,7 @@ export async function callAnthropic(
       let cacheReadTokens = 0;
       let cacheWriteTokens = 0;
       let cacheWriteLongTokens = 0;
+      let thinkingTokens: number | undefined;
       let finishReason: string | undefined;
       let sawMessageStop = false;
 
@@ -823,6 +823,7 @@ export async function callAnthropic(
         if (cacheRead !== undefined && (!isDelta || cacheRead > 0)) cacheReadTokens = cacheRead;
         if (cacheWrite !== undefined && (!isDelta || cacheWrite > 0)) cacheWriteTokens = cacheWrite;
         if (cacheWriteLong !== undefined && (!isDelta || cacheWriteLong > 0)) cacheWriteLongTokens = cacheWriteLong;
+        thinkingTokens = nonNegativeFiniteNumber(asRecord(u['output_tokens_details'])?.['thinking_tokens']) ?? thinkingTokens;
       };
 
       const handleAnthropicEvent = (data: string): void => {
@@ -846,10 +847,10 @@ export async function callAnthropic(
           const errRec = asRecord(ev.error);
           const errType = nonEmptyString(errRec?.['type']) ?? 'api_error';
           const status = classifyAnthropicErrorStatus(errType);
-          const safeBody = redactLocalText(JSON.stringify(ev.error ?? ev) ?? 'error', allSecrets);
+          const safeBody = redactKnownValues(JSON.stringify(ev.error ?? ev) ?? 'error', allSecrets);
           const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(ev.error);
           const safeMsg = rawMsg !== undefined
-            ? redactLocalText(rawMsg, allSecrets)
+            ? redactKnownValues(rawMsg, allSecrets)
             : (errRec?.['message'] !== undefined ? safeBody : 'unknown error');
           throw new ProviderHttpError(`Anthropic stream error (${errType}): ${safeMsg}`, {
             statusCode: status,
@@ -1005,10 +1006,10 @@ export async function callAnthropic(
           const errRec = asRecord(json.error);
           const errType = nonEmptyString(errRec?.['type']);
           const status = classifyAnthropicErrorStatus(errType);
-          const safeBody = redactLocalText(JSON.stringify(json.error ?? json) ?? 'error', allSecrets);
+          const safeBody = redactKnownValues(JSON.stringify(json.error ?? json) ?? 'error', allSecrets);
           const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(json.error);
           const safeMsg = rawMsg !== undefined
-            ? redactLocalText(rawMsg, allSecrets)
+            ? redactKnownValues(rawMsg, allSecrets)
             : (errRec?.['message'] !== undefined ? safeBody : 'unknown error');
           throw new ProviderHttpError(`Anthropic error: ${safeMsg}`, {
             statusCode: status,
@@ -1085,15 +1086,6 @@ export async function callAnthropic(
       }
 
       const totalInputTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
-      const costUsd = endpoint.localOnly
-        ? undefined
-        : providerCostOrFallback(model, {
-            inputTokens,
-            outputTokens,
-            cacheReadTokens,
-            cacheWriteTokens,
-            cacheWriteLongTokens,
-          });
       return {
         text,
         ...(thinkingBlocks.length > 0 ? { thinkingBlocks } : {}),
@@ -1105,7 +1097,7 @@ export async function callAnthropic(
           cacheReadTokens,
           cacheWriteTokens,
           cacheWriteLongTokens,
-          ...(costUsd !== undefined ? { costUsd } : {}),
+          ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
         },
       };
     },

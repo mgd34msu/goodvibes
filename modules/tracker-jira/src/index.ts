@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
@@ -189,10 +189,9 @@ export class JiraTrackerService {
         await resp.body?.cancel().catch(() => {});
         return {} as T;
       }
-      const json = await readBoundedJsonStrict(resp, MAX_JIRA_RESPONSE_BYTES, 'Jira response');
-      return redactValue(json, 'local', { secretValues: secrets }) as T;
+      return await readBoundedJsonStrict(resp, MAX_JIRA_RESPONSE_BYTES, 'Jira response') as T;
     } catch (err) {
-      throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), secrets));
+      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), secrets));
     }
   }
 
@@ -222,7 +221,7 @@ export class JiraTrackerService {
     readonly issueType?: string | undefined;
   }): Promise<JiraIssueRecord> {
     const projectKey = input.projectKey.trim().toUpperCase();
-    if (!PROJECT_KEY_RE.test(projectKey)) throw new Error(`Invalid Jira projectKey: "${redactLocalText(input.projectKey)}"`);
+    if (!PROJECT_KEY_RE.test(projectKey)) throw new Error(`Invalid Jira projectKey: "${input.projectKey}"`);
     const summary = input.summary.trim();
     if (!summary) throw new Error('Jira issue summary cannot be empty');
     const fields: Record<string, unknown> = {
@@ -252,9 +251,9 @@ export class JiraTrackerService {
 
   async transitionIssue(input: { readonly issueKey: string; readonly transitionId: string }): Promise<{ readonly transitioned: boolean; readonly issueKey: string }> {
     const issueKey = input.issueKey.trim().toUpperCase();
-    if (!ISSUE_KEY_RE.test(issueKey)) throw new Error(`Invalid Jira issueKey: "${redactLocalText(input.issueKey)}"`);
+    if (!ISSUE_KEY_RE.test(issueKey)) throw new Error(`Invalid Jira issueKey: "${input.issueKey}"`);
     const transitionId = input.transitionId.trim();
-    if (!TRANSITION_ID_RE.test(transitionId)) throw new Error(`Invalid Jira transitionId: "${redactLocalText(input.transitionId)}"`);
+    if (!TRANSITION_ID_RE.test(transitionId)) throw new Error(`Invalid Jira transitionId: "${input.transitionId}"`);
     await this.request(`/rest/api/3/issue/${encodeURIComponent(issueKey)}/transitions`, {
       method: 'POST',
       body: { transition: { id: transitionId } },

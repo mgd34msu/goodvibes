@@ -3,7 +3,6 @@ import { isIP } from 'node:net';
 import * as tls from 'node:tls';
 import { z } from 'zod';
 import type { ModuleContext } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
@@ -251,29 +250,24 @@ export function parseMattermostTarget(
 export function validateExtendedChannelTarget(
   kind: ExtendedChannelKind,
   rawTarget: string,
-  extraSecrets?: readonly string[],
 ): string {
   const trimmed = rawTarget.trim();
   if (!trimmed) throw new Error('Channel target cannot be empty');
-  try {
-    if (kind === 'matrix') {
-      const parsed = parseMatrixTarget(trimmed);
-      return `${parsed.homeserverUrl}|${parsed.roomId}`;
-    }
-    if (kind === 'teams') {
-      const parsed = assertSafePublicHttpsUrl(trimmed);
-      return parsed.toString();
-    }
-    if (kind === 'mattermost') {
-      const parsed = parseMattermostTarget(trimmed);
-      return parsed.mode === 'api' ? `${parsed.baseUrl}|${parsed.channelId}` : parsed.webhookUrl;
-    }
-    const parsed = parseIrcTarget(trimmed);
-    const nickQs = parsed.nick !== 'goodvibes' ? `?nick=${encodeURIComponent(parsed.nick)}` : '';
-    return `ircs://${parsed.host}:${parsed.port}/${encodeURIComponent(parsed.channel)}${nickQs}`;
-  } catch (err) {
-    throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), extraSecrets));
+  if (kind === 'matrix') {
+    const parsed = parseMatrixTarget(trimmed);
+    return `${parsed.homeserverUrl}|${parsed.roomId}`;
   }
+  if (kind === 'teams') {
+    const parsed = assertSafePublicHttpsUrl(trimmed);
+    return parsed.toString();
+  }
+  if (kind === 'mattermost') {
+    const parsed = parseMattermostTarget(trimmed);
+    return parsed.mode === 'api' ? `${parsed.baseUrl}|${parsed.channelId}` : parsed.webhookUrl;
+  }
+  const parsed = parseIrcTarget(trimmed);
+  const nickQs = parsed.nick !== 'goodvibes' ? `?nick=${encodeURIComponent(parsed.nick)}` : '';
+  return `ircs://${parsed.host}:${parsed.port}/${encodeURIComponent(parsed.channel)}${nickQs}`;
 }
 
 /**

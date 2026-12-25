@@ -8,7 +8,7 @@ import {
   endRunsInCopy,
   MAX_SESSION_NOTE_CHARS,
   modelSettingKey,
-  movePartsForCleaning,
+  OptionValueSchema,
   permissionModeToAutonomyLevel,
   type ApprovalAnswer,
   type ApprovalDetailKind,
@@ -21,6 +21,7 @@ import {
   type DriverId,
   type FleetNodeRecord,
   type MessageRecord,
+  type OptionValue,
   type PermissionMode,
   type ProjectRecord,
   type QueuedMessageRecord,
@@ -45,9 +46,7 @@ import {
   type RequestContext,
   type TurnInputParty,
 } from '@goodvibes/policy';
-import { redactLocalText, redactTextPreservingLines, StreamingSecretScrubber } from '@goodvibes/redaction';
 import { readTurnContinuation, type EventSink, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
-import { cleanMessageParts } from './transcript-projection.ts';
 
 /**
  * Clean module-load AsyncLocalStorage snapshot used to detach global outbox draining
@@ -93,6 +92,17 @@ function withDeletedPaths(words: string, paths: readonly string[] | undefined): 
   return missing.length > 0 ? `${words} (deletes ${missing.join(', ')})` : words;
 }
 
+type NewSessionOptions = (session: {
+  readonly driverId: DriverId;
+  readonly model: string | undefined;
+  readonly acpAgentId: string | undefined;
+}) => readonly OptionValue[];
+
+/** A message that waits keeps the options it was written with. */
+function writtenWith({ driverId, model, options }: SessionRecord): Pick<QueuedMessageRecord, 'writtenWith'> {
+  return driverId === 'native' ? {} : { writtenWith: { driverId, ...(model ? { model } : {}), options: options ?? [] } };
+}
+
 export interface TurnExecutionContext {
   readonly session: SessionRecord;
   readonly turnId: string;
@@ -100,6 +110,8 @@ export interface TurnExecutionContext {
   readonly assistantMessageId: string;
   readonly prompt: string;
   readonly attachments?: readonly AttachmentRecord[] | undefined;
+  /** What was set for the model when the message was written. */
+  readonly options?: readonly OptionValue[] | undefined;
   /** True ONLY when initiated directly by a fresh owner prompt on an idle session (not pre-queued or delegated). */
   readonly explicitOwnerTurn: boolean;
   /** Set when GoodVibes itself asks to go on with work that was cut off. */
@@ -171,79 +183,6 @@ export interface SessionEngineOptions {
   readonly skipUnregisteredOutboxKinds?: boolean | undefined;
 }
 
-/** An output can hold only some lines of a secret that has several, so each line of it that is no plain wording counts too. */
-const withSecretLines = (secrets: readonly string[]): readonly string[] => secrets.flatMap((secret) => (
-  secret.includes('\n')
-    ? [secret, ...secret.split('\n').map((line) => line.trim()).filter((line) => line.length >= 16 && !/\s/.test(line))]
-    : [secret]
-));
-
-/** A full line of a private key's text, and one that can be its last. */
-const KEY_LINE_RE = /^[A-Za-z0-9+/]{60,76}={0,2}$/;
-const KEY_LAST_LINE_RE = /^[A-Za-z0-9+/]{1,76}={0,2}$/;
-const KEY_HEADER_RE = /^(?:Proc-Type|DEK-Info|Version|Comment):/;
-const KEY_EDGE_RE =/-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g;
-const KEY_MARK = '[REDACTED_PRIVATE_KEY]';
-
-/**
- * Take the secrets out of one hunk's lines. Their marks are set aside so a secret spread over them is still found.
- * `isInKey` says that a private key began in an earlier hunk of the file and was not seen to end.
- */
-function redactHunk(lines: readonly string[], secrets: readonly string[], isInKey: boolean): { readonly lines: string[]; readonly isInKey: boolean } {
-  const texts = lines.map((line) => line.slice(1));
-  const edges = [...texts.join('\n').matchAll(KEY_EDGE_RE)];
-  // The middle of a private key has neither its first nor its last line to tell it by.
-  const filled = texts.map((text) => text.trim()).filter(Boolean);
-  const isKeyText = (from: readonly string[]): boolean =>
-    from.length > 0 && from.every((text, i) => (i > 0 && i === from.length - 1 ? KEY_LAST_LINE_RE : KEY_LINE_RE).test(text));
-  if (isKeyText(filled)) return { lines: lines.map((line) => line.slice(0, 1) + KEY_MARK), isInKey };
-  // A key that goes on from an earlier hunk reaches as far as the lines still look like one.
-  const isKeyPart = (text: string): boolean => text === '' || KEY_LAST_LINE_RE.test(text) || KEY_HEADER_RE.test(text);
-  let carried = 0;
-  if (isInKey) while (carried < texts.length && isKeyPart(texts[carried]!.trim())) carried += 1;
-  const clean = redactTextPreservingLines(texts.map((text, i) => (i < carried ? KEY_MARK : text)).join('\n'), secrets).split('\n');
-  return {
-    lines: lines.map((line, i) => line.slice(0, 1) + (clean[i] ?? '')),
-    isInKey: edges.length > 0 ? edges.at(-1)![1] === 'BEGIN' : isInKey && carried === texts.length,
-  };
-}
-
-/** Take secrets out of a tool's output, line for line. */
-function redactToolOutput(output: ToolOutput, secretValues: readonly string[] | undefined): ToolOutput {
-  const secrets = withSecretLines(secretValues ?? []);
-  if (output.kind !== 'diff') return { ...output, text: redactTextPreservingLines(output.text, secrets) };
-  const out: string[] = [];
-  let hunk: string[] = [];
-  let isInKey = false;
-  const endHunk = (): void => {
-    if (hunk.length === 0) return;
-    const clean = redactHunk(hunk, secrets, isInKey);
-    out.push(...clean.lines);
-    isInKey = clean.isInKey;
-    hunk = [];
-  };
-  for (const line of output.text.split('\n')) {
-    if (line.startsWith('@@ ') || line.startsWith('+++ b/')) {
-      endHunk();
-      if (line.startsWith('+++ b/')) isInKey = false;
-      out.push(redactLocalText(line, secrets));
-    } else {
-      hunk.push(line);
-    }
-  }
-  endHunk();
-  return { ...output, text: out.join('\n') };
-}
-
-/** What takes the secrets out of a reply while it is written. */
-interface StreamScrubbers {
-  readonly sessionId: string;
-  readonly turnId: string;
-  readonly assistantMessageId: string;
-  readonly content: StreamingSecretScrubber;
-  readonly thinking: StreamingSecretScrubber;
-}
-
 /** A request an external program makes of the user. */
 export interface AskOwnerInput {
   readonly sessionId: string;
@@ -311,7 +250,6 @@ export class SessionEngine {
   readonly policy: PolicyGate;
   private readonly activeAbortControllers = new Map<string, { readonly turnId: string; readonly controller: AbortController }>();
   private readonly stops = new Map<string, number>();
-  private readonly activeStreamScrubbers = new Map<string, StreamScrubbers>();
   private readonly outboxHandlers = new Map<
     string,
     {
@@ -337,9 +275,9 @@ export class SessionEngine {
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private turnExecutor?: TurnExecutor | undefined;
   private lifecycleHooks?: SessionLifecycleHooks | undefined;
+  private newSessionOptions?: NewSessionOptions | undefined;
   private isSessionPaused?: ((sessionId: string) => boolean) | undefined;
   private isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
-  private secretValuesProvider?: (() => readonly string[]) | undefined;
   private approvalTruthCallback?: ((info: {
     readonly decisionId?: string | undefined;
     readonly approved: boolean;
@@ -384,6 +322,11 @@ export class SessionEngine {
   /** Dynamically wire or clear the predicate indicating whether a session is paused (e.g. via `fleet.pause`). */
   setSessionPausedPredicate(fn: ((sessionId: string) => boolean) | undefined): void {
     this.isSessionPaused = fn;
+  }
+
+  /** What a new session starts with for the model of its program, unless the one who makes it says so. */
+  setNewSessionOptions(fn: NewSessionOptions): void {
+    this.newSessionOptions = fn;
   }
 
   /** Whether the session's turn is being worked on; one that waits for a free place isn't yet. */
@@ -519,7 +462,6 @@ export class SessionEngine {
     this.approvalWaitCountsByEffectId.clear();
     this.interactiveOwnerSessions.clear();
     this.agentSessions.clear();
-    this.activeStreamScrubbers.clear();
     this.activeToolMeta.clear();
     this.turnsWithExecutedTools.clear();
   }
@@ -530,10 +472,6 @@ export class SessionEngine {
 
   setLifecycleHooks(hooks: SessionLifecycleHooks | undefined): void {
     this.lifecycleHooks = hooks;
-  }
-
-  setSecretValuesProvider(provider: (() => readonly string[]) | undefined): void {
-    this.secretValuesProvider = provider;
   }
 
   setApprovalTruthCallback(
@@ -724,6 +662,7 @@ export class SessionEngine {
     readonly title?: string | undefined;
     readonly driverId?: DriverId | undefined;
     readonly model?: string | undefined;
+    readonly options?: readonly OptionValue[] | undefined;
     readonly worktreePath?: string | undefined;
     readonly branchName?: string | undefined;
     readonly acpAgentId?: string | undefined;
@@ -733,6 +672,7 @@ export class SessionEngine {
     const now = Date.now();
     const driverId = input.driverId ?? this.sink.getSetting<DriverId>('drivers.default', 'native');
     const resolvedModel = input.model?.trim() || this.rememberedModel(driverId, input.acpAgentId);
+    const options = input.options ?? this.newSessionOptions?.({ driverId, model: resolvedModel, acpAgentId: input.acpAgentId }) ?? [];
     const session: SessionRecord = {
       id: randomUUID(),
       projectId: input.projectId,
@@ -740,6 +680,7 @@ export class SessionEngine {
       title: input.title?.trim() || UNNAMED_SESSION,
       driverId,
       ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(options.length > 0 ? { options: [...options] } : {}),
       ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
       ...(input.branchName ? { branchName: input.branchName } : {}),
       status: 'idle',
@@ -777,6 +718,7 @@ export class SessionEngine {
       readonly title?: string | undefined;
       readonly driverId?: DriverId | undefined;
       readonly model?: string | null | undefined;
+      readonly options?: readonly OptionValue[] | undefined;
       readonly worktreePath?: string | undefined;
       readonly branchName?: string | undefined;
     },
@@ -788,6 +730,7 @@ export class SessionEngine {
       ...existing,
       ...(patch.title !== undefined ? { title: patch.title } : {}),
       ...(patch.driverId !== undefined ? { driverId: patch.driverId } : {}),
+      ...(patch.options !== undefined ? { options: [...patch.options] } : {}),
       ...(patch.worktreePath !== undefined ? { worktreePath: patch.worktreePath } : {}),
       ...(patch.branchName !== undefined ? { branchName: patch.branchName } : {}),
       updatedAt: Date.now(),
@@ -830,11 +773,6 @@ export class SessionEngine {
         this.policy.revokeRule(rule.id);
       }
     }
-    this.clearStreamScrubbersForSession(sessionId);
-    this.sink.flushStreamingDeltas();
-    for (const m of this.sink.listStreamingMessages(sessionId)) {
-      this.scrubPersistedStreamArtifacts(sessionId, m.turnId ?? '', m.id, false);
-    }
     this.sink.commit([{ event: { type: 'session.deleted', sessionId }, sessionId }]);
   }
 
@@ -868,6 +806,7 @@ export class SessionEngine {
         sessionId,
         content: trimmed,
         ...(options?.attachments && options.attachments.length > 0 ? { attachments: [...options.attachments] } : {}),
+        ...writtenWith(session),
         position: existingQueue.length > 0 ? existingQueue.at(-1)!.position + 1 : 0,
         createdAt: Date.now(),
       };
@@ -888,7 +827,7 @@ export class SessionEngine {
   /** Starts a turn that goes on with work that was cut off; false when the session cannot take one now. */
   continueWork(sessionId: string, content: string, explicitOwnerTurn: boolean, continuation: TurnContinuation): boolean {
     const session = this.sink.getSession(sessionId);
-    if (session?.status !== 'idle' || session.activeTurnId || this.isSessionPaused?.(sessionId)) return false;
+    if (session?.status !== 'idle' || session.activeTurnId || this.isSessionPaused?.(sessionId) || this.isSessionTerminated?.(sessionId)) return false;
     this.startTurnInternal(session, content, undefined, explicitOwnerTurn, undefined, continuation);
     return true;
   }
@@ -916,6 +855,7 @@ export class SessionEngine {
       sessionId,
       content: trimmed,
       ...(attachments && attachments.length > 0 ? { attachments: [...attachments] } : {}),
+      ...writtenWith(session),
       position: 0,
       createdAt: Date.now(),
     };
@@ -966,14 +906,10 @@ export class SessionEngine {
       if (active) active.controller.abort();
       this.denyPendingApprovalsForTurn(sessionId, undefined, 'Turn cancelled before approval');
       this.sink.cancelActiveSuspensions(sessionId);
-      this.flushSuspendedStreamScrubbersForSession(sessionId, true);
       for (const assistant of this.sink.listStreamingMessages(sessionId)) {
         if (assistant.role !== 'assistant') continue;
         const msgTurnId = assistant.turnId ?? targetTurnId ?? sessionId;
-        const streamRedacted = this.flushStreamScrubbers(sessionId, msgTurnId, assistant.id, true);
-        this.scrubPersistedStreamArtifacts(sessionId, msgTurnId, assistant.id, false, streamRedacted);
-        const partialContent = redactLocalText(this.sink.getMessage(assistant.id)?.content ?? assistant.content, this.secretValuesProvider?.());
-        this.sink.commit([{ event: { type: 'turn.cancelled', sessionId, turnId: msgTurnId, assistantMessageId: assistant.id, partialContent }, sessionId }]);
+        this.sink.commit([{ event: { type: 'turn.cancelled', sessionId, turnId: msgTurnId, assistantMessageId: assistant.id, partialContent: assistant.content }, sessionId }]);
       }
       const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'idle', false);
       this.sink.commit([fleetUpdate.entry]);
@@ -985,9 +921,7 @@ export class SessionEngine {
     if (active) { active.controller.abort(); this.denyPendingApprovalsForTurn(sessionId, active.turnId, 'Turn cancelled before approval'); return true; }
     // If no live controller exists (e.g. recovered orphan turn), settle immediately across all branches.
     const assistant = this.sink.listStreamingMessages(sessionId).findLast((m) => m.turnId === session.activeTurnId && m.role === 'assistant');
-    if (assistant) this.flushStreamScrubbers(sessionId, session.activeTurnId, assistant.id, true);
-    const refreshed = assistant ? this.sink.getMessage(assistant.id) : undefined;
-    this.settleTurnCancelled(sessionId, session.activeTurnId, assistant?.id ?? randomUUID(), refreshed?.content ?? assistant?.content ?? '');
+    this.settleTurnCancelled(sessionId, session.activeTurnId, assistant?.id ?? randomUUID(), assistant?.content ?? '');
     return true;
   }
 
@@ -1001,6 +935,8 @@ export class SessionEngine {
     const userMessageId = dequeuedItemId ?? randomUUID();
     const assistantMessageId = randomUUID();
     const resolvedAttachments = attachments ?? (dequeuedItemId ? this.sink.getQueuedAttachments(dequeuedItemId) : undefined);
+    const written = dequeuedItemId ? this.sink.getQueuedChoice(dequeuedItemId) : undefined;
+    const options = written && written.driverId === session.driverId && written.model === session.model ? written.options : session.options;
     const activeLeaf = session.activeLeafId ? this.sink.getMessage(session.activeLeafId) : undefined;
     const parentMessage = (activeLeaf && activeLeaf.sessionId === session.id ? activeLeaf : undefined) ?? this.sink.listMessages(session.id).at(-1);
     const activeBranchId = parentMessage?.branchId;
@@ -1061,6 +997,7 @@ export class SessionEngine {
           prompt: content,
           explicitOwnerTurn,
           ...(resolvedAttachments && resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
+          ...(options && options.length > 0 ? { options } : {}),
           ...(continuation ? { continuation } : {}),
         },
       },
@@ -1073,151 +1010,22 @@ export class SessionEngine {
   // Live Turn Telemetry & Settlement
   // -------------------------------------------------------------------------
 
-  private streamScrubberKey(sessionId: string, turnId: string, assistantMessageId: string): string {
-    return `${sessionId}:${turnId}:${assistantMessageId}`;
-  }
-
-  private getOrCreateStreamScrubber(
-    sessionId: string,
-    turnId: string,
-    assistantMessageId: string,
-  ): StreamScrubbers {
-    const key = this.streamScrubberKey(sessionId, turnId, assistantMessageId);
-    const existing = this.activeStreamScrubbers.get(key);
-    if (existing) return existing;
-    const getSecretValues = (): readonly string[] => this.secretValuesProvider?.() ?? [];
-    const entry = {
-      sessionId,
-      turnId,
-      assistantMessageId,
-      content: new StreamingSecretScrubber({ getSecretValues }),
-      thinking: new StreamingSecretScrubber({ getSecretValues }),
-    };
-    this.activeStreamScrubbers.set(key, entry);
-    return entry;
-  }
-
-  private drainStreamScrubber(
-    sessionId: string,
-    turnId: string,
-    assistantMessageId: string,
-  ): { readonly found: boolean; readonly redacted: boolean; readonly contentTail: string; readonly thinkingTail: string } {
-    const key = this.streamScrubberKey(sessionId, turnId, assistantMessageId);
-    const entry = this.activeStreamScrubbers.get(key);
-    if (!entry) return { found: false, redacted: false, contentTail: '', thinkingTail: '' };
-    this.activeStreamScrubbers.delete(key);
-    const contentTail = entry.content.flush();
-    const thinkingTail = entry.thinking.flush();
-    return { found: true, redacted: entry.content.hasRedacted || entry.thinking.hasRedacted, contentTail, thinkingTail };
-  }
-
-  private flushStreamScrubbers(sessionId: string, turnId: string, assistantMessageId: string, emit = true): boolean {
-    const { found, redacted, contentTail, thinkingTail } = this.drainStreamScrubber(sessionId, turnId, assistantMessageId);
-    if (!found || !emit || this.disposed || this.sink.isClosed()) return redacted;
-    if (thinkingTail) {
-      this.sink.emitStreamingDelta({ type: 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta: thinkingTail }, sessionId);
-    }
-    if (contentTail) {
-      this.sink.emitStreamingDelta({ type: 'turn.delta', sessionId, turnId, assistantMessageId, delta: contentTail }, sessionId);
-    }
-    return redacted;
-  }
-
-  private flushSuspendedStreamScrubbersForSession(sessionId: string, cancelIfStreaming = false): void {
-    for (const entry of [...this.activeStreamScrubbers.values()]) {
-      if (entry.sessionId === sessionId) {
-        this.settleSuspendedTurnMessage(entry.sessionId, entry.turnId, entry.assistantMessageId, cancelIfStreaming);
-      }
-    }
-  }
-
-  private settleSuspendedTurnMessage(sessionId: string, turnId: string, assistantMessageId: string, cancelIfStreaming = false): void {
-    const { redacted, contentTail, thinkingTail } = this.drainStreamScrubber(sessionId, turnId, assistantMessageId);
+  /** The turn stopped to wait, so its reply is written so far. */
+  private settleSuspendedTurnMessage(sessionId: string, assistantMessageId: string): void {
     if (this.disposed || this.sink.isClosed()) return;
-    const msg = this.sink.getMessage(assistantMessageId);
-    if (!msg) return;
-    const extraSecrets = this.secretValuesProvider?.();
-    if (msg.deliveryState === 'streaming') {
-      if (thinkingTail) this.sink.emitStreamingDelta({ type: 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta: thinkingTail }, sessionId);
-      if (contentTail) this.sink.emitStreamingDelta({ type: 'turn.delta', sessionId, turnId, assistantMessageId, delta: contentTail }, sessionId);
-      this.scrubPersistedStreamArtifacts(sessionId, turnId, assistantMessageId, false, redacted);
-      const cur = this.sink.getMessage(assistantMessageId) ?? msg;
-      const safeContent = redactLocalText(cur.content, extraSecrets);
-      const safeThinking = cur.thinking !== undefined ? redactLocalText(cur.thinking, extraSecrets) : undefined;
-      if (cancelIfStreaming) {
-        this.sink.commit([{ event: { type: 'turn.cancelled', sessionId, turnId, assistantMessageId, partialContent: safeContent }, sessionId }]);
-      } else {
-        this.sink.commit([{ event: { type: 'message.upserted', message: { ...cur, content: safeContent, ...(safeThinking !== undefined ? { thinking: safeThinking } : {}), deliveryState: 'sent', updatedAt: Date.now() } }, sessionId }]);
-      }
-      return;
-    }
-    if (!contentTail && !thinkingTail && !redacted) return;
-    const mergedContent = redactLocalText(`${msg.content}${contentTail}`, extraSecrets);
-    const mergedThinking = msg.thinking !== undefined || thinkingTail
-      ? redactLocalText(`${msg.thinking ?? ''}${thinkingTail}`, extraSecrets)
-      : undefined;
-    this.scrubPersistedStreamArtifacts(sessionId, turnId, assistantMessageId, false, redacted);
-    const cur = this.sink.getMessage(assistantMessageId) ?? msg;
-    this.sink.commit([{
-      event: {
-        type: 'message.upserted',
-        message: { ...cur, content: mergedContent, ...(mergedThinking !== undefined ? { thinking: mergedThinking } : {}), updatedAt: Date.now() },
-      },
-      sessionId,
-    }]);
-  }
-
-  private clearStreamScrubbersForTurn(sessionId: string, turnId: string): void {
-    for (const [key, entry] of [...this.activeStreamScrubbers.entries()]) {
-      if (entry.sessionId === sessionId && entry.turnId === turnId) {
-        this.activeStreamScrubbers.delete(key);
-      }
-    }
-  }
-
-  private clearStreamScrubbersForSession(sessionId: string): void {
-    for (const [key, entry] of [...this.activeStreamScrubbers.entries()]) {
-      if (entry.sessionId === sessionId) {
-        this.activeStreamScrubbers.delete(key);
-      }
-    }
-  }
-
-  /** Send on the text still held back to look for secrets, before whatever comes after it. */
-  private releaseHeldText(entry: StreamScrubbers, kind: 'content' | 'thinking'): void {
-    const delta = entry[kind].release();
-    if (!delta) return;
-    const { sessionId, turnId, assistantMessageId } = entry;
-    this.sink.emitStreamingDelta(
-      { type: kind === 'content' ? 'turn.delta' : 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta },
-      sessionId,
-    );
+    const message = this.sink.getMessage(assistantMessageId);
+    if (message?.deliveryState !== 'streaming') return;
+    this.sink.commit([{ event: { type: 'message.upserted', message: { ...message, deliveryState: 'sent', updatedAt: Date.now() } }, sessionId }]);
   }
 
   emitDelta(sessionId: string, turnId: string, assistantMessageId: string, delta: string): void {
-    if (!delta) return;
-    if (this.isSupersededTurn(sessionId, turnId)) return;
-    const entry = this.getOrCreateStreamScrubber(sessionId, turnId, assistantMessageId);
-    this.releaseHeldText(entry, 'thinking');
-    const safeDelta = entry.content.push(delta);
-    if (!safeDelta) return;
-    this.sink.emitStreamingDelta(
-      { type: 'turn.delta', sessionId, turnId, assistantMessageId, delta: safeDelta },
-      sessionId,
-    );
+    if (!delta || this.isSupersededTurn(sessionId, turnId)) return;
+    this.sink.emitStreamingDelta({ type: 'turn.delta', sessionId, turnId, assistantMessageId, delta }, sessionId);
   }
 
   emitThinkingDelta(sessionId: string, turnId: string, assistantMessageId: string, delta: string): void {
-    if (!delta) return;
-    if (this.isSupersededTurn(sessionId, turnId)) return;
-    const entry = this.getOrCreateStreamScrubber(sessionId, turnId, assistantMessageId);
-    this.releaseHeldText(entry, 'content');
-    const safeDelta = entry.thinking.push(delta);
-    if (!safeDelta) return;
-    this.sink.emitStreamingDelta(
-      { type: 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta: safeDelta },
-      sessionId,
-    );
+    if (!delta || this.isSupersededTurn(sessionId, turnId)) return;
+    this.sink.emitStreamingDelta({ type: 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta }, sessionId);
   }
 
   emitUsage(sessionId: string, turnId: string, usage: TurnUsage): void {
@@ -1279,19 +1087,10 @@ export class SessionEngine {
       const oldest = this.activeToolMeta.keys().next().value;
       if (oldest !== undefined) this.activeToolMeta.delete(oldest);
     }
-    const extraSecrets = this.secretValuesProvider?.();
-    const safeTool: ToolActivitySummary = {
-      ...tool,
-      label: redactLocalText(withDeletedPaths(tool.label, prev?.deletes), extraSecrets),
-      ...(tool.detail !== undefined ? { detail: redactLocalText(tool.detail, extraSecrets) } : {}),
-      ...(tool.error !== undefined ? { error: redactLocalText(tool.error, extraSecrets) } : {}),
-    };
-    for (const entry of this.activeStreamScrubbers.values()) {
-      if (entry.sessionId !== sessionId || entry.turnId !== turnId) continue;
-      this.releaseHeldText(entry, 'thinking');
-      this.releaseHeldText(entry, 'content');
-    }
-    this.sink.commit([{ event: { type: 'turn.tool_call', sessionId, turnId, tool: safeTool }, sessionId }]);
+    this.sink.commit([{
+      event: { type: 'turn.tool_call', sessionId, turnId, tool: { ...tool, label: withDeletedPaths(tool.label, prev?.deletes) } },
+      sessionId,
+    }]);
   }
 
   emitToolResult(
@@ -1320,12 +1119,7 @@ export class SessionEngine {
     const meta = this.activeToolMeta.get(metaKey);
     const toolName = meta?.toolName ?? 'unknown';
     this.activeToolMeta.delete(metaKey);
-    const extraSecrets = this.secretValuesProvider?.();
-    const safeDetail = detail !== undefined ? redactLocalText(detail, extraSecrets) : undefined;
-    const safeError = error !== undefined ? redactLocalText(error, extraSecrets) : undefined;
-    const safeCallDetail = meta?.callDetail !== undefined ? redactLocalText(meta.callDetail, extraSecrets) : undefined;
-    const safeRawCommand = meta?.rawCommand !== undefined ? redactLocalText(meta.rawCommand, extraSecrets) : undefined;
-    const kept = output?.text ? boundToolOutput(redactToolOutput(output, extraSecrets)) : undefined;
+    const kept = output?.text ? boundToolOutput(output) : undefined;
     this.sink.commit([
       {
         event: {
@@ -1334,8 +1128,8 @@ export class SessionEngine {
           turnId,
           callId,
           status,
-          ...(safeDetail !== undefined ? { detail: safeDetail } : {}),
-          ...(safeError !== undefined ? { error: safeError } : {}),
+          ...(detail !== undefined ? { detail } : {}),
+          ...(error !== undefined ? { error } : {}),
           finishedAt: Date.now(),
           ...(kept ? { output: describeToolOutput(kept) } : {}),
         },
@@ -1353,10 +1147,10 @@ export class SessionEngine {
         toolName,
         ...(meta?.riskClass !== undefined ? { riskClass: meta.riskClass } : {}),
         status,
-        ...(safeDetail !== undefined ? { detail: safeDetail } : {}),
-        ...(safeError !== undefined ? { error: safeError } : {}),
-        ...(safeCallDetail !== undefined ? { callDetail: safeCallDetail } : {}),
-        ...(safeRawCommand !== undefined ? { rawCommand: safeRawCommand } : {}),
+        ...(detail !== undefined ? { detail } : {}),
+        ...(error !== undefined ? { error } : {}),
+        ...(meta?.callDetail !== undefined ? { callDetail: meta.callDetail } : {}),
+        ...(meta?.rawCommand !== undefined ? { rawCommand: meta.rawCommand } : {}),
         ...(meta?.toolCwd !== undefined ? { toolCwd: meta.toolCwd } : {}),
         ...(meta?.startedAt !== undefined ? { startedAt: meta.startedAt } : {}),
       });
@@ -1368,10 +1162,6 @@ export class SessionEngine {
     }
   }
 
-  /**
-   * Keep a call made without a model, such as a workflow's tool step, as a reply that holds only
-   * that call. Returns how to say how it went.
-   */
   /** A reply of its own for text a program hands over after the turn `turnId` has ended. */
   addLateReply(sessionId: string, turnId: string, text: string): void {
     if (this.disposed || this.sink.isClosed() || this.getSessionUnavailableReason(sessionId)) return;
@@ -1380,7 +1170,7 @@ export class SessionEngine {
       event: {
         type: 'message.upserted',
         message: {
-          id: randomUUID(), sessionId, turnId, role: 'assistant', content: redactLocalText(text, this.secretValuesProvider?.()),
+          id: randomUUID(), sessionId, turnId, role: 'assistant', content: text,
           deliveryState: 'sent', createdAt: at, updatedAt: at,
         },
       },
@@ -1388,13 +1178,16 @@ export class SessionEngine {
     }]);
   }
 
+  /**
+   * Keep a call made without a model, such as a workflow's tool step, as a reply that holds only
+   * that call. Returns how to say how it went.
+   */
   startLoneToolCall(
     sessionId: string,
     turnId: string,
     call: Pick<ToolActivitySummary, 'callId' | 'toolName' | 'label' | 'detail'>,
   ): (status: 'done' | 'error' | 'cancelled', result: { readonly detail?: string | undefined; readonly error?: string | undefined; readonly output?: ToolOutput | undefined }) => void {
     const id = randomUUID();
-    const clean = (text: string): string => redactLocalText(text, this.secretValuesProvider?.());
     const startedAt = Date.now();
     this.sink.commit([
       {
@@ -1415,8 +1208,8 @@ export class SessionEngine {
             callId: call.callId,
             toolName: call.toolName,
             status: 'running',
-            label: clean(call.label),
-            ...(call.detail !== undefined ? { detail: clean(call.detail) } : {}),
+            label: call.label,
+            ...(call.detail !== undefined ? { detail: call.detail } : {}),
             startedAt,
           },
         },
@@ -1426,7 +1219,7 @@ export class SessionEngine {
     return (status, result) => {
       if (this.disposed || this.sink.isClosed()) return;
       const finishedAt = Date.now();
-      const kept = result.output?.text ? boundToolOutput(redactToolOutput(result.output, this.secretValuesProvider?.())) : undefined;
+      const kept = result.output?.text ? boundToolOutput(result.output) : undefined;
       this.sink.commit([{
         event: {
           type: 'turn.tool_result',
@@ -1434,8 +1227,8 @@ export class SessionEngine {
           turnId,
           callId: call.callId,
           status,
-          ...(result.detail !== undefined ? { detail: clean(result.detail) } : {}),
-          ...(result.error !== undefined ? { error: clean(result.error) } : {}),
+          ...(result.detail !== undefined ? { detail: result.detail } : {}),
+          ...(result.error !== undefined ? { error: result.error } : {}),
           finishedAt,
           ...(kept ? { output: describeToolOutput(kept) } : {}),
         },
@@ -1447,64 +1240,6 @@ export class SessionEngine {
       const deliveryState = status === 'done' ? 'sent' : status === 'error' ? 'failed' : 'cancelled';
       this.sink.commit([{ event: { type: 'message.upserted', message: { ...message, deliveryState, updatedAt: finishedAt } }, sessionId }]);
     };
-  }
-
-  private scrubPersistedStreamArtifacts(
-    sessionId: string,
-    turnId: string,
-    assistantMessageId: string,
-    emitUpsert = true,
-    streamRedacted = false,
-  ): void {
-    this.sink.flushStreamingDeltas();
-    const extraSecrets = this.secretValuesProvider?.();
-    const row = this.sink.db.query<{ content: string; thinking: string | null }, [string]>(
-      'SELECT content, thinking FROM messages WHERE id = ?',
-    ).get(assistantMessageId);
-    let contentScrubbed = false;
-    let thinkingScrubbed = false;
-    if (row) {
-      const safeContent = redactLocalText(row.content, extraSecrets);
-      const safeThinking = row.thinking ? redactLocalText(row.thinking, extraSecrets) : row.thinking;
-      if (safeContent !== row.content || safeThinking !== row.thinking) {
-        cleanMessageParts(this.sink.db, assistantMessageId, (text) => redactLocalText(text, extraSecrets));
-      }
-      if (safeContent !== row.content) {
-        contentScrubbed = true;
-        this.sink.db.query('UPDATE messages SET content = ? WHERE id = ?').run(safeContent, assistantMessageId);
-      }
-      if (row.thinking && safeThinking !== row.thinking) {
-        thinkingScrubbed = true;
-        this.sink.db.query('UPDATE messages SET thinking = ? WHERE id = ?').run(safeThinking, assistantMessageId);
-      }
-    }
-    // If a secret spanned chunk boundaries, scrub persisted WAL delta rows too so replay never leaks it,
-    // and push an updated message.upserted snapshot so live clients replace any unredacted thinking text.
-    if (contentScrubbed || thinkingScrubbed) {
-      const deltaRows = this.sink.db.query<{ seq: number; type: string; payload_json: string }, [string]>(
-        "SELECT seq, type, payload_json FROM events WHERE session_id = ? AND type IN ('turn.delta', 'turn.thinking_delta')",
-      ).all(sessionId);
-      const updateEvent = this.sink.db.query('UPDATE events SET payload_json = ? WHERE seq = ?');
-      for (const evRow of deltaRows) {
-        try {
-          const parsed = JSON.parse(evRow.payload_json) as { turnId?: string; assistantMessageId?: string; delta?: string };
-          if (
-            parsed.assistantMessageId === assistantMessageId
-            && (!turnId || parsed.turnId === turnId)
-            && typeof parsed.delta === 'string'
-          ) {
-            parsed.delta = '[REDACTED]';
-            updateEvent.run(JSON.stringify(parsed), evRow.seq);
-          }
-        } catch {
-          // ignore malformed row
-        }
-      }
-    }
-    if (emitUpsert && (contentScrubbed || thinkingScrubbed || streamRedacted)) {
-      const refreshed = this.sink.getMessage(assistantMessageId);
-      if (refreshed) this.sink.commit([{ event: { type: 'message.upserted', message: refreshed }, sessionId }]);
-    }
   }
 
   private abortAndClearControllerForTurn(sessionId: string, turnId: string): void {
@@ -1630,13 +1365,10 @@ export class SessionEngine {
     this.abortAndClearControllerForTurn(sessionId, turnId);
     this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn completed before approval', true);
     this.clearToolMetaForTurn(sessionId, turnId);
-    if (this.isSupersededTurn(sessionId, turnId)) { this.clearStreamScrubbersForTurn(sessionId, turnId); return; }
-    const streamRedacted = this.flushStreamScrubbers(sessionId, turnId, assistantMessageId, true);
-    this.scrubPersistedStreamArtifacts(sessionId, turnId, assistantMessageId, true, streamRedacted);
-    const safeContent = redactLocalText(content, this.secretValuesProvider?.());
+    if (this.isSupersededTurn(sessionId, turnId)) return;
     const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'idle');
-    this.sink.commit([{ event: { type: 'turn.completed', sessionId, turnId, assistantMessageId, content: safeContent }, sessionId }, fleetUpdate.entry]);
-    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'completed', content: safeContent })).catch(() => {});
+    this.sink.commit([{ event: { type: 'turn.completed', sessionId, turnId, assistantMessageId, content }, sessionId }, fleetUpdate.entry]);
+    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'completed', content })).catch(() => {});
     if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
   }
 
@@ -1644,13 +1376,10 @@ export class SessionEngine {
     this.abortAndClearControllerForTurn(sessionId, turnId);
     this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn cancelled before approval');
     this.clearToolMetaForTurn(sessionId, turnId);
-    if (this.isSupersededTurn(sessionId, turnId)) { this.clearStreamScrubbersForTurn(sessionId, turnId); return; }
-    const streamRedacted = this.flushStreamScrubbers(sessionId, turnId, assistantMessageId, true);
-    this.scrubPersistedStreamArtifacts(sessionId, turnId, assistantMessageId, true, streamRedacted);
-    const safePartial = redactLocalText(partialContent, this.secretValuesProvider?.());
+    if (this.isSupersededTurn(sessionId, turnId)) return;
     const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'idle', true);
-    this.sink.commit([{ event: { type: 'turn.cancelled', sessionId, turnId, assistantMessageId, partialContent: safePartial }, sessionId }, fleetUpdate.entry]);
-    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'cancelled', content: safePartial })).catch(() => {});
+    this.sink.commit([{ event: { type: 'turn.cancelled', sessionId, turnId, assistantMessageId, partialContent }, sessionId }, fleetUpdate.entry]);
+    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'cancelled', content: partialContent })).catch(() => {});
     if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
   }
 
@@ -1658,13 +1387,10 @@ export class SessionEngine {
     this.abortAndClearControllerForTurn(sessionId, turnId);
     this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn failed before approval');
     this.clearToolMetaForTurn(sessionId, turnId);
-    if (this.isSupersededTurn(sessionId, turnId)) { this.clearStreamScrubbersForTurn(sessionId, turnId); return; }
-    const streamRedacted = this.flushStreamScrubbers(sessionId, turnId, assistantMessageId, true);
-    this.scrubPersistedStreamArtifacts(sessionId, turnId, assistantMessageId, true, streamRedacted);
-    const safeError = redactLocalText(error, this.secretValuesProvider?.());
+    if (this.isSupersededTurn(sessionId, turnId)) return;
     const fleetUpdate = this.buildSessionFleetUpsertEvent(sessionId, 'error');
-    this.sink.commit([{ event: { type: 'turn.failed', sessionId, turnId, assistantMessageId, error: safeError }, sessionId }, fleetUpdate.entry]);
-    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'failed', content: safeError })).catch(() => {});
+    this.sink.commit([{ event: { type: 'turn.failed', sessionId, turnId, assistantMessageId, error }, sessionId }, fleetUpdate.entry]);
+    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'failed', content: error })).catch(() => {});
     if (!fleetUpdate.isTerminated) this.drainNextQueuedTurn(sessionId);
   }
 
@@ -1965,7 +1691,6 @@ export class SessionEngine {
       };
     }
 
-    const extraSecrets = this.secretValuesProvider?.();
     const needsNetworkReview =
       !keepsNetwork
       && (input.riskClass === 'exec' || input.riskClass === 'network' || Boolean(effectiveCommand))
@@ -1974,9 +1699,6 @@ export class SessionEngine {
     const canIsolate = input.canIsolateNetwork ?? (sess?.driverId === 'native' && input.sandboxed === true);
     const isNetworkIsolatedCommand = needsNetworkReview && canIsolate;
     const isNetworkIsolationUnavailable = needsNetworkReview && !canIsolate;
-    const redactedDestinations = decision.detectedDestinations && decision.detectedDestinations.length > 0
-      ? decision.detectedDestinations.map((d) => redactLocalText(d, extraSecrets))
-      : undefined;
     const keep = keptAnswerFor(policyReq, {
       fixedRule: hookRequestedAsk || decision.reachesProduct === true || (decision.decidedBy === 'rule' && decision.hardBoundary === true),
       deletes: decision.deletes ?? [],
@@ -2012,12 +1734,12 @@ export class SessionEngine {
       callId: input.callId,
       toolName: input.toolName,
       riskClass: input.riskClass,
-      summary: redactLocalText(withDeletedPaths(effectiveSummary, decision.deletes), extraSecrets),
-      ...(effectiveCommand ? { detail: redactLocalText(effectiveCommand, extraSecrets) } : {}),
+      summary: withDeletedPaths(effectiveSummary, decision.deletes),
+      ...(effectiveCommand ? { detail: effectiveCommand } : {}),
       ...(isNetworkIsolatedCommand ? { networkIsolated: true } : {}),
       ...(isNetworkIsolationUnavailable ? { networkIsolationUnavailable: true } : {}),
-      ...(redactedDestinations ? { detectedDestinations: redactedDestinations } : {}),
-      covers: redactLocalText(keep.covers, extraSecrets),
+      ...(decision.detectedDestinations?.length ? { detectedDestinations: [...decision.detectedDestinations] } : {}),
+      covers: keep.covers,
       scopes: [...APPROVAL_SCOPES],
       status: 'pending',
       createdAt: Date.now(),
@@ -2068,8 +1790,6 @@ export class SessionEngine {
     if (input.signal?.aborted) {
       return { allowed: false, scope: 'once', reason: 'Approval request cancelled before evaluation' };
     }
-    const extraSecrets = this.secretValuesProvider?.();
-    const redact = (text: string): string => redactLocalText(text, extraSecrets);
     // Result hooks read what the call was, so it is kept the same way as for a gated call.
     const metaKey = SessionEngine.toolMetaKey(input.sessionId, input.turnId, input.callId);
     const prev = this.activeToolMeta.get(metaKey);
@@ -2087,15 +1807,6 @@ export class SessionEngine {
       const oldest = this.activeToolMeta.keys().next().value;
       if (oldest !== undefined) this.activeToolMeta.delete(oldest);
     }
-    const questions = input.questions?.map((q): ApprovalQuestion => ({
-      ...q,
-      ...(q.header !== undefined ? { header: redact(q.header) } : {}),
-      question: redact(q.question),
-      options: q.options.map((o) => ({
-        label: redact(o.label),
-        ...(o.description !== undefined ? { description: redact(o.description) } : {}),
-      })),
-    }));
     const approval: ApprovalRecord = {
       id: randomUUID(),
       sessionId: input.sessionId,
@@ -2103,14 +1814,14 @@ export class SessionEngine {
       callId: input.callId,
       toolName: input.toolName,
       riskClass: input.riskClass,
-      summary: redact(input.summary),
-      ...(input.detail ? { detail: cutCardDetail(redact(input.detail)) } : {}),
+      summary: input.summary,
+      ...(input.detail ? { detail: cutCardDetail(input.detail) } : {}),
       ...(input.detailKind ? { detailKind: input.detailKind } : {}),
-      ...(input.folder ? { folder: redact(input.folder) } : {}),
-      ...(input.reason ? { reason: redact(input.reason) } : {}),
-      askedBy: redact(input.askedBy),
+      ...(input.folder ? { folder: input.folder } : {}),
+      ...(input.reason ? { reason: input.reason } : {}),
+      askedBy: input.askedBy,
       scopes: [...input.scopes],
-      ...(questions ? { questions } : {}),
+      ...(input.questions ? { questions: [...input.questions] } : {}),
       status: 'pending',
       createdAt: Date.now(),
     };
@@ -2253,7 +1964,7 @@ export class SessionEngine {
       const { covers, listedAs, ...rule } = pending.keep;
       this.policy.remember({
         ...rule,
-        covers: redactLocalText(listedAs ?? covers, this.secretValuesProvider?.()),
+        covers: listedAs ?? covers,
         scope: effectiveScope,
         sessionId: pending.sessionId,
         workspaceRoot: pending.workspaceRoot,
@@ -2331,10 +2042,10 @@ export class SessionEngine {
       title: options?.title?.trim() || `${src.title} (fork)`,
       driverId: src.driverId,
       ...(src.model !== undefined ? { model: src.model } : {}),
+      options: src.options ?? [],
       ...(resolvedWorktreePath ? { worktreePath: resolvedWorktreePath } : {}),
       ...(resolvedBranchName ? { branchName: resolvedBranchName } : {}),
     });
-    const extraSecrets = this.secretValuesProvider?.();
     const idMap = new Map<string, string>();
     const copied: MessageRecord[] = [];
     for (let i = 0; i <= anchorIdx; i += 1) {
@@ -2348,14 +2059,7 @@ export class SessionEngine {
         id: newId,
         sessionId: forked.id,
         ...(remappedParentId ? { parentId: remappedParentId } : {}),
-        content: redactLocalText(m.content, extraSecrets),
-        ...(m.thinking !== undefined ? { thinking: redactLocalText(m.thinking, extraSecrets) } : {}),
-        ...(m.parts ? {
-          parts: [...endRunsInCopy(
-            movePartsForCleaning(m.parts, m.content, m.thinking ?? '', (text) => redactLocalText(text, extraSecrets)),
-            forked.createdAt,
-          )],
-        } : {}),
+        ...(m.parts ? { parts: [...endRunsInCopy(m.parts, forked.createdAt)] } : {}),
         deliveryState: m.deliveryState === 'streaming' ? 'cancelled' : m.deliveryState,
       });
     }
@@ -2378,9 +2082,9 @@ export class SessionEngine {
     return forkedResult;
   }
 
-  /** Keep text the app showed in a session, without the secrets in it. */
+  /** Keep text the app showed in a session. */
   addNote(note: { readonly sessionId: string; readonly id: string; readonly text: string; readonly tone: SessionNote['tone'] }): void {
-    const text = redactTextPreservingLines(note.text, this.secretValuesProvider?.());
+    const { text } = note;
     const left = text.length - MAX_SESSION_NOTE_CHARS;
     this.sink.addNote({
       sessionId: note.sessionId,
@@ -2489,14 +2193,13 @@ export class SessionEngine {
     return id;
   }
 
-  /** List dead-letter outbox rows with dynamic vault secret redaction applied. */
   listDeadLetterOutbox(limit = 50): OutboxRow[] {
-    return this.sink.listDeadLetterOutbox(limit, this.secretValuesProvider?.());
+    return this.sink.listDeadLetterOutbox(limit);
   }
 
   /** List `process_bound` outbox rows in `'unknown'` status after an unclean daemon restart. */
   listUnknownOutboxRows(limit = 50): OutboxRow[] {
-    return this.sink.listUnknownOutboxRows(limit, this.secretValuesProvider?.());
+    return this.sink.listUnknownOutboxRows(limit);
   }
 
   /** Resolve an `'unknown'` outbox row by re-queuing (and draining) or abandoning it. */
@@ -2623,8 +2326,7 @@ export class SessionEngine {
       this.sink.markOutboxDone(row.id);
     } catch (error) {
       if (this.disposed || this.sink.isClosed()) return;
-      const rawErrMsg = error instanceof Error ? error.message : String(error);
-      const errMsg = redactLocalText(rawErrMsg, this.secretValuesProvider?.() ?? []);
+      const errMsg = error instanceof Error ? error.message : String(error);
       if (isTransientEffectError(error)) {
         const outcome = this.sink.retryOrDeadLetterOutbox(
           row.id,
@@ -2657,6 +2359,7 @@ export class SessionEngine {
     const explicitOwnerTurn = row.payload['explicitOwnerTurn'] === true;
     const rawAtts = row.payload['attachments'];
     const attachments = Array.isArray(rawAtts) ? (rawAtts as AttachmentRecord[]) : undefined;
+    const options = OptionValueSchema.array().safeParse(row.payload['options']).data;
     const continuation = readTurnContinuation(row.payload['continuation']);
     const session = this.sink.getSession(sessionId);
     if (!session || session.status === 'closed' || session.status === 'suspended' || session.activeTurnId !== turnId) {
@@ -2683,7 +2386,7 @@ export class SessionEngine {
           const liveAfterHook = this.sink.getSession(sessionId);
           if (controller.signal.aborted || !liveAfterHook || liveAfterHook.status === 'closed' || liveAfterHook.status === 'suspended' || liveAfterHook.activeTurnId !== turnId) {
             if (liveAfterHook?.status === 'suspended') {
-              this.settleSuspendedTurnMessage(sessionId, turnId, assistantMessageId, false);
+              this.settleSuspendedTurnMessage(sessionId, assistantMessageId);
             } else if (liveAfterHook && liveAfterHook.status !== 'closed' && liveAfterHook.activeTurnId === turnId) {
               this.settleTurnCancelled(sessionId, turnId, assistantMessageId, '');
             }
@@ -2705,7 +2408,7 @@ export class SessionEngine {
           if (this.disposed || this.sink.isClosed()) return;
           const liveAfterErr = this.sink.getSession(sessionId);
           if (liveAfterErr?.status === 'suspended') {
-            this.settleSuspendedTurnMessage(sessionId, turnId, assistantMessageId, false);
+            this.settleSuspendedTurnMessage(sessionId, assistantMessageId);
           } else if (liveAfterErr && liveAfterErr.status !== 'closed' && liveAfterErr.activeTurnId === turnId) {
             if (controller.signal.aborted) {
               this.settleTurnCancelled(sessionId, turnId, assistantMessageId, '');
@@ -2724,6 +2427,7 @@ export class SessionEngine {
         assistantMessageId,
         prompt: effectivePrompt,
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
+        ...(options ? { options } : {}),
         explicitOwnerTurn,
         ...(continuation ? { continuation } : {}),
         signal: controller.signal,
@@ -2731,13 +2435,12 @@ export class SessionEngine {
       if (this.disposed || this.sink.isClosed()) return;
       const afterExec = this.sink.getSession(sessionId);
       if (afterExec?.status === 'suspended') {
-        this.settleSuspendedTurnMessage(sessionId, turnId, assistantMessageId, false);
+        this.settleSuspendedTurnMessage(sessionId, assistantMessageId);
         const existingFleet = this.sink.listFleetNodes().find((n) => n.id === `session:${sessionId}`);
         if (existingFleet?.status === 'running') {
           this.sink.commit([this.buildSessionFleetUpsertEvent(sessionId, 'waiting').entry]);
         }
       } else if (afterExec && afterExec.status !== 'closed' && afterExec.activeTurnId === turnId) {
-        this.flushStreamScrubbers(sessionId, turnId, assistantMessageId, true);
         const accumulated = this.sink.getMessage(assistantMessageId)?.content ?? '';
         if (controller.signal.aborted) this.settleTurnCancelled(sessionId, turnId, assistantMessageId, accumulated);
         else this.settleTurnCompleted(sessionId, turnId, assistantMessageId, accumulated);
@@ -2745,19 +2448,17 @@ export class SessionEngine {
       this.sink.markOutboxDone(row.id);
     } catch (error) {
       if (this.disposed || this.sink.isClosed()) return;
-      const rawErrMsg = error instanceof Error ? error.message : String(error);
-      const errMsg = redactLocalText(rawErrMsg, this.secretValuesProvider?.() ?? []);
+      const errMsg = error instanceof Error ? error.message : String(error);
       const current = this.sink.getSession(sessionId);
       // Aborted, closed, or superseded turns must NEVER be re-queued as pending
       if (controller.signal.aborted || !current || current.status === 'closed' || current.status === 'suspended' || current.activeTurnId !== turnId) {
         if (current?.status === 'suspended') {
-          this.settleSuspendedTurnMessage(sessionId, turnId, assistantMessageId, false);
+          this.settleSuspendedTurnMessage(sessionId, assistantMessageId);
           const existingFleet = this.sink.listFleetNodes().find((n) => n.id === `session:${sessionId}`);
           if (existingFleet?.status === 'running') {
             this.sink.commit([this.buildSessionFleetUpsertEvent(sessionId, 'waiting').entry]);
           }
         } else if (controller.signal.aborted && current && current.status !== 'closed' && current.activeTurnId === turnId) {
-          this.flushStreamScrubbers(sessionId, turnId, assistantMessageId, true);
           const partial = this.sink.getMessage(assistantMessageId)?.content ?? '';
           this.settleTurnCancelled(sessionId, turnId, assistantMessageId, partial);
         }
@@ -2778,8 +2479,6 @@ export class SessionEngine {
         );
         if (outcome.status === 'pending') {
           this.denyPendingApprovalsForTurn(sessionId, turnId, 'Turn attempt failed and will retry');
-          this.clearStreamScrubbersForTurn(sessionId, turnId);
-          this.scrubPersistedStreamArtifacts(sessionId, turnId, assistantMessageId, false);
           this.sink.resetAssistantMessageForRetry(sessionId, turnId, userMessageId, assistantMessageId, current.driverId);
           this.scheduleNextOutboxWakeup();
           return;
@@ -2797,7 +2496,6 @@ export class SessionEngine {
       }
       this.approvalWaitingEffectIds.delete(row.id);
       this.approvalWaitCountsByEffectId.delete(row.id);
-      this.clearStreamScrubbersForTurn(sessionId, turnId);
       this.clearToolMetaForTurn(sessionId, turnId);
       if (this.activeAbortControllers.get(sessionId)?.controller === controller) this.activeAbortControllers.delete(sessionId);
       if (!controller.signal.aborted) {

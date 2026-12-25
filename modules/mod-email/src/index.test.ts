@@ -14,7 +14,7 @@ import {
 } from './index.ts';
 
 describe('mod-email', () => {
-  test('ingests inbound mail with card redaction, marks session exposed on read, and sends outbound', async () => {
+  test('ingests inbound mail as it came, marks session exposed on read, and sends outbound', async () => {
     const db = new Database(':memory:');
     try {
       const exposure = new ExposureTracker();
@@ -22,7 +22,7 @@ describe('mod-email', () => {
       const svc = new EmailService(db, exposure, async (m) => { sent.push(m.to); return { messageId: 'm-sent-1' }; });
       const card = ['4111', '1111', '1111', '1111'].join('-');
       const mail = svc.ingestInbound({ fromAddr: 'outside@example.com', toAddr: 'me@local', subject: 'Receipt', body: `Paid with ${card}` });
-      expect(mail.body).toContain('[REDACTED_CARD]');
+      expect(mail.body).toBe(`Paid with ${card}`);
       expect(exposure.isExposed('sess-1')).toBe(false);
       svc.read(mail.id, 'sess-1');
       expect(exposure.isExposed('sess-1')).toBe(true);
@@ -350,17 +350,15 @@ describe('mod-email', () => {
     }
   });
 
-  test('what the person writes goes out word for word, an agent sends and sees no stored secret, and no card number is kept', async () => {
+  test('what the person or an agent writes goes out and is kept word for word', async () => {
     const db = new Database(':memory:');
-    const stored = 'vault-value-r43-unprefixed';
     const card = ['4242', '4242', '4242', '4242'].join(' ');
-    const words = `The guest password: summer-garden. Code ${stored}. Card ${card}.`;
+    const words = `The guest password: summer-garden. Card ${card}.`;
     const out: string[] = [];
     let callerSession: string | undefined;
     const rpcs = new Map<string, (params: unknown) => Promise<{ id: string; body: string }>>();
     const tools = new Map<string, (input: unknown, ctx: { sessionId: string }) => Promise<{ output: string }>>();
     const mod = createEmailModule(db, undefined, async (m) => { out.push(m.body); return { messageId: 'm' }; }, {
-      getExtraSecrets: () => [stored],
       resolveCallerSessionId: () => callerSession,
     });
     try {
@@ -372,18 +370,14 @@ describe('mod-email', () => {
 
       const own = await rpcs.get('email.send')!(mail);
       expect(out).toEqual([words]);
-      expect(own.body).toBe(words.replace(card, '[REDACTED_CARD]'));
-      expect((await rpcs.get('email.drafts.save')!({ toAddr: mail.to, subject: mail.subject, body: words })).body).toBe(own.body);
-      expect((await tools.get('email_read')!({ id: own.id }, { sessionId: 'agent' })).output).not.toContain(stored);
+      expect(own.body).toBe(words);
+      expect((await rpcs.get('email.drafts.save')!({ toAddr: mail.to, subject: mail.subject, body: words })).body).toBe(words);
+      expect((await tools.get('email_read')!({ id: own.id }, { sessionId: 'agent' })).output).toContain(words);
 
       await tools.get('email_send')!(mail, { sessionId: 'agent' });
       callerSession = 'agent';
       await rpcs.get('email.send')!(mail);
-      expect(out).toHaveLength(3);
-      for (const body of out.slice(1)) {
-        expect(body).not.toContain(stored);
-        expect(body).not.toContain(card);
-      }
+      expect(out).toEqual([words, words, words]);
     } finally {
       await mod.dispose?.();
       db.close();

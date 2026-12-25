@@ -79,12 +79,14 @@ export class CodexAppServer {
     this.reading = this.read();
   }
 
-  async initialize(timeoutMs: number): Promise<void> {
-    await this.request('initialize', {
+  /** Opens the connection; answers what Codex says about itself. */
+  async initialize(timeoutMs: number): Promise<Fields | undefined> {
+    const about = await this.request('initialize', {
       clientInfo: { name: 'GoodVibes', version: GOODVIBES_VERSION },
       capabilities: { experimentalApi: true },
     }, { timeoutMs });
     this.send({ method: 'initialized', params: {} });
+    return record(about);
   }
 
   request(method: string, params: unknown, options: CodexRequestOptions = {}): Promise<unknown> {

@@ -7,11 +7,11 @@ import type { MessageRecord } from '@goodvibes/contracts';
 import {
   detectDocumentKind,
   parseDocxDocument,
-  parsePdfDocument,
   parsePptxDocument,
   parseSafeZipArchive,
   parseXlsxDocument,
 } from '../lib/document-parsers.ts';
+import { parsePdfDocument } from '../lib/pdf-text.ts';
 import { subscribeDesktopMenuEvents } from '../lib/desktop-bridge.ts';
 import {
   createTerminalBackend,
@@ -233,7 +233,6 @@ describe('Lazy Operator Panels (all operator RPCs & controls)', () => {
       <DriversAndContextPanel client={null} connected={false} onNotify={noop} />,
     );
     expect(drvHtml).toContain('drivers-and-context-panel');
-    expect(drvHtml).toContain('CLI Harness Auth Flows');
     expect(drvHtml).toContain('Provider Context Window Overrides');
 
     const sessHtml = renderToStaticMarkup(

@@ -110,8 +110,7 @@ export interface PluginStorageAPI {
  * - `readText`, `listDir`, and `exists` require the `filesystem.read` capability.
  * - `writeText` requires `trusted` tier and the `filesystem.write` capability.
  * All paths are confined to the workspace root, symlinks are checked, `~/.goodvibes`
- * product homes and sensitive dotfiles are denied, sizes are bounded, and vault secrets
- * are redacted from reads.
+ * product homes and sensitive dotfiles are denied, and sizes are bounded.
  */
 export interface PluginFsAPI {
   readText(relPath: string): Promise<string>;
@@ -447,7 +446,7 @@ export interface PluginAPI {
   fetch(url: string, init?: PluginFetchInit): Promise<PluginFetchResponse>;
 
   /**
-   * OS-contained subprocess execution with never-run policy enforcement and secret redaction.
+   * OS-contained subprocess execution with never-run policy enforcement.
    * Requires `trusted` tier and the `shell.exec` capability.
    */
   exec(command: string, args?: readonly string[], opts?: PluginExecOptions): Promise<PluginExecResult>;

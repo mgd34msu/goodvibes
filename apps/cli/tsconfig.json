@@ -16,6 +16,7 @@
     { "path": "../../packages/import-v3" },
     { "path": "../../packages/redaction" },
     { "path": "../../packages/sandbox" },
+    { "path": "../../packages/secrets" },
     { "path": "../../packages/tools-core" },
     { "path": "../daemon" }
   ]

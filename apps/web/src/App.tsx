@@ -34,6 +34,7 @@ import {
 import { useClientPool, type PendingPairInfo } from './app/useClientPool.ts';
 import { useDeepLinks, type ConfirmDenyApprovalState, type PendingApprovalActionState } from './app/useDeepLinks.ts';
 import { performWebAuthnStepUpAssertion, useStepUpQueue, type WebAuthnStepUpRequest } from './app/useStepUpQueue.ts';
+import { checkForPwaUpdate } from './lib/pwa.ts';
 
 export interface ExtractedShareLocation {
   readonly token: string;
@@ -876,6 +877,11 @@ export function App() {
     }
   }, [activeSessionId, connection, hasCursor, deletedAtCursorBySession, drivers.length, projects.length, sessions]);
 
+  // GoodVibes may have been updated while the connection was gone. The button to load the new page is in the top bar.
+  useEffect(() => {
+    if (connection === 'connected') void checkForPwaUpdate().catch(() => undefined);
+  }, [connection]);
+
   useEffect(() => {
     const activeClient = activeClientState ?? clientRef.current;
     setReasoningEffort('medium');
@@ -1640,6 +1646,7 @@ export function App() {
                 key={hostMountKey}
                 client={clientRef.current}
                 clientStore={clientStore}
+                hostId={activeEnvId}
                 activeSession={activeSession}
                 activeProjectName={activeProject?.name}
                 activeCwd={activeCwd}
@@ -1674,6 +1681,15 @@ export function App() {
                     initialTab={workInitialTab}
                     focusApprovalId={focusApprovalId}
                     onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
+                    usageMachines={poolEnvironments.flatMap(({ environmentId, label, connected }) => {
+                      const machine = poolRef.current?.getClient(environmentId);
+                      return machine ? [{ id: environmentId, name: label ?? environmentId, client: machine, isReachable: connected }] : [];
+                    })}
+                    onOpenConversation={(id, environmentId) => {
+                      if (environmentId !== activeEnvId) handleSwitchPoolEnvironment(environmentId);
+                      setActiveSessionId(id);
+                      navigate('chat');
+                    }}
                     onNotify={notify}
                   />
                 )}

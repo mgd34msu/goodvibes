@@ -59,6 +59,9 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   const unmountedRef = useRef(false);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
+  /** The box of the session that is open: listening for the wake phrase goes on through a change to another one. */
+  const setComposerRef = useRef(setComposer);
+  setComposerRef.current = setComposer;
   const voiceClientGenRef = useRef(0);
 
   const notifyRpcErr = (err: unknown): void => {
@@ -146,7 +149,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
         },
         onTranscript: (text) => {
           if (disposed) return;
-          setComposer((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text));
+          setComposerRef.current((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text));
           onNotify(`Wake voice captured: "${text.slice(0, 60)}"`, 'info');
         },
         transcribeAudio: async (audioBase64, mimeType) => {
@@ -161,7 +164,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       disposed = true;
       activeCtrl?.stop();
     };
-  }, [wakeEnabled, wakePhrase, client, connection, onNotify, setComposer]);
+  }, [wakeEnabled, wakePhrase, client, connection, onNotify]);
 
   useEffect(() => {
     stopBrowserVoiceResources();

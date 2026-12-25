@@ -1,6 +1,5 @@
 import { extname } from 'node:path';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { redactLocalText, type TextChange } from '@goodvibes/redaction';
 import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
 import { DEFAULT_TOOLS_BATTERY_TIMEOUT_MS, editTargetBattery, withBatteryAbortSignal } from './batteries.ts';
 import { AST_GREP_LANG_BY_EXTENSION, findNamedScopes, loadAstGrep, type AstGrepNodeLike, type NamedScopes } from './code-scopes.ts';
@@ -61,8 +60,6 @@ export interface NearWindowCandidate {
 export interface ComputeEditResult {
   readonly status: EditStatus;
   readonly updatedContent?: string | undefined;
-  /** The stretches of the given text that were replaced, and by what. */
-  readonly changes?: readonly TextChange[] | undefined;
   readonly replacements: number;
   readonly warnings: readonly string[];
   readonly usedFallback?: 'whitespace' | 'fuzzy_line' | 'exact_from_ast' | undefined;
@@ -967,7 +964,7 @@ function applySpansDescending(
   content: string,
   spans: readonly EditMatchSpan[],
   defaultReplace: string,
-): { readonly updatedContent: string; readonly changes: readonly TextChange[] } {
+): string {
   const sorted = [...spans].sort((a, b) => b.start - a.start || b.end - a.end);
   for (let i = 1; i < sorted.length; i += 1) {
     const higher = sorted[i - 1]!;
@@ -981,7 +978,7 @@ function applySpansDescending(
     const rep = s.replacement ?? defaultReplace;
     out = `${out.slice(0, s.start)}${rep}${out.slice(s.end)}`;
   }
-  return { updatedContent: out, changes: sorted.map((s) => ({ start: s.start, end: s.end, text: s.replacement ?? defaultReplace })) };
+  return out;
 }
 
 function lineBigrams(line: string): Set<string> {
@@ -1186,7 +1183,7 @@ async function computeAstPatternEdit(
   if (!sel.ok) {
     return { status: sel.status, replacements: 0, warnings, error: sel.error };
   }
-  return { status: 'applied', ...applySpansDescending(content, sel.selected, replace), replacements: sel.selected.length, warnings };
+  return { status: 'applied', updatedContent: applySpansDescending(content, sel.selected, replace), replacements: sel.selected.length, warnings };
 }
 
 function findSymbolLines(content: string): Array<{ readonly name: string; readonly lineIdx: number; readonly signature: string }> {
@@ -1211,8 +1208,6 @@ export async function computeSingleEdit(
   spec: EditSpec,
   options?: {
     readonly judgmentPort?: JudgmentPort | undefined;
-    readonly secretValues?: readonly string[] | undefined;
-    readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly signal?: AbortSignal | undefined;
   },
 ): Promise<ComputeEditResult> {
@@ -1263,7 +1258,7 @@ export async function computeSingleEdit(
       }
       const sel = selectOccurrences(hinted, spec.occurrence);
       if (!sel.ok) return { status: sel.status, replacements: 0, warnings, error: sel.error };
-      return { status: 'applied', ...applySpansDescending(content, sel.selected, replace), replacements: sel.selected.length, warnings };
+      return { status: 'applied', updatedContent: applySpansDescending(content, sel.selected, replace), replacements: sel.selected.length, warnings };
     }
     warnings.push('No AST symbol matched; falling back to exact match.');
   }
@@ -1310,7 +1305,7 @@ export async function computeSingleEdit(
     }
     const sel = selectOccurrences(hinted, spec.occurrence);
     if (!sel.ok) return { status: sel.status, replacements: 0, warnings, error: sel.error };
-    return { status: 'applied', ...applySpansDescending(content, sel.selected, replace), replacements: sel.selected.length, warnings };
+    return { status: 'applied', updatedContent: applySpansDescending(content, sel.selected, replace), replacements: sel.selected.length, warnings };
   }
 
   const dominantEol = detectDominantLineEnding(content);
@@ -1340,7 +1335,7 @@ export async function computeSingleEdit(
         : replace;
     return {
       status: 'applied',
-      ...applySpansDescending(content, sel.selected, effectiveReplace),
+      updatedContent: applySpansDescending(content, sel.selected, effectiveReplace),
       replacements: sel.selected.length,
       warnings,
       ...(mode === 'ast' || mode === 'ast_pattern' ? { usedFallback: 'exact_from_ast' as const } : {}),
@@ -1367,7 +1362,7 @@ export async function computeSingleEdit(
         const adaptedReplace = adaptLineEndings(replace, dominantEol);
         return {
           status: 'applied',
-          ...applySpansDescending(content, sel.selected, adaptedReplace),
+          updatedContent: applySpansDescending(content, sel.selected, adaptedReplace),
           replacements: sel.selected.length,
           warnings,
           ...(mode === 'ast' || mode === 'ast_pattern' ? { usedFallback: 'exact_from_ast' as const } : {}),
@@ -1395,7 +1390,7 @@ export async function computeSingleEdit(
       warnings.push('Exact match failed; used whitespace-normalized match instead.');
       return {
         status: 'applied',
-        ...applySpansDescending(content, sel.selected, effectiveReplace),
+        updatedContent: applySpansDescending(content, sel.selected, effectiveReplace),
         replacements: sel.selected.length,
         warnings,
         usedFallback: 'whitespace',
@@ -1427,9 +1422,6 @@ export async function computeSingleEdit(
       const windowText = content.slice(best.startOffset, best.endOffset);
       if (strictlyUniqueBest && find.length <= MAX_JUDGED_EDIT_CHARS && windowText.length <= MAX_JUDGED_EDIT_CHARS) {
         try {
-          const extraSecrets = options.secretValues ?? options.getExtraSecrets?.();
-          const redactedFind = redactLocalText(find, extraSecrets);
-          const redactedWindow = redactLocalText(windowText, extraSecrets);
           const run = await withBatteryAbortSignal(
             options.signal,
             DEFAULT_TOOLS_BATTERY_TIMEOUT_MS,
@@ -1437,8 +1429,8 @@ export async function computeSingleEdit(
               editTargetBattery.run(
                 options.judgmentPort!,
                 {
-                  intent: `Replace target block:\n${redactedFind}`,
-                  candidate: redactedWindow,
+                  intent: `Replace target block:\n${find}`,
+                  candidate: windowText,
                   file: spec.path ?? '',
                   lines: `${best.startLine}-${best.endLine}`,
                 },
@@ -1452,7 +1444,7 @@ export async function computeSingleEdit(
             warnings.push('Exact match failed; used fuzzy line match (content may differ slightly, verify the edit).');
             return {
               status: 'applied',
-              ...applySpansDescending(content, [span], effectiveReplace),
+              updatedContent: applySpansDescending(content, [span], effectiveReplace),
               replacements: 1,
               warnings,
               usedFallback: 'fuzzy_line',

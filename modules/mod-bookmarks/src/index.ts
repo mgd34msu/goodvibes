@@ -9,13 +9,12 @@ import {
   holdsEveryTerm,
   MOD_BOOKMARKS_DDL,
 } from '@goodvibes/contracts';
-import { dropLinkTracking, redactLink, redactLinksInText, redactLocalText } from '@goodvibes/redaction';
+import { dropLinkTracking } from '@goodvibes/redaction';
 
 export interface BookmarkStoreOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
-  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
 }
 
 export interface BookmarkRecord {
@@ -137,20 +136,6 @@ export class BookmarkStore {
     }
   }
 
-  private extraSecrets(): readonly string[] | undefined {
-    return this.options?.getExtraSecrets?.();
-  }
-
-  private redactText(record: BookmarkRecord, extraSecrets?: readonly string[]): BookmarkRecord {
-    if (!extraSecrets || extraSecrets.length === 0) return record;
-    return {
-      ...record,
-      title: redactLocalText(record.title, extraSecrets),
-      ...(record.notes !== undefined ? { notes: redactLocalText(record.notes, extraSecrets) } : {}),
-      tags: record.tags.map((t) => redactLocalText(t, extraSecrets)),
-    };
-  }
-
   save(input: {
     readonly url: string;
     readonly title: string;
@@ -159,20 +144,17 @@ export class BookmarkStore {
     readonly sessionId?: string | undefined;
   }): BookmarkRecord {
     this.assertWritable(input.sessionId);
-    const extraSecrets = this.extraSecrets();
     const id = `bm_${randomUUID().slice(0, 10)}`;
     const url = linkToKeep(input.url);
-    const trimmedTitle = input.title.trim();
-    if (!trimmedTitle) throw new Error('Bookmark title cannot be empty');
-    if (trimmedTitle.length > MAX_BOOKMARK_TITLE_CHARS) {
+    const title = input.title.trim();
+    if (!title) throw new Error('Bookmark title cannot be empty');
+    if (title.length > MAX_BOOKMARK_TITLE_CHARS) {
       throw new Error(`Bookmark title exceeds maximum length (${MAX_BOOKMARK_TITLE_CHARS} chars)`);
     }
-    const title = redactLinksInText(trimmedTitle, extraSecrets);
-    if (!title) throw new Error('Bookmark title cannot be empty');
     if (input.notes !== undefined && input.notes.length > MAX_BOOKMARK_NOTES_CHARS) {
       throw new Error(`Bookmark notes exceed maximum length (${MAX_BOOKMARK_NOTES_CHARS} chars)`);
     }
-    const notes = input.notes !== undefined ? redactLinksInText(input.notes, extraSecrets) : undefined;
+    const notes = input.notes?.trim();
     if (input.tags !== undefined && input.tags.length > MAX_BOOKMARK_TAGS) {
       throw new Error(`Bookmark tags exceed maximum count (${MAX_BOOKMARK_TAGS})`);
     }
@@ -183,7 +165,7 @@ export class BookmarkStore {
           if (trimmedTag.length > MAX_BOOKMARK_TAG_CHARS) {
             throw new Error(`Bookmark tag exceeds maximum length (${MAX_BOOKMARK_TAG_CHARS} chars)`);
           }
-          return redactLinksInText(trimmedTag, extraSecrets).toLowerCase();
+          return trimmedTag.toLowerCase();
         })
         .filter(Boolean),
     )];
@@ -226,25 +208,7 @@ export class BookmarkStore {
       total = found.length;
       bookmarks = found.slice(offset, offset + rowCount);
     }
-    const extraSecrets = this.extraSecrets();
-    return { bookmarks: bookmarks.map((b) => this.redactText(b, extraSecrets)), total };
-  }
-
-  /**
-   * The bookmarks for an agent: without the sign-in data of their links. A bookmark that holds the words
-   * only there is left out, so that a search can't be used to guess that data.
-   */
-  searchForAgent(query: string, limit: number): BookmarkRecord[] {
-    const terms = searchTerms(query);
-    const candidates = terms.length === 0 ? this.list(limit) : this.matches(terms);
-    const extraSecrets = this.extraSecrets();
-    const found: BookmarkRecord[] = [];
-    for (const candidate of candidates) {
-      if (found.length >= limit) break;
-      const bookmark = bookmarkForAgent(candidate, extraSecrets);
-      if (holdsTerms(bookmark, terms)) found.push(bookmark);
-    }
-    return found;
+    return { bookmarks, total };
   }
 
   delete(id: string, sessionId?: string): boolean {
@@ -268,17 +232,6 @@ function rowToBookmark(row: BookmarkRow): BookmarkRecord {
   };
 }
 
-/** A bookmark as it may reach a model, a log or an event. */
-function bookmarkForAgent(bookmark: BookmarkRecord, extraSecrets?: readonly string[]): BookmarkRecord {
-  return {
-    ...bookmark,
-    url: redactLink(bookmark.url, extraSecrets) ?? '[REDACTED_URL]',
-    title: redactLinksInText(bookmark.title, extraSecrets),
-    ...(bookmark.notes !== undefined ? { notes: redactLinksInText(bookmark.notes, extraSecrets) } : {}),
-    tags: bookmark.tags.map((tag) => redactLinksInText(tag, extraSecrets)),
-  };
-}
-
 export function createBookmarksModule(
   db: Database,
   options?: BookmarkStoreOptions,
@@ -296,7 +249,7 @@ export function createBookmarksModule(
       name: 'Bookmarks',
       version: '4.3.0',
       kind: 'tool-pack',
-      description: 'Tagged research & reference bookmarks; agents see their links without sign-in data',
+      description: 'Tagged research & reference bookmarks',
       capabilities: ['bookmarks.save', 'bookmarks.list', 'bookmarks.search', 'bookmarks.delete'],
     },
     setup(ctx) {
@@ -409,7 +362,7 @@ export function createBookmarksModule(
           notes: z.string().max(MAX_BOOKMARK_NOTES_CHARS).optional(),
           tags: z.array(z.string().max(MAX_BOOKMARK_TAG_CHARS)).max(MAX_BOOKMARK_TAGS).optional(),
         }),
-        activityLabel: (i) => redactLinksInText(`Saving bookmark: ${(i as { title?: string }).title ?? ''}`, options?.getExtraSecrets?.()).slice(0, 120),
+        activityLabel: (i) => `Saving bookmark: ${(i as { title?: string }).title ?? ''}`.slice(0, 120),
         execute: async (i, toolCtx) => {
           const st = assertActive();
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
@@ -428,10 +381,10 @@ export function createBookmarksModule(
             };
           }
           const input = i as { url: string; title: string; notes?: string; tags?: string[] };
-          const saved = bookmarkForAgent(st.save({
+          const saved = st.save({
             ...input,
             ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
-          }), options?.getExtraSecrets?.());
+          });
           return { output: `Saved bookmark ${saved.id}: ${saved.title} (${saved.url})`, detail: saved.id };
         },
       });
@@ -440,7 +393,7 @@ export function createBookmarksModule(
         description: 'Search saved bookmarks by keyword or tag.',
         riskClass: 'read',
         inputSchema: z.object({ query: z.string().max(MAX_BOOKMARK_QUERY_CHARS) }),
-        activityLabel: (i) => redactLinksInText(`Searching bookmarks: ${(i as { query?: string }).query ?? ''}`, options?.getExtraSecrets?.()).slice(0, 120),
+        activityLabel: (i) => `Searching bookmarks: ${(i as { query?: string }).query ?? ''}`.slice(0, 120),
         execute: async (i, toolCtx) => {
           const st = assertActive();
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
@@ -464,7 +417,7 @@ export function createBookmarksModule(
               isError: true,
             };
           }
-          const found = st.searchForAgent((i as { query: string }).query, 20);
+          const found = st.search((i as { query: string }).query, 20);
           return { output: found.map((b) => `- ${b.title}: ${b.url}`).join('\n') || '(no bookmarks)', detail: `${found.length} bookmarks` };
         },
       });

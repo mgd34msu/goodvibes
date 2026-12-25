@@ -1,8 +1,10 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { backgroundWorkLine, isStopping, suggestedNextMessage, type GoodVibesClient, type RouteKind } from '@goodvibes/client-runtime';
+import { UsageHistories, type UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import {
   autonomyLevelToPermissionMode,
+  endedForSignIn,
   partsOf,
   partTexts,
   permissionModeToAutonomyLevel,
@@ -13,6 +15,7 @@ import {
   type MessageRecord,
   type NextMessageSuggestion,
   type PermissionMode,
+  type ProgramServerRef,
   type SessionNote,
   type SessionRecord,
 } from '@goodvibes/contracts';
@@ -31,6 +34,7 @@ import type {
   WorkspaceModalOptions,
 } from '../commands.ts';
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
+import { programOf } from '../program-models.ts';
 import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
 import { attachedFilesNotice, readSentPrompt } from '../tui-helpers.ts';
 import { sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
@@ -71,12 +75,14 @@ import type {
   ProviderFilterTab,
   ProviderModalEntry,
   ProviderOAuthModalState,
+  ProgramSignInView,
   ResourceInspectorItem,
   SessionModalEntry,
   SettingsModalEntry,
   SubscriptionAuthKind,
 } from './modals.ts';
 import type { ImportScreen } from './modals/import-conversations.ts';
+import type { UsageScreen } from './modals/usage.ts';
 import type { PickerItem } from './palette.ts';
 import {
   createBracketedPasteTrackerState,
@@ -174,11 +180,13 @@ export type ActiveWorkspaceModal =
       query: string;
       filter: ProviderFilterTab;
       selectedIndex: number;
-      mode: 'browse' | 'set-key' | 'oauth-pending';
+      mode: 'browse' | 'set-key' | 'oauth-pending' | 'sign-in';
       keyDraft: string;
       codeDraft: string;
       setKeyTarget?: { readonly id: string; readonly displayName: string; readonly apiKeyEnv?: string | undefined } | undefined;
       oauthInfo?: ProviderOAuthModalState | undefined;
+      programSignIn?: ProgramSignInView | undefined;
+      showsEmail?: boolean | undefined;
       refreshing: boolean;
       statusNotice?: string | undefined;
       loadTicket: number;
@@ -188,6 +196,17 @@ export type ActiveWorkspaceModal =
       readonly sessionId?: string | undefined;
       drivers: DriverModalEntry[];
       selectedIndex: number;
+      statusNotice?: string | undefined;
+    }
+  | {
+      /** An MCP server of a program's own settings that needs a sign-in. */
+      readonly kind: 'program-server';
+      readonly sessionId: string;
+      readonly server: ProgramServerRef;
+      selectedIndex: number;
+      mode: 'browse' | 'sign-in';
+      codeDraft: string;
+      programSignIn?: ProgramSignInView | undefined;
       statusNotice?: string | undefined;
     }
   | {
@@ -310,7 +329,12 @@ export type ActiveWorkspaceModal =
         routeTier: RouteKind;
         isDefault: boolean;
       };
-    };
+    }
+  | (UsageScreen & {
+      readonly kind: 'usage';
+      /** Goes up when something on it changes, which draws it again. */
+      change: number;
+    });
 
 export function isSessionScopedWorkspaceModal(wm: ActiveWorkspaceModal | null): boolean {
   if (!wm) return false;
@@ -320,6 +344,7 @@ export function isSessionScopedWorkspaceModal(wm: ActiveWorkspaceModal | null): 
     case 'context':
     case 'model':
     case 'drivers':
+    case 'program-server':
     case 'settings':
     case 'setup':
     case 'sessions':
@@ -438,6 +463,8 @@ export interface FullScreenTuiDeps {
   readonly switchHost?: ((target: string) => Promise<CliHostSwitchResult>) | undefined;
   readonly saveHostProfile?: ((profile: SavedHostProfile) => Promise<readonly SavedHostProfile[]> | readonly SavedHostProfile[]) | undefined;
   readonly removeHostProfile?: ((id: string) => Promise<readonly SavedHostProfile[]> | readonly SavedHostProfile[]) | undefined;
+  /** Every machine whose usage can be shown; without it only the one the terminal works on. */
+  readonly usageMachines?: (() => readonly UsageMachine[]) | undefined;
   readonly buildCmdContext?: (() => SlashCommandContext) | undefined;
   /** Optional testable I/O hooks (defaulting to `process.stdout`/`process.stdin`). */
   readonly writeStdout?: ((ansi: string) => void) | undefined;
@@ -576,6 +603,8 @@ export interface TuiSessionState {
   closed: boolean;
   spinnerInterval: ReturnType<typeof setInterval> | null;
   subscriptionPollTimer: ReturnType<typeof setInterval> | null;
+  /** What the outside programs last said about their accounts, by program. */
+  readonly programAccounts: Map<string, readonly ProviderModalEntry[]>;
   modelCatalogLoadSeq: number;
   hostGen: number;
   modalGen: number;
@@ -603,6 +632,10 @@ export interface TuiSessionState {
   dismissedSuggestion: string | undefined;
   readonly pluginStatusItems: Map<string, string>;
   readonly pluginWidgets: Map<string, string>;
+  /** The usage history as the machines last gave it, also while its screen is closed. */
+  readonly usage: UsageHistories;
+  /** What sessions used since they began, in a few words, and the one this was asked for after its last reply. */
+  readonly conversationTotals: { askedFor: string | undefined; readonly known: Map<string, string> };
 }
 
 export interface TuiSessionActions {
@@ -620,7 +653,10 @@ export interface TuiSessionActions {
   readonly applyAutonomyLevel: (nextLvl: AutonomyLevel) => Promise<void>;
   readonly triggerModelWorkspaceRefresh: (wm: Extract<ActiveWorkspaceModal, { kind: 'model' }>, force: boolean) => void;
   readonly loadProvidersForModal: () => Promise<ProviderModalEntry[]>;
-  readonly startSubscriptionAuthFlow: (wm: Extract<ActiveWorkspaceModal, { kind: 'providers' }>, subProvider: SubscriptionAuthKind, signInMethod?: string) => void;
+  readonly startSubscriptionAuthFlow: (wm: Extract<ActiveWorkspaceModal, { kind: 'providers' }>, subProvider: SubscriptionAuthKind) => void;
+  readonly openInBrowser: (url: string | undefined) => void;
+  /** Leaves the screen to somebody else, with what the user types, until the returned function is called. */
+  readonly lendTerminal: (onInput: (typed: string) => void, onResize: () => void) => () => void;
   readonly refreshGitDirty: () => void;
   readonly refreshAutonomyFallback: () => void;
   readonly resyncActiveSession: (notice?: string) => void;
@@ -875,6 +911,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     closed: false,
     spinnerInterval: null,
     subscriptionPollTimer: null,
+    programAccounts: new Map(),
     modelCatalogLoadSeq: 0,
     hostGen: 0,
     modalGen: 0,
@@ -895,6 +932,8 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     dismissedSuggestion: undefined,
     pluginStatusItems: new Map(),
     pluginWidgets: new Map(),
+    usage: new UsageHistories(),
+    conversationTotals: { askedFor: undefined, known: new Map() },
   };
 
   hydrateSessionFolds(state, state.activeSessionId);
@@ -1038,6 +1077,7 @@ function refreshTrees(s: TuiSessionState): void {
       thinking: st.thinkingByMessage[message.id] ?? message.thinking ?? '',
       showThinking: s.showThinking,
       isPast: hasEnded(message) && i < lastAsked,
+      programServers: st.programServers,
       workOf,
     });
   }
@@ -1395,8 +1435,13 @@ function drawReplyEnd(s: TuiSessionState, { usage, state, error }: ReplyEnd): re
   return [
     ...(usage && s.showUsage ? [ansiWrap(theme.muted, `[usage: ${usage.inputTokens} in / ${usage.outputTokens} out${cost}]`)] : []),
     ...(state === 'cancelled' ? [ansiWrap(theme.warning, '[Turn cancelled]')] : []),
-    ...(state === 'failed' && error ? renderTurnFailureLines(error, theme, s.deps.noColor) : ['']),
+    ...(state === 'failed' && error ? renderTurnFailureLines(error, theme, s.deps.noColor, endedForSignIn(error) ? programToSignInTo(s) : undefined) : ['']),
   ];
+}
+
+function programToSignInTo(s: TuiSessionState): string | undefined {
+  const program = programOf(getActiveSession(s));
+  return program && (program.acpAgentId ?? program.driverId);
 }
 
 export function pruneTranscriptOverflow(s: TuiSessionState): void {

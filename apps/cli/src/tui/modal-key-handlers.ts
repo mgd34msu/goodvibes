@@ -45,7 +45,9 @@ import {
   handleThemeModalKey,
   toggleModuleEntry,
 } from './modal-keys/settings-modules.ts';
+import { cancelShownSignIn, handleProgramServerKey } from './program-sign-in.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
+import { handleUsageKey, leaveUsagePart } from './usage-screen.ts';
 
 export {
   activateSettingsEntry,
@@ -127,6 +129,10 @@ export function handleWorkspaceModalKey(
       actions.renderNow();
       return;
     }
+    if ((wm.kind === 'providers' || wm.kind === 'program-server') && wm.mode === 'sign-in' && !(ev.ctrl && ev.name === 'c')) {
+      cancelShownSignIn(tui, actions, wm);
+      return;
+    }
     if (wm.kind === 'providers' && (wm.mode === 'set-key' || wm.mode === 'oauth-pending') && !(ev.ctrl && ev.name === 'c')) {
       actions.cancelSubscriptionAuth(wm.mode === 'oauth-pending');
       wm.mode = 'browse';
@@ -179,6 +185,7 @@ export function handleWorkspaceModalKey(
       return;
     }
     if (wm.kind === 'import' && !(ev.ctrl && ev.name === 'c') && backInImport(actions, wm)) return;
+    if (wm.kind === 'usage' && !(ev.ctrl && ev.name === 'c') && leaveUsagePart(actions, wm)) return;
     if (wm.kind === 'theme') {
       actions.setThemeId(wm.originalThemeId);
     }
@@ -238,6 +245,9 @@ export function handleWorkspaceModalKey(
     case 'drivers':
       handleDriversModalKey(tui, actions, wm, ev, nav);
       return;
+    case 'program-server':
+      handleProgramServerKey(tui, actions, wm, ev, nav);
+      return;
     case 'permissions':
       handlePermissionsModalKey(tui, actions, wm, ev, nav);
       return;
@@ -246,6 +256,9 @@ export function handleWorkspaceModalKey(
       return;
     case 'setup':
       handleOnboardingModalKey(tui, actions, wm, ev, nav);
+      return;
+    case 'usage':
+      handleUsageKey(tui, actions, wm, ev, nav);
       return;
   }
 }

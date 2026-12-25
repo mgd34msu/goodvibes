@@ -274,7 +274,7 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
   ].join('\n'),
   sessions: [
     'goodvibes sessions [list|show <id>|export <id> [markdown|json]|resume <id>] [--json]',
-    'Inspect, export (redacted), or resume persisted WAL SQLite sessions.',
+    'Inspect, export, or resume persisted WAL SQLite sessions.',
     '',
     IMPORT_USAGE,
     'List the conversations that Claude Code, Codex, OpenCode, Muse and ACP agents have in this folder (--all: in all folders), newest first.',

@@ -37,8 +37,8 @@ import {
   doneOrAborted,
   type AgentDriver,
   type DriverBackgroundWork,
+  type DriverChoice,
   type DriverCommand,
-  type DriverModelInfo,
   type DriverModelList,
   type DriverSession,
   type DriverSessionOptions,
@@ -46,6 +46,7 @@ import {
   type DriverTurnResult,
   type DriverTurnUsage,
   type DriverUsageLimits,
+  type ProgramRecordFolders,
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import {
@@ -57,6 +58,7 @@ import {
   type ContainedProcessHandle,
 } from '@goodvibes/sandbox';
 import { listOpenCodeCommands, openCodeCommandOf, openCodeLastModel } from './commands.ts';
+import { OpenCodeChoices, readAgentOption, readOpenCodeOffer } from './model-options.ts';
 import { openCodeToolOutput } from './tool-display.ts';
 import { OpenCodeHelperSessions, openCodeSessionReader } from './helper-sessions.ts';
 import { openCodeConversations, type RunningOpenCode } from './stored-conversations.ts';
@@ -85,7 +87,6 @@ import {
   sendOpenCodeReply,
   splitOpenCodeModel,
   steerOpenCodeSessionHttp,
-  thinkingLevelFor,
   updateOpenCodePartTextState,
   type OpenCodeGeneration,
   type OpenCodeServer,
@@ -206,6 +207,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
     usageProbe: false,
   } as const;
 
+  readonly signInHelp = 'Sign in to the model providers of OpenCode in a terminal: opencode auth login';
+
   private lastUsageLimits: DriverUsageLimits | undefined;
 
   constructor(private readonly options: OpenCodeDriverOptions = {}) {}
@@ -221,6 +224,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
       summary: 'OpenCode server did not advertise usage limits',
       windows: [],
     };
+  }
+
+  recordFolders(): ProgramRecordFolders {
+    const chosen = (process.env['OPENCODE_DATA_DIR'] ?? '').split(',').map((folder) => folder.trim()).filter(Boolean);
+    const [account = openCodeDirs(process.env).data, ...others] = chosen;
+    return { account, others };
   }
 
   async probeStatus(): Promise<DriverStatusRecord> {
@@ -241,11 +250,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
   async probeModels(): Promise<DriverModelList> {
     const { server, generation, close } = await this.openServer();
     try {
-      return {
-        models: await (generation === 'v2'
-          ? listOpenCodeV2Models(server, resolveSafeProbeCwd())
-          : listOpenCodeModels(server)),
-      };
+      return generation === 'v2'
+        ? { models: await listOpenCodeV2Models(server, resolveSafeProbeCwd()), options: [] }
+        : await readOpenCodeOffer(server);
     } finally {
       await close();
     }
@@ -386,8 +393,6 @@ export class OpenCodeAgentDriver implements AgentDriver {
     let remoteSessionId: string;
     let encodedRemoteSessionId: string;
     let reopened = false;
-    /** The server's models, read when a thinking level is chosen: only they say which levels there are. */
-    let models: readonly DriverModelInfo[] = [];
     /** A server given to us by URL is taken to be 1.x. */
     let generation: OpenCodeGeneration = 'v1';
     try {
@@ -547,10 +552,6 @@ export class OpenCodeAgentDriver implements AgentDriver {
         remoteSessionId = rawCreatedId ?? rawDataId ?? sessionOpts.sessionId;
       }
       encodedRemoteSessionId = encodeSafePathSegment(remoteSessionId, 'sessionId');
-      if (sessionOpts.reasoningEffort && sessionOpts.reasoningEffort !== 'none') {
-        const server = { baseClean, headers, fetchImpl: startFetch };
-        models = await (generation === 'v2' ? listOpenCodeV2Models(server, sessionOpts.cwd) : listOpenCodeModels(server)).catch(() => []);
-      }
     } catch (err) {
       if (proc) {
         await stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 3_000 });
@@ -566,6 +567,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
       throw tail && !message.includes(tail) ? new Error(`${message}: ${tail}`, { cause: err }) : err;
     }
 
+    const choices = new OpenCodeChoices(sessionOpts, {
+      models: () => (generation === 'v2'
+        ? listOpenCodeV2Models({ baseClean, headers, fetchImpl }, sessionOpts.cwd)
+        : listOpenCodeModels({ baseClean, headers, fetchImpl })),
+      agents: () => (generation === 'v2' ? Promise.resolve([]) : readAgentOption({ baseClean, headers, fetchImpl })),
+    });
     let activeModel = sessionOpts.model;
     let completedTurns = 0;
     const helpers = new OpenCodeHelperSessions(
@@ -1386,7 +1393,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         sessionOpts,
         remoteSessionId,
         reopened,
-        models,
+        choices,
         commands: () => commands,
         loadCommands,
         serverExited: childExitAbort.signal,
@@ -1643,10 +1650,14 @@ export class OpenCodeAgentDriver implements AgentDriver {
           const command = isCompaction ? undefined : await openCodeCommandOf(prompt, loadCommands);
           const isOwnCommand = isCompaction || command !== undefined;
           const effectivePrompt = handoffPrefix ? `${handoffPrefix}${prompt}` : prompt;
-          const variant = thinkingLevelFor(sessionOpts.reasoningEffort, activeModel, models);
+          const { variant, agent, refused } = await choices.of(activeModel);
+          if (refused.length > 0) {
+            try { callbacks.onOptionsRefused?.(refused); } catch { /* isolate observer callback error */ }
+          }
           const promptedWith = {
             system: appendSystem,
-            ...(permPolicy.isReadOnly ? { agent: 'plan' } : {}),
+            // Off is always the plan agent, whichever the user picked.
+            ...(permPolicy.isReadOnly ? { agent: 'plan' } : agent ? { agent } : {}),
             ...(activeModel ? { model: splitOpenCodeModel(activeModel) } : {}),
             ...(variant ? { variant } : {}),
           };
@@ -1914,11 +1925,15 @@ export class OpenCodeAgentDriver implements AgentDriver {
           childExitSignal: childExitAbort.signal,
         });
       },
-      setModel: async (model: string) => {
+      setModel: async (model: string, chosen?: DriverChoice) => {
         if (closed) {
           throw new Error(`OpenCode session "${sessionOpts.sessionId}" is already closed`);
         }
         activeModel = model;
+        if (chosen) choices.set(chosen);
+      },
+      setOptions: async (chosen: DriverChoice) => {
+        choices.set(chosen);
       },
       interrupt: async ({ isForced = false } = {}) => {
         if (turnInFlight && !isForced) {

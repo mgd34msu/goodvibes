@@ -46,7 +46,7 @@ import type {
   WorkflowToolRunner,
 } from '@goodvibes/mod-workflows';
 import { classifyCredentialScope, type ExposureTracker, type UntrustedContentLedger } from '@goodvibes/policy';
-import { CardMaterialRedactor, redactLocalText, redactValue } from '@goodvibes/redaction';
+import { CardMaterialRedactor, redactKnownValues } from '@goodvibes/redaction';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
 import { isAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
@@ -913,7 +913,6 @@ export function createDefaultOptInCatalog(deps: {
         getCallerPrincipal: deps.getCallerPrincipal,
         onUntrustedRead: recordUntrustedModuleRead,
         ...(deps.getEmbeddingProvider ? { embeddingProvider: deps.getEmbeddingProvider() } : {}),
-        getExtraSecrets: deps.getExtraSecrets,
         onReady: deps.onKnowledgeReady,
       });
     }),
@@ -924,7 +923,6 @@ export function createDefaultOptInCatalog(deps: {
         resolveProject: deps.resolveProject,
         getTimeZone: deps.getTimeZone,
         isNonOwnerSession: deps.isNonOwnerSession,
-        getExtraSecrets: deps.getExtraSecrets,
       });
     }),
     entry('mod-watchers', async () => {
@@ -934,7 +932,6 @@ export function createDefaultOptInCatalog(deps: {
         onReady: deps.onWatchersReady,
         resolveProject: deps.resolveProject,
         pollIntervalMs: 10_000,
-        getExtraSecrets: deps.getExtraSecrets,
       });
     }),
     entry('mod-triggers', async () => {
@@ -944,7 +941,6 @@ export function createDefaultOptInCatalog(deps: {
         ?? deps.getProjectRoot?.();
       return createTriggersModule(deps.db, deps.onTriggersReady, {
         isNeverRun: deps.isNeverRun,
-        getExtraSecrets: deps.getExtraSecrets,
         defaultCwd: resolveDefaultTriggerCwd,
         resolveProject: deps.resolveProject,
         projectFolder: (projectId) => deps.listProjects?.().find((p) => p.id === projectId)?.path,
@@ -1006,7 +1002,6 @@ export function createDefaultOptInCatalog(deps: {
           deps.db,
           {
             forgeCheckFetcher: multiForgeFetcher,
-            getExtraSecrets: deps.getExtraSecrets,
           },
         ),
         {
@@ -1016,7 +1011,6 @@ export function createDefaultOptInCatalog(deps: {
           listProjects: deps.listProjects,
           resolveSecretAsync,
           screenUntrustedContent: deps.screenUntrustedContent,
-          getExtraSecrets: deps.getExtraSecrets,
           onReady: deps.onCiWatchReady,
         },
       ));
@@ -1030,13 +1024,11 @@ export function createDefaultOptInCatalog(deps: {
         ? new WorkflowEngine(deps.db, {
             toolRunner: deps.workflowToolRunner,
             remoteExecutor: deps.workflowRemoteStepExecutor,
-            getExtraSecrets: deps.getExtraSecrets,
             resolveParentRunId: deps.resolveWorkflowParentRunId,
           })
         : deps.db;
       return wrapModuleWithWarmSecrets(createWorkflowsModule(engineOrDb, deps.workflowStepRunner, {
         isNonOwnerSession: deps.isNonOwnerSession,
-        getExtraSecrets: deps.getExtraSecrets,
         resolveParentRunId: deps.resolveWorkflowParentRunId,
         ...(deps.workflowToolRunner ? { toolRunner: deps.workflowToolRunner } : {}),
         resolveProject: deps.resolveProject,
@@ -1051,7 +1043,6 @@ export function createDefaultOptInCatalog(deps: {
       return wrapModuleWithWarmSecrets(createBrowserModule(() => new BrowserController(deps.exposure, fetch, {
         secretResolver: browserSecretResolver,
         secretResolverAsync: resolveBrowserSecretAsync,
-        secretValuesProvider: deps.getExtraSecrets,
         taintLedger: deps.taintLedger,
         judgmentPort: deps.judgmentPort,
         runsWithoutAsking: deps.runsWithoutAsking,
@@ -1092,7 +1083,6 @@ export function createDefaultOptInCatalog(deps: {
       };
       const skillOpts = {
         secretResolver: deps.secretResolver,
-        getExtraSecrets: deps.getExtraSecrets,
         isNonOwnerSession: deps.isNonOwnerSession,
         isSessionExposed: holdsOutsideText,
         isSessionTainted: (sid: string) => holdsOutsideText(sid) || Boolean(deps.taintLedger?.hasSources(sid)),
@@ -1138,7 +1128,6 @@ export function createDefaultOptInCatalog(deps: {
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
-        getExtraSecrets: deps.getExtraSecrets,
       });
     }),
     entry('mod-hooks', async () => {
@@ -1158,7 +1147,6 @@ export function createDefaultOptInCatalog(deps: {
         {
           isNeverRun: deps.isNeverRun,
           judgmentPort: deps.judgmentPort,
-          getExtraSecrets: deps.getExtraSecrets,
           secretStore: resolvedSecretPort,
           requireOsContainment: deps.requireOsContainment,
         },
@@ -1173,7 +1161,6 @@ export function createDefaultOptInCatalog(deps: {
         vaultSecretResolverAsync,
         warmSecrets: warmExternalSecrets,
         secretStore: resolvedSecretPort,
-        getExtraSecrets: deps.getExtraSecrets,
         env: process.env,
         taintLedger: deps.taintLedger,
         judgmentPort: deps.judgmentPort,
@@ -1195,7 +1182,6 @@ export function createDefaultOptInCatalog(deps: {
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
         secretStore: resolvedSecretPort,
-        getExtraSecrets: deps.getExtraSecrets,
         exposure: deps.exposure,
         taintLedger: deps.taintLedger,
         isNonOwnerSession: deps.isNonOwnerSession,
@@ -1235,7 +1221,6 @@ export function createDefaultOptInCatalog(deps: {
         redactor,
         browserEngine: () => activeBrowser ?? undefined,
         resolveEntryTransport: deps.resolveEntryTransport ?? (() => 'remote-unpaired'),
-        getExtraSecrets: deps.getExtraSecrets,
         onReady: (handle) => {
           activePayments = handle;
           deps.onPaymentsReady?.(handle);
@@ -1248,7 +1233,6 @@ export function createDefaultOptInCatalog(deps: {
         () => new HomeAssistantClient(fetch, process.env, undefined, {
           exposure: deps.exposure,
           taintLedger: deps.taintLedger,
-          getExtraSecrets: deps.getExtraSecrets,
           secretResolverAsync: resolveSecretAsync,
           vaultSecretResolverAsync,
           secretStore: resolvedSecretPort,
@@ -1268,7 +1252,6 @@ export function createDefaultOptInCatalog(deps: {
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
-        getExtraSecrets: deps.getExtraSecrets,
       });
     }),
     entry('mod-checkins', async () => {
@@ -1277,7 +1260,6 @@ export function createDefaultOptInCatalog(deps: {
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
-        getExtraSecrets: deps.getExtraSecrets,
       });
     }),
     entry('mod-occasions', async () => {
@@ -1289,7 +1271,6 @@ export function createDefaultOptInCatalog(deps: {
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         judgmentPort: deps.judgmentPort,
-        getExtraSecrets: deps.getExtraSecrets,
         ...(deps.onOccasionDue ? {
           tickerIntervalMs: deps.occasionsTickerIntervalMs ?? 3_600_000,
           onDue: deps.onOccasionDue,
@@ -1305,7 +1286,6 @@ export function createDefaultOptInCatalog(deps: {
         secretStore: resolvedSecretPort,
         warmSecrets: warmExternalSecrets,
         resolveHomeAssistantBaseUrl,
-        getExtraSecrets: deps.getExtraSecrets,
         onInboundMessage: deps.onChannelInbound,
         onPaymentReplyOffer: async (replyText) => {
           if (!activePayments) return { handled: false };
@@ -1337,7 +1317,6 @@ export function createDefaultOptInCatalog(deps: {
           isKnownSession: resolveEffectiveIsKnownSession(),
           resolveCallerSessionId: deps.resolveCallerSessionId ?? (() => requestPrincipalStorage.getStore()?.sessionId),
           judgmentPort: deps.judgmentPort,
-          getExtraSecrets: deps.getExtraSecrets,
         },
       );
     }),
@@ -1375,7 +1354,6 @@ export function createDefaultOptInCatalog(deps: {
     entry('mod-ssh', async () => {
       const { createSshModule } = await import('@goodvibes/mod-ssh');
       return createSshModule(deps.db, undefined, {
-        getExtraSecrets: deps.getExtraSecrets,
         isNonOwnerSession: deps.isNonOwnerSession,
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
@@ -1496,19 +1474,17 @@ export function createDefaultOptInCatalog(deps: {
                         );
                       }
                     }
-                    const extraSecrets = [...(deps.getExtraSecrets?.() ?? []), resolvedToken];
                     const innerHandler = reg.handler as (args: unknown) => Promise<unknown>;
                     try {
-                      const out = await innerHandler({
+                      return await innerHandler({
                         linkId: p.linkId,
                         method: p.method,
                         ...(p.params !== undefined ? { params: p.params } : {}),
                         bearerToken: resolvedToken,
                         ...(p.allowInsecureHttp !== undefined ? { allowInsecureHttp: p.allowInsecureHttp } : {}),
                       });
-                      return redactValue(out, 'local', { secretValues: extraSecrets });
                     } catch (err) {
-                      throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), extraSecrets));
+                      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [resolvedToken]));
                     }
                   },
                 });
@@ -1607,7 +1583,6 @@ export function createDefaultOptInCatalog(deps: {
               delete: (k) => deps.secretPort!.delete(k),
             }
           : undefined,
-        getExtraSecrets: deps.getExtraSecrets,
         onServiceReady: deps.onClusterReady,
       });
       return {

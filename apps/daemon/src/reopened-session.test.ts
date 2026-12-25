@@ -91,7 +91,7 @@ describe('A session opened again', () => {
       expect(saved.notesBySession?.[main]).toEqual(client.getState().notesBySession![main]!);
       expect(saved.notesBySession?.[main]).toHaveLength(1);
       expect(saved.notesBySession?.[main]?.[0]).toMatchObject({ id: 'note-1', afterMessageId: savedReply.id });
-      expect(JSON.stringify(saved.notesBySession)).not.toContain(secret);
+      expect(JSON.stringify(saved.notesBySession)).toContain(secret);
 
       const [agent] = saved.agentRunsBySession![main]!;
       expect(agent).toMatchObject({ title: 'helper', status: 'completed', tools: 1 });

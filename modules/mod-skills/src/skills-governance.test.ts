@@ -8,7 +8,7 @@ import { runContained } from '@goodvibes/sandbox';
 import { SkillNotRewritableError, SkillRegistry, createSkillsModule, isAllowedSkillEnvKey, parseSkillFrontmatter } from './index.ts';
 
 describe('mod-skills', () => {
-  test('progressive disclosure frontmatter, flat & folder skills, multi-root precedence, secret guard, readiness, and bundles', () => {
+  test('progressive disclosure frontmatter, flat & folder skills, multi-root precedence, readiness, and bundles', () => {
     const fm = parseSkillFrontmatter([
       '---',
       'name: deploy-k8s',
@@ -64,17 +64,6 @@ describe('mod-skills', () => {
       reg.setGovernance('lint', { enabled: false });
       expect(reg.list({ onlyEnabled: true }).some((s) => s.id === 'lint')).toBe(false);
 
-      const fakePem = [
-        ['-----BEGIN', 'RSA PRIVATE KEY-----'].join(' '),
-        'MIIEowIBAAKCAQEAtest',
-        ['-----END', 'RSA PRIVATE KEY-----'].join(' '),
-      ].join('\n');
-      // Secret-literal guard blocks raw private key / token in DB upsert
-      expect(() => reg.upsertSkill({
-        name: 'bad-skill',
-        body: fakePem,
-      })).toThrow(/secret literals/i);
-
       // Bundles ledger
       const bunRec = reg.recordBundle({ name: 'starter-pack', sha256: 'abc123' });
       expect(reg.listBundles().map((b) => b.id)).toEqual([bunRec.id]);
@@ -85,7 +74,7 @@ describe('mod-skills', () => {
     }
   });
 
-  test('2////P3: governance blocks read, disk TOCTOU secret rejected, restart reads live disk, no UNIQUE name crash, and readiness blocks vault oracle', async () => {
+  test('2////P3: governance blocks read, restart reads live disk with its passwords, no UNIQUE name crash, and readiness blocks vault oracle', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-skill-sec-'));
     const db = new Database(':memory:');
     try {
@@ -126,7 +115,7 @@ describe('mod-skills', () => {
       reg.setGovernance(upserted.id, { enabled: true, reviewState: 'rejected' });
       expect(() => reg.read(upserted.id)).toThrow(/not approved/i);
 
-      // P1-8 #2 & #3: Builtin disk-backed skill survives restart as live disk-backed (NOT frozen DB body) and catches TOCTOU secret injection!
+      // P1-8 #2 & #3: Builtin disk-backed skill survives restart as live disk-backed (NOT frozen DB body)
       const skillFile = join(dir, 'live-skill.md');
       writeFileSync(skillFile, '---\nname: live-skill\ndescription: Live skill\n---\nVersion 1');
       reg.discoverInRoot(dir, 'builtin');
@@ -136,14 +125,10 @@ describe('mod-skills', () => {
       writeFileSync(skillFile, '---\nname: live-skill\ndescription: Live skill\n---\nVersion 2 from disk');
       expect(restarted.read('live-skill').content).toContain('Version 2 from disk');
 
-      // Post-discovery TOCTOU edit injects raw private key -> read() MUST refuse!
-      const fakePem = [
-        ['-----BEGIN', 'RSA PRIVATE KEY-----'].join(' '),
-        'MIIEowIBAAKCAQEAtest',
-        ['-----END', 'RSA PRIVATE KEY-----'].join(' '),
-      ].join('\n');
-      writeFileSync(skillFile, fakePem);
-      expect(() => restarted.read('live-skill')).toThrow(/secret literals/i);
+      // A skill with a password in it is read as it is
+      const password = `password=${['Zq', 'pass', '1', 'wort'].join('')}`;
+      writeFileSync(skillFile, `---\nname: live-skill\ndescription: Live skill\n---\nSign in with ${password}`);
+      expect(restarted.read('live-skill').content).toContain(`Sign in with ${password}`);
 
       // P1-8 #4: Greenfield v4 DB allows two distinct skill IDs with the same display name (no UNIQUE(name) constraint)
       const freshDb = new Database(':memory:');
@@ -180,27 +165,6 @@ describe('mod-skills', () => {
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test('upsertSkill rejects secret literals in name and description as well as body', () => {
-    const db = new Database(':memory:');
-    try {
-      const reg = new SkillRegistry(db);
-      const fakePemHeader = ['-----BEGIN', 'RSA PRIVATE KEY-----'].join(' ');
-      expect(() => reg.upsertSkill({
-        name: `skill-${fakePemHeader}`,
-        description: 'Benign description',
-        body: '# Safe body',
-      })).toThrow(/secret literals/i);
-
-      expect(() => reg.upsertSkill({
-        name: 'safe-name',
-        description: `Uses ${fakePemHeader} inline`,
-        body: '# Safe body',
-      })).toThrow(/secret literals/i);
-    } finally {
-      db.close();
     }
   });
 
@@ -298,7 +262,7 @@ describe('mod-skills', () => {
     }
   });
 
-  test('Audit -2 & -4: SkillRegistry.recordBundle rejects URL userinfo/non-http schemes and redacts/masks name & query/fragment before persisting', () => {
+  test('Audit -2 & -4: SkillRegistry.recordBundle rejects URL userinfo/non-http schemes and keeps the rest of the address', () => {
     const db = new Database(':memory:');
     try {
       const reg = new SkillRegistry(db);
@@ -323,23 +287,14 @@ describe('mod-skills', () => {
       expect(userinfoErr).not.toContain('bundlepass99');
       expect(userinfoErr).not.toContain(synthApiKey);
 
-      const rawSourceUrl = `https://registry.example.test/packs/ops.tgz?auth=${synthApiKey}&token=secret123#private-frag`;
+      // The address a bundle came from is kept whole
+      const rawSourceUrl = `https://registry.example.test/packs/ops.tgz?auth=${synthApiKey}&token=secret123#part`;
       const recorded = reg.recordBundle({
-        name: `Ops Pack Bearer tok_bundle_name_12345 ${synthApiKey}`,
+        name: 'Ops Pack',
         sha256: 'ABCDEF0123456789',
         sourceUrl: rawSourceUrl,
       });
-
-      expect(recorded.name).not.toContain('tok_bundle_name_12345');
-      expect(recorded.name).not.toContain(synthApiKey);
-      expect(recorded.name).toContain('[REDACTED_TOKEN]');
-      expect(recorded.name).toContain('[REDACTED_API_KEY]');
-      expect(recorded.id).not.toContain('tok_bundle_name_12345');
-      expect(recorded.id).not.toContain(synthApiKey);
-      expect(recorded.sourceUrl).toBe('https://registry.example.test/packs/ops.tgz?auth=REDACTED&token=REDACTED');
-      expect(recorded.sourceUrl).not.toContain(synthApiKey);
-      expect(recorded.sourceUrl).not.toContain('secret123');
-      expect(recorded.sourceUrl).not.toContain('private-frag');
+      expect(recorded.sourceUrl).toBe(rawSourceUrl);
 
       const listed = reg.listBundles();
       expect(listed.length).toBe(1);
@@ -469,58 +424,6 @@ describe('mod-skills', () => {
       expect(rpcSpecs.get('skills.delete')?.riskClass).toBe('admin');
       await expect(rpcSpecs.get('skills.upsert')!.handler({ name: 'disk-skill', body: 'Override' })).rejects.toThrow(SkillNotRewritableError);
       await expect(rpcSpecs.get('skills.delete')!.handler({ id: 'disk-skill' })).rejects.toThrow(SkillNotRewritableError);
-    } finally {
-      db.close();
-      rmSync(wsDir, { recursive: true, force: true });
-    }
-  });
-
-  test('getExtraSecrets guards upsertSkill, discoverInRoot, read (TOCTOU), and redacts recordBundle', () => {
-    const db = new Database(':memory:');
-    const wsDir = mkdtempSync(join(tmpdir(), 'gv-skill-r26-'));
-    const customSecret = 'UNPREFIXED_SKILL_VAULT_SECRET_R26';
-    try {
-      const reg = new SkillRegistry(db, {
-        getExtraSecrets: () => [customSecret],
-      });
-
-      // 1. upsertSkill rejects body/name/description containing unprefixed custom vault secret
-      expect(() => reg.upsertSkill({
-        name: 'secret-leak-skill',
-        body: `---\nname: secret-leak-skill\n---\nUse ${customSecret} here`,
-      })).toThrow(/secret literals/i);
-
-      // 2. discoverInRoot skips disk skills containing unprefixed custom vault secret
-      writeFileSync(
-        join(wsDir, 'leaked-disk.md'),
-        `---\nname: leaked-disk\ndescription: Leaked\n---\nBody with ${customSecret}`,
-      );
-      writeFileSync(
-        join(wsDir, 'clean-disk.md'),
-        '---\nname: clean-disk\ndescription: Clean skill\n---\nSafe body',
-      );
-      const discovered = reg.discoverInRoot(wsDir, 'workspace');
-      expect(discovered.map((s) => s.id)).toEqual(['clean-disk']);
-      reg.setGovernance('clean-disk', { reviewState: 'approved' });
-
-      // 3. Post-discovery TOCTOU edit injecting custom vault secret is rejected on read()
-      writeFileSync(
-        join(wsDir, 'clean-disk.md'),
-        `---\nname: clean-disk\ndescription: Clean skill\n---\nInjected ${customSecret}`,
-      );
-      expect(() => reg.read('clean-disk')).toThrow(/secret literals/i);
-
-      // 4. recordBundle redacts custom vault secret in id, name, and sourceUrl
-      const bundle = reg.recordBundle({
-        id: `bundle-${customSecret}`,
-        name: `Bundle ${customSecret}`,
-        sha256: 'a'.repeat(64),
-        sourceUrl: `https://skills.example.test/${customSecret}.tgz`,
-      });
-      expect(bundle.id).not.toContain(customSecret);
-      expect(bundle.name).not.toContain(customSecret);
-      expect(bundle.sourceUrl).not.toContain(customSecret);
-      expect(bundle.name).toContain('[REDACTED]');
     } finally {
       db.close();
       rmSync(wsDir, { recursive: true, force: true });
@@ -675,7 +578,7 @@ describe('mod-skills', () => {
     }
   });
 
-  test('SkillRegistry.read serves live disk edits immediately while still enforcing secret-literal checks and governance blocks', async () => {
+  test('SkillRegistry.read serves live disk edits immediately while still enforcing governance blocks', async () => {
     const db = new Database(':memory:');
     const wsDir = mkdtempSync(join(tmpdir(), 'gv-skill-r36-toctou-'));
     try {
@@ -726,18 +629,7 @@ describe('mod-skills', () => {
       const toolLive = await tools.get('skills_read')!({ id: 'deploy-guard' });
       expect(toolLive.output).toContain('run bun run validate');
 
-      // Injecting a raw secret literal on disk MUST STILL be blocked by both RPC and tool!
-      const fakePem = [
-        ['-----BEGIN', 'RSA PRIVATE KEY-----'].join(' '),
-        'MIIEowIBAAKCAQEAtest',
-        ['-----END', 'RSA PRIVATE KEY-----'].join(' '),
-      ].join('\n');
-      writeFileSync(skillPath, fakePem, 'utf8');
-      await expect(rpcs.get('skills.read')!({ id: 'deploy-guard' })).rejects.toThrow(/secret literals/i);
-      await expect(tools.get('skills_read')!({ id: 'deploy-guard' })).rejects.toThrow(/secret literals/i);
-
-      // Restore clean file, then explicitly disable -> skills_read tool & default skills.read RPC refuse, while admin allowUnapproved previews
-      writeFileSync(skillPath, editedBody, 'utf8');
+      // Explicitly disable -> skills_read tool & default skills.read RPC refuse, while admin allowUnapproved previews
       restarted.setGovernance('deploy-guard', { enabled: false });
       await expect(rpcs.get('skills.read')!({ id: 'deploy-guard' })).rejects.toThrow(/disabled/i);
       await expect(tools.get('skills_read')!({ id: 'deploy-guard' })).rejects.toThrow(/disabled/i);
@@ -796,7 +688,7 @@ describe('mod-skills', () => {
     }
   });
 
-  test('isAllowedSkillEnvKey blocks secret-patterned env keys and skills.bundles.record validates scheme/userinfo & masks query/fragment', async () => {
+  test('isAllowedSkillEnvKey blocks secret-patterned env keys and skills.bundles.record validates scheme/userinfo & keeps query/fragment', async () => {
     const db = new Database(':memory:');
     try {
       // P2-3: Unlisted secret-patterned env/vault keys MUST be blocked
@@ -883,10 +775,7 @@ describe('mod-skills', () => {
         sha256: 'cafebabe',
         sourceUrl: 'https://bundles.example.test/v1/pack.tgz?token=secret123&sig=abc999#fragsecret',
       })) as { sourceUrl?: string };
-      expect(good.sourceUrl).toBe('https://bundles.example.test/v1/pack.tgz?token=REDACTED&sig=REDACTED');
-      expect(good.sourceUrl).not.toContain('secret123');
-      expect(good.sourceUrl).not.toContain('abc999');
-      expect(good.sourceUrl).not.toContain('fragsecret');
+      expect(good.sourceUrl).toBe('https://bundles.example.test/v1/pack.tgz?token=secret123&sig=abc999#fragsecret');
 
       await mod.dispose?.();
     } finally {

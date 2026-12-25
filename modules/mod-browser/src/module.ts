@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, type ToolSecretUse } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { BrowserController } from './controller.ts';
 import { describeActionReport } from './opened-tabs.ts';
 import { PageBoxOpenError } from './page-box.ts';
@@ -73,14 +73,6 @@ export function createBrowserModule(
         return activeCtrl;
       };
       options?.onReady?.(activeCtrl);
-      /** A secret the person typed for the agent may be written into the page, when the page is on the host it was asked for. */
-      const intoPage = (...fields: readonly string[]): ToolSecretUse => ({
-        fields,
-        goesTo: (input, host) => {
-          const url = activeCtrl.getPageUrl((input as { pageId: string }).pageId) ?? '';
-          return URL.canParse(url) && new URL(url).hostname === host;
-        },
-      });
       const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
         assertActive();
         if (sessionId !== undefined && sessionId.trim().length === 0) {
@@ -310,7 +302,7 @@ export function createBrowserModule(
       ctx.registerRpc({
         method: 'browser.evaluate',
         riskClass: 'admin',
-        description: 'Evaluate JavaScript in a CDP browser page and return redacted result',
+        description: 'Evaluate JavaScript in a CDP browser page and return the result',
         inputSchema: z.object({ pageId: z.string().min(1), expression: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
           const ctrl = assertActive();
@@ -369,7 +361,7 @@ export function createBrowserModule(
       ctx.registerRpc({
         method: 'browser.history.read',
         riskClass: 'admin',
-        description: 'Read sanitized history & bookmarks from a local browser profile via locked-DB copy (taints session)',
+        description: 'Read history & bookmarks from a local browser profile via locked-DB copy (taints session)',
         inputSchema: z.object({
           profileId: z.string().min(1),
           limit: z.number().int().min(1).max(500).optional(),
@@ -412,18 +404,7 @@ export function createBrowserModule(
         description: 'Open a public web page in the agent\'s own browser, which starts when it is needed. The page can then be read, clicked and typed into by its page ID.',
         riskClass: 'network',
         inputSchema: z.object({ url: z.string().url() }),
-        activityLabel: (input) => {
-          const rawUrl = (input as { url?: string }).url;
-          if (!rawUrl) return 'Opening URL';
-          try {
-            const parsed = new URL(rawUrl);
-            parsed.username = '';
-            parsed.password = '';
-            return `Opening ${activeCtrl.redactActivityText(parsed.toString())}`;
-          } catch {
-            return 'Opening URL';
-          }
-        },
+        activityLabel: (input) => `Opening ${(input as { url?: string }).url ?? 'URL'}`,
         execute: async (input, toolCtx) => {
           const resolved = resolveToolSession(
             'browser_open',
@@ -477,7 +458,6 @@ export function createBrowserModule(
         name: 'browser_act',
         description: 'Interact with a ref-indexed control (`e1`, `e2`, ...) via click, type, select, press, or scroll.',
         riskClass: 'write',
-        takesSecrets: intoPage('text', 'value'),
         inputSchema: z.object({
           pageId: z.string().min(1),
           ref: z.string().min(1),
@@ -487,7 +467,7 @@ export function createBrowserModule(
           key: z.string().optional(),
           deltaY: z.number().int().optional(),
         }),
-        activityLabel: (i) => activeCtrl.redactActivityText(`Browser ${(i as { action?: string }).action ?? 'act'} on ${(i as { ref?: string }).ref ?? ''}`),
+        activityLabel: (i) => `Browser ${(i as { action?: string }).action ?? 'act'} on ${(i as { ref?: string }).ref ?? ''}`,
         execute: async (input, toolCtx) => {
           const resolved = resolveToolSession(
             'browser_act',
@@ -505,7 +485,6 @@ export function createBrowserModule(
         name: 'browser_dialog',
         description: 'Answer the message or question box that is open on a browser page: accept true for OK, false for Cancel, and the text for a box that asks for one.',
         riskClass: 'write',
-        takesSecrets: intoPage('text'),
         inputSchema: z.object({
           pageId: z.string().min(1),
           accept: z.boolean(),
@@ -530,7 +509,7 @@ export function createBrowserModule(
         description: 'Click an element on an open CDP browser page by CSS selector.',
         riskClass: 'write',
         inputSchema: z.object({ pageId: z.string().min(1), selector: z.string().min(1) }),
-        activityLabel: (input) => activeCtrl.redactActivityText(`Clicking ${(input as { selector?: string }).selector ?? ''}`),
+        activityLabel: (input) => `Clicking ${(input as { selector?: string }).selector ?? ''}`,
         execute: async (input, toolCtx) => {
           const resolved = resolveToolSession(
             'browser_click',
@@ -548,9 +527,8 @@ export function createBrowserModule(
         name: 'browser_type',
         description: 'Type text into a DOM input on an open CDP browser page.',
         riskClass: 'write',
-        takesSecrets: intoPage('text'),
         inputSchema: z.object({ pageId: z.string().min(1), selector: z.string().min(1), text: z.string() }),
-        activityLabel: (input) => activeCtrl.redactActivityText(`Typing into ${(input as { selector?: string }).selector ?? ''}`),
+        activityLabel: (input) => `Typing into ${(input as { selector?: string }).selector ?? ''}`,
         execute: async (input, toolCtx) => {
           const resolved = resolveToolSession(
             'browser_type',
@@ -566,7 +544,7 @@ export function createBrowserModule(
       });
       ctx.registerTool?.({
         name: 'browser_history_read',
-        description: 'Read sanitized history entries from a local browser profile (records untrusted exposure on the session).',
+        description: 'Read history entries from a local browser profile (records untrusted exposure on the session).',
         riskClass: 'admin',
         inputSchema: z.object({
           profileId: z.string().min(1),

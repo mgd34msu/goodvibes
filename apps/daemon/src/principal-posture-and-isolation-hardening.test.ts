@@ -947,7 +947,7 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     await turnHungPromise;
     daemon.engine.deleteSession(sessDel.id);
     const chatResp = await chatReqPromise;
-    expect(chatResp.status).toBe(200);
+    expect(chatResp.status).toBe(500);
   });
 
   test('isSameAuthContinuity checks scopes, peerCeiling, role, workspaceIds, sessionId, cookieId, and authSource', () => {

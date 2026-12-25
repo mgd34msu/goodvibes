@@ -10,7 +10,8 @@ import {
   type RelayTunnelConnection,
 } from '@goodvibes/client-runtime';
 import type { OneUseSecretPromptRecord, SessionRecord } from '@goodvibes/contracts';
-import { DocumentSafetyLimitError, parsePdfDocument } from '../lib/document-parsers.ts';
+import { DocumentSafetyLimitError } from '../lib/document-parsers.ts';
+import { parsePdfDocument } from '../lib/pdf-text.ts';
 import { createGhosttyWasmTerminalBackend, isSafeSelfHostedWasmUrl } from '../lib/ghostty-terminal-backend.ts';
 import { fetchRelayedPreviewDocument } from '../lib/preview-tunnel-client.ts';
 import { readTerminalTheme, type TerminalBackend, type TerminalBackendSelection } from '../lib/terminal-backend.ts';
@@ -921,7 +922,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
       await flushMicrotasks();
     });
     await act(async () => {
-      clickBtnByText(win.document.body, 'Submit Once');
+      clickBtnByText(win.document.body, 'Submit');
       await flushMicrotasks();
     });
     // Input cleared immediately while step-up modal is open
@@ -1809,6 +1810,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
         if (!opts?.stepUpAssertion) throw makeStepUpError('turn.send');
         return { ok: true };
       },
+      'usage.conversation': () => ({ figures: {}, uncounted: [] }),
     });
 
     const notices: Array<{ readonly msg: string; readonly tone?: string | undefined }> = [];

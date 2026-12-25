@@ -1,7 +1,7 @@
 /** What Claude Code says about the signed-in account: its models, its commands and the limits of its plan. */
 import { homedir } from 'node:os';
 import type { EffortLevel } from '@anthropic-ai/claude-agent-sdk';
-import { unrefTimer } from '@goodvibes/contracts';
+import { CONTEXT_OPTION, LARGE_CONTEXT, SPEED_OPTION, unrefTimer, type ModelOption } from '@goodvibes/contracts';
 import {
   createStderrRingBuffer,
   drainStream,
@@ -9,6 +9,7 @@ import {
   resolveSafeProbeCwd,
   sanitizeDriverErrorText,
   spawnExternalProgram,
+  thinkingOption,
   type DriverCommand,
   type DriverModelInfo,
   type DriverUsageLimits,
@@ -32,6 +33,8 @@ export interface ClaudeCapabilitiesSnapshot {
   readonly signedIn: boolean;
   readonly account: ClaudeAccountInfo;
   readonly models: readonly DriverModelInfo[];
+  /** What can be set while no model is picked. */
+  readonly options: readonly ModelOption[] | undefined;
   readonly commands: readonly DriverCommand[];
   /** Missing when Claude Code did not say it in time. */
   readonly usage?: DriverUsageLimits | undefined;
@@ -40,6 +43,11 @@ export interface ClaudeCapabilitiesSnapshot {
 }
 
 type Fields = Readonly<Record<string, unknown>>;
+
+/** Whether the model thinks at all. */
+export const THINKS_OPTION = 'thinks';
+export const ULTRACODE_OPTION = 'ultracode';
+export const LARGE_WINDOW = '1m';
 
 /** From the least to the most thinking. */
 export const EFFORT_LEVELS: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -207,14 +215,14 @@ function modelsMeant(key: string, names: readonly string[]): readonly string[] {
   return named === undefined ? [] : [named];
 }
 
-/** The highest level one settings file allows a model. What it says of the model itself counts first. */
-function capOf(settings: Fields, name: string, names: readonly string[]): unknown {
+/** A thinking level as settings have it for a model. What they say of the model itself counts first. */
+function levelSet(settings: Fields, setting: 'maxEffortLevel' | 'effortLevel', name: string, names: readonly string[]): unknown {
   const own = Object.entries(asPlainRecord(settings['modelSettings']) ?? {}).flatMap(([key, values]) => {
-    const cap = text(asPlainRecord(values)?.['maxEffortLevel']);
-    return cap !== undefined && modelsMeant(key, names).includes(name) ? [{ key, cap }] : [];
+    const level = text(asPlainRecord(values)?.[setting]);
+    return level !== undefined && modelsMeant(key, names).includes(name) ? [{ key, level }] : [];
   });
   const exact = own.find(({ key }) => !MODEL_FAMILIES.includes(plainModelName(key)));
-  return (exact ?? own[0])?.cap ?? settings['maxEffortLevel'];
+  return (exact ?? own[0])?.level ?? settings[setting];
 }
 
 /** The highest of a model's levels that every settings file allows; undefined when nothing is held back. */
@@ -226,24 +234,89 @@ function effortCap(levels: readonly string[], caps: readonly unknown[]): string 
   return taken.length < levels.length ? taken.at(-1) : undefined;
 }
 
-function claudeModels(raw: unknown, settings: readonly Fields[]): readonly DriverModelInfo[] {
+/** The settings of Claude Code: what they come to, and each file on its own. */
+interface ClaudeSettingsRead {
+  readonly effective: Fields;
+  readonly files: readonly Fields[];
+}
+
+function claudeModels(raw: unknown, settings: ClaudeSettingsRead): Pick<ClaudeCapabilitiesSnapshot, 'models' | 'options'> {
   // `default` stands for one of the others.
   const listed = plainRecords(raw).filter((model) => text(model['value']) !== undefined && model['value'] !== 'default');
   const names = listed.map(modelNameOf);
-  return listed.map((model, i) => {
+  // A window of a million tokens comes as a model of its own, which only differs in the end of its id.
+  const withBothWindows = new Set(listed.map(({ value }) => String(value)).filter((id) =>
+    !LARGE_CONTEXT.test(id)
+    && listed.some(({ value }) => value !== id && String(value).replace(LARGE_CONTEXT, '') === id)
+    && !LARGE_CONTEXT.test(text(listed.find(({ value }) => value === id)?.['resolvedModel']) ?? '')));
+  const models = listed.flatMap((model, i): DriverModelInfo[] => {
     const id = String(model['value']);
-    const levels: readonly unknown[] = Array.isArray(model['supportedEffortLevels']) ? model['supportedEffortLevels'] : [];
-    const effortLevels = model['supportsEffort'] === false ? [] : levels.filter((level) => typeof level === 'string');
-    const cap = effortCap(effortLevels, settings.map((file) => capOf(file, names[i] ?? '', names)));
+    if (LARGE_CONTEXT.test(id) && withBothWindows.has(id.replace(LARGE_CONTEXT, ''))) return [];
+    const name = names[i] ?? '';
+    const given: readonly unknown[] = Array.isArray(model['supportedEffortLevels']) ? model['supportedEffortLevels'] : [];
+    const levels = model['supportsEffort'] === false ? [] : given.filter((level) => typeof level === 'string');
+    const options: ModelOption[] = [
+      ...thinkingOption(levels, {
+        default: text(levelSet(settings.effective, 'effortLevel', name, names)),
+        cap: effortCap(levels, settings.files.map((file) => levelSet(file, 'maxEffortLevel', name, names))),
+      }),
+      ...(withBothWindows.has(id) ? [CONTEXT_WINDOWS] : []),
+      ...claudeSwitches(model, levels, settings.effective),
+    ];
     const answersAs = text(model['resolvedModel']);
-    return {
+    return [{
       id,
       displayName: text(model['displayName']) ?? id,
       ...(answersAs !== undefined && answersAs !== id ? { answersAs } : {}),
-      ...(effortLevels.length > 0 ? { effortLevels } : {}),
-      ...(cap !== undefined ? { effortCap: cap } : {}),
-    };
+      options,
+    }];
   });
+  const pointer = text(plainRecords(raw).find(({ value }) => value === 'default')?.['resolvedModel']);
+  const standard = pointer === undefined ? undefined : listedClaudeModel(raw, pointer).replace(LARGE_CONTEXT, '');
+  return {
+    models,
+    // The window is part of a model's id, so it can only be chosen with a model.
+    options: models.find(({ id }) => id.replace(LARGE_CONTEXT, '') === standard)?.options?.filter(({ id }) => id !== CONTEXT_OPTION),
+  };
+}
+
+const CONTEXT_WINDOWS: ModelOption = {
+  id: CONTEXT_OPTION,
+  name: 'Context window',
+  description: 'How much of the conversation the model can have in view.',
+  kind: 'choice',
+  choices: [{ id: '200k', name: '200K' }, { id: LARGE_WINDOW, name: '1M' }],
+  default: '200k',
+};
+
+/** What can be on or off for a model. Fast mode never runs by itself here: Claude Code has to be told of it. */
+function claudeSwitches(model: Fields, levels: readonly string[], settings: Fields): readonly ModelOption[] {
+  // A model with levels thinks as they say, unless it decides about it itself.
+  const canGoWithout = levels.length === 0 || model['supportsAdaptiveThinking'] === true;
+  return [
+    ...(canGoWithout
+      ? [{
+          id: THINKS_OPTION,
+          name: 'Think first',
+          description: 'The model may think before it answers.',
+          kind: 'switch',
+          default: settings['alwaysThinkingEnabled'] !== false,
+        } as const]
+      : []),
+    ...(model['supportsFastMode'] === true
+      ? [{ id: SPEED_OPTION, name: 'Fast mode', description: 'Faster replies, which cost more.', kind: 'switch', default: false } as const]
+      : []),
+    ...(levels.includes('xhigh')
+      ? [{
+          id: ULTRACODE_OPTION,
+          name: 'Ultracode',
+          description: 'Many helpers work at once, and the model thinks at Extra high.',
+          kind: 'switch',
+          default: settings['ultracode'] === true,
+          thinksAt: 'xhigh',
+        } as const]
+      : []),
+  ];
 }
 
 // --- Commands ----------------------------------------------------------------------------------------
@@ -301,12 +374,17 @@ async function answerWithin<T>(ms: number, answer: Promise<T>): Promise<T | unde
   return value;
 }
 
-/** The settings files Claude Code has read. The SDK does not declare this question, and an older version refuses it. */
-function settingsFiles(claude: ClaudeQuery): Promise<readonly Fields[]> {
+const NO_SETTINGS: ClaudeSettingsRead = { effective: {}, files: [] };
+
+/** The settings Claude Code has read. The SDK does not declare this question, and an older version refuses it. */
+async function readSettings(claude: ClaudeQuery): Promise<ClaudeSettingsRead> {
   const ask: unknown = Reflect.get(claude.query, 'getSettings');
-  if (typeof ask !== 'function') return Promise.resolve([]);
-  return Promise.resolve<unknown>(Reflect.apply(ask, claude.query, []))
-    .then((answer) => plainRecords(asPlainRecord(answer)?.['sources']).map(({ settings }) => asPlainRecord(settings) ?? {}));
+  if (typeof ask !== 'function') return NO_SETTINGS;
+  const answer = asPlainRecord(await Promise.resolve<unknown>(Reflect.apply(ask, claude.query, [])));
+  return {
+    effective: asPlainRecord(answer?.['effective']) ?? {},
+    files: plainRecords(answer?.['sources']).map(({ settings }) => asPlainRecord(settings) ?? {}),
+  };
 }
 
 /** Starts Claude Code for a few questions and ends it again; it is not sent a message. Rejects without an answer. */
@@ -363,10 +441,10 @@ export async function probeClaudeCapabilities(options: {
     keepsRunningMs = gatewayFetchMs(settingsEnv);
     const account = accountInfo(answer.account);
     const signedIn = isSignedIn(account, settingsEnv);
-    const [limits, settings = []] = signedIn
+    const [limits, settings = NO_SETTINGS] = signedIn
       ? await Promise.all([
         answerWithin(DETAILS_TIMEOUT_MS, claude.query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true })),
-        answerWithin(DETAILS_TIMEOUT_MS, settingsFiles(claude)),
+        answerWithin(DETAILS_TIMEOUT_MS, readSettings(claude)),
       ])
       : [undefined, undefined];
     const scoped = plainRecords(asPlainRecord(limits?.rate_limits)?.['model_scoped']);
@@ -374,7 +452,7 @@ export async function probeClaudeCapabilities(options: {
     return {
       signedIn,
       account,
-      models: claudeModels(answer.models, settings),
+      ...claudeModels(answer.models, settings),
       commands: claudeCommands(answer.commands),
       ...(limits ? { usage: normalizeClaudeUsageLimits(limits, account) } : {}),
       ...(overageModel !== undefined ? { overageModel } : {}),

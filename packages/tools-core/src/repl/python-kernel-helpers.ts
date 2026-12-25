@@ -1,7 +1,5 @@
 import type { PolicyRequest } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
-import { isLongNumber } from '../exact-json.ts';
 import {
   resolveToolContainment,
   type CoreToolDefinition,
@@ -42,22 +40,6 @@ export function capTextBytes(text: string, maxBytes: number): { readonly text: s
   };
 }
 
-export function redactUnknownForKernel(value: unknown, secretValues?: readonly string[], depth = 0): unknown {
-  if (depth > 16 || value === null || value === undefined) return value;
-  if (typeof value === 'string') return redactLocalText(value, secretValues);
-  if (typeof value === 'number' || typeof value === 'boolean' || isLongNumber(value)) return value;
-  if (Array.isArray(value)) return value.map((v) => redactUnknownForKernel(v, secretValues, depth + 1));
-  if (typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      out[k] = redactUnknownForKernel(v, secretValues, depth + 1);
-    }
-    return out;
-  }
-  return redactLocalText(String(value), secretValues);
-}
-
 export function resolveDesiredPythonPtcPosture(
   liveCtx: ToolExecutionContext,
   input: {
@@ -94,21 +76,20 @@ export function applyPythonPtcUpdatedInput(
   policyRequest: PolicyRequest,
   updatedInput: Readonly<Record<string, unknown>>,
   ctx: ToolExecutionContext,
-  extraSecrets?: readonly string[],
 ):
   | { readonly ok: true; readonly effectiveInput: unknown; readonly askRequest: PolicyRequest }
   | { readonly ok: false; readonly error: string } {
   if (!updatedInput || typeof updatedInput !== 'object' || Array.isArray(updatedInput)) {
     return {
       ok: false,
-      error: redactLocalText(`Invalid rewritten arguments for "${tool.name}": expected plain object`, extraSecrets),
+      error: `Invalid rewritten arguments for "${tool.name}": expected plain object`,
     };
   }
   const reParsed = tool.inputSchema.safeParse(updatedInput);
   if (!reParsed.success) {
     return {
       ok: false,
-      error: redactLocalText(`Invalid rewritten arguments for "${tool.name}": ${reParsed.error.message}`, extraSecrets),
+      error: `Invalid rewritten arguments for "${tool.name}": ${reParsed.error.message}`,
     };
   }
   const updatedActivity = tool.describeActivity(reParsed.data, {

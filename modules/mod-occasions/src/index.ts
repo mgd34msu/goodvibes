@@ -4,7 +4,6 @@ import { z } from 'zod';
 import { defineModule, type GoodVibesModule, MOD_OCCASIONS_DDL, unrefTimer } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
-import { redactLocalText } from '@goodvibes/redaction';
 
 const MOD_OCCASIONS_V1_DDL = `
   ${MOD_OCCASIONS_DDL}
@@ -336,7 +335,6 @@ export class OccasionStore {
       readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
       readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
       readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
-      readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     },
   ) {
     runSchemaMigrations(this.db, 'mod-occasions', MOD_OCCASIONS_MIGRATIONS, {
@@ -445,10 +443,6 @@ export class OccasionStore {
     this.disposeController.abort(new Error('OccasionStore disposed'));
   }
 
-  private extraSecrets(): readonly string[] | undefined {
-    return this.options?.getExtraSecrets?.();
-  }
-
   /** `input.subjectAttribution` is what the user said; `judged` is what the decision model says. */
   save(input: {
     readonly title: string;
@@ -479,16 +473,15 @@ export class OccasionStore {
         throw new Error(`February 29 does not exist in non-leap year ${input.year}`);
       }
     }
-    const extra = this.extraSecrets();
-    const title = redactLocalText(input.title.trim(), extra);
+    const title = input.title.trim();
     if (!title) throw new Error('Occasion title cannot be empty');
     const id = `occ_${randomUUID().slice(0, 10)}`;
     const kind = input.kind ?? 'other';
-    const notes = input.notes !== undefined ? redactLocalText(input.notes, extra) : undefined;
+    const notes = input.notes;
     const ownerNames = this.options?.getOwnerNames?.() ?? [];
     const subjectAttribution = input.subjectAttribution ?? judged ?? inferSubjectAttribution(title, ownerNames);
     const actionKind: OccasionActionKind = input.actionKind ?? defaultActionKindForKind(kind);
-    const recipientName = input.recipientName?.trim() ? redactLocalText(input.recipientName.trim(), extra) : undefined;
+    const recipientName = input.recipientName?.trim() || undefined;
 
     this.db.transaction(() => {
       this.db.query(
@@ -566,18 +559,17 @@ export class OccasionStore {
       if (!Number.isInteger(year) || year < 1900 || year > 2100) throw new Error(`Invalid year: ${year}`);
       if (month === 2 && day === 29 && !isLeapYear(year)) throw new Error(`February 29 does not exist in non-leap year ${year}`);
     }
-    const extra = this.extraSecrets();
-    const title = patch.title !== undefined ? redactLocalText(patch.title.trim(), extra) : existing.title;
+    const title = patch.title !== undefined ? patch.title.trim() : existing.title;
     if (!title) throw new Error('Occasion title cannot be empty');
     const kind = patch.kind ?? existing.kind;
-    const notes = patch.notes !== undefined ? redactLocalText(patch.notes, extra) : existing.notes;
+    const notes = patch.notes ?? existing.notes;
     const actionKind = patch.actionKind ?? existing.actionKind;
     // A new title can make it somebody else's date: "Dan's birthday" becomes "Dan's wife's birthday"
     const subjectAttribution = patch.subjectAttribution
       ?? (title === existing.title || this.isSubjectSet(id)
         ? existing.subjectAttribution
         : judged ?? inferSubjectAttribution(title, this.options?.getOwnerNames?.() ?? []));
-    const recipientName = patch.recipientName !== undefined ? (redactLocalText(patch.recipientName.trim(), extra) || undefined) : existing.recipientName;
+    const recipientName = patch.recipientName !== undefined ? (patch.recipientName.trim() || undefined) : existing.recipientName;
     // Reminders start over only where one is due now and wasn't before: 'other' and 'unattributed' dates both have them
     const cadenceChanged = month !== existing.month
       || day !== existing.day
@@ -682,7 +674,7 @@ export class OccasionStore {
     }
     this.db.query(
       'INSERT OR REPLACE INTO mod_occasion_acks (occasion_id, year, acked_at, note) VALUES (?, ?, ?, ?)',
-    ).run(occasionId, year, Date.now(), note ? redactLocalText(note, this.extraSecrets()) : null);
+    ).run(occasionId, year, Date.now(), note || null);
     return { ok: true };
   }
 
@@ -869,11 +861,10 @@ export class OccasionStore {
     if (!this.get(input.occasionId)) {
       throw new Error(`Unknown occasion: ${input.occasionId}`);
     }
-    const extra = this.extraSecrets();
     const id = `gift_${randomUUID().slice(0, 10)}`;
-    const item = redactLocalText(input.item.trim(), extra);
+    const item = input.item.trim();
     if (!item) throw new Error('Gift item cannot be empty');
-    const notes = input.notes ? redactLocalText(input.notes, extra) : undefined;
+    const notes = input.notes || undefined;
     const createdAt = Date.now();
     this.db.query(
       'INSERT INTO mod_occasion_gifts (id, occasion_id, year, item, price_usd, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -923,12 +914,11 @@ export class OccasionStore {
       }
       canonicalEndIso = endIso;
     }
-    const extra = this.extraSecrets();
     const id = `plan_${randomUUID().slice(0, 10)}`;
-    const title = redactLocalText(input.title.trim(), extra);
+    const title = input.title.trim();
     if (!title) throw new Error('Plan title cannot be empty');
-    const destination = input.destination ? redactLocalText(input.destination.trim(), extra) : undefined;
-    const notes = input.notes ? redactLocalText(input.notes, extra) : undefined;
+    const destination = input.destination?.trim();
+    const notes = input.notes || undefined;
     const createdAt = Date.now();
     this.db.query(
       'INSERT INTO mod_occasion_plans (id, title, start_iso, end_iso, destination, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -982,14 +972,11 @@ export class OccasionStore {
       const combinedSignal = this.classifySignal(opts);
       subjectAttribution = await this.judgeSubject(port, title, notes, combinedSignal);
       this.assertNotDisposed();
-      const extra = this.extraSecrets();
-      const safeTitle = redactLocalText(title, extra);
-      const safeNotes = redactLocalText(notes, extra);
       if (!combinedSignal.aborted) {
         try {
           const i = await occasionInterestBattery.run(
             port,
-            { title: safeTitle, notes: safeNotes },
+            { title, notes },
             { site: 'mod-occasions.interest', signal: combinedSignal },
           );
           if (i.readings.action_kind.outcome === 'act') actionKind = i.readings.action_kind.choice;
@@ -1019,15 +1006,10 @@ export class OccasionStore {
   ): Promise<OccasionSubjectAttribution> {
     const ownerNames = this.options?.getOwnerNames?.() ?? [];
     if (!signal.aborted) {
-      const extra = this.extraSecrets();
       try {
         const { readings: { subject } } = await occasionSubjectBattery.run(
           port,
-          {
-            ownerNames: ownerNames.map((n) => redactLocalText(n, extra)),
-            title: redactLocalText(title, extra),
-            notes: redactLocalText(notes, extra),
-          },
+          { ownerNames: [...ownerNames], title, notes },
           { site: 'mod-occasions.subject', signal },
         );
         if (subject.outcome === 'act') return subject.choice;
@@ -1063,7 +1045,6 @@ export function createOccasionsModule(
     readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
     readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
-    readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly tickerIntervalMs?: number | undefined;
     readonly tickerWithinDays?: number | undefined;
     readonly onDue?: ((due: ReadonlyArray<OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: OccasionCadenceStage }>) => Promise<void> | void) | undefined;
@@ -1409,7 +1390,7 @@ export function createOccasionsModule(
           day: z.number().int().min(1).max(31),
           notes: z.string().max(16_384).optional(),
         }),
-        activityLabel: (i) => redactLocalText(`Saving occasion ${(i as { title?: string }).title ?? ''}`, options?.getExtraSecrets?.()),
+        activityLabel: (i) => `Saving occasion ${(i as { title?: string }).title ?? ''}`,
         execute: async (input, toolCtx) => {
           const active = assertActive();
           const toolSessionId = toolCtx?.sessionId?.trim() || undefined;

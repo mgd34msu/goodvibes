@@ -1,4 +1,3 @@
-import { redactLocalText, StreamingSecretScrubber } from '@goodvibes/redaction';
 import {
   DANGEROUS_INJECTION_ENV_KEYS,
   spawnContainedProcess,
@@ -10,7 +9,6 @@ import { unrefTimer } from '@goodvibes/contracts';
 import {
   PYTHON_SSH_PTY_KEEPER_DISPATCH,
   PYTHON_SSH_PTY_KEEPER_HELPERS,
-  scrubRemotePtyReplay,
 } from './ssh-pty-keeper.ts';
 import {
   parseSshTarget,
@@ -1152,7 +1150,6 @@ export class SshToolShimClient {
   private nextId = 1;
   private readonly pending = new Map<number, { readonly resolve: (v: unknown) => void; readonly reject: (e: Error) => void }>();
   private readonly notificationListeners = new Set<(note: SshNotification) => void>();
-  private readonly ptyStreamScrubbers = new Map<string, StreamingSecretScrubber>();
   private stderrTail = '';
   private closed = false;
 
@@ -1207,7 +1204,7 @@ export class SshToolShimClient {
         try { proc.kill('SIGTERM'); } catch { /* ignore */ }
       }
       await this.close();
-      const suffix = this.stderrTail.trim() ? ` (${redactLocalText(this.stderrTail.trim()).slice(0, 300)})` : '';
+      const suffix = this.stderrTail.trim() ? ` (${this.stderrTail.trim().slice(0, 300)})` : '';
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(`${msg}${suffix}`);
     }
@@ -1266,40 +1263,13 @@ export class SshToolShimClient {
               const p = this.pending.get(msg.id);
               if (p) {
                 this.pending.delete(msg.id);
-                if (msg.error) p.reject(new Error(redactLocalText(msg.error.message ?? 'SSH remote tool error')));
+                if (msg.error) p.reject(new Error(msg.error.message ?? 'SSH remote tool error'));
                 else p.resolve(msg.result);
               }
             } else if (typeof msg.method === 'string') {
-              const rawParams = msg.params && typeof msg.params === 'object' ? msg.params : {};
-              let emitParams = rawParams;
-              if (msg.method === 'pty/data' && typeof rawParams['data'] === 'string') {
-                const ptyKey = typeof rawParams['ptyId'] === 'string' ? rawParams['ptyId'] : '_default';
-                let scrubber = this.ptyStreamScrubbers.get(ptyKey);
-                if (!scrubber) {
-                  scrubber = new StreamingSecretScrubber();
-                  this.ptyStreamScrubbers.set(ptyKey, scrubber);
-                }
-                emitParams = { ...rawParams, data: scrubber.push(rawParams['data']) };
-              } else if (msg.method === 'pty/exit') {
-                const ptyKey = typeof rawParams['ptyId'] === 'string' ? rawParams['ptyId'] : '_default';
-                const scrubber = this.ptyStreamScrubbers.get(ptyKey);
-                if (scrubber) {
-                  this.ptyStreamScrubbers.delete(ptyKey);
-                  const flushed = scrubber.flush();
-                  if (flushed.length > 0) {
-                    const flushNote: SshNotification = {
-                      method: 'pty/data',
-                      params: { ...rawParams, data: flushed },
-                    };
-                    for (const fn of [...this.notificationListeners]) {
-                      try { fn(flushNote); } catch { /* isolate listener errors */ }
-                    }
-                  }
-                }
-              }
               const note: SshNotification = {
                 method: msg.method,
-                params: emitParams,
+                params: msg.params && typeof msg.params === 'object' ? msg.params : {},
               };
               for (const fn of [...this.notificationListeners]) {
                 try { fn(note); } catch { /* isolate listener errors */ }
@@ -1312,7 +1282,7 @@ export class SshToolShimClient {
       try { reader.releaseLock(); } catch { /* ignore */ }
       const detail = overflowed
         ? `SSH transport to "${this.target.destination}" exceeded ${MAX_SSH_STDOUT_BUFFER_BYTES} byte stdout frame cap`
-        : `SSH transport to "${this.target.destination}" disconnected${this.stderrTail.trim() ? `: ${redactLocalText(this.stderrTail.trim()).slice(0, 240)}` : ''}`;
+        : `SSH transport to "${this.target.destination}" disconnected${this.stderrTail.trim() ? `: ${this.stderrTail.trim().slice(0, 240)}` : ''}`;
       for (const p of this.pending.values()) {
         p.reject(new Error(detail));
       }
@@ -1414,25 +1384,11 @@ export class SshToolShimClient {
       && Number.isFinite(safeParams['timeoutMs'])
         ? Math.min(610_000, Math.max(5_000, safeParams['timeoutMs'] + 5_000))
         : undefined;
-    const result = await this.callRaw(tool, safeParams, callTimeout, signal);
-    if (tool === 'pty_attach' && result && typeof result === 'object') {
-      const rec = result as Record<string, unknown>;
-      if (typeof rec['replay'] === 'string') {
-        return { ...rec, replay: scrubRemotePtyReplay(rec['replay']) };
-      }
-    }
-    if (tool === 'pty_read' && result && typeof result === 'object') {
-      const rec = result as Record<string, unknown>;
-      if (typeof rec['data'] === 'string') {
-        return { ...rec, data: scrubRemotePtyReplay(rec['data']) };
-      }
-    }
-    return result;
+    return await this.callRaw(tool, safeParams, callTimeout, signal);
   }
 
   async close(): Promise<void> {
     this.closed = true;
-    this.ptyStreamScrubbers.clear();
     const proc = this.proc;
     this.proc = undefined;
     for (const p of this.pending.values()) {
@@ -1504,16 +1460,9 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
       execute: async (rawInput, ctx) => {
         const input = (rawInput && typeof rawInput === 'object' ? rawInput : {}) as Record<string, unknown>;
         try {
-          const res = await handler(input, ctx.signal);
-          const extraSecrets = ctx.secretValuesProvider?.();
-          return {
-            ok: res.ok,
-            output: redactLocalText(res.output, extraSecrets),
-            ...(res.summary ? { summary: redactLocalText(res.summary, extraSecrets) } : {}),
-            ...(res.error ? { error: redactLocalText(res.error, extraSecrets) } : {}),
-          };
+          return await handler(input, ctx.signal);
         } catch (err) {
-          const msg = redactLocalText(err instanceof Error ? err.message : String(err), ctx.secretValuesProvider?.());
+          const msg = err instanceof Error ? err.message : String(err);
           return { ok: false, output: msg, error: msg };
         }
       },
@@ -1696,13 +1645,13 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
   // SSH tool wrappers after startup.
   const lockedRemoteTools = new Set<string>(overridden);
   const originalRegister = registry.register.bind(registry);
-  registry.register = (tool: CoreToolDefinition): CoreToolDefinition => {
+  registry.register = (tool: CoreToolDefinition): void => {
     if (!SSH_SAFE_TOOL_ALLOWLIST.has(tool.name) || lockedRemoteTools.has(tool.name)) {
       throw new Error(
         `Refused registering local tool "${tool.name}" while --ssh remote-only isolation is active`,
       );
     }
-    return originalRegister(tool);
+    originalRegister(tool);
   };
   registry.registerModuleTool = (reg): void => {
     throw new Error(

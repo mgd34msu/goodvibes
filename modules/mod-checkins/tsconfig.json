@@ -3,7 +3,6 @@
   "compilerOptions": { "rootDir": "src", "outDir": "dist" },
   "include": ["src/**/*.ts"],
   "references": [
-    { "path": "../../packages/contracts" },
-    { "path": "../../packages/redaction" }
+    { "path": "../../packages/contracts" }
   ]
 }

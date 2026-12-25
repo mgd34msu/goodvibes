@@ -1,8 +1,11 @@
 import { existsSync } from 'node:fs';
-import type { DriverStatusRecord } from '@goodvibes/contracts';
+import { homedir } from 'node:os';
+import { dirname } from 'node:path';
+import type { DriverStatusRecord, SignInAnswer, SignInMethod } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
   buildNonOwnerPartyEnv,
+  foldersIn,
   isNonOwnerTurn,
   partitionWorkspaceBinds,
   ProgramNotInstalledError,
@@ -22,11 +25,13 @@ import {
   type DriverUsageWindow,
   type ProgramAccount,
   type ProgramInstaller,
+  type ProgramRecordFolders,
   type StoredConversations,
 } from '@goodvibes/driver-core';
 import type { spawnContainedProcess } from '@goodvibes/sandbox';
 import {
   checkClaudeAuthStatus,
+  CLAUDE_SIGN_IN_METHODS,
   ClaudeAuthFlowManager,
   logoutClaudeAuth,
   resolveClaudeProfileDir,
@@ -39,7 +44,7 @@ import {
   type ClaudeCapabilitiesSnapshot,
 } from './capabilities.ts';
 import { claudeSubprocess, loadClaudeSdk, type ClaudeSpawnFn } from './claude-query.ts';
-import { buildClaudeCodeEnv } from './claude-settings.ts';
+import { buildClaudeCodeEnv, claudeConfigDir } from './claude-settings.ts';
 import { ClaudeConversation, normalizeClaudeModelId } from './conversation.ts';
 import { claudeStoredConversations } from './history.ts';
 import { SlowMcpServers } from './launch.ts';
@@ -204,6 +209,16 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     return this.options.configDir ?? resolveClaudeProfileDir(this.options.stateDir, profileId, options);
   }
 
+  recordFolders(opts?: { readonly profileId?: string | undefined }): ProgramRecordFolders {
+    const { stateDir, env = process.env } = this.options;
+    const own = claudeConfigDir(env, env['HOME'] ?? homedir());
+    const profile = resolveClaudeProfileDir(stateDir, opts?.profileId ?? 'any', { create: false });
+    return {
+      account: this.configDirForProfile(opts?.profileId, { create: false }) ?? own,
+      others: [own, ...(profile ? foldersIn(dirname(profile)) : [])],
+    };
+  }
+
   async authStatus(opts?: { readonly profileId?: string | undefined }): Promise<DriverAuthStatus> {
     return checkClaudeAuthStatus({
       binaryPath: this.options.binaryPath,
@@ -228,8 +243,12 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     return this.authFlows.getFlow(flowId);
   }
 
-  async submitAuthCode(flowId: string, code: string): Promise<DriverAuthFlowSnapshot> {
-    return this.authFlows.submitCode(flowId, code);
+  async signInMethods(): Promise<readonly SignInMethod[]> {
+    return CLAUDE_SIGN_IN_METHODS;
+  }
+
+  async answerAuthLogin(flowId: string, answer: SignInAnswer): Promise<DriverAuthFlowSnapshot> {
+    return this.authFlows.submitCode(flowId, answer.kind === 'text' ? answer.text : '');
   }
 
   async cancelAuthLogin(flowId: string): Promise<boolean> {
@@ -281,7 +300,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     if (!found) throw new Error('Claude Code is not installed.');
     const answer = await this.check(found, opts?.profileId);
     if (!answer.signedIn) throw new ProgramSignInNeededError('Claude Code is not signed in.');
-    return { models: answer.models, account: answer.account.email };
+    return { models: answer.models, options: answer.options, account: answer.account.email };
   }
 
   /** Read from Claude Code's own files, so Claude Code is not started for them. */

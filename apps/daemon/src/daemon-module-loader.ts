@@ -79,9 +79,11 @@ import type { DaemonPluginHost } from './plugin-loader.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
 import { registerConversationRpcs } from './rpc-conversations.ts';
+import { registerProgramSignInRpcs } from './rpc-program-sign-ins.ts';
 import { registerProviderRpcs } from './rpc-providers.ts';
 import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
+import { registerUsageRpcs } from './rpc-usage.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver } from './work-project.ts';
 
@@ -1103,7 +1105,6 @@ export async function registerCoreAndBuiltinModules(deps: {
   readonly requireGitOsContainment: () => boolean;
   readonly resolveSessionCwd: (sessionId: string) => string | undefined;
   readonly resolvePtyCallerContext: () => PtyAccessContext | undefined;
-  readonly secretValuesProvider: () => readonly string[];
   readonly syncObservedFleetProcesses: () => Promise<void>;
 }): Promise<void> {
   const {
@@ -1131,7 +1132,6 @@ export async function registerCoreAndBuiltinModules(deps: {
     requireGitOsContainment,
     resolveSessionCwd,
     resolvePtyCallerContext,
-    secretValuesProvider,
     syncObservedFleetProcesses,
   } = deps;
 
@@ -1150,7 +1150,9 @@ export async function registerCoreAndBuiltinModules(deps: {
       registerSessionRpcs(monitoredCtx, daemonCtx);
       registerProviderRpcs(monitoredCtx, daemonCtx);
       registerConversationRpcs(monitoredCtx, daemonCtx);
+      registerProgramSignInRpcs(monitoredCtx, daemonCtx);
       registerSystemRpcs(monitoredCtx, daemonCtx);
+      registerUsageRpcs(monitoredCtx, daemonCtx);
       daemonCtx.handoffV2?.registerRpcs(monitoredCtx);
       daemonCtx.shareAndRooms?.registerRpcs(monitoredCtx);
       daemonCtx.oidcAuth?.registerRpcs(monitoredCtx);
@@ -1198,7 +1200,6 @@ export async function registerCoreAndBuiltinModules(deps: {
                   res,
                   requestPrincipalStorage.getStore(),
                   buildDefaultExportRedactionContext({
-                    secretValues: secretValuesProvider(),
                     profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
                   }),
                 );
@@ -1352,7 +1353,7 @@ export async function registerCoreAndBuiltinModules(deps: {
                       ? deps.daemonCtx.idleDriverSessions.closeOf(sessionId)
                       : undefined;
                     if (!forceFsOnly && rewindAnchorMessageId !== undefined) {
-                      sink.rewindSessionMessages(sessionId, rewindAnchorMessageId, secretValuesProvider());
+                      sink.rewindSessionMessages(sessionId, rewindAnchorMessageId);
                       if (res?.driverRolledBack && liveDs) {
                         liveDs.seenThrough = sink.listMessages(sessionId).at(-1)?.id;
                         deps.daemonCtx.idleDriverSessions.remember(sessionId, liveDs);
@@ -1428,7 +1429,6 @@ export async function registerCoreAndBuiltinModules(deps: {
       return buildFleetReadFilterForPrincipal(
         caller,
         buildDefaultExportRedactionContext({
-          secretValues: secretValuesProvider(),
           profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
         }),
         getPrincipalAllowedSessionIds(caller, sink),

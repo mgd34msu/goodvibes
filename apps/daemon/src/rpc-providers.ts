@@ -41,23 +41,17 @@ import {
 } from '@goodvibes/tools-core';
 import {
   bindDualStackLoopbackCallbackServer, buildDefaultExportRedactionContext,
+  cleanRpcOutputForPrincipal,
   getPrincipalRedactionContext,
   isAdminPrincipal, isPeerPrincipal,
   isRestrictedDevicePrincipal,
   isSessionScopedPrincipal,
-  redactRpcOutputForPrincipal,
   requestPrincipalStorage,
   requestRpcTransportStorage,
   sanitizeDriverStatusesForPrincipal,
   validateWorkspacePath,
 } from './auth-principals.ts';
-import {
-  isProgramSignIn,
-  type ActiveSubscriptionFlow,
-  type DaemonContext,
-  type PendingMcpOAuthFlow,
-  type ProgramSignIn,
-} from './daemon-context.ts';
+import type { ActiveSubscriptionFlow, DaemonContext, PendingMcpOAuthFlow } from './daemon-context.ts';
 import {
   findUntrustedMcpSecretRef,
   normalizeMcpUrlForComparison,
@@ -335,98 +329,6 @@ export function registerProviderRpcs(
       ],
     };
   };
-
-  ctx.registerRpc({
-    method: 'drivers.auth.status',
-    riskClass: 'read',
-    description: 'Probe live CLI harness authentication status (e.g. claude auth status --json / codex account/read)',
-    inputSchema: z.object({
-      driverId: DriverIdSchema,
-      profileId: z.string().min(1).optional(),
-    }),
-    handler: async (p) => {
-      assertDriverAllowedByManagedPolicy(p.driverId);
-      return harnessProviderService.authStatus(p.driverId, p.profileId);
-    },
-  });
-
-  ctx.registerRpc({
-    method: 'drivers.auth.start',
-    riskClass: 'admin',
-    description: 'Start an in-app CLI harness OAuth login flow (e.g. Claude Code claudeai/console/sso)',
-    inputSchema: z.object({
-      driverId: DriverIdSchema,
-      method: z.string().min(1).optional(),
-      profileId: z.string().min(1).optional(),
-      remote: z.boolean().optional(),
-    }),
-    handler: async (p) => {
-      assertDriverAllowedByManagedPolicy(p.driverId);
-      return harnessProviderService.startAuthLogin(p.driverId, {
-        method: p.method,
-        profileId: p.profileId,
-        remote: p.remote,
-      });
-    },
-  });
-
-  ctx.registerRpc({
-    method: 'drivers.auth.flow',
-    riskClass: 'admin',
-    description: 'Inspect an in-progress or recently finished CLI harness OAuth login flow snapshot',
-    inputSchema: z.object({
-      driverId: DriverIdSchema,
-      flowId: z.string().min(1),
-    }),
-    handler: async (p) => {
-      assertDriverAllowedByManagedPolicy(p.driverId);
-      return { flow: harnessProviderService.getAuthFlow(p.driverId, p.flowId) ?? null };
-    },
-  });
-
-  ctx.registerRpc({
-    method: 'drivers.auth.submitCode',
-    riskClass: 'admin',
-    description: 'Submit an OAuth authorization code for a remote/code-paste harness login flow',
-    inputSchema: z.object({
-      driverId: DriverIdSchema,
-      flowId: z.string().min(1),
-      code: z.string().min(1),
-      profileId: z.string().min(1).optional(),
-    }),
-    handler: async (p) => {
-      assertDriverAllowedByManagedPolicy(p.driverId);
-      return harnessProviderService.submitAuthCode(p.driverId, p.flowId, p.code, p.profileId);
-    },
-  });
-
-  ctx.registerRpc({
-    method: 'drivers.auth.cancel',
-    riskClass: 'admin',
-    description: 'Cancel an in-progress CLI harness login flow',
-    inputSchema: z.object({
-      driverId: DriverIdSchema,
-      flowId: z.string().min(1),
-    }),
-    handler: async (p) => {
-      assertDriverAllowedByManagedPolicy(p.driverId);
-      return { cancelled: await harnessProviderService.cancelAuthLogin(p.driverId, p.flowId) };
-    },
-  });
-
-  ctx.registerRpc({
-    method: 'drivers.auth.logout',
-    riskClass: 'admin',
-    description: 'Log out of a CLI harness subscription profile and invalidate cached usage/models',
-    inputSchema: z.object({
-      driverId: DriverIdSchema,
-      profileId: z.string().min(1).optional(),
-    }),
-    handler: async (p) => {
-      assertDriverAllowedByManagedPolicy(p.driverId);
-      return harnessProviderService.logoutAuth(p.driverId, p.profileId);
-    },
-  });
 
   ctx.registerRpc({
     method: 'tools.list',
@@ -1254,7 +1156,7 @@ export function registerProviderRpcs(
     handler: async () => {
       const caller = assertPluginSurfaceCaller('list plugin panels');
       const redactionCtx = isRestrictedDevicePrincipal(caller)
-        ? getPrincipalRedactionContext(caller, buildDefaultExportRedactionContext({ secretValues: daemon.secretValuesProvider(), profileValues: live.ownerProfileStore?.exportMaskValues() ?? [] }))
+        ? getPrincipalRedactionContext(caller, buildDefaultExportRedactionContext({ profileValues: live.ownerProfileStore?.exportMaskValues() ?? [] }))
         : undefined;
       const rawPanels = pluginHost.getSurfaces().panels;
       const panels = await Promise.all(
@@ -1348,7 +1250,7 @@ export function registerProviderRpcs(
     inputSchema: z.object({ panelId: z.string().trim().min(1), width: z.number().int().min(10).max(400).optional(), height: z.number().int().min(4).max(200).optional() }),
     handler: async (p) => {
       const caller = assertPluginSurfaceCaller('render plugin panels');
-      return redactRpcOutputForPrincipal(sanitizeRenderedPanelForRpc(await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24)), caller);
+      return cleanRpcOutputForPrincipal(sanitizeRenderedPanelForRpc(await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24)), caller);
     },
   });
 
@@ -1702,12 +1604,11 @@ export function registerProviderRpcs(
     && !daemonShutdownAbort.signal.aborted
     && !sink.isClosed()
   );
-  const cancelActiveFlowsForProvider = async (
+  const cancelActiveFlowsForProvider = (
     provider: ActiveSubscriptionFlow['provider'],
     reason: string,
     deleteFromMap: boolean,
-  ): Promise<void> => {
-    const harnessToCancel: Array<{ readonly provider: ProgramSignIn; readonly harnessFlowId: string }> = [];
+  ): void => {
     for (const [oldId, oldRec] of [...activeSubscriptionFlows.entries()]) {
       if (oldRec.provider !== provider) continue;
       if (oldRec.status === 'pending') {
@@ -1716,19 +1617,9 @@ export function registerProviderRpcs(
         oldRec.message = reason;
       }
       cleanupSubscriptionFlow(oldId);
-      if (
-        oldRec.kind === 'harness'
-        && oldRec.harnessFlowId
-        && isProgramSignIn(oldRec.provider)
-      ) {
-        harnessToCancel.push({ provider: oldRec.provider, harnessFlowId: oldRec.harnessFlowId });
-      }
       if (deleteFromMap) {
         activeSubscriptionFlows.delete(oldId);
       }
-    }
-    for (const h of harnessToCancel) {
-      await harnessProviderService.cancelAuthLogin(h.provider, h.harnessFlowId).catch(() => {});
     }
   };
 
@@ -1818,17 +1709,6 @@ export function registerProviderRpcs(
     },
   });
 
-  const cancelHarnessSubscriptionFlow = (flow: ActiveSubscriptionFlow | undefined): void => {
-    if (
-      flow
-      && flow.kind === 'harness'
-      && flow.harnessFlowId
-      && isProgramSignIn(flow.provider)
-    ) {
-      void harnessProviderService.cancelAuthLogin(flow.provider, flow.harnessFlowId).catch(() => {});
-    }
-  };
-
   const pruneSubscriptionFlows = (nowMs = Date.now(), reserveSlot = false): void => {
     for (const [id, flow] of activeSubscriptionFlows.entries()) {
       if (flow.status === 'pending' && nowMs > flow.expiresAt) {
@@ -1836,7 +1716,6 @@ export function registerProviderRpcs(
         flow.completedAt = flow.completedAt ?? nowMs;
         flow.message = flow.message ?? 'Sign-in flow expired; restart to try again.';
         cleanupSubscriptionFlow(id);
-        cancelHarnessSubscriptionFlow(flow);
       }
     }
     for (const [id, flow] of activeSubscriptionFlows.entries()) {
@@ -1862,15 +1741,11 @@ export function registerProviderRpcs(
       }
       if (!evictId) break;
       const evicted = activeSubscriptionFlows.get(evictId);
-      const wasPending = Boolean(evicted && evicted.status === 'pending');
-      if (evicted && wasPending) {
+      if (evicted?.status === 'pending') {
         evicted.status = 'expired';
         evicted.completedAt = nowMs;
       }
       cleanupSubscriptionFlow(evictId);
-      if (wasPending) {
-        cancelHarnessSubscriptionFlow(evicted);
-      }
       activeSubscriptionFlows.delete(evictId);
     }
   };
@@ -1882,16 +1757,12 @@ export function registerProviderRpcs(
   ): void => {
     const clampedTtl = Math.max(1_000, Math.min(30 * 60 * 1000, Math.floor(ttlMs)));
     rec.timeoutTimer = setTimeout(() => {
-      const wasPending = rec.status === 'pending';
-      if (wasPending) {
+      if (rec.status === 'pending') {
         rec.status = 'expired';
         rec.completedAt = Date.now();
         rec.message = 'Sign-in flow expired; restart to try again.';
       }
       cleanupSubscriptionFlow(flowId);
-      if (wasPending) {
-        cancelHarnessSubscriptionFlow(rec);
-      }
       pruneSubscriptionFlows();
     }, clampedTtl);
     unrefTimer(rec.timeoutTimer);
@@ -1900,23 +1771,18 @@ export function registerProviderRpcs(
   ctx.registerRpc({
     method: 'auth.subscription.start',
     riskClass: 'admin',
-    description: 'Start a subscription sign-in flow (OpenAI ChatGPT/Codex PKCE + local callback, GitHub Copilot device flow, or a Claude Code, Codex or Antigravity sign-in through the program itself)',
+    description: 'Start a subscription sign-in flow (OpenAI ChatGPT/Codex PKCE + local callback or GitHub Copilot device flow)',
     inputSchema: z.object({
-      provider: z.enum(['openai-codex', 'github-copilot', 'claude-code', 'codex', 'antigravity']),
+      provider: z.enum(['openai-codex', 'github-copilot']),
       domain: z.string().min(1).optional(),
       remote: z.boolean().optional(),
-      /** One of the program's own sign-in methods. */
-      method: z.string().min(1).optional(),
     }),
     handler: async (p) => {
-      if (isProgramSignIn(p.provider)) {
-        assertDriverAllowedByManagedPolicy(p.provider);
-      }
       pruneSubscriptionFlows(Date.now(), true);
       const flowId = `sub_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
       const flowEpoch = bumpProviderFlowEpoch(p.provider);
-      await cancelActiveFlowsForProvider(p.provider, 'Superseded by a newer sign-in attempt.', false);
-      if ((providerFlowEpochs.get(p.provider) ?? 0) !== flowEpoch || live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
+      cancelActiveFlowsForProvider(p.provider, 'Superseded by a newer sign-in attempt.', false);
+      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
         throw new Error('Sign-in start was superseded or cancelled');
       }
       if (p.provider === 'openai-codex') {
@@ -2060,90 +1926,39 @@ export function registerProviderRpcs(
         };
       }
 
-      if (p.provider === 'github-copilot') {
-        const flow = await startCopilotDeviceAuthFn({ domain: p.domain });
-        if (
-          (providerFlowEpochs.get('github-copilot') ?? 0) !== flowEpoch
-          || live.daemonStopped
-          || daemonShutdownAbort.signal.aborted
-          || sink.isClosed()
-        ) {
-          throw new Error('GitHub Copilot sign-in start was cancelled or superseded');
-        }
-        const ttlMs = flow.expiresInSec * 1000;
-        const rec: ActiveSubscriptionFlow = {
-          flowId,
-          provider: 'github-copilot',
-          kind: 'device-code',
-          status: 'pending',
-          verificationUri: flow.verificationUri,
-          userCode: flow.userCode,
-          deviceCode: flow.deviceCode,
-          domain: p.domain,
-          expiresAt: Date.now() + ttlMs,
-        };
-        flowEpochs.set(rec, flowEpoch);
-        attachSubscriptionFlowExpiryTimer(flowId, rec, ttlMs);
-        activeSubscriptionFlows.set(flowId, rec);
-        return {
-          flowId,
-          provider: 'github-copilot' as const,
-          kind: 'device-code' as const,
-          status: 'pending' as const,
-          verificationUri: flow.verificationUri,
-          userCode: flow.userCode,
-          intervalSec: flow.intervalSec,
-          expiresInSec: flow.expiresInSec,
-        };
-      }
-
-      const started = await harnessProviderService.startAuthLogin(p.provider, {
-        remote: p.remote,
-        method: p.method,
-      });
+      const flow = await startCopilotDeviceAuthFn({ domain: p.domain });
       if (
-        (providerFlowEpochs.get(p.provider) ?? 0) !== flowEpoch
+        (providerFlowEpochs.get('github-copilot') ?? 0) !== flowEpoch
         || live.daemonStopped
         || daemonShutdownAbort.signal.aborted
         || sink.isClosed()
       ) {
-        if (started.flowId) {
-          await harnessProviderService.cancelAuthLogin(p.provider, started.flowId).catch(() => {});
-        }
-        throw new Error(`${p.provider} sign-in start was cancelled or superseded`);
+        throw new Error('GitHub Copilot sign-in start was cancelled or superseded');
       }
-      const harnessStatus = started.status === 'succeeded' ? 'authorized' : started.status === 'failed' ? 'error' : 'pending';
-      const harnessTtlMs = 10 * 60 * 1000;
-      const safeStartedError = started.error
-        ? redactLocalText(started.error, daemon.secretValuesProvider())
-        : undefined;
-      const harnessRec: ActiveSubscriptionFlow = {
+      const ttlMs = flow.expiresInSec * 1000;
+      const rec: ActiveSubscriptionFlow = {
         flowId,
-        provider: p.provider,
-        kind: 'harness',
-        status: harnessStatus,
-        ...(harnessStatus !== 'pending' ? { completedAt: Date.now() } : {}),
-        authorizationUrl: started.authUrl,
-        acceptsCode: started.acceptsCode,
-        message: safeStartedError,
-        harnessFlowId: started.flowId,
-        expiresAt: Date.now() + harnessTtlMs,
+        provider: 'github-copilot',
+        kind: 'device-code',
+        status: 'pending',
+        verificationUri: flow.verificationUri,
+        userCode: flow.userCode,
+        deviceCode: flow.deviceCode,
+        domain: p.domain,
+        expiresAt: Date.now() + ttlMs,
       };
-      flowEpochs.set(harnessRec, flowEpoch);
-      if (harnessStatus === 'pending') {
-        attachSubscriptionFlowExpiryTimer(flowId, harnessRec, harnessTtlMs);
-      }
-      activeSubscriptionFlows.set(flowId, harnessRec);
+      flowEpochs.set(rec, flowEpoch);
+      attachSubscriptionFlowExpiryTimer(flowId, rec, ttlMs);
+      activeSubscriptionFlows.set(flowId, rec);
       return {
         flowId,
-        provider: p.provider,
-        kind: 'harness' as const,
-        status: harnessStatus,
-        authorizationUrl: started.authUrl,
-        acceptsCode: started.acceptsCode,
-        message: safeStartedError,
-        // The programs' sign-ins end by themselves after five minutes.
-        expiresInSec: 300,
+        provider: 'github-copilot' as const,
+        kind: 'device-code' as const,
+        status: 'pending' as const,
+        verificationUri: flow.verificationUri,
+        userCode: flow.userCode,
+        intervalSec: flow.intervalSec,
+        expiresInSec: flow.expiresInSec,
       };
     },
   });
@@ -2164,7 +1979,6 @@ export function registerProviderRpcs(
         rec.completedAt = Date.now();
         rec.message = 'Sign-in flow expired.';
         cleanupSubscriptionFlow(p.flowId);
-        cancelHarnessSubscriptionFlow(rec);
       }
       if (rec.status === 'pending' && rec.kind === 'device-code' && rec.deviceCode && !rec.completing) {
         const expectedEpoch = flowEpochs.get(rec) ?? (providerFlowEpochs.get(rec.provider) ?? 0);
@@ -2200,31 +2014,6 @@ export function registerProviderRpcs(
         } finally {
           rec.completing = false;
         }
-      } else if (rec.status === 'pending' && rec.kind === 'harness' && rec.harnessFlowId && isProgramSignIn(rec.provider)) {
-        const snap = harnessProviderService.getAuthFlow(rec.provider, rec.harnessFlowId);
-        if (snap) {
-          if (snap.authUrl) rec.authorizationUrl = snap.authUrl;
-          rec.acceptsCode = snap.acceptsCode;
-          rec.message = snap.message;
-          if (snap.status === 'succeeded') {
-            rec.status = 'authorized';
-            rec.completedAt = Date.now();
-            rec.message = `Signed in to ${rec.provider}.`;
-            cleanupSubscriptionFlow(p.flowId);
-          } else if (snap.status === 'failed') {
-            rec.status = 'error';
-            rec.completedAt = Date.now();
-            rec.message = snap.error
-              ? redactLocalText(snap.error, daemon.secretValuesProvider())
-              : 'Sign-in failed.';
-            cleanupSubscriptionFlow(p.flowId);
-          } else if (snap.status === 'cancelled') {
-            rec.status = 'cancelled';
-            rec.completedAt = Date.now();
-            rec.message = 'Sign-in cancelled.';
-            cleanupSubscriptionFlow(p.flowId);
-          }
-        }
       }
       return {
         flowId: rec.flowId,
@@ -2233,7 +2022,6 @@ export function registerProviderRpcs(
         status: rec.status,
         ...(rec.message ? { message: rec.message } : {}),
         ...(rec.authorizationUrl ? { authorizationUrl: rec.authorizationUrl } : {}),
-        ...(rec.acceptsCode !== undefined ? { acceptsCode: rec.acceptsCode } : {}),
         ...(rec.verificationUri ? { verificationUri: rec.verificationUri } : {}),
         ...(rec.userCode ? { userCode: rec.userCode } : {}),
         ...(rec.localCallbackListening !== undefined ? { localCallbackListening: rec.localCallbackListening } : {}),
@@ -2259,7 +2047,6 @@ export function registerProviderRpcs(
           rec.completedAt = Date.now();
           rec.message = 'Sign-in flow expired; restart to try again.';
           cleanupSubscriptionFlow(p.flowId);
-          cancelHarnessSubscriptionFlow(rec);
         }
         throw new Error('Sign-in flow has expired; restart to try again');
       }
@@ -2298,23 +2085,6 @@ export function registerProviderRpcs(
           void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'openai-codex' }).catch(() => {});
           return { status: 'authorized' as const, provider: rec.provider, message: rec.message };
         }
-        if (rec.kind === 'harness' && rec.harnessFlowId && isProgramSignIn(rec.provider)) {
-          assertDriverAllowedByManagedPolicy(rec.provider);
-          const res = await harnessProviderService.submitAuthCode(rec.provider, rec.harnessFlowId, p.codeOrUrl.trim());
-          if (!isSubscriptionFlowStillCommitable(p.flowId, rec, expectedEpoch)) {
-            cleanupSubscriptionFlow(p.flowId);
-            throw new Error(`Sign-in flow "${p.flowId}" was cancelled, superseded, or signed out before completion`);
-          }
-          rec.status = res.status === 'succeeded' ? 'authorized' : res.status === 'failed' ? 'error' : 'pending';
-          if (rec.status !== 'pending') {
-            rec.completedAt = Date.now();
-            cleanupSubscriptionFlow(p.flowId);
-          }
-          rec.message = res.error
-            ? redactLocalText(res.error, daemon.secretValuesProvider())
-            : (rec.status === 'authorized' ? `Signed in to ${rec.provider}.` : undefined);
-          return { status: rec.status, provider: rec.provider, ...(rec.message ? { message: rec.message } : {}) };
-        }
         throw new Error(`Flow "${p.flowId}" does not accept manual code completion`);
       } finally {
         rec.completing = false;
@@ -2335,9 +2105,6 @@ export function registerProviderRpcs(
       rec.message = 'Sign-in cancelled.';
       cleanupSubscriptionFlow(p.flowId);
       activeSubscriptionFlows.delete(p.flowId);
-      if (rec.kind === 'harness' && rec.harnessFlowId && isProgramSignIn(rec.provider)) {
-        await harnessProviderService.cancelAuthLogin(rec.provider, rec.harnessFlowId).catch(() => {});
-      }
       return { cancelled: true };
     },
   });
@@ -2347,24 +2114,19 @@ export function registerProviderRpcs(
     riskClass: 'admin',
     description: 'Sign out of a subscription provider and remove stored encrypted tokens',
     inputSchema: z.object({
-      provider: z.enum(['openai-codex', 'github-copilot', 'claude-code', 'codex', 'antigravity']),
+      provider: z.enum(['openai-codex', 'github-copilot']),
     }),
     handler: async (p) => {
       bumpProviderFlowEpoch(p.provider);
-      await cancelActiveFlowsForProvider(p.provider, 'Cancelled by sign-out.', true);
+      cancelActiveFlowsForProvider(p.provider, 'Cancelled by sign-out.', true);
       if (p.provider === 'openai-codex') {
         secrets.delete('OPENAI_CODEX_ACCESS_TOKEN');
         secrets.delete('OPENAI_CODEX_REFRESH_TOKEN');
         nativeDriver?.providerHealth.clearProvider('openai-codex');
         return { loggedOut: true, provider: p.provider };
       }
-      if (p.provider === 'github-copilot') {
-        secrets.delete('GITHUB_COPILOT_TOKEN');
-        nativeDriver?.providerHealth.clearProvider('github-copilot');
-        return { loggedOut: true, provider: p.provider };
-      }
-      const result = await harnessProviderService.logoutAuth(p.provider);
-      if (!result.ok) throw new Error(result.detail ?? `Could not sign out of ${p.provider}.`);
+      secrets.delete('GITHUB_COPILOT_TOKEN');
+      nativeDriver?.providerHealth.clearProvider('github-copilot');
       return { loggedOut: true, provider: p.provider };
     },
   });
@@ -2373,8 +2135,14 @@ export function registerProviderRpcs(
     method: 'drivers.status',
     riskClass: 'read',
     description: 'Probe status of all registered AgentDrivers',
-    inputSchema: z.object({}).optional(),
-    handler: async () => {
+    inputSchema: z.object({
+      /** Ask the programs that do not show by themselves whether they are signed in. */
+      refresh: z.boolean().optional(),
+    }).optional(),
+    handler: async (p) => {
+      if (p?.refresh) {
+        await Promise.all(drivers.list().map(({ id }) => harnessProviderService.refreshStatus(id, { profileId: programProfileId(sink, id) })));
+      }
       const statuses = await drivers.probeAll();
       sink.setDriverStatuses(statuses);
       return { drivers: sanitizeDriverStatusesForPrincipal(statuses, requestPrincipalStorage.getStore()) };

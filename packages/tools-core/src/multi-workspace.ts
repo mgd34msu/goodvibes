@@ -8,9 +8,7 @@ import {
   resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
 import { readableFileText } from './file-text.ts';
-import { isSensitiveWorkspaceFilePath, redactTextPreservingLines, sliceUtf16SafeStart } from './sensitive-files.ts';
-
-const AT_MENTION_REDACT_OVERLAP_BYTES = 4096;
+import { isSensitiveWorkspaceFilePath, sliceUtf16SafeStart } from './sensitive-files.ts';
 
 export interface MultiWorkspaceContextLike {
   readonly workspaceRoot: string;
@@ -675,7 +673,6 @@ export function inspectMultiWorkspacePathNoSymlinks(
 export function expandWorkspaceAtFileMentions(
   prompt: string,
   workspaceRoot: string | readonly string[],
-  secretValues?: readonly string[],
   maxFileBytes = 64 * 1024,
   maxFiles = 8,
   allowPath?: (relPath: string, fullPath: string) => boolean,
@@ -811,7 +808,8 @@ export function expandWorkspaceAtFileMentions(
       continue;
     }
     try {
-      const readLimit = maxFileBytes + AT_MENTION_REDACT_OVERLAP_BYTES + 1;
+      // With the rest of a character that the limit cuts in two.
+      const readLimit = maxFileBytes + 4;
       const readBuf = Buffer.allocUnsafe(readLimit);
       const fd = openSync(full, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
       let bytesRead = 0;
@@ -835,11 +833,7 @@ export function expandWorkspaceAtFileMentions(
         warnings.push(`Skipped @${rawRel}: binary file`);
         continue;
       }
-      const redactedWindow = redactTextPreservingLines(readableFileText(windowSlice), secretValues);
-      const cappedContent = truncated
-        ? sliceUtf16SafeStart(redactedWindow, maxFileBytes)
-        : redactedWindow;
-      const content = cappedContent.replace(/<\/file>/gi, '<\\/file>');
+      const content = sliceUtf16SafeStart(readableFileText(windowSlice), maxFileBytes).replace(/<\/file>/gi, '<\\/file>');
       const safePath = rawRel.replace(/"/g, '&quot;');
       blocks.push(`<file path="${safePath}"${truncated ? ' truncated="true"' : ''}>\n${content}\n</file>`);
       attachedFiles.push(rawRel);

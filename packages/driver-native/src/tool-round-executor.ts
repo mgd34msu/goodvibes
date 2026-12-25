@@ -2,7 +2,6 @@ import type { ToolOutput } from '@goodvibes/contracts';
 import type { DriverTurnCallbacks } from '@goodvibes/driver-core';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
 import type { CoreToolDefinition, ReadImage, ToolRegistry } from '@goodvibes/tools-core';
 import { withCompletionRepairContext } from './retry.ts';
 import { AdmittedLanes, planToolBatch, runBounded, toolCallLane } from './tool-batch.ts';
@@ -37,28 +36,12 @@ function boundTextHeadTail(raw: string, maxChars: number, label: string): string
   return `${raw.slice(0, adjHead)}${exactMarker}${adjTail > 0 ? raw.slice(raw.length - adjTail) : ''}`;
 }
 
-function boundAndRedactText(
-  raw: string,
-  maxChars: number,
-  label: string,
-  extraSecrets?: readonly string[],
-): string {
-  // Always redact the full text BEFORE head/tail truncation so secrets, PEM keys,
-  // Bearer headers, and vault values straddling the cut boundary can never split
-  // and leak unredacted fragments.
-  const redacted = redactLocalText(raw, extraSecrets);
-  return redacted.length <= maxChars ? redacted : boundTextHeadTail(redacted, maxChars, label);
-}
-
-function boundHookContexts(
-  contexts: readonly (string | undefined)[],
-  extraSecrets?: readonly string[],
-): string | undefined {
+function boundHookContexts(contexts: readonly (string | undefined)[]): string | undefined {
   const parts: string[] = [];
   for (const raw of contexts) {
     const trimmed = raw?.trim();
     if (!trimmed) continue;
-    parts.push(boundAndRedactText(trimmed, MAX_HOOK_CONTEXT_CHARS, 'hook context', extraSecrets));
+    parts.push(boundTextHeadTail(trimmed, MAX_HOOK_CONTEXT_CHARS, 'hook context'));
   }
   if (parts.length === 0) return undefined;
   return boundTextHeadTail(parts.join('\n\n'), MAX_HOOK_CONTEXT_CHARS, 'hook context');
@@ -108,7 +91,6 @@ export interface ExecuteToolCallRoundInput {
   readonly exposure?: ExposureTracker | undefined;
   readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly judgmentPort?: JudgmentPort | (() => JudgmentPort | undefined) | undefined;
-  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   readonly history: ConversationMessage[];
   readonly turnMessageId?: string | undefined;
@@ -155,7 +137,6 @@ export async function executeToolCallRound(
     exposure,
     taintLedger,
     judgmentPort,
-    secretValuesProvider,
     requireOsContainment,
     history,
     turnMessageId,
@@ -233,36 +214,24 @@ export async function executeToolCallRound(
     for (const call of toolCalls) {
       if (signal.aborted) break;
       if (call.malformedArgs) {
-        const extraSecrets = secretValuesProvider?.();
-        const errMsg = redactLocalText(
-          `Invalid JSON arguments for ${call.name}: tool arguments could not be parsed as a JSON object`,
-          extraSecrets,
-        );
+        const errMsg = `Invalid JSON arguments for ${call.name}: tool arguments could not be parsed as a JSON object`;
         safeOnToolCall({ callId: call.id, toolName: call.name, label: `Invalid ${call.name} JSON`, status: 'error', error: errMsg, startedAt: Date.now() });
         preparedCalls.push({ kind: 'error', callId: call.id, toolName: call.name, errMsg });
         continue;
       }
       const tool = tools.get(call.name);
       if (!tool) {
-        const extraSecrets = secretValuesProvider?.();
         const wasPinned = pinnedWireTools?.some((t) => t.name === call.name) ?? false;
-        const errMsg = redactLocalText(
-          wasPinned
-            ? `Unknown tool: ${call.name} (removed from active tool loadout)`
-            : `Unknown tool: ${call.name}`,
-          extraSecrets,
-        );
+        const errMsg = wasPinned
+          ? `Unknown tool: ${call.name} (removed from active tool loadout)`
+          : `Unknown tool: ${call.name}`;
         safeOnToolCall({ callId: call.id, toolName: call.name, label: `Unknown tool ${call.name}`, status: 'error', error: errMsg, startedAt: Date.now() });
         preparedCalls.push({ kind: 'error', callId: call.id, toolName: call.name, errMsg });
         continue;
       }
       if (tool.exposure === 'codemode') {
-        const extraSecrets = secretValuesProvider?.();
         const reasonSuffix = tool.exposureReason ? ` (${tool.exposureReason})` : '';
-        const errMsg = redactLocalText(
-          `Tool "${call.name}" is only available via codemode and cannot be invoked directly${reasonSuffix}.`,
-          extraSecrets,
-        );
+        const errMsg = `Tool "${call.name}" is only available via codemode and cannot be invoked directly${reasonSuffix}.`;
         safeOnToolCall({
           callId: call.id,
           toolName: call.name,
@@ -279,19 +248,14 @@ export async function executeToolCallRound(
       try {
         const prepRace = await raceWithAbort(
           Promise.resolve().then(() =>
-            tools.prepareArguments(call.name, call.args, {
-              judgmentPort: resolvedJudgment,
-              secretValues: secretValuesProvider?.(),
-            }),
+            tools.prepareArguments(call.name, call.args, { judgmentPort: resolvedJudgment }),
           ),
         );
         if (prepRace.aborted || signal.aborted) break;
         repaired = prepRace.value;
       } catch (prepErr) {
         if (signal.aborted) break;
-        const extraSecrets = secretValuesProvider?.();
-        const rawMsg = prepErr instanceof Error ? prepErr.message : String(prepErr);
-        const errMsg = redactLocalText(`Failed to prepare arguments for ${call.name}: ${rawMsg}`, extraSecrets);
+        const errMsg = `Failed to prepare arguments for ${call.name}: ${prepErr instanceof Error ? prepErr.message : String(prepErr)}`;
         safeOnToolCall({ callId: call.id, toolName: tool.name, label: `Invalid ${tool.name} input`, status: 'error', error: errMsg, startedAt: Date.now() });
         preparedCalls.push({ kind: 'error', callId: call.id, toolName: tool.name, errMsg });
         continue;
@@ -299,15 +263,11 @@ export async function executeToolCallRound(
       if (!repaired || signal.aborted) break;
       const parsed = tool.inputSchema.safeParse(repaired.args);
       if (!parsed.success) {
-        const extraSecrets = secretValuesProvider?.();
         const hintSuffix =
           repaired.unknownParamHints.length > 0
             ? `\nHints: ${repaired.unknownParamHints.join(' ')}`
             : '';
-        const errMsg = redactLocalText(
-          `Invalid arguments for ${call.name}: ${parsed.error.message}${hintSuffix}`,
-          extraSecrets,
-        );
+        const errMsg = `Invalid arguments for ${call.name}: ${parsed.error.message}${hintSuffix}`;
         safeOnToolCall({ callId: call.id, toolName: call.name, label: `Invalid ${call.name} input`, status: 'error', error: errMsg, startedAt: Date.now() });
         preparedCalls.push({ kind: 'error', callId: call.id, toolName: call.name, errMsg });
         continue;
@@ -316,21 +276,16 @@ export async function executeToolCallRound(
       try {
         desc = tool.describeActivity(parsed.data, { sessionId, workspaceRoot: cwd });
       } catch (descErr) {
-        const extraSecrets = secretValuesProvider?.();
-        const rawMsg = descErr instanceof Error ? descErr.message : String(descErr);
-        const errMsg = redactLocalText(`Failed to describe activity for ${tool.name}: ${rawMsg}`, extraSecrets);
+        const errMsg = `Failed to describe activity for ${tool.name}: ${descErr instanceof Error ? descErr.message : String(descErr)}`;
         safeOnToolCall({ callId: call.id, toolName: tool.name, label: `Invalid ${tool.name} input`, status: 'error', error: errMsg, startedAt: Date.now() });
         preparedCalls.push({ kind: 'error', callId: call.id, toolName: tool.name, errMsg });
         continue;
       }
-      const extraSecrets = secretValuesProvider?.();
-      const safeLabel = redactLocalText(desc.label, extraSecrets);
-      const safeDetail = desc.detail !== undefined ? redactLocalText(desc.detail, extraSecrets) : undefined;
       safeOnToolCall({
         callId: call.id,
         toolName: tool.name,
-        label: safeLabel,
-        ...(safeDetail !== undefined ? { detail: safeDetail } : {}),
+        label: desc.label,
+        ...(desc.detail !== undefined ? { detail: desc.detail } : {}),
         status: 'running',
         startedAt: Date.now(),
       });
@@ -461,9 +416,7 @@ export async function executeToolCallRound(
                   };
                   return;
                 }
-                const extraSecrets = secretValuesProvider?.();
-                const rawMsg = approvalErr instanceof Error ? approvalErr.message : String(approvalErr);
-                const msg = redactLocalText(rawMsg, extraSecrets);
+                const msg = approvalErr instanceof Error ? approvalErr.message : String(approvalErr);
                 safeOnToolResult(item.callId, 'error', undefined, msg);
                 toolResultsByIndex[origIdx] = {
                   role: 'tool',
@@ -486,21 +439,17 @@ export async function executeToolCallRound(
                 return;
               }
               if (!approvalOutcome.approved) {
-                const extraSecrets = secretValuesProvider?.();
-                const rawReason = approvalOutcome.reason?.trim();
-                const safeReason = rawReason
-                  ? boundAndRedactText(rawReason, MAX_TOOL_ERROR_CHARS, 'approval denial reason', extraSecrets)
-                  : undefined;
+                const reason = boundTextHeadTail(approvalOutcome.reason?.trim() ?? '', MAX_TOOL_ERROR_CHARS, 'approval denial reason');
                 safeOnToolResult(
                   item.callId,
                   'cancelled',
                   undefined,
-                  safeReason ? `Denied: ${safeReason}` : 'Denied by policy or operator',
+                  reason ? `Denied: ${reason}` : 'Denied by policy or operator',
                 );
-                const deniedBase = safeReason
-                  ? `Tool execution denied: ${safeReason}`
+                const deniedBase = reason
+                  ? `Tool execution denied: ${reason}`
                   : 'Tool execution denied by policy or operator.';
-                const boundedHookCtx = boundHookContexts([approvalOutcome.additionalContext], extraSecrets);
+                const boundedHookCtx = boundHookContexts([approvalOutcome.additionalContext]);
                 const deniedContent = boundedHookCtx
                   ? `${deniedBase}\n\n[Hook context]\n${boundedHookCtx}`
                   : deniedBase;
@@ -520,18 +469,13 @@ export async function executeToolCallRound(
               if (approvalOutcome.updatedInput !== undefined) {
                 const parsedUpdated = tool.inputSchema.safeParse(approvalOutcome.updatedInput);
                 if (!parsedUpdated.success) {
-                  const extraSecrets = secretValuesProvider?.();
-                  const safeMsg = redactLocalText(
-                    `Invalid updated arguments for ${tool.name}: ${parsedUpdated.error.message}`,
-                    extraSecrets,
-                  );
-                  const safeDetail = desc.detail ? redactLocalText(desc.detail, extraSecrets) : undefined;
-                  safeOnToolResult(item.callId, 'error', safeDetail, safeMsg);
+                  const msg = `Invalid updated arguments for ${tool.name}: ${parsedUpdated.error.message}`;
+                  safeOnToolResult(item.callId, 'error', desc.detail || undefined, msg);
                   toolResultsByIndex[origIdx] = {
                     role: 'tool',
                     toolCallId: item.callId,
                     toolName: tool.name,
-                    content: `Error: ${safeMsg}`,
+                    content: `Error: ${msg}`,
                     isError: true,
                   };
                   return;
@@ -540,19 +484,13 @@ export async function executeToolCallRound(
                 try {
                   effectiveDesc = tool.describeActivity(effectiveData, { sessionId, workspaceRoot: cwd });
                 } catch (descErr) {
-                  const extraSecrets = secretValuesProvider?.();
-                  const rawMsg = descErr instanceof Error ? descErr.message : String(descErr);
-                  const safeMsg = redactLocalText(
-                    `Failed to describe updated activity for ${tool.name}: ${rawMsg}`,
-                    extraSecrets,
-                  );
-                  const safeDetail = desc.detail ? redactLocalText(desc.detail, extraSecrets) : undefined;
-                  safeOnToolResult(item.callId, 'error', safeDetail, safeMsg);
+                  const msg = `Failed to describe updated activity for ${tool.name}: ${descErr instanceof Error ? descErr.message : String(descErr)}`;
+                  safeOnToolResult(item.callId, 'error', desc.detail || undefined, msg);
                   toolResultsByIndex[origIdx] = {
                     role: 'tool',
                     toolCallId: item.callId,
                     toolName: tool.name,
-                    content: `Error: ${safeMsg}`,
+                    content: `Error: ${msg}`,
                     isError: true,
                   };
                   return;
@@ -579,16 +517,13 @@ export async function executeToolCallRound(
                   };
                   return;
                 }
-                const extraSecrets = secretValuesProvider?.();
-                const rawMsg = laneErr instanceof Error ? laneErr.message : String(laneErr);
-                const safeMsg = redactLocalText(rawMsg, extraSecrets);
-                const safeDetail = effectiveDesc.detail ? redactLocalText(effectiveDesc.detail, extraSecrets) : undefined;
-                safeOnToolResult(item.callId, 'error', safeDetail, safeMsg);
+                const msg = laneErr instanceof Error ? laneErr.message : String(laneErr);
+                safeOnToolResult(item.callId, 'error', effectiveDesc.detail || undefined, msg);
                 toolResultsByIndex[origIdx] = {
                   role: 'tool',
                   toolCallId: item.callId,
                   toolName: tool.name,
-                  content: `Error: ${safeMsg}`,
+                  content: `Error: ${msg}`,
                   isError: true,
                 };
                 return;
@@ -619,7 +554,6 @@ export async function executeToolCallRound(
                   exposure,
                   taintLedger,
                   judgmentPort: typeof judgmentPort === 'function' ? judgmentPort() : judgmentPort,
-                  secretValuesProvider,
                   ...(resolvedRequireOsContainment ? { requireOsContainment: true } : {}),
                   ...(approvalOutcome.isolateNetwork !== undefined ? { isolateNetwork: approvalOutcome.isolateNetwork } : {}),
                 });
@@ -630,19 +564,17 @@ export async function executeToolCallRound(
                     else if (tool.riskClass === 'write') trackedModifiedFiles.add(p);
                   }
                 }
-                const extraSecrets = secretValuesProvider?.();
-                const safeDetail = (toolOut.summary ?? effectiveDesc.detail)
-                  ? boundAndRedactText((toolOut.summary ?? effectiveDesc.detail)!, MAX_TOOL_DETAIL_CHARS, 'tool detail', extraSecrets)
-                  : undefined;
+                const detail = boundTextHeadTail(toolOut.summary ?? effectiveDesc.detail ?? '', MAX_TOOL_DETAIL_CHARS, 'tool detail') || undefined;
                 const boundedImages = boundToolImages(toolOut.images);
                 const imageDropNotice = boundedImages.droppedCount > 0
                   ? `\n[Omitted ${boundedImages.droppedCount} tool image(s) exceeding image count/size cap]`
                   : '';
                 const shown: ToolOutput = toolOut.shown ?? { kind: 'text', text: toolOut.output };
+                const boundedOutput = boundTextHeadTail(toolOut.output, MAX_TOOL_OUTPUT_CHARS, 'tool output');
                 if (signal.aborted) {
-                  safeOnToolResult(item.callId, 'cancelled', safeDetail, 'Turn aborted', shown);
+                  safeOnToolResult(item.callId, 'cancelled', detail, 'Turn aborted', shown);
                   const boundedAbortedOutput = toolOut.ok
-                    ? `${boundAndRedactText(toolOut.output, MAX_TOOL_OUTPUT_CHARS, 'tool output', extraSecrets)}${imageDropNotice}`
+                    ? `${boundedOutput}${imageDropNotice}`
                     : 'Tool execution cancelled: turn aborted.';
                   toolResultsByIndex[origIdx] = {
                     role: 'tool',
@@ -654,33 +586,22 @@ export async function executeToolCallRound(
                   };
                   return;
                 }
-                const safeError = toolOut.error
-                  ? boundAndRedactText(toolOut.error, MAX_TOOL_ERROR_CHARS, 'tool error', extraSecrets)
-                  : undefined;
+                const error = boundTextHeadTail(toolOut.error ?? '', MAX_TOOL_ERROR_CHARS, 'tool error') || undefined;
                 const postToolContext = await awaitSafeOnToolResult(
                   item.callId,
                   toolOut.ok ? 'done' : 'error',
-                  safeDetail,
-                  safeError,
+                  detail,
+                  error,
                   shown,
-                );
-                const boundedOutput = boundAndRedactText(
-                  toolOut.output,
-                  MAX_TOOL_OUTPUT_CHARS,
-                  'tool output',
-                  extraSecrets,
                 );
                 const baseToolContent = toolOut.ok
                   ? `${boundedOutput}${imageDropNotice}`
-                  : `Error: ${safeError ?? 'failed'}\n${boundedOutput}${imageDropNotice}`;
+                  : `Error: ${error ?? 'failed'}\n${boundedOutput}${imageDropNotice}`;
                 const withParamHints =
                   item.unknownParamHints.length > 0
-                    ? `${baseToolContent}\n[Parameter hints: ${redactLocalText(item.unknownParamHints.join(' '), extraSecrets)}]`
+                    ? `${baseToolContent}\n[Parameter hints: ${item.unknownParamHints.join(' ')}]`
                     : baseToolContent;
-                const boundedHookCtx = boundHookContexts(
-                  [approvalOutcome.additionalContext, postToolContext],
-                  extraSecrets,
-                );
+                const boundedHookCtx = boundHookContexts([approvalOutcome.additionalContext, postToolContext]);
                 const finalToolContent = boundedHookCtx
                   ? `${withParamHints}\n\n[Hook context]\n${boundedHookCtx}`
                   : withParamHints;
@@ -704,25 +625,13 @@ export async function executeToolCallRound(
                   };
                   return;
                 }
-                const rawMsg = err instanceof Error ? err.message : String(err);
-                const extraSecrets = secretValuesProvider?.();
-                const safeMsg = boundAndRedactText(rawMsg, MAX_TOOL_ERROR_CHARS, 'tool error', extraSecrets);
-                const safeDetail = effectiveDesc.detail
-                  ? boundAndRedactText(effectiveDesc.detail, MAX_TOOL_DETAIL_CHARS, 'tool detail', extraSecrets)
-                  : undefined;
-                const postToolContext = await awaitSafeOnToolResult(
-                  item.callId,
-                  'error',
-                  safeDetail,
-                  safeMsg,
-                );
-                const boundedHookCtx = boundHookContexts(
-                  [approvalOutcome.additionalContext, postToolContext],
-                  extraSecrets,
-                );
+                const msg = boundTextHeadTail(err instanceof Error ? err.message : String(err), MAX_TOOL_ERROR_CHARS, 'tool error');
+                const detail = boundTextHeadTail(effectiveDesc.detail ?? '', MAX_TOOL_DETAIL_CHARS, 'tool detail') || undefined;
+                const postToolContext = await awaitSafeOnToolResult(item.callId, 'error', detail, msg);
+                const boundedHookCtx = boundHookContexts([approvalOutcome.additionalContext, postToolContext]);
                 const finalErrContent = boundedHookCtx
-                  ? `Error: ${safeMsg}\n\n[Hook context]\n${boundedHookCtx}`
-                  : `Error: ${safeMsg}`;
+                  ? `Error: ${msg}\n\n[Hook context]\n${boundedHookCtx}`
+                  : `Error: ${msg}`;
                 toolResultsByIndex[origIdx] = {
                   role: 'tool',
                   toolCallId: item.callId,

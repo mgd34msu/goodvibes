@@ -160,7 +160,7 @@ describe('auth-principals workspace containment, relay sweep, and event sanitiza
     }
   });
 
-  test('sanitizeEventEnvelopeForPrincipal drops pty/preview/settings/approval & host fleet nodes and export-redacts payloads', () => {
+  test('sanitizeEventEnvelopeForPrincipal drops pty/preview/settings/approval & host fleet nodes and hides the owner\'s personal data', () => {
     expect(PEER_DENIED_EVENT_DOMAINS.has('approval')).toBe(true);
     expect(RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS.has('pty')).toBe(true);
     expect(RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS.has('preview')).toBe(true);
@@ -291,13 +291,13 @@ describe('auth-principals workspace containment, relay sweep, and event sanitiza
     // Session-scoped device cannot see another session's events
     expect(sanitizeEventEnvelopeForPrincipal(sessionEnv, scopedDevice, redactionCtx)).toBeNull();
 
-    // Peer gets worktreePath stripped AND export redaction applied
+    // Peer gets worktreePath and the owner's personal data stripped, everything else as it is
     const peerSess = sanitizeEventEnvelopeForPrincipal(sessionEnv, peer, redactionCtx);
     expect(peerSess).not.toBeNull();
     if (peerSess && peerSess.event.type === 'session.updated') {
       expect(peerSess.event.session.worktreePath).toBeUndefined();
       expect(peerSess.event.session.title).not.toContain('alice@private.example');
-      expect(peerSess.event.session.title).not.toContain('super-secret-value-999');
+      expect(peerSess.event.session.title).toContain('super-secret-value-999');
     }
   });
 

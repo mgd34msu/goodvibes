@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { redactLocalText, type DriverUsageLimits, type DriverUsageWindow } from '@goodvibes/driver-core';
+import type { DriverUsageLimits, DriverUsageWindow } from '@goodvibes/driver-core';
 import type { AcpSubprocessLike } from '@goodvibes/driver-acp';
 import { ANTIGRAVITY_SIGN_IN_FIRST, usesGoogleAccount, type AntigravityAuthMethod } from './auth.ts';
 import { environmentForLimits } from './environment.ts';
@@ -184,7 +184,7 @@ export class AntigravityUsage {
       try {
         limits = await this.ask(signIn, late);
       } catch (err) {
-        console.warn(`[goodvibes] Could not read Antigravity's limits: ${redactLocalText(err instanceof Error ? err.message : String(err))}`);
+        console.warn(`[goodvibes] Could not read Antigravity's limits: ${err instanceof Error ? err.message : String(err)}`);
         return without(NOT_READ, { probeFailed: true });
       }
       // A sign-in that has changed meanwhile may be another account's.

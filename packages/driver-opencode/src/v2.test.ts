@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import type { DriverSession, DriverTurnCallbacks } from '@goodvibes/driver-core';
 import { OpenCodeHelperSessions } from './helper-sessions.ts';
+import { OpenCodeChoices } from './model-options.ts';
 import { OpenCodeTurnClock } from './turn-clock.ts';
 import { openCodeV2Session } from './v2.ts';
 
@@ -31,7 +32,7 @@ function openStandIn(answers: { readonly active: () => boolean; readonly interru
     sessionOpts: { sessionId: 'gv_1', cwd: '/tmp/ws' },
     remoteSessionId: 'ses_own',
     reopened: false,
-    models: [],
+    choices: new OpenCodeChoices({}, { models: async () => [], agents: async () => [] }),
     commands: () => [],
     loadCommands: async () => [],
     serverExited: exited.signal,

@@ -365,7 +365,7 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
     }
   });
 
-  test('L1: reconcileHeadlessIntakeResume applies redactLocalText on --output json (normal and schema_error)', async () => {
+  test('L1: reconcileHeadlessIntakeResume gives the recorded reply as it is on --output json (normal and schema_error)', async () => {
     const dataDir = makeTmpDir('gv-intake-redact-');
     try {
       const journal = new NativeConversationIntakeJournal(join(dataDir, 'intake-journal.json'));
@@ -413,10 +413,9 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
         errOut: () => {},
       });
       expect(code1).toBe(0);
-      expect(jsonOut).not.toContain(syntheticSecret);
       const parsed1 = JSON.parse(jsonOut) as { ok: boolean; content: string };
       expect(parsed1.ok).toBe(true);
-      expect(parsed1.content).not.toContain(syntheticSecret);
+      expect(parsed1.content).toBe(recordedReply);
 
       // Case 2: schema_error --output json
       const rec2 = journal.save(
@@ -441,11 +440,10 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
         errOut: () => {},
       });
       expect(code2).not.toBe(0);
-      expect(schemaErrOut).not.toContain(syntheticSecret);
       const parsed2 = JSON.parse(schemaErrOut) as { ok: boolean; stopReason: string; content: string };
       expect(parsed2.ok).toBe(false);
       expect(parsed2.stopReason).toBe('schema_error');
-      expect(parsed2.content).not.toContain(syntheticSecret);
+      expect(parsed2.content).toBe(recordedReply);
     } finally {
       rmSync(dataDir, { recursive: true, force: true });
     }

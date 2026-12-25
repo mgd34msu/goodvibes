@@ -1,10 +1,12 @@
 /** One conversation with Claude Code: its program, the turns, and what is needed to go on with it later. */
 import { randomUUID, type UUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { EffortLevel, HookCallback, McpServerStatus, Options } from '@anthropic-ai/claude-agent-sdk';
-import { unrefTimer, type AttachmentRecord } from '@goodvibes/contracts';
+import { canLeaveOutServer, CONTEXT_OPTION, LARGE_CONTEXT, SPEED_OPTION, unrefTimer, type AttachmentRecord } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
   buildConciseHarnessAppendPrompt,
+  chosenValue,
   createStderrRingBuffer,
   doneOrAborted,
   drainStream,
@@ -29,6 +31,7 @@ import {
   STOPPED_ON_FAILURE_NOTE,
   type DriverAttachedSize,
   type DriverBackgroundWork,
+  type DriverChoice,
   type DriverCommand,
   type DriverResumeState,
   type DriverSession,
@@ -37,13 +40,23 @@ import {
   type DriverTurnResult,
   type DriverTurnUsage,
   type DriverUsageLimits,
+  type SignInRun,
   type StderrRingBuffer,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully } from '@goodvibes/sandbox';
 import { asPlainRecord, plainRecords } from './approval-guard.ts';
 import { ClaudeBackgroundWork } from './background-work.ts';
-import { claudeCommands, claudeLimitName, EFFORT_LEVELS, listedClaudeModel, normalizeClaudeResetsAt } from './capabilities.ts';
-import { openClaudeQuery, type ClaudeQuery, type ClaudeSdk, type ClaudeSpawnFn } from './claude-query.ts';
+import {
+  claudeCommands,
+  claudeLimitName,
+  EFFORT_LEVELS,
+  LARGE_WINDOW,
+  listedClaudeModel,
+  normalizeClaudeResetsAt,
+  THINKS_OPTION,
+  ULTRACODE_OPTION,
+} from './capabilities.ts';
+import { askClaude, openClaudeQuery, type ClaudeQuery, type ClaudeSdk, type ClaudeSpawnFn } from './claude-query.ts';
 import { claudeResumePoint, hasUnseenMessages, readClaudeHistory, type ClaudeResumePoint } from './history.ts';
 import {
   adoptClaudeTaskList,
@@ -61,6 +74,7 @@ import { claudeProjectsDir, findClaudeTranscript, undoRemovedNotes } from './mem
 import { claudeModeForLevel, forbiddenClaudeModes, type ClaudePermissionMode } from './mode-limits.ts';
 import { ClaudeAttachmentBudget, claudePromptContent, type ClaudePrompt } from './prompt-content.ts';
 import { claudeRequestHandlers, type ClaudeAsker } from './requests.ts';
+import { claudeServerSignIn } from './server-sign-in.ts';
 import { claudeSettingsVariables } from './claude-settings.ts';
 import { SteerMoves } from './steer-moves.ts';
 import { isClaudeTaskTool, noteTaskCall, storedClaudeTasks, type ClaudeTasks } from './task-list.ts';
@@ -121,8 +135,10 @@ interface Running {
   isInitSeen: boolean;
   version: string | undefined;
   /** The model it started with, and which program file it is. */
-  model: string | undefined;
-  identity: Promise<string | undefined>;
+  readonly startedWith: string | undefined;
+  readonly identity: Promise<string | undefined>;
+  /** What it was told last. */
+  setting: ClaudeSetting;
   /** Whether it suggests what to say next, which it is told when it starts. */
   readonly suggests: boolean;
   openedMode: ClaudePermissionMode;
@@ -179,6 +195,8 @@ interface Turn extends TokenCounts {
   outputTruncated: boolean;
   sawStreamDelta: boolean;
   costUsd?: number | undefined;
+  /** `fast` or `standard`, as the last part of the reply says it ran. */
+  speed?: unknown;
   lastAssistantError?: string | undefined;
   readonly prompt: string;
   promptUuid: UUID;
@@ -253,6 +271,56 @@ function claudeEffort(level: string | undefined): EffortLevel | undefined {
   return EFFORT_LEVELS.find((known) => known === offered);
 }
 
+/** The model and what is set for it, as Claude Code is told. */
+interface ClaudeSetting {
+  readonly model: string | undefined;
+  readonly effort: EffortLevel | undefined;
+  readonly thinks: boolean | undefined;
+  readonly fastMode: boolean;
+  readonly ultracode: boolean | undefined;
+}
+
+function claudeSetting(picked: string | undefined, { reasoningEffort, options }: DriverChoice): ClaudeSetting {
+  const model = picked === undefined ? undefined : normalizeClaudeModelId(picked);
+  const contextWindow = chosenValue(options, CONTEXT_OPTION);
+  const isOn = (id: string): boolean | undefined => {
+    const value = chosenValue(options, id);
+    return typeof value === 'boolean' ? value : undefined;
+  };
+  const ultracode = isOn(ULTRACODE_OPTION);
+  return {
+    model: model === undefined || contextWindow === undefined
+      ? model
+      : `${model.replace(LARGE_CONTEXT, '')}${contextWindow === LARGE_WINDOW ? '[1m]' : ''}`,
+    effort: ultracode ? 'xhigh' : claudeEffort(reasoningEffort),
+    thinks: isOn(THINKS_OPTION),
+    fastMode: isOn(SPEED_OPTION) ?? false,
+    ultracode,
+  };
+}
+
+/** The models the user can put in the place of a short name; a running program keeps the one it began with. */
+const SHORT_NAME_VARIABLES: Readonly<Record<string, string>> = {
+  opus: 'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  sonnet: 'ANTHROPIC_DEFAULT_SONNET_MODEL',
+  haiku: 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+};
+
+/** Why a reply ran at the normal speed. */
+function normalSpeedReason(frame: Frame): string {
+  if (frame['fast_mode_state'] === 'cooldown') return 'the limit of fast mode is reached, and it goes on by itself later';
+  switch (frame['fast_mode_disabled_reason']) {
+    case 'free': return 'your plan does not include it';
+    case 'preference': return 'your settings of Claude Code turn it off';
+    case 'extra_usage_disabled': return 'extra usage is turned off for your account';
+    case 'network_error': return 'Claude Code could not ask Anthropic whether it may use it';
+    case 'not_first_party': return 'it only works directly with Anthropic, not through another provider or an address of your own';
+    case 'disabled_by_env': return 'CLAUDE_CODE_DISABLE_FAST_MODE turns it off';
+    case 'model_not_allowed': return 'this model may not run in it on your account';
+    default: return 'Claude Code did not say why';
+  }
+}
+
 /** `/home/me/x` is no command, though it begins like one. Taken for one, the message would wait for the next turn. */
 const STARTS_WITH_PATH = /^\/[^\s/]*\//u;
 
@@ -289,7 +357,8 @@ export class ClaudeConversation implements DriverSession {
   private handoffPrefix: string;
 
   private model: string | undefined;
-  private effort: EffortLevel | undefined;
+  private chosen: DriverChoice;
+  private hasSaidNormalSpeed = false;
   private knownCommands: readonly DriverCommand[] | undefined;
   /** The models of the account, as the program said them when it started. */
   private accountModels: unknown;
@@ -330,7 +399,7 @@ export class ClaudeConversation implements DriverSession {
     this.stoppedOnFailure = isReopened && session.resumeStoppedOnFailure === true;
     if (!isReopened) setup.stoppedWork.delete(this.sessionId);
     this.model = session.model;
-    this.effort = claudeEffort(session.reasoningEffort);
+    this.chosen = session;
     this.history.push(...(session.history ?? []));
     // A reopened conversation already holds the history.
     this.handoffPrefix = isReopened ? '' : formatHandoffPrefix({ history: session.history });
@@ -395,6 +464,7 @@ export class ClaudeConversation implements DriverSession {
     if (this.running) return this.running;
     if (this.claudeSessionId === undefined) this.lastTotalCostUsd = 0;
     let settleReady!: (isReady: boolean) => void;
+    const setting = claudeSetting(this.model, this.chosen);
     const running: Running = {
       claude: undefined,
       abort: new AbortController(),
@@ -408,7 +478,8 @@ export class ClaudeConversation implements DriverSession {
       hasAnswered: false,
       isInitSeen: false,
       version: undefined,
-      model: this.model,
+      startedWith: setting.model,
+      setting,
       identity: programIdentity(this.setup.bin),
       suggests: promptSuggestions,
       openedMode: 'default',
@@ -514,7 +585,9 @@ export class ClaudeConversation implements DriverSession {
 
   private queryOptions(running: Running, mode: ClaudePermissionMode, serverIds: readonly string[]): Options {
     const { session, extraRoots, isNonOwnerSession } = this.setup;
-    const model = this.model === undefined ? undefined : normalizeClaudeModelId(this.model);
+    const { model, effort, thinks, fastMode, ultracode } = running.setting;
+    // With a name it does not take, Claude Code would leave the whole list aside.
+    const denied = (session.leftOutServers ?? []).filter((name) => canLeaveOutServer({ driverId: 'claude-code', name }));
     const append = [
       session.systemPrompt?.trim(),
       buildConciseHarnessAppendPrompt({
@@ -542,10 +615,16 @@ export class ClaudeConversation implements DriverSession {
       ...(mode === 'bypassPermissions' ? { allowDangerouslySkipPermissions: true } : {}),
       includePartialMessages: true,
       promptSuggestions: running.suggests,
-      ...(this.effort !== undefined ? { effort: this.effort } : {}),
+      ...(effort !== undefined ? { effort } : {}),
       ...(session.maxTurns !== undefined && session.maxTurns > 0 ? { maxTurns: Math.floor(session.maxTurns) } : {}),
-      thinking: { type: 'adaptive', display: 'summarized' },
-      settings: { showThinkingSummaries: true },
+      ...(thinks === false ? {} : { thinking: { type: 'adaptive', display: 'summarized' } }),
+      settings: {
+        ...(thinks === false ? {} : { showThinkingSummaries: true }),
+        ...(thinks !== undefined ? { alwaysThinkingEnabled: thinks } : {}),
+        fastMode,
+        ...(ultracode !== undefined ? { ultracode } : {}),
+        ...(denied.length > 0 ? { deniedMcpServers: denied.map((serverName) => ({ serverName })) } : {}),
+      },
       systemPrompt: { type: 'preset', preset: 'claude_code', append },
       ...claudeRequestHandlers({
         isNonOwnerSession,
@@ -737,6 +816,11 @@ export class ClaudeConversation implements DriverSession {
       if (status.status === 'connected') toldAboutServers.delete(about);
       if ((status.status !== 'needs-auth' && status.status !== 'failed') || toldAboutServers.has(about)) continue;
       toldAboutServers.add(about);
+      // One of GoodVibes' servers is signed in to in GoodVibes.
+      if (status.status === 'needs-auth' && !config && callbacks.onServerNeedsSignIn) {
+        isolated(() => callbacks.onServerNeedsSignIn?.(name));
+        continue;
+      }
       this.sayNotice(callbacks, status.status === 'needs-auth'
         ? `The MCP server "${name}" needs a sign-in, so Claude Code works without it.`
         : `The MCP server "${name}" did not start, so Claude Code works without it.`);
@@ -810,14 +894,10 @@ export class ClaudeConversation implements DriverSession {
     const { claude } = running;
     if (title === undefined || title === this.appliedTitle || !claude) return;
     this.appliedTitle = title;
-    // The SDK has no method for this request.
-    const request: unknown = Reflect.get(claude.query, 'request');
-    if (typeof request !== 'function') return;
-    const renamed: unknown = Reflect.apply(request, claude.query, [{ subtype: 'rename_session', title, source: 'host' }]);
     const failed = (): void => {
       if (this.appliedTitle === title) this.appliedTitle = undefined;
     };
-    const answer = Promise.resolve(renamed);
+    const answer = askClaude(claude.query, { subtype: 'rename_session', title, source: 'host' });
     answer.catch(failed);
     void answeredWithin(RENAME_TIMEOUT_MS, answer).then((isAnswered) => { if (!isAnswered) failed(); });
   }
@@ -1142,14 +1222,15 @@ export class ClaudeConversation implements DriverSession {
 
   /** Claude Code left the picked model for another one: the next message is sent to that one too. */
   private noteSwitchedModel(turn: Turn, frame: Frame): void {
+    const picked = turn.running?.setting.model;
     // `local`: only the request that was refused went to the other model.
-    if (frame['scope'] === 'local' || this.model === undefined) return;
+    if (frame['scope'] === 'local' || picked === undefined) return;
     const restriction = asPlainRecord(frame['model_restriction']);
     const from = text(restriction ? restriction['requested_model'] : frame['original_model']);
     const to = text(restriction ? restriction['effective_model'] : frame['fallback_model']);
     if (!from || !to) return;
     const listed = (name: string): string => listedClaudeModel(this.accountModels, name);
-    if (listed(from) === listed(to) || listed(from) !== listed(normalizeClaudeModelId(this.model) ?? '')) return;
+    if (listed(from) === listed(to) || listed(from) !== listed(picked)) return;
     isolated(() => { turn.callbacks.onModelSwitched?.(listed(to)); });
   }
 
@@ -1257,6 +1338,7 @@ export class ClaudeConversation implements DriverSession {
   private applyAssistantMessage(turn: Turn, frame: Frame): void {
     const message = asPlainRecord(frame['message']);
     const isRoot = !frame['parent_tool_use_id'];
+    if (isRoot) turn.speed = asPlainRecord(message?.['usage'])?.['speed'] ?? turn.speed;
     turn.lastAssistantError = [frame['error'], message?.['error']].find((error) => typeof error === 'string');
     let said = '';
     for (const entry of Array.isArray(message?.['content']) ? message['content'] : []) {
@@ -1331,6 +1413,15 @@ export class ClaudeConversation implements DriverSession {
     this.sendPrompt(turn);
   }
 
+  /** Says once why a reply ran at the normal speed although the user chose the fast one. */
+  private sayNormalSpeed(turn: Turn, frame: Frame, speed: unknown): void {
+    if (!turn.running?.setting.fastMode || this.hasSaidNormalSpeed || (speed ?? turn.speed) !== 'standard') return;
+    // Claude Code is still asking whether it may.
+    if (frame['fast_mode_disabled_reason'] === 'pending') return;
+    this.hasSaidNormalSpeed = true;
+    this.sayNotice(turn.callbacks, `This reply ran at the normal speed although you chose Fast mode: ${normalSpeedReason(frame)}.`);
+  }
+
   private handleResult(turn: Turn, frame: Frame, repeatsItsIds: boolean): void {
     const errors: readonly unknown[] = Array.isArray(frame['errors']) ? frame['errors'] : [];
     const isGone = [...errors, frame['result']].some((error) =>
@@ -1367,6 +1458,7 @@ export class ClaudeConversation implements DriverSession {
     const turnUsage: DriverTurnUsage = { ...this.usageOf(turn), ...(turn.costUsd !== undefined ? { costUsd: turn.costUsd } : {}) };
     // A turn that ends in an error cost money too.
     isolated(() => { turn.callbacks.onUsage?.(turnUsage); });
+    if (!isFailed && !stopping) this.sayNormalSpeed(turn, frame, usage?.['speed']);
     if (stopping) {
       stopping.usage = turnUsage;
       void this.closeStopped(turn);
@@ -1527,46 +1619,54 @@ export class ClaudeConversation implements DriverSession {
     turn.moves.move();
   }
 
-  async setModel(model: string): Promise<void> {
-    if (this.closed) throw new Error(`Claude Code session "${this.sessionId}" is closed`);
+  async setModel(model: string, chosen: DriverChoice = this.chosen): Promise<void> {
     assertDriverModelCompatible('claude-code', model);
-    const wanted = normalizeClaudeModelId(model);
-    const before = this.model;
+    await this.change(model, chosen);
+  }
+
+  async setOptions(chosen: DriverChoice): Promise<void> {
+    await this.change(this.model, chosen);
+  }
+
+  private async change(model: string | undefined, chosen: DriverChoice): Promise<void> {
+    if (this.closed) throw new Error(`Claude Code session "${this.sessionId}" is closed`);
+    const next = claudeSetting(model, chosen);
+    const before = { model: this.model, chosen: this.chosen };
     this.model = model;
-    const { running, effort } = this;
-    if (!running || (before !== undefined && normalizeClaudeModelId(before) === wanted)) return;
+    this.chosen = chosen;
+    const { running } = this;
+    if (!running || isDeepStrictEqual(next, running.setting)) return;
+    if (next.fastMode !== running.setting.fastMode) this.hasSaidNormalSpeed = false;
     try {
-      await this.switchOver(running, async (claude) => {
-        // After an update, another model runs on the new program, which may be the only one that has it.
-        const startedAs = await running.identity;
-        const isUpdated = startedAs !== undefined && await programIdentity(this.setup.bin).then((now) => now !== undefined && now !== startedAs);
-        if (isUpdated && running.model !== model && !this.hasWork(running)) throw new Error('Claude Code was updated');
-        await claude.query.setModel(wanted);
-        // Another model starts at its own thinking level.
-        if (effort !== undefined) await claude.query.applyFlagSettings({ effortLevel: effort });
-      });
+      await this.switchOver(running, (claude) => this.tell(running, claude, next));
     } catch (err) {
-      this.model = before;
+      this.model = before.model;
+      this.chosen = before.chosen;
       throw err;
     }
   }
 
-  async setReasoningEffort(level: string | undefined): Promise<void> {
-    const wanted = claudeEffort(level);
-    const before = this.effort;
-    this.effort = wanted;
-    const { running } = this;
-    if (!running || wanted === before) return;
-    try {
-      await this.switchOver(running, async (claude) => {
-        // Only a new program goes back to the level of the user's settings.
-        if (wanted === undefined) throw new Error('Claude Code has to start again');
-        await claude.query.applyFlagSettings({ effortLevel: wanted });
-      });
-    } catch (err) {
-      this.effort = before;
-      throw err;
+  /** Tells the running program what is set now; rejects when only a new one can take it. */
+  private async tell(running: Running, claude: ClaudeQuery, next: ClaudeSetting): Promise<void> {
+    const { setting: now } = running;
+    if (next.thinks !== now.thinks || (next.effort === undefined && now.effort !== undefined)) throw new Error('Claude Code has to start again');
+    if (next.model !== now.model) {
+      const { env, session } = this.setup;
+      const variable = SHORT_NAME_VARIABLES[next.model?.replace(LARGE_CONTEXT, '') ?? ''];
+      if (variable && { ...env, ...claudeSettingsVariables(env, session.cwd) }[variable]) throw new Error('Claude Code has to start again');
+      // After an update, another model runs on the new program, which may be the only one that has it.
+      const startedAs = await running.identity;
+      const isUpdated = startedAs !== undefined && await programIdentity(this.setup.bin).then((file) => file !== undefined && file !== startedAs);
+      if (isUpdated && running.startedWith !== next.model && !this.hasWork(running)) throw new Error('Claude Code was updated');
+      await claude.query.setModel(next.model);
     }
+    // Another model starts at its own thinking level, and a level sent alone turns Ultracode off.
+    await claude.query.applyFlagSettings({
+      effortLevel: next.effort ?? null,
+      fastMode: next.fastMode,
+      ultracode: next.ultracode ?? null,
+    });
+    running.setting = next;
   }
 
   /** Changes the running program; one that cannot be changed is replaced, unless it works on something of its own. */
@@ -1577,7 +1677,7 @@ export class ClaudeConversation implements DriverSession {
     }
     if (isDone || this.running !== running) return;
     if (this.hasWork(running)) {
-      throw new Error('Claude Code has to start again for this change of model or thinking level, and that would end what it still does or has planned in the background. Wait until that is done or press Stop, and then send the message again. You can also go back to the model and level you had.');
+      throw new Error('Claude Code has to start again for this change of the model or its options, and that would end what it still does or has planned in the background. Wait until that is done or press Stop, and then send the message again. You can also go back to the model and options you had.');
     }
     this.recycle(running);
   }
@@ -1586,6 +1686,17 @@ export class ClaudeConversation implements DriverSession {
     this.title = title;
     // One that is still starting gets it with the prompt it starts for.
     if (this.running?.isReady) this.applyTitle(this.running);
+  }
+
+  signInToServer(name: string, remote: boolean): SignInRun | undefined {
+    const { running } = this;
+    return running?.isReady && running.claude
+      ? claudeServerSignIn({ query: running.claude.query, name, remote, over: running.abort.signal })
+      : undefined;
+  }
+
+  async reconnectServer(name: string): Promise<void> {
+    if (this.running?.isReady) await this.running.claude?.query.reconnectMcpServer(name);
   }
 
   async interrupt({ isForced = false }: { readonly isForced?: boolean | undefined } = {}): Promise<void> {

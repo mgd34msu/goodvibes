@@ -1,6 +1,6 @@
 import { defineBattery, oneOf, STAKES_BANDS, yesNo, type JudgmentPort, type Outcome } from '@goodvibes/judgment';
 import { registerDecisionBatteries } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import {
   COMPACTION_CONVERSATION_SUBSTANCE_BATTERY,
   COMPACTION_EVIDENCE_DEPENDENCY_BATTERY,
@@ -191,18 +191,8 @@ const MAX_BATTERY_PROMPT_CHARS = 4_000;
 const MAX_BATTERY_SUMMARY_CHARS = 4_000;
 const MAX_BATTERY_ERROR_BODY_CHARS = 4_000;
 
-function sanitizeBatteryText(
-  raw: string,
-  maxChars: number,
-  extraSecrets?: readonly string[],
-  secretValuesProvider?: () => readonly string[],
-): string {
-  const providerSecrets = secretValuesProvider?.();
-  const combinedSecrets = extraSecrets && providerSecrets
-    ? [...extraSecrets, ...providerSecrets]
-    : (extraSecrets ?? providerSecrets);
-  const redacted = redactLocalText(raw, combinedSecrets);
-  return redacted.length <= maxChars ? redacted : `${redacted.slice(0, maxChars)}…`;
+function clipText(text: string, maxChars: number): string {
+  return text.length <= maxChars ? text : `${text.slice(0, maxChars)}…`;
 }
 
 /**
@@ -214,20 +204,12 @@ export async function evaluateModelReadiness(input: {
   readonly candidateModel: ModelReadinessCandidate;
   readonly taskSummary: string;
   readonly judgmentPort?: JudgmentPort | undefined;
-  readonly extraSecrets?: readonly string[] | undefined;
-  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<ModelReadinessEvaluation> {
   if (!input.judgmentPort || input.signal?.aborted) {
     return { capable: true, verdict: 'uncertain', usedBattery: false };
   }
   try {
-    const safeSummary = sanitizeBatteryText(
-      input.taskSummary,
-      MAX_BATTERY_SUMMARY_CHARS,
-      input.extraSecrets,
-      input.secretValuesProvider,
-    );
     const run = await modelReadinessBattery.run(
       input.judgmentPort,
       {
@@ -237,7 +219,7 @@ export async function evaluateModelReadiness(input: {
           supportsTools: input.candidateModel.supportsTools,
           supportsReasoning: input.candidateModel.supportsReasoning,
         },
-        taskSummary: safeSummary,
+        taskSummary: clipText(input.taskSummary, MAX_BATTERY_SUMMARY_CHARS),
       },
       input.signal ? { signal: input.signal } : undefined,
     );
@@ -276,8 +258,6 @@ export async function routeDecisionWithBattery(input: {
   readonly prompt: string;
   readonly judgmentPort?: JudgmentPort | undefined;
   readonly defaultTier?: DecisionRouterTier | undefined;
-  readonly extraSecrets?: readonly string[] | undefined;
-  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<DecisionRouterResult> {
   const fallbackTier: DecisionRouterTier = input.defaultTier ?? 'standard';
@@ -285,15 +265,9 @@ export async function routeDecisionWithBattery(input: {
     return { tier: fallbackTier, usedBattery: false };
   }
   try {
-    const safePrompt = sanitizeBatteryText(
-      input.prompt,
-      MAX_BATTERY_PROMPT_CHARS,
-      input.extraSecrets,
-      input.secretValuesProvider,
-    );
     const run = await decisionRouterBattery.run(
       input.judgmentPort,
-      { prompt: safePrompt },
+      { prompt: clipText(input.prompt, MAX_BATTERY_PROMPT_CHARS) },
       input.signal ? { signal: input.signal } : undefined,
     );
     const reading = run.readings.tier;
@@ -350,7 +324,7 @@ export async function evaluateModelLimits(input: {
   readonly status: number;
   readonly body: string;
   readonly judgmentPort?: JudgmentPort | undefined;
-  readonly extraSecrets?: readonly string[] | undefined;
+  /** What GoodVibes itself sends to the provider, so its keys don't go into the reading of the error. */
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<ModelLimitsEvaluation> {
@@ -359,12 +333,7 @@ export async function evaluateModelLimits(input: {
     return { failureKind: deterministic, usedBattery: false };
   }
   try {
-    const safeBody = sanitizeBatteryText(
-      input.body,
-      MAX_BATTERY_ERROR_BODY_CHARS,
-      input.extraSecrets,
-      input.secretValuesProvider,
-    );
+    const safeBody = clipText(redactKnownValues(input.body, input.secretValuesProvider?.() ?? []), MAX_BATTERY_ERROR_BODY_CHARS);
     const run = await modelLimitsBattery.run(
       input.judgmentPort,
       { status: input.status, body: safeBody },

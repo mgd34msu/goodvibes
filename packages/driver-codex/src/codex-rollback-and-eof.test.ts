@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { noModels } from './codex-stand-in.ts';
 import { CodexAgentDriver, type CodexSubprocessLike } from './index.ts';
 
 describe('driver-codex maxTurns & clean EOF reaping guards', () => {
@@ -25,7 +26,9 @@ describe('driver-codex maxTurns & clean EOF reaping guards', () => {
               const txt = typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk);
               for (const line of txt.split('\n').filter(Boolean)) {
                 const msg = JSON.parse(line) as { id?: number; method?: string };
-                if (msg.method === 'initialize') emit({ jsonrpc: '2.0', id: msg.id, result: {} });
+                const refusal = noModels(msg);
+                if (refusal) emit(refusal);
+                else if (msg.method === 'initialize') emit({ jsonrpc: '2.0', id: msg.id, result: {} });
                 else if (msg.method === 'thread/start') emit({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr_1' } } });
                 else if (msg.method === 'turn/start') {
                   turnCounter += 1;

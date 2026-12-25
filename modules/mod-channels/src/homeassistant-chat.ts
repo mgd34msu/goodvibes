@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { redactLocalText } from '@goodvibes/redaction';
 
 /**
  * Home Assistant conversation/chat runtime lifted from v3 `platform/channels/homeassistant-chat.ts`.
@@ -81,7 +80,6 @@ export class HomeAssistantChatRuntime {
     private readonly options?: {
       readonly sessionTtlMs?: number | undefined;
       readonly dedupTtlMs?: number | undefined;
-      readonly getExtraSecrets?: (() => readonly string[]) | undefined;
       readonly onTurn?: ((ctx: {
         readonly conversationId: string;
         readonly deviceId: string;
@@ -117,7 +115,7 @@ export class HomeAssistantChatRuntime {
     }
 
     const area = input.area ?? existing?.area;
-    const safeText = redactLocalText(input.text.trim(), this.options?.getExtraSecrets?.()).slice(0, MAX_HA_TURN_TEXT_CHARS);
+    const text = input.text.trim().slice(0, MAX_HA_TURN_TEXT_CHARS);
     // Refresh Map insertion order on active turns so size-cap eviction removes least-recently-used sessions.
     this.sessions.delete(conversationId);
     this.sessions.set(conversationId, {
@@ -136,9 +134,9 @@ export class HomeAssistantChatRuntime {
             conversationId,
             deviceId,
             ...(area ? { area } : {}),
-            text: safeText,
+            text,
           })
-        : `Received: ${safeText}`;
+        : `Received: ${text}`;
     } catch (err) {
       if (dedupKey) this.seenMessages.delete(dedupKey);
       throw err;
@@ -147,7 +145,7 @@ export class HomeAssistantChatRuntime {
     return {
       conversationId,
       deduplicated: false,
-      reply: redactLocalText(reply, this.options?.getExtraSecrets?.()).slice(0, MAX_HA_TURN_TEXT_CHARS),
+      reply: reply.slice(0, MAX_HA_TURN_TEXT_CHARS),
     };
   }
 

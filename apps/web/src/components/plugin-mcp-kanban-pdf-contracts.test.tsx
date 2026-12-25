@@ -9,7 +9,7 @@ import {
   type ClientRoute,
   type ClientRuntimeState,
 } from '@goodvibes/client-runtime';
-import { parsePdfDocument } from '../lib/document-parsers.ts';
+import { parsePdfDocument } from '../lib/pdf-text.ts';
 import { EcosystemOpsPanel } from './EcosystemOpsPanel.tsx';
 import { McpAppFrame, safeFormatJsonPreview } from './McpAppFrame.tsx';
 import {

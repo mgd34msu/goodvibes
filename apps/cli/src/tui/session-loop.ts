@@ -4,6 +4,7 @@ import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
   DRIVER_IDS,
+  isSignInLink,
   isSwitchOn,
   parseAutonomyLevel,
   PERMISSION_MODES,
@@ -18,7 +19,7 @@ import {
   type ProgramModels,
   unrefTimer,
 } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
+import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { launchDetachedCommand } from '@goodvibes/sandbox';
 import {
   CORE_SLASH_COMMANDS,
@@ -38,7 +39,9 @@ import {
 import {
   effortItems,
   loadPrograms,
+  OPTIONS_ITEM,
   pickedProgramModel,
+  pickModelOptions,
   programModelItems,
   programOf,
   programTitle,
@@ -48,9 +51,11 @@ import {
   SIGN_IN_ITEM,
 } from '../program-models.ts';
 import { completeAtFileCandidates, expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
+import { usagePeriodOf } from '../usage-text.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { openExternalEditor, type ComposerDraft } from './composer.ts';
 import { buildTuiShortcutsHelpLines } from './compositor.ts';
+import { loadConversationTotal } from './conversation-total.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import { openImportScreen } from './import-screen.ts';
 import {
@@ -95,6 +100,7 @@ import {
   type OscReplyEvent,
 } from './palette-probe.ts';
 import { showProgramSetups } from './program-setups.ts';
+import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts';
 import { renderTuiFrame } from './render-frame.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
@@ -139,6 +145,7 @@ import {
 } from './tui-state.ts';
 import { openSearchedRow } from './closed-matches.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
+import { openUsageScreen } from './usage-screen.ts';
 import { invalidateTreeProse } from './turn-tree.ts';
 
 export type { FullScreenTuiController, FullScreenTuiDeps, WorkspaceModalKind };
@@ -152,6 +159,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     renderTuiFrame(tui);
     loadWantedOutputs(tui, renderNow);
     openSearchedRow(tui, renderNow);
+    loadConversationTotal(tui, renderNow);
     syncSpinner();
   }, { syncRender, ...deps.frameSchedulerOptions });
   const scheduleRender = (priority: RenderPriority = 'immediate'): void => frameScheduler.scheduleRender(priority);
@@ -278,6 +286,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     readonly title: string;
     readonly items: readonly PickerItem[];
     readonly placeholder?: string | undefined;
+    readonly selectedIndex?: number | undefined;
   }): Promise<PickerItem | null> => {
     if (tui.closed) return Promise.resolve(null);
     tui.keybindings.cancelLeader();
@@ -296,7 +305,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         placeholder: opts.placeholder,
         query: '',
         items: opts.items,
-        selectedIndex: 0,
+        selectedIndex: opts.selectedIndex ?? 0,
       };
       tui.modalResolve = resolve;
       renderNow();
@@ -310,13 +319,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     let list: ProgramModels | undefined;
     const picking = openModalPicker({
       title: `${programTitle(program)}: models of your account`,
-      items: programModelItems(program, session.model, undefined, true),
+      items: programModelItems(program, session, undefined, true),
       placeholder: 'Filter models...',
     });
     const opened = tui.modalGen;
     const show = (isAsking: boolean, loadError?: string): void => {
       if (tui.closed || tui.modalGen !== opened || tui.modal?.kind !== 'picker') return;
-      const items = programModelItems(program, session.model, list, isAsking, loadError);
+      const items = programModelItems(program, session, list, isAsking, loadError);
       const focusedId = filterPickerItems(tui.modal.items, tui.modal.query)[tui.modal.selectedIndex]?.id;
       const kept = filterPickerItems(items, tui.modal.query).findIndex((item) => item.id === focusedId);
       tui.modal = { ...tui.modal, items, selectedIndex: Math.max(0, kept) };
@@ -330,14 +339,29 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (!picked || tui.closed || tui.hostGen !== hostGen) return;
     if (picked.id === REFRESH_ITEM) return pickProgramModel(program, true);
     if (picked.id === SIGN_IN_ITEM) {
-      await openWorkspaceModal('providers', { initialQuery: program.driverId });
+      await openWorkspaceModal('providers', { initialQuery: program.acpAgentId ?? program.driverId });
+      return;
+    }
+    if (picked.id === OPTIONS_ITEM) {
+      await pickModelOptions({
+        client: tui.client,
+        session,
+        autonomyLevel: getCurrentAutonomyLevel(tui),
+        pick: async (title, items, selectedIndex) => {
+          if (tui.closed || tui.hostGen !== hostGen) return null;
+          const option = await openModalPicker({ title, items, selectedIndex, placeholder: 'Filter options...' });
+          return tui.closed || tui.hostGen !== hostGen ? null : option;
+        },
+        say: setTransientStatus,
+      });
       return;
     }
     const choice = pickedProgramModel(picked);
     if (!choice) return;
     try {
-      await setSessionModel(tui.client, session, choice.modelId);
-      setTransientStatus(choice.modelId ? `Model set to "${choice.modelId}"` : `${programTitle(program)} uses its own default model`);
+      const notice = await setSessionModel(tui.client, session, choice.modelId);
+      const changed = choice.modelId ? `Model set to "${choice.modelId}"` : `${programTitle(program)} uses its own default model`;
+      setTransientStatus(notice ? `${changed}. ${notice}` : changed);
     } catch (err) {
       setTransientStatus(`Model error: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -346,8 +370,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const pickEffort = async (): Promise<void> => {
     const session = getActiveSession(tui);
     const hostGen = tui.hostGen;
-    const items = await effortItems(tui.client, session);
-    if (tui.closed || tui.hostGen !== hostGen) return;
+    const items = await effortItems(tui.client, session).catch((err: unknown) => {
+      setTransientStatus(err instanceof Error ? err.message : String(err));
+      return undefined;
+    });
+    if (!items || tui.closed || tui.hostGen !== hostGen) return;
     if (items.length === 0) {
       setTransientStatus('This model has no thinking levels to choose from');
       return;
@@ -397,8 +424,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     const pushSection = (target: string[], heading: string, raw: string): void => {
       target.push(heading);
-      const redacted = redactLocalText(raw).replace(/\r\n?/g, '\n');
-      for (const line of redacted.split('\n')) {
+      for (const line of raw.split(/\r\n?|\n/)) {
         const safe = sanitizeDisplayText(line);
         target.push(safe ? `  ${safe}` : '');
       }
@@ -645,7 +671,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
   const loadProvidersForModal = async (): Promise<ProviderModalEntry[]> => {
-    const [provRes, catRes, drvRes] = await Promise.all([
+    const [provRes, catRes] = await Promise.all([
       tui.client.call<{
         providers: Array<{
           id: string;
@@ -661,7 +687,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         }>;
       }>('providers.list', {}).catch(() => ({ providers: [] })),
       tui.client.call<RpcModelCatalogResponse>('models.catalog', {}).catch(() => null),
-      tui.client.call<{ drivers?: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean; models?: readonly string[] }> }>('drivers.status', {}).catch(() => null),
     ]);
     const counts = new Map<string, number>();
     for (const m of (Array.isArray(catRes?.models) ? catRes.models : [])) {
@@ -690,48 +715,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         modelCount: counts.get(p.id.toLowerCase()) ?? defaultModels.length,
       };
     });
-    const addProgram = (
-      program: 'claude-code' | 'antigravity',
-      programName: string,
-      methods: ReadonlyArray<{ readonly name: string; readonly note: string; readonly method?: string }>,
-    ): void => {
-      const driver = drvRes?.drivers?.find((d) => d.id === program);
-      if (!driver) return;
-      for (const { name, note, method } of methods) {
-        entries.push({
-          id: method ? `${program}-${method}` : program,
-          displayName: `${programName} (${name})`,
-          configured: Boolean(driver.authenticated),
-          subscriptionProvider: program,
-          ...(method ? { signInMethod: method } : {}),
-          signInNote: note,
-          defaultModels: driver.models ?? [],
-          modelCount: driver.models?.length ?? 0,
-        });
-      }
-    };
-    addProgram('claude-code', 'Claude Code', [
-      { name: 'Claude subscription', note: 'your Claude plan: Pro, Max, Team or Enterprise' },
-      { name: 'Anthropic Console', note: 'API billing of an Anthropic Console account', method: 'console' },
-      { name: 'Single sign-on', note: 'your organization\'s sign-in', method: 'sso' },
-    ]);
-    if (drvRes?.drivers?.some((d) => d.id === 'antigravity' && d.installed)) {
-      const stored = await tui.client.call<{ secrets?: Array<{ key: string }> }>('secrets.list', {}).catch(() => null);
-      addProgram('antigravity', 'Antigravity', [
-        { name: 'Google account', note: 'a Google account, in your browser' },
-        ...(stored?.secrets?.some((s) => s.key === 'GEMINI_API_KEY')
-          ? [{ name: 'Gemini API key', note: 'your stored Gemini API key', method: 'gemini-api-key' }]
-          : []),
-        { name: 'Gemini Enterprise', note: 'a Google account with a Google Cloud project', method: 'oauth-business' },
-        { name: 'Agent Platform', note: 'a stored Google API key or a Google Cloud project', method: 'agent-platform' },
-      ]);
-    }
-    return entries;
+    const screen = tui.activeWorkspaceModal;
+    if (screen?.kind === 'providers') showProgramAccounts(tui, actions, screen);
+    return [...entries, ...knownProgramAccounts(tui)];
   };
 
   const openUrlInBrowserBestEffort = (url: string | undefined): void => {
     if (!url || process.env['GOODVIBES_TEST_ISOLATED'] === '1') return;
-    if (!/^https:\/\//i.test(url)) return;
+    if (!isSignInLink(url)) return;
     const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
     try {
       launchDetachedCommand([opener, url], { cwd: tui.cwd });
@@ -743,7 +734,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const startSubscriptionAuthFlow = (
     wm: Extract<ActiveWorkspaceModal, { kind: 'providers' }>,
     subProvider: SubscriptionAuthKind,
-    signInMethod?: string,
   ): void => {
     const hostGen = tui.hostGen;
     cancelActiveOAuthIfAny();
@@ -756,20 +746,17 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     void tui.client.call<{
       flowId: string;
       provider: SubscriptionAuthKind;
-      kind: 'pkce' | 'device-code' | 'harness';
+      kind: 'pkce' | 'device-code';
       status: string;
       authorizationUrl?: string;
       verificationUri?: string;
       userCode?: string;
       localCallbackListening?: boolean;
-      acceptsCode?: boolean;
       intervalSec?: number;
       expiresInSec?: number;
       message?: string;
     }>('auth.subscription.start', {
       provider: subProvider,
-      ...(signInMethod ? { method: signInMethod } : {}),
-      // The page a program opens can only return to it from a browser on its own machine.
       ...(tui.deps.sshActive || tui.client.getActiveRoute()?.kind !== 'loopback' ? { remote: true } : {}),
     })
       .then((started) => {
@@ -796,7 +783,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           localCallbackListening: started.localCallbackListening,
           expiresInSec: started.expiresInSec,
           message: started.message,
-          acceptsCode: started.acceptsCode,
         };
         wm.statusNotice = undefined;
         openUrlInBrowserBestEffort(started.authorizationUrl ?? started.verificationUri);
@@ -827,8 +813,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           void tui.client.call<{
             status: 'pending' | 'authorized' | 'error' | 'expired' | 'cancelled';
             message?: string;
-            authorizationUrl?: string;
-            acceptsCode?: boolean;
           }>('auth.subscription.status', { flowId: started.flowId })
             .then(async (st) => {
               if (
@@ -841,19 +825,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
               ) {
                 clearThisTimer();
                 return;
-              }
-              if (started.kind === 'harness' && st.status === 'pending') {
-                const isNewLink = st.authorizationUrl !== undefined && st.authorizationUrl !== wm.oauthInfo.authorizationUrl;
-                if (isNewLink || st.message !== wm.oauthInfo.message || st.acceptsCode !== wm.oauthInfo.acceptsCode) {
-                  wm.oauthInfo = {
-                    ...wm.oauthInfo,
-                    authorizationUrl: st.authorizationUrl,
-                    acceptsCode: st.acceptsCode,
-                    message: st.message,
-                  };
-                  if (isNewLink) openUrlInBrowserBestEffort(st.authorizationUrl);
-                  renderNow();
-                }
               }
               if (st.status === 'authorized') {
                 clearThisTimer();
@@ -1078,6 +1049,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       return;
     }
     if (kind === 'hosts') { await openHostsWorkspaceModal(tui, actions, opts, isStaleOpen); return; }
+    if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
 
     if (kind === 'settings') {
       const cur = getActiveSession(tui);
@@ -1118,12 +1090,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         tui.client.call<{ fallbackActive?: boolean; decisionModelAvailable?: boolean }>('autonomy.get', {}).catch(() => null),
         tui.client.call<{ providers?: Array<{ id: string; configured: boolean }> }>('providers.list', {}).catch(() => null),
         tui.client.call<{ servers?: Array<unknown> }>('mcp.servers.list', {}).catch(() => null),
-        Promise.all(PROGRAM_SWITCHES.map(async (option): Promise<SettingsModalEntry> => {
+        Promise.all([...PROGRAM_SWITCHES, ...USAGE_SWITCHES].map(async (option): Promise<SettingsModalEntry> => {
           const stored = await tui.client.call<{ value?: unknown }>('settings.get', { key: option.key }).catch(() => null);
           return {
             id: `toggle:${option.key}`,
             category: 'Models',
-            label: option.label,
+            label: USAGE_SWITCHES.includes(option) ? `Usage History: ${option.label}` : option.label,
             description: option.description,
             kind: 'toggle',
             settingKey: option.key,
@@ -1222,6 +1194,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           settingKey: 'model.reasoningEffort',
           value: effortVal,
           choices: [...REASONING_EFFORTS],
+        },
+        {
+          id: 'open:usage',
+          category: 'Models',
+          label: 'Usage History',
+          description: 'Tokens and cost over time, by program, model, project and conversation, with your own prices.',
+          kind: 'action',
+          value: 'Show Usage',
         },
         ...programSwitches,
         {
@@ -1596,12 +1576,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         loadTicket: ++tui.modelCatalogLoadSeq,
       };
       tui.activeWorkspaceModal = nextProvModal;
+      showProgramAccounts(tui, actions, nextProvModal, opts?.signInTo);
       if (opts?.autoConfigure && initialQuery) {
         const matched = filterProviderModalEntries(providers, initialQuery, initialFilter)[0]
           ?? filterProviderModalEntries(providers, initialQuery, 'all')[0];
-        if (matched) {
+        if (matched && !matched.program) {
           if (matched.subscriptionProvider) {
-            startSubscriptionAuthFlow(nextProvModal, matched.subscriptionProvider, matched.signInMethod);
+            startSubscriptionAuthFlow(nextProvModal, matched.subscriptionProvider);
             return;
           }
           if (!matched.localOnly) {
@@ -1620,7 +1601,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     if (kind === 'drivers') {
       const res = await tui.client.call<{
-        drivers: Array<{ id: string; displayName: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean; models?: readonly string[] }>;
+        drivers: Array<{ id: string; displayName: string; installed: boolean; authenticated?: boolean; signInUnknown?: boolean; e2eTestingPaused?: boolean; models?: readonly string[] }>;
       }>('drivers.status', {}).catch(() => ({ drivers: [] }));
       if (isStaleOpen()) return;
       const curDriver = getActiveSession(tui).driverId;
@@ -2090,6 +2071,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.modal = null;
       tui.modalResolve = null;
       pendingModalResolver?.(null);
+      tui.programAccounts.clear();
       tui.resolvingApprovalIds.clear();
       tui.shownApprovalId = undefined;
       tui.shownApprovalAt = 0;
@@ -2168,7 +2150,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       'settings', 'autonomy', 'model', 'models', 'providers', 'driver', 'drivers', 'mode', 'effort',
       'permissions', 'rules', 'exposure',
       'diff', 'changes', 'context', 'bookmarks', 'mcp', 'sessions', 'theme', 'themes',
-      'modules', 'setup', 'onboarding', 'help', 'menu', 'palette',
+      'modules', 'setup', 'onboarding', 'usage', 'help', 'menu', 'palette',
     ]);
     const items: PickerItem[] = [
       { id: '__modal:settings', label: 'Settings (/settings)', category: 'Modal', detail: 'Autonomy, model, driver, theme, compaction, telemetry, modules' },
@@ -2180,6 +2162,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:mode', label: 'Switch Permission Mode (/mode)', category: 'Modal', detail: PERMISSION_MODES.join(' · ') },
       { id: '__modal:effort', label: 'Set Reasoning Effort (/effort)', category: 'Modal', detail: REASONING_EFFORTS.join(' · ') },
       { id: '__modal:context', label: 'Context Inspector (/context)', category: 'Modal', detail: 'Inspect token budget, breakdown, and active messages' },
+      { id: '__modal:usage', label: 'Usage (/usage)', category: 'Modal', detail: 'Tokens and cost over time, by program, model, project and conversation' },
       { id: '__modal:compaction', label: 'Compaction Preview & History', category: 'Modal', detail: 'Inspect context compaction eligibility and snapshots' },
       { id: '__modal:diff', label: 'Changes & Diff Review (/diff)', category: 'Modal', detail: 'Working tree diff, semantic symbols, and review comments' },
       { id: '__modal:blocks', label: 'Transcript Block Actions (Copy/Save/Bookmark)', category: 'Modal', detail: 'Copy, save, or bookmark any assistant reply or code block' },
@@ -2223,6 +2206,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:panels') { await openWorkspaceModal('panels'); return; }
     if (picked.id === '__modal:hosts') { await openWorkspaceModal('hosts'); return; }
     if (picked.id === '__modal:context') { await openWorkspaceModal('context'); return; }
+    if (picked.id === '__modal:usage') { await openWorkspaceModal('usage'); return; }
     if (picked.id === '__modal:compaction') { await openWorkspaceModal('compaction'); return; }
     if (picked.id === '__modal:bookmarks') { await openWorkspaceModal('bookmarks'); return; }
     if (picked.id === '__modal:mcp') { await openWorkspaceModal('mcp'); return; }
@@ -2364,6 +2348,19 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       process.on('SIGCONT', onSigcont);
       tui.compositor.invalidate();
     }
+  };
+
+  let borrower: { readonly onInput: (typed: string) => void; readonly onResize: () => void } | undefined;
+  const lendTerminal: TuiSessionActions['lendTerminal'] = (onInput, onResize) => {
+    borrower = { onInput, onResize };
+    tui.compositor.leave();
+    return () => {
+      borrower = undefined;
+      if (tui.closed) return;
+      tui.compositor.enter();
+      tui.compositor.invalidate();
+      renderNow();
+    };
   };
 
   const openExternalEditorNow = (): void => {
@@ -2605,6 +2602,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     triggerModelWorkspaceRefresh,
     loadProvidersForModal,
     startSubscriptionAuthFlow,
+    openInBrowser: openUrlInBrowserBestEffort,
+    lendTerminal,
     refreshGitDirty,
     refreshAutonomyFallback,
     resyncActiveSession,
@@ -2749,12 +2748,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const stdinUtf8Decoder = new StringDecoder('utf8');
   const onStdinData = (buf: Buffer | string): void => {
     const raw = typeof buf === 'string' ? buf : stdinUtf8Decoder.write(buf);
-    if (raw) {
+    if (raw && borrower) {
+      borrower.onInput(raw);
+    } else if (raw) {
       feedRawThroughOscFilter(raw, false);
     }
   };
 
   const onResize = (): void => {
+    borrower?.onResize();
     redrawStreamedReply(tui);
     rebuildTranscriptLines(tui);
     tui.compositor.invalidate();

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { ApprovalQuestion, AttachmentRecord, AutonomyLevel, DriverId, DriverStatusRecord, RiskClass } from '@goodvibes/contracts';
+import { signInNeededText, type ApprovalQuestion, type AttachmentRecord, type DriverId, type DriverStatusRecord, type RiskClass } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { TurnInputParty } from '@goodvibes/policy';
 import {
@@ -22,8 +22,7 @@ import {
   questionRequest,
   resolveEffectiveHarnessRiskClass,
   resolveHarnessBinary,
-  resolveSafeProbeCwd,
-  mergeSessionModels,
+  mergeSessionList,
   readTaskList,
   sanitizeMcpServers,
   showTaskList,
@@ -33,10 +32,11 @@ import {
   ProgramNotInstalledError,
   ProgramSignInNeededError,
   PROGRAM_STOP_GRACE_MS,
+  resolveSafeProbeCwd,
   type AgentDriver,
   type DriverApprovalRequest,
+  type DriverChoice,
   type DriverCommand,
-  type DriverModelInfo,
   type DriverModelList,
   type DriverSession,
   type DriverSessionOptions,
@@ -61,9 +61,6 @@ import {
   acpDiffPaths,
   acpLevelAllows,
   acpLevelNote,
-  acpModeChanges,
-  acpSessionModes,
-  type AcpSessionModes,
 } from './level-modes.ts';
 import { acpPromptBlocks } from './prompt-blocks.ts';
 import {
@@ -100,6 +97,7 @@ import {
   speaksVersion2,
 } from './protocol-v2.ts';
 import { hasRawInputCommandPayload, hasRawInputWritePayload, runnerCeilingRefusal, type AcpRunnerCeilingTask } from './runner-ceiling.ts';
+import { AcpSessionSettings } from './session-settings.ts';
 import { ACP_REOPEN_TIMEOUT_MS, MODEL_LIST_FOLDER, openAcpConversations } from './stored-conversations.ts';
 import {
   acpFinalStatus,
@@ -162,6 +160,7 @@ export {
   acpChildEnvironment,
   acpConnectionParty,
 } from './connection-party.ts';
+export { AcpAccounts, type AcpAccountsOptions } from './sign-in.ts';
 export {
   createAcpStdioHost,
   type AcpHostPermissionRequest,
@@ -234,6 +233,8 @@ export interface AcpDriverOptions {
   /** Sign-in method to use before the session is set up, for an agent that must be told up front. */
   readonly signInFirst?: string | undefined;
   readonly onStarted?: ((program: AcpSubprocessLike) => void) | undefined;
+  /** Called when a session was set up, and when the agent says that it needs a sign-in. */
+  readonly onSignInSeen?: ((isSignedIn: boolean) => void) | undefined;
   /** Called with the agent's answer to the opening message. An error it throws ends the start. */
   readonly onInitialized?: ((answer: Readonly<Record<string, unknown>>) => void) | undefined;
   /**
@@ -247,8 +248,8 @@ export interface AcpDriverOptions {
   readonly beforeFirstPrompt?: ((stopped: AbortSignal) => Promise<void>) | undefined;
   /** What to say about a program that ended by itself; the code is unknown when it came too late. */
   readonly exitError?: ((code: number | undefined) => Error | undefined) | undefined;
-  /** Called with the models a session says it offers, and the one it is on. */
-  readonly onModels?: ((models: readonly DriverModelInfo[], current: string | undefined) => void) | undefined;
+  /** Called with the models a session says it offers and what can be set for them, and the one it is on. */
+  readonly onModels?: ((offer: DriverModelList, current: string | undefined) => void) | undefined;
   /** The model to begin on when none was chosen. Asked once the session's own list is known. */
   readonly defaultModel?: ((isReopened: boolean) => string | undefined) | undefined;
   /** The session is only opened to read its models: no sign-in is started, and it is deleted again. */
@@ -304,69 +305,6 @@ function antigravityQuestion(
       }),
     },
   };
-}
-
-/** The select option a session offers under one of these categories; agents name the option as they like. */
-function selectOption(setup: Record<string, unknown> | null, ...categories: readonly string[]): Record<string, unknown> | undefined {
-  const selects = (Array.isArray(setup?.['configOptions']) ? setup['configOptions'] : [])
-    .map((o) => asRecord(o))
-    .filter((o): o is Record<string, unknown> => typeof o?.['id'] === 'string' && Array.isArray(o['options']));
-  return selects.find((o) => categories.includes(String(o['category']))) ?? selects.find((o) => categories.includes(String(o['id'])));
-}
-
-/** The choices of a select option, with the name of the group each is in. */
-function selectChoices(option: Record<string, unknown> | undefined): { readonly value: string; readonly name: string; readonly group?: string }[] {
-  const listed = Array.isArray(option?.['options']) ? option['options'] : [];
-  return listed.flatMap((entry) => {
-    const rec = asRecord(entry);
-    const grouped = Array.isArray(rec?.['options']) ? rec['options'] : undefined;
-    const group = grouped && typeof rec?.['name'] === 'string' ? rec['name'] : undefined;
-    return (grouped ?? [entry]).flatMap((raw) => {
-      const choice = asRecord(raw);
-      const value = choice?.['value'];
-      if (typeof value !== 'string' || !value.trim()) return [];
-      const name = choice?.['name'];
-      return [{ value, name: typeof name === 'string' && name.trim() ? name : value, ...(group ? { group } : {}) }];
-    });
-  });
-}
-
-/**
- * The models a session offers: its model select option, or else `models.availableModels`. The
- * thinking levels it lists are those of the model it is on, and the one it is set to is that model's
- * default while nobody has chosen one.
- */
-function offeredModels(setup: Record<string, unknown> | null, isUntouched: boolean): {
-  readonly models: readonly DriverModelInfo[];
-  readonly current: string | undefined;
-} {
-  const select = selectOption(setup, 'model');
-  const listed = asRecord(setup?.['models']);
-  const current = select ? select['currentValue'] : listed?.['currentModelId'];
-  const offered = new Map<string, DriverModelInfo>();
-  if (select) {
-    const thinking = selectOption(setup, 'thought_level', 'thinking');
-    const levels = selectChoices(thinking).map((c) => c.value);
-    const level = isUntouched ? thinking?.['currentValue'] : undefined;
-    for (const { value, name, group } of selectChoices(select)) {
-      const isCurrent = value === current;
-      offered.set(value, {
-        id: value,
-        displayName: name,
-        ...(group ? { providerId: group, providerName: group } : {}),
-        ...(isCurrent ? { effortLevels: levels } : {}),
-        ...(isCurrent && typeof level === 'string' ? { defaultEffort: level } : {}),
-      });
-    }
-  } else {
-    const available = listed?.['availableModels'];
-    for (const raw of Array.isArray(available) ? available : []) {
-      const { modelId, name } = asRecord(raw) ?? {};
-      if (typeof modelId !== 'string' || !modelId.trim()) continue;
-      offered.set(modelId, { id: modelId, displayName: typeof name === 'string' && name.trim() ? name : modelId });
-    }
-  }
-  return { models: [...offered.values()], current: typeof current === 'string' ? current : undefined };
 }
 
 /** Reports that show the prompt has arrived. Others may come at any time. */
@@ -446,6 +384,12 @@ function normalizeAcpUsageLimits(driverId: DriverId, raw: unknown): DriverUsageL
   };
 }
 
+function findProgram(name: string, env: Record<string, string>, cwd?: string): string {
+  const found = resolveHarnessBinary(name, { env, ...(cwd ? { cwd } : {}) });
+  if (!found) throw new Error(`There is no program "${name}" on this computer. Install it, or add its folder to the search path (PATH).`);
+  return found;
+}
+
 function isAcpMethodUnsupportedError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return /method not found|-32601|not supported|unsupported|not implemented|unknown method/i.test(msg);
@@ -508,7 +452,7 @@ export class AcpAgentDriver implements AgentDriver {
     };
   }
 
-  protected resolveCommand(): readonly string[] {
+  command(): readonly string[] {
     if (this.options.command && this.options.command.length > 0) {
       return this.options.command;
     }
@@ -518,8 +462,49 @@ export class AcpAgentDriver implements AgentDriver {
     return fromEnv && fromEnv.length > 0 ? fromEnv : ['acp'];
   }
 
+  /** What the agent alone is given besides the user's own environment. */
+  ownVariables(): Readonly<Record<string, string>> {
+    return this.options.extraEnv ?? {};
+  }
+
+  /** The agent's environment when it is not started for a conversation. */
+  environment(): Record<string, string> {
+    return buildAcpHarnessEnv(process.env, this.options.extraEnv);
+  }
+
+  /** Where the agent's program is. */
+  program(): string {
+    const name = this.command()[0] ?? 'acp';
+    return this.options.spawnImpl ? name : findProgram(name, this.environment());
+  }
+
+  /** Starts the agent for something other than a conversation. */
+  startProgram(): AcpSubprocessLike {
+    const argv = [this.program(), ...this.command().slice(1)];
+    const env = this.environment();
+    const cwd = resolveSafeProbeCwd();
+    if (this.options.spawnImpl) return this.options.spawnImpl(argv, { cwd, env });
+    return this.withPipes(spawnExternalProgram(argv, {
+      cwd,
+      env,
+      driverId: this.id,
+      requireOsContainment: this.options.requireOsContainment,
+      stateDir: this.options.stateDir,
+      spawnContainedImpl: this.options.spawnContainedImpl,
+    }));
+  }
+
+  private withPipes(handle: ReturnType<typeof spawnExternalProgram>): AcpSubprocessLike {
+    const { pid, stdin, stdout, stderr, exited } = handle;
+    if (!stdin || !stdout) {
+      try { handle.kill(); } catch { /* ignore */ }
+      throw new Error(`ACP driver "${this.id}" failed to open stdio pipes`);
+    }
+    return { pid, stdin, stdout, stderr, exited, kill: (signal) => handle.kill(signal) };
+  }
+
   async probeStatus(): Promise<DriverStatusRecord> {
-    const cmd = this.resolveCommand();
+    const cmd = this.command();
     const bin = cmd[0] ?? 'acp';
     const found = this.options.spawnImpl
       ? bin
@@ -539,7 +524,16 @@ export class AcpAgentDriver implements AgentDriver {
 
   /** Asks the agent for its models by opening a session, in an empty folder, that nothing is sent to. */
   async probeModels(): Promise<DriverModelList> {
-    let models: readonly DriverModelInfo[] = [];
+    return this.modelsOfSession(ACP_LATE_MODELS_MS, AbortSignal.timeout(ACP_MODELS_TIMEOUT_MS));
+  }
+
+  /** Opens a session, in an empty folder, and ends it. Throws when the agent needs a sign-in for that. */
+  async openConversation(signal: AbortSignal): Promise<void> {
+    await this.modelsOfSession(0, AbortSignal.any([signal, AbortSignal.timeout(ACP_MODELS_TIMEOUT_MS)]));
+  }
+
+  private async modelsOfSession(waitForModelsMs: number, startSignal: AbortSignal): Promise<DriverModelList> {
+    let list: DriverModelList = { models: [] };
     let gotModels: () => void = () => {};
     const listed = new Promise<void>((done) => { gotModels = done; });
     const asking = new AcpAgentDriver({
@@ -549,28 +543,24 @@ export class AcpAgentDriver implements AgentDriver {
       // Kilo keeps its sessions in a database; this one is not to appear there.
       extraEnv: { ...this.options.extraEnv, KILO_DB: ':memory:' },
       onModels: (offered) => {
-        models = mergeSessionModels(models, offered);
-        gotModels();
+        list = mergeSessionList(list, offered);
+        if (list.models.length > 0) gotModels();
       },
     });
     const cwd = await mkdtemp(join(tmpdir(), MODEL_LIST_FOLDER));
     try {
-      const session = await asking.startSession({
-        sessionId: 'models',
-        cwd,
-        startSignal: AbortSignal.timeout(ACP_MODELS_TIMEOUT_MS),
-      });
-      if (models.length === 0) {
+      const session = await asking.startSession({ sessionId: 'models', cwd, startSignal });
+      if (list.models.length === 0 && waitForModelsMs > 0) {
         // Some agents read their list only after the session has been set up.
         let timer: ReturnType<typeof setTimeout> | undefined;
-        await Promise.race([listed, new Promise<void>((done) => { timer = setTimeout(done, ACP_LATE_MODELS_MS); })]);
+        await Promise.race([listed, new Promise<void>((done) => { timer = setTimeout(done, waitForModelsMs); })]);
         clearTimeout(timer);
       }
       await session.stop();
-      return { models };
+      return list;
     } catch (err) {
       const cause = err instanceof AcpHostError ? err.causeError : err;
-      if (cause instanceof AcpRequestError && cause.code === ACP_AUTH_REQUIRED_CODE) {
+      if (cause instanceof ProgramSignInNeededError || (cause instanceof AcpRequestError && cause.code === ACP_AUTH_REQUIRED_CODE)) {
         throw new ProgramSignInNeededError(`${this.displayName} is not signed in.`);
       }
       throw err;
@@ -580,7 +570,7 @@ export class AcpAgentDriver implements AgentDriver {
   }
 
   async openConversations({ cwd }: { readonly cwd?: string | undefined } = {}): Promise<StoredConversations> {
-    if (!this.options.spawnImpl && !resolveHarnessBinary(this.resolveCommand()[0]!)) {
+    if (!this.options.spawnImpl && !resolveHarnessBinary(this.command()[0]!)) {
       throw new ProgramNotInstalledError(`${this.displayName} is not installed.`);
     }
     const { proc } = this.launch({ sessionId: 'conversations', cwd: cwd ?? resolveSafeProbeCwd() });
@@ -588,13 +578,12 @@ export class AcpAgentDriver implements AgentDriver {
       program: proc,
       name: this.displayName,
       handshakeTimeoutMs: this.options.handshakeTimeoutMs,
-      currentModel: (setup) => offeredModels(setup, false).current,
     });
   }
 
   /** Starts the program in the folder of a session, with what that session may open. */
   private launch(sessionOpts: DriverSessionOptions) {
-    const baseCmd = this.resolveCommand();
+    const baseCmd = this.command();
     const rawCombinedAdditional = [
       ...(sessionOpts.additionalWorkspaceRoots ?? []),
       ...(this.options.runnerCeiling?.workingDirectories ?? []),
@@ -684,14 +673,8 @@ export class AcpAgentDriver implements AgentDriver {
           }
         }
         // Start by the path `probeStatus` finds it at. A stand-in spawner takes made-up names.
-        let argv = cmd;
-        if (!this.options.spawnContainedImpl) {
-          const name = cmd[0]!;
-          const bin = resolveHarnessBinary(name, { env: baseEnv, cwd: sessionOpts.cwd });
-          if (!bin) throw new Error(`There is no program "${name}" on this computer. Install it, or add its folder to the search path (PATH).`);
-          argv = [bin, ...cmd.slice(1)];
-        }
-        const handle = spawnExternalProgram(argv, {
+        const argv = this.options.spawnContainedImpl ? cmd : [findProgram(cmd[0]!, baseEnv, sessionOpts.cwd), ...cmd.slice(1)];
+        proc = this.withPipes(spawnExternalProgram(argv, {
           cwd: sessionOpts.cwd,
           env: baseEnv,
           driverId: this.id,
@@ -707,19 +690,7 @@ export class AcpAgentDriver implements AgentDriver {
           extraRwBinds: optionRwBinds,
           stateDir: this.options.stateDir,
           spawnContainedImpl: this.options.spawnContainedImpl,
-        });
-        if (!handle.stdin || !handle.stdout) {
-          try { handle.kill(); } catch { /* ignore */ }
-          throw new Error(`ACP driver "${this.id}" failed to open stdio pipes`);
-        }
-        proc = {
-          pid: handle.pid,
-          stdin: handle.stdin,
-          stdout: handle.stdout,
-          stderr: handle.stderr,
-          exited: handle.exited,
-          kill: (sig) => handle.kill(sig),
-        };
+        }));
       }
     } catch (err) {
       throw new AcpHostError('spawn', err instanceof Error ? err.message : String(err), err);
@@ -751,7 +722,23 @@ export class AcpAgentDriver implements AgentDriver {
     const pending = new Map<number, PendingReq>();
     let activeCallbacks: DriverTurnCallbacks | null = null;
     const activeToolCalls = new Map<string, AcpToolCallState>();
-    let sessionModes: AcpSessionModes = acpSessionModes(null);
+    const settings = new AcpSessionSettings({
+      name: this.displayName,
+      level,
+      autoMode: this.options.autoMode,
+      isNonOwner: isNonOwnerSession,
+      earlierMode: sessionOpts.resumeSessionId ? sessionOpts.resumeMode : undefined,
+      decidesOnModels: traits?.decidesOnModels === true,
+      hasModelRequest: () => !version2 && !traits?.decidesOnModels,
+      request: async (method, params) => {
+        const answer = await request(method, { sessionId: acpSessionId, ...params }, handshakeTimeoutMs);
+        return version2 ? setupFromVersion2(answer) : answer;
+      },
+      isGone: () => closed || stopping || disconnected,
+      onOffer: (offer, current) => {
+        if (offer.models.length > 0 || offer.options?.length) this.options.onModels?.(offer, current);
+      },
+    });
     let activeTurnSignal: AbortSignal | null = null;
     // For late requests: who takes them between turns, and a signal only the user's stop aborts.
     let lastCallbacks: DriverTurnCallbacks | null = null;
@@ -976,7 +963,7 @@ export class AcpAgentDriver implements AgentDriver {
             response = { outcome: { outcome: 'cancelled' } };
           } else {
             const acpKind = runsCommand ? 'execute' : typeof toolCall?.['kind'] === 'string' ? toolCall['kind'] : undefined;
-            const title =typeof toolCall?.['title'] === 'string' && toolCall['title'].trim()
+            const title = typeof toolCall?.['title'] === 'string' && toolCall['title'].trim()
               ? toolCall['title'].trim()
               : (acpKind ?? 'acp_tool');
             // Pass raw `rawInput` and `locations` UNMODIFIED into `runnerCeilingRefusal` so non-plain
@@ -1083,7 +1070,7 @@ export class AcpAgentDriver implements AgentDriver {
             const levelAllows = !isNonOwnerSession && acpLevelAllows({
               level,
               autoMode: this.options.autoMode,
-              modes: sessionModes,
+              modes: settings.modes,
               kind: acpKind,
               changesStayInside: () => writesOnlyInside(
                 joinWriteTargets(reported?.writes, writeTargets(toolCall)),
@@ -1219,41 +1206,6 @@ export class AcpAgentDriver implements AgentDriver {
         if (typeof name !== 'string' || !name) return [];
         return [{ name: name.replace(/^\//u, ''), ...(typeof description === 'string' && description ? { description } : {}) }];
       });
-    };
-    /** What the agent calls its model and thinking options. */
-    let modelOptionId = 'model';
-    let thinkingOptionId = 'thought_level';
-    const noteOptions = (setup: Record<string, unknown> | null, isNew = false): void => {
-      modelOptionId = String(selectOption(setup, 'model')?.['id'] ?? modelOptionId);
-      thinkingOptionId = String(selectOption(setup, 'thought_level', 'thinking')?.['id'] ?? thinkingOptionId);
-      const { models, current } = offeredModels(setup, isNew || this.options.onlyListsModels === true);
-      if (models.length > 0) this.options.onModels?.(models, current);
-    };
-
-    const applyModel = async (model: string): Promise<void> => {
-      try {
-        // The answer lists the options as they are with this model.
-        const changed = await request('session/set_config_option', {
-          sessionId: acpSessionId,
-          configId: modelOptionId,
-          value: model,
-        }, handshakeTimeoutMs);
-        noteOptions(asRecord(version2 ? setupFromVersion2(changed) : changed));
-      } catch (err) {
-        if (closed || stopping || disconnected || version2 || traits?.decidesOnModels) throw err;
-        await request('session/set_model', { sessionId: acpSessionId, modelId: model }, handshakeTimeoutMs);
-      }
-    };
-
-    /** Puts the agent in its plan mode at Off, and out of it at any other level. */
-    const applyLevel = async (): Promise<void> => {
-      // A channel's turn never gets more than the Low level's mode.
-      const modeLevel: AutonomyLevel = isNonOwnerSession && level !== 'off' ? 'low' : level;
-      for (const { configId, mode } of acpModeChanges(sessionModes, modeLevel, this.options.autoMode)) {
-        await (configId === undefined
-          ? request('session/set_mode', { sessionId: acpSessionId, modeId: mode }, handshakeTimeoutMs)
-          : request('session/set_config_option', { sessionId: acpSessionId, configId, value: mode }, handshakeTimeoutMs));
-      }
     };
 
     const isAsking = (): boolean => permissionWire.pendingCount > 0 || openForms > 0;
@@ -1445,7 +1397,11 @@ export class AcpAgentDriver implements AgentDriver {
       if (!sent) return;
       // The model list can change at any time, also between turns.
       if (sent['sessionUpdate'] === 'config_option_update') {
-        noteOptions(sent);
+        settings.report(sent);
+        return;
+      }
+      if (sent['sessionUpdate'] === 'current_mode_update') {
+        settings.reportMode(sent['currentModeId']);
         return;
       }
       if (sent['sessionUpdate'] === 'available_commands_update') {
@@ -1613,6 +1569,11 @@ export class AcpAgentDriver implements AgentDriver {
     const authenticate = async (methodId: string): Promise<void> => {
       await request('authenticate', { methodId }, ACP_SIGN_IN_TIMEOUT_MS);
     };
+    const signInNeeded = (err: AcpRequestError): ProgramSignInNeededError => {
+      this.options.onSignInSeen?.(false);
+      const said = /^\W*authentication (?:is )?required\W*$/i.test(err.message) ? '' : ` ${this.displayName} says: ${err.message}`;
+      return new ProgramSignInNeededError(`${signInNeededText(this.displayName)}${said}`);
+    };
 
     let initResult: Record<string, unknown> | null = null;
     let authMethods: readonly Record<string, unknown>[] = [];
@@ -1737,24 +1698,18 @@ export class AcpAgentDriver implements AgentDriver {
         }, handshakeTimeoutMs);
         return { created: asRecord(version2 ? setupFromVersion2(created) : created), resumed: false };
       };
-      // The agent says when it needs a sign-in; only then is it signed in, and the setup tried once more.
       let setup: Awaited<ReturnType<typeof setUpSession>>;
       try {
         setup = await setUpSession();
       } catch (err) {
-        if (!(err instanceof AcpRequestError) || err.code !== ACP_AUTH_REQUIRED_CODE || authMethods.length === 0) throw err;
-        if (this.options.onlyListsModels) throw err;
-        const wanted = this.options.signInFirst;
-        const method = wanted
-          ? authMethods.find((m) => m['id'] === wanted)
-          : authMethods.find((m) => m['type'] === undefined || m['type'] === 'agent');
-        const methodId = wanted ?? (typeof method?.['id'] === 'string' ? method['id'] : undefined);
-        if (!methodId) {
-          throw new Error(`${this.displayName} needs a sign-in that only works in a terminal. Run it there once, then try again.`);
-        }
-        await authenticate(methodId);
+        const { signInFirst } = this.options;
+        if (!(err instanceof AcpRequestError) || err.code !== ACP_AUTH_REQUIRED_CODE) throw err;
+        if (signInFirst === undefined) throw signInNeeded(err);
+        if (authMethods.length === 0 || this.options.onlyListsModels) throw err;
+        await authenticate(signInFirst);
         setup = await setUpSession();
       }
+      this.options.onSignInSeen?.(true);
       const { created: sessionCreated, resumed: resumedExisting } = setup;
       // A resumed or loaded session already holds its history on the agent; do not send the handoff text again.
       if (!resumedExisting) {
@@ -1771,25 +1726,11 @@ export class AcpAgentDriver implements AgentDriver {
           : undefined;
       acpSessionId = createdSessionId ?? (resumedExisting ? sessionOpts.resumeSessionId! : sessionOpts.sessionId);
 
-      noteOptions(sessionCreated, !resumedExisting);
+      settings.open(sessionCreated, !resumedExisting);
       noteCommands(sessionCreated?.['availableCommands']);
-      sessionModes = acpSessionModes(sessionCreated);
-      if (!this.options.onlyListsModels) await applyLevel();
-      const model = sessionOpts.model || this.options.defaultModel?.(resumedExisting);
-      if (model) {
-        await applyModel(model).catch((err) => {
-          if (closed || stopping || disconnected || (sessionOpts.model && traits?.decidesOnModels)) throw err;
-        });
-      }
-
-      if (sessionOpts.reasoningEffort && sessionOpts.reasoningEffort !== 'none') {
-        await request('session/set_config_option', {
-          sessionId: acpSessionId,
-          configId: thinkingOptionId,
-          value: sessionOpts.reasoningEffort,
-        }, handshakeTimeoutMs).catch((err) => {
-          if (closed || stopping || disconnected) throw err;
-        });
+      if (!this.options.onlyListsModels) {
+        const model = sessionOpts.model || this.options.defaultModel?.(resumedExisting);
+        await settings.apply(model ? { id: model, isPicked: Boolean(sessionOpts.model) } : undefined, sessionOpts);
       }
 
       if (disconnected) {
@@ -1797,9 +1738,11 @@ export class AcpAgentDriver implements AgentDriver {
       }
     } catch (err) {
       await cleanupOnStartupError();
+      if (err instanceof ProgramSignInNeededError) throw err;
       throw new AcpHostError('session', err instanceof Error ? err.message : String(err), err);
     }
 
+    let chosen: DriverChoice = sessionOpts;
     let turnInFlight = false;
     let turnsCompleted = 0;
     let stopPromise: Promise<void> | null = null;
@@ -1859,7 +1802,9 @@ export class AcpAgentDriver implements AgentDriver {
       isAlive: () => !closed && !disconnected && !isReplaced,
       commands: () => commands,
       hasInstructions,
-      resumeState: () => (canReopen && acpSessionId ? { sessionId: acpSessionId } : undefined),
+      resumeState: () => (canReopen && acpSessionId
+        ? { sessionId: acpSessionId, ...(settings.earlierMode !== undefined ? { mode: settings.earlierMode } : {}) }
+        : undefined),
       hasLostConversation: () => isConversationLost,
       hasBackgroundWork: async () => {
         if (!longWork || closed || disconnected || isReplaced) return false;
@@ -1900,9 +1845,25 @@ export class AcpAgentDriver implements AgentDriver {
           }
         }
         turnInFlight = true;
+        if (settings.isDue) {
+          try {
+            await settings.apply(undefined, chosen);
+          } catch (err) {
+            turnInFlight = false;
+            throw err;
+          }
+          if (signal.aborted) {
+            turnInFlight = false;
+            return { content: '', cancelled: true };
+          }
+        }
         if (startedAnew) {
           startedAnew = false;
           try { callbacks.onStartedAnew?.(); } catch { /* isolate observer callback error */ }
+        }
+        const refused = settings.takeRefused();
+        if (refused.length > 0) {
+          try { callbacks.onOptionsRefused?.(refused); } catch { /* isolate observer callback error */ }
         }
         const turnInterruptAbort = new AbortController();
         const effectiveTurnSignal = AbortSignal.any([signal, turnInterruptAbort.signal]);
@@ -2137,7 +2098,10 @@ export class AcpAgentDriver implements AgentDriver {
                 }
                 if (promptNumber !== lastPrompt || turnSettled) return;
                 if (wentOn) isReplaced = true;
-                settle({ error: err });
+                const asksForSignIn = err instanceof AcpRequestError && err.code === ACP_AUTH_REQUIRED_CODE
+                  && this.options.signInFirst === undefined && authMethods.length > 0;
+                if (asksForSignIn) isReplaced = true;
+                settle({ error: asksForSignIn ? signInNeeded(err) : err });
               },
             );
             return sentId !== undefined && pending.has(sentId);
@@ -2252,9 +2216,15 @@ export class AcpAgentDriver implements AgentDriver {
           handshakeTimeoutMs,
         );
       },
-      setModel: async (model: string) => {
+      setModel: async (model: string, next: DriverChoice = chosen) => {
         if (closed || stopping || disconnected) throw goneError('session');
-        await applyModel(model);
+        chosen = next;
+        await settings.apply({ id: model, isPicked: true }, next);
+      },
+      setOptions: async (next: DriverChoice) => {
+        if (closed || stopping || disconnected) throw goneError('session');
+        chosen = next;
+        await settings.apply(undefined, next);
       },
       interrupt: async (stopOptions) => {
         const isForced = stopOptions?.isForced === true;

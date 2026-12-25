@@ -8,7 +8,6 @@ import {
   readSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { redactLocalText } from '@goodvibes/redaction';
 import { assertWithinWorkspace } from '@goodvibes/sandbox';
 import { redactCommandLineForHistory, type SlashCommandDef } from './commands.ts';
 import { readRegularPrivateFile, writePrivateJsonAtomic } from './private-state-file.ts';
@@ -61,7 +60,7 @@ export function completeAtFileCandidates(
 
 /**
  * Expand `@relative/path` mentions in a TUI prompt by safely reading regular files strictly
- * within `cwd` (up to `maxTotalBytes` cumulative, default 400 KB) and redacting secrets.
+ * within `cwd` (up to `maxTotalBytes` cumulative, default 400 KB).
  */
 export function expandAtFileMentions(
   prompt: string,
@@ -167,7 +166,7 @@ export function expandAtFileMentions(
         .replace(/"/g, '&quot;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;');
-      const safeBody = redactLocalText(rawContent).replace(/<\/file>/gi, '<\\/file>');
+      const safeBody = rawContent.replace(/<\/file>/gi, '<\\/file>');
       blocks.push(`<file path="${safePathAttr}">\n${safeBody}\n</file>`);
     } catch {
       warnings.push(`Blocked @${rawRel}: outside workspace root`);
@@ -197,7 +196,7 @@ export function readSentPrompt(content: string): { readonly text: string; readon
   return { text: typed.slice(0, filesAt), attachedFiles };
 }
 
-/** Load persisted CLI input history (capped at 500 redacted entries). */
+/** Load persisted CLI input history (capped at 500 entries). */
 export function loadCliHistory(dataDir: string): string[] {
   const histPath = join(dataDir, 'cli-history.json');
   const raw = readRegularPrivateFile(histPath, 2 * 1024 * 1024);
@@ -213,7 +212,7 @@ export function loadCliHistory(dataDir: string): string[] {
   }
 }
 
-/** Persist redacted CLI input history atomically with 0600 permissions (max 500 entries). */
+/** Persist CLI input history atomically with 0600 permissions (max 500 entries), commands without their secrets. */
 export function saveCliHistory(
   dataDir: string,
   entries: readonly string[],

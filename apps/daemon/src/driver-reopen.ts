@@ -78,6 +78,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
     const totalCostUsd = resume?.['totalCostUsd'];
     const headId = resume?.['headId'];
     const title = resume?.['title'];
+    const mode = resume?.['mode'];
     const attached = parseAttached(resume?.['attached']);
     const work = Array.isArray(resume?.['backgroundWork']) ? resume['backgroundWork'].flatMap(parseWork) : [];
     const turns = Array.isArray(resume?.['turns']) ? resume['turns'].flatMap(parseTurn) : [];
@@ -98,6 +99,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
         ...(typeof totalCostUsd === 'number' ? { totalCostUsd } : {}),
         ...(typeof headId === 'string' ? { headId } : {}),
         ...(typeof title === 'string' ? { title } : {}),
+        ...(typeof mode === 'string' ? { mode } : {}),
         ...(attached ? { attached } : {}),
         ...(work.length > 0 ? { backgroundWork: work } : {}),
         ...(resume?.['stoppedOnFailure'] === true ? { stoppedOnFailure: true } : {}),
@@ -217,6 +219,16 @@ export class DriverConversations {
       .get(sessionId, messageId);
     const conversation = row ? parseConversation(row.conversation_json, messageId) : undefined;
     return row && conversation ? { program: row.program, conversation } : undefined;
+  }
+
+  /** What the programs call their conversations: those of one session, or of all. */
+  programIds(sessionId?: string): ReadonlyArray<{ readonly sessionId: string; readonly program: string; readonly conversation: string | null }> {
+    return this.sink.db
+      .query<{ sessionId: string; program: string; conversation: string | null }, [string | null]>(
+        `SELECT session_id AS sessionId, program, json_extract(conversation_json, '$.resume.sessionId') AS conversation
+         FROM daemon_driver_conversations WHERE ?1 IS NULL OR session_id = ?1`,
+      )
+      .all(sessionId ?? null);
   }
 
   /** Conversations whose program was working on something by itself when it was last heard of. */

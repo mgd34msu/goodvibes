@@ -115,6 +115,15 @@ const SCOPED_WRITE_FORBIDDEN: RpcAuthPolicy = Object.freeze({
   stepUp: 'relay',
 });
 
+/** For what changes nothing but how figures are shown, on several machines at a time. */
+const SCOPED_WRITE_FORBIDDEN_NO_STEPUP: RpcAuthPolicy = Object.freeze({
+  access: 'scoped',
+  requiredScopes: Object.freeze(['session:write']),
+  peerAllowed: false,
+  sessionScoped: 'forbidden',
+  stepUp: 'never',
+});
+
 const SCOPED_WRITE_SESSION_REQUIRED: RpcAuthPolicy = Object.freeze({
   access: 'scoped',
   requiredScopes: Object.freeze(['session:write']),
@@ -340,14 +349,17 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'decision.drift': SCOPED_READ_FORBIDDEN,
   'delegate.spawn': SCOPED_WRITE_PEER_FORBIDDEN,
   'device.commandResult': SCOPED_WRITE_FORBIDDEN,
+  'drivers.auth.answer': ADMIN_FORBIDDEN_RELAY,
   'drivers.auth.cancel': ADMIN_FORBIDDEN_RELAY,
-  'drivers.auth.flow': ADMIN_FORBIDDEN_RELAY,
+  // Asked every second while a sign-in runs. What it shows goes only to the device that started it with a passkey.
+  'drivers.auth.flow': ADMIN_FORBIDDEN_NO_STEPUP,
   'drivers.auth.logout': ADMIN_FORBIDDEN_RELAY,
   'drivers.auth.start': ADMIN_FORBIDDEN_RELAY,
   'drivers.auth.status': SCOPED_READ_FORBIDDEN,
-  'drivers.auth.submitCode': ADMIN_FORBIDDEN_RELAY,
   'drivers.cancelInstall': ADMIN_FORBIDDEN_RELAY,
   'drivers.install': ADMIN_FORBIDDEN_RELAY,
+  'drivers.mcp.choose': ADMIN_FORBIDDEN_RELAY,
+  'drivers.mcp.signIn': ADMIN_FORBIDDEN_RELAY,
   'drivers.models': SCOPED_READ_PEER_SESSION_FILTERED,
   'drivers.removeCopy': ADMIN_FORBIDDEN_RELAY,
   'drivers.setDefault': ADMIN_FORBIDDEN_RELAY,
@@ -742,6 +754,11 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'turn.cancel': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'turn.send': SCOPED_WRITE_PEER_SESSION_REQUIRED,
   'turn.steer': SCOPED_WRITE_PEER_SESSION_REQUIRED,
+  'usage.conversation': SCOPED_READ_FORBIDDEN,
+  'usage.countModel': SCOPED_WRITE_FORBIDDEN_NO_STEPUP,
+  'usage.history': SCOPED_READ_FORBIDDEN,
+  'usage.prices': SCOPED_READ_FORBIDDEN,
+  'usage.setPrice': SCOPED_WRITE_FORBIDDEN_NO_STEPUP,
   'v3.import': ADMIN_FORBIDDEN_RELAY,
   'voice.capture.backends': ADMIN_FORBIDDEN_RELAY,
   'voice.capture.cancel': ADMIN_FORBIDDEN_RELAY,

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { SessionWorkspaceRootSchema } from './execution-schemas.ts';
-import { DRIVER_IDS, REASONING_EFFORTS } from './programs.ts';
+import { DRIVER_IDS, REASONING_EFFORTS, type ModelOption, type ProgramServer, type ProgramServerRef } from './programs.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { MessagePartSchema } from './transcript.ts';
 
@@ -210,6 +210,39 @@ export function projectAskedOrFrom(
   return resolveProject(askedProjectId ? { projectId: askedProjectId } : (from ?? {}));
 }
 
+/** An option of a model and what the user has set it to. */
+export const OptionValueSchema = z.object({
+  id: z.string().min(1).max(300),
+  value: z.union([z.string().max(300), z.boolean()]),
+});
+
+const OPTION_NAME = { id: z.string().min(1), name: z.string(), description: z.string().optional() };
+
+/** For the model lists that are kept in a file. */
+export const ModelOptionSchema: z.ZodType<ModelOption> = z.discriminatedUnion('kind', [
+  z.object({
+    ...OPTION_NAME,
+    kind: z.literal('choice'),
+    choices: z.array(z.object({
+      id: z.string(),
+      name: z.string(),
+      description: z.string().optional(),
+      isFast: z.boolean().optional(),
+      fromLevel: AutonomyLevelSchema.optional(),
+    })),
+    default: z.string().optional(),
+    current: z.string().optional(),
+    cap: z.string().optional(),
+  }),
+  z.object({
+    ...OPTION_NAME,
+    kind: z.literal('switch'),
+    default: z.boolean().optional(),
+    current: z.boolean().optional(),
+    thinksAt: z.string().optional(),
+  }),
+]);
+
 export const SessionRecordSchema = z.object({
   id: z.string().min(1),
   projectId: z.string().min(1),
@@ -217,6 +250,8 @@ export const SessionRecordSchema = z.object({
   title: z.string().min(1),
   driverId: DriverIdSchema,
   model: z.string().optional(),
+  /** What the user has set for the model of an outside program, such as its thinking level. */
+  options: z.array(OptionValueSchema).optional(),
   worktreePath: z.string().optional(),
   branchName: z.string().optional(),
   workspaceRoots: z.array(SessionWorkspaceRootSchema).optional(),
@@ -231,6 +266,18 @@ export const SessionRecordSchema = z.object({
 });
 export type SessionRecord = z.infer<typeof SessionRecordSchema>;
 
+const ProgramServerRefSchema = z.object({
+  driverId: DriverIdSchema,
+  profileId: z.string().min(1).optional(),
+  name: z.string().min(1),
+}) satisfies z.ZodType<ProgramServerRef>;
+
+export const ProgramServerSchema = ProgramServerRefSchema.extend({
+  signedIn: z.boolean().optional(),
+  leftOut: z.boolean().optional(),
+  quiet: z.boolean().optional(),
+}) satisfies z.ZodType<ProgramServer>;
+
 export const ToolActivitySummarySchema = z.object({
   callId: z.string().min(1),
   toolName: z.string().min(1),
@@ -242,6 +289,8 @@ export const ToolActivitySummarySchema = z.object({
   finishedAt: z.number().int().optional(),
   /** What it gave back, when that was kept; `session.toolOutputs` has the text. */
   output: ToolOutputInfoSchema.optional(),
+  /** The row says that this MCP server needs a sign-in. */
+  server: ProgramServerRefSchema.optional(),
 });
 export type ToolActivitySummary= z.infer<typeof ToolActivitySummarySchema>;
 
@@ -257,7 +306,7 @@ export const MessageRecordSchema = z.object({
   driverId: DriverIdSchema.optional(),
   deliveryState: MessageDeliveryStateSchema,
   tools: z.array(ToolActivitySummarySchema).optional(),
-  attachments: z.array(AttachmentRecordSchema).max(32).optional(),
+  attachments: z.array(AttachmentRecordSchema).optional(),
   /** The order its text, thinking, calls, agents and workflows came in. */
   parts: z.array(MessagePartSchema).optional(),
   /** What the turn used, and the model that wrote it. */
@@ -291,7 +340,13 @@ export const QueuedMessageRecordSchema = z.object({
   id: z.string().min(1),
   sessionId: z.string().min(1),
   content: z.string().min(1),
-  attachments: z.array(AttachmentRecordSchema).max(32).optional(),
+  attachments: z.array(AttachmentRecordSchema).optional(),
+  /** The options it was written with. They count as long as the session keeps this program and model. */
+  writtenWith: z.object({
+    driverId: DriverIdSchema,
+    model: z.string().optional(),
+    options: z.array(OptionValueSchema),
+  }).optional(),
   position: z.number().int().nonnegative(),
   createdAt: z.number().int(),
 });
@@ -435,6 +490,8 @@ export const DriverStatusRecordSchema = z.object({
   displayName: z.string(),
   installed: z.boolean(),
   authenticated: z.boolean(),
+  /** The program has not said yet whether it is signed in. */
+  signInUnknown: z.boolean().optional(),
   version: z.string().optional(),
   binaryPath: z.string().optional(),
   e2eTestingPaused: z.boolean().optional(),

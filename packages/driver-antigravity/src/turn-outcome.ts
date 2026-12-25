@@ -7,9 +7,10 @@ import { Database } from 'bun:sqlite';
 import { closeSync, lstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AcpPromptFailure, AcpPromptWatch } from '@goodvibes/driver-acp';
+import { byteFields } from '@goodvibes/driver-core/protobuf';
 import { limitReached, modelFailure } from './model-error.ts';
 import type { AntigravityProfilePaths } from './profile.ts';
-import { conversationDatabase, protobufFields } from './session-files.ts';
+import { conversationDatabase } from './session-files.ts';
 
 /** `agy`'s numbers for the kinds of steps, and for a step that is done. */
 const STEP = { message: 14, answer: 15, error: 17 } as const;
@@ -58,8 +59,8 @@ function hasStepAfter(log: Database, kind: number, idx: number): boolean {
 function callsNoTools(payload: unknown): boolean {
   if (!(payload instanceof Uint8Array) || payload.length > MAX_ANSWER_BYTES) return false;
   try {
-    const said = protobufFields(payload).filter(([field]) => field === ANSWER_FIELD);
-    return said.length > 0 && !said.some(([, value]) => protobufFields(value).some(([field]) => field === TOOL_CALL_FIELD));
+    const said = byteFields(payload).filter(([field]) => field === ANSWER_FIELD);
+    return said.length > 0 && !said.some(([, value]) => byteFields(value).some(([field]) => field === TOOL_CALL_FIELD));
   } catch {
     return false;
   }

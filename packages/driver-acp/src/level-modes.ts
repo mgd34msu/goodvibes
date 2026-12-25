@@ -55,23 +55,29 @@ export function acpSessionModes(setup: Record<string, unknown> | null): AcpSessi
   };
 }
 
+/** The mode an agent works in when it does not only plan. */
+export function acpWorkMode({ listed, current }: AcpModeSetting): string | undefined {
+  return current !== undefined && PLANS.test(current)
+    ? listed.find((id) => id === 'default') ?? listed.find((id) => !PLANS.test(id))
+    : current;
+}
+
 /**
  * What has to be set for the level: the agent's plan mode at Off, and out of it at any other level.
  * `autoMode` is the mode in which an agent reviews its own requests: it is in that one at High, where
- * it has it, and in `default` otherwise.
+ * it has it, and in `default` otherwise. `picked` is the mode to be in besides that, where there is one.
  */
 export function acpModeChanges(
   modes: AcpSessionModes,
   level: AutonomyLevel,
   autoMode?: string | undefined,
+  picked?: string | undefined,
 ): readonly AcpModeChange[] {
   const change = (setting: AcpModeSetting, other: string | undefined): AcpModeChange[] => {
     const { configId, listed, current } = setting;
     const wanted = (level === 'off' ? listed.find((id) => PLANS.test(id)) : undefined)
       ?? other
-      ?? (level !== 'off' && current !== undefined && PLANS.test(current)
-        ? listed.find((id) => id === 'default') ?? listed.find((id) => !PLANS.test(id))
-        : undefined);
+      ?? (level === 'off' ? undefined : acpWorkMode(setting));
     return wanted === undefined || wanted === current ? [] : [{ configId, mode: wanted }];
   };
   const { mode, collaboration } = modes;
@@ -79,7 +85,24 @@ export function acpModeChanges(
   const own = autoMode === undefined || mode.listed.length === 0
     ? undefined
     : level === 'high' && mode.listed.includes(autoMode) ? autoMode : 'default';
-  return [...change(mode, own), ...(collaboration ? change(collaboration, undefined) : [])];
+  const known = picked !== undefined && mode.listed.includes(picked) ? picked : undefined;
+  return [...change(mode, own ?? known), ...(collaboration ? change(collaboration, undefined) : [])];
+}
+
+/** Modes that leave more to the agent than Low does, by what agents call them. */
+const MODE_LEVELS: ReadonlyArray<readonly [RegExp, AutonomyLevel]> = [
+  [/(?:^|#)(?:default|ask|manual|chat|normal|approve|read[-_]?only|dont[-_]?ask)$/i, 'low'],
+  [/(?:^|#)(?:accept|auto)[-_]?edits?$/i, 'medium'],
+  [/bypass|yolo|full|danger|unrestricted|allow[-_]?all/i, 'max'],
+];
+
+/**
+ * The lowest level that allows as much as this mode of an agent. `own` is the mode it is in by itself.
+ * One with a name that says nothing counts from High on, where GoodVibes answers every request with yes.
+ */
+export function acpModeLevel(mode: string, own: string | undefined): AutonomyLevel | undefined {
+  if (PLANS.test(mode)) return undefined;
+  return mode === own ? 'low' : MODE_LEVELS.find(([names]) => names.test(mode))?.[1] ?? 'high';
 }
 
 /**

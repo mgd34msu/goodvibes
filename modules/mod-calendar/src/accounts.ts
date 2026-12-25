@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpUrl,
   assertSafePublicHttpsUrl,
@@ -114,7 +114,7 @@ const MAX_GRAPH_VIEW_PAGES = 100;
 const MAX_GRAPH_EVENTS_PAGES = 8;
 const MAX_GRAPH_PAGE_BYTES = 8 * 1024 * 1024;
 
-export function maskSubscriptionUrl(rawUrl: string, extraSecrets?: readonly string[]): string {
+export function maskSubscriptionUrl(rawUrl: string): string {
   try {
     const u = new URL(rawUrl);
     const hadSearch = Boolean(u.search);
@@ -123,13 +123,13 @@ export function maskSubscriptionUrl(rawUrl: string, extraSecrets?: readonly stri
     u.pathname = u.pathname && u.pathname !== '/' ? '/[REDACTED]' : '';
     u.search = hadSearch ? '?[REDACTED]' : '';
     u.hash = '';
-    return redactLocalText(u.toString(), extraSecrets);
+    return u.toString();
   } catch {
     return '[INVALID_URL]';
   }
 }
 
-function scrubSubscriptionErrorMessage(rawMessage: string, subscriptionUrl: string, extra?: readonly string[]): string {
+function scrubSubscriptionErrorMessage(rawMessage: string, subscriptionUrl: string): string {
   const urlSecrets: string[] = [];
   const trimmedUrl = subscriptionUrl.trim();
   if (trimmedUrl.length >= 4) urlSecrets.push(trimmedUrl);
@@ -161,9 +161,9 @@ function scrubSubscriptionErrorMessage(rawMessage: string, subscriptionUrl: stri
     .replace(/https?:\/\/[^\s"'<>)\]}]+/gi, (match) => {
       const trailing = match.match(/[.,;:!?]+$/)?.[0] ?? '';
       const candidate = trailing ? match.slice(0, -trailing.length) : match;
-      return `${maskSubscriptionUrl(candidate, extra)}${trailing}`;
+      return `${maskSubscriptionUrl(candidate)}${trailing}`;
     });
-  return redactLocalText(maskedUrls, [...urlSecrets, ...(extra ?? [])]);
+  return redactKnownValues(maskedUrls, urlSecrets);
 }
 
 const SAFE_CALENDAR_TENANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -247,7 +247,6 @@ export class CalendarAccountRegistry {
     private readonly secretStore?: CalendarSecretStorePort,
     private readonly fetchImpl: typeof fetch = fetch,
     private readonly dnsLookupFn?: DnsLookupFn,
-    private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
     private readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined,
     private readonly disposeSignal?: AbortSignal | undefined,
   ) {
@@ -324,7 +323,6 @@ export class CalendarAccountRegistry {
     }
 
     const now = Date.now();
-    const extra = this.getExtraSecrets?.();
     const savepoint = `sp_reg_cal_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.db.exec(`SAVEPOINT ${savepoint}`);
     try {
@@ -342,9 +340,9 @@ export class CalendarAccountRegistry {
            updated_at = excluded.updated_at`,
       ).run(
         id,
-        redactLocalText(input.label.trim(), extra),
+        input.label.trim(),
         input.provider,
-        redactLocalText(input.emailOrUser.trim(), extra),
+        input.emailOrUser.trim(),
         validatedCaldavUrl,
         validatedTokenEndpoint,
         normalizedTenantId,
@@ -1163,10 +1161,9 @@ export class CalendarAccountRegistry {
     }
     const normalizedUrl = assertSafePublicHttpsUrl(input.url).toString();
     const id = `csub_${randomUUID().slice(0, 10)}`;
-    const extra = this.getExtraSecrets?.();
-    const maskedUrl = maskSubscriptionUrl(normalizedUrl, extra);
-    const calendarId = redactLocalText(input.calendarId?.trim() || `sub_${id}`, extra);
-    const label = redactLocalText(input.label.trim(), extra);
+    const maskedUrl = maskSubscriptionUrl(normalizedUrl);
+    const calendarId = input.calendarId?.trim() || `sub_${id}`;
+    const label = input.label.trim();
     const savepoint = `sp_add_csub_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.db.exec(`SAVEPOINT ${savepoint}`);
     try {
@@ -1276,7 +1273,7 @@ export class CalendarAccountRegistry {
       if (resp.ok) icsPieces = await this.readFeedText(resp, `"${sub.label}"`, () => patience.refresh());
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      throw new Error(scrubSubscriptionErrorMessage(msg, rawUrl, this.getExtraSecrets?.()));
+      throw new Error(scrubSubscriptionErrorMessage(msg, rawUrl));
     } finally {
       clearTimeout(patience);
     }

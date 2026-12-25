@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { ReasoningEffortSchema, type DriverStatusRecord } from '@goodvibes/contracts';
+import { ReasoningEffortSchema, type DriverStatusRecord, type OwnPrice } from '@goodvibes/contracts';
 import {
   inferProviderFamily,
   isNonOwnerTurn,
@@ -7,20 +7,23 @@ import {
   type DriverSessionOptions,
   type DriverTurnCallbacks,
   type DriverTurnResult,
+  type DriverTurnUsage,
   type DriverUsageLimits,
 } from '@goodvibes/driver-core';
 import { concludedAnswer, type JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import { type DnsLookupFn } from '@goodvibes/sandbox';
 import {
   type CoreToolDefinition,
   type ToolRegistry,
 } from '@goodvibes/tools-core';
-import { BUILTIN_PROVIDER_MAP, type BuiltinProviderSpec, type ProviderWithStatus } from './provider-catalog.ts';
+import { BUILTIN_PROVIDER_MAP, SUBSCRIPTION_PROVIDERS, type BuiltinProviderSpec, type ProviderWithStatus } from './provider-catalog.ts';
 import {
   computeUsageCostUsd,
   ContextWindowRegistry,
+  userPrices,
+  type ResolvePricingOptions,
 } from './catalog.ts';
 import { ModelCatalogService } from './model-catalog-service.ts';
 import {
@@ -35,7 +38,9 @@ import {
   CompactionManager,
   CompactionQualityError,
   CompactionSnapshotStore,
+  estimateConversationTokens,
   extractCumulativeTrackedFiles,
+  MessageTooLargeError,
   NothingToCompactError,
   routeCompactionStrategy,
   shouldAutoCompact,
@@ -92,7 +97,6 @@ import {
   MAX_COMPLETION_REPAIR_ROUNDS,
   parseLocalEnvEndpoints,
   parseProviderModel,
-  providerCostOrFallback,
   raceHookWithAbort,
   resolvePostCompactionTurnBookmark as resolvePostCompactionTurnBookmarkInHistory,
   stripProviderPrefix,
@@ -128,12 +132,9 @@ import {
 export {
   BUILTIN_PROVIDER_MAP,
   BUILTIN_PROVIDERS,
-  estimateCostUsd,
-  getModelPricing,
   REASONING_BUDGET_TOKENS,
   SUBSCRIPTION_PROVIDERS,
   type BuiltinProviderSpec,
-  type ModelPricing,
   type ProviderProtocol,
   type ProviderWithStatus,
 } from './provider-catalog.ts';
@@ -184,6 +185,8 @@ export interface NativeDriverSessionOptions extends Omit<DriverSessionOptions, '
 export interface NativeDriverTurnCallbacks extends DriverTurnCallbacks {
   readonly userMessageId?: string | undefined;
   readonly assistantMessageId?: string | undefined;
+  /** The prompt holds the text of attached files: the model gets all of it, or the turn fails and says so. */
+  readonly holdsFiles?: boolean | undefined;
 }
 
 export interface NativeDriverOptions {
@@ -216,6 +219,8 @@ export interface NativeDriverOptions {
   readonly contextWindowOverridesPath?: string | undefined;
   readonly modelCatalogCacheDir?: string | undefined;
   readonly modelsDevUrl?: string | undefined;
+  /** What the user says models cost. */
+  readonly ownPrices?: (() => readonly OwnPrice[]) | undefined;
   readonly cacheConfig?: CacheStrategyConfig | undefined;
   readonly promptCacheWarming?: Partial<PromptCacheWarmingSettings> | undefined;
   /**
@@ -346,7 +351,6 @@ export class NativeAgentDriver implements AgentDriver {
     });
     this.compactionSnapshots = new CompactionSnapshotStore({
       snapshotDir: options.compactionSnapshotDir,
-      secretValuesProvider: () => this.getEffectiveSecretValues(),
     });
     this.modelCatalog = new ModelCatalogService({
       cacheDir: options.modelCatalogCacheDir,
@@ -491,7 +495,6 @@ export class NativeAgentDriver implements AgentDriver {
       candidateModel: input.candidateModel,
       taskSummary: input.taskSummary,
       judgmentPort: this.resolveJudgmentPort(),
-      secretValuesProvider: () => this.getEffectiveSecretValues(),
       signal: input.signal,
     });
   }
@@ -509,7 +512,6 @@ export class NativeAgentDriver implements AgentDriver {
       prompt: input.prompt,
       defaultTier: input.defaultTier,
       judgmentPort: this.resolveJudgmentPort(),
-      secretValuesProvider: () => this.getEffectiveSecretValues(),
       signal: input.signal,
     });
   }
@@ -574,6 +576,34 @@ export class NativeAgentDriver implements AgentDriver {
       ...this.loadCustomProviders().filter((p) => p.localOnly).map((p) => p.id.toLowerCase()),
       ...parseLocalEnvEndpoints(env).map((e) => e.id),
     ]);
+  }
+
+  /** What models cost: as the user says, as their provider says, as the downloaded list says. */
+  private prices(): ResolvePricingOptions {
+    const list = this.modelCatalog.priceList();
+    return {
+      userOverrides: userPrices(this.options.ownPrices?.() ?? [], list),
+      providerServedPricing: this.modelCatalog.providerPrices(),
+      list,
+      localProviderIds: this.getLocalProviderIds(),
+    };
+  }
+
+  /** What the name of a model says: which provider it is used with, and who pays. */
+  usedModel(model: string): { readonly name: string; readonly provider?: string | undefined; readonly isLocal: boolean; readonly isSubscription: boolean } {
+    const { provider, bareModel } = parseProviderModel(model, this.getCustomProviderIds());
+    const isLocal = provider !== undefined && (BUILTIN_PROVIDER_MAP.get(provider)?.localOnly === true || this.getLocalProviderIds().has(provider));
+    return { name: bareModel || model, provider, isLocal, isSubscription: provider !== undefined && SUBSCRIPTION_PROVIDERS.has(provider) };
+  }
+
+  /** What a request cost; `undefined` when that is not known. */
+  private usageCost(model: string, usage: NonNullable<ParsedLlmResponse['usage']>, endpoint: NativeProviderEndpoint): number | undefined {
+    if (endpoint.localOnly) return undefined;
+    const { inputTokens, outputTokens, cacheReadTokens = 0, cacheWriteTokens = 0, cacheWriteLongTokens } = usage;
+    const cost = computeUsageCostUsd(model, {
+      inputTokens: Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens), outputTokens, cacheReadTokens, cacheWriteTokens, cacheWriteLongTokens,
+    }, this.prices());
+    return cost ?? undefined;
   }
 
   /** Resolve a live endpoint for `model`, transparently exchanging GitHub Copilot OAuth tokens when needed. */
@@ -671,7 +701,6 @@ export class NativeAgentDriver implements AgentDriver {
     const errorBreaker = new ConsecutiveErrorBreaker();
     const sessionCacheHits = new CacheHitTracker();
     let sessionSpendUsd = 0;
-    const effectiveSecretsProvider = (): readonly string[] => this.getEffectiveSecretValues();
     const bindPoolCredential = (mdl: string, rawEp: NativeProviderEndpoint, customIds: ReadonlySet<string>) =>
       bindEndpointPoolCredential(
         this.credentialPool,
@@ -683,7 +712,6 @@ export class NativeAgentDriver implements AgentDriver {
       sessionId: sessionOpts.sessionId,
       contextWindow: () => this.contextWindows.resolve(currentResolvedModel).tokens,
       snapshotStore: this.compactionSnapshots,
-      secretValuesProvider: effectiveSecretsProvider,
     });
     const cumulativeTracked = extractCumulativeTrackedFiles(history as readonly CompactableMessage[]);
     const trackedReadFiles = new Set<string>(cumulativeTracked.read);
@@ -709,16 +737,12 @@ export class NativeAgentDriver implements AgentDriver {
       getEstimatedPingCostUsd: () => {
         if (!lastWarmEndpoint || lastWarmEndpoint.ep.localOnly) return 0;
         const tokens = compactionManager.getEffectiveTokens(history as readonly CompactableMessage[]).tokens;
-        return computeUsageCostUsd(
-          lastWarmEndpoint.model,
-          { inputTokens: 0, outputTokens: 1, cacheReadTokens: tokens },
-          { localProviderIds: this.getLocalProviderIds() },
-        ) ?? 0;
+        return computeUsageCostUsd(lastWarmEndpoint.model, { inputTokens: 0, outputTokens: 1, cacheReadTokens: tokens }, this.prices()) ?? 0;
       },
       getEstimatedSavingsUsd: () => {
         if (!lastWarmEndpoint || lastWarmEndpoint.ep.localOnly) return 0;
         const tokens = compactionManager.getEffectiveTokens(history as readonly CompactableMessage[]).tokens;
-        const pricingOpts = { localProviderIds: this.getLocalProviderIds() };
+        const pricingOpts = this.prices();
         const writeCost = computeUsageCostUsd(lastWarmEndpoint.model, { inputTokens: 0, outputTokens: 0, cacheWriteTokens: tokens }, pricingOpts) ?? 0;
         const readCost = computeUsageCostUsd(lastWarmEndpoint.model, { inputTokens: 0, outputTokens: 0, cacheReadTokens: tokens }, pricingOpts) ?? 0;
         return Math.max(0, writeCost - readCost);
@@ -771,9 +795,7 @@ export class NativeAgentDriver implements AgentDriver {
             this.getEffectiveSecretValues(),
           );
           if (warmSlotId) this.credentialPool?.recordSuccess(warmProvKey, warmSlotId);
-          if (warmRes.usage?.costUsd !== undefined) {
-            sessionSpendUsd += warmRes.usage.costUsd;
-          }
+          if (warmRes.usage) sessionSpendUsd += this.usageCost(mdl, warmRes.usage, ep) ?? 0;
           return { cacheHit: (warmRes.usage?.cacheReadTokens ?? 0) > 0 };
         } catch (warmErr) {
           if (warmSlotId && warmErr instanceof ProviderHttpError && ROTATABLE_CREDENTIAL_HTTP_STATUSES.has(warmErr.statusCode)) {
@@ -927,6 +949,17 @@ export class NativeAgentDriver implements AgentDriver {
           ...(callbacks.attachments && callbacks.attachments.length > 0 ? { attachments: callbacks.attachments } : {}),
         });
         let assistantCommitted = false;
+        const tooLargeWithFiles = (): MessageTooLargeError => {
+          const { tokens: limit, provenance } = this.contextWindows.resolve(currentResolvedModel);
+          const needed = estimateConversationTokens(history.filter((m) => m.role === 'system' || m.id === turnUserMessageId));
+          const isGuess = provenance === 'fallback' || provenance === 'accepted_floor';
+          return new MessageTooLargeError(currentResolvedModel, needed, isGuess ? undefined : limit);
+        };
+        /** Shortening the conversation must not take anything from files the model has not answered yet. */
+        const assertFilesAreWhole = (compacted: readonly CompactableMessage[]): void => {
+          if (!callbacks.holdsFiles || assistantCommitted) return;
+          if (compacted.find((m) => m.id === turnUserMessageId)?.content !== prompt) throw tooLargeWithFiles();
+        };
         let pendingRepairUserMessageId: string | undefined;
         const cleanupOrphanedRepairPrompt = (): void => {
           if (!pendingRepairUserMessageId) return;
@@ -1069,7 +1102,7 @@ export class NativeAgentDriver implements AgentDriver {
               if (judgeReadiness) {
                 const readiness = await this.evaluateModelReadiness({
                   candidateModel: buildReadinessCandidate(cand),
-                  taskSummary: redactLocalText(prompt, this.getEffectiveSecretValues()).slice(0, 600),
+                  taskSummary: prompt.slice(0, 600),
                   signal: localAbort.signal,
                 });
                 if (!readiness.capable) {
@@ -1122,11 +1155,7 @@ export class NativeAgentDriver implements AgentDriver {
         currentResolvedModel = resolvedModel;
         lastWarmEndpoint = { ep: endpoint, model: resolvedModel };
 
-        let totalInput = 0;
-        let totalOutput = 0;
-        let totalCacheRead = 0;
-        let totalCostUsd = 0;
-        let hasKnownCost = false;
+        let turnUsage: DriverTurnUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
         let fullText = '';
         let turnReactiveCompactionCount = 0;
         const MAX_PROACTIVE_COMPACTIONS_PER_TURN = 2;
@@ -1156,6 +1185,28 @@ export class NativeAgentDriver implements AgentDriver {
           fullText += chunk;
         };
 
+        const countUsage = (usage: NonNullable<ParsedLlmResponse['usage']>, model: string, usedEndpoint: NativeProviderEndpoint): void => {
+          const cost = this.usageCost(model, usage, usedEndpoint);
+          if (cost !== undefined) sessionSpendUsd += cost;
+          const sum = (before: number | undefined, more: number | undefined): number | undefined =>
+            (more === undefined ? before : (before ?? 0) + more);
+          turnUsage = {
+            inputTokens: turnUsage.inputTokens + usage.inputTokens,
+            outputTokens: turnUsage.outputTokens + usage.outputTokens,
+            cacheReadTokens: (turnUsage.cacheReadTokens ?? 0) + (usage.cacheReadTokens ?? 0),
+            cacheWriteTokens: sum(turnUsage.cacheWriteTokens, usage.cacheWriteTokens),
+            thinkingTokens: sum(turnUsage.thinkingTokens, usage.thinkingTokens),
+            costUsd: sum(turnUsage.costUsd, cost),
+          };
+        };
+        const reportUsage = (): void => {
+          try {
+            callbacks.onUsage?.(turnUsage);
+          } catch {
+            /* isolate observer callback errors */
+          }
+        };
+
         const accountRoundUsage = (
           usage: NonNullable<ParsedLlmResponse['usage']>,
           modelForCost: string,
@@ -1167,25 +1218,7 @@ export class NativeAgentDriver implements AgentDriver {
           const roundCacheWrite = usage.cacheWriteTokens ?? 0;
           const roundCacheWriteLong = usage.cacheWriteLongTokens ?? 0;
           const roundFreshInput = Math.max(0, usage.inputTokens - roundCacheRead - roundCacheWrite);
-          const roundCost = usage.costUsd ?? (
-            endpointForCost.localOnly
-              ? undefined
-              : providerCostOrFallback(modelForCost, {
-                  inputTokens: roundFreshInput,
-                  outputTokens: usage.outputTokens,
-                  cacheReadTokens: roundCacheRead,
-                  cacheWriteTokens: roundCacheWrite,
-                  cacheWriteLongTokens: roundCacheWriteLong,
-                }, { localProviderIds: this.getLocalProviderIds() })
-          );
-          totalInput += usage.inputTokens;
-          totalOutput += usage.outputTokens;
-          totalCacheRead += roundCacheRead;
-          if (roundCost !== undefined) {
-            totalCostUsd += roundCost;
-            sessionSpendUsd += roundCost;
-            hasKnownCost = true;
-          }
+          countUsage(usage, modelForCost, endpointForCost);
           this.contextWindows.recordAcceptedInputTokens(modelForCost, usage.inputTokens);
           compactionManager.recordReportedUsage(usage.inputTokens, wireMsgCount, mutationSeq);
           const hitSample = {
@@ -1196,16 +1229,7 @@ export class NativeAgentDriver implements AgentDriver {
           };
           sessionCacheHits.recordTurn(hitSample);
           this.cacheHits.recordTurn(hitSample);
-          try {
-            callbacks.onUsage?.({
-              inputTokens: totalInput,
-              outputTokens: totalOutput,
-              cacheReadTokens: totalCacheRead,
-              ...(hasKnownCost ? { costUsd: totalCostUsd } : {}),
-            });
-          } catch {
-            /* isolate observer callback errors */
-          }
+          reportUsage();
         };
 
         const providerIdFor = (mdl: string, ep: NativeProviderEndpoint): string =>
@@ -1366,12 +1390,7 @@ export class NativeAgentDriver implements AgentDriver {
               return {
                 content: fullText,
                 cancelled: true,
-                usage: {
-                  inputTokens: totalInput,
-                  outputTokens: totalOutput,
-                  cacheReadTokens: totalCacheRead,
-                  ...(hasKnownCost ? { costUsd: totalCostUsd } : {}),
-                },
+                usage: turnUsage,
               };
             }
             if (steerQueue.length > 0) {
@@ -1428,12 +1447,7 @@ export class NativeAgentDriver implements AgentDriver {
                       return {
                         content: fullText,
                         cancelled: true,
-                        usage: {
-                          inputTokens: totalInput,
-                          outputTokens: totalOutput,
-                          cacheReadTokens: totalCacheRead,
-                          ...(hasKnownCost ? { costUsd: totalCostUsd } : {}),
-                        },
+                        usage: turnUsage,
                       };
                     }
                     if (!racedPre.value.allow) compactionAllowed = false;
@@ -1456,6 +1470,7 @@ export class NativeAgentDriver implements AgentDriver {
                       trackedModifiedFiles: [...trackedModifiedFiles],
                       trackedReadFiles: [...trackedReadFiles],
                       signal: localAbort.signal,
+                      beforeCommit: async (compacted) => assertFilesAreWhole(compacted),
                       callDistiller: this.options.preferDistillerCompaction
                         ? async (distillReq) => {
                             const dRes = await invokeWithEndpoint(
@@ -1474,39 +1489,8 @@ export class NativeAgentDriver implements AgentDriver {
                               },
                             );
                             if (dRes.usage) {
-                              const dCacheRead = dRes.usage.cacheReadTokens ?? 0;
-                              const dCacheWrite = dRes.usage.cacheWriteTokens ?? 0;
-                              const dCacheWriteLong = dRes.usage.cacheWriteLongTokens ?? 0;
-                              const dFreshInput = Math.max(0, dRes.usage.inputTokens - dCacheRead - dCacheWrite);
-                              const dCost = dRes.usage.costUsd ?? (
-                                endpoint!.localOnly
-                                  ? undefined
-                                  : providerCostOrFallback(resolvedModel, {
-                                      inputTokens: dFreshInput,
-                                      outputTokens: dRes.usage.outputTokens,
-                                      cacheReadTokens: dCacheRead,
-                                      cacheWriteTokens: dCacheWrite,
-                                      cacheWriteLongTokens: dCacheWriteLong,
-                                    }, { localProviderIds: this.getLocalProviderIds() })
-                              );
-                              totalInput += dRes.usage.inputTokens;
-                              totalOutput += dRes.usage.outputTokens;
-                              totalCacheRead += dCacheRead;
-                              if (dCost !== undefined) {
-                                totalCostUsd += dCost;
-                                sessionSpendUsd += dCost;
-                                hasKnownCost = true;
-                              }
-                              try {
-                                callbacks.onUsage?.({
-                                  inputTokens: totalInput,
-                                  outputTokens: totalOutput,
-                                  cacheReadTokens: totalCacheRead,
-                                  ...(hasKnownCost ? { costUsd: totalCostUsd } : {}),
-                                });
-                              } catch {
-                                /* isolate observer callback errors */
-                              }
+                              countUsage(dRes.usage, resolvedModel, endpoint!);
+                              reportUsage();
                             }
                             return dRes.text;
                           }
@@ -1518,12 +1502,7 @@ export class NativeAgentDriver implements AgentDriver {
                       return {
                         content: fullText,
                         cancelled: true,
-                        usage: {
-                          inputTokens: totalInput,
-                          outputTokens: totalOutput,
-                          cacheReadTokens: totalCacheRead,
-                          ...(hasKnownCost ? { costUsd: totalCostUsd } : {}),
-                        },
+                        usage: turnUsage,
                       };
                     }
                     turnProactiveCompactionCount += 1;
@@ -1568,12 +1547,7 @@ export class NativeAgentDriver implements AgentDriver {
                         return {
                           content: fullText,
                           cancelled: true,
-                          usage: {
-                            inputTokens: totalInput,
-                            outputTokens: totalOutput,
-                            cacheReadTokens: totalCacheRead,
-                            ...(hasKnownCost ? { costUsd: totalCostUsd } : {}),
-                          },
+                          usage: turnUsage,
                         };
                       }
                     }
@@ -1583,12 +1557,7 @@ export class NativeAgentDriver implements AgentDriver {
                       return {
                         content: fullText,
                         cancelled: true,
-                        usage: {
-                          inputTokens: totalInput,
-                          outputTokens: totalOutput,
-                          cacheReadTokens: totalCacheRead,
-                          ...(hasKnownCost ? { costUsd: totalCostUsd } : {}),
-                        },
+                        usage: turnUsage,
                       };
                     }
                     // Fallback mechanical trim on PROJECTED history (preserving context_edit omissions/rewrites)
@@ -1628,12 +1597,7 @@ export class NativeAgentDriver implements AgentDriver {
                           return {
                             content: fullText,
                             cancelled: true,
-                            usage: {
-                              inputTokens: totalInput,
-                              outputTokens: totalOutput,
-                              cacheReadTokens: totalCacheRead,
-                              ...(hasKnownCost ? { costUsd: totalCostUsd } : {}),
-                            },
+                            usage: turnUsage,
                           };
                         }
                       }
@@ -1647,6 +1611,11 @@ export class NativeAgentDriver implements AgentDriver {
               }
             }
 
+            if (callbacks.holdsFiles && !assistantCommitted) {
+              // Some local models cut off in silence what they cannot take.
+              const tooLarge = tooLargeWithFiles();
+              if (tooLarge.isCertain) throw tooLarge;
+            }
             const tools = resolveWireToolsAndEmitDelta();
             const wireHistory = compactionManager.projectMessages(history);
             let activeWireMessageCount = wireHistory.length;
@@ -1902,12 +1871,7 @@ export class NativeAgentDriver implements AgentDriver {
                         return {
                           content: fullText,
                           cancelled: true,
-                          usage: {
-                            inputTokens: totalInput,
-                            outputTokens: totalOutput,
-                            cacheReadTokens: totalCacheRead,
-                            ...(hasKnownCost ? { costUsd: totalCostUsd } : {}),
-                          },
+                          usage: turnUsage,
                         };
                       }
                       if (!racedPre.value.allow) reactiveAllowed = false;
@@ -1929,6 +1893,7 @@ export class NativeAgentDriver implements AgentDriver {
                       trackedReadFiles: [...trackedReadFiles],
                       signal: localAbort.signal,
                       beforeCommit: async (compacted) => {
+                        assertFilesAreWhole(compacted);
                         retryResponse = await invokeWithEndpoint(
                           retryEndpoint,
                           resolvedModel,
@@ -1996,12 +1961,7 @@ export class NativeAgentDriver implements AgentDriver {
                         return {
                           content: fullText,
                           cancelled: true,
-                          usage: {
-                            inputTokens: totalInput,
-                            outputTokens: totalOutput,
-                            cacheReadTokens: totalCacheRead,
-                            ...(hasKnownCost ? { costUsd: totalCostUsd } : {}),
-                          },
+                          usage: turnUsage,
                         };
                       }
                     }
@@ -2011,7 +1971,7 @@ export class NativeAgentDriver implements AgentDriver {
                     rollbackPendingUserTurn();
                     throw reactiveErr;
                   }
-                  if (reactiveErr instanceof ProviderHttpError) {
+                  if (reactiveErr instanceof ProviderHttpError || reactiveErr instanceof MessageTooLargeError) {
                     effectivePrimaryErr = reactiveErr;
                   }
                 }
@@ -2105,7 +2065,7 @@ export class NativeAgentDriver implements AgentDriver {
                       }
                       failedModelsThisTurn.add(fbModel);
                       this.providerHealth.recordCallOutcome(fbProv, fbRot.err);
-                      const safeFbMsg = redactLocalText(
+                      const safeFbMsg = redactKnownValues(
                         fbRot.err instanceof Error ? fbRot.err.message : String(fbRot.err),
                         this.getEffectiveSecretValues(),
                       );
@@ -2140,19 +2100,19 @@ export class NativeAgentDriver implements AgentDriver {
                   }
                   const extraSecrets = this.getEffectiveSecretValues();
                   if (fallbackErrors.length > 0) {
-                    const baseMsg = redactLocalText(
+                    const baseMsg = redactKnownValues(
                       effectivePrimaryErr instanceof Error ? effectivePrimaryErr.message : String(effectivePrimaryErr),
                       extraSecrets,
                     );
                     throw new Error(`${baseMsg} (fallbacks failed: ${fallbackErrors.join('; ')})`);
                   }
                   if (effectivePrimaryErr instanceof Error) {
-                    const safePrimaryMsg = redactLocalText(effectivePrimaryErr.message, extraSecrets);
+                    const safePrimaryMsg = redactKnownValues(effectivePrimaryErr.message, extraSecrets);
                     if (safePrimaryMsg !== effectivePrimaryErr.message) {
                       if (effectivePrimaryErr instanceof ProviderHttpError) {
                         throw new ProviderHttpError(safePrimaryMsg, {
                           statusCode: effectivePrimaryErr.statusCode,
-                          body: redactLocalText(effectivePrimaryErr.body, extraSecrets),
+                          body: redactKnownValues(effectivePrimaryErr.body, extraSecrets),
                           ...(effectivePrimaryErr.retryAfterMs !== undefined ? { retryAfterMs: effectivePrimaryErr.retryAfterMs } : {}),
                           ...(effectivePrimaryErr.errorCode !== undefined ? { errorCode: effectivePrimaryErr.errorCode } : {}),
                         });
@@ -2321,13 +2281,12 @@ export class NativeAgentDriver implements AgentDriver {
                 && !localAbort.signal.aborted
               ) {
                 try {
-                  const extraSecrets = this.getEffectiveSecretValues();
-                  const safePromptForReview = redactLocalText(prompt, extraSecrets).slice(0, 4_000);
+                  const promptForReview = prompt.slice(0, 4_000);
                   let checkNeeded = toolsExecutedThisTurn;
                   if (!checkNeeded) {
                     const app = await completionApplicabilityBattery.run(
                       judgmentPort,
-                      { request: safePromptForReview },
+                      { request: promptForReview },
                       { signal: localAbort.signal },
                     );
                     const cr = app.readings.completion_required;
@@ -2344,15 +2303,15 @@ export class NativeAgentDriver implements AgentDriver {
                       .map((m) => ({
                         role: m.role,
                         ...(m.toolName ? { toolName: m.toolName } : {}),
-                        content: redactLocalText(m.content, extraSecrets).slice(0, 600),
+                        content: m.content.slice(0, 600),
                       }));
                     const review = await responseCompletionBattery.run(
                       judgmentPort,
                       {
-                        request: safePromptForReview,
+                        request: promptForReview,
                         transcript: recentTranscript,
                         tools: tools.map((t) => t.name),
-                        response: redactLocalText(res.text, extraSecrets).slice(0, 8_000),
+                        response: res.text.slice(0, 8_000),
                       },
                       { signal: localAbort.signal },
                     );
@@ -2434,7 +2393,7 @@ export class NativeAgentDriver implements AgentDriver {
               ...(isReadOnlySession ? { isReadOnlySession: true } : {}),
               maxParallelToolCalls, activeRepairContext, signal: localAbort.signal, callbacks,
               exposure: this.options.exposure, taintLedger: this.options.taintLedger,
-              judgmentPort: this.options.judgmentPort, secretValuesProvider: effectiveSecretsProvider,
+              judgmentPort: this.options.judgmentPort,
               requireOsContainment: this.options.requireOsContainment, history,
               turnMessageId: turnAssistantMessageId, trackedReadFiles, trackedModifiedFiles,
             });
@@ -2482,12 +2441,7 @@ export class NativeAgentDriver implements AgentDriver {
           return {
             content: fullText,
             cancelled: localAbort.signal.aborted,
-            usage: {
-              inputTokens: totalInput,
-              outputTokens: totalOutput,
-              cacheReadTokens: totalCacheRead,
-              ...(hasKnownCost ? { costUsd: totalCostUsd } : {}),
-            },
+            usage: turnUsage,
             hitToolRoundLimit,
             toolRoundsExecuted,
           };

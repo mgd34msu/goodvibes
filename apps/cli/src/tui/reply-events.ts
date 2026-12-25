@@ -2,12 +2,15 @@ import {
   describeToolOutput,
   diffOutput,
   holdsOnlyStarted,
+  isSameServer,
   partsOf,
   partTexts,
   partThinking,
   startingCalls,
   type AgentRunRecord,
   type MessageRecord,
+  type ProgramServer,
+  type ProgramServerRef,
   type ToolActivitySummary,
   type ToolOutput,
   type WorkflowRunView,
@@ -55,6 +58,8 @@ export interface ReplyLook {
   readonly showThinking: boolean;
   /** Something was asked since, so agents that did their work are put away. */
   readonly isPast: boolean;
+  /** What came of the sign-ins that MCP servers of the programs need. */
+  readonly programServers?: readonly ProgramServer[] | undefined;
   readonly workOf: (sessionId: string) => AgentWork | undefined;
 }
 
@@ -171,6 +176,20 @@ export function toolBead(
   };
 }
 
+/** The line that an MCP server of the program needs a sign-in; opening it shows what can be done. */
+function serverBead(tool: ToolActivitySummary, server: ProgramServerRef, lane: string, known: ProgramServer | undefined): Bead {
+  const isSettled = known?.signedIn || known?.leftOut;
+  return {
+    kind: 'bead',
+    id: `tool:${tool.callId}`,
+    lane,
+    tool: tool.label,
+    status: isSettled ? 'ok' : 'warn',
+    result: [known?.signedIn ? { text: 'signed in', tone: 'good' } : known?.leftOut ? { text: 'not used', tone: 'plain' } : { text: 'sign in', tone: 'warn' }],
+    server,
+  };
+}
+
 /** What a lane and everything started from it adds up to. */
 interface Sum {
   tools: number;
@@ -256,7 +275,7 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
       return agent?.kind === 'agent' ? workOf(agent.sessionId)?.title : undefined;
     };
     for (const tool of tools.values()) {
-      if (hidden.has(tool.callId)) continue;
+      if (hidden.has(tool.callId) || tool.server) continue;
       sum.tools += 1;
       if (tool.status !== 'error') continue;
       sum.failed += 1;
@@ -306,6 +325,12 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
         const tool = tools.get(part.callId);
         if (!tool || hidden.has(tool.callId)) return;
         joinBranches();
+        const { server } = tool;
+        if (server) {
+          const known = look.programServers?.find((other) => isSameServer(other, server));
+          out.push(cache.bead(tool, `${lane}:${JSON.stringify(known)}`, () => serverBead(tool, server, lane, known)));
+          return;
+        }
         const waitsFor = waitsForAgent(tool.label);
         const title = waitsFor ? agentTitle(waitsFor) : undefined;
         const bead = cache.bead(tool, `${lane}:${isOver}:${title ?? ''}`, () =>

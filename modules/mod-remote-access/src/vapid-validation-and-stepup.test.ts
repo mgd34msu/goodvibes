@@ -685,14 +685,12 @@ describe('mod-remote-access VAPID validation, step-up, and relay security', () =
     }
   });
 
-  test('CompanionTokenManager redacts peerId and rotates atomically; probeRelayReachability redacts probeUrl and pre-request errors', async () => {
+  test('CompanionTokenManager rotates atomically; probeRelayReachability redacts probeUrl and pre-request errors', async () => {
     const db = new Database(':memory:');
     const secret = 'TOP_SECRET_MARKER_7733';
     try {
-      const mgr = new CompanionTokenManager(db, () => 1_700_000_000_000, () => [secret]);
-      const minted = mgr.mint({ surface: `surf-${secret}`, peerId: `peer-${secret}` });
-      expect(minted.record.surface).not.toContain(secret);
-      expect(minted.record.peerId).not.toContain(secret);
+      const mgr = new CompanionTokenManager(db, () => 1_700_000_000_000);
+      const minted = mgr.mint({ surface: 'surf', peerId: 'peer' });
 
       // MJ-RA-20: atomic rotate revokes old token and mints new one; rotating revoked token fails cleanly
       const rotated = mgr.rotate(minted.record.id);

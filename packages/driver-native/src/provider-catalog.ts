@@ -1,5 +1,4 @@
 import type { ReasoningEffort } from '@goodvibes/contracts';
-import { computeUsageCostUsd, resolveModelPricing } from './catalog.ts';
 
 export type ProviderProtocol = 'openai' | 'anthropic' | 'gemini';
 
@@ -35,13 +34,6 @@ export const SUBSCRIPTION_PROVIDERS: ReadonlySet<string> = new Set([
   'kimi-code',
   'opencode-go',
 ]);
-
-export interface ModelPricing {
-  readonly inputPerMillionUsd: number;
-  readonly outputPerMillionUsd: number;
-  readonly contextWindow: number;
-  readonly maxOutputTokens: number;
-}
 
 export const REASONING_BUDGET_TOKENS: Readonly<Record<ReasoningEffort, number>> = {
   none: 0,
@@ -117,29 +109,3 @@ const _googleSpec = BUILTIN_PROVIDERS.find((p) => p.id === 'google');
 if (_googleSpec) _providerEntries.push(['gemini', _googleSpec]);
 
 export const BUILTIN_PROVIDER_MAP: ReadonlyMap<string, BuiltinProviderSpec> = new Map(_providerEntries);
-
-export function getModelPricing(model: string): ModelPricing | undefined {
-  const resolved = resolveModelPricing(model);
-  if (resolved.status !== 'priced') return undefined;
-  return {
-    inputPerMillionUsd: resolved.rates.inputPerMTok,
-    outputPerMillionUsd: resolved.rates.outputPerMTok,
-    contextWindow: resolved.rates.contextWindow,
-    maxOutputTokens: resolved.rates.maxOutputTokens,
-  };
-}
-
-export function estimateCostUsd(
-  model: string,
-  inputTokens: number,
-  outputTokens: number,
-  cacheReadTokens = 0,
-): number | undefined {
-  const freshInput = Math.max(0, inputTokens - cacheReadTokens);
-  const cost = computeUsageCostUsd(model, {
-    inputTokens: freshInput,
-    outputTokens,
-    cacheReadTokens,
-  });
-  return cost === null ? undefined : cost;
-}

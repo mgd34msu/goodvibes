@@ -18,9 +18,6 @@
       "path": "../../packages/kernel"
     },
     {
-      "path": "../../packages/redaction"
-    },
-    {
       "path": "../../packages/sandbox"
     }
   ]

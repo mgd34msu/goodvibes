@@ -19,7 +19,7 @@ GoodVibes v4.3.0 keeps its core spine small and fast by packaging **37 opt-in mo
 | `mod-ci-watch` | `@goodvibes/mod-ci-watch` | Continuous CI workflow & check monitoring |
 | `mod-contracts` | `@goodvibes/mod-contracts` | Verifiable task contracts & acceptance checks |
 | `mod-hooks` | `@goodvibes/mod-hooks` | Lifecycle hooks (`pre-session`, pre/post tool, custom actions) |
-| `mod-observe` | `@goodvibes/mod-observe` | Telemetry, spans, metrics, and cost observability (tier-3 redacted) |
+| `mod-observe` | `@goodvibes/mod-observe` | Telemetry, spans and metrics (tier-3 redacted). The [usage history](providers-and-models.md#usage-history) works without it |
 | `mod-ssh` | `@goodvibes/mod-ssh` | Remote SSH hosts, remote tool execution, and `--ssh` workspaces |
 
 ### Memory, Knowledge & Reuse (6)
@@ -110,7 +110,7 @@ goodvibes mcp serve [--mode <mode> | --autonomy <level>] [--cwd <dir>]
 - **Plugins & Capability Bundles (`@goodvibes/plugin-sdk`, `packages/tools-core/src/plugins/`)**:
   - **Deny-by-Default Capabilities & Content-Bound Trust Tiers**: Plugins declare capabilities across safe (`register.panel`, `filesystem.read`), limited (`register.command`, `register.tool`, `register.provider`, `register.hook`, `register.gateway`, `register.channel`), and high-risk (`filesystem.write`, `network.outbound`, `shell.exec`, `events:read`) sets. Trust grants (`untrusted`, `limited`, `trusted`) are bound to plugin content digests in `plugin-trust.json` so modifying code invalidates prior elevation.
   - **Worker-Isolated QuickJS-WASM Sandbox & Triple-Parser Macro Blocking**: Sandboxed plugins execute inside dedicated Bun Worker threads (`worker-proxy.ts` / `plugin-worker-entry.ts`) backed by QuickJS-WASM and a `SharedArrayBuffer` Atomics interrupt channel, keeping the main daemon event loop responsive even if a plugin spins synchronously. Plugins receive the virtual `@goodvibes/plugin-sdk`, **zero host `process`, `Bun`, `fs`, `child_process`, `fetch`, or `require` globals**, triple-parser import-macro blocking (`TypeScript` AST + `Bun.Transpiler.scanImports` + `@ast-grep/napi`), transitive relative-only import validation confined strictly inside the plugin directory, confined `goodvibes plugin build`, a **64 MiB** heap cap, **256 KiB** stack cap, **10 s** per-invocation interrupt deadline, and rate-limited host bridges.
-  - **Plugin-Scoped Persistent SQLite KV Storage (`api.storage`)**: Every active plugin gets a namespace-isolated persistent key-value API (`api.storage.{get,set,delete,list}`) backed by the daemon's `plugin_kv_storage` SQLite table with per-plugin quotas (max 500 keys, 64 KiB per value, 2 MiB total per plugin), vault secret redaction on write, and automatic cleanup on bundle uninstall.
+  - **Plugin-Scoped Persistent SQLite KV Storage (`api.storage`)**: Every active plugin gets a namespace-isolated persistent key-value API (`api.storage.{get,set,delete,list}`) backed by the daemon's `plugin_kv_storage` SQLite table with per-plugin quotas (max 500 keys, 64 KiB per value, 2 MiB total per plugin) and automatic cleanup on bundle uninstall.
   - **Signed & SHA-256 Pinned Bundles**: Package plugins, skills, hook packs, or policy packs as USTAR bundles with mandatory `--sha256` pinning (`MAX_BUNDLE_BYTES = 64 MiB`, symlink/path-traversal refusal) and Ed25519 manifest + code-digest signing and verification:
     ```sh
     goodvibes plugin init --id my-plugin --kind plugin

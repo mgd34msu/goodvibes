@@ -3,8 +3,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
-import type { DriverStatusRecord } from '@goodvibes/contracts';
+import { dirname, join } from 'node:path';
+import type { DriverStatusRecord, SignInAnswer, SignInMethod } from '@goodvibes/contracts';
 import {
   AcpAgentDriver,
   AcpRequestError,
@@ -14,8 +14,9 @@ import {
   type AcpSubprocessLike,
 } from '@goodvibes/driver-acp';
 import {
+  foldersIn,
   isListedModel,
-  mergeSessionModels,
+  mergeSessionList,
   ProgramSignInNeededError,
   resolveIsolatedHarnessProfileDir,
   spawnExternalProgram,
@@ -29,9 +30,11 @@ import {
   type DriverUsageLimits,
   type FoundProgram,
   type ProgramInstaller,
+  type ProgramRecordFolders,
 } from '@goodvibes/driver-core';
 import {
   ANTIGRAVITY_SIGN_IN_FIRST,
+  ANTIGRAVITY_SIGN_IN_METHODS,
   readAntigravitySettings,
   readAntigravityState,
   removeAntigravityState,
@@ -96,6 +99,11 @@ function defaultAmong(listed: readonly string[], defaultModel: string | undefine
   return listed.filter((id) => id.startsWith(`${defaultModel}-`)).sort((a, b) => b.length - a.length)[0];
 }
 
+/** The models with what can be set for the account's default one, which runs when none is picked. */
+function antigravityList(models: readonly DriverModelInfo[], defaultModel: string | undefined): DriverModelList {
+  return { models, options: models.find(({ id }) => id === defaultModel)?.options };
+}
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
@@ -123,7 +131,7 @@ export interface AntigravityDriverOptions {
   readonly readKey?: AntigravityKeyReader | undefined;
   /** The profile was signed in or out, or it turned out that it is not signed in. */
   readonly onAuthChanged?: ((profileId: string) => void) | undefined;
-  readonly onModels?: ((models: readonly DriverModelInfo[], profileId: string) => void) | undefined;
+  readonly onModels?: ((list: DriverModelList, profileId: string) => void) | undefined;
 }
 
 export class AntigravityAgentDriver implements AgentDriver {
@@ -189,6 +197,19 @@ export class AntigravityAgentDriver implements AgentDriver {
       : `p-${createHash('sha256').update(profileId).digest('hex').slice(0, 16)}`);
     const geminiDir = join(profileDir, 'gemini');
     return { profileDir, geminiDir, appDataDir: join(geminiDir, ANTIGRAVITY_APP_DATA_NAME) };
+  }
+
+  recordFolders(opts?: { readonly profileId?: string | undefined }): ProgramRecordFolders {
+    const home = homedir();
+    const chosen = (process.env['ANTIGRAVITY_DATA_DIR'] ?? '').split(',').map((folder) => folder.trim()).filter(Boolean);
+    const usual = ['antigravity', 'antigravity-cli', 'antigravity-ide', 'antigravity-backup'].map((name) => join(home, '.gemini', name));
+    return {
+      account: this.paths(this.profileId(opts?.profileId)).appDataDir,
+      others: [
+        ...foldersIn(dirname(this.profileFolder('default'))).map((profile) => join(profile, 'gemini', ANTIGRAVITY_APP_DATA_NAME)),
+        ...(chosen.length > 0 ? chosen : [...usual, join(home, '.config', 'antigravity')]),
+      ],
+    };
   }
 
   private acpArgs(paths: AntigravityProfilePaths): readonly string[] {
@@ -376,13 +397,16 @@ export class AntigravityAgentDriver implements AgentDriver {
     return inner instanceof AntigravityError ? inner : err;
   }
 
-  /** Opens a session in an empty folder and puts it on every model once: `agy` names only the thinking levels of the one in use. */
+  /**
+   * Opens a session in an empty folder. `agy` names only the thinking levels of the model in use; those of
+   * the others become known when a conversation runs on them.
+   */
   private async readAccount(check: AntigravityAccountCheck): Promise<AntigravityAccount> {
     const paths = this.paths(check.profileId);
     const cwd = await mkdtemp(join(tmpdir(), 'gv-agy-account-'));
-    let models: readonly DriverModelInfo[] = [];
+    // What the account's conversations have shown of the models stays known.
+    let models = readAntigravityState(paths)?.models ?? [];
     let defaultModel: string | undefined;
-    let hasModels = false;
     let conversation: string | undefined;
     try {
       const session = await this.start(paths, check.auth, { sessionId: 'account', cwd, startSignal: check.signal }, {
@@ -392,25 +416,12 @@ export class AntigravityAgentDriver implements AgentDriver {
         onInitialized: () => check.onInitialized?.(),
         ...(check.exitError ? { exitError: check.exitError } : {}),
         onModels: (offered, current) => {
-          if (!hasModels) defaultModel = current;
-          hasModels = true;
-          models = mergeSessionModels(models, offered);
+          defaultModel ??= current;
+          ({ models } = mergeSessionList({ models }, offered));
         },
       });
       conversation = session.resumeState?.()?.sessionId;
-      const stop = (): void => { void session.stop(); };
-      check.signal.addEventListener('abort', stop, { once: true });
-      try {
-        const others = models.map(({ id }) => id).filter((id) => id !== defaultModel);
-        for (const id of defaultModel && others.length > 0 ? [...others, defaultModel] : others) {
-          if (check.signal.aborted) break;
-          // One it does not take now keeps its place in the list, without thinking levels.
-          await session.setModel?.(id).catch(() => {});
-        }
-      } finally {
-        check.signal.removeEventListener('abort', stop);
-        await session.stop();
-      }
+      await session.stop();
       check.signal.throwIfAborted();
       return { models, ...(defaultModel ? { defaultModel } : {}) };
     } finally {
@@ -456,8 +467,13 @@ export class AntigravityAgentDriver implements AgentDriver {
     return this.flows.getFlow(flowId);
   }
 
-  submitAuthCode(flowId: string, code: string): Promise<DriverAuthFlowSnapshot> {
-    return this.flows.submitCode(flowId, code);
+  async signInMethods(): Promise<readonly SignInMethod[]> {
+    const hasKey = Boolean(await this.options.readKey?.('GEMINI_API_KEY'));
+    return ANTIGRAVITY_SIGN_IN_METHODS.filter(({ id }) => id !== 'gemini-api-key' || hasKey);
+  }
+
+  answerAuthLogin(flowId: string, answer: SignInAnswer): Promise<DriverAuthFlowSnapshot> {
+    return this.flows.submitCode(flowId, answer.kind === 'text' ? answer.text : '');
   }
 
   cancelAuthLogin(flowId: string): Promise<boolean> {
@@ -526,7 +542,7 @@ export class AntigravityAgentDriver implements AgentDriver {
       if (!await this.findProgram()) throw new AntigravityError('Antigravity is not installed.');
       throw new ProgramSignInNeededError(ANTIGRAVITY_SIGN_IN_FIRST);
     }
-    return { models: state.models, account: this.emailOf(profileId) };
+    return { ...antigravityList(state.models, state.defaultModel), account: this.emailOf(profileId) };
   }
 
   async startSession(options: DriverSessionOptions): Promise<DriverSession> {
@@ -556,11 +572,11 @@ export class AntigravityAgentDriver implements AgentDriver {
         // It does not reliably begin on the account's default, and a reopened conversation keeps its model.
         defaultModel: (isReopened) => (isReopened ? undefined : defaultModel()),
         onModels: (offered) => {
-          listed = offered.map(({ id }) => id);
-          models = mergeSessionModels(models, offered);
+          listed = offered.models.map(({ id }) => id);
+          ({ models } = mergeSessionList({ models }, offered));
           const state = readAntigravityState(paths);
           if (state && JSON.stringify(state.models) !== JSON.stringify(models)) writeAntigravityState(paths, { ...state, models });
-          this.options.onModels?.(models, profileId);
+          this.options.onModels?.(antigravityList(models, defaultModel()), profileId);
         },
       });
       if (signal.aborted) {
@@ -589,9 +605,9 @@ export class AntigravityAgentDriver implements AgentDriver {
           throw this.explain(err, profileId);
         }
       },
-      setModel: async (model) => {
+      setModel: async (model, choice) => {
         const name = modelName(model, listed) ?? defaultModel();
-        if (name) await session.setModel?.(name);
+        if (name) await session.setModel?.(name, choice);
       },
     };
   }

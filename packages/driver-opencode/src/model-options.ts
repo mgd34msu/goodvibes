@@ -1,0 +1,114 @@
+/** What can be set for a model of OpenCode: the variant it runs in, and the agent that answers. */
+import type { ModelChoice } from '@goodvibes/contracts';
+import {
+  chosenValue,
+  usableChoice,
+  type DriverChoice,
+  type DriverModelInfo,
+  type DriverModelList,
+  type ModelOption,
+  type OptionValue,
+} from '@goodvibes/driver-core';
+import { readBoundedJsonStrict } from '@goodvibes/sandbox';
+import { LEFT_TO_OPENCODE, listOpenCodeModels, refusalOf, requestOpenCode, type OpenCodeServer } from './session-controls.ts';
+
+const AGENT_OPTION = 'agent';
+const MAX_AGENTS_JSON_BYTES = 1024 * 1024;
+
+/** The agents of OpenCode 1 that can answer a conversation. `plan` is not among them: it belongs to Off. */
+export async function readAgentOption(server: OpenCodeServer): Promise<readonly ModelOption[]> {
+  const response = await requestOpenCode(server, 'GET', '/agent');
+  if (!response.ok) throw new Error(`OpenCode did not list its agents (${await refusalOf(response)}).`);
+  const agents = await readBoundedJsonStrict(response, MAX_AGENTS_JSON_BYTES, 'OpenCode agents');
+  const names: string[] = [];
+  const choices = (Array.isArray(agents) ? agents : []).flatMap((entry: unknown): ModelChoice[] => {
+    if (entry === null || typeof entry !== 'object') return [];
+    const { name, description, mode, hidden }: { name?: unknown; description?: unknown; mode?: unknown; hidden?: unknown } = entry;
+    if (typeof name !== 'string' || !name || (mode !== 'primary' && mode !== 'all') || hidden === true) return [];
+    names.push(name);
+    if (name === 'plan') return [];
+    return [{
+      id: name,
+      name: `${name.charAt(0).toUpperCase()}${name.slice(1)}`,
+      ...(typeof description === 'string' && description ? { description } : {}),
+      fromLevel: 'low',
+    }];
+  });
+  if (choices.length < 2) return [];
+  // OpenCode lists the one it takes by itself first.
+  const byItself = choices.find(({ id }) => id === names[0])?.id;
+  return [{
+    id: AGENT_OPTION,
+    name: 'Agent',
+    description: 'At Off it is always the plan agent.',
+    kind: 'choice',
+    choices,
+    ...(byItself !== undefined ? { default: byItself } : {}),
+  }];
+}
+
+/** Reads something once, and again when it failed. */
+function readOnce<T>(read: () => Promise<T>): () => Promise<T | undefined> {
+  let reading: Promise<T | undefined> | undefined;
+  return () => {
+    reading ??= read().catch(() => {
+      reading = undefined;
+      return undefined;
+    });
+    return reading;
+  };
+}
+
+/** What the user has set in a conversation, as far as its server has it. */
+export class OpenCodeChoices {
+  private readonly models: () => Promise<readonly DriverModelInfo[] | undefined>;
+  private readonly agents: () => Promise<readonly ModelOption[] | undefined>;
+
+  constructor(
+    private chosen: DriverChoice,
+    server: {
+      readonly models: () => Promise<readonly DriverModelInfo[]>;
+      readonly agents: () => Promise<readonly ModelOption[]>;
+    },
+  ) {
+    this.models = readOnce(server.models);
+    this.agents = readOnce(server.agents);
+  }
+
+  set(chosen: DriverChoice): void {
+    this.chosen = chosen;
+  }
+
+  /** What goes with a message to a model. The server is only asked for lists when something was chosen. */
+  async of(model: string | undefined): Promise<{
+    readonly variant?: string | undefined;
+    readonly agent?: string | undefined;
+    readonly refused: readonly OptionValue[];
+  }> {
+    const { reasoningEffort, options = [] } = this.chosen;
+    const hasLevel = model && reasoningEffort && reasoningEffort !== 'none' && reasoningEffort !== LEFT_TO_OPENCODE;
+    const offered = hasLevel ? (await this.models())?.find(({ id }) => id === model)?.options : undefined;
+    const level = offered ? usableChoice({ reasoningEffort }, offered) : undefined;
+    const agent = chosenValue(options, AGENT_OPTION);
+    const agents = agent === undefined ? undefined : await this.agents();
+    const isAgentGone = agents !== undefined && usableChoice({ options }, agents).refused.length > 0;
+    return {
+      variant: level?.effort,
+      agent: typeof agent === 'string' && !isAgentGone ? agent : undefined,
+      refused: [
+        ...(level?.refused ?? []),
+        ...options.filter(({ id }) => id === AGENT_OPTION && isAgentGone),
+      ],
+    };
+  }
+}
+
+/** The models of OpenCode 1 with all that can be set for each, and for the one it takes by itself. */
+export async function readOpenCodeOffer(server: OpenCodeServer): Promise<DriverModelList> {
+  const [models, agents] = await Promise.all([listOpenCodeModels(server), readAgentOption(server).catch(() => [])]);
+  return {
+    models: models.map((model) => ({ ...model, options: [...(model.options ?? []), ...agents] })),
+    // A variant goes with a named model only.
+    options: agents,
+  };
+}

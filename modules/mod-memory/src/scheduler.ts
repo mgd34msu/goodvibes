@@ -1,5 +1,4 @@
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { redactLocalText } from '@goodvibes/redaction';
 import { memoryUsageBattery } from './batteries.ts';
 import type { MemoryConsolidationReceipt, MemoryRecord, MemoryStore } from './index.ts';
 import { unrefTimer } from '@goodvibes/contracts';
@@ -22,7 +21,6 @@ export function formatConsolidationReceipt(receipt: MemoryConsolidationReceipt):
 export interface MemoryUsageTrackerOptions {
   readonly store: MemoryStore;
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
-  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly timeoutMs?: number | undefined;
 }
 
@@ -115,11 +113,6 @@ export class MemoryUsageTracker {
       const timer = setTimeout(() => controller.abort(new DOMException('Memory usage check timed out', 'TimeoutError')), timeoutMs);
       unrefTimer(timer);
       try {
-        const explicitSecrets = this.options.getExtraSecrets?.();
-        const storeSecrets = this.options.store.getExtraSecretsValues();
-        const extraSecrets = explicitSecrets && storeSecrets
-          ? [...explicitSecrets, ...storeSecrets]
-          : (explicitSecrets ?? storeSecrets);
         // Map memory IDs to collision-proof candidate keys so reserved rerank sentinels
         // (e.g. a memory saved with id === 'none') never cause rankTogether() to throw RangeError.
         const candidateKeyToMemoryId = new Map<string, string>();
@@ -128,12 +121,12 @@ export class MemoryUsageTracker {
           candidateKeyToMemoryId.set(candidateKey, r.id);
           return {
             id: candidateKey,
-            content: `${redactLocalText(r.title, extraSecrets)}: ${redactLocalText(r.content, extraSecrets).slice(0, 400)}`,
+            content: `${r.title}: ${r.content.slice(0, 400)}`,
           };
         });
         const ranked = await memoryUsageBattery.rerank(
           port,
-          redactLocalText(responseTrimmed, extraSecrets).slice(0, 3000),
+          responseTrimmed.slice(0, 3000),
           candidates,
           { site: 'mod-memory.usage-tracker', signal: controller.signal },
         );

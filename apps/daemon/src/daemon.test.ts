@@ -640,6 +640,100 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
     }
   });
 
+  test('a conversation keeps what is set for its model, takes it to another model, and a message goes out without what the program refuses', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'gv-model-options-'));
+    const thinking = { id: 'thinking', name: 'Thinking', kind: 'choice' as const, choices: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], default: 'low' };
+    const speed = (fast: string) => ({
+      id: 'speed', name: 'Speed', kind: 'choice' as const, choices: [{ id: 'default', name: 'Standard' }, { id: fast, name: 'Fast', isFast: true }], default: 'default',
+    });
+    const sent: unknown[] = [];
+    let set: unknown;
+    let isRefusing = false;
+    const capabilities = { streaming: true, tools: true, steer: false, rollback: false, usageProbe: false };
+    const codex: AgentDriver = {
+      id: 'codex',
+      displayName: 'Codex',
+      capabilities,
+      async probeStatus() {
+        return { id: 'codex', displayName: 'Codex', installed: true, authenticated: true, models: [], capabilities };
+      },
+      async probeModels() {
+        return { models: [
+          { id: 'big', displayName: 'Big', options: [thinking, speed('priority')] },
+          { id: 'next', displayName: 'Next', options: [thinking, speed('fast')] },
+          { id: 'plain', displayName: 'Plain', options: [thinking] },
+        ] };
+      },
+      async startSession(opts) {
+        let model = opts.model;
+        set = { reasoningEffort: opts.reasoningEffort, options: opts.options ?? [] };
+        return {
+          driverId: 'codex',
+          sessionId: opts.sessionId,
+          async setModel(next, chosen) { model = next; set = chosen; },
+          async setOptions(chosen) { set = chosen; },
+          async sendTurn(_prompt, { onOptionsRefused }) {
+            sent.push([model, set]);
+            if (isRefusing) onOptionsRefused?.([{ id: 'speed', value: 'priority' }]);
+            return { content: 'ok', cancelled: false };
+          },
+          async interrupt() {},
+          async stop() {},
+        };
+      },
+    };
+    const daemon = await startDaemon({ dataDir, port: 0, host: '127.0.0.1', customDrivers: [codex] });
+    const client = new GoodVibesClient({ httpBaseUrl: daemon.url, wsUrl: daemon.wsUrl, token: daemon.token });
+    try {
+      await client.connect();
+      const project = daemon.engine.upsertProject({ name: 'options', path: dataDir });
+      await client.call('drivers.models', { driverId: 'codex' });
+      const create = async (): Promise<SessionRecord> =>
+        await client.call('session.create', { projectId: project.id, title: 'Options', driverId: 'codex', model: 'big' }) as SessionRecord;
+      const { id: sessionId } = await create();
+      const update = async (change: Record<string, unknown>): Promise<SessionRecord & { readonly notice?: string }> =>
+        await client.call('session.update', { sessionId, ...change }) as SessionRecord;
+      const send = async (): Promise<void> => {
+        const isDone = new Promise<void>((resolve) => {
+          const stop = daemon.sink.subscribe(({ event }) => {
+            if (event.type !== 'turn.completed') return;
+            stop();
+            resolve();
+          });
+        });
+        await client.call('turn.send', { sessionId, content: 'go' });
+        await isDone;
+      };
+      const notes = (): string[] => daemon.sink.listMessages(sessionId)
+        .flatMap(({ tools }) => (tools ?? []).filter(({ toolName }) => toolName === 'sandbox_warning').map(({ label }) => label));
+
+      await update({ options: [{ id: 'thinking', value: 'high' }, { id: 'speed', value: 'priority' }] });
+      await send();
+      expect(sent.at(-1)).toEqual(['big', { reasoningEffort: 'high', options: [{ id: 'speed', value: 'priority' }] }]);
+      await expect(update({ options: [{ id: 'speed', value: 'warp' }] })).rejects.toThrow('Big does not have Speed warp');
+
+      // Fast stays fast, whatever the next model calls it.
+      expect((await update({ model: 'next' })).notice).toBeUndefined();
+      await send();
+      expect(sent.at(-1)).toEqual(['next', { reasoningEffort: 'high', options: [{ id: 'speed', value: 'fast' }] }]);
+      expect((await update({ model: 'plain' })).notice).toBe('Plain does not have Speed Fast, so that choice no longer counts.');
+
+      // The first model still has what was set for it, and a new conversation begins with that.
+      await update({ model: 'big' });
+      expect((await create()).options).toEqual([{ id: 'thinking', value: 'high' }, { id: 'speed', value: 'priority' }]);
+      isRefusing = true;
+      await send();
+      await send();
+      expect(notes()).toEqual(['Big did not take Speed Fast, so that choice no longer counts.']);
+      expect(sent.at(-1)).toEqual(['big', { reasoningEffort: 'high', options: [] }]);
+      expect((await create()).options).toEqual([{ id: 'thinking', value: 'high' }]);
+    } finally {
+      client.disconnect();
+      await daemon.stop();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   test('the default program and the model kept for each program apply to new sessions, also after a restart', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'gv-model-persist-'));
     let daemon1 = await startDaemon({ dataDir, port: 0, host: '127.0.0.1' });

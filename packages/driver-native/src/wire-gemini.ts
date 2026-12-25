@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import {
   getToolJsonSchema,
   jsonSchemaToGeminiSchema,
@@ -20,7 +20,6 @@ import {
   MAX_NON_SSE_RESPONSE_BYTES,
   MAX_STREAM_TOOL_CALLS,
   nonEmptyString,
-  providerCostOrFallback,
   readSseLines,
   readWireJsonResponse,
   setHeaderCaseInsensitive,
@@ -281,10 +280,10 @@ export async function callGemini(
           const errRec = asRecord(rawErr);
           const status = classifyGeminiErrorStatus(errRec ?? undefined);
           const errStatus = nonEmptyString(errRec?.['status']);
-          const safeBody = redactLocalText(JSON.stringify(rawErr) ?? 'error', allSecrets);
+          const safeBody = redactKnownValues(JSON.stringify(rawErr) ?? 'error', allSecrets);
           const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(rawErr) ?? errStatus;
           const safeMsg = rawMsg !== undefined
-            ? redactLocalText(rawMsg, allSecrets)
+            ? redactKnownValues(rawMsg, allSecrets)
             : (errRec?.['message'] !== undefined ? safeBody : 'unknown error');
           throw new ProviderHttpError(`Gemini stream error: ${safeMsg}`, {
             statusCode: status,
@@ -307,8 +306,8 @@ export async function callGemini(
           && (!Array.isArray(rawCandidates) || rawCandidates.length === 0)
         ) {
           sawTerminalResponse = true;
-          const safeBody = redactLocalText(JSON.stringify(promptFeedback), allSecrets);
-          const safeMsg = redactLocalText(
+          const safeBody = redactKnownValues(JSON.stringify(promptFeedback), allSecrets);
+          const safeMsg = redactKnownValues(
             typeof promptFeedback?.['blockReasonMessage'] === 'string' ? promptFeedback['blockReasonMessage'] : 'blocked by safety filter',
             allSecrets,
           );
@@ -433,10 +432,6 @@ export async function callGemini(
           }
         }
       }
-      const freshInput = Math.max(0, inputTokens - cacheReadTokens);
-      const costUsd = endpoint.localOnly
-        ? undefined
-        : providerCostOrFallback(model, { inputTokens: freshInput, outputTokens, cacheReadTokens });
       return {
         text,
         toolCalls,
@@ -445,7 +440,7 @@ export async function callGemini(
           inputTokens,
           outputTokens,
           cacheReadTokens,
-          ...(costUsd !== undefined ? { costUsd } : {}),
+          ...(lastThoughtsTokens > 0 ? { thinkingTokens: lastThoughtsTokens } : {}),
         },
       };
     },

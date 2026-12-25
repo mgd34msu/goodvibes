@@ -4,7 +4,6 @@ import { describe, expect, test } from 'bun:test';
 import {
   RELAY_CODE_HEADER,
   RELAY_VIA_HEADER,
-  RelayCodeStore,
   RelayDaemonRegistration,
   RelayIdentityStore,
   RelayReachabilityController,
@@ -612,76 +611,6 @@ describe('mod-remote-access', () => {
     await expect(importRelayIdentityFromJwk(serialized.jwk, {
       x25519Pkcs8Base64Url: validEd.pkcs8Base64Url,
     })).rejects.toThrow(/Invalid X25519 PKCS#8 private key/);
-  });
-
-  test('getExtraSecrets redaction flows through redeemPairingCode, renameDevice, RelayCodeStore.mint, and sibling stores', () => {
-    const db = new Database(':memory:');
-    const extraSecret = 'gv-custom-r10-secret-marker-9876';
-    const getExtraSecrets = () => [extraSecret];
-    try {
-      const svc = new RemoteAccessService(db, () => 1_700_000_000_000, undefined, { getExtraSecrets });
-      try {
-        const offer = svc.createPairingCode({ scopes: ['session:read', 'session:write'] });
-        const redeemed = svc.redeemPairingCode({
-          code: offer.code,
-          deviceName: `Phone (${extraSecret})`,
-          principalId: `user-${extraSecret}`,
-        });
-        expect(redeemed.device.name).not.toContain(extraSecret);
-        expect(redeemed.device.principalId).not.toContain(extraSecret);
-
-        const renamed = svc.renameDevice(redeemed.device.id, `Tablet ${extraSecret}`);
-        expect(renamed).toBe(true);
-        const devices = svc.listDevices();
-        expect(devices).toHaveLength(1);
-        expect(devices[0]!.name).not.toContain(extraSecret);
-        expect(devices[0]!.principalId).not.toContain(extraSecret);
-
-        // RelayCodeStore via RemoteAccessService
-        const rc = svc.relayCodes.mint({
-          deviceId: redeemed.device.id,
-          name: `Relay ${extraSecret}`,
-        });
-        expect(rc.record.name).not.toContain(extraSecret);
-        expect(svc.relayCodes.list()[0]!.name).not.toContain(extraSecret);
-
-        // Standalone RelayCodeStore with options.getExtraSecrets
-        const standaloneStore = new RelayCodeStore(db, () => 1_700_000_000_001, { getExtraSecrets });
-        const rc2 = standaloneStore.mint({
-          deviceId: redeemed.device.id,
-          name: `Standalone ${extraSecret}`,
-        });
-        expect(rc2.record.name).not.toContain(extraSecret);
-
-        // Sibling stores wired from RemoteAccessService also redact extra secrets
-        const regChallenge = svc.stepUp.mintRegistrationChallenge({
-          principalId: `owner-${extraSecret}`,
-          rpId: 'localhost',
-          label: `Key ${extraSecret}`,
-        });
-        expect(regChallenge.principalId).not.toContain(extraSecret);
-        expect(regChallenge.label).not.toContain(extraSecret);
-
-        const comp = svc.companionTokens.mint({ surface: `cli-${extraSecret}` });
-        expect(comp.record.surface).not.toContain(extraSecret);
-
-        const cont = svc.continuations.mint({
-          deviceId: 'local-owner',
-          principalId: `local-${extraSecret}`,
-          targetSurface: `desktop-${extraSecret}`,
-        });
-        expect(cont.record.principalId).not.toContain(extraSecret);
-        expect(cont.record.targetSurface).not.toContain(extraSecret);
-
-        svc.authority.recordRevocation(redeemed.device.id, `revoked-for-${extraSecret}`);
-        const snap = svc.authority.exportSnapshot();
-        expect(snap.revocations.some((r) => r.reason.includes(extraSecret))).toBe(false);
-      } finally {
-        svc.dispose();
-      }
-    } finally {
-      db.close();
-    }
   });
 
   test('RelayServer.onBinary isolates throwing onForwardBinary observer in both c2d and d2c directions', async () => {

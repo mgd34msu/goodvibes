@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { holdsOnlyStarted, type DriverId, type EventEnvelope, type ProjectRecord, type SessionRecord } from '@goodvibes/contracts';
+import { unrefTimer, type DriverId, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
+import type { ExternalProtocolRunRecord } from '@goodvibes/kernel';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
-import { redactExportText, redactLocalText } from '@goodvibes/redaction';
+import { redactExportText } from '@goodvibes/redaction';
 import {
   authorizePrincipalSessionScope,
   buildDefaultExportRedactionContext,
@@ -20,8 +21,10 @@ import {
 } from './auth-principals.ts';
 import { getPrincipalRedactionContext } from './principal-isolation.ts';
 import type { DaemonContext } from './daemon-context.ts';
+import { promptOfSignal } from './execution-runtime.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers } from './http/shared.ts';
+import { OwnReply, type OwnReplyListeners } from './own-reply.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
 
 // ---------------------------------------------------------------------------
@@ -39,6 +42,7 @@ const MAX_PERSISTED_RUNS = 2_000;
 const RUN_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const MAX_OPENAI_SSE_PENDING_BYTES = 4 * 1024 * 1024;
 export const MAX_OPENAI_SSE_PENDING_EVENTS = 512;
+const KEEP_ALIVE_MS = 15_000;
 
 interface TrackedExternalRun {
   readonly id: string;
@@ -51,15 +55,45 @@ interface TrackedExternalRun {
   status: 'queued' | 'running' | 'suspended' | 'completed' | 'failed' | 'canceled';
   output?: string | undefined;
   error?: string | undefined;
+  /** The run's message and the reply to it, once it has been sent. */
+  reply?: OwnReply | undefined;
+  /** What the run waits for before its message is sent. */
+  wait?: RunWait | undefined;
   unsub?: (() => void) | undefined;
   updatedAt: number;
+}
+
+interface RunWait {
+  readonly prompt: string;
+  readonly signalName?: string | undefined;
+  readonly wakeAt?: number | undefined;
+  /** Set once the session itself waits; before that, the run waits for the session to be free. */
+  suspensionId?: string | undefined;
 }
 
 interface TurnCompletionOutcome {
   readonly status: 'completed' | 'failed' | 'canceled';
   readonly content: string;
   readonly error?: string | undefined;
-  readonly turnId?: string | undefined;
+}
+
+const RESTARTED = 'GoodVibes was restarted before the reply was finished.';
+
+const MAY_HAVE_FREED_THE_SESSION: ReadonlySet<string> = new Set([
+  'turn.completed', 'turn.failed', 'turn.cancelled', 'turn.resumed', 'queue.deleted', 'session.updated',
+]);
+
+/** A run as it is stored. While its message waits in the queue, the turn's place holds the id of that message. */
+function runFromRecord({ turnId, ...rest }: ExternalProtocolRunRecord): TrackedExternalRun {
+  return { ...rest, ...(turnId !== undefined && rest.status !== 'queued' ? { turnId } : {}) };
+}
+
+/** Which run a wait of a session belongs to: written into the wait itself, so that it is known after a restart too. */
+function runIdOfWait(suspension: TurnSuspensionRecord): string | undefined {
+  if (!suspension.payloadJson) return undefined;
+  const payload: unknown = JSON.parse(suspension.payloadJson);
+  const runId: unknown = payload && typeof payload === 'object' ? Reflect.get(payload, 'runId') : undefined;
+  return typeof runId === 'string' ? runId : undefined;
 }
 
 function extractTextFromMessageContent(content: unknown): string {
@@ -128,17 +162,20 @@ export class ExternalProtocolsHandler {
 
   private persistRun(run: TrackedExternalRun): void {
     if (this.daemon.sink.isClosed()) return;
-    const secrets = this.daemon.secretValuesProvider();
+    const current = this.runsById.get(run.id);
+    // A caller may give the id of an earlier task to a new one.
+    if (current && current !== run) return;
+    const turnId = run.status === 'queued' ? run.reply?.messageId : run.turnId;
     this.daemon.sink.upsertExternalProtocolRun({
       id: run.id,
       kind: run.kind,
       sessionId: run.sessionId,
       principalKey: run.principalKey,
       ...(run.model !== undefined ? { model: run.model } : {}),
-      ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
+      ...(turnId !== undefined ? { turnId } : {}),
       status: run.status,
-      ...(run.output !== undefined ? { output: redactLocalText(run.output, secrets) } : {}),
-      ...(run.error !== undefined ? { error: redactLocalText(run.error, secrets) } : {}),
+      ...(run.output !== undefined ? { output: run.output } : {}),
+      ...(run.error !== undefined ? { error: run.error } : {}),
       createdAt: run.createdAt,
       updatedAt: run.updatedAt,
     });
@@ -149,28 +186,18 @@ export class ExternalProtocolsHandler {
     if (cached) return cached;
     const persisted = this.daemon.sink.getExternalProtocolRun(id);
     if (!persisted) return undefined;
-    const hydrated: TrackedExternalRun = {
-      id: persisted.id,
-      kind: persisted.kind,
-      sessionId: persisted.sessionId,
-      principalKey: persisted.principalKey,
-      ...(persisted.model !== undefined ? { model: persisted.model } : {}),
-      ...(persisted.turnId !== undefined ? { turnId: persisted.turnId } : {}),
-      status: persisted.status,
-      ...(persisted.output !== undefined ? { output: persisted.output } : {}),
-      ...(persisted.error !== undefined ? { error: persisted.error } : {}),
-      createdAt: persisted.createdAt,
-      updatedAt: persisted.updatedAt,
-    };
+    const hydrated = runFromRecord(persisted);
     this.runsById.set(hydrated.id, hydrated);
-    if (this.runsById.size > MAX_TRACKED_RUNS) {
-      for (const [candidateId, candidate] of this.runsById.entries()) {
-        if (candidateId === hydrated.id || candidate.unsub !== undefined) continue;
-        this.runsById.delete(candidateId);
-        if (this.runsById.size <= MAX_TRACKED_RUNS) break;
-      }
-    }
+    this.forgetOldestRuns(hydrated.id);
     return hydrated;
+  }
+
+  /** What has been read once is kept for the next question. A run that still works or waits is never dropped. */
+  private forgetOldestRuns(except: string): void {
+    for (const [id, run] of this.runsById) {
+      if (this.runsById.size <= MAX_TRACKED_RUNS) return;
+      if (id !== except && run.unsub === undefined) this.runsById.delete(id);
+    }
   }
 
   private reconcilePersistedRunsOnBoot(): void {
@@ -186,53 +213,164 @@ export class ExternalProtocolsHandler {
       limit: MAX_TRACKED_RUNS,
     });
     for (const row of activeRows) {
-      const run: TrackedExternalRun = {
-        id: row.id,
-        kind: row.kind,
-        sessionId: row.sessionId,
-        principalKey: row.principalKey,
-        ...(row.model !== undefined ? { model: row.model } : {}),
-        ...(row.turnId !== undefined ? { turnId: row.turnId } : {}),
-        status: row.status,
-        ...(row.output !== undefined ? { output: row.output } : {}),
-        ...(row.error !== undefined ? { error: row.error } : {}),
-        createdAt: row.createdAt,
-        updatedAt: row.updatedAt,
-      };
+      const run = runFromRecord(row);
       const session = this.daemon.sink.getSession(run.sessionId);
-      if (!session || session.status === 'closed') {
-        run.status = 'canceled';
-        run.updatedAt = now;
-        this.persistRun(run);
-        continue;
-      }
-      const activeSusp = this.daemon.sink.getActiveSuspension(run.sessionId);
-      if (activeSusp?.status === 'suspended') {
-        run.status = 'suspended';
-        run.updatedAt = now;
-        this.runsById.set(run.id, run);
-        this.attachRunLifecycleTracker(run);
-        this.persistRun(run);
-        continue;
-      }
-      // A previously queued/running/suspended run without an active suspension was interrupted
-      // when the previous daemon process exited. If a matching assistant message already landed,
-      // recover its output; otherwise fail cleanly so callers don't poll "running" forever.
-      const detail = this.daemon.sink.getSessionDetail(run.sessionId);
-      const matchingAssistant = detail?.messages
-        .filter((m) => m.role === 'assistant' && !holdsOnlyStarted(m) && m.createdAt >= run.createdAt)
-        .at(-1);
-      if (matchingAssistant) {
-        run.status = 'completed';
-        run.output = matchingAssistant.content;
-        run.updatedAt = now;
-      } else {
-        run.status = 'failed';
-        run.error = 'Interrupted by daemon restart';
-        run.updatedAt = now;
-      }
-      this.persistRun(run);
+      if (!session || session.status === 'closed') this.endRun(run, 'canceled', 'The session was closed.');
+      else if (run.status === 'suspended') this.goOnWaiting(run, activeRows);
+      else this.goOnWithReply(run, session, row.status === 'queued' ? row.turnId : undefined);
     }
+  }
+
+  private goOnWaiting(run: TrackedExternalRun, activeRows: readonly ExternalProtocolRunRecord[]): void {
+    const suspension = this.daemon.sink.getActiveSuspension(run.sessionId);
+    // A wait from 4.3 does not say whose it is. It is that of the last run that began to wait.
+    const newest = activeRows
+      .filter((row) => row.sessionId === run.sessionId && row.status === 'suspended')
+      .reduce((a, b) => (b.createdAt > a.createdAt ? b : a), run);
+    if (!suspension || (runIdOfWait(suspension) ?? newest.id) !== run.id) {
+      this.endRun(run, 'canceled', 'The wait was cancelled.');
+      return;
+    }
+    this.runsById.set(run.id, run);
+    this.followWait(run, { prompt: '', suspensionId: suspension.id });
+  }
+
+  private goOnWithReply(run: TrackedExternalRun, session: SessionRecord, queuedMessageId: string | undefined): void {
+    const { sink } = this.daemon;
+    if (queuedMessageId !== undefined && sink.listQueued(session.id).some((item) => item.id === queuedMessageId)) {
+      this.runsById.set(run.id, run);
+      this.followReply(run, { messageId: queuedMessageId });
+      return;
+    }
+    run.turnId ??= queuedMessageId === undefined ? undefined : sink.getMessage(queuedMessageId)?.turnId;
+    if (run.turnId === undefined) {
+      this.endRun(run, 'failed', RESTARTED);
+      return;
+    }
+    if (session.activeTurnId === run.turnId) {
+      this.runsById.set(run.id, run);
+      this.followReply(run, { messageId: queuedMessageId ?? '', turnId: run.turnId });
+      return;
+    }
+    const found = sink.db.query<{ id: string }, [string, string]>(
+      "SELECT id FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    ).get(session.id, run.turnId);
+    const reply = found ? sink.getMessage(found.id) : undefined;
+    if (reply?.content) run.output = reply.content;
+    if (reply?.deliveryState === 'sent') this.endRun(run, 'completed');
+    else this.endRun(run, 'failed', reply?.error ?? RESTARTED);
+  }
+
+  private endRun(run: TrackedExternalRun, status: 'completed' | 'failed' | 'canceled', error?: string): void {
+    this.detachRunTracker(run);
+    run.wait = undefined;
+    run.status = status;
+    run.error = error;
+    run.updatedAt = this.daemon.clockNow();
+    this.persistRun(run);
+  }
+
+  private updateRun(run: TrackedExternalRun, reply: OwnReply): void {
+    run.reply = reply;
+    run.unsub = reply.isOver ? undefined : () => reply.detach();
+    run.turnId = reply.turnId;
+    run.status = reply.status;
+    if (reply.status === 'completed' || (reply.isOver && reply.content)) run.output = reply.content;
+    run.error = reply.error;
+    run.updatedAt = this.daemon.clockNow();
+    this.persistRun(run);
+  }
+
+  /** Whoever sent the task has gone or may no longer see the session: the task keeps nothing of the reply. */
+  private withholdReply(task: TrackedExternalRun): void {
+    task.output = undefined;
+    this.endRun(task, 'canceled');
+  }
+
+  private sendPromptOfRun(run: TrackedExternalRun, prompt: string, explicitOwnerTurn = true): void {
+    this.detachRunTracker(run);
+    run.wait = undefined;
+    try {
+      const reply = OwnReply.send(this.daemon, run.sessionId, prompt, {
+        explicitOwnerTurn,
+        onChange: (changed) => this.updateRun(run, changed),
+      });
+      this.updateRun(run, reply);
+    } catch (err) {
+      this.endRun(run, 'failed', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private followReply(run: TrackedExternalRun, sent: { readonly messageId: string; readonly turnId?: string | undefined }): void {
+    this.detachRunTracker(run);
+    run.wait = undefined;
+    const reply = OwnReply.follow(this.daemon, run.sessionId, sent, { onChange: (changed) => this.updateRun(run, changed) });
+    this.updateRun(run, reply);
+  }
+
+  /** Lets the session wait for a signal or a time as soon as it is free, and sends the run's message after that. */
+  private followWait(run: TrackedExternalRun, wait: RunWait): void {
+    run.wait = wait;
+    run.unsub = this.daemon.sink.subscribe(({ sessionId, event }) => {
+      if (event.type === 'session.deleted' && event.sessionId === run.sessionId) {
+        this.endRun(run, 'canceled', 'The session was deleted.');
+        return;
+      }
+      if (sessionId !== run.sessionId) return;
+      if (event.type === 'session.updated' && event.session.status === 'closed') {
+        this.endRun(run, 'canceled', 'The session was closed.');
+      } else if (wait.suspensionId === undefined) {
+        // After whatever else follows from this event, such as the next message in the queue going out.
+        if (MAY_HAVE_FREED_THE_SESSION.has(event.type)) queueMicrotask(() => this.beginWait(run, wait));
+      } else if (event.type === 'turn.resumed' && event.suspensionId === wait.suspensionId) {
+        // The message is sent next: `sendAfterWait`.
+        this.detachRunTracker(run);
+      } else if (event.type === 'session.updated' && this.daemon.sink.getActiveSuspension(run.sessionId)?.id !== wait.suspensionId) {
+        this.endRun(run, 'canceled', 'The wait was cancelled.');
+      }
+    });
+  }
+
+  private beginWait(run: TrackedExternalRun, wait: RunWait): void {
+    const { sink, execution } = this.daemon;
+    if (run.wait !== wait || wait.suspensionId !== undefined || sink.isClosed() || !execution) return;
+    if (sink.getSession(run.sessionId)?.status !== 'idle' || sink.listQueued(run.sessionId).length > 0) return;
+    const { id } = execution.suspendSessionTurn({
+      sessionId: run.sessionId,
+      reason: wait.signalName ? `Waiting for signal "${wait.signalName}"` : 'Durable scheduled wakeup',
+      ...(wait.wakeAt !== undefined ? { wakeAt: wait.wakeAt } : {}),
+      ...(wait.signalName ? { signalName: wait.signalName } : {}),
+      payload: { runId: run.id, ...(wait.prompt ? { resumePrompt: wait.prompt } : {}) },
+    });
+    // When its time had already passed, the wait has ended in there and the message has been sent.
+    if (run.wait !== wait) return;
+    wait.suspensionId = id;
+    run.status = 'suspended';
+    run.updatedAt = this.daemon.clockNow();
+    this.persistRun(run);
+  }
+
+  /** The wait of a session is over: sends the message of the run that waited. Undefined when that was no run. */
+  sendAfterWait(suspension: TurnSuspensionRecord, prompt: string, explicitOwnerTurn: boolean): { readonly turnId?: string | undefined } | undefined {
+    const runId = runIdOfWait(suspension);
+    for (const run of this.runsById.values()) {
+      if (!run.wait || (run.id !== runId && run.wait.suspensionId !== suspension.id)) continue;
+      this.sendPromptOfRun(run, prompt, explicitOwnerTurn);
+      return { turnId: run.turnId };
+    }
+    return undefined;
+  }
+
+  /** A signal that comes before the session was free to wait for it. True when a run was waiting for just that. */
+  signalBeforeWait(sessionId: string, signalName: string, payload: unknown): boolean {
+    for (const run of this.runsById.values()) {
+      const { wait } = run;
+      if (run.sessionId !== sessionId || !wait || wait.suspensionId !== undefined) continue;
+      if (wait.signalName !== undefined && wait.signalName !== signalName) continue;
+      this.sendPromptOfRun(run, wait.prompt || promptOfSignal(signalName, payload));
+      return true;
+    }
+    return false;
   }
 
   private checkRateLimit(principalKey: string): { readonly ok: true } | { readonly ok: false; readonly retryAfterSec: number } {
@@ -267,7 +405,6 @@ export class ExternalProtocolsHandler {
     const ctx = getPrincipalRedactionContext(
       principal,
       buildDefaultExportRedactionContext({
-        secretValues: this.daemon.secretValuesProvider(),
         profileValues: this.daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
       }),
     );
@@ -301,10 +438,6 @@ export class ExternalProtocolsHandler {
   }
 
   private trackRun(run: TrackedExternalRun): void {
-    const prev = this.runsById.get(run.id);
-    if (prev && prev !== run) {
-      this.detachRunTracker(prev);
-    }
     this.runsById.set(run.id, run);
     this.persistRun(run);
     this.daemon.sink.pruneExternalProtocolRuns({
@@ -312,14 +445,7 @@ export class ExternalProtocolsHandler {
       maxAgeMs: RUN_RETENTION_MS,
       now: this.daemon.clockNow(),
     });
-    if (this.runsById.size > MAX_TRACKED_RUNS) {
-      const oldest = this.runsById.keys().next().value;
-      if (oldest !== undefined) {
-        const evicted = this.runsById.get(oldest);
-        if (evicted) this.detachRunTracker(evicted);
-        this.runsById.delete(oldest);
-      }
-    }
+    this.forgetOldestRuns(run.id);
   }
 
   private resolveOrCreateSession(
@@ -366,10 +492,9 @@ export class ExternalProtocolsHandler {
     if (!project) {
       return { ok: false, status: 400, message: 'No accessible registered project available to create session' };
     }
-    const safeTitle = redactLocalText(opts.title, this.daemon.secretValuesProvider()).slice(0, 120);
     const created = this.daemon.engine.createSession({
       projectId: project.id,
-      title: safeTitle,
+      title: opts.title.slice(0, 120),
       ...(opts.model ? { model: opts.model } : {}),
       ...(opts.driverId ? { driverId: opts.driverId } : {}),
     });
@@ -424,7 +549,7 @@ export class ExternalProtocolsHandler {
       if (driver.id === 'native') return undefined;
       return `This address answers with GoodVibes' own agent. ${model ?? 'This session'} runs in ${driver.displayName}, which GoodVibes uses only in its own sessions. Choose another model, or start a session in GoodVibes.`;
     } catch (err) {
-      return redactLocalText(err instanceof Error ? err.message : String(err), this.daemon.secretValuesProvider());
+      return err instanceof Error ? err.message : String(err);
     }
   }
 
@@ -648,6 +773,7 @@ export class ExternalProtocolsHandler {
         start: (controller) => {
           let closed = false;
           let normalClosing = false;
+          let keepAlive: ReturnType<typeof setInterval> | undefined;
           const pendingChunks: Uint8Array[] = [];
           let pendingBytes = 0;
           const streamAbort = new AbortController();
@@ -656,6 +782,7 @@ export class ExternalProtocolsHandler {
           const cleanup = (): void => {
             if (closed) return;
             closed = true;
+            clearInterval(keepAlive);
             pendingChunks.length = 0;
             pendingBytes = 0;
             this.daemon.auth.activeSseClients.delete(clientHandle);
@@ -767,6 +894,12 @@ export class ExternalProtocolsHandler {
             return;
           }
 
+          // While the model thinks, nothing else tells the caller, or a proxy in between, that the answer is still coming.
+          keepAlive = setInterval(() => {
+            if (pendingChunks.length === 0) enqueueChunk(encoder.encode(': keepalive\n\n'));
+          }, KEEP_ALIVE_MS);
+          unrefTimer(keepAlive);
+
           run({
             signal: combinedSignal,
             revalidate,
@@ -802,6 +935,7 @@ export class ExternalProtocolsHandler {
     readonly liveAuth: ResolvedRequestAuth;
     readonly sessionId: string;
     readonly prompt: string;
+    readonly onChange?: OwnReplyListeners['onChange'];
   }): Promise<
     | { readonly ok: true; readonly outcome: TurnCompletionOutcome; readonly principal: AuthPrincipal }
     | { readonly ok: false; readonly response: Response }
@@ -868,7 +1002,7 @@ export class ExternalProtocolsHandler {
     try {
       const prePrincipal = revalidate();
       if (!prePrincipal) return { ok: false, response: scopeLost ? forbiddenResponse() : unauthorizedResponse() };
-      outcome = await this.executeTurnAndAwait(sessionId, prompt, combinedSignal);
+      outcome = await this.executeTurnAndAwait(sessionId, prompt, combinedSignal, { onChange: input.onChange });
     } finally {
       cleanup();
     }
@@ -886,122 +1020,53 @@ export class ExternalProtocolsHandler {
     sessionId: string,
     prompt: string,
     signal: AbortSignal,
-    onDelta?: (delta: string) => void,
+    listeners: OwnReplyListeners = {},
   ): Promise<TurnCompletionOutcome> {
     return new Promise<TurnCompletionOutcome>((resolvePromise) => {
-      let settled = false;
-      let targetTurnId: string | undefined;
-      let accumulated = '';
-      let unsub: (() => void) | undefined;
-
-      const finish = (outcome: TurnCompletionOutcome): void => {
-        if (settled) return;
-        settled = true;
-        unsub?.();
-        signal.removeEventListener('abort', onAbort);
-        resolvePromise(outcome);
-      };
-
-      const onAbort = (): void => {
-        try { this.daemon.programActivities.stop(sessionId); } catch { /* ignore */ }
-        finish({ status: 'canceled', content: accumulated, turnId: targetTurnId });
-      };
       if (signal.aborted) {
-        finish({ status: 'canceled', content: '' });
+        resolvePromise({ status: 'canceled', content: '' });
         return;
       }
-      signal.addEventListener('abort', onAbort, { once: true });
-
-      const onEvent = (env: EventEnvelope): void => {
-        const ev = env.event;
-        if (ev.type === 'session.deleted' && (ev.sessionId === sessionId || env.sessionId === sessionId)) {
-          finish({ status: 'canceled', content: accumulated, error: 'Session deleted', turnId: targetTurnId });
-          return;
-        }
-        if (env.sessionId !== sessionId) return;
-        if (ev.type === 'turn.delta') {
-          if (!targetTurnId || ev.turnId === targetTurnId) {
-            accumulated += ev.delta;
-            onDelta?.(ev.delta);
-          }
-        } else if (ev.type === 'turn.completed') {
-          if (!targetTurnId || ev.turnId === targetTurnId) {
-            finish({ status: 'completed', content: ev.content || accumulated, turnId: ev.turnId });
-          }
-        } else if (ev.type === 'turn.failed') {
-          if (!targetTurnId || ev.turnId === targetTurnId) {
-            finish({ status: 'failed', content: accumulated, error: ev.error, turnId: ev.turnId });
-          }
-        } else if (ev.type === 'turn.cancelled') {
-          if (!targetTurnId || ev.turnId === targetTurnId) {
-            finish({ status: 'canceled', content: ev.partialContent || accumulated, turnId: ev.turnId });
-          }
-        }
+      let reply: OwnReply | undefined;
+      const onAbort = (): void => {
+        reply?.stop();
+        resolvePromise({ status: 'canceled', content: reply?.content ?? '' });
       };
-
-      unsub = this.daemon.sink.subscribe(onEvent);
+      const onChange = (changed: OwnReply): void => {
+        listeners.onChange?.(changed);
+        const { status, content, error } = changed;
+        if (status === 'queued' || status === 'running') return;
+        signal.removeEventListener('abort', onAbort);
+        resolvePromise({ status, content, error });
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
       try {
-        const safePrompt = redactLocalText(prompt, this.daemon.secretValuesProvider());
-        const res = this.daemon.engine.sendMessage(sessionId, safePrompt, { explicitOwnerTurn: true });
-        targetTurnId = res.turnId;
+        reply = OwnReply.send(this.daemon, sessionId, prompt, { ...listeners, onChange });
+        if (!reply.isOver) listeners.onChange?.(reply);
       } catch (err) {
-        finish({
-          status: 'failed',
-          content: '',
-          error: err instanceof Error ? err.message : String(err),
-        });
+        signal.removeEventListener('abort', onAbort);
+        resolvePromise({ status: 'failed', content: '', error: err instanceof Error ? err.message : String(err) });
       }
     });
   }
 
-  private attachRunLifecycleTracker(run: TrackedExternalRun): void {
-    this.detachRunTracker(run);
-    const unsub = this.daemon.sink.subscribe((env) => {
-      const ev = env.event;
-      if (ev.type === 'session.deleted' && ev.sessionId === run.sessionId) {
-        if (run.status === 'queued' || run.status === 'running' || run.status === 'suspended') {
-          run.status = 'canceled';
-          run.updatedAt = this.daemon.clockNow();
-          this.persistRun(run);
-        }
-        this.detachRunTracker(run);
-        return;
-      }
-      if (env.sessionId !== run.sessionId) return;
-      if (ev.type === 'turn.started' && (!run.turnId || ev.turnId === run.turnId)) {
-        run.turnId = ev.turnId;
-        run.status = 'running';
-        run.updatedAt = this.daemon.clockNow();
-        this.persistRun(run);
-      } else if (ev.type === 'turn.suspended') {
-        run.status = 'suspended';
-        run.updatedAt = this.daemon.clockNow();
-        this.persistRun(run);
-      } else if (ev.type === 'turn.resumed') {
-        run.status = 'running';
-        run.updatedAt = this.daemon.clockNow();
-        this.persistRun(run);
-      } else if (ev.type === 'turn.completed' && (!run.turnId || ev.turnId === run.turnId)) {
-        run.status = 'completed';
-        run.output = ev.content;
-        run.updatedAt = this.daemon.clockNow();
-        this.persistRun(run);
-        this.detachRunTracker(run);
-      } else if (ev.type === 'turn.failed' && (!run.turnId || ev.turnId === run.turnId)) {
-        run.status = 'failed';
-        run.error = ev.error;
-        run.updatedAt = this.daemon.clockNow();
-        this.persistRun(run);
-        this.detachRunTracker(run);
-      } else if (ev.type === 'turn.cancelled' && (!run.turnId || ev.turnId === run.turnId)) {
-        run.status = 'canceled';
-        run.output = ev.partialContent;
-        run.updatedAt = this.daemon.clockNow();
-        this.persistRun(run);
-        this.detachRunTracker(run);
-      }
-    });
-    run.unsub = unsub;
+  /** Why a reply did not finish, in words for whoever asked for it. */
+  private failureText(outcome: TurnCompletionOutcome, principal: AuthPrincipal): string {
+    return this.redactForExternal(outcome.error ?? (outcome.status === 'canceled' ? 'The reply was stopped.' : 'The reply failed.'), principal);
+  }
+
+  /** What a task has to say: its reply, or why there is none. */
+  private taskText(outcome: TurnCompletionOutcome, principal: AuthPrincipal): string {
+    if (outcome.status === 'completed') return this.redactForExternal(outcome.content, principal);
+    return [this.redactForExternal(outcome.content, principal), this.failureText(outcome, principal)].filter(Boolean).join('\n\n');
+  }
+
+  private chatError(outcome: TurnCompletionOutcome, principal: AuthPrincipal): Record<string, string> {
+    return {
+      message: this.failureText(outcome, principal),
+      type: 'server_error',
+      code: outcome.status === 'canceled' ? 'reply_stopped' : 'reply_failed',
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -1114,20 +1179,22 @@ export class ExternalProtocolsHandler {
             session.id,
             prompt,
             signal,
-            (delta) => {
-              const activePrincipal = revalidate();
-              if (!activePrincipal) return;
-              streamedAnyDelta = true;
-              const safeDelta = this.redactForExternal(delta, activePrincipal);
-              if (safeDelta.length > 0) {
-                sendJson({
-                  id: completionId,
-                  object: 'chat.completion.chunk',
-                  created: createdSec,
-                  model: effectiveModel,
-                  choices: [{ index: 0, delta: { content: safeDelta }, finish_reason: null }],
-                });
-              }
+            {
+              onDelta: (delta) => {
+                const activePrincipal = revalidate();
+                if (!activePrincipal) return;
+                streamedAnyDelta = true;
+                const safeDelta = this.redactForExternal(delta, activePrincipal);
+                if (safeDelta.length > 0) {
+                  sendJson({
+                    id: completionId,
+                    object: 'chat.completion.chunk',
+                    created: createdSec,
+                    model: effectiveModel,
+                    choices: [{ index: 0, delta: { content: safeDelta }, finish_reason: null }],
+                  });
+                }
+              },
             },
           ).then((outcome) => {
             const activePrincipal = revalidate();
@@ -1147,11 +1214,12 @@ export class ExternalProtocolsHandler {
               object: 'chat.completion.chunk',
               created: createdSec,
               model: effectiveModel,
+              ...(outcome.status === 'completed' ? {} : { error: this.chatError(outcome, activePrincipal) }),
               choices: [
                 {
                   index: 0,
                   delta: {},
-                  finish_reason: outcome.status === 'completed' ? 'stop' : 'length',
+                  finish_reason: outcome.status === 'completed' ? 'stop' : 'error',
                 },
               ],
             });
@@ -1170,16 +1238,12 @@ export class ExternalProtocolsHandler {
     });
     if (!managed.ok) return managed.response;
     const { outcome, principal: activePrincipal } = managed;
-    if (outcome.status === 'failed') {
+    if (outcome.status !== 'completed') {
       return helpers.withCors(
         Response.json(
-          {
-            error: {
-              message: this.redactForExternal(outcome.error ?? 'Turn execution failed', activePrincipal),
-              type: 'server_error',
-            },
-          },
-          { status: 500 },
+          { error: this.chatError(outcome, activePrincipal) },
+          // Client libraries send a request again after a 500, which would start anew what was stopped on purpose.
+          { status: 500, headers: outcome.status === 'canceled' ? { 'x-should-retry': 'false' } : {} },
         ),
       );
     }
@@ -1196,7 +1260,7 @@ export class ExternalProtocolsHandler {
             {
               index: 0,
               message: { role: 'assistant', content: safeContent },
-              finish_reason: outcome.status === 'completed' ? 'stop' : 'length',
+              finish_reason: 'stop',
             },
           ],
           usage: {
@@ -1287,20 +1351,11 @@ export class ExternalProtocolsHandler {
         updatedAt: now,
       };
       this.trackRun(run);
-      this.attachRunLifecycleTracker(run);
 
-      const safePrompt = redactLocalText(prompt, this.daemon.secretValuesProvider());
       if (suspendUntil !== undefined || waitForSignal !== undefined) {
-        const susp = this.daemon.execution?.suspendSessionTurn({
-          sessionId: session.id,
-          reason: waitForSignal ? `Waiting for signal "${waitForSignal}"` : 'Durable scheduled wakeup',
-          ...(suspendUntil !== undefined ? { wakeAt: suspendUntil } : {}),
-          ...(waitForSignal ? { signalName: waitForSignal } : {}),
-          ...(safePrompt ? { payload: { resumePrompt: safePrompt } } : {}),
-        });
-        run.status = 'suspended';
-        run.updatedAt = this.daemon.clockNow();
-        this.persistRun(run);
+        const wait: RunWait = { prompt, signalName: waitForSignal, wakeAt: suspendUntil };
+        this.followWait(run, wait);
+        this.beginWait(run, wait);
         return helpers.withCors(
           Response.json(
             {
@@ -1308,7 +1363,7 @@ export class ExternalProtocolsHandler {
               object: 'run',
               session_id: run.sessionId,
               status: run.status,
-              ...(susp ? { suspension_id: susp.id } : {}),
+              ...(wait.suspensionId !== undefined ? { suspension_id: wait.suspensionId } : {}),
               created_at: run.createdAt,
             },
             { status: 202, headers: { 'cache-control': 'no-store' } },
@@ -1316,11 +1371,7 @@ export class ExternalProtocolsHandler {
         );
       }
 
-      const sendRes = this.daemon.engine.sendMessage(session.id, safePrompt, { explicitOwnerTurn: true });
-      run.turnId = sendRes.turnId;
-      run.status = sendRes.queued ? 'queued' : 'running';
-      run.updatedAt = this.daemon.clockNow();
-      this.persistRun(run);
+      this.sendPromptOfRun(run, prompt);
       return helpers.withCors(
         Response.json(
           {
@@ -1362,10 +1413,10 @@ export class ExternalProtocolsHandler {
             object: 'run',
             session_id: run.sessionId,
             ...(run.turnId ? { turn_id: run.turnId } : {}),
-            status: activeSusp?.status === 'suspended' ? 'suspended' : run.status,
+            status: run.status,
             ...(safeOutput !== undefined ? { output: safeOutput } : {}),
             ...(safeError !== undefined ? { error: safeError } : {}),
-            ...(activeSusp ? { suspension: { id: activeSusp.id, status: activeSusp.status, wakeAt: activeSusp.wakeAt, signalName: activeSusp.signalName } } : {}),
+            ...(activeSusp && activeSusp.id === run.wait?.suspensionId ? { suspension: { id: activeSusp.id, status: activeSusp.status, wakeAt: activeSusp.wakeAt, signalName: activeSusp.signalName } } : {}),
             created_at: run.createdAt,
             updated_at: run.updatedAt,
           },
@@ -1474,7 +1525,10 @@ export class ExternalProtocolsHandler {
       if ((livePrincipal.sessionId && task.sessionId !== livePrincipal.sessionId) || !this.canReadSession(livePrincipal, task.sessionId)) {
         return a2aError(-32003, 'Forbidden: caller lacks scope for task session', 403);
       }
-      const safeOut = task.output !== undefined ? this.redactForExternal(task.output, livePrincipal) : undefined;
+      const { status, output, error } = task;
+      const safeOut = status === 'completed' || status === 'failed' || status === 'canceled'
+        ? this.taskText({ status, content: output ?? '', error }, livePrincipal)
+        : undefined;
       return helpers.withCors(
         Response.json(
           {
@@ -1508,16 +1562,7 @@ export class ExternalProtocolsHandler {
       if ((livePrincipal.sessionId && task.sessionId !== livePrincipal.sessionId) || !this.canReadSession(livePrincipal, task.sessionId)) {
         return a2aError(-32003, 'Forbidden: caller lacks scope for task session', 403);
       }
-      try {
-        this.daemon.programActivities.stop(task.sessionId);
-      } catch {
-        // Turn may already be idle/completed
-      }
-      const activeSusp = this.daemon.sink.getActiveSuspension(task.sessionId);
-      if (activeSusp) {
-        this.daemon.sink.resumeSuspension(activeSusp.id, { resumedAt: this.daemon.clockNow(), resumedBy: 'manual' });
-      }
-      this.detachRunTracker(task);
+      task.reply?.stop();
       task.status = 'canceled';
       task.updatedAt = this.daemon.clockNow();
       this.persistRun(task);
@@ -1585,6 +1630,7 @@ export class ExternalProtocolsHandler {
         updatedAt: now,
       };
       this.trackRun(task);
+      const followTask = (reply: OwnReply): void => this.updateRun(task, reply);
 
       if (method === 'tasks/sendSubscribe') {
         return this.createManagedSseResponse({
@@ -1608,31 +1654,30 @@ export class ExternalProtocolsHandler {
               session.id,
               prompt,
               signal,
-              (delta) => {
-                const activePrincipal = revalidate();
-                if (!activePrincipal) return;
-                const safeDelta = this.redactForExternal(delta, activePrincipal);
-                if (!safeDelta) return;
-                sendJson({
-                  jsonrpc: '2.0',
-                  id: rpcId,
-                  result: {
-                    id: task.id,
-                    artifact: {
-                      parts: [{ type: 'text', text: safeDelta }],
-                      append: true,
+              {
+                onChange: followTask,
+                onDelta: (delta) => {
+                  const activePrincipal = revalidate();
+                  if (!activePrincipal) return;
+                  const safeDelta = this.redactForExternal(delta, activePrincipal);
+                  if (!safeDelta) return;
+                  sendJson({
+                    jsonrpc: '2.0',
+                    id: rpcId,
+                    result: {
+                      id: task.id,
+                      artifact: {
+                        parts: [{ type: 'text', text: safeDelta }],
+                        append: true,
+                      },
                     },
-                  },
-                });
+                  });
+                },
               },
             ).then((outcome) => {
               const activePrincipal = revalidate();
               if (!activePrincipal) {
-                task.status = 'canceled';
-                task.output = undefined;
-                task.error = undefined;
-                task.updatedAt = this.daemon.clockNow();
-                this.persistRun(task);
+                this.withholdReply(task);
                 return;
               }
               task.status = outcome.status;
@@ -1640,7 +1685,7 @@ export class ExternalProtocolsHandler {
               task.error = outcome.error;
               task.updatedAt = this.daemon.clockNow();
               this.persistRun(task);
-              const safeFinal = this.redactForExternal(outcome.content, activePrincipal);
+              const safeFinal = this.taskText(outcome, activePrincipal);
               sendJson({
                 jsonrpc: '2.0',
                 id: rpcId,
@@ -1667,13 +1712,10 @@ export class ExternalProtocolsHandler {
         liveAuth,
         sessionId: session.id,
         prompt,
+        onChange: followTask,
       });
       if (!managed.ok) {
-        task.status = 'canceled';
-        task.output = undefined;
-        task.error = undefined;
-        task.updatedAt = this.daemon.clockNow();
-        this.persistRun(task);
+        this.withholdReply(task);
         return managed.response;
       }
       const { outcome, principal: activePrincipal } = managed;
@@ -1682,7 +1724,7 @@ export class ExternalProtocolsHandler {
       task.error = outcome.error;
       task.updatedAt = this.daemon.clockNow();
       this.persistRun(task);
-      const safeOut = this.redactForExternal(outcome.content, activePrincipal);
+      const safeOut = this.taskText(outcome, activePrincipal);
       return helpers.withCors(
         Response.json(
           {

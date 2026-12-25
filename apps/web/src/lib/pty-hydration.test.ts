@@ -59,31 +59,26 @@ describe('PtyStreamWriter hydration, offset deduplication, and reconnect recover
     expect(term.output()).toBe('boot\nstep 1\nstep 2\nstep 3\n');
   });
 
-  test('preserves full contiguous tail across monotonic cross-chunk redaction offsets even when redacted buffer shrinks', () => {
+  test('preserves full contiguous tail when the snapshot holds only the end of what was written', () => {
     const term = new RecordingTerminal();
     const writer = new PtyStreamWriter(term);
 
-    // Chunk 1 emits 41 chars (7-char prefix + 34-char partial secret) -> offset 41
-    const c1 = 'prefix:gv-custom-40char-secret-0123456789';
-    writer.writeChunk({ chunk: c1, offset: c1.length });
-    // Chunk 2 rewrites 34-char staleSuffix into 21-char newSuffix with monotonic offset 41 + 21 = 62
-    const c2 = '[REDACTED]\nDONE_TAIL\n';
-    writer.writeChunk({ chunk: c2, offset: c1.length + c2.length });
-    // Chunk 3 continues monotonically at 62 + 11 = 73
+    const c1 = 'oldest output, no longer in the snapshot\n';
+    const c2 = 'DONE_TAIL\n';
     const c3 = 'AFTER_TAIL\n';
+    writer.writeChunk({ chunk: c1, offset: c1.length });
+    writer.writeChunk({ chunk: c2, offset: c1.length + c2.length });
     writer.writeChunk({ chunk: c3, offset: c1.length + c2.length + c3.length });
-
     expect(writer.getLastWrittenOffset()).toBe(c1.length + c2.length + c3.length);
     expect(term.output()).toBe(c1 + c2 + c3);
 
-    // Reconnect snapshot after chunk 2 has shorter redacted buffer (28 chars) but monotonic totalChars (62)
-    const redactedSnapshot = 'prefix:[REDACTED]\nDONE_TAIL\n';
-    writer.hydrate(redactedSnapshot, c1.length + c2.length, [
+    // Reconnect snapshot after chunk 2 is shorter than the characters counted so far
+    writer.hydrate(c2, c1.length + c2.length, [
       { chunk: c2, offset: c1.length + c2.length },
       { chunk: c3, offset: c1.length + c2.length + c3.length },
     ]);
     expect(writer.getLastWrittenOffset()).toBe(c1.length + c2.length + c3.length);
-    expect(term.output()).toBe(`${redactedSnapshot}${c3}`);
+    expect(term.output()).toBe(c2 + c3);
   });
 
   test('stripTerminalDeviceQueries handles pathological unterminated 8-bit C1 OSC/DCS sequences in linear time', () => {

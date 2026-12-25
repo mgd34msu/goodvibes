@@ -279,9 +279,24 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
       expect(left.result).toEqual({ kind: 'exit', exitCode: 130 });
       expect(left.calls.map((c) => c.method)).toEqual(['workspace.trust.status']);
 
-      const refused = await startAtQuestion(['--yolo'], 'n\n');
-      expect(refused.result.kind).toBe('interactive');
-      expect(refused.calls).toContainEqual({ method: 'workspace.trust.set', params: { path: '/tmp/proj', trusted: false } });
+      // YOLO is only for a trusted folder; any other level counts either way.
+      const levelsSet = (started: { readonly calls: readonly { readonly method: string; readonly params: unknown }[] }) =>
+        started.calls.filter((c) => c.method === 'session.setOverrides').map((c) => c.params);
+      for (const flags of [['--yolo'], ['--autonomy', 'yolo']]) {
+        const refused = await startAtQuestion(flags, 'n\n');
+        expect(refused.calls).toContainEqual({ method: 'workspace.trust.set', params: { path: '/tmp/proj', trusted: false } });
+        expect(levelsSet(refused)).toEqual([]);
+        expect(refused.result).toMatchObject({
+          kind: 'interactive',
+          activeAutonomyLevel: undefined,
+          activeModeOverride: undefined,
+          startNote: expect.stringContaining('This folder is not trusted, so YOLO is not used.'),
+        });
+      }
+      expect(levelsSet(await startAtQuestion(['--yolo'], 'y\n'))).toEqual([{ sessionId: sess.id, permissionMode: 'yolo' }]);
+      const refusedAtMax = await startAtQuestion(['--autonomy', 'max'], 'n\n');
+      expect(levelsSet(refusedAtMax)).toEqual([{ sessionId: sess.id, autonomyLevel: 'max' }]);
+      expect(refusedAtMax.result).not.toHaveProperty('startNote');
 
       const trusted = await startAtQuestion(['--trust'], '');
       expect(trusted.printed).not.toContain('Trust workspace');

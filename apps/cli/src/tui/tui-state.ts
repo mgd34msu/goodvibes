@@ -466,6 +466,8 @@ export interface FullScreenTuiDeps {
   /** Replaces the desktop as what opens a file; false when nothing could. */
   readonly openFile?: ((path: string) => boolean) | undefined;
   readonly initialPrompt?: string | undefined;
+  /** Said once in the open chat; it isn't kept with the session. */
+  readonly startNote?: string | undefined;
   readonly onSessionChanged?: ((id: string) => void) | undefined;
   readonly onModeOverrideChanged?: ((mode: PermissionMode | undefined) => void) | undefined;
   readonly onAutonomyLevelChanged?: ((level: AutonomyLevel | undefined) => void) | undefined;

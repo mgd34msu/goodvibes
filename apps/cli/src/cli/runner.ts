@@ -343,6 +343,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         session: sessionResult.session,
         activeAutonomyLevel: sessionResult.activeAutonomyLevel,
         activeModeOverride: sessionResult.activeModeOverride,
+        startNote: sessionResult.startNote,
         out,
         errOut,
       });

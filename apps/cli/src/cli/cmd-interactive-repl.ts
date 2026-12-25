@@ -162,6 +162,8 @@ export interface InlineReplSessionInput {
   readonly persistedHistory: readonly string[];
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
+  /** Said once under the status line. */
+  readonly startNote?: string | undefined;
 }
 
 /** Readline's own method for all it shows, which its types leave out. */
@@ -298,6 +300,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     writeInline(`GoodVibes v4 (${CLI_VERSION}) — Accessible screen-reader mode\n`);
   }
   printStatus();
+  if (input.startNote) writeInline(`${input.startNote}\n`);
   if (state.agentPaneOpen) {
     const f = await activeClient.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {});
     writeInline(renderAgentCockpitPane(true, f.nodes, { approvals: snapshot.approvals, theme: getEffectiveTheme() }));

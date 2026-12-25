@@ -1,9 +1,33 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { getAutonomyLevelSpec, type AutonomyLevel } from '@goodvibes/contracts';
 import type { ParsedCliArgs } from '../cli-args.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
+
+/** What the chat says when it opens without the YOLO that was typed. */
+export function withoutYoloText(opensAt: AutonomyLevel): string {
+  return `This folder is not trusted, so YOLO is not used. The chat opens at ${getAutonomyLevelSpec(opensAt).label}. Start with --trust --yolo to trust the folder and use YOLO.`;
+}
+
+export type WorkspaceTrustAnswer =
+  /** The start ends here. */
+  | { readonly exitCode: number }
+  /** `isRefused`: the user has said now or earlier that the folder is not trusted. */
+  | { readonly isRefused: boolean };
+
+async function trustOf(client: GoodVibesClient, path: string): Promise<'trusted' | 'untrusted' | 'unknown' | undefined> {
+  const check = await client
+    .call<{ status?: 'trusted' | 'untrusted' | 'unknown' }>('workspace.trust.status', { path })
+    .catch(() => null);
+  return check?.status;
+}
+
+/** Whether the user has said that this folder is not trusted. */
+export async function isFolderRefused(client: GoodVibesClient, path: string): Promise<boolean> {
+  return await trustOf(client, path) === 'untrusted';
+}
 
 /**
  * One-time interactive workspace folder trust prompt for unseen directories on real TTYs
@@ -11,7 +35,7 @@ import type { CliRunOptions } from './cmd-mcp.ts';
  * SSH sessions, or piped/synthetic non-TTY streams without repo-local skills.
  *
  * Asked before anything is made for this start: closing the window at the question leaves no session and
- * no level behind. Gives back the exit code when the start ends here.
+ * no level behind.
  */
 export async function askWorkspaceTrust(input: {
   readonly options: CliRunOptions;
@@ -19,7 +43,7 @@ export async function askWorkspaceTrust(input: {
   readonly cwd: string;
   readonly client: GoodVibesClient;
   readonly out: (s: string) => void;
-}): Promise<number | undefined> {
+}): Promise<WorkspaceTrustAnswer> {
   const { options, parsed, cwd, client, out } = input;
   const isInteractiveTty = options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
   const inputStream = (options.stdin ?? process.stdin) as NodeJS.ReadableStream & {
@@ -44,12 +68,10 @@ export async function askWorkspaceTrust(input: {
     || parsed.continueLast
     || !(isRealTtyInput || hasRepoLocalSkills)
   ) {
-    return undefined;
+    return { isRefused: false };
   }
-  const trustCheck = await client
-    .call<{ status?: 'trusted' | 'untrusted' | 'unknown'; trusted?: boolean }>('workspace.trust.status', { path: cwd })
-    .catch(() => null);
-  if (trustCheck?.status !== 'unknown') return undefined;
+  const known = await trustOf(client, cwd);
+  if (known !== 'unknown') return { isRefused: known === 'untrusted' };
 
   out(`Trust workspace ${sanitizeDisplayText(cwd)}? [Y/n] `);
   let interrupted = false;
@@ -106,7 +128,7 @@ export async function askWorkspaceTrust(input: {
         inputStream.once('error', onEnd);
         inputStream.resume?.();
       });
-  if (interrupted) return 130;
+  if (interrupted) return { exitCode: 130 };
   const normAns = answer.trim().toLowerCase();
   const trusted = !ended && (normAns === '' || normAns === 'y' || normAns === 'yes');
   if (ended) out('\n');
@@ -118,5 +140,5 @@ export async function askWorkspaceTrust(input: {
         : `Kept workspace ${sanitizeDisplayText(cwd)} restricted (repo-local skills inactive).\n`,
     );
   }
-  return ended || inputStream.readableEnded ? 0 : undefined;
+  return ended || inputStream.readableEnded ? { exitCode: 0 } : { isRefused: !trusted };
 }

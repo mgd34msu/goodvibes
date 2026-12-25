@@ -2869,6 +2869,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     triggerPaletteProbe();
 
     syncSpinner();
+    if (deps.startNote) appendTextToTranscript(tui, deps.startNote);
     renderNow();
 
     deps.onReadyController?.({

@@ -63,6 +63,7 @@ export interface RunInteractiveCliSessionInput {
   readonly session: SessionRecord;
   readonly activeAutonomyLevel: AutonomyLevel | undefined;
   readonly activeModeOverride: PermissionMode | undefined;
+  readonly startNote?: string | undefined;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
 }
@@ -671,6 +672,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       ...(parsed.prompt?.trim()
         ? { initialPrompt: parsed.prompt.trim() }
         : {}),
+      startNote: input.startNote,
       onSessionChanged: (id) => {
         state.activeSessionId = id;
         state.activeModeOverride = undefined;
@@ -723,6 +725,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       persistedHistory,
       out,
       errOut,
+      startNote: input.startNote,
     });
   } finally {
     usageMachines.disconnect();

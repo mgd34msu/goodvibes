@@ -3,6 +3,7 @@ import { basename, join } from 'node:path';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
+  permissionModeToAutonomyLevel,
   type AutonomyLevel,
   type DriverId,
   type PermissionMode,
@@ -22,7 +23,7 @@ import { folderOfSession } from '../session-folder.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
-import { askWorkspaceTrust } from './workspace-trust-question.ts';
+import { askWorkspaceTrust, isFolderRefused, withoutYoloText } from './workspace-trust-question.ts';
 
 export const SHARED_DAEMON_RESTRICTED_CONFIG_PREFIXES = [
   'permissions.',
@@ -73,7 +74,12 @@ export type SessionPrepOrRunResult =
       readonly session: SessionRecord;
       readonly activeAutonomyLevel: AutonomyLevel | undefined;
       readonly activeModeOverride: PermissionMode | undefined;
+      /** Something to say about this start once the chat is open. */
+      readonly startNote?: string | undefined;
     };
+
+const setsYolo = (override: { readonly key: string; readonly value: unknown }): boolean =>
+  ['autonomy.level', 'permissions.mode'].includes(override.key.toLowerCase()) && override.value === 'yolo';
 
 /**
  * Apply transient `-c/--config` overrides, handle `acp`, resolve/create session, apply
@@ -116,9 +122,18 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     explicitResumeSessionId,
   } = intakePrep;
 
+  let isWithoutYolo = false;
   if (parsed.command !== 'run' && parsed.command !== 'acp') {
-    const exitCode = await askWorkspaceTrust({ options, parsed, cwd, client: activeClient, out });
-    if (exitCode !== undefined) return { kind: 'exit', exitCode };
+    const answer = await askWorkspaceTrust({ options, parsed, cwd, client: activeClient, out });
+    if ('exitCode' in answer) return { kind: 'exit', exitCode: answer.exitCode };
+    const wantsYolo = parsed.mode === 'yolo' || parsed.autonomy === 'yolo' || (parsed.configOverrides ?? []).some(setsYolo);
+    if (wantsYolo && !parsed.trust && !parsed.sshTarget) {
+      // Nobody is asked about the folder of a continued session, but what was said about it counts.
+      const continuedId = parsed.resumeSessionId ?? (parsed.continueLast ? snapshot.sessions[0]?.id : undefined);
+      isWithoutYolo = continuedId
+        ? await isFolderRefused(activeClient, folderOfSession(activeClient, continuedId, cwd))
+        : answer.isRefused;
+    }
   }
 
   // Apply explicit `-c/--config` overrides (restored in `finally`), NEVER mutating global security-sensitive
@@ -140,6 +155,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
         ),
       };
     }
+    if (isWithoutYolo && setsYolo(ov)) continue;
     let prevBaseline: { readonly exists: boolean; readonly value: unknown } | undefined;
     if (!lifecycle.priorConfigToRestore.has(ov.key)) {
       // Fail closed if baseline cannot be read so a transient RPC error never records
@@ -307,9 +323,10 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
 
   // Apply transient per-session overrides (`--mode`, `--autonomy`, `--effort`, `--system-prompt`) via owner-only RPCs
   // (NEVER mutate global daemon autonomy/permission settings for transient CLI flags!)
-  const activeAutonomyLevel: AutonomyLevel | undefined = parsed.autonomy;
-  const activeModeOverride: PermissionMode | undefined = parsed.mode ?? (parsed.autonomy ? autonomyLevelToPermissionMode(parsed.autonomy) : undefined);
-  if (parsed.mode || parsed.autonomy || parsed.effort || parsed.systemPrompt) {
+  const mode = isWithoutYolo && parsed.mode === 'yolo' ? undefined : parsed.mode;
+  const activeAutonomyLevel: AutonomyLevel | undefined = isWithoutYolo && parsed.autonomy === 'yolo' ? undefined : parsed.autonomy;
+  const activeModeOverride: PermissionMode | undefined = mode ?? (activeAutonomyLevel ? autonomyLevelToPermissionMode(activeAutonomyLevel) : undefined);
+  if (mode || activeAutonomyLevel || parsed.effort || parsed.systemPrompt) {
     const ovRes = await activeClient.call<{
       ok: boolean;
       previous?: {
@@ -320,8 +337,8 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
       } | null;
     }>('session.setOverrides', {
       sessionId: session.id,
-      ...(parsed.mode ? { permissionMode: parsed.mode } : {}),
-      ...(parsed.autonomy ? { autonomyLevel: parsed.autonomy } : {}),
+      ...(mode ? { permissionMode: mode } : {}),
+      ...(activeAutonomyLevel ? { autonomyLevel: activeAutonomyLevel } : {}),
       ...(parsed.effort ? { reasoningEffort: parsed.effort } : {}),
       ...(parsed.systemPrompt ? { systemPrompt: parsed.systemPrompt } : {}),
     });
@@ -378,11 +395,16 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
     return { kind: 'exit', exitCode };
   }
 
+  const opensAt = activeAutonomyLevel
+    ?? (activeModeOverride ? permissionModeToAutonomyLevel(activeModeOverride) : undefined)
+    ?? snapshot.autonomyLevel
+    ?? permissionModeToAutonomyLevel(snapshot.permissionMode);
   return {
     kind: 'interactive',
     project,
     session,
     activeAutonomyLevel,
     activeModeOverride,
+    ...(isWithoutYolo && opensAt !== 'yolo' ? { startNote: withoutYoloText(opensAt) } : {}),
   };
 }

@@ -40,6 +40,7 @@ import type {
   ImportEncryptedHomeBackupOptions,
   ImportEncryptedHomeBackupResult,
   MasterKeyStorageMode,
+  MissingPluginHome,
 } from '@goodvibes/secrets';
 import { emitUsageError, resolveGoodVibesV4HomeFast } from './cli/args-parse.ts';
 import { readLiveDiscovery } from './cli-daemon-bootstrap.ts';
@@ -388,9 +389,13 @@ function formatExportText(res: ExportEncryptedHomeBackupResult): string {
     `  Databases included:  ${res.includedDatabases.length > 0 ? res.includedDatabases.join(', ') : 'none'}`,
     `  Files included:      ${res.includedFiles.length}`,
     `  Outbox quarantined:  ${res.outboxQuarantined}`,
+    ...formatMissingPluginHomes(res.missingPluginHomes),
     '',
   ].join('\n');
 }
+
+const formatMissingPluginHomes = (missing: readonly MissingPluginHome[]): readonly string[] => missing.map(({ kind, id, reason }) =>
+  `  Not in the backup:   the home folder of the ${kind === 'plugin' ? 'plugin' : 'hook pack'} "${sanitizeDisplayText(id)}": ${sanitizeDisplayText(reason)}`);
 
 function formatImportText(res: ImportEncryptedHomeBackupResult): string {
   const lines = [
@@ -410,7 +415,7 @@ function formatImportText(res: ImportEncryptedHomeBackupResult): string {
   if (res.clearedHostBoundTables.length > 0) {
     lines.push(`  Cleared host tables: ${res.clearedHostBoundTables.join(', ')}`);
   }
-  lines.push('');
+  lines.push(...formatMissingPluginHomes(res.missingPluginHomes), '');
   return lines.join('\n');
 }
 
@@ -600,7 +605,7 @@ export async function runBackupCommand(
   };
 
   try {
-    const { exportEncryptedHomeBackup, importEncryptedHomeBackup } = await import('@goodvibes/secrets');
+    const { exportEncryptedHomeBackup, importEncryptedHomeBackup, readMissingPluginHomes } = await import('@goodvibes/secrets');
 
     if (subcommand === 'export') {
       const outArg = positionals[0];
@@ -853,6 +858,7 @@ export async function runBackupCommand(
           outFile: archivePath,
           bytesWritten: rawBytes.byteLength,
           imported: false,
+          missingPluginHomes: readMissingPluginHomes(archivePath, capturedPassphrase),
         };
         if (output === 'json' || output === 'stream-json') {
           out(`${JSON.stringify({ schemaVersion: 1, ok: true, action: 'transfer', ...downloadSummary }, null, 2)}\n`);
@@ -861,6 +867,7 @@ export async function runBackupCommand(
             'Encrypted home backup downloaded:',
             `  Source:  ${sanitizeDisplayText(parsedUrl.origin)}`,
             `  Archive: ${sanitizeDisplayText(archivePath)} (${rawBytes.byteLength} bytes)`,
+            ...formatMissingPluginHomes(downloadSummary.missingPluginHomes),
             '  Next:    Run `goodvibes backup import <archive> --mode migrate|clone` to restore.',
             '',
           ].join('\n'));

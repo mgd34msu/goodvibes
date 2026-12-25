@@ -72,6 +72,22 @@ export const sharedTmp = (folder: string): SharedTmp => ({
   poolInTmp: diskOf(folder) === diskOf(TMP) ? null : join(TMP, `.goodvibes-${process.getuid?.() ?? 0}`),
 });
 
+/** Lets the owner change every folder in `folder`: Go, for one, takes that right away from the folders of its packages. */
+async function openUp(folder: string): Promise<void> {
+  await chmod(folder, 0o700);
+  for (const entry of await readdir(folder, { withFileTypes: true })) if (entry.isDirectory()) await openUp(join(folder, entry.name));
+}
+
+async function removeWithContents(path: string): Promise<void> {
+  try {
+    await rm(path, { recursive: true, force: true });
+  } catch (err) {
+    if (!lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) throw err;
+    await openUp(path);
+    await rm(path, { recursive: true, force: true });
+  }
+}
+
 /** Deletes what the commands of a session have left in `/tmp`, unless something else has its name by now. */
 async function removeFromTmp(folder: string): Promise<void> {
   let lines: string[];
@@ -86,7 +102,7 @@ async function removeFromTmp(folder: string): Promise<void> {
     if (!id || !name) continue;
     const path = join(TMP, name.replace(/\\(.)/g, (_, char: string) => (char === 'n' ? '\n' : char)));
     const st = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-    if (st && dirname(path) === TMP && `${st.ino}.${st.birthtimeNs / NS}.${st.birthtimeNs % NS}` === id) await rm(path, { recursive: true, force: true });
+    if (st && dirname(path) === TMP && `${st.ino}.${st.birthtimeNs / NS}.${st.birthtimeNs % NS}` === id) await removeWithContents(path);
   }
 }
 
@@ -99,12 +115,6 @@ const sharedBy = (all: string, links: readonly Dirent[]): ReadonlySet<string> =>
       return [];
     }
   }));
-
-/** Lets the owner change every folder in `folder`: Go, for one, takes that right away from the folders of its packages. */
-async function openUp(folder: string): Promise<void> {
-  await chmod(folder, 0o700);
-  for (const entry of await readdir(folder, { withFileTypes: true })) if (entry.isDirectory()) await openUp(join(folder, entry.name));
-}
 
 /** What is being deleted has a name that no session can have. */
 const DISCARDED = '.old-';
@@ -124,13 +134,7 @@ function moveAway(folder: string, all: string): string | null {
 
 async function deleteFolder(folder: string): Promise<void> {
   await removeFromTmp(folder);
-  try {
-    await rm(folder, { recursive: true, force: true });
-  } catch (err) {
-    if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) throw err;
-    await openUp(folder);
-    await rm(folder, { recursive: true, force: true });
-  }
+  await removeWithContents(folder);
 }
 
 /**

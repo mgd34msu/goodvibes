@@ -14,8 +14,6 @@ export interface UserCommitOptions {
   readonly trustOf?: ((folder: string) => { readonly folder: string; readonly isTrusted: boolean }) | undefined;
   /** The user has switched the sandbox off. */
   readonly isSandboxOff?: (() => boolean) | undefined;
-  /** What hooks get as `/tmp`, see `sessionFolder`. With it, what they write to the home folder is kept. */
-  readonly hookFolder?: (() => string | undefined) | undefined;
 }
 
 interface Place {
@@ -96,9 +94,7 @@ export class UserCommits {
         throw new Error(`Git can't use the hooks in its settings for this folder. Nothing was committed.\n\n${hooks.fault}`);
       }
       const hookRun = hooks.programs.length > 0 && isTrusted
-        ? new CommitHookRun({
-            hooks, ...place, contained: isGitContained(this.containment), useSandbox: !this.options.isSandboxOff?.(), sessionFolder: this.options.hookFolder?.(),
-          })
+        ? new CommitHookRun({ hooks, ...place, contained: isGitContained(this.containment), useSandbox: !this.options.isSandboxOff?.() })
         : undefined;
       under = { id, startedAt: Date.now(), hooks, hookRun, stoppedBy: null };
       this.underWay.set(place.worktree, under);

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Activity, BarChart3, Download, RefreshCw, Send, Sliders } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { errMsg } from '../lib/rpc-helpers.ts';
+import { errMsg, previewJson } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -11,14 +11,6 @@ export interface ObservabilityOperatorPanelProps {
   readonly client: GoodVibesClient | null;
   readonly connected: boolean;
   readonly onNotify?: ((msg: string, tone?: 'info' | 'success' | 'error') => void) | undefined;
-}
-
-function previewJson(value: unknown): string {
-  try {
-    return JSON.stringify(value, null, 2).slice(0, 4000);
-  } catch {
-    return String(value);
-  }
 }
 
 export function ObservabilityOperatorPanel(props: ObservabilityOperatorPanelProps) {

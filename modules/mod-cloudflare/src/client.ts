@@ -17,6 +17,7 @@ import {
   MAX_CLOUDFLARE_RESPONSE_BYTES,
   MAX_DISCOVERY_ITEMS,
 } from './constants.ts';
+import { type CloudflareDnsRecordInput, dnsRecordBody, dnsRecordOf, isProxiable, type RawDnsRecord } from './dns-content.ts';
 import {
   assertCloudflareSlug,
   assertValidDnsRecordName,
@@ -1065,120 +1066,28 @@ export class CloudflareApiClient {
     if (filter?.type) query['type'] = filter.type;
     if (filter?.name) query['name'] = assertValidDnsRecordName(filter.name);
     if (filter?.match) query['match'] = filter.match;
-    const rows = await this.requestPaginated<{ id?: string; type?: string; name?: string; content?: string; proxied?: boolean; ttl?: number; comment?: string }>(
+    const rows = await this.requestPaginated<RawDnsRecord>(
       `/zones/${id}/dns_records`,
       { query },
       { maxItems: DEFAULT_PAGINATED_MAX_ITEMS, perPage: 100 },
     );
-    return rows.map((r) => ({
-      id: String(r.id ?? ''),
-      type: String(r.type ?? ''),
-      name: String(r.name ?? ''),
-      content: String(r.content ?? ''),
-      proxied: Boolean(r.proxied),
-      ...(typeof r.ttl === 'number' ? { ttl: r.ttl } : {}),
-      ...(typeof r.comment === 'string' ? { comment: r.comment } : {}),
-    }));
+    return rows.map((r) => dnsRecordOf(r));
   }
 
-  async createDnsRecord(input: {
-    readonly zoneId: string;
-    readonly type: 'A' | 'AAAA' | 'CNAME' | 'TXT';
-    readonly name: string;
-    readonly content: string;
-    readonly proxied?: boolean | undefined;
-    readonly ttl?: number | undefined;
-    readonly comment?: string | undefined;
-  }): Promise<CloudflareDnsRecord> {
+  async createDnsRecord(input: CloudflareDnsRecordInput & { readonly zoneId: string }): Promise<CloudflareDnsRecord> {
     const zoneId = assertCloudflareSlug(input.zoneId, 'zoneId');
-    const name = assertValidDnsRecordName(input.name);
-    const content = cleanString(input.content);
-    if (!content) {
-      throw new CloudflareControlPlaneError('DNS record content cannot be empty', 'CLOUDFLARE_INVALID_DNS_CONTENT', 400);
-    }
-    if (input.type === 'TXT' && input.proxied === true) {
-      throw new CloudflareControlPlaneError(
-        'Cloudflare TXT DNS records cannot be proxied (proxied must be false or omitted)',
-        'CLOUDFLARE_INVALID_DNS_PROXIED',
-        400,
-      );
-    }
-    const proxied = input.type === 'TXT' ? false : (input.proxied ?? true);
-    const r = await this.request<{ id?: string; type?: string; name?: string; content?: string; proxied?: boolean; ttl?: number; comment?: string }>(
-      `/zones/${zoneId}/dns_records`,
-      {
-        method: 'POST',
-        body: {
-          type: input.type,
-          name,
-          content,
-          proxied,
-          ...(input.ttl !== undefined ? { ttl: input.ttl } : {}),
-          ...(input.comment !== undefined ? { comment: input.comment } : {}),
-        },
-      },
-    );
-    return {
-      id: String(r.id ?? ''),
-      type: String(r.type ?? input.type),
-      name: String(r.name ?? name),
-      content: String(r.content ?? content),
-      proxied: Boolean(r.proxied),
-      ...(typeof r.ttl === 'number' ? { ttl: r.ttl } : {}),
-      ...(typeof r.comment === 'string' ? { comment: r.comment } : {}),
-    };
+    const body = dnsRecordBody({ ...input, proxied: input.proxied ?? isProxiable(input.type) });
+    const r = await this.request<RawDnsRecord>(`/zones/${zoneId}/dns_records`, { method: 'POST', body });
+    return dnsRecordOf({ ...body, ...r });
   }
 
   /** Changes what `input` names. Everything else of the record, its tags and settings too, stays as it is at Cloudflare. */
-  async updateDnsRecord(
-    zoneId: string,
-    recordId: string,
-    input: {
-      readonly type: 'A' | 'AAAA' | 'CNAME' | 'TXT';
-      readonly name: string;
-      readonly content: string;
-      readonly proxied?: boolean | undefined;
-      readonly ttl?: number | undefined;
-      readonly comment?: string | undefined;
-    },
-  ): Promise<CloudflareDnsRecord> {
+  async updateDnsRecord(zoneId: string, recordId: string, input: CloudflareDnsRecordInput): Promise<CloudflareDnsRecord> {
     const zId = assertCloudflareSlug(zoneId, 'zoneId');
     const rId = assertCloudflareSlug(recordId, 'recordId');
-    const name = assertValidDnsRecordName(input.name);
-    const content = cleanString(input.content);
-    if (!content) {
-      throw new CloudflareControlPlaneError('DNS record content cannot be empty', 'CLOUDFLARE_INVALID_DNS_CONTENT', 400);
-    }
-    if (input.type === 'TXT' && input.proxied === true) {
-      throw new CloudflareControlPlaneError(
-        'Cloudflare TXT DNS records cannot be proxied (proxied must be false or omitted)',
-        'CLOUDFLARE_INVALID_DNS_PROXIED',
-        400,
-      );
-    }
-    const r = await this.request<{ id?: string; type?: string; name?: string; content?: string; proxied?: boolean; ttl?: number; comment?: string }>(
-      `/zones/${zId}/dns_records/${rId}`,
-      {
-        method: 'PATCH',
-        body: {
-          type: input.type,
-          name,
-          content,
-          ...(input.proxied !== undefined ? { proxied: input.proxied } : {}),
-          ...(input.ttl !== undefined ? { ttl: input.ttl } : {}),
-          ...(input.comment !== undefined ? { comment: input.comment } : {}),
-        },
-      },
-    );
-    return {
-      id: String(r.id ?? rId),
-      type: String(r.type ?? input.type),
-      name: String(r.name ?? name),
-      content: String(r.content ?? content),
-      proxied: Boolean(r.proxied),
-      ...(typeof r.ttl === 'number' ? { ttl: r.ttl } : {}),
-      ...(typeof r.comment === 'string' ? { comment: r.comment } : {}),
-    };
+    const body = dnsRecordBody(input);
+    const r = await this.request<RawDnsRecord>(`/zones/${zId}/dns_records/${rId}`, { method: 'PATCH', body });
+    return dnsRecordOf({ id: rId, ...body, ...r });
   }
 
   async deleteDnsRecord(zoneId: string, recordId: string): Promise<void> {

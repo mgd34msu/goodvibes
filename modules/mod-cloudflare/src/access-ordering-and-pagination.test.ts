@@ -406,7 +406,7 @@ describe('mod-cloudflare', () => {
     expect(discovered.r2Buckets.map((b) => b.name)).toEqual(['b1', 'b2', 'b3', 'b4']);
   });
 
-  test('cloudflare.dns.upsert creates on first call and updates existing record on second call (no duplicate POST)', async () => {
+  test('cloudflare.dns.upsert changes the one CNAME of a name and adds every other record beside the ones there are', async () => {
     const records: CloudflareDnsRecord[] = [];
     const requests: string[] = [];
     let seq = 0;
@@ -427,13 +427,7 @@ describe('mod-cloudflare', () => {
       }
       if (method === 'POST' && path === '/zones/zone_up/dns_records') {
         const body = JSON.parse(String(init?.body)) as { type: string; name: string; content: string; proxied?: boolean };
-        const created: CloudflareDnsRecord = {
-          id: `rec_${++seq}`,
-          type: body.type,
-          name: body.name,
-          content: body.content,
-          proxied: Boolean(body.proxied),
-        };
+        const created: CloudflareDnsRecord = { ...body, id: `rec_${++seq}`, proxied: Boolean(body.proxied) };
         records.push(created);
         return Response.json({ success: true, result: created });
       }
@@ -495,38 +489,21 @@ describe('mod-cloudflare', () => {
     expect(requests.filter((r) => r === 'POST /zones/zone_up/dns_records').length).toBe(1);
     expect(requests.filter((r) => r === 'PATCH /zones/zone_up/dns_records/rec_1').length).toBe(1);
 
-    // 3. TXT upsert creates first, updates unambiguous single TXT, and creates when ambiguous
-    const txt1 = await svc.upsertDnsRecord({
-      zoneId: 'zone_up',
-      type: 'TXT',
-      name: '_acme-challenge.goodvibes.dev',
-      content: 'token-v1',
-    });
-    expect(txt1.id).toBe('rec_2');
-    const txt1Updated = await svc.upsertDnsRecord({
-      zoneId: 'zone_up',
-      type: 'TXT',
-      name: '_acme-challenge.goodvibes.dev',
-      content: 'token-v2',
-    });
-    expect(txt1Updated.id).toBe('rec_2');
-    expect(txt1Updated.content).toBe('token-v2');
-
-    // Add a second distinct TXT record directly so matching becomes ambiguous
-    records.push({
-      id: 'rec_existing_txt',
-      type: 'TXT',
-      name: '_acme-challenge.goodvibes.dev',
-      content: 'token-other',
-      proxied: false,
-    });
-    const txt3 = await svc.upsertDnsRecord({
-      zoneId: 'zone_up',
-      type: 'TXT',
-      name: '_acme-challenge.goodvibes.dev',
-      content: 'token-v3',
-    });
-    expect(txt3.id).toBe('rec_3');
+    // 3. Of every other type a name can have several: a new one never takes the place of one that is there
+    for (const [type, name, old, next] of [
+      ['TXT', 'goodvibes.dev', '"v=spf1 -all"', 'site-check=1'],
+      ['MX', 'goodvibes.dev', '10 mail.goodvibes.dev', '20 mail2.goodvibes.dev'],
+      ['NS', 'sub.goodvibes.dev', 'ns1.goodvibes.dev', 'ns2.goodvibes.dev'],
+      ['A', 'home.goodvibes.dev', '203.0.113.10', '203.0.113.11'],
+    ] as const) {
+      const first = await svc.upsertDnsRecord({ zoneId: 'zone_up', type, name, content: old });
+      const other = await svc.upsertDnsRecord({ zoneId: 'zone_up', type, name, content: next });
+      expect(other.id).not.toBe(first.id);
+      expect((await svc.listDnsRecords('zone_up')).filter((r) => r.type === type).map((r) => r.content)).toEqual([old, next]);
+      // The same again, written in another way, is the same record.
+      const again = await svc.upsertDnsRecord({ zoneId: 'zone_up', type, name, content: type === 'TXT' ? 'v=spf1 -all' : `${old}${type === 'A' ? '' : '.'}` });
+      expect(again.id).toBe(first.id);
+    }
 
     await mod.dispose?.();
   });

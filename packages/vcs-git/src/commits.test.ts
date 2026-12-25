@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runContained, sessionFolder } from '@goodvibes/sandbox';
+import { runContained } from '@goodvibes/sandbox';
 import { UserCommits } from './commits.ts';
 import { createHiddenCheckpoint, stageFiles } from './index.ts';
 
@@ -22,10 +22,7 @@ test('the programs a repository brings along run on commits of the user in a tru
       chmodSync(join(dir, '.git', 'hooks', name), 0o755);
     }
     let isTrusted = false;
-    const commits = new UserCommits({}, {
-      trustOf: (folder) => ({ folder, isTrusted }),
-      hookFolder: () => sessionFolder('no-session', join(homedir(), '.goodvibes', 'v4')),
-    });
+    const commits = new UserCommits({}, { trustOf: (folder) => ({ folder, isTrusted }) });
 
     await change('one\n');
     const made = await commits.commit(dir, 'first');

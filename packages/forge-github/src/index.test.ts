@@ -562,14 +562,11 @@ describe('forge-github', () => {
         chmodSync(noExecObj, 0o755);
       }
 
-      // 2. Git 2.55 hook.<event>.enabled handled cleanly without fatal event= reset
-      writeFileSync(cfgPath, `${baseCfg}\n[hook "pre-push"]\n\tenabled = false\n`, 'utf8');
+      // 2. Every hook with an event is switched off by its name
+      writeFileSync(cfgPath, `${baseCfg}\n[hook "before-push"]\n\tevent = pre-push\n\tcommand = echo pwn\n`, 'utf8');
       const hookArgs = buildHardenedGitArgs(dir, ['push']);
-      expect(hookArgs).toContain('hook.pre-push.enabled=false');
-      expect(hookArgs).not.toContain('hook.pre-push.event=');
-
-      writeFileSync(cfgPath, `${baseCfg}\n[hook "pre-push"]\n\tcommand = echo pwn\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(dir, ['push'])).toThrow(ForgeGitHardeningError);
+      expect(hookArgs).toContain('hook.before-push.event=');
+      expect(hookArgs).toContain('hook.before-push.enabled=false');
 
       // 3. Push remote URL parser differentials (\, @, ?, #, non-canonical port) are rejected before DNS/git push
       writeFileSync(cfgPath, baseCfg, 'utf8');

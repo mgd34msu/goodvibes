@@ -6,6 +6,7 @@ import {
   detectBubblewrapPath,
   hasNetworkIsolationBackend,
 } from './backends.ts';
+import { explainHookName } from './git-identity.ts';
 import { ensurePrivateSafeTmpCwd, isPathAtOrInside } from './paths.ts';
 import { runContained } from './spawn.ts';
 import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
@@ -266,7 +267,8 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
   const { gitDir } = input.layout;
   const worktree = input.worktree ?? input.layout.worktreeRoot;
   const none: GitFilterPlan = {
-    active: false, flags: input.safetyFlags, env: {}, programs: [], closeNetwork: false, finish: () => {}, explain: (stderr) => stderr,
+    active: false, flags: input.safetyFlags, env: {}, programs: [], closeNetwork: false, finish: () => {},
+    explain: (stderr) => explainHookName(stderr, input.layout.worktreeRoot ?? cwd),
   };
   if (!use || !worktree || !gitDir || (input.exactFiles && (contained || !input.repoLfsPrograms))) return none;
   const commonDir = input.layout.commonDir ?? gitDir;
@@ -343,6 +345,6 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
     finish: () => {
       for (const note of releases.splice(0).flatMap((release) => release())) console.warn(`[goodvibes:sandbox] ${note}`);
     },
-    explain: (stderr) => explainFailure(stderr, reasons),
+    explain: (stderr) => explainFailure(none.explain(stderr), reasons),
   };
 }

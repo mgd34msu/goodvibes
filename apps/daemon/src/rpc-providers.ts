@@ -45,7 +45,6 @@ import {
   resolveMcpPinEndpoint,
   validateMcpOAuthRedirectUri,
   type McpOAuthClientRegistration,
-  type McpOAuthTokenRecord,
   type PinnableMcpTool,
 } from '@goodvibes/tools-core';
 import {
@@ -67,6 +66,7 @@ import {
   normalizeMcpUrlForComparison,
   resolveMcpRecordSecretRefs,
   runWithMcpServerLock,
+  storedMcpSignIn,
   valueContainsMcpSecretRef,
 } from './mcp-manager.ts';
 import {
@@ -787,17 +787,8 @@ export function registerProviderRpcs(
           }
           const resolvedHeaders = await resolveMcpRecordSecretRefs(secrets, p.id, savedHeaders ?? liveHeaders, 'header');
           const resolvedEnv = await resolveMcpRecordSecretRefs(secrets, p.id, savedEnv ?? liveEnv, 'env');
-          const oauthKeySuffix = mcpOAuthSecretKey(p.id).slice('GOODVIBES_MCP_OAUTH_'.length);
-          const loadLatestOAuthToken = (): McpOAuthTokenRecord | undefined => {
-            const raw = secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
-            if (!raw) return undefined;
-            try {
-              return JSON.parse(raw) as McpOAuthTokenRecord;
-            } catch {
-              return undefined;
-            }
-          };
-          const savedOAuthToken = loadLatestOAuthToken() ?? liveClient?.client.config.oauthToken;
+          const storedSignIn = storedMcpSignIn(secrets, () => mcpOAuthSecretKey(p.id));
+          const savedOAuthToken = storedSignIn.load() ?? liveClient?.client.config.oauthToken;
           const requireOsContainment = policy.requiresOsContainment();
           const effectiveCwd = savedFolder ?? ensurePrivateSafeTmpCwd('goodvibes-mcp');
           const effectiveBoundary: 'host-allowed' | 'required' | undefined =
@@ -807,7 +798,6 @@ export function registerProviderRpcs(
             : (liveClient?.client.config.useBubblewrap ?? (persisted ? persisted.use_bubblewrap !== 0 : true));
           const effectiveIsolateNetwork =
             liveClient?.client.config.isolateNetwork ?? (persisted?.isolate_network === 1);
-          let probeActive = true;
           const probeClient = transport === 'http' || transport === 'sse'
             ? new McpHttpClient({
                 id: p.id,
@@ -816,14 +806,11 @@ export function registerProviderRpcs(
                 headers: resolvedHeaders,
                 cwd: effectiveCwd,
                 ...(savedOAuthToken ? { oauthToken: savedOAuthToken } : {}),
-                onOAuthTokenRefreshed: (refreshed) => {
-                  if (!probeActive || !persisted || live.daemonStopped || sink.isClosed()) return;
-                  secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, JSON.stringify(refreshed), 'daemon-needed');
-                },
+                onOAuthTokenRefreshed: storedSignIn.keepRenewed,
                 oauthOptions: {
                   allowHttp: true,
                   ...(daemon.dbPath !== ':memory:' ? { lockDir: join(daemon.dataDir, 'locks') } : {}),
-                  loadLatestToken: () => (probeActive ? loadLatestOAuthToken() : undefined),
+                  loadLatestToken: storedSignIn.load,
                 },
               })
             : new McpStdioPluginClient({
@@ -843,7 +830,6 @@ export function registerProviderRpcs(
             }
             toolsToPin = [...(await probeClient.listRawTools())];
           } finally {
-            probeActive = false;
             await probeClient.stop().catch(() => {});
           }
         }

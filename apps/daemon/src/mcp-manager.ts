@@ -182,6 +182,41 @@ function isSameMcpResource(a: string | undefined, b: string | undefined): boolea
   return isSameMcpHost(a, b) && withoutQuery(a) === withoutQuery(b);
 }
 
+function parseSignIn(raw: string | undefined): McpOAuthTokenRecord | undefined {
+  if (!raw) return undefined;
+  try {
+    return JSON.parse(raw) as McpOAuthTokenRecord;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The stored sign-in of a server. Renewing one uses it up, so the renewed one is stored at once, whatever
+ * becomes of the connection it was renewed for. It takes the place of the one it was renewed from and of no
+ * other: a server may have been removed, or signed in to anew or at another address, in the meantime.
+ */
+export function storedMcpSignIn(secrets: EncryptedSecretsStore, keyNow: () => string): {
+  readonly load: () => McpOAuthTokenRecord | undefined;
+  readonly keepRenewed: (renewed: McpOAuthTokenRecord) => void;
+} {
+  let loaded: string | undefined;
+  return {
+    load: () => {
+      loaded = secrets.get(keyNow());
+      return parseSignIn(loaded);
+    },
+    keepRenewed: (renewed) => {
+      const key = keyNow();
+      const old = parseSignIn(loaded);
+      const isOfOld = old?.issuer === renewed.issuer && old.clientId === renewed.clientId && old.resource === renewed.resource;
+      if (!isOfOld || secrets.get(key) !== loaded) return;
+      loaded = JSON.stringify(renewed);
+      secrets.set(key, loaded, 'daemon-needed');
+    },
+  };
+}
+
 /**
  * Resolve any `op://`, `secret://`, or `goodvibes://secrets/` references (including `Bearer op://...`)
  * asynchronously before launching an MCP client, failing closed if any secret reference cannot be resolved.
@@ -391,7 +426,6 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   // (started during `client.start()` outside `activeMcpToolCallStorage.run(...)`) can restore
   // the exact AsyncLocalStorage context when handling server-initiated `elicitation/create` requests.
   const activeMcpCallsByServer = new Map<string, ActiveMcpToolCallContext[]>();
-  const disposedMcpClients = new WeakSet<McpHttpClient | McpStdioPluginClient>();
 
   const resolveFallbackMcpCall = (serverId: string): ActiveMcpToolCallContext | undefined => {
     const list = activeMcpCallsByServer.get(serverId);
@@ -724,21 +758,13 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         headersHadSecretRef
         || envHadSecretRef
         || inheritedUnattributedSecretRef;
-      const allowOAuthTokenPersistence = cfg.persist !== false || cfg.isPersistedServer === true;
       const oauthKeySuffix = mcpOAuthSecretKey(cfg.id).slice('GOODVIBES_MCP_OAUTH_'.length);
       /** Where the sign-in of a server that is renamed lies until it has its new name. */
       const oldSignInKey = cfg.renames && !isProgram && isSameMcpResource(loadSavedMcpServerRow(cfg.renames)?.url ?? undefined, cfg.url)
         ? mcpOAuthSecretKey(cfg.renames)
         : undefined;
-      const savedOAuthRaw = signInIsForAnother ? undefined : secrets.get(oldSignInKey ?? `GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
-      let savedOAuthToken: McpOAuthTokenRecord | undefined;
-      if (savedOAuthRaw) {
-        try {
-          savedOAuthToken = JSON.parse(savedOAuthRaw) as McpOAuthTokenRecord;
-        } catch {
-          // ignore corrupt saved token
-        }
-      }
+      let clientCommitted = false;
+      const storedSignIn = storedMcpSignIn(secrets, () => (!clientCommitted && oldSignInKey) || mcpOAuthSecretKey(cfg.id));
       const requireOsContainment = policy.requiresOsContainment();
       const effectiveBoundary: 'host-allowed' | 'required' | undefined =
         requireOsContainment ? 'required' : cfg.boundary;
@@ -756,8 +782,6 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         ? cfg.expectedToolsDigest
         : undefined;
       const serverElicitationHandler = createServerElicitationHandler(cfg.id);
-      let clientCommitted = false;
-      let pendingRefreshedOAuthToken: McpOAuthTokenRecord | undefined;
       const client: McpHttpClient | McpStdioPluginClient = transport === 'http' || transport === 'sse'
         ? new McpHttpClient({
             id: cfg.id,
@@ -770,44 +794,13 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             onElicitation: serverElicitationHandler,
             onToolsChanged: () => readToolsAgain(cfg.id, client),
             onEnded: (why) => serverEnded(cfg.id, client, why),
-            oauthToken: savedOAuthToken,
-            onOAuthTokenRefreshed: (refreshed) => {
-              if (disposedMcpClients.has(client) || live.daemonStopped || sink.isClosed()) return;
-              // Never let ephemeral (`persist: false` & `!isPersistedServer`) or failed/superseded connects overwrite persisted OAuth tokens,
-              // while ALWAYS persisting rotated refresh tokens for restored persisted MCP servers (`isPersistedServer: true`).
-              if (!allowOAuthTokenPersistence) return;
-              if (mcpClients.get(cfg.id)?.client === client) {
-                secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, JSON.stringify(refreshed), 'daemon-needed');
-              } else if (!clientCommitted && oldSignInKey) {
-                // It is the same sign-in: the server keeps it too if it cannot be renamed.
-                secrets.set(oldSignInKey, JSON.stringify(refreshed), 'daemon-needed');
-              } else if (!clientCommitted) {
-                pendingRefreshedOAuthToken = refreshed;
-              }
-            },
+            oauthToken: signInIsForAnother ? undefined : storedSignIn.load(),
+            onOAuthTokenRefreshed: storedSignIn.keepRenewed,
             oauthOptions: {
               // Only to this computer; everywhere else a sign-in is renewed over HTTPS.
               allowHttp: true,
               ...(dbPath !== ':memory:' ? { lockDir: join(dataDir, 'locks') } : {}),
-              loadLatestToken: () => {
-                if (disposedMcpClients.has(client) || live.daemonStopped || sink.isClosed()) return undefined;
-                const currentEntry = mcpClients.get(cfg.id);
-                if (clientCommitted) {
-                  if (currentEntry?.client !== client) return undefined;
-                } else if (signInIsForAnother) {
-                  return pendingRefreshedOAuthToken;
-                } else if (currentEntry && currentEntry !== prevEntry && currentEntry.client !== client) {
-                  return undefined;
-                }
-                if (pendingRefreshedOAuthToken) return pendingRefreshedOAuthToken;
-                const raw = secrets.get(!clientCommitted && oldSignInKey ? oldSignInKey : `GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
-                if (!raw) return undefined;
-                try {
-                  return JSON.parse(raw) as McpOAuthTokenRecord;
-                } catch {
-                  return undefined;
-                }
-              },
+              loadLatestToken: storedSignIn.load,
             },
           })
         : new McpStdioPluginClient({
@@ -852,12 +845,9 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             throw new Error(`MCP server already configured: ${cfg.id}`);
           }
         }
-        // When the sign-in belongs to another address, dispose, unregister, and stop `livePrevEntry`
-        // BEFORE deleting `GOODVIBES_MCP_OAUTH_<suffix>` so an in-flight OAuth refresh on the old
-        // endpoint can never write its token back into the new endpoint's OAuth secret slot AND a
-        // subsequent persistence failure can never leave a stopped/disposed client registered in `mcpClients`/`tools`.
+        // When the sign-in belongs to another address, unregister and stop `livePrevEntry` before its sign-in is
+        // deleted, so a later failure to store the change can't leave a stopped client registered in `mcpClients`/`tools`.
         if (livePrevEntry && signInIsForAnother) {
-          disposedMcpClients.add(livePrevEntry.client);
           if (mcpClients.get(cfg.id) === livePrevEntry) {
             mcpClients.delete(cfg.id);
           }
@@ -950,7 +940,6 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           throw new Error('Daemon shutting down');
         }
         if (livePrevEntry) {
-          disposedMcpClients.add(livePrevEntry.client);
           for (const oldName of livePrevEntry.toolNames) tools.unregister(oldName);
         }
         const toolNames = offerTools(cfg.id, client, discovered);
@@ -986,10 +975,6 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           ...(changedTools.length > 0 ? { changedTools } : {}),
         });
         tellWaiting();
-        if (allowOAuthTokenPersistence && pendingRefreshedOAuthToken && mcpClients.get(cfg.id)?.client === client) {
-          secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, JSON.stringify(pendingRefreshedOAuthToken), 'daemon-needed');
-          pendingRefreshedOAuthToken = undefined;
-        }
         // Whatever the server said while it was being connected.
         if (client.endedBecause !== undefined) serverEnded(cfg.id, client, client.endedBecause);
         else if (client.hasChangedTools) readToolsAgain(cfg.id, client);
@@ -999,8 +984,6 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         }
         return { id: cfg.id, toolNames, digest: client.getToolsDigest(), ...(notKept.length > 0 ? { notKept } : {}) };
       } catch (err) {
-        disposedMcpClients.add(client);
-        pendingRefreshedOAuthToken = undefined;
         await client.stop().catch(() => {});
         if (stoppedLivePrevEarly && !live.daemonStopped && !sink.isClosed()) {
           await evictExternalDriverSessionsForMcpChange().catch(() => {});

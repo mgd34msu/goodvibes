@@ -255,7 +255,7 @@ function computeWorkspaceModalCacheKey(
     case 'modules':
       return `${base}|${wm.query}|${wm.selectedIndex}|${wm.modules.map((m) => (m.enabled ? '1' : '0')).join('')}|${wm.statusNotice ?? ''}`;
     case 'plugins':
-      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.plugins.map((p) => `${p.id}:${p.state}:${p.trustTier}`).join(',')}|${wm.bundles.map((b) => `${b.id}:${b.trustTier}`).join(',')}|${wm.confirmAction ? `${wm.confirmAction.kind}:${wm.confirmAction.pluginId}:${wm.confirmAction.targetTier ?? ''}` : ''}|${wm.statusNotice ?? ''}|${wm.log ? pluginLogKey(wm.log) : ''}`;
+      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.plugins.map((p) => `${p.id}:${p.state}:${p.trustTier}`).join(',')}|${wm.bundles.map((b) => `${b.id}:${b.trustTier}`).join(',')}|${wm.confirmAction ? `${wm.confirmAction.kind}:${wm.confirmAction.pluginId}:${wm.confirmAction.kind === 'trust' ? wm.confirmAction.selectedTier : ''}` : ''}|${wm.statusNotice ?? ''}|${wm.log ? pluginLogKey(wm.log) : ''}`;
     case 'panels':
       return `${base}|${wm.panels.length}|${wm.selectedPanelIndex}|${wm.loading ? 1 : 0}|${wm.error ?? ''}|${wm.scrollOffset}|${wm.selectedActionIndex}|${wm.activeTabId ?? ''}|${wm.formEditing ? 1 : 0}|${JSON.stringify(wm.formValues)}|${wm.renderedPanel?.id ?? ''}:${wm.renderedPanel?.content?.length ?? 0}:${wm.renderedPanel?.structured?.text ?? ''}|${wm.statusNotice ?? ''}`;
     case 'hosts':

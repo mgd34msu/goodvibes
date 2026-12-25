@@ -628,6 +628,20 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
             rows,
           }),
         },
+        {
+          stateLabel: 'choose-trust',
+          build: (cols, rows) => buildPluginsManagerModal({
+            plugins: [
+              { id: 'acme-plugin', name: 'Acme 日本語 🚀', version: '1.2.0', state: 'active', trustTier: 'limited' },
+            ],
+            bundles: [],
+            query: '',
+            selectedIndex: 0,
+            confirmAction: { kind: 'trust', pluginId: 'acme-plugin', currentTier: 'limited', selectedTier: 'trusted' },
+            cols,
+            rows,
+          }),
+        },
       ],
     },
     {

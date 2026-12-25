@@ -171,7 +171,7 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
       { id: 'plugins.log', label: 'Open the log of the selected plugin', defaultBindings: ['enter'] },
       { id: 'plugins.reload', label: 'Reload all plugins', defaultBindings: ['r'] },
       { id: 'plugins.unload', label: 'Unload selected plugin', defaultBindings: ['u'] },
-      { id: 'plugins.trust', label: 'Cycle plugin trust tier', defaultBindings: ['t'] },
+      { id: 'plugins.trust', label: 'Set how far the selected plugin is trusted', defaultBindings: ['t'] },
       { id: 'plugins.open-panels', label: 'Open Plugin Panels', defaultBindings: ['p'] },
       { id: 'plugins.refresh', label: 'Refresh plugin status', defaultBindings: ['ctrl+r'] },
       { id: 'plugins.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },

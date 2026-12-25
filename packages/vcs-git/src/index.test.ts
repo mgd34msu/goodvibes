@@ -142,6 +142,7 @@ describe('vcs-git', () => {
       await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: dir, workspaceRoot: dir });
       await runContained(['git', 'config', 'user.name', 'GoodVibes Test'], { cwd: dir, workspaceRoot: dir });
       writeFileSync(join(dir, 'base.txt'), 'line1\n', 'utf8');
+      writeFileSync(join(dir, 'out'), 'a file\n', 'utf8');
       await runContained(['git', 'add', '-A'], { cwd: dir, workspaceRoot: dir });
       await runContained(['git', 'commit', '-m', 'init'], { cwd: dir, workspaceRoot: dir });
 
@@ -173,6 +174,10 @@ describe('vcs-git', () => {
       writeFileSync(join(dir, 'local.cfg'), 'staged\n', 'utf8');
       await runContained(['git', 'add', '-f', 'local.cfg'], { cwd: dir, workspaceRoot: dir });
       writeFileSync(join(dir, 'local.cfg'), 'my work\n', 'utf8');
+      // An ignored file in a folder that has taken the place of a file
+      rmSync(join(dir, 'out'));
+      mkdirSync(join(dir, 'out'));
+      writeFileSync(join(dir, 'out', 'run.cfg'), 'in the way\n', 'utf8');
 
       // Restore checkpoint
       const res = await restoreHiddenCheckpoint({ cwd: dir, checkpoint: cp });
@@ -187,6 +192,7 @@ describe('vcs-git', () => {
       expect(existsSync(join(dir, 'untracked-after.txt'))).toBe(false);
       expect(existsSync(join(dir, '.env'))).toBe(true);
       expect(readFileSync(join(dir, 'local.cfg'), 'utf8')).toBe('my work\n');
+      expect(readFileSync(join(dir, 'out'), 'utf8')).toBe('a file\n');
       writeFileSync(join(dir, 'local.cfg'), 'overwritten\n', 'utf8');
       expect(readFileSync(join(dir, 'base.txt'), 'utf8')).toBe('line1\nstaged-by-user\n');
 
@@ -202,6 +208,7 @@ describe('vcs-git', () => {
       });
       expect(existsSync(join(dir, 'sub', 'tracked-after.txt'))).toBe(true);
       expect(readFileSync(join(dir, 'local.cfg'), 'utf8')).toBe('my work\n');
+      expect(readFileSync(join(dir, 'out', 'run.cfg'), 'utf8')).toBe('in the way\n');
       expect(readFileSync(join(dir, 'base.txt'), 'utf8')).toBe('line1\nuser-index-preserved\n');
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -367,7 +374,7 @@ describe('vcs-git', () => {
       expect(res.removedFiles).not.toContain('swapdir/victim.txt');
 
       // Directory replacement must be cleaned cleanly without EISDIR
-      expect(res.removedFiles).toContain('became-dir');
+      expect(res.removedFiles).toContain('became-dir/nested/child.txt');
       expect(existsSync(join(dir, 'became-dir'))).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });

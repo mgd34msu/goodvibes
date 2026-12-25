@@ -225,6 +225,7 @@ export async function restoreMultiRepoCheckpointGroup(
       sessionId: item.checkpoint.sessionId,
       turnNumber: 0,
       label: `Pre-restore safety checkpoint (${input.groupId})`,
+      beforeRestoring: item.checkpoint.commitSha,
       ...containment,
     });
     safetyByRepo.push({

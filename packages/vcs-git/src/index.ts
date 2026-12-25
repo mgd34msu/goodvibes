@@ -2254,9 +2254,60 @@ async function listIgnoredTrackedFiles(cwd: string, options: GitExecOptions): Pr
   return [...new Set(files.map((entry) => entry.slice(entry.indexOf('\t') + 1)))];
 }
 
+/**
+ * What a restore of `commit` clears away or writes over that the index of a checkpoint (in `options`) does not hold: ignored
+ * files in a folder that has taken the place of a file, or in the place of a file or folder themselves.
+ */
+async function listIgnoredFilesInTheWay(cwd: string, commit: string, options: GitExecOptions): Promise<readonly string[]> {
+  const list = async (args: readonly string[]): Promise<readonly string[]> => {
+    const res = await git(cwd, args, { ...options, maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES });
+    if (!res.ok || res.truncated) {
+      throw new Error(`Checkpoint failed to list the files to restore: ${res.truncated ? 'too many files' : res.stderr || res.stdout}`);
+    }
+    return res.stdout.split('\0').filter(Boolean);
+  };
+  const [stored, target] = await Promise.all([list(['ls-files', '--cached', '-z']), list(['ls-tree', '-r', '-z', commit])]);
+  const isStored = new Set(stored);
+  const inTheWay = new Set<string>();
+  const filesIn = (folder: string): readonly string[] =>
+    readdirSync(join(cwd, folder), { withFileTypes: true }).flatMap((entry) => {
+      const path = `${folder}/${entry.name}`;
+      return entry.isDirectory() ? filesIn(path) : [path];
+    });
+  const known = new Map<string, 'folder' | 'file' | 'nothing'>();
+  const whatIsAt = (path: string): 'folder' | 'file' | 'nothing' => {
+    let what = known.get(path);
+    if (what === undefined) {
+      try {
+        what = lstatSync(join(cwd, path)).isDirectory() ? 'folder' : 'file';
+      } catch {
+        what = 'nothing';
+      }
+      known.set(path, what);
+    }
+    return what;
+  };
+  for (const entry of target) {
+    const path = entry.slice(entry.indexOf('\t') + 1);
+    if (isStored.has(path) || !isSafeRepoRelativePath(cwd, path)) continue;
+    let at = '';
+    for (const part of path.split('/')) {
+      at = at ? `${at}/${part}` : part;
+      if (whatIsAt(at) !== 'folder') break;
+    }
+    if (whatIsAt(at) === 'file') {
+      inTheWay.add(at);
+    } else if (whatIsAt(at) === 'folder' && !entry.startsWith('160000 ')) {
+      // The folder of a submodule, and one with repositories in it, stay as they are.
+      if (!isRepositoryDir(join(cwd, at)) && findRepositoriesBelow(cwd, at).length === 0) for (const file of filesIn(at)) inTheWay.add(file);
+    }
+  }
+  return [...inTheWay].filter((path) => !isStored.has(path));
+}
+
 /** `git add -A` passes over ignored files, also those that are staged. This adds them to the index of a checkpoint. */
-async function addIgnoredStagedFiles(cwd: string, staged: readonly string[], tmpDir: string, options: GitExecOptions): Promise<void> {
-  if (staged.length === 0) return;
+async function addIgnoredFiles(cwd: string, ignored: readonly string[], tmpDir: string, options: GitExecOptions): Promise<void> {
+  if (ignored.length === 0) return;
   const stored = new Set(await listIgnoredTrackedFiles(cwd, options));
   const nested = createNestedRepositoryLookup(cwd);
   const isThere = (path: string): boolean => {
@@ -2267,7 +2318,7 @@ async function addIgnoredStagedFiles(cwd: string, staged: readonly string[], tmp
     }
   };
   const list = join(tmpDir, 'ignored-files');
-  let files = staged.filter((path) => !stored.has(path) && isThere(path));
+  let files = [...new Set(ignored)].filter((path) => !stored.has(path) && isThere(path));
   while (files.length > 0) {
     writeFileSync(list, files.join('\0'));
     const res = await git(cwd, ['--literal-pathspecs', 'add', '--force', `--pathspec-from-file=${list}`, '--pathspec-file-nul'], options);
@@ -2289,6 +2340,8 @@ export async function createHiddenCheckpoint(input: {
   readonly turnNumber: number;
   readonly turnId?: string | undefined;
   readonly label?: string | undefined;
+  /** The commit that is restored next. Ignored files that it would clear away or write over are saved as well. */
+  readonly beforeRestoring?: string | undefined;
 } & VcsContainmentOptions): Promise<CheckpointRecord> {
   const c = pickContainment(input);
   const safeCwd = assertSafeWorkspaceDir(input.cwd, 'git working directory');
@@ -2327,7 +2380,8 @@ export async function createHiddenCheckpoint(input: {
     if (!addRes.ok) {
       throw new Error(`Checkpoint add failed: ${addRes.stderr || addRes.stdout}`);
     }
-    await addIgnoredStagedFiles(safeCwd, ignoredFiles, tmpDir, indexExecOpts);
+    const inTheWay = input.beforeRestoring ? await listIgnoredFilesInTheWay(safeCwd, input.beforeRestoring, indexExecOpts) : [];
+    await addIgnoredFiles(safeCwd, [...ignoredFiles, ...inTheWay], tmpDir, indexExecOpts);
     const treeRes = await git(safeCwd, ['write-tree'], indexExecOpts);
     if (!treeRes.ok) {
       throw new Error(`Checkpoint write-tree failed: ${treeRes.stderr || treeRes.stdout}`);
@@ -2544,6 +2598,7 @@ export async function restoreHiddenCheckpoint(input: {
             sessionId: input.checkpoint.sessionId,
             turnNumber: 0,
             label: `Pre-restore safety checkpoint before ${input.checkpoint.id}`,
+            beforeRestoring: input.checkpoint.commitSha,
           })),
           repoPath: safeCwd,
         };
@@ -2576,11 +2631,13 @@ export async function restoreHiddenCheckpoint(input: {
           if (trackedGitlinkSet.has(relPath) && !leafStat.isSymbolicLink() && leafStat.isDirectory()) {
             continue;
           }
-          // Git lists a repository or worktree inside the project as one entry (`name/`).
-          if (leafStat.isDirectory() && (holdsRepositories(relCheck) || relPath.endsWith('/'))) {
+          // Git lists a repository or worktree inside the project as one entry (`name/`). A folder that has taken the place of
+          // a tracked file can hold ignored files; the others in it are listed on their own.
+          if (leafStat.isDirectory()) {
+            holdsRepositories(relCheck);
             continue;
           }
-          rmSync(full, { recursive: leafStat.isDirectory(), force: true });
+          rmSync(full, { force: true });
           removedFiles.push(relPath);
           removeEmptyParentDirs(safeCwd, relCheck);
         }

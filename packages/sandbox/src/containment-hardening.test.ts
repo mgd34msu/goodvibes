@@ -1574,11 +1574,10 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
     }
   });
 
-  test('Linux setsid wrapper in runContained and spawnContainedProcess uses -w and waits for child exit code', async () => {
-    if (process.platform !== 'linux' || !Bun.which('setsid')) return;
-    const dir = mkdtempSync(join(tmpdir(), 'gv-setsid-wait-'));
+  test('runContained and spawnContainedProcess wait for a command in a session of its own and give its exit code', async () => {
+    if (process.platform === 'win32') return;
+    const dir = mkdtempSync(join(tmpdir(), 'gv-own-session-'));
     try {
-      // Run inside a setsid session leader (so a nested setsid without -w MUST fork and would immediately exit 0!)
       const res = await runContained(['/bin/sh', '-c', 'echo waited-ok; exit 42'], {
         cwd: dir,
         useBubblewrap: false,

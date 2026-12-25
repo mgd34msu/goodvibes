@@ -15,6 +15,7 @@ import {
   carryOverNewFiles,
   compileSafeRegex,
   ContainmentUnavailableError,
+  endCommand,
   fetchSafePublicText,
   hasOsContainmentBackend,
   pinnedHttpRequestAnyAddress,
@@ -331,7 +332,7 @@ interface BackgroundProcessRecord {
   output: string;
   exitCode: number | null;
   stopping: boolean;
-  killTimer?: ReturnType<typeof setTimeout> | undefined;
+  readonly sandboxedWithBwrap: boolean;
 }
 
 function touchLruMap<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
@@ -421,26 +422,10 @@ export class CoreToolSessionState {
 
 const activeBgProcessesGlobal = new Set<BackgroundProcessRecord>();
 
-function signalBgProcessTree(rec: BackgroundProcessRecord, sig: NodeJS.Signals): void {
-  if (process.platform !== 'win32' && rec.proc.pid > 0) {
-    try { process.kill(-rec.proc.pid, sig); } catch { /* not a process group leader; fall back below */ }
-  }
-  try { rec.proc.kill(sig); } catch { /* already exited */ }
-}
-
 function terminateBgProcess(rec: BackgroundProcessRecord): void {
+  if (rec.stopping) return;
   rec.stopping = true;
-  signalBgProcessTree(rec, 'SIGTERM');
-  if (!rec.killTimer && rec.exitCode === null) {
-    rec.killTimer = setTimeout(() => {
-      rec.killTimer = undefined;
-      if (rec.exitCode === null) {
-        signalBgProcessTree(rec, 'SIGKILL');
-        rec.streamAbort.abort();
-      }
-    }, 1_500);
-    unrefTimer(rec.killTimer);
-  }
+  endCommand(rec.proc, { sandboxedWithBwrap: rec.sandboxedWithBwrap, onForced: () => rec.streamAbort.abort() });
 }
 
 /** Terminate all spawned background tool processes cleanly (e.g. on daemon shutdown). */
@@ -2482,28 +2467,12 @@ export function createBuiltinCoreTools(options?: {
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
           ...(folder ? { sessionFolder: folder, privateTmpDir } : {}),
+          isDetached: true,
         });
         release = wrapped.release;
         // With bwrap the folder of the session is `/tmp`.
         const effectiveTmpDir = wrapped.sandboxedWithBwrap ? '/tmp' : privateTmpDir ?? tmpdir();
-        let spawnCmd: string[] = [...wrapped.cmd];
-        if (!wrapped.sandboxedWithBwrap && process.platform !== 'win32') {
-          const setsidBin = process.platform === 'linux' ? Bun.which('setsid') : null;
-          if (setsidBin) {
-            spawnCmd = [setsidBin, '-w', '--', ...wrapped.cmd];
-          } else {
-            // macOS / POSIX without bwrap or setsid: start a new session/process group so
-            // negative-PID kill (-proc.pid) terminates the entire descendant process tree.
-            const pythonBin = Bun.which('python3');
-            const perlBin = !pythonBin ? Bun.which('perl') : null;
-            if (pythonBin) {
-              spawnCmd = [pythonBin, '-c', 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])', ...wrapped.cmd];
-            } else if (perlBin) {
-              spawnCmd = [perlBin, '-MPOSIX', '-e', 'POSIX::setsid(); exec(@ARGV) or die $!', '--', ...wrapped.cmd];
-            }
-          }
-        }
-        proc = Bun.spawn(spawnCmd, {
+        proc = Bun.spawn([...wrapped.cmd], {
           cwd: safeCwd,
           env: buildSanitizedEnv(env, {
             TMPDIR: effectiveTmpDir,
@@ -2513,6 +2482,7 @@ export function createBuiltinCoreTools(options?: {
           stdin: 'ignore',
           stdout: 'pipe',
           stderr: 'pipe',
+          detached: true,
         });
       } catch (err) {
         release?.();
@@ -2544,6 +2514,7 @@ export function createBuiltinCoreTools(options?: {
         output: '',
         exitCode: null,
         stopping: false,
+        sandboxedWithBwrap: wrapped.sandboxedWithBwrap,
       };
       bgProcesses.set(id, rec);
       activeBgProcessesGlobal.add(rec);
@@ -2584,10 +2555,6 @@ export function createBuiltinCoreTools(options?: {
       };
       const drainPromise = Promise.allSettled([pump(proc.stdout), pump(proc.stderr)]);
       void proc.exited.then(async (code) => {
-        if (rec.killTimer) {
-          clearTimeout(rec.killTimer);
-          rec.killTimer = undefined;
-        }
         // Bound post-exit stdio drain so detached grandchildren holding inherited stdout/stderr
         // open cannot hang drainPromise indefinitely and permanently leak the process slot.
         const drainGraceTimer = setTimeout(() => {

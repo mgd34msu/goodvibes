@@ -41,6 +41,8 @@ export function mountsOf(args: readonly string[]): Mount[] {
  * - The helper goes into a mount namespace of its own, makes the mounts and covers `HOST_FOLDER`. Nothing can take that
  *   cover away again, and no other process of the sandbox has ever seen what is under it.
  * - It gives up all its rights, for good, and starts the command. It stays as process 1, as bubblewrap's own would.
+ * - It leaves the process group of bubblewrap, which the command could end otherwise with `kill 0`. By then it no longer
+ *   outlives bubblewrap: `--die-with-parent` holds from the moment it starts.
  *
  * It is written in Perl, which starts in 2 ms, and in JavaScript for computers without it.
  */
@@ -51,6 +53,7 @@ const BUN_AT = '/run/goodvibes-bun';
 
 const PERL_HELPER = String.raw`
 my ($list, $host, $cwd, $mount, $unshare, $prctl, $capset) = splice @ARGV, 0, 7;
+setpgrp 0, 0;
 my ($none, $tmpfs, $mode) = ('none', 'tmpfs', 'mode=0755');
 sub failed { print STDERR "goodvibes: the sandbox could not be set up: $_[0]: $!\n"; exit 126 }
 open my $in, '<', $list or failed($list);
@@ -129,6 +132,7 @@ for (const name of ["libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.
     c = dlopen(name, {
       mount: { args: [cstring, cstring, FFIType.ptr, u64, FFIType.ptr], returns: i32 },
       unshare: { args: [i32], returns: i32 },
+      setpgid: { args: [i32, i32], returns: i32 },
       prctl: { args: [i32, u64, u64, u64, u64], returns: i32 },
       syscall: { args: [i64, FFIType.ptr, FFIType.ptr], returns: i64 },
     }).symbols;
@@ -136,6 +140,7 @@ for (const name of ["libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.
   } catch {}
 }
 if (!c) failed("libc");
+c.setpgid(0, 0);
 const s = (text) => Buffer.from(text + "\0");
 const all = readFileSync(list, "utf8").split("\0");
 if (c.unshare(0x20000) !== 0) failed("unshare");

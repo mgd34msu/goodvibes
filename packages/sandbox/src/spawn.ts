@@ -151,6 +151,68 @@ export async function readStreamBounded(
   return { text: new TextDecoder().decode(combined), truncated };
 }
 
+/** A process that was started with `detached: true`, so that it leads a process group of its own from the start. */
+interface OwnGroupProcess {
+  readonly pid: number;
+  readonly exitCode: number | null;
+  readonly signalCode: NodeJS.Signals | null;
+  kill(signal?: number | NodeJS.Signals): void;
+}
+
+const ENDING_SIGNALS: ReadonlySet<number | NodeJS.Signals> = new Set(['SIGHUP', 'SIGINT', 'SIGQUIT', 'SIGTERM'] as const);
+
+function signalGroup(pid: number, signal: number | NodeJS.Signals): boolean {
+  if (process.platform === 'win32' || pid <= 0) return false;
+  try {
+    return process.kill(-pid, signal);
+  } catch {
+    return false;
+  }
+}
+
+function isProcess(pid: number): boolean {
+  try {
+    return process.kill(pid, 0);
+  } catch (err) {
+    return !(err instanceof Error && 'code' in err && err.code === 'ESRCH');
+  }
+}
+
+/**
+ * Sends a signal to a command and to everything in its process group, or to what is left of the group when the command
+ * itself has ended. A sandbox of bubblewrap has always ended at once with bubblewrap itself. While it is still being set
+ * up it can't do that yet and ignores every signal but SIGKILL, so it gets that one too.
+ */
+export function signalCommand(proc: OwnGroupProcess, signal: number | NodeJS.Signals, sandboxedWithBwrap: boolean): void {
+  if (proc.exitCode !== null || proc.signalCode !== null) {
+    // While something is left in the group, no other process gets the number of the one that has ended.
+    if (!isProcess(proc.pid)) signalGroup(proc.pid, signal);
+    return;
+  }
+  signalGroup(proc.pid, signal);
+  if (sandboxedWithBwrap && ENDING_SIGNALS.has(signal)) signalGroup(proc.pid, 'SIGKILL');
+  try {
+    proc.kill(signal);
+  } catch {
+    // It has ended.
+  }
+}
+
+/**
+ * Ends a command with everything in its process group: gently first, and after 1.5 s by force. Then `onForced` is called,
+ * since something that has left the group may still hold its output open.
+ */
+export function endCommand(
+  proc: OwnGroupProcess,
+  options: { readonly sandboxedWithBwrap: boolean; readonly onForced?: (() => void) | undefined },
+): void {
+  signalCommand(proc, 'SIGTERM', options.sandboxedWithBwrap);
+  unrefTimer(setTimeout(() => {
+    signalCommand(proc, 'SIGKILL', options.sandboxedWithBwrap);
+    options.onForced?.();
+  }, 1_500));
+}
+
 /**
  * Run a subprocess through GoodVibes's contained execution layer:
  * - enforces workspace root containment when provided
@@ -181,7 +243,6 @@ export async function runContained(
   const madeTmpDir = needsPrivateTmp && !options.sessionFolder ? mkdtempSync(join(tmpdir(), 'gv-sb-')) : undefined;
   const privateTmpDir = needsPrivateTmp && options.sessionFolder ? join(options.sessionFolder, 'tmp') : madeTmpDir;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let killTimer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
   let release: (() => readonly string[]) | undefined;
 
@@ -214,6 +275,7 @@ export async function runContained(
       readOnlyCwd: options.readOnlyCwd,
       ownFolderOnly: options.ownFolderOnly,
       sessionFolder: options.sessionFolder,
+      isDetached: true,
       resourceLimits: options.resourceLimits,
     });
     const { cmd, sandboxedWithBwrap, sandboxBackend, containmentStatus, containmentWarning } = wrapped;
@@ -227,37 +289,20 @@ export async function runContained(
     let timedOut = false;
     let aborted = false;
 
-    const setsidBin = !sandboxedWithBwrap && process.platform === 'linux' ? Bun.which('setsid') : null;
-    const spawnCmd = setsidBin ? [setsidBin, '-w', '--', ...cmd] : cmd;
-    const proc = Bun.spawn(spawnCmd, {
+    const proc = Bun.spawn(cmd, {
       cwd,
       env,
       stdout: 'pipe',
       stderr: 'pipe',
-    });
-
-    let procExited = false;
-    const procExitedPromise = proc.exited.finally(() => {
-      procExited = true;
+      detached: true,
     });
 
     const readerKillController = new AbortController();
-    const signalTree = (sig: NodeJS.Signals): void => {
-      if (procExited || proc.exitCode !== null || proc.signalCode !== null) return;
-      if (proc.pid > 0) {
-        try { process.kill(-proc.pid, sig); } catch { /* not a process group leader; fall back below */ }
-      }
-      try { proc.kill(sig); } catch { /* already exited */ }
-    };
+    let isEnding = false;
     const terminateProcess = (): void => {
-      signalTree('SIGTERM');
-      if (!killTimer) {
-        killTimer = setTimeout(() => {
-          signalTree('SIGKILL');
-          readerKillController.abort();
-        }, 1_500);
-        unrefTimer(killTimer);
-      }
+      if (isEnding) return;
+      isEnding = true;
+      endCommand(proc, { sandboxedWithBwrap, onForced: () => readerKillController.abort() });
     };
 
     onAbort = (): void => {
@@ -279,7 +324,7 @@ export async function runContained(
     const [stdoutRes, stderrRes, exitCode] = await Promise.all([
       readStreamBounded(proc.stdout, maxBytes, readerKillController.signal),
       readStreamBounded(proc.stderr, maxBytes, readerKillController.signal),
-      procExitedPromise,
+      proc.exited,
     ]);
     const newFileNotes = release?.() ?? [];
     return {
@@ -299,7 +344,6 @@ export async function runContained(
   } finally {
     release?.();
     if (timer) clearTimeout(timer);
-    if (killTimer) clearTimeout(killTimer);
     if (onAbort) options.signal?.removeEventListener('abort', onAbort);
     if (madeTmpDir) {
       try { rmSync(madeTmpDir, { recursive: true, force: true }); } catch { /* ignore cleanup errors */ }
@@ -479,6 +523,7 @@ export function spawnContainedProcess(
           readOnlyCwd: options.readOnlyCwd,
           sessionFolder: options.sessionFolder,
           noOtherPrograms: options.noOtherPrograms,
+          isDetached: true,
           resourceLimits: options.resourceLimits,
         })
       : wrapContainedCommand(argv, {
@@ -502,8 +547,6 @@ export function spawnContainedProcess(
     }
 
     const launcher = useSandbox ? undefined : options.launcher;
-    const setsidBin = !launcher && !wrapped.sandboxedWithBwrap && process.platform === 'linux' ? Bun.which('setsid') : null;
-    const leadsGroup = Boolean(launcher ?? setsidBin);
     const proc = launcher
       ? Bun.spawn([...launcher, ...wrapped.cmd], {
           cwd: safeCwd,
@@ -511,12 +554,13 @@ export function spawnContainedProcess(
           stdio: [options.stdin ?? 'pipe', options.stdout ?? 'pipe', options.stderr ?? 'pipe', 'pipe'],
           detached: true,
         })
-      : Bun.spawn(setsidBin ? [setsidBin, '-w', '--', ...wrapped.cmd] : wrapped.cmd, {
+      : Bun.spawn(wrapped.cmd, {
           cwd: safeCwd,
           env: cleanEnv,
           stdin: options.stdin ?? 'pipe',
           stdout: options.stdout ?? 'pipe',
           stderr: options.stderr ?? 'pipe',
+          detached: true,
         });
 
     let procExited = false;
@@ -558,20 +602,7 @@ export function spawnContainedProcess(
           }
         : {}),
       kill: (sig?: number | NodeJS.Signals) => {
-        if (isProcExited()) return;
-        if (leadsGroup && proc.pid > 0) {
-          try {
-            process.kill(-proc.pid, sig ?? 'SIGTERM');
-          } catch {
-            // Process group already exited or not a pgid leader
-          }
-        }
-        try {
-          if (sig !== undefined) proc.kill(sig);
-          else proc.kill();
-        } catch {
-          // Process already exited
-        }
+        if (!isProcExited()) signalCommand(proc, sig ?? 'SIGTERM', wrapped.sandboxedWithBwrap);
       },
     };
     liveContainedProcessCheck.set(handle, isProcExited);

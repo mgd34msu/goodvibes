@@ -97,6 +97,15 @@ const depthOf = (path: string): number => {
 /** Order for paths of which one can lie in another. */
 const shallowFirst = (a: string, b: string): number => depthOf(a) - depthOf(b) || (a < b ? -1 : a > b ? 1 : 0);
 
+/**
+ * A command in the process group of bubblewrap could end it with `kill 0`. So it gets another session. The shell leads
+ * that session, because `setsid` as the command itself doesn't wait for what it starts when it leads one already.
+ */
+const inOwnSession = (argv: readonly string[]): readonly string[] => {
+  const setsid = Bun.which('setsid', { PATH: '/usr/bin:/bin' });
+  return setsid ? [setsid, '/bin/sh', '-c', 'trap : HUP INT QUIT TERM; "$@"; exit $?', 'sh', ...argv] : argv;
+};
+
 /** Asks only once about each path. */
 function remembered<T>(ask: (path: string) => T): (path: string) => T {
   const answers = new Map<string, T>();
@@ -136,6 +145,11 @@ export function wrapContainedCommand(
      * protected. Wherever else they write, they get an error.
      */
     readonly sessionFolder?: string | undefined;
+    /**
+     * The caller starts the command with `detached: true` and stops it with `signalCommand`. Bubblewrap then stays in the
+     * process group it starts in: a signal to that group ends the command also while the sandbox is still being set up.
+     */
+    readonly isDetached?: boolean | undefined;
     readonly resourceLimits?: ContainmentResourceLimits | undefined;
   },
 ): WrappedCommand {
@@ -1147,12 +1161,12 @@ export function wrapContainedCommand(
             '--unshare-pid',
             '--unshare-ipc',
             '--unshare-uts',
-            '--new-session',
+            ...(options.isDetached ? [] : ['--new-session']),
             '--die-with-parent',
             ...(options.isolateNetwork ? ['--unshare-net'] : []),
             ...(helper && standIns
               ? helperArgs(helper, standIns.keep(helperList(mounts, closedFolders)), realCwd, effectiveArgv)
-              : ['--chdir', realCwd, '--cap-drop', 'ALL', '--', ...effectiveArgv]),
+              : ['--chdir', realCwd, '--cap-drop', 'ALL', '--', ...(options.isDetached ? inOwnSession(effectiveArgv) : effectiveArgv)]),
           ],
           sandboxedWithBwrap: true,
           sandboxBackend: 'bwrap',

@@ -147,9 +147,11 @@ export { planGitFilters, type GitFilterInput, type GitFilterPlan } from './git-f
 export { MAX_LIST_PAGE_BYTES, namesNextPage, readAllPages, type ListPage } from './paged-list.ts';
 export { Pace, rest, STEP_MS } from './pace.ts';
 export {
+  endCommand,
   launchDetachedCommand,
   runContained,
   runInteractiveTtyCommand,
+  signalCommand,
   spawnContainedProcess,
   stopChildGracefully,
   unrefTimer,

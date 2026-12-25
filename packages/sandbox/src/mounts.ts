@@ -3,9 +3,12 @@ import { runBackendSyncProbe } from './backends.ts';
 
 /** One thing a command sees in its sandbox. */
 export interface Mount {
-  /** `bind-try`: may be gone again before the sandbox starts. */
-  readonly kind: 'bind' | 'bind-try' | 'ro-bind' | 'tmpfs' | 'symlink';
-  /** The real path, or where a link leads. Empty for `tmpfs`. */
+  /**
+   * `bind-try`: may be gone again before the sandbox starts. `link`: a link that covers a real file. Where the kernel (before
+   * 5.2) or bubblewrap can't do that, the file itself is there, read-only.
+   */
+  readonly kind: 'bind' | 'bind-try' | 'ro-bind' | 'tmpfs' | 'symlink' | 'link';
+  /** The real path, or where a link leads. Empty for `tmpfs`. For `link`, the path of the link. */
   readonly source: string;
   /** Where the command sees it. */
   readonly path: string;
@@ -17,8 +20,10 @@ const KINDS: readonly string[] = ['bind', 'bind-try', 'ro-bind', 'tmpfs', 'symli
 const isKind = (kind: string): kind is Mount['kind'] => KINDS.includes(kind);
 
 /** Bubblewrap's arguments for a mount. */
-export const mountArgs = ({ kind, source, path }: Mount): readonly string[] =>
-  kind === 'tmpfs' ? ['--tmpfs', path] : [`--${kind}`, source, path];
+export const mountArgs = ({ kind, source, path }: Mount): readonly string[] => {
+  if (kind === 'tmpfs') return ['--tmpfs', path];
+  return kind === 'link' ? ['--ro-bind', path, path] : [`--${kind}`, source, path];
+};
 
 /** The mounts that bubblewrap's arguments stand for. */
 export function mountsOf(args: readonly string[]): Mount[] {
@@ -89,6 +94,11 @@ while (@mounts) {
     syscall($mount, $none, $path, 0, 4135, 0) == 0 or syscall($mount, $none, $path, 0, 4143, 0) == 0 or failed($path);
     next;
   }
+  if ($kind eq 'link') {
+    my ($itself, $made) = ('', syscall(428, -100, $source, 0x80101));
+    next if $made >= 0 && syscall(429, $made, $itself, -100, $path, 4) == 0;
+    $source = "$host/fixed$path";
+  }
   next if attach($kind, $source, $path) == 0;
   if ($kind ne 'tmpfs' && !-e $source) {
     $kind eq 'bind-try' or failed($source);
@@ -134,7 +144,7 @@ for (const name of ["libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.
       unshare: { args: [i32], returns: i32 },
       setpgid: { args: [i32, i32], returns: i32 },
       prctl: { args: [i32, u64, u64, u64, u64], returns: i32 },
-      syscall: { args: [i64, FFIType.ptr, FFIType.ptr], returns: i64 },
+      syscall: { args: [i64, i64, i64, i64, i64, i64], returns: i64 },
     }).symbols;
     break;
   } catch {}
@@ -155,10 +165,20 @@ const link = (to, path) => { try { symlinkSync(to, path); return true; } catch (
 const attach = (kind, source, path) => (kind === "tmpfs"
   ? c.mount(s("tmpfs"), s(path), s("tmpfs"), 6n, s("mode=0755"))
   : c.mount(s(source), s(path), null, 20480n, null)) === 0;
+const attachLink = (source, path) => {
+  const texts = [s(source), s(path), s("")];
+  const [from, to, itself] = texts.map((text) => BigInt(ptr(text)));
+  const made = c.syscall(428n, -100n, from, 0x80101n, 0n, 0n);
+  return Number(made) >= 0 && Number(c.syscall(429n, made, itself, -100n, to, 4n)) === 0 && texts.length > 0;
+};
 place(host + "/empty", true);
 if (c.mount(s("tmpfs"), s(host + "/empty"), s("tmpfs"), 7n, s("mode=0755")) !== 0) failed(host + "/empty");
 for (let i = 0; i + 2 < all.length; i += 3) {
-  const [kind, source, path] = all.slice(i, i + 3);
+  let [kind, source, path] = all.slice(i, i + 3);
+  if (kind === "link") {
+    if (attachLink(source, path)) continue;
+    source = host + "/fixed" + path;
+  }
   if (kind === "symlink") {
     if (link(source, path)) continue;
     place(dirname(path), true);
@@ -179,7 +199,8 @@ if (c.mount(s("tmpfs"), s(host), s("tmpfs"), 7n, s("mode=0755")) !== 0) failed(h
 process.chdir(cwd);
 for (let cap = 0n; cap < 64n; cap += 1n) if (c.prctl(24, cap, 0n, 0n, 0n) !== 0) break;
 c.prctl(47, 4n, 0n, 0n, 0n);
-if (Number(c.syscall(BigInt(capset), ptr(new Uint32Array([0x20080522, 0])), ptr(new Uint32Array(6)))) !== 0) failed("capset");
+const [who, rights] = [new Uint32Array([0x20080522, 0]), new Uint32Array(6)];
+if (Number(c.syscall(BigInt(capset), BigInt(ptr(who)), BigInt(ptr(rights)), 0n, 0n, 0n)) !== 0) failed("capset");
 const { BUN_BE_BUN, ...env } = process.env;
 try {
   const ended = Bun.spawnSync(command, { env: { ...env, PWD: cwd }, stdio: ["inherit", "inherit", "inherit"] });

@@ -47,6 +47,7 @@ import {
   createContainedKeychainRunner,
   ensurePrivateDir,
   hasOsContainmentBackend,
+  setTrustedFolderCheck,
   StandInFolders,
   verifyHomeCustody,
   writeFileAtomic,
@@ -327,6 +328,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     cleanupRefs.secrets = secrets;
     bootTimer.startPhase('sqliteMs');
     const sink = new EventSink(dbPath, { dataDir });
+    setTrustedFolderCheck((folder) => sink.isWorkspaceTrusted(folder));
     cleanupRefs.sink = sink;
     runDaemonMigrations(sink);
     // Recover any sessions/outbox rows left stuck from an unclean prior crash

@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, type Dirent } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import { isPathAtOrInside, isPathStrictlyInside, resolveRealOrParent } from './paths.ts';
@@ -13,7 +13,14 @@ export interface GitFolder {
   readonly missing: readonly string[];
   /** Folders on the way to a fixed file: they must not be moved away either. */
   readonly onTheWay: readonly string[];
+  /** The `.git` file that leads to it, if a command could lead Git elsewhere by changing it. */
+  readonly pointer?: string | undefined;
+  /** Whether it is the one of a submodule and lies in a fixed folder of another one. */
+  readonly isInFixed?: boolean | undefined;
 }
+
+/** The settings of a Git folder. Which remote branch belongs to a branch is all of it that a command can change. */
+export const settingsFileOf = (git: GitFolder): string => join(git.path, 'config');
 
 export interface GitAccess {
   readonly folders: readonly GitFolder[];
@@ -29,20 +36,47 @@ const smallFile = (path: string): string | null => {
   return st.isFile() && st.size <= 4096 ? readFileSync(path, 'utf8').trim() : null;
 };
 
+/** A setting of the section `core` in the settings of a Git folder. */
+function coreSetting(own: string, name: 'worktree' | 'bare'): string | null {
+  const core = /^\[core\][^\n]*\n((?:(?!\s*\[)[^\n]*(?:\n|$))*)/im.exec(readFileSync(join(own, 'config'), 'utf8'))?.[1] ?? '';
+  const value = new RegExp(`^\\s*${name}\\s*=\\s*(.*?)\\s*$`, 'im').exec(core)?.[1];
+  return value ? value.replace(/^"(.*)"$/, '$1').replace(/\\(["\\])/g, '$1') : null;
+}
+
 /** The folder whose files a submodule's Git folder keeps, as its settings say. */
 function filesOfSubmodule(own: string): string | null {
-  const core = /^\[core\][^\n]*\n((?:(?!\s*\[)[^\n]*(?:\n|$))*)/im.exec(readFileSync(join(own, 'config'), 'utf8'))?.[1] ?? '';
-  const value = /^\s*worktree\s*=\s*(.*?)\s*$/im.exec(core)?.[1];
-  if (!value) return null;
-  return realpathSync(resolve(own, value.replace(/^"(.*)"$/, '$1').replace(/\\(["\\])/g, '$1')));
+  const value = coreSetting(own, 'worktree');
+  return value === null ? null : realpathSync(resolve(own, value));
+}
+
+const isGitFolder = (path: string): boolean =>
+  statSync(join(path, 'HEAD')).isFile() && ['objects', 'refs'].every((name) => statSync(join(path, name)).isDirectory()) && !existsSync(join(path, 'commondir'));
+
+/** Whether a Git folder is one without files, or the one of the folder it lies in. */
+const isOfOtherFiles = (own: string): boolean =>
+  /^(?:true|yes|on|1)$/i.test(coreSetting(own, 'bare') ?? '') || (basename(own) === '.git' && readdirSync(dirname(own)).length > 1);
+
+let isTrustedByPerson: (folder: string) => boolean = () => false;
+
+/** Sets how to find out whether the person trusts a folder. */
+export function setTrustedFolderCheck(check: (folder: string) => boolean): void {
+  isTrustedByPerson = check;
+}
+
+interface Repository {
+  readonly project: string;
+  readonly own: string;
+  /** The `.git` file, if nothing but it says that the Git folder belongs here. */
+  readonly pointer?: string | undefined;
 }
 
 /**
  * The Git folder of the repository with its top here, and in it the one of the worktree if it is one. Undefined if Git
  * would go on looking further up, null if it wouldn't but can't be let in. A `.git` file says where the folder is, but
- * whatever runs beside the file can write it, so the Git folder has to name this place too.
+ * whatever runs beside the file can write it, so the Git folder has to name this place too. One made with
+ * `--separate-git-dir` doesn't, so `mayFollow` decides.
  */
-function repositoryAt(top: string): { readonly project: string; readonly own: string } | null | undefined {
+function repositoryAt(top: string, mayFollow: (own: string) => boolean): Repository | null | undefined {
   const pointer = join(top, '.git');
   try {
     lstatSync(pointer);
@@ -50,8 +84,6 @@ function repositoryAt(top: string): { readonly project: string; readonly own: st
     return undefined;
   }
   try {
-    const isGitFolder = (path: string): boolean =>
-      statSync(join(path, 'HEAD')).isFile() && ['objects', 'refs'].every((name) => statSync(join(path, name)).isDirectory()) && !existsSync(join(path, 'commondir'));
     if (statSync(pointer).isDirectory()) {
       const own = realpathSync(pointer);
       if (!isPathAtOrInside(own, top)) return null;
@@ -65,10 +97,44 @@ function repositoryAt(top: string): { readonly project: string; readonly own: st
       const back = smallFile(join(own, 'gitdir'));
       return back && realpathSync(resolve(own, back)) === realpathSync(pointer) && isGitFolder(project) ? { project, own } : null;
     }
-    return filesOfSubmodule(own) === realpathSync(top) && isGitFolder(own) ? { project: own, own } : null;
+    if (!isGitFolder(own)) return null;
+    const files = filesOfSubmodule(own);
+    if (files !== null) return files === realpathSync(top) ? { project: own, own } : null;
+    return !isOfOtherFiles(own) && mayFollow(own) ? { project: own, own, pointer } : null;
   } catch {
     return null;
   }
+}
+
+/** The Git folders of the submodules, and of theirs, whose files lie where the command may write. */
+function submodulesOf(project: string, isWritable: (files: string) => boolean): readonly string[] {
+  const found: string[] = [];
+  const look = (folder: string): void => {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(folder, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const own = join(folder, entry.name);
+      try {
+        if (!existsSync(join(own, 'HEAD'))) {
+          // A submodule's name can be a path.
+          if (!existsSync(join(own, 'objects'))) look(own);
+          continue;
+        }
+        const files = filesOfSubmodule(own);
+        if (files !== null && isWritable(files) && isGitFolder(own)) found.push(own);
+      } catch {
+        // Its files are gone.
+      }
+      look(join(own, 'modules'));
+    }
+  };
+  look(join(project, 'modules'));
+  return found;
 }
 
 /** What Git runs or follows, or null if it can't be made sure that it stays as it is. */
@@ -110,6 +176,8 @@ export function gitAccessFor(options: {
   readonly mayShow?: ((top: string) => boolean) | undefined;
   /** What stays covered wherever it is. */
   readonly hidden: readonly string[];
+  /** Folders that the command may write to as they are, whatever a `.git` file says. */
+  readonly open?: readonly string[] | undefined;
 }): GitAccess {
   const real = (paths: readonly string[]): string[] => paths.filter((path) => path && existsSync(path)).map((path) => resolveRealOrParent(path));
   const readOnlyRoots = real(options.readOnly);
@@ -117,12 +185,15 @@ export function gitAccessFor(options: {
   const isShown = (path: string): boolean => roots.some((root) => isPathAtOrInside(path, root));
   const folders = new Map<string, GitFolder>();
   const around = new Set<string>();
+  const isWritable = (path: string): boolean => isShown(path) && !readOnlyRoots.some((other) => isPathAtOrInside(path, other));
   for (const root of roots) {
+    const mayFollow = (own: string): boolean =>
+      options.mayShow !== undefined && ((options.open ?? []).some((folder) => isPathAtOrInside(own, folder)) || isTrustedByPerson(root));
     let top = root;
-    let git = repositoryAt(top);
+    let git = repositoryAt(top, mayFollow);
     while (git === undefined && options.mayShow && dirname(top) !== top) {
       top = dirname(top);
-      git = repositoryAt(top);
+      git = repositoryAt(top, mayFollow);
     }
     if (!git || (top !== root && !options.mayShow?.(top))) continue;
     if (!isShown(top) && !around.has(top)) {
@@ -132,15 +203,21 @@ export function gitAccessFor(options: {
       around.add(top);
     }
     if (isShown(git.project) || folders.get(git.project)?.writable) continue;
-    const mayWrite = !readOnlyRoots.some((other) => isPathAtOrInside(root, other));
-    const fixed = mayWrite ? fixedParts(git.project, git.own) : null;
+    const fixed = isWritable(root) ? fixedParts(git.project, git.own) : null;
     folders.set(git.project, {
       path: git.project,
       writable: fixed !== null,
       fixed: fixed ?? [],
       missing: [join(git.project, 'commondir')],
       onTheWay: git.own === git.project ? [] : [dirname(git.own), git.own],
+      pointer: git.pointer,
     });
+    // A worktree has the Git folders of its submodules in its own one, which is open already.
+    if (fixed === null || git.own !== git.project) continue;
+    for (const own of submodulesOf(git.project, isWritable)) {
+      const parts = fixedParts(own, own);
+      if (parts) folders.set(own, { path: own, writable: true, fixed: parts, missing: [join(own, 'commondir')], onTheWay: [], isInFixed: true });
+    }
   }
   return { folders: [...folders.values()], around: [...around] };
 }

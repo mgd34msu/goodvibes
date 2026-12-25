@@ -40,6 +40,8 @@ export function buildSeatbeltProfile(
   extra?: {
     readonly extraRoBinds?: readonly string[] | undefined;
     readonly extraRwBinds?: readonly string[] | undefined;
+    /** Folders to write to that lie in one of `extraRoBinds`, with what stays fixed in them. */
+    readonly writableInRo?: readonly { readonly path: string; readonly fixed: readonly string[] }[] | undefined;
     readonly extraRoFiles?: readonly string[] | undefined;
     /** Folders of the programs on `PATH`: readable, and no more writable than without them. */
     readonly programFolders?: readonly string[] | undefined;
@@ -393,6 +395,18 @@ export function buildSeatbeltProfile(
     const escaped = escapeSbplString(target);
     extraRoDenyWriteRules.push(`(deny file-write* (subpath "${escaped}") (literal "${escaped}"))`);
   }
+  const fixedInWritable: string[] = [];
+  for (const { path, fixed } of cwdIsReadOnly ? [] : extra?.writableInRo ?? []) {
+    const variants = filterExtraBind(path, false);
+    if (variants.length === 0) continue;
+    const fixedVariants = fixed.flatMap((p) => macPathVariants(p));
+    fixedInWritable.push(...fixedVariants);
+    extraRoDenyWriteRules.push(
+      `(allow file-write* ${variants.map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`,
+      ...variants.map((p) => `(deny file-write-unlink (literal "${escapeSbplString(p)}"))`),
+      ...fixedVariants.map((p) => `(deny file-write* (subpath "${escapeSbplString(p)}") (literal "${escapeSbplString(p)}"))`),
+    );
+  }
 
   // Prevent parent-directory rename bypasses (e.g. `mv ~/.config ~/.config.moved` or `mv ~/Library ~/Library.moved`):
   // macOS Sandbox.kext checks `file-write-unlink` only on the renamed directory itself, not on denied descendants.
@@ -415,6 +429,7 @@ export function buildSeatbeltProfile(
     ...emittedOtherTargets,
     ...emittedWriteOnlyTargets,
     ...roWriteDenyTargets,
+    ...fixedInWritable,
   ];
   for (const deniedTarget of allDeniedWriteTargets) {
     if (!isStrictlyInsideWritableAllowRoot(deniedTarget)) continue;

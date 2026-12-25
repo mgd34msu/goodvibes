@@ -21,6 +21,7 @@ import {
   type Stats,
 } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
+import { GitSettingsCopy } from './git-settings.ts';
 import type { Mount } from './mounts.ts';
 import { isPathStrictlyInside, isStandInContentPath, listStandInRoots } from './paths.ts';
 
@@ -268,6 +269,7 @@ export class StandInFolders {
   /** When each folder last changed before the command started. Only known where the helper makes the mounts. */
   private readonly changedAt = new Map<string, number>();
   private readonly written = new Map<string, string>();
+  private gitSettings: GitSettingsCopy[] = [];
   private timer: ReturnType<typeof setInterval> | undefined;
   private folders: StandInFolder[];
 
@@ -331,6 +333,17 @@ export class StandInFolders {
     } catch {
       return false;
     }
+  }
+
+  /** The mounts that show the command a copy of its own in place of each of these settings files of Git. */
+  showGitSettings(files: readonly string[]): readonly Mount[] {
+    const before = this.gitSettings;
+    for (const [i, copy] of before.entries()) if (copy.file !== files[i]) copy.remove();
+    this.gitSettings = files.map((file, i) => {
+      const last = before[i];
+      return last?.file === file ? last : new GitSettingsCopy(this.dir, i, file);
+    });
+    return this.gitSettings.flatMap((copy) => copy.begin());
   }
 
   /**
@@ -449,6 +462,7 @@ export class StandInFolders {
 
   /** Brings the real folders up to date with what the command has made, renamed and deleted so far. */
   look(): void {
+    for (const settings of this.gitSettings) settings.look();
     for (const folder of this.folders) {
       try {
         if (this.isUntouched(folder)) continue;
@@ -565,7 +579,7 @@ export class StandInFolders {
       this.look();
     }
     running.delete(this);
-    const notes: string[] = [];
+    const notes: string[] = this.gitSettings.flatMap((settings) => settings.finish());
     let isAsBefore = this.key !== null;
     for (const folder of this.folders) {
       if (this.isUntouched(folder)) continue;
@@ -633,6 +647,7 @@ export class StandInFolders {
 
   /** Removes the folders, except for what could not be carried over: the next start tries that again. */
   private remove(): void {
+    for (const settings of this.gitSettings) settings.remove();
     for (const folder of this.folders) {
       this.clearMountPoints(folder);
       try {
@@ -682,6 +697,7 @@ export class StandInFolders {
         const [pid, start] = id.split('-');
         if (!pid || !start || processStart(Number(pid)) === start) continue;
         const dir = join(root, id);
+        for (const note of GitSettingsCopy.finishAbandoned(dir)) console.warn(`[goodvibes:sandbox] ${note}`);
         let folders: StandInFolder[] = [];
         try {
           folders = readFolderList(readFileSync(join(dir, LIST_NAME), 'utf8'), dir);

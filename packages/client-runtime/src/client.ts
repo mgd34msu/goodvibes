@@ -6,6 +6,7 @@ import type {
   WsClientFrame,
   WsServerFrame,
 } from '@goodvibes/contracts';
+import { isLoopbackRelayHost } from '@goodvibes/relay-protocol';
 import {
   checkProtocolCompatibility,
   PROTOCOL_VERSION,
@@ -25,6 +26,7 @@ import {
 import {
   adoptConnectedWebSocket,
   attachRelayTunnel,
+  checkRelayLine,
   cleanupActiveTransport,
   connectOrderedRoutes,
   dialWsRoute,
@@ -62,6 +64,7 @@ import {
 } from './rpc-error.ts';
 import {
   applyEnvelope,
+  applyOlderMessages,
   applySessionDetail,
   applyShellSnapshot,
   createInitialClientState,
@@ -91,6 +94,19 @@ import {
 const MAX_PTY_BUFFER_CHARS = 64 * 1024;
 const MAX_PTY_BUFFER_CHUNKS = 64;
 const MAX_BUFFERED_PTYS = 64;
+/** A call over a relay that was silent for longer first asks whether the line still works. */
+const RECENTLY_HEARD_MS = 5_000;
+/** How long a connection may take to answer before another one is tried beside it. */
+const CONNECTION_ANSWER_MS = 10_000;
+/** How long a call that may be repeated waits for the connection to come back. */
+const RESEND_WITHIN_MS = 10 * 60_000;
+/** How long a session may take to come in. A line that died is noticed long before. */
+const SESSION_TIMEOUT_MS = 5 * 60_000;
+const DEFAULT_PART_CHARS = 150_000;
+/** What a slow line carries in a millisecond. */
+const SLOW_LINE_CHARS_PER_MS = 10;
+/** How long a request may take to leave, a picture for example, before the time for its answer starts. */
+const sendingTimeMs = (chars: number): number => Math.floor(chars / SLOW_LINE_CHARS_PER_MS);
 
 /**
  * Single shared WebSocket (+ SSE fallback) cursor-resumable projection client used by
@@ -112,6 +128,9 @@ export class GoodVibesClient {
   private readonly deliveredThinkingLen = new Map<string, number>();
   private readonly ptyBuffers = new Map<string, { chunks: string[]; chars: number }>();
   private readonly sessionResyncInFlight = new Set<string>();
+  private readonly olderLoads = new Map<string, Promise<boolean>>();
+  /** Goes up when sessions asked for before must not be shown any more: after a logout, a disconnect, a change of computer. */
+  private sourceEpoch = 0;
   private stateFlushScheduled = false;
   private stateFlushPending = false;
   private stateFlushRafId: number | null = null;
@@ -193,6 +212,7 @@ export class GoodVibesClient {
       reconnectAttempt: 0,
       reconnectTimer: null,
       heartbeatTimer: null,
+      relayCheckTimer: null,
       lastPongAt: 0,
       snapshotResyncInFlight: false,
       openResolve: null,
@@ -406,6 +426,7 @@ export class GoodVibesClient {
             && r.kind === prevActive.kind,
         )
       : undefined;
+    if (prevActive && !matchingUpdated) this.sourceEpoch += 1;
 
     if (t.state.connection === 'disconnected' || !matchingUpdated) {
       t.activeRoute = t.routeSelector.selectBestRoute({
@@ -797,7 +818,7 @@ export class GoodVibesClient {
         }
         if (
           !isDuplicateDurable
-          && ev.type === 'turn.delta_ack'
+          && (ev.type === 'turn.delta_ack' || ev.type === 'session.rewound')
           && nextState.needsResync
           && nextState.resyncSessionIds?.includes(ev.sessionId)
           && !t.closed
@@ -854,7 +875,8 @@ export class GoodVibesClient {
     }
   }
 
-  private sendFrame(frame: WsClientFrame): void {
+  /** Sends a frame and tells how many characters it had. */
+  private sendFrame(frame: WsClientFrame): number {
     const ws = this.transport.ws;
     if (!ws || ws.readyState !== WS_READY_STATE_OPEN) {
       throw new Error('GoodVibes client is not connected');
@@ -863,6 +885,7 @@ export class GoodVibesClient {
     for (const part of encodeOutboundWsFrames(serialized)) {
       ws.send(part);
     }
+    return serialized.length;
   }
 
   async call<TResult = unknown>(
@@ -879,13 +902,83 @@ export class GoodVibesClient {
       throw new Error('Client is closed');
     }
     const callOptions: GoodVibesRpcCallOptions = typeof idempotencyKeyOrOptions === 'object' && idempotencyKeyOrOptions !== null
-      ? idempotencyKeyOrOptions
-      : {
-          ...(typeof idempotencyKeyOrOptions === 'string' ? { idempotencyKey: idempotencyKeyOrOptions } : {}),
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        };
+      ? { ...idempotencyKeyOrOptions, timeoutMs: idempotencyKeyOrOptions.timeoutMs ?? timeoutMs }
+      : { idempotencyKey: idempotencyKeyOrOptions, timeoutMs };
+    return callOptions.idempotencyKey === undefined
+      ? this.callOnce<TResult>(method, params, callOptions)
+      : this.callUntilAnswered<TResult>(method, params, callOptions);
+  }
+
+  /** For a call that may be repeated: when its connection breaks before the answer is in, it goes out again on the next one. */
+  private async callUntilAnswered<TResult>(method: string, params: unknown, callOptions: GoodVibesRpcCallOptions): Promise<TResult> {
+    const giveUpAt = Date.now() + RESEND_WITHIN_MS;
+    for (;;) {
+      const connection = this.currentConnection();
+      try {
+        return await this.callOnce<TResult>(method, params, callOptions);
+      } catch (err) {
+        if (
+          err instanceof GoodVibesRpcError
+          || callOptions.signal?.aborted
+          || this.options.reconnect === false
+          || !(await this.hasOtherConnection(connection, giveUpAt, callOptions.signal))
+        ) {
+          throw err;
+        }
+      }
+    }
+  }
+
+  private currentConnection(): object | null {
+    const t = this.transport;
+    if (t.ws) return t.ws.readyState === WS_READY_STATE_OPEN ? t.ws : null;
+    if (t.activeTransport === 'relay' || t.relayTunnel) return t.relayTunnel?.isConnected ? t.relayTunnel : null;
+    return t.sseAbort?.signal.aborted ? null : t.sseAbort;
+  }
+
+  /** After a call that got no answer: true once a connection other than `failed` is there, false when that one still works. */
+  private async hasOtherConnection(failed: object | null, giveUpAt: number, signal: AbortSignal | undefined): Promise<boolean> {
+    const t = this.transport;
+    if (Date.now() >= giveUpAt) return false;
+    if (failed !== null && this.currentConnection() === failed) {
+      // Timed out without a word from the connection: ask it, and replace it if it doesn't answer.
+      await this.resume({
+        resumeReplacementAfterMs: CONNECTION_ANSWER_MS,
+        existingProbeTimeoutMs: CONNECTION_ANSWER_MS * 2,
+      }).catch(() => {});
+      if (this.currentConnection() === failed) return false;
+    }
+    const isThere = (): boolean => t.state.connection === 'connected' && this.currentConnection() !== null;
+    return new Promise<boolean>((resolve) => {
+      const finish = (there: boolean): void => {
+        unsubscribe();
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        resolve(there);
+      };
+      const onAbort = (): void => finish(false);
+      const look = (): void => {
+        if (t.closed || t.disposed) finish(false);
+        else if (isThere()) finish(true);
+      };
+      const unsubscribe = this.subscribeState(look);
+      const timer = setTimeout(() => finish(false), Math.max(0, giveUpAt - Date.now()));
+      unrefTimer(timer);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      look();
+    });
+  }
+
+  private async callOnce<TResult>(method: string, params: unknown, callOptions: GoodVibesRpcCallOptions): Promise<TResult> {
+    const t = this.transport;
+    if (t.disposed) {
+      throw new Error('GoodVibesClient is disposed');
+    }
+    if (t.closed) {
+      throw new Error('Client is closed');
+    }
     const idempotencyKey = callOptions.idempotencyKey;
-    const effectiveTimeout = callOptions.timeoutMs ?? timeoutMs ?? this.options.rpcTimeoutMs ?? 30_000;
+    const effectiveTimeout = callOptions.timeoutMs ?? this.options.rpcTimeoutMs ?? 30_000;
     const serializedStepUpAssertion = serializeStepUpAssertion(callOptions.stepUpAssertion);
     const callerSignal = callOptions.signal;
 
@@ -906,27 +999,39 @@ export class GoodVibesClient {
       if (routeToken) headers['Authorization'] = `Bearer ${routeToken}`;
       if (idempotencyKey) headers['X-Idempotency-Key'] = idempotencyKey;
       if (serializedStepUpAssertion) headers['x-goodvibes-stepup-assertion'] = serializedStepUpAssertion;
-      const timeoutSig = effectiveTimeout > 0 ? AbortSignal.timeout(effectiveTimeout) : undefined;
-      const combinedSignal = callerSignal && timeoutSig
-        ? AbortSignal.any([callerSignal, timeoutSig])
-        : (callerSignal ?? timeoutSig);
       const serializedBody = JSON.stringify({
         method,
         ...(params !== undefined ? { params } : {}),
         ...(serializedStepUpAssertion !== undefined ? { stepUpAssertion: serializedStepUpAssertion } : {}),
       });
+      const timeoutSig = effectiveTimeout > 0
+        ? AbortSignal.timeout(effectiveTimeout + sendingTimeMs(serializedBody.length))
+        : undefined;
+      const combinedSignal = callerSignal && timeoutSig
+        ? AbortSignal.any([callerSignal, timeoutSig])
+        : (callerSignal ?? timeoutSig);
       let res: Response;
       if (useRelayTransport) {
         const tunnel = t.relayTunnel;
         if (!tunnel || !tunnel.isConnected) {
           throw new Error('GoodVibes relay tunnel is not connected');
         }
-        res = await tunnel.fetch('/api/rpc', {
-          method: 'POST',
-          headers,
-          ...(combinedSignal ? { signal: combinedSignal } : {}),
-          body: serializedBody,
-        });
+        const sentAt = Date.now();
+        const wasSilent = sentAt - (tunnel.lastReceivedAt ?? 0) > RECENTLY_HEARD_MS;
+        const silenceTimer = setTimeout(() => {
+          if ((tunnel.lastReceivedAt ?? 0) <= sentAt) checkRelayLine(t, tunnel);
+        }, wasSilent ? 0 : RECENTLY_HEARD_MS);
+        unrefTimer(silenceTimer);
+        try {
+          res = await tunnel.fetch('/api/rpc', {
+            method: 'POST',
+            headers,
+            ...(combinedSignal ? { signal: combinedSignal } : {}),
+            body: serializedBody,
+          });
+        } finally {
+          clearTimeout(silenceTimer);
+        }
       } else {
         const fetchFn = resolveFetchImpl(this.options.fetchImpl);
         const base = this.resolveCurrentHttpBaseUrl();
@@ -978,15 +1083,6 @@ export class GoodVibesClient {
         }
       };
       callerSignal?.addEventListener('abort', onAbort, { once: true });
-      if (effectiveTimeout > 0) {
-        timer = setTimeout(() => {
-          if (this.pendingRpc.delete(requestId)) {
-            cleanup();
-            reject(new Error(`RPC "${method}" timed out after ${effectiveTimeout}ms`));
-          }
-        }, effectiveTimeout);
-        unrefTimer(timer);
-      }
       this.pendingRpc.set(requestId, {
         resolve: (v) => {
           cleanup();
@@ -998,7 +1094,7 @@ export class GoodVibesClient {
         },
       });
       try {
-        this.sendFrame({
+        const sentChars = this.sendFrame({
           kind: 'rpc.request',
           requestId,
           method,
@@ -1006,6 +1102,15 @@ export class GoodVibesClient {
           ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
           ...(serializedStepUpAssertion !== undefined ? { stepUpAssertion: serializedStepUpAssertion } : {}),
         });
+        if (effectiveTimeout > 0 && this.pendingRpc.has(requestId)) {
+          timer = setTimeout(() => {
+            if (this.pendingRpc.delete(requestId)) {
+              cleanup();
+              reject(new Error(`RPC "${method}" timed out after ${effectiveTimeout}ms`));
+            }
+          }, effectiveTimeout + sendingTimeMs(sentChars));
+          unrefTimer(timer);
+        }
       } catch (err) {
         cleanup();
         this.pendingRpc.delete(requestId);
@@ -1014,13 +1119,28 @@ export class GoodVibesClient {
     });
   }
 
+  /** Whether the daemon runs on the same computer as this client. */
+  isDaemonHere(): boolean {
+    const url = this.resolveCurrentWsUrl();
+    return this.transport.activeRoute?.kind !== 'relay' && URL.canParse(url) && isLoopbackRelayHost(new URL(url).hostname);
+  }
+
+  /** How much of a session to load at once, or undefined for all of it. */
+  private partChars(): number | undefined {
+    return this.isDaemonHere() ? undefined : this.options.sessionPartChars;
+  }
+
+  /** Loads a session: its newest messages when it is large and the daemon runs elsewhere, else all of them. */
   async loadSessionDetail(sessionId: string): Promise<SessionDetailSnapshot> {
     const t = this.transport;
-    const startGen = t.connectGen;
-    const detail = await this.call<SessionDetailSnapshot>('session.detail', { sessionId });
-    if (t.closed || t.connectGen !== startGen) {
-      return detail;
-    }
+    const epoch = this.sourceEpoch;
+    const maxChars = this.partChars();
+    const detail = await this.callUntilAnswered<SessionDetailSnapshot>(
+      'session.detail',
+      { sessionId, ...(maxChars !== undefined ? { maxChars } : {}) },
+      { timeoutMs: SESSION_TIMEOUT_MS },
+    );
+    if (t.closed || this.sourceEpoch !== epoch) return detail;
     const nextState = applySessionDetail(t.state, detail);
     if (nextState === t.state) {
       return detail;
@@ -1037,6 +1157,32 @@ export class GoodVibesClient {
       }
     }
     return detail;
+  }
+
+  /** Loads the messages before the ones loaded so far. False when there are none, or the session changed meanwhile. */
+  async loadOlderMessages(sessionId: string): Promise<boolean> {
+    const running = this.olderLoads.get(sessionId);
+    if (running) return running;
+    const load = this.loadPartBefore(sessionId).finally(() => { this.olderLoads.delete(sessionId); });
+    this.olderLoads.set(sessionId, load);
+    return load;
+  }
+
+  private async loadPartBefore(sessionId: string): Promise<boolean> {
+    const t = this.transport;
+    const epoch = this.sourceEpoch;
+    const before = getOwn(t.state.messagesBySession, sessionId)?.[0]?.id;
+    if (before === undefined || !getOwn(t.state.olderMessagesBySession, sessionId)) return false;
+    const detail = await this.callUntilAnswered<SessionDetailSnapshot>(
+      'session.detail',
+      { sessionId, maxChars: this.options.sessionPartChars ?? DEFAULT_PART_CHARS, before },
+      { timeoutMs: SESSION_TIMEOUT_MS },
+    );
+    if (t.closed || this.sourceEpoch !== epoch) return false;
+    const nextState = applyOlderMessages(t.state, detail, before);
+    if (nextState === t.state) return false;
+    this.setState(nextState, true);
+    return true;
   }
 
   /**
@@ -1367,6 +1513,7 @@ export class GoodVibesClient {
   private teardownTransport(reason: string): void {
     const t = this.transport;
     t.closed = true;
+    this.sourceEpoch += 1;
     cleanupActiveTransport(t, reason);
     this.pendingGapReset = false;
     t.snapshotResyncInFlight = false;

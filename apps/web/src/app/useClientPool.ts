@@ -280,6 +280,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
           reconnect: true,
           transport: 'auto',
           compact: true,
+          sessionPartChars: 150_000,
           fetchImpl: createStepUpAwareFetch(),
         },
       });

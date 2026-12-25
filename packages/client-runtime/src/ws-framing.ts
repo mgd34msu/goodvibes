@@ -63,6 +63,11 @@ export interface GoodVibesClientOptions {
   readonly reconnect?: boolean | undefined;
   readonly maxReconnectDelayMs?: number | undefined;
   readonly rpcTimeoutMs?: number | undefined;
+  /**
+   * How many characters of a session to load at once, newest messages first; `loadOlderMessages` loads the ones before.
+   * Unset, and on the daemon's own computer, a session comes whole.
+   */
+  readonly sessionPartChars?: number | undefined;
   readonly heartbeatIntervalMs?: number | undefined;
   readonly stateFlushMode?: ClientStateFlushMode | undefined;
   readonly trackPtyOutputInState?: boolean | undefined;
@@ -268,6 +273,7 @@ export interface ClientTransportContext {
   reconnectAttempt: number;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   heartbeatTimer: ReturnType<typeof setInterval> | null;
+  relayCheckTimer: ReturnType<typeof setTimeout> | null;
   lastPongAt: number;
   snapshotResyncInFlight: boolean;
   openResolve: (() => void) | null;
@@ -284,12 +290,24 @@ export interface ClientTransportContext {
   scheduleMultiRouteReconnect(): void;
 }
 
+export function stopHeartbeat(ctx: ClientTransportContext): void {
+  if (ctx.heartbeatTimer) {
+    clearInterval(ctx.heartbeatTimer);
+    ctx.heartbeatTimer = null;
+  }
+  if (ctx.relayCheckTimer) {
+    clearTimeout(ctx.relayCheckTimer);
+    ctx.relayCheckTimer = null;
+  }
+}
+
 export function detachRelayTunnel(ctx: ClientTransportContext, reason: string): void {
   if (ctx.relayCloseUnsub) {
     ctx.relayCloseUnsub();
     ctx.relayCloseUnsub = null;
   }
   if (ctx.relayTunnel) {
+    stopHeartbeat(ctx);
     const prev = ctx.relayTunnel;
     ctx.relayTunnel = null;
     try { prev.close(reason); } catch { /* ignore */ }

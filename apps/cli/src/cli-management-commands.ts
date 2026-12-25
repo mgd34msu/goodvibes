@@ -13,7 +13,7 @@ function writeRestrictedExportFile(dest: string, content: string): void {
     closeSync(fd);
   }
 }
-import { GoodVibesClient } from '@goodvibes/client-runtime';
+import { GoodVibesClient, GoodVibesRpcError } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
   type AutonomyLevel,
@@ -57,6 +57,49 @@ export interface DoctorDbDiagnostics {
   readonly quickCheck: string | null;
   readonly integrityWarning: string | null;
   readonly healthy: boolean;
+}
+
+/** What each `BackendState` of `tailscale status --json` means, besides "Running". */
+const TAILSCALE_STATES: Readonly<Record<string, string>> = {
+  NeedsLogin: 'not signed in',
+  NeedsMachineAuth: 'waiting for approval in your tailnet',
+  Stopped: 'stopped (`tailscale up` starts it)',
+  Starting: 'starting',
+};
+
+interface DiscoveredTailscale {
+  readonly report: {
+    readonly installed: boolean;
+    readonly online: boolean;
+    readonly host: string | null;
+    readonly state: string | null;
+    readonly error?: string;
+  };
+  readonly words: string;
+}
+
+/** Tailscale on the daemon's computer, or null while its module is off. */
+async function discoverTailscale(client: GoodVibesClient): Promise<DiscoveredTailscale | null> {
+  try {
+    const status = await client.call<{
+      backendState: string;
+      self?: { hostName?: string; online?: boolean };
+    }>('tailscale.status', {});
+    const online = status.backendState === 'Running' && status.self?.online === true;
+    const host = status.self?.hostName ?? null;
+    return {
+      report: { installed: true, online, host, state: status.backendState },
+      words: online ? `online (${host ?? 'ready'})` : (TAILSCALE_STATES[status.backendState] ?? 'offline'),
+    };
+  } catch (err) {
+    if (err instanceof GoodVibesRpcError && err.code === 'METHOD_NOT_FOUND') return null;
+    const error = err instanceof Error ? err.message : String(err);
+    const installed = !error.includes('is not installed');
+    return {
+      report: { installed, online: false, host: null, state: null, error },
+      words: installed ? `no answer (${error})` : 'not installed',
+    };
+  }
 }
 
 /**
@@ -797,7 +840,7 @@ export async function handleDaemonManagementCommand(input: {
     }
     const [devices, tailscale, cluster] = await Promise.all([
       client.call<{ devices: unknown[] }>('remote.listDevices', {}).catch(() => ({ devices: [] })),
-      client.call<{ installed?: boolean; online?: boolean; self?: { hostName?: string } }>('tailscale.status', {}).catch(() => null),
+      discoverTailscale(client),
       client.call<{ nodes: Array<{ id: string; name: string; status: string }> }>('cluster.listNodes', {}).catch(() => ({ nodes: [] })),
     ]);
     const report = {
@@ -805,7 +848,7 @@ export async function handleDaemonManagementCommand(input: {
       wsUrl,
       pairedDevices: devices.devices.length,
       sshConfigHosts,
-      tailscale: tailscale ? { installed: Boolean(tailscale.installed), online: Boolean(tailscale.online), host: tailscale.self?.hostName ?? null } : null,
+      tailscale: tailscale?.report ?? null,
       clusterNodes: cluster.nodes.length,
     };
     out(parsed.output === 'json'
@@ -815,7 +858,7 @@ export async function handleDaemonManagementCommand(input: {
           `WebSocket:    ${sanitizeDisplayText(wsUrl)}`,
           `Paired:       ${report.pairedDevices} device(s)`,
           `SSH Config:   ${sshConfigHosts.length > 0 ? sshConfigHosts.map(sanitizeDisplayText).join(', ') : '(none)'}`,
-          `Tailscale:    ${report.tailscale ? (report.tailscale.online ? `online (${sanitizeDisplayText(report.tailscale.host ?? 'ready')})` : 'offline') : 'module disabled'}`,
+          `Tailscale:    ${sanitizeDisplayText(tailscale?.words ?? 'module disabled')}`,
           `Cluster:      ${report.clusterNodes} node(s)`,
           '',
         ].join('\n'));

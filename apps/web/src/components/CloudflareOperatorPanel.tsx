@@ -15,6 +15,20 @@ export interface CloudflareOperatorPanelProps {
 }
 
 type CloudflareSubTab = 'control' | 'tunnels' | 'dns' | 'access' | 'workers';
+type PolicyDecision = 'allow' | 'deny' | 'bypass';
+
+/** What reaching this computer through Cloudflare takes. The Worker parts are named because they are on unless switched off. */
+const REMOTE_ACCESS_COMPONENTS = {
+  zeroTrustTunnel: true,
+  zeroTrustAccess: true,
+  dns: true,
+  workers: false,
+  queues: false,
+};
+
+const DEFAULT_DAEMON_SERVICE = 'http://127.0.0.1:4878';
+const DEFAULT_APP_NAME = 'GoodVibes Daemon';
+const DEFAULT_POLICY_NAME = 'Allow Owner';
 
 function formatJsonPreview(val: unknown): string {
   try {
@@ -37,13 +51,14 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
   const [zoneName, setZoneName] = useState('');
   const [tunnelName, setTunnelName] = useState('goodvibes-daemon');
   const [daemonHostname, setDaemonHostname] = useState('');
+  const [daemonService, setDaemonService] = useState('');
   const [tokenName, setTokenName] = useState('goodvibes-ops');
   const [bootstrapToken, setBootstrapToken] = useState('');
 
   // Tunnels & Connector fields
   const [tunnelId, setTunnelId] = useState('');
   const [ingressHostname, setIngressHostname] = useState('');
-  const [ingressService, setIngressService] = useState('http://127.0.0.1:4878');
+  const [ingressService, setIngressService] = useState(DEFAULT_DAEMON_SERVICE);
 
   // DNS fields
   const [dnsType, setDnsType] = useState<'A' | 'AAAA' | 'CNAME' | 'TXT'>('CNAME');
@@ -54,11 +69,12 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
 
   // Access Apps, Policies & JWT fields
   const [accessAppId, setAccessAppId] = useState('');
-  const [accessAppName, setAccessAppName] = useState('GoodVibes Daemon');
+  // null: not edited. A new app or policy then gets the default; with an ID filled in, the one at Cloudflare keeps its own.
+  const [accessAppName, setAccessAppName] = useState<string | null>(null);
   const [accessAppDomain, setAccessAppDomain] = useState('');
   const [policyId, setPolicyId] = useState('');
-  const [policyName, setPolicyName] = useState('Allow Owner');
-  const [policyDecision, setPolicyDecision] = useState<'allow' | 'deny' | 'bypass'>('allow');
+  const [policyName, setPolicyName] = useState<string | null>(null);
+  const [policyDecision, setPolicyDecision] = useState<PolicyDecision | null>(null);
   const [policyEmail, setPolicyEmail] = useState('');
   const [accessJwt, setAccessJwt] = useState('');
   const [accessTeamDomain, setAccessTeamDomain] = useState('');
@@ -105,6 +121,18 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
   const trimmedZoneId = zoneId.trim();
   const trimmedTunnelId = tunnelId.trim();
   const trimmedAppId = accessAppId.trim();
+  const trimmedPolicyId = policyId.trim();
+  const newAppName = (accessAppName ?? DEFAULT_APP_NAME).trim();
+  const newPolicyName = (policyName ?? DEFAULT_POLICY_NAME).trim();
+  const appChanges = {
+    ...(accessAppName?.trim() ? { name: accessAppName.trim() } : {}),
+    ...(accessAppDomain.trim() ? { domain: accessAppDomain.trim() } : {}),
+  };
+  const policyChanges = {
+    ...(policyName?.trim() ? { name: policyName.trim() } : {}),
+    ...(policyDecision ? { decision: policyDecision } : {}),
+    ...(policyEmail.trim() ? { allowedEmail: policyEmail.trim() } : {}),
+  };
 
   return (
     <div className="gv-dest-stack" data-testid="cloudflare-operator-panel">
@@ -198,7 +226,7 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
               onClick={() => void runOp(
                 'cloudflare.token.requirements.get',
                 () => callWithStepUp('cloudflare.token.requirements.get', {
-                  components: ['tunnel', 'dns', 'access'],
+                  components: REMOTE_ACCESS_COMPONENTS,
                   includeBootstrap: true,
                 }),
               )}
@@ -228,6 +256,15 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
               placeholder="Daemon hostname (gv.example.com)"
               value={daemonHostname}
               onChange={(e) => setDaemonHostname(e.target.value)}
+            />
+            <input
+              className="gv-input"
+              style={{ flex: 1 }}
+              aria-label="Address of GoodVibes on its computer"
+              title="Address of GoodVibes on its computer. The hostname leads there."
+              placeholder={DEFAULT_DAEMON_SERVICE}
+              value={daemonService}
+              onChange={(e) => setDaemonService(e.target.value)}
             />
           </div>
 
@@ -262,7 +299,7 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
                     ...(zoneName.trim() ? { zoneName: zoneName.trim() } : {}),
                     ...(tokenToSend ? { bootstrapToken: tokenToSend } : {}),
                     ...(tokenName.trim() ? { tokenName: tokenName.trim() } : {}),
-                    components: ['tunnel', 'dns', 'access'],
+                    components: REMOTE_ACCESS_COMPONENTS,
                     persistConfig: true,
                     storeApiToken: true,
                   }),
@@ -281,16 +318,24 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
               disabled={!client || busy}
               onClick={() => void runOp(
                 'cloudflare.provision',
-                () => callWithStepUp('cloudflare.provision', {
-                  ...(trimmedAccountId ? { accountId: trimmedAccountId } : {}),
-                  ...(trimmedZoneId ? { zoneId: trimmedZoneId } : {}),
-                  ...(zoneName.trim() ? { zoneName: zoneName.trim() } : {}),
-                  ...(tunnelName.trim() ? { tunnelName: tunnelName.trim() } : {}),
-                  ...(daemonHostname.trim() ? { daemonHostname: daemonHostname.trim() } : {}),
-                  components: ['tunnel', 'dns', 'access'],
-                  startConnector: true,
-                  persistConfig: true,
-                }),
+                async () => {
+                  // Left empty, the address of an earlier set-up stays.
+                  const tunnelServiceUrl = daemonService.trim()
+                    || ((await callWithStepUp<{ config?: { daemonBaseUrl?: string } }>('cloudflare.status', {}))?.config?.daemonBaseUrl
+                      ? ''
+                      : DEFAULT_DAEMON_SERVICE);
+                  return callWithStepUp('cloudflare.provision', {
+                    ...(trimmedAccountId ? { accountId: trimmedAccountId } : {}),
+                    ...(trimmedZoneId ? { zoneId: trimmedZoneId } : {}),
+                    ...(zoneName.trim() ? { zoneName: zoneName.trim() } : {}),
+                    ...(tunnelName.trim() ? { tunnelName: tunnelName.trim() } : {}),
+                    ...(daemonHostname.trim() ? { daemonHostname: daemonHostname.trim() } : {}),
+                    ...(tunnelServiceUrl ? { tunnelServiceUrl } : {}),
+                    components: REMOTE_ACCESS_COMPONENTS,
+                    startConnector: true,
+                    persistConfig: true,
+                  });
+                },
                 'Provisioned Cloudflare stack',
               )}
             >
@@ -375,20 +420,15 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
             <button
               type="button"
               className="gv-btn gv-btn-accent"
-              disabled={!client || busy || !trimmedAccountId || !trimmedTunnelId || !ingressService.trim()}
+              disabled={!client || busy || !trimmedAccountId || !trimmedTunnelId || !ingressHostname.trim() || !ingressService.trim()}
               onClick={() => void runOp(
                 'cloudflare.tunnels.config.update',
                 () => callWithStepUp('cloudflare.tunnels.config.update', {
                   accountId: trimmedAccountId,
                   tunnelId: trimmedTunnelId,
-                  ingress: [
-                    ...(ingressHostname.trim()
-                      ? [{ hostname: ingressHostname.trim(), service: ingressService.trim() }]
-                      : []),
-                    { service: 'http_status:404' },
-                  ],
+                  rule: { hostname: ingressHostname.trim(), service: ingressService.trim() },
                 }),
-                'Updated tunnel ingress config',
+                `Pointed ${ingressHostname.trim()} at ${ingressService.trim()}`,
               )}
             >
               Update Ingress
@@ -535,14 +575,14 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
             <input
               className="gv-input"
               style={{ flex: 1 }}
-              placeholder="App Name"
-              value={accessAppName}
+              placeholder={trimmedAppId ? 'App Name (unchanged)' : 'App Name'}
+              value={accessAppName ?? (trimmedAppId ? '' : DEFAULT_APP_NAME)}
               onChange={(e) => setAccessAppName(e.target.value)}
             />
             <input
               className="gv-input"
               style={{ flex: 1 }}
-              placeholder="App Domain (gv.example.com)"
+              placeholder={trimmedAppId ? 'App Domain (unchanged)' : 'App Domain (gv.example.com)'}
               value={accessAppDomain}
               onChange={(e) => setAccessAppDomain(e.target.value)}
             />
@@ -562,12 +602,12 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
             <button
               type="button"
               className="gv-btn gv-btn-accent"
-              disabled={!client || busy || !trimmedAccountId || !accessAppName.trim() || !accessAppDomain.trim()}
+              disabled={!client || busy || !trimmedAccountId || !newAppName || !accessAppDomain.trim()}
               onClick={() => void runOp(
                 'cloudflare.access.apps.create',
                 () => callWithStepUp('cloudflare.access.apps.create', {
                   accountId: trimmedAccountId,
-                  name: accessAppName.trim(),
+                  name: newAppName,
                   domain: accessAppDomain.trim(),
                   type: 'self_hosted',
                 }),
@@ -579,15 +619,13 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
             <button
               type="button"
               className="gv-btn"
-              disabled={!client || busy || !trimmedAccountId || !trimmedAppId || !accessAppName.trim() || !accessAppDomain.trim()}
+              disabled={!client || busy || !trimmedAccountId || !trimmedAppId || Object.keys(appChanges).length === 0}
               onClick={() => void runOp(
                 'cloudflare.access.apps.update',
                 () => callWithStepUp('cloudflare.access.apps.update', {
                   accountId: trimmedAccountId,
                   appId: trimmedAppId,
-                  name: accessAppName.trim(),
-                  domain: accessAppDomain.trim(),
-                  type: 'self_hosted',
+                  ...appChanges,
                 }),
                 'Updated Access app',
               )}
@@ -622,16 +660,17 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
             <input
               className="gv-input"
               style={{ flex: 1 }}
-              placeholder="Policy Name"
-              value={policyName}
+              placeholder={trimmedPolicyId ? 'Policy Name (unchanged)' : 'Policy Name'}
+              value={policyName ?? (trimmedPolicyId ? '' : DEFAULT_POLICY_NAME)}
               onChange={(e) => setPolicyName(e.target.value)}
             />
             <select
               aria-label="Policy decision"
               className="gv-select"
-              value={policyDecision}
-              onChange={(e) => setPolicyDecision(e.target.value as typeof policyDecision)}
+              value={policyDecision ?? (trimmedPolicyId ? '' : 'allow')}
+              onChange={(e) => setPolicyDecision(e.target.value ? e.target.value as PolicyDecision : null)}
             >
+              {trimmedPolicyId && <option value="">unchanged</option>}
               <option value="allow">allow</option>
               <option value="deny">deny</option>
               <option value="bypass">bypass</option>
@@ -639,7 +678,7 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
             <input
               className="gv-input"
               style={{ flex: 1 }}
-              placeholder="Allowed email (owner@example.com)"
+              placeholder={trimmedPolicyId ? 'Allowed email (unchanged)' : 'Allowed email (owner@example.com)'}
               value={policyEmail}
               onChange={(e) => setPolicyEmail(e.target.value)}
             />
@@ -659,15 +698,15 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
             <button
               type="button"
               className="gv-btn gv-btn-accent"
-              disabled={!client || busy || !trimmedAccountId || !trimmedAppId || !policyName.trim()}
+              disabled={!client || busy || !trimmedAccountId || !trimmedAppId || !newPolicyName}
               onClick={() => void runOp(
                 'cloudflare.access.policies.create',
                 () => callWithStepUp('cloudflare.access.policies.create', {
                   accountId: trimmedAccountId,
                   appId: trimmedAppId,
                   policy: {
-                    name: policyName.trim(),
-                    decision: policyDecision,
+                    name: newPolicyName,
+                    decision: policyDecision ?? 'allow',
                     include: policyEmail.trim() ? [{ email: { email: policyEmail.trim() } }] : [{ everyone: {} }],
                   },
                 }),
@@ -679,18 +718,14 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
             <button
               type="button"
               className="gv-btn"
-              disabled={!client || busy || !trimmedAccountId || !trimmedAppId || !policyId.trim() || !policyName.trim()}
+              disabled={!client || busy || !trimmedAccountId || !trimmedAppId || !trimmedPolicyId || Object.keys(policyChanges).length === 0}
               onClick={() => void runOp(
                 'cloudflare.access.policies.update',
                 () => callWithStepUp('cloudflare.access.policies.update', {
                   accountId: trimmedAccountId,
                   appId: trimmedAppId,
-                  policyId: policyId.trim(),
-                  policy: {
-                    name: policyName.trim(),
-                    decision: policyDecision,
-                    include: policyEmail.trim() ? [{ email: { email: policyEmail.trim() } }] : [{ everyone: {} }],
-                  },
+                  policyId: trimmedPolicyId,
+                  policy: policyChanges,
                 }),
                 'Updated Access policy',
               )}

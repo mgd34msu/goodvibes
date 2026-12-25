@@ -1,6 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App.tsx';
+import { carrySettingsToLocalhost } from './lib/address-settings.ts';
 import { getAppBasePath } from './lib/desktop-bridge.ts';
 import { initPwaLifecycle } from './lib/pwa.ts';
 import './styles.css';
@@ -21,10 +22,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   }
 }
 
-initPwaLifecycle();
+if (!(await carrySettingsToLocalhost())) {
+  initPwaLifecycle();
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
+  );
+}

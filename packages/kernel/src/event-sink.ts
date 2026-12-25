@@ -2380,17 +2380,19 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     };
   }
 
-  getSessionDetail(sessionId: string): SessionDetailSnapshot | undefined {
+  /** A session with its messages, or with one part of them. A part before a message comes without queue and checkpoints. */
+  getSessionDetail(sessionId: string, part?: treeDurable.SessionPart): SessionDetailSnapshot | undefined {
     this.flushStreamingDeltas();
     const session = this.getSession(sessionId);
     if (!session) return undefined;
+    const isOlderPart = part?.before !== undefined;
     return withTranscript(this.db, {
       cursor: this.getCurrentSeq(),
       session,
-      messages: this.listMessages(sessionId),
-      queued: this.listQueued(sessionId),
-      checkpoints: this.listCheckpoints(sessionId),
-    });
+      ...treeDurable.readMessagesInDb(this.db, sessionId, part),
+      queued: isOlderPart ? [] : this.listQueued(sessionId),
+      checkpoints: isOlderPart ? [] : this.listCheckpoints(sessionId),
+    }, part);
   }
 
   /** The work of agents and workflow steps a session's replies started, by their session ids. */
@@ -2760,18 +2762,18 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
    * Off-main-thread WAL async session detail lookup (falls back cleanly to sync on `:memory:` or non-WAL mounts).
    * Always flushes buffered streaming deltas BEFORE dispatching to the read worker.
    */
-  async getSessionDetailAsync(sessionId: string): Promise<SessionDetailSnapshot | undefined> {
+  async getSessionDetailAsync(sessionId: string, part?: treeDurable.SessionPart): Promise<SessionDetailSnapshot | undefined> {
     if (this.closed) throw new Error('EventSink is closed');
     this.flushStreamingDeltas();
     if (!this.readWorker) {
-      return this.getSessionDetail(sessionId);
+      return this.getSessionDetail(sessionId, part);
     }
     try {
-      return await this.readWorker.getSessionDetail(sessionId);
+      return await this.readWorker.getSessionDetail(sessionId, part);
     } catch (err) {
       if (err instanceof SqliteReadWorkerTimeoutError) throw err;
       if (this.closed) throw err;
-      return this.getSessionDetail(sessionId);
+      return this.getSessionDetail(sessionId, part);
     }
   }
 }

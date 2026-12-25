@@ -681,6 +681,41 @@ export interface SaveBranchSummaryInput {
 }
 
 export function listMessagesTreeAwareInDb(db: Database, sessionId: string): MessageRecord[] {
+  return shownMessageRows(db, sessionId).map(rowToMessageWithTree);
+}
+
+/** The newest messages of a session, or the newest of those before one of them, up to about `maxChars` together. */
+export interface SessionPart {
+  readonly maxChars: number;
+  /** The id of the message this part ends before. */
+  readonly before?: string | undefined;
+}
+
+const TEXT_COLUMNS = ['content', 'thinking', 'tools_json', 'attachments_json', 'parts_json'] as const;
+
+/** Reads a session's messages, or one part of them with at least one message, and how many come before that part. */
+export function readMessagesInDb(
+  db: Database,
+  sessionId: string,
+  part?: SessionPart,
+): { readonly messages: MessageRecord[]; readonly olderMessages?: number } {
+  const rows = shownMessageRows(db, sessionId);
+  if (!part) return { messages: rows.map(rowToMessageWithTree) };
+  const end = part.before === undefined ? rows.length : rows.findIndex((r) => r.id === part.before);
+  if (end === -1) throw new Error(`Message not found in this session: ${part.before}`);
+  let start = end;
+  let chars = 0;
+  while (start > 0) {
+    const row = rows[start - 1]!;
+    chars += TEXT_COLUMNS.reduce((sum, column) => sum + (row[column]?.length ?? 0), 0);
+    if (chars > part.maxChars && start < end) break;
+    start -= 1;
+  }
+  return { messages: rows.slice(start, end).map(rowToMessageWithTree), ...(start > 0 ? { olderMessages: start } : {}) };
+}
+
+/** The messages on the branch a session shows, oldest first. */
+function shownMessageRows(db: Database, sessionId: string): RawMessageRowWithTree[] {
   const msgStmt = db.prepare<RawMessageRowWithTree & { readonly rid: number }, [string]>(
     'SELECT *, rowid AS rid FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC',
   );
@@ -704,9 +739,7 @@ export function listMessagesTreeAwareInDb(db: Database, sessionId: string): Mess
   const activeLeafId = sessRow?.active_leaf_id ?? null;
 
   // Legacy linear fallback whenever active_leaf_id is unset
-  if (!activeLeafId) {
-    return allRows.map(rowToMessageWithTree);
-  }
+  if (!activeLeafId) return allRows;
 
   const byId = new Map<string, RawMessageRowWithTree & { readonly rid: number }>();
   for (const r of allRows) {
@@ -716,7 +749,7 @@ export function listMessagesTreeAwareInDb(db: Database, sessionId: string): Mess
   const leafRow = byId.get(activeLeafId);
   if (!leafRow) {
     // Fallback cleanly to linear order if active_leaf_id points to a deleted message
-    return allRows.map(rowToMessageWithTree);
+    return allRows;
   }
 
   // Walk ancestor chain from activeLeafId -> root with cycle protection
@@ -745,12 +778,10 @@ export function listMessagesTreeAwareInDb(db: Database, sessionId: string): Mess
         prefixIds.add(r.id);
       }
     }
-    if (prefix.length > 0) {
-      return [...prefix, ...chain].map(rowToMessageWithTree);
-    }
+    if (prefix.length > 0) return [...prefix, ...chain];
   }
 
-  return chain.map(rowToMessageWithTree);
+  return chain;
 }
 
 export function getSessionTreeInDb(db: Database, sessionId: string): SessionMessageTree {

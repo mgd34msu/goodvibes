@@ -79,6 +79,8 @@ export interface RelayTunnelSocketPort {
   onText(cb: (data: string) => void): void;
   onBinary(cb: (data: Uint8Array) => void): void;
   onClose(cb: (code?: number, reason?: string) => void): void;
+  /** Bytes handed over that have not left this device yet. */
+  readonly bufferedAmount?: number | undefined;
 }
 
 export interface RelayTunnelStreamCallbacks {
@@ -264,6 +266,7 @@ export class RelayTunnelSession {
   private readonly handshakeTimeoutMs: number;
   private readonly clientLabel: string;
   private nextPingSeq = 1;
+  private receivedAt = 0;
   private maxMessageBytes = DEFAULT_MAX_RELAY_MESSAGE_BYTES;
   private pipeId: string | null = null;
   private closed = false;
@@ -314,6 +317,7 @@ export class RelayTunnelSession {
 
     socket.onText((raw) => {
       if (this.closed) return;
+      this.receivedAt = Date.now();
       const frame = parseRelayControlFrame(raw);
       if (!frame) return;
       void this.handleControl(frame).catch((err) => {
@@ -323,6 +327,7 @@ export class RelayTunnelSession {
 
     socket.onBinary((bytes) => {
       if (this.closed) return;
+      this.receivedAt = Date.now();
       const frameLimit = this.maxIncomingBinaryFrameBytes();
       const frameBytes = bytes.byteLength;
       if (frameBytes > frameLimit) {
@@ -394,6 +399,16 @@ export class RelayTunnelSession {
 
   get isConnected(): boolean {
     return !this.closed && this.channel !== null;
+  }
+
+  /** When the relay last sent anything, a piece of a larger message included. */
+  get lastReceivedAt(): number {
+    return this.receivedAt;
+  }
+
+  /** Bytes that have not left this device yet, 0 when the socket does not tell. */
+  get bufferedAmount(): number {
+    return this.socket.bufferedAmount ?? 0;
   }
 
   onClose(cb: (error?: Error) => void): () => void {

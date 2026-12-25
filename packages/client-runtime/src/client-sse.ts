@@ -178,6 +178,16 @@ export function startSseStreamLoop(
   const reader = res.body!.getReader();
   const decoder = new TextDecoder();
   const openedAt = Date.now();
+  // The daemon writes something every 20 seconds. A stream silent for much longer is dead, though nothing closed it.
+  // Over a relay the line itself is asked (startRelayHeartbeat).
+  let lastChunkAt = openedAt;
+  const interval = ctx.options.heartbeatIntervalMs ?? 25_000;
+  const silenceTimer = transportLabel === 'sse' && interval > 0
+    ? setInterval(() => {
+        if (Date.now() - lastChunkAt > interval * 2.5) void reader.cancel().catch(() => {});
+      }, interval)
+    : null;
+  unrefTimer(silenceTimer);
   void (async () => {
     let buffer = '';
     let eventType = 'message';
@@ -251,6 +261,7 @@ export function startSseStreamLoop(
     try {
       while (!ctx.closed && ctx.sseAbort === abort) {
         const chunk = await reader.read();
+        lastChunkAt = Date.now();
         if (chunk.done) {
           buffer += decoder.decode();
           if (buffer.length > 0) {
@@ -295,6 +306,7 @@ export function startSseStreamLoop(
     } catch (err) {
       streamErrorReason = err instanceof Error ? err.message : String(err);
     } finally {
+      if (silenceTimer) clearInterval(silenceTimer);
       if (!abort.signal.aborted) {
         try { abort.abort(); } catch { /* ignore */ }
       }

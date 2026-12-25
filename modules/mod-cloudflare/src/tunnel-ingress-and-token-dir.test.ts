@@ -11,6 +11,7 @@ import {
   CLOUDFLARE_TUNNEL_TOKEN_KEY,
   CLOUDFLARE_VAULT_SECRET_KEYS,
   CloudflareAccessJwtVerifier,
+  CloudflareAccessManager,
   CloudflareApiClient,
   CloudflareControlPlaneError,
   CloudflareControlPlaneManager,
@@ -233,6 +234,48 @@ describe('mod-cloudflare', () => {
     }
     expect(tunnelCreateCalls).toBe(0);
     expect(mgr.state.readConfig().daemonBaseUrl).toBe('');
+  });
+
+  test('changing one hostname of a tunnel or one field of an Access policy sends every other setting back to Cloudflare, which replaces the whole object', async () => {
+    const policy = {
+      name: 'Owner', decision: 'allow', precedence: 3, session_duration: '30m',
+      include: [{ email: { email: 'me@example.com' } }, { group: { id: 'grp' } }],
+      require: [{ login_method: { id: 'idp' } }],
+      approval_required: true, approval_groups: [{ approvals_needed: 1, email_addresses: ['boss@example.com'] }],
+      purpose_justification_prompt: `password: ${['a', 'question', '1234'].join('-')}`,
+    };
+    const config = {
+      ingress: [
+        { hostname: 'home.example.com', service: 'http://127.0.0.1:8123', originRequest: { httpHostHeader: 'ha.lan' } },
+        { hostname: 'files.example.com', path: '^/a', service: 'unix:/run/files.sock' },
+        { hostname: '*.example.com', service: 'http://127.0.0.1:80' },
+        { service: 'http_status:404' },
+      ],
+      originRequest: { noTLSVerify: true, access: { audTag: ['f'.repeat(64)] } },
+      'warp-routing': { enabled: true },
+    };
+    const puts: unknown[] = [];
+    const client = new CloudflareApiClient(['cf', 'keep', 'tok', '1111'].join('_'), {
+      fetchImpl: async (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+        if (init?.method === 'PUT') puts.push(JSON.parse(String(init.body)));
+        return Response.json({
+          success: true,
+          result: url.pathname.endsWith('/configurations') ? { config } : { id: 'pol', created_at: '2026-01-02T03:04:05Z', ...policy },
+        });
+      },
+    });
+
+    await client.setTunnelIngressRule('acc', 'tun', { hostname: 'gv.example.com', service: 'http://127.0.0.1:4878' });
+    await client.setTunnelIngressRule('acc', 'tun', { hostname: 'home.example.com', service: 'http://127.0.0.1:9000' });
+    await new CloudflareAccessManager(client).updatePolicy('acc', 'app', 'pol', { allowedEmail: 'new@example.com' });
+
+    const [home, files, wildcard, rest] = config.ingress;
+    expect(puts).toEqual([
+      { config: { ...config, ingress: [home, files, { hostname: 'gv.example.com', service: 'http://127.0.0.1:4878' }, wildcard, rest] } },
+      { config: { ...config, ingress: [{ ...home, service: 'http://127.0.0.1:9000' }, files, wildcard, rest] } },
+      { ...policy, include: [{ email: { email: 'new@example.com' } }, { group: { id: 'grp' } }] },
+    ]);
   });
 
   test('createOperationalToken refuses unrecoverable token with 0 API calls, preserves daemon token when storeApiToken=false, and revokes on missing vault', async () => {

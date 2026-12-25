@@ -109,9 +109,16 @@ export interface CloudflareTunnelIngressRule {
   readonly originRequest?: Readonly<Record<string, unknown>> | undefined;
 }
 
+/**
+ * Settings of a tunnel, Access app or Access policy that GoodVibes has no field of its own for, under Cloudflare's
+ * names. Cloudflare replaces the whole object on every change, so they have to go back with it or they are gone.
+ */
+export type CloudflareOtherSettings = Readonly<Record<string, unknown>>;
+
 export interface CloudflareTunnelConfig {
   readonly ingress: readonly CloudflareTunnelIngressRule[];
   readonly warpRouting?: { readonly enabled: boolean } | undefined;
+  readonly otherSettings?: CloudflareOtherSettings | undefined;
 }
 
 export interface CloudflareTunnelRecord {
@@ -176,7 +183,16 @@ export interface CloudflareAccessPolicyInput {
   readonly exclude?: readonly CloudflareAccessPolicyRule[] | undefined;
   readonly require?: readonly CloudflareAccessPolicyRule[] | undefined;
   readonly sessionDuration?: string | undefined;
+  readonly otherSettings?: CloudflareOtherSettings | undefined;
 }
+
+/** What to change in an Access policy. What isn't named here stays as it is at Cloudflare. */
+export type CloudflareAccessPolicyChanges = {
+  readonly [K in keyof Omit<CloudflareAccessPolicyInput, 'otherSettings'>]?: CloudflareAccessPolicyInput[K] | undefined;
+} & {
+  /** The one person the policy lets in. Stands in place of the email address or "everyone" that the policy names now. */
+  readonly allowedEmail?: string | undefined;
+};
 
 export interface CloudflareAccessPolicyRecord {
   readonly id: string;
@@ -187,6 +203,7 @@ export interface CloudflareAccessPolicyRecord {
   readonly exclude?: readonly CloudflareAccessPolicyRule[] | undefined;
   readonly require?: readonly CloudflareAccessPolicyRule[] | undefined;
   readonly sessionDuration?: string | undefined;
+  readonly otherSettings?: CloudflareOtherSettings | undefined;
 }
 
 export interface CloudflareAccessAppInput {
@@ -197,7 +214,13 @@ export interface CloudflareAccessAppInput {
   readonly allowedIdps?: readonly string[] | undefined;
   readonly autoRedirectToIdentity?: boolean | undefined;
   readonly policies?: readonly CloudflareAccessPolicyInput[] | undefined;
+  readonly otherSettings?: CloudflareOtherSettings | undefined;
 }
+
+/** What to change in an Access app. What isn't named here stays as it is at Cloudflare. */
+export type CloudflareAccessAppChanges = {
+  readonly [K in keyof Omit<CloudflareAccessAppInput, 'policies' | 'otherSettings'>]?: CloudflareAccessAppInput[K] | undefined;
+};
 
 export interface CloudflareAccessAppRecord {
   readonly id: string;
@@ -208,6 +231,7 @@ export interface CloudflareAccessAppRecord {
   readonly sessionDuration?: string | undefined;
   readonly allowedIdps?: readonly string[] | undefined;
   readonly autoRedirectToIdentity?: boolean | undefined;
+  readonly otherSettings?: CloudflareOtherSettings | undefined;
 }
 
 export interface CloudflareAccessServiceTokenRecord {

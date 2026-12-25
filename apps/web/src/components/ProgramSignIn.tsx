@@ -392,7 +392,7 @@ export function ProgramAccountCard(props: {
   const isRunning = flow.signIn !== undefined && !isSignInOver(flow.signIn);
   const saysMore = !isRunning && line.toLowerCase() !== ACCOUNT_STATE_LABELS[status.state];
   const ended = flow.signIn ?? status.signIn;
-  const failure = !isRunning && !isSignedIn && ended?.state === 'failed' && !ended.isElsewhere ? ended : undefined;
+  const failure = !isRunning && ended?.state === 'failed' && !ended.isElsewhere ? ended : undefined;
   const start = (method: string): void => {
     setShowsMethods(false);
     flow.begin(() => startProgramSignIn(call, account, { method, remote: isRemoteClient(client) }));

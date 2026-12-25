@@ -65,7 +65,14 @@ export class ProgramSignIns {
   }
 
   private look(kept: Kept): DriverAuthFlowSnapshot {
-    kept.last = kept.request.source.get(kept.last.flowId) ?? kept.last;
+    const { last } = kept;
+    const now = kept.request.source.get(last.flowId);
+    if (now) kept.last = now;
+    // The source has dropped it, and nobody looked between its end and that.
+    else if (!isSignInOver({ state: last.status })) {
+      const { flowId, method, startedAt } = last;
+      kept.last = { flowId, method, startedAt, status: 'failed', error: 'The sign-in was not finished. Start it again.' };
+    }
     return kept.last;
   }
 
@@ -100,12 +107,6 @@ export class ProgramSignIns {
     const kept = this.byKey.get(key);
     if (!kept || (kept.request.device !== device && this.isOver(kept))) return undefined;
     return this.view(kept, device);
-  }
-
-  /** What went wrong earlier is of no interest once the program is signed in. */
-  forget(key: string): void {
-    const kept = this.byKey.get(key);
-    if (kept && this.isOver(kept)) this.byKey.delete(key);
   }
 
   private known(id: string): Kept | undefined {

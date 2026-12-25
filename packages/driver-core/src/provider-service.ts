@@ -1,4 +1,5 @@
 import {
+  isSignInOver,
   programKey,
   PROGRAM_NAMES,
   type DriverId,
@@ -388,8 +389,9 @@ export class HarnessProviderService {
       : await driver.authStatus?.(account) ?? { driverId, loggedIn: found.authenticated, supported: false };
     const methods = under ? [] : await driver.signInMethods?.(account) ?? [];
     const help = auth.help ?? driver.signInHelp;
-    if (auth.loggedIn) this.signIns.forget(key);
-    const signIn = this.signIns.of(key, device);
+    const latest = this.signIns.of(key, device);
+    // What went wrong earlier is of no interest once the program is signed in. Who follows that sign-in still hears of it.
+    const signIn = latest && auth.loggedIn && isSignInOver(latest) ? undefined : latest;
     return {
       ...shared,
       state: auth.loggedIn ? 'signed-in' : auth.isNotNeeded ? 'not-needed' : auth.isUnknown ? 'unknown' : 'signed-out',

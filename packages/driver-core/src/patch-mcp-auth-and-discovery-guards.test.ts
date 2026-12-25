@@ -131,6 +131,7 @@ describe('driver-core patch targets, MCP SSRF, approval escalation and OAuth cac
 
   test('one sign-in runs for each account, and only the device that started it sees its link', async () => {
     const flows = new SignInFlows();
+    let isDropped = false;
     const url = 'https://example.test/sign-in';
     const fakeDriver: AgentDriver = {
       id: 'codex',
@@ -146,7 +147,7 @@ describe('driver-core patch targets, MCP SSRF, approval escalation and OAuth cac
         stage.show({ kind: 'page', url, bringsBack: 'code' }, 'Open the page.');
         await stage.answer((answer) => { throw new Error(`The program refused ${answer.kind === 'text' ? answer.text : ''} from ${url}`); });
       }),
-      getAuthFlow: (flowId) => flows.get(flowId),
+      getAuthFlow: (flowId) => (isDropped ? undefined : flows.get(flowId)),
       answerAuthLogin: (flowId, answer) => flows.answer(flowId, answer),
       cancelAuthLogin: (flowId) => flows.cancel(flowId),
     };
@@ -164,5 +165,11 @@ describe('driver-core patch targets, MCP SSRF, approval escalation and OAuth cac
     expect(service.isSigningIn('codex', {})).toBe(false);
     expect(await service.signIns.cancel(begun.id, 'owner')).toBe(true);
     expect(service.isSigningIn('codex', { profileId: 'work' })).toBe(false);
+
+    // One that ended without anyone looking holds no message back.
+    const unwatched = await service.startSignIn('codex', { profileId: 'work', method: 'chatgpt', device: 'owner' });
+    await flows.cancel(unwatched.id);
+    isDropped = true;
+    await service.accountReady('codex', { profileId: 'work' });
   });
 });

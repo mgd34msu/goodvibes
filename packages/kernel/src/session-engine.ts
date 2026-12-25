@@ -306,6 +306,11 @@ export class SessionEngine {
     this.isSessionPaused = fn;
   }
 
+  /** Whether the session's turn is being worked on; one that waits for a free place isn't yet. */
+  isTurnRunning(sessionId: string): boolean {
+    return this.activeAbortControllers.has(sessionId);
+  }
+
   /** Dynamically wire or clear the predicate indicating whether a session is terminated (e.g. via `fleet.kill` / `fleet.interrupt` / `fleet.stop`). */
   setSessionTerminatedPredicate(fn: ((sessionId: string) => boolean) | undefined): void {
     this.isSessionTerminated = fn;

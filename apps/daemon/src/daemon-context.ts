@@ -43,6 +43,7 @@ import type {
 import type { SkillRegistry, SkillsIndexDeltaTracker } from '@goodvibes/mod-skills';
 import type { TriggerEngine } from '@goodvibes/mod-triggers';
 import type { WatcherRegistry } from '@goodvibes/mod-watchers';
+import type { WorkflowEngine } from '@goodvibes/mod-workflows';
 import type {
   createJudgmentPolicyEvaluator,
   ExposureTracker,
@@ -305,6 +306,7 @@ export interface DaemonLiveServices {
   channelManager: ChannelManager | null;
   peerLinksStore: PeerLinkStore | null;
   triggersEngine: TriggerEngine | null;
+  workflowsEngine: WorkflowEngine | null;
   ciWatchService: CiWatchService | null;
   watchersRegistry: WatcherRegistry | null;
   ownerProfileStore: OwnerProfileStore | null;
@@ -511,6 +513,8 @@ export interface DaemonContext {
     id: string,
   ) => Promise<{ readonly id: string; readonly toolNames: readonly string[]; readonly digest: string }>;
   cancelMcpReconnect: (id: string) => void;
+  /** Settles once the daemon has started and no server of these tools is still being connected. */
+  whenToolsReady: (toolNames: readonly string[]) => Promise<void>;
   disposeMcpReconnectTimers: () => void;
   evictExternalDriverSessionsForMcpChange: () => Promise<void>;
   collectDriverMcpSpecs: (driverId?: DriverId, sessionId?: string) => DriverMcpServerSpec[];

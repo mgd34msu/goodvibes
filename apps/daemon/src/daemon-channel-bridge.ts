@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { resolve, sep } from 'node:path';
+import { resolve } from 'node:path';
 import {
   unrefTimer,
   type EventEnvelope,
@@ -37,6 +37,7 @@ import type {
 } from './daemon-context.ts';
 import { ensureChannelSessionBindingsSchema } from './daemon-migrations.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
+import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
 export interface DaemonChannelBridge {
   readonly dispatchScopedPush: (input: {
@@ -637,6 +638,10 @@ export function createDaemonChannelBridge(deps: {
 
   // Live `mod-triggers` EventSink evaluation handler, wired via `ModuleContext.subscribeEvents` so
   // it attaches only while `mod-triggers` is enabled and detaches cleanly on module unload.
+  /** The project a trigger belongs to, whoever caused the event it reacts to. */
+  const projectOfRule = (rule: { readonly projectId?: string | undefined }): ProjectRecord | undefined =>
+    rule.projectId ? sink.listProjects().find((p) => p.id === rule.projectId) : undefined;
+
   const handleTriggerBusEvent: DaemonChannelBridge['handleTriggerBusEvent'] = (env) => {
     if (live.daemonStopped || sink.isClosed() || !live.triggersEngine || !env.sessionId) return;
     const ev = env.event;
@@ -648,18 +653,17 @@ export function createDaemonChannelBridge(deps: {
     if (ev.type === 'turn.completed' || ev.type === 'turn.failed' || ev.type === 'approval.requested' || ev.type === 'checkpoint.created') {
       const payloadText = JSON.stringify(ev);
       const sourceSession = sink.getSession(env.sessionId);
-      let project: ProjectRecord | undefined;
+      let eventProject: ProjectRecord | undefined;
       try {
-        project = resolveTargetProject(sourceSession?.projectId, `dispatch trigger for ${ev.type}`, { sessionId: env.sessionId });
+        eventProject = resolveTargetProject(sourceSession?.projectId, `dispatch trigger for ${ev.type}`, { sessionId: env.sessionId });
       } catch {
-        project = undefined;
+        eventProject = undefined;
       }
       const capturedTrigEngine = live.triggersEngine;
-      void capturedTrigEngine.evaluateAndExecute(ev.type, payloadText).then(async (outcomes) => {
+      void capturedTrigEngine.evaluateAndExecute(ev.type, payloadText, undefined, undefined, eventProject?.path).then(async (outcomes) => {
         if (
           live.daemonStopped
           || sink.isClosed()
-          || !project
           || outcomes.length === 0
           || live.triggersEngine !== capturedTrigEngine
           || capturedTrigEngine.isDisposed()
@@ -668,6 +672,8 @@ export function createDaemonChannelBridge(deps: {
         }
         for (const outcome of outcomes) {
           if (outcome.rule.grantId) continue; // Already executed via pinned action grant
+          const project = projectOfRule(outcome.rule) ?? eventProject;
+          if (!project) continue;
           try {
             await runPreSessionHooks({
               projectId: project.id,
@@ -773,14 +779,13 @@ export function createDaemonChannelBridge(deps: {
         reason: schedReason,
       }).catch(() => {});
     }
-    // Keep the schedule run active until the dispatched turn settles, aborts, or hits the bounded max wait
-    // so overlapPolicy ('skip'|'queue') is accurate without permanently holding power locks on stalled turns.
-    const SCHEDULE_TURN_MAX_WAIT_MS = 10 * 60_000;
+    // Keep the schedule run active until the dispatched turn settles, aborts or hangs, so overlapPolicy
+    // ('skip'|'queue') is accurate without permanently holding power locks on hanging turns.
     try {
       await new Promise<void>((resolveRun, rejectRun) => {
         let settled = false;
         const cleanup = (): void => {
-          clearTimeout(scheduleWaitTimer);
+          hangWatch.cancel();
           unsub();
           runCtx?.signal.removeEventListener('abort', onAbort);
           daemonShutdownAbort.signal.removeEventListener('abort', onAbort);
@@ -803,15 +808,20 @@ export function createDaemonChannelBridge(deps: {
           }
           finish();
         };
-        const scheduleWaitTimer = setTimeout(() => {
-          if (!live.daemonStopped && !sink.isClosed()) {
-            try { engine.cancelTurn(session.id); } catch { /* ignore */ }
-          }
-          fail(new Error(`Scheduled turn "${sched.name}" timed out after ${Math.round(SCHEDULE_TURN_MAX_WAIT_MS / 1000)}s`));
-        }, SCHEDULE_TURN_MAX_WAIT_MS);
-        unrefTimer(scheduleWaitTimer);
+        const hangWatch = watchForHang({
+          sessionId: session.id,
+          getSession: (id) => (live.daemonStopped || sink.isClosed() ? undefined : sink.getSession(id)),
+          isTurnRunning: (id) => engine.isTurnRunning(id),
+          onHang: () => {
+            if (!live.daemonStopped && !sink.isClosed()) {
+              try { engine.cancelTurn(session.id); } catch { /* ignore */ }
+            }
+            fail(new Error(`Scheduled turn "${sched.name}" ${TURN_HUNG}`));
+          },
+        });
         const unsub = sink.subscribe((env) => {
           if (settled) return;
+          hangWatch.onEnvelope(env);
           if (env.sessionId !== session.id && !(env.event.type === 'session.deleted' && env.event.sessionId === session.id)) return;
           if (env.event.type === 'turn.failed') {
             fail(new Error(env.event.error || 'Scheduled turn failed'));
@@ -851,16 +861,12 @@ export function createDaemonChannelBridge(deps: {
       const resolvedChangePath = watcher?.workspaceRoot
         ? resolve(watcher.workspaceRoot, ch.path)
         : resolve(ch.path);
-      const matchedProject = projects.find((pr) => {
-        const root = resolve(pr.path);
-        return resolvedChangePath === root || resolvedChangePath.startsWith(`${root}${sep}`);
-      });
-      let project: ProjectRecord | undefined = matchedProject;
-      if (!project) {
+      let eventProject = watcher?.projectId ? projects.find((pr) => pr.id === watcher.projectId) : undefined;
+      if (!eventProject) {
         try {
-          project = resolveTargetProject(undefined, `dispatch watcher "${ch.label}"`, { cwd: resolvedChangePath });
+          eventProject = resolveTargetProject(undefined, `dispatch watcher "${ch.label}"`, { cwd: resolvedChangePath });
         } catch {
-          project = undefined;
+          eventProject = undefined;
         }
       }
       const payload = JSON.stringify({
@@ -873,11 +879,10 @@ export function createDaemonChannelBridge(deps: {
         currentHash: ch.currentHash,
       });
       const capturedWatcherTrigEngine = live.triggersEngine;
-      void capturedWatcherTrigEngine.evaluateAndExecute('watcher.changed', payload).then(async (outcomes) => {
+      void capturedWatcherTrigEngine.evaluateAndExecute('watcher.changed', payload, undefined, undefined, eventProject?.path).then(async (outcomes) => {
         if (
           live.daemonStopped
           || sink.isClosed()
-          || !project
           || outcomes.length === 0
           || live.triggersEngine !== capturedWatcherTrigEngine
           || capturedWatcherTrigEngine.isDisposed()
@@ -886,6 +891,8 @@ export function createDaemonChannelBridge(deps: {
         }
         for (const outcome of outcomes) {
           if (outcome.rule.grantId) continue; // Executed via pinned Action Grant
+          const project = projectOfRule(outcome.rule) ?? eventProject;
+          if (!project) continue;
           const sanitizedRawPath = redactLocalText(
             resolvedChangePath.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f]+/g, ' ').trim(),
             secretValuesProvider(),
@@ -946,7 +953,7 @@ export function createDaemonChannelBridge(deps: {
     if (live.daemonStopped || sink.isClosed() || dispatchCtx.isDisposed()) return;
     let project: ProjectRecord | undefined;
     try {
-      project = resolveTargetProject(undefined, `dispatch prompt trigger "${outcome.rule.name}"`);
+      project = projectOfRule(outcome.rule) ?? resolveTargetProject(undefined, `dispatch prompt trigger "${outcome.rule.name}"`);
     } catch {
       return;
     }

@@ -26,6 +26,10 @@ function safeFormatIsoTime(ts: unknown): string {
   return d.toISOString().slice(11, 19);
 }
 
+function projectName(tui: TuiSessionState, projectId: string | undefined): string | undefined {
+  return tui.client.getState().projects.find((p) => p.id === projectId)?.name;
+}
+
 /**
  * Unquote a Git C-quoted path token (`"a/caf\303\251.ts"`), decoding octal UTF-8 byte escapes
  * and standard C escapes into a UTF-8 string. Unquoted tokens are returned unchanged.
@@ -383,7 +387,7 @@ export async function loadResourceInspector(
       };
     }
     case 'workflows': {
-      const res = await callAutoEnableRpc<{ workflows?: Array<{ id: string; name: string }> }>(tui, 'mod-workflows', 'workflows.list', {}).catch(() => ({ workflows: [] }));
+      const res = await callAutoEnableRpc<{ workflows?: Array<{ id: string; name: string; projectId?: string }> }>(tui, 'mod-workflows', 'workflows.list', {}).catch(() => ({ workflows: [] }));
       const list = Array.isArray(res?.workflows) ? res.workflows : [];
       return {
         title: 'DAG Workflows',
@@ -393,13 +397,14 @@ export async function loadResourceInspector(
           id: w.id,
           label: w.name,
           desc: w.id,
+          right: projectName(tui, w.projectId) ?? 'this project',
           status: 'ok' as const,
-          detailLines: [`Workflow ID: ${w.id}`, '', 'Press Enter to execute this workflow now.'],
+          detailLines: [`Workflow ID: ${w.id}`, `Runs in: ${projectName(tui, w.projectId) ?? 'the project you start it from'}`, '', 'Press Enter to execute this workflow now.'],
         })),
       };
     }
     case 'schedules': {
-      const res = await callAutoEnableRpc<{ schedules?: Array<{ id: string; name: string; cron: string; enabled: boolean }> }>(tui, 'mod-schedules', 'schedules.list', {}).catch(() => ({ schedules: [] }));
+      const res = await callAutoEnableRpc<{ schedules?: Array<{ id: string; name: string; projectId?: string; cron: string; enabled: boolean }> }>(tui, 'mod-schedules', 'schedules.list', {}).catch(() => ({ schedules: [] }));
       const list = Array.isArray(res?.schedules) ? res.schedules : [];
       return {
         title: 'Cron Schedules',
@@ -409,10 +414,10 @@ export async function loadResourceInspector(
         items: list.map((s) => ({
           id: s.id,
           label: s.name,
-          desc: s.cron,
+          desc: `${s.cron} · ${projectName(tui, s.projectId) ?? 'project used last'}`,
           right: s.enabled ? 'on' : 'off',
           status: s.enabled ? ('ok' as const) : ('off' as const),
-          detailLines: [`Cron: ${s.cron}`, `Status: ${s.enabled ? 'enabled' : 'disabled'}`, `ID: ${s.id}`, '', 'Press Enter to toggle enabled state, or Ctrl+D to delete.'],
+          detailLines: [`Cron: ${s.cron}`, `Runs in: ${projectName(tui, s.projectId) ?? 'the project used last'}`, `Status: ${s.enabled ? 'enabled' : 'disabled'}`, `ID: ${s.id}`, '', 'Press Enter to toggle enabled state, or Ctrl+D to delete.'],
         })),
       };
     }

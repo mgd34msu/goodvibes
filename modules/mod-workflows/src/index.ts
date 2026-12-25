@@ -3,7 +3,16 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, unrefTimer, type WorkflowRunView } from '@goodvibes/contracts';
+import {
+  defineModule,
+  projectAskedOrFrom,
+  StartedFromSchema,
+  unrefTimer,
+  type GoodVibesModule,
+  type ProjectResolver,
+  type StartedFrom,
+  type WorkflowRunView,
+} from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_WORKFLOWS_MIGRATIONS } from './migrations.ts';
 import { MOD_WORKFLOWS_OWNED_TABLES, publishWorkflowRunEvent } from './events.ts';
@@ -38,7 +47,6 @@ export type WorkflowStepKind = 'prompt' | 'tool' | 'approval';
 
 export const MIN_WORKFLOW_STEP_TIMEOUT_MS = 1_000;
 export const MAX_WORKFLOW_STEP_TIMEOUT_MS = 86_400_000;
-export const DEFAULT_WORKFLOW_STEP_TIMEOUT_MS = 600_000;
 
 export interface WorkflowStepDef {
   readonly id: string;
@@ -62,6 +70,8 @@ export type WorkflowStep = WorkflowStepDef;
 export interface WorkflowDefinition {
   readonly id: string;
   readonly name: string;
+  /** The project it was made in and runs in. Without one it runs where it is started. */
+  readonly projectId?: string | undefined;
   readonly maxConcurrency?: number | undefined;
   readonly steps: readonly WorkflowStepDef[];
 }
@@ -92,6 +102,8 @@ export interface WorkflowStepResult {
   readonly finishedAt?: number | undefined;
   readonly executedOnNodeId?: string | undefined;
   readonly fencingToken?: number | undefined;
+  /** The session the step works in. */
+  readonly sessionId?: string | undefined;
 }
 
 export type WorkflowRunStatus = 'running' | 'waiting_approval' | 'interrupted' | 'completed' | 'failed' | 'cancelled';
@@ -265,6 +277,8 @@ export interface WorkflowStepRunContext {
   readonly timeoutMs?: number | undefined;
   /** Tell which session the step's work happens in, before it starts. */
   readonly onSession?: ((sessionId: string) => void) | undefined;
+  /** The session a restart interrupted this step in: go on there, what is done stays done. */
+  readonly continueIn?: string | undefined;
   /** A step on another machine waits for an answer there (the notice to show), or no longer does. */
   readonly onWaiting?: ((waitsOn: string | undefined) => void) | undefined;
 }
@@ -437,6 +451,7 @@ interface StepCheckpointPayload {
   readonly pendingApproval?: WorkflowPendingApproval | undefined;
   readonly executedOnNodeId?: string | undefined;
   readonly fencingToken?: number | undefined;
+  readonly sessionId?: string | undefined;
 }
 
 function safeParseJsonValue<T>(raw: string | null | undefined, fallback: T): T {
@@ -467,6 +482,8 @@ export class WorkflowEngine {
   /** The steps of a run that wait for an answer on another machine, with the notice for each. */
   private readonly stepWaits = new Map<string, Map<string, string>>();
   private readonly unreported = new Map<string, () => WorkflowRunRecord>();
+  /** Runs that went on after a restart, until the step or session that had called one calls it again. */
+  private readonly carriedOver = new Map<string, Promise<WorkflowRunRecord | null>>();
   /** Called with a run a session started whenever it moves on. */
   onRunChanged: ((callerSessionId: string, run: WorkflowRunView) => void) | undefined;
 
@@ -597,8 +614,8 @@ export class WorkflowEngine {
 
   private loadFromDb(): void {
     if (this.disposed || !this.db) return;
-    const rows = this.db.query<{ id: string; name: string; max_concurrency: number | null; steps_json: string }, []>(
-      'SELECT id, name, max_concurrency, steps_json FROM mod_workflows ORDER BY updated_at DESC, rowid DESC',
+    const rows = this.db.query<{ id: string; name: string; project_id: string | null; max_concurrency: number | null; steps_json: string }, []>(
+      'SELECT id, name, project_id, max_concurrency, steps_json FROM mod_workflows ORDER BY updated_at DESC, rowid DESC',
     ).all();
     for (const r of rows) {
       if (this.defs.has(r.id)) continue;
@@ -610,6 +627,7 @@ export class WorkflowEngine {
           this.defs.set(r.id, {
             id: r.id,
             name: r.name,
+            ...(r.project_id ? { projectId: r.project_id } : {}),
             ...(mc !== undefined && mc > 0 ? { maxConcurrency: mc } : {}),
             steps,
           });
@@ -671,19 +689,23 @@ export class WorkflowEngine {
         throw new Error(`Workflow step "${step.id}" prompt exceeds maximum size (${MAX_WORKFLOW_PROMPT_CHARS} chars)`);
       }
     }
+    this.loadFromDb();
+    const projectId = def.projectId ?? this.defs.get(def.id)?.projectId;
     const normalized: WorkflowDefinition = {
       id: def.id,
       name: this.redactText(def.name),
+      ...(projectId !== undefined ? { projectId } : {}),
       ...(def.maxConcurrency !== undefined ? { maxConcurrency: Math.max(1, Math.min(16, Math.floor(def.maxConcurrency))) } : {}),
       steps: redactedSteps,
     };
     this.defs.set(normalized.id, normalized);
     this.db?.query(
-      'INSERT OR REPLACE INTO mod_workflows (id, name, description, max_concurrency, steps_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      'INSERT OR REPLACE INTO mod_workflows (id, name, description, project_id, max_concurrency, steps_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
     ).run(
       normalized.id,
       normalized.name,
       '',
+      normalized.projectId ?? null,
       normalized.maxConcurrency ?? null,
       JSON.stringify(normalized.steps),
       Date.now(),
@@ -735,6 +757,7 @@ export class WorkflowEngine {
           ...(payload?.approval ? { approval: payload.approval } : {}),
           ...(payload?.executedOnNodeId !== undefined ? { executedOnNodeId: payload.executedOnNodeId } : {}),
           ...(payload?.fencingToken !== undefined ? { fencingToken: payload.fencingToken } : {}),
+          ...(payload?.sessionId !== undefined ? { sessionId: payload.sessionId } : {}),
           finishedAt: cp.updated_at,
         };
       });
@@ -754,6 +777,7 @@ export class WorkflowEngine {
         ...(s.finished_at !== null ? { finishedAt: s.finished_at } : {}),
         ...(nodeId !== undefined ? { executedOnNodeId: nodeId } : {}),
         ...(fencingToken !== undefined ? { fencingToken } : {}),
+        ...(payload?.sessionId !== undefined ? { sessionId: payload.sessionId } : {}),
       };
     });
   }
@@ -896,6 +920,12 @@ export class WorkflowEngine {
     };
   }
 
+  /** The project a workflow belongs to, if it has one. */
+  projectOf(workflowId: string): string | undefined {
+    this.loadFromDb();
+    return this.defs.get(workflowId)?.projectId;
+  }
+
   listRuns(workflowId?: string, limit = 50): WorkflowRunRecord[] {
     if (this.disposed) return [];
     const clamped = Math.max(1, Math.min(MAX_RETAINED_RUNS, Math.floor(limit)));
@@ -1035,6 +1065,11 @@ export class WorkflowEngine {
     }
   }
 
+  get isDisposed(): boolean {
+    return this.disposed;
+  }
+
+  /** Stop without ending the runs: what was running goes on from its checkpoints when the engine starts again. */
   dispose(): void {
     this.disposed = true;
     for (const ctrl of this.activeControllers.values()) {
@@ -1083,7 +1118,7 @@ export class WorkflowEngine {
       ...(over ? { finishedAt: record.finishedAt } : {}),
       steps: ordered.map((step) => {
         const result = results.get(step.id);
-        const sessionId = sessions?.get(step.id);
+        const sessionId = sessions?.get(step.id) ?? result?.sessionId;
         const waitsOn = waits?.get(step.id);
         const { approval } = result ?? {};
         return {
@@ -1252,6 +1287,7 @@ export class WorkflowEngine {
         ...(pendingApproval ? { pendingApproval: this.redactObj(pendingApproval) } : {}),
         ...(step.executedOnNodeId !== undefined ? { executedOnNodeId: step.executedOnNodeId } : {}),
         ...(step.fencingToken !== undefined ? { fencingToken: step.fencingToken } : {}),
+        ...(step.sessionId !== undefined ? { sessionId: step.sessionId } : {}),
       };
       this.db.query(`
         INSERT INTO mod_workflow_step_checkpoints (run_id, step_id, status, output_json, updated_at)
@@ -1633,9 +1669,11 @@ export class WorkflowEngine {
         let attemptsRun = 0;
         let lastNodeId = stepState.get(step.id)?.executedOnNodeId;
         let lastFencingToken = stepState.get(step.id)?.fencingToken;
-        const placementFields = (): Pick<WorkflowStepResult, 'executedOnNodeId' | 'fencingToken'> => ({
+        let sessionId = stepState.get(step.id)?.sessionId;
+        const placementFields = (): Pick<WorkflowStepResult, 'executedOnNodeId' | 'fencingToken' | 'sessionId'> => ({
           ...(lastNodeId !== undefined ? { executedOnNodeId: lastNodeId } : {}),
           ...(lastFencingToken !== undefined ? { fencingToken: lastFencingToken } : {}),
+          ...(sessionId !== undefined ? { sessionId } : {}),
         });
         const skipCancelled = (): void => {
           finishStep({ stepId: step.id, status: 'skipped', attempts: attemptsRun, error: 'Workflow cancelled', startedAt: sStart, finishedAt: Date.now(), ...placementFields() });
@@ -1660,9 +1698,14 @@ export class WorkflowEngine {
               ...(safeInputs ? { inputs: safeInputs } : {}),
               signal: controller.signal,
               ...(effectiveStep.timeoutMs !== undefined ? { timeoutMs: effectiveStep.timeoutMs } : {}),
-              onSession: (sessionId) => {
+              ...(attempt === 1 && sessionId !== undefined && kind === 'prompt' ? { continueIn: sessionId } : {}),
+              onSession: (id) => {
                 const sessions = this.stepSessions.get(runId) ?? new Map<string, string>();
-                this.stepSessions.set(runId, sessions.set(step.id, sessionId));
+                this.stepSessions.set(runId, sessions.set(step.id, id));
+                if (sessionId !== id) {
+                  sessionId = id;
+                  finishStep({ stepId: step.id, status: 'running', attempts: attempt, startedAt: sStart, ...placementFields() });
+                }
                 this.report(progress());
               },
               onWaiting: (waitsOn) => {
@@ -1990,6 +2033,11 @@ export class WorkflowEngine {
     runner: WorkflowStepRunner,
     opts?: WorkflowRunOptions,
   ): Promise<WorkflowRunRecord> {
+    const carriedOver = this.takeCarriedOver(workflowId, opts);
+    if (carriedOver) {
+      const finished = await carriedOver;
+      if (finished) return finished;
+    }
     const prep = this.prepareRun(workflowId, opts);
     const execPromise = this.executeDag(
       prep.def,
@@ -2239,6 +2287,7 @@ export class WorkflowEngine {
           attempts: prior?.attempts ?? 0,
           ...(prior?.executedOnNodeId !== undefined ? { executedOnNodeId: prior.executedOnNodeId } : {}),
           ...(prior?.fencingToken !== undefined ? { fencingToken: prior.fencingToken } : {}),
+          ...(prior?.sessionId !== undefined ? { sessionId: prior.sessionId } : {}),
         };
         stepState.set(s.id, reset);
         this.persistStepState(runId, reset);
@@ -2390,12 +2439,21 @@ export class WorkflowEngine {
     }
   }
 
+  /** The tools the steps of a run still need. */
+  private toolsAhead(run: WorkflowRunRecord): string[] {
+    const over = new Set(run.results.filter((r) => r.status === 'done' || r.status === 'failed' || r.status === 'skipped').map((r) => r.stepId));
+    const steps = this.resolveRunDefinitionBestEffort(run.runId, run.workflowId)?.steps ?? [];
+    return steps.flatMap((s) => (s.kind === 'tool' && s.toolName && !over.has(s.id) ? [s.toolName] : []));
+  }
+
   /**
-   * Resume all interrupted runs from the first unfinished DAG frontier using persisted checkpoints.
+   * Resume all interrupted runs side by side, each from the first unfinished DAG frontier using persisted checkpoints.
+   * `ready` settles once the tools a run still needs are there.
    */
   async resumeInterruptedRuns(
     runner: WorkflowStepRunner,
     opts?: WorkflowRunOptions,
+    ready?: (toolNames: readonly string[]) => Promise<void>,
   ): Promise<WorkflowRunRecord[]> {
     if (this.disposed) return [];
     this.loadFromDb();
@@ -2405,22 +2463,54 @@ export class WorkflowEngine {
         ).all().map((r) => r.run_id)
       : this.runs.filter((r) => r.status === 'interrupted').map((r) => r.runId);
 
-    const resumed: WorkflowRunRecord[] = [];
-    for (const runId of interruptedIds) {
-      if (this.disposed) break;
-      if (this.activeRunPromises.has(runId) || this.activeControllers.has(runId)) continue;
-      // Re-check live status before attempting resume so runs cancelled while an earlier run awaited are skipped cleanly
-      const live = this.getRunDetail(runId);
-      if (!live || live.status !== 'interrupted') continue;
+    const resumeOne = async (runId: string): Promise<WorkflowRunRecord | null> => {
+      if (ready) {
+        const waiting = this.getRunDetail(runId);
+        if (waiting) await ready(this.toolsAhead(waiting));
+      }
+      if (this.disposed) return null;
+      if (this.activeRunPromises.has(runId) || this.activeControllers.has(runId)) return null;
+      // It may have been cancelled in the meantime
+      if (this.getRunDetail(runId)?.status !== 'interrupted') return null;
       try {
-        const rec = await this.resumeRun(runId, runner, opts);
-        resumed.push(rec);
+        return await this.resumeRun(runId, runner, opts);
       } catch (err) {
         const errMsg = this.redactText(err instanceof Error ? err.message : String(err));
         this.markInterruptedRunFailed(runId, errMsg);
+        return null;
       }
+    };
+    const resuming = interruptedIds.map((runId) => {
+      const resumed = resumeOne(runId);
+      this.carriedOver.set(runId, resumed);
+      return resumed;
+    });
+    return (await Promise.all(resuming)).filter((r) => r !== null);
+  }
+
+  /**
+   * A run that was interrupted together with the step that called it: when that step goes on and calls it again,
+   * this is the run it gets back.
+   */
+  private takeCarriedOver(workflowId: string, opts: WorkflowRunOptions | undefined): Promise<WorkflowRunRecord | null> | undefined {
+    if (this.carriedOver.size === 0 || (!opts?.callerSessionId && !opts?.parentRunId)) return undefined;
+    const inputs = JSON.stringify(this.redactObj(opts.inputs ?? {}));
+    for (const [runId, resumed] of this.carriedOver) {
+      const run = this.getRunDetail(runId);
+      if (!run || run.workflowId !== workflowId || JSON.stringify(run.inputs ?? {}) !== inputs) continue;
+      if (opts.parentRunId ? run.parentRunId !== opts.parentRunId : run.callerSessionId !== opts.callerSessionId) continue;
+      this.carriedOver.delete(runId);
+      if (run.status === 'cancelled' || run.status === 'failed') return undefined;
+      // In a chat, asking again for a run that is over means a new one.
+      const calledByStep = opts.parentRunId !== undefined
+        || [...this.stepSessions.values()].some((sessions) => [...sessions.values()].includes(opts.callerSessionId!));
+      if (run.status === 'completed' && !calledByStep) return undefined;
+      const stop = (): void => { this.cancelRun(runId); };
+      if (opts.signal?.aborted) stop();
+      opts.signal?.addEventListener('abort', stop, { once: true });
+      return resumed.finally(() => opts.signal?.removeEventListener('abort', stop));
     }
-    return resumed;
+    return undefined;
   }
 }
 
@@ -2429,8 +2519,11 @@ export interface WorkflowsModuleOptions {
   readonly toolRunner?: WorkflowToolRunner | undefined;
   readonly onReady?: ((engine: WorkflowEngine | null) => void) | undefined;
   readonly autoResumeInterrupted?: boolean | undefined;
+  /** Settles once these tools can be called; an interrupted run waits for it before it goes on. */
+  readonly whenToolsReady?: ((toolNames: readonly string[]) => Promise<void>) | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly resolveParentRunId?: ((sessionId: string) => string | undefined) | undefined;
+  readonly resolveProject?: ProjectResolver | undefined;
 }
 
 export function createWorkflowsModule(
@@ -2476,15 +2569,18 @@ export function createWorkflowsModule(
       ctx.getStorageNamespace?.()?.registerOwnedTables(MOD_WORKFLOWS_OWNED_TABLES);
       const eng = getEngine();
       const assertActive = (): WorkflowEngine => {
-        if (disposed || gen !== generation || !engine) {
+        if (disposed || gen !== generation || !engine || eng.isDisposed) {
           throw new Error('Workflows module disposed');
         }
         return eng;
       };
+      /** The project all steps of a run work in: the one asked for, the workflow's own, or where it is started. */
+      const projectForRun = (workflowId: string, asked: string | undefined, from: StartedFrom | undefined): string | undefined =>
+        projectAskedOrFrom(options?.resolveProject, asked ?? eng.projectOf(workflowId), from);
       eng.onRunChanged = (sessionId, run) => ctx.publishEvent?.({ type: 'workflow.updated', sessionId, run }, sessionId);
       options?.onReady?.(eng);
       if (options?.autoResumeInterrupted) {
-        void eng.resumeInterruptedRuns(defaultRunner, { toolRunner: options.toolRunner }).catch(() => {});
+        void eng.resumeInterruptedRuns(defaultRunner, { toolRunner: options.toolRunner }, options.whenToolsReady).catch(() => {});
       }
       ctx.registerRpc({
         method: 'workflows.define',
@@ -2493,10 +2589,17 @@ export function createWorkflowsModule(
         inputSchema: z.object({
           id: z.string().trim().min(1),
           name: z.string().trim().min(1),
+          projectId: z.string().trim().min(1).max(128).optional(),
+          from: StartedFromSchema.optional(),
           maxConcurrency: z.number().int().min(1).max(16).optional(),
           steps: z.array(WorkflowStepSchema).min(1).max(MAX_WORKFLOW_STEPS),
         }),
-        handler: async (p) => assertActive().define(p),
+        handler: async ({ from, ...def }) => {
+          const active = assertActive();
+          if (def.projectId !== undefined) options?.resolveProject?.({ projectId: def.projectId });
+          const projectId = def.projectId ?? active.projectOf(def.id) ?? (from ? options?.resolveProject?.(from) : undefined);
+          return active.define({ ...def, projectId });
+        },
       });
       ctx.registerRpc({
         method: 'workflows.list',
@@ -2512,12 +2615,13 @@ export function createWorkflowsModule(
         inputSchema: z.object({
           workflowId: z.string().min(1),
           projectId: z.string().min(1).optional(),
+          from: StartedFromSchema.optional(),
           inputs: z.record(z.string()).optional(),
           maxConcurrency: z.number().int().min(1).max(16).optional(),
         }),
         handler: async (p) => {
           const record = await assertActive().run(p.workflowId, defaultRunner, {
-            projectId: p.projectId, inputs: p.inputs, maxConcurrency: p.maxConcurrency, toolRunner: options?.toolRunner,
+            projectId: projectForRun(p.workflowId, p.projectId, p.from), inputs: p.inputs, maxConcurrency: p.maxConcurrency, toolRunner: options?.toolRunner,
           });
           assertActive();
           publishWorkflowRunEvent(ctx, record);
@@ -2531,12 +2635,13 @@ export function createWorkflowsModule(
         inputSchema: z.object({
           workflowId: z.string().min(1),
           projectId: z.string().min(1).optional(),
+          from: StartedFromSchema.optional(),
           inputs: z.record(z.string()).optional(),
           maxConcurrency: z.number().int().min(1).max(16).optional(),
         }),
         handler: async (p) => {
           const started = assertActive().start(p.workflowId, defaultRunner, {
-            projectId: p.projectId, inputs: p.inputs, maxConcurrency: p.maxConcurrency, toolRunner: options?.toolRunner,
+            projectId: projectForRun(p.workflowId, p.projectId, p.from), inputs: p.inputs, maxConcurrency: p.maxConcurrency, toolRunner: options?.toolRunner,
           });
           publishWorkflowRunEvent(ctx, { runId: started.runId, workflowId: p.workflowId, status: started.status });
           return started;
@@ -2680,7 +2785,7 @@ export function createWorkflowsModule(
             };
           }
           const run = await active.run(parsed.workflowId, defaultRunner, {
-            projectId: parsed.projectId,
+            projectId: projectForRun(parsed.workflowId, parsed.projectId, toolCtx?.sessionId ? { sessionId: toolCtx.sessionId } : undefined),
             ...(toolCtx?.sessionId ? { callerSessionId: toolCtx.sessionId } : {}),
             ...(resolvedParentRunId ? { parentRunId: resolvedParentRunId } : {}),
             ...(callerSignal ? { signal: callerSignal } : {}),

@@ -103,6 +103,9 @@ const MOD_CONTRACTS_V2_KANBAN_DDL = `
 
 const MOD_CONTRACTS_V3_PROJECT_FOLDER_DDL = 'ALTER TABLE mod_contract_attempts ADD COLUMN project_folder TEXT';
 
+/** Whether the attempt goes on after a restart. The ones made before this did not, and may have been left for weeks. */
+const MOD_CONTRACTS_V4_GOES_ON_DDL = 'ALTER TABLE mod_contract_attempts ADD COLUMN goes_on INTEGER NOT NULL DEFAULT 0;';
+
 export const MOD_CONTRACTS_OWNED_TABLES = [
   'mod_contracts',
   'mod_contract_tasks',
@@ -183,6 +186,14 @@ export const MOD_CONTRACTS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CONTRACTS_V3_PROJECT_FOLDER_DDL,
     up(db: Database): void {
       db.exec(MOD_CONTRACTS_V3_PROJECT_FOLDER_DDL);
+    },
+  },
+  {
+    version: 4,
+    name: 'mod_contracts_v4_goes_on',
+    checksumSource: MOD_CONTRACTS_V4_GOES_ON_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CONTRACTS_V4_GOES_ON_DDL);
     },
   },
 ];

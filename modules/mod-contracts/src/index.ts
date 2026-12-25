@@ -3,6 +3,7 @@ export * from './evidence.ts';
 export type {
   ContractAmendmentRecord,
   ContractAttemptRecord,
+  ContractAttemptSessions,
   ContractCheckReceipt,
   ContractEngineOptions,
   ContractPostTurnInput,

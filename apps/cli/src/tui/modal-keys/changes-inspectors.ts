@@ -670,7 +670,7 @@ export function handleInspectorModalKey(
       setModalInFlight(wm, wfOpKey, true);
       wm.statusNotice = `Starting workflow "${focused.label}"…`;
       actions.renderNow();
-      void callAutoEnableRpc<{ runId: string; status: string }>(tui, 'mod-workflows', 'workflows.start', { workflowId: focused.id })
+      void callAutoEnableRpc<{ runId: string; status: string }>(tui, 'mod-workflows', 'workflows.start', { workflowId: focused.id, from: { sessionId: tui.activeSessionId } })
         .then((run) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
             wm.statusNotice = `Started run ${run.runId} [${run.status}]`;

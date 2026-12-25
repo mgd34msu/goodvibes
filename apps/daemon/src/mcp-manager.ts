@@ -200,6 +200,8 @@ export interface DaemonMcpManager {
     id: string,
   ) => Promise<{ readonly id: string; readonly toolNames: readonly string[]; readonly digest: string }>;
   readonly cancelMcpReconnect: (id: string) => void;
+  /** Settles once no server of these tools is still being connected; one that was removed isn't waited for. */
+  readonly whenToolsReady: (toolNames: readonly string[]) => Promise<void>;
   readonly disposeMcpReconnectTimers: () => void;
   readonly collectDriverMcpSpecs: (driverId?: DriverId, sessionId?: string) => DriverMcpServerSpec[];
   readonly restoreSavedMcpServers: () => Promise<void>;
@@ -268,10 +270,31 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     reconnectGeneration.set(id, (reconnectGeneration.get(id) ?? 0) + 1);
   };
 
+  const waitingForServers = new Set<() => void>();
+  const tellWaiting = (): void => {
+    for (const look of [...waitingForServers]) look();
+  };
+
   const cancelMcpReconnect = (id: string): void => {
     clearReconnectTimerOnly(id);
     mcpServerStates.delete(id);
+    tellWaiting();
   };
+
+  const whenToolsReady = (toolNames: readonly string[]): Promise<void> => new Promise((settle) => {
+    const look = (): void => {
+      const stillComing = [...mcpServerStates.values()].some(
+        (server) => server.status === 'reconnecting' && toolNames.some((name) => name.startsWith(`mcp:${server.id}:`)),
+      );
+      if (stillComing) {
+        waitingForServers.add(look);
+        return;
+      }
+      waitingForServers.delete(look);
+      settle();
+    };
+    look();
+  });
 
   const disposeMcpReconnectTimers = (): void => {
     for (const [id, timer] of [...reconnectTimers.entries()]) {
@@ -788,6 +811,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           lastAttemptAt: Date.now(),
           attemptCount: 0,
         });
+        tellWaiting();
         if (allowOAuthTokenPersistence && pendingRefreshedOAuthToken && mcpClients.get(cfg.id)?.client === client) {
           secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, JSON.stringify(pendingRefreshedOAuthToken), 'daemon-needed');
           pendingRefreshedOAuthToken = undefined;
@@ -999,6 +1023,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     connectAndPersistMcpServer,
     reconnectMcpServer,
     cancelMcpReconnect,
+    whenToolsReady,
     disposeMcpReconnectTimers,
     collectDriverMcpSpecs,
     restoreSavedMcpServers,

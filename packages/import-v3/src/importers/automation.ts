@@ -30,6 +30,12 @@ const IMPORT_CRON_DOW_ALIASES: Readonly<Record<string, string>> = {
 const VALID_CHANNEL_KINDS = new Set(['telegram', 'slack', 'discord', 'webhook']);
 const REQUIRES_HTTPS_CHANNEL_KINDS = new Set(['slack', 'discord', 'telegram']);
 
+/** The modules add this column to their tables in a later stored data update than the shared table definition. */
+function ensureProjectColumn(ctx: ImportContext, table: 'mod_watchers' | 'mod_workflows'): void {
+  const cols = ctx.sink.db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all();
+  if (!cols.some((c) => c.name === 'project_id')) ctx.sink.db.exec(`ALTER TABLE ${table} ADD COLUMN project_id TEXT`);
+}
+
 function parseImportedCronField(token: string, min: number, max: number): Set<number> | 'any' | null {
   if (token === '*') return 'any';
   const parts = token.split(',');
@@ -237,6 +243,7 @@ export function importWorkflows(ctx: ImportContext): number {
       const list = extractBoundedArrayFromJson(JSON.parse(ctx.readSafeText(full)), ['routines', 'workflows', 'items'], rel, ctx.addWarning);
       if (list.length > 0) {
         ctx.sink.db.exec(MOD_WORKFLOWS_DDL);
+        ensureProjectColumn(ctx, 'mod_workflows');
         const insert = ctx.sink.db.query(
           'INSERT OR IGNORE INTO mod_workflows (id, name, description, steps_json, updated_at) VALUES (?, ?, ?, ?, ?)',
         );
@@ -301,6 +308,7 @@ export function importWatchers(ctx: ImportContext): number {
       const list = extractBoundedArrayFromJson(JSON.parse(ctx.readSafeText(full)), ['watchers', 'items'], rel, ctx.addWarning);
       if (list.length > 0) {
         ctx.sink.db.exec(MOD_WATCHERS_DDL);
+        ensureProjectColumn(ctx, 'mod_watchers');
         const insert = ctx.sink.db.query(
           'INSERT OR IGNORE INTO mod_watchers (id, workspace_root, path, label, last_hash, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
         );

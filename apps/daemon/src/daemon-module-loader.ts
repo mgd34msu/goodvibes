@@ -64,6 +64,7 @@ import {
 } from './auth-principals.ts';
 import type { DaemonAuthoritySync } from './daemon-authority-sync.ts';
 import { canonicalizeWorktreePath } from './daemon-boot.ts';
+import { createContractAttemptSessions } from './contract-sessions.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type {
   ActiveDriverSessionEntry,
@@ -80,6 +81,7 @@ import { registerProviderRpcs } from './rpc-providers.ts';
 import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
+import { createProjectResolver } from './work-project.ts';
 
 export const REMOTE_ACCESS_OPT_IN_MODULES: ReadonlySet<string> = new Set([
   'mod-remote-access',
@@ -599,12 +601,27 @@ export function populateOptInCatalog(deps: {
         pendingContextEdits.delete(trimmed);
       });
     },
+    contractAttemptSessions: createContractAttemptSessions({
+      sink,
+      engine,
+      fleet,
+      daemonCtx,
+      activeDriverSessions,
+      isStopped: () => live.daemonStopped || sink.isClosed(),
+    }),
     contractWorktreeProvisioner,
     resolveProjectPath: (projectId) => {
       const caller = requestPrincipalStorage.getStore();
       if (!isPrincipalAllowedProject(caller, projectId)) return undefined;
       return sink.listProjects().find((p) => p.id === projectId)?.path;
     },
+    listProjects: () => sink.listProjects(),
+    resolveProject: createProjectResolver({
+      listProjects: () => sink.listProjects(),
+      listSessions: () => sink.listSessions(),
+      getSession: (sessionId) => sink.getSession(sessionId),
+      resolveTargetProject: daemonCtx.resolveTargetProject,
+    }),
     defaultTriggerCwd: resolvePrimaryWorkspaceRoot,
     hasDecisionId: (id) => Boolean(decisionLog.get(id)),
     onContractsReady: (eng) => { live.contractsEngine = eng; },
@@ -618,7 +635,11 @@ export function populateOptInCatalog(deps: {
       ),
     workflowToolRunner: turnPipeline.runWorkflowToolInDaemon,
     workflowRemoteStepExecutor: daemonCtx.clusterBridges?.createWorkflowRemoteStepExecutor(),
-    onWorkflowsReady: (eng) => { daemonCtx.clusterBridges?.onWorkflowsReady(eng); },
+    onWorkflowsReady: (eng) => {
+      live.workflowsEngine = eng;
+      daemonCtx.clusterBridges?.onWorkflowsReady(eng);
+    },
+    whenToolsReady: (toolNames) => daemonCtx.whenToolsReady(toolNames),
     resolveWorkflowParentRunId: (sessionId) => {
       if (live.daemonStopped || sink.isClosed()) return undefined;
       const trimmed = sessionId.trim();

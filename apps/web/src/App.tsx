@@ -1705,6 +1705,7 @@ export function App() {
                     key={hostMountKey}
                     client={clientRef.current}
                     state={state}
+                    activeProjectId={activeProject?.id}
                     activeCwd={activeCwd}
                     initialTab={placesInitialTab}
                     phoneExecutor={activePhoneExecutor}

@@ -286,8 +286,14 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
           ref = (typeof cs['head_branch'] === 'string' && cs['head_branch'])
             || (typeof cs['head_sha'] === 'string' && cs['head_sha'])
             || undefined;
+          const app = cs['app'] && typeof cs['app'] === 'object' ? (cs['app'] as Record<string, unknown>) : undefined;
+          const appName = typeof app?.['name'] === 'string' && app['name'].trim() ? app['name'].trim() : 'check_suite';
+          const screenedApp = await screenUntrustedContent(`github-webhook-name:${repo.fullName}`, appName);
+          if (screenedApp.held) {
+            quarantinedExcerpt = true;
+          }
           checks.push({
-            name: 'check_suite',
+            name: screenedApp.held ? 'check_suite' : screenedApp.text,
             status: typeof cs['status'] === 'string' ? cs['status'] : 'completed',
             conclusion: typeof cs['conclusion'] === 'string' ? cs['conclusion'] : null,
           });
@@ -311,19 +317,13 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
           });
         }
         if (ref && checks.length > 0) {
-          const isCompleteCheckSuite =
-            event.event === 'check_suite'
-            && (
-              (typeof payload['action'] === 'string' && payload['action'] === 'completed')
-              || checks.every((c) => c.status === 'completed')
-            );
+          const suiteIsOver = event.event === 'check_suite' && checks.every((c) => c.status === 'completed');
           const ingested = live.ciWatchService.ingestWebhookCheckEvent({
             forge: 'github',
             owner: repo.owner,
             repo: repo.name,
             ref,
             ...(prNumber !== undefined ? { prNumber } : {}),
-            ...(isCompleteCheckSuite ? { complete: true } : {}),
             checks,
           });
           matchedCount = ingested.matched.length;
@@ -333,6 +333,11 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
             for (const failingTarget of ingested.newlyFailing) {
               handleCiFailure(failingTarget, ingested.checks);
             }
+          }
+          if (suiteIsOver) {
+            void live.ciWatchService.checkAfterWebhook(ingested.matched, ingested.checks, (target, all, newlyFailing) => {
+              if (newlyFailing && !live.daemonStopped) handleCiFailure(target, all);
+            });
           }
         }
       }

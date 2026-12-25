@@ -1,0 +1,60 @@
+import { resolve, sep } from 'node:path';
+import { FOLDER_WITHOUT_PROJECT, type ProjectRecord, type ProjectResolver, type SessionRecord } from '@goodvibes/contracts';
+import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+
+/** The longest of these folders that is `inside` or holds it. */
+function nearestAbove<T>(inside: string, entries: readonly T[], folderOf: (entry: T) => string | undefined): T | undefined {
+  let best: T | undefined;
+  let bestLength = -1;
+  for (const entry of entries) {
+    const folder = folderOf(entry);
+    if (!folder || folder.length <= bestLength) continue;
+    if (inside === folder || inside.startsWith(folder.endsWith(sep) ? folder : `${folder}${sep}`)) {
+      best = entry;
+      bestLength = folder.length;
+    }
+  }
+  return best;
+}
+
+/** The project a folder belongs to: the nearest project folder above it, or the project of the session working in that worktree. */
+export function projectOfFolder(
+  folder: string,
+  projects: readonly ProjectRecord[],
+  sessions: readonly SessionRecord[],
+): ProjectRecord | undefined {
+  const written = resolve(folder.trim());
+  const direct = nearestAbove(written, projects, (p) => resolve(p.path));
+  if (direct) return direct;
+  const real = resolvePathThroughSymlinks(written) || written;
+  const behindLinks = nearestAbove(real, projects, (p) => resolvePathThroughSymlinks(resolve(p.path)) || undefined);
+  if (behindLinks) return behindLinks;
+  const session = nearestAbove(written, sessions, (s) => (s.worktreePath ? resolve(s.worktreePath) : undefined))
+    ?? nearestAbove(real, sessions, (s) => (s.worktreePath ? resolvePathThroughSymlinks(resolve(s.worktreePath)) : undefined));
+  return session ? projects.find((p) => p.id === session.projectId) : undefined;
+}
+
+/** Says which project a workflow, schedule, trigger, watcher or CI watch belongs to when it is made or started. */
+export function createProjectResolver(deps: {
+  readonly listProjects: () => readonly ProjectRecord[];
+  readonly listSessions: () => readonly SessionRecord[];
+  readonly getSession: (sessionId: string) => SessionRecord | null | undefined;
+  readonly resolveTargetProject: (
+    projectId: string | undefined,
+    contextLabel: string,
+    hint?: { readonly cwd?: string | undefined; readonly sessionId?: string | undefined },
+  ) => ProjectRecord;
+}): ProjectResolver {
+  return (from) => {
+    if (from.projectId) return deps.resolveTargetProject(from.projectId, 'start work').id;
+    const session = from.sessionId ? deps.getSession(from.sessionId) : undefined;
+    if (from.cwd && !session && !projectOfFolder(from.cwd, deps.listProjects(), deps.listSessions())) {
+      throw new Error(`The folder ${from.cwd} ${FOLDER_WITHOUT_PROJECT}`);
+    }
+    try {
+      return deps.resolveTargetProject(undefined, 'find the project', { sessionId: from.sessionId, cwd: from.cwd }).id;
+    } catch {
+      return undefined;
+    }
+  };
+}

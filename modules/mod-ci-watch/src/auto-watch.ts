@@ -520,6 +520,39 @@ export function parseGitHubRemoteSlug(remoteUrl: string): { readonly owner: stri
   return null;
 }
 
+function gitReadOptions(repoDir: string): Parameters<typeof runContained>[1] {
+  return {
+    cwd: repoDir,
+    workspaceRoot: repoDir,
+    timeoutMs: 5_000,
+    maxOutputBytes: 16_384,
+    env: {
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_CONFIG_NOSYSTEM: '1',
+    },
+  };
+}
+
+/** Whether a remote address leads to this repository, on whichever forge. */
+export function remoteLeadsTo(remoteUrl: string, owner: string, repo: string): boolean {
+  const address = remoteUrl.trim().replace(/\/+$/, '').replace(/\.git$/i, '').toLowerCase();
+  const wanted = `${owner}/${repo}`.toLowerCase();
+  return address.endsWith(`/${wanted}`) || address.endsWith(`:${wanted}`);
+}
+
+/** The remote addresses of the repository in a folder; none when there is no repository. */
+export async function readRemoteUrls(folder: string): Promise<readonly string[]> {
+  let repoDir: string;
+  try {
+    repoDir = assertSafeWorkspaceDir(resolve(folder));
+  } catch {
+    return [];
+  }
+  const res = await runContained(['git', 'remote', '-v'], gitReadOptions(repoDir));
+  if (res.exitCode !== 0) return [];
+  return res.stdout.split('\n').map((line) => line.split('\t')[1]?.split(' ')[0] ?? '').filter(Boolean);
+}
+
 export async function resolveGitPushTarget(
   cwd: string,
   detected: DetectedCiPush,
@@ -531,16 +564,7 @@ export async function resolveGitPushTarget(
     return null;
   }
 
-  const gitRunOpts = {
-    cwd: repoDir,
-    workspaceRoot: repoDir,
-    timeoutMs: 5_000,
-    maxOutputBytes: 16_384,
-    env: {
-      GIT_TERMINAL_PROMPT: '0',
-      GIT_CONFIG_NOSYSTEM: '1',
-    },
-  } as const;
+  const gitRunOpts = gitReadOptions(repoDir);
 
   let slug: { readonly owner: string; readonly repo: string } | null;
   if (detected.remoteUrl !== undefined) {

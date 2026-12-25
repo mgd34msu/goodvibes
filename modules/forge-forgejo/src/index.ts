@@ -44,6 +44,7 @@ const SLUG_RE = /^[A-Za-z0-9._-]{1,100}$/;
 const REF_RE = /^[A-Za-z0-9._/-]{1,200}$/;
 const FORGEJO_STATES: ReadonlySet<string> = new Set(['open', 'closed', 'all']);
 const MAX_FJ_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_CHECK_PAGES = 20;
 const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 
@@ -271,8 +272,16 @@ export class ForgejoService {
     const o = assertSlug(owner, 'owner');
     const r = assertSlug(repo, 'repo');
     const safeRef = assertRef(ref);
-    const data = await this.request<unknown>(`/api/v1/repos/${o}/${r}/commits/${safeRef}/status`);
-    const statuses = isRecord(data) && Array.isArray(data['statuses']) ? data['statuses'].filter(isRecord) : [];
+    const statuses: Record<string, unknown>[] = [];
+    // Forgejo hands them out in pages of 30 or, asked for more, 50.
+    for (let page = 1; page <= MAX_CHECK_PAGES; page += 1) {
+      const data = await this.request<unknown>(`/api/v1/repos/${o}/${r}/commits/${safeRef}/status?limit=50&page=${page}`);
+      const batch = isRecord(data) && Array.isArray(data['statuses']) ? data['statuses'].filter(isRecord) : [];
+      const known = new Set(statuses.map((s) => s['context']));
+      const added = batch.filter((s) => !known.has(s['context']));
+      statuses.push(...added);
+      if (batch.length < 30 || added.length === 0) break;
+    }
     return statuses.map((s) => ({
       context: String(s['context'] ?? ''),
       status: String(s['status'] ?? ''),

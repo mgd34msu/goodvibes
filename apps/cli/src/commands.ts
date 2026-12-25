@@ -198,6 +198,11 @@ export function redactCommandLineForHistory(line: string, registry: ReadonlyMap<
   return redactLocalText(masked.join(' '));
 }
 
+function inProject(ctx: SlashCommandContext, projectId: string | undefined): string {
+  const project = ctx.client.getState().projects.find((p) => p.id === projectId);
+  return project ? `  in ${sanitizeDisplayText(project.name)}` : '';
+}
+
 async function callWithAutoEnable<T>(
   ctx: SlashCommandContext,
   moduleId: string,
@@ -1717,7 +1722,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx,
             'mod-workflows',
             'workflows.start',
-            { workflowId },
+            { workflowId, from: { sessionId: ctx.sessionId } },
           );
           if (!wait) {
             ctx.write(`Started workflow run ${sanitizeDisplayText(started.runId)} [${sanitizeDisplayText(started.status)}]\n`);
@@ -1736,9 +1741,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('workflows');
           return;
         }
-        const res = await callWithAutoEnable<{ workflows: Array<{ id: string; name: string }> }>(ctx, 'mod-workflows', 'workflows.list', {});
+        const res = await callWithAutoEnable<{ workflows: Array<{ id: string; name: string; projectId?: string }> }>(ctx, 'mod-workflows', 'workflows.list', {});
         if (res.workflows.length === 0) { ctx.write('No workflows defined.\n'); return; }
-        for (const w of res.workflows) ctx.write(`  ${sanitizeDisplayText(w.id)}  ${sanitizeDisplayText(w.name)}\n`);
+        for (const w of res.workflows) ctx.write(`  ${sanitizeDisplayText(w.id)}  ${sanitizeDisplayText(w.name)}${inProject(ctx, w.projectId)}\n`);
       },
     }),
     defineCommand({
@@ -1762,9 +1767,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('schedules');
           return;
         }
-        const res = await callWithAutoEnable<{ schedules: Array<{ id: string; name: string; cron: string; enabled: boolean }> }>(ctx, 'mod-schedules', 'schedules.list', {});
+        const res = await callWithAutoEnable<{ schedules: Array<{ id: string; name: string; projectId?: string; cron: string; enabled: boolean }> }>(ctx, 'mod-schedules', 'schedules.list', {});
         if (res.schedules.length === 0) { ctx.write('No schedules configured.\n'); return; }
-        for (const s of res.schedules) ctx.write(`  [${s.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(s.cron)}  ${sanitizeDisplayText(s.name)}\n`);
+        for (const s of res.schedules) ctx.write(`  [${s.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(s.cron)}  ${sanitizeDisplayText(s.name)}${inProject(ctx, s.projectId)}\n`);
       },
     }),
     defineCommand({

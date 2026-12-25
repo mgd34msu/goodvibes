@@ -35,6 +35,7 @@ import {
   MAX_STREAM_THINKING_BLOCKS,
   MAX_STREAM_TOOL_CALLS,
   nonEmptyString,
+  notePieceOfAnswer,
   providerCostOrFallback,
   readSseLines,
   readWireJsonResponse,
@@ -150,6 +151,7 @@ export async function readBedrockEventStream(
       const { value, done } = await reader.read();
       if (done) finished = true;
       if (value && value.length > 0) {
+        notePieceOfAnswer();
         totalBytes += value.length;
         if (totalBytes > maxTotalBytes) {
           throw new Error(`Bedrock EventStream exceeded ${maxTotalBytes} byte total cap`);

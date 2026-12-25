@@ -16,6 +16,7 @@ import {
   finalAnswerReviewBattery,
   groupJudgeBattery,
 } from './batteries.ts';
+import { pickUpAttempts } from './after-restart.ts';
 import { ContractEngine } from './engine.ts';
 import {
   createAcceptancePolicySnapshot,
@@ -33,9 +34,12 @@ import {
 import {
   buildHostExportRedactionContext,
   isFixRoundBudgetExhausted,
+  isPastFixing,
   isTerminalContractStatus,
+  LAUNCHING_ATTEMPT,
   sanitizeContractDetailForPeer,
   sanitizeProofsForPeer,
+  type ContractAttemptSessions,
   type ContractCheckReceipt,
   type ContractRunLauncherFn,
   type ContractVerificationSnapshot,
@@ -56,6 +60,7 @@ export function createContractsModule(
   options?: {
     readonly launchAttempt?: ContractRunLauncherFn | undefined;
     readonly cancelSession?: ((sessionId: string) => Promise<void> | void) | undefined;
+    readonly attemptSessions?: ContractAttemptSessions | undefined;
     readonly worktreeProvisioner?: ContractWorktreeProvisioner | undefined;
     readonly resolveProjectPath?: ((projectId: string) => string | undefined) | undefined;
     readonly requireOsContainment?: boolean | (() => boolean) | undefined;
@@ -91,6 +96,7 @@ export function createContractsModule(
   const getEngine = (): ContractEngine => {
     if (!engine) {
       engine = new ContractEngine(db, {
+        attemptSessions: options?.attemptSessions,
         worktreeProvisioner: options?.worktreeProvisioner,
         resolveProjectPath: options?.resolveProjectPath,
         getSessionProjectId: options?.getSessionProjectId,
@@ -180,6 +186,9 @@ export function createContractsModule(
         };
       };
       options?.onReady?.(activeEngine);
+      if (options?.attemptSessions) {
+        void pickUpAttempts(activeEngine, options.attemptSessions, () => !disposed && gen === generation).catch(() => {});
+      }
       registerKanbanRpcs(ctx, {
         getBoard: () => { assertActive(); return getBoard(); },
         isPeer,
@@ -238,7 +247,12 @@ export function createContractsModule(
         riskClass: 'write',
         description: 'Update work contract status (completion requires verified winner selection)',
         inputSchema: z.object({ contractId: z.string().min(1), status: z.enum(['draft', 'running', 'verifying', 'failed', 'cancelled']) }),
-        handler: async (p) => ({ updated: assertActive().updateStatus(p.contractId, p.status) }),
+        handler: async (p) => {
+          const eng = assertActive();
+          const updated = eng.updateStatus(p.contractId, p.status);
+          if (updated && p.status === 'cancelled') await eng.stopAttempts(p.contractId, 'Stopped, because the contract was cancelled.');
+          return { updated };
+        },
       });
       ctx.registerRpc({
         method: 'contracts.amend',
@@ -441,7 +455,7 @@ export function createContractsModule(
               if (
                 detail
                 && !isTerminalContractStatus(detail.contract.status)
-                && !isFixRoundBudgetExhausted(detail.contract.status, detail.contract.fixRounds, detail.contract.maxFixRounds)
+                && !isPastFixing(detail.contract, attempt)
               ) {
                 const digestKeys = p.expectedDigests ? Object.keys(p.expectedDigests) : [];
                 const pathsToVerify = [...new Set([
@@ -568,7 +582,7 @@ export function createContractsModule(
               label: cand.label,
               driverId: cand.driverId ?? 'native',
               model: cand.model,
-              summary: 'Launching attempt session...',
+              summary: LAUNCHING_ATTEMPT,
             });
             let provisionedWorktree: ContractWorktreeInfo | undefined;
             let spawnedSessionId: string | undefined;
@@ -591,17 +605,6 @@ export function createContractsModule(
                 }
                 if (postCreateDetail.contract.status === 'completed') {
                   throw new Error(`Contract "${p.contractId}" was completed while launching attempts`);
-                }
-                if (
-                  isFixRoundBudgetExhausted(
-                    postCreateDetail.contract.status,
-                    postCreateDetail.contract.fixRounds,
-                    postCreateDetail.contract.maxFixRounds,
-                  )
-                ) {
-                  throw new Error(
-                    `Contract "${p.contractId}" exhausted its fix-round budget while launching attempts`,
-                  );
                 }
                 const updatedWt = eng.updateAttempt(preAttempt.id, {
                   worktreePath: provisionedWorktree.worktreePath,
@@ -718,11 +721,6 @@ export function createContractsModule(
           if (detail.contract.status === 'completed') {
             throw new Error(`Contract "${p.contractId}" is already completed and cannot be judged`);
           }
-          if (isFixRoundBudgetExhausted(detail.contract.status, detail.contract.fixRounds, detail.contract.maxFixRounds)) {
-            throw new Error(
-              `Contract "${p.contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds})`,
-            );
-          }
           if (p.projectPath !== undefined) {
             eng.resolveAuthoritativeProjectPath(detail.contract.projectId, p.projectPath);
           }
@@ -732,7 +730,11 @@ export function createContractsModule(
           // Only verified passing attempts are eligible Best-of-N candidates (main best-of-n.ts invariant)
           const pool = requested.filter((a) => a.verificationStatus === 'passed');
           if (pool.length === 0) {
-            throw new Error('No verified passing attempts available to judge');
+            throw new Error(
+              isFixRoundBudgetExhausted(detail.contract.status, detail.contract.fixRounds, detail.contract.maxFixRounds)
+                ? `Contract "${p.contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds})`
+                : 'No verified passing attempts available to judge',
+            );
           }
 
           const criteriaSnapshot = JSON.stringify(detail.contract.criteria);
@@ -799,12 +801,6 @@ export function createContractsModule(
             if (freshDetail.contract.status === 'completed') {
               selection.recordAction('best-of-n:completed');
               throw new Error(`Contract "${p.contractId}" is already completed and cannot be judged`);
-            }
-            if (isFixRoundBudgetExhausted(freshDetail.contract.status, freshDetail.contract.fixRounds, freshDetail.contract.maxFixRounds)) {
-              selection.recordAction('best-of-n:budget-exhausted');
-              throw new Error(
-                `Contract "${p.contractId}" has exhausted its fix-round budget (${freshDetail.contract.fixRounds}/${freshDetail.contract.maxFixRounds})`,
-              );
             }
             if (
               JSON.stringify(freshDetail.contract.criteria) !== criteriaSnapshot
@@ -1149,7 +1145,7 @@ export function createContractsModule(
               if (
                 detail
                 && !isTerminalContractStatus(detail.contract.status)
-                && !isFixRoundBudgetExhausted(detail.contract.status, detail.contract.fixRounds, detail.contract.maxFixRounds)
+                && !isPastFixing(detail.contract, attempt)
               ) {
                 const digestKeys = p.expectedDigests ? Object.keys(p.expectedDigests) : [];
                 const pathsToVerify = [...new Set([

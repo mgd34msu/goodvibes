@@ -96,7 +96,7 @@ import {
   raceHookWithAbort,
   resolvePostCompactionTurnBookmark as resolvePostCompactionTurnBookmarkInHistory,
   stripProviderPrefix,
-  withResponseHeaderObserver,
+  withResponseObserver,
   type ConversationMessage,
   type FetchLike,
   type NativeDriverSession,
@@ -1342,11 +1342,14 @@ export class NativeAgentDriver implements AgentDriver {
               extraSecrets,
             );
           };
-          return withResponseHeaderObserver((headers, status) => {
-            const limits = this.rateLimitTracker.recordResponseHeaders(normProvId, headers, status, extra?.slotId);
-            if (limits) {
-              try { callbacks.onUsageLimitsUpdate?.(limits); } catch { /* isolate observer errors */ }
-            }
+          return withResponseObserver({
+            onHeaders: (headers, status) => {
+              const limits = this.rateLimitTracker.recordResponseHeaders(normProvId, headers, status, extra?.slotId);
+              if (limits) {
+                try { callbacks.onUsageLimitsUpdate?.(limits); } catch { /* isolate observer errors */ }
+              }
+            },
+            onPiece: callbacks.onSignOfLife,
           }, runWireCall);
         };
 

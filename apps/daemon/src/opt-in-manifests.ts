@@ -55,7 +55,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     kind: 'tool-pack',
     description: 'Event-driven trigger rules with jsonpath/regex/jq extractors, stream watchers, and owner-confirmed action grants',
     capabilities: [
-      'triggers.create', 'triggers.list', 'triggers.evaluate', 'triggers.delete', 'triggers.firings',
+      'triggers.create', 'triggers.list', 'triggers.evaluate', 'triggers.setGrant', 'triggers.delete', 'triggers.firings',
       'triggers.grants.register', 'triggers.grants.list', 'triggers.grants.revoke',
       'triggers.stream.create', 'triggers.stream.push', 'triggers.stream.flush', 'triggers.stream.remove',
     ],

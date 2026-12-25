@@ -61,7 +61,7 @@ interface StoredVariable extends AccountVariable {
   readonly storedAt?: number | undefined;
 }
 
-type SecretChange = { readonly key: string; readonly value: string | undefined };
+type SecretChange = { readonly name: string;readonly value: string | undefined };
 
 export interface ProgramAccountsDeps {
   readonly sink: EventSink;
@@ -291,7 +291,7 @@ export class ProgramAccounts {
       const text = fields[field.id];
       if (field.kind === 'secret') {
         if (!text && storedFields[field.id] === undefined) continue;
-        const value = text ? this.resolved.get(text) : this.deps.secrets.get(secretKey(ref, 'field', field.id));
+        const value = text ? this.resolved.get(text) : this.secret(secretName(ref, 'field', field.id));
         if (value) values[field.id] = value;
         if (text ? this.unread.has(text) : !value) problem ??= unreadable(field.label, text);
       } else if (text?.trim()) {
@@ -303,7 +303,7 @@ export class ProgramAccounts {
     const env: Record<string, string | undefined> = {};
     for (const { name, value, isStored } of variables) {
       const isReference = value !== undefined && this.isReference(value);
-      const read = isStored ? this.deps.secrets.get(secretKey(ref, 'variable', name)) : isReference ? this.resolved.get(value) : value;
+      const read = isStored ? this.secret(secretName(ref, 'variable', name)) : isReference ? this.resolved.get(value) : value;
       env[name] = read || undefined;
       if (isReference ? this.unread.has(value) : !read) problem ??= unreadable(name, value);
     }
@@ -430,8 +430,8 @@ export class ProgramAccounts {
     const { driverId, acpAgentId, id } = ref;
     this.startWarnings.delete(keyOf(ref));
     this.save(ref, undefined, [
-      ...variables.filter(({ isStored }) => isStored).map(({ name }) => ({ key: secretKey(ref, 'variable', name), value: undefined })),
-      ...Object.keys(storedFields).map((field) => ({ key: secretKey(ref, 'field', field), value: undefined })),
+      ...variables.filter(({ isStored }) => isStored).map(({ name }) => ({ name: secretName(ref, 'variable', name), value: undefined })),
+      ...Object.keys(storedFields).map((field) => ({ name: secretName(ref, 'field', field), value: undefined })),
     ]);
     if (id === FIRST_ACCOUNT) return;
     sink.deleteSetting(optionsSettingKey(driverId, acpAgentId, id));
@@ -480,7 +480,7 @@ export class ProgramAccounts {
     const fields: Record<string, string> = { ...before.fields };
     const storedFields: Record<string, number> = { ...before.storedFields };
     const forgetSecret = (id: string): void => {
-      if (storedFields[id] !== undefined) secrets.push({ key: secretKey(ref, 'field', id), value: undefined });
+      if (storedFields[id] !== undefined) secrets.push({ name: secretName(ref, 'field', id), value: undefined });
       delete storedFields[id];
     };
     const known = accountFields(ref);
@@ -495,7 +495,7 @@ export class ProgramAccounts {
       if (field.kind === 'secret') forgetSecret(id);
       if (!value?.trim()) continue;
       if (field.kind === 'secret' && !this.isReference(value)) {
-        secrets.push({ key: secretKey(ref, 'field', id), value: value.trim() });
+        secrets.push({ name: secretName(ref, 'field', id), value: value.trim() });
         storedFields[id] = Date.now();
       } else {
         fields[id] = value;
@@ -525,12 +525,12 @@ export class ProgramAccounts {
       if (value === undefined && known?.isStored && !isSecret) throw new Error(`Type the value of ${name} again to show it from now on.`);
       if (value !== undefined && value !== null && value.length > MAX_ACCOUNT_VALUE_CHARS) throw new Error(`The value of ${name} is too long.`);
       if (value === undefined && known?.isStored) continue;
-      if (known?.isStored) secrets.push({ key: secretKey(ref, 'variable', name), value: undefined });
+      if (known?.isStored) secrets.push({ name: secretName(ref, 'variable', name), value: undefined });
       const next = value === undefined ? known?.value : value;
       if (!next) {
         all.delete(name);
       } else if (isSecret && !this.isReference(next)) {
-        secrets.push({ key: secretKey(ref, 'variable', name), value: next });
+        secrets.push({ name: secretName(ref, 'variable', name), value: next });
         all.set(name, { name, isSecret, isStored: true, storedAt: Date.now() });
       } else {
         all.set(name, { name, isSecret, value: next });
@@ -540,13 +540,17 @@ export class ProgramAccounts {
     return [...all.values()];
   }
 
+  private secret(name: string): string | undefined {
+    return this.deps.secrets.get(`drivers.account.${name}`);
+  }
+
   /** The secrets and the row change together or not at all. */
   private save(ref: AccountRef, stored: Stored | undefined, changes: readonly SecretChange[]): void {
     const { secrets, sink } = this.deps;
-    const before = changes.map(({ key }) => ({ key, value: secrets.get(key) }));
-    const put = ({ key, value }: SecretChange): void => {
-      if (value) secrets.set(key, value, 'daemon-needed');
-      else secrets.delete(key);
+    const before = changes.map(({ name }) => ({ name, value: this.secret(name) }));
+    const put = ({ name, value }: SecretChange): void => {
+      if (value) secrets.set(`drivers.account.${name}`, value, 'daemon-needed');
+      else secrets.delete(`drivers.account.${name}`);
     };
     try {
       changes.forEach(put);
@@ -577,10 +581,10 @@ function refOf(driverId: DriverId, { acpAgentId, profileId }: ProgramAccount): A
   return { driverId, ...(driverId === 'acp' && acpAgentId ? { acpAgentId } : {}), id: profileId ?? FIRST_ACCOUNT };
 }
 
-/** The name is a digest where it would not fit: the store takes 128 characters. */
-function secretKey(ref: AccountRef, kind: 'field' | 'variable', name: string): string {
-  const key = `drivers.account.${programKey(ref.driverId, ref.acpAgentId)}.${ref.id}.${kind}.${name}`;
-  return key.length <= 128 ? key : `drivers.account.${createHash('sha256').update(key).digest('hex')}`;
+/** What follows `drivers.account.` in the store. A digest where the whole would be longer than the 128 characters it takes. */
+function secretName(ref: AccountRef, kind: 'field' | 'variable', of: string): string {
+  const name = `${programKey(ref.driverId, ref.acpAgentId)}.${ref.id}.${kind}.${of}`;
+  return name.length <= 112 ? name : createHash('sha256').update(name).digest('hex');
 }
 
 function unreadable(name: string, reference: string | undefined): string {

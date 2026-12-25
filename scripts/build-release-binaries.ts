@@ -45,7 +45,7 @@ interface BinarySpec {
   readonly entry: string;
 }
 
-const BINARY_SPECS: readonly BinarySpec[] = [
+export const BINARY_SPECS: readonly BinarySpec[] = [
   { name: 'goodvibes', entry: 'apps/cli/src/index.ts' },
   { name: 'goodvibes-agent', entry: 'apps/cli/src/agent-alias.ts' },
   { name: 'goodvibes-daemon', entry: 'apps/daemon/src/index.ts' },

@@ -1,0 +1,65 @@
+What is built into GoodVibes
+============================
+
+GoodVibes itself: MIT, GoodVibes.txt. Its source is at https://github.com/mgd34msu/goodvibes
+
+This list names everything else in the programs, the web app and the desktop program, with its license and where its
+source is. The license texts are the files beside this one. Everything is used as its makers publish it, unchanged.
+
+
+Parts under the GNU Lesser General Public License
+-------------------------------------------------
+
+You may change these parts and use GoodVibes with your version of them. For that you build GoodVibes from its source,
+with Bun 1.3.14:
+
+  git clone https://github.com/mgd34msu/goodvibes && cd goodvibes
+  git checkout v<the version you have>
+  bun install
+  <put your version of the part in, as described below>
+  bun scripts/build-release-binaries.ts --out-dir stage
+
+The three programs in `stage` go in the place of the installed ones, in ~/.goodvibes/v4/runtime. In the desktop
+program, `goodvibes-daemon` is the one to replace.
+
+libheif 1.23 and libde265, which read HEIC pictures
+  LGPL-3.0.txt, which builds on GPL-3.0.txt
+  Copyright (c) Struktur AG, Dirk Farin and the contributors
+  https://github.com/strukturag/libheif
+  https://github.com/strukturag/libde265
+  They come as WebAssembly in the npm package libheif-js 1.23.7:
+  https://github.com/catdad-experiments/libheif-js, which is built by
+  https://github.com/catdad-experiments/libheif-emscripten
+
+  Your version of them: two files that belong together, node_modules/libheif-js/libheif-wasm/libheif.js and
+  libheif.wasm beside it in packages/documents. Put your own build in their place, or take another version of the
+  package with `cd packages/documents && bun add libheif-js@<version>`.
+
+JavaScriptCore and other parts of WebKit, and TinyCC, which are in Bun
+  LGPL-2.0.txt and LGPL-2.1.txt
+  Their sources and copyrights are in Bun.txt.
+
+  Your version of them: build Bun with it, as https://bun.com/docs/project/contributing describes, and use that Bun
+  for the last command above. The programs hold the Bun that builds them.
+
+
+Other parts that are not npm packages
+-------------------------------------
+
+Bun 1.3.14                 MIT and others            Bun.txt, with everything that is in Bun
+PDFium, in @hyzyla/pdfium  BSD-3-Clause, Apache-2.0  npm-packages.txt, with everything that is in PDFium
+libavif and libaom         BSD-2-Clause              AVIF.txt
+QuickJS                    MIT                       npm-packages.txt, at @jitl/quickjs-wasmfile-release-sync
+SpeexDSP 1.2.1             BSD-3-Clause              SpeexDSP.txt
+Rust crates in ast-grep    MIT and others            ast-grep.txt
+Public Suffix List         MPL-2.0                   MPL-2.0.txt. The list is unchanged at https://publicsuffix.org/list/
+
+
+What the desktop program comes with
+-----------------------------------
+
+The AppImage also holds libraries of Ubuntu, among them WebKitGTK and GTK, unchanged. The copyright and license of each
+is in usr/share/doc in the AppImage, and the GNU texts these name are beside this file. Their source is at
+https://launchpad.net/ubuntu, or with `apt-get source` and the name of the folder in usr/share/doc. The AppImage loads
+them as files from usr/lib: to use your version of one, take the AppImage apart with `--appimage-extract` and put your
+file in the place of the one there. The .deb package and the macOS app take these libraries from the system instead.

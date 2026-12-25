@@ -249,6 +249,13 @@ button.gv-own-turn-head:hover { color: var(--text); }
   color: var(--bad);
 }
 
+pre.gv-reply-note {
+  margin: 4px 0 0 38px;
+  max-height: 320px;
+  overflow: auto;
+  text-align: left;
+}
+
 .gv-empty-hero .gv-reply-note {
   margin-left: 0;
 }

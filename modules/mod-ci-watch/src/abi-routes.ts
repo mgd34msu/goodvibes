@@ -1,6 +1,6 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import type { ModuleContext } from '@goodvibes/contracts';
-import type { CiCheckRun, CiWatchService, CiWatchTarget } from './index.ts';
+import type { CiCheckRun, CiWatchService, CiWatchTarget, CiWebhookPipeline, PipelineOrigin } from './index.ts';
 
 export const MOD_CI_WATCH_OWNED_TABLES = [
   'mod_ci_watch_targets',
@@ -52,6 +52,30 @@ export function mapGitLabStatusToCiCheck(status: string): { readonly status: str
   if (lower === 'canceled' || lower === 'cancelled') return { status: 'completed', conclusion: 'cancelled' };
   if (lower === 'skipped') return { status: 'completed', conclusion: 'skipped' };
   return { status: 'in_progress', conclusion: null };
+}
+
+/** The pipeline that a pipeline or job event of GitLab is about. */
+function gitLabPipelineOf(payload: Record<string, unknown>, project: string): CiWebhookPipeline | undefined {
+  const numberIn = (from: Record<string, unknown> | undefined, field: string): number | undefined => {
+    const value = from?.[field];
+    return typeof value === 'number' && Number.isSafeInteger(value) ? value : undefined;
+  };
+  const recordIn = (from: Record<string, unknown> | undefined, field: string): Record<string, unknown> | undefined => {
+    const value = from?.[field];
+    return isRecord(value) ? value : undefined;
+  };
+  const attributes = recordIn(payload, 'object_attributes');
+  const id = attributes ? numberIn(attributes, 'id') : numberIn(payload, 'pipeline_id');
+  if (id === undefined) return undefined;
+  const source = recordIn(payload, 'source_pipeline');
+  const parent = recordIn(source, 'project')?.['path_with_namespace'] === project ? numberIn(source, 'pipeline_id') : undefined;
+  const top = numberIn(attributes, 'root_pipeline_id') ?? parent ?? id;
+  const mergeRequest = numberIn(recordIn(payload, 'merge_request'), 'iid');
+  return {
+    id: top,
+    ...(top !== id ? { isChild: true } : {}),
+    ...(mergeRequest !== undefined ? { mergeRequest } : {}),
+  };
 }
 
 export function mapForgejoStatusToCiCheck(status: string): { readonly status: string; readonly conclusion: string | null } {
@@ -106,22 +130,38 @@ export function registerCiWatchAbiHandlers(
     if (!isRecord(payload)) return;
     const target = payload['target'] as CiWatchTarget | undefined;
     const checks = Array.isArray(payload['checks']) ? (payload['checks'] as readonly CiCheckRun[]) : undefined;
-    if (target && opts.onFailure) {
+    const from = payload['from'] as PipelineOrigin | undefined;
+    if (target && opts.onFailure && !(from && await isHistory(target, from))) {
       await opts.onFailure(target, checks);
     }
   }, { replayClass: 'replay_safe' });
 
-  const dispatchFailure = (target: CiWatchTarget, checks: readonly CiCheckRun[]): void => {
+  const isHistory = async (failed: CiWatchTarget, from: PipelineOrigin): Promise<boolean> => {
+    const svc = opts.getActiveService();
+    if (!svc || !await svc.isPipelineReplaced(failed.id, from)) return false;
+    const latest = svc.get(failed.id);
+    if (latest && opts.isActive()) publishCiWatchFleetEvent(ctx, latest);
+    return true;
+  };
+
+  /** With `from`, the failure of a GitLab pipeline that a newer one has replaced starts nothing. */
+  const dispatchFailure = (target: CiWatchTarget, checks: readonly CiCheckRun[], from?: PipelineOrigin): void => {
     if (!opts.isActive()) return;
     if (ctx.enqueueOutbox && opts.onFailure) {
       ctx.enqueueOutbox(
         'ci_watch.notify',
-        { target, checks },
+        { target, checks, ...(from ? { from } : {}) },
         { replayClass: 'replay_safe' },
       );
       return;
     }
-    opts.directDispatchFailure(target, checks);
+    if (!from) {
+      opts.directDispatchFailure(target, checks);
+      return;
+    }
+    void isHistory(target, from).then((history) => {
+      if (!history) opts.directDispatchFailure(target, checks);
+    });
   };
 
   ctx.registerHttpRoute?.({
@@ -204,6 +244,7 @@ export function registerCiWatchAbiHandlers(
           }
         }
         const pipelineIsOver = payload['object_kind'] === 'pipeline' && mapped.status === 'completed';
+        const pipeline = gitLabPipelineOf(payload, pathWithNs);
         let ingested: ReturnType<CiWatchService['ingestWebhookCheckEvent']>;
         try {
           ingested = svc.ingestWebhookCheckEvent({
@@ -211,6 +252,7 @@ export function registerCiWatchAbiHandlers(
             owner,
             repo,
             ref,
+            ...(pipeline ? { pipeline } : {}),
             checks: [{
               name: checkName,
               status: mapped.status,
@@ -233,17 +275,18 @@ export function registerCiWatchAbiHandlers(
         for (const matchedTarget of ingested.matched) {
           if (opts.isActive()) publishCiWatchFleetEvent(ctx, matchedTarget);
         }
-        if (!excerptHeld) {
-          for (const failingTarget of ingested.newlyFailing) {
-            dispatchFailure(failingTarget, ingested.checks);
-          }
+        const from = pipeline ? { ref, pipeline } : undefined;
+        const dispatched = excerptHeld ? [] : ingested.newlyFailing;
+        for (const failingTarget of dispatched) {
+          dispatchFailure(failingTarget, ingested.checks, from);
         }
         if (pipelineIsOver) {
-          void svc.checkAfterWebhook(ingested.matched, ingested.checks, (target, checks, newlyFailing) => {
+          const others = ingested.matched.filter((target) => !dispatched.includes(target));
+          void svc.checkAfterWebhook(others, ingested.checks, (target, checks, newlyFailing) => {
             if (!opts.isActive()) return;
             publishCiWatchFleetEvent(ctx, target);
             if (newlyFailing) dispatchFailure(target, checks);
-          });
+          }, from);
         }
       }
       return {

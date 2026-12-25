@@ -56,6 +56,8 @@ const CI_WATCH_ADDITIVE_COLS: readonly (readonly [string, string])[] = [
   ['repair_attempts', 'INTEGER NOT NULL DEFAULT 0'],
 ];
 
+const MOD_CI_WATCH_V2_DDL = 'ALTER TABLE mod_ci_watch_targets ADD COLUMN newest_pipelines_json TEXT;';
+
 export const MOD_CI_WATCH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -69,6 +71,15 @@ export const MOD_CI_WATCH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       for (const [col, def] of CI_WATCH_ADDITIVE_COLS) {
         if (!cols.has(col)) db.exec(`ALTER TABLE mod_ci_watch_targets ADD COLUMN ${col} ${def}`);
       }
+    },
+  },
+  {
+    // The newest GitLab pipeline of the branch and of each merge request. Watches from before learn it with the next answer.
+    version: 2,
+    name: 'mod_ci_watch_v2_newest_pipelines',
+    checksumSource: MOD_CI_WATCH_V2_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CI_WATCH_V2_DDL);
     },
   },
 ];

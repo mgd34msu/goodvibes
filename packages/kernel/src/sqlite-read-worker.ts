@@ -11,6 +11,7 @@ import type {
   SessionRecord,
   AutonomyLevel,
 } from '@goodvibes/contracts';
+import { foldedSearchTerms, foldSearchText, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import { unrefTimer } from '@goodvibes/sandbox';
 import type { SessionPart } from './session-tree-and-durable.ts';
 
@@ -209,6 +210,17 @@ export function buildFts5MatchQuery(rawQuery: string): string | null {
     deduped.push(tok);
   }
   return deduped.map((tok) => `"${tok.replaceAll('"', '""')}"*`).join(' AND ');
+}
+
+/** The first `limit` sessions whose title holds every word of the search, whatever its capitals and accents. */
+export function sessionsWithTitle(
+  sessions: readonly { readonly id: string; readonly title: string }[],
+  query: string,
+  limit: number,
+): string[] {
+  const terms = foldedSearchTerms(query);
+  if (terms.length === 0) return [];
+  return sessions.filter((s) => holdsEveryTerm(foldSearchText(s.title), terms)).slice(0, limit).map((s) => s.id);
 }
 
 interface PendingJob {

@@ -10,8 +10,11 @@ import {
   AutonomyLevelSchema,
   autonomyLevelToPermissionMode,
   DriverIdSchema,
+  foldedSearchTerms,
+  foldSearchText,
   HandoffSecurityStateSchema,
   PermissionModeSchema,
+  holdsEveryTerm,
   holdsOnlyStarted,
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
@@ -562,12 +565,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       };
       if (isRestrictedDevicePrincipal(caller)) {
         const redacted = redactValue(scopedResults, 'export', exportCtx) as typeof scopedResults;
-        const tokens = p.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+        const tokens = foldedSearchTerms(p.query);
         if (tokens.length === 0) return redacted;
-        const matchesAllTokens = (text: string): boolean => {
-          const lower = text.toLowerCase();
-          return tokens.every((tok) => lower.includes(tok));
-        };
+        const matchesAllTokens = (text: string): boolean => holdsEveryTerm(foldSearchText(text), tokens);
         return {
           sessions: redacted.sessions.filter((s) => matchesAllTokens(s.title)),
           messages: redacted.messages.filter(

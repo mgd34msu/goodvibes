@@ -26,6 +26,7 @@ import {
 import {
   buildFts5MatchQuery,
   isFts5StructuralCorruptionError,
+  sessionsWithTitle,
   SqliteReadWorkerClient,
   SqliteReadWorkerTimeoutError,
   type ReadEventsSinceResult,
@@ -41,6 +42,9 @@ import { newestMessageId, TranscriptProjection } from './transcript-projection.t
 import { listNotes, readAgentRuns, withTranscript } from './transcript.ts';
 import {
   AUTONOMY_LEVELS,
+  foldedSearchTerms,
+  foldSearchText,
+  holdsEveryTerm,
   permissionModeToAutonomyLevel,
   type AcpAgentRecord,
   type AgentRunRecord,
@@ -1946,13 +1950,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     const trimmed = query.trim();
     const needle = trimmed.toLowerCase();
     if (!needle) return { sessions: this.listSessions().slice(0, clamped), messages: [] };
-    const sessionRows = this.db.query<RawSessionRow, [string, number]>(
-      'SELECT * FROM sessions WHERE INSTR(LOWER(title), ?) > 0 ORDER BY updated_at DESC LIMIT ?',
-    ).all(needle, clamped);
-    const sessions = sessionRows.map((r) => {
-      const roots = treeDurable.listSessionWorkspacesInDb(this.db, r.id);
-      return rowToSession(r, roots.length > 0 ? roots : undefined);
-    });
+    const titles = this.db.query<{ id: string; title: string }, []>('SELECT id, title FROM sessions ORDER BY updated_at DESC').all();
+    const sessions = sessionsWithTitle(titles, trimmed, clamped).flatMap((id) => this.getSession(id) ?? []);
 
     type SearchMsgRow = treeDurable.RawMessageRowWithTree & { readonly session_title: string };
 
@@ -1989,13 +1988,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
             ORDER BY m.created_at DESC
           `).all();
           if (streamingRows.length > 0) {
-            const tokens = needle.split(/\s+/).filter((tok) => /[\p{L}\p{N}]/u.test(tok));
+            const tokens = foldedSearchTerms(trimmed).filter((tok) => /[\p{L}\p{N}]/u.test(tok));
             const seenIds = new Set(msgRows.map((r) => r.id));
             for (const row of streamingRows) {
               if (msgRows.length >= clamped) break;
               if (seenIds.has(row.id)) continue;
-              const lower = row.content.toLowerCase();
-              if (tokens.every((tok) => lower.includes(tok))) {
+              if (holdsEveryTerm(foldSearchText(row.content), tokens)) {
                 msgRows.push(row);
                 seenIds.add(row.id);
               }

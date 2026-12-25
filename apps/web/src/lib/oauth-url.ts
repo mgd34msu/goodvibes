@@ -1,8 +1,8 @@
-import { isLoopbackHostName } from './desktop-bridge.ts';
+import { isThisComputer } from '@goodvibes/contracts/programs';
 
 /**
  * Strictly validate an OAuth `authorizationUrl` returned by the daemon before rendering or opening:
- * permits `https:` strictly, or `http:` ONLY for loopback hosts (`127.0.0.1`, `localhost`, `::1`),
+ * permits `https:` strictly, or `http:` ONLY for loopback hosts (127.0.0.0/8, `localhost`, `::1`),
  * and rejects embedded credentials or non-HTTP(S) schemes such as `javascript:` or `data:`.
  */
 export function validateOAuthAuthorizationUrl(rawUrl: string): string | null {
@@ -14,7 +14,7 @@ export function validateOAuthAuthorizationUrl(rawUrl: string): string | null {
     if (parsed.protocol === 'https:') {
       return parsed.toString();
     }
-    if (parsed.protocol === 'http:' && isLoopbackHostName(parsed.hostname)) {
+    if (parsed.protocol === 'http:' && isThisComputer(parsed.hostname)) {
       return parsed.toString();
     }
     return null;

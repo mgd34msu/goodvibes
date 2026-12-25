@@ -72,6 +72,14 @@ describe('wake-word phrase matcher & audio MIME negotiation', () => {
     expect(custom.matched).toBe(true);
     expect(custom.remainder).toBe('open terminal');
 
+    // Recognition writes the name as two words, and nobody means it in "good" or "good vibes" alone
+    expect(matchWakePhrase('OK, good vibes, check git status', DEFAULT_WAKE_PHRASES).remainder).toBe('check git status');
+    expect(matchWakePhrase('hey good vibes are nice', ['hey jarvis']).matched).toBe(false);
+    for (const said of ['they gave me good vibes', 'hey good, vibes are nice', 'hey good vibrations']) {
+      expect(matchWakePhrase(said, DEFAULT_WAKE_PHRASES).matched).toBe(false);
+    }
+    expect(matchWakePhrase('click hit here', ['hi there']).matched).toBe(false);
+
     // Whole-word boundary check: embedded substring must NOT false-trigger
     expect(matchWakePhrase('superheygoodvibesness', ['hey goodvibes']).matched).toBe(false);
     expect(matchWakePhrase('unhey goodvibes', ['hey goodvibes']).matched).toBe(false);

@@ -121,6 +121,31 @@ export function googleSttEncodingForMimeType(rawMime?: string): string | undefin
   }
 }
 
+/** Google's own names for some of the languages. */
+const GOOGLE_LANGUAGES: Readonly<Record<string, string>> = {
+  'zh-CN': 'cmn-Hans-CN', 'zh-TW': 'cmn-Hant-TW', 'zh-HK': 'yue-Hant-HK', 'he-IL': 'iw-IL', 'nb-NO': 'no-NO', 'pa-IN': 'pa-Guru-IN',
+};
+/** What the model of Deepgram used here understands. It finds out any other language by itself. */
+const DEEPGRAM_LANGUAGES = new Set('bg ca zh cs da nl en et fi fr de el hi hu id it ja ko lv lt ms no pl pt ro ru sk es sv th tr uk vi'.split(' '));
+
+/** What OpenAI and Whisper can be told. They find out any other language by themselves. */
+const WHISPER_LANGUAGES = new Set(
+  ('af ar hy az be bs bg ca zh hr cs da nl en et fi fr gl de el he hi hu is id it ja kn kk ko lv lt mk ms mr mi ne no fa pl pt ro ru sr sk sl '
+    + 'es sw sv tl ta th tr uk ur vi cy').split(' '),
+);
+
+/** The language without its country, in two letters: "de-DE" is "de". */
+function twoLetterLanguage(tag: string): string {
+  const language = tag.split('-', 1)[0]!;
+  if (language === 'nb') return 'no';
+  return language === 'fil' ? 'tl' : language;
+}
+
+export function whisperLanguage(tag: string | undefined): string | undefined {
+  const language = tag ? twoLetterLanguage(tag) : '';
+  return WHISPER_LANGUAGES.has(language) ? language : undefined;
+}
+
 function assertResolvedCloudApiKey(apiKey: string, label: string): string {
   const trimmed = apiKey.trim();
   if (!trimmed || /[\r\n\0]/.test(trimmed) || UNRESOLVED_CLOUD_SECRET_REF_RE.test(trimmed)) {
@@ -183,7 +208,6 @@ export async function synthesizeElevenLabs(params: {
   readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly mimeType: string; readonly audioBase64: string }> {
   const apiKey = assertResolvedCloudApiKey(params.apiKey, 'ElevenLabs API key');
-  const safeText = redactLocalText(params.text, [apiKey]);
   const fetchImpl = params.fetchImpl ?? fetch;
   const rawVoiceId = params.voiceId?.trim() || '21m00Tcm4TlvDq8ikWAM';
   if (!ELEVENLABS_VOICE_ID_RE.test(rawVoiceId)) {
@@ -202,7 +226,7 @@ export async function synthesizeElevenLabs(params: {
           accept: 'audio/mpeg',
         },
         body: JSON.stringify({
-          text: safeText,
+          text: params.text,
           model_id: params.modelId ?? 'eleven_turbo_v2_5',
         }),
         signal: buildVoiceSignal(params.signal),
@@ -230,6 +254,7 @@ export async function transcribeDeepgram(params: {
   readonly audioBase64: string;
   readonly mimeType?: string | undefined;
   readonly model?: string | undefined;
+  readonly language?: string | undefined;
   readonly fetchImpl?: CloudVoiceFetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly signal?: AbortSignal | undefined;
@@ -237,12 +262,18 @@ export async function transcribeDeepgram(params: {
   const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Deepgram API key');
   const fetchImpl = params.fetchImpl ?? fetch;
   const model = encodeURIComponent(params.model ?? 'nova-2');
+  const tag = params.language ?? 'en-US';
+  const language = twoLetterLanguage(tag);
+  // Only for Chinese is it another one from country to country
+  const spoken = DEEPGRAM_LANGUAGES.has(language)
+    ? `language=${encodeURIComponent(language === 'zh' ? tag : language)}`
+    : 'detect_language=true';
   const safeMimeType = sanitizeVoiceAudioMimeType(params.mimeType);
   const cleanB64 = validateStrictBase64Audio(params.audioBase64, 'Deepgram STT');
   const audioBytes = Buffer.from(cleanB64, 'base64');
   try {
     const resp = await cloudVoicePost(
-      `https://api.deepgram.com/v1/listen?model=${model}&smart_format=true`,
+      `https://api.deepgram.com/v1/listen?model=${model}&smart_format=true&${spoken}`,
       fetchImpl,
       params.dnsLookupFn,
       {
@@ -267,7 +298,7 @@ export async function transcribeDeepgram(params: {
     const transcript = typeof alt?.transcript === 'string' ? alt.transcript : '';
     const confidence = typeof alt?.confidence === 'number' && Number.isFinite(alt.confidence) ? alt.confidence : undefined;
     return {
-      text: redactLocalText(transcript, [apiKey]),
+      text: transcript,
       ...(confidence !== undefined ? { confidence } : {}),
     };
   } catch (err) {
@@ -288,7 +319,6 @@ export async function synthesizeGoogleCloud(params: {
   readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly mimeType: string; readonly audioBase64: string }> {
   const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Google Cloud TTS API key');
-  const safeText = redactLocalText(params.text, [apiKey]);
   const fetchImpl = params.fetchImpl ?? fetch;
   const trimmedVoiceName = params.voiceName?.trim();
   const explicitLanguageCode = params.languageCode?.trim();
@@ -307,7 +337,7 @@ export async function synthesizeGoogleCloud(params: {
           'content-type': 'application/json',
         },
         body: JSON.stringify({
-          input: { text: safeText },
+          input: { text: params.text },
           voice: {
             languageCode,
             ...(trimmedVoiceName ? { name: trimmedVoiceName } : {}),
@@ -365,7 +395,7 @@ export async function transcribeGoogleCloud(params: {
         },
         body: JSON.stringify({
           config: {
-            languageCode: params.languageCode ?? 'en-US',
+            languageCode: GOOGLE_LANGUAGES[params.languageCode ?? ''] ?? params.languageCode ?? 'en-US',
             ...(encoding ? { encoding } : {}),
           },
           audio: { content: cleanB64 },
@@ -393,7 +423,7 @@ export async function transcribeGoogleCloud(params: {
       .filter(Boolean)
       .join(' ')
       .trim();
-    return { text: redactLocalText(transcript, [apiKey]) };
+    return { text: transcript };
   } catch (err) {
     throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [apiKey]));
   }
@@ -416,14 +446,13 @@ export async function synthesizeAzureSpeech(params: {
   readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly mimeType: string; readonly audioBase64: string }> {
   const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Azure Speech API key');
-  const safeText = redactLocalText(params.text, [apiKey]);
   const fetchImpl = params.fetchImpl ?? fetch;
   const region = params.region.trim().toLowerCase();
   if (!/^[a-z0-9-]{2,32}$/.test(region)) throw new Error('Invalid Azure Speech region');
   const voice = params.voiceName?.trim() || 'en-US-JennyNeural';
   const langMatch = /^([a-z]{2,3}-[A-Za-z]{2,4})(?=-)/.exec(voice);
   const xmlLang = langMatch?.[1] ?? 'en-US';
-  const ssml = `<speak version='1.0' xml:lang='${escapeXmlForSsml(xmlLang)}'><voice name='${escapeXmlForSsml(voice)}'>${escapeXmlForSsml(safeText)}</voice></speak>`;
+  const ssml = `<speak version='1.0' xml:lang='${escapeXmlForSsml(xmlLang)}'><voice name='${escapeXmlForSsml(voice)}'>${escapeXmlForSsml(params.text)}</voice></speak>`;
   try {
     const resp = await cloudVoicePost(
       `https://${region}.tts.speech.microsoft.com/cognitiveservices/v1`,
@@ -495,7 +524,7 @@ export async function transcribeAzureSpeech(params: {
       && typeof (parsed as { DisplayText?: unknown }).DisplayText === 'string'
       ? (parsed as { DisplayText: string }).DisplayText
       : '';
-    return { text: redactLocalText(displayText, [apiKey]) };
+    return { text: displayText };
   } catch (err) {
     throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [apiKey]));
   }

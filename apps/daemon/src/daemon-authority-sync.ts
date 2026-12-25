@@ -27,7 +27,6 @@ import {
   CANONICAL_EMBEDDING_PROVIDER_ORIGINS,
 } from './daemon-boot.ts';
 import type {
-  ActiveDriverSessionEntry,
   DaemonLiveServices,
   DaemonOptions,
   OptInModuleEntry,
@@ -61,7 +60,6 @@ export function createDaemonAuthoritySync(deps: {
   readonly optInMap: Map<string, OptInModuleEntry>;
   readonly moduleLifecycleLocks: Map<string, Promise<void>>;
   readonly failedBootModules: Map<string, string>;
-  readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
   readonly secretValuesProvider: () => readonly string[];
   readonly notifySettingChanged: (key: string, newValue: unknown) => void;
   readonly assertDriverAllowedByManagedPolicy: (driverId: DriverId) => void;
@@ -85,7 +83,6 @@ export function createDaemonAuthoritySync(deps: {
     optInMap,
     moduleLifecycleLocks,
     failedBootModules,
-    activeDriverSessions,
     secretValuesProvider,
     notifySettingChanged,
     assertDriverAllowedByManagedPolicy,
@@ -370,7 +367,7 @@ export function createDaemonAuthoritySync(deps: {
     let needsTierModelsRefresh = false;
     let needsDecisionRefresh = false;
     let needsEmbeddingsRefresh = false;
-    let needsPermissionEvict = false;
+    let hasNewLevel = false;
     let emitSettingsUpdated = false;
     let hasNeverRunRulesToShare = false;
     const moduleToggleTargets = new Map<string, boolean>();
@@ -419,7 +416,7 @@ export function createDaemonAuthoritySync(deps: {
             deletedAny = true;
           }
           if (deletedAny) {
-            needsPermissionEvict = true;
+            hasNewLevel = true;
             emitSettingsUpdated = true;
           }
         } else if (permChoice.path === 'permissions.mode') {
@@ -432,13 +429,13 @@ export function createDaemonAuthoritySync(deps: {
             if (prevMode !== clampedMode) {
               sink.setSetting('permissions.mode', clampedMode);
               notifySettingChanged('permissions.mode', clampedMode);
-              needsPermissionEvict = true;
+              hasNewLevel = true;
               emitSettingsUpdated = true;
             }
             if (prevAutonomy !== clampedAutonomy) {
               sink.setSetting('autonomy.level', clampedAutonomy);
               notifySettingChanged('autonomy.level', clampedAutonomy);
-              needsPermissionEvict = true;
+              hasNewLevel = true;
               emitSettingsUpdated = true;
             }
           }
@@ -452,13 +449,13 @@ export function createDaemonAuthoritySync(deps: {
             if (prevLevel !== clampedLevel) {
               sink.setSetting('autonomy.level', clampedLevel);
               notifySettingChanged('autonomy.level', clampedLevel);
-              needsPermissionEvict = true;
+              hasNewLevel = true;
               emitSettingsUpdated = true;
             }
             if (prevMode !== clampedMode) {
               sink.setSetting('permissions.mode', clampedMode);
               notifySettingChanged('permissions.mode', clampedMode);
-              needsPermissionEvict = true;
+              hasNewLevel = true;
               emitSettingsUpdated = true;
             }
           }
@@ -784,17 +781,11 @@ export function createDaemonAuthoritySync(deps: {
           updateTierModels();
         } catch { /* ignore */ }
       }
-      if (needsPermissionEvict) {
+      if (hasNewLevel) {
         try {
           policy.clearSemanticCache();
         } catch { /* ignore */ }
-        const reclampedSessions = reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
-        for (const [sid, active] of [...activeDriverSessions.entries()]) {
-          if (active.session.driverId === 'native' && reclampedSessions.has(sid)) {
-            if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
-            void active.session.stop().catch(() => {});
-          }
-        }
+        reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
       }
       if (needsDecisionRefresh) {
         void refreshJudgmentAndCalibration().catch(() => {});

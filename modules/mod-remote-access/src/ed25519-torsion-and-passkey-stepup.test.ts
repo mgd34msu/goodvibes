@@ -909,7 +909,6 @@ describe('mod-remote-access', () => {
             status: 200,
             headers: { 'content-type': 'application/octet-stream' },
             stream: gen(),
-            streamMaxChunks: 512,
           };
         }
         if (req.path === '/boom-502') {
@@ -940,7 +939,7 @@ describe('mod-remote-access', () => {
     });
     await client.connect();
 
-    // P3-1: All 320 chunks (>256 MAX_STREAM_PUMP_CHUNKS) delivered with 0 truncation!
+    // P3-1: All 320 chunks delivered with 0 truncation!
     const streamResp = await client.request({ method: 'GET', path: '/big-stream' });
     expect(streamResp.status).toBe(200);
     expect(streamResp.body.byteLength).toBe(320);

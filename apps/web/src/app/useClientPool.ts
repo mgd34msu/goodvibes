@@ -56,6 +56,15 @@ import {
   isPushOwnedByClient,
   resolvePushHostScope,
 } from '../lib/push-scope.ts';
+import {
+  forgetRelayPairing,
+  keepRelayPairing,
+  onSignOutInOtherTab,
+  pairingToOpen,
+  readRelayPairings,
+  rememberConnection,
+  type RelayPairing,
+} from '../lib/relay-pairings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import {
   safeGetSessionStorage,
@@ -163,6 +172,21 @@ export interface UseClientPoolResult {
 export type DesktopHostSwitchAction =
   | { readonly action: 'local'; readonly url: string }
   | { readonly action: 'cluster'; readonly route: ClusterNodeRouteEntry };
+
+/** How the connection pool reaches the computer of a pairing. */
+function relayEnvironment({ environmentId, routeId, label, relay }: RelayPairing) {
+  return {
+    environmentId,
+    label,
+    routes: [{ id: routeId, kind: 'relay', url: relay.relayUrl, primary: true }] satisfies ClientRoute[],
+    relay: {
+      relayUrl: relay.relayUrl,
+      rendezvousId: relay.rendezvousId,
+      daemonStaticPub: relay.daemonStaticPub,
+      relayCode: relay.relayCode,
+    } satisfies ClientRelayOptions,
+  };
+}
 
 /**
  * Resolve a saved desktop host profile into either a local loopback reconnect or a cluster/relay route.
@@ -282,6 +306,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
           transport: 'auto',
           compact: true,
           sessionPartChars: 150_000,
+          showsFiles: true,
           fetchImpl: createStepUpAwareFetch(),
         },
       });
@@ -428,6 +453,16 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setHostEpoch,
   ]);
 
+  /** Lists the kept pairings among the connections. One is dialed only when it is chosen. */
+  const listPairings = useCallback((pairings: readonly RelayPairing[]): void => {
+    const pool = poolRef.current;
+    if (!pool || pool.isDisposed) return;
+    for (const pairing of pairings) {
+      if (pool.getClient(pairing.environmentId)) continue;
+      pool.registerEnvironment({ ...relayEnvironment(pairing), token: pairing.token, powerState: 'online' });
+    }
+  }, []);
+
   // Initial daemon bootstrap on mount
   useEffect(() => {
     let active = true;
@@ -443,7 +478,39 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       || manualRemoteOverrideRef.current
       || signedOutRef.current;
 
-    void resolveDaemonConnection({ signal: abortCtrl.signal }).then(async (cfg) => {
+    const openPairing = async (environmentId: string): Promise<boolean> => {
+      const pairings = await readRelayPairings();
+      if (isStaleBootstrap()) return true;
+      const pairing = pairings.find((kept) => kept.environmentId === environmentId);
+      if (!pairing) {
+        rememberConnection(undefined);
+        return false;
+      }
+      manualRemoteOverrideRef.current = true;
+      setManualExplicitTokenForEnv(environmentId, true);
+      connectClient('', pairing.token, {
+        ...relayEnvironment(pairing),
+        forceReset: true,
+        preserveColdStartConfirmDeny: true,
+      });
+      // The direct connection of this page stays in the list, to change back to it
+      const direct = validateDaemonWsUrl(defaultSameOriginWsUrl());
+      if (direct.ok) {
+        ensurePool().registerEnvironment({
+          environmentId: 'default',
+          label: isDefaultLocalDaemonTarget(direct) || isTauriDesktop() ? 'Local Daemon' : 'Primary Daemon',
+          routes: buildClientRoutes(direct.wsUrl),
+          powerState: 'online',
+        });
+      }
+      listPairings(pairings);
+      return true;
+    };
+
+    void (async () => {
+      const lastPairing = initialPairPendingRef.current ? undefined : pairingToOpen();
+      if (lastPairing && await openPairing(lastPairing)) return;
+      const cfg = await resolveDaemonConnection({ signal: abortCtrl.signal });
       if (isStaleBootstrap()) return;
       if (cfg.blockedExternalWs) {
         setBlockedExternalNotice(cfg.blockedExternalWs);
@@ -480,7 +547,10 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         forceReset: true,
         preserveColdStartConfirmDeny: true,
       });
-    });
+      const pool = poolRef.current;
+      const pairings = await readRelayPairings();
+      if (poolRef.current === pool) listPairings(pairings);
+    })();
     return () => {
       active = false;
       abortCtrl.abort();
@@ -501,8 +571,10 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     clientRef,
     connectClient,
     disposePool,
+    ensurePool,
     hostEpochRef,
     initialPairPendingRef,
+    listPairings,
     rawClientRef,
     setBlockedExternalNotice,
   ]);
@@ -723,6 +795,23 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     };
   }, [activeEnvId, activeEnvIdRef, connectClient, hostEpochRef, isSessionRefused, pendingPair, signedOut]);
 
+  // A pairing over the relay that is refused stays refused, as after its device was removed in GoodVibes.
+  useEffect(() => {
+    const client = rawClientRef.current;
+    if (
+      !isSessionRefused
+      || signedOut
+      || client?.getActiveRoute()?.kind !== 'relay'
+      || !/\b401\b/.test(client.getState().lastError ?? '')
+    ) {
+      return;
+    }
+    client.disconnect();
+    forgetRelayPairing(activeEnvId);
+    rememberConnection(undefined);
+    notify('GoodVibes does not accept the pairing of this browser any more. Pair it again to connect.', 'error');
+  }, [activeEnvId, isSessionRefused, notify, rawClientRef, signedOut]);
+
   // Cold-boot / reconnect desktop daemon re-discovery: if local daemon boots slowly (>4s)
   // or rotates token on restart, keep polling discover_daemon until connected.
   useEffect(() => {
@@ -876,6 +965,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     // Never persist raw long-lived daemon bearer tokens into plaintext sessionStorage (H5):
     // same-origin exchanges for an HttpOnly `gv_session` cookie; cross-origin stays in client memory.
     safeRemoveSessionStorage('gv_ws_token');
+    rememberConnection(undefined);
     connectClient(validated.wsUrl, cleanToken || undefined, {
       environmentId: targetEnvId,
       ...(targetLabel ? { label: targetLabel } : {}),
@@ -931,24 +1021,20 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     safeRemoveSessionStorage('gv_env_label');
     const cleanToken = token.trim();
     setManualExplicitTokenForEnv(targetEnvId, Boolean(cleanToken));
-    const relayOpts: ClientRelayOptions = {
-      relayUrl: relay.relayUrl,
-      rendezvousId: relay.rendezvousId,
-      daemonStaticPub: relay.daemonStaticPub,
-      relayCode: relay.relayCode,
-    };
-    connectClient('', cleanToken || undefined, {
+    const pairing: RelayPairing = {
       environmentId: targetEnvId,
+      routeId: targetRouteId,
       label: targetLabel,
-      routes: [{
-        id: targetRouteId,
-        kind: 'relay',
-        url: relay.relayUrl,
-        primary: true,
-      }],
-      relay: relayOpts,
-      forceReset: true,
-    });
+      token: cleanToken,
+      relay,
+    };
+    rememberConnection(cleanToken ? targetEnvId : undefined);
+    if (cleanToken) {
+      void keepRelayPairing(pairing).then((isKept) => {
+        if (!isKept) notify('This browser cannot keep the pairing. It ends when the page is closed or loaded again.', 'info');
+      });
+    }
+    connectClient('', cleanToken || undefined, { ...relayEnvironment(pairing), forceReset: true });
     notify(`Connecting via E2EE relay (${targetLabel})`, 'info');
   }, [
     connectClient,
@@ -1010,6 +1096,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         safeRemoveSessionStorage('gv_env_label');
       }
     }
+    rememberConnection(primaryRoute?.kind === 'relay' && rawClient.getAuthToken() ? envId : undefined);
     initialBootstrapAbortRef.current?.abort();
     signedOutRef.current = false;
     recentlyCreatedSessionRef.current = null;
@@ -1158,6 +1245,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     safeSetSessionStorage('gv_env_id', peerEnvId);
     if (route.label) safeSetSessionStorage('gv_env_label', route.label);
     else safeRemoveSessionStorage('gv_env_label');
+    rememberConnection(undefined);
     connectClient('', undefined, {
       environmentId: peerEnvId,
       label: route.label,
@@ -1315,6 +1403,20 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setPendingPair,
     setPluginPromptQueue,
   ]);
+
+  // Signing out in one tab ends the pairings in all of them, as it ends a direct sign-in.
+  useEffect(() => onSignOutInOtherTab(() => {
+    if (signedOutRef.current) return;
+    if (rawClientRef.current?.getActiveRoute()?.kind === 'relay') {
+      handleSignOut();
+      return;
+    }
+    const pool = poolRef.current;
+    if (!pool || pool.isDisposed) return;
+    for (const { environmentId, routes } of pool.listEnvironments()) {
+      if (environmentId !== activeEnvIdRef.current && routes[0]?.kind === 'relay') pool.removeEnvironment(environmentId);
+    }
+  }), [activeEnvIdRef, handleSignOut, rawClientRef]);
 
   return {
     clientStore,

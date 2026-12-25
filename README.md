@@ -11,7 +11,7 @@ Most AI coding tools live inside a single terminal tab: close the tab and work s
 
 Start a task in the terminal, spin up parallel agents in isolated git worktrees, and keep moving. Open `http://localhost:4878/` in your local browser (with seamless loopback auto-connect) or launch the native Tauri v2 Desktop app to steer running sessions, inspect diffs, or use xterm terminals. Approve high-stakes calls from your phone with WebAuthn passkey step-up, connect across machines via E2EE Noise-NK relay, Tailscale, Cloudflare Zero Trust, Peer Links, or Cluster Mesh, or check in from Telegram, Slack, Discord, Signal, WhatsApp, or Matrix.
 
-Bring your own models — **54 built-in providers** (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), custom `~/.goodvibes/v4/providers.json` endpoints, automatic same-tier multi-provider failover (`multi/<slug>`), or the programs you already use (Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents), with your own settings, sign-in and accounts.
+Bring your own models — **54 built-in providers** (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), your own proxies and model servers, automatic same-tier multi-provider failover (`multi/<slug>`), or the programs you already use (Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents), with your own settings and sign-in.
 
 See [CHANGELOG.md](CHANGELOG.md) for the complete v4.4.0 release notes.
 
@@ -24,8 +24,10 @@ Requires [Bun](https://bun.sh) `>= 1.3.14` (and Rust/Cargo only if building the 
 ### From a Release (SHA-256 Verified)
 
 ```sh
-sh scripts/install.sh [--version <tag|latest>] [--bin-dir <path>]
+curl -fsSL https://raw.githubusercontent.com/mgd34msu/goodvibes/main/scripts/install.sh | sh
 ```
+
+The same command brings an existing installation to the newest release.
 
 ### From a Git Checkout
 
@@ -158,7 +160,7 @@ At every stop the `never-run` list, OS sandboxing (unless you switch it off in t
 | [docs/installation.md](docs/installation.md) | Installing, upgrading, background service setup, Desktop builds, and uninstalling |
 | [docs/migration-v3.md](docs/migration-v3.md) | One-way read-only migration from v3 (`~/.goodvibes/v3/` or `~/.goodvibes/`) to v4 (`~/.goodvibes/v4/`) and `--archive-v3` |
 | [docs/terminal-app.md](docs/terminal-app.md) | Interactive TUI guide, workspace modals, keyboard shortcuts, Work Tree, and themes |
-| [docs/providers-and-models.md](docs/providers-and-models.md) | 54 built-in providers, custom `providers.json`, live `models.dev` refresh, subscription OAuth, synthetic `multi/` pools, and CLI harnesses |
+| [docs/providers-and-models.md](docs/providers-and-models.md) | 54 built-in providers, your own proxies and model servers, live `models.dev` refresh, subscription OAuth, synthetic `multi/` pools, and CLI harnesses |
 | [docs/autonomy-and-permissions.md](docs/autonomy-and-permissions.md) | 6-stop Autonomy Slider, System One / Jev decision batteries, bounded shell AST walker, `never-run` rails, and exposure taint |
 | [docs/web-desktop-and-remote.md](docs/web-desktop-and-remote.md) | Web UI loopback auto-connect, Tauri Desktop app, Multi-Host Pool, QR pairing, Noise-NK E2EE relay, WebAuthn step-up, Cloudflare Zero Trust, Tailscale, Peer Links, Cluster Mesh, and Phone Node |
 | [docs/modules-and-mcp.md](docs/modules-and-mcp.md) | All 37 opt-in modules, MCP pinning/OAuth 2.1/elicitation, skills, hooks, and QuickJS-isolated signed plugins |
@@ -173,3 +175,5 @@ At every stop the `never-run` list, OS sandboxing (unless you switch it off in t
 ## License
 
 [MIT](LICENSE).
+
+What else is built into GoodVibes, under which licenses and where its source is: an installed GoodVibes has the list and all license texts in `~/.goodvibes/v4/runtime/web-dist/licenses`, the desktop packages in their folder `licenses`. The list begins with how to use your own version of the parts under the LGPL ([`licenses/LIST.txt`](licenses/LIST.txt)).

@@ -503,6 +503,19 @@ describe('MCP OAuth 2.1, Elicitation, Tool Pinning & Transports', () => {
     const prm = await discoverProtectedResourceMetadata('http://127.0.0.1:9999/mcp', opts);
     expect(prm.authorization_servers).toEqual(['http://127.0.0.1:9999/auth']);
 
+    // The address a server names in its refusal is asked only when it is allowed like the usual ones.
+    const asked: string[] = [];
+    const noting = (async (input: string, init?: RequestInit) => {
+      asked.push(input);
+      return mockFetch(input, init);
+    }) as typeof fetch;
+    for (const named of ['http://169.254.169.254/details', 'https://10.0.0.7/details', 'http://127.0.0.1:9999/details']) {
+      const found = await discoverProtectedResourceMetadata('http://127.0.0.1:9999/mcp', { ...opts, fetchImpl: noting, challenge: { resourceMetadata: named } });
+      expect(found).toEqual(prm);
+    }
+    const usual = 'http://127.0.0.1:9999/.well-known/oauth-protected-resource/mcp';
+    expect(asked).toEqual([usual, usual, 'http://127.0.0.1:9999/details', usual]);
+
     const asMeta = await discoverAuthorizationServerMetadata('http://127.0.0.1:9999/auth', opts);
     expect(asMeta.pkceSupported).toBe(true);
 

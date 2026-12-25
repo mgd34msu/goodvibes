@@ -61,6 +61,14 @@ export const WORKER_ACCESS_CLIENT_SECRET_STORE_BINDING = 'GOODVIBES_ACCESS_CLIEN
 
 export const ACCESS_APP_NAME = 'GoodVibes Daemon';
 export const ACCESS_SERVICE_TOKEN_NAME = 'GoodVibes Daemon';
+
+/** The Access policies GoodVibes makes for its app. */
+export const ACCESS_SERVICE_TOKEN_POLICY_NAME = 'GoodVibes Service Token';
+export const ACCESS_OPERATORS_POLICY_NAME = 'GoodVibes Authorized Operators';
+export const GOODVIBES_POLICY_NAMES: ReadonlySet<string> = new Set([
+  ACCESS_SERVICE_TOKEN_POLICY_NAME,
+  ACCESS_OPERATORS_POLICY_NAME,
+]);
 export const DNS_RECORD_COMMENT = 'Managed by GoodVibes platform Cloudflare provisioning';
 
 export const COMPONENT_ORDER: readonly CloudflareComponent[] = [

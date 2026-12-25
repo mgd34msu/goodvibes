@@ -1,6 +1,7 @@
 /** Replies Claude begins without a message: which frames are part of one, and what is kept of it until it is shown. */
 import type { OwnTurnCause } from '@goodvibes/contracts';
 import { asPlainRecord } from './approval-guard.ts';
+import type { ReplyCost } from './reopened-total.ts';
 
 type Frame = Readonly<Record<string, unknown>>;
 
@@ -13,7 +14,7 @@ export const SIGN_WAIT_MS = 5_000;
 export interface KeptFrame {
   readonly frame: Frame;
   /** What the reply that ends with this result has cost. */
-  readonly costUsd: number | undefined;
+  readonly cost: ReplyCost;
 }
 
 /** What Claude has written by itself since its last reply that was shown. */

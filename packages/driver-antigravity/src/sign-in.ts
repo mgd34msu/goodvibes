@@ -1,6 +1,6 @@
 /**
- * Signing in to Antigravity and out of it. Nothing else runs in a profile meanwhile: `agy` keeps one
- * account for each, and a conversation would go on with the wrong one.
+ * Signing in to Antigravity and out of it. Nothing else runs in its profile meanwhile: `agy` keeps one
+ * account there, and a conversation would go on with the wrong one.
  */
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -46,7 +46,6 @@ const SIGNING_IN = 'Antigravity is being signed in. Try again when that is done.
 const SIGNING_OUT = 'Antigravity is being signed out. Try again when that is done.';
 
 export interface AntigravityAccountCheck {
-  readonly profileId: string;
   readonly auth: AntigravityAuthConfig;
   readonly signal: AbortSignal;
   /** Google's page, for a method that opens one while the session starts. An error it throws ends the program. */
@@ -58,16 +57,16 @@ export interface AntigravityAccountCheck {
 }
 
 export interface AntigravityAuthHost {
+  readonly paths: AntigravityProfilePaths;
   /** Makes the profile ready for a start with this method, its settings included. */
-  prepare(profileId: string, auth: AntigravityAuthConfig): Promise<AntigravityProfilePaths>;
-  paths(profileId: string): AntigravityProfilePaths;
+  prepare(auth: AntigravityAuthConfig): Promise<void>;
   readonly readKey: AntigravityKeyReader;
   /** What a method needs. Throws with what is missing. */
   authFor(method: AntigravityAuthMethod): Promise<AntigravityAuthConfig>;
-  spawn(paths: AntigravityProfilePaths, auth: AntigravityAuthConfig, cwd: string, isLogin: boolean): AcpSubprocessLike;
+  spawn(auth: AntigravityAuthConfig, cwd: string, isLogin: boolean): AcpSubprocessLike;
   /** Opens a session and closes it again: proves that the account can be used, and says what it offers. */
   readAccount(check: AntigravityAccountCheck): Promise<AntigravityAccount>;
-  onChanged(profileId: string): void;
+  onChanged(): void;
 }
 
 /** What a sign-in is stopped with when nobody wants it any more. */
@@ -75,7 +74,7 @@ const CANCELLED = new Error('The sign-in was cancelled.');
 
 type Progress = Pick<DriverAuthFlowSnapshot, 'status' | 'message' | 'step' | 'error'>;
 
-/** Something that runs in a profile and can be told to stop. */
+/** Something that runs in the profile and can be told to stop. */
 interface Running {
   readonly stop: AbortController;
   /** Settles when it has left the profile. Never rejects. */
@@ -96,7 +95,7 @@ class SignIn {
   private hint: ReturnType<typeof setTimeout> | undefined;
   private progress: Progress;
 
-  constructor(readonly profileId: string, readonly auth: AntigravityAuthConfig) {
+  constructor(readonly auth: AntigravityAuthConfig) {
     this.progress = usesGoogleAccount(auth.method)
       ? { status: 'starting', message: 'Starting Antigravity.' }
       : { status: 'checking', message: 'Trying the key with Antigravity.' };
@@ -186,59 +185,58 @@ function inWords(err: unknown, method: AntigravityAuthMethod): string {
 }
 
 export class AntigravityAuthFlowManager {
-  /** The last sign-in of each profile, also after its end, so that its outcome can be asked for. */
-  private readonly signIns = new Map<string, SignIn>();
-  private readonly signOuts = new Map<string, Running>();
-  private readonly starts = new Map<string, Set<Running>>();
+  /** The last sign-in, also after its end, so that its outcome can be asked for. */
+  private signIn: SignIn | undefined;
+  private signOut: Running | undefined;
+  private readonly starts = new Set<Running>();
 
   constructor(private readonly host: AntigravityAuthHost) {}
 
   private find(flowId: string): SignIn | undefined {
-    return [...this.signIns.values()].find((signIn) => signIn.id === flowId);
+    return this.signIn?.id === flowId ? this.signIn : undefined;
   }
 
   getFlow(flowId: string): DriverAuthFlowSnapshot | undefined {
     return this.find(flowId)?.snapshot;
   }
 
-  /** Runs a start that needs the profile's account. A sign-in or sign-out refuses it, or ends it. */
-  async withProfile<T>(profileId: string, start: (signal: AbortSignal) => Promise<T>): Promise<T> {
-    const signIn = this.signIns.get(profileId);
-    if (this.signOuts.has(profileId)) throw new AntigravityError(SIGNING_OUT);
-    if (signIn && !signIn.isOver) throw new AntigravityError(SIGNING_IN);
+  /** Runs a start that needs the account. A sign-in or sign-out refuses it, or ends it. */
+  async withAccount<T>(start: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    if (this.signOut) throw new AntigravityError(SIGNING_OUT);
+    if (this.signIn && !this.signIn.isOver) throw new AntigravityError(SIGNING_IN);
     const stop = new AbortController();
     const running = start(stop.signal);
     const entry: Running = { stop, done: running.then(() => {}, () => {}) };
-    const inProfile = this.starts.get(profileId) ?? new Set();
-    this.starts.set(profileId, inProfile.add(entry));
+    this.starts.add(entry);
     try {
       return await running;
     } catch (err) {
       throw stop.signal.aborted ? stop.signal.reason : err;
     } finally {
-      inProfile.delete(entry);
+      this.starts.delete(entry);
     }
   }
 
   /** Ends what is starting in the profile, then the sessions that run in it. */
-  private async clearProfile(profileId: string, reason: string, stopSessions: (() => Promise<void>) | undefined): Promise<void> {
-    const starts = [...this.starts.get(profileId) ?? []];
+  private async clearProfile(reason: string, stopSessions: (() => Promise<void>) | undefined): Promise<void> {
+    const starts = [...this.starts];
     for (const { stop } of starts) stop.abort(new AntigravityError(reason));
     await Promise.all(starts.map(({ done }) => done));
     await stopSessions?.();
   }
 
-  private async endSignIn(profileId: string): Promise<void> {
-    for (let signIn = this.signIns.get(profileId); signIn; signIn = this.signIns.get(profileId)) {
+  private async endSignIn(): Promise<void> {
+    while (this.signIn) {
+      const { signIn } = this;
       signIn.stop.abort(CANCELLED);
       await signIn.done;
-      if (this.signIns.get(profileId) === signIn) this.signIns.delete(profileId);
+      if (this.signIn === signIn) this.signIn = undefined;
     }
   }
 
-  private changed(profileId: string): void {
+  private changed(): void {
     try {
-      this.host.onChanged(profileId);
+      this.host.onChanged();
     } catch (err) {
       console.warn(`[goodvibes] Could not pass on a change of the Antigravity account: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -246,35 +244,35 @@ export class AntigravityAuthFlowManager {
 
   async startLogin(options: {
     readonly method?: string | undefined;
-    readonly profileId?: string | undefined;
     readonly stopSessions?: (() => Promise<void>) | undefined;
   } = {}): Promise<DriverAuthFlowSnapshot> {
-    const { method = 'oauth-personal', profileId = 'default', stopSessions } = options;
+    const { method = 'oauth-personal', stopSessions } = options;
     if (!isAntigravityAuthMethod(method)) throw new AntigravityError(`Antigravity has no sign-in called "${method}".`);
-    if (this.signOuts.has(profileId)) throw new AntigravityError(SIGNING_OUT);
+    if (this.signOut) throw new AntigravityError(SIGNING_OUT);
     const auth = await this.host.authFor(method);
-    await this.endSignIn(profileId);
-    if (this.signOuts.has(profileId)) throw new AntigravityError(SIGNING_OUT);
-    const signIn = new SignIn(profileId, auth);
-    this.signIns.set(profileId, signIn);
+    await this.endSignIn();
+    if (this.signOut) throw new AntigravityError(SIGNING_OUT);
+    const signIn = new SignIn(auth);
+    this.signIn = signIn;
     signIn.done = this.run(signIn, stopSessions);
     return signIn.snapshot;
   }
 
   private async run(signIn: SignIn, stopSessions: (() => Promise<void>) | undefined): Promise<void> {
-    const { profileId, auth, stop: { signal } } = signIn;
+    const { auth, stop: { signal } } = signIn;
     const limit = setTimeout(() => signIn.stop.abort(new AntigravityError(signIn.lateReason())), SIGN_IN_LIMIT_MS);
     let putBack: ReturnType<typeof keepAntigravityFiles> | undefined;
     // After a new personal sign-in, what was known belongs to an account that may no longer be there.
     let isOtherAccount = false;
     try {
-      await this.clearProfile(profileId, SIGNING_IN, stopSessions);
+      await this.clearProfile(SIGNING_IN, stopSessions);
       signal.throwIfAborted();
-      putBack = keepAntigravityFiles(this.host.paths(profileId));
-      const paths = await this.host.prepare(profileId, auth);
+      const { paths } = this.host;
+      putBack = keepAntigravityFiles(paths);
+      await this.host.prepare(auth);
       signal.throwIfAborted();
       if (auth.method === 'oauth-personal') {
-        isOtherAccount = await this.logIn(signIn, paths);
+        isOtherAccount = await this.logIn(signIn);
         signal.throwIfAborted();
       } else if (auth.method === 'oauth-business') {
         signIn.takeAnswer = async (link, pasted) => {
@@ -286,7 +284,6 @@ export class AntigravityAuthFlowManager {
         };
       }
       const account = await this.host.readAccount({
-        profileId,
         auth,
         signal,
         onStarted: () => signIn.programStarted(),
@@ -303,7 +300,7 @@ export class AntigravityAuthFlowManager {
       signIn.finish(reason === CANCELLED ? { status: 'cancelled' } : { status: 'failed', error: inWords(reason, auth.method) });
     } finally {
       clearTimeout(limit);
-      this.changed(profileId);
+      this.changed();
     }
   }
 
@@ -311,14 +308,14 @@ export class AntigravityAuthFlowManager {
    * The personal sign-in is a run of its own, which shows a page and reads the code from its input.
    * Returns whether `agy` is signed in now; it is not when the run was stopped.
    */
-  private async logIn(signIn: SignIn, paths: AntigravityProfilePaths): Promise<boolean> {
+  private async logIn(signIn: SignIn): Promise<boolean> {
     const { signal } = signIn.stop;
     const cwd = mkdtempSync(join(tmpdir(), 'gv-agy-login-'));
     let program: AcpSubprocessLike | undefined;
     const end = (): void => { if (program) void stopProgram(program); };
     try {
       signIn.programStarted();
-      const running = this.host.spawn(paths, signIn.auth, cwd, true);
+      const running = this.host.spawn(signIn.auth, cwd, true);
       program = running;
       signal.addEventListener('abort', end, { once: true });
       signIn.takeAnswer = async (link, pasted) => {
@@ -381,31 +378,31 @@ export class AntigravityAuthFlowManager {
     return signIn.snapshot.status === 'cancelled';
   }
 
-  async logout(profileId: string, stopSessions?: () => Promise<void>): Promise<void> {
-    if (this.signOuts.has(profileId)) throw new AntigravityError('Antigravity is already being signed out.');
+  async logout(stopSessions?: () => Promise<void>): Promise<void> {
+    if (this.signOut) throw new AntigravityError('Antigravity is already being signed out.');
     const stop = new AbortController();
     let settle!: () => void;
     const done = new Promise<void>((resolve) => { settle = resolve; });
-    this.signOuts.set(profileId, { stop, done });
+    this.signOut = { stop, done };
     try {
-      await this.endSignIn(profileId);
-      await this.clearProfile(profileId, SIGNING_OUT, stopSessions);
+      await this.endSignIn();
+      await this.clearProfile(SIGNING_OUT, stopSessions);
       stop.signal.throwIfAborted();
       // The sign-out is for the method the profile is set to, whether or not its key is still there.
-      const settings = readAntigravitySettings(this.host.paths(profileId)) ?? { method: 'oauth-personal' };
+      const settings = readAntigravitySettings(this.host.paths) ?? { method: 'oauth-personal' };
       const keyName = antigravityKeyName(settings.method);
       const auth = { ...settings, apiKey: keyName && await this.host.readKey(keyName) };
-      const paths = await this.host.prepare(profileId, auth);
-      await this.askToSignOut(paths, auth, stop.signal);
-      removeAntigravityState(paths);
+      await this.host.prepare(auth);
+      await this.askToSignOut(auth, stop.signal);
+      removeAntigravityState(this.host.paths);
     } finally {
-      this.signOuts.delete(profileId);
+      this.signOut = undefined;
       settle();
-      this.changed(profileId);
+      this.changed();
     }
   }
 
-  private async askToSignOut(paths: AntigravityProfilePaths, auth: AntigravityAuthConfig, stopped: AbortSignal): Promise<void> {
+  private async askToSignOut(auth: AntigravityAuthConfig, stopped: AbortSignal): Promise<void> {
     const cwd = mkdtempSync(join(tmpdir(), 'gv-agy-logout-'));
     const signal = AbortSignal.any([stopped, AbortSignal.timeout(SIGN_OUT_LIMIT_MS)]);
     let program: AcpSubprocessLike | undefined;
@@ -413,7 +410,7 @@ export class AntigravityAuthFlowManager {
     signal.addEventListener('abort', end, { once: true });
     try {
       signal.throwIfAborted();
-      const running = this.host.spawn(paths, auth, cwd, false);
+      const running = this.host.spawn(auth, cwd, false);
       program = running;
       if (running.stderr) void readLines(running.stderr, () => {});
       const send = (id: number, method: string, params: unknown): void => {
@@ -451,13 +448,9 @@ export class AntigravityAuthFlowManager {
     }
   }
 
-  /** Ends everything that runs in any profile, and waits for it. */
+  /** Ends everything that runs in the profile, and waits for it. */
   async dispose(): Promise<void> {
-    const running = [
-      ...this.signIns.values(),
-      ...this.signOuts.values(),
-      ...[...this.starts.values()].flatMap((inProfile) => [...inProfile]),
-    ];
+    const running: readonly Running[] = [...(this.signIn ? [this.signIn] : []), ...(this.signOut ? [this.signOut] : []), ...this.starts];
     for (const { stop } of running) stop.abort(CANCELLED);
     await Promise.all(running.map(({ done }) => done));
   }

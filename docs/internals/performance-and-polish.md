@@ -1,8 +1,8 @@
 # Performance & UI Polish Engineering Standard
 
-This document defines the latency, frame-time, bundle-size, keyboard-ergonomics, and desktop-integrity budgets for GoodVibes v4 across the WebUI, Tauri desktop shell, CLI/TUI, daemon, kernel, and client runtime, along with the automated checks that enforce them in local development and CI.
+This document defines the latency, bundle-size, keyboard-ergonomics, and desktop-integrity budgets for GoodVibes v4 across the WebUI, Tauri desktop shell, CLI/TUI, daemon, kernel, and client runtime, along with the automated checks that enforce them in local development and CI.
 
-## 1. WebUI Bundle, Asset & Frame Budgets
+## 1. WebUI Bundle & Asset Budgets
 
 All production WebUI assets are built into `apps/web/dist/` via `bun run build:web`. Bundle and asset budgets prevent initial-load regressions and keep lazy-loaded surfaces (xterm, syntax highlighters, secondary views) off the critical boot path.
 
@@ -15,7 +15,6 @@ All production WebUI assets are built into `apps/web/dist/` via `bun run build:w
 | Main CSS (`assets/index-*.css`) raw | `<= 65 KB` | `bun scripts/web-bundle-budget.ts` |
 | Legacy `.woff` font files | `=== 0` | `bun scripts/web-bundle-budget.ts` |
 | Total `.woff2` font files raw | `<= 200 KB` | `bun scripts/web-bundle-budget.ts` |
-| 200-token live streaming `requestAnimationFrame` p95 | `<= 24 ms` | `apps/web/e2e/perf-and-polish.e2e.ts` |
 | Console errors & uncaught page errors | `=== 0` | `apps/web/e2e/perf-and-polish.e2e.ts` |
 | Horizontal viewport overflow (`scrollWidth <= innerWidth + 1`) | `0 px` (desktop `1440×900` & phone `390×844`) | `apps/web/e2e/perf-and-polish.e2e.ts` |
 
@@ -47,26 +46,13 @@ The desktop shell (`apps/desktop/src-tauri`) embeds the production `apps/web/dis
 | IPC capability parity | Every IPC command declared in `apps/desktop/src-tauri/build.rs` (including `get_daemon_boot_diagnostics` and `restart_local_daemon`) has a matching `allow-*` permission in `capabilities/default.json` | `bun scripts/desktop-bundle-check.ts` |
 | Rust shell quality | Zero test failures and zero compiler/Clippy warnings (`-D warnings`) | `cargo test`, `cargo clippy --all-targets -- -D warnings` |
 
-## 4. CLI & TUI Startup Budgets
+## 4. TUI Keybinding Budget
 
 | Metric | Budget | Mechanism & Enforcement Check |
 | --- | --- | --- |
-| `goodvibes --version` cold start (median of 5 isolated runs) | `<= 50 ms` | Fast-path version output in `apps/cli/src/index.ts` before lazily importing the CLI runner or TUI; enforced by `bun scripts/perf-bench.ts` |
 | TUI modal & global keybinding catalog | `0` default conflicts across all registered contexts | Enforced by `bun scripts/shortcuts-check.ts` |
 
 ## 5. Daemon, Kernel & Client-Runtime Latency & Streaming Budgets
-
-### Cold Start & Control-Plane Benchmarks
-
-Measured in an isolated temporary home directory (cleaned up automatically) by `bun scripts/perf-bench.ts`:
-
-| Metric | Budget | Mechanism |
-| --- | --- | --- |
-| Daemon cold start (`startDaemon` -> `/health` HTTP 200, median of 3 runs) | `<= 250 ms` | Lazy dynamic import of all 35 opt-in modules (`apps/daemon/src/opt-in-catalog.ts`), zero disabled-module DDL at boot, instrumented via `DaemonBootTiming` (`lockMs`, `vaultMs`, `sqliteMs`, `modulesMs`, `listenMs`) |
-| Loopback WS RPC `shell.snapshot` p95 | `<= 15 ms` | Direct SQLite WAL snapshot queries + `KernelWsHub` dispatch |
-| Loopback WS RPC `autonomy.get` p95 | `<= 15 ms` | In-process policy/engine state read |
-| Loopback WS RPC `daemon.perf.metrics` p95 | `<= 15 ms` | O(1) bounded ring-buffer percentile snapshots |
-| Streaming fanout (500 `turn.delta` tokens -> 3 live WS subscribers) | Total drain `< 150 ms` (or post-flush `< 50 ms`), `0` duplicate durable full delta bodies, exact transcript reconstruction | Live delta coalescing (`packages/kernel/src/delta-coalescer.ts`), compact `turn.delta_ack` substitution for caught-up subscribers, and `WeakMap` frame serialization memoization in `KernelWsHub` |
 
 ### Runtime Control-Plane RPC Warning Budgets
 
@@ -91,5 +77,4 @@ Implemented in `@goodvibes/client-runtime` and verified by `packages/client-runt
 | `bun scripts/web-bundle-budget.ts` | WebUI entry JS, eager JS, main CSS, `.woff` / `.woff2` budgets | Local & validation pipeline |
 | `bun scripts/shortcuts-check.ts` | WebUI + TUI shortcut collision checks, help-line parity, WebUI `window.addEventListener('keydown')` AST allowlist | Local & validation pipeline |
 | `bun scripts/desktop-bundle-check.ts` | Tauri `index.html` asset completeness, `visible: false`, CSP hardening, `build.rs` <-> `capabilities/default.json` IPC parity | Local & validation pipeline |
-| `bun scripts/perf-bench.ts` | CLI `--version` cold start, daemon cold start, loopback WS RPC p95, 500-token × 3-subscriber WS streaming fanout & wire dedup | `validate` (`ubuntu-latest`) |
-| `bun --cwd apps/web run test:e2e` | Live built WebUI + isolated daemon Playwright E2E suite (smoke, approvals/pairing, navigation, focus-trap & Escape stacking, xterm key passthrough, 200-token streaming rAF frame budget) | `web-e2e` (`ubuntu-latest`) |
+| `bun run --cwd apps/web test:e2e` | Live built WebUI + isolated daemon Playwright E2E suite (smoke, approvals/pairing, navigation, focus-trap & Escape stacking, xterm key passthrough) | None: run by hand after `bun run build:web` |

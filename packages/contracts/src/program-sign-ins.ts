@@ -12,6 +12,12 @@ export const MAX_SIGN_IN_CODE_CHARS = 256;
 export const MAX_SIGN_IN_FIELDS = 16;
 export const MAX_SIGN_IN_ANSWER_CHARS = 16_384;
 
+/** Whether the host of an address, as `URL` writes it, is this computer: `localhost`, 127.0.0.0/8 or `::1`. */
+export function isThisComputer(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === 'localhost' || host === '[::1]' || host === '::1' || /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
 /** One of the ways a program offers to sign in. */
 export interface SignInMethod {
   readonly id: string;
@@ -52,7 +58,6 @@ export interface ProgramSignIn {
   readonly id: string;
   readonly driverId: DriverId;
   readonly acpAgentId?: string | undefined;
-  readonly profileId?: string | undefined;
   /** An MCP server the program has in its own settings; without one it is the program's account. */
   readonly server?: string | undefined;
   readonly method: string;
@@ -76,7 +81,6 @@ export type SignInAnswer =
 export interface ProgramAccountStatus {
   readonly driverId: DriverId;
   readonly acpAgentId?: string | undefined;
-  readonly profileId?: string | undefined;
   readonly name: string;
   /** Of the program. */
   readonly version?: string | undefined;
@@ -96,10 +100,9 @@ export interface ProgramAccountStatus {
   readonly signIn?: ProgramSignIn | undefined;
 }
 
-/** An MCP server that is in the settings of a program itself, for one account of it. */
+/** An MCP server that is in the settings of a program itself. */
 export interface ProgramServerRef {
   readonly driverId: DriverId;
-  readonly profileId?: string | undefined;
   readonly name: string;
 }
 
@@ -115,7 +118,7 @@ export interface ProgramServer extends ProgramServerRef {
 export type ProgramServerChoice = 'use' | 'leave-out' | 'quiet';
 
 export function isSameServer(a: ProgramServerRef, b: ProgramServerRef): boolean {
-  return a.driverId === b.driverId && a.name === b.name && (a.profileId ?? '') === (b.profileId ?? '');
+  return a.driverId === b.driverId && a.name === b.name;
 }
 
 /** Whether the program can be told to work without the server: neither takes every name for that. */
@@ -144,6 +147,66 @@ export function programServerNote(server: ProgramServer | undefined, program: st
   if (server?.leftOut) return `Not used in GoodVibes, from the next start of ${program} on.`;
   if (server?.signedIn) return 'Signed in.';
   return server?.quiet ? 'You are not told about it again.' : undefined;
+}
+
+/** Where the key of an MCP server is sent; without a header as `Authorization: Bearer …`. The key itself is never shown. */
+export interface McpServerKey {
+  readonly header?: string | undefined;
+}
+
+/** A variable of a local MCP server. A secret one comes without its value. */
+export interface McpServerVariable {
+  readonly name: string;
+  readonly value?: string | undefined;
+}
+
+/** How an MCP server that GoodVibes connects itself stands with its sign-in and its key, as `mcp.servers.list` answers. */
+export interface McpServerSignIn {
+  /** It has none, or one that no longer holds. */
+  readonly needsSignIn?: boolean | undefined;
+  /** It has no key, or not the right one. With `needsSignIn` as well when either may be what it wants. */
+  readonly needsKey?: 'missing' | 'refused' | undefined;
+  readonly key?: McpServerKey | undefined;
+  readonly signedIn?: boolean | undefined;
+  /** The one that runs, or the last one when that failed. */
+  readonly signIn?: ProgramSignIn | undefined;
+}
+
+/** What an MCP server does when the calls that run at it have ended: apply changed settings, or only connect anew. */
+export type McpServerAfterCalls = 'change' | 'reconnect';
+
+export function mcpServerAfterCallsLine(afterCalls: McpServerAfterCalls | undefined): string | undefined {
+  if (!afterCalls) return undefined;
+  return `${afterCalls === 'change' ? 'The change applies' : 'Reconnects'} when its running calls have ended.`;
+}
+
+export function isSigningIn({ signIn }: McpServerSignIn): boolean {
+  return signIn !== undefined && !isSignInOver(signIn);
+}
+
+/** Whether there is something to sign in to; one that is signed in can be signed out of. */
+export function offersSignIn({ needsSignIn, signIn }: McpServerSignIn): boolean {
+  return needsSignIn === true || signIn !== undefined;
+}
+
+/** One line on it; nothing for a server that works without a sign-in and a key. */
+export function mcpServerSignInLine(server: McpServerSignIn): string | undefined {
+  const { needsSignIn, needsKey, signedIn, signIn } = server;
+  if (signIn?.state === 'failed') return signIn.error ?? 'The sign-in did not succeed.';
+  if (signIn && isSigningIn(server)) return signIn.isElsewhere ? 'A sign-in is running on another device.' : signIn.message ?? 'Signing in…';
+  if (needsKey === 'refused') return `The key was refused.${needsSignIn ? ' You can sign in instead.' : ''}`;
+  if (needsKey) return needsSignIn ? 'Needs a sign-in or a key.' : 'Needs a key.';
+  if (needsSignIn) return 'Needs a sign-in.';
+  return signedIn ? 'Signed in.' : undefined;
+}
+
+/** The same in two or three words, for a list. */
+export function mcpServerNeedLabel(server: McpServerSignIn): string | undefined {
+  const { needsSignIn, needsKey } = server;
+  if (isSigningIn(server)) return 'signing in';
+  if (needsKey === 'refused') return 'key refused';
+  if (needsKey) return needsSignIn ? 'sign-in or key needed' : 'key needed';
+  return needsSignIn ? 'sign-in needed' : undefined;
 }
 
 const NEEDS_SIGN_IN = 'needs a sign-in';

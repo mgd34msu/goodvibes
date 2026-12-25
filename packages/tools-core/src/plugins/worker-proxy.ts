@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
 import { unrefTimer } from '@goodvibes/contracts';
+import { fromScriptValue, toScriptValue } from '@goodvibes/redaction';
 import { bundleLimitedPluginSource } from './bundler.ts';
 import { loadLimitedPluginInSandbox } from './quickjs-loader.ts';
 import {
@@ -174,7 +175,7 @@ export async function loadLimitedPluginInWorker(
 
   const postToWorker = (msg: MainToWorkerMessage): void => {
     if (disposed) return;
-    worker.postMessage(msg);
+    worker.postMessage(toScriptValue(msg));
   };
 
   const releaseAllEventReservations = (): void => {
@@ -932,7 +933,7 @@ export async function loadLimitedPluginInWorker(
   };
 
   worker.onmessage = (ev: MessageEvent<WorkerToMainMessage>) => {
-    const msg = ev.data;
+    const msg = fromScriptValue(ev.data) as WorkerToMainMessage;
     switch (msg.type) {
       case 'init-res':
         clearInitTimers();

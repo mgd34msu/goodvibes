@@ -11,6 +11,7 @@ import type {
   FleetProcessNode,
   FleetRemoteControlPayload,
 } from '@goodvibes/fleet';
+import type { CiBranch, CiFailure } from '@goodvibes/mod-ci-watch';
 import type {
   ClusterJobLeaseManager,
   ClusterManagedPolicy,
@@ -32,17 +33,15 @@ import type {
   WorkflowStepRunContext,
 } from '@goodvibes/mod-workflows';
 import { redactKnownValues } from '@goodvibes/redaction';
-import {
-  isCloudMetadataHost,
-  isRestrictedHost,
-  pinnedHttpRequest,
-  readBoundedJsonStrict,
-  resolveSafeServiceDestination,
-} from '@goodvibes/sandbox';
 import { buildDefaultExportRedactionContext } from './auth-principals.ts';
-import { JobsElsewhere, stepText, type AgentElsewhere } from './cluster-jobs-elsewhere.ts';
+import { CiFailures, type CiRepair } from './cluster-ci-failures.ts';
+import { SharedMessages } from './cluster-messages.ts';
+import { JobsElsewhere, newAgentMessageId, stepText, type AgentElsewhere } from './cluster-jobs-elsewhere.ts';
 import { JobsHere } from './cluster-jobs-here.ts';
-import { ProjectSearch } from './cluster-project-search.ts';
+import { FoundProjectSchema, ProjectSearch } from './cluster-project-search.ts';
+import { keepReadTexts, startedFrom } from './cluster-started-from.ts';
+import { postToWorker } from './cluster-worker-http.ts';
+import type { CutOffWork, JobSessions } from './cut-off-work.ts';
 import type {
   DaemonContext,
   SpawnDelegatedSessionRequest,
@@ -80,21 +79,35 @@ export interface DaemonClusterBridges {
   readonly worksElsewhere: (sessionId: string) => boolean;
   /** Stops the agent of a session on the machine it works on; false when it works on none. */
   readonly stopElsewhere: (sessionId: string) => boolean;
-  /** Whether a session here works, or worked, on a job of another machine. */
-  readonly isJobOfAnother: (sessionId: string) => boolean;
+  /** Whether a session here works (`open`) or has worked on a job of another machine. */
+  readonly jobStateOf: JobSessions['stateOf'];
+  /** Goes on with the jobs of other machines that a restart cut off. */
+  readonly goOnWithJobs: () => void;
   readonly trySpawnRemoteDelegatedSession: (
     req: SpawnDelegatedSessionRequest & { readonly onSessionCreated?: ((sessionId: string) => void) | undefined },
   ) => Promise<SpawnDelegatedSessionResult | null>;
   /**
-   * Hands a run of a schedule to the machine that leads the group. Null when that one can't be reached or does not
-   * have the project: nothing has begun there then, so the run belongs here.
+   * Hands a run of a schedule or the repair of a CI failure to the machine that leads the group. Null when that one
+   * can't be reached or does not have the project: nothing has begun there then, so the run belongs here.
    */
   readonly startOnLeader: (run: {
     readonly project: ProjectRecord;
     readonly title: string;
     readonly prompt: string;
     readonly signal: AbortSignal | undefined;
+    readonly ci?: CiRepair | undefined;
   }) => Promise<RunOnLeader | null>;
+  /**
+   * Whether a CI failure falls to this machine: false when another one that watches the branch has taken it.
+   * `lookUp` gets the runs that failed from the forge, for when a webhook did not name them.
+   */
+  readonly takeCiFailure: (failure: CiFailure, mayRepair: boolean, lookUp: () => Promise<CiFailure>) => Promise<boolean>;
+  /** Tells the other machines that watch the branch that its repair was stopped here, so it is no attempt. */
+  readonly tellCiRepairStopped: (branch: CiBranch) => void;
+  /** The branch that a session here repairs for another machine, which goes on watching it. */
+  readonly branchWatchedElsewhere: (sessionId: string) => CiBranch | undefined;
+  /** Settles which machine answers a chat or a mail account that several have set up. */
+  readonly messages: SharedMessages;
   readonly createWorkflowRemoteStepExecutor: () => WorkflowRemoteStepExecutor<WorkflowStepDef, WorkflowStepRunContext>;
   readonly publishMemoryDelta: () => {
     readonly sent: boolean;
@@ -121,10 +134,6 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 /** A machine that is heard of all the time is told what it has missed only so often. */
 const TELL_AGAIN_MS = 3_000;
 const LEASE_RENEWAL_MS = 10_000;
-/** The errors of a request that never got through. */
-const UNSENT_CODES: ReadonlySet<unknown> = new Set([
-  'ECONNREFUSED', 'ConnectionRefused', 'FailedToOpenSocket', 'EHOSTUNREACH', 'ENETUNREACH', 'EHOSTDOWN', 'EADDRNOTAVAIL',
-]);
 
 function isValidJobClaimFrame(value: unknown): value is JobClaimFrame {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -162,9 +171,12 @@ export type ClusterBridgeDaemonPort = Pick<
   | 'markTriggerOrigin'
   | 'runPreSessionHooks'
   | 'delegationDepth'
+  | 'whenToolsReady'
 > & {
-  readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore'>;
+  readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore' | 'ciWatchService'>;
   readonly programActivities: Pick<DaemonContext['programActivities'], 'showElsewhere'>;
+  readonly pausedFleetSessions: ReadonlySet<string>;
+  readonly cutOffWork: Pick<CutOffWork, 'hasStarted' | 'goOnWithJob'>;
 };
 
 function toClusterManagedPolicy(daemon: Pick<DaemonContext, 'managedPolicy'>): ClusterManagedPolicy | null {
@@ -190,9 +202,13 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
   let powerManager: PowerManager | null = null;
 
   let jobLeaseManager: ClusterJobLeaseManager | null = null;
-  let jobsHere: JobsHere | null = null;
+  /** Work that goes on while the link is off is followed further when it is on again. */
+  let jobs: { readonly here: JobsHere; readonly elsewhere: JobsElsewhere } | null = null;
+  /** Null while the link is off. */
   let jobsElsewhere: JobsElsewhere | null = null;
   let projectSearch: ProjectSearch | null = null;
+  let ciFailures: CiFailures | null = null;
+  const messages = new SharedMessages(getDaemon);
   let memoryBridge: MemoryReplicationBridge | null = null;
   let sessionReplication: SessionReplicationManager | null = null;
 
@@ -200,12 +216,16 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
   const pendingClaimChunks = new Map<string, PendingJobClaimChunkTransfer>();
 
   const clearDetachFns = (): void => {
-    jobsHere?.dispose();
-    jobsHere = null;
-    jobsElsewhere?.dispose();
+    if (jobsElsewhere) {
+      jobs?.here.disconnect();
+      jobsElsewhere.disconnect();
+    }
     jobsElsewhere = null;
     projectSearch?.dispose();
     projectSearch = null;
+    ciFailures?.dispose();
+    ciFailures = null;
+    messages.disconnect();
     pendingClaimChunks.clear();
     while (detachFns.length > 0) {
       const fn = detachFns.pop();
@@ -347,13 +367,29 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const clusterRt = daemon.live.optInRuntimes.cluster;
     if (!clusterRt) return;
     const leases = new clusterRt.ClusterJobLeaseManager(daemon.sink.db, { nowFn: daemon.clockNow });
-    const here = new JobsHere(daemon, svc, clusterRt, leases);
-    const elsewhere = new JobsElsewhere(daemon, svc, leases, () => workflowsEngine);
-    const projects = new ProjectSearch(daemon, svc);
+    const link = { svc, leases };
+    jobs ??= {
+      here: new JobsHere(daemon, clusterRt, link),
+      elsewhere: new JobsElsewhere(daemon, () => workflowsEngine, link),
+    };
+    const { here, elsewhere } = jobs;
+    here.connect(link);
+    elsewhere.connect(link);
+    const projects = new ProjectSearch(daemon, svc, (nodeId, project, signal) => {
+      const node = svc.coordinator.listNodes().find((n) => n.id === nodeId);
+      const token = node ? workerTokenOf(clusterRt, nodeId) : null;
+      if (!node || !token) return undefined;
+      const noAnswer = (): Error => new Error(`${node.label} did not answer`);
+      return postToWorker({ node, token, method: 'project.findSame', params: { project }, signal, unreached: noAnswer, lost: noAnswer })
+        .then((result) => FoundProjectSchema.parse(result).projectId);
+    });
     jobLeaseManager = leases;
-    jobsHere = here;
     jobsElsewhere = elsewhere;
     projectSearch = projects;
+    const failures = new CiFailures(daemon.live, svc, (branch) =>
+      here.isRepairing(branch) || daemon.live.ciWatchService?.isRepairing(branch) === true);
+    ciFailures = failures;
+    messages.connect(svc);
     sessionReplication = new clusterRt.SessionReplicationManager({
       localNodeId: svc.group.nodeId,
       localManagedPolicy: toClusterManagedPolicy(daemon),
@@ -375,10 +411,14 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       toldAt.delete(peerId);
       here.lost(peerId);
       projects.lost(peerId);
+      failures.lost(peerId);
+      messages.lost(peerId);
       elsewhere.show();
     }));
     detachFns.push(svc.group.onEnvelope((env) => {
       projects.receive(env);
+      failures.receive(env);
+      messages.receive(env);
       if (env.senderId) {
         try {
           svc.coordinator.heartbeat(env.senderId);
@@ -396,21 +436,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       if (isValidJobClaimFrame(claim) && claim.ownerNodeId === env.senderId) void here.begin(claim);
     }));
     detachFns.push(sessionReplication.attachToGroup(svc.group, (snap) => {
-      // Propagate monotonic untrusted exposure + taint from replicated session deltas into local trackers
-      if (snap.exposure.entries.length > 0 || snap.exposure.incomplete) {
-        for (const entry of snap.exposure.entries) {
-          daemon.exposure.record(snap.sessionId, 'mcp', `cluster-replica:${entry.origin}`);
-        }
-        if (snap.exposure.entries.length === 0 && snap.exposure.incomplete) {
-          daemon.exposure.record(snap.sessionId, 'mcp', `cluster-replica:${snap.ownerNodeId}`);
-        }
-      }
-      for (const src of snap.taintLedger.sources) {
-        daemon.policy.taintLedger.recordRead(snap.sessionId, 'mcp', `cluster-replica:${src.origin}`, src.text);
-      }
-      if (snap.taintLedger.incomplete) {
-        daemon.policy.taintLedger.recordRead(snap.sessionId, 'mcp', `cluster-replica:${snap.ownerNodeId}`, '', { isPartial: true });
-      }
+      const sessionId = here.sessionOf(snap.ownerNodeId, snap.sessionId);
+      if (sessionId) keepReadTexts(daemon, sessionId, snap.taintLedger);
     }));
 
     elsewhere.restore();
@@ -444,33 +471,85 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     payload?: FleetRemoteControlPayload,
   ): Promise<boolean> => {
     if (!jobsElsewhere) {
-      throw new Error(
-        `Cannot forward "${verb}" to remote fleet node "${node.id}" on "${node.hostNodeId ?? 'unknown'}": mod-cluster is not active`,
-      );
+      throw new Error('The link to the other machines is off. Turn it on first: this agent works on another machine.');
     }
     await jobsElsewhere.control(node, verb, payload?.text);
     return true;
   };
 
-  const selectTargetNode = (
-    placement: NonNullable<SpawnDelegatedSessionRequest['placement']>,
-    targetNodeId?: string,
-  ): ClusterNodeRecord | null => {
-    if (!clusterService) return null;
-    const pinnedId = targetNodeId?.trim() || placement.nodeId?.trim();
-    if (pinnedId) {
-      const found = clusterService.coordinator.listNodes().find((n) => n.id === pinnedId);
-      if (!found || !isClusterNodeAwake(found)) return null;
-      return found;
+  const awakeNode = (svc: ClusterService, nodeId: string): ClusterNodeRecord | undefined =>
+    svc.coordinator.listNodes().find((n) => n.id === nodeId && isClusterNodeAwake(n));
+
+  /** The machines that can take a job now, the one to take first at the front. */
+  const nodesForJob = (
+    svc: ClusterService,
+    canReach: (nodeId: string) => boolean,
+    requiredCapabilities?: readonly string[],
+    excludeNodeIds: readonly string[] = [],
+  ): readonly string[] => {
+    const usable = new Set(svc.coordinator.listNodes().filter((n) => isClusterNodeAwake(n) && canReach(n.id)).map((n) => n.id));
+    const found: string[] = [];
+    for (;;) {
+      const next = svc.coordinator.routeJob({
+        requiredCapabilities,
+        excludeNodeIds: [...excludeNodeIds, ...found],
+        isNodeAwake: (nodeId) => usable.has(nodeId),
+      });
+      if (!next) return found;
+      found.push(next.id);
     }
-    return clusterService.coordinator.routeJob({
-      requiredCapabilities: placement.requiredCapabilities,
-      isNodeAwake: (nid) => {
-        const rec = clusterService?.coordinator.listNodes().find((n) => n.id === nid);
-        if (!rec || !isClusterNodeAwake(rec)) return false;
-        return clusterService ? clusterService.isPeerReachableOnMesh(nid) : false;
-      },
-    });
+  };
+
+  /**
+   * The first of these machines that has the project, with the project's id there. Null when none of them has it and the
+   * job may be done here; a machine that was named has it, or nothing is done at all.
+   */
+  const nodeWithProject = async (job: {
+    readonly project: ProjectRecord;
+    readonly nodeIds: readonly string[];
+    readonly isNamed: boolean;
+    readonly mayRunHere: boolean;
+    readonly canReach: (nodeId: string) => boolean;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<{ readonly nodeId: string; readonly projectId: string } | null> => {
+    const { project, nodeIds, signal } = job;
+    const svc = clusterService;
+    const search = projectSearch;
+    const elsewhere = jobsElsewhere;
+    if (!svc || !search || !elsewhere || nodeIds.length === 0) return null;
+    const withProject = async (ids: readonly string[], onlyFirst: boolean) => {
+      const { answers, isRecognizable, onlyIn } = await search.ask(ids, project, signal);
+      const found: { readonly nodeId: string; readonly projectId: string }[] = [];
+      const silent: string[] = [];
+      for (const [i, nodeId] of ids.entries()) {
+        const answer = await answers[i]!;
+        if (answer === 'silent') silent.push(nodeId);
+        else if (answer !== 'missing') found.push({ nodeId, projectId: answer.projectId });
+        if (onlyFirst && found.length > 0) break;
+      }
+      return { found, silent, isRecognizable, onlyIn };
+    };
+    const { found, silent, isRecognizable, onlyIn } = await withProject(nodeIds, true);
+    if (found[0]) return found[0];
+    if (signal?.aborted) throw new Error('Cancelled');
+    // A named machine that says nothing can't be used now, like one that is off.
+    if (job.mayRunHere && (!job.isNamed || silent.length > 0)) return null;
+    const labels = (ids: readonly string[]): string => ids.map((id) => elsewhere.labelOf(id)).join(', ');
+    const what = `the project "${project.name}" (here in ${project.path})`;
+    if (!isRecognizable) {
+      throw new Error(`Nothing was started: the Git repository of "${project.name}" has no commit and no remote, so GoodVibes can't tell which project on another machine is the same.`);
+    }
+    const where = onlyIn ? ` Without Git it is the same project only in ${onlyIn}, and without Git there too.` : '';
+    if (!job.isNamed) {
+      const noAnswer = silent.length > 0 ? ` No answer came from ${labels(silent)}: check that it is awake and runs the same version of GoodVibes.` : '';
+      throw new Error(`Nothing was started: no machine that can take this says it has ${what}. Open it on one of them first: ${labels(nodeIds)}.${where}${noAnswer}`);
+    }
+    if (silent.length > 0) {
+      throw new Error(`Nothing was started: ${labels(nodeIds)} did not say whether it has ${what}. Check that it is awake and runs the same version of GoodVibes.`);
+    }
+    const others = (await withProject(nodesForJob(svc, job.canReach, undefined, nodeIds), false)).found.map(({ nodeId }) => nodeId);
+    const who = others.length === 0 ? 'No other machine that can be reached has it.' : `${labels(others)} ${others.length === 1 ? 'has' : 'have'} it.`;
+    throw new Error(`Nothing was started: ${labels(nodeIds)} does not have ${what}. Open it there first.${where} ${who}`);
   };
 
   const trySpawnRemoteDelegatedSession: DaemonClusterBridges['trySpawnRemoteDelegatedSession'] = async (req) => {
@@ -491,39 +570,41 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       throw new Error('Remote subagent placement requested, but mod-cluster is not enabled');
     }
 
-    if (!clusterService.group.getStatus().inGroup) {
+    const svc = clusterService;
+    if (!svc.group.getStatus().inGroup) {
       if (fallbackLocal) return null;
       throw new Error('Cannot delegate to remote cluster worker: daemon is not in an active cluster mesh group');
     }
 
-    const targetNode = selectTargetNode(effectivePlacement, targetNodeId);
-    if (!targetNode) {
+    const canReach = (nodeId: string): boolean => svc.isPeerReachableOnMesh(nodeId);
+    const namedId = targetNodeId || placement?.nodeId?.trim();
+    if (namedId && !awakeNode(svc, namedId)) {
       if (fallbackLocal) return null;
-      throw new Error(
-        targetNodeId
-          ? `Target cluster worker node "${targetNodeId}" is offline, draining, or not awake`
-          : 'No online awake cluster worker satisfies requiredCapabilities for delegate.spawn',
-      );
+      throw new Error(`Target cluster worker node "${namedId}" is offline, draining, or not awake`);
     }
-
-    if (!clusterService.isPeerReachableOnMesh(targetNode.id)) {
+    if (namedId && !canReach(namedId)) {
       if (fallbackLocal) return null;
-      throw new Error(
-        `Cannot delegate to cluster worker "${targetNode.id}": worker is not connected on the cluster mesh`,
-      );
+      throw new Error(`Cannot delegate to cluster worker "${namedId}": worker is not connected on the cluster mesh`);
+    }
+    const nodeIds = namedId ? [namedId] : nodesForJob(svc, canReach, placement?.requiredCapabilities);
+    if (nodeIds.length === 0) {
+      if (fallbackLocal) return null;
+      throw new Error('No online awake cluster worker satisfies requiredCapabilities for delegate.spawn');
     }
 
     const parent = req.parentSessionId ? daemon.sink.getSession(req.parentSessionId) : undefined;
     const project = daemon.resolveTargetProject(req.projectId ?? parent?.projectId, 'spawn remote delegated subagent');
-    return placeAgent(targetNode.id, project, req);
+    const at = await nodeWithProject({ project, nodeIds, isNamed: Boolean(namedId), mayRunHere: fallbackLocal, canReach });
+    return at && placeAgent(at.nodeId, project, req, at.projectId);
   };
 
-  /** Starts a session here whose agent works on another machine. */
+  /** Starts a session here whose agent works on another machine; `run` is what GoodVibes starts by itself there. */
   const placeAgent = (
     nodeId: string,
     project: ProjectRecord,
     req: Parameters<DaemonClusterBridges['trySpawnRemoteDelegatedSession']>[0],
-    schedule?: { readonly projectIdThere: string; readonly onEnd: NonNullable<AgentElsewhere['onEnd']> },
+    projectIdThere: string,
+    run?: { readonly onEnd: NonNullable<AgentElsewhere['onEnd']>; readonly ci?: CiRepair | undefined },
   ): SpawnDelegatedSessionResult | null => {
     const daemon = getDaemon();
     if (!clusterService || !jobLeaseManager || !jobsElsewhere) return null;
@@ -549,12 +630,27 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       ...(req.model ? { model: req.model } : {}),
     });
     req.onSessionCreated?.(child.id);
+    const now = daemon.clockNow();
+    daemon.sink.commit(daemon.sink.asNewestMessage({
+      id: randomUUID(),
+      sessionId: child.id,
+      role: 'user',
+      content: req.prompt,
+      driverId: effectiveDriver,
+      deliveryState: 'sent',
+      createdAt: now,
+      updatedAt: now,
+    }));
     if (req.parentSessionId) {
       daemon.exposure.inherit(req.parentSessionId, child.id);
       daemon.policy.taintLedger.inherit(req.parentSessionId, child.id);
       if (daemon.isTriggerOrigin(req.parentSessionId)) {
         daemon.markTriggerOrigin(child.id, req.parentSessionId);
       }
+    }
+    if (run?.ci) {
+      daemon.exposure.record(child.id, 'ci', run.ci.repo);
+      daemon.policy.taintLedger.recordRead(child.id, 'ci', run.ci.repo, run.ci.summary);
     }
     daemon.narrowSessionCeiling(child.id, req.parentSessionId);
     // Send the level the agent would have here, High and Medium apart
@@ -586,12 +682,15 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       remoteSessionId: `rsess_${randomUUID().slice(0, 12)}`,
       nodeId,
       fencingEpoch: lease.fencingEpoch,
-      messageId: `rmsg_${randomUUID().slice(0, 12)}`,
+      messageId: newAgentMessageId(),
       text: '',
+      startsAt: 0,
+      replies: 1,
+      isWrittenTo: false,
       isWaiting: false,
       isPaused: false,
       askedAt: 0,
-      ...(schedule ? { onEnd: schedule.onEnd } : {}),
+      ...(run ? { onEnd: run.onEnd } : {}),
     };
     jobsElsewhere.begin(agent, req.title, req.parentSessionId ? `session:${req.parentSessionId}` : undefined);
 
@@ -606,15 +705,16 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       method: 'delegate.spawn',
       params: {
         remoteSessionId: agent.remoteSessionId,
-        ...(schedule
-          // It runs with the program and model that machine uses.
-          ? { origin: 'schedule', projectId: schedule.projectIdThere }
-          : { projectId: project.id, projectName: project.name, projectPath: project.path, driverId: effectiveDriver }),
+        projectId: projectIdThere,
+        // What GoodVibes starts by itself uses the program and model of that machine.
+        ...(run ? { origin: 'schedule' } : { driverId: effectiveDriver }),
+        ...(run?.ci ? { ci: run.ci } : {}),
         title: req.title,
         prompt: req.prompt,
         ...(req.model ? { model: req.model } : {}),
         permissionCeiling: effectiveMode,
         autonomyCeiling: effectiveAutonomy,
+        startedFrom: startedFrom(daemon, child.id, req.parentSessionId),
       },
       permissionCeiling: effectiveMode,
       issuedAt: daemon.clockNow(),
@@ -670,7 +770,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     };
   };
 
-  const startOnLeader: DaemonClusterBridges['startOnLeader'] = async ({ project, title, prompt, signal }) => {
+  const startOnLeader: DaemonClusterBridges['startOnLeader'] = async ({ project, title, prompt, signal, ci }) => {
     const svc = clusterService;
     const elsewhere = jobsElsewhere;
     const nodeId = svc?.group.roles.holder('automation');
@@ -684,8 +784,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     ended.catch(() => {});
     let sessionId: string | undefined;
     try {
-      placeAgent(nodeId, project, { title, prompt, onSessionCreated: (id) => { sessionId = id; } }, {
-        projectIdThere,
+      placeAgent(nodeId, project, { title, prompt, onSessionCreated: (id) => { sessionId = id; } }, projectIdThere, {
+        ci,
         onEnd: (failure) => {
           if (failure === undefined) resolve();
           else reject(new Error(failure));
@@ -705,15 +805,21 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
 
   const mayStopSteps = (): boolean => !getDaemon().live.daemonStopped && !isWorkflowsEnding;
 
-  const workerTokenOf = (clusterRt: ClusterRuntimePort, nodeId: string): string | null =>
-    clusterRt.getWorkerAuthToken(
-      {
-        get: (k) => getDaemon().secrets.get(k) ?? null,
-        set: () => { throw new Error('Read-only worker secret adapter'); },
-        delete: () => false,
-      },
-      nodeId,
-    );
+  const workerTokenOf = (clusterRt: ClusterRuntimePort, nodeId: string): string | null => {
+    try {
+      return clusterRt.getWorkerAuthToken(
+        {
+          get: (k) => getDaemon().secrets.get(k) ?? null,
+          set: () => { throw new Error('Read-only worker secret adapter'); },
+          delete: () => false,
+        },
+        nodeId,
+      );
+    } catch {
+      // A machine with an id that no token can be kept for has none.
+      return null;
+    }
+  };
 
   /** Runs a step on a machine whose access token was set by hand, over HTTP. */
   const runStepOverHttp = async (input: {
@@ -731,60 +837,20 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     if (!node || !isClusterNodeAwake(node)) {
       throw input.unreached(`Claimed cluster worker node "${lease.workerNodeId}" is offline or unavailable`);
     }
-    const unreached = (err: unknown): Error =>
-      input.unreached(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
-    let url: URL;
-    let addresses: readonly string[];
-    try {
-      const resolved = await resolveSafeServiceDestination(node.endpoint, `cluster node "${node.label}" endpoint`);
-      if (resolved.url.protocol === 'http:') {
-        const isPrivateTarget = resolved.addresses.length > 0
-          ? resolved.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
-          : isRestrictedHost(resolved.url.hostname) && !isCloudMetadataHost(resolved.url.hostname);
-        if (!isPrivateTarget) {
-          throw new Error(
-            `Refusing to send cluster bearerToken over cleartext http:// to public host "${resolved.url.hostname}"; use https://`,
-          );
-        }
-      }
-      url = new URL(`${resolved.url.origin}${resolved.url.pathname.replace(/\/+$/, '')}/api/rpc`);
-      addresses = resolved.addresses;
-    } catch (err) {
-      throw unreached(err);
-    }
     const signal = input.signal ?? AbortSignal.timeout(20_000);
-    const lost = (): Error => (signal.aborted && input.signal ? new Error('Workflow cancelled') : elsewhere.stepLost(lease, false));
     const renewal = setInterval(() => {
       leases.renewHeartbeat({ jobId: lease.jobId, workerNodeId: lease.workerNodeId, fencingEpoch: lease.fencingEpoch });
     }, LEASE_RENEWAL_MS);
     try {
-      let resp: Response | undefined;
-      let unsent: unknown = new Error(`No address is known for "${node.label}"`);
-      for (const address of addresses) {
-        try {
-          resp = await pinnedHttpRequest(url, address, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-            body: JSON.stringify({ method: 'workflows.executeStep', params: { ...input.params, fencingEpoch: lease.fencingEpoch } }),
-            signal,
-          });
-          break;
-        } catch (err) {
-          // Only a request that never got through may go to the next address, or the step would run twice.
-          if (!UNSENT_CODES.has((err as { readonly code?: unknown } | undefined)?.code)) throw lost();
-          unsent = err;
-        }
-      }
-      if (!resp) throw unreached(unsent);
-      if (resp.status === 401) throw unreached(new Error(`Cluster worker "${node.id}" returned HTTP 401`));
-      if (!resp.ok) throw new Error(`Cluster worker "${node.id}" returned HTTP ${resp.status}`);
-      let answer: unknown;
-      try {
-        answer = await readBoundedJsonStrict(resp, 2 * 1024 * 1024, 'Cluster workflow step response');
-      } catch {
-        throw lost();
-      }
-      const result = answer && typeof answer === 'object' && 'result' in answer ? answer.result : answer;
+      const result = await postToWorker({
+        node,
+        token,
+        method: 'workflows.executeStep',
+        params: { ...input.params, fencingEpoch: lease.fencingEpoch },
+        signal,
+        unreached: (err) => input.unreached(redactKnownValues(err instanceof Error ? err.message : String(err), [token])),
+        lost: () => (signal.aborted && input.signal ? new Error('Workflow cancelled') : elsewhere.stepLost(lease, false)),
+      });
       endLease(leases, lease, { ok: true, result });
       return stepText(result);
     } catch (err) {
@@ -813,31 +879,24 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
   };
 
   const createWorkflowRemoteStepExecutor = (): WorkflowRemoteStepExecutor<WorkflowStepDef, WorkflowStepRunContext> => ({
-    selectNode: ({ placement, excludeNodeIds, minFencingToken }) => {
-      if (!clusterService) return null;
-      const pinnedId = placement.nodeId?.trim();
-      let chosen: ClusterNodeRecord | null = null;
-      if (pinnedId) {
-        if (excludeNodeIds.includes(pinnedId)) return null;
-        const found = clusterService.coordinator.listNodes().find((n) => n.id === pinnedId);
-        chosen = found && isClusterNodeAwake(found) ? found : null;
-      } else {
-        chosen = clusterService.coordinator.routeJob({
-          requiredCapabilities: placement.requiredCapabilities,
-          excludeNodeIds,
-          isNodeAwake: (nid) => {
-            const rec = clusterService?.coordinator.listNodes().find((n) => n.id === nid);
-            return rec ? isClusterNodeAwake(rec) : true;
-          },
-        });
-      }
-      if (!chosen) return null;
-      return {
-        nodeId: chosen.id,
-        fencingToken: Math.max(1, minFencingToken),
-      };
+    selectNode: async ({ placement, excludeNodeIds, minFencingToken, mayRunHere, signal, context }) => {
+      const svc = clusterService;
+      const clusterRt = getDaemon().live.optInRuntimes.cluster;
+      if (!svc || !clusterRt) return null;
+      const fencingToken = Math.max(1, minFencingToken);
+      const canReach = (nodeId: string): boolean => svc.isPeerReachableOnMesh(nodeId) || workerTokenOf(clusterRt, nodeId) !== null;
+      const namedId = placement.nodeId?.trim();
+      if (namedId && (excludeNodeIds.includes(namedId) || !awakeNode(svc, namedId))) return null;
+      // One that can't be reached says so when it is given the step.
+      if (namedId && !canReach(namedId)) return { nodeId: namedId, fencingToken };
+      const nodeIds = namedId ? [namedId] : nodesForJob(svc, canReach, placement.requiredCapabilities, excludeNodeIds);
+      const projects = getDaemon().sink.listProjects();
+      const project = context?.projectId ? projects.find((p) => p.id === context.projectId) : projects.length === 1 ? projects[0] : undefined;
+      if (!project) return null;
+      const at = await nodeWithProject({ project, nodeIds, isNamed: Boolean(namedId), mayRunHere, canReach, signal });
+      return at && { nodeId: at.nodeId, fencingToken, projectId: at.projectId };
     },
-    executeRemoteStep: async ({ runId, step, nodeId, fencingToken, priorOutputs, signal, context }) => {
+    executeRemoteStep: async ({ runId, step, nodeId, fencingToken, projectId, priorOutputs, signal, context }) => {
       const daemon = getDaemon();
       const unreached = (message: string): Error => {
         const Ctor = daemon.live.optInRuntimes.workflows?.RemoteWorkerDisconnectedError;
@@ -851,23 +910,9 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       const leases = jobLeaseManager;
       const elsewhere = jobsElsewhere;
       const token = workerTokenOf(clusterRt, nodeId);
-      if (!token && !svc.isPeerReachableOnMesh(nodeId)) {
+      // Without the id its project has there it could not be reached when it was chosen.
+      if (!projectId || (!token && !svc.isPeerReachableOnMesh(nodeId))) {
         throw unreached(`${elsewhere.labelOf(nodeId)} is not connected`);
-      }
-      let wfProject: { readonly id: string; readonly name: string; readonly path: string } | undefined;
-      try {
-        const explicitProjId = context?.projectId?.trim();
-        if (explicitProjId) {
-          wfProject = daemon.sink.listProjects().find((p) => p.id === explicitProjId)
-            ?? daemon.resolveTargetProject(explicitProjId, `dispatch remote workflow step "${step.id}"`);
-        } else {
-          const allProjects = daemon.sink.listProjects();
-          if (allProjects.length === 1) {
-            wfProject = allProjects[0];
-          }
-        }
-      } catch {
-        // Best-effort project lookup; forward context.projectId below if present
       }
       const params = {
         runId,
@@ -877,9 +922,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         prompt: step.prompt,
         ...(step.toolName ? { toolName: step.toolName } : {}),
         ...(step.toolInput ? { toolInput: step.toolInput } : {}),
-        ...(wfProject?.id ?? context?.projectId ? { projectId: wfProject?.id ?? context?.projectId } : {}),
-        ...(wfProject?.name ? { projectName: wfProject.name } : {}),
-        ...(wfProject?.path ? { projectPath: wfProject.path } : {}),
+        projectId,
         ...(step.timeoutMs !== undefined ? { timeoutMs: step.timeoutMs } : {}),
         priorOutputs,
       };
@@ -975,9 +1018,21 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     handleRemoteFleetControl,
     worksElsewhere: (sessionId) => jobsElsewhere?.has(sessionId) === true,
     stopElsewhere: (sessionId) => jobsElsewhere?.stop(sessionId) === true,
-    isJobOfAnother: (sessionId) => jobLeaseManager?.isWorkerSession(sessionId) === true,
+    jobStateOf: (sessionId) => (jobs?.here.has(sessionId) ? 'open' : jobLeaseManager?.isWorkerSession(sessionId) ? 'over' : undefined),
+    goOnWithJobs: () => jobs?.here.goOn(),
     trySpawnRemoteDelegatedSession,
     startOnLeader,
+    takeCiFailure: async (failure, mayRepair, lookUp) => {
+      if (ciFailures) return ciFailures.take(failure, mayRepair, lookUp);
+      // The other machines may ask about it once the link is on.
+      const known = getDaemon().live.ciWatchService?.knownFailures;
+      if (mayRepair) known?.noteTakenHere(failure.runs);
+      else known?.noteTold(failure.runs);
+      return true;
+    },
+    tellCiRepairStopped: (branch) => ciFailures?.tellStopped(branch),
+    messages,
+    branchWatchedElsewhere: (sessionId) => jobs?.here.branchOf(sessionId),
     createWorkflowRemoteStepExecutor,
     publishMemoryDelta,
     dispose,

@@ -1,6 +1,6 @@
 /**
  * What the user set for the models of the outside programs: in a conversation, and what is remembered of
- * it for each program, account and model.
+ * it for each program and model.
  */
 import {
   acpSelection,
@@ -24,25 +24,17 @@ import {
   valueInWords,
   valuesOf,
   withValue,
-  type DriverId,
   type ModelOption,
   type OptionValue,
   type ProgramModels,
+  type ProgramRef,
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { usableChoice, type DriverChoice, type HarnessProviderService } from '@goodvibes/driver-core';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { ProgramAccounts } from './program-accounts.ts';
-import { sessionProfileId } from './turn-driver.ts';
 
 const MAX_REMEMBERED_MODELS = 100;
-
-interface Program {
-  readonly driverId: DriverId;
-  readonly acpAgentId?: string | undefined;
-  /** Nothing for its first account. */
-  readonly profileId?: string | undefined;
-}
 
 /** What was last set for one model, or for the program's own default. */
 interface Remembered {
@@ -78,7 +70,7 @@ export class ModelChoices {
   ) {}
 
   /** What a new conversation starts with: what was last set for the model, or else for the program. */
-  forNewSession(program: Program, model: string | undefined): readonly OptionValue[] {
+  forNewSession(program: ProgramRef, model: string | undefined): readonly OptionValue[] {
     if (program.driverId === 'native') return [];
     const remembered = this.remembered(program);
     const [last] = remembered;
@@ -91,7 +83,7 @@ export class ModelChoices {
    * Another model for a conversation, or another program. Gives what it has set then, and a line on
    * what the user had chosen and no longer has.
    */
-  move(session: SessionRecord, next: Program & { readonly model: string | undefined }): {
+  move(session: SessionRecord, next: ProgramRef & { readonly model: string | undefined }): {
     readonly options: readonly OptionValue[];
     readonly notice?: string | undefined;
   } {
@@ -99,8 +91,7 @@ export class ModelChoices {
     if (next.driverId !== program.driverId || next.acpAgentId !== program.acpAgentId) {
       return { options: this.forNewSession(next, next.model) };
     }
-    const isSame = next.model === session.model && next.profileId === program.profileId;
-    if (next.driverId === 'native' || isSame) return { options: session.options ?? [] };
+    if (next.driverId === 'native' || next.model === session.model) return { options: session.options ?? [] };
     const from = this.optionsFor(program, session.model);
     const { values, dropped } = carryOptions({
       values: valuesOf(session, from),
@@ -172,24 +163,23 @@ export class ModelChoices {
     return historyBudget(this.sink.getSetting<unknown>(HISTORY_AS_TEXT.key, null), model?.contextWindow);
   }
 
-  programOf(session: SessionRecord): Program {
+  programOf(session: SessionRecord): ProgramRef {
     const { id, driverId, model } = session;
-    const profileId = sessionProfileId(this.sink, session, driverId);
-    if (driverId !== 'acp') return { driverId, profileId };
-    return { driverId, profileId, acpAgentId: this.engine.getSessionOverrides(id)?.acpAgentId?.trim() || acpSelection(model).acpAgentId };
+    if (driverId !== 'acp') return { driverId };
+    return { driverId, acpAgentId: this.engine.getSessionOverrides(id)?.acpAgentId?.trim() || acpSelection(model).acpAgentId };
   }
 
-  private listOf({ driverId, acpAgentId, profileId }: Program): ProgramModels {
-    const list = this.lists.savedModels(driverId, { acpAgentId, profileId });
-    return { ...list, models: arrangeModels(list.models, this.accounts.models(driverId, { acpAgentId, profileId }), true) };
+  private listOf(program: ProgramRef): ProgramModels {
+    const list = this.lists.savedModels(program.driverId, program);
+    return { ...list, models: arrangeModels(list.models, this.accounts.models(program), true) };
   }
 
-  private optionsFor(program: Program, model: string | undefined): readonly ModelOption[] | undefined {
+  private optionsFor(program: ProgramRef, model: string | undefined): readonly ModelOption[] | undefined {
     const list = this.listOf(program);
     return list.checkedAt === undefined ? undefined : optionsOf(list, model);
   }
 
-  private nameOf(program: Program, model: string | undefined): string {
+  private nameOf(program: ProgramRef, model: string | undefined): string {
     const named = bareModel(model);
     return findProgramModel(this.listOf(program).models, model)?.displayName
       ?? named
@@ -197,8 +187,8 @@ export class ModelChoices {
   }
 
   /** Newest first. */
-  private remembered({ driverId, acpAgentId, profileId }: Program): readonly Remembered[] {
-    const stored = this.sink.getSetting<unknown>(optionsSettingKey(driverId, acpAgentId, profileId), []);
+  private remembered({ driverId, acpAgentId }: ProgramRef): readonly Remembered[] {
+    const stored = this.sink.getSetting<unknown>(optionsSettingKey(driverId, acpAgentId), []);
     return (Array.isArray(stored) ? stored : []).flatMap((entry: unknown): Remembered[] => {
       if (!entry || typeof entry !== 'object') return [];
       const { model, options } = entry as Record<string, unknown>;
@@ -207,7 +197,7 @@ export class ModelChoices {
     });
   }
 
-  private remember(program: Program, model: string | undefined, options: readonly OptionValue[]): void {
+  private remember(program: ProgramRef, model: string | undefined, options: readonly OptionValue[]): void {
     const named = bareModel(model);
     this.store(program, [
       { ...(named === undefined ? {} : { model: named }), options },
@@ -215,7 +205,7 @@ export class ModelChoices {
     ].slice(0, MAX_REMEMBERED_MODELS));
   }
 
-  private store({ driverId, acpAgentId, profileId }: Program, remembered: readonly Remembered[]): void {
-    this.sink.setSetting(optionsSettingKey(driverId, acpAgentId, profileId), remembered);
+  private store({ driverId, acpAgentId }: ProgramRef, remembered: readonly Remembered[]): void {
+    this.sink.setSetting(optionsSettingKey(driverId, acpAgentId), remembered);
   }
 }

@@ -503,7 +503,9 @@ describe('Cloudflare tunnel retirement, post-commit isolation, Access app/policy
               { id: 'pol_1', name: 'Prior 1', decision: 'allow', include: [{ email: { email: 'a@example.com' } }] },
               { id: 'pol_2', name: 'Prior 2', decision: 'allow', include: [{ email: { email: 'b@example.com' } }] },
               { id: 'pol_new', name: 'Unwanted New', decision: 'allow', include: [{ email: { email: 'c@example.com' } }] },
-            ],
+              { id: 'pol_own', name: 'Family', decision: 'allow', include: [{ email: { email: 'd@example.com' } }] },
+              { id: 'pol_own_new', name: 'Made meanwhile', decision: 'allow', include: [{ email: { email: 'e@example.com' } }] },
+            ].map((policy) => ({ ...policy, reusable: false })),
           });
         }
         if (method === 'PUT' && path === '/accounts/acc_19/access/apps/app_19/policies/pol_1') {
@@ -529,14 +531,20 @@ describe('Cloudflare tunnel retirement, post-commit isolation, Access app/policy
         client,
         'acc_19',
         { id: 'app_19', name: ACCESS_APP_NAME, domain: 'd.example.com', sessionDuration: '1h', type: 'self_hosted' },
-        [
-          { id: 'pol_1', name: 'Prior 1', decision: 'allow', include: [{ email: { email: 'a@example.com' } }] },
-          { id: 'pol_2', name: 'Prior 2', decision: 'allow', include: [{ email: { email: 'b@example.com' } }] },
-        ],
+        {
+          policies: [
+            { id: 'pol_1', name: 'Prior 1', decision: 'allow', include: [{ email: { email: 'a@example.com' } }], reusable: false },
+            { id: 'pol_2', name: 'Prior 2', decision: 'allow', include: [{ email: { email: 'b@example.com' } }], reusable: false },
+            { id: 'pol_own', name: 'Family', decision: 'allow', include: [{ email: { email: 'd@example.com' } }], reusable: false },
+          ],
+          changedIds: new Set(['pol_1', 'pol_2']),
+          madeNames: new Set(['Prior 1', 'Prior 2', 'Unwanted New']),
+        },
       ),
     ).rejects.toThrow(/Failed to fully restore/i);
 
     // pol_2 was STILL restored, pol_new was STILL deleted, and prior pol_1 was NOT mistakenly deleted!
+    // The user's own policies, also one made in the meantime, were not touched.
     expect(updatedPolicyIds).toEqual(['pol_2']);
     expect(deletedPolicyIds).toEqual(['pol_new']);
   });
@@ -848,10 +856,46 @@ describe('Cloudflare tunnel retirement, post-commit isolation, Access app/policy
       client,
       'acc_m2',
       { id: 'app_unmutated', name: ACCESS_APP_NAME, domain: 'gv.example.com', allowedIdps: ['idp_okta_1'] },
-      [],
+      { policies: [], changedIds: new Set(), madeNames: new Set() },
       { restoreApp: false },
     );
     expect(appPuts).toHaveLength(0);
+  });
+
+  test('ensureManagedApp changes and deletes only the policies GoodVibes made', async () => {
+    const rule = (email: string) => ({ decision: 'allow' as const, include: [{ email: { email } }] });
+    const policies = [
+      { id: 'block', name: 'Block abroad', precedence: 1, reusable: false, ...rule('a@example.com') },
+      { id: 'token', name: 'GoodVibes Service Token', precedence: 2, reusable: false, ...rule('b@example.com') },
+      { id: 'team', name: 'Team', precedence: 3, reusable: false, ...rule('c@example.com') },
+      { id: 'family', name: 'Family', precedence: 4, reusable: true, ...rule('d@example.com') },
+    ];
+    const changed: string[] = [];
+    const client = new CloudflareApiClient(['cf', 'own', 'tok', '1111'].join('_'), {
+      fetchImpl: async (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+        const method = init?.method ?? 'GET';
+        if (method !== 'GET') changed.push(`${method} ${url.pathname.split('/').pop()}`);
+        const result = method === 'GET' && url.pathname.endsWith('/policies')
+          ? policies
+          : url.pathname.endsWith('/access/apps/app')
+            ? { id: 'app', name: ACCESS_APP_NAME, domain: 'gv.example.com', type: 'self_hosted' }
+            : { id: 'made' };
+        return Response.json({ success: true, result });
+      },
+    });
+
+    const res = await new CloudflareAccessManager(client).ensureManagedApp('acc', {
+      domain: 'gv.example.com',
+      appId: 'app',
+      appName: ACCESS_APP_NAME,
+      ownPolicyIds: ['token', 'team'],
+      dropsPolicy: () => true,
+      policies: [validateAccessPolicyInput({ name: 'GoodVibes Service Token', ...rule('new@example.com') })],
+    });
+
+    expect(res.policies.map((p) => p.id)).toEqual(['made']);
+    expect(changed).toEqual(['PUT token', 'DELETE team']);
   });
 
   test('probeTokenFileSupport retries with isolateNetwork: false on ContainmentUnavailableError instead of downgrading to env', async () => {

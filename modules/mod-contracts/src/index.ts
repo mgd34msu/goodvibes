@@ -18,6 +18,7 @@ export type {
   ContractWorktreeMergeResult,
   ContractWorktreeProvisioner,
   ContractWorktreeVerification,
+  LongText,
   PickWinnerResult,
   StructuredCriterion,
   VerifyAttemptOptions,

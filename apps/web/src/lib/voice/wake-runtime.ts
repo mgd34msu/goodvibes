@@ -22,37 +22,99 @@ export {
   type WakeRuntimeState,
 };
 
+/** Written without spaces between the words, so a word can begin and end next to any other letter. */
+const UNSPACED_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Thai}\p{scx=Lao}\p{scx=Khmer}\p{scx=Myanmar}]/u;
+
+/** One word each, in the spellings speech recognition writes it in, in all of its languages. Spaces inside don't matter. */
+const SPELLINGS: readonly (readonly string[])[] = [
+  'goodvibes goodvibez goodvibe グッドバイブス グッドヴァイブス グッドバイブ 굿바이브스 굿바이브즈 굿바이브 гудвайбс гудвайбз गुडवाइब्स गुडवाइब جودفايبس جودفايبز גודוייבס กู๊ดไวบ์',
+  'hey heey hei hej ehi ey hé ヘイ へい 헤이 хей хэй эй हे हेय هاي היי เฮ้ 嘿',
+  'okay ok okey okej oké オーケー オッケー オーケイ オッケイ 오케이 окей ок ओके اوكي أوكي אוקיי אוקי โอเค',
+].map((line) => line.normalize('NFC').split(' '));
+
 export function normalizeWakeText(text: string): string {
   return text
+    .normalize('NFC')
     .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** A letter or digit that was heard, and what stands in front of it. A `space` can stand in a word heard as several, a `stop` cannot. */
+interface HeardSign {
+  readonly sign: string;
+  readonly end: number;
+  readonly before: 'letter' | 'space' | 'stop';
+}
+
+function heardSigns(spoken: string): HeardSign[] {
+  const signs: HeardSign[] = [];
+  let before: HeardSign['before'] = 'stop';
+  for (const { 0: part, index } of spoken.matchAll(/[\p{L}\p{M}\p{N}]|[^\p{L}\p{M}\p{N}]+/gu)) {
+    const end = index + part.length;
+    if (/^[^\p{L}\p{M}\p{N}]/u.test(part)) before = /^(?:[\s\p{Pd}'’·・]+|\.)$/u.test(part) ? 'space' : 'stop';
+    else for (const sign of part.toLowerCase()) { signs.push({ sign, end, before }); before = 'letter'; }
+  }
+  return signs;
+}
+
+const isUnspaced = (heard: HeardSign | undefined): boolean => heard !== undefined && UNSPACED_RE.test(heard.sign);
+
+/** Whether a word can begin at `at`, and the one before it end there. */
+function isWordEdge(heard: readonly HeardSign[], at: number): boolean {
+  return heard[at]?.before !== 'letter' || isUnspaced(heard[at]) || isUnspaced(heard[at - 1]);
+}
+
+/** The words of a phrase, each with its spellings. */
+function phraseWords(phrase: string): (readonly string[])[] {
+  const words: string[] = [];
+  const spellingsOf = (word: string): readonly string[] | undefined => SPELLINGS.find((spellings) => spellings.includes(word));
+  for (const word of phrase.split(' ')) {
+    if (words.length > 0 && spellingsOf(`${words.at(-1)}${word}`)) words.push(`${words.pop()}${word}`);
+    else words.push(word);
+  }
+  return words.map((word) => spellingsOf(word) ?? [word]);
 }
 
 /**
- * Checks whether a spoken transcript contains a configured wake phrase on whole word boundaries.
+ * Where the phrase ends that begins at `at`. Each of its words may be heard as several ("good vibes"), and words that
+ * follow each other as one ("heygoodvibes"), but not both at the same place: "hi there" is not in "hit here".
+ */
+function phraseEnd(heard: readonly HeardSign[], at: number, words: readonly (readonly string[])[]): number | undefined {
+  const [word, ...following] = words;
+  if (!word) return isWordEdge(heard, at) ? at : undefined;
+  for (const spelling of word) {
+    const signs = [...spelling];
+    const end = at + signs.length;
+    if (!signs.every((sign, i) => heard[at + i]?.sign === sign)) continue;
+    const gaps = heard.slice(at + 1, end).filter((sign, i) => sign.before !== 'letter' && !isUnspaced(sign) && !isUnspaced(heard[at + i]));
+    if (gaps.length > 0 && (gaps.some((sign) => sign.before === 'stop') || !isWordEdge(heard, at) || !isWordEdge(heard, end))) continue;
+    const phrase = phraseEnd(heard, end, following);
+    if (phrase !== undefined) return phrase;
+  }
+  return undefined;
+}
+
+/**
+ * Checks whether a spoken transcript contains a configured wake phrase on whole word boundaries, in any of its spellings.
  * Returns any trailing command spoken right after the wake phrase.
  */
 export function matchWakePhrase(
   transcript: string,
   phrases: readonly string[] = DEFAULT_WAKE_PHRASES,
 ): { readonly matched: boolean; readonly phrase?: string; readonly remainder: string } {
-  const normalized = normalizeWakeText(transcript);
-  if (!normalized) return { matched: false, remainder: '' };
+  const spoken = transcript.normalize('NFC');
+  const heard = heardSigns(spoken);
   for (const rawPhrase of phrases) {
     const phrase = normalizeWakeText(rawPhrase);
     if (!phrase) continue;
-    const re = new RegExp(`(?:^|\\s)(${escapeRegExp(phrase)})(?=$|\\s)`);
-    const match = re.exec(normalized);
-    if (match && match.index !== undefined) {
-      const start = match.index + (match[0].startsWith(' ') ? 1 : 0);
-      const remainder = normalized.slice(start + phrase.length).trim();
-      return { matched: true, phrase, remainder };
+    const words = phraseWords(phrase);
+    for (let at = 0; at < heard.length; at += 1) {
+      const end = isWordEdge(heard, at) ? phraseEnd(heard, at, words) : undefined;
+      if (end === undefined) continue;
+      const rest = spoken.slice(heard[end - 1]!.end).replace(/^[\s\p{Pd}\p{Pe}\p{Pf},.:;!?…،、。，．：；！？]+/u, '').trim();
+      return { matched: true, phrase, remainder: /[\p{L}\p{N}]/u.test(rest) ? rest : '' };
     }
   }
   return { matched: false, remainder: '' };
@@ -142,6 +204,8 @@ function playWakeChime(): void {
 
 export interface WakeControllerOptions {
   readonly phrases: readonly string[];
+  /** The language to listen for, such as "de-DE". English when it is left out. */
+  readonly language?: string | undefined;
   readonly onStateChange: (state: WakeRuntimeState, detail?: string) => void;
   readonly onTranscript: (text: string) => void;
   readonly transcribeAudio?: (audioBase64: string, mimeType: string) => Promise<string>;
@@ -389,7 +453,7 @@ export class WakeWordController {
       const rec = new Ctor();
       rec.continuous = true;
       rec.interimResults = true;
-      rec.lang = 'en-US';
+      rec.lang = this.options.language ?? 'en-US';
       this.recognition = rec;
       this.options.onStateChange('armed');
       const sessionStartedAt = Date.now();

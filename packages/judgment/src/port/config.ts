@@ -1,11 +1,11 @@
 import type { DnsLookupFn } from '@goodvibes/sandbox';
 import type { Fetch } from './wire-types.ts';
+import type { AnswerWatches } from './answer-watch.ts';
 import { JudgmentError } from './errors.ts';
 import { retryPolicy, type JudgmentRetryPolicy } from './retry.ts';
 import { validEndpointURL } from './endpoint-validation.ts';
 import { captureJudgmentBackendSettings, type JudgmentBackendSettings } from './backend-settings.ts';
 export { isPinnedJudgmentModel, validEndpointURL } from './endpoint-validation.ts';
-export { DEADLINE_COOLDOWN_MS, DEADLINE_MISSES_BEFORE_COOLDOWN } from './deadline.ts';
 
 /** The hosted System One endpoint. */
 export const HOSTED_BASE_URL = 'https://api.typesafe.ai';
@@ -58,6 +58,12 @@ export interface JudgmentConfig {
    * so the timeout fires when the proof says, not after real time.
    */
   readonly attemptTimer?: (timeoutMs: number, expire: () => void) => () => void;
+  /** Whether something that runs now may ask soon. A model that stopped answering is tested only while it says so, or while something asked since the last test. */
+  readonly isNeeded?: () => boolean;
+  /** Told whether the models answer: when the port is built, when the last of them stops answering, and when one has answered a question again. */
+  readonly onAnswering?: (answers: boolean) => void;
+  /** What an earlier port has learnt about the same models. A port keeps its own in here. */
+  readonly watches?: AnswerWatches;
 }
 
 const LOOPBACK_HOSTS = new Set(['localhost', '::1', '[::1]']);

@@ -3,9 +3,23 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ExposureTracker } from '@goodvibes/policy';
-import { createBuiltinCoreTools, expandWorkspaceAtFileMentions, McpStdioPluginClient, McpStdioServer, ToolRegistry } from './index.ts';
+import { createBuiltinCoreTools, expandWorkspaceAtFileMentions, McpStdioPluginClient, McpStdioServer, nameForModels, ownToolName, ToolRegistry } from './index.ts';
 
 describe('tools-core', () => {
+  test('every tool goes to models under a name all providers take, and a call comes back to that tool and no other', () => {
+    const long = 'x'.repeat(200);
+    const names = [
+      'read', 'mcp__a__b', 'mcp:a:b', 'mcp:a:b__c', 'mcp:a__b:c', 'mcp:a_:b', 'mcp:a:_b', 'mcp:my.server:go', 'mcp:my_server:go',
+      'mcp:файлы:прочитать', 'mcp:файлы:записать', `mcp:${long}:one`, `mcp:${long}:two`, '1st', '',
+    ];
+    // A tool can also be called what another one goes under.
+    const all = [...names, ...names.map(nameForModels)].filter((name, i, list) => list.indexOf(name) === i);
+    const given = all.map(nameForModels);
+    expect(new Set(given).size).toBe(all.length);
+    expect(given.filter((name) => !/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(name))).toEqual([]);
+    expect(given.map((name) => ownToolName(name, all))).toEqual(all);
+  });
+
   test('core tools execute with human-readable activity labels and workspace containment', async () => {
     const root = mkdtempSync(join(tmpdir(), 'gv-tools-'));
     try {
@@ -113,7 +127,7 @@ for await (const chunk of Bun.stdin.stream()) {
       reg.registerAll(createBuiltinCoreTools());
 
       // Multimodal image read returns concise text + structured images[] out-of-band (never flooding text with raw base64)
-      const pngBytes = Buffer.from('89504e470d0a1a0a', 'hex');
+      const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
       writeFileSync(join(root, 'pixel.png'), pngBytes);
       const readTool = reg.get('read')!;
       const imgRes = await readTool.execute({ path: 'pixel.png' }, { sessionId: 's1', workspaceRoot: root, signal: new AbortController().signal });

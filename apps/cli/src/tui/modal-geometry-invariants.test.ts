@@ -266,6 +266,27 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
             rows,
           }),
         },
+        {
+          stateLabel: 'sign-in',
+          build: (cols, rows) => buildMcpWorkspaceModal({
+            mode: 'sign-in',
+            servers: [],
+            query: '',
+            selectedIndex: 0,
+            programSignIn: {
+              name: '"docs 日本語"',
+              filled: {},
+              signIn: {
+                id: 'one', driverId: 'native', server: 'docs 日本語', method: 'mcp-server', state: 'waiting', startedAt: 0, endsAt: 1,
+                step: { kind: 'page', url: `https://login.example.com/authorize?state=${'s'.repeat(900)}`, bringsBack: 'address' },
+              },
+            },
+            codeDraft: 'http://127.0.0.1:1/callback',
+            statusNotice: 'That is not the page this sign-in ends on.',
+            cols,
+            rows,
+          }),
+        },
       ],
     },
     {
@@ -471,7 +492,6 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
                   key: `codex\n${i}`, id: String(i), title: `Conversation 日本語 🚀 ${i}`, cwd: `/work/日本語/${'folder/'.repeat(12)}${i}`, lastUsedAt: i * 86_400_000,
                   source: { driverId: 'codex', name: 'Codex', account: 'Arbeit 日本語' }, from: 'Codex · Arbeit 日本語', canDelete: true, isWithoutHistory: i % 2 === 0,
                 })),
-                choices: [{ key: 'codex', name: 'Codex, all accounts', isNotInstalled: false }],
                 programs: [{ key: 'codex', name: 'Codex', isAsking: false, isNotInstalled: false, problem: 'Codex 日本語 does not list its conversations, a newer version does.' }],
                 isAsking: true, isAnswered: true, hasMore: true,
               },
@@ -624,6 +644,20 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
             query: '',
             selectedIndex: 0,
             confirmAction: { kind: 'unload', pluginId: 'acme-plugin' },
+            cols,
+            rows,
+          }),
+        },
+        {
+          stateLabel: 'choose-trust',
+          build: (cols, rows) => buildPluginsManagerModal({
+            plugins: [
+              { id: 'acme-plugin', name: 'Acme 日本語 🚀', version: '1.2.0', state: 'active', trustTier: 'limited' },
+            ],
+            bundles: [],
+            query: '',
+            selectedIndex: 0,
+            confirmAction: { kind: 'trust', pluginId: 'acme-plugin', currentTier: 'limited', selectedTier: 'trusted' },
             cols,
             rows,
           }),
@@ -943,6 +977,8 @@ describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
       'modal.providers',
       'modal.program-server',
       'modal.program-accounts',
+      'modal.connection',
+      'modal.contract-change',
       'modal.changes',
       'modal.mcp',
       'modal.settings',
@@ -961,6 +997,7 @@ describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
       'modal.resource',
       'modal.onboarding',
       'modal.hosts',
+      'modal.mail',
       'modal.usage',
     ];
     expect(MODAL_KEY_CONTEXTS.length).toBe(expectedModalContexts.length);

@@ -27,6 +27,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `goodvibes status` | Show live daemon connectivity, cursor, mode, default driver, sessions, and active Fleet count |
 | `goodvibes doctor [explain <tool\|cmd>\|routing\|hooks] [--strict] [--json]` | Run workspace, daemon, routing, hook, and live policy diagnostics |
 | `goodvibes service <print\|status\|check\|install\|start\|stop\|restart\|uninstall> [systemd\|launchd]` | Manage the OS user background daemon service (`systemd --user` / `launchd`) |
+| `goodvibes service refresh` | Once the running replies are finished, restart GoodVibes with the installed version |
 | `goodvibes support-bundle [export [path]\|inspect <path>\|import <path>]` | Create, inspect, or import a diagnostic support bundle, with passwords, keys and who you are taken out |
 
 ### Providers, Sessions, Fleet, MCP, Plugins & Resources
@@ -39,6 +40,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `goodvibes sessions import [<program> [<id>...]] [--all] [--json]` | List the conversations Claude Code, Codex, OpenCode, Muse and ACP agents have in this folder, or with `--all` in all folders, newest first; with a program and ids from the list, import those |
 | `goodvibes ps\|fleet [list\|inspect <id>\|stop <id>\|clean\|wait <id>]` | Inspect and control active Fleet / subagent nodes (`-w`/`--wide`, `--flat`, `--sort status\|label\|kind`, `-q`, `--all`, `--timeout`) |
 | `goodvibes mcp [list\|serve\|import\|remove <id>\|repin <server>\|oauth <server>]` | Manage external MCP servers, SHA-256 tool schema pins, OAuth 2.1 login, or run GoodVibes as an MCP stdio server |
+| `goodvibes mcp <add\|change> <id> [options] <url \| command...>` | Add an MCP server or change one: `--key[=<key>]` with `--header <name>`, `--no-key`, `--secret <NAME[=value]>`, `--env <NAME=value>`, `--unset <NAME>`, `--stdin`, `--sse`, `--all-projects`, `--this-project`. Options stand before the command of a local program; a key or secret without its value is asked for |
 | `goodvibes plugin\|plugins <status\|reload\|panel\|run\|unload\|bundles\|init\|validate\|sign\|verify\|trust>` | Manage live plugins, panels, SHA-256 pinned capability bundles, Ed25519 signing/verification, and trust tiers (`untrusted\|limited\|trusted`) |
 | `goodvibes modules` | List or toggle the 37 opt-in modules |
 | `goodvibes secrets [list\|set <KEY> [--stdin]\|delete <KEY> [--yes]]` | Manage AES-256-GCM encrypted secrets in `~/.goodvibes/v4/secrets.enc` |
@@ -82,7 +84,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `--effort <none\|low\|medium\|high\|max>` | Per-session reasoning effort override |
 | `--autonomy <off\|low\|medium\|high\|max\|yolo>` | Per-session Autonomy Slider stop (cannot be combined with `--mode`, `--just-vibes`, or `--yolo`) |
 | `--mode <ask\|jev-decides\|plan\|just-vibes\|yolo>` | Per-session permission mode override |
-| `--just-vibes` / `--yolo` | Shorthand permission mode flags |
+| `--just-vibes` / `--yolo` | Shorthand permission mode flags. In a folder you have said you don't trust, a chat opens at your saved level instead of `yolo` and says so; `--trust --yolo` trusts the folder and uses it |
 | `--answer-permissions[=allow\|deny\|stdin]` | Headless policy approval behavior (`goodvibes run` only; bare `--answer-permissions` selects `stdin` NDJSON approval protocol and requires `--output stream-json`). `allow` doesn't confirm purchases: the run waits until you answer them in GoodVibes, see [Purchases](autonomy-and-permissions.md#purchases) |
 | `--allowed-tools <csv>` / `--disallowed-tools <csv>` | Tools that run without asking, and tools that never run, for this run and the helpers it starts (`goodvibes run` only; repeatable). `--disallowed-tools` counts at every autonomy level, `yolo` included, and wins when a tool is in both lists. `--allowed-tools` doesn't lift the `never-run` list, your deny rules or `off`. Both lists are for GoodVibes' own agent |
 
@@ -108,7 +110,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `--source <dir>` / `--archive-v3` | Specify custom v3 source directory or archive loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/` (`goodvibes import-v3`) |
 | `--all`, `-a` / `--wide`, `-w` / `--flat` / `--sort <status\|label\|kind>` | Output layout and sorting flags for `goodvibes ps` / `fleet` |
 | `--strict` | Fail with non-zero exit on warnings (`goodvibes doctor --strict`) |
-| `--stdin` | Read secret value from stdin (`goodvibes auth set` / `goodvibes secrets set`) |
+| `--stdin` | Read secret value from stdin (`goodvibes auth set` / `goodvibes secrets set` / `goodvibes mcp add` and `change`) |
 | `--yes`, `-y` | Confirm non-interactive destructive or install operations (`secrets delete`, `auth delete`, `plugin bundles install`) |
 | `--quiet`, `-q` / `--verbose` | Reduce or increase diagnostic output |
 | `--intake-status` / `--intake-retry` / `--intake-resume` / `--intake-cancel` | Inspect or recover durable headless intake journal runs (mutually exclusive; cannot be combined with a replacement prompt) |

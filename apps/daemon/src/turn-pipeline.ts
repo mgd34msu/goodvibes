@@ -37,6 +37,7 @@ import {
   type ProgramAccount,
 } from '@goodvibes/driver-core';
 import type { DecisionRouterTier, NativeDriverSession, NativeDriverTurnCallbacks } from '@goodvibes/driver-native';
+import type { LongText } from '@goodvibes/mod-contracts';
 import type { WorkflowStepDef, WorkflowStepRunContext, WorkflowToolRunner } from '@goodvibes/mod-workflows';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import {
@@ -47,6 +48,7 @@ import {
   createCodebaseTools,
   createCodemodeTools,
   EmbeddingProviderRegistry,
+  readToolInput,
   toolAttachments,
   toolFailureText,
 } from '@goodvibes/tools-core';
@@ -66,7 +68,7 @@ import {
   stepCallStorage,
   writeSessionCeiling,
 } from './auth-principals.ts';
-import { GO_ON_AFTER_RESTART, leftOff } from './after-restart.ts';
+import { GO_ON_AFTER_RESTART, lastReplyText, leftOff } from './after-restart.ts';
 import { isReadOnlySession } from './command-folder.ts';
 import type {
   ActiveDriverSessionEntry,
@@ -78,12 +80,16 @@ import type {
 import { ensureTurnPipelineSchema } from './daemon-migrations.ts';
 import { asDriverChoice } from './model-choices.ts';
 import { keepConversation, storedConversation, withFileTexts } from './model-conversation.ts';
+import { removeUnheldFiles } from './seen-files.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
 import { instructionsHash, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
 import { asHistory } from './own-turns.ts';
-import { conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel, sessionProfileId } from './turn-driver.ts';
-import { attachmentFilesDir, earlierMessages, removeAttachmentFiles, withAttachedFiles, withAttachedTexts } from './attachment-files.ts';
+import { conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
+import { connectionTools } from './rpc-connections.ts';
+import {
+  attachmentFilesDir, earlierMessages, readAttachment, removeAttachmentFiles, withAttachedFiles, withAttachedTexts, withLongTexts,
+} from './attachment-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
@@ -188,6 +194,8 @@ export function createApprovalAwareStepTimeout<THandle = ReturnType<typeof setTi
   readonly timeoutMs: number;
   readonly onTimeout: () => void;
   readonly isStopped?: (() => boolean) | undefined;
+  /** Whether the user has paused the session. */
+  readonly isPaused?: (() => boolean) | undefined;
   readonly clock?: PausableTimerClock<THandle> | undefined;
   /** When true, caller forwards envelopes via `onEnvelope` instead of creating a separate `sink.subscribe`. */
   readonly manualFeed?: boolean | undefined;
@@ -215,7 +223,7 @@ export function createApprovalAwareStepTimeout<THandle = ReturnType<typeof setTi
     const liveStatus = !isClosedOrStopped()
       ? options.sink.getSession(options.sessionId)?.status
       : undefined;
-    if (pendingApprovalIds.size > 0 || sessionWaitingApproval || liveStatus === 'waiting_approval') {
+    if (pendingApprovalIds.size > 0 || sessionWaitingApproval || liveStatus === 'waiting_approval' || options.isPaused?.()) {
       stepTimeout.pause();
     } else {
       stepTimeout.resume();
@@ -242,6 +250,8 @@ export function createApprovalAwareStepTimeout<THandle = ReturnType<typeof setTi
     } else if (ev.type === 'session.updated' && ev.session.id === options.sessionId) {
       sessionWaitingApproval = ev.session.status === 'waiting_approval';
       syncApprovalPause();
+    } else if ((ev.type === 'turn.cancelled' || ev.type === 'turn.started') && ev.sessionId === options.sessionId) {
+      syncApprovalPause();
     }
   };
 
@@ -263,15 +273,20 @@ export function createApprovalAwareStepTimeout<THandle = ReturnType<typeof setTi
   };
 }
 
+/** What GoodVibes itself delegates with can have more than a request from outside. */
+export interface DelegateRequest extends SpawnDelegatedSessionRequest {
+  readonly onSessionCreated?: ((sessionId: string) => void) | undefined;
+  /** Texts the prompt only names. */
+  readonly longTexts?: readonly LongText[] | undefined;
+}
+
 export interface DaemonTurnPipeline {
   readonly narrowSessionCeiling: (
     sessionId: string,
     sourceSessionId?: string,
     extraOverrides?: NarrowSessionCeilingOverrides,
   ) => void;
-  readonly spawnDelegatedSession: (
-    req: SpawnDelegatedSessionRequest & { readonly onSessionCreated?: ((sessionId: string) => void) | undefined },
-  ) => Promise<SpawnDelegatedSessionResult>;
+  readonly spawnDelegatedSession: (req: DelegateRequest) => Promise<SpawnDelegatedSessionResult>;
   readonly getActiveTurnSignal: (sessionId: string) => AbortSignal | undefined;
   readonly clearCoreToolSession: (sessionId: string) => void;
   readonly clearAllCoreToolState: () => void;
@@ -345,7 +360,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   const undelivered = new UndeliveredMessages(sink);
   sink.subscribe(({ event }) => {
     if (event.type === 'session.deleted') {
-      void removeAttachmentFiles(dataDir, event.sessionId).catch(() => {});
+      void removeAttachmentFiles(dataDir, event.sessionId).then(() => removeUnheldFiles(dataDir)).catch(() => {});
       void removeSessionFolder(event.sessionId, dataDir).catch(() => {});
     } else if (event.type === 'session.created' && event.agent && event.session.parentSessionId) {
       shareSessionFolder(event.session.parentSessionId, event.session.id, dataDir);
@@ -482,9 +497,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   };
 
   // Unified subagent delegation helper shared by the `delegate` tool, `mod-contracts`, and `delegate.spawn` RPC
-  const spawnDelegatedSession = async (
-    req: SpawnDelegatedSessionRequest & { readonly onSessionCreated?: ((sessionId: string) => void) | undefined },
-  ): Promise<SpawnDelegatedSessionResult> => {
+  const spawnDelegatedSession = async (req: DelegateRequest): Promise<SpawnDelegatedSessionResult> => {
     const parentDepth = req.parentSessionId ? (delegationDepth.get(req.parentSessionId) ?? 0) : 0;
     if (parentDepth >= MAX_DELEGATE_DEPTH) {
       throw new Error(`Delegation depth limit (${MAX_DELEGATE_DEPTH}) reached; cannot spawn nested subagent`);
@@ -572,7 +585,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
       let createdChildId: string | undefined;
       try {
-        await runPreSessionHooks({
+        const tellWarnings = await runPreSessionHooks({
           projectId,
           title: req.title,
           cwd: effectiveWorktreePath ?? project.path,
@@ -590,6 +603,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           ...(effectiveBranchName ? { branchName: effectiveBranchName } : {}),
         });
         createdChildId = child.id;
+        tellWarnings(child.id);
         req.onSessionCreated?.(child.id);
         if (req.parentSessionId) {
           exposure.inherit(req.parentSessionId, child.id);
@@ -613,7 +627,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           status: 'running',
           isBackgroundService: false,
         });
-        const sent = engine.sendMessage(child.id, req.prompt, { explicitOwnerTurn: false });
+        const prompt = req.longTexts?.length ? await withLongTexts(dataDir, child, req.prompt, req.longTexts) : req.prompt;
+        const sent = engine.sendMessage(child.id, prompt, { explicitOwnerTurn: false });
         const resultSummary = worktreeWarning
           ? `${req.title} — Warning: ${worktreeWarning}`
           : req.title;
@@ -661,9 +676,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
   };
 
-  /** A pushed folder belongs to its own project; outside every project it counts for the session that pushed it. */
-  const projectOfPush = (sessionId: string) => (pushedFolder: string): string | undefined =>
-    projectOfFolder(pushedFolder, sink.listProjects(), sink.listSessions())?.id ?? sink.getSession(sessionId)?.projectId;
+  const watchOfPush = (sessionId: string) => ({
+    /** A pushed folder belongs to its own project; outside every project it counts for the session that pushed it. */
+    projectOf: (pushedFolder: string): string | undefined =>
+      projectOfFolder(pushedFolder, sink.listProjects(), sink.listSessions())?.id ?? sink.getSession(sessionId)?.projectId,
+    watchedElsewhere: daemon.clusterBridges?.branchWatchedElsewhere(sessionId),
+  });
 
   const wireLifecycleHooks = (): void => {
     // Wire SessionEngine lifecycle hooks to live `mod-hooks` (async pattern, command, HTTP, and prompt runners)
@@ -760,23 +778,26 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             live.memoryHandle.usageTracker.onTurnAborted(hctx.turnId);
           }
         }
-        if (live.contractsEngine) {
+        // A turn that ends for a message is not the end of an attempt: the message comes next.
+        if (live.contractsEngine && hctx.cutOffFor !== 'message') {
           await live.contractsEngine.onPostTurn({
             sessionId: hctx.sessionId,
-            status: hctx.status,
-            content: hctx.content,
+            status: hctx.cutOffFor === 'pause' ? 'paused' : hctx.status,
+            content: hctx.status === 'completed' && live.contractsEngine.isAtWork(hctx.sessionId) ? lastReplyText(sink, hctx.sessionId) : hctx.content,
             projectPath: resolveSessionCwd(hctx.sessionId),
           }).catch(() => {});
         }
-        if (live.ciWatchService) {
-          live.ciWatchService.completeContinuationBySession(
-            hctx.sessionId,
-            hctx.status === 'completed' ? 'completed' : 'failed',
-          );
-        }
+        // Neither is a pause the end of a repair, or a message to it.
+        if (!hctx.cutOffFor) live.ciWatchService?.sessionEnded(hctx.sessionId, hctx.status === 'cancelled' ? 'stopped' : hctx.status);
+      },
+      onPausedTurnDropped: ({ sessionId }) => {
+        live.contractsEngine?.stoppedWhilePaused(sessionId);
+        live.ciWatchService?.sessionEnded(sessionId, 'stopped');
       },
       onPreTool: async (hctx) => {
         const toolDef = tools.get(hctx.toolName);
+        const withheld = toolDef?.whyWithheld?.(hctx.sessionId, hctx.rawInput);
+        if (withheld !== undefined) return { allow: false, decision: 'deny', reason: withheld };
         const effectiveRiskClass = hctx.riskClass ?? toolDef?.riskClass;
         const res = live.hooksEngine
           ? await live.hooksEngine.dispatchAsync('pre-tool', hctx.toolName, {
@@ -863,7 +884,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         if (
           hctx.status === 'done'
           && cwd
-          && (hctx.toolName === 'write' || hctx.toolName === 'edit' || hctx.toolName === 'multi_edit' || hctx.toolName === 'undo_edit')
+          && (hctx.toolName === 'write' || hctx.toolName === 'edit' || hctx.toolName === 'multi_edit' || hctx.toolName === 'undo_edit' || toolDef?.writesPath)
           && writePath
         ) {
           codeIndexSchedulers.get(resolve(cwd))?.notifyToolWrite({ path: writePath });
@@ -908,7 +929,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         const ciCmd = hctx.rawCommand ?? hctx.callDetail;
         if (hctx.status === 'done' && cwd && hctx.toolName === 'exec' && ciCmd && live.ciWatchService) {
           const ciCwd = hctx.toolCwd ? resolve(cwd, hctx.toolCwd) : cwd;
-          void live.ciWatchService.autoMintFromCommand(ciCmd, ciCwd, { projectOf: projectOfPush(hctx.sessionId) }).catch(() => {});
+          void live.ciWatchService.autoMintFromCommand(ciCmd, ciCwd, watchOfPush(hctx.sessionId)).catch(() => {});
         }
         if (live.observeService) {
           live.observeService.recordSpan({
@@ -944,6 +965,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const builtinCoreTools = createBuiltinCoreTools({
       secretResolver: (k) => secrets.resolveRef(k),
       sessionState: coreToolState,
+      readAttachment: (sessionId, idAndName) => readAttachment(sink, dataDir, sessionId, idAndName),
       onDelegate: async (req) => spawnDelegatedSession(req),
       onDelegateWait: async (req) => {
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
@@ -986,7 +1008,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 : last?.deliveryState === 'cancelled'
                   ? 'cancelled'
                   : 'completed';
-            return { content: capDelegateOutput(last?.content ?? ''), status };
+            return { content: capDelegateOutput(lastReplyText(sink, req.childSessionId)), status };
           } catch {
             return { content: '', status: 'cancelled' };
           }
@@ -1001,7 +1023,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ...(currentChild.branchName ? { branchName: currentChild.branchName } : {}),
           };
         };
-        if ((child.status === 'idle' || child.status === 'closed') && !child.activeTurnId) {
+        if ((child.status === 'idle' || child.status === 'closed') && !child.activeTurnId && !engine.isCutOffByPause(child.id)) {
           const last = readLastAssistant();
           return {
             sessionId: child.id,
@@ -1049,12 +1071,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const unsub = sink.subscribe((env) => {
             if (env.sessionId !== child.id && !(env.event.type === 'session.deleted' && env.event.sessionId === child.id)) return;
             if (env.event.type === 'turn.completed') {
-              finish({ sessionId: child.id, status: 'completed', content: env.event.content });
+              finish({ sessionId: child.id, status: 'completed', content: lastReplyText(sink, child.id) });
             } else if (env.event.type === 'turn.failed') {
               finish({ sessionId: child.id, status: 'failed', content: env.event.error });
             } else if (env.event.type === 'turn.cancelled') {
-              // Stopped for an instruction, it goes on with that.
-              if (!env.event.isSteered) finish({ sessionId: child.id, status: 'cancelled', content: env.event.partialContent });
+              // Stopped for an instruction, it goes on with that; paused, it goes on when it is resumed.
+              if (!env.event.isSteered && !env.event.isPaused) finish({ sessionId: child.id, status: 'cancelled', content: env.event.partialContent });
             } else if (env.event.type === 'session.deleted') {
               finish({ sessionId: child.id, status: 'cancelled', content: 'Delegated session deleted' });
             } else if (
@@ -1087,7 +1109,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const latestChild = sink.isClosed() ? undefined : sink.getSession(child.id);
           if (!latestChild) {
             finish({ sessionId: child.id, status: 'cancelled', content: 'Delegated session deleted' });
-          } else if ((latestChild.status === 'idle' || latestChild.status === 'closed') && !latestChild.activeTurnId) {
+          } else if (
+            (latestChild.status === 'idle' || latestChild.status === 'closed') && !latestChild.activeTurnId && !engine.isCutOffByPause(child.id)
+          ) {
             const last = readLastAssistant();
             finish({
               sessionId: child.id,
@@ -1130,6 +1154,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       return store;
     };
     tools.registerAll(createCodebaseTools(getCodeIndexForWorkspace));
+    if (daemon.connections) tools.registerAll(connectionTools(daemon.connections));
 
     // QuickJS-WASM codemode tools routed through full `engine.gateToolAction` (hooks, turnInputParty, goodvibesHomes, PolicyGate)
     tools.registerAll(
@@ -1140,7 +1165,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const tool = tools.get(toolName, ctx.sessionId);
           if (!tool) throw new Error(`Unknown tool "${toolName}"`);
           const repaired = await tools.prepareArguments(toolName, args, { judgmentPort: ctx.judgmentPort });
-          const parsed = tool.inputSchema.parse(repaired.args);
+          const parsed = readToolInput(tool.inputSchema, repaired.args);
           const desc = tool.describeActivity(parsed, { sessionId: ctx.sessionId, workspaceRoot: ctx.workspaceRoot });
           const sess = sink.getSession(ctx.sessionId);
           const rawInputObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
@@ -1194,7 +1219,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             throw new Error(`Codemode sub-tool "${tool.name}" blocked by policy: ${gate.reason}`);
           }
           const effectiveArgs = gate.updatedInput
-            ? tool.inputSchema.parse(gate.updatedInput)
+            ? readToolInput(tool.inputSchema, gate.updatedInput)
             : parsed;
           const requireOsContainment = ctx.requireOsContainment || policy.requiresOsContainment();
           const allowSubToolNetworkOnce = gate.allowNetworkOnce === true && gate.isolateNetwork === false && ctx.isolateNetwork !== true;
@@ -1262,7 +1287,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             throw new Error(thrownMsg);
           }
           const toolEndMs = Date.now();
-          if (out.ok && (tool.name === 'write' || tool.name === 'edit' || tool.name === 'multi_edit' || tool.name === 'undo_edit')) {
+          if (out.ok && (tool.name === 'write' || tool.name === 'edit' || tool.name === 'multi_edit' || tool.name === 'undo_edit' || tool.writesPath)) {
             const reindexInput = tool.name === 'undo_edit' && out.summary ? { path: out.summary } : effectiveArgs;
             codeIndexSchedulers.get(resolve(ctx.workspaceRoot))?.notifyToolWrite(reindexInput);
             const argPath = effectiveArgs && typeof effectiveArgs === 'object' && !Array.isArray(effectiveArgs)
@@ -1332,7 +1357,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               void live.ciWatchService.autoMintFromCommand(
                 rawCmd,
                 rawCwd ? resolve(ctx.workspaceRoot, rawCwd) : ctx.workspaceRoot,
-                { projectOf: projectOfPush(ctx.sessionId) },
+                watchOfPush(ctx.sessionId),
               ).catch(() => {});
             }
           }
@@ -1476,13 +1501,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
   };
 
-  /** Counts what a turn has used, or a program outside any turn, for the session. */
-  const bookUsage = (sessionId: string, driverId: DriverId, model: string, usage: DriverTurnUsage): void => {
-    if (live.daemonStopped || sink.isClosed() || !(usage.inputTokens > 0 || usage.outputTokens > 0 || (usage.costUsd ?? 0) > 0)) return;
+  /** Counts what a turn has used, or a program outside any turn, for the session. The answer is the id of the record. */
+  const bookUsage = (sessionId: string, driverId: DriverId, model: string, usage: DriverTurnUsage): string | undefined => {
+    if (live.daemonStopped || sink.isClosed() || !(usage.inputTokens > 0 || usage.outputTokens > 0 || (usage.costUsd ?? 0) > 0)) return undefined;
     const entry = activeDriverSessions.get(sessionId);
     const program = driverId !== 'native' && entry?.session.driverId === driverId ? entry : undefined;
     try {
-      usageHistory.record({
+      return usageHistory.record({
         ...usage,
         sessionId,
         driverId,
@@ -1491,7 +1516,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         folder: resolveSessionCwd(sessionId),
         model,
       });
-    } catch { /* ignore ledger write failure */ }
+    } catch {
+      return undefined;
+    }
   };
 
   const wireTurnExecutor = (): void => {
@@ -1513,6 +1540,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       let resolvedDriverId: DriverId = ctx.session.driverId;
       let recordedModel: string | undefined = ctx.session.model;
       let latestUsage: DriverTurnUsage | undefined;
+      let usageRecordId: string | undefined;
       const turnStartedAt = Date.now();
       let turnSpanStatus: 'ok' | 'error' = 'error';
       /** The program already does this turn and is sent nothing. */
@@ -1618,11 +1646,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const nonOwner = ov?.turnInputParty?.party === 'other';
           const named = driver.id === 'acp' ? acpSelection(effectiveModel) : { model: effectiveModel };
           const acpAgentId = driver.id === 'acp' ? ov?.acpAgentId?.trim() || named.acpAgentId : undefined;
-          const profileId = sessionProfileId(sink, ctx.session, driver.id, acpAgentId);
-          // What the program has already done by itself is shown on any account.
-          const refusal = isHeld ? undefined : programAccounts.refusal(driver.id, { acpAgentId, profileId }, ctx.session.projectId);
+          const program = { driverId: driver.id, acpAgentId };
+          // What the program has already done by itself is shown in any case.
+          const refusal = isHeld ? undefined : programAccounts.refusal(program, ctx.session.projectId);
           if (refusal) throw new Error(refusal);
-          const accountSettings = programAccounts.startNow({ acpAgentId, profileId }, driver.id)?.fingerprint;
+          const accountSettings = programAccounts.startNow(program)?.fingerprint;
           const reasoning = ov?.reasoningEffort
             ?? chosen.reasoningEffort
             ?? sink.getSetting<string | undefined>(effortSettingKey(driver.id, acpAgentId), undefined)
@@ -1631,7 +1659,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const systemPrompt = [baseSystemPrompt, ov?.systemPrompt]
             .filter((s): s is string => Boolean(s && s.trim()))
             .join('\n\n') || undefined;
-          return { ov, effPermMode, autonomyLevel, nonOwner, reasoning, profileId, accountSettings, systemPrompt, acpAgentId, driverModel: named.model };
+          return { ov, effPermMode, autonomyLevel, nonOwner, reasoning, accountSettings, systemPrompt, acpAgentId, driverModel: named.model };
         };
         let liveSec = await readLiveSessionSecurity();
         let cached = activeDriverSessions.get(ctx.session.id);
@@ -1648,8 +1676,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         /** What the user has picked in place of the program that runs. */
         const pickedInstead = (entry: ActiveDriverSessionEntry, sec: Awaited<ReturnType<typeof readLiveSessionSecurity>>): string | undefined => {
           if (entry.session.driverId !== driver.id) return programAsking(driver.id);
-          if (driver.id === 'acp' && entry.acpAgentId !== sec.acpAgentId) return 'another agent';
-          return entry.profileId === sec.profileId ? undefined : 'another account';
+          return driver.id === 'acp' && entry.acpAgentId !== sec.acpAgentId ? 'another agent' : undefined;
         };
         /** What the user has changed that the program only takes over by starting again; it goes on with its conversation. */
         const changedForNewStart = (entry: ActiveDriverSessionEntry, sec: Awaited<ReturnType<typeof readLiveSessionSecurity>>): string | undefined => {
@@ -1810,7 +1837,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ),
             );
           const before: Pick<DriverSessionOptions, 'history' | 'historyTokens'> = driver.id === 'native'
-            ? { history: await withFileTexts(dataDir, ctx.session.id, storedConversation(sink, ctx.session.id, ctx.turnId)) }
+            ? { history: await withFileTexts(dataDir, ctx.session.id, storedConversation(sink, dataDir, ctx.session.id, ctx.turnId)) }
             : await earlierMessages(dataDir, ctx.session.id, priorRecords.map(asHistory), modelChoices.historyTokens(ctx.session));
           const MAX_STARTUP_SECURITY_RETRIES = 2;
           let startedSession: DriverSession | undefined;
@@ -1831,7 +1858,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               throw new Error(`Session paused via fleet.pause before driver start: ${ctx.session.id}`);
             }
             const attemptMcpGen = live.mcpConfigGeneration;
-            const problem = await programAccounts.problem(driver.id, liveSec);
+            const problem = await programAccounts.problem({ driverId: driver.id, acpAgentId: liveSec.acpAgentId });
             if (problem) throw new Error(problem);
             liveSec = await readLiveSessionSecurity();
             const {
@@ -1840,13 +1867,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               autonomyLevel: attemptLevel,
               nonOwner: attemptNonOwner,
               reasoning: attemptReasoning,
-              profileId: attemptProfileId,
               accountSettings: attemptAccountSettings,
               systemPrompt: attemptSystemPrompt,
               acpAgentId: attemptAcpAgentId,
               driverModel: attemptDriverModel,
             } = liveSec;
-            const place = programAccounts.conversationPlace(driver.id, liveSec);
+            const place = programAccounts.conversationPlace({ driverId: driver.id, acpAgentId: attemptAcpAgentId });
             if (driver.id === 'acp' && attemptAcpAgentId) {
               daemon.execution?.syncAcpRegistryFromSink();
             }
@@ -1855,7 +1881,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               attemptNonOwner || (driver.id === 'native' && attemptPermMode === 'plan')
                 ? []
                 : daemon.collectDriverMcpSpecs(driver.id, ctx.session.id);
-            const leftOutServers = programServers.leftOut(driver.id, attemptProfileId);
+            const leftOutServers = programServers.leftOut(driver.id);
             const sessionWsCtx = daemon.execution?.getSessionWorkspaceContext(ctx.session.id);
             const effectiveTurnInputParty = attemptOv?.turnInputParty;
             // The conversation is no longer that of the transcript once a rewind or another branch has
@@ -1865,7 +1891,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               : idleDriverSessions.earlierConversation(ctx.session.id, driver.id, attemptAcpAgentId);
             const shared = earlier && sharedPart(earlier, storedMessages);
             const resume = shared
-              ? resumeFor(earlier, { profileId: attemptProfileId, place, cwd, isNonOwner: attemptNonOwner })
+              ? resumeFor(earlier, { place, cwd, isNonOwner: attemptNonOwner })
               : undefined;
             reopened = resume && shared ? { ...earlier!, lastMessageId: shared.lastMessageId } : undefined;
             const startSessionPromise = driver.startSession({
@@ -1884,6 +1910,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ? {}
                 : {
                     promptSuggestions: wantsSuggestion === true,
+                    // A daemon that ends in the middle of this reply goes on with it in the same conversation.
+                    onConversationNamed: () => { idleDriverSessions.rememberCurrent(ctx.session.id, driver.id); },
                     onBackgroundWork: () => {
                       idleDriverSessions.rememberCurrent(ctx.session.id, driver.id);
                       void programActivities.refresh(ctx.session.id);
@@ -1910,7 +1938,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               model: attemptDriverModel,
               permissionMode: attemptPermMode,
               autonomyLevel: attemptLevel,
-              ...(attemptProfileId ? { profileId: attemptProfileId } : {}),
               ...(effectiveTurnInputParty ? { turnInputParty: effectiveTurnInputParty } : {}),
               ...(attemptReasoning ? { reasoningEffort: attemptReasoning } : {}),
               ...(chosen.options?.length ? { options: chosen.options } : {}),
@@ -1974,7 +2001,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               const boundaryChanged =
                 (driver.id === 'native' ? latest.effPermMode !== attemptPermMode : !sameProgramMode(latest.autonomyLevel, attemptLevel))
                 || (!attemptNonOwner && latest.nonOwner)
-                || latest.profileId !== attemptProfileId
                 || latest.accountSettings !== attemptAccountSettings
                 || latest.systemPrompt !== attemptSystemPrompt
                 || latest.reasoning !== attemptReasoning
@@ -2006,7 +2032,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 autonomyLevel: attemptLevel,
                 nonOwner: attemptNonOwner,
                 reasoning: attemptReasoning,
-                profileId: attemptProfileId,
                 accountSettings: attemptAccountSettings,
                 systemPrompt: attemptSystemPrompt,
                 acpAgentId: attemptAcpAgentId,
@@ -2024,7 +2049,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           cached = {
             session: startedSession,
             model: effectiveModel,
-            profileId: liveSec.profileId,
             accountSettings: liveSec.accountSettings,
             place: startedPlace,
             cwd,
@@ -2097,8 +2121,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           return Boolean(current && current.status !== 'closed' && current.activeTurnId === ctx.turnId);
         };
 
-        const emitUsageIfChanged = (u: DriverTurnUsage): void => {
+        let lateCostUsd: number | undefined;
+        const emitUsageIfChanged = (said: DriverTurnUsage): void => {
           if (!isCurrentTurnActive()) return;
+          const u = lateCostUsd !== undefined && said.costUsd === undefined ? { ...said, costUsd: lateCostUsd } : said;
           const isCounted = latestUsage !== undefined
             && latestUsage.inputTokens === u.inputTokens
             && latestUsage.outputTokens === u.outputTokens
@@ -2353,7 +2379,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           /** Keeps what the model was given, so that the session can be opened with it again. */
           const onConversation: NativeDriverTurnCallbacks['onConversation'] = (messages, summaryId) => {
             if (sink.isClosed() || !sink.getMessage(ctx.userMessageId)) return;
-            keepConversation(sink, { sessionId: ctx.session.id, turnId: ctx.turnId }, messages, { startsTurn: !isConversationKept, summaryId });
+            keepConversation(sink, dataDir, { sessionId: ctx.session.id, turnId: ctx.turnId }, messages, { startsTurn: !isConversationKept, summaryId });
             isConversationKept = true;
             program.seenThrough = ctx.assistantMessageId;
           };
@@ -2381,11 +2407,16 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             const note = modelChoices.leaveOut(ctx.session.id, ctx.session.model, refused, why);
             if (note) sayNote(`options-refused-${ctx.turnId}-${refused.map(({ id }) => id).join('-')}`, note);
           };
+          let notesOnFiles = 0;
           const turnCallbacks: NativeDriverTurnCallbacks = {
             ...(attachments.length > 0 ? { attachments } : {}),
+            onNote: (note) => sayNote(`files-${ctx.turnId}-${++notesOnFiles}`, note),
             userMessageId: ctx.userMessageId,
             assistantMessageId: ctx.assistantMessageId,
-            ...(driver.id === 'native' ? { userText: sink.getMessage(ctx.userMessageId)?.content ?? ctx.prompt } : {}),
+            ...(driver.id === 'native' ? {
+              userText: sink.getMessage(ctx.userMessageId)?.content ?? ctx.prompt,
+              lastModel: transcript.findLast((m) => m.role === 'assistant' && m.model !== undefined && m.id !== ctx.assistantMessageId)?.model,
+            } : {}),
             title: conversationTitle(sink.getSession(ctx.session.id)?.title ?? ctx.session.title, transcript),
             ...(ctx.continuation?.continuesReply ? { continuesCutOff: true } : {}),
             onPromptSent,
@@ -2460,9 +2491,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             onUsage: (u) => {
               emitUsageIfChanged(u);
             },
+            onLateCost: (costUsd) => {
+              if (live.daemonStopped || sink.isClosed() || !latestUsage) return;
+              lateCostUsd = costUsd;
+              latestUsage = { ...latestUsage, costUsd };
+              engine.addLateCost(ctx.session.id, ctx.turnId, costUsd);
+              if (activeFleetNodeId) fleet.recordUsage(activeFleetNodeId, { costUsd, costSource: 'provider' });
+              if (usageRecordId) usageHistory.recordCost(usageRecordId, costUsd);
+            },
             onUsageLimitsUpdate: (limits) => {
               if (live.daemonStopped || sink.isClosed()) return;
-              harnessProviderService.ingestLiveUsage(driver.id, limits, program.profileId);
+              harnessProviderService.ingestLiveUsage(driver.id, limits);
             },
             onLateReply: (text) => {
               if (live.daemonStopped) return;
@@ -2476,8 +2515,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             },
             onServerNeedsSignIn: (name) => {
               if (!isCurrentTurnActive()) return;
-              const { profileId } = program;
-              const server = { driverId: driver.id, ...(profileId ? { profileId } : {}), name };
+              const server = { driverId: driver.id, name };
               if (!programServers.noteMissingSignIn(ctx.session.id, server)) return;
               const at = Date.now();
               engine.emitToolCall(ctx.session.id, ctx.turnId, {
@@ -2504,6 +2542,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 if (!countedCalls.has(tool.callId)) fleet.recordUsage(activeFleetNodeId, { toolCallCount: 1 });
                 countedCalls.add(tool.callId);
               }
+            },
+            onToolProgress: (callId, progress, since) => {
+              if (isCurrentTurnActive()) engine.emitToolProgress(ctx.session.id, ctx.turnId, callId, progress, since);
             },
             onToolResult: (callId, status, detail, error, output) => {
               if (!isCurrentTurnActive()) return undefined;
@@ -2605,7 +2646,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             });
           } catch { /* ignore span write failure */ }
         }
-        if (latestUsage) bookUsage(ctx.session.id, resolvedDriverId, loggedModel, latestUsage);
+        if (latestUsage) usageRecordId = bookUsage(ctx.session.id, resolvedDriverId, loggedModel, latestUsage);
         activeTurnSignalsByTurnId.delete(ctx.turnId);
         if (activeTurnSignalsBySessionId.get(ctx.session.id)?.turnId === ctx.turnId) {
           activeTurnSignalsBySessionId.delete(ctx.session.id);
@@ -2812,18 +2853,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const fullPrompt = priorSummary ? `Previous step outputs:\n${priorSummary}\n\nTask (${step.name}):\n${step.prompt}` : step.prompt;
     const earlier = context?.continueIn ? sink.getSession(context.continueIn) : undefined;
     const interrupted = earlier && earlier.status !== 'closed' ? earlier : undefined;
-    if (!interrupted) {
-      await runPreSessionHooks({
-        projectId: project.id,
-        title: `Workflow: ${step.name}`,
-        cwd: project.path,
-        source: 'workflow',
-      });
-    }
+    const tellWarnings = interrupted ? undefined : await runPreSessionHooks({
+      projectId: project.id,
+      title: `Workflow: ${step.name}`,
+      cwd: project.path,
+      source: 'workflow',
+    });
     const sess = interrupted ?? engine.createSession({ projectId: project.id, title: `Workflow: ${step.name}` });
     // The steps of a run find what the ones before them have put into `/tmp`.
     const sharesWith = context?.callerSessionId ?? context?.runId;
     if (sharesWith) shareSessionFolder(sharesWith, sess.id, dataDir);
+    tellWarnings?.(sess.id);
     context?.onSession?.(sess.id);
     stepCallStorage.getStore()?.onSession?.(sess.id);
     // Prevent workflow-generated turns from re-triggering `mod-triggers` in a loop
@@ -2840,11 +2880,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       engine.setSessionInteractiveOwner(sess.id, true);
     }
     const { stillToCome, lastReply } = interrupted
-      ? leftOff(sink, interrupted)
+      ? leftOff(engine, interrupted)
       : { stillToCome: false, lastReply: undefined };
     if (lastReply?.deliveryState === 'sent') {
       snapshotWorkflowRunExposure(context?.runId, sess.id, stepLineage);
-      return lastReply.content;
+      return lastReplyText(sink, sess.id);
     }
     const stepClock: PausableTimerClock<unknown> = timerClock ?? {
       now: daemon.clockNow,
@@ -2884,6 +2924,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             sessionId: sess.id,
             getSession: (id) => (live.daemonStopped || sink.isClosed() ? undefined : sink.getSession(id)),
             isTurnRunning: (id) => engine.isTurnRunning(id),
+            isPaused: (id) => engine.isCutOffByPause(id),
             onHang: () => stopStep(TURN_HUNG),
           })
         : createApprovalAwareStepTimeout({
@@ -2891,6 +2932,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             sessionId: sess.id,
             timeoutMs: ownTimeoutMs,
             isStopped: () => live.daemonStopped,
+            isPaused: () => engine.isCutOffByPause(sess.id),
             clock: stepClock,
             manualFeed: true,
             onTimeout: () => stopStep('timed out'),
@@ -2905,14 +2947,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         if (ev.type === 'turn.completed') {
           settled = true;
           cleanup();
-          resolveStep(ev.content);
+          resolveStep(lastReplyText(sink, sess.id));
         } else if (ev.type === 'turn.failed') {
           settled = true;
           cleanup();
           rejectStep(new Error(ev.error));
         } else if (ev.type === 'turn.cancelled') {
-          // Stopped for an instruction, it goes on with that.
-          if (ev.isSteered) return;
+          // Stopped for an instruction, it goes on with that; paused, it goes on when it is resumed.
+          if (ev.isSteered || ev.isPaused) return;
           settled = true;
           cleanup();
           rejectStep(new Error('Workflow step cancelled'));
@@ -2961,8 +3003,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
     const rawArgs = step.toolInput ?? {};
     const repaired = await tools.prepareArguments(tool.name, rawArgs, { judgmentPort: live.currentJudgmentPort });
-    const parsed = tool.inputSchema.parse(repaired.args);
-    await runPreSessionHooks({
+    const parsed = readToolInput(tool.inputSchema, repaired.args);
+    const tellWarnings = await runPreSessionHooks({
       projectId: project.id,
       title: `Workflow tool: ${step.name}`,
       cwd: project.path,
@@ -2970,6 +3012,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     });
     const sess = engine.createSession({ projectId: project.id, title: `Workflow tool: ${step.name}` });
     shareSessionFolder(context.callerSessionId ?? context.runId, sess.id, dataDir);
+    tellWarnings(sess.id);
     context.onSession?.(sess.id);
     stepCallStorage.getStore()?.onSession?.(sess.id);
     markTriggerOrigin(sess.id);
@@ -3051,13 +3094,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     let result: Awaited<ReturnType<typeof tool.execute>>;
     const wfWsCtx = daemon.execution?.getSessionWorkspaceContext(sess.id);
     try {
-      result = await tool.execute(gate.updatedInput ? tool.inputSchema.parse(gate.updatedInput) : parsed, {
+      result = await tool.execute(gate.updatedInput ? readToolInput(tool.inputSchema, gate.updatedInput) : parsed, {
         sessionId: sess.id,
         workspaceRoot: project.path,
         ...(wfWsCtx && wfWsCtx.additionalWorkspaceRoots.length > 0 ? { additionalWorkspaceRoots: wfWsCtx.additionalWorkspaceRoots } : {}),
         ...(wfWsCtx && wfWsCtx.readOnlyWorkspaceRoots.length > 0 ? { readOnlyWorkspaceRoots: wfWsCtx.readOnlyWorkspaceRoots } : {}),
         ...(isReadOnlySession({ engine, sink, policy }, sess.id) ? { isReadOnlySession: true } : {}),
         signal: combinedSignal,
+        onProgress: (said, since) => engine.emitToolProgress(sess.id, turnId, callId, said, since),
         exposure,
         taintLedger: policy.taintLedger,
         judgmentPort: live.currentJudgmentPort,

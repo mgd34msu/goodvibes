@@ -173,6 +173,60 @@ describe('MCP OAuth callback route (/api/mcp/oauth/callback) & context.autoCompa
     }
   });
 
+  test('a sign-in that was renewed for a change that then failed is kept, because the old one is used up', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-daemon-mcp-renewed-'));
+    let current = 1;
+    let failsToList = false;
+    const mcpServer = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req): Promise<Response> {
+        if (new URL(req.url).pathname === '/token') {
+          const usable = new URLSearchParams(await req.text()).get('refresh_token') === `refresh-${current}`;
+          if (!usable) return Response.json({ error: 'invalid_grant' }, { status: 400 });
+          current += 1;
+          return Response.json({ access_token: `access-${current}`, refresh_token: `refresh-${current}`, token_type: 'Bearer', expires_in: 3600 });
+        }
+        if (req.headers.get('authorization') !== `Bearer access-${current}`) return new Response(null, { status: 401 });
+        const body = (await req.json()) as { readonly id?: number; readonly method?: string };
+        if (body.id === undefined) return new Response(null, { status: 202 });
+        if (body.method === 'tools/list' && failsToList) return new Response(null, { status: 500 });
+        const result = body.method === 'initialize'
+          ? { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'signed', version: '1.0.0' } }
+          : { tools: [{ name: 'ping', description: 'Ping', inputSchema: { type: 'object', properties: {} } }] };
+        return Response.json({ jsonrpc: '2.0', id: body.id, result });
+      },
+    });
+    const origin = `http://127.0.0.1:${mcpServer.port}`;
+    const daemon = await startDaemon({ port: 0, dataDir: dir, dbPath: ':memory:', writeDiscoveryFile: false, managedPolicy: null });
+
+    try {
+      daemon.secrets.set(mcpOAuthSecretKey('signed'), JSON.stringify({
+        accessToken: 'access-1', refreshToken: 'refresh-1', tokenType: 'Bearer', resource: `${origin}/mcp`, issuer: origin,
+        clientId: 'client-1', tokenEndpoint: `${origin}/token`, tokenEndpointAuthMethod: 'none',
+      }), 'daemon-needed');
+      const added = await callRpc(daemon.url, daemon.token, 'mcp.servers.add', { id: 'signed', transport: 'http', url: `${origin}/mcp` });
+      expect(added.ok).toBe(true);
+
+      // The access token runs out and is renewed for the change, which then fails.
+      daemon.secrets.set(mcpOAuthSecretKey('signed'), daemon.secrets.get(mcpOAuthSecretKey('signed'))!.replace('access-1', 'access-0'), 'daemon-needed');
+      failsToList = true;
+      const changed = await callRpc(daemon.url, daemon.token, 'mcp.servers.add', { id: 'signed', headers: { 'X-Team': '2' }, replace: true });
+      expect(changed.ok).toBe(false);
+      expect(current).toBe(2);
+
+      failsToList = false;
+      const reconnected = await callRpc(daemon.url, daemon.token, 'mcp.servers.reconnect', { id: 'signed' });
+      expect(reconnected.message).toBeUndefined();
+      expect(reconnected.ok).toBe(true);
+      expect(current).toBe(2);
+    } finally {
+      await daemon.stop();
+      mcpServer.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('session.compact preserves structured compaction + snapshot restore, incorporates optional focus instructions, and reports already-compact sessions cleanly', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-daemon-compact-focus-'));
     const daemon = await startDaemon({

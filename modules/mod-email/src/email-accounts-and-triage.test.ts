@@ -15,14 +15,13 @@ import {
   decodeMimeBody,
   decodeRfc2047,
   fetchRecentViaImap,
-  listAttachments,
   parseBodyStructure,
   parseImapIdleNotice,
   parseImapSelectMetadata,
   parseImapUidFetchLine,
   parseSpecialUseMailboxes,
+  readMailContent,
   resolveSafeTrashMailbox,
-  selectBodyParts,
   sendViaSmtp,
   stripHtmlToText,
   type EmailSecretStorePort,
@@ -40,20 +39,17 @@ function memorySecrets(): EmailSecretStorePort & { readonly map: Map<string, str
 }
 
 describe('mod-email', () => {
-  test('MIME BODYSTRUCTURE parser, RFC 2047, transfer decoding, and RFC 5322 multipart composition work cleanly', () => {
+  test('MIME BODYSTRUCTURE parser, RFC 2047, transfer decoding, and RFC 5322 multipart composition work cleanly', async () => {
     const bs =
       '((("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "QUOTED-PRINTABLE" 120 4)("TEXT" "HTML" ("CHARSET" "UTF-8") NIL NIL "BASE64" 340 8) "ALTERNATIVE")("APPLICATION" "PDF" ("NAME" "=?UTF-8?B?aW52b2ljZS5wZGY=?=") NIL NIL "BASE64" 4096 NIL ("ATTACHMENT" ("FILENAME" "=?UTF-8?B?aW52b2ljZS5wZGY=?="))) "MIXED")';
-    const parts = parseBodyStructure(bs);
-    expect(parts.length).toBe(3);
-
-    const body = selectBodyParts(parts);
-    expect(body.plain?.section).toBe('1.1');
-    expect(body.html?.section).toBe('1.2');
-
-    const atts = listAttachments(parts);
-    expect(atts.length).toBe(1);
-    expect(atts[0]?.filename).toBe('invoice.pdf');
-    expect(atts[0]?.section).toBe('2');
+    const fetched: string[] = [];
+    const content = await readMailContent(parseBodyStructure(bs)!, async (part) => {
+      fetched.push(part.section);
+      return { text: 'The invoice\r\n' };
+    });
+    expect(fetched).toEqual(['1.1']);
+    expect(content.text).toBe('The invoice');
+    expect(content.files.map(({ part, at }) => [part.section, part.filename, at])).toEqual([['2', 'invoice.pdf', 11]]);
 
     // RFC 2047 decoding (?B? and ?Q?)
     expect(decodeRfc2047('=?UTF-8?B?SGVsbG8gV29ybGQ=?=')).toBe('Hello World');
@@ -233,7 +229,7 @@ describe('mod-email', () => {
       contentBase64: Buffer.from('%PDF-1.4').toString('base64'),
     });
     expect(svc.listEmailAttachments(thread[0]!.id).length).toBe(1);
-    const downloaded = svc.getAttachment(att.id, 'sess-att');
+    const downloaded = await svc.getAttachment(att.id, 'sess-att');
     expect(downloaded.filename).toBe('receipt.pdf');
     expect(exposure.isExposed('sess-att')).toBe(true);
 
@@ -1041,9 +1037,9 @@ describe('mod-email', () => {
         contentBase64: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]).toString('base64'),
       });
 
-      svc.getAttachment(txtAtt.id, 'sess-att-r4');
-      svc.getAttachment(csvAtt.id, 'sess-att-r4');
-      svc.getAttachment(pngAtt.id, 'sess-att-r4');
+      await svc.getAttachment(txtAtt.id, 'sess-att-r4');
+      await svc.getAttachment(csvAtt.id, 'sess-att-r4');
+      await svc.getAttachment(pngAtt.id, 'sess-att-r4');
 
       const sources = taintLedger.getSources('sess-att-r4');
       const txtSrc = sources.find((s) => s.origin === 'attachment:notes.txt');
@@ -2209,7 +2205,7 @@ describe('mod-email', () => {
         }),
       });
       expect(fetched.length).toBe(1);
-      expect(fetched[0]?.attachmentNames).toEqual(['report 1.pdf']);
+      expect(fetched[0]?.attachments?.map((a) => a.filename)).toEqual(['report 1.pdf']);
       expect(fetched[0]?.body).toBe('Hello from part 1!');
 
       // P2-3a/b: Cursor explicit resets: lastUid=0 on uidValidityReset and history_id=NULL on Gmail 404 empty fallback
@@ -3382,7 +3378,8 @@ describe('mod-email', () => {
           const tag = line.split(' ')[0]!;
           if (line.includes(' SELECT ')) sock.write(`* ${mailbox.size} EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n`);
           const wanted = /UID FETCH ([\d,]+|\d+:\*) /.exec(line)?.[1];
-          if (wanted && !wanted.includes(':')) fetched.push(wanted);
+          // Attachments are looked up beside this, by the structure alone
+          if (wanted && !wanted.includes(':') && line.includes('BODY.PEEK[')) fetched.push(wanted);
           let seq = 0;
           for (const [uid, text] of line.includes(' FETCH ') ? mailbox : []) {
             seq += 1;
@@ -3420,7 +3417,8 @@ describe('mod-email', () => {
       svc.dispose();
       // What 4.3.0 left behind: the date of the fetch, a cut text, and no mark. Mail 3 is from before a renumbering.
       db.exec("UPDATE mod_emails SET received_at = 1796000000000, body = 'The whole'; UPDATE mod_emails SET id = 'ext_earlier' WHERE uid = 3");
-      db.exec("DROP INDEX idx_emails_reread; ALTER TABLE mod_emails DROP COLUMN reread_tries; DELETE FROM schema_migrations WHERE namespace = 'mod-email' AND version = 2");
+      db.exec("DROP INDEX idx_emails_attachment_tries; ALTER TABLE mod_emails DROP COLUMN attachment_tries; ALTER TABLE mod_email_attachments DROP COLUMN remote_place");
+      db.exec("DROP INDEX idx_emails_reread; ALTER TABLE mod_emails DROP COLUMN reread_tries; DELETE FROM schema_migrations WHERE namespace = 'mod-email' AND version >= 2");
       mailbox.delete(2);
       mailbox.set(4, 'A new mail');
 

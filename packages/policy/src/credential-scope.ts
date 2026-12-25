@@ -172,7 +172,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'IRC_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels authenticates IRC server/SASL connections.' },
 
   // Active namespaced prefixes
-  { key: 'provider.pool.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Per-provider multi-credential rotation pool slots managed by daemon driver-native.' },
+  { key: 'provider.connection.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Keys of the proxies and model servers the user added, sent to their address alone by daemon driver-native.' },
   { key: 'cluster.worker.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon cluster worker node authentication tokens and credentials managed by mod-cluster.' },
   { key: 'push.apns.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon APNs signing keys and certificates for native iOS/macOS push notifications.' },
   { key: 'push.fcm.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon FCM service-account credentials for native Android push notifications.' },
@@ -199,6 +199,7 @@ export const INTERNAL_RESERVED_CREDENTIAL_PREFIXES: readonly CredentialScopeDecl
   { key: 'peer.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Outbound peer daemon bearer tokens stored and resolved server-side by the daemon.' },
   { key: 'peers.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Outbound peer daemon bearer tokens (alternate peers.* prefix) resolved server-side by the daemon.' },
   { key: 'peer_link.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Outbound peer daemon bearer tokens (alternate peer_link.* prefix) resolved server-side by the daemon.' },
+  { key: 'provider.pool.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Keys that 4.4 kept for a provider beside its own; those of a provider that is not there now are still stored.' },
 ];
 
 const INTERNAL_SECRET_REF_BLOCKED_PREFIXES: readonly string[] = [
@@ -211,6 +212,7 @@ const INTERNAL_SECRET_REF_BLOCKED_PREFIXES: readonly string[] = [
   'remote.relay.',
   'oidc.',
   'provider.pool.',
+  'provider.connection.',
   'email.account.',
   'calendar.account.',
   'calendar.subscription.',

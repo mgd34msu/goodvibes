@@ -1,23 +1,46 @@
 /**
- * Goes on with what outside programs were doing when GoodVibes or the program ended: a reply that was cut
- * off, and work left in the background whose result the program waits for.
+ * Goes on with what GoodVibes' own agent and outside programs were doing when GoodVibes or the program ended: a
+ * reply that was cut off, and work a program left in the background whose result it waits for.
  */
-import { CONTINUE_AFTER_RESTART, isSwitchOn, programKey, type SessionRecord } from '@goodvibes/contracts';
+import { CONTINUE_AFTER_RESTART, isSwitchOn, programKey, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { bringsResult, isCompactCommand } from '@goodvibes/driver-core';
 import type { CutOffTurn, EventSink, SessionEngine } from '@goodvibes/kernel';
+import type { ChannelReplies } from './channel-replies.ts';
 import type { DriverConversations, ReopenableConversation } from './driver-reopen.ts';
 
 const CONTINUE_REPLY =
   'GoodVibes was restarted while you were replying. Go on with that reply. What you had started by then may be done, half done or still at work: look before you do anything again that changes something, and if you cannot find out, tell me and leave it.';
 const CONTINUE_BACKGROUND_WORK = 'Your work in the background is gone: it was ended before it had finished. See how far it came, and begin anew with whatever of it the task still calls for.';
 
+/** Whether a turn goes on with a reply that a restart cut off. */
+export const goesOnAfterRestart = (message: MessageRecord | undefined): boolean => message?.content === CONTINUE_REPLY;
+
 /** Work that ends GoodVibes or its program each time is not taken up for ever. */
 const MAX_IN_A_ROW = 3;
 const IN_A_ROW_MS = 5 * 60_000;
 
+/** The sessions here that work on something for another of the user's machines. */
+export interface JobSessions {
+  /** `open` while that machine waits for it. */
+  readonly stateOf: (sessionId: string) => 'open' | 'over' | undefined;
+  /** Goes on with those that a restart cut off, through `goOnWithJob`. */
+  readonly goOn: () => void;
+}
+
+/** A reply that was cut off, and the message it was to. */
+interface CutOffReply {
+  readonly to: MessageRecord;
+  readonly reply: MessageRecord;
+  readonly prompt: string;
+  /** How often in a row GoodVibes has ended by itself while it was written. */
+  readonly crashes: number;
+}
+
 export class CutOffWork {
   /** When the work a program lost was taken up again, by session. */
   private readonly takenUp = new Map<string, readonly number[]>();
+  /** The replies that the last end of GoodVibes cut off, by session; none until it has started. */
+  private cutOff: ReadonlyMap<string, CutOffTurn> | undefined;
 
   constructor(
     private readonly engine: SessionEngine,
@@ -25,17 +48,49 @@ export class CutOffWork {
     private readonly conversations: DriverConversations,
     /** Whether the account of the session takes messages and has this conversation. */
     private readonly canGoOnIn: (session: SessionRecord, conversation: ReopenableConversation) => boolean,
-    /** Whether a session here worked on something for another of the user's machines. */
-    private readonly isJobOfAnother: (sessionId: string) => boolean = () => false,
+    private readonly jobs: JobSessions = { stateOf: () => undefined, goOn: () => {} },
+    /** Has what the session goes on with said where the reply to `cutOff`, or what it was at work on, was to be said. */
+    private readonly chats: Pick<ChannelReplies, 'goOn' | 'tellCutOff'> = {
+      goOn: (_sessionId, _cutOff, send) => send(), tellCutOff: () => {},
+    },
   ) {}
+
+  /** Whether `goOnWithJob` can be asked. */
+  get hasStarted(): boolean {
+    return this.cutOff !== undefined;
+  }
 
   /** Call once, when the daemon has started and before queued messages go out. */
   continueAfterStart(cutOff: readonly CutOffTurn[]): void {
-    const running = new Set(cutOff.map((turn) => turn.sessionId));
-    for (const turn of cutOff) this.continueReply(turn);
-    for (const { sessionId, lastMessageId } of this.conversations.withBackgroundWork()) {
-      if (!running.has(sessionId)) this.continueBackgroundWork(sessionId, lastMessageId);
+    this.cutOff = new Map(cutOff.map((turn) => [turn.sessionId, turn]));
+    for (const turn of cutOff) {
+      if (turn.asked !== undefined) this.noteAsked(turn, turn.asked);
+      if (this.jobs.stateOf(turn.sessionId) !== 'open') this.continueReply(turn);
     }
+    this.jobs.goOn();
+    for (const { sessionId, lastMessageId } of this.conversations.withBackgroundWork()) {
+      if (!this.cutOff.has(sessionId)) this.continueBackgroundWork(sessionId, lastMessageId);
+    }
+  }
+
+  /**
+   * Goes on with the reply of an agent that another machine waits for. Gives the reason when that can't be, which is
+   * `otherwise` when no restart has cut the reply off.
+   */
+  goOnWithJob(session: SessionRecord, otherwise: string): string | undefined {
+    const turn = this.cutOff?.get(session.id);
+    const cutOff = turn && this.cutOffReply(turn);
+    if (!cutOff || session.status !== 'idle' || this.sink.listMessages(session.id).at(-1)?.id !== cutOff.reply.id) return otherwise;
+    const restarted = 'GoodVibes was restarted there while the agent worked on this';
+    if (!this.isSwitchedOn()) return `${restarted}, and "${CONTINUE_AFTER_RESTART.label}" is turned off there.`;
+    if (turn.asked !== undefined) {
+      return `GoodVibes was restarted there while the agent waited for your answer to ${turn.asked}. Send a message and the agent goes on here.`;
+    }
+    if (cutOff.crashes > MAX_IN_A_ROW) return `GoodVibes ended there ${cutOff.crashes} times in a row while the agent worked on this.`;
+    if (session.driverId !== 'native' && !this.conversationOf(session, turn.assistantMessageId)) {
+      return `${restarted}, and its program can't go on with the conversation.`;
+    }
+    return this.goOn(turn, cutOff) ? undefined : otherwise;
   }
 
   /** The program of a session that waits for its background work is gone, and the work with it. */
@@ -51,31 +106,67 @@ export class CutOffWork {
     const now = Date.now();
     const recent = (this.takenUp.get(sessionId) ?? []).filter((at) => at > now - IN_A_ROW_MS);
     if (recent.length >= MAX_IN_A_ROW) return;
-    if (this.engine.continueWork(sessionId, CONTINUE_BACKGROUND_WORK, false, { continuesReply: false, crashes: 0 })) {
+    if (this.chats.goOn(sessionId, undefined, () => this.engine.continueWork(sessionId, CONTINUE_BACKGROUND_WORK, false, { continuesReply: false, crashes: 0 }))) {
       this.takenUp.set(sessionId, [...recent, now]);
     }
   }
 
+  /** The question is gone with the restart. */
+  private noteAsked({ sessionId, turnId }: CutOffTurn, asked: string): void {
+    this.engine.addNote({
+      sessionId,
+      id: `asked_${turnId}`,
+      text: `GoodVibes was restarted while the agent waited for your answer to ${asked}. Send a message and the agent goes on.`,
+      tone: 'plain',
+    });
+  }
+
   private continueReply(turn: CutOffTurn): void {
+    // It goes on when the user resumes the session.
+    if (this.engine.isCutOffByPause(turn.sessionId)) return;
+    const cutOff = this.cutOffReply(turn);
+    if (!cutOff) return;
+    if (cutOff.crashes <= MAX_IN_A_ROW && !isCompactCommand(cutOff.prompt) && this.canContinue(turn)) this.goOn(turn, cutOff);
+    else this.chats.tellCutOff(turn.sessionId, cutOff.to.id, turn.turnId);
+  }
+
+  private cutOffReply(turn: CutOffTurn): CutOffReply | undefined {
+    const messages = this.sink.listMessages(turn.sessionId);
+    const at = messages.findIndex((message) => message.id === turn.assistantMessageId);
+    const reply = messages[at];
+    const prompt = messages.slice(0, Math.max(at, 0)).findLast((message) => message.role === 'user');
+    if (!reply || !prompt) return undefined;
+    return {
+      to: messages.find((message) => message.role === 'user' && message.turnId === turn.turnId) ?? prompt,
+      reply,
+      prompt: prompt.content,
+      crashes: turn.isStopped ? 0 : (turn.continuation?.crashes ?? 0) + 1,
+    };
+  }
+
+  private goOn({ sessionId, explicitOwnerTurn }: CutOffTurn, { to, reply, crashes }: CutOffReply): boolean {
+    return this.chats.goOn(sessionId, { to, reply }, () =>
+      this.engine.continueWork(sessionId, CONTINUE_REPLY, explicitOwnerTurn, { continuesReply: true, crashes }));
+  }
+
+  private canContinue(turn: CutOffTurn): boolean {
     // What it asked has gone unanswered, so it is for the user to go on.
-    const session = turn.isAsking ? undefined : this.sessionToContinue(turn.sessionId);
-    // The program has to have had the prompt, and still be the one the session uses.
-    if (!session || !this.conversationOf(session, turn.assistantMessageId)) return;
-    // The other machine hears that this one was restarted, and decides what becomes of it.
-    if (!turn.explicitOwnerTurn && this.isJobOfAnother(session.id)) return;
-    const messages = this.sink.listMessages(session.id);
-    const reply = messages.findIndex((message) => message.id === turn.assistantMessageId);
-    const prompt = messages.slice(0, Math.max(reply, 0)).findLast((message) => message.role === 'user');
-    if (!prompt || isCompactCommand(prompt.content)) return;
-    const crashes = turn.isStopped ? 0 : (turn.continuation?.crashes ?? 0) + 1;
-    if (crashes > MAX_IN_A_ROW) return;
-    this.engine.continueWork(session.id, CONTINUE_REPLY, turn.explicitOwnerTurn, { continuesReply: true, crashes });
+    const session = turn.asked !== undefined ? undefined : this.sessionToContinue(turn.sessionId);
+    if (!session) return false;
+    // A program has to have had the prompt, and still be the one the session uses.
+    if (session.driverId !== 'native' && !this.conversationOf(session, turn.assistantMessageId)) return false;
+    // The other machine has what became of its job.
+    return turn.explicitOwnerTurn || this.jobs.stateOf(session.id) === undefined;
+  }
+
+  private isSwitchedOn(): boolean {
+    return isSwitchOn(CONTINUE_AFTER_RESTART, this.sink.getSetting<unknown>(CONTINUE_AFTER_RESTART.key, undefined));
   }
 
   private sessionToContinue(sessionId: string): SessionRecord | undefined {
-    if (!isSwitchOn(CONTINUE_AFTER_RESTART, this.sink.getSetting<unknown>(CONTINUE_AFTER_RESTART.key, undefined))) return undefined;
+    if (!this.isSwitchedOn()) return undefined;
     const session = this.sink.getSession(sessionId);
-    if (!session || session.status !== 'idle' || session.driverId === 'native') return undefined;
+    if (!session || session.status !== 'idle' || this.engine.isCutOffByPause(sessionId)) return undefined;
     // Nobody waits any more for the answer to a channel, an agent or a workflow step.
     const isFromChannel = this.engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other';
     return isFromChannel || this.sink.isAgentSession(sessionId) ? undefined : session;

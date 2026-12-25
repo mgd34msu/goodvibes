@@ -1,23 +1,19 @@
 /**
- * The accounts of the outside programs as the service and its clients see them. What can be set for each
- * is in `account-fields.ts`.
+ * The account each outside program has, as the service and its clients see it. What can be set for it is
+ * in `account-fields.ts`.
  * Without zod, like the rest of what the web app takes from `programs.ts`.
  */
 import { thinkingOption } from './model-options.ts';
 import { programKey, type DriverId, type ProgramModel } from './programs.ts';
 
-/** The account a program has without being added. */
-export const FIRST_ACCOUNT = 'default';
-
 export const MAX_ACCOUNT_NAME_CHARS = 64;
 export const MAX_ACCOUNT_VARIABLES = 64;
 export const MAX_OWN_MODELS = 100;
 
-export interface AccountRef {
+/** A program, and for ACP which agent. It has one account. */
+export interface ProgramRef {
   readonly driverId: DriverId;
   readonly acpAgentId?: string | undefined;
-  /** `default` for the first one. */
-  readonly id: string;
 }
 
 export interface AccountVariable {
@@ -45,13 +41,10 @@ export interface AccountModels {
   readonly order?: readonly string[] | undefined;
 }
 
-/** An account as a client sees it. */
-export interface ProgramAccountSettings extends AccountRef {
+/** The account of a program as a client sees it. */
+export interface ProgramAccountSettings extends ProgramRef {
   readonly name: string;
-  readonly color?: string | undefined;
   readonly isOn: boolean;
-  /** New conversations with the program begin with it. */
-  readonly isInUse?: boolean | undefined;
   /** Projects in which it is always on or always off, by their id. */
   readonly projects?: Readonly<Record<string, boolean>> | undefined;
   readonly fields: Readonly<Record<string, string>>;
@@ -63,12 +56,6 @@ export interface ProgramAccountSettings extends AccountRef {
   readonly problem?: string | undefined;
   /** A password manager did not give a value: it may once it is unlocked. */
   readonly canReadAgain?: boolean | undefined;
-  /** Something that works, but not as the user may expect. */
-  readonly warning?: string | undefined;
-  /** Where the program keeps the sign-in of the account. */
-  readonly folder?: string | undefined;
-  /** Where its conversations lie, for a program whose accounts can share them. */
-  readonly conversations?: string | undefined;
   /** Conversations in which its program runs now. */
   readonly running: number;
 }
@@ -77,8 +64,8 @@ export interface ProgramAccountList {
   readonly accounts: readonly ProgramAccountSettings[];
   /** The name of the computer the programs run on. */
   readonly machine: string;
-  /** At how many tokens each Claude Code account shortens a conversation now; an account that leaves it to Claude Code is missing. */
-  readonly shortening: Readonly<Record<string, number | 'off'>>;
+  /** At how many tokens Claude Code shortens a conversation now; missing where that is left to Claude Code. */
+  readonly shortening?: number | 'off' | undefined;
 }
 
 /** The list the makers of ACP keep of the agents that speak it. */
@@ -97,8 +84,6 @@ export interface PublicAgent {
 /** What a client changes. Everything left out stays as it is. */
 export interface AccountChange {
   readonly name?: string | undefined;
-  /** `null` takes the colour away. */
-  readonly color?: string | null | undefined;
   readonly isOn?: boolean | undefined;
   /** `isOn: null` lets the project follow the account again. */
   readonly project?: { readonly id: string; readonly isOn: boolean | null } | undefined;
@@ -115,21 +100,8 @@ export interface VariableChange {
   readonly isSecret?: boolean | undefined;
 }
 
-export function sameProgram(a: Omit<AccountRef, 'id'>, b: Omit<AccountRef, 'id'>): boolean {
+export function sameProgram(a: ProgramRef, b: ProgramRef): boolean {
   return programKey(a.driverId, a.acpAgentId) === programKey(b.driverId, b.acpAgentId);
-}
-
-export function sameAccount(a: AccountRef, b: AccountRef): boolean {
-  return sameProgram(a, b) && a.id === b.id;
-}
-
-/** The accounts of one program, the first one in front. */
-export function accountsOf(
-  accounts: readonly ProgramAccountSettings[] | undefined,
-  driverId: DriverId,
-  acpAgentId?: string,
-): readonly ProgramAccountSettings[] {
-  return (accounts ?? []).filter((account) => sameProgram(account, { driverId, acpAgentId }));
 }
 
 export function isAccountOn(account: Pick<ProgramAccountSettings, 'isOn' | 'projects'>, projectId: string | undefined): boolean {
@@ -137,32 +109,7 @@ export function isAccountOn(account: Pick<ProgramAccountSettings, 'isOn' | 'proj
   return (projectId === undefined ? undefined : account.projects?.[projectId]) ?? true;
 }
 
-/**
- * Two letters for each account, different from those of the other accounts of its program. A program with
- * only one account needs none.
- */
-export function accountMarks(accounts: readonly ProgramAccountSettings[]): ReadonlyMap<ProgramAccountSettings, string> {
-  const marks = new Map<ProgramAccountSettings, string>();
-  if (accounts.length < 2) return marks;
-  const taken = new Set<string>();
-  for (const account of accounts) {
-    const words = account.name.match(/[\p{L}\p{N}]+/gu) ?? ['?'];
-    const letters = [...words.join('')];
-    const first = letters[0] ?? '?';
-    const candidates = [
-      ...(words[1] ? [first + [...words[1]].slice(0, 1).join('')] : []),
-      ...letters.slice(1).map((letter) => first + letter),
-      ...Array.from({ length: 9 }, (_, at) => `${first}${at + 1}`),
-      ...Array.from({ length: 90 }, (_, at) => String(at + 10)),
-    ].map((mark) => mark.toUpperCase());
-    const mark = candidates.find((candidate) => candidate.length > 1 && !taken.has(candidate)) ?? first.toUpperCase();
-    taken.add(mark);
-    marks.set(account, mark);
-  }
-  return marks;
-}
-
-/** What "remove" and "off" say before they happen. */
+/** What "off" says before it happens. */
 export function runningLine(running: number): string {
   if (running === 0) return 'No conversation runs on it now.';
   return running === 1

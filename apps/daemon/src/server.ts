@@ -4,16 +4,17 @@ import { existsSync, statSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   acpSelection,
-  FIRST_ACCOUNT,
+  DriverIdSchema,
   isSwitchOn,
   LOOK_FOR_UPDATES,
+  PLUGIN_LOGGED,
   unrefTimer,
   type DriverId,
   type ProjectRecord,
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { ProgramSetups, stopLeftoverPrograms } from '@goodvibes/driver-core';
-import type { DecisionRouterTier } from '@goodvibes/driver-native';
+import { parseLocalEnvEndpoints, type DecisionRouterTier } from '@goodvibes/driver-native';
 import { PausedSessions, type FleetCoordinator } from '@goodvibes/fleet';
 import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
 import { SqliteDecisionLog } from '@goodvibes/judgment';
@@ -55,6 +56,7 @@ import {
 import { EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
   McpToolPinStore,
+  RESERVED_BUILTIN_PROVIDER_IDS,
   ToolRegistry,
   type CodeIndexReindexScheduler,
   type CodeIndexStore,
@@ -95,9 +97,13 @@ import {
   validateExplicitDaemonToken,
 } from './daemon-boot.ts';
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
-import { codexAccount, codexFolders, CodexSignIns } from './codex-sign-ins.ts';
+import { ChannelReplies } from './channel-replies.ts';
+import { CheckoutUpdate } from './checkout-update.ts';
 import { commandFolder } from './command-folder.ts';
-import { programProfileId, resolveTurnDriver, sessionProfileId } from './turn-driver.ts';
+import { Connections } from './connections.ts';
+import { letGoOfFormerAccounts, takeOverSecretsOfNamedAccounts } from './former-accounts.ts';
+import { FormerKeys } from './former-keys.ts';
+import { resolveTurnDriver } from './turn-driver.ts';
 import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
 import { applyEventRetentionPolicyFromSettings, startDaemonIdleMaintenanceTimer } from './daemon-storage.ts';
 import { createDaemonChannelBridge } from './daemon-channel-bridge.ts';
@@ -121,6 +127,7 @@ import {
   autoLoadEnabledOptInModules,
   createContainedOptInModuleFactory,
   createContractWorktreeTools,
+  expectEnabledModulesLoad,
   populateOptInCatalog,
   registerCoreAndBuiltinModules,
 } from './daemon-module-loader.ts';
@@ -143,6 +150,7 @@ import { ProgramAccounts } from './program-accounts.ts';
 import { ProgramServers } from './program-servers.ts';
 import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { createDaemonJudgmentTools } from './judgment-wiring.ts';
+import { KeptDatabases } from './kept-database.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
@@ -150,7 +158,9 @@ import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
+import { Updates } from './updates.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
+import { readPlan } from './whole-checkout.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
 
 export {
@@ -169,7 +179,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     ? validateExplicitDaemonToken(options.token)
     : randomBytes(24).toString('hex');
   const host = options.host ?? '127.0.0.1';
-  const requestedPort = options.port ?? 4878;
+  const requestedPort = options.checkStartOnly ? 0 : options.port ?? 4878;
   const clockNow = options.now ?? Date.now;
   const bootTimer = createDaemonBootTimer(clockNow);
 
@@ -289,7 +299,25 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       ...(dbPath !== ':memory:' ? { dbPath } : {}),
     });
     bootRollbackRef = bootRollback;
+    const checkout = options.checkout ? new CheckoutUpdate(options.checkout) : undefined;
+    let keptDatabases: KeptDatabases | undefined;
     if (dbPath !== ':memory:') {
+      if (!options.checkStartOnly) {
+        const undone = await checkout?.goBackFromCrashes(dataDir, bootRollback).catch((err) => {
+          console.warn(`[goodvibes-daemon] Could not look whether the last update has to be undone; continuing startup: ${err instanceof Error ? err.message : String(err)}`);
+          return undefined;
+        });
+        if (undone) {
+          const { crashes: failedStarts, plan, told: message } = undone;
+          throw new BootRollbackTriggeredError({
+            rolledBack: true,
+            failedStarts,
+            restored: [plan.old.label],
+            rejectedVersion: plan.newest.label,
+            receipt: { at: Date.now(), kind: 'rollback', message },
+          });
+        }
+      }
       // Check BEFORE opening SQLite whether prior rapid crashes already require rollback (restoring
       // binaries AND matching pre-migration DB snapshot) without yet counting this start attempt.
       let bootAttempt: ReturnType<BootRollbackCoordinator['checkAndApplyRollbackOnly']> | undefined;
@@ -305,12 +333,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       if (bootAttempt?.rolledBack) {
         throw new BootRollbackTriggeredError(bootAttempt);
       }
+      // A trial start may be undone, so it leaves them alone.
+      if (!options.checkStartOnly) keptDatabases = new KeptDatabases(dbPath);
       // Capture a consistent pre-migration SQLite snapshot when upgrading versions or when pending
       // migrations will run, so binary rollback after a DB migration restores a matching DB schema.
       try {
         const coreLatestVersion = CORE_MIGRATIONS.length > 0 ? CORE_MIGRATIONS[CORE_MIGRATIONS.length - 1]!.version : 0;
         const daemonLatestVersion = DAEMON_MIGRATIONS.length > 0 ? DAEMON_MIGRATIONS[DAEMON_MIGRATIONS.length - 1]!.version : 0;
-        bootRollback.ensurePreMigrationDbBackup({ coreLatestVersion, daemonLatestVersion });
+        bootRollback.ensurePreMigrationDbBackup({ coreLatestVersion, daemonLatestVersion, always: options.checkStartOnly });
       } catch (backupErr) {
         console.warn(
           `[goodvibes-daemon] Pre-migration DB rollback backup skipped: ${backupErr instanceof Error ? backupErr.message : String(backupErr)}`,
@@ -331,6 +361,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     setTrustedFolderCheck((folder) => sink.isWorkspaceTrusted(folder));
     cleanupRefs.sink = sink;
     runDaemonMigrations(sink);
+    keptDatabases?.follow(sink.db, bootRollback.dbBackupOfThisUpdate());
     // Recover any sessions/outbox rows left stuck from an unclean prior crash
     const { cutOffTurns } = sink.recoverInterruptedWork();
     const sharedCardRedactor = new CardMaterialRedactor();
@@ -383,6 +414,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       decisionLog,
       live,
       secretValuesProvider,
+      isNeeded: () => cleanupRefs.engine?.hasRunningTurns() ?? false,
+      onAnswering: (answers) => { cleanupRefs.engine?.noteModelAnswers(answers); },
       onCalibrationApplied: (records, endpoint) => {
         latestCalibrationRecords = records;
         latestCalibrationEndpoint = endpoint;
@@ -482,6 +515,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const pausedFleetSessions = new PausedSessions(sink);
     const engine = new SessionEngine(sink, policy, {
       isSessionPaused: (sessionId) => pausedFleetSessions.has(sessionId),
+      pausedSessions: pausedFleetSessions,
       deferOutboxDrain: true,
       skipUnregisteredOutboxKinds: true,
     });
@@ -613,7 +647,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       async (turn) => daemonCtxRef?.execution?.createTurnCheckpoints({ ...turn, signal: daemonShutdownAbort.signal }),
     );
     const nextMessages = new NextMessages(sink);
-    const provenance = createSessionProvenanceTracker({ sink, live });
+    const provenance = createSessionProvenanceTracker({ sink, live, isCutOffByPause: (sessionId) => engine.isCutOffByPause(sessionId) });
     const codeIndexStores = new Map<string, CodeIndexStore>();
     cleanupRefs.codeIndexStores = codeIndexStores;
     const codeIndexSchedulers = new Map<string, CodeIndexReindexScheduler>();
@@ -808,6 +842,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           timestamp: clockNow(),
         });
       },
+      onNewLogLine: (pluginId) => {
+        auth.broadcastCustomEvent({ type: PLUGIN_LOGGED, pluginId, timestamp: clockNow() }, { adminOnly: true });
+      },
       onUiNotify: (notification) => {
         auth.broadcastCustomEvent({ type: 'plugin.notify', ...notification }, { adminOnly: true });
       },
@@ -830,7 +867,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       readonly driverId?: string | undefined;
       readonly model?: string | undefined;
       readonly source?: string | undefined;
-    }): Promise<void> => {
+    }): Promise<(sessionId: string) => void> => {
+      let warnings: readonly string[] = [];
       const effectiveCwd = input.cwd ?? sink.listProjects().find((pr) => pr.id === input.projectId)?.path;
       const target = input.driverId ?? input.source ?? 'session';
       if (live.hooksEngine) {
@@ -852,6 +890,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             `Session creation denied by hook${preSessionRes.deniedBy ? ` "${preSessionRes.deniedBy}"` : ''}: ${preSessionRes.reason ?? 'blocked by pre-session hook'}`,
           );
         }
+        ({ warnings } = preSessionRes);
       }
       const pluginPreSession = await pluginHost.runHooks('pre-session', {
         target,
@@ -867,6 +906,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           `Session creation denied by plugin hook: ${pluginPreSession.reason ?? 'blocked by pre-session hook'}`,
         );
       }
+      return (sessionId) => {
+        for (const [i, text] of warnings.entries()) engine.addRuleNote(sessionId, { id: `pre-session_${i}`, text });
+      };
     };
 
     const runPreTurnHooksForSteer = async (input: {
@@ -990,26 +1032,36 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     // Before any driver is used: stop external programs that a previous daemon left running.
     await stopLeftoverPrograms(dataDir);
 
+    const formerKeys = new FormerKeys({ dataDir, secrets, sink });
+    if (dbPath !== ':memory:' && !options.checkStartOnly) {
+      try {
+        takeOverSecretsOfNamedAccounts({ secrets, sink });
+      } catch (err) {
+        console.warn(`[goodvibes-daemon] The stored values of a program are brought along at the next start: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      try {
+        formerKeys.useOneEach();
+      } catch (err) {
+        console.warn(`[goodvibes-daemon] The keys of providers that had several are sorted out at the next start: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     const programAccounts = new ProgramAccounts({
       sink,
       secrets,
-      dataDir,
       programs: () => drivers.list().map(({ id }) => id)
         .filter((id) => id !== 'native' && id !== 'acp' && isDriverAllowedByManagedPolicy(id, managedPolicy)),
       agents: () => (isDriverAllowedByManagedPolicy('acp', managedPolicy) ? acpAgentsOf(drivers) : []),
-      running: ({ driverId, acpAgentId, id }) => programActivities.runningOn(driverId, { acpAgentId, profileId: id }),
+      running: (program) => programActivities.runningWith(program),
       changed: () => {
         if (sink.isClosed()) return;
-        const all = programAccounts.list();
-        codexSignIns.follow(codexFolders(all));
-        usageHistory.accountsChanged();
-        auth.broadcastCustomEvent({ type: 'settings.program_accounts', programAccounts: [...all] });
+        usageHistory.foldersChanged();
+        auth.broadcastCustomEvent({ type: 'settings.program_accounts', programAccounts: [...programAccounts.list()] });
       },
-      setAnew: ({ driverId, acpAgentId, id }) => {
-        harnessProviderService.accountSetAnew(driverId, { acpAgentId, profileId: id });
-        if (id === FIRST_ACCOUNT) readDriverStatuses();
+      setAnew: ({ driverId, acpAgentId }) => {
+        harnessProviderService.accountSetAnew(driverId, { acpAgentId });
+        readDriverStatuses();
       },
-      stop: async ({ driverId, acpAgentId, id }) => programActivities.closeAccount(driverId, { acpAgentId, profileId: id }),
+      stop: (program) => programActivities.closeProgram(program),
     });
     const driversBundle = createDaemonDrivers({
       programAccounts,
@@ -1030,39 +1082,39 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       secretValuesProvider,
       resolveSessionCwd,
       getActiveTurnSignal: (sid) => getActiveTurnSignalRef(sid),
+      permissionModeOf: (sid) => engine.permissionModeOf(sid),
     });
     const { drivers, harnessProviderService, nativeDriver, claudeDriver, updatePromptCacheWarming, updateTierModels } = driversBundle;
     cleanupRefs.drivers = drivers;
     cleanupRefs.nativeDriver = nativeDriver;
     cleanupRefs.claudeDriver = claudeDriver;
-    harnessProviderService.stopSessions = (driverId, account) => programActivities.closeAccount(driverId, account);
-    const codexSignIns = new CodexSignIns({
-      who: async (id) => {
-        const account = codexAccount(id);
-        if (harnessProviderService.isSigningIn('codex', account)) return undefined;
-        const status = await drivers.get('codex')?.authStatus?.(account);
-        return status && !status.isUnknown ? JSON.stringify([status.loggedIn, status.email, status.planLabel, status.detail]) : undefined;
-      },
-      changed: (id) => {
-        const account = codexAccount(id);
-        harnessProviderService.accountChanged('codex', account);
-        void idleDriverSessions.signInChanged('codex', account);
-      },
-    });
-    codexSignIns.follow(codexFolders(programAccounts.list()));
-    daemonShutdownAbort.signal.addEventListener('abort', () => codexSignIns.dispose(), { once: true });
+    const connections = nativeDriver && new Connections(join(dataDir, 'providers.json'), secrets, nativeDriver, (id) =>
+      RESERVED_BUILTIN_PROVIDER_IDS.has(id)
+      || DriverIdSchema.safeParse(id).success
+      || parseLocalEnvEndpoints(process.env).some((endpoint) => endpoint.id === id)
+      || pluginHost.listProviders().some(({ name }) => name.toLowerCase() === id));
+    harnessProviderService.stopSessions = (driverId, { acpAgentId }) => programActivities.closeProgram({ driverId, acpAgentId });
     const modelChoices = new ModelChoices(sink, engine, harnessProviderService, programAccounts);
-    engine.setNewSessionOptions(({ driverId, model, acpAgentId, accountId }) =>
+    engine.setNewSessionOptions(({ driverId, model, acpAgentId }) =>
       modelChoices.forNewSession({
         driverId,
         acpAgentId: acpAgentId ?? (driverId === 'acp' ? acpSelection(model).acpAgentId : undefined),
-        profileId: sessionProfileId(sink, { driverId, accountId }, driverId),
       }, model));
+    const channelReplies = new ChannelReplies(
+      engine,
+      sink,
+      live,
+      pluginHost,
+      (sessionId) => programActivities.of(sessionId)?.background !== undefined,
+    );
     const cutOffWork = new CutOffWork(engine, sink, idleDriverSessions.conversations, (session, conversation) => {
-      const { driverId, ...account } = modelChoices.programOf(session);
-      return programAccounts.refusal(driverId, account, session.projectId) === undefined
-        && hasConversation({ ...account, place: programAccounts.conversationPlace(driverId, account) }, conversation);
-    }, (sessionId) => daemonCtxRef?.clusterBridges?.isJobOfAnother(sessionId) === true);
+      const program = modelChoices.programOf(session);
+      return programAccounts.refusal(program, session.projectId) === undefined
+        && hasConversation(programAccounts.conversationPlace(program), conversation);
+    }, {
+      stateOf: (sessionId) => daemonCtxRef?.clusterBridges?.jobStateOf(sessionId),
+      goOn: () => daemonCtxRef?.clusterBridges?.goOnWithJobs(),
+    }, channelReplies);
 
     // A driver may have to ask its program, so the start does not wait; clients ask `drivers.status`
     // while the list is empty.
@@ -1081,7 +1133,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       closeIdle: (driverId) => idleDriverSessions.closeIdle(driverId),
       changed: (driverId) => {
         if (live.daemonStopped || sink.isClosed()) return;
-        harnessProviderService.programUpdated(driverId, programProfileId(sink, driverId));
+        harnessProviderService.programUpdated(driverId);
         readDriverStatuses();
       },
       mayLookForUpdates: () => isSwitchOn(LOOK_FOR_UPDATES, sink.getSetting<unknown>(LOOK_FOR_UPDATES.key, undefined)),
@@ -1121,15 +1173,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         // If no custom driver is registered for an otherwise valid ID, let the turn executor surface driver availability.
       }
       if (answering === undefined || answering === 'native') return;
-      const { acpAgentId } = modelChoices.programOf(session);
-      const account = { acpAgentId, profileId: sessionProfileId(sink, session, answering, acpAgentId) };
+      const program = { driverId: answering, acpAgentId: modelChoices.programOf(session).acpAgentId };
       // A running reply, and a program whose settings were not changed since, go on as they began.
       const running = activeDriverSessions.get(session.id);
-      const isRunning = running?.session.driverId === answering && running.profileId === account.profileId
+      const isRunning = running?.session.driverId === answering
         && (Boolean(sink.getSession(session.id)?.activeTurnId)
-          || running.accountSettings === programAccounts.startNow(account, answering)?.fingerprint);
-      const refusal = programAccounts.refusal(answering, account, session.projectId)
-        ?? (isRunning ? undefined : await programAccounts.problem(answering, account));
+          || running.accountSettings === programAccounts.startNow(program)?.fingerprint);
+      const refusal = programAccounts.refusal(program, session.projectId)
+        ?? (isRunning ? undefined : await programAccounts.problem(program));
       if (refusal) throw new Error(refusal);
     };
 
@@ -1153,7 +1204,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       activeDriverSessions,
       idleDriverSessions,
       programActivities,
-      delegatedChildSessions: provenance.delegatedChildSessions,
       sessionMutationLocks,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       resolveSessionCwd,
@@ -1226,6 +1276,31 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       getStopDaemon: () => stopDaemonRef,
     });
     cleanupRefs.autoUpdater = autoUpdater;
+    const restart = options.autoUpdate?.requestRestart;
+    const updates = new Updates({
+      version: DAEMON_VERSION,
+      dataDir,
+      updater: autoUpdater,
+      bootRollback,
+      checkout: restart ? checkout : undefined,
+      brokenModules: () => [...failedBootModules.keys()],
+      isIdle: isDaemonIdle,
+      waitsFor: () => {
+        if (sink.listSessions().some((s) => s.status === 'running')) return 'Waiting until the running replies are finished';
+        if (sink.listApprovals(true).length > 0) return 'Waiting for your answer to an open question';
+        return 'Waiting until the running work is finished';
+      },
+      forbidden: () => policy.requiresOsContainment()
+        ? 'a managed policy keeps programs contained on this machine, so GoodVibes cannot update its Git checkout'
+        : undefined,
+      stop: async () => { await stopDaemonRef?.(); },
+      restart: async () => {
+        const { ok, reason = 'GoodVibes could not be started again' } = await restart?.() ?? { ok: false };
+        // Without an end the process would stay, with nothing in it.
+        if (!ok) options.autoUpdate?.onIncompleteHandover?.(reason, true);
+      },
+      ended: daemonShutdownAbort.signal,
+    });
 
     const authoritySync = createDaemonAuthoritySync({
       options,
@@ -1239,7 +1314,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       optInMap,
       moduleLifecycleLocks,
       failedBootModules,
-      activeDriverSessions,
       secretValuesProvider,
       notifySettingChanged,
       assertDriverAllowedByManagedPolicy,
@@ -1259,6 +1333,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const channelBridge = createDaemonChannelBridge({
       sink,
       engine,
+      channelReplies,
       policy,
       exposure,
       fleet,
@@ -1284,7 +1359,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       getPersistentTurnInjectionHistory: () => persistentTurnInjectionHistory,
       secretValuesProvider,
       isSurfaceLeader,
-      startOnLeader: async (run) => await daemonCtxRef?.clusterBridges?.startOnLeader(run) ?? null,
+      getClusterBridges: () => daemonCtxRef?.clusterBridges,
       resolveTargetProject,
       resolveSessionCwd,
       runPreSessionHooks,
@@ -1328,6 +1403,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       registry,
       drivers,
       nativeDriver,
+      connections,
       harnessProviderService,
       programSetups,
       programServers,
@@ -1338,6 +1414,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       exposure,
       bootRollback,
       autoUpdater,
+      updates,
       live,
       auth,
       containment,
@@ -1427,6 +1504,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       handleChannelInbound: (msg) => channelBridge.handleChannelInbound(msg, { allowAdminImplicitBind: false }),
       connectAndPersistMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       reconnectMcpServer: async () => { throw new Error('MCP manager not initialized'); },
+      signOutOfMcpServer: async () => { throw new Error('MCP manager not initialized'); },
+      useMcpServer: async (id, work, options) => mcpManager.useMcpServer(id, work, options),
+      stopMcpClient: async (client) => mcpManager.stopMcpClient(client),
       cancelMcpReconnect: () => {},
       whenToolsReady: async (toolNames, limit) => { await started.promise; await mcpManager.whenToolsReady(toolNames, limit); },
       disposeMcpReconnectTimers: () => {},
@@ -1443,6 +1523,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const mcpManager = createDaemonMcpManager(daemonCtx);
     daemonCtx.connectAndPersistMcpServer = mcpManager.connectAndPersistMcpServer;
     daemonCtx.reconnectMcpServer = mcpManager.reconnectMcpServer;
+    daemonCtx.signOutOfMcpServer = mcpManager.signOutOfMcpServer;
     daemonCtx.cancelMcpReconnect = mcpManager.cancelMcpReconnect;
     daemonCtx.disposeMcpReconnectTimers = mcpManager.disposeMcpReconnectTimers;
     daemonCtx.evictExternalDriverSessionsForMcpChange = mcpManager.evictExternalDriverSessionsForMcpChange;
@@ -1487,6 +1568,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       turnPipeline,
       authoritySync,
       channelBridge,
+      channelReplies,
       contractWorktreeProvisioner,
       optInMap,
       builtinOptInIds,
@@ -1507,7 +1589,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       getBoundPort,
       isServerBound: () => Boolean(cleanupRefs.server),
       isDaemonIdle,
-      isSurfaceLeader,
       secretValuesProvider,
       resolvePrimaryWorkspaceRoot,
       resolveEmbeddingProvider: embeddings.resolveEmbeddingProvider,
@@ -1551,23 +1632,28 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       syncObservedFleetProcesses,
     });
 
-    await autoLoadEnabledOptInModules({
-      registry,
-      managedPolicy,
-      allowThirdPartyPlugins,
-      optInMap,
-      thirdPartyOptInIds,
-      failedBootModules,
-      getEnabledModules,
-      createContainedOptInModule,
-      secretValuesProvider,
-    });
+    const enabledModules = { managedPolicy, allowThirdPartyPlugins, optInMap, thirdPartyOptInIds, getEnabledModules };
+    if (options.checkStartOnly) {
+      // Their setup, plugins and MCP servers may begin work, so a start that only checks goes no further than this.
+      await expectEnabledModulesLoad(enabledModules, options.checkout ? readPlan(options.checkout.root)?.brokenModules ?? [] : []);
+    } else {
+      // None of these can keep the service from coming up.
+      await autoLoadEnabledOptInModules({
+        ...enabledModules,
+        registry,
+        failedBootModules,
+        createContainedOptInModule,
+        secretValuesProvider,
+      });
+      // Not every module writes down the updates of its tables.
+      keptDatabases?.takeOver(sink.db);
 
-    // Load installed sandboxed third-party plugins (fail-safe: per-plugin quarantine/errors never crash daemon)
-    await pluginHost.loadAll();
+      // Load installed sandboxed third-party plugins (fail-safe: per-plugin quarantine/errors never crash daemon)
+      await pluginHost.loadAll();
 
-    // Reconnect persisted MCP servers cleanly on startup (reading encrypted headers/env from EncryptedSecretsStore)
-    await mcpManager.restoreSavedMcpServers();
+      // Reconnect persisted MCP servers cleanly on startup (reading encrypted headers/env from EncryptedSecretsStore)
+      await mcpManager.restoreSavedMcpServers();
+    }
     bootTimer.endPhase('modulesMs');
 
     const hub = new KernelWsHub(sink, registry);
@@ -1599,7 +1685,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
     // Record the crash-rollback start attempt ONLY AFTER the HTTP/WS listener binds successfully so
     // unrelated startup failures such as port conflicts (EADDRINUSE) never trigger binary rollback.
-    if (dbPath !== ':memory:') {
+    if (dbPath !== ':memory:' && !options.checkStartOnly) {
       try {
         bootRollback.recordBootAttempt();
         bootAttemptRecorded = true;
@@ -1613,12 +1699,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     if (
       managedPolicy?.limits?.allowRemoteAccess !== false
       && live.remoteAccessService
+      && !options.checkStartOnly
       && sink.getSetting<boolean>('remote.relayEnabled', false) === true
     ) {
       await reconcileRelayReachability();
     }
 
-    if (dbPath !== ':memory:') {
+    if (dbPath !== ':memory:' && !options.checkStartOnly) {
       if (nativeDriver && process.env['GOODVIBES_TEST_ISOLATED'] !== '1') {
         void nativeDriver.modelCatalog.refresh({ force: false }).catch(() => {});
       }
@@ -1650,16 +1737,18 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         }
       }
     }
-    autoUpdater.start();
+    if (!options.checkStartOnly) {
+      autoUpdater.start();
 
-    // Lift boot outbox drain hold ONLY now that hooks, opt-in modules, plugins, MCP servers, and HTTP/WS
-    // listener are ready, then drain any recovered replay_safe outbox rows AND persisted queued prompts for idle sessions.
-    started.resolve();
-    void engine.startOutboxDrain();
-    cutOffWork.continueAfterStart(cutOffTurns);
-    for (const s of sink.listSessions()) {
-      if (s.status === 'idle' && !pausedFleetSessions.has(s.id) && sink.listQueued(s.id).length > 0) {
-        engine.drainSessionQueue(s.id);
+      // Lift boot outbox drain hold ONLY now that hooks, opt-in modules, plugins, MCP servers, and HTTP/WS
+      // listener are ready, then drain any recovered replay_safe outbox rows AND persisted queued prompts for idle sessions.
+      started.resolve();
+      void engine.startOutboxDrain();
+      cutOffWork.continueAfterStart(cutOffTurns);
+      for (const s of sink.listSessions()) {
+        if (s.status === 'idle' && !pausedFleetSessions.has(s.id) && (engine.isCutOffByPause(s.id) || sink.listQueued(s.id).length > 0)) {
+          engine.drainSessionQueue(s.id);
+        }
       }
     }
 
@@ -1675,7 +1764,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const wsUrl = `ws://${connectableHost}:${actualPort}/ws`;
     const discoveryPath = join(dataDir, 'daemon.json');
 
-    if (options.writeDiscoveryFile !== false) {
+    if (options.writeDiscoveryFile !== false && !options.checkStartOnly) {
       writeFileAtomic(
         discoveryPath,
         JSON.stringify({ pid: process.pid, host, port: actualPort, url: httpUrl, wsUrl, token, startedAt: Date.now() }, null, 2),
@@ -1685,8 +1774,20 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
     // Delay committing healthy boot until the daemon survives its post-boot stability window (default 30s)
     // so an update that boots and crashes seconds later retains its failed-start record and triggers rollback.
-    if (dbPath !== ':memory:') {
-      bootRollback.scheduleHealthyBootCommit();
+    if (dbPath !== ':memory:' && !options.checkStartOnly) {
+      bootRollback.scheduleHealthyBootCommit(undefined, () => {
+        void checkout?.settle(dataDir).catch(() => {});
+        // Until now the version before could have come back, and it still needed these.
+        try {
+          formerKeys.removeOthers();
+        } catch (err) {
+          console.warn(`[goodvibes-daemon] The keys that are no longer used are removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        letGoOfFormerAccounts(daemonCtx).catch((err: unknown) => {
+          if (live.daemonStopped) return;
+          console.warn(`[goodvibes-daemon] What is left of removed accounts is cleared after the next start: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      });
     }
     const bootTiming = bootTimer.finish();
 
@@ -1764,7 +1865,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       bootTiming,
       getRelayReachability: () => live.relayReachabilityController,
       dispatchHttp: (req) => localHttpDispatchRef!(req),
-      stop: stopDaemon,
+      stop: async () => {
+        await stopDaemon();
+        await updates.whenWhole();
+      },
     };
   } catch (startupErr) {
     await cleanupFailedStartup({
@@ -1774,7 +1878,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       subscriptionFlows,
       clockNow,
     });
-    if (dbPath !== ':memory:' && bootRollbackRef && !bootAttemptRecorded && !isNonRollbackStartupError(startupErr)) {
+    if (dbPath !== ':memory:' && !options.checkStartOnly && bootRollbackRef && !bootAttemptRecorded && !isNonRollbackStartupError(startupErr)) {
       try {
         bootRollbackRef.recordBootAttempt();
       } catch {
@@ -1785,12 +1889,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   }
 }
 
+export { CRASH_LOOP_FAILED_START_THRESHOLD } from './boot-rollback.ts';
 export {
   INHERITED_SUPERVISOR_ENV_KEYS,
   isDaemonSupervised,
+  isStartCheck,
+  ownCheckout,
   relaunchDaemonDetached,
   resolveDaemonRelaunchArgs,
   stripInheritedSupervisorEnv,
   type RelaunchDaemonDetachedOptions,
   type RelaunchDaemonDetachedResult,
-} from './index.ts';
+} from './daemon-cli.ts';

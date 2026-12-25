@@ -910,6 +910,11 @@ export class WorkflowEngine {
     return this.runs.find((r) => r.runId === runId) ?? null;
   }
 
+  /** The session that started a run, if one did. */
+  callerOf(runId: string): string | undefined {
+    return this.runs.find((r) => r.runId === runId)?.callerSessionId;
+  }
+
   cancelRun(runId: string): boolean {
     const ctrl = this.activeControllers.get(runId);
     if (ctrl) {
@@ -2668,6 +2673,7 @@ export function createWorkflowsModule(
           priorOutputs: z.record(z.string()).optional(),
           timeoutMs: z.number().int().min(MIN_WORKFLOW_STEP_TIMEOUT_MS).max(MAX_WORKFLOW_STEP_TIMEOUT_MS).optional(),
           fencingEpoch: z.number().int().positive().optional(),
+          continueIn: z.string().trim().min(1).max(128).optional(),
         }),
         handler: async (p) => {
           assertActive();
@@ -2686,6 +2692,7 @@ export function createWorkflowsModule(
             workflowId: p.workflowId ?? p.runId,
             ...(p.projectId ? { projectId: p.projectId } : {}),
             ...(p.timeoutMs !== undefined ? { timeoutMs: p.timeoutMs } : {}),
+            ...(p.continueIn && stepDef.kind === 'prompt' ? { continueIn: p.continueIn } : {}),
             priorOutputs,
           };
           if (stepDef.kind === 'tool') {

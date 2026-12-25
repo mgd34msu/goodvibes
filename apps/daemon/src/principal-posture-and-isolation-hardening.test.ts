@@ -1221,7 +1221,6 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
     const exposure = new ExposureTracker();
     const policy = new PolicyGate({ exposure });
     const engine = new SessionEngine(sink, policy);
-    void engine;
 
     const capturedLaunchOpts: Array<{
       readonly agentId: string;
@@ -1238,7 +1237,8 @@ describe('Daemon Principal Isolation, Non-Owner Input Posture & Protocol Hardeni
       allowThirdPartyPlugins: false,
     });
     const { drivers } = createDaemonDrivers({
-      programAccounts: { start: async () => undefined, startNow: () => undefined, noteWarnings: () => {} },
+      programAccounts: { start: async () => undefined, startNow: () => undefined },
+      permissionModeOf: (sessionId) => engine.permissionModeOf(sessionId),
       options: {},
       dataDir: dir,
       dbPath: join(dir, 'acp.db'),

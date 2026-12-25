@@ -1,8 +1,11 @@
 import type { Database } from 'bun:sqlite';
-import { basename } from 'node:path';
-import { acpSelection, DRIVER_IDS, modelSettingKey, type DriverId } from '@goodvibes/contracts';
+import { existsSync } from 'node:fs';
+import { basename, dirname } from 'node:path';
+import { acpSelection, DRIVER_IDS, HOME_FIELD, modelSettingKey, type DriverId } from '@goodvibes/contracts';
 import { assertDriverModelCompatible, inferProviderFamily } from '@goodvibes/driver-core';
 import type { EventSink, SchemaMigrationResult, SchemaMigrationSpec } from '@goodvibes/kernel';
+import { namedAccountFolders, PROGRAMS_WITH_NAMED_ACCOUNT } from './named-accounts.ts';
+import type { StoredAccount } from './program-accounts.ts';
 
 export const DAEMON_MIGRATIONS_NAMESPACE = 'daemon';
 
@@ -157,6 +160,165 @@ CREATE TABLE IF NOT EXISTS daemon_program_accounts (
 );
 `;
 
+/**
+ * Each outside program has one account from now on: the one it had first, named `default` until then. What
+ * is left to do for its others is done after the start, from `daemon_former_accounts`. A conversation from
+ * before there were places is only known to be with another account by the account it names.
+ */
+const DAEMON_ONE_ACCOUNT_EACH_SQL = `
+CREATE TABLE daemon_former_accounts (
+  driver_id TEXT NOT NULL,
+  acp_agent_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  account_json TEXT NOT NULL,
+  PRIMARY KEY (driver_id, acp_agent_id, account_id)
+);
+INSERT INTO daemon_former_accounts (driver_id, acp_agent_id, account_id, account_json)
+SELECT driver_id, acp_agent_id, account_id, account_json FROM daemon_program_accounts WHERE account_id <> 'default';
+CREATE TABLE daemon_one_account_each (
+  driver_id TEXT NOT NULL,
+  acp_agent_id TEXT NOT NULL,
+  account_json TEXT NOT NULL,
+  PRIMARY KEY (driver_id, acp_agent_id)
+);
+INSERT INTO daemon_one_account_each (driver_id, acp_agent_id, account_json)
+SELECT driver_id, acp_agent_id, CASE WHEN json_valid(account_json) THEN json_remove(account_json, '$.color') ELSE account_json END
+FROM daemon_program_accounts WHERE account_id = 'default';
+DROP TABLE daemon_program_accounts;
+ALTER TABLE daemon_one_account_each RENAME TO daemon_program_accounts;
+DELETE FROM settings WHERE key GLOB 'drivers.*.account';
+DELETE FROM settings WHERE key IN (
+  SELECT 'drivers.' || CASE WHEN acp_agent_id = '' THEN driver_id ELSE driver_id || ':' || acp_agent_id END || kind.column1 || account_id
+  FROM daemon_former_accounts, (VALUES ('.model.'), ('.options.')) AS kind
+);
+UPDATE OR REPLACE settings SET key = substr(key, 1, length(key) - length('.default')) WHERE key GLOB 'drivers.*.options.default';
+DELETE FROM daemon_driver_conversations
+WHERE json_valid(conversation_json)
+  AND json_extract(conversation_json, '$.profileId') IS NOT NULL AND json_extract(conversation_json, '$.place') IS NULL;
+`;
+
+/** What the setting holds; nothing when it isn't there or can't be read. */
+function settingValue(db: Database, key: string): unknown {
+  const row = db.query<{ value_json: string }, [string]>('SELECT value_json FROM settings WHERE key = ?').get(key);
+  try {
+    return row ? JSON.parse(row.value_json) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+type ServerOfAccount = { readonly driverId?: unknown; readonly profileId?: unknown };
+
+/** What the user wanted of an MCP server in a program's own settings was kept for each account. */
+function changeServersOfAccounts(db: Database, change: (server: ServerOfAccount) => readonly ServerOfAccount[]): void {
+  const servers = settingValue(db, 'drivers.mcpServers');
+  if (!Array.isArray(servers)) return;
+  const changed = servers.flatMap((server: unknown) => (server && typeof server === 'object' ? change(server) : []));
+  db.query("UPDATE settings SET value_json = ? WHERE key = 'drivers.mcpServers'").run(JSON.stringify(changed));
+}
+
+/** What 4.4 called an account the user added. */
+const ADDED_ACCOUNT_RE = /^a[0-9a-f]{10}$/;
+
+/**
+ * Up to 4.3 a setting could name the one account of a program, and 4.4 made an account of that name of it. Where
+ * it is still the one in use, and nothing was set for the other, it is the one that stays.
+ */
+function keepNamedAccounts(db: Database): void {
+  for (const driverId of PROGRAMS_WITH_NAMED_ACCOUNT) {
+    const id = settingValue(db, `drivers.${driverId}.account`);
+    if (typeof id !== 'string' || id === 'default' || ADDED_ACCOUNT_RE.test(id)) continue;
+    const kept = db.query(
+      `UPDATE daemon_program_accounts SET account_id = 'default', account_json = json_set(account_json, '$.profile', account_id)
+       WHERE driver_id = ?1 AND acp_agent_id = '' AND account_id = ?2 AND json_valid(account_json)
+         AND NOT EXISTS (SELECT 1 FROM daemon_program_accounts WHERE driver_id = ?1 AND acp_agent_id = '' AND account_id = 'default')`,
+    ).run(driverId, id);
+    if (kept.changes === 0) continue;
+    const rename = db.query('UPDATE OR REPLACE settings SET key = ? WHERE key = ?');
+    rename.run(`drivers.${driverId}.model`, `drivers.${driverId}.model.${id}`);
+    rename.run(`drivers.${driverId}.options.default`, `drivers.${driverId}.options.${id}`);
+    changeServersOfAccounts(db, (server) => {
+      if (server.driverId !== driverId) return [server];
+      const { profileId, ...rest } = server;
+      return profileId === id ? [rest] : [];
+    });
+  }
+}
+
+/**
+ * That account goes on in its folder: Claude Code is given the folder itself, Antigravity the name. Its secrets are
+ * stored under the name still, so it is one of the former accounts until they have moved.
+ */
+function goOnWithNamedAccounts(db: Database): void {
+  const dataDir = db.filename === ':memory:' ? undefined : dirname(db.filename);
+  const all = settingValue(db, 'drivers.profiles');
+  for (const driverId of PROGRAMS_WITH_NAMED_ACCOUNT) {
+    const folderOf = (id: string): string | undefined =>
+      dataDir === undefined ? undefined : namedAccountFolders(driverId, dataDir, id).find((folder) => existsSync(folder));
+    const named = settingValue(db, `drivers.${driverId}.profileId`)
+      ?? (all && typeof all === 'object' ? (all as Readonly<Record<string, unknown>>)[driverId] : undefined);
+    const asked = typeof named === 'string' ? named.trim() : '';
+    if (asked && asked !== 'default' && folderOf(asked)) {
+      db.query("INSERT OR IGNORE INTO daemon_program_accounts (driver_id, acp_agent_id, account_json) VALUES (?, '', ?)")
+        .run(driverId, JSON.stringify({ profile: asked } satisfies StoredAccount));
+    }
+    db.query('DELETE FROM settings WHERE key = ?').run(`drivers.${driverId}.profileId`);
+
+    const row = db
+      .query<{ account_json: string }, [string]>("SELECT account_json FROM daemon_program_accounts WHERE driver_id = ? AND acp_agent_id = ''")
+      .get(driverId);
+    let stored: StoredAccount = {};
+    try {
+      if (row) stored = JSON.parse(row.account_json) as StoredAccount;
+    } catch {
+      // Said where the accounts are read.
+    }
+    const { profile, ...others } = stored;
+    if (!row || profile === undefined) continue;
+    if (stored.storedFields || stored.variables?.some(({ isStored }) => isStored)) {
+      db.query("INSERT INTO daemon_former_accounts (driver_id, acp_agent_id, account_id, account_json) VALUES (?, '', ?, ?)")
+        .run(driverId, profile, row.account_json);
+    }
+    if (driverId === 'antigravity') continue;
+    const folder = others.fields?.[HOME_FIELD]?.trim() ? undefined : folderOf(profile);
+    const next: StoredAccount = { ...others, ...(folder ? { fields: { ...others.fields, [HOME_FIELD]: folder } } : {}) };
+    db.query("UPDATE daemon_program_accounts SET account_json = ? WHERE driver_id = ? AND acp_agent_id = ''").run(JSON.stringify(next), driverId);
+  }
+  db.query("DELETE FROM settings WHERE key = 'drivers.profiles'").run();
+}
+
+/** The chat each reply is said in, by the message it replies to. An empty `message_id` stands for what the agent says later by itself. */
+const DAEMON_CHANNEL_REPLIES_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_channel_replies (
+  session_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  sender TEXT NOT NULL,
+  PRIMARY KEY (session_id, message_id)
+);
+`;
+
+/** Until then only the messages themselves said which chat they came from: the last one of a session, and those that wait. */
+function findChatsOfSessions(db: Database): void {
+  const lastOf = db.query<{ id: string; content: string }, [string]>(
+    "SELECT id, content FROM messages WHERE session_id = ? AND role = 'user' AND own_turn_json IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1",
+  );
+  const waitingOf = db.query<{ id: string; content: string }, [string]>('SELECT id, content FROM queued_messages WHERE session_id = ?');
+  const store = db.query('INSERT OR IGNORE INTO daemon_channel_replies (session_id, message_id, channel_id, sender) VALUES (?, ?, ?, ?)');
+  const bindings = db.query<{ channel_id: string; session_id: string }, []>('SELECT channel_id, session_id FROM channel_session_bindings').all();
+  for (const { channel_id: channelId, session_id: sessionId } of bindings) {
+    const start = `[Channel ${channelId} from `;
+    const last = lastOf.get(sessionId);
+    for (const message of [...(last ? [last] : []), ...waitingOf.all(sessionId)]) {
+      const end = message.content.startsWith(start) ? message.content.indexOf(']: ') : -1;
+      if (end < 0) continue;
+      const sender = message.content.slice(start.length, end);
+      store.run(sessionId, message.id, channelId, sender);
+      if (message === last) store.run(sessionId, '', channelId, sender);
+    }
+  }
+}
+
 /** Every conversation of an outside program that a session has gone on in. One belongs to one session only. */
 const DAEMON_PROGRAM_CONVERSATIONS_DDL = `
 CREATE TABLE IF NOT EXISTS daemon_program_conversations (
@@ -185,6 +347,9 @@ export function ensureMcpServersSchema(db: Database): void {
   if (!mcpCols.has('isolate_network')) db.exec('ALTER TABLE mcp_servers ADD COLUMN isolate_network INTEGER NOT NULL DEFAULT 0');
   if (!mcpCols.has('explicit_tools_pin')) db.exec('ALTER TABLE mcp_servers ADD COLUMN explicit_tools_pin INTEGER NOT NULL DEFAULT 0');
   if (!mcpCols.has('project')) db.transaction(() => giveMcpServersTheirProject(db))();
+  // The header the user gave the key in, and the variables that are no secret; without them the names decide, and all are secret.
+  if (!mcpCols.has('key_header')) db.exec('ALTER TABLE mcp_servers ADD COLUMN key_header TEXT');
+  if (!mcpCols.has('shown_variables_json')) db.exec('ALTER TABLE mcp_servers ADD COLUMN shown_variables_json TEXT');
 }
 
 /** The folder a server was saved with; GoodVibes 4.3.0 and older saved a temporary one when the user had named none. */
@@ -558,6 +723,33 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up(db) {
       db.exec(DAEMON_PROGRAM_ACCOUNTS_DDL);
     },
+  },
+  {
+    version: 9,
+    name: 'daemon_one_account_each_v9',
+    checksumSource: DAEMON_ONE_ACCOUNT_EACH_SQL,
+    up(db) {
+      keepNamedAccounts(db);
+      db.exec(DAEMON_ONE_ACCOUNT_EACH_SQL);
+      goOnWithNamedAccounts(db);
+      changeServersOfAccounts(db, (server) => ('profileId' in server ? [] : [server]));
+    },
+  },
+  {
+    version: 10,
+    name: 'daemon_channel_replies_v10',
+    checksumSource: `${DAEMON_CHANNEL_REPLIES_DDL}\nSessions whose last message came from a chat channel go on there.`,
+    up(db) {
+      db.exec(DAEMON_CHANNEL_REPLIES_DDL);
+      findChatsOfSessions(db);
+    },
+  },
+  {
+    // Was only done where the servers are read, so a version that came back could not be given back what this changes.
+    version: 11,
+    name: 'daemon_mcp_servers_v11',
+    checksumSource: 'MCP servers have their project, the header of their key and the variables that are no secret.',
+    up: ensureMcpServersSchema,
   },
 ];
 

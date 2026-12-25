@@ -3,9 +3,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { ModuleToolRegistration, RiskClass, ToolOutput } from '@goodvibes/contracts';
+import { MAX_ATTACHMENT_BYTES, type ModuleToolRegistration, type RiskClass, type ToolOutput } from '@goodvibes/contracts';
+import { mediaTypeOf } from '@goodvibes/documents/pictures';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
   assertSafeWorkspaceDir,
@@ -24,6 +26,7 @@ import {
   resolveSafeServiceDestination, resolveShellCommandArgv,
   runContained,
   sessionFolder,
+  wasConnectionLost,
   wrapContainedCommand,
   writeFileAtomic,
   type DnsLookupFn,
@@ -54,6 +57,7 @@ import {
 import { diffOutput, diffText, unrefTimer } from '@goodvibes/contracts';
 import { canOpenFolder, isNoAccessError, scanReadableFiles, unreadableInRipgrepMessages, unreadableNote } from './file-search.ts';
 import { decodeFileText, encodeFileText, encodingName, readableFileText, shownFileText, type FileEncoding } from './file-text.ts';
+import { writeNewFile } from './new-file.ts';
 import { contentAfter, isUnchangedSince, takeBackChange, undoEntry, type UndoEntry } from './undo-change.ts';
 
 export {
@@ -72,12 +76,15 @@ export {
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
 export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
-export { imagesOfCall, toolAttachments, withFileIds } from './tool-files.ts';
+export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';
+export * from './pdf-pages.ts';
 
 export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 export * from './batteries.ts';
 export * from './edit-match.ts';
 export * from './auto-repair.ts';
+export * from './tool-input.ts';
+export * from './tool-names.ts';
 export * from './exec-format.ts';
 export * from './repl/index.ts';
 export * from './codemode/index.ts';
@@ -179,6 +186,21 @@ export interface ReadImage {
   readonly path?: string | undefined;
   /** The attachment of the reply it is kept as. */
   readonly fileId?: string | undefined;
+  /** Of a PDF only these pages, from 1 on. */
+  readonly pages?: { readonly first: number; readonly last?: number | undefined } | undefined;
+}
+
+/** What the path of a file begins with that is attached to the conversation: "attachment:<id>/<name>". */
+export const ATTACHMENT_PATH = 'attachment:';
+
+const attachedName = (path: string): string => path.slice(ATTACHMENT_PATH.length).replace(/^[^/]*\/(?=.)/, '');
+
+/** "12", "12-30" or "12-" */
+function pageRange(pages: string): ReadImage['pages'] {
+  const [, from, dash, to] = /^\s*(\d{1,7})\s*(?:([-–])\s*(\d{1,7})?)?\s*$/.exec(pages) ?? [];
+  const first = Number(from);
+  const last = to === undefined ? (dash ? undefined : first) : Number(to);
+  return first >= 1 && (last ?? first) >= first ? { first, last } : undefined;
 }
 
 /** A picture or another file a tool gave, for the conversation. */
@@ -193,6 +215,8 @@ export interface ToolExecutionContext {
   readonly workspaceRoot: string;
   /** Set for a tool that a script calls: the script gets the text, its caller the pictures and files. */
   readonly passFiles?: ((given: Pick<ToolRunOutput, 'images' | 'files'>) => void) | undefined;
+  /** Shows at the call, in one line, how far the tool is, and since when, where the time matters; empty text takes it away. */
+  readonly onProgress?: ((said: string, since?: number) => void) | undefined;
   /** Optional attached workspace roots permitted for multi-repo sessions. */
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   /** Optional read-only workspace roots that may be read/searched but NEVER written. */
@@ -285,6 +309,10 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly uiResourceUri?: string | undefined;
   /** The folder of the only project whose sessions get this tool; without it every session does. */
   readonly project?: string | undefined;
+  /** A tool of a module that puts a file into the project, under the name its input has in `path`. */
+  readonly writesPath?: boolean | undefined;
+  /** Why a session doesn't get the tool, or with an input why not this call. */
+  readonly whyWithheld?: ((sessionId: string, input?: unknown) => string | undefined) | undefined;
   /** Human-readable activity label shown live in WebUI/Desktop/CLI. */
   describeActivity(input: TInput, context?: ToolActivityContext): { readonly label: string; readonly detail?: string | undefined; readonly command?: string | undefined; readonly targetPaths?: readonly string[] | undefined };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
@@ -579,6 +607,8 @@ export function createBuiltinCoreTools(options?: {
   readonly runContainedImpl?: typeof runContained | undefined;
   readonly onDelegate?: ((req: DelegateToolRequest) => Promise<DelegateToolResponse>) | undefined;
   readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
+  /** A file of the conversation, by its ID and name, with its text when that is not what its bytes are. */
+  readonly readAttachment?: ((sessionId: string, idAndName: string) => Promise<{ readonly bytes: Buffer; readonly text?: string | undefined } | undefined>) | undefined;
   readonly sessionState?: CoreToolSessionState | undefined;
   readonly secretRefStore?: OneUseSecretRefStore | undefined;
 }): CoreToolDefinition[] {
@@ -755,15 +785,8 @@ export function createBuiltinCoreTools(options?: {
     }
   };
 
-  const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
-    '.png': 'image/png',
-    '.jpg': 'image/jpeg',
-    '.jpeg': 'image/jpeg',
-    '.webp': 'image/webp',
-    '.gif': 'image/gif',
-    '.pdf': 'application/pdf',
-  };
-  const MAX_IMAGE_READ_BYTES = 10 * 1024 * 1024;
+  /** Files that can be larger than a text. What is in them is told by their bytes. */
+  const MEDIA_ENDINGS = /\.(?:png|jpe?g|webp|gif|bmp|tiff?|hei[cf]|avif|ico|pdf)$/i;
   const MAX_TEXT_READ_BYTES = 10 * 1024 * 1024;
 
   const writeRegularFileSafely = (
@@ -839,20 +862,88 @@ export function createBuiltinCoreTools(options?: {
     return { ok: true, fullPath: postMkdirCheck.fullPath, bytes: encoded.bytes };
   };
 
-  const readTool: CoreToolDefinition<{ path: string; startLine?: number | undefined; endLine?: number | undefined }> = {
+  /** What `read` gives of a file it has opened. */
+  const readBytes = (
+    input: { readonly path: string; readonly startLine?: number | undefined; readonly endLine?: number | undefined; readonly pages?: string | undefined },
+    bytes: Buffer,
+    extracted?: string,
+  ): ToolRunOutput => {
+    const mime = mediaTypeOf(bytes)
+      // Something can stand before the head of a PDF.
+      ?? (/\.pdf$/i.test(input.path) && bytes.subarray(0, 1024).includes('%PDF-') ? 'application/pdf' : undefined);
+    if (input.pages !== undefined && mime !== 'application/pdf') {
+      return { ok: false, output: '', error: `"${input.path}" is not a PDF and has no pages.${mime ? '' : ' Use startLine and endLine.'}` };
+    }
+    if (mime) {
+      const pages = input.pages === undefined ? undefined : pageRange(input.pages);
+      if (input.pages !== undefined && !pages) return { ok: false, output: '', error: `"${input.pages}" is not a range of pages. Pass one like "12" or "12-30".` };
+      // The file goes beside the text, which would be flooded by it.
+      return {
+        ok: true,
+        output: `Attached ${mime} file "${input.path}" (${pages ? `pages ${input.pages}` : `${bytes.byteLength} bytes`}) as structured multimodal input.`,
+        images: [{ mimeType: mime, dataBase64: bytes.toString('base64'), path: input.path, ...(pages ? { pages } : {}) }],
+        summary: `${input.path} (${mime}, ${pages ? `pages ${input.pages}` : `${bytes.byteLength} bytes`})`,
+      };
+    }
+    const lines = (extracted ?? readableFileText(bytes)).split('\n');
+    const start = Math.max(1, input.startLine ?? 1);
+    if (input.endLine !== undefined && input.endLine < start) {
+      return {
+        ok: false,
+        output: '',
+        error: `Invalid line range for "${input.path}": endLine (${input.endLine}) must be >= startLine (${start}).`,
+      };
+    }
+    if (start > lines.length) {
+      return {
+        ok: true,
+        output: `[Requested startLine ${start} is past end of file "${input.path}" (${lines.length} lines). No lines to show.]`,
+        summary: `${input.path} (0/${lines.length} lines)`,
+      };
+    }
+    const end = Math.min(lines.length, input.endLine ?? Math.min(lines.length, start + 399));
+    const numberedBody = lines.slice(start - 1, end).map((l, idx) => `${start + idx}: ${l}`).join('\n');
+    const capped = truncateHeadTail(numberedBody, MAX_READ_OUTPUT_CHARS);
+    const notices: string[] = [];
+    if (start > 1 || end < lines.length) {
+      notices.push(`[Showing lines ${start}-${end} of ${lines.length}.${end < lines.length ? ` Pass startLine=${end + 1} to read more.` : ''}]`);
+    }
+    if (capped.truncated) {
+      notices.push(`[Output truncated to ${MAX_READ_OUTPUT_CHARS} chars; pass narrower startLine/endLine to inspect specific sections.]`);
+    }
+    const output = notices.length > 0 ? `${capped.text}\n${notices.join(' ')}` : capped.text;
+    return {
+      ok: true,
+      output,
+      summary: `${input.path} (${end - start + 1}/${lines.length} lines)`,
+      shown: { kind: 'code', text: lines.slice(start - 1, end).join('\n'), path: input.path, firstLine: start },
+    };
+  };
+
+  const readTool: CoreToolDefinition<{ path: string; startLine?: number | undefined; endLine?: number | undefined; pages?: string | undefined }> = {
     name: 'read',
     riskClass: 'read',
-    description: 'Read a text file (with optional 1-based line range), image (png/jpg/webp/gif), or PDF inside the workspace.',
+    description: 'Read a text file (with optional 1-based line range), image (png/jpg/webp/gif/bmp/tiff/heic/avif/ico), or PDF (with optional range of pages) inside the workspace.',
     inputSchema: z.object({
-      path: z.string().min(1).describe('Workspace-relative or workspace-contained file path'),
+      path: z.string().min(1).describe(`Workspace-relative or workspace-contained file path, or "${ATTACHMENT_PATH}<id>/<name>" as a message of this conversation names it`),
       startLine: z.number().int().positive().optional().describe('1-based starting line number'),
       endLine: z.number().int().positive().optional().describe('1-based inclusive ending line number'),
+      pages: z.string().optional().describe('Pages of a PDF, e.g. "12" or "12-30"; all of it without them'),
     }),
     describeActivity(input) {
       const range = input.startLine ? `:${input.startLine}${input.endLine ? `-${input.endLine}` : ''}` : '';
-      return { label: `Reading ${input.path}${range}`, detail: `${input.path}${range}`, targetPaths: [input.path] };
+      const pages = input.pages === undefined ? '' : `, ${/^\s*\d+\s*$/.test(input.pages) ? 'page' : 'pages'} ${input.pages.trim()}`;
+      const isAttached = input.path.startsWith(ATTACHMENT_PATH);
+      const name = `${isAttached ? attachedName(input.path) : input.path}${range}${pages}`;
+      return { label: `Reading ${name}`, detail: name, targetPaths: isAttached ? [] : [input.path] };
     },
     async execute(input, ctx) {
+      if (input.path.startsWith(ATTACHMENT_PATH)) {
+        const file = await options?.readAttachment?.(ctx.sessionId, input.path.slice(ATTACHMENT_PATH.length));
+        return file
+          ? readBytes(input, file.bytes, file.text)
+          : { ok: false, output: '', error: `Nothing with the path "${input.path}" is attached to this conversation.` };
+      }
       const inspected = inspectMultiWorkspacePathNoSymlinks(ctx, input.path, {
         requireExisting: true,
         actionLabel: 'read',
@@ -875,71 +966,20 @@ export function createBuiltinCoreTools(options?: {
         return { ok: false, output: '', error: inspected.error };
       }
       const full = inspected.fullPath;
-      const extMatch = /\.[a-z0-9]+$/i.exec(full);
-      const mime = extMatch ? IMAGE_MIME_BY_EXT[extMatch[0].toLowerCase()] : undefined;
-      if (mime) {
-        const mediaRead = readRegularFileNoFollowBounded(full, MAX_IMAGE_READ_BYTES, input.path, 'read');
-        if (!mediaRead.ok) {
-          return {
-            ok: false,
-            output: '',
-            error: mediaRead.reason === 'too-large'
-              ? `Media file exceeds ${MAX_IMAGE_READ_BYTES} byte limit`
-              : mediaRead.error,
-          };
-        }
-        const b64 = mediaRead.bytes.toString('base64');
-        // Return concise metadata as text and pass binary media out-of-band in `images` so LLM text tokens are never flooded with base64
-        return {
-          ok: true,
-          output: `Attached ${mime} file "${input.path}" (${mediaRead.bytes.byteLength} bytes) as structured multimodal input.`,
-          images: [{ mimeType: mime, dataBase64: b64, path: input.path }],
-          summary: `${input.path} (${mime}, ${mediaRead.bytes.byteLength} bytes)`,
-        };
-      }
-      const textRead = readRegularFileNoFollowBounded(full, MAX_TEXT_READ_BYTES, input.path, 'read');
+      const isNamedMedia = MEDIA_ENDINGS.test(full);
+      const textRead = readRegularFileNoFollowBounded(full, isNamedMedia ? MAX_ATTACHMENT_BYTES : MAX_TEXT_READ_BYTES, input.path, 'read');
       if (!textRead.ok) {
         return {
           ok: false,
           output: '',
-          error: textRead.reason === 'too-large'
-            ? `${textRead.error} Use \`grep\` or \`exec\` to inspect slices of very large files.`
-            : textRead.error,
+          error: textRead.reason !== 'too-large'
+            ? textRead.error
+            : isNamedMedia
+              ? `Media file exceeds ${MAX_ATTACHMENT_BYTES} byte limit`
+              : `${textRead.error} Use \`grep\` or \`exec\` to inspect slices of very large files.`,
         };
       }
-      const lines = readableFileText(textRead.bytes).split('\n');
-      const start = Math.max(1, input.startLine ?? 1);
-      if (input.endLine !== undefined && input.endLine < start) {
-        return {
-          ok: false,
-          output: '',
-          error: `Invalid line range for "${input.path}": endLine (${input.endLine}) must be >= startLine (${start}).`,
-        };
-      }
-      if (start > lines.length) {
-        return {
-          ok: true,
-          output: `[Requested startLine ${start} is past end of file "${input.path}" (${lines.length} lines). No lines to show.]`,
-          summary: `${input.path} (0/${lines.length} lines)`,
-        };
-      }
-      const end = Math.min(lines.length, input.endLine ?? Math.min(lines.length, start + 399));
-      const numberedBody = lines.slice(start - 1, end).map((l, idx) => `${start + idx}: ${l}`).join('\n');
-      const capped = truncateHeadTail(numberedBody, MAX_READ_OUTPUT_CHARS);
-      const notices: string[] = [];
-      if (start > 1 || end < lines.length) {
-        notices.push(`[Showing lines ${start}-${end} of ${lines.length}.${end < lines.length ? ` Pass startLine=${end + 1} to read more.` : ''}]`);
-      }
-      if (capped.truncated) {
-        notices.push(`[Output truncated to ${MAX_READ_OUTPUT_CHARS} chars; pass narrower startLine/endLine to inspect specific sections.]`);
-      }
-      const output = notices.length > 0 ? `${capped.text}\n${notices.join(' ')}` : capped.text;
-      return {
-        ok: true,
-        output,
-        summary: `${input.path} (${end - start + 1}/${lines.length} lines)`,
-        shown: { kind: 'code', text: lines.slice(start - 1, end).join('\n'), path: input.path, firstLine: start },
-      };
+      return readBytes(input, textRead.bytes);
     },
   };
 
@@ -1063,7 +1103,7 @@ export function createBuiltinCoreTools(options?: {
       if (full.toLowerCase().endsWith('.ipynb')) {
         let parsedNotebook: { cells?: Array<{ source?: string | string[] }> } | undefined;
         try {
-          const parsed = JSON.parse(original) as unknown;
+          const parsed = parseJsonExactly(original);
           if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray((parsed as { cells?: unknown }).cells)) {
             parsedNotebook = parsed as { cells: Array<{ source?: string | string[] }> };
           }
@@ -1916,17 +1956,30 @@ export function createBuiltinCoreTools(options?: {
     },
   };
 
-  const fetchTool: CoreToolDefinition<{ url: string }> = {
+  const fetchTool: CoreToolDefinition<{ url: string; timeoutMs?: number | undefined }> = {
     name: 'fetch',
     riskClass: 'network',
     description: 'Fetch text content from a public HTTP/HTTPS URL (SSRF-protected, bounded read, marks session exposed).',
-    inputSchema: z.object({ url: z.string().url().describe('Public HTTP or HTTPS URL') }),
+    inputSchema: z.object({
+      url: z.string().url().describe('Public HTTP or HTTPS URL'),
+      timeoutMs: z.number().int().positive().max(2_147_483_647).optional()
+        .describe('Give up after this many milliseconds. Without it the request waits for as long as the connection stands or until the user stops it'),
+    }),
     describeActivity(input) {
       return { label: `Fetching ${input.url}`, detail: input.url };
     },
     async execute(input, ctx) {
       assertNoUnconsumedSecretRefs(input, 'fetch tool input');
-      const res = await fetchSafePublicText(input.url, { signal: ctx.signal, maxBytes: 128 * 1024, fetchImpl, dnsLookupFn });
+      const limit = input.timeoutMs === undefined ? undefined : AbortSignal.timeout(input.timeoutMs);
+      const signal = limit ? AbortSignal.any([ctx.signal, limit]) : ctx.signal;
+      let res: Awaited<ReturnType<typeof fetchSafePublicText>>;
+      try {
+        res = await fetchSafePublicText(input.url, { signal, maxBytes: 128 * 1024, fetchImpl, dnsLookupFn, isOpenEnded: true });
+      } catch (err) {
+        if (limit?.aborted && !ctx.signal.aborted) return { ok: false, output: '', error: `No full answer within ${(input.timeoutMs ?? 0) / 1000} s` };
+        if (wasConnectionLost(err)) return { ok: false, output: '', error: 'The connection was lost before the whole answer came' };
+        throw err;
+      }
       const origin = new URL(res.finalUrl).origin;
       ctx.exposure?.record(ctx.sessionId, 'web', origin);
       ctx.taintLedger?.recordRead(ctx.sessionId, 'web', origin, res.text);
@@ -2741,25 +2794,27 @@ export class ToolRegistry {
       riskClass: reg.riskClass,
       description: reg.description,
       inputSchema: reg.inputSchema,
-      describeActivity: (input) => ({
-        label: reg.activityLabel ? reg.activityLabel(input) : `Running ${reg.name}`,
-      }),
+      ...(reg.writesPath ? { writesPath: true } : {}),
+      ...(reg.whyWithheld ? { whyWithheld: reg.whyWithheld } : {}),
+      describeActivity: (input) => {
+        const path = reg.writesPath ? (input as { readonly path?: unknown }).path : undefined;
+        return {
+          label: reg.activityLabel ? reg.activityLabel(input) : `Running ${reg.name}`,
+          ...(typeof path === 'string' ? { detail: path, targetPaths: [path] } : {}),
+        };
+      },
       execute: async (input, ctx) => {
-        const modCtx: {
-          readonly cwd: string;
-          readonly workspaceRoot: string;
-          readonly sessionId: string;
-          readonly signal: AbortSignal;
-        } = {
+        const res = await reg.execute(input, {
           cwd: ctx.workspaceRoot,
           workspaceRoot: ctx.workspaceRoot,
           sessionId: ctx.sessionId,
           signal: ctx.signal,
-        };
-        const res = await reg.execute(input, modCtx);
+          ...(reg.writesPath ? { saveFile: (path: string, bytes: Uint8Array) => writeNewFile(ctx, path, bytes) } : {}),
+        });
         return {
           ok: !res.isError,
           output: res.output,
+          ...(res.images && res.images.length > 0 ? { images: res.images } : {}),
           ...(res.detail ? { summary: res.detail } : {}),
           ...(res.isError ? { error: res.output || `${reg.name} failed` } : {}),
         };
@@ -2767,7 +2822,7 @@ export class ToolRegistry {
     });
   }
 
-  /** With a session, only a tool that session gets. */
+  /** With a session, only a tool of its project. */
   get(name: string, sessionId?: string): CoreToolDefinition | undefined {
     const tool = this.tools.get(name);
     if (sessionId === undefined || tool?.project === undefined) return tool;
@@ -2776,8 +2831,10 @@ export class ToolRegistry {
 
   /** With a session, only the tools that session gets. */
   list(sessionId?: string): CoreToolDefinition[] {
-    const all = [...this.tools.values()];
-    if (sessionId === undefined || all.every((tool) => tool.project === undefined)) return all;
+    const known = [...this.tools.values()];
+    if (sessionId === undefined) return known;
+    const all = known.filter((tool) => tool.whyWithheld?.(sessionId) === undefined);
+    if (all.every((tool) => tool.project === undefined)) return all;
     const project = this.projectOf?.(sessionId);
     return all.filter((tool) => tool.project === undefined || tool.project === project);
   }

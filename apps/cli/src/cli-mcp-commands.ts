@@ -19,6 +19,10 @@ import { StringDecoder } from 'node:string_decoder';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
+  mcpServerAfterCallsLine,
+  mcpServerNeedLabel,
+  type McpServerAfterCalls,
+  type McpServerSignIn,
   type PermissionMode,
   type RiskClass,
 } from '@goodvibes/contracts';
@@ -40,6 +44,7 @@ import {
   loadPersistedPolicyState,
   type PersistedPolicyState,
 } from './cli-daemon-bootstrap.ts';
+import { handleMcpAddCommand } from './cli-mcp-add.ts';
 import { confirmDestructiveCliAction } from './subcommands.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
@@ -661,6 +666,8 @@ export async function handleMcpRepinCommand(input: {
       });
       if (output === 'json' || output === 'stream-json') {
         out(`${JSON.stringify({ ok: true, mode: 'daemon', serverName: trimmed, ...rpcRes }, null, 2)}\n`);
+      } else if (rpcRes['afterCalls'] === true) {
+        out(`MCP server "${sanitizeDisplayText(trimmed)}": ${mcpServerAfterCallsLine('change')}\n`);
       } else {
         const pinnedCount = typeof rpcRes['pinnedCount'] === 'number' ? rpcRes['pinnedCount'] : undefined;
         out(
@@ -695,7 +702,7 @@ export async function handleMcpRepinCommand(input: {
 }
 
 /**
- * Dispatch daemon-connected `goodvibes mcp <list|import|remove|repin|oauth>` subcommands.
+ * Dispatch daemon-connected `goodvibes mcp <list|import|add|change|remove|repin|oauth>` subcommands.
  */
 function deriveHttpBaseFromRoute(
   route?: { readonly httpBaseUrl?: string | undefined; readonly url?: string | undefined } | null,
@@ -726,12 +733,17 @@ export async function handleMcpSubcommand(input: {
   readonly yes?: boolean | undefined;
   readonly isTty?: boolean | undefined;
   readonly stdin?: NodeJS.ReadableStream | undefined;
+  readonly stdinText?: string | undefined;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
 }): Promise<number> {
   const { parsed, cwd, dataDir, client, out, errOut } = input;
   const sub = parsed.subArgs[0];
+  const isTty = input.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
 
+  if (sub === 'add' || sub === 'change') {
+    return handleMcpAddCommand({ parsed, cwd, client, isTty, stdin: input.stdin, stdinText: input.stdinText, out, errOut });
+  }
   if (sub === 'import') {
     const res = await client.call('mcp.servers.importProjectConfig', { workspaceRoot: cwd });
     out(`${JSON.stringify(res, null, 2)}\n`);
@@ -760,9 +772,12 @@ export async function handleMcpSubcommand(input: {
       readonly id: string;
       readonly toolNames: readonly string[];
       readonly digest: string;
+      readonly afterCalls?: boolean | undefined;
     }>('mcp.servers.reconnect', { id: serverId });
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
       out(`${JSON.stringify({ ok: true, ...res }, null, 2)}\n`);
+    } else if (res?.afterCalls) {
+      out(`MCP server "${sanitizeDisplayText(serverId)}": ${mcpServerAfterCallsLine('reconnect')}\n`);
     } else {
       const count = Array.isArray(res?.toolNames) ? res.toolNames.length : 0;
       out(`Reconnected MCP server "${sanitizeDisplayText(res?.id ?? serverId)}" (${count} tool${count === 1 ? '' : 's'}).\n`);
@@ -781,7 +796,7 @@ export async function handleMcpSubcommand(input: {
     }
     const confirmed = await confirmDestructiveCliAction({
       yes: Boolean(input.yes ?? parsed.yes),
-      isTty: input.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
+      isTty,
       output: parsed.output,
       stdin: input.stdin,
       out,
@@ -1031,7 +1046,7 @@ export async function handleMcpSubcommand(input: {
 
   if (sub !== undefined && sub !== 'list') {
     return emitUsageError(
-      `Unknown mcp subcommand "${sub}". Usage: goodvibes mcp [list|import|reconnect <serverId>|remove <serverId>|repin <serverName>|oauth <serverId> [serverUrl] [redirectUri]|serve]`,
+      `Unknown mcp subcommand "${sub}". Usage: goodvibes mcp [list|import|add <serverId>|change <serverId>|reconnect <serverId>|remove <serverId>|repin <serverName>|oauth <serverId> [serverUrl] [redirectUri]|serve]`,
       parsed.output,
       out,
       errOut,
@@ -1039,7 +1054,7 @@ export async function handleMcpSubcommand(input: {
   }
 
   const res = await client.call<{
-    servers: Array<{
+    servers: Array<McpServerSignIn & {
       readonly id: string;
       readonly transport: string;
       readonly project?: string | undefined;
@@ -1048,6 +1063,7 @@ export async function handleMcpSubcommand(input: {
       readonly lastAttemptAt?: number | undefined;
       readonly nextRetryAt?: number | undefined;
       readonly attemptCount?: number | undefined;
+      readonly afterCalls?: McpServerAfterCalls | undefined;
       readonly toolCount: number;
     }>;
   }>('mcp.servers.list', {});
@@ -1061,12 +1077,13 @@ export async function handleMcpSubcommand(input: {
     return 0;
   }
   const lines = servers.map((s) => {
-    const status = s.status ?? 'connected';
+    const status = mcpServerNeedLabel(s) ?? s.status ?? 'connected';
     const base = `  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)}) [${sanitizeDisplayText(status)}] · ${s.toolCount} tool${s.toolCount === 1 ? '' : 's'} · ${sanitizeDisplayText(s.project ?? 'all projects')}`;
-    if (status !== 'connected' && s.lastError) {
-      return `${base}\n    error: ${sanitizeDisplayText(s.lastError)}`;
-    }
-    return base;
+    return [
+      base,
+      ...(s.afterCalls ? [`    ${mcpServerAfterCallsLine(s.afterCalls)}`] : []),
+      ...(s.lastError ? [`    error: ${sanitizeDisplayText(s.lastError)}`] : []),
+    ].join('\n');
   });
   out(`MCP servers (${servers.length}):\n${lines.join('\n')}\n`);
   return 0;

@@ -37,7 +37,7 @@ function useStored(settings: readonly { readonly key: string }[], { client, isCo
   return { stored, change };
 }
 
-/** What holds for every outside program. */
+/** Switches the service keeps, such as those that hold for every outside program. */
 export function ProgramSwitches(props: StoredSettings & {
   readonly title: string;
   readonly switches: readonly ProgramSwitch[];
@@ -60,6 +60,9 @@ export function ProgramSwitches(props: StoredSettings & {
             {option.label}
           </label>
           <div className="gv-muted" style={{ fontSize: 12 }}>{option.description}</div>
+          {option.whenOff && !isSwitchOn(option, stored[option.key]) && (
+            <div role="status"><span className="gv-pill gv-pill-warn">{option.whenOff}</span></div>
+          )}
         </div>
       ))}
       {children}

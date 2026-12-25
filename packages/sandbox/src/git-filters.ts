@@ -66,9 +66,38 @@ const WRITING = new Set([
   'reset', 'restore', 'revert', 'rm', 'stash', 'switch', 'update-index',
 ]);
 
-function filterUse(args: readonly string[]): 'reads' | 'writes' | undefined {
+/** Where the command stands, after the options for Git as a whole. */
+function commandAt(args: readonly string[]): number {
   let i = 0;
   while (i < args.length && args[i]!.startsWith('-')) i += args[i] === '-c' || args[i] === '-C' ? 2 : 1;
+  return i;
+}
+
+/** Whether a sparse checkout can leave out files of the project that belongs to a Git folder. */
+export function canLeaveOutFiles(gitDir: string | undefined): boolean {
+  return gitDir !== undefined && existsSync(join(gitDir, 'info', 'sparse-checkout'));
+}
+
+/**
+ * Runs Git. In a sparse checkout, `add` and `rm` would pass over files in the folders it leaves out, some without a
+ * word. Git before 2.34 takes them, and doesn't know the option for it.
+ */
+export async function runGitAlsoOutsideSparse<T extends { readonly exitCode: number }>(
+  args: readonly string[],
+  gitDirOf: () => string | undefined,
+  run: (args: readonly string[]) => Promise<T>,
+): Promise<T> {
+  const at = commandAt(args);
+  if ((args[at] !== 'add' && args[at] !== 'rm') || !canLeaveOutFiles(gitDirOf())) return run(args);
+  const res = await run([...args.slice(0, at + 1), '--sparse', ...args.slice(at + 1)]);
+  return res.exitCode === UNKNOWN_OPTION ? run(args) : res;
+}
+
+/** What Git exits with when it doesn't know an option. */
+const UNKNOWN_OPTION = 129;
+
+function filterUse(args: readonly string[]): 'reads' | 'writes' | undefined {
+  const i = commandAt(args);
   const command = args[i] ?? '';
   if (command === 'worktree') return args[i + 1] === 'add' ? 'writes' : args[i + 1] === 'remove' ? 'reads' : undefined;
   return READING.has(command) ? 'reads' : WRITING.has(command) ? 'writes' : undefined;
@@ -121,7 +150,8 @@ function hasSystemFilters(cwd: string, env: Readonly<Record<string, string>>): P
   return systemFilters.any;
 }
 
-const quote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
+/** A value as one word for the shell. */
+export const quote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 const isTrue = (value: string | undefined): boolean => value !== undefined && /^(?:true|yes|on|[1-9]\d*)$/i.test(value.trim());
 
 /** A program file, and not just any file that `.git/config` names to have it shown in the sandbox. */
@@ -144,7 +174,7 @@ function isProgramFile(path: string): boolean {
 }
 
 /** The top of the Python environment a program belongs to: it needs the libraries that lie there. */
-function pythonEnvironment(program: string): string | undefined {
+export function pythonEnvironment(program: string): string | undefined {
   const top = dirname(dirname(program));
   return existsSync(join(top, 'pyvenv.cfg')) ? top : undefined;
 }

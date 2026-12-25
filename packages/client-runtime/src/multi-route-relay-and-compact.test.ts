@@ -1526,7 +1526,7 @@ describe('StreamBudgetTracker, lossless wire ID compaction, and GoodVibesClient 
     await sseClient.connect();
     await Promise.resolve();
     await Promise.resolve();
-    expect(seenSseUrls[0]).toBe('http://127.0.0.1:4602/api/events?compact=1');
+    expect(seenSseUrls[0]).toBe('http://127.0.0.1:4602/api/events?compact=1&files=later');
     expect(sseClient.getState().sessions.find((s) => s.id === 'sess_sse_compact_id')?.title).toBe('Compact SSE');
     sseClient.disconnect();
   });

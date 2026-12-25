@@ -3,6 +3,7 @@ import type {
   AutonomyLevel,
   DriverId,
   GoodVibesModule,
+  McpServerSignIn,
   ModuleManifest,
   OptionValue,
   PermissionMode,
@@ -58,6 +59,7 @@ import type { PtyManager } from '@goodvibes/pty';
 import type { EncryptedSecretsStore, MasterKeyStorageMode } from '@goodvibes/secrets';
 import type {
   AuthorizationServerMetadata,
+  BearerChallenge,
   CodeIndexReindexScheduler,
   CodeIndexStore,
   EmbeddingProvider,
@@ -70,7 +72,10 @@ import type {
 import type { DaemonAuthManager, WorkspaceContainmentTools } from './auth-principals.ts';
 import type { DaemonAutoUpdater, DaemonAutoUpdaterOptions } from './auto-updater.ts';
 import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
+import type { CheckoutPlace } from './checkout-update.ts';
 import type { DaemonClusterBridges } from './cluster-bridges.ts';
+import type { McpKeyChange, McpVariableChange } from './mcp-keys.ts';
+import type { Connections } from './connections.ts';
 import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
 import type { DaemonHandoffV2Service } from './handoff-v2.ts';
@@ -90,11 +95,14 @@ import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
+import type { Updates } from './updates.ts';
 import type { DaemonUsageHistory } from './usage-history.ts';
 
 export interface OptInModuleEntry {
   readonly manifest: ModuleManifest;
   readonly create: () => GoodVibesModule;
+  /** Brings in the code of the module and defines it, as the first step of its setup. Nothing begins work. */
+  readonly load?: (() => Promise<GoodVibesModule>) | undefined;
 }
 
 export interface DaemonOptions {
@@ -111,6 +119,10 @@ export interface DaemonOptions {
   readonly rollbackTargets?: readonly RollbackTargetFile[] | undefined;
   /** Optional auto-updater configuration overrides. */
   readonly autoUpdate?: Partial<DaemonAutoUpdaterOptions> | undefined;
+  /** The Git checkout an update asked for by the user may change. Only the programs themselves name it. */
+  readonly checkout?: CheckoutPlace | undefined;
+  /** Comes up on the user's data without doing any work, to see whether this version starts. */
+  readonly checkStartOnly?: boolean | undefined;
   readonly customDrivers?: readonly AgentDriver[] | undefined;
   readonly optInCatalog?: readonly OptInModuleEntry[] | undefined;
   /** Optional browser cookie session TTL override in ms (defaults to 12 hours). */
@@ -210,6 +222,8 @@ export interface PendingMcpOAuthFlow {
   readonly asMetadata: AuthorizationServerMetadata;
   readonly registration: McpOAuthClientRegistration;
   readonly createdAt: number;
+  /** Tells the screen that waits for this sign-in that it worked, or why it did not. */
+  readonly onEnd?: ((failure?: string) => void) | undefined;
 }
 
 export interface PendingPhoneCommandRecord {
@@ -237,8 +251,7 @@ export interface ActiveDriverSessionEntry {
   model?: string | undefined;
   /** Which agent the generic ACP driver was started with. */
   acpAgentId?: string | undefined;
-  profileId?: string | undefined;
-  /** The settings of the account it was started with, and where that keeps its conversations. */
+  /** The settings of the account it was started with, and where the program keeps its conversations. */
   accountSettings?: string | undefined;
   place?: string | undefined;
   cwd: string;
@@ -280,6 +293,22 @@ export interface McpServerConnectionState {
   readonly attemptCount: number;
   /** New and changed tools of the server; they are not used before the user says so. */
   readonly changedTools?: readonly string[] | undefined;
+  /** The server refuses requests until the user signs in to it. */
+  readonly needsSignIn?: boolean | undefined;
+  /** It has no key, or not the right one. With `needsSignIn` as well when either may be what the server wants. */
+  readonly needsKey?: McpServerSignIn['needsKey'];
+  /** What the running server said about its sign-in when it refused a request. */
+  readonly refusal?: BearerChallenge | undefined;
+  /** It connects anew when its running calls have ended: with settings that were changed, or as it is because the user wants that. */
+  readonly afterCalls?: 'change' | 'reconnect' | undefined;
+}
+
+export interface McpReconnectResult {
+  readonly id: string;
+  readonly toolNames: readonly string[];
+  readonly digest: string;
+  /** Calls run at the server: it connects anew when they have ended. */
+  readonly afterCalls?: true | undefined;
 }
 
 export interface McpClientEntry {
@@ -300,6 +329,10 @@ export interface McpConnectConfig {
   readonly url?: string | undefined;
   readonly headers?: Record<string, string> | undefined;
   readonly env?: Record<string, string> | undefined;
+  /** The key for its address, `null` for none; the other headers stay. */
+  readonly key?: McpKeyChange | null | undefined;
+  /** Variables of its program to set, or to remove with `null`; the others stay. */
+  readonly variables?: Readonly<Record<string, McpVariableChange | null>> | undefined;
   readonly cwd?: string | undefined;
   readonly useBubblewrap?: boolean | undefined;
   readonly boundary?: 'host-allowed' | 'required' | undefined;
@@ -315,6 +348,8 @@ export interface McpConnectConfig {
   readonly keepsTheRest?: boolean | undefined;
   /** The saved server that gets this name, with its sign-in and everything else that isn't named here. */
   readonly renames?: string | undefined;
+  /** A server that wants a sign-in or a key first is saved all the same, for the user to give it that. */
+  readonly savesBeforeSignIn?: boolean | undefined;
 }
 
 export type McpNotKept = 'headers' | 'variables' | 'sign-in';
@@ -325,6 +360,11 @@ export interface McpConnectResult {
   readonly digest: string | undefined;
   /** What was saved for the address or the program the server had before, and not taken along. */
   readonly notKept?: readonly McpNotKept[] | undefined;
+  /** It is saved, and connects once the user has signed in to it or given it a key. */
+  readonly needsSignIn?: boolean | undefined;
+  readonly needsKey?: McpServerSignIn['needsKey'];
+  /** It is saved, and applies when the calls that run at the server have ended. */
+  readonly afterCalls?: true | undefined;
 }
 
 export interface DecisionTargetInfo {
@@ -443,12 +483,14 @@ export interface DaemonContext {
   readonly registry: ModuleRegistry;
   readonly drivers: DriverRegistry;
   readonly nativeDriver: NativeAgentDriver | undefined;
+  /** The proxies and model servers the user added, for GoodVibes' own agent. */
+  readonly connections: Connections | undefined;
   readonly harnessProviderService: HarnessProviderService;
   /** Installs and updates Claude Code and Antigravity. */
   readonly programSetups: ProgramSetups;
   /** The MCP servers Codex and Claude Code have in their own settings. */
   readonly programServers: ProgramServers;
-  /** What the user set for each account of an outside program. */
+  /** What the user set for the account of each outside program. */
   readonly programAccounts: ProgramAccounts;
   readonly usageHistory: DaemonUsageHistory;
   readonly fleet: FleetCoordinator;
@@ -456,6 +498,7 @@ export interface DaemonContext {
   readonly exposure: ExposureTracker;
   readonly bootRollback: BootRollbackCoordinator;
   readonly autoUpdater: DaemonAutoUpdater;
+  readonly updates: Updates;
 
   // Live mutable service handles & runtime collections
   readonly live: DaemonLiveServices;
@@ -528,6 +571,7 @@ export interface DaemonContext {
   readonly refreshEmbeddingProvidersAsync: () => Promise<void>;
   readonly updatePromptCacheWarming: () => void;
   readonly updateTierModels: () => void;
+  /** Throws when a hook refuses the session. What it gives back tells the user in the new session what hooks warned of. */
   readonly runPreSessionHooks: (input: {
     readonly projectId: string;
     readonly title: string;
@@ -535,7 +579,7 @@ export interface DaemonContext {
     readonly driverId?: string | undefined;
     readonly model?: string | undefined;
     readonly source?: string | undefined;
-  }) => Promise<void>;
+  }) => Promise<(sessionId: string) => void>;
   readonly runPreTurnHooksForSteer: (input: {
     readonly sessionId: string;
     readonly cwd?: string | undefined;
@@ -579,11 +623,20 @@ export interface DaemonContext {
     readonly sender: string;
     readonly content: string;
     readonly sessionId?: string | undefined;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
   connectAndPersistMcpServer: (cfg: McpConnectConfig) => Promise<McpConnectResult>;
-  reconnectMcpServer: (
+  /** Connects a saved server anew. After a change its old connection is given up also when that fails. */
+  reconnectMcpServer: (id: string, why?: 'change' | 'reconnect') => Promise<McpReconnectResult>;
+  /** Deletes the sign-in of a server and connects it again without one. */
+  signOutOfMcpServer: (id: string) => Promise<{ readonly afterCalls?: true | undefined }>;
+  /** A request that a call makes: a change of the server waits for it, and unless it `waits: false` it waits for a change that is to come. */
+  useMcpServer: <T>(
     id: string,
-  ) => Promise<{ readonly id: string; readonly toolNames: readonly string[]; readonly digest: string }>;
+    work: (client: McpClientEntry['client']) => Promise<T>,
+    options?: { readonly signal?: AbortSignal | undefined; readonly waits?: false | undefined },
+  ) => Promise<T>;
+  /** Stops a connection that is not used any more, once its calls have ended. */
+  stopMcpClient: (client: McpClientEntry['client']) => Promise<void>;
   cancelMcpReconnect: (id: string) => void;
   /** Settles once the daemon has started and no server of these tools is still being connected, or the limit is reached. */
   whenToolsReady: (toolNames: readonly string[], limit?: AbortSignal) => Promise<void>;

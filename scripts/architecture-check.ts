@@ -21,7 +21,9 @@ const ALLOWED_DIRECT_SPAWN_FILES = new Set([
   'apps/cli/src/cli-daemon-bootstrap.ts',
   // Unsupervised auto-update self-relaunch: spawns the swapped product-owned daemon binary
   // detached (`detached: true, stdio: 'ignore'`) + `unref()` after releasing port & SQLite lock.
-  'apps/daemon/src/index.ts',
+  'apps/daemon/src/daemon-cli.ts',
+  // Starts the finishing of an update that was cut off, before any package can be loaded.
+  'apps/daemon/src/whole-checkout.ts',
 ]);
 
 /** Files allowed to call Bun.spawn ONLY because they wrap argv with `wrapContainedCommand` from `@goodvibes/sandbox`. */

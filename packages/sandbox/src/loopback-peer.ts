@@ -59,7 +59,7 @@ function parseIpv4Strict(raw: string): readonly [number, number, number, number]
   return [octets[0]!, octets[1]!, octets[2]!, octets[3]!];
 }
 
-function parseIpv6ToBytes(raw: string): Uint8Array | null {
+export function parseIpv6ToBytes(raw: string): Uint8Array | null {
   if (!raw || raw.includes('%')) return null;
   const lower = raw.toLowerCase();
   const doubleColonParts = lower.split('::');

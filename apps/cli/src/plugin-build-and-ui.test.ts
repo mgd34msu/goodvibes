@@ -890,6 +890,9 @@ describe('TUI Plugins & Panels modals, plugin.changed, and setStatus/setWidget s
         };
         return { ok: true, message: 'Action completed' };
       }
+      if (method === 'plugins.logs') {
+        return { lines: [{ level: 'info', message: `${String(params['id'])} is awake`, timestamp: Date.now() }], dropped: 0 };
+      }
       if (method === 'plugins.reload') {
         reloadCount += 1;
         return { ok: true, plugins: activePlugins };
@@ -965,13 +968,19 @@ describe('TUI Plugins & Panels modals, plugin.changed, and setStatus/setWidget s
     expect(withSlots).toContain('LIVE-WIDGET');
     expect(withSlots).not.toContain('evil.test');
 
-    // 2. Open Plugins Manager modal, reload with `r`, verify live refresh on `plugin.changed`
+    // 2. Open Plugins Manager modal, reload with Ctrl+R, verify live refresh on `plugin.changed`
     await ctrl.openWorkspaceModal('plugins');
     await flushMicrotasks();
     expect(frameText()).toContain('Acme Plugin');
     expect(frameText()).toContain('limited');
+    expect(frameText()).toContain('acme is awake');
 
+    // A letter is a search, whatever it is
     ctrl.feedInput('r');
+    await flushMicrotasks();
+    expect(reloadCount).toBe(0);
+    ctrl.feedInput('\x15');
+    ctrl.feedInput('\x12');
     await flushMicrotasks();
     expect(reloadCount).toBe(1);
 
@@ -985,8 +994,8 @@ describe('TUI Plugins & Panels modals, plugin.changed, and setStatus/setWidget s
     await flushMicrotasks();
     expect(frameText()).toContain('beta-plug');
 
-    // 3. Switch to Panels modal via `p`, verify all declarative widgets render, invoke action via `1`
-    ctrl.feedInput('p');
+    // 3. Switch to Panels modal via Ctrl+P, verify all declarative widgets render, invoke action via `1`
+    ctrl.feedInput('\x10');
     await flushMicrotasks();
     const panelsFrame = frameText();
     expect(panelsFrame).toContain('Acme Dashboard');

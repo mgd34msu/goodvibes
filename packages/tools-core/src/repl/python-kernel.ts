@@ -11,7 +11,7 @@ import {
   type ContainedProcessHandle,
   type ContainedProcessOptions,
 } from '@goodvibes/sandbox';
-import { parseJsonExactly } from '../exact-json.ts';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import { toolFailureText } from '../exec-format.ts';
 import {
   resolveToolContainment,
@@ -20,8 +20,10 @@ import {
   type ToolRegistry,
 } from '../index.ts';
 import { resolveWorkspaceRoots } from '../multi-workspace.ts';
+import { ScriptClock } from '../script-clock.ts';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import { keepScriptFiles } from '../tool-files.ts';
+import { parseToolInput } from '../tool-input.ts';
 import {
   applyPythonPtcUpdatedInput,
   capTextBytes,
@@ -312,6 +314,7 @@ interface PendingEvalWaiter {
   readonly ctx: ToolExecutionContext;
   hostToolCalls: number;
   inFlightToolCalls: number;
+  readonly limit: ScriptClock;
   readonly resolve: (res: PythonPtcEvalResult) => void;
   readonly reject: (err: Error) => void;
   readonly cleanup: () => void;
@@ -858,10 +861,15 @@ export class PythonPtcKernelManager {
         : {};
       active.hostToolCalls += 1;
       active.inFlightToolCalls += 1;
+      active.limit.callStarted(name);
       session.toolCallCount += 1;
+      const callEnded = (): void => {
+        active.inFlightToolCalls = Math.max(0, active.inFlightToolCalls - 1);
+        active.limit.callEnded(name);
+      };
       void this.handleToolCallback(name, args, active.ctx).then(
         (res) => {
-          active.inFlightToolCalls = Math.max(0, active.inFlightToolCalls - 1);
+          callEnded();
           if (!session.alive) return;
           const postContainment = resolveToolContainment(this.withLiveContainment(active.ctx));
           if (
@@ -887,7 +895,7 @@ export class PythonPtcKernelManager {
           }
         },
         (err: unknown) => {
-          active.inFlightToolCalls = Math.max(0, active.inFlightToolCalls - 1);
+          callEnded();
           if (!session.alive) return;
           const postContainment = resolveToolContainment(this.withLiveContainment(active.ctx));
           if (
@@ -993,15 +1001,12 @@ export class PythonPtcKernelManager {
 
     return new Promise<PythonPtcEvalResult>((resolve) => {
       let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
+      let limit: ScriptClock | undefined;
       // Ends the tool calls of a script that was stopped: a card still waiting for an answer goes away with it.
       const stopped = new AbortController();
 
       const cleanup = (): void => {
-        if (timer !== undefined) {
-          clearTimeout(timer);
-          timer = undefined;
-        }
+        limit?.stop();
         ctx.signal.removeEventListener('abort', onAbort);
       };
 
@@ -1039,20 +1044,20 @@ export class PythonPtcKernelManager {
       }
       ctx.signal.addEventListener('abort', onAbort, { once: true });
 
-      timer = setTimeout(() => {
+      limit = new ScriptClock(timeoutMs, () => {
         const calls = session.activeEval?.id === reqId ? session.activeEval.inFlightToolCalls : 0;
         stop(
           `Python PTC evaluation timed out after ${timeoutMs}ms and was stopped${calls > 0 ? ', and with it a tool call that was still running or waiting for approval' : ''}. The variables of this Python session are gone.`,
           { timedOut: true },
         );
-      }, timeoutMs);
-      unrefTimer(timer);
+      });
 
       session.activeEval = {
         id: reqId,
         ctx: { ...ctx, signal: AbortSignal.any([ctx.signal, stopped.signal]) },
         hostToolCalls: 0,
         inFlightToolCalls: 0,
+        limit,
         resolve: (res) => finish(res),
         reject: (err) => finish({
           ok: false,
@@ -1094,9 +1099,7 @@ export class PythonPtcKernelManager {
     if (!tool) {
       return { ok: false, error: `Unknown tool "${name}".` };
     }
-    let parsed = tool.inputSchema.safeParse(args);
-    // An argument that has to be a JavaScript number takes a long one only rounded.
-    if (!parsed.success) parsed = tool.inputSchema.safeParse(JSON.parse(JSON.stringify(args)));
+    const parsed = parseToolInput(tool.inputSchema, args);
     if (!parsed.success) {
       return {
         ok: false,
@@ -1209,7 +1212,7 @@ export function createPythonPtcTool(
     inputSchema: z.object({
       code: z.string().min(1).describe('Python 3 source code to run in the persistent session kernel'),
       bindings: z.record(z.unknown()).optional().describe('Optional JSON bindings injected into the kernel namespace'),
-      timeout_ms: z.number().int().positive().max(300_000).optional().describe('Evaluation timeout in ms'),
+      timeout_ms: z.number().int().positive().max(300_000).optional().describe('Evaluation timeout in ms, not counting the time calls to MCP servers take'),
       requireSandbox: z.boolean().optional().describe('Fail closed if no OS sandbox backend is available'),
       isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox'),
     }),

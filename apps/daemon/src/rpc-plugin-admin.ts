@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import type { ModuleContext } from '@goodvibes/contracts';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { ManagedPolicy } from '@goodvibes/policy';
 import {
   pinnedHttpRequestAnyAddress,
@@ -420,7 +421,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
             method: 'GET',
             headers: {
               accept: 'application/json',
-              'user-agent': 'GoodVibes-Catalog/4.0',
+              'user-agent': `GoodVibes-Catalog/${GOODVIBES_VERSION}`,
             },
             signal,
           });
@@ -696,6 +697,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       }
       const plugins = await pluginHost.reload();
       if (removed) {
+        if (!listInstalledBundles(ecosystemDir).some(({ id }) => id === targetId)) pluginHost.clearLog(targetId);
         emitPluginChangedEvent(daemon, 'uninstall', targetId);
       }
 

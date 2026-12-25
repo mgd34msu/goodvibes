@@ -15,6 +15,7 @@ import {
 import { handlePluginSubcommand } from '../plugin-command.ts';
 import { sanitizeDisplayText, stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import type { runInteractivePicker } from '../tui/palette.ts';
+import type { TypedAhead } from '../tui/typed-ahead.ts';
 
 export interface CliRunOptions {
   readonly argv: readonly string[];
@@ -25,6 +26,8 @@ export interface CliRunOptions {
   readonly stdin?: NodeJS.ReadableStream | undefined;
   readonly stdinText?: string | undefined;
   readonly isTty?: boolean | undefined;
+  /** Has the keyboard since the program began. */
+  readonly typedAhead?: TypedAhead | undefined;
   readonly pickerImpl?: typeof runInteractivePicker | undefined;
   readonly standaloneDaemonOptions?: DaemonOptions | undefined;
   readonly sshSpawnImpl?: ((argv: readonly string[]) => ContainedProcessHandle) | undefined;
@@ -132,10 +135,10 @@ export async function handlePreDaemonMcpAndPluginCommand(input: {
           },
           fn,
         ),
-      reloadRunningService: async () => {
-        if (parsed.standalone || !(await readLiveDiscovery(dataDir))) return;
-        await invokeOneShotDaemonRpc({ method: 'plugins.reload', params: {}, standalone: false, dataDir, requireLiveDaemon: true });
-      },
+      callRunningService: async <T>(method: string, params: Record<string, unknown>) =>
+        (await readLiveDiscovery(dataDir))
+          ? { result: await invokeOneShotDaemonRpc<T>({ method, params, standalone: false, dataDir, requireLiveDaemon: true }) }
+          : undefined,
     });
   }
 
@@ -206,6 +209,7 @@ export async function handleConnectedMcpCommand(input: {
     yes: parsed.yes,
     isTty: options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
     stdin: options.stdin,
+    stdinText: options.stdinText,
     out,
     errOut,
   });

@@ -700,8 +700,41 @@ export class ClusterJobLeaseManager {
     ).get(sessionId) !== null;
   }
 
+  /** On the machine that works on an agent: keep what it was started with, until it is over. */
+  keepClaim(frame: JobClaimFrame): void {
+    this.db.query('UPDATE mod_cluster_job_leases SET claim_json = ? WHERE job_id = ? AND worker_node_id = ? AND fencing_epoch = ?')
+      .run(JSON.stringify(frame), frame.jobId, frame.workerNodeId, frame.fencingEpoch);
+  }
+
+  /** The agents of other machines that were not over here when GoodVibes ended, with their sessions. */
+  listOpenClaims(workerNodeId: string): { readonly frame: JobClaimFrame; readonly sessionId: string | undefined }[] {
+    // Up to version 4.4.0 it was not kept what an agent was started with, and a step has the id of its workflow run.
+    return this.db.query<RawJobLeaseRow & { readonly claim_json: string | null; readonly worker_session_id: string | null }, [string, string]>(`
+      SELECT * FROM mod_cluster_job_leases
+      WHERE worker_node_id = ? AND owner_node_id != ? AND (
+        (claim_json IS NOT NULL AND status IN ('active', 'paused', 'expired'))
+        OR (worker_session_id IS NOT NULL AND status IN ('active', 'paused') AND session_id NOT LIKE 'workflow:%')
+      )
+    `).all(workerNodeId, workerNodeId).map((row) => ({
+      frame: {
+        method: 'delegate.spawn',
+        ...(row.claim_json !== null ? JSON.parse(row.claim_json) as Partial<JobClaimFrame> : {}),
+        kind: 'job.claim',
+        jobId: row.job_id,
+        sessionId: row.session_id,
+        ownerNodeId: row.owner_node_id,
+        workerNodeId: row.worker_node_id,
+        fencingEpoch: row.fencing_epoch,
+        leaseTtlMs: row.lease_ttl_ms,
+        issuedAt: row.claimed_at,
+      },
+      sessionId: row.worker_session_id ?? undefined,
+    }));
+  }
+
   /** On the machine that works on a job: keep how it ended, until the machine that waits for it knows. */
   keepResult(frame: JobResultFrame): void {
+    this.db.query('UPDATE mod_cluster_job_leases SET claim_json = NULL WHERE job_id = ? AND claim_json IS NOT NULL').run(frame.jobId);
     this.db.query(`
       UPDATE mod_cluster_job_leases SET status = ?, result_json = ?, error = ?, result_due = 1, updated_at = ?
       WHERE job_id = ? AND worker_node_id = ? AND fencing_epoch = ? AND status IN ('active', 'paused', 'expired')
@@ -750,12 +783,14 @@ export class ClusterJobLeaseManager {
     }));
   }
 
-  /** After a start: what this machine was working on for others ended with the last run. */
-  endWorkerJobs(workerNodeId: string, error: string): void {
+  /** What this machine was working on for others ended with the last run of GoodVibes, except the jobs it still has. */
+  endWorkerJobs(workerNodeId: string, error: string, stillHere: readonly string[] = []): void {
     const now = this.nowFn();
-    this.db.query(
-      "UPDATE mod_cluster_job_leases SET status = 'failed', error = ?, result_due = 1, updated_at = ? WHERE worker_node_id = ? AND owner_node_id != ? AND status IN ('active', 'paused')",
-    ).run(error, now, workerNodeId, workerNodeId);
+    this.db.query(`
+      UPDATE mod_cluster_job_leases SET status = 'failed', error = ?, result_due = 1, updated_at = ?
+      WHERE worker_node_id = ? AND owner_node_id != ? AND status IN ('active', 'paused')
+        AND job_id NOT IN (SELECT value FROM json_each(?))
+    `).run(error, now, workerNodeId, workerNodeId, JSON.stringify(stillHere));
     this.db.query(
       'UPDATE mod_cluster_job_leases SET result_due = 0, result_json = NULL WHERE result_due = 1 AND updated_at < ?',
     ).run(now - KEPT_RESULT_MS);
@@ -916,6 +951,7 @@ export class ClusterJobLeaseManager {
             stop_pending = 0,
             result_due = 0,
             worker_session_id = NULL,
+            claim_json = NULL,
             updated_at = excluded.updated_at
         `)
         .run(jobId, sessionId, ownerNodeId, workerNodeId, nextEpoch, ttlMs, now, now, expiresAt, now);

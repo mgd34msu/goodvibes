@@ -1,4 +1,4 @@
-import { accountTrouble, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
+import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
 import { holdsOnlyStarted } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
@@ -8,7 +8,9 @@ import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
 import { closedMatches } from './closed-matches.ts';
 import type { CompositorModalState, SlashCompletionOverlayState } from './compositor.ts';
 import { shownContextUse } from './context-use.ts';
+import { contractChangeOnScreen } from './contract-change.ts';
 import { shownConversationTotal } from './conversation-total.ts';
+import { isVersionEntry } from './goodvibes-update.ts';
 import {
   buildAutonomyModal,
   buildBookmarksModal,
@@ -30,13 +32,18 @@ import {
   buildSessionPickerModal,
   buildSettingsModal,
   buildThemePickerModal,
+  commitViewOf,
   ONBOARDING_TOPICS,
   type SettingsLiveContext,
 } from './modals.ts';
 import { programOf } from '../program-models.ts';
 import { buildImportModal } from './modals/import-conversations.ts';
-import { buildProgramAccountsModal } from './modals/program-accounts.ts';
+import { buildMailModal } from './modals/mail.ts';
+import { buildPagesModal } from './modals/pages.ts';
+import { buildPluginLogPage, pluginLogKey } from './modals/plugin-log.ts';
 import { buildUsageModal } from './modals/usage.ts';
+import { foundItems, shownItems } from './modal-keys/inspector-items.ts';
+import { connectionOnScreen } from './connections.ts';
 import { programAccountsOnScreen } from './program-accounts.ts';
 import { programServerOnScreen } from './program-sign-in.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
@@ -46,6 +53,7 @@ import {
   getActiveSession,
   getCurrentAutonomyLevel,
   getTuiTheme,
+  isAnswering,
   isTurnRunning,
   describeRunning,
   layoutTranscript,
@@ -62,7 +70,7 @@ import {
 export function getActiveSlashCompletions(s: TuiSessionState): SlashCompletionOverlayState | undefined {
   if (s.modal || s.activeWorkspaceModal || s.search.active) return undefined;
   const raw = s.composer.getDisplayText();
-  if (raw.includes('\n')) return undefined;
+  if (!raw || raw.includes('\n') || isAnswering(s)) return undefined;
   // 1. Slash command autocomplete when composer starts with `/` (no space)
   if (raw.startsWith('/') && !raw.includes(' ')) {
     const partial = raw.slice(1).toLowerCase();
@@ -205,14 +213,14 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.selectedIndex}|${wm.entries.length}|${wm.entries[0]?.snapshotId ?? ''}`;
     case 'changes': {
       const f = wm.files[wm.selectedIndex];
-      return `${base}|${wm.scope}|${wm.selectedIndex}|${wm.diffScrollOffset}|${wm.files.length}|${wm.isLoading ? 1 : 0}${wm.problem ?? ''}|${keyOf(wm.files)}:${f?.path ?? ''}:${f?.isCut ? 1 : 0}:${f?.reviewed ? 1 : 0}|${wm.recentCommits.length}|${wm.commentMode ? `c:${wm.commentDraft}` : ''}|${wm.commitMode ? `g:${wm.commitDraft}` : ''}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.scope}|${wm.selectedIndex}|${wm.diffScrollOffset}|${wm.files.length}|${wm.isLoading ? 1 : 0}${wm.problem ?? ''}|${keyOf(wm.files)}:${f?.path ?? ''}:${f?.isCut ? 1 : 0}:${f?.reviewed ? 1 : 0}|${wm.recentCommits.length}|${wm.commentMode ? `c:${wm.commentDraft}` : ''}|${wm.commitMode ? `g:${wm.commitDraft}` : ''}|${wm.statusNotice ?? ''}|${wm.commitRun ? `${wm.commitRun.hook}${wm.commitRun.isStopping}` : ''}|${wm.commitReport ? keyOf(wm.commitReport) : ''}|${wm.commitState ? keyOf(wm.commitState) : ''}`;
     }
     case 'bookmarks': {
       const list = s.bookmarks.list();
       return `${base}|${wm.query}|${wm.selectedIndex}|${list.length}|${list[0]?.key ?? ''}|${list[list.length - 1]?.key ?? ''}`;
     }
     case 'mcp':
-      return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${JSON.stringify(wm.servers)}|${wm.confirmRemoveId ?? ''}|${wm.editingId ?? ''}|${wm.formField}|${wm.form.name}|${wm.form.scope}|${wm.form.otherProject ?? ''}|${wm.form.transport}|${wm.form.target}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${JSON.stringify(wm.servers)}|${wm.confirmRemoveId ?? ''}|${wm.editingId ?? ''}|${wm.formField}|${JSON.stringify(wm.form)}|${JSON.stringify(wm.programSignIn)}|${wm.codeDraft}|${wm.statusNotice ?? ''}`;
     case 'model':
       return `${base}|${wm.models.length}|${wm.selectedProvider ?? ''}|${wm.query}|${wm.categoryFilter}|${wm.availableOnly ? 1 : 0}|${wm.groupBy}|${wm.selectedIndex}|${wm.refreshing ? 1 : 0}|${wm.fetchedAt ?? ''}|${wm.loadTicket}|${wm.statusNotice ?? ''}`;
     case 'providers':
@@ -221,6 +229,10 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${JSON.stringify(wm.drivers.map(({ id, installed, authenticated, signInUnknown, active, setup }) => [id, installed, authenticated, signInUnknown, active, setup]))}|${wm.selectedIndex}|${wm.statusNotice ?? ''}`;
     case 'program-accounts':
       return `${base}|${JSON.stringify(programAccountsOnScreen(s, wm))}`;
+    case 'connection':
+      return `${base}|${JSON.stringify(connectionOnScreen(wm))}`;
+    case 'contract-change':
+      return `${base}|${JSON.stringify(contractChangeOnScreen(wm))}`;
     case 'program-server':
       return `${base}|${wm.selectedIndex}|${JSON.stringify([wm.server, programServerOnScreen(s, wm).known, wm.programSignIn])}|${wm.codeDraft}|${wm.statusNotice ?? ''}`;
     case 'permissions': {
@@ -228,13 +240,13 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.tab}|${permMode}|${wm.rules.length}|${wm.neverRun.length}|${wm.exposures.length}|${wm.selectedIndex}|${wm.addingNeverRun ? 1 : 0}|${wm.neverRunDraft}|${wm.statusNotice ?? ''}`;
     }
     case 'inspector':
-      return `${base}|${wm.resourceKind}|${wm.title}|${wm.query}|${wm.selectedIndex}|${wm.items.length}|${wm.items[wm.selectedIndex]?.id ?? ''}:${wm.items[wm.selectedIndex]?.status ?? ''}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.resourceKind}|${wm.title}|${wm.query}|${wm.selectedIndex}|${wm.readFrom ?? ''}|${keyOf(wm.items)}|${wm.found ? keyOf(wm.found.items) : ''}|${wm.statusNotice ?? ''}`;
     case 'settings': {
       const lvl = getCurrentAutonomyLevel(s);
       const st = s.client.getState();
       const curSess = getActiveSession(s);
       const tick = lvl === 'yolo' ? s.compositor.getSpinnerTick() : 0;
-      const vals = wm.entries.map((e) => e.value).join('|');
+      const vals = wm.entries.map((e) => (isVersionEntry(e) ? `${e.value} ${e.description}` : e.value)).join('|');
       return `${base}|${wm.query}|${wm.selectedIndex}|${wm.topicIndex}|${wm.focusRegion}|${wm.statusNotice ?? ''}|${lvl}|${s.autonomyFallbackActive ? 1 : 0}|${wm.decisionModelAvailable ? 1 : 0}|${tick}|${s.gitDirty ? 1 : 0}|${curSess.branchName ?? ''}|${st.sessions.length}|${st.connection}|${wm.mcpServerCount ?? ''}|${wm.modulesEnabled ?? ''}/${wm.modulesTotal ?? ''}|${vals}`;
     }
     case 'autonomy': {
@@ -245,17 +257,18 @@ function computeWorkspaceModalCacheKey(
     case 'theme':
       return `${base}|${wm.themes.length}|${wm.selectedIndex}`;
     case 'sessions':
-      return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${wm.sessions.length}`;
+      return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${wm.sessions.length}|${s.client.getState().pendingSecretPrompts.map((p) => p.id).join(',')}`;
     case 'import':
       return `${base}|${wm.revision}`;
     case 'modules':
       return `${base}|${wm.query}|${wm.selectedIndex}|${wm.modules.map((m) => (m.enabled ? '1' : '0')).join('')}|${wm.statusNotice ?? ''}`;
     case 'plugins':
-      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.plugins.map((p) => `${p.id}:${p.state}:${p.trustTier}`).join(',')}|${wm.bundles.map((b) => `${b.id}:${b.trustTier}`).join(',')}|${wm.confirmAction ? `${wm.confirmAction.kind}:${wm.confirmAction.pluginId}:${wm.confirmAction.targetTier ?? ''}` : ''}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.plugins.map((p) => `${p.id}:${p.state}:${p.trustTier}`).join(',')}|${wm.bundles.map((b) => `${b.id}:${b.trustTier}`).join(',')}|${wm.confirmAction ? `${wm.confirmAction.kind}:${wm.confirmAction.pluginId}:${wm.confirmAction.kind === 'trust' ? wm.confirmAction.selectedTier : ''}` : ''}|${wm.statusNotice ?? ''}|${wm.log ? pluginLogKey(wm.log) : ''}`;
     case 'panels':
       return `${base}|${wm.panels.length}|${wm.selectedPanelIndex}|${wm.loading ? 1 : 0}|${wm.error ?? ''}|${wm.scrollOffset}|${wm.selectedActionIndex}|${wm.activeTabId ?? ''}|${wm.formEditing ? 1 : 0}|${JSON.stringify(wm.formValues)}|${wm.renderedPanel?.id ?? ''}:${wm.renderedPanel?.content?.length ?? 0}:${wm.renderedPanel?.structured?.text ?? ''}|${wm.statusNotice ?? ''}`;
     case 'hosts':
       return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.hosts.map((h) => `${h.id}:${h.active ? 1 : 0}:${h.routeTier}:${h.powerState}:${h.status}:${h.isDefault ? 1 : 0}`).join(',')}|${wm.confirmRemoveId ?? ''}|${wm.statusNotice ?? ''}|${wm.powerSummary ?? ''}|${wm.formField}|${wm.form.label}|${wm.form.url}|${wm.form.relayUrl}|${wm.form.routeTier}|${wm.form.isDefault ? 1 : 0}`;
+    case 'mail':
     case 'usage':
       return `${base}|${wm.change}`;
     case 'setup': {
@@ -349,6 +362,7 @@ function buildWorkspaceModalLayerUncached(
       ...(wm.commentMode ? { commentDraft: wm.commentDraft } : {}),
       ...(wm.commitMode ? { commitDraft: wm.commitDraft } : {}),
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      commit: commitViewOf(wm),
       problem: wm.problem,
       isLoading: wm.isLoading,
       isLight,
@@ -378,6 +392,8 @@ function buildWorkspaceModalLayerUncached(
       selectedIndex: wm.selectedIndex,
       confirmRemoveId: wm.confirmRemoveId,
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      programSignIn: wm.programSignIn,
+      codeDraft: wm.codeDraft,
       form: { ...wm.form, focusedField: wm.formField, ...(wm.editingId ? { editingId: wm.editingId } : {}) },
       isLight,
       tokens,
@@ -439,8 +455,19 @@ function buildWorkspaceModalLayerUncached(
     return { kind: 'surface', title: 'Agent Drivers & Harnesses', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'program-accounts') {
-    const layer = buildProgramAccountsModal({ cols, rows, ...programAccountsOnScreen(s, wm), isLight, tokens });
-    return { kind: 'surface', title: 'Accounts of Other Programs', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+    const name = 'Accounts of Other Programs';
+    const layer = buildPagesModal({ name, cols, rows, ...programAccountsOnScreen(s, wm), isLight, tokens });
+    return { kind: 'surface', title: name, query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+  }
+  if (wm.kind === 'connection') {
+    const name = 'Connections';
+    const layer = buildPagesModal({ name, cols, rows, ...connectionOnScreen(wm), isLight, tokens });
+    return { kind: 'surface', title: name, query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+  }
+  if (wm.kind === 'contract-change') {
+    const name = 'Work Contract';
+    const layer = buildPagesModal({ name, cols, rows, ...contractChangeOnScreen(wm), isLight, tokens });
+    return { kind: 'surface', title: name, query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'program-server') {
     const layer = buildProgramServerModal({
@@ -486,7 +513,10 @@ function buildWorkspaceModalLayerUncached(
       deleteHint: wm.deleteHint,
       items: wm.items,
       query: wm.query,
+      shown: shownItems(wm),
+      foundCount: foundItems(wm)?.total,
       selectedIndex: wm.selectedIndex,
+      readFrom: wm.readFrom,
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       isLight,
       tokens,
@@ -565,6 +595,7 @@ function buildWorkspaceModalLayerUncached(
       cols,
       rows,
       sessions: wm.sessions,
+      secretPrompts: s.client.getState().pendingSecretPrompts,
       activeSessionId: s.activeSessionId,
       query: wm.query,
       selectedIndex: wm.selectedIndex,
@@ -590,6 +621,10 @@ function buildWorkspaceModalLayerUncached(
     });
     return { kind: 'surface', title: 'Opt-In Modules', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
+  if (wm.kind === 'plugins' && wm.log?.isOpen) {
+    const layer = buildPluginLogPage({ view: wm.log, cols, rows, isLight, tokens });
+    return { kind: 'surface', title: 'Plugins', query: '', items: [], selectedIndex: 0, surfaceLayer: layer };
+  }
   if (wm.kind === 'plugins') {
     const layer = buildPluginsManagerModal({
       cols,
@@ -598,8 +633,9 @@ function buildWorkspaceModalLayerUncached(
       bundles: wm.bundles,
       query: wm.query,
       selectedIndex: wm.selectedIndex,
+      log: wm.log,
       ...(wm.confirmAction ? { confirmAction: wm.confirmAction } : {}),
-      ...(wm.statusNotice ? { statusNotice: wm.statusNotice, statusFailed: wm.statusFailed } : {}),
+      ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       isLight,
       tokens,
     });
@@ -641,6 +677,10 @@ function buildWorkspaceModalLayerUncached(
       tokens,
     });
     return { kind: 'surface', title: 'Hosts & Remote Daemons', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+  }
+  if (wm.kind === 'mail') {
+    const layer = buildMailModal(wm, { cols, rows, isLight, tokens });
+    return { kind: 'surface', title: 'Mail', query: wm.query, items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'usage') {
     const layer = buildUsageModal(wm, { cols, rows, isLight, tokens });
@@ -724,7 +764,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
       : undefined);
 
   const program = programOf(cur);
-  const trouble = program && accountTrouble(st.programAccounts, { ...program, projectId: cur.projectId, hasBegun: true });
+  const trouble = program && accountTrouble(st.programAccounts, program, cur.projectId);
 
   const pluginStatuses = s.pluginStatusItems.size > 0
     ? [...s.pluginStatusItems.entries()].map(([key, text]) => ({ key, text }))
@@ -786,9 +826,9 @@ export function renderTuiFrame(s: TuiSessionState): void {
     secretPrompt: getSecretPromptRow(s),
     queued,
     fleetPaneOpen: s.fleetPaneOpen,
-    fleetNodes: st.fleet.filter((n) => !n.isBackgroundService),
+    fleetNodes: st.fleet.filter((n) => !n.isBackgroundService).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
     ...(pluginWidgets ? { pluginWidgets } : {}),
-    ...(trouble ? { trouble: `${trouble} /model shows the accounts that can answer.` } : {}),
+    ...(trouble ? { trouble: `${trouble} Change it in /settings, "Accounts of Other Programs".` } : {}),
     modal: s.modal,
     search: { ...s.search, closedRows: closedMatches(s) },
     slashCompletions,

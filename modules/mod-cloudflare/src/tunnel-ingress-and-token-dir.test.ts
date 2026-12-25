@@ -261,7 +261,7 @@ describe('mod-cloudflare', () => {
         if (init?.method === 'PUT') puts.push(JSON.parse(String(init.body)));
         return Response.json({
           success: true,
-          result: url.pathname.endsWith('/configurations') ? { config } : { id: 'pol', created_at: '2026-01-02T03:04:05Z', ...policy },
+          result: url.pathname.endsWith('/configurations') ? { config } : { id: 'pol', reusable: false, created_at: '2026-01-02T03:04:05Z', ...policy },
         });
       },
     });

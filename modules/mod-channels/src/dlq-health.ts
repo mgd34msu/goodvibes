@@ -220,6 +220,12 @@ export class InboundMessageDedup {
     return true;
   }
 
+  has(key: string, nowMs = Date.now()): boolean {
+    const seenAt = this.entries.get(key)
+      ?? this.db?.query<{ seen_at: number }, [string]>('SELECT seen_at FROM mod_channel_dedup WHERE dedup_key = ?').get(key)?.seen_at;
+    return seenAt !== undefined && nowMs - seenAt < this.ttlMs;
+  }
+
   release(key: string): void {
     this.entries.delete(key);
     if (this.db) {

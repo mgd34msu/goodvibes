@@ -1,4 +1,4 @@
-import { Suspense, lazy, memo, useState, type ReactNode } from 'react';
+import { Suspense, lazy, memo, useEffect, useState, type ReactNode } from 'react';
 import {
   Brain,
   ChevronDown,
@@ -12,18 +12,20 @@ import {
   RotateCcw,
   Volume2,
 } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import type { MessageRecord, ToolActivitySummary } from '@goodvibes/contracts';
+import { formatElapsed, progressText, type GoodVibesClient } from '@goodvibes/client-runtime';
+import type { AttachmentRecord, MessageRecord, SessionNote, ToolActivitySummary } from '@goodvibes/contracts';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { useActiveClientStore } from '../lib/client-store.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-parsers.ts';
 import type { OwnTurnPlace } from '../lib/own-turns.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';
-import { MarkdownMessage, isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
+import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
+import { MarkdownMessage } from './MarkdownMessage.tsx';
 import {
   MemoryProvenanceChip,
   type TurnInjectionProvenanceRecord,
 } from './MemoryProvenanceChip.tsx';
+import { ReplyNotes } from './ReplyNotes.tsx';
 import { Spark } from './Spark.tsx';
 
 const DocumentArtifactViewer = lazy(() =>
@@ -69,6 +71,17 @@ function resolveClientHttpBaseUrl(client: GoodVibesClient | null | undefined): s
   }
 }
 
+/** How long a call has been running, by the second. */
+function RunningTime({ since }: { readonly since: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, []);
+  const seconds = Math.floor((now - since) / 1_000);
+  return seconds < 1 ? null : <span>{seconds < 60 ? `${seconds}s` : formatElapsed(seconds * 1_000)}</span>;
+}
+
 export interface ToolCallCardProps {
   readonly tool: ToolActivitySummary;
   readonly expanded: boolean;
@@ -112,10 +125,12 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
           <span className="gv-tool-label">{tool.label}</span>
         </span>
         <span className="gv-tool-right">
-          {durationMs !== null && <span>{durationMs}ms</span>}
+          {durationMs !== null && <span>{formatElapsed(durationMs)}</span>}
+          {tool.status === 'running' && <RunningTime since={tool.startedAt} />}
           <span className="gv-pill">{tool.status}</span>
         </span>
       </button>
+      {tool.status === 'running' && tool.progress && <div className="gv-tool-progress">{progressText(tool)}</div>}
       {expanded && (tool.detail || tool.error) && (
         <div className="gv-tool-detail">
           {tool.detail && <pre className="gv-code"><AnsiText text={tool.detail} /></pre>}
@@ -168,8 +183,8 @@ export interface MessageRowProps {
   readonly branchActionBusy: boolean;
   readonly showMemoryProvenance: boolean;
   readonly turnInjection?: TurnInjectionProvenanceRecord | undefined;
-  /** What rules of packs had to say about the calls of its turn. */
-  readonly ruleNotes?: readonly string[] | undefined;
+  /** What GoodVibes had to say about its turn. */
+  readonly notes?: readonly SessionNote[] | undefined;
   readonly client: GoodVibesClient | null;
   readonly trailingCompactionCard?: ReactNode | undefined;
   readonly onRegisterRef: (messageId: string, el: HTMLElement | null) => void;
@@ -205,7 +220,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     branchActionBusy,
     showMemoryProvenance,
     turnInjection,
-    ruleNotes,
+    notes,
     client,
     trailingCompactionCard,
     onRegisterRef,
@@ -226,7 +241,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     readonly key: string;
     readonly kind: DocumentArtifactKind;
     readonly name: string;
-    readonly dataBase64: string;
+    readonly attachment: AttachmentRecord;
   } | null>(null);
 
   const actionButtons = (
@@ -337,15 +352,8 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
               const mime = typeof att.mimeType === 'string' ? att.mimeType.trim() : '';
               const name = typeof att.name === 'string' && att.name.trim() ? att.name : 'attachment';
               const key = typeof att.id === 'string' && att.id ? att.id : `att_${attIdx}`;
-              if (isSafeAttachmentImageMime(mime) && typeof att.dataBase64 === 'string' && att.dataBase64) {
-                return (
-                  <img
-                    key={key}
-                    src={`data:${mime};base64,${att.dataBase64}`}
-                    alt={name}
-                    style={{ maxHeight: 140, borderRadius: 8, border: '1px solid var(--line)' }}
-                  />
-                );
+              if (attachedPictureType(att)) {
+                return <AttachedPicture key={key} client={client} sessionId={m.sessionId} messageId={m.id} attachment={att} maxHeight={140} />;
               }
               const docKind = detectDocumentKind(mime, name);
               if (docKind && typeof att.dataBase64 === 'string' && att.dataBase64) {
@@ -356,7 +364,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
                     type="button"
                     className={`gv-pill ${isOpen ? 'gv-pill-ok' : ''}`}
                     style={{ cursor: 'pointer' }}
-                    onClick={() => setOpenDocAttachment(isOpen ? null : { key, kind: docKind, name, dataBase64: att.dataBase64! })}
+                    onClick={() => setOpenDocAttachment(isOpen ? null : { key, kind: docKind, name, attachment: att })}
                   >
                     <Paperclip size={11} /> {docKind.toUpperCase()} · {name} ({isOpen ? 'Hide' : 'Preview'})
                   </button>
@@ -373,7 +381,8 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
               <DocumentArtifactViewer
                 kind={openDocAttachment.kind}
                 title={openDocAttachment.name}
-                dataBase64OrUri={openDocAttachment.dataBase64}
+                dataBase64OrUri={openDocAttachment.attachment.dataBase64}
+                attached={{ client, sessionId: m.sessionId, messageId: m.id, attachment: openDocAttachment.attachment }}
               />
             </Suspense>
           )}
@@ -474,7 +483,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
           {actionButtons}
         </div>
       )}
-      {ruleNotes?.map((text) => <p key={text} className="gv-rule-note">{text}</p>)}
+      <ReplyNotes notes={notes} />
       {trailingCompactionCard}
     </div>
   );

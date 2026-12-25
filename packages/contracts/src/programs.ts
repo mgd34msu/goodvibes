@@ -15,6 +15,7 @@ import {
 } from './model-options.ts';
 
 export * from './model-options.ts';
+export * from './mcp-server-variables.ts';
 export * from './program-sign-ins.ts';
 export * from './program-accounts.ts';
 export * from './account-fields.ts';
@@ -51,11 +52,9 @@ export function programKey(driverId: DriverId, acpAgentId?: string): string {
   return driverId === 'acp' && acpAgentId ? `acp:${acpAgentId}` : driverId;
 }
 
-/** The setting that keeps the model last picked for an account of a program, or for GoodVibes' own agent. */
-export function modelSettingKey(driverId: DriverId, acpAgentId?: string, accountId?: string): string {
-  if (driverId === 'native') return 'model.default';
-  const key = `drivers.${programKey(driverId, acpAgentId)}.model`;
-  return accountId === undefined || accountId === 'default' ? key : `${key}.${accountId}`;
+/** The setting that keeps the model last picked for a program, or for GoodVibes' own agent. */
+export function modelSettingKey(driverId: DriverId, acpAgentId?: string): string {
+  return driverId === 'native' ? 'model.default' : `drivers.${programKey(driverId, acpAgentId)}.model`;
 }
 
 /** The setting that keeps the thinking level last picked for a program, or for GoodVibes' own agent. */
@@ -63,19 +62,14 @@ export function effortSettingKey(driverId: DriverId, acpAgentId?: string): strin
   return driverId === 'native' ? 'model.reasoningEffort' : `drivers.${programKey(driverId, acpAgentId)}.reasoningEffort`;
 }
 
-/** The setting that keeps what was last set for the models of a program, for one of its accounts. */
-export function optionsSettingKey(driverId: DriverId, acpAgentId: string | undefined, profileId: string | undefined): string {
-  return `drivers.${programKey(driverId, acpAgentId)}.options.${profileId ?? 'default'}`;
+/** The setting that keeps what was last set for the models of a program. */
+export function optionsSettingKey(driverId: DriverId, acpAgentId?: string): string {
+  return `drivers.${programKey(driverId, acpAgentId)}.options`;
 }
 
-/** The setting that keeps the account of a program that new conversations use. */
-export function accountSettingKey(driverId: DriverId, acpAgentId?: string): string {
-  return `drivers.${programKey(driverId, acpAgentId)}.account`;
-}
-
-/** Whether a setting keeps the model, the thinking level or the account last picked for an outside program. */
+/** Whether a setting keeps the model or the thinking level last picked for an outside program. */
 export function isProgramChoiceKey(key: string): boolean {
-  const program = /^drivers\.([a-z0-9][a-z0-9:._-]{0,79}?)\.(?:reasoningEffort|account|model(?:\.[\w-]{1,64})?)$/.exec(key)?.[1];
+  const program = /^drivers\.([a-z0-9][a-z0-9:._-]{0,79})\.(?:reasoningEffort|model)$/.exec(key)?.[1];
   if (program === undefined) return false;
   const driverId = program.startsWith('acp:') ? 'acp' : program;
   return driverId !== 'native' && DRIVER_IDS.some((id) => id === driverId);
@@ -86,13 +80,15 @@ export interface ProgramSwitch {
   readonly key: string;
   readonly label: string;
   readonly description: string;
+  /** What the page says beside the switch while it is off. */
+  readonly whenOff?: string | undefined;
   readonly isOnByDefault: boolean;
 }
 
 export const CONTINUE_AFTER_RESTART: ProgramSwitch = {
   key: 'drivers.continueAfterRestart',
   label: 'Go on after a restart',
-  description: 'A reply of Claude Code, Codex or another program that an update, a crash or a restart cut off goes on by itself.',
+  description: 'A reply that an update, a crash or a restart cut off goes on by itself: one of GoodVibes\' own agent, Claude Code, Codex or another program, also when a chat or another of your machines waits for it.',
   isOnByDefault: true,
 };
 
@@ -117,7 +113,7 @@ export const PROGRAM_SWITCHES: readonly ProgramSwitch[] = [CONTINUE_AFTER_RESTAR
 export const HISTORY_AS_TEXT = {
   key: 'drivers.historyTokens',
   label: 'Conversation handed to another program',
-  description: 'When a conversation goes on with a program or account that did not hold it, its newest messages go along as text, up to this many tokens.',
+  description: 'When a conversation goes on with a program that did not hold it, its newest messages go along as text, up to this many tokens.',
   initial: 16_000,
   least: 1_024,
   most: 64_000,

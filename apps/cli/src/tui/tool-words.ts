@@ -225,20 +225,6 @@ export function describeResult(
   return text ? [{ text: shorten(text), tone: 'plain' }] : [];
 }
 
-const twoDigits = (n: number): string => String(n).padStart(2, '0');
-
-/** `48ms`, `0.2s`, `41s`, `2m 04s`, `1h 03m`. */
-export function formatElapsed(ms: number): string {
-  const safe = Math.max(0, ms);
-  if (safe < 100) return `${Math.round(safe)}ms`;
-  const seconds = safe / 1000;
-  if (seconds < 9.95) return `${seconds.toFixed(1)}s`;
-  const whole = Math.round(seconds);
-  if (whole < 60) return `${whole}s`;
-  if (whole < 3600) return `${Math.floor(whole / 60)}m ${twoDigits(whole % 60)}s`;
-  return `${Math.floor(whole / 3600)}h ${twoDigits(Math.floor((whole % 3600) / 60))}m`;
-}
-
 /** `$0.41`, `$12.30`, and `<$0.01` rather than nothing. */
 export function formatCost(usd: number): string {
   return usd > 0 && usd < 0.005 ? '<$0.01' : `$${usd.toFixed(2)}`;

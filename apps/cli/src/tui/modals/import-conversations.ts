@@ -156,7 +156,7 @@ export function buildImportModal(input: {
     ...(project ? [{ id: 'import-folder', label: sanitizeDisplayText(project.name), active: !screen.isAllFolders }] : []),
     { id: 'import-all', label: 'All folders', active: screen.isAllFolders },
   ];
-  const program = view.choices.find(({ key }) => key === screen.program);
+  const program = view.programs.find(({ key }) => key === screen.program);
   const afterFolders = drawTabs(frame.canvas, frame.l, frame.top + 1, folders, frame.r);
   drawTabs(frame.canvas, afterFolders + 2, frame.top + 1, [
     { id: 'import-program', label: sanitizeDisplayText(program?.name ?? 'All programs'), active: screen.program !== undefined },

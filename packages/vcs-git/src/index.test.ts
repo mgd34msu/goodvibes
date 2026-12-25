@@ -503,6 +503,36 @@ describe('vcs-git', () => {
     }
   });
 
+  test('reverting a renamed file brings the old one back, and loses nothing when that is not possible', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-rename-'));
+    const run = (...args: string[]): Promise<{ readonly stdout: string }> => runContained(['git', ...args], { cwd: dir, workspaceRoot: dir });
+    const oldFile = join(dir, 'old.txt');
+    const newFile = join(dir, '-new.txt');
+    try {
+      await run('init', '-b', 'main');
+      await run('config', 'user.email', 'test@goodvibes.local');
+      await run('config', 'user.name', 'GoodVibes Test');
+      writeFileSync(oldFile, 'committed\n');
+      await run('add', '-A');
+      await run('commit', '-m', 'init');
+      await run('mv', '--', 'old.txt', '-new.txt');
+      writeFileSync(newFile, 'edited\n');
+
+      writeFileSync(oldFile, 'something else\n');
+      await expect(revertFileChanges(dir, '-new.txt', { oldPath: 'old.txt' })).rejects.toThrow(/something new at "old.txt"/);
+      expect(readFileSync(oldFile, 'utf8')).toBe('something else\n');
+      expect(readFileSync(newFile, 'utf8')).toBe('edited\n');
+
+      rmSync(oldFile);
+      await revertFileChanges(dir, '-new.txt', { oldPath: 'old.txt' });
+      expect(readFileSync(oldFile, 'utf8')).toBe('committed\n');
+      expect(existsSync(newFile)).toBe(false);
+      expect((await run('status', '--porcelain')).stdout).toBe('');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('a rewind never deletes repositories or linked worktrees inside the project, and names them', async () => {
     const root = mkdtempSync(join(tmpdir(), 'gv-git-cp-nested-'));
     const repo = join(root, 'repo');

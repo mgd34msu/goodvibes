@@ -8,11 +8,15 @@ import {
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
+import { mailApi, outlookAttachments, outlookContent, showsPictures, type AccountRequest, type OutlookPart } from './api-attachments.ts';
 import { fetchGmailMail, gmailFolder, gmailFolderLabels, type GmailMailChange, type GmailRequest } from './gmail.ts';
-import type { EmailFolder } from './headers-and-attachments.ts';
-import { cutText, MAIL_FETCH_MS, MailTextError, MAX_TEXT_BYTES, noteMissing, readLongTextJson, type MissingText } from './mail-text.ts';
-import { sanitizeMimeContentType, sanitizeMimeFilename, stripHtmlToText, type MimeAttachmentSpec } from './mime.ts';
+import { addressHeader, parseRecipients, replyAddresses, type EmailFolder } from './headers-and-attachments.ts';
+import type { WrittenText } from './mail-content.ts';
+import { cutText, MAIL_FETCH_MS, MailTextError, MAX_TEXT_BYTES, readLongTextJson, type MissingText } from './mail-text.ts';
+import { sanitizeMimeContentType, sanitizeMimeFilename, type MimeAttachmentSpec } from './mime.ts';
+import type { FoundMail } from './old-mails.ts';
 import { buildContainedUrl, isSafeRemotePathSegment } from './pinned-transport.ts';
+import type { MailAttachments } from './received-attachments.ts';
 
 export type EmailAccountProvider = 'imap-smtp' | 'gmail-oauth' | 'msgraph-oauth';
 
@@ -57,12 +61,14 @@ export interface GmailDeltaSyncResult {
     readonly references?: string | undefined;
     readonly fromAddr: string;
     readonly toAddr: string;
+    readonly replyTo?: string | undefined;
     readonly subject: string;
     readonly body: string;
     readonly receivedAt: number;
     /** Where Gmail has the mail, and the labels that say so. */
     readonly folder?: EmailFolder | undefined;
     readonly flags?: readonly string[] | undefined;
+    readonly received: MailAttachments;
   }>;
   /** Moves and removals of mails in Gmail, oldest first. */
   readonly changes?: readonly GmailMailChange[] | undefined;
@@ -72,14 +78,28 @@ export interface GmailDeltaSyncResult {
 
 interface GraphInboxMessage {
   readonly id?: string;
+  /** False too when the only attachments are pictures in the text. */
+  readonly hasAttachments?: boolean;
   readonly conversationId?: string;
   readonly internetMessageId?: string;
   readonly subject?: string;
   readonly body?: { readonly contentType?: string; readonly content?: string };
   readonly bodyPreview?: string;
   readonly receivedDateTime?: string;
-  readonly from?: { readonly emailAddress?: { readonly address?: string } };
-  readonly toRecipients?: ReadonlyArray<{ readonly emailAddress?: { readonly address?: string } }>;
+  readonly from?: GraphPerson;
+  readonly toRecipients?: readonly GraphPerson[];
+  readonly replyTo?: readonly GraphPerson[];
+}
+
+interface GraphPerson {
+  readonly emailAddress?: { readonly name?: string; readonly address?: string };
+}
+
+/** Who sent a mail and who got it, and where its answers go when that is not its sender. */
+function graphPeople(m: GraphInboxMessage): { readonly from: string; readonly to: string; readonly replyTo?: string | undefined } {
+  const header = (people: readonly GraphPerson[] = []): string => addressHeader(people.map((p) => p.emailAddress ?? {}));
+  const replyTo = replyAddresses(header(m.replyTo), m.from?.emailAddress?.address ?? '');
+  return { from: header(m.from ? [m.from] : []), to: header(m.toRecipients), ...(replyTo ? { replyTo } : {}) };
 }
 
 /** When a mail came in, in milliseconds; 0 when Graph does not say. */
@@ -98,7 +118,6 @@ const GMAIL_SYNC_BUDGET_MS = 20_000;
 const MAX_JSON_TEXT_BYTES = 6 * MAX_TEXT_BYTES + 1024;
 
 const DEFAULT_GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
-const SINGLE_EMAIL_ADDR_RE = /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\]+\.[^\s@<>(),;:"\\]+$/;
 const SAFE_TENANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const MAX_GRAPH_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const MAX_GRAPH_ATTACHMENTS_PER_EMAIL = 10;
@@ -881,13 +900,19 @@ export class EmailAccountRegistry {
     return updated.accessToken!;
   }
 
+  /** Asks a mail service in the name of an account, for as long as the signal of each question allows. */
+  async accountRequest(accountId: string, provider: 'gmail-oauth' | 'msgraph-oauth', signal?: AbortSignal): Promise<AccountRequest> {
+    return this.requestWith(await this.resolveFreshAccessToken(accountId, Date.now(), provider, signal));
+  }
+
+  private requestWith(token: string): AccountRequest {
+    return (url, within) => this.publicHttpsRequest(url, { headers: { authorization: `Bearer ${token}` }, signal: within });
+  }
+
   /** Asks Gmail in the name of an account. */
   async gmailRequest(accountId: string, signal?: AbortSignal): Promise<GmailRequest> {
-    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'gmail-oauth', signal);
-    return (url, maxMs = 15_000) => this.publicHttpsRequest(
-      url,
-      { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(maxMs, this.disposeSignal, signal) },
-    );
+    const request = await this.accountRequest(accountId, 'gmail-oauth', signal);
+    return (url, maxMs = 15_000) => request(url, combineAbortSignals(maxMs, this.disposeSignal, signal));
   }
 
   /**
@@ -1063,11 +1088,13 @@ export class EmailAccountRegistry {
       references?: string | undefined;
       fromAddr: string;
       toAddr: string;
+      replyTo?: string | undefined;
       subject: string;
       body: string;
       receivedAt: number;
       folder: EmailFolder;
       flags: readonly string[];
+      received: MailAttachments;
     }> = [];
 
     const isAborted = (): boolean => Boolean(this.disposeSignal?.aborted || options?.signal?.aborted);
@@ -1111,11 +1138,13 @@ export class EmailAccountRegistry {
         ...(references ? { references } : {}),
         fromAddr: from ?? 'unknown@gmail.com',
         toAddr: to ?? (isOwn ? '' : 'me@gmail.com'),
-        subject: mail.header('subject') ?? '(no subject)',
+        replyTo: replyAddresses(mail.header('reply-to'), from ?? ''),
+        subject: mail.header('subject') || '(no subject)',
         body: mail.text,
         receivedAt: mail.receivedAt ?? Date.now(),
         folder,
         flags: mail.labels,
+        received: mail.attachments ?? 'not known',
       });
     }
 
@@ -1193,14 +1222,18 @@ export class EmailAccountRegistry {
     };
   }
 
-  /** The text of one mail. `retry` tells that only a passing fault kept it from being read; the preview stands in. */
+  /**
+   * The text of one mail as Outlook has it, and with `item` its addresses when it was asked for. `retry` tells that only
+   * a passing fault kept it from being read; the preview stands in.
+   */
   private async readGraphBody(
     m: GraphInboxMessage,
     token: string,
     signal?: AbortSignal,
-  ): Promise<{ readonly body: string; readonly retry: boolean }> {
+  ): Promise<WrittenText & { readonly isHtml: boolean; readonly retry: boolean; readonly item?: GraphInboxMessage | undefined }> {
     let rawBody = m.body?.content ?? '';
     let contentType = m.body?.contentType?.toLowerCase() ?? '';
+    let item: GraphInboxMessage | undefined;
     let retry = false;
     let missing: MissingText | undefined;
     if (!rawBody) {
@@ -1208,7 +1241,7 @@ export class EmailAccountRegistry {
         const itemUrl = buildContainedUrl(
           'https://graph.microsoft.com/v1.0/me/messages/',
           m.id!,
-          '?$select=body',
+          '?$select=subject,body,from,toRecipients,replyTo',
           'Microsoft Graph messageId',
         );
         const itemResp = await this.publicHttpsRequest(
@@ -1216,11 +1249,9 @@ export class EmailAccountRegistry {
           { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(MAIL_FETCH_MS, this.disposeSignal, signal) },
         );
         if (itemResp.ok) {
-          const itemData = (await readLongTextJson(itemResp, MAX_JSON_TEXT_BYTES)) as {
-            body?: { contentType?: string; content?: string };
-          };
-          rawBody = itemData.body?.content ?? '';
-          contentType = itemData.body?.contentType?.toLowerCase() ?? '';
+          item = (await readLongTextJson(itemResp, MAX_JSON_TEXT_BYTES)) as GraphInboxMessage;
+          rawBody = item.body?.content ?? '';
+          contentType = item.body?.contentType?.toLowerCase() ?? '';
         } else {
           await itemResp.body?.cancel().catch(() => {});
           retry = itemResp.status === 429 || itemResp.status >= 500;
@@ -1232,9 +1263,20 @@ export class EmailAccountRegistry {
         missing = fault?.missing ?? 'refused';
       }
     }
-    if (!rawBody) return { body: noteMissing(m.bodyPreview ?? '', missing), retry };
-    const cut = cutText(rawBody);
-    return { body: noteMissing(contentType === 'html' ? stripHtmlToText(cut.text) : cut.text, cut.missing), retry: false };
+    if (!rawBody) return { text: m.bodyPreview ?? '', ...(missing ? { missing } : {}), isHtml: false, retry, item };
+    return { ...cutText(rawBody), isHtml: contentType === 'html', retry: false, item };
+  }
+
+  /** A mail in Outlook as it is there now; undefined when it is gone. */
+  async readOutlookMail(accountId: string, outlookId: string, signal: AbortSignal): Promise<FoundMail | undefined> {
+    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth', signal);
+    const files = await outlookAttachments(mailApi('Outlook', this.requestWith(token), signal), outlookId);
+    if (!files) return undefined;
+    const body = await this.readGraphBody({ id: outlookId }, token, signal);
+    if (body.retry) throw new Error('Outlook did not send the mail');
+    const { text, attachments } = await outlookContent(body, files);
+    const isUnread = body.missing !== undefined && body.missing !== 'too-long';
+    return { ...(text && !isUnread ? { text } : {}), isUnread, attachments, ...(body.item ? { ...graphPeople(body.item), subject: body.item.subject } : {}) };
   }
 
   /**
@@ -1255,7 +1297,7 @@ export class EmailAccountRegistry {
     const deadlineAt = Date.now() + GRAPH_SYNC_BUDGET_MS;
     const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth', options?.signal);
     const inboxUrl = 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages';
-    const select = '$select=id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,receivedDateTime';
+    const select = '$select=id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,replyTo,receivedDateTime,hasAttachments';
     const results: Array<GmailDeltaSyncResult['messages'][number]> = [];
     const taken = new Set<string>();
     const isAborted = (): boolean => Boolean(this.disposeSignal?.aborted || options?.signal?.aborted);
@@ -1265,18 +1307,33 @@ export class EmailAccountRegistry {
       if (isAborted()) return false;
       if (!m.id || !isSafeRemotePathSegment(m.id) || taken.has(m.id) || options?.isAlreadyIngested?.(m.id)) return true;
       if (results.length > 0 && Date.now() > deadlineAt) return false;
-      const { body, retry } = await this.readGraphBody(m, token, options?.signal);
-      if (isAborted() || (retry && results.length > 0)) return false;
+      const within = combineAbortSignals(MAIL_FETCH_MS, this.disposeSignal, options?.signal);
+      const readFiles = async (): Promise<readonly OutlookPart[] | undefined> => {
+        try {
+          return await outlookAttachments(mailApi('Outlook', this.requestWith(token), within), m.id!);
+        } catch {
+          return undefined;
+        }
+      };
+      const listed = m.hasAttachments ? readFiles() : undefined;
+      const body = await this.readGraphBody(m, token, options?.signal);
+      if (isAborted() || (body.retry && results.length > 0)) return false;
+      const files = await (listed ?? (showsPictures(body) ? readFiles() : []));
+      if (isAborted()) return false;
+      const { text, attachments } = await outlookContent(body, files ?? []);
+      const { from, to, replyTo } = graphPeople(m);
       taken.add(m.id);
       results.push({
         externalId: `msgraph:${accountId}:${m.id}`,
         ...(m.conversationId ? { threadId: m.conversationId } : {}),
         ...(m.internetMessageId ? { messageId: m.internetMessageId } : {}),
-        fromAddr: m.from?.emailAddress?.address ?? 'unknown@outlook.com',
-        toAddr: m.toRecipients?.[0]?.emailAddress?.address ?? 'me@outlook.com',
-        subject: m.subject ?? '(no subject)',
-        body,
+        fromAddr: from || 'unknown@outlook.com',
+        toAddr: to || 'me@outlook.com',
+        ...(replyTo ? { replyTo } : {}),
+        subject: m.subject || '(no subject)',
+        body: text,
         receivedAt: graphReceivedAt(m) || Date.now(),
+        received: files ? attachments : 'not known',
       });
       return true;
     };
@@ -1322,8 +1379,8 @@ export class EmailAccountRegistry {
 
   /** Send a message via Microsoft Graph `/v1.0/me/sendMail` using a registered `msgraph-oauth` account. */
   async sendViaMicrosoftGraph(accountId: string, params: {
+    /** One or several addresses, with or without names. */
     readonly to: string;
-    readonly toName?: string | undefined;
     readonly subject: string;
     readonly body: string;
     readonly inReplyTo?: string | undefined;
@@ -1337,10 +1394,8 @@ export class EmailAccountRegistry {
       }
       return value.trim();
     };
-    const safeTo = assertNoControlChars(params.to, 'to');
-    if (!SINGLE_EMAIL_ADDR_RE.test(safeTo)) {
-      throw new Error(`Invalid recipient email: "${safeTo}"`);
-    }
+    const toRecipients = parseRecipients(assertNoControlChars(params.to, 'to')).mailboxes
+      .map(({ name, address }) => ({ emailAddress: { address, ...(name ? { name } : {}) } }));
     const safeSubject = assertNoControlChars(params.subject, 'subject');
     if (!safeSubject) {
       throw new Error('Email subject cannot be empty');
@@ -1406,7 +1461,7 @@ export class EmailAccountRegistry {
         message: {
           subject: safeSubject,
           body: { contentType: 'Text', content: params.body },
-          toRecipients: [{ emailAddress: { address: safeTo, ...(params.toName ? { name: assertNoControlChars(params.toName, 'to') } : {}) } }],
+          toRecipients,
           ...(singleValueExtendedProperties.length > 0 ? { singleValueExtendedProperties } : {}),
           ...(attachments.length > 0 ? { attachments } : {}),
         },

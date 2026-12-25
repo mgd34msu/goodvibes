@@ -28,6 +28,8 @@ export const WorkflowStepPlacementSchema = z.object({
 export interface WorkflowRemoteNodeAssignment {
   readonly nodeId: string;
   readonly fencingToken: number;
+  /** The id the project of the run has on that node. */
+  readonly projectId?: string | undefined;
 }
 
 export interface WorkflowPlacedStepDescriptor {
@@ -37,18 +39,25 @@ export interface WorkflowPlacedStepDescriptor {
 }
 
 export interface WorkflowRemoteStepExecutor<TStep = WorkflowPlacedStepDescriptor, TContext = unknown> {
+  /** The node for a step, or null when none can take it. Throws when the step may not be done anywhere. */
   selectNode(input: {
     readonly runId: string;
     readonly stepId: string;
     readonly placement: WorkflowStepPlacement;
     readonly excludeNodeIds: readonly string[];
     readonly minFencingToken: number;
+    /** Whether the step may be done on this machine when no node can take it. */
+    readonly mayRunHere: boolean;
+    readonly signal?: AbortSignal | undefined;
+    readonly context: TContext;
   }): Promise<WorkflowRemoteNodeAssignment | null> | WorkflowRemoteNodeAssignment | null;
   executeRemoteStep(input: {
     readonly runId: string;
     readonly step: TStep;
     readonly nodeId: string;
     readonly fencingToken: number;
+    /** What `selectNode` gave with the node. */
+    readonly projectId?: string | undefined;
     readonly priorOutputs: Readonly<Record<string, string>>;
     readonly signal?: AbortSignal | undefined;
     readonly context: TContext;
@@ -191,6 +200,9 @@ export async function executePlacedWorkflowStep<TStep extends WorkflowPlacedStep
       placement,
       excludeNodeIds: [...excludedNodes],
       minFencingToken,
+      mayRunHere: allowLocalFallback,
+      signal: input.signal,
+      context: input.context,
     });
 
     if (!assignment) {
@@ -209,6 +221,7 @@ export async function executePlacedWorkflowStep<TStep extends WorkflowPlacedStep
         step: input.step,
         nodeId: assignment.nodeId,
         fencingToken: effectiveToken,
+        projectId: assignment.projectId,
         priorOutputs: input.priorOutputs,
         signal: input.signal,
         context: input.context,

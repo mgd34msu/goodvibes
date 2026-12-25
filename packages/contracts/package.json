@@ -8,6 +8,14 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./connections": {
+      "types": "./src/connections.ts",
+      "default": "./src/connections.ts"
+    },
+    "./key-hold": {
+      "types": "./src/key-hold.ts",
+      "default": "./src/key-hold.ts"
+    },
     "./message-parts": {
       "types": "./src/message-parts.ts",
       "default": "./src/message-parts.ts"
@@ -15,6 +23,10 @@
     "./own-turn": {
       "types": "./src/own-turn.ts",
       "default": "./src/own-turn.ts"
+    },
+    "./paged-list": {
+      "types": "./src/paged-list.ts",
+      "default": "./src/paged-list.ts"
     },
     "./program-conversations": {
       "types": "./src/program-conversations.ts",
@@ -24,9 +36,25 @@
       "types": "./src/programs.ts",
       "default": "./src/programs.ts"
     },
+    "./rpc-parts": {
+      "types": "./src/rpc-parts.ts",
+      "default": "./src/rpc-parts.ts"
+    },
+    "./schedules": {
+      "types": "./src/schedules.ts",
+      "default": "./src/schedules.ts"
+    },
     "./search-text": {
       "types": "./src/search-text.ts",
       "default": "./src/search-text.ts"
+    },
+    "./speech-language": {
+      "types": "./src/speech-language.ts",
+      "default": "./src/speech-language.ts"
+    },
+    "./spoken-text": {
+      "types": "./src/spoken-text.ts",
+      "default": "./src/spoken-text.ts"
     },
     "./usage": {
       "types": "./src/usage.ts",

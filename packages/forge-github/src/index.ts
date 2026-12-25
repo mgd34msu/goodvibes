@@ -3,26 +3,31 @@ import { existsSync, realpathSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { isAbsolute, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, type ListPage, readListPage, unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
+  asItCounts,
   assertSafeServiceBaseUrl,
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
+  type FailedJobMeans,
   type GitFilterInput,
   hasOsContainmentBackend,
   isRestrictedHost,
   isV4GoodVibesWorktreePath,
+  MAX_LIST_CURSOR_CHARS,
   MAX_LIST_PAGE_BYTES,
-  namesNextPage,
+  meaningOfFailedJob,
+  nextPageQuery,
+  pageQuery,
   pinnedHttpRequestAnyAddress,
   planGitFilters,
-  readAllPages,
   readBoundedJsonStrict,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   runContained,
+  runGitAlsoOutsideSparse,
   spawnContainedProcess,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
@@ -37,9 +42,11 @@ const MAX_FORGE_PUSH_URLS = 16;
 const MAX_REMOTE_URL_LIST_BYTES = 64 * 1024;
 const GITHUB_REQUEST_TIMEOUT_MS = 15_000;
 const MAX_MARKER_PAGINATION_PAGES = 25;
-const MAX_ISSUES_PAGINATION_PAGES = 10;
 const MAX_CHECKS_PAGINATION_PAGES = 10;
-const DEFAULT_ISSUES_PAGE_TARGET = 30;
+const MAX_KNOWN_WORKFLOWS = 100;
+/** The app that the jobs of a workflow report as. */
+export const GITHUB_ACTIONS_APP = 'github-actions';
+const PASSING_CONCLUSIONS: ReadonlySet<string> = new Set(['success', 'skipped', 'neutral']);
 const DEFAULT_PUBLIC_GITHUB_API_HOSTS = new Set(['api.github.com', 'uploads.github.com']);
 
 function isPathEqualOrInside(candidate: string, ancestor: string): boolean {
@@ -132,6 +139,15 @@ export interface GitHubPullRequest {
   readonly headBranch: string;
   readonly baseBranch: string;
 }
+
+export interface GitHubIssue {
+  readonly number: number;
+  readonly title: string;
+  readonly state: string;
+  readonly url: string;
+}
+
+type GitHubListState = 'open' | 'closed' | 'all';
 
 export interface GitHubCheckRun {
   readonly name: string;
@@ -569,6 +585,7 @@ export class GitHubForgeService {
   private readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   private readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   private readonly useBubblewrap: boolean;
+  private readonly workflowsOfSuites = new Map<string, string>();
 
   constructor(options: GitHubForgeOptions = {}) {
     const rawBase = options.apiBaseUrl ?? 'https://api.github.com';
@@ -846,7 +863,7 @@ export class GitHubForgeService {
       throw new Error('Commit message cannot be empty');
     }
     if (stageAll) {
-      const add = await this.runHardenedGit(safeCwd, ['add', '-A', '--', '.']);
+      const add = await runGitAlsoOutsideSparse(['add', '-A', '--', '.'], () => discoverRepoLayout(safeCwd).gitDir, (args) => this.runHardenedGit(safeCwd, args));
       if (add.exitCode !== 0) throw new Error(`git add failed: ${redactKnownValues(add.stderr, this.secretValues())}`);
     }
     try {
@@ -974,51 +991,116 @@ export class GitHubForgeService {
     };
   }
 
-  async listPullRequests(owner: string, repo: string, state: 'open' | 'closed' | 'all' = 'open'): Promise<GitHubPullRequest[]> {
-    const safeState = encodeURIComponent(safeGitHubState(state));
-    const path = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/pulls?state=${safeState}&per_page=100`;
-    return readAllPages(async (page) => {
-      const { data: list, headers } = await this.requestJsonWithHeaders<Array<{
-        number: number;
-        title: string;
-        state: string;
-        html_url: string;
-        head?: { ref?: string };
-        base?: { ref?: string };
-      }>>(page === 1 ? path : `${path}&page=${page}`, {}, 'GitHub PR list', MAX_LIST_PAGE_BYTES);
-      const items = list.map((pr) => ({
-        number: pr.number,
-        title: pr.title,
-        state: pr.state,
-        url: pr.html_url,
-        headBranch: pr.head?.ref ?? '',
-        baseBranch: pr.base?.ref ?? '',
-      }));
-      return { items, more: namesNextPage(headers) };
-    }, (pr) => pr.number);
+  async listPullRequests(owner: string, repo: string, state: GitHubListState = 'open'): Promise<GitHubPullRequest[]> {
+    return [...(await this.pageOfPullRequests(owner, repo, state)).items];
   }
 
-  /** Everything that checks a commit: check runs, commit statuses, and suites with jobs still to come. */
+  /** One page of the pull requests, or without a cursor all of them. */
+  pageOfPullRequests(owner: string, repo: string, state: GitHubListState = 'open', cursor?: string): Promise<ListPage<GitHubPullRequest>> {
+    return this.pageOfList<{
+      number: number;
+      title: string;
+      state: string;
+      html_url: string;
+      head?: { ref?: string };
+      base?: { ref?: string };
+    }, GitHubPullRequest>('pulls', 'GitHub PR list', { owner, repo, state, cursor }, (list) => list.map((pr) => ({
+      number: pr.number,
+      title: pr.title,
+      state: pr.state,
+      url: pr.html_url,
+      headBranch: pr.head?.ref ?? '',
+      baseBranch: pr.base?.ref ?? '',
+    })));
+  }
+
+  private async pageOfList<TRow, TItem extends { readonly number: number }>(
+    what: 'pulls' | 'issues',
+    label: string,
+    list: { readonly owner: string; readonly repo: string; readonly state: GitHubListState; readonly cursor: string | undefined },
+    read: (rows: readonly TRow[]) => readonly TItem[],
+  ): Promise<ListPage<TItem>> {
+    const path = `/repos/${safeSlug(list.owner, 'owner')}/${safeSlug(list.repo, 'repo')}/${what}`;
+    const query = { state: safeGitHubState(list.state), per_page: '100' };
+    return readListPage(list.cursor, async (cursor) => {
+      const { data: rows, headers } = await this.requestJsonWithHeaders<TRow[]>(`${path}?${pageQuery(query, cursor)}`, {}, label, MAX_LIST_PAGE_BYTES);
+      return { items: Array.isArray(rows) ? read(rows) : [], nextCursor: nextPageQuery(headers) };
+    }, (item) => item.number);
+  }
+
+  /**
+   * What a failed job of GitHub Actions means, asked by the check suite it belongs to. Without a right to read the
+   * workflow it stays open until the suite is over.
+   */
+  async meaningOfFailedJob(owner: string, repo: string, suiteId: number): Promise<FailedJobMeans> {
+    const repository = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}`;
+    const suite = await this.requestJson<{ status: string | null; conclusion: string | null }>(
+      `${repository}/check-suites/${suiteId}`, {}, 'GitHub check-suite');
+    const isOver = suite.status === 'completed';
+    return meaningOfFailedJob({
+      ...(isOver ? { passed: suite.conclusion === 'success' || suite.conclusion === 'neutral' } : {}),
+      workflow: () => this.unlessForbidden(() => this.workflowOfSuite(repository, suiteId)),
+    });
+  }
+
+  /** The workflow file as it was for the commit of the suite, which never changes. */
+  private async workflowOfSuite(repository: string, suiteId: number): Promise<string | undefined> {
+    const key = `${repository} ${suiteId}`;
+    const known = this.workflowsOfSuites.get(key);
+    if (known !== undefined) return known;
+    const { workflow_runs: [run] = [] } = await this.requestJson<{ workflow_runs?: Array<{ path?: string; head_sha?: string }> }>(
+      `${repository}/actions/runs?check_suite_id=${suiteId}&per_page=1`, {}, 'GitHub workflow run');
+    const path = run?.path?.split('@')[0];
+    if (!path || !run?.head_sha) return undefined;
+    const file = await this.requestJson<{ content?: string }>(
+      `${repository}/contents/${path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(run.head_sha)}`, {}, 'GitHub workflow file');
+    if (typeof file.content !== 'string') return undefined;
+    const text = Buffer.from(file.content, 'base64').toString('utf8');
+    const [oldest] = this.workflowsOfSuites.keys();
+    if (oldest !== undefined && this.workflowsOfSuites.size >= MAX_KNOWN_WORKFLOWS) this.workflowsOfSuites.delete(oldest);
+    this.workflowsOfSuites.set(key, text);
+    return text;
+  }
+
+  /**
+   * Everything that checks a commit: check runs, commit statuses, and suites with jobs still to come. With `verdict`, a
+   * job that is allowed to fail comes back as `neutral` when it has, and as still running until that is known.
+   */
   async getChecks(
     owner: string,
     repo: string,
     ref: string,
-    options?: { readonly sparing?: boolean | undefined },
+    options?: { readonly sparing?: boolean | undefined; readonly verdict?: boolean | undefined },
   ): Promise<GitHubCheckRun[]> {
     const trimmedRef = ref.trim();
     if (!trimmedRef || trimmedRef === '.' || trimmedRef === '..' || trimmedRef.split('/').some((seg) => seg === '.' || seg === '..')) {
       throw new Error(`Invalid git ref: "${ref}"`);
     }
     const commit = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/commits/${encodeURIComponent(trimmedRef)}`;
-    const out: GitHubCheckRun[] = await this.everyPage<
-      { check_runs?: Array<{ name: string; status: string; conclusion: string | null; details_url?: string }> },
+    const suiteOfFailed = new Map<GitHubCheckRun, number>();
+    let out: GitHubCheckRun[] = await this.everyPage<
+      {
+        check_runs?: Array<{
+          name: string;
+          status: string;
+          conclusion: string | null;
+          details_url?: string;
+          check_suite?: { id?: number } | null;
+          app?: { slug?: string } | null;
+        }>;
+      },
       GitHubCheckRun
-    >(`${commit}/check-runs?per_page=100`, 'GitHub check-runs', (body) => (body.check_runs ?? []).map((c) => ({
-      name: c.name,
-      status: c.status,
-      conclusion: c.conclusion,
-      detailsUrl: c.details_url,
-    })));
+    >(`${commit}/check-runs?per_page=100`, 'GitHub check-runs', (body) => (body.check_runs ?? []).map((c) => {
+      const run = { name: c.name, status: c.status, conclusion: c.conclusion, detailsUrl: c.details_url };
+      const suiteId = c.app?.slug === GITHUB_ACTIONS_APP ? c.check_suite?.id : undefined;
+      if (suiteId !== undefined && c.conclusion !== null && !PASSING_CONCLUSIONS.has(c.conclusion)) suiteOfFailed.set(run, suiteId);
+      return run;
+    }));
+    if (options?.verdict && suiteOfFailed.size > 0) {
+      const suiteIds = [...new Set(suiteOfFailed.values())];
+      const meanings = new Map(await Promise.all(suiteIds.map(async (id) => [id, await this.meaningOfFailedJob(owner, repo, id)] as const)));
+      out = out.map((run) => asItCounts(run, meanings.get(suiteOfFailed.get(run) ?? -1) ?? 'failure'));
+    }
     const isOver = (c: GitHubCheckRun): boolean => c.status === 'completed';
     // Without a token GitHub answers 60 times an hour: what still runs is enough to know.
     if (options?.sparing && !this.getToken() && !out.every(isOver)) return out;
@@ -1041,7 +1123,7 @@ export class GitHubForgeService {
         GitHubCheckRun
       >(`${commit}/check-suites?per_page=100`, 'GitHub check-suites', (body) => (body.check_suites ?? [])
         // GitHub opens a suite for every installed app, also for one that never checks anything.
-        .filter((s) => s.status !== 'completed' && ((s.latest_check_runs_count ?? 0) > 0 || s.app?.slug === 'github-actions'))
+        .filter((s) => s.status !== 'completed' && ((s.latest_check_runs_count ?? 0) > 0 || s.app?.slug === GITHUB_ACTIONS_APP))
         .map((s) => ({ name: s.app?.name ?? 'check suite', status: 'in_progress', conclusion: null }))));
       out.push(...(suites ?? []));
     }
@@ -1069,24 +1151,18 @@ export class GitHubForgeService {
     }
   }
 
-  async listIssues(owner: string, repo: string, state: 'open' | 'closed' | 'all' = 'open'): Promise<Array<{ readonly number: number; readonly title: string; readonly state: string; readonly url: string }>> {
-    const safeState = encodeURIComponent(safeGitHubState(state));
-    const out: Array<{ readonly number: number; readonly title: string; readonly state: string; readonly url: string }> = [];
-    let nextPath: string | null = `/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/issues?state=${safeState}&per_page=100`;
-    for (let page = 0; page < MAX_ISSUES_PAGINATION_PAGES && nextPath !== null; page += 1) {
-      const { data: list, headers } = await this.requestJsonWithHeaders<
-        Array<{ number: number; title: string; state: string; html_url: string; pull_request?: unknown }>
-      >(nextPath, {}, 'GitHub issues list');
-      if (!Array.isArray(list)) break;
-      for (const i of list) {
-        if (!i.pull_request) {
-          out.push({ number: i.number, title: i.title, state: i.state, url: i.html_url });
-        }
-      }
-      if (out.length >= DEFAULT_ISSUES_PAGE_TARGET) break;
-      nextPath = extractNextPagePath(headers.get('link'), this.apiBaseUrl);
-    }
-    return out;
+  async listIssues(owner: string, repo: string, state: GitHubListState = 'open'): Promise<GitHubIssue[]> {
+    return [...(await this.pageOfIssues(owner, repo, state)).items];
+  }
+
+  /** One page of the issues, or without a cursor all of them. GitHub counts pull requests as issues: a page can be short or empty. */
+  pageOfIssues(owner: string, repo: string, state: GitHubListState = 'open', cursor?: string): Promise<ListPage<GitHubIssue>> {
+    return this.pageOfList<{ number: number; title: string; state: string; html_url: string; pull_request?: unknown }, GitHubIssue>(
+      'issues',
+      'GitHub issues list',
+      { owner, repo, state, cursor },
+      (list) => list.filter((i) => !i.pull_request).map((i) => ({ number: i.number, title: i.title, state: i.state, url: i.html_url })),
+    );
   }
 
   async createIssue(input: { readonly owner: string; readonly repo: string; readonly title: string; readonly body?: string | undefined; readonly labels?: readonly string[] | undefined }): Promise<{ readonly number: number; readonly title: string; readonly url: string }> {
@@ -1213,9 +1289,17 @@ export function createForgeGitHubModule(service = new GitHubForgeService()): Goo
       ctx.registerRpc({
         method: 'github.pr.list',
         riskClass: 'network',
-        description: 'List GitHub pull requests',
-        inputSchema: z.object({ owner: z.string().min(1), repo: z.string().min(1), state: z.enum(['open', 'closed', 'all']).optional() }),
-        handler: async (p) => ({ pullRequests: await service.listPullRequests(p.owner, p.repo, p.state ?? 'open') }),
+        description: 'List GitHub pull requests: all of them, or page by page with cursor (empty for the first page, then nextCursor)',
+        inputSchema: z.object({
+          owner: z.string().min(1),
+          repo: z.string().min(1),
+          state: z.enum(['open', 'closed', 'all']).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
+        }),
+        handler: async (p) => {
+          const { items: pullRequests, nextCursor } = await service.pageOfPullRequests(p.owner, p.repo, p.state ?? 'open', p.cursor);
+          return { pullRequests, nextCursor };
+        },
       });
       ctx.registerRpc({
         method: 'github.pr.create',
@@ -1260,9 +1344,17 @@ export function createForgeGitHubModule(service = new GitHubForgeService()): Goo
       ctx.registerRpc({
         method: 'github.issues.list',
         riskClass: 'network',
-        description: 'List GitHub issues',
-        inputSchema: z.object({ owner: z.string().min(1), repo: z.string().min(1), state: z.enum(['open', 'closed', 'all']).optional() }),
-        handler: async (p) => ({ issues: await service.listIssues(p.owner, p.repo, p.state ?? 'open') }),
+        description: 'List GitHub issues: all of them, or page by page with cursor (empty for the first page, then nextCursor)',
+        inputSchema: z.object({
+          owner: z.string().min(1),
+          repo: z.string().min(1),
+          state: z.enum(['open', 'closed', 'all']).optional(),
+          cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
+        }),
+        handler: async (p) => {
+          const { items: issues, nextCursor } = await service.pageOfIssues(p.owner, p.repo, p.state ?? 'open', p.cursor);
+          return { issues, nextCursor };
+        },
       });
       ctx.registerRpc({
         method: 'github.issues.create',

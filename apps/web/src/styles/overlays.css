@@ -374,6 +374,20 @@
   }
 }
 
+/* What a plugin wrote to its log */
+.gv-plugin-log {
+  max-height: min(320px, 50dvh);
+  overflow-y: auto;
+  padding: 8px 10px;
+  background: var(--code);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* Options of a conversation's model */
 .gv-options-backdrop {
   position: fixed;

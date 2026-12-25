@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import { chmodPrivateFile, ensurePrivateDir } from '@goodvibes/sandbox';
 import { approvalExtraJson, readApprovalExtra } from './approval-extra.ts';
 import { CLAUDE_COST_MIGRATIONS, CLAUDE_COST_MIGRATIONS_NAMESPACE } from './claude-cost-migration.ts';
@@ -47,6 +48,7 @@ import {
   foldSearchText,
   holdsEveryTerm,
   permissionModeToAutonomyLevel,
+  withProgress,
   withToolAttachments,
   type AcpAgentRecord,
   type AgentRunRecord,
@@ -63,6 +65,7 @@ import {
   type EventEnvelope,
   type FleetNodeRecord,
   type MessageRecord,
+  type OneUseSecretPromptRecord,
   type PermissionMode,
   type PreviewTargetRecord,
   type ProjectRecord,
@@ -132,8 +135,8 @@ export interface CutOffTurn {
   readonly explicitOwnerTurn: boolean;
   /** GoodVibes was stopped, by an update for example, and did not crash. */
   readonly isStopped: boolean;
-  /** It waited for an answer. */
-  readonly isAsking: boolean;
+  /** What it waited for an answer to. */
+  readonly asked?: string | undefined;
   readonly continuation?: TurnContinuation | undefined;
 }
 
@@ -143,7 +146,7 @@ export function readTurnContinuation(value: unknown): TurnContinuation | undefin
   return typeof crashes === 'number' ? { continuesReply: continuesReply === true, crashes } : undefined;
 }
 
-function parseRunTurn(json: string): Omit<CutOffTurn, 'isAsking'> | undefined {
+function parseRunTurn(json: string): Omit<CutOffTurn, 'asked'> | undefined {
   try {
     const { sessionId, turnId, assistantMessageId, explicitOwnerTurn, isStopped, continuation } = JSON.parse(json) as Record<string, unknown>;
     if (typeof sessionId !== 'string' || typeof turnId !== 'string' || typeof assistantMessageId !== 'string') return undefined;
@@ -212,6 +215,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private readonly liveDeltaSubscribers = new Set<EventSubscriber>();
   private previewTargets: PreviewTargetRecord[] = [];
   private driverStatuses: DriverStatusRecord[] = [];
+  /** The secrets agents wait for. The wait doesn't outlive the service, so nothing of it is stored. */
+  private readonly openSecretPrompts = new Map<string, OneUseSecretPromptRecord>();
   private eventsSincePrune = 0;
   private readonly deltaCoalescer = new StreamingDeltaCoalescer();
   private readonly transcript: TranscriptProjection;
@@ -500,7 +505,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       });
     }
 
-    const sessionsWithPendingApproval = new Set<string>(pendingApprovals.map((a) => a.session_id));
+    const sessionsWithPendingApproval = new Map<string, string>();
+    for (const a of pendingApprovals) {
+      const asked = readApprovalExtra(a.extra_json).questions?.map(({ question }) => question) ?? [a.summary];
+      const before = sessionsWithPendingApproval.get(a.session_id);
+      sessionsWithPendingApproval.set(a.session_id, [...(before === undefined ? [] : [before]), ...asked.map((text) => `"${text}"`)].join(', '));
+    }
     const allSessions = this.listSessions();
     const sessionById = new Map<string, SessionRecord>(allSessions.map((s) => [s.id, s]));
 
@@ -554,7 +564,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     ).all().flatMap((row): CutOffTurn[] => {
       const payload = parseRunTurn(row.payload_json);
       if (!payload || activeTurnBySession.get(payload.sessionId) !== payload.turnId) return [];
-      return [{ ...payload, isAsking: sessionsWithPendingApproval.has(payload.sessionId) }];
+      return [{ ...payload, asked: sessionsWithPendingApproval.get(payload.sessionId) }];
     });
     const streamingMsgs = this.db.query<
       { id: string; session_id: string; turn_id: string | null; content: string },
@@ -1280,15 +1290,14 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           this.transcript.agentStarted(s.parentSessionId, s.id, now);
         }
         this.db.query(`
-          INSERT INTO sessions (id, project_id, parent_session_id, title, driver_id, model, options_json, account_id, worktree_path, branch_name, active_leaf_id, origin_node_id, lease_fencing_token, status, active_turn_id, last_usage_json, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO sessions (id, project_id, parent_session_id, title, driver_id, model, options_json, worktree_path, branch_name, active_leaf_id, origin_node_id, lease_fencing_token, status, active_turn_id, last_usage_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
             title = excluded.title,
             driver_id = excluded.driver_id,
             model = excluded.model,
             options_json = excluded.options_json,
-            account_id = excluded.account_id,
             worktree_path = excluded.worktree_path,
             branch_name = excluded.branch_name,
             active_leaf_id = excluded.active_leaf_id,
@@ -1300,7 +1309,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
             updated_at = excluded.updated_at
         `).run(
           s.id, s.projectId, s.parentSessionId ?? null, s.title, s.driverId, s.model ?? null,
-          s.options ? JSON.stringify(s.options) : null, s.accountId ?? null, s.worktreePath ?? null, s.branchName ?? null,
+          s.options ? JSON.stringify(s.options) : null, s.worktreePath ?? null, s.branchName ?? null,
           s.activeLeafId ?? null, s.originNodeId ?? null, s.leaseFencingToken ?? null, s.status,
           s.activeTurnId, s.lastUsage !== undefined ? JSON.stringify(s.lastUsage) : null, s.createdAt, s.updatedAt,
         );
@@ -1411,8 +1420,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           .run(event.delta, now, event.assistantMessageId);
         break;
       case 'turn.usage':
-        this.db.query('UPDATE sessions SET last_usage_json = ?, updated_at = ? WHERE id = ?')
-          .run(JSON.stringify(event.usage), now, event.sessionId);
+        if (!event.isOfEarlierTurn) {
+          this.db.query('UPDATE sessions SET last_usage_json = ?, updated_at = ? WHERE id = ?')
+            .run(JSON.stringify(event.usage), now, event.sessionId);
+        }
         this.db.query("UPDATE messages SET usage_json = ?, model = COALESCE(?, model) WHERE session_id = ? AND turn_id = ? AND role = 'assistant'")
           .run(JSON.stringify(event.usage), event.usage.model ?? null, event.sessionId, event.turnId);
         break;
@@ -1431,6 +1442,17 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         }
         break;
       }
+      case 'turn.tool_progress': {
+        const msgRow = this.db.query<{ id: string; tools_json: string | null }, [string, string]>(
+          'SELECT id, tools_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = \'assistant\' LIMIT 1',
+        ).get(event.sessionId, event.turnId);
+        if (msgRow?.tools_json) {
+          const tools = (JSON.parse(msgRow.tools_json) as ToolActivitySummary[])
+            .map((tool) => (tool.callId === event.callId && tool.status === 'running' ? withProgress(tool, event.progress, event.since) : tool));
+          this.db.query('UPDATE messages SET tools_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(tools), now, msgRow.id);
+        }
+        break;
+      }
       case 'turn.tool_result': {
         const msgRow = this.db.query<{ id: string; tools_json: string | null; attachments_json: string | null }, [string, string]>(
           'SELECT id, tools_json, attachments_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = \'assistant\' LIMIT 1',
@@ -1444,9 +1466,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           const tools: ToolActivitySummary[] = msgRow.tools_json ? JSON.parse(msgRow.tools_json) as ToolActivitySummary[] : [];
           const idx = tools.findIndex((t) => t.callId === event.callId);
           if (idx >= 0) {
-            const existing = tools[idx]!;
             tools[idx] = {
-              ...existing,
+              ...withProgress(tools[idx]!),
               status: event.status,
               finishedAt: event.finishedAt,
               ...(event.detail !== undefined ? { detail: event.detail } : {}),
@@ -1530,8 +1551,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         ).run(now, event.sessionId);
         break;
       case 'signal.delivered':
+        break;
       case 'secret_prompt.requested':
+        this.openSecretPrompts.set(event.prompt.id, event.prompt);
+        break;
       case 'secret_prompt.resolved':
+        this.openSecretPrompts.delete(event.promptId);
         break;
       case 'fleet.upserted': {
         const f = event.node;
@@ -2181,6 +2206,30 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return kept;
   }
 
+  /** The calls of a turn that still run. */
+  runningCalls(sessionId: string, turnId: string): readonly ToolActivitySummary[] {
+    const row = this.db.query<{ tools_json: string | null }, [string, string]>(
+      "SELECT tools_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant' LIMIT 1",
+    ).get(sessionId, turnId);
+    return (JSON.parse(row?.tools_json ?? '[]') as ToolActivitySummary[]).filter(({ status }) => status === 'running');
+  }
+
+  /** What a turn said it used, and whether a later one of the session has said so too. */
+  usageOfTurn(sessionId: string, turnId: string): { readonly usage: TurnUsage; readonly isOfEarlierTurn: boolean } | undefined {
+    const [last] = this.usageRows(sessionId, 'turn_id = ?', turnId);
+    if (!last) return undefined;
+    const [later] = this.usageRows(sessionId, 'created_at > ? AND turn_id != ?', last.created_at, turnId);
+    return { usage: JSON.parse(last.usage_json) as TurnUsage, isOfEarlierTurn: later !== undefined };
+  }
+
+  private usageRows(sessionId: string, which: string, ...values: (string | number)[]): { usage_json: string; created_at: number }[] {
+    return this.db.query<{ usage_json: string; created_at: number }, (string | number)[]>(`
+      SELECT usage_json, created_at FROM messages
+      WHERE session_id = ? AND ${which} AND role = 'assistant' AND usage_json IS NOT NULL
+      ORDER BY created_at DESC, rowid DESC LIMIT 1
+    `).all(sessionId, ...values);
+  }
+
   /** What a turn's tool calls gave back, for those whose output was kept. */
   getToolOutputs(sessionId: string, turnId: string, callIds: readonly string[]): { readonly callId: string; readonly text: string }[] {
     const select = this.db.query<{ body: Uint8Array }, [string, string, string]>(
@@ -2278,6 +2327,23 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       'SELECT * FROM messages WHERE id = ?',
     ).get(messageId);
     return row ? treeDurable.rowToMessageWithTree(row) : undefined;
+  }
+
+  /** The newest file with this ID, or else this name, in a session or in one that has it as its agent. */
+  findAttachment(sessionId: string, idOrName: string): AttachmentRecord | undefined {
+    let at: string | undefined = sessionId;
+    for (let depth = 0; at !== undefined && depth < 16; depth += 1) {
+      const rows = this.db.query<{ attachments_json: string }, [string, string]>(
+        'SELECT attachments_json FROM messages WHERE session_id = ? AND instr(attachments_json, ?) > 0 ORDER BY created_at DESC, rowid DESC',
+      ).all(at, JSON.stringify(idOrName));
+      for (const row of rows) {
+        const files = JSON.parse(row.attachments_json) as AttachmentRecord[];
+        const found = files.find(({ id }) => id === idOrName) ?? files.find(({ name }) => name === idOrName);
+        if (found?.dataBase64 !== undefined) return found;
+      }
+      at = this.getSession(at)?.parentSessionId;
+    }
+    return undefined;
   }
 
   /** A message as the newest of the conversation shown, which can be one of several branches. */
@@ -2494,6 +2560,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       projects: this.listProjects(),
       sessions: this.listSessions(),
       approvals: this.listApprovals(true),
+      secretPrompts: [...this.openSecretPrompts.values()],
       fleet: this.listFleetNodes(),
       previews: this.previewTargets,
     };
@@ -2602,6 +2669,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         ...data,
         drivers: this.driverStatuses,
         previews: this.previewTargets,
+        secretPrompts: [...this.openSecretPrompts.values()],
       };
     } catch (err) {
       if (err instanceof SqliteReadWorkerTimeoutError) throw err;
@@ -2715,7 +2783,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     ).get(pid, k);
     if (!row) return undefined;
     try {
-      return JSON.parse(row.value_json) as unknown;
+      return parseJsonExactly(row.value_json);
     } catch {
       return undefined;
     }
@@ -2997,7 +3065,6 @@ interface RawSessionRow {
   driver_id: string;
   model: string | null;
   options_json?: string | null;
-  account_id?: string | null;
   worktree_path: string | null;
   branch_name: string | null;
   active_leaf_id?: string | null;
@@ -3026,7 +3093,6 @@ function rowToSession(
     driverId: r.driver_id as DriverId,
     ...(r.model ? { model: r.model } : {}),
     ...(r.options_json ? { options: JSON.parse(r.options_json) as SessionRecord['options'] } : {}),
-    ...(r.account_id ? { accountId: r.account_id } : {}),
     ...(r.worktree_path ? { worktreePath: r.worktree_path } : {}),
     ...(r.branch_name ? { branchName: r.branch_name } : {}),
     ...(workspaceRoots && workspaceRoots.length > 0 ? { workspaceRoots: [...workspaceRoots] } : {}),

@@ -18,8 +18,6 @@ export {
 } from './relay/server-core.ts';
 
 export {
-  DaemonStreamPump,
-  MAX_STREAM_PUMP_CHUNKS,
   RelayDaemonRegistration,
   type ClosePipesPresentingOptions,
   type DaemonLocalResponse,

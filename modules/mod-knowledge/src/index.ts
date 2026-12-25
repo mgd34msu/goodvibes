@@ -8,6 +8,7 @@ import {
   unrefTimer,
 } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
+import { hasSignInName, normalizeAlias } from './alias.ts';
 import { MOD_KNOWLEDGE_MIGRATIONS } from './migrations.ts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import {
@@ -115,7 +116,6 @@ const MAX_KNOWLEDGE_SLUG_CHARS = 128;
 const MAX_KNOWLEDGE_TITLE_CHARS = 512;
 const MAX_KNOWLEDGE_BODY_CHARS = 65_536;
 const MAX_KNOWLEDGE_LIST_ROWS = 1_000;
-const MAX_KNOWLEDGE_SOURCE_URI_CHARS = 2_048;
 const MAX_KNOWLEDGE_ALIAS_CHARS = 256;
 const MAX_KNOWLEDGE_TOOL_OUTPUT_CHARS = 12_000;
 const MAX_KNOWLEDGE_TOOL_TITLE_CHARS = 200;
@@ -253,10 +253,6 @@ function combinedText(kept: KnowledgeNode, second: KnowledgeNode): string {
   const text = added ? `${kept.body}\n\n---\n${added}` : kept.body;
   const source = second.sourceUri;
   return !source || source === kept.sourceUri || (added || kept.body).split(/\s+/).includes(source) ? text : `${text}\n\nSource: ${source}`;
-}
-
-function normalizeAlias(value: string): string {
-  return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
 const FINISHED_TASK_STATUSES = new Set(['done', 'completed', 'cancelled', 'canceled', 'archived']);
@@ -501,7 +497,7 @@ export class KnowledgeGraphStore {
       ? toSlug(input.slug.slice(0, MAX_KNOWLEDGE_SLUG_CHARS)).slice(0, MAX_KNOWLEDGE_SLUG_CHARS)
       : this.slugForTitle(space, title, title);
     const body = input.body.slice(0, MAX_KNOWLEDGE_BODY_CHARS);
-    const sourceUri = input.sourceUri?.trim().slice(0, MAX_KNOWLEDGE_SOURCE_URI_CHARS);
+    const sourceUri = input.sourceUri?.trim();
     const writtenBy = input.writtenBy?.trim().slice(0, 128) || undefined;
     const updatedAt = Date.now();
     const candidateId = `kn_${randomUUID().slice(0, 10)}`;
@@ -1047,7 +1043,8 @@ export class KnowledgeGraphStore {
     const candidates = this.search(input.name, space, 12);
     const wanted = titleKey(input.name);
     const exact = candidates.find((c) => titleKey(c.title) === wanted)
-      ?? candidates.find((c) => normalizeAlias(c.title) === norm || normalizeAlias(c.slug) === norm);
+      ?? candidates.find((c) => normalizeAlias(c.title) === norm
+        || (normalizeAlias(c.slug) === norm && !(hasSignInName(c.title) && c.slug === toSlug(c.title))));
     if (exact) return { resolved: true, via: 'exact-title', node: exact, confidence: 1 };
 
     // 3. System One `entityAliasBattery` resolution against top shortlist under a shared total deadline
@@ -1902,7 +1899,7 @@ export function createKnowledgeModule(
           slug: z.string().trim().min(1).max(MAX_KNOWLEDGE_SLUG_CHARS).optional(),
           title: z.string().trim().min(1).max(MAX_KNOWLEDGE_TITLE_CHARS),
           body: z.string().max(MAX_KNOWLEDGE_BODY_CHARS),
-          sourceUri: z.string().max(MAX_KNOWLEDGE_SOURCE_URI_CHARS).optional(),
+          sourceUri: z.string().optional(),
           writtenBy: z.string().max(128).optional(),
         }),
         handler: async (p) => {

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isLongNumber } from '@goodvibes/redaction';
 
 /**
  * Extracts normalized outgoing fields (`Record<string, string>`) from tool call inputs
@@ -188,7 +189,7 @@ const REPLY_BODY_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  return typeof value === 'object' && value !== null && !Array.isArray(value) && !isLongNumber(value);
 }
 
 function clampText(value: string): string {

@@ -16,9 +16,10 @@ import {
   HOST_ROUTE_TIERS,
   type HostModalEntry,
 } from '../modals/hosts.ts';
+import { doneNotice, failedNotice, failure } from '../modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
 import { deleteLastCodePoint } from '../width.ts';
-import type { ModalKeyEvent, ModalNav } from './loaders.ts';
+import { listStep, type ModalKeyEvent, type ModalNav } from './loaders.ts';
 
 function deriveHostProfileId(label: string, url: string): string {
   const fromLabel = label
@@ -165,12 +166,12 @@ function refreshHostsIntoModal(
       wm.powerSummary = loaded.powerSummary;
       const filtered = filterHostModalEntries(wm.hosts, wm.query);
       wm.selectedIndex = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex)) : 0;
-      wm.statusNotice = notice ?? `Refreshed ${loaded.hosts.length} host${loaded.hosts.length === 1 ? '' : 's'}`;
+      wm.statusNotice = doneNotice(notice ?? `Refreshed ${loaded.hosts.length} host${loaded.hosts.length === 1 ? '' : 's'}`);
       actions.renderNow();
     })
     .catch((err) => {
       if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-      wm.statusNotice = `Refresh failed: ${err instanceof Error ? err.message : String(err)}`;
+      wm.statusNotice = failure(err, 'Refresh failed');
       actions.renderNow();
     });
 }
@@ -184,7 +185,7 @@ function submitHostForm(
   const label = wm.form.label.trim();
   const relayUrl = wm.form.relayUrl.trim();
   if (!url) {
-    wm.statusNotice = 'Daemon URL is required (wss://... or loopback ws:// / http://)';
+    wm.statusNotice = failedNotice('Daemon URL is required (wss://... or loopback ws:// / http://)');
     actions.renderNow();
     return;
   }
@@ -213,7 +214,7 @@ function submitHostForm(
     })
     .catch((err) => {
       if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-      wm.statusNotice = err instanceof Error ? err.message : String(err);
+      wm.statusNotice = failure(err);
       actions.renderNow();
     });
 }
@@ -243,7 +244,7 @@ function triggerSwitchToHost(
   target: HostModalEntry,
 ): void {
   if (tui.deps.sshActive) {
-    wm.statusNotice = 'Refused switching hosts while --ssh remote-only isolation is active';
+    wm.statusNotice = failedNotice('Refused switching hosts while --ssh remote-only isolation is active');
     actions.renderNow();
     return;
   }
@@ -253,7 +254,7 @@ function triggerSwitchToHost(
     return;
   }
   if (!tui.deps.switchHost) {
-    wm.statusNotice = 'Host switching requires an interactive multi-host controller';
+    wm.statusNotice = failedNotice('Host switching requires an interactive multi-host controller');
     actions.renderNow();
     return;
   }
@@ -273,7 +274,7 @@ function triggerSwitchToHost(
       if (tui.closed || tui.hostGen !== hostGen) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (tui.activeWorkspaceModal === wm) {
-        wm.statusNotice = msg;
+        wm.statusNotice = failedNotice(msg);
       } else {
         actions.setTransientStatus(msg);
       }
@@ -358,7 +359,7 @@ export function handleHostsModalKey(
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-          wm.statusNotice = err instanceof Error ? err.message : String(err);
+          wm.statusNotice = failure(err);
           actions.renderNow();
         });
       return;
@@ -373,15 +374,13 @@ export function handleHostsModalKey(
 
   const filtered = filterHostModalEntries(wm.hosts, wm.query);
   if (nav === 'move-up' || ev.name === 'pageup' || ev.name === 'home') {
-    const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
+    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
     wm.statusNotice = undefined;
     actions.renderNow();
     return;
   }
   if (nav === 'move-down' || ev.name === 'pagedown' || ev.name === 'end') {
-    const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
-    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + step);
+    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + listStep(ev));
     wm.statusNotice = undefined;
     actions.renderNow();
     return;
@@ -401,7 +400,7 @@ export function handleHostsModalKey(
     const target = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
     if (!target) return;
     if (!target.saved) {
-      wm.statusNotice = `Host "${sanitizeDisplayText(target.id)}" is not a saved hosts.json profile`;
+      wm.statusNotice = failedNotice(`Host "${sanitizeDisplayText(target.id)}" is not a saved hosts.json profile`);
       actions.renderNow();
       return;
     }

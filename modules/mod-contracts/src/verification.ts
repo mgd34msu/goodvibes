@@ -11,6 +11,7 @@ import {
   autoCommitContractWorktree,
   canonicalizeExistingDir,
   findLinkLeadingOut,
+  findSubmoduleCommitOnlyHere,
   hashableChangedFiles,
   inspectGitWorktreeState,
   isSafeGitBranchName,
@@ -68,6 +69,7 @@ export interface ContractVerificationHost {
     contractId: string,
     attemptId: string,
     patch?: {
+      readonly failureReason?: string | undefined;
       readonly summary?: string | undefined;
       readonly answer?: string | undefined;
       readonly diffStat?: string | undefined;
@@ -103,7 +105,7 @@ export async function verifyManagedWorktreeStateImpl(
     readonly provisioner?: ContractWorktreeProvisioner | undefined;
     readonly requireProvisioner?: boolean | undefined;
   }): Promise<
-    | { readonly ok: true; readonly safeWorktreePath: string; readonly headSha?: string | undefined }
+    | { readonly ok: true; readonly safeWorktreePath: string; readonly headSha?: string | undefined; readonly projectPath?: string | undefined }
     | { readonly ok: false; readonly reason: string }
   > {
     const { attempt } = input;
@@ -130,8 +132,8 @@ export async function verifyManagedWorktreeStateImpl(
       };
     }
     let resolvedHeadSha: string | undefined;
+    let projectPath = input.projectPath;
     if (effectiveProvisioner?.verifyWorktree) {
-      let projectPath: string | undefined;
       try {
         projectPath = host.resolveAuthoritativeProjectPath(input.projectId, input.projectPath);
       } catch (err) {
@@ -186,7 +188,7 @@ export async function verifyManagedWorktreeStateImpl(
       }
     }
 
-    const gitState = await inspectGitWorktreeState(safeWorktreePath, host.isOsContainmentRequired());
+    const gitState = await inspectGitWorktreeState(safeWorktreePath, host.isOsContainmentRequired(), projectPath);
     if (!gitState.isGitRepo) {
       return {
         ok: false,
@@ -229,6 +231,7 @@ export async function verifyManagedWorktreeStateImpl(
       ok: true,
       safeWorktreePath,
       headSha: resolvedHeadSha,
+      projectPath,
     };
   }
 
@@ -278,7 +281,7 @@ export async function verifyWorktreeAttemptArtifactsImpl(
       requireContainment,
       input.attempt.projectFolder,
     );
-    const postState = await inspectGitWorktreeState(wtCheck.safeWorktreePath, requireContainment);
+    const postState = await inspectGitWorktreeState(wtCheck.safeWorktreePath, requireContainment, wtCheck.projectPath);
     if (
       !postState.isGitRepo
       || !postState.clean
@@ -461,9 +464,16 @@ export function verifyAttemptImpl(
           UPDATE mod_contract_attempts
           SET verification_status = ?,
               verified_head_sha = ?,
+              failure_reason = ?,
               summary = COALESCE(?, summary)
           WHERE id = ?
-        `).run(nextStatus, normalizedVerifiedHeadSha ?? null, evidenceSummary ?? null, attempt.id);
+        `).run(
+          nextStatus,
+          normalizedVerifiedHeadSha ?? null,
+          nextStatus === 'failed' ? evidenceSummary ?? proof.reason ?? null : null,
+          nextStatus === 'failed' ? null : evidenceSummary ?? null,
+          attempt.id,
+        );
         settleContract(host.db, attempt.contractId, nextStatus);
         host.bumpAttemptEpoch(attempt.id);
       }).immediate();
@@ -502,9 +512,16 @@ export function verifyAttemptImpl(
         UPDATE mod_contract_attempts
         SET verification_status = ?,
             verified_head_sha = CASE WHEN ? = 'failed' THEN NULL ELSE verified_head_sha END,
+            failure_reason = ?,
             summary = COALESCE(?, summary)
         WHERE id = ?
-      `).run(nextStatus, nextStatus, effectiveSummary ?? null, attempt.id);
+      `).run(
+        nextStatus,
+        nextStatus,
+        nextStatus === 'failed' ? effectiveSummary ?? 'It was marked as failed.' : null,
+        nextStatus === 'failed' ? null : effectiveSummary ?? null,
+        attempt.id,
+      );
       settleContract(host.db, attempt.contractId, nextStatus);
       host.bumpAttemptEpoch(attempt.id);
     }).immediate();
@@ -548,10 +565,17 @@ export async function onPostTurnImpl(
     if (!detail || isTerminalContractStatus(detail.contract.status)) return null;
     if (isPastFixing(detail.contract, attempt)) return null;
 
+    if (input.status === 'paused') {
+      host.bumpAttemptEpoch(attempt.id);
+      host.updateAttempt(attempt.id, { verificationStatus: 'pending' });
+      return host.getAttempt(attempt.id);
+    }
+
     if (input.status !== 'completed') {
       // Immediately supersede any in-flight async verification for this attempt before failing.
       host.bumpAttemptEpoch(attempt.id);
       return host.failAttemptAndConsumeFixRound(attempt.contractId, attempt.id, {
+        failureReason: input.status === 'failed' ? 'It ended with an error.' : 'It was stopped before it was done.',
         summary: summaryText,
         answer: input.content,
       });
@@ -564,10 +588,15 @@ export async function onPostTurnImpl(
       host.getGeneration() === gen
       && host.getAttemptEpoch(attempt.id) === myEpoch
       && host.matchesContractVerificationSnapshot(attempt.contractId, contractSnap);
-    const guardOpts = {
-      expectedContractSnapshot: contractSnap,
-      expectedAttemptEpoch: myEpoch,
-    } as const;
+    const fail = (
+      failureReason: string,
+      diff?: Pick<ContractWorktreeDiff, 'diffStat' | 'unifiedDiff'>,
+    ): ContractAttemptRecord | null => host.failAttemptAndConsumeFixRound(
+      attempt.contractId,
+      attempt.id,
+      { failureReason, diffStat: diff?.diffStat, unifiedDiff: diff?.unifiedDiff },
+      { expectedContractSnapshot: contractSnap, expectedAttemptEpoch: myEpoch },
+    );
 
     const projectPath = host.resolveProjectPath
       ? host.resolveProjectPath(detail.contract.projectId)
@@ -594,58 +623,27 @@ export async function onPostTurnImpl(
 
       if (hasWorktreeMeta) {
         if (!attempt.worktreePath || !attempt.branchName || !isSafeGitBranchName(attempt.branchName)) {
-          return host.failAttemptAndConsumeFixRound(
-            attempt.contractId,
-            attempt.id,
-            { summary: `${summaryText}\n[worktree verification failed: invalid worktree or branch metadata]`.slice(0, 600) },
-            guardOpts,
-          );
+          return fail('Worktree verification failed: invalid worktree or branch metadata');
         }
-        if (!projectPath) {
-          return host.failAttemptAndConsumeFixRound(
-            attempt.contractId,
-            attempt.id,
-            { summary: `${summaryText}\n[worktree verification failed: unresolved project path]`.slice(0, 600) },
-            guardOpts,
-          );
-        }
-        if (!host.worktreeProvisioner) {
-          return host.failAttemptAndConsumeFixRound(
-            attempt.contractId,
-            attempt.id,
-            { summary: `${summaryText}\n[worktree verification failed: worktree provisioner unavailable]`.slice(0, 600) },
-            guardOpts,
-          );
-        }
+        if (!projectPath) return fail('Worktree verification failed: unresolved project path');
+        if (!host.worktreeProvisioner) return fail('Worktree verification failed: worktree provisioner unavailable');
         // Auto-stage and commit clean non-ignored edits left in the attempt's isolated worktree
         // so valid agent work is not rejected merely because the agent did not run `git commit`.
         let canonWtPathForCommit: string;
         try {
           canonWtPathForCommit = canonicalizeExistingDir(attempt.worktreePath, 'Contract attempt worktree');
         } catch (err) {
-          const safeReason = err instanceof Error ? err.message : String(err);
-          return host.failAttemptAndConsumeFixRound(
-            attempt.contractId,
-            attempt.id,
-            { summary: `${summaryText}\n[worktree verification failed: ${safeReason}]`.slice(0, 600) },
-            guardOpts,
-          );
+          return fail(`Worktree verification failed: ${err instanceof Error ? err.message : String(err)}`);
         }
         const autoCommitRes = await autoCommitContractWorktree(
           canonWtPathForCommit,
           attempt.branchName,
           `Contract attempt ${attempt.id}: ${attempt.label}`,
           host.isOsContainmentRequired(),
+          projectPath,
         );
         if (!isStillCurrent()) return null;
-        if (!autoCommitRes.ok) {
-          return host.failAttemptAndConsumeFixRound(
-            attempt.contractId,
-            attempt.id,
-            { summary: `${summaryText}\n[worktree auto-commit failed: ${autoCommitRes.reason}]`.slice(0, 600) },
-            guardOpts,
-          );
-        }
+        if (!autoCommitRes.ok) return fail(`Worktree auto-commit failed: ${autoCommitRes.reason}`);
         const wtCheck = await verifyManagedWorktreeStateImpl(host, {
           projectId: detail.contract.projectId,
           attempt,
@@ -655,14 +653,7 @@ export async function onPostTurnImpl(
         });
         if (!isStillCurrent()) return null;
         if (isContractOver()) return null;
-        if (!wtCheck.ok) {
-          return host.failAttemptAndConsumeFixRound(
-            attempt.contractId,
-            attempt.id,
-            { summary: `${summaryText}\n[worktree verification failed: ${wtCheck.reason}]`.slice(0, 600) },
-            guardOpts,
-          );
-        }
+        if (!wtCheck.ok) return fail(`Worktree verification failed: ${wtCheck.reason}`);
         verifiedHeadSha = wtCheck.headSha;
         safeWorktreePath = wtCheck.safeWorktreePath;
         let diff: ContractWorktreeDiff;
@@ -674,51 +665,18 @@ export async function onPostTurnImpl(
           });
         } catch (err) {
           if (!isStillCurrent() || isContractOver()) return null;
-          const safeReason = err instanceof Error ? err.message : String(err);
-          return host.failAttemptAndConsumeFixRound(
-            attempt.contractId,
-            attempt.id,
-            { summary: `${summaryText}\n[worktree diff failed: ${safeReason}]`.slice(0, 600) },
-            guardOpts,
-          );
+          return fail(`Worktree diff failed: ${err instanceof Error ? err.message : String(err)}`);
         }
         if (!isStillCurrent() || isContractOver()) return null;
         if (diff.clean === false) {
-          return host.failAttemptAndConsumeFixRound(
-            attempt.contractId,
-            attempt.id,
-            {
-              diffStat: diff.diffStat,
-              unifiedDiff: diff.unifiedDiff,
-              summary: `${summaryText}\n[worktree verification failed: worktree has uncommitted or untracked changes]`.slice(0, 600),
-            },
-            guardOpts,
-          );
+          return fail('Worktree verification failed: worktree has uncommitted or untracked changes', diff);
         }
         if (diff.headSha !== undefined) {
           if (!isValidGitCommitSha(diff.headSha)) {
-            return host.failAttemptAndConsumeFixRound(
-              attempt.contractId,
-              attempt.id,
-              {
-                diffStat: diff.diffStat,
-                unifiedDiff: diff.unifiedDiff,
-                summary: `${summaryText}\n[worktree verification failed: invalid HEAD commit SHA from diffWorktree]`.slice(0, 600),
-              },
-              guardOpts,
-            );
+            return fail('Worktree verification failed: invalid HEAD commit SHA from diffWorktree', diff);
           }
           if (verifiedHeadSha && verifiedHeadSha !== diff.headSha.trim()) {
-            return host.failAttemptAndConsumeFixRound(
-              attempt.contractId,
-              attempt.id,
-              {
-                diffStat: diff.diffStat,
-                unifiedDiff: diff.unifiedDiff,
-                summary: `${summaryText}\n[worktree verification failed: worktree HEAD changed during diff]`.slice(0, 600),
-              },
-              guardOpts,
-            );
+            return fail('Worktree verification failed: worktree HEAD changed during diff', diff);
           }
           verifiedHeadSha = diff.headSha.trim();
         }
@@ -730,12 +688,12 @@ export async function onPostTurnImpl(
         changedPaths = diff.touchedPaths ?? [];
         const linkLeadingOut = findLinkLeadingOut(safeWorktreePath, changedPaths);
         if (linkLeadingOut !== undefined) {
-          return host.failAttemptAndConsumeFixRound(
-            attempt.contractId,
-            attempt.id,
-            { summary: `${summaryText}\n[It made a link that leads out of the project: ${linkLeadingOut}]`.slice(0, 600) },
-            guardOpts,
-          );
+          return fail(`It made a link that leads out of the project: ${linkLeadingOut}`);
+        }
+        const submodule = await findSubmoduleCommitOnlyHere(safeWorktreePath, changedPaths, host.isOsContainmentRequired());
+        if (!isStillCurrent() || isContractOver()) return null;
+        if (submodule !== undefined) {
+          return fail(`The commit in the submodule "${submodule}" is only in this worktree and was not pushed.`);
         }
       }
 
@@ -762,23 +720,11 @@ export async function onPostTurnImpl(
         const workspaceRoot = attempt.worktreePath
           ? attemptWorkFolder(attempt.worktreePath, attempt.projectFolder)
           : projectPath;
-        if (!workspaceRoot) {
-          return host.failAttemptAndConsumeFixRound(
-            attempt.contractId,
-            attempt.id,
-            { summary: `${summaryText}\n[artifact verification failed: unresolved workspace root]`.slice(0, 600) },
-            guardOpts,
-          );
-        }
+        if (!workspaceRoot) return fail('Artifact verification failed: unresolved workspace root');
         let precomputedProof: WorkspaceArtifactProof | undefined;
         if (hasWorktreeMeta) {
           if (!safeWorktreePath || !verifiedHeadSha) {
-            return host.failAttemptAndConsumeFixRound(
-              attempt.contractId,
-              attempt.id,
-              { summary: `${summaryText}\n[worktree verification failed: missing committed HEAD SHA]`.slice(0, 600) },
-              guardOpts,
-            );
+            return fail('Worktree verification failed: missing committed HEAD SHA');
           }
           const requireContainment = host.isOsContainmentRequired();
           precomputedProof = artifactsToVerify.length === 0
@@ -793,7 +739,7 @@ export async function onPostTurnImpl(
                 changedFiles,
               );
           if (!isStillCurrent()) return null;
-          const postHashState = await inspectGitWorktreeState(safeWorktreePath, requireContainment);
+          const postHashState = await inspectGitWorktreeState(safeWorktreePath, requireContainment, projectPath);
           if (!isStillCurrent()) return null;
           if (
             !postHashState.isGitRepo
@@ -801,13 +747,7 @@ export async function onPostTurnImpl(
             || postHashState.headSha !== verifiedHeadSha
             || postHashState.branch !== attempt.branchName
           ) {
-            const safeReason = postHashState.reason ?? 'Worktree state changed during verification (TOCTOU)';
-            return host.failAttemptAndConsumeFixRound(
-              attempt.contractId,
-              attempt.id,
-              { summary: `${summaryText}\n[worktree verification failed: ${safeReason}]`.slice(0, 600) },
-              guardOpts,
-            );
+            return fail(`Worktree verification failed: ${postHashState.reason ?? 'Worktree state changed during verification (TOCTOU)'}`);
           }
         }
         try {
@@ -826,30 +766,17 @@ export async function onPostTurnImpl(
           if (err instanceof StaleVerificationError) {
             return null;
           }
-          const safeReason = err instanceof Error ? err.message : String(err);
-          return host.failAttemptAndConsumeFixRound(
-            attempt.contractId,
-            attempt.id,
-            { summary: `${summaryText}\n[artifact verification failed: ${safeReason}]`.slice(0, 600) },
-            guardOpts,
-          );
+          return fail(`Artifact verification failed: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
 
-      if (hasWorktreeMeta) {
-        return host.failAttemptAndConsumeFixRound(
-          attempt.contractId,
-          attempt.id,
-          { summary: `${summaryText}\n[It changed nothing.]`.slice(0, 600) },
-          guardOpts,
-        );
-      }
+      if (hasWorktreeMeta) return fail('It changed nothing.');
 
       const committed = host.db.transaction(() => {
         if (!isStillCurrent()) return false;
         if (isContractOver()) return false;
         host.db.query(
-          "UPDATE mod_contract_attempts SET verification_status = 'passed' WHERE id = ? AND contract_id = ?",
+          "UPDATE mod_contract_attempts SET verification_status = 'passed', failure_reason = NULL WHERE id = ? AND contract_id = ?",
         ).run(attempt.id, attempt.contractId);
         settleContract(host.db, attempt.contractId, 'passed');
         host.bumpAttemptEpoch(attempt.id);
@@ -944,7 +871,7 @@ export async function pickWinnerWithMergeImpl(
         return {
           ok: false,
           merged: false,
-          error: `Contract "${contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds}); amend the contract before picking a winner`,
+          error: `Contract "${contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds}). Change the contract to give it new rounds.`,
         };
       }
       if (target.verificationStatus === 'failed') {
@@ -1297,8 +1224,14 @@ export function verifyExecutionProofImpl(
       );
       if (input.attemptId !== undefined) {
         host.db.query(
-          'UPDATE mod_contract_attempts SET verification_status = ?, verified_head_sha = ? WHERE id = ? AND contract_id = ?',
-        ).run(proof.verified ? 'passed' : 'failed', normalizedVerifiedHeadSha ?? null, input.attemptId, input.contractId);
+          'UPDATE mod_contract_attempts SET verification_status = ?, verified_head_sha = ?, failure_reason = ? WHERE id = ? AND contract_id = ?',
+        ).run(
+          proof.verified ? 'passed' : 'failed',
+          normalizedVerifiedHeadSha ?? null,
+          proof.verified ? null : proof.reason ?? null,
+          input.attemptId,
+          input.contractId,
+        );
         host.bumpAttemptEpoch(input.attemptId);
       }
       const { fixRounds, maxFixRounds } = settleContract(host.db, input.contractId, proof.verified ? 'passed' : 'failed');

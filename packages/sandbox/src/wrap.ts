@@ -128,6 +128,8 @@ export function wrapContainedCommand(
   argv: readonly string[],
   options: {
     readonly cwd: string;
+    /** The command's environment has Git leave out the settings of the computer. */
+    readonly withoutSystemGitSettings?: boolean | undefined;
     readonly useBubblewrap?: boolean | undefined;
     readonly boundary?: 'host-allowed' | 'required' | undefined;
     readonly isolateNetwork?: boolean | undefined;
@@ -1119,9 +1121,10 @@ export function wrapContainedCommand(
       const covers = mountsOf([...postRwRoBinds, ...sensitiveCovers]);
       const isShown = (path: string): boolean => isInOneOf(path, hostBoundRoots);
 
-      // In place of the settings of the computer, so that every other setting still comes before it. Only where the
-      // person's own settings files are covered it takes their place: Git gives up when it can't open them.
-      const settingsAreCovered = realHome !== '' && gitSettingsFiles(realHome).some((file) => isStrictlyInsideAnyRoot(file, hostBoundRoots));
+      // In place of the settings of the computer, so that every other setting still comes before it. Only where Git leaves
+      // those out, or the person's own settings files are covered, it takes their place: Git gives up when it can't open them.
+      const settingsAreCovered = options.withoutSystemGitSettings === true
+        || (realHome !== '' && gitSettingsFiles(realHome).some((file) => isStrictlyInsideAnyRoot(file, hostBoundRoots)));
       const gitIdentity = gitIdentityFolder(realHome, [realCwd, ...addedRwBinds, ...safeExtraRoPaths, ...around], !settingsAreCovered);
       const gitIdentityMounts: readonly Mount[] = gitIdentity ? [{ kind: 'ro-bind', source: gitIdentity, path: '/run/goodvibes-git' }] : [];
       const gitIdentityArgs = settingsAreCovered

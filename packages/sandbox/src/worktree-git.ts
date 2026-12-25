@@ -67,17 +67,71 @@ const smallFile = (path: string): string | null => {
   return st.isFile() && st.size <= 4096 ? readFileSync(path, 'utf8').trim() : null;
 };
 
-/** A setting of the section `core` in the settings of a Git folder. */
+/** Whether each worktree of a repository has settings of its own as well, in a file `config.worktree`. */
+const hasSeparateSettings = (project: string): boolean =>
+  /^\s*(?:\[[^\]\n]*\]\s*)?worktreeconfig\b(?!\s*=\s*(?:false|no|off|0)\b)/im.test(readFileSync(join(project, 'config'), 'utf8'));
+
+/** A setting of the section `core` of a Git folder. Git moves the first two to `config.worktree` when it starts to use that file. */
 export function coreSetting(own: string, name: 'worktree' | 'bare' | 'hookspath'): string | null {
-  const core = /^\[core\][^\n]*\n((?:(?!\s*\[)[^\n]*(?:\n|$))*)/im.exec(readFileSync(join(own, 'config'), 'utf8'))?.[1] ?? '';
-  const value = new RegExp(`^\\s*${name}\\s*=\\s*(.*?)\\s*$`, 'im').exec(core)?.[1];
-  return value ? value.replace(/^"(.*)"$/, '$1').replace(/\\(["\\])/g, '$1') : null;
+  const separate = join(own, 'config.worktree');
+  for (const file of [...(hasSeparateSettings(own) && existsSync(separate) ? [separate] : []), join(own, 'config')]) {
+    const core = /^\[core\][^\n]*\n((?:(?!\s*\[)[^\n]*(?:\n|$))*)/im.exec(readFileSync(file, 'utf8'))?.[1] ?? '';
+    const value = new RegExp(`^\\s*${name}\\s*=\\s*(.*?)\\s*$`, 'im').exec(core)?.[1];
+    if (value) return value.replace(/^"(.*)"$/, '$1').replace(/\\(["\\])/g, '$1');
+  }
+  return null;
 }
 
 /** The folder whose files a submodule's Git folder keeps, as its settings say. */
 function filesOfSubmodule(own: string): string | null {
   const value = coreSetting(own, 'worktree');
   return value === null ? null : realpathSync(resolve(own, value));
+}
+
+/** The folder a Git folder belongs to, if its settings name one, as the ones of a submodule do. */
+export function folderOfGitFolder(own: string): string | null {
+  try {
+    return filesOfSubmodule(own);
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the `.git` in this folder is this Git folder, or leads to it. */
+function leadsTo(folder: string, own: string): boolean {
+  const pointer = join(folder, '.git');
+  if (statSync(pointer).isDirectory()) return realpathSync(pointer) === own;
+  const target = /^gitdir: (.+)$/.exec(smallFile(pointer) ?? '')?.[1];
+  return target !== undefined && realpathSync(resolve(folder, target)) === own;
+}
+
+/**
+ * Whether a `core.worktree` names the very folder that Git has set it for. Any other one would have Git work on files
+ * that are not the ones of the folder it was opened in.
+ */
+export function isOwnWorktreeSetting(setting: {
+  /** The settings file it stands in, and the folder it names. */
+  readonly file: string;
+  readonly named: string;
+  /** Whether that file turns on separate settings for each worktree. */
+  readonly separateSettings: boolean;
+  /** Where Git was opened. */
+  readonly opened: { readonly worktreeRoot: string; readonly gitDir: string; readonly commonDir?: string | undefined };
+}): boolean {
+  const { file, named, opened } = setting;
+  try {
+    const own = realpathSync(dirname(file));
+    const isOfOther = opened.commonDir !== undefined && own === realpathSync(opened.commonDir) && own !== realpathSync(opened.gitDir)
+      && !(setting.separateSettings && basename(file) === 'config');
+    if (!isOfOther) return realpathSync(named) === realpathSync(opened.worktreeRoot);
+    // It is about the submodule this worktree was made from, and Git passes over it here.
+    if (existsSync(join(named, '.git'))) return leadsTo(named, own);
+    // The files of the submodule have been taken away meanwhile.
+    const project = own.slice(0, Math.max(0, own.indexOf('/.git/modules/')));
+    return project !== '' && isPathStrictlyInside(resolve(named), project);
+  } catch {
+    return false;
+  }
 }
 
 const isGitFolder = (path: string): boolean =>
@@ -112,7 +166,8 @@ function repositoryAt(top: string, mayFollow: (own: string) => boolean): Reposit
   try {
     lstatSync(pointer);
   } catch {
-    return undefined;
+    // Nor further up than a Git folder itself, such as that of a submodule. `.git` belongs to the folder it is in.
+    return basename(top) !== '.git' && ['HEAD', 'objects', 'refs'].every((name) => existsSync(join(top, name))) ? null : undefined;
   }
   try {
     if (statSync(pointer).isDirectory()) {
@@ -176,7 +231,7 @@ function fixedParts(project: string, own: string): readonly string[] | null {
     const fixed = [hooks, config, ...(own === project ? [] : [join(own, 'commondir'), join(own, 'gitdir')])];
     // What is missing is made empty: a command could put its own there.
     if (!existsSync(hooks)) mkdirSync(hooks);
-    const separateSettings = /^\s*worktreeconfig\b(?!\s*=\s*(?:false|no|off|0)\b)/im.test(readFileSync(config, 'utf8'));
+    const separateSettings = hasSeparateSettings(project);
     for (const file of new Set([join(project, 'config.worktree'), join(own, 'config.worktree')])) {
       if (separateSettings && !existsSync(file)) writeFileSync(file, '', { flag: 'wx' });
       if (existsSync(file)) fixed.push(file);

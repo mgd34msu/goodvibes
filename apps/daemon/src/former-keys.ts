@@ -1,0 +1,161 @@
+/**
+ * Up to 4.4 a provider could have more keys than one, listed in `credential-pool.json` with their values
+ * in the vault. The one that was in use becomes the key of the provider. The others go once this version
+ * has proved to work: until then the version before can come back, and it needs them all.
+ */
+import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { CLOUD_PROVIDERS, isUnresolvedSecretRef, listProvidersWithStatus } from '@goodvibes/driver-native';
+import { writeFileAtomic } from '@goodvibes/sandbox';
+import type { DaemonContext } from './daemon-context.ts';
+
+interface FormerKey {
+  readonly providerId: string;
+  readonly slotId: string;
+  readonly priority?: number | undefined;
+  readonly createdAt?: number | undefined;
+  readonly consecutiveFailures?: number | undefined;
+  readonly lastErrorStatus?: number | undefined;
+  readonly cooldownUntil?: number | undefined;
+}
+
+/** Which key a provider goes on with. `null`: with none of these, or its key was set or removed since. */
+interface Choice {
+  readonly providerId: string;
+  readonly slotId: string | null;
+}
+
+interface FormerKeysFile {
+  readonly slots: readonly FormerKey[];
+  /** Added by this version, so that each start makes the same choice. 4.4 leaves it out when it writes the file. */
+  readonly choices: readonly Choice[];
+}
+
+/** What is signed in to rather than given a key. Only a sign-in made in GoodVibes can renew itself. */
+const SIGN_INS: ReadonlySet<string> = new Set(['openai-codex', 'github-copilot']);
+
+const nameOf = (providerId: string, slotId: string): string => `provider.pool.${providerId}.${slotId}`;
+
+/** With the name its key is stored under. */
+type ChosenKey = Choice & { readonly target: string };
+
+export class FormerKeys {
+  private readonly path: string;
+  private readonly chosen = new Map<string, ChosenKey>();
+
+  constructor(private readonly context: Pick<DaemonContext, 'dataDir' | 'secrets' | 'sink'>) {
+    this.path = join(context.dataDir, 'credential-pool.json');
+  }
+
+  /** Call before a provider is asked. The keys of a provider that isn't there now stay where they are until it is. */
+  useOneEach(): void {
+    const { dataDir, secrets, sink } = this.context;
+    const file = this.read();
+    const stored = new Set(file && secrets.list().map(({ key }) => key));
+    // 4.4 used none of the keys either when it couldn't read the file. The vault may be locked now and open later.
+    if (!file || stored.size === 0) return;
+    const now = Date.now();
+
+    /** Whether the provider refused it when it was last asked with it. Once the wait was over it was tried again, and an answer since then came with it. */
+    const wasRefused = ({ providerId, consecutiveFailures = 0, lastErrorStatus, cooldownUntil }: FormerKey): boolean =>
+      consecutiveFailures > 0
+      && (lastErrorStatus === 401 || lastErrorStatus === 403)
+      && (cooldownUntil === undefined || cooldownUntil > now || !sink.db
+        .query(`SELECT 1 FROM sessions JOIN messages ON messages.session_id = sessions.id
+          WHERE sessions.driver_id = 'native' AND sessions.model LIKE ? || '/%' AND messages.role = 'assistant' AND messages.created_at > ? LIMIT 1`)
+        .get(providerId, cooldownUntil));
+
+    const providers = listProvidersWithStatus({
+      env: process.env,
+      secretResolver: (key) => secrets.resolveRef(key),
+      customProvidersPath: join(dataDir, 'providers.json'),
+    });
+    for (const { id, keySecret, apiKeyEnv, altApiKeyEnv, configured } of providers) {
+      const target = keySecret ?? apiKeyEnv;
+      const keys = file.slots.filter(({ providerId }) => providerId === id);
+      if (!target || keys.length === 0) continue;
+      const before = file.choices.find(({ providerId }) => providerId === id);
+      if (before) {
+        this.chosen.set(id, { ...before, target });
+        continue;
+      }
+      const hasOwn = [keySecret, apiKeyEnv, altApiKeyEnv].some((name) => name !== undefined
+        && (stored.has(name) || Boolean(process.env[name]?.trim()) || isUnresolvedSecretRef(name)));
+      const staysSignedIn = SIGN_INS.has(id) ? hasOwn : CLOUD_PROVIDERS.has(id) && !hasOwn && configured;
+      const best = staysSignedIn ? undefined : keys
+        .filter(({ slotId }) => stored.has(nameOf(id, slotId)))
+        .map((key) => ({ ...key, isRefused: wasRefused(key), isWaiting: (key.cooldownUntil ?? 0) > now }))
+        .sort((a, b) => Number(a.isRefused) - Number(b.isRefused) || Number(a.isWaiting) - Number(b.isWaiting)
+          || (a.priority ?? 100) - (b.priority ?? 100)
+          || (a.consecutiveFailures ?? 0) - (b.consecutiveFailures ?? 0)
+          || (a.createdAt ?? 0) - (b.createdAt ?? 0))[0];
+      this.chosen.set(id, { providerId: id, slotId: best && !(hasOwn && best.isRefused) ? best.slotId : null, target });
+    }
+    for (const { providerId, slotId, target } of this.chosen.values()) {
+      if (slotId !== null) secrets.answerWith(target, nameOf(providerId, slotId), () => this.keyChanged(providerId));
+    }
+    if ([...this.chosen.keys()].some((id) => !file.choices.some(({ providerId }) => providerId === id))) this.writeChoices(file);
+  }
+
+  /** Call when the version before can't come back any more. Stopped in the middle, it does the rest after the next start. */
+  removeOthers(): void {
+    const { secrets } = this.context;
+    const file = this.read();
+    if (!file || this.chosen.size === 0) return;
+    for (const { providerId, slotId, target } of [...this.chosen.values()]) {
+      const value = slotId === null ? undefined : secrets.get(nameOf(providerId, slotId));
+      if (value) secrets.set(target, value, 'daemon-needed');
+      for (const key of file.slots) if (key.providerId === providerId) secrets.delete(nameOf(providerId, key.slotId));
+    }
+    const isLeft = ({ providerId }: FormerKey | Choice): boolean => !this.chosen.has(providerId);
+    const slots = file.slots.filter(isLeft);
+    if (slots.length > 0) this.write({ slots, choices: file.choices.filter(isLeft) });
+    else rmSync(this.path);
+    this.chosen.clear();
+  }
+
+  /** Somebody set or removed the key of the provider: that counts from now on. */
+  private keyChanged(providerId: string): void {
+    const choice = this.chosen.get(providerId);
+    if (!choice) return;
+    this.chosen.set(providerId, { ...choice, slotId: null });
+    try {
+      const file = this.read();
+      if (file) this.writeChoices(file);
+    } catch (err) {
+      console.warn(`[goodvibes-daemon] The new key of ${providerId} may have to be set again after a restart: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private read(): FormerKeysFile | undefined {
+    if (!existsSync(this.path)) return undefined;
+    try {
+      const { slots, choices } = JSON.parse(readFileSync(this.path, 'utf8')) as {
+        readonly slots?: readonly Partial<FormerKey>[];
+        readonly choices?: readonly Partial<Choice>[];
+      };
+      if (!slots) return undefined;
+      return {
+        slots: slots.filter((slot): slot is FormerKey => typeof slot?.providerId === 'string' && typeof slot.slotId === 'string'),
+        choices: (choices ?? []).filter((choice): choice is Choice =>
+          typeof choice?.providerId === 'string' && (typeof choice.slotId === 'string' || choice.slotId === null)),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private writeChoices({ slots, choices }: FormerKeysFile): void {
+    this.write({
+      slots,
+      choices: [
+        ...choices.filter(({ providerId }) => !this.chosen.has(providerId)),
+        ...[...this.chosen.values()].map(({ providerId, slotId }) => ({ providerId, slotId })),
+      ],
+    });
+  }
+
+  private write({ slots, choices }: FormerKeysFile): void {
+    writeFileAtomic(this.path, JSON.stringify({ version: 1, slots, ...(choices.length > 0 ? { choices } : {}) }, null, 2), { mode: 0o600 });
+  }
+}

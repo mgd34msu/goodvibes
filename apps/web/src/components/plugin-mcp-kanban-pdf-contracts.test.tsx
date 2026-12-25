@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { deflateSync } from 'node:zlib';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { z } from 'zod';
@@ -9,7 +8,6 @@ import {
   type ClientRoute,
   type ClientRuntimeState,
 } from '@goodvibes/client-runtime';
-import { parsePdfDocument } from '../lib/pdf-text.ts';
 import { EcosystemOpsPanel } from './EcosystemOpsPanel.tsx';
 import { McpAppFrame, safeFormatJsonPreview } from './McpAppFrame.tsx';
 import {
@@ -497,7 +495,7 @@ afterEach(() => {
   (globalThis as Record<string, unknown>)['IS_REACT_ACT_ENVIRONMENT'] = origActEnv;
 });
 
-describe('Plugin Manager, MCP App Frame, Kanban CAS & PDF Inflate Contracts', () => {
+describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
   test('PluginsManagerTab matches exact daemon Zod schemas for bundles.install, trust.list/set/revoke (pluginName), and nested plugins.verify', async () => {
     const manualGitPayload = buildBundleInstallPayload({
       location: 'https://git.example.test/org/skill.git',
@@ -882,78 +880,5 @@ describe('Plugin Manager, MCP App Frame, Kanban CAS & PDF Inflate Contracts', ()
     expect(releaseCalls[1]?.params?.['leaseToken']).toBe('lt_keep_me');
 
     await act(async () => { root.unmount(); });
-  });
-
-  test('parsePdfDocument enforces 24 MiB cumulative inflate budget, per-stream ratio check, and decoded-object cache', async () => {
-    const buildPdf = (objects: readonly { readonly num: number; readonly dict: string; readonly stream?: Uint8Array | undefined }[]): Uint8Array => {
-      const encoder = new TextEncoder();
-      const parts: Uint8Array[] = [encoder.encode('%PDF-1.4\n')];
-      for (const obj of objects) {
-        if (obj.stream) {
-          parts.push(encoder.encode(`${obj.num} 0 obj\n${obj.dict}\nstream\n`));
-          parts.push(obj.stream);
-          parts.push(encoder.encode('\nendstream\nendobj\n'));
-        } else {
-          parts.push(encoder.encode(`${obj.num} 0 obj\n${obj.dict}\nendobj\n`));
-        }
-      }
-      parts.push(encoder.encode('%%EOF\n'));
-      const total = parts.reduce((sum, p) => sum + p.byteLength, 0);
-      const out = new Uint8Array(total);
-      let off = 0;
-      for (const p of parts) {
-        out.set(p, off);
-        off += p.byteLength;
-      }
-      return out;
-    };
-
-    const bombRaw = new Uint8Array(256 * 1024).fill(0x20);
-    const bombDeflated = new Uint8Array(deflateSync(bombRaw));
-    const ratioBombPdf = buildPdf([
-      { num: 1, dict: '<< /Type /Page /Contents 2 0 R >>' },
-      { num: 2, dict: '<< /Filter /FlateDecode >>', stream: bombDeflated },
-    ]);
-    await expect(parsePdfDocument(ratioBombPdf)).rejects.toThrow(/compression ratio|safety/i);
-
-    const makeModerateCompressChunk = (seed: number, len: number): Uint8Array => {
-      const buf = new Uint8Array(len);
-      let state = seed >>> 0;
-      for (let i = 0; i < len; i += 8) {
-        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-        const b0 = 65 + (state & 31);
-        const b1 = 65 + ((state >>> 8) & 31);
-        for (let k = 0; k < 8 && i + k < len; k += 1) {
-          buf[i + k] = k < 4 ? b0 : b1;
-        }
-      }
-      return buf;
-    };
-    const bigObjects: Array<{ readonly num: number; readonly dict: string; readonly stream?: Uint8Array }> = [];
-    for (let p = 0; p < 4; p += 1) {
-      const pageNum = p * 2 + 1;
-      const streamNum = p * 2 + 2;
-      const raw = makeModerateCompressChunk(1000 + p, 7 * 1024 * 1024);
-      const comp = new Uint8Array(deflateSync(raw));
-      bigObjects.push({ num: pageNum, dict: `<< /Type /Page /Contents ${streamNum} 0 R >>` });
-      bigObjects.push({ num: streamNum, dict: '<< /Filter /FlateDecode >>', stream: comp });
-    }
-    const cumulativeBombPdf = buildPdf(bigObjects);
-    expect(cumulativeBombPdf.byteLength).toBeLessThan(16 * 1024 * 1024);
-    await expect(parsePdfDocument(cumulativeBombPdf)).rejects.toThrow(/safety|cap|limit/i);
-
-    const sharedText = 'BT (Hello Cached Page) Tj ET\n';
-    const sharedRaw = makeModerateCompressChunk(77, 2 * 1024 * 1024);
-    sharedRaw.set(new TextEncoder().encode(sharedText), 0);
-    const sharedDeflated = new Uint8Array(deflateSync(sharedRaw));
-    const sharedObjs: Array<{ readonly num: number; readonly dict: string; readonly stream?: Uint8Array }> = [
-      { num: 99, dict: '<< /Filter /FlateDecode >>', stream: sharedDeflated },
-    ];
-    for (let p = 1; p <= 20; p += 1) {
-      sharedObjs.push({ num: p, dict: '<< /Type /Page /Contents 99 0 R >>' });
-    }
-    const parsedShared = await parsePdfDocument(buildPdf(sharedObjs));
-    expect(parsedShared.pages).toHaveLength(20);
-    expect(parsedShared.pages[0]?.lines).toContain('Hello Cached Page');
   });
 });

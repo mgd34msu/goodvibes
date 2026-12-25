@@ -64,7 +64,8 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
   const [dnsType, setDnsType] = useState<'A' | 'AAAA' | 'CNAME' | 'TXT'>('CNAME');
   const [dnsName, setDnsName] = useState('');
   const [dnsContent, setDnsContent] = useState('');
-  const [dnsProxied, setDnsProxied] = useState(true);
+  // null: not edited. A record that exists keeps its own; a new one is proxied.
+  const [dnsProxied, setDnsProxied] = useState<boolean | null>(null);
   const [dnsRecordId, setDnsRecordId] = useState('');
 
   // Access Apps, Policies & JWT fields
@@ -91,10 +92,10 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
     setAccessJwt('');
   });
 
-  const runOp = async (
+  const runOp = async <T,>(
     label: string,
-    fn: () => Promise<unknown>,
-    successMsg?: string,
+    fn: () => Promise<T>,
+    successMsg?: string | ((result: T) => string),
   ): Promise<void> => {
     if (!client || busy) return;
     const req = hostGuard.capture();
@@ -104,7 +105,7 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
       if (!hostGuard.isCurrent(req)) return;
       setOutputTitle(label);
       setOutputJson(formatJsonPreview(res));
-      if (successMsg) onNotify(successMsg, 'success');
+      if (successMsg) onNotify(typeof successMsg === 'string' ? successMsg : successMsg(res), 'success');
     } catch (err) {
       if (hostGuard.isCurrent(req) && !isStepUpCancelledError(err)) {
         const msg = errMsg(err);
@@ -122,6 +123,13 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
   const trimmedTunnelId = tunnelId.trim();
   const trimmedAppId = accessAppId.trim();
   const trimmedPolicyId = policyId.trim();
+  const dnsRecord = {
+    zoneId: trimmedZoneId,
+    type: dnsType,
+    name: dnsName.trim(),
+    content: dnsContent.trim(),
+    ...(dnsType !== 'TXT' && dnsProxied !== null ? { proxied: dnsProxied } : {}),
+  };
   const newAppName = (accessAppName ?? DEFAULT_APP_NAME).trim();
   const newPolicyName = (policyName ?? DEFAULT_POLICY_NAME).trim();
   const newPolicyEmail = policyEmail.trim();
@@ -512,23 +520,25 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
               value={dnsContent}
               onChange={(e) => setDnsContent(e.target.value)}
             />
-            <label className="gv-row" style={{ gap: 4, fontSize: 12 }}>
-              <input type="checkbox" checked={dnsProxied} onChange={(e) => setDnsProxied(e.target.checked)} />
-              Proxied
-            </label>
+            {dnsType !== 'TXT' && (
+              <select
+                aria-label="DNS record proxy"
+                className="gv-select"
+                value={dnsProxied === null ? '' : dnsProxied ? 'on' : 'off'}
+                onChange={(e) => setDnsProxied(e.target.value ? e.target.value === 'on' : null)}
+              >
+                <option value="">Proxy unchanged (new record: proxied)</option>
+                <option value="on">Proxied</option>
+                <option value="off">Not proxied</option>
+              </select>
+            )}
             <button
               type="button"
               className="gv-btn gv-btn-accent"
               disabled={!client || busy || !trimmedZoneId || !dnsName.trim() || !dnsContent.trim()}
               onClick={() => void runOp(
                 'cloudflare.dns.upsert',
-                () => callWithStepUp('cloudflare.dns.upsert', {
-                  zoneId: trimmedZoneId,
-                  type: dnsType,
-                  name: dnsName.trim(),
-                  content: dnsContent.trim(),
-                  proxied: dnsProxied,
-                }),
+                () => callWithStepUp('cloudflare.dns.upsert', dnsRecord),
                 'Upserted DNS record',
               )}
             >
@@ -539,10 +549,23 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
             <input
               className="gv-input"
               style={{ flex: 1 }}
-              placeholder="DNS Record ID to delete"
+              placeholder="DNS Record ID to change or delete"
               value={dnsRecordId}
               onChange={(e) => setDnsRecordId(e.target.value)}
             />
+            <button
+              type="button"
+              className="gv-btn"
+              title="Gives this record the type, name and content above"
+              disabled={!client || busy || !trimmedZoneId || !dnsRecordId.trim() || !dnsName.trim() || !dnsContent.trim()}
+              onClick={() => void runOp(
+                'cloudflare.dns.upsert',
+                () => callWithStepUp('cloudflare.dns.upsert', { ...dnsRecord, recordId: dnsRecordId.trim() }),
+                'Changed DNS record',
+              )}
+            >
+              Change Record
+            </button>
             <button
               type="button"
               className="gv-btn gv-btn-danger"
@@ -740,12 +763,14 @@ export function CloudflareOperatorPanel(props: CloudflareOperatorPanelProps) {
               disabled={!client || busy || !trimmedAccountId || !trimmedAppId || !policyId.trim()}
               onClick={() => void runOp(
                 'cloudflare.access.policies.delete',
-                () => callWithStepUp('cloudflare.access.policies.delete', {
+                () => callWithStepUp<{ readonly usedByOtherApps?: number }>('cloudflare.access.policies.delete', {
                   accountId: trimmedAccountId,
                   appId: trimmedAppId,
                   policyId: policyId.trim(),
                 }),
-                'Deleted Access policy',
+                ({ usedByOtherApps }) => usedByOtherApps
+                  ? `Took the policy out of this app. It still exists because other apps use it (${usedByOtherApps}).`
+                  : 'Deleted Access policy',
               )}
             >
               Delete Policy

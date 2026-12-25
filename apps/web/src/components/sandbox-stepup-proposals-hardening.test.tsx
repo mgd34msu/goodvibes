@@ -10,8 +10,6 @@ import {
   type RelayTunnelConnection,
 } from '@goodvibes/client-runtime';
 import type { OneUseSecretPromptRecord, SessionRecord } from '@goodvibes/contracts';
-import { DocumentSafetyLimitError } from '../lib/document-parsers.ts';
-import { parsePdfDocument } from '../lib/pdf-text.ts';
 import { createGhosttyWasmTerminalBackend, isSafeSelfHostedWasmUrl } from '../lib/ghostty-terminal-backend.ts';
 import { fetchRelayedPreviewDocument } from '../lib/preview-tunnel-client.ts';
 import { readTerminalTheme, type TerminalBackend, type TerminalBackendSelection } from '../lib/terminal-backend.ts';
@@ -24,14 +22,14 @@ import {
   inspectSandboxedHtmlDocument,
 } from '../lib/sandbox-html-csp.ts';
 import { ChatView } from './ChatView.tsx';
-import { CredentialsAndAcpPanel } from './CredentialsAndAcpPanel.tsx';
+import { AcpAgentsPanel } from './AcpAgentsPanel.tsx';
 import { EcosystemOpsPanel } from './EcosystemOpsPanel.tsx';
 import { InspectorPanels } from './InspectorPanels.tsx';
 import { McpAppFrame } from './McpAppFrame.tsx';
 import { buildOidcStartUrl } from './OidcSsoControls.tsx';
 import { PluginPanelRenderer, type RenderedPluginPanel } from './PluginPanelRenderer.tsx';
 import { PluginsManagerTab } from './PluginsManagerTab.tsx';
-import { SecretPromptModal } from './SecretPromptModal.tsx';
+import { SecretPromptCard } from './SecretPromptCard.tsx';
 import { SessionOpsPanel } from './SessionOpsPanel.tsx';
 import { XtermTerminal } from './XtermTerminal.tsx';
 
@@ -587,30 +585,7 @@ afterEach(() => {
   (globalThis as Record<string, unknown>)['IS_REACT_ACT_ENVIRONMENT'] = origActEnv;
 });
 
-function buildPdf(objects: readonly { readonly num: number; readonly dict: string; readonly stream?: Uint8Array | undefined }[]): Uint8Array {
-  const encoder = new TextEncoder();
-  const parts: Uint8Array[] = [encoder.encode('%PDF-1.4\n')];
-  for (const obj of objects) {
-    if (obj.stream) {
-      parts.push(encoder.encode(`${obj.num} 0 obj\n${obj.dict}\nstream\n`));
-      parts.push(obj.stream);
-      parts.push(encoder.encode('\nendstream\nendobj\n'));
-    } else {
-      parts.push(encoder.encode(`${obj.num} 0 obj\n${obj.dict}\nendobj\n`));
-    }
-  }
-  parts.push(encoder.encode('%%EOF\n'));
-  const total = parts.reduce((sum, p) => sum + p.byteLength, 0);
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const p of parts) {
-    out.set(p, off);
-    off += p.byteLength;
-  }
-  return out;
-}
-
-describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, PDF Budgets & WASM URL Hardening', () => {
+describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & WASM URL Hardening', () => {
   test('hardenSandboxedSrcDocHtml enforces 2 MiB byte cap, strips untrusted CSP/base tags, and injects strict CSP first in <head>', () => {
     const csp = buildSandboxedSrcDocCsp();
     expect(csp).toContain("default-src 'none'");
@@ -885,7 +860,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
     installFakeWebAuthn();
     const { win, rootEl } = installMiniDom();
 
-    // 1. SecretPromptModal: clears password input immediately, holds value in closure, retries after step-up
+    // 1. SecretPromptCard: clears password input immediately, holds value in closure, retries after step-up
     const secretPrompt: OneUseSecretPromptRecord = {
       id: 'sp_stepup_1',
       sessionId: 'sess_1',
@@ -908,7 +883,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
     const root = createRoot(toDomContainer(rootEl));
     await act(async () => {
       root.render(
-        <SecretPromptModal
+        <SecretPromptCard
           prompt={secretPrompt}
           client={secretClient}
           onResolved={(st) => { resolvedStatuses.push(st); }}
@@ -922,7 +897,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
       await flushMicrotasks();
     });
     await act(async () => {
-      clickBtnByText(win.document.body, 'Submit');
+      clickBtnByText(win.document.body, 'Send');
       await flushMicrotasks();
     });
     // Input cleared immediately while step-up modal is open
@@ -992,19 +967,24 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
     });
     expect(plugClient.calls.filter((c) => c.method === 'plugins.verify')).toHaveLength(2);
 
-    // 4. CredentialsAndAcpPanel: providers.credentials.list triggers StepUpVerificationModal on 428
-    const credClient = new StepUpTestClient({
-      'providers.credentials.list': (_params, opts) => {
-        if (!opts?.stepUpAssertion) throw makeStepUpError('providers.credentials.list');
-        return { slots: [{ providerId: 'openai', slotId: 'primary', label: 'Primary Key' }] };
+    // 4. AcpAgentsPanel: acp.agents.install triggers StepUpVerificationModal on 428
+    const acpClient = new StepUpTestClient({
+      'acp.agents.list': () => ({ agents: [], presets: [] }),
+      'acp.agents.install': (_params, opts) => {
+        if (!opts?.stepUpAssertion) throw makeStepUpError('acp.agents.install');
+        return { ok: true };
       },
     });
     await act(async () => {
-      root.render(<CredentialsAndAcpPanel client={credClient} connected onNotify={() => {}} />);
+      root.render(<AcpAgentsPanel client={acpClient} connected onNotify={() => {}} />);
       await flushMicrotasks();
     });
     await act(async () => {
-      clickBtnByText(rootEl, 'List Slots');
+      changeInput(rootEl.querySelector('input[placeholder*="registry manifest"]')!, 'https://registry.example/acp.json');
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      clickBtnByText(rootEl, 'Install ACP Agent');
       await flushMicrotasks();
     });
     expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
@@ -1012,7 +992,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
       clickBtnByText(win.document.body, 'Verify with Passkey');
       await flushMicrotasks();
     });
-    expect(rootEl.textContent).toContain('Primary Key');
+    expect(acpClient.calls.filter((c) => c.method === 'acp.agents.install')).toHaveLength(2);
 
     // 5. EcosystemOpsPanel: skills.proposals.list triggers StepUpVerificationModal on 428
     const ecoClient = new StepUpTestClient({
@@ -1059,45 +1039,6 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
     expect(rootEl.textContent).toContain('ed_1');
 
     await act(async () => { root.unmount(); });
-  });
-
-  test('parsePdfDocument deduplicates repeated /Contents refs per page and enforces total extracted char & line budgets', async () => {
-    const enc = new TextEncoder();
-
-    // 1. Deduplicate repeated refNum entries inside a page /Contents array
-    const repeatedRefs = Array.from({ length: 40 }, () => '2 0 R').join(' ');
-    const dedupPdf = buildPdf([
-      { num: 1, dict: `<< /Type /Page /Contents [ ${repeatedRefs} ] >>` },
-      { num: 2, dict: '<< >>', stream: enc.encode('BT (Unique Line) Tj ET') },
-    ]);
-    const dedupRes = await parsePdfDocument(dedupPdf);
-    expect(dedupRes.pages).toHaveLength(1);
-    expect(dedupRes.pages[0]?.lines).toEqual(['Unique Line']);
-
-    // 2. Enforce MAX_PDF_TOTAL_EXTRACTED_CHARS (8 MiB) via shared stream across many pages
-    const bigLine = 'A'.repeat(60_000);
-    const charBombStream = enc.encode(`BT (${bigLine}) Tj ET`);
-    const charBombObjs: Array<{ readonly num: number; readonly dict: string; readonly stream?: Uint8Array }> = [
-      { num: 999, dict: '<< >>', stream: charBombStream },
-    ];
-    // 150 pages * 60,000 chars = 9,000,000 chars > 8 MiB
-    for (let p = 1; p <= 150; p += 1) {
-      charBombObjs.push({ num: p, dict: '<< /Type /Page /Contents 999 0 R >>' });
-    }
-    await expect(parsePdfDocument(buildPdf(charBombObjs))).rejects.toThrow(DocumentSafetyLimitError);
-
-    // 3. Enforce MAX_PDF_TOTAL_LINES (50,000) via shared stream across many pages
-    const manyLinesStream = enc.encode(
-      `BT ${Array.from({ length: 400 }, (_, i) => `(L${i}) Tj T*`).join(' ')} ET`,
-    );
-    const lineBombObjs: Array<{ readonly num: number; readonly dict: string; readonly stream?: Uint8Array }> = [
-      { num: 998, dict: '<< >>', stream: manyLinesStream },
-    ];
-    // 150 pages * 400 lines = 60,000 lines > 50,000
-    for (let p = 1; p <= 150; p += 1) {
-      lineBombObjs.push({ num: p, dict: '<< /Type /Page /Contents 998 0 R >>' });
-    }
-    await expect(parsePdfDocument(buildPdf(lineBombObjs))).rejects.toThrow(DocumentSafetyLimitError);
   });
 
   test('Ghostty WASM loader and OIDC start URL helper reject protocol-relative // and /\\ URLs', async () => {

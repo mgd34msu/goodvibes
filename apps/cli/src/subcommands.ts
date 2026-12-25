@@ -6,13 +6,16 @@ import { createInterface } from 'node:readline';
 import { readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   FOLDER_WITHOUT_PROJECT,
+  scheduleTimeText,
   type DriverId,
   type FleetNodeRecord,
+  type ListedSchedule,
   type PermissionMode,
   type ProjectRecord,
 } from '@goodvibes/contracts';
 import { runContained } from '@goodvibes/sandbox';
 import { emitUsageError } from './cli-args.ts';
+import { projectToStartIn } from './session-folder.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 import { runInteractivePicker } from './tui/palette.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
@@ -230,6 +233,8 @@ export async function readHiddenSecretFromTty(
   out: (s: string) => void,
   stdinStream?: NodeJS.ReadableStream,
   signal?: AbortSignal,
+  /** Keeps spaces at the beginning and the end. */
+  isExact = false,
 ): Promise<string | null> {
   const inputStream = (stdinStream ?? process.stdin) as NodeJS.ReadableStream & {
     isTTY?: boolean;
@@ -266,7 +271,7 @@ export async function readHiddenSecretFromTty(
             return;
           }
           if (ch === '\r' || ch === '\n') {
-            cleanup(buf.trim());
+            cleanup(isExact ? buf : buf.trim());
             return;
           }
           if (ch === '\x7f' || ch === '\x08') {
@@ -296,7 +301,7 @@ export async function readHiddenSecretFromTty(
       resolveSecret(val);
     };
     const onError = (): void => finish(null);
-    rl.once('line', (line) => finish(line.trim()));
+    rl.once('line', (line) => finish(isExact ? line : line.trim()));
     rl.once('close', () => finish(null));
     inputStream.once('error', onError);
   });
@@ -430,7 +435,7 @@ export async function handleServiceSubcommand(
     if (res.stderr) errOut(res.stderr);
     return res.exitCode;
   }
-  errOut(`Unknown service action "${sanitizeDisplayText(action)}" (expected print|status|check|install|start|stop|restart|uninstall)\n`);
+  errOut(`Unknown service action "${sanitizeDisplayText(action)}" (expected print|status|check|install|start|stop|restart|refresh|uninstall)\n`);
   return 2;
 }
 
@@ -470,7 +475,7 @@ async function startFromFolder<T>(
     return await ensureModuleRpc<T>(client, moduleId, method, { ...params, from: { cwd } });
   } catch (err) {
     if (!(err instanceof Error ? err.message : String(err)).includes(FOLDER_WITHOUT_PROJECT)) throw err;
-    const project = await client.call<{ id: string }>('project.upsert', { name: basename(cwd) || 'workspace', path: cwd });
+    const project = await projectToStartIn(client, cwd);
     return ensureModuleRpc<T>(client, moduleId, method, { ...params, projectId: project.id });
   }
 }
@@ -1086,13 +1091,28 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1]) {
         return emitUsageError('Usage: goodvibes memory search <query>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-memory', 'memory.search', { query: subArgs.slice(1).join(' ') }, { autoEnable: false }));
+      const found = await readWholeList(async (offset) => {
+        const page = await ensureModuleRpc<{ hits: Array<{ record: { id: string } }>; total?: number }>(
+          client, 'mod-memory', 'memory.search', { query: subArgs.slice(1).join(' '), limit: 100, offset }, { autoEnable: false },
+        );
+        // A daemon up to 4.4.0 gives no total, and only the first ones
+        return { items: page.hits.map((hit) => ({ id: hit.record.id, hit })), total: page.total ?? 0 };
+      });
+      printVal({ memories: found.map(({ hit }) => hit.record), hits: found.map(({ hit }) => hit), total: found.length });
       return 0;
     }
     if (act !== 'list') {
       return emitUsageError(`Unknown memory subcommand "${act}". Usage: goodvibes memory [list|save <title> <content>|delete <id>|search <query>]`, output, out, errOut);
     }
-    printVal(await ensureModuleRpc(client, 'mod-memory', 'memory.list', {}, { autoEnable: false }));
+    printVal({
+      memories: await readWholeList(async (offset) => {
+        const page = await ensureModuleRpc<{ memories: Array<{ id: string }>; total?: number }>(
+          client, 'mod-memory', 'memory.list', { limit: 500, offset }, { autoEnable: false },
+        );
+        // A daemon up to 4.4.0 gives no total, and always the first 500
+        return { items: page.memories, total: page.total ?? 0 };
+      }),
+    });
     return 0;
   }
 
@@ -1253,7 +1273,13 @@ export async function handleExtendedSubcommand(input: {
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown schedules subcommand "${act}". Usage: goodvibes schedules [list|delete <id>|toggle <id> <on|off>]`, output, out, errOut);
     }
-    printVal(await withProjectNames(client, await ensureModuleRpc(client, 'mod-schedules', 'schedules.list', {}, { autoEnable: false }), 'schedules'));
+    const listed = await ensureModuleRpc<{ readonly schedules: readonly ListedSchedule[]; readonly defaultTimeZone?: string }>(
+      client, 'mod-schedules', 'schedules.list', {}, { autoEnable: false },
+    );
+    printVal(await withProjectNames(client, {
+      ...listed,
+      schedules: listed.schedules.map((s) => ({ ...s, when: scheduleTimeText(s, listed.defaultTimeZone) })),
+    }, 'schedules'));
     return 0;
   }
 

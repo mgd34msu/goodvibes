@@ -18,15 +18,13 @@ interface OldMail {
   readonly id: string;
   readonly uid: number;
   readonly messageId: string | null;
-  readonly fromAddr: string;
-  readonly subject: string;
   readonly tries: number;
 }
 
 /** The newest first; one that failed before comes last and alone, so that it cannot spoil the others. */
 function nextOldMails(db: Database, accountId: string): readonly OldMail[] {
   const mails = db.query<OldMail, [string, number]>(
-    `SELECT id, uid, message_id AS messageId, from_addr AS fromAddr, subject, reread_tries AS tries
+    `SELECT id, uid, message_id AS messageId, reread_tries AS tries
      FROM mod_emails WHERE account_id = ? AND reread_tries > 0
      ORDER BY reread_tries DESC, uid DESC LIMIT ?`,
   ).all(accountId, REREAD_BATCH);
@@ -35,18 +33,15 @@ function nextOldMails(db: Database, accountId: string): readonly OldMail[] {
   return mails.filter((m) => m.tries === REREAD_TRIES);
 }
 
+/** Whether the mail with the number of a stored one is that one. Without a Message-ID its number alone tells. */
 function isSameMail(stored: OldMail, found: ImapFetchedMessage): boolean {
+  if (stored.messageId === null) return !found.messageId;
   // 4.3.0 kept a header with its passwords hidden
-  const isHeader = (raw: string, kept: string): boolean => {
-    const header = sanitizeInboundHeader(raw);
-    return header === kept || redactLocalText(header) === kept;
-  };
-  return stored.messageId !== null
-    ? isHeader(found.messageId ?? '', stored.messageId)
-    : !found.messageId && isHeader(found.fromAddr, stored.fromAddr) && isHeader(found.subject, stored.subject);
+  const messageId = sanitizeInboundHeader(found.messageId ?? '');
+  return messageId === stored.messageId || redactLocalText(messageId) === stored.messageId;
 }
 
-function pause(ms: number, signal: AbortSignal): Promise<void> {
+export function pause(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     const done = (): void => {
       clearTimeout(timer);

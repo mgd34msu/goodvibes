@@ -65,6 +65,19 @@ export class DurableChannelOffsetStore {
   deleteOffset(channelId: string): void {
     this.db.query('DELETE FROM mod_channel_offsets WHERE channel_id = ?').run(channelId);
   }
+
+  /** Where the updates of a bot go on. All its chats arrive together, and every bot counts its own updates. */
+  getBotOffset(botId: string, channelId: string): number {
+    const offset = this.getOffset(`bot:${botId}`);
+    if (offset > 0) return offset;
+    const hasOther = this.db.query<{ found: number }, []>("SELECT 1 AS found FROM mod_channel_offsets WHERE channel_id >= 'bot:' AND channel_id < 'bot;' LIMIT 1").get();
+    return hasOther ? 0 : this.getOffset(channelId);
+  }
+
+  saveBotOffset(botId: string, channelId: string, nextOffset: number): void {
+    this.saveOffset(`bot:${botId}`, nextOffset);
+    this.saveOffset(channelId, nextOffset);
+  }
 }
 
 const MAX_DELEGATED_REVIEW_ROWS = 1_000;

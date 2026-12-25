@@ -15,10 +15,8 @@ import {
 } from './compaction.ts';
 import { NativeAgentDriver } from './index.ts';
 import { ModelCatalogService, parseModelsDevApiJson } from './model-catalog-service.ts';
-import {
-  loadCustomProviders,
-  startDeviceCodeOAuth,
-} from './provider-discovery.ts';
+import { loadCustomProviders } from './connection-file.ts';
+import { startDeviceCodeOAuth } from './provider-discovery.ts';
 import { classifyProviderFailure, ProviderHttpError } from './retry.ts';
 import { callAnthropic } from './wire-anthropic.ts';
 import { callGemini } from './wire-gemini.ts';

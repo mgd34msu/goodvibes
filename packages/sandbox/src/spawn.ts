@@ -17,6 +17,7 @@ import {
   SECRET_ENV_PATTERN,
   stripDynamicLinkerEnv,
 } from './env.ts';
+import { isWithoutSystemGitSettings } from './git-identity.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace } from './paths.ts';
 import { wrapContainedCommand } from './wrap.ts';
 
@@ -74,6 +75,8 @@ export interface ContainedRunOptions {
   readonly timeoutMs?: number | undefined;
   readonly maxOutputBytes?: number | undefined;
   readonly signal?: AbortSignal | undefined;
+  /** Gets the number of the process once it runs. */
+  readonly onStart?: ((pid: number) => void) | undefined;
   readonly boundary?: 'required' | 'host-allowed' | undefined;
   readonly isolateNetwork?: boolean | undefined;
   readonly useBubblewrap?: boolean | undefined;
@@ -155,7 +158,7 @@ export async function readStreamBounded(
 interface OwnGroupProcess {
   readonly pid: number;
   readonly exitCode: number | null;
-  readonly signalCode: NodeJS.Signals | null;
+  readonly signalCode: number | NodeJS.Signals | null;
   kill(signal?: number | NodeJS.Signals): void;
 }
 
@@ -266,6 +269,7 @@ export async function runContained(
 
     const wrapped = wrapContainedCommand(argv, {
       cwd,
+      withoutSystemGitSettings: isWithoutSystemGitSettings(env),
       useBubblewrap: options.useBubblewrap,
       boundary: options.boundary,
       isolateNetwork: options.isolateNetwork,
@@ -320,6 +324,7 @@ export async function runContained(
         terminateProcess();
       }, options.timeoutMs);
     }
+    options.onStart?.(proc.pid);
 
     const [stdoutRes, stderrRes, exitCode] = await Promise.all([
       readStreamBounded(proc.stdout, maxBytes, readerKillController.signal),
@@ -514,6 +519,7 @@ export function spawnContainedProcess(
     const wrapped = useSandbox
       ? wrapContainedCommand(argv, {
           cwd: safeCwd,
+          withoutSystemGitSettings: isWithoutSystemGitSettings(cleanEnv),
           useBubblewrap: true,
           boundary: options.boundary ?? 'host-allowed',
           isolateNetwork: options.isolateNetwork ?? false,

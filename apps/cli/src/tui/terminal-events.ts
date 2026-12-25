@@ -16,6 +16,7 @@ import { stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
 import { MAX_COMPOSER_IMAGE_BYTES, MAX_COMPOSER_IMAGES, trackPasteFloodGuard } from './composer.ts';
 import type { TerminalEvent } from './compositor.ts';
+import { clickContractChange, typeInContractChange } from './contract-change.ts';
 import { handleImportHit, searchImport } from './import-screen.ts';
 import {
   activateSettingsEntry,
@@ -44,8 +45,11 @@ import {
 import type { FullTable } from './cell-grid.ts';
 import { MAX_ROWS_TO_OPEN, searchedClosedRow } from './closed-matches.ts';
 import { openWithDesktop, writeFullTable } from './full-table.ts';
+import { handleMailHit, searchMails } from './mail-screen.ts';
 import { tableAsRecords } from './markdown-table.ts';
+import { changeMcpField, mcpFormFields } from './mcp-form.ts';
 import { filterPickerItems } from './palette.ts';
+import { clickConnection, pasteIntoConnection } from './connections.ts';
 import { clickProgramAccount, pasteIntoProgramAccounts } from './program-accounts.ts';
 import { openProgramServer } from './program-sign-in.ts';
 import { getActiveSlashCompletions } from './render-frame.ts';
@@ -57,6 +61,7 @@ import {
   getCurrentAutonomyLevel,
   getTuiTheme,
   hydrateSessionTranscript,
+  isAnswering,
   isSessionScopedWorkspaceModal,
   isTurnRunning,
   lastVisibleTreeRow,
@@ -256,7 +261,11 @@ export function handleTerminalEvent(
   tui: TuiSessionState,
   actions: TuiSessionActions,
   ev: TerminalEvent,
-  opts?: { readonly isBurstBatch?: boolean | undefined },
+  opts?: {
+    readonly isBurstBatch?: boolean | undefined;
+    /** Typed before the chat was open. It comes all at once, so its speed says nothing about a paste. */
+    readonly isTypedAhead?: boolean | undefined;
+  },
 ): void {
   if (tui.closed) return;
 
@@ -430,7 +439,7 @@ export function handleTerminalEvent(
             }
           } else if (handlePluginsPanelsMouseHit(tui, actions, hit.id)) {
             return;
-          } else if (handleHostsModalHit(tui, actions, hit.id) || handleImportHit(tui, actions, hit.id) || handleUsageHit(tui, actions, hit.id)) {
+          } else if (handleHostsModalHit(tui, actions, hit.id) || handleImportHit(tui, actions, hit.id) || handleMailHit(tui, actions, hit.id) || handleUsageHit(tui, actions, hit.id)) {
             return;
           } else if (tui.activeWorkspaceModal?.kind === 'model') {
             if (hit.id === 'tab:back') {
@@ -502,6 +511,7 @@ export function handleTerminalEvent(
               if (Number.isFinite(idx) && idx >= 0 && idx < tui.activeWorkspaceModal.files.length) {
                 tui.activeWorkspaceModal.selectedIndex = idx;
                 tui.activeWorkspaceModal.diffScrollOffset = 0;
+                tui.activeWorkspaceModal.commitReport = undefined;
                 showSelectedChange(tui, actions, tui.activeWorkspaceModal);
               }
             }
@@ -523,7 +533,7 @@ export function handleTerminalEvent(
             if (tui.activeWorkspaceModal.mode === 'form') {
               if (hit.id.startsWith('mcp-field:')) {
                 const idx = Number.parseInt(hit.id.slice('mcp-field:'.length), 10);
-                if (idx === 0 || idx === 1 || idx === 2 || idx === 3) {
+                if (mcpFormFields(tui.activeWorkspaceModal.form)[idx] !== undefined) {
                   tui.activeWorkspaceModal.formField = idx;
                   actions.renderNow();
                 }
@@ -579,6 +589,10 @@ export function handleTerminalEvent(
             }
           } else if (tui.activeWorkspaceModal?.kind === 'program-accounts') {
             clickProgramAccount(tui, actions, tui.activeWorkspaceModal, hit.id);
+          } else if (tui.activeWorkspaceModal?.kind === 'connection') {
+            clickConnection(tui, actions, tui.activeWorkspaceModal, hit.id);
+          } else if (tui.activeWorkspaceModal?.kind === 'contract-change') {
+            clickContractChange(tui, actions, tui.activeWorkspaceModal, hit.id);
           } else if (tui.activeWorkspaceModal?.kind === 'program-server') {
             const idx = hit.id.startsWith('pserver:') ? Number.parseInt(hit.id.slice('pserver:'.length), 10) : -1;
             if (idx >= 0) {
@@ -604,7 +618,9 @@ export function handleTerminalEvent(
               }
             }
           } else if (tui.activeWorkspaceModal?.kind === 'inspector') {
-            if (hit.id.startsWith('insp:')) {
+            if (hit.id === 'insp-open') {
+              handleWorkspaceModalKey(tui, actions, { kind: 'key', name: 'right' }, 'move-right');
+            } else if (hit.id.startsWith('insp:')) {
               const idx = Number.parseInt(hit.id.slice('insp:'.length), 10);
               if (Number.isFinite(idx) && idx >= 0) {
                 if (tui.activeWorkspaceModal.selectedIndex === idx) {
@@ -855,13 +871,11 @@ export function handleTerminalEvent(
         actions.renderNow();
       } else if (wm.kind === 'mcp') {
         if (wm.mode === 'form') {
-          if (wm.formField === 0) {
-            wm.form.name += singleLinePaste;
-            actions.renderNow();
-          } else if (wm.formField === 3) {
-            wm.form.target += singleLinePaste;
-            actions.renderNow();
-          }
+          wm.form = changeMcpField(wm.form, mcpFormFields(wm.form)[wm.formField], (typed) => typed + singleLinePaste);
+          actions.renderNow();
+        } else if (wm.mode === 'sign-in') {
+          wm.codeDraft += singleLinePaste;
+          actions.renderNow();
         } else if (!wm.confirmRemoveId) {
           wm.query += singleLinePaste;
           wm.selectedIndex = 0;
@@ -883,6 +897,10 @@ export function handleTerminalEvent(
         actions.renderNow();
       } else if (wm.kind === 'program-accounts') {
         pasteIntoProgramAccounts(tui, actions, wm, singleLinePaste);
+      } else if (wm.kind === 'connection') {
+        pasteIntoConnection(actions, wm, singleLinePaste);
+      } else if (wm.kind === 'contract-change') {
+        typeInContractChange(actions, wm, singleLinePaste);
       } else if (wm.kind === 'program-server') {
         if (wm.mode === 'sign-in') {
           wm.codeDraft += singleLinePaste;
@@ -894,11 +912,14 @@ export function handleTerminalEvent(
           actions.renderNow();
         }
       } else if (wm.kind === 'inspector') {
+        if (wm.readFrom !== undefined) return;
         wm.query += singleLinePaste;
         wm.selectedIndex = 0;
         actions.renderNow();
       } else if (wm.kind === 'import') {
         searchImport(wm, wm.query + singleLinePaste);
+      } else if (wm.kind === 'mail') {
+        if (!wm.opened) searchMails(actions, wm, wm.query + singleLinePaste);
       } else if (wm.kind === 'settings' || wm.kind === 'sessions' || wm.kind === 'modules') {
         wm.query += singleLinePaste;
         wm.selectedIndex = 0;
@@ -1396,8 +1417,8 @@ export function handleTerminalEvent(
     tui.pendingApprovalScopeConfirm = null;
   }
 
-  // Shortcuts modal on `?` when composer empty (skip on unbracketed paste burst)
-  if (ev.char === '?' && !isBurstBatch && tui.composer.isEmpty() && !ev.ctrl && !ev.alt) {
+  // Shortcuts modal on `?` when composer empty (skip on unbracketed paste burst); an answer may begin with it.
+  if (ev.char === '?' && !isBurstBatch && tui.composer.isEmpty() && !isAnswering(tui) && !ev.ctrl && !ev.alt) {
     actions.openShortcutsModal();
     return;
   }
@@ -1509,7 +1530,7 @@ export function handleTerminalEvent(
     return;
   }
   if (ev.name === 'return') {
-    const guardRes = trackPasteFloodGuard(tui.pasteGuard, Date.now());
+    const guardRes = opts?.isTypedAhead ? { dispatch: true, showHintNow: false } : trackPasteFloodGuard(tui.pasteGuard, Date.now());
     if (!guardRes.dispatch) {
       tui.composer.insertNewline();
       if (guardRes.showHintNow) {

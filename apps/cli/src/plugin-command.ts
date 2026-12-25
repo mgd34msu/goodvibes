@@ -1,6 +1,8 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { Database } from 'bun:sqlite';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { acquireHomeSingleWriterLock } from '@goodvibes/kernel';
 import { loadManagedPolicy, type ManagedPolicy } from '@goodvibes/policy';
 import {
   assertSafePublicHttpUrl,
@@ -19,6 +21,7 @@ import {
   MAX_MARKETPLACE_INDEX_BYTES,
   type PinnedBundleSource,
   planBundleActivation,
+  pluginLogFile,
   PLUGIN_NAME_RE,
   PluginTrustStore,
   type PluginTrustTier,
@@ -63,6 +66,32 @@ function splitQualifiedTrustId(rawId: string): { readonly kind?: string | undefi
     }
   }
   return { bareId: rawId };
+}
+
+/** What the service does when it runs: removes a bundle, its trust, its log, and what a plugin has stored with `api.storage`. */
+function uninstallWithoutService(dataDir: string, id: string, trustStore: PluginTrustStore): boolean {
+  const ecosystemDir = join(dataDir, 'ecosystem');
+  const homeLock = acquireHomeSingleWriterLock(dataDir);
+  try {
+    const before = listInstalledBundles(ecosystemDir);
+    if (!uninstallBundle(ecosystemDir, id, { trustStore })) return false;
+    const left = listInstalledBundles(ecosystemDir);
+    const gone = before.find((one) => !left.some((other) => other.id === one.id && other.kind === one.kind));
+    if (gone && !left.some((other) => other.id === gone.id)) rmSync(pluginLogFile(dataDir, gone.id), { force: true });
+    const dbPath = join(dataDir, 'goodvibes.db');
+    if (gone?.kind === 'plugin' && existsSync(dbPath)) {
+      const db = new Database(dbPath);
+      try {
+        const hasStorage = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plugin_kv_storage'").get();
+        if (hasStorage) db.query('DELETE FROM plugin_kv_storage WHERE plugin_id = ?').run(gone.id);
+      } finally {
+        db.close();
+      }
+    }
+    return true;
+  } finally {
+    homeLock.release();
+  }
 }
 
 function readFlag(args: readonly string[], name: string, valueFlags: ReadonlySet<string> = VALUE_FLAGS): string | undefined {
@@ -382,8 +411,8 @@ export async function handlePluginSubcommand(input: {
   readonly managedPolicyPath?: string | undefined;
   readonly callDaemonRpc?: (<T>(method: string, params: Record<string, unknown>) => Promise<T>) | undefined;
   readonly withDaemonRpc?: (<T>(fn: (callRpc: <R>(method: string, params: Record<string, unknown>) => Promise<R>) => Promise<T>) => Promise<T>) | undefined;
-  /** Has the service read the plugins again, when one is running. */
-  readonly reloadRunningService?: (() => Promise<void>) | undefined;
+  /** Asks the running service; nothing when none is running, and none is started for it. */
+  readonly callRunningService?: (<T>(method: string, params: Record<string, unknown>) => Promise<{ readonly result: T } | undefined>) | undefined;
 }): Promise<number> {
   const { subArgs, cwd, dataDir, output, out, errOut } = input;
   const jsonFlag = readBooleanFlag(subArgs, ['--json']);
@@ -462,11 +491,11 @@ export async function handlePluginSubcommand(input: {
     throw new Error('Daemon RPC connection is unavailable.');
   };
 
-  /** Tell that trust was changed, once a running service goes by it. */
-  const emitTrustChange = async (value: Readonly<Record<string, unknown>>, text: string): Promise<void> => {
+  /** Tell what was changed with the installed plugins, once a running service goes by it. */
+  const emitPluginChange = async (value: Readonly<Record<string, unknown>>, text: string): Promise<void> => {
     let warning = '';
     try {
-      await input.reloadRunningService?.();
+      await input.callRunningService?.('plugins.reload', {});
     } catch (err) {
       warning = `The running service does not go by it yet (${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}). Run "goodvibes plugin reload".`;
     }
@@ -763,7 +792,8 @@ export async function handlePluginSubcommand(input: {
         return emitError('Usage: goodvibes plugin bundles uninstall <id>', 2, 'usage_error');
       }
       try {
-        const removed = uninstallBundle(ecosystemDir, id, { trustStore });
+        const byService = await input.callRunningService?.<{ readonly removed: boolean }>('plugins.bundles.uninstall', { id });
+        const removed = byService ? byService.result.removed : uninstallWithoutService(dataDir, id, trustStore);
         if (!removed) {
           return emitError(`Bundle "${sanitizeDisplayText(id)}" is not installed.`, 1, 'not_found');
         }
@@ -921,8 +951,8 @@ export async function handlePluginSubcommand(input: {
           ecosystemDir,
           trustTier,
         });
-        const text = `Installed bundle "${sanitizeDisplayText(receipt.id)}@${sanitizeDisplayText(receipt.version)}" to ${sanitizeDisplayText(receipt.installDir)}${receipt.quarantined ? ' [QUARANTINED]' : ''}.\n`;
-        emit({ ok: true, installed: true, receipt }, text);
+        const text = `Installed bundle "${sanitizeDisplayText(receipt.id)}@${sanitizeDisplayText(receipt.version)}" to ${sanitizeDisplayText(receipt.installDir)}${receipt.quarantined ? ' [QUARANTINED]' : ''}.`;
+        await emitPluginChange({ ok: true, installed: true, receipt }, text);
         return 0;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1436,7 +1466,7 @@ export async function handlePluginSubcommand(input: {
         if (!removed) {
           return emitError(`No trust record for "${sanitizeDisplayText(pos[1])}".`, 1, 'not_found');
         }
-        await emitTrustChange({ ok: true, revoked: pos[1] }, `Revoked trust for "${sanitizeDisplayText(pos[1])}".`);
+        await emitPluginChange({ ok: true, revoked: pos[1] }, `Revoked trust for "${sanitizeDisplayText(pos[1])}".`);
         return 0;
       } catch (err) {
         return emitError(`Failed to revoke trust: ${err instanceof Error ? err.message : String(err)}`, 1, 'trust_revoke_failed');
@@ -1639,7 +1669,7 @@ export async function handlePluginSubcommand(input: {
         ...(codeVerified !== undefined ? { codeVerified } : {}),
         ...(operatorConfirmed !== undefined ? { operatorConfirmed } : {}),
       });
-      await emitTrustChange(
+      await emitPluginChange(
         { ok: true, record },
         `Set trust for "${sanitizeDisplayText(id)}" to "${tier}"${record.contentDigest ? ` (bound ${sanitizeDisplayText(record.contentDigest.slice(0, 19))})` : ''}.`,
       );

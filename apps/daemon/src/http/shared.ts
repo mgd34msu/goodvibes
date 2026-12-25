@@ -24,7 +24,7 @@ import type { DaemonContext } from '../daemon-context.ts';
 import { readAllowedRemoteOrigins } from '../remote-origins.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 
-export const MAX_RPC_BODY_BYTES = 2 * 1024 * 1024;
+export { MAX_RPC_BODY_BYTES } from '@goodvibes/contracts';
 
 export class BodyTooLargeError extends Error {
   readonly maxBytes: number;

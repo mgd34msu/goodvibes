@@ -1081,7 +1081,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       ctrl!.feedInput('/schedules\r');
       await flushMicrotasks();
       await flushMicrotasks();
-      expect(gridText(ctrl!)).toContain('Cron Schedules');
+      expect(gridText(ctrl!)).toContain('Schedules');
       expect(gridText(ctrl!)).toContain('Nightly Check');
       expect(gridText(ctrl!)).not.toContain('more lines');
       ctrl!.feedInput('\r'); // toggle off
@@ -1097,12 +1097,13 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       ctrl!.feedInput('\r'); // read SKILL.md into detail pane
       await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('Run bun run validate first');
+      ctrl!.feedInput('\x1b'); // back to the list
       ctrl!.feedInput('\x1b');
       await flushMicrotasks();
 
       ctrl!.feedInput('/memory\r');
-      await flushMicrotasks();
-      await flushMicrotasks();
+      // The list is read page by page
+      for (let i = 0; i < 20 && !gridText(ctrl!).includes('Persistent Memory'); i += 1) await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('Persistent Memory');
       expect(gridText(ctrl!)).toContain('Repo Rule');
       ctrl!.feedInput('\x1b');
@@ -1326,6 +1327,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
           messagesBySession: {},
           toolCallsBySession: {},
           approvals: [],
+          pendingSecretPrompts: [],
           queuedBySession: {},
           fleet: [],
           drivers: [],

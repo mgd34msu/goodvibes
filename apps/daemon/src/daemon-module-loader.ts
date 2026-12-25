@@ -64,6 +64,7 @@ import {
 import { commandFolder } from './command-folder.ts';
 import type { DaemonAuthoritySync } from './daemon-authority-sync.ts';
 import { canonicalizeWorktreePath } from './daemon-boot.ts';
+import type { ChannelReplies } from './channel-replies.ts';
 import { createContractAttemptSessions } from './contract-sessions.ts';
 import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
 import type {
@@ -74,11 +75,13 @@ import type {
   OptInModuleEntry,
 } from './daemon-context.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
+import { MailNotices } from './mail-notices.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { createPurchaseHost } from './purchase-host.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
+import { registerConnectionRpcs } from './rpc-connections.ts';
 import { registerConversationRpcs } from './rpc-conversations.ts';
 import { registerProgramAccountRpcs } from './rpc-program-accounts.ts';
 import { registerProgramSignInRpcs } from './rpc-program-sign-ins.ts';
@@ -404,6 +407,7 @@ export function populateOptInCatalog(deps: {
   readonly turnPipeline: DaemonTurnPipeline;
   readonly authoritySync: DaemonAuthoritySync;
   readonly channelBridge: DaemonChannelBridge;
+  readonly channelReplies: ChannelReplies;
   readonly contractWorktreeProvisioner: ContractWorktreeProvisioner;
   readonly optInMap: Map<string, OptInModuleEntry>;
   readonly builtinOptInIds: Set<string>;
@@ -424,7 +428,6 @@ export function populateOptInCatalog(deps: {
   readonly getBoundPort: () => number;
   readonly isServerBound: () => boolean;
   readonly isDaemonIdle: () => boolean;
-  readonly isSurfaceLeader: (surface: string) => boolean;
   readonly secretValuesProvider: () => readonly string[];
   readonly resolvePrimaryWorkspaceRoot: () => string;
   readonly resolveEmbeddingProvider: () => import('@goodvibes/tools-core').EmbeddingProvider;
@@ -463,6 +466,7 @@ export function populateOptInCatalog(deps: {
     turnPipeline,
     authoritySync,
     channelBridge,
+    channelReplies,
     contractWorktreeProvisioner,
     optInMap,
     builtinOptInIds,
@@ -483,7 +487,6 @@ export function populateOptInCatalog(deps: {
     getBoundPort,
     isServerBound,
     isDaemonIdle,
-    isSurfaceLeader,
     secretValuesProvider,
     resolvePrimaryWorkspaceRoot,
     resolveEmbeddingProvider,
@@ -499,6 +502,26 @@ export function populateOptInCatalog(deps: {
     deleteSessionProvenance,
     clearTriggerSlots,
   } = deps;
+
+  /** The run of a workflow whose step a session works on. */
+  const workflowRunOf = (sessionId: string): string | undefined => {
+    if (live.daemonStopped || sink.isClosed()) return undefined;
+    const trimmed = sessionId.trim();
+    if (!trimmed) return undefined;
+    try {
+      const row = sink.db.query<{ run_id: string }, [string]>(
+        'SELECT run_id FROM daemon_workflow_run_sessions WHERE session_id = ? ORDER BY created_at DESC LIMIT 1',
+      ).get(trimmed);
+      return row?.run_id?.trim() || undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const messageSharing = daemonCtx.clusterBridges?.messages;
+  const mailNotices = new MailNotices(sink, channelBridge.dispatchScopedPush, () => messageSharing);
+  messageSharing?.addTaker(() => live.channelManager);
+  messageSharing?.addTaker(() => mailNotices);
 
   for (const entry of createDefaultOptInCatalog({
     db: sink.db,
@@ -556,9 +579,11 @@ export function populateOptInCatalog(deps: {
       engine,
       sink,
       live,
+      channelReplies,
       isTriggerOrigin: daemonCtx.isTriggerOrigin,
       subscribeSetting,
       started: () => daemonCtx.whenToolsReady([]),
+      isOtherMachineWaiting: async () => await messageSharing?.isReplyAwaitedElsewhere() === true,
     }),
     onScheduleDue: channelBridge.handleScheduleDue,
     getTimeZone: () => live.ownerProfileStore?.get()?.timezone,
@@ -614,6 +639,12 @@ export function populateOptInCatalog(deps: {
       fleet,
       daemonCtx,
       activeDriverSessions,
+      pausedSessions: pausedFleetSessions,
+      delegationDepth,
+      workflowCallerOf: (sessionId) => {
+        const runId = live.workflowsEngine ? workflowRunOf(sessionId) : undefined;
+        return runId === undefined ? undefined : live.workflowsEngine?.callerOf(runId);
+      },
       isStopped: () => live.daemonStopped || sink.isClosed(),
     }),
     contractWorktreeProvisioner,
@@ -633,7 +664,10 @@ export function populateOptInCatalog(deps: {
     }),
     defaultTriggerCwd: resolvePrimaryWorkspaceRoot,
     hasDecisionId: (id) => Boolean(decisionLog.get(id)),
-    onContractsReady: (eng) => { live.contractsEngine = eng; },
+    onContractsReady: (eng) => {
+      live.contractsEngine = eng;
+      if (eng) eng.onChanged = (contractId) => { auth.broadcastCustomEvent({ type: 'contract.updated', contractId }); };
+    },
     workflowStepRunner: (step, priorOutputs, signal, context) =>
       turnPipeline.runWorkflowStepInDaemon(
         step,
@@ -649,19 +683,7 @@ export function populateOptInCatalog(deps: {
       daemonCtx.clusterBridges?.onWorkflowsReady(eng);
     },
     whenToolsReady: (toolNames) => daemonCtx.whenToolsReady(toolNames),
-    resolveWorkflowParentRunId: (sessionId) => {
-      if (live.daemonStopped || sink.isClosed()) return undefined;
-      const trimmed = sessionId.trim();
-      if (!trimmed) return undefined;
-      try {
-        const row = sink.db.query<{ run_id: string }, [string]>(
-          'SELECT run_id FROM daemon_workflow_run_sessions WHERE session_id = ? ORDER BY created_at DESC LIMIT 1',
-        ).get(trimmed);
-        return row?.run_id?.trim() || undefined;
-      } catch {
-        return undefined;
-      }
-    },
+    resolveWorkflowParentRunId: workflowRunOf,
     autoResumeInterruptedWorkflows: true,
     getEmbeddingProvider: resolveEmbeddingProvider,
     getProjectRoot: () => {
@@ -699,6 +721,9 @@ export function populateOptInCatalog(deps: {
     onChannelsReady: (mgr) => { live.channelManager = mgr; },
     onWatchersReady: (reg) => { live.watchersRegistry = reg; },
     onHooksReady: (eng) => { live.hooksEngine = eng; },
+    onHookWarning: (sessionId, warning) => {
+      if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.addRuleNote(sessionId, warning);
+    },
     onMemoryReady: (h) => {
       live.memoryHandle = h;
       daemonCtx.clusterBridges?.onMemoryReady(h);
@@ -985,6 +1010,15 @@ export function populateOptInCatalog(deps: {
     },
     ...(options.powerManagerOptions ? { powerManagerOptions: options.powerManagerOptions } : {}),
     onCiFailure: channelBridge.handleCiFailure,
+    ciRepairSessions: {
+      ready: () => daemonCtx.whenToolsReady([]),
+      isAtWork: (sessionId) => !sink.isClosed() && (
+        Boolean(sink.getSession(sessionId)?.activeTurnId)
+        || engine.isCutOffByPause(sessionId)
+        || daemonCtx.clusterBridges?.worksElsewhere(sessionId) === true
+      ),
+      onStopped: (branch) => daemonCtx.clusterBridges?.tellCiRepairStopped(branch),
+    },
     onPromptTrigger: channelBridge.handlePromptTrigger,
     onConsolidationReceipt: (receipt, formatted) => {
       if (live.daemonStopped || sink.isClosed()) return;
@@ -996,18 +1030,10 @@ export function populateOptInCatalog(deps: {
     },
     onEmailTriageNotice: (notice) => {
       if (live.daemonStopped || sink.isClosed()) return;
-      if (!isSurfaceLeader('email')) return;
-      channelBridge.dispatchScopedPush({
-        title: `Expected email arrived: ${notice.subject.slice(0, 100)}`,
-        body: `From ${notice.fromAddr} (${notice.matchedExpectationIds.length} expectation${notice.matchedExpectationIds.length === 1 ? '' : 's'} matched)`.slice(0, 180),
-        data: {
-          kind: 'email-triage',
-          emailId: notice.emailId,
-          accountId: notice.accountId,
-        },
-        requiredAnyScopes: ['admin'],
-      });
+      return mailNotices.arrived(notice);
     },
+    onEmailAccounts: (accounts) => mailNotices.accountsChanged(accounts),
+    messageSharing,
     onOccasionDue: (due) => {
       if (live.daemonStopped || sink.isClosed() || due.length === 0) return;
       const first = due[0]!;
@@ -1156,6 +1182,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       const monitoredCtx = daemonCtx.rpcBudgetMonitor.wrapModuleContext(ctx);
       registerSessionRpcs(monitoredCtx, daemonCtx);
       registerProviderRpcs(monitoredCtx, daemonCtx);
+      registerConnectionRpcs(monitoredCtx, daemonCtx.connections);
       registerConversationRpcs(monitoredCtx, daemonCtx);
       registerProgramSignInRpcs(monitoredCtx, daemonCtx);
       registerProgramAccountRpcs(monitoredCtx, daemonCtx);
@@ -1192,7 +1219,15 @@ export async function registerCoreAndBuiltinModules(deps: {
     if (!ds?.session.rollback) return false;
     return ds.session.rollback(turns, firstPromptOfLastTurns(sink.listMessages(sessionId), turns));
   };
-  const rawVcsGitModule = createVcsGitModule({ requireOsContainment: requireGitOsContainment, rollbackDriverForSession });
+  const rawVcsGitModule = createVcsGitModule({
+    requireOsContainment: requireGitOsContainment,
+    rollbackDriverForSession,
+    trustOf: (cwd) => {
+      const folder = sink.getWorkspaceTrust(cwd) === 'unknown' ? projectFolderFor(sink, cwd) : cwd;
+      return { folder, isTrusted: sink.isWorkspaceTrusted(folder) };
+    },
+    isSandboxOff: daemonCtx.isSandboxOff,
+  });
   await registry.register(
     containment.wrapModuleWithWorkspaceContainment(
       {
@@ -1476,39 +1511,53 @@ export async function registerCoreAndBuiltinModules(deps: {
   });
 }
 
-export async function autoLoadEnabledOptInModules(deps: {
-  readonly registry: ModuleRegistry;
+interface EnabledModulesDeps {
   readonly managedPolicy: ManagedPolicy | null;
   readonly allowThirdPartyPlugins: boolean;
   readonly optInMap: Map<string, OptInModuleEntry>;
   readonly thirdPartyOptInIds: ReadonlySet<string>;
-  readonly failedBootModules: Map<string, string>;
   readonly getEnabledModules: () => string[];
+}
+
+/** The modules the user has enabled, without those an active OS-native ManagedPolicy prohibits. */
+function enabledOptInEntries(deps: EnabledModulesDeps): OptInModuleEntry[] {
+  const { managedPolicy, allowThirdPartyPlugins, optInMap, thirdPartyOptInIds, getEnabledModules } = deps;
+  const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
+  return getEnabledModules().flatMap((modId) => {
+    if (modId === 'mod-browser' && managedPolicy?.limits?.allowLocalBrowser === false) return [];
+    if (REMOTE_ACCESS_OPT_IN_MODULES.has(modId) && managedPolicy?.limits?.allowRemoteAccess === false) return [];
+    if (thirdPartyOptInIds.has(modId) && (!allowThirdPartyPlugins || !isPluginAllowedByAllowlist(modId, allowedPlugins))) return [];
+    return optInMap.get(modId) ?? [];
+  });
+}
+
+/** Throws when an enabled module cannot be loaded, except for those that did not run before either. Starts none of them. */
+export async function expectEnabledModulesLoad(deps: EnabledModulesDeps, except: readonly string[]): Promise<void> {
+  for (const { manifest, load } of enabledOptInEntries(deps)) {
+    if (except.includes(manifest.id)) continue;
+    try {
+      await load?.();
+    } catch (err) {
+      // What Bun throws for a missing package has a message and is no `Error`.
+      const reason = err !== null && typeof err === 'object' && 'message' in err ? err.message : err;
+      throw new Error(`the module "${manifest.name}" cannot be loaded: ${String(reason)}`);
+    }
+  }
+}
+
+export async function autoLoadEnabledOptInModules(deps: EnabledModulesDeps & {
+  readonly registry: ModuleRegistry;
+  readonly failedBootModules: Map<string, string>;
   readonly createContainedOptInModule: (entry: OptInModuleEntry) => GoodVibesModule;
   readonly secretValuesProvider: () => readonly string[];
 }): Promise<void> {
-  const {
-    registry,
-    managedPolicy,
-    allowThirdPartyPlugins,
-    optInMap,
-    thirdPartyOptInIds,
-    failedBootModules,
-    getEnabledModules,
-    createContainedOptInModule,
-    secretValuesProvider,
-  } = deps;
+  const { registry, failedBootModules, createContainedOptInModule, secretValuesProvider } = deps;
 
-  const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
-  // Auto-load previously enabled opt-in modules (wrapped with workspace containment for non-admin devices,
-  // skipping any module prohibited by active OS-native ManagedPolicy; per-module fault boundary prevents a
-  // single broken module from aborting daemon boot or blocking sibling modules)
-  for (const modId of getEnabledModules()) {
-    if (modId === 'mod-browser' && managedPolicy?.limits?.allowLocalBrowser === false) continue;
-    if (REMOTE_ACCESS_OPT_IN_MODULES.has(modId) && managedPolicy?.limits?.allowRemoteAccess === false) continue;
-    if (thirdPartyOptInIds.has(modId) && (!allowThirdPartyPlugins || !isPluginAllowedByAllowlist(modId, allowedPlugins))) continue;
-    const entry = optInMap.get(modId);
-    if (entry && !registry.has(modId)) {
+  // Auto-load previously enabled opt-in modules (wrapped with workspace containment for non-admin devices;
+  // per-module fault boundary prevents a single broken module from aborting daemon boot or blocking sibling modules)
+  for (const entry of enabledOptInEntries(deps)) {
+    const modId = entry.manifest.id;
+    if (!registry.has(modId)) {
       const mod = createContainedOptInModule(entry);
       try {
         await registry.register(mod);

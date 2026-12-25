@@ -15,13 +15,11 @@ import {
   hasHarnessWritePayload,
   resolveEffectiveHarnessRiskClass,
 } from '@goodvibes/driver-core';
-import { CredentialPoolManager } from '@goodvibes/driver-native';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { sessionFolder } from '@goodvibes/sandbox';
 import {
   createPythonPtcTool,
   createRequestUserSecretTool,
-  mcpOAuthSecretKey,
   OneUseSecretRefStore,
   PythonPtcKernelManager,
 } from '@goodvibes/tools-core';
@@ -29,6 +27,7 @@ import {
   cleanupSessionManagedWorktrees,
   createHiddenCheckpoint,
   createMultiRepoCheckpointGroup,
+  describeUnsavedWork,
   inspectWorktreeSafety,
   isMarkedProductWorktree,
   listWorktrees,
@@ -43,6 +42,7 @@ import {
 import { reclampSessionCeilingForLiveGlobal } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { McpUpstreamGateway } from './mcp-gateway.ts';
+import { mcpServersOfValue } from './mcp-manager.ts';
 import { keepInSession } from './safety-checkpoints.ts';
 
 // ---------------------------------------------------------------------------
@@ -102,7 +102,6 @@ export interface SessionWorkspaceResolution {
 }
 
 export interface DaemonExecutionRuntime {
-  readonly credentialPool: CredentialPoolManager;
   readonly acpRegistry: DynamicAcpRegistry;
   readonly secretRefStore: OneUseSecretRefStore;
   readonly pythonPtc: PythonPtcKernelManager;
@@ -165,18 +164,7 @@ export function promptOfSignal(signalName: string, payload: unknown): string {
 const SUSPENSION_WAKEUP_OUTBOX_KIND = 'turn.suspension.wakeup';
 const SUSPENSION_POLL_CAP_MS = 30_000;
 
-export function createDaemonExecutionRuntime(
-  daemon: DaemonContext,
-  existingCredentialPool?: CredentialPoolManager | undefined,
-): DaemonExecutionRuntime {
-  const credentialPool =
-    existingCredentialPool
-    ?? new CredentialPoolManager({
-      secretStore: daemon.secrets,
-      ...(daemon.dbPath !== ':memory:' ? { metadataPath: join(daemon.dataDir, 'credential-pool.json') } : {}),
-      now: daemon.clockNow,
-    });
-
+export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecutionRuntime {
   const acpRegistry = new DynamicAcpRegistry({
     policy: () => daemon.managedPolicy,
     requireOsContainment: () => daemon.policy.requiresOsContainment(),
@@ -208,10 +196,14 @@ export function createDaemonExecutionRuntime(
     onPromptRequested: (prompt) => {
       if (daemon.live.daemonStopped || daemon.sink.isClosed()) return;
       try {
+        const userSessionId = daemon.engine.userSessionOf(prompt.sessionId);
         daemon.sink.commit([
           {
             sessionId: prompt.sessionId,
-            event: { type: 'secret_prompt.requested', prompt },
+            event: {
+              type: 'secret_prompt.requested',
+              prompt: userSessionId === prompt.sessionId ? prompt : { ...prompt, userSessionId },
+            },
           },
         ]);
       } catch {
@@ -488,7 +480,6 @@ export function createDaemonExecutionRuntime(
   ) => {
     mcpGateway.revokeBySession(sessionId);
     secretRefStore.clearSession(sessionId);
-    credentialPool.clearSessionAffinity(sessionId);
     await pythonPtc.teardownSession(sessionId).catch(() => {});
 
     // Collect all daemon-managed worktrees (primary + attached multi-repo workspaces) to clean up safely
@@ -614,19 +605,13 @@ export function createDaemonExecutionRuntime(
             { requireOsContainment: requireOs },
           );
           if (!safety.safeToDelete) {
-            const parts: string[] = [];
-            if (safety.dirtyFilesCount > 0) parts.push(`${safety.dirtyFilesCount} uncommitted/untracked file(s)`);
-            if (safety.unmergedCommitsCount > 0) parts.push(`${safety.unmergedCommitsCount} unmerged commit(s)`);
-            const reason = safety.error
-              ? `unable to verify worktree is clean (${safety.error})`
-              : (parts.join(' and ') || 'unmerged work detected');
             const effectiveBranch = safety.branchName ?? target.branchName;
             preservedWorktrees.push({
               worktreePath: target.worktreePath,
               ...(effectiveBranch ? { branchName: effectiveBranch } : {}),
               dirtyFilesCount: safety.dirtyFilesCount,
               unmergedCommitsCount: safety.unmergedCommitsCount,
-              reason,
+              reason: describeUnsavedWork(safety),
             });
             continue;
           }
@@ -669,56 +654,19 @@ export function createDaemonExecutionRuntime(
   };
 
   const onSecretChanged: DaemonExecutionRuntime['onSecretChanged'] = (rawKey) => {
-    const key = rawKey.trim();
-    if (!key) return;
-    const normalized = key.toLowerCase();
-    const affectedServers = new Set<string>();
+    const affectedServers = mcpServersOfValue(daemon, rawKey.trim());
+    if (affectedServers.length === 0) return;
 
-    // 1. Direct `mcp.<serverId>.*` key
-    if (normalized.startsWith('mcp.')) {
-      const rest = key.slice('mcp.'.length);
-      const dotIdx = rest.lastIndexOf('.');
-      const candidateServer = dotIdx > 0 ? rest.slice(0, dotIdx) : rest;
-      if (daemon.mcpClients.has(candidateServer)) {
-        affectedServers.add(candidateServer);
-      } else {
-        for (const id of daemon.mcpClients.keys()) affectedServers.add(id);
-      }
-    }
-
-    // 2. Direct `GOODVIBES_MCP_OAUTH_*` key
-    if (key.startsWith('GOODVIBES_MCP_OAUTH_')) {
-      let matchedAny = false;
-      for (const id of daemon.mcpClients.keys()) {
-        if (mcpOAuthSecretKey(id) === key) {
-          affectedServers.add(id);
-          matchedAny = true;
-        }
-      }
-      if (!matchedAny) {
-        for (const id of daemon.mcpClients.keys()) affectedServers.add(id);
-      }
-    }
-
-    // 3. Any vault secret key referenced by an active MCP client's headers/env (`secret://`, `goodvibes://secrets/`)
-    for (const [serverId, entry] of daemon.mcpClients.entries()) {
-      const refs = entry.referencedSecretKeys;
-      if (refs && (refs.has(key) || refs.has(normalized))) {
-        affectedServers.add(serverId);
-      }
-    }
-
-    if (affectedServers.size === 0) return;
-
-    // Immediately revoke affected `/mcp/up/:name` gateway tokens BEFORE any async work
+    // Immediately revoke affected `/mcp/up/:name` gateway tokens BEFORE any async work. A program that runs keeps
+    // its access: it is closed below when it has nothing to do, and at work it goes on over the new connection.
     for (const serverId of affectedServers) {
-      mcpGateway.bumpSecretEpoch(serverId);
+      mcpGateway.bumpSecretEpoch(serverId, (sessionId) => daemon.activeDriverSessions.has(sessionId));
     }
 
     // Evict affected external driver sessions and reconnect affected persisted MCP clients
     void daemon.evictExternalDriverSessionsForMcpChange().catch(() => {});
     for (const serverId of affectedServers) {
-      void daemon.reconnectMcpServer(serverId).catch(() => {});
+      void daemon.reconnectMcpServer(serverId, 'change').catch(() => {});
     }
   };
 
@@ -869,7 +817,6 @@ export function createDaemonExecutionRuntime(
   };
 
   const getAllSecretValues = (): readonly string[] => [
-    ...credentialPool.getAllPoolSecretValues(),
     ...secretRefStore.getActiveSecretValues(),
     ...mcpGateway.getActiveTokenValues(),
   ];
@@ -887,7 +834,6 @@ export function createDaemonExecutionRuntime(
   };
 
   return {
-    credentialPool,
     acpRegistry,
     secretRefStore,
     pythonPtc,

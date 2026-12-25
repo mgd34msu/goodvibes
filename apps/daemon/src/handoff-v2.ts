@@ -25,7 +25,7 @@ import {
 } from '@goodvibes/contracts';
 import type { ContextEditEntry } from '@goodvibes/driver-native';
 import { cleanMessage } from './clean-messages.ts';
-import { conversationToMove, keepMovedConversation, MovedConversationSchema } from './model-conversation.ts';
+import { conversationToMove, filesToMove, keepMovedConversation, MovedConversationSchema, MovedFilesSchema } from './model-conversation.ts';
 import { STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 import {
   redactExportText,
@@ -68,6 +68,7 @@ import {
   type ArrivedPlace,
 } from './handoff-folders.ts';
 import { createHandoffWaiting, type HandoffWaiting } from './handoff-waiting.ts';
+import { readSeenFile } from './seen-files.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readBoundedRequestBytes, type HttpRequestHelpers } from './http/shared.ts';
 
@@ -97,6 +98,7 @@ const HandoffEnvelopeV2Schema = z.object({
   notes: z.record(z.string().min(1).max(256), z.array(SessionNoteSchema).max(MAX_SESSION_NOTES)).optional(),
   /** What the model of GoodVibes' own agent was given, by session. */
   modelMessages: z.record(z.string().min(1).max(256), MovedConversationSchema).optional(),
+  modelFiles: MovedFilesSchema.optional(),
   warnings: z.array(z.string()).optional(),
 });
 
@@ -399,8 +401,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       if (!detail) {
         throw new Error(`Session not found during handoff export: ${sessionId}`);
       }
-      // The other machine has accounts of its own.
-      const { worktreePath: _wt, accountId: _account, ...sessionNoHostPath } = detail.session;
+      const { worktreePath: _wt, ...sessionNoHostPath } = detail.session;
       const attachedWorkspaces = daemon.sink.listSessionWorkspaces(sessionId);
       const safeWorkspaceRoots = attachedWorkspaces.length > 0
         ? attachedWorkspaces.map((r) => {
@@ -529,7 +530,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       exportedAt: daemon.clockNow(),
     });
 
-    return {
+    const envelope: HandoffEnvelopeV2 = {
       bundle,
       ...(input.targetProjectId ? { targetProjectId: input.targetProjectId } : {}),
       folders,
@@ -538,6 +539,18 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       ...(Object.keys(modelMessages).length > 0 ? { modelMessages } : {}),
       ...(warnings.length > 0 ? { warnings: [...warnings] } : {}),
     };
+    const files = Object.entries(modelMessages).flatMap(([sessionId, moved]) => [...filesToMove(moved)].map((hash) => ({ sessionId, hash })));
+    if (files.length === 0) return envelope;
+    // What there is room for beside all the rest.
+    let bytesLeft = MAX_HANDOFF_V2_BYTES - Buffer.byteLength(JSON.stringify(envelope)) - 1024;
+    const modelFiles: NonNullable<HandoffEnvelopeV2['modelFiles']> = {};
+    for (const { sessionId, hash } of files) {
+      const content = modelFiles[hash] === undefined ? readSeenFile(daemon.dataDir, sessionId, hash) : undefined;
+      if (content === undefined || content.length + 100 > bytesLeft) continue;
+      bytesLeft -= content.length + 100;
+      modelFiles[hash] = content;
+    }
+    return { ...envelope, modelFiles };
   };
 
   interface ImportedNodeLike {
@@ -821,17 +834,22 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
       const arrived = [...messages, ...arrivedNotes(), ...batch];
       if (arrived.length > 0) daemon.sink.commit(arrived);
       daemon.sink.addToolOutputs(created.id, outputs);
-      keepMovedConversation(daemon.sink, created.id, validated.modelMessages?.[node.session.id] ?? [], messageIds);
+      keepMovedConversation(daemon.sink, daemon.dataDir, created.id, {
+        conversation: validated.modelMessages?.[node.session.id] ?? [],
+        files: validated.modelFiles ?? {},
+        messageIds,
+      });
       daemon.pendingContextEdits.set(created.id, arrivedEdits());
       totalImportedMessages += messages.length;
 
       return created.id;
     };
 
+    const hookWarnings: Array<() => void> = [];
     try {
       for (const { node, depth } of nodes) {
         const { projectId, path } = placeOf(node.session.id);
-        await daemon.runPreSessionHooks({
+        const tellWarnings = await daemon.runPreSessionHooks({
           projectId: projectId!,
           title: titleOf(node, depth),
           cwd: path,
@@ -839,10 +857,12 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
           ...(node.session.model ? { model: node.session.model } : {}),
           source: 'handoff-v2',
         });
+        hookWarnings.push(() => tellWarnings(arrivedSessionIds.get(node.session.id)!));
       }
       if (daemon.live.daemonStopped || daemon.sink.isClosed()) throw new Error('GoodVibes is stopping there.');
 
       const rootSessionId = importTreeNode(bundle, 0, undefined);
+      for (const tell of hookWarnings) tell();
       const leftBehind = [...new Set([...(validated.warnings ?? []), ...commitWarnings])];
       if (leftBehind.length > 0) {
         daemon.engine.addNote({
@@ -898,10 +918,11 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
     });
     let payloadBuf = Buffer.from(JSON.stringify(envelope), 'utf8');
     // The conversation goes before what is shown beside it.
+    const withoutConversation = { modelMessages: undefined, modelFiles: undefined };
     for (const without of [
-      { modelMessages: undefined },
-      { modelMessages: undefined, toolOutputs: undefined },
-      { modelMessages: undefined, toolOutputs: undefined, notes: undefined },
+      withoutConversation,
+      { ...withoutConversation, toolOutputs: undefined },
+      { ...withoutConversation, toolOutputs: undefined, notes: undefined },
     ]) {
       if (payloadBuf.byteLength <= MAX_HANDOFF_V2_BYTES) break;
       payloadBuf = Buffer.from(JSON.stringify({ ...envelope, ...without }), 'utf8');

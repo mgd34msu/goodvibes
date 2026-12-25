@@ -451,11 +451,9 @@ describe('WebUI surface safety invariants across ChatView, PlacesView, PhoneNode
     const stepUpQueueSrc = readWebSrc('app/useStepUpQueue.ts');
     const clientPoolSrc = readWebSrc('app/useClientPool.ts');
 
-    // InspectorPanels guards github.pr.list / checks / create with synchronous activeCwdRef and separate generation refs
-    expect(inspectorSrc).toContain('ghPrReqGenRef');
+    // InspectorPanels guards github.checks / github.pr.create with synchronous activeCwdRef and separate generation refs
     expect(inspectorSrc).toContain('createPrGenRef');
     expect(inspectorSrc).toContain('ghChecksReqGenRef');
-    expect(inspectorSrc).toContain('activeCwdRef.current !== reqCwd || ghPrReqGenRef.current !== reqPrGen');
     expect(inspectorSrc).toContain('activeCwdRef.current !== reqCwd || createPrGenRef.current !== reqCreateGen');
     expect(inspectorSrc).toContain('activeCwdRef.current !== reqCwd || ghChecksReqGenRef.current !== reqChecksGen');
 

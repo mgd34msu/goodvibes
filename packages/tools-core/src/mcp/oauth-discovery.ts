@@ -13,7 +13,7 @@ import {
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
-import { unrefTimer } from '@goodvibes/contracts';
+import { isThisComputer, unrefTimer } from '@goodvibes/contracts';
 
 function formatSafeOAuthError(json: Record<string, unknown>): string {
   const errCode = typeof json['error'] === 'string' ? json['error'].trim() : '';
@@ -81,6 +81,8 @@ export interface McpOAuthTokenRecord {
   readonly clientSecretExpiresAt?: number | undefined;
   readonly tokenEndpoint: string;
   readonly tokenEndpointAuthMethod: 'none' | 'client_secret_basic' | 'client_secret_post';
+  /** The host of the token endpoint, when the user allowed signing in at the server's own private address. */
+  readonly privateHost?: string | undefined;
 }
 
 export interface OAuthFetchOptions {
@@ -241,7 +243,7 @@ async function resolveSafeOAuthDestination(rawUrl: string, opts?: OAuthFetchOpti
           : {}),
     });
   }
-  if (opts?.allowHttp && (hostLower === '127.0.0.1' || hostLower === 'localhost' || hostLower === '::1' || hostLower === '[::1]')) {
+  if (opts?.allowHttp && isThisComputer(hostLower)) {
     return resolveSafeServiceDestination(rawUrl, 'MCP OAuth loopback URL', {
       allowQuery: true,
       preserveTrailingSlash: true,
@@ -323,6 +325,24 @@ export function validateClientIdMetadataUrl(rawUrl: string): URL {
   return parsed;
 }
 
+/** The address answered, with something else than what was asked for. */
+class OAuthAnswerError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+
+  /** The address has nothing, not only for now. */
+  get isFinal(): boolean {
+    return this.status < 500 && this.status !== 408 && this.status !== 429;
+  }
+}
+
+/** The server has no place for signing in. */
+export class NoSignInPlaceError extends Error {}
+
 export async function fetchSafeOAuthJson(
   rawUrl: string,
   opts?: OAuthFetchOptions & { readonly method?: 'GET' | 'POST' | undefined; readonly headers?: Record<string, string> | undefined; readonly body?: string | undefined },
@@ -353,21 +373,21 @@ export async function fetchSafeOAuthJson(
         });
     if (res.status >= 300 && res.status < 400) {
       await res.body?.cancel().catch(() => {});
-      throw new Error(`Refused HTTP ${res.status} redirect while fetching OAuth endpoint "${rawUrl}"`);
+      throw new OAuthAnswerError(`Refused HTTP ${res.status} redirect while fetching OAuth endpoint "${rawUrl}"`, res.status);
     }
     const bounded = await readBoundedTextStream(res, MAX_OAUTH_METADATA_BYTES);
     if (bounded.truncated || Buffer.byteLength(bounded.text, 'utf8') > MAX_OAUTH_METADATA_BYTES) {
-      throw new Error(`OAuth response from "${rawUrl}" exceeded ${MAX_OAUTH_METADATA_BYTES} bytes`);
+      throw new OAuthAnswerError(`OAuth response from "${rawUrl}" exceeded ${MAX_OAUTH_METADATA_BYTES} bytes`, res.status);
     }
     const text = bounded.text;
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
     } catch {
-      throw new Error(`OAuth endpoint "${rawUrl}" returned non-JSON body (HTTP ${res.status})`);
+      throw new OAuthAnswerError(`OAuth endpoint "${rawUrl}" returned non-JSON body (HTTP ${res.status})`, res.status);
     }
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      throw new Error(`OAuth endpoint "${rawUrl}" returned non-object JSON`);
+      throw new OAuthAnswerError(`OAuth endpoint "${rawUrl}" returned non-object JSON`, res.status);
     }
     return { status: res.status, json: parsed as Record<string, unknown> };
   } finally {
@@ -406,7 +426,9 @@ export function oauthTokenMatchesServerUrl(tokenResource: string, serverUrl: str
 }
 
 /**
- * RFC 9728 Protected Resource Metadata discovery.
+ * RFC 9728 Protected Resource Metadata discovery: at the address the server named in its refusal, then at the
+ * usual places, which many servers have right when what they name is wrong. Throws `NoSignInPlaceError` when
+ * none of them has anything.
  */
 export async function discoverProtectedResourceMetadata(
   serverUrl: string,
@@ -414,24 +436,20 @@ export async function discoverProtectedResourceMetadata(
 ): Promise<ProtectedResourceMetadata> {
   const parsedServer = await assertSafeOAuthUrl(serverUrl, opts);
   const pathSuffix = parsedServer.pathname === '/' ? '' : parsedServer.pathname.replace(/\/+$/, '');
-  const candidates: Array<{ readonly url: string; readonly isRootFallback: boolean }> = [];
-  if (opts?.challenge?.resourceMetadata) {
-    candidates.push({ url: opts.challenge.resourceMetadata, isRootFallback: false });
-  } else {
-    if (pathSuffix) {
-      candidates.push({ url: `${parsedServer.origin}/.well-known/oauth-protected-resource${pathSuffix}`, isRootFallback: false });
-    }
-    candidates.push({ url: `${parsedServer.origin}/.well-known/oauth-protected-resource`, isRootFallback: pathSuffix.length > 0 });
-  }
+  const named = opts?.challenge?.resourceMetadata;
+  const usual = `${parsedServer.origin}/.well-known/oauth-protected-resource`;
+  /** Details at the place for the server's own path are for exactly that address, those elsewhere may be for all of the server. */
+  const candidates: ReadonlyArray<{ readonly url: string; readonly mayCoverMore: boolean }> = [
+    ...(named ? [{ url: named, mayCoverMore: true }] : []),
+    { url: `${usual}${pathSuffix}`, mayCoverMore: false },
+    ...(pathSuffix ? [{ url: usual, mayCoverMore: true }] : []),
+  ];
 
-  let lastErr: Error | undefined;
+  const failures: Error[] = [];
   for (const cand of candidates) {
     try {
       const { status, json } = await fetchSafeOAuthJson(cand.url, opts);
-      if (status !== 200) {
-        lastErr = new Error(`PRM discovery at "${cand.url}" returned HTTP ${status}`);
-        continue;
-      }
+      if (status !== 200) throw new OAuthAnswerError(`PRM discovery at "${cand.url}" returned HTTP ${status}`, status);
       const resource = typeof json['resource'] === 'string' ? json['resource'] : '';
       const authServers = Array.isArray(json['authorization_servers'])
         ? json['authorization_servers'].filter((x): x is string => typeof x === 'string' && x.length > 0)
@@ -441,7 +459,7 @@ export async function discoverProtectedResourceMetadata(
       }
       const canonServer = canonicalizeResourceUrl(serverUrl);
       const canonRes = canonicalizeResourceUrl(resource);
-      const validResource = cand.isRootFallback
+      const validResource = cand.mayCoverMore
         ? oauthTokenMatchesServerUrl(canonRes, canonServer)
         : canonRes === canonServer;
       if (!validResource) {
@@ -463,10 +481,12 @@ export async function discoverProtectedResourceMetadata(
         ...(bearerMethods ? { bearer_methods_supported: bearerMethods } : {}),
       };
     } catch (err) {
-      lastErr = err instanceof Error ? err : new Error(String(err));
+      failures.push(err instanceof Error ? err : new Error(String(err)));
     }
   }
-  throw lastErr ?? new Error(`Failed RFC 9728 PRM discovery for "${serverUrl}"`);
+  // What is wrong with the address the server names says more than that the usual places have nothing.
+  const why = (named ? failures[0] : failures.at(-1)) ?? new Error(`Failed RFC 9728 PRM discovery for "${serverUrl}"`);
+  throw failures.every((err) => err instanceof OAuthAnswerError && err.isFinal) ? new NoSignInPlaceError(why.message) : why;
 }
 
 /**
@@ -554,7 +574,7 @@ const FORBIDDEN_REDIRECT_SCHEMES = new Set(['javascript:', 'data:', 'file:', 'vb
  * Validate an OAuth 2.1 / RFC 6749 §3.1.2 `redirect_uri`:
  * - Must be a valid absolute URL with no `#fragment` and no embedded credentials (`username`/`password`).
  * - Forbids dangerous schemes (`javascript:`, `data:`, `file:`, `vbscript:`, `blob:`).
- * - Allows `https:` (excluding cloud metadata hosts), loopback `http:` (`127.0.0.1`, `[::1]`, `localhost`),
+ * - Allows `https:` (excluding cloud metadata hosts), loopback `http:` (127.0.0.0/8, `[::1]`, `localhost`),
  *   or an explicitly allowlisted native URI scheme.
  */
 export function validateMcpOAuthRedirectUri(
@@ -582,7 +602,6 @@ export function validateMcpOAuthRedirectUri(
     throw new Error(`Refused unsafe OAuth redirect_uri scheme "${proto}".`);
   }
   const host = parsed.hostname.toLowerCase();
-  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
   if (proto === 'https:') {
     if (!host || isCloudMetadataHost(host)) {
       throw new Error(`Refused cloud metadata or empty host in OAuth redirect_uri: "${trimmed}".`);
@@ -590,7 +609,7 @@ export function validateMcpOAuthRedirectUri(
     return trimmed;
   }
   if (proto === 'http:') {
-    if (!isLoopback) {
+    if (!isThisComputer(host)) {
       throw new Error(`Refused non-loopback http:// OAuth redirect_uri "${trimmed}" (expected https: or loopback http:).`);
     }
     return trimmed;
@@ -616,6 +635,8 @@ export function buildMcpOAuthPkceAuthorization(params: {
   readonly challengeScope?: string | undefined;
   readonly prmScopes?: readonly string[] | undefined;
   readonly allowedNativeSchemes?: readonly string[] | undefined;
+  /** Hosts whose sign-in page may be opened without HTTPS, besides this computer. */
+  readonly plainHttpHosts?: ReadonlySet<string> | undefined;
 }): {
   readonly authorizationUrl: string;
   readonly state: string;
@@ -644,11 +665,10 @@ export function buildMcpOAuthPkceAuthorization(params: {
     throw new Error(`Refused authorization_endpoint with userinfo or fragment "${params.asMetadata.authorization_endpoint}".`);
   }
   const authHost = url.hostname.toLowerCase();
-  const isLoopback = authHost === '127.0.0.1' || authHost === 'localhost' || authHost === '::1' || authHost === '[::1]';
   if (isCloudMetadataHost(authHost)) {
     throw new Error(`Refused cloud metadata authorization_endpoint "${params.asMetadata.authorization_endpoint}".`);
   }
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopback)) {
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && (isThisComputer(authHost) || params.plainHttpHosts?.has(authHost)))) {
     throw new Error(`Refused unsafe authorization_endpoint scheme "${url.protocol}" (expected https: or loopback http:).`);
   }
   url.searchParams.set('response_type', 'code');
@@ -847,6 +867,7 @@ export async function exchangeMcpOAuthCode(
     throw new Error(`OAuth token exchange failed with HTTP ${status}: ${formatSafeOAuthError(json)}`);
   }
   const validated = parseValidatedOAuthTokenFields(json, 'Bearer');
+  const tokenHost = hostOf(params.asMetadata.token_endpoint);
   return {
     accessToken: validated.accessToken,
     tokenType: validated.tokenType,
@@ -860,7 +881,22 @@ export async function exchangeMcpOAuthCode(
     ...(params.registration.clientSecretExpiresAt !== undefined ? { clientSecretExpiresAt: params.registration.clientSecretExpiresAt } : {}),
     tokenEndpoint: params.asMetadata.token_endpoint,
     tokenEndpointAuthMethod: params.registration.tokenEndpointAuthMethod,
+    ...(opts?.approvedPrivateHosts?.has(tokenHost) ? { privateHost: tokenHost } : {}),
   };
+}
+
+function hostOf(url: string): string {
+  return new URL(url).hostname.toLowerCase();
+}
+
+/**
+ * The private host a sign-in may be renewed at. GoodVibes 4.4.0 and older did not store that the user allowed
+ * it, but signed in at the server's own private address only when they had.
+ */
+function allowedPrivateHost({ privateHost, tokenEndpoint, resource }: McpOAuthTokenRecord): string | undefined {
+  if (privateHost) return privateHost;
+  const host = hostOf(tokenEndpoint);
+  return host === hostOf(resource) && isRestrictedHost(host) ? host : undefined;
 }
 
 async function withExclusiveFileLock<T>(lockPath: string, fn: () => Promise<T>): Promise<T> {
@@ -920,6 +956,9 @@ interface InFlightMcpRefreshEntry {
 
 const inFlightMcpRefreshes = new Map<string, InFlightMcpRefreshEntry>();
 
+/** A sign-in that cannot be renewed any more: only a new one helps. */
+export class McpSignInOverError extends Error {}
+
 /**
  * Single-flight + file-locked OAuth refresh preventing rotating refresh tokens from being double-spent.
  */
@@ -939,7 +978,7 @@ export async function refreshMcpOAuthTokens(
     throw new Error(`Refused cross-origin OAuth token refresh: token resource "${token.resource}" does not match server "${serverUrl}".`);
   }
   if (token.clientSecretExpiresAt !== undefined && token.clientSecretExpiresAt > 0 && Date.now() >= token.clientSecretExpiresAt * 1_000) {
-    throw new Error('MCP OAuth client_secret has expired; re-registration is required.');
+    throw new McpSignInOverError('MCP OAuth client_secret has expired; re-registration is required.');
   }
 
   // Key both in-process single-flight and cross-process exclusive file lock on the token family
@@ -1008,7 +1047,7 @@ export async function refreshMcpOAuthTokens(
       }
       const active = latest && latest.refreshToken && oauthTokenMatchesServerUrl(latest.resource, serverUrl) ? latest : token;
       if (active.clientSecretExpiresAt !== undefined && active.clientSecretExpiresAt > 0 && Date.now() >= active.clientSecretExpiresAt * 1_000) {
-        throw new Error('MCP OAuth client_secret has expired; re-registration is required.');
+        throw new McpSignInOverError('MCP OAuth client_secret has expired; re-registration is required.');
       }
 
       const headers: Record<string, string> = { 'Content-Type': 'application/x-www-form-urlencoded' };
@@ -1018,8 +1057,10 @@ export async function refreshMcpOAuthTokens(
         resource: active.resource,
       });
       applyClientAuth(headers, form, active.tokenEndpointAuthMethod, active.clientId, active.clientSecret);
+      const privateHost = allowedPrivateHost(active);
       const { status, json } = await fetchSafeOAuthJson(active.tokenEndpoint, {
         ...opts,
+        ...(privateHost ? { approvedPrivateHosts: new Set([privateHost]) } : {}),
         method: 'POST',
         headers,
         body: form.toString(),
@@ -1027,7 +1068,9 @@ export async function refreshMcpOAuthTokens(
         signal: undefined,
       });
       if (status !== 200) {
-        throw new Error(`OAuth token refresh failed with HTTP ${status}: ${formatSafeOAuthError(json)}`);
+        const text = `OAuth token refresh failed with HTTP ${status}: ${formatSafeOAuthError(json)}`;
+        const isRefused = status >= 400 && status < 500 && status !== 408 && status !== 429;
+        throw isRefused ? new McpSignInOverError(text) : new Error(text);
       }
       const validated = parseValidatedOAuthTokenFields(json, active.tokenType);
       const { expiresAt: _oldExp, ...rest } = active;

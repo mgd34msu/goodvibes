@@ -9,11 +9,11 @@ import {
   type ParsedPptxDocument,
   type ParsedXlsxDocument,
 } from '@goodvibes/documents';
-import type { ParsedPdfDocument } from './pdf-text.ts';
 import { safeAtob } from './safe-browser.ts';
 
 export {
   DocumentSafetyLimitError,
+  MAX_DOCUMENT_BYTES,
   parseDocxDocument,
   parsePptxDocument,
   parseSafeZipArchive,
@@ -29,7 +29,6 @@ export const OFFICE_MIME_TYPES: Readonly<Record<OfficeKind, string>> = {
 };
 
 export type ParsedDocumentArtifact =
-  | ParsedPdfDocument
   | ParsedDocxDocument
   | ParsedXlsxDocument
   | ParsedPptxDocument;
@@ -72,10 +71,9 @@ export function decodeBase64Bytes(raw: string): Uint8Array | null {
 export const MAX_SHEET_COLUMNS = 1024;
 
 export async function parseDocumentArtifact(
-  kind: DocumentArtifactKind,
+  kind: OfficeKind,
   bytes: Uint8Array,
 ): Promise<ParsedDocumentArtifact> {
-  if (kind === 'pdf') return (await import('./pdf-text.ts')).parsePdfDocument(bytes);
   if (kind === 'docx') return parseDocxDocument(bytes, { archive: OFFICE_ARCHIVE });
   if (kind === 'xlsx') return parseXlsxDocument(bytes, { archive: OFFICE_ARCHIVE, maxColumns: MAX_SHEET_COLUMNS, keepsEmptyRows: true });
   return parsePptxDocument(bytes, { archive: OFFICE_ARCHIVE });

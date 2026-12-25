@@ -11,10 +11,14 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { ReadListPage } from '@goodvibes/contracts';
+import { openExternalUrl } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useForgeList, type ForgeList } from '../lib/use-forge-list.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
+import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
 import { StepUpVerificationModal } from './Overlays.tsx';
 
 export type EcosystemOpsSection = 'kanban' | 'forges' | 'channels' | 'proposals';
@@ -52,6 +56,41 @@ export interface EcosystemOpsPanelProps {
   readonly activeSessionId?: string | undefined;
   readonly initialSection?: EcosystemOpsSection | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+}
+
+/** A pull request or an issue at Bitbucket. */
+interface BitbucketRow {
+  readonly id: number;
+  readonly title: string;
+  readonly state: string;
+  readonly webUrl: string;
+}
+
+interface AzurePullRequestRow {
+  readonly pullRequestId: number;
+  readonly title: string;
+  readonly status: string;
+  readonly url: string;
+}
+
+interface AzureWorkItemRow {
+  readonly id: number;
+  readonly title: string;
+  readonly state: string;
+  readonly workItemType: string;
+  readonly url: string;
+}
+
+const rowId = (row: { readonly id: number }): number => row.id;
+const pullRequestId = (row: AzurePullRequestRow): number => row.pullRequestId;
+
+function ForgeRow(props: { readonly name: string; readonly title: string; readonly state: string; readonly url: string }) {
+  return (
+    <button type="button" className="gv-nav-item" onClick={() => void openExternalUrl(props.url)}>
+      <span>{props.name} {props.title}</span>
+      <span className="gv-pill">{props.state}</span>
+    </button>
+  );
 }
 
 const KANBAN_STATUSES = ['backlog', 'triage', 'ready', 'in_progress', 'review', 'done', 'blocked'] as const;
@@ -139,6 +178,11 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
   const [azPat, setAzPat] = useState('');
   const [azWebhookSecret, setAzWebhookSecret] = useState('');
 
+  const bbPrs = useForgeList<BitbucketRow>(rowId, client);
+  const bbIssues = useForgeList<BitbucketRow>(rowId, client);
+  const azPrs = useForgeList<AzurePullRequestRow>(pullRequestId, client);
+  const azWorkItems = useForgeList<AzureWorkItemRow>(rowId, client);
+
   // Extended channels state (`matrix`, `teams`, `mattermost`, `irc`)
   const [extAdapter, setExtAdapter] = useState<'matrix' | 'teams' | 'mattermost' | 'irc'>('matrix');
   const [extPrimarySecret, setExtPrimarySecret] = useState('');
@@ -195,6 +239,52 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
       if (hostGuard.isCurrent(req)) setBusy(false);
     }
   };
+
+  const showForgeList = async <T,>(label: string, list: ForgeList<T>, readPage: ReadListPage<T>): Promise<void> => {
+    if (!client || busy) return;
+    const req = hostGuard.capture();
+    setBusy(true);
+    setResultTitle('');
+    setResultJson('');
+    await list.load(readPage, (err) => {
+      if (!hostGuard.isCurrent(req) || isStepUpCancelledError(err)) return;
+      const msg = errMsg(err);
+      setResultTitle(`${label} (error)`);
+      setResultJson(msg);
+      onNotify(msg, 'error');
+    });
+    if (hostGuard.isCurrent(req)) setBusy(false);
+  };
+
+  const ofSession = activeSessionId ? { sessionId: activeSessionId } : {};
+
+  const loadBitbucketPrs = (): Promise<void> => showForgeList('bitbucket.prs.list', bbPrs, async (cursor) => {
+    const res = await callWithStepUp<{ pullRequests?: readonly BitbucketRow[]; nextCursor?: string }>('bitbucket.prs.list', {
+      workspace: bbWorkspace.trim(), repoSlug: bbRepoSlug.trim(), cursor, ...ofSession,
+    });
+    return { items: res.pullRequests ?? [], nextCursor: res.nextCursor };
+  });
+
+  const loadBitbucketIssues = (): Promise<void> => showForgeList('bitbucket.issues.list', bbIssues, async (cursor) => {
+    const res = await callWithStepUp<{ issues?: readonly BitbucketRow[]; nextCursor?: string }>('bitbucket.issues.list', {
+      workspace: bbWorkspace.trim(), repoSlug: bbRepoSlug.trim(), cursor, ...ofSession,
+    });
+    return { items: res.issues ?? [], nextCursor: res.nextCursor };
+  });
+
+  const loadAzurePrs = (): Promise<void> => showForgeList('azdo.prs.list', azPrs, async (cursor) => {
+    const res = await callWithStepUp<{ pullRequests?: readonly AzurePullRequestRow[]; nextCursor?: string }>('azdo.prs.list', {
+      organization: azOrg.trim(), project: azProject.trim(), repository: azRepo.trim(), cursor, ...ofSession,
+    });
+    return { items: res.pullRequests ?? [], nextCursor: res.nextCursor };
+  });
+
+  const loadAzureWorkItems = (): Promise<void> => showForgeList('azdo.workItems.list', azWorkItems, async (cursor) => {
+    const res = await callWithStepUp<{ workItems?: readonly AzureWorkItemRow[]; nextCursor?: string }>('azdo.workItems.list', {
+      organization: azOrg.trim(), project: azProject.trim(), cursor, ...ofSession,
+    });
+    return { items: res.workItems ?? [], nextCursor: res.nextCursor };
+  });
 
   const applyCardUpdate = (
     cardId: string,
@@ -565,11 +655,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                 type="button"
                 className="gv-btn"
                 disabled={disabled || !bbWorkspace.trim() || !bbRepoSlug.trim()}
-                onClick={() => void runRpc('bitbucket.prs.list', () => callWithStepUp('bitbucket.prs.list', {
-                  workspace: bbWorkspace.trim(),
-                  repoSlug: bbRepoSlug.trim(),
-                  ...(activeSessionId ? { sessionId: activeSessionId } : {}),
-                }))}
+                onClick={() => void loadBitbucketPrs()}
               >
                 List PRs
               </button>
@@ -577,11 +663,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                 type="button"
                 className="gv-btn"
                 disabled={disabled || !bbWorkspace.trim() || !bbRepoSlug.trim()}
-                onClick={() => void runRpc('bitbucket.issues.list', () => callWithStepUp('bitbucket.issues.list', {
-                  workspace: bbWorkspace.trim(),
-                  repoSlug: bbRepoSlug.trim(),
-                  ...(activeSessionId ? { sessionId: activeSessionId } : {}),
-                }))}
+                onClick={() => void loadBitbucketIssues()}
               >
                 List Issues
               </button>
@@ -649,6 +731,14 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                 Save Bitbucket Vault Config
               </button>
             </div>
+            {bbPrs.isLoaded && <strong>Pull Requests ({forgeListCount(bbPrs)})</strong>}
+            <ForgeListRows list={bbPrs} noun="pull requests">
+              {(pr) => <ForgeRow name={`#${pr.id}`} title={pr.title} state={pr.state} url={pr.webUrl} />}
+            </ForgeListRows>
+            {bbIssues.isLoaded && <strong>Issues ({forgeListCount(bbIssues)})</strong>}
+            <ForgeListRows list={bbIssues} noun="issues">
+              {(issue) => <ForgeRow name={`#${issue.id}`} title={issue.title} state={issue.state} url={issue.webUrl} />}
+            </ForgeListRows>
           </div>
 
           {/* Azure DevOps Forge */}
@@ -662,12 +752,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                 type="button"
                 className="gv-btn"
                 disabled={disabled || !azOrg.trim() || !azProject.trim() || !azRepo.trim()}
-                onClick={() => void runRpc('azdo.prs.list', () => callWithStepUp('azdo.prs.list', {
-                  organization: azOrg.trim(),
-                  project: azProject.trim(),
-                  repository: azRepo.trim(),
-                  ...(activeSessionId ? { sessionId: activeSessionId } : {}),
-                }))}
+                onClick={() => void loadAzurePrs()}
               >
                 List PRs
               </button>
@@ -675,11 +760,7 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                 type="button"
                 className="gv-btn"
                 disabled={disabled || !azOrg.trim() || !azProject.trim()}
-                onClick={() => void runRpc('azdo.workItems.list', () => callWithStepUp('azdo.workItems.list', {
-                  organization: azOrg.trim(),
-                  project: azProject.trim(),
-                  ...(activeSessionId ? { sessionId: activeSessionId } : {}),
-                }))}
+                onClick={() => void loadAzureWorkItems()}
               >
                 List Work Items
               </button>
@@ -748,6 +829,14 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
                 Save AzDO Vault Config
               </button>
             </div>
+            {azPrs.isLoaded && <strong>Pull Requests ({forgeListCount(azPrs)})</strong>}
+            <ForgeListRows list={azPrs} noun="pull requests">
+              {(pr) => <ForgeRow name={`!${pr.pullRequestId}`} title={pr.title} state={pr.status} url={pr.url} />}
+            </ForgeListRows>
+            {azWorkItems.isLoaded && <strong>Work Items ({forgeListCount(azWorkItems)})</strong>}
+            <ForgeListRows list={azWorkItems} noun="work items">
+              {(item) => <ForgeRow name={`${item.workItemType} ${item.id}`} title={item.title} state={item.state} url={item.url} />}
+            </ForgeListRows>
           </div>
         </div>
       )}

@@ -8,7 +8,7 @@ import {
   relaunchDaemonDetached,
   resolveDaemonRelaunchArgs,
   stripInheritedSupervisorEnv,
-} from './index.ts';
+} from './daemon-cli.ts';
 import { startDaemon } from './server.ts';
 
 describe('daemon protocolVersion /health, workspace trust RPCs, and unsupervised self-relaunch', () => {

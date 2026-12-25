@@ -6,7 +6,8 @@ export interface LocalRequest {
   readonly method: 'GET' | 'POST';
   /** The path with its query, as it stands in an address. */
   readonly path: string;
-  readonly host?: '127.0.0.1' | '::1' | undefined;
+  /** Another address of this computer than 127.0.0.1. */
+  readonly host?: string | undefined;
   readonly headers?: Readonly<Record<string, string>> | undefined;
   readonly body?: string | undefined;
 }

@@ -20,7 +20,8 @@ import {
 } from '../modals.ts';
 import { loadChangedFiles } from '../git-changes.ts';
 import { describeTool } from '../tool-words.ts';
-import { sessionFolder, type ActiveWorkspaceModal, type TuiSessionState } from '../tui-state.ts';
+import type { doneNotice } from '../modals/notice.ts';
+import { sessionFolder, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
 
 export type ModalKeyEvent = Extract<TerminalEvent, { kind: 'key' }>;
 export type ModalNav = ReturnType<KeybindingsManager['translateNavigation']>;
@@ -591,6 +592,18 @@ export function redactMcpTargetForDisplay(transport: 'stdio' | 'http' | 'sse', r
   return redactLocalText(rawTarget)
     .replace(/(--?(?:api[-_]?key|token|secret|password|auth|bearer)\s*[=\s]\s*)([^\s]+)/gi, '$1[REDACTED]')
     .replace(/(\b[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASS|CREDENTIAL)[A-Z0-9_]*=)([^\s]+)/gi, '$1[REDACTED]');
+}
+
+/** Says in the window, when it is still open, and in the status line what became of a key press. */
+export function tellOutcome(
+  tui: TuiSessionState,
+  actions: Pick<TuiSessionActions, 'setTransientStatus'>,
+  wm: Extract<ActiveWorkspaceModal, { statusNotice?: string | undefined }>,
+  mark: typeof doneNotice,
+  text: string,
+): void {
+  if (tui.activeWorkspaceModal === wm) wm.statusNotice = mark(text);
+  actions.setTransientStatus(text);
 }
 
 export function isModalInFlight(wm: ActiveWorkspaceModal, opKey: string): boolean {

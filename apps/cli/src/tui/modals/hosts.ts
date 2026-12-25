@@ -17,6 +17,7 @@ import {
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { sanitizeModalInput } from './layout.ts';
+import { noticeLine } from './notice.ts';
 
 export const HOST_ROUTE_TIERS: readonly RouteKind[] = [
   'loopback',
@@ -168,11 +169,9 @@ export function buildHostsModal(input: {
     ];
 
     let curTop = frame.top;
-    if (input.statusNotice && curTop < frame.bottom) {
-      frame.canvas.put(frame.l, curTop, clipText(sanitizeModalInput(input.statusNotice), innerW), {
-        fg: tokens.warning,
-        bold: true,
-      });
+    const notice = input.statusNotice ? noticeLine(input.statusNotice, tokens) : undefined;
+    if (notice && curTop < frame.bottom) {
+      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
       curTop += 1;
     }
 
@@ -255,10 +254,7 @@ export function buildHostsModal(input: {
           { text: '' },
         );
       } else if (input.statusNotice) {
-        noticeLines.push(
-          { text: sanitizeModalInput(input.statusNotice), style: { fg: tokens.success, bold: true } },
-          { text: '' },
-        );
+        noticeLines.push(noticeLine(input.statusNotice, tokens), { text: '' });
       }
       const detailLines: InsetLine[] = [
         ...noticeLines,
@@ -291,10 +287,8 @@ export function buildHostsModal(input: {
       );
       curTop += 1;
     } else if (input.statusNotice && curTop < frame.bottom) {
-      frame.canvas.put(frame.l, curTop, clipText(sanitizeModalInput(input.statusNotice), innerW), {
-        fg: tokens.success,
-        bold: true,
-      });
+      const notice = noticeLine(input.statusNotice, tokens);
+      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
       curTop += 1;
     }
     const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });

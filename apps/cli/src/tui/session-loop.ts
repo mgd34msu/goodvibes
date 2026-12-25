@@ -96,6 +96,7 @@ import {
   type SettingsModalEntry,
   type SubscriptionAuthKind,
 } from './modals.ts';
+import { doneNotice, failedNotice } from './modals/notice.ts';
 import { filterPickerItems, type PickerItem } from './palette.ts';
 import {
   classifyLuminance,
@@ -650,7 +651,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           if (force) {
             const liveCount = res.refreshedProviders ?? 0;
             const mdTag = res.modelsDevStatus === 'fetched' || res.modelsDevStatus === 'not-modified' ? ' + models.dev' : '';
-            wm.statusNotice = `✓ Refreshed ${wm.models.length.toLocaleString()} models (${liveCount} live provider${liveCount === 1 ? '' : 's'}${mdTag})`;
+            wm.statusNotice = doneNotice(`Refreshed ${wm.models.length.toLocaleString()} models (${liveCount} live provider${liveCount === 1 ? '' : 's'}${mdTag})`);
           }
           return;
         }
@@ -664,8 +665,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         }
         if (force) {
           wm.statusNotice = fallback.discoveredCount > 0
-            ? `✓ Discovered ${fallback.models.length} models (restart daemon for models.dev)`
-            : 'Restart daemon to enable full models.dev live catalog';
+            ? doneNotice(`Discovered ${fallback.models.length} models (restart daemon for models.dev)`)
+            : failedNotice('Restart daemon to enable full models.dev live catalog');
         }
       })
       .catch(async (err) => {
@@ -680,11 +681,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
             clampModelWorkspaceSelection(wm);
           }
           wm.statusNotice = fallback.discoveredCount > 0
-            ? `✓ Discovered ${fallback.models.length} models (restart daemon for models.dev)`
-            : 'Stale daemon: restart dev:daemon for live models.dev catalog';
+            ? doneNotice(`Discovered ${fallback.models.length} models (restart daemon for models.dev)`)
+            : failedNotice('Stale daemon: restart dev:daemon for live models.dev catalog');
           return;
         }
-        if (force) wm.statusNotice = 'Offline or unavailable — using cached model catalog';
+        if (force) wm.statusNotice = failedNotice('Offline or unavailable — using cached model catalog');
       })
       .finally(() => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
@@ -874,14 +875,15 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
                 wm.selectedIndex = keptIdx >= 0
                   ? keptIdx
                   : Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
-                wm.statusNotice = st.message ?? `✓ Signed in to ${subProvider}`;
+                wm.statusNotice = doneNotice(st.message ?? `Signed in to ${subProvider}`);
                 renderNow();
               } else if (st.status === 'error' || st.status === 'expired' || st.status === 'cancelled') {
                 clearThisTimer();
                 wm.mode = 'browse';
                 wm.oauthInfo = undefined;
                 wm.codeDraft = '';
-                wm.statusNotice = st.message ?? `Sign-in ${st.status}`;
+                const text = st.message ?? `Sign-in ${st.status}`;
+                wm.statusNotice = st.status === 'cancelled' ? text : failedNotice(text);
                 renderNow();
               }
             })
@@ -903,9 +905,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         }
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.toLowerCase().includes('unknown') || msg.toLowerCase().includes('not found')) {
-          wm.statusNotice = 'Restart dev:daemon to enable subscription OAuth login';
+          wm.statusNotice = failedNotice('Restart dev:daemon to enable subscription OAuth login');
         } else {
-          wm.statusNotice = `Sign-in error: ${msg}`;
+          wm.statusNotice = failedNotice(`Sign-in error: ${msg}`);
         }
         renderNow();
       });

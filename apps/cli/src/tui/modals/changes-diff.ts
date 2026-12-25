@@ -23,6 +23,7 @@ import {
 import type { TuiThemeTokens } from '../themes.ts';
 import { diffRows, maxDiffScroll } from './diff-pane.ts';
 import { sanitizeModalInput } from './layout.ts';
+import { noticeLine } from './notice.ts';
 
 // ---------------------------------------------------------------------------
 // 3. Two-Column Changes / Diff Review Modal
@@ -87,18 +88,8 @@ const changesHints = (scope: ChangesViewScope, focused: ChangedFileEntry | undef
 
 const linesMissing = (file: ChangedFileEntry): string => (file.isCut ? 'Loading…' : file.noLines ?? 'No lines to show.');
 
-interface StatusLine {
-  readonly statusNotice?: string | undefined;
-  readonly statusFailed?: boolean | undefined;
-}
-
-/** What became of the last key press, marked as done or failed. */
-const statusText = ({ statusNotice, statusFailed }: StatusLine): string | undefined =>
-  statusNotice ? `${statusFailed ? '✕' : '✓'} ${sanitizeModalInput(statusNotice)}` : undefined;
-
 /** What stands above the changed lines of a file, as rows. */
-function headOfFile(focused: ChangedFileEntry, status: StatusLine, width: number): { text: string; kind: 'notice' | 'path' | 'meta' }[] {
-  const notice = statusText(status);
+function headOfFile(focused: ChangedFileEntry, notice: string | undefined, width: number): { text: string; kind: 'notice' | 'path' | 'meta' }[] {
   const sem = focused.semanticDiff ? formatSemanticDiffChip(focused.semanticDiff) : '';
   const state = focused.staged ? 'staged' : focused.partlyStaged ? 'partly staged' : 'unstaged';
   const meta = [`+${focused.added} / -${focused.removed}`, state, focused.what, focused.reviewed ? 'reviewed' : '', sem].filter(Boolean).join(' · ');
@@ -149,7 +140,7 @@ export function measureChangesDiffMaxScroll(input: {
     const insetH = Math.max(0, listBottom - bodyTop + 1);
     const insetRoom = Math.max(0, insetH - 2);
     wrapW = Math.max(1, insetW - 4);
-    roomLines = Math.max(1, insetRoom - headOfFile(focused, input, wrapW).length);
+    roomLines = Math.max(1, insetRoom - headOfFile(focused, input.statusNotice, wrapW).length);
   } else {
     let curTop = bodyTop;
     if (input.statusNotice && curTop <= listBottom) curTop += 1;
@@ -180,7 +171,6 @@ export function buildChangesModal(input: {
   readonly commentDraft?: string | undefined;
   readonly commitDraft?: string | undefined;
   readonly statusNotice?: string | undefined;
-  readonly statusFailed?: boolean | undefined;
   /** Why the changes could not be read. */
   readonly problem?: string | undefined;
   readonly isLoading?: boolean | undefined;
@@ -238,8 +228,7 @@ export function buildChangesModal(input: {
         hitId: `file:${idx}`,
       }));
 
-  const status = statusText(input);
-  const statusStyle = { fg: input.statusFailed ? tokens.error : tokens.success, bold: true };
+  const notice = input.statusNotice ? noticeLine(input.statusNotice, tokens) : undefined;
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   if (bodyTop <= listBottom) {
     if (twoCol) {
@@ -251,11 +240,11 @@ export function buildChangesModal(input: {
 
       const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(0, listBottom - bodyTop + 1));
       const detail: InsetLine[] = [];
-      if (!focused && status) detail.push({ text: status, style: statusStyle }, { text: '' });
+      if (!focused && notice) detail.push(notice, { text: '' });
       if (focused) {
         const width = Math.max(1, p.r - p.l + 1);
-        const styles = { notice: statusStyle, path: { fg: tokens.text, bold: true }, meta: { fg: tokens.brand } };
-        for (const { text, kind } of headOfFile(focused, input, width)) detail.push({ text, style: styles[kind] });
+        const styles = { notice: notice?.style, path: { fg: tokens.text, bold: true }, meta: { fg: tokens.brand } };
+        for (const { text, kind } of headOfFile(focused, input.statusNotice, width)) detail.push({ text, style: styles[kind] });
         if (focused.hunks && focused.hunks.length > 0) {
           const room = Math.max(1, p.bottom - p.top + 1 - detail.length);
           detail.push(...diffRows(focused.hunks, input.diffScrollOffset ?? 0, width, room, tokens));
@@ -275,8 +264,8 @@ export function buildChangesModal(input: {
     } else {
       let curTop = bodyTop;
       const innerW = Math.max(1, frame.r - frame.l + 1);
-      if (status && curTop <= listBottom) {
-        frame.canvas.put(frame.l, curTop, clipText(status, innerW), statusStyle);
+      if (notice && curTop <= listBottom) {
+        frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
         curTop += 1;
       }
       const availH = Math.max(0, listBottom - curTop + 1);

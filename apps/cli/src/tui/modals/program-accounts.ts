@@ -17,6 +17,7 @@ import {
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { wrapAnsiLine } from '../width.ts';
+import { noticeLine } from './notice.ts';
 
 export interface AccountsLine {
   readonly text: string;
@@ -85,7 +86,7 @@ export function buildProgramAccountsModal(input: {
   // A folder that is longer than a line is shown to its end.
   const whole = (value: string, style: InsetLine['style']): InsetLine[] => wrapAnsiLine(text(value), textWidth).map((part) => ({ text: part, style }));
   const lines: InsetLine[] = [
-    ...(notice ? whole(notice, { fg: tokens.warning, bold: true }) : []),
+    ...(notice ? whole(notice, noticeLine(notice, tokens).style) : []),
     ...view.lines.flatMap((line) => whole(line.text, { fg: line.isWarning ? tokens.warning : tokens.textMuted })),
     ...(editor
       ? [

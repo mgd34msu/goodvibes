@@ -349,7 +349,7 @@ function buildWorkspaceModalLayerUncached(
       recentCommits: wm.recentCommits,
       ...(wm.commentMode ? { commentDraft: wm.commentDraft } : {}),
       ...(wm.commitMode ? { commitDraft: wm.commitDraft } : {}),
-      ...(wm.statusNotice ? { statusNotice: wm.statusNotice, statusFailed: wm.statusFailed } : {}),
+      ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       problem: wm.problem,
       isLoading: wm.isLoading,
       isLight,
@@ -601,7 +601,7 @@ function buildWorkspaceModalLayerUncached(
       query: wm.query,
       selectedIndex: wm.selectedIndex,
       ...(wm.confirmAction ? { confirmAction: wm.confirmAction } : {}),
-      ...(wm.statusNotice ? { statusNotice: wm.statusNotice, statusFailed: wm.statusFailed } : {}),
+      ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
       isLight,
       tokens,
     });

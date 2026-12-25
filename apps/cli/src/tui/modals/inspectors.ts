@@ -20,6 +20,7 @@ import {
   type KitRow,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
+import { noticeLine } from './notice.ts';
 
 // ---------------------------------------------------------------------------
 // 1. Context Inspector Modal
@@ -482,7 +483,7 @@ export function buildResourceInspectorModal(input: {
     frame.hintRight = scrollCountText(res.above, res.below);
     const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(3, frame.bottom - bodyTop + 1));
     const lines: InsetLine[] = [
-      ...(input.statusNotice ? [{ text: input.statusNotice, style: { fg: tokens.success, bold: true } }, { text: '' }] : []),
+      ...(input.statusNotice ? [noticeLine(input.statusNotice, tokens), { text: '' }] : []),
       ...(focused
         ? [
             { text: focused.label, style: { fg: tokens.text, bold: true } },
@@ -497,7 +498,8 @@ export function buildResourceInspectorModal(input: {
     let curTop = bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);
     if (input.statusNotice && curTop <= frame.bottom) {
-      frame.canvas.put(frame.l, curTop, clipText(input.statusNotice, innerW), { fg: tokens.success, bold: true });
+      const notice = noticeLine(input.statusNotice, tokens);
+      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
       curTop += 1;
     }
     const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });

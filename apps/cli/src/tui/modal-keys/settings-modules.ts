@@ -22,6 +22,7 @@ import {
   type SettingsModalEntry,
 } from '../modals.ts';
 import { chooseVersionEntry, isVersionEntry } from '../goodvibes-update.ts';
+import { doneNotice, failedNotice } from '../modals/notice.ts';
 import { MODULE_SWITCH_OVER_SSH, moduleBehind, setModuleSwitch, SIGN_IN_PROVIDERS, SIGN_IN_SETTING } from '../setting-switches.ts';
 import { getAllTuiThemes } from '../themes.ts';
 import { deleteLastCodePoint } from '../width.ts';
@@ -34,6 +35,7 @@ import {
   setModalInFlight,
   nextModalEntrySeq,
   isLatestModalEntrySeq,
+  tellOutcome,
 } from './loaders.ts';
 
 export function activateSettingsEntry(
@@ -66,9 +68,7 @@ export function activateSettingsEntry(
   const rawIdx = wm.entries.findIndex((e) => e.id === entry.id);
   if (entry.kind === 'toggle' && entry.settingKey) {
     if (moduleBehind(entry.settingKey) && tui.deps.sshActive) {
-      wm.statusNotice = MODULE_SWITCH_OVER_SSH;
-      actions.setTransientStatus(MODULE_SWITCH_OVER_SSH);
-      actions.renderNow();
+      tellOutcome(tui, actions, wm, failedNotice, MODULE_SWITCH_OVER_SSH);
       return;
     }
     const seq = nextModalEntrySeq(wm, entry.id);
@@ -86,17 +86,14 @@ export function activateSettingsEntry(
     void applyToggle
       .then(() => {
         if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
-        actions.setTransientStatus(`${entry.label}: ${nextVal}`);
+        tellOutcome(tui, actions, wm, doneNotice, `${entry.label}: ${nextVal}`);
       })
       .catch((err) => {
         if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
         if (rawIdx >= 0) wm.entries[rawIdx] = entry;
         if (entry.id === 'toggle:showThinking') setReplyDetails(tui, prevShowThinking, tui.showUsage);
         if (entry.id === 'toggle:showUsage') setReplyDetails(tui, tui.showThinking, prevShowUsage);
-        const msg = `Setting error: ${err instanceof Error ? err.message : String(err)}`;
-        if (tui.activeWorkspaceModal === wm) wm.statusNotice = msg;
-        actions.setTransientStatus(msg);
-        actions.renderNow();
+        tellOutcome(tui, actions, wm, failedNotice, `Setting error: ${err instanceof Error ? err.message : String(err)}`);
       });
     actions.renderNow();
     return;
@@ -141,7 +138,7 @@ export function activateSettingsEntry(
             wm.entries[rawIdx] = { ...entry, value: appliedLvl };
           }
           if (tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = `${entry.label}: ${appliedLvl === 'yolo' ? 'YOLO!' : appliedLvl}`;
+            wm.statusNotice = doneNotice(`${entry.label}: ${appliedLvl === 'yolo' ? 'YOLO!' : appliedLvl}`);
             actions.renderNow();
           }
           void tui.client.call<{ fallbackActive?: boolean; decisionModelAvailable?: boolean }>('autonomy.get', {})
@@ -157,18 +154,15 @@ export function activateSettingsEntry(
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           if (rawIdx >= 0) wm.entries[rawIdx] = entry;
-          const msg = `Autonomy error: ${err instanceof Error ? err.message : String(err)}`;
-          if (tui.activeWorkspaceModal === wm) wm.statusNotice = msg;
           actions.syncSpinner();
-          actions.setTransientStatus(msg);
-          actions.renderNow();
+          tellOutcome(tui, actions, wm, failedNotice, `Autonomy error: ${err instanceof Error ? err.message : String(err)}`);
         });
       actions.renderNow();
       return;
     }
     const nextChoice = entry.choices[(curIdx + delta + entry.choices.length) % entry.choices.length]!;
     if (entry.id === 'cycle:driver' && tui.deps.sshActive && nextChoice !== 'native') {
-      wm.statusNotice = 'Only the "native" driver is allowed while --ssh is active (external harnesses run locally).';
+      wm.statusNotice = failedNotice('Only the "native" driver is allowed while --ssh is active (external harnesses run locally).');
       actions.renderNow();
       return;
     }
@@ -182,16 +176,13 @@ export function activateSettingsEntry(
       void tui.client.call('settings.set', { key: 'display.theme', value: nextChoice })
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
-          actions.setTransientStatus(`Theme set to "${nextChoice}"`);
+          tellOutcome(tui, actions, wm, doneNotice, `Theme set to "${nextChoice}"`);
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           if (rawIdx >= 0) wm.entries[rawIdx] = entry;
           actions.setThemeId(prevThemeId);
-          const msg = `Theme error: ${err instanceof Error ? err.message : String(err)}`;
-          if (tui.activeWorkspaceModal === wm) wm.statusNotice = msg;
-          actions.setTransientStatus(msg);
-          actions.renderNow();
+          tellOutcome(tui, actions, wm, failedNotice, `Theme error: ${err instanceof Error ? err.message : String(err)}`);
         });
     } else if (entry.id === 'cycle:driver') {
       const targetSessionId = wm.sessionId ?? tui.activeSessionId;
@@ -199,15 +190,12 @@ export function activateSettingsEntry(
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           void tui.client.call('settings.set', { key: 'drivers.default', value: nextChoice }).catch(() => {});
-          actions.setTransientStatus(`Driver set to "${nextChoice}"`);
+          tellOutcome(tui, actions, wm, doneNotice, `Driver set to "${nextChoice}"`);
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           if (rawIdx >= 0) wm.entries[rawIdx] = entry;
-          const msg = `Driver error: ${err instanceof Error ? err.message : String(err)}`;
-          if (tui.activeWorkspaceModal === wm) wm.statusNotice = msg;
-          actions.setTransientStatus(msg);
-          actions.renderNow();
+          tellOutcome(tui, actions, wm, failedNotice, `Driver error: ${err instanceof Error ? err.message : String(err)}`);
         });
     } else if (entry.settingKey) {
       const parsedVal =
@@ -217,7 +205,7 @@ export function activateSettingsEntry(
       void tui.client.call('settings.set', { key: entry.settingKey, value: parsedVal })
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
-          actions.setTransientStatus(`${entry.label}: ${nextChoice}`);
+          tellOutcome(tui, actions, wm, doneNotice, `${entry.label}: ${nextChoice}`);
           if (entry.settingKey === 'decision.policy') {
             void tui.client.call<{ fallbackActive?: boolean; decisionModelAvailable?: boolean }>('autonomy.get', {})
               .then((res) => {
@@ -233,10 +221,7 @@ export function activateSettingsEntry(
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           if (rawIdx >= 0) wm.entries[rawIdx] = entry;
-          const msg = `Setting error: ${err instanceof Error ? err.message : String(err)}`;
-          if (tui.activeWorkspaceModal === wm) wm.statusNotice = msg;
-          actions.setTransientStatus(msg);
-          actions.renderNow();
+          tellOutcome(tui, actions, wm, failedNotice, `Setting error: ${err instanceof Error ? err.message : String(err)}`);
         });
     }
     actions.renderNow();
@@ -250,10 +235,7 @@ export function toggleModuleEntry(
   picked: ModuleModalEntry,
 ): void {
   if (tui.deps.sshActive) {
-    const msg = 'Opt-in modules cannot be enabled or disabled while --ssh remote-only isolation is active.';
-    wm.statusNotice = msg;
-    actions.setTransientStatus(msg);
-    actions.renderNow();
+    tellOutcome(tui, actions, wm, failedNotice, 'Opt-in modules cannot be enabled or disabled while --ssh remote-only isolation is active.');
     return;
   }
   const hostGen = tui.hostGen;
@@ -261,20 +243,17 @@ export function toggleModuleEntry(
   const nextEnabled = !picked.enabled;
   const rawIdx = wm.modules.findIndex((m) => m.id === picked.id);
   if (rawIdx >= 0) wm.modules[rawIdx] = { ...picked, enabled: nextEnabled };
-  wm.statusNotice = `${nextEnabled ? 'Enabled' : 'Disabled'} ${picked.id}`;
+  wm.statusNotice = `${nextEnabled ? 'Enabling' : 'Disabling'} ${picked.id}…`;
   actions.renderNow();
   void tui.client.call('modules.setEnabled', { moduleId: picked.id, enabled: nextEnabled })
     .then(() => {
       if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, `module:${picked.id}`, seq)) return;
-      actions.setTransientStatus(`${nextEnabled ? 'Enabled' : 'Disabled'} module "${picked.id}"`);
+      tellOutcome(tui, actions, wm, doneNotice, `${nextEnabled ? 'Enabled' : 'Disabled'} module "${picked.id}"`);
     })
     .catch((err) => {
       if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, `module:${picked.id}`, seq)) return;
       if (rawIdx >= 0) wm.modules[rawIdx] = picked;
-      const msg = `Module error: ${err instanceof Error ? err.message : String(err)}`;
-      if (tui.activeWorkspaceModal === wm) wm.statusNotice = msg;
-      actions.setTransientStatus(msg);
-      actions.renderNow();
+      tellOutcome(tui, actions, wm, failedNotice, `Module error: ${err instanceof Error ? err.message : String(err)}`);
     });
 }
 

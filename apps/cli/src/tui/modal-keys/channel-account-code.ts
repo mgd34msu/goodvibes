@@ -1,5 +1,6 @@
 import { unrefTimer } from '@goodvibes/contracts';
 import { filterInspectorItems, type ResourceInspectorItem } from '../modals.ts';
+import { doneNotice, failure } from '../modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
 import { callAutoEnableRpc, inspectorRefreshTicketMap, isModalInFlight, loadResourceInspector, setModalInFlight } from './loaders.ts';
 
@@ -33,7 +34,7 @@ export function followAccountCodes(tui: TuiSessionState, actions: Pick<TuiSessio
           return now !== undefined && now.status === 'ok' && !now.accountCode;
         });
         showItems(wm, fresh.items);
-        if (added) wm.statusNotice = `Your account was added to ${added.label}`;
+        if (added) wm.statusNotice = doneNotice(`Your account was added to ${added.label}`);
         actions.renderNow();
       }
       followAccountCodes(tui, actions, wm);
@@ -61,7 +62,7 @@ export function createAccountCode(tui: TuiSessionState, actions: TuiSessionActio
     })
     .catch((err) => {
       if (!isOpen()) return;
-      wm.statusNotice = err instanceof Error ? err.message : String(err);
+      wm.statusNotice = failure(err);
       actions.renderNow();
     })
     .finally(() => {

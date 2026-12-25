@@ -33,6 +33,7 @@ import { isReachedOverSsh } from '../program-login.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import { reconcileProviderSelection, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
 import { fieldToFill, filterProviderModalEntries, type ProviderModalEntry } from './modals.ts';
+import { doneNotice, failedNotice, failure } from './modals/notice.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
 import { deleteLastCodePoint } from './width.ts';
@@ -90,7 +91,7 @@ class SignInVisit {
     this.actions.renderNow();
   }
 
-  readonly sayError = (err: unknown): void => this.say(err instanceof Error ? err.message : String(err));
+  readonly sayError = (err: unknown): void => this.say(failure(err));
 
   /** Over SSH it would open on the wrong machine; the link can be copied there. */
   openPage(url: string): void {
@@ -131,9 +132,9 @@ class SignInVisit {
     screen.programSignIn = undefined;
     screen.codeDraft = '';
     this.say(
-      ended?.state === 'signed-in' ? `✓ Signed in to ${name}`
+      ended?.state === 'signed-in' ? doneNotice(`Signed in to ${name}`)
         : ended?.state === 'cancelled' ? 'The sign-in was cancelled.'
-          : ended?.error ?? `The sign-in to ${name} did not succeed.`,
+          : failedNotice(ended?.error ?? `The sign-in to ${name} did not succeed.`),
     );
   }
 
@@ -262,14 +263,14 @@ class LoginVisit extends SignInVisit {
 
   useServersAgain(account: ProgramAccountRef, servers: readonly ProgramServerRef[]): void {
     void Promise.all(servers.map((server) => chooseForProgramServer(this.call, server, 'use'))).then(async () => {
-      this.say(`Used again: ${servers.map(({ name }) => name).join(', ')}`);
+      this.say(doneNotice(`Used again: ${servers.map(({ name }) => name).join(', ')}`));
       await this.read(account);
     }).catch(this.sayError);
   }
 
   signOut(name: string, account: ProgramAccountRef): Promise<void> {
     return signOutOfProgram(this.call, account).then(async () => {
-      this.say(`Signed out of ${name}`);
+      this.say(doneNotice(`Signed out of ${name}`));
       await this.read(account);
     }).catch(this.sayError);
   }
@@ -398,9 +399,9 @@ export function handleSignInKey(tui: TuiSessionState, actions: Actions, screen: 
   const agree = (): void => visit.answer({ kind: 'consent', agrees: true });
 
   if (ev.ctrl && ev.name === 'y') {
-    if (step.kind === 'code') copy(tui, visit, step.code, '✓ Copied the code');
+    if (step.kind === 'code') copy(tui, visit, step.code, doneNotice('Copied the code'));
     if (step.kind === 'page' && isSignInLink(step.url)) {
-      copy(tui, visit, step.url, '✓ Copied the link');
+      copy(tui, visit, step.url, doneNotice('Copied the link'));
       if (step.needsConsent) agree();
     }
     return;

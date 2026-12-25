@@ -14,6 +14,7 @@ import {
   parsePluginPromptEvent,
 } from '../../plugin-ui-events.ts';
 import { sanitizeDisplayText } from '../ansi-sanitize.ts';
+import { doneNotice, failedNotice, failure, isFailure } from '../modals/notice.ts';
 import {
   extractPanelInteractiveTargets,
   filterPluginManagerItems,
@@ -169,14 +170,21 @@ export async function refreshPluginCommandsLive(
 export async function loadPluginsAndBundles(tui: TuiSessionState): Promise<{
   readonly plugins: PluginModalEntry[];
   readonly bundles: PluginBundleSummaryEntry[];
+  /** Why the plugins could not be read. */
+  readonly problem?: string | undefined;
 }> {
+  let problem: string | undefined;
   const [statusRes, bundles] = await Promise.all([
     tui.client
       .call<Record<string, unknown>>('plugins.status', {})
-      .catch(() => tui.client.call<Record<string, unknown>>('plugins.list', {}).catch(() => null)),
+      .catch(() => tui.client.call<Record<string, unknown>>('plugins.list', {}))
+      .catch((err: unknown) => {
+        problem = failure(err, 'The plugins could not be read');
+        return null;
+      }),
     loadBundleSummaries(tui),
   ]);
-  return { plugins: parsePluginsStatusPayload(statusRes), bundles };
+  return { plugins: parsePluginsStatusPayload(statusRes), bundles, problem };
 }
 
 export async function loadPanelsList(tui: TuiSessionState): Promise<PluginPanelModalEntry[]> {
@@ -297,6 +305,7 @@ export async function openPluginsWorkspaceModal(
     bundles: [...data.bundles],
     query: '',
     selectedIndex: 0,
+    statusNotice: data.problem,
   };
   actions.renderNow();
 }
@@ -326,16 +335,18 @@ export async function openPanelsWorkspaceModal(
   }
 }
 
+/** Reads the open list again. What it showed stays when that fails; the reason is the answer. */
 export async function refreshActivePluginModal(
   tui: TuiSessionState,
   actions: TuiSessionActions,
-): Promise<void> {
+): Promise<string | undefined> {
   const hostGen = tui.hostGen;
   const wm = tui.activeWorkspaceModal;
   if (!wm || tui.closed) return;
   if (wm.kind === 'plugins') {
     const data = await loadPluginsAndBundles(tui);
     if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+    if (data.problem) return data.problem;
     wm.plugins = [...data.plugins];
     wm.bundles = [...data.bundles];
     const items = filterPluginManagerItems(wm.plugins, wm.bundles, wm.query);
@@ -379,10 +390,7 @@ export function handlePluginsModalKey(
   const clamped = items.length > 0 ? Math.max(0, Math.min(items.length - 1, wm.selectedIndex)) : 0;
   const focused = items[clamped];
   // What failed is told until the next key.
-  if (wm.statusFailed) {
-    wm.statusFailed = false;
-    wm.statusNotice = undefined;
-  }
+  if (isFailure(wm.statusNotice)) wm.statusNotice = undefined;
 
   if (wm.confirmAction) {
     const pending = wm.confirmAction;
@@ -398,14 +406,13 @@ export function handlePluginsModalKey(
             if (tui.closed || tui.hostGen !== hostGen) return;
             await actions.refreshPluginCommands?.();
             if (tui.activeWorkspaceModal === wm) {
-              wm.statusNotice = `Unloaded "${sanitizeDisplayText(pending.pluginId)}"`;
+              wm.statusNotice = doneNotice(`Unloaded "${sanitizeDisplayText(pending.pluginId)}"`);
               await refreshActivePluginModal(tui, actions);
             }
           })
           .catch((err) => {
             if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-            wm.statusFailed = true;
-            wm.statusNotice = `Unload failed:${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`;
+            wm.statusNotice = sanitizeDisplayText(failure(err, 'Unload failed'));
             actions.renderNow();
           });
       } else {
@@ -426,16 +433,14 @@ export function handlePluginsModalKey(
             if (tui.activeWorkspaceModal !== wm) return;
             const now = (Array.isArray(res?.plugins) ? res.plugins : [])
               .find((p) => p.id === pending.pluginId && (p.kind ?? 'plugin') === kind);
-            wm.statusFailed = tier !== 'untrusted' && now !== undefined && now.state !== 'active';
-            wm.statusNotice = wm.statusFailed
-              ? `${done}, but it does not run: ${sanitizeDisplayText(now?.reason ?? now?.state ?? '')}`
-              : done;
+            wm.statusNotice = tier !== 'untrusted' && now !== undefined && now.state !== 'active'
+              ? failedNotice(`${done}, but it does not run: ${sanitizeDisplayText(now.reason ?? now.state)}`)
+              : doneNotice(done);
             await refreshActivePluginModal(tui, actions);
           })
           .catch((err) => {
             if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-            wm.statusFailed = true;
-            wm.statusNotice = `The trust of ${name} was not changed: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`;
+            wm.statusNotice = sanitizeDisplayText(failure(err, `The trust of ${name} was not changed`));
             actions.renderNow();
           });
       }
@@ -462,9 +467,9 @@ export function handlePluginsModalKey(
   if (ev.ctrl && ev.name === 'r') {
     wm.statusNotice = 'Refreshing plugins…';
     actions.renderNow();
-    void refreshActivePluginModal(tui, actions).then(() => {
+    void refreshActivePluginModal(tui, actions).then((problem) => {
       if (!tui.closed && tui.activeWorkspaceModal === wm) {
-        wm.statusNotice = 'Refreshed plugins';
+        wm.statusNotice = problem ?? doneNotice('Refreshed plugins');
         actions.renderNow();
       }
     });
@@ -489,14 +494,14 @@ export function handlePluginsModalKey(
           const summary = summarizePluginsReloadResponse(res);
           await actions.refreshPluginCommands?.();
           if (tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = `Reloaded ${summary.count ?? 0} plugin(s)${summary.failedCount > 0 ? ` (${summary.failedCount} failed)` : ''}`;
+            const text = `Reloaded ${summary.count ?? 0} plugin(s)`;
+            wm.statusNotice = summary.failedCount > 0 ? failedNotice(`${text} (${summary.failedCount} failed)`) : doneNotice(text);
             await refreshActivePluginModal(tui, actions);
           }
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-          wm.statusFailed = true;
-          wm.statusNotice = `Reload failed:${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`;
+          wm.statusNotice = sanitizeDisplayText(failure(err, 'Reload failed'));
           actions.renderNow();
         });
       return;
@@ -562,12 +567,12 @@ function invokePanelActionAndRefresh(
     })
     .then((res) => {
       if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-      wm.statusNotice = formatPluginPanelActionResult(panelKey, actionId, res).trim();
+      wm.statusNotice = doneNotice(formatPluginPanelActionResult(panelKey, actionId, res).trim());
       renderSelectedPluginPanel(tui, actions, wm, true);
     })
     .catch((err) => {
       if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
-      wm.statusNotice = `Action failed: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`;
+      wm.statusNotice = sanitizeDisplayText(failure(err, 'Action failed'));
       actions.renderNow();
     });
 }

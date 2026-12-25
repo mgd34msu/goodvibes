@@ -1,6 +1,7 @@
 /** Installing and updating outside programs from the drivers screen. */
 import { beginProgramSetup, followProgramSetup, loadProgramSetups, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { DriverId, ProgramSetup } from '@goodvibes/contracts';
+import { failure } from './modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 type DriversScreen = Extract<ActiveWorkspaceModal, { kind: 'drivers' }>;
@@ -32,7 +33,7 @@ class Visit {
 
   say(err: unknown): void {
     if (this.isOver()) return;
-    this.screen.statusNotice = err instanceof Error ? err.message : String(err);
+    this.screen.statusNotice = failure(err);
     this.actions.renderNow();
   }
 

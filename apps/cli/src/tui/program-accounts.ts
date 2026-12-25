@@ -49,6 +49,7 @@ import {
   type PublicAgent,
 } from '@goodvibes/contracts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
+import { doneNotice, failedNotice, failure } from './modals/notice.ts';
 import type { AccountsEditorView, AccountsLine, AccountsRow, AccountsView } from './modals/program-accounts.ts';
 import { getActiveSession, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
 import { deleteLastCodePoint } from './width.ts';
@@ -135,8 +136,8 @@ class AccountsVisit {
   /** Does something the service may refuse, and says so then. */
   attempt(work: () => Promise<unknown>, said?: string): void {
     void work().then(
-      () => { if (said) this.say(said); },
-      (err: unknown) => this.say(err instanceof Error ? err.message : String(err)),
+      () => { if (said) this.say(doneNotice(said)); },
+      (err: unknown) => this.say(failure(err)),
     );
   }
 
@@ -242,7 +243,9 @@ class AccountsVisit {
   install(account: ProgramAccountSettings): void {
     this.attempt(async () => {
       const begun = await beginProgramSetup(this.call, 'install', account.driverId);
-      await followProgramSetup(this.call, begun, ({ job }) => this.say(job?.message), this.isOver);
+      await followProgramSetup(this.call, begun, ({ job }) => this.say(
+        job?.status === 'done' ? doneNotice(job.message) : job?.status === 'failed' ? failedNotice(job.message) : job?.message,
+      ), this.isOver);
       await this.readStatus(account);
     });
   }
@@ -261,7 +264,7 @@ class AccountsVisit {
       if (this.isOver()) return;
       this.back(this.screen.path.length - 1);
       this.open({ at: 'account', account });
-      this.say('Added. Sign in next, or change its settings first.');
+      this.say(doneNotice('Added. Sign in next, or change its settings first.'));
     });
   }
 }

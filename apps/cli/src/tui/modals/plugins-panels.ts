@@ -18,6 +18,7 @@ import {
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
 import { getDisplayWidth, wrapAnsiLine } from '../width.ts';
+import { noticeLine } from './notice.ts';
 
 // ---------------------------------------------------------------------------
 // 1. Plugins Manager Modal (`/plugins`)
@@ -108,8 +109,6 @@ export function buildPluginsManagerModal(input: {
   readonly selectedIndex: number;
   readonly confirmAction?: PluginConfirmAction | undefined;
   readonly statusNotice?: string | undefined;
-  /** What the notice is about did not work out. */
-  readonly statusFailed?: boolean | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -228,11 +227,7 @@ export function buildPluginsManagerModal(input: {
       lines.push({ text: promptMsg, style: { fg: tokens.warning, bold: true } });
       lines.push({ text: '' });
     } else if (input.statusNotice) {
-      lines.push({
-        text: `${input.statusFailed ? '✕' : '✓'} ${sanitizeDisplayText(input.statusNotice)}`,
-        style: { fg: input.statusFailed ? tokens.error : tokens.success, bold: true },
-      });
-      lines.push({ text: '' });
+      lines.push(noticeLine(input.statusNotice, tokens), { text: '' });
     }
 
     if (focused?.entryKind === 'plugin') {
@@ -295,15 +290,15 @@ export function buildPluginsManagerModal(input: {
     let curTop = bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);
     const banner = input.confirmAction
-      ? `Confirm ${input.confirmAction.kind} "${sanitizeDisplayText(input.confirmAction.pluginId)}"? [y/n]`
+      ? {
+          text: `Confirm ${input.confirmAction.kind} "${sanitizeDisplayText(input.confirmAction.pluginId)}"? [y/n]`,
+          style: { fg: tokens.warning, bold: true },
+        }
       : input.statusNotice
-        ? sanitizeDisplayText(input.statusNotice)
+        ? noticeLine(input.statusNotice, tokens)
         : undefined;
     if (banner && curTop <= frame.bottom) {
-      frame.canvas.put(frame.l, curTop, clipText(banner, innerW), {
-        fg: input.confirmAction ? tokens.warning : input.statusFailed ? tokens.error : tokens.success,
-        bold: true,
-      });
+      frame.canvas.put(frame.l, curTop, clipText(banner.text, innerW), banner.style);
       curTop += 1;
     }
     const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
@@ -712,8 +707,8 @@ export function buildPanelsModal(input: {
     const contentW = Math.max(6, p.r - p.l + 1);
     const allLines: InsetLine[] = [];
     if (input.statusNotice) {
-      allLines.push({ text: clipText(`✓ ${sanitizeDisplayText(input.statusNotice)}`, contentW), style: { fg: tokens.success, bold: true } });
-      allLines.push({ text: '' });
+      const notice = noticeLine(input.statusNotice, tokens);
+      allLines.push({ ...notice, text: clipText(notice.text, contentW) }, { text: '' });
     }
     allLines.push(
       ...buildRenderedPanelContentLines({
@@ -743,7 +738,8 @@ export function buildPanelsModal(input: {
       curTop += 1;
     }
     if (input.statusNotice && curTop <= frame.bottom) {
-      frame.canvas.put(frame.l, curTop, clipText(sanitizeDisplayText(input.statusNotice), innerW), { fg: tokens.success, bold: true });
+      const notice = noticeLine(input.statusNotice, tokens);
+      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
       curTop += 1;
     }
     const allLines = input.panels.length === 0

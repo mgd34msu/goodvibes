@@ -235,6 +235,8 @@ export interface DriverTurnCallbacks {
   readonly onApproval: (req: DriverApprovalRequest, signal?: AbortSignal) => Promise<boolean>;
   readonly onApprovalDetailed?: ((req: DriverApprovalRequest, signal?: AbortSignal) => Promise<DriverApprovalOutcome>) | undefined;
   readonly onUsage?: ((usage: DriverTurnUsage) => void) | undefined;
+  /** What the reply has cost, when the program says it only after its usage, which can be after the turn. */
+  readonly onLateCost?: ((costUsd: number) => void) | undefined;
   readonly onUsageLimitsUpdate?: ((limits: DriverUsageLimits) => void) | undefined;
   /** The answer still comes in, though none of it can be shown yet. */
   readonly onSignOfLife?: (() => void) | undefined;

@@ -1413,8 +1413,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           .run(event.delta, now, event.assistantMessageId);
         break;
       case 'turn.usage':
-        this.db.query('UPDATE sessions SET last_usage_json = ?, updated_at = ? WHERE id = ?')
-          .run(JSON.stringify(event.usage), now, event.sessionId);
+        if (!event.isOfEarlierTurn) {
+          this.db.query('UPDATE sessions SET last_usage_json = ?, updated_at = ? WHERE id = ?')
+            .run(JSON.stringify(event.usage), now, event.sessionId);
+        }
         this.db.query("UPDATE messages SET usage_json = ?, model = COALESCE(?, model) WHERE session_id = ? AND turn_id = ? AND role = 'assistant'")
           .run(JSON.stringify(event.usage), event.usage.model ?? null, event.sessionId, event.turnId);
         break;
@@ -2199,6 +2201,22 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       "SELECT tools_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant' LIMIT 1",
     ).get(sessionId, turnId);
     return (JSON.parse(row?.tools_json ?? '[]') as ToolActivitySummary[]).filter(({ status }) => status === 'running');
+  }
+
+  /** What a turn said it used, and whether a later one of the session has said so too. */
+  usageOfTurn(sessionId: string, turnId: string): { readonly usage: TurnUsage; readonly isOfEarlierTurn: boolean } | undefined {
+    const [last] = this.usageRows(sessionId, 'turn_id = ?', turnId);
+    if (!last) return undefined;
+    const [later] = this.usageRows(sessionId, 'created_at > ? AND turn_id != ?', last.created_at, turnId);
+    return { usage: JSON.parse(last.usage_json) as TurnUsage, isOfEarlierTurn: later !== undefined };
+  }
+
+  private usageRows(sessionId: string, which: string, ...values: (string | number)[]): { usage_json: string; created_at: number }[] {
+    return this.db.query<{ usage_json: string; created_at: number }, (string | number)[]>(`
+      SELECT usage_json, created_at FROM messages
+      WHERE session_id = ? AND ${which} AND role = 'assistant' AND usage_json IS NOT NULL
+      ORDER BY created_at DESC, rowid DESC LIMIT 1
+    `).all(sessionId, ...values);
   }
 
   /** What a turn's tool calls gave back, for those whose output was kept. */

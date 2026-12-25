@@ -261,6 +261,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     sessionId: z.string(),
     turnId: z.string(),
     usage: TurnUsageSchema,
+    /** A later turn has said what it used, so this is not the last of the session. */
+    isOfEarlierTurn: z.literal(true).optional(),
   }),
   z.object({
     type: z.literal('turn.tool_call'),

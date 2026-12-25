@@ -1171,7 +1171,7 @@ export function applySessionEvent(
               ? { ...m, usage: ev.usage, ...(ev.usage.model ? { model: ev.usage.model } : {}) }
               : m))),
         } : {}),
-        lastUsageBySession: setOwnRecordEntry(state.lastUsageBySession, ev.sessionId, ev.usage),
+        ...(ev.isOfEarlierTurn ? {} : { lastUsageBySession: setOwnRecordEntry(state.lastUsageBySession, ev.sessionId, ev.usage) }),
       };
     }
     case 'turn.tool_call': {

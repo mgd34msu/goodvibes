@@ -92,6 +92,7 @@ import {
   type OwnReply,
 } from './own-replies.ts';
 import { ClaudeAttachmentBudget, claudePromptContent, type ClaudePrompt } from './prompt-content.ts';
+import { ReopenedTotal, replyCost, type ReplyCost } from './reopened-total.ts';
 import { claudeRequestHandlers, type ClaudeAsker } from './requests.ts';
 import { claudeServerSignIn } from './server-sign-in.ts';
 import { claudeSettingsVariables } from './claude-settings.ts';
@@ -156,6 +157,8 @@ interface Running {
   isInitSeen: boolean;
   /** Something it has sent may be in its total cost already. */
   hasSpent: boolean;
+  /** What the conversation had cost before, while it is not known and nothing is known to be added to it. */
+  reopened: ReopenedTotal | undefined;
   /** `/clear` has begun a new conversation, and most versions count its cost from zero. */
   mayCountFromZero: boolean;
   version: string | undefined;
@@ -228,6 +231,10 @@ interface Turn extends TokenCounts {
   outputTruncated: boolean;
   sawStreamDelta: boolean;
   costUsd?: number | undefined;
+  /** How many of its results have a cost that is still to come. */
+  awaitedCosts: number;
+  /** Its usage has been given to GoodVibes. */
+  hasReported: boolean;
   /** `fast` or `standard`, as the last part of the reply says it ran. */
   speed?: unknown;
   lastAssistantError?: string | undefined;
@@ -521,6 +528,7 @@ export class ClaudeConversation implements DriverSession {
       hasAnswered: false,
       isInitSeen: false,
       hasSpent: false,
+      reopened: undefined,
       mayCountFromZero: false,
       version: undefined,
       startedWith: setting.model,
@@ -1098,7 +1106,7 @@ export class ClaudeConversation implements DriverSession {
     }
     if (isReceipt(frame)) return;
     if (type === 'assistant' || type === 'result') running.hasSpent = true;
-    const received = { frame, costUsd: type === 'result' ? this.takeCost(running, frame) : undefined };
+    const received = { frame, cost: type === 'result' ? this.takeCost(running, frame) : replyCost() };
     const { turn } = this;
     if (turn?.running !== running || (running.isInOwnReply && this.isBeforeAnswer(turn, frame))) {
       this.keepOwnReply(running, received, goesOn);
@@ -1171,10 +1179,15 @@ export class ClaudeConversation implements DriverSession {
     this.tellWork();
   }
 
-  private countUnshown({ frame, costUsd }: KeptFrame): void {
+  private countUnshown({ frame, cost }: KeptFrame): void {
     if (frame['type'] !== 'result') return;
+    if (cost.isAwaited) {
+      cost.whenKnown = () => { this.countUnshown({ frame, cost }); };
+      return;
+    }
     const usage = asPlainRecord(frame['usage']);
     const cacheReadTokens = count(usage?.['cache_read_input_tokens']);
+    const { usd: costUsd } = cost;
     isolated(() => {
       this.setup.session.onUsageOutsideTurn?.({
         inputTokens: count(usage?.['input_tokens']) ?? 0,
@@ -1199,7 +1212,7 @@ export class ClaudeConversation implements DriverSession {
     }
   }
 
-  private apply(turn: Turn, running: Running, { frame, costUsd }: KeptFrame): void {
+  private apply(turn: Turn, running: Running, { frame, cost }: KeptFrame): void {
     const type = String(frame['type'] ?? '');
     const isRoot = !frame['parent_tool_use_id'];
     const answered = answeredMessages(frame);
@@ -1233,12 +1246,12 @@ export class ClaudeConversation implements DriverSession {
         const held = turn.heldFrames.splice(0);
         turn.lastAssistantError = undefined;
         if (held.length === 0) {
-          turn.costUsd = costUsd === undefined ? turn.costUsd : (turn.costUsd ?? 0) + costUsd;
+          this.addCost(turn, cost);
           return;
         }
         // Claude had begun a reply of its own just before it got the message.
-        for (const before of held) this.keepOwnReply(running, { frame: before, costUsd: undefined }, false);
-        this.keepOwnReply(running, { frame, costUsd }, false);
+        for (const before of held) this.keepOwnReply(running, { frame: before, cost: replyCost() }, false);
+        this.keepOwnReply(running, { frame, cost }, false);
         return;
       }
     }
@@ -1248,7 +1261,7 @@ export class ClaudeConversation implements DriverSession {
       for (const held of turn.heldFrames.splice(0)) this.applyFrame(turn, held);
     }
     if (type === 'result') {
-      this.handleResult(turn, frame, costUsd, turn.isOwn ? running.repeatsIds : answered.length > 0);
+      this.handleResult(turn, frame, cost, turn.isOwn ? running.repeatsIds : answered.length > 0);
       return;
     }
     if (isRoot && (type === 'assistant' || type === 'stream_event' || type === 'user') && running.repeatsIdsBeforeResult && !turn.promptSeen) {
@@ -1348,30 +1361,56 @@ export class ClaudeConversation implements DriverSession {
       this.lastTotalCostUsd = 0;
       return;
     }
+    const reopened = new ReopenedTotal();
+    running.reopened = reopened;
     const ask = async (): Promise<void> => {
       const answer = await running.claude?.query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true });
-      const total = count(asPlainRecord(answer?.session)?.['total_cost_usd']);
+      const said = asPlainRecord(answer?.session) ?? null;
+      const total = count(said?.['total_cost_usd']);
       // The SDK hands over an answer ahead of the messages that came before it.
       await new Promise<void>((resolve) => { setImmediate(resolve); });
-      if (total !== undefined && this.running === running && !running.hasSpent && !running.mayCountFromZero) this.lastTotalCostUsd = total;
+      if (total !== undefined && this.running === running && !running.hasSpent && !running.mayCountFromZero) {
+        this.lastTotalCostUsd = total;
+        running.reopened = undefined;
+        return;
+      }
+      reopened.answered(said);
     };
-    // Without an answer the total of the last reply stays.
-    ask().catch(() => {});
+    // Without an answer the total of the last reply counts.
+    ask().catch(() => { reopened.answered(null); });
   }
 
   /** Claude reports the cost of the whole conversation with each result; this is what the result adds to it. */
-  private takeCost(running: Running, frame: Frame): number | undefined {
+  private takeCost(running: Running, frame: Frame): ReplyCost {
     const total = count(frame['total_cost_usd']);
     const known = this.lastTotalCostUsd;
-    if (total === undefined) return undefined;
+    if (total === undefined) return replyCost();
     const isLess = known !== undefined && total < known;
     const isFromZero = isLess && running.mayCountFromZero;
     // A program that fails says 0, whatever the conversation has cost.
-    if (total === 0 && isLess && !isFromZero) return undefined;
+    if (total === 0 && isLess && !isFromZero) return replyCost();
     running.mayCountFromZero = false;
     this.lastTotalCostUsd = total;
-    if (isFromZero) return total;
-    return known === undefined || isLess ? undefined : total - known;
+    const { reopened } = running;
+    running.reopened = undefined;
+    if (isFromZero) return replyCost(total);
+    if (reopened) return reopened.costOf(frame, total, known);
+    return replyCost(known === undefined || isLess ? undefined : total - known);
+  }
+
+  /** Counts the cost of a result for the turn, once it is known: that can be after the reply has ended. */
+  private addCost(turn: Turn, cost: ReplyCost): void {
+    if (cost.isAwaited) {
+      turn.awaitedCosts += 1;
+      cost.whenKnown = () => {
+        turn.awaitedCosts -= 1;
+        this.addCost(turn, cost);
+        const { costUsd } = turn;
+        if (turn.hasReported && turn.awaitedCosts === 0 && costUsd !== undefined) isolated(() => { turn.callbacks.onLateCost?.(costUsd); });
+      };
+      return;
+    }
+    if (cost.usd !== undefined) turn.costUsd = (turn.costUsd ?? 0) + cost.usd;
   }
 
   private tellRetry(turn: Turn, frame: Frame): void {
@@ -1630,7 +1669,7 @@ export class ClaudeConversation implements DriverSession {
     this.sayNotice(turn.callbacks, `This reply ran at the normal speed although you chose Fast mode: ${normalSpeedReason(frame)}.`);
   }
 
-  private handleResult(turn: Turn, frame: Frame, costUsd: number | undefined, repeatsItsIds: boolean): void {
+  private handleResult(turn: Turn, frame: Frame, cost: ReplyCost, repeatsItsIds: boolean): void {
     const errors: readonly unknown[] = Array.isArray(frame['errors']) ? frame['errors'] : [];
     const isGone = [...errors, frame['result']].some((error) =>
       typeof error === 'string' && (error.startsWith(NO_CONVERSATION) || error.startsWith(NO_MESSAGE)));
@@ -1643,7 +1682,7 @@ export class ClaudeConversation implements DriverSession {
     turn.inputTokens = count(usage?.['input_tokens']) ?? turn.inputTokens;
     turn.outputTokens = count(usage?.['output_tokens']) ?? turn.outputTokens;
     turn.cacheReadTokens = count(usage?.['cache_read_input_tokens']) ?? turn.cacheReadTokens;
-    if (costUsd !== undefined) turn.costUsd = (turn.costUsd ?? 0) + costUsd;
+    this.addCost(turn, cost);
     // A steer that cuts the reply off ends Claude's turn, not this one.
     const isCutOff = frame['terminal_reason'] === 'aborted_streaming' || frame['terminal_reason'] === 'aborted_tools';
     if (!stopping && isCutOff && turn.pendingSteers.size > 0) {
@@ -1664,9 +1703,10 @@ export class ClaudeConversation implements DriverSession {
       this.holdResult(turn);
       return;
     }
-    const turnUsage: DriverTurnUsage = { ...this.usageOf(turn), ...(turn.costUsd !== undefined ? { costUsd: turn.costUsd } : {}) };
+    const turnUsage: DriverTurnUsage = { ...this.usageOf(turn), ...(turn.costUsd !== undefined && turn.awaitedCosts === 0 ? { costUsd: turn.costUsd } : {}) };
     // A turn that ends in an error cost money too.
     isolated(() => { turn.callbacks.onUsage?.(turnUsage); });
+    turn.hasReported = true;
     if (!isFailed && !stopping) this.sayNormalSpeed(turn, frame, usage?.['speed']);
     if (stopping) {
       stopping.usage = turnUsage;
@@ -1779,6 +1819,8 @@ export class ClaudeConversation implements DriverSession {
         output: '',
         outputTruncated: false,
         sawStreamDelta: false,
+        awaitedCosts: 0,
+        hasReported: false,
         inputTokens: 0,
         outputTokens: 0,
         prompt,

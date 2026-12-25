@@ -1467,13 +1467,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
   };
 
-  /** Counts what a turn has used, or a program outside any turn, for the session. */
-  const bookUsage = (sessionId: string, driverId: DriverId, model: string, usage: DriverTurnUsage): void => {
-    if (live.daemonStopped || sink.isClosed() || !(usage.inputTokens > 0 || usage.outputTokens > 0 || (usage.costUsd ?? 0) > 0)) return;
+  /** Counts what a turn has used, or a program outside any turn, for the session. The answer is the id of the record. */
+  const bookUsage = (sessionId: string, driverId: DriverId, model: string, usage: DriverTurnUsage): string | undefined => {
+    if (live.daemonStopped || sink.isClosed() || !(usage.inputTokens > 0 || usage.outputTokens > 0 || (usage.costUsd ?? 0) > 0)) return undefined;
     const entry = activeDriverSessions.get(sessionId);
     const program = driverId !== 'native' && entry?.session.driverId === driverId ? entry : undefined;
     try {
-      usageHistory.record({
+      return usageHistory.record({
         ...usage,
         sessionId,
         driverId,
@@ -1482,7 +1482,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         folder: resolveSessionCwd(sessionId),
         model,
       });
-    } catch { /* ignore ledger write failure */ }
+    } catch {
+      return undefined;
+    }
   };
 
   const wireTurnExecutor = (): void => {
@@ -1504,6 +1506,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       let resolvedDriverId: DriverId = ctx.session.driverId;
       let recordedModel: string | undefined = ctx.session.model;
       let latestUsage: DriverTurnUsage | undefined;
+      let usageRecordId: string | undefined;
       const turnStartedAt = Date.now();
       let turnSpanStatus: 'ok' | 'error' = 'error';
       /** The program already does this turn and is sent nothing. */
@@ -2090,8 +2093,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           return Boolean(current && current.status !== 'closed' && current.activeTurnId === ctx.turnId);
         };
 
-        const emitUsageIfChanged = (u: DriverTurnUsage): void => {
+        let lateCostUsd: number | undefined;
+        const emitUsageIfChanged = (said: DriverTurnUsage): void => {
           if (!isCurrentTurnActive()) return;
+          const u = lateCostUsd !== undefined && said.costUsd === undefined ? { ...said, costUsd: lateCostUsd } : said;
           const isCounted = latestUsage !== undefined
             && latestUsage.inputTokens === u.inputTokens
             && latestUsage.outputTokens === u.outputTokens
@@ -2455,6 +2460,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             onUsage: (u) => {
               emitUsageIfChanged(u);
             },
+            onLateCost: (costUsd) => {
+              if (live.daemonStopped || sink.isClosed() || !latestUsage) return;
+              lateCostUsd = costUsd;
+              latestUsage = { ...latestUsage, costUsd };
+              engine.addLateCost(ctx.session.id, ctx.turnId, costUsd);
+              if (activeFleetNodeId) fleet.recordUsage(activeFleetNodeId, { costUsd, costSource: 'provider' });
+              if (usageRecordId) usageHistory.recordCost(usageRecordId, costUsd);
+            },
             onUsageLimitsUpdate: (limits) => {
               if (live.daemonStopped || sink.isClosed()) return;
               harnessProviderService.ingestLiveUsage(driver.id, limits, program.profileId);
@@ -2603,7 +2616,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             });
           } catch { /* ignore span write failure */ }
         }
-        if (latestUsage) bookUsage(ctx.session.id, resolvedDriverId, loggedModel, latestUsage);
+        if (latestUsage) usageRecordId = bookUsage(ctx.session.id, resolvedDriverId, loggedModel, latestUsage);
         activeTurnSignalsByTurnId.delete(ctx.turnId);
         if (activeTurnSignalsBySessionId.get(ctx.session.id)?.turnId === ctx.turnId) {
           activeTurnSignalsBySessionId.delete(ctx.session.id);

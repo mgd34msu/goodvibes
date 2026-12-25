@@ -1158,6 +1158,20 @@ export class SessionEngine {
     ]);
   }
 
+  /** What a reply has cost, known only after it has ended. Nothing happens when the reply is not there any more. */
+  addLateCost(sessionId: string, turnId: string, costUsd: number): void {
+    if (this.disposed || this.sink.isClosed()) return;
+    const known = this.sink.usageOfTurn(sessionId, turnId);
+    if (!known) return;
+    this.sink.commit([{
+      event: {
+        type: 'turn.usage', sessionId, turnId, usage: { ...known.usage, costUsd },
+        ...(known.isOfEarlierTurn ? { isOfEarlierTurn: true as const } : {}),
+      },
+      sessionId,
+    }]);
+  }
+
   private static turnKey(sessionId: string, turnId: string): string {
     return `${sessionId}\0${turnId}`;
   }

@@ -25,7 +25,6 @@
     "shortcuts:check": "bun scripts/shortcuts-check.ts",
     "web:bundle-budget": "bun scripts/web-bundle-budget.ts",
     "desktop:bundle-check": "bun scripts/desktop-bundle-check.ts",
-    "perf:bench": "bun scripts/perf-bench.ts",
     "llms:generate": "bun scripts/generate-llms-full.ts",
     "llms:check": "bun scripts/generate-llms-full.ts --check",
     "dev:daemon": "bun apps/daemon/src/index.ts",

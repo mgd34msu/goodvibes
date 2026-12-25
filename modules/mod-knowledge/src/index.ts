@@ -8,6 +8,7 @@ import {
   unrefTimer,
 } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
+import { normalizeAlias } from './alias.ts';
 import { MOD_KNOWLEDGE_MIGRATIONS } from './migrations.ts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import {
@@ -252,10 +253,6 @@ function combinedText(kept: KnowledgeNode, second: KnowledgeNode): string {
   const text = added ? `${kept.body}\n\n---\n${added}` : kept.body;
   const source = second.sourceUri;
   return !source || source === kept.sourceUri || (added || kept.body).split(/\s+/).includes(source) ? text : `${text}\n\nSource: ${source}`;
-}
-
-function normalizeAlias(value: string): string {
-  return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
 const FINISHED_TASK_STATUSES = new Set(['done', 'completed', 'cancelled', 'canceled', 'archived']);

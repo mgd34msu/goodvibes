@@ -6,6 +6,7 @@ import { openExternalUrl } from '../lib/desktop-bridge.ts';
 import { detectDocumentKind } from '../lib/document-parsers.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { pdfOfMail } from '../lib/shown-pdf.ts';
 
 const DocumentArtifactViewer = lazy(() =>
   import('./DocumentArtifactViewer.tsx').then((m) => ({ default: m.DocumentArtifactViewer })),
@@ -74,21 +75,30 @@ function FileContent({ file, bytes }: { readonly file: MailAttachment; readonly 
   return text === undefined ? <div className="gv-muted">This file holds no text that can be shown.</div> : <TextOfFile text={text} />;
 }
 
-function OpenedFile({ client, file, onClose }: { readonly client: GoodVibesClient; readonly file: MailAttachment; readonly onClose: () => void }) {
+function OpenedFile({ client, file, isDownloading, onDownload, onClose }: {
+  readonly client: GoodVibesClient;
+  readonly file: MailAttachment;
+  readonly isDownloading: boolean;
+  readonly onDownload: () => void;
+  readonly onClose: () => void;
+}) {
   const [bytes, setBytes] = useState<FileBytes>();
   const [error, setError] = useState<string>();
+  // Its pages come one by one, and the whole file only for a download.
+  const isPdf = detectDocumentKind(file.contentType, file.filename) === 'pdf';
   const portalTarget = useModalPortalTarget();
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useModalFocusTrap({ open: true, backdropRef, dialogRef, portalTarget, onEscape: onClose });
   useEffect(() => {
+    if (isPdf) return undefined;
     let closed = false;
     readMailFile(client, file.id).then(
       (read) => { if (!closed) setBytes(read); },
       (err) => { if (!closed) setError(errMsg(err)); },
     );
     return () => { closed = true; };
-  }, [client, file.id]);
+  }, [client, file.id, isPdf]);
   return renderInModalPortal(
     <div ref={backdropRef} className="gv-modal-backdrop" onClick={onClose}>
       <div
@@ -103,14 +113,23 @@ function OpenedFile({ client, file, onClose }: { readonly client: GoodVibesClien
         <div className="gv-artifacts-detail-head">
           <strong className="gv-artifacts-detail-title" title={file.filename}>{file.filename}</strong>
           <div className="gv-artifacts-detail-actions">
-            <button type="button" className="gv-btn gv-btn-accent" disabled={!bytes} onClick={() => bytes && download(file.filename, bytes)}>
+            <button
+              type="button"
+              className="gv-btn gv-btn-accent"
+              disabled={isPdf ? isDownloading : !bytes}
+              onClick={() => (bytes ? download(file.filename, bytes) : onDownload())}
+            >
               <Download size={12} /> Download
             </button>
             <button type="button" className="gv-icon-btn" aria-label="Close file" onClick={onClose}><X size={16} /></button>
           </div>
         </div>
         <div className="gv-artifacts-preview">
-          {error !== undefined ? <div className="gv-banner-warn" role="alert">{error}</div>
+          {isPdf ? (
+            <Suspense fallback={<div className="gv-muted">Loading…</div>}>
+              <DocumentArtifactViewer kind="pdf" title={file.filename} pdf={pdfOfMail(client, file)} />
+            </Suspense>
+          ) : error !== undefined ? <div className="gv-banner-warn" role="alert">{error}</div>
             : bytes ? <FileContent file={file} bytes={bytes} />
             : <div className="gv-muted">Fetching the file…</div>}
         </div>
@@ -221,7 +240,15 @@ export function MailAttachments({ client, attachments, showPictures = false, onN
           </li>
         ))}
       </ul>
-      {opened && <OpenedFile client={client} file={opened} onClose={() => setOpened(undefined)} />}
+      {opened && (
+        <OpenedFile
+          client={client}
+          file={opened}
+          isDownloading={downloading.has(opened.id)}
+          onDownload={() => void fetchAndDownload(opened)}
+          onClose={() => setOpened(undefined)}
+        />
+      )}
     </>
   );
 }

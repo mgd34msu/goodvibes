@@ -134,7 +134,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     capabilities: [
       'email.ingest', 'email.sync', 'email.list', 'email.read', 'email.send', 'email.thread.get',
       'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete', 'email.attachments.list',
-      'email.attachments.get', 'email.accounts.register', 'email.accounts.list', 'email.accounts.remove',
+      'email.attachments.get', 'email.attachments.pdf', 'email.accounts.register', 'email.accounts.list', 'email.accounts.remove',
       'email.accounts.sync', 'email.expectations.add', 'email.expectations.list', 'email.diagnoseRefusal', 'email.styleProfile',
     ],
   },

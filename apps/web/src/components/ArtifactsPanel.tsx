@@ -11,6 +11,7 @@ import {
 } from '../lib/document-parsers.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { safeAtob, safeCopyText } from '../lib/safe-browser.ts';
+import { pdfOfMessage } from '../lib/shown-pdf.ts';
 import { HighlightedCodeBlock } from '../lib/syntax.tsx';
 import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
 import { isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
@@ -282,7 +283,7 @@ export function ArtifactsPanel(props: {
                         kind={activeDocKind}
                         title={active.title.replace(/^Attachment:\s*/i, '')}
                         dataBase64OrUri={active.content}
-                        attached={active.source && { client, messageId: active.messageId, ...active.source }}
+                        pdf={active.source && pdfOfMessage(client, active.source.sessionId, active.messageId, active.source.attachment)}
                         onDownload={() => downloadArtifact(active)}
                       />
                     </Suspense>

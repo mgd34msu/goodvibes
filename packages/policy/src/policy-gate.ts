@@ -636,7 +636,6 @@ export class PolicyGate {
   }
 
   private policyPackWarnings(req: PolicyRequest): RuleWarning[] {
-    if (this.policyPackRules.size === 0) return [];
     const said = new Map<string, RuleWarning>();
     for (const rule of this.packRulesFor(req, 'warn')) {
       if (said.has(rule.id) || !matchRulesFromList([rule], req, 'warn')) continue;
@@ -654,8 +653,8 @@ export class PolicyGate {
     return checkNeverRunWithPatterns(this.customNeverRun, this.policyPackNeverRun, command, workspaceRoot, rawInput);
   }
 
-  async evaluate(rawReq: PolicyRequest): Promise<PolicyDecision> {
-    const decision = await evaluatePolicyRequest(
+  evaluate(rawReq: PolicyRequest): Promise<PolicyDecision> {
+    const decided = evaluatePolicyRequest(
       {
         customNeverRun: this.customNeverRun,
         policyPackNeverRun: this.policyPackNeverRun,
@@ -670,8 +669,11 @@ export class PolicyGate {
       },
       rawReq,
     );
-    if (decision.action === 'deny') return decision;
-    const warnings = this.policyPackWarnings(rawReq);
-    return warnings.length > 0 ? { ...decision, warnings } : decision;
+    if (this.policyPackRules.size === 0) return decided;
+    return decided.then((decision) => {
+      if (decision.action === 'deny') return decision;
+      const warnings = this.policyPackWarnings(rawReq);
+      return warnings.length > 0 ? { ...decision, warnings } : decision;
+    });
   }
 }

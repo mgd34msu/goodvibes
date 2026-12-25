@@ -58,7 +58,7 @@ import {
 import { completeAtFileCandidates, expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
 import { usagePeriodOf } from '../usage-text.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { openExternalEditor, type ComposerDraft } from './composer.ts';
+import { openExternalEditor, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft } from './composer.ts';
 import { buildTuiShortcutsHelpLines } from './compositor.ts';
 import { loadConversationTotal } from './conversation-total.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
@@ -137,7 +137,6 @@ import {
   isSessionScopedWorkspaceModal,
   isTurnRunning,
   mapRpcModelToEntry,
-  PASTE_INACTIVITY_TIMEOUT_MS,
   readSafeSavedBookmarkFile,
   rebuildTranscriptLines,
   redrawStreamedReply,

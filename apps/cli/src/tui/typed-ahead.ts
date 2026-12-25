@@ -2,6 +2,9 @@ import { StringDecoder } from 'node:string_decoder';
 
 export const TERM_PASTE_ENABLE = '\x1b[?2004h';
 export const TERM_PASTE_DISABLE = '\x1b[?2004l';
+/** What a terminal that marks its pastes puts before and after one. */
+export const PASTE_START = '\x1b[200~';
+export const PASTE_END = '\x1b[201~';
 
 /** Before a program takes the keyboard, Enter comes as a line feed. One at the very end was Enter; more may be a paste. */
 const withEnter = (typed: string): string => (/^[^\r\n]*\n$/.test(typed) ? `${typed.slice(0, -1)}\r` : typed);
@@ -36,10 +39,9 @@ export class TypedAhead implements TypedKeys {
   constructor(
     private readonly stdin: TypingStdin,
     private readonly write: (text: string) => void,
-    private readonly marksPastes: boolean,
   ) {
     stdin.setRawMode?.(true);
-    if (marksPastes) write(TERM_PASTE_ENABLE);
+    write(TERM_PASTE_ENABLE);
     stdin.on('data', this.onData);
     for (const end of ENDS) stdin.on(end, this.onStdinEnd);
     process.on('exit', this.giveBack);
@@ -78,7 +80,7 @@ export class TypedAhead implements TypedKeys {
     if (this.hasLetGo) return;
     const typed = this.handOver();
     if (typed) this.stdin.unshift(Buffer.from(typed));
-    if (this.marksPastes) this.write(TERM_PASTE_DISABLE);
+    this.write(TERM_PASTE_DISABLE);
     this.stdin.setRawMode?.(false);
   };
 
@@ -100,15 +102,15 @@ export class TypedAhead implements TypedKeys {
   private readonly onStdinEnd = (): void => this.onEnd?.();
 }
 
-/** Keeps what is typed from now on, in a terminal that can show the chat. Only the full screen has its pastes marked. */
-export function takeKeyboard(marksPastes: boolean): TypedAhead | undefined {
+/** Keeps what is typed from now on, in a terminal that can show the chat. */
+export function takeKeyboard(): TypedAhead | undefined {
   if (!process.stdin.isTTY || !process.stdout.isTTY || process.env['TERM'] === 'dumb') return undefined;
-  return new TypedAhead(process.stdin, (text) => { process.stdout.write(text); }, marksPastes);
+  return new TypedAhead(process.stdin, (text) => { process.stdout.write(text); });
 }
 
 /** The same before the command line has been read, when it plainly opens the full screen. */
 export function takeKeyboardAtOnce(argv: readonly string[]): TypedAhead | undefined {
   const isPlainly = (argv[0] === undefined || argv[0].startsWith('-'))
     && !argv.some((arg) => ['--inline', '--no-alt-screen', '--accessible'].includes(arg));
-  return isPlainly ? takeKeyboard(true) : undefined;
+  return isPlainly ? takeKeyboard() : undefined;
 }

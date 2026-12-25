@@ -116,7 +116,6 @@ import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
 export const MAX_TRANSCRIPT_LINES = 10_000;
 export const ESCAPE_DISAMBIGUATION_MS = 25;
 export const ESCAPE_SEQUENCE_CONTINUATION_MS = 1_000;
-export const PASTE_INACTIVITY_TIMEOUT_MS = 10_000;
 
 export type { WorkspaceModalKind } from '../commands.ts';
 

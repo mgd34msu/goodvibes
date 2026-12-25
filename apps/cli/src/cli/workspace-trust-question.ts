@@ -5,7 +5,7 @@ import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { getAutonomyLevelSpec, type AutonomyLevel } from '@goodvibes/contracts';
 import type { ParsedCliArgs } from '../cli-args.ts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
-import type { TypedAhead, TypedKeys, TypingStdin } from '../tui/typed-ahead.ts';
+import { PASTE_END, PASTE_START, type TypedAhead, type TypedKeys, type TypingStdin } from '../tui/typed-ahead.ts';
 import { getDisplayWidth } from '../tui/width.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 
@@ -53,8 +53,6 @@ function lineKeys(stdin: TypingStdin): TypedKeys {
   };
 }
 
-const PASTE_START = '\x1b[200~';
-const PASTE_END = '\x1b[201~';
 const isYesNo = (line: string): boolean => /^(y|yes|n|no)?$/i.test(line.trim());
 
 type YesNoAnswer = { readonly answer: string } | 'interrupted' | 'ended';

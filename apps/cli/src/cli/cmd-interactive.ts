@@ -704,8 +704,6 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     });
     return 0;
   }
-    const typedAhead = input.typedAhead?.handOver();
-    if (typedAhead) process.stdin.unshift(Buffer.from(typedAhead));
     return await runInlineReplSession({
       options,
       parsed,
@@ -731,6 +729,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       out,
       errOut,
       startNote: input.startNote,
+      typedAhead: input.typedAhead?.handOver(),
     });
   } finally {
     usageMachines.disconnect();

@@ -181,7 +181,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     if (earlyResult.kind === 'exit') return earlyResult.exitCode;
     parsed = earlyResult.parsed;
     if (parsed.command !== 'tui') typedAhead?.giveBack();
-    else if (canTypeAhead) typedAhead ??= takeKeyboard(!parsed.noAltScreen);
+    else if (canTypeAhead) typedAhead ??= takeKeyboard();
 
     const { isHomeReplacementReady } = await import('@goodvibes/sandbox');
     if (isHomeReplacementReady(dataDir)) {
@@ -287,7 +287,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       if (mgmtResult.kind === 'handled') return mgmtResult.exitCode;
       if (mgmtResult.kind === 'resume-tui') {
         parsed = { ...parsed, command: 'tui', resumeSessionId: mgmtResult.resumeSessionId, prompt: undefined };
-        if (canTypeAhead) typedAhead = takeKeyboard(!parsed.noAltScreen);
+        if (canTypeAhead) typedAhead = takeKeyboard();
       }
 
       // Extended subcommands (`setup`, `auth`, `ps`/`fleet`, `memory`, `knowledge`, `skills`, `hooks`, `schedules`, `workflows`, `channels`, `tailscale`, `ssh`, `cluster`, `browser`, `ci`)

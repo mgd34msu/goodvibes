@@ -260,7 +260,7 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
       if (typedEarlier === undefined) {
         stdin.write(typed);
       } else {
-        typedAhead = new TypedAhead(stdin, () => {}, true);
+        typedAhead = new TypedAhead(stdin, () => {});
         const arrives = once(stdin, 'data');
         stdin.write(typedEarlier);
         await arrives;

@@ -107,6 +107,7 @@ import {
 } from '../tui/themes.ts';
 import { expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
+import { isLineEditor, LinesTogether, PastesInLine } from './pasted-lines.ts';
 
 export interface PendingLineScopeConfirm {
   readonly approvalId: string;
@@ -168,11 +169,8 @@ export interface InlineReplSessionInput {
   readonly errOut: (s: string) => void;
   /** Said once under the status line. */
   readonly startNote?: string | undefined;
-}
-
-/** Readline's own method for all it shows, which its types leave out. */
-function hasOutputMethod(rl: object): rl is { _writeToOutput: (text: string) => void } {
-  return '_writeToOutput' in rl && typeof rl._writeToOutput === 'function';
+  /** What was typed before the chat was open. */
+  readonly typedAhead?: string | undefined;
 }
 
 export async function runInlineReplSession(input: InlineReplSessionInput): Promise<number> {
@@ -221,8 +219,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     inlineImages: false,
     ...(onInlineImage ? { onInlineImage } : {}),
   });
+  /** The line that is being written is drawn anew under what was printed since. */
+  let onPrinted: (() => void) | undefined;
   const writeInline = (chunk: string): void => {
     if (!chunk) return;
+    onPrinted?.();
     if (inlineAccessible) {
       const clean = sanitizeTerminalPlainText(chunk);
       if (!clean) return;
@@ -246,6 +247,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   };
   const writeInlineErr = (chunk: string): void => {
     if (!chunk) return;
+    onPrinted?.();
     if (inlineAccessible) {
       errOut(sanitizeTerminalPlainText(chunk));
     } else {
@@ -576,9 +578,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       getApprovals: () => activeClient.getState().approvals,
     });
 
+    const isTyped = !options.stdin && process.stdin.isTTY;
     // When its input ends, readline hands over what is in the line. In a terminal that is a line nobody has sent.
     let hasTerminalEnded = false;
-    if (!options.stdin && process.stdin.isTTY) process.stdin.once('end', () => { hasTerminalEnded = true; });
+    if (isTyped) process.stdin.once('end', () => { hasTerminalEnded = true; });
+    const typedAhead = Buffer.from(input.typedAhead ?? '');
+    if (typedAhead.length > 0) process.stdin.unshift(typedAhead);
     // In `--accessible` or `TERM=dumb` mode, disable Node readline terminal/ANSI output so screen readers
     // and dumb terminals never receive cursor-left/clear-line escape sequences.
     const rl = createInterface({
@@ -605,20 +610,34 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const [, name, rest] = /^\/([\w-]*)(\s)?/.exec(line) ?? [];
       return name !== undefined && (rest ? slashMap.has(name) : [...slashMap.keys()].some((known) => known.startsWith(name)));
     };
-    // A secret answer is typed hidden; readline writes everything it shows through this one method.
-    if (hasOutputMethod(rl)) {
+    let pastes: PastesInLine | undefined;
+    if (isLineEditor(rl)) {
+      // A secret answer is typed hidden; readline writes everything it shows through this one method.
       const writeEcho = rl._writeToOutput.bind(rl);
       rl._writeToOutput = (text: string): void => {
         const isHidden = lineAsked ? lineAsked.isHidden : secretAsked() && !isCommandBegun(rl.line);
-        if (!isHidden || text === '\n' || text === '\r\n') {
-          writeEcho(text);
-          return;
-        }
-        const prompt = rl.getPrompt();
-        const typed = text.startsWith(prompt) ? text.slice(prompt.length) : text;
-        writeEcho(`${text.startsWith(prompt) ? prompt : ''}${'•'.repeat(typed.length)}`);
+        const prompt = text.startsWith(rl.getPrompt()) ? rl.getPrompt() : '';
+        writeEcho(isHidden ? `${prompt}${text.slice(prompt.length).replace(/[^\r\n]/g, '•')}` : text);
       };
+      if (isTyped && !inlineAccessible) {
+        pastes = new PastesInLine(rl, process.stdin, typedAhead.length, (text) => { process.stdout.write(text); });
+        onPrinted = () => { rl.prevRows = 0; };
+        // Readline stops reading when the program goes on after Ctrl+Z.
+        rl.on('SIGCONT', () => rl.resume());
+      }
     }
+    /** The terminal itself shows and edits the line of `--accessible`, and hands it over whole. */
+    const linesTogether = isTyped && inlineAccessible
+      ? new LinesTogether(process.stdin, () => {
+          writeInline('\n[Not sent yet. Enter sends these lines together, Ctrl+C throws them away.]\n');
+          safePrompt();
+        })
+      : undefined;
+    /** Puts a text into the line, to be sent with Enter. */
+    const putInLine = (text: string): void => {
+      if (pastes) pastes.insert(text);
+      else rl.write(text);
+    };
 
     const readAccessibleLine = (): Promise<string | null> => {
       if (queuedAccessibleLines.length > 0) {
@@ -697,8 +716,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
 
     const askLine: LineTerminal['ask'] = async (question, { isHidden = false, signal }) => {
       if (signal.aborted) return undefined;
-      const isTyped = !options.stdin && process.stdin.isTTY && queuedAccessibleLines.length === 0;
-      if (inlineAccessible && isHidden && isTyped) return readHiddenLine(question, signal);
+      if (inlineAccessible && isHidden && isTyped && queuedAccessibleLines.length === 0) return readHiddenLine(question, signal);
       const { promise, resolve } = Promise.withResolvers<string | undefined>();
       const giveUp = (): void => resolve(undefined);
       signal.addEventListener('abort', giveUp, { once: true });
@@ -1448,7 +1466,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         });
         if (!inlineAccessible) safePrompt();
       } else if (pickedAction?.kind === 'prefill' && !inlineAccessible) {
-        rl.write(pickedAction.text);
+        putInLine(pickedAction.text);
       }
     };
 
@@ -1464,7 +1482,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           accessible: inlineAccessible,
         });
         if (!picked) return null;
-        const cleanLine = stripAllAnsi(picked.label).replace(/[\r\n]+/g, ' ');
+        const cleanLine = stripAllAnsi(liveHistory[Number(picked.id)] ?? '');
         if (inlineAccessible) {
           writeInline(`Selected history: ${cleanLine}\nRun this line? (y/N): `);
           const confirm = await readAccessibleLine();
@@ -1489,7 +1507,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         if (!inlineAccessible) safePrompt();
       } else if (pickedAction?.kind === 'prefill' && !inlineAccessible) {
         // Load into prompt buffer for inspection/editing before pressing Enter
-        rl.write(pickedAction.line);
+        putInLine(pickedAction.line);
       }
     };
 
@@ -1504,7 +1522,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     } | null = null;
     // Live keypress shortcuts on interactive TTY (case-sensitive grace-windowed y/a/w/n approval, Shift+Tab w/ 2-step yolo confirm, Ctrl+K/Ctrl+P palette, Ctrl+R history, Ctrl+O/F2 fleet)
     const onKeypress = (ch: string, key?: { name?: string; shift?: boolean; ctrl?: boolean; meta?: boolean }): void => {
-      if (rlClosed || modalActive || lineAsked || !key) return;
+      if (rlClosed || modalActive || lineAsked || pastes?.isComing || !key) return;
       inlineKeypressSeq += 1;
       const myKeypressSeq = inlineKeypressSeq;
       const now = Date.now();
@@ -1686,14 +1704,18 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         return;
       }
       if (history[0]) {
-        const clean = redactCommandLineForHistory(history[0], slashMap);
-        history[0] = clean;
-        liveHistory.unshift(clean);
+        liveHistory.unshift(redactCommandLineForHistory(pastes?.unfold(history[0]) ?? history[0], slashMap));
         if (liveHistory.length > 500) liveHistory.length = 500;
+        history[0] = redactCommandLineForHistory(history[0], slashMap);
       }
     });
 
     const onSigint = (): void => {
+      if (linesTogether?.drop()) {
+        writeInline('\n[Thrown away]\n');
+        safePrompt();
+        return;
+      }
       if (modalActive) {
         if (inlineAccessible && pendingAccessibleLineResolver) {
           const resolve = pendingAccessibleLineResolver;
@@ -1843,8 +1865,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           }
         });
     };
-    rl.on('line', (line) => {
+    rl.on('line', (typed) => {
       if (hasTerminalEnded) return;
+      const line = linesTogether ? linesTogether.take(typed) : pastes?.unfold(typed) ?? typed;
+      if (line === undefined) return;
       if (inlineAccessible) {
         if (pendingAccessibleLineResolver) {
           const resolve = pendingAccessibleLineResolver;
@@ -1869,6 +1893,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     });
     rl.on('close', () => {
       rlClosed = true;
+      linesTogether?.drop();
       lineAsked?.take(undefined);
       // The hidden field of `--accessible` reads by itself.
       if (typedSecret) runningCommand?.abort();

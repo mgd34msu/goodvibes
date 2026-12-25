@@ -21,6 +21,7 @@ export {
   applyShellSnapshot,
   backgroundWorkLine,
   createInitialClientState,
+  elsewhereLine,
   isStopping,
   suggestedNextMessage,
   type ApplyEventOptions,

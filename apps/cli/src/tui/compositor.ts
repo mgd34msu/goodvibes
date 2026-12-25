@@ -1,4 +1,4 @@
-import type { ApprovalRecord, AutonomyLevel, FleetNodeRecord, PermissionMode, QueuedMessageRecord } from '@goodvibes/contracts';
+import { shownMessage, type ApprovalRecord, type AutonomyLevel, type FleetNodeRecord, type PermissionMode, type QueuedMessageRecord } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { approvalChoices, approvalDetailLabel } from '@goodvibes/client-runtime';
 import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
@@ -1573,7 +1573,7 @@ export function buildScreenFrame(
   if (state.queued.length > 0) {
     const preview = state.queued
       .slice(0, 2)
-      .map((q, i) => `#${i + 1} ${truncateDisplay(singleLine(q.content), 36)}`)
+      .map((q, i) => `#${i + 1} ${truncateDisplay(singleLine(shownMessage(q)), 36)}`)
       .join(' · ');
     footerPreRows.push(
       fitDisplayWidth(`   ${fg(tokens.accent)}▸ Queued (${state.queued.length}):${rst} ${fg(tokens.textMuted)}${preview}${rst}`, cols),

@@ -53,6 +53,7 @@ import {
   sessionFolder,
   sessionFolderHere,
   shownBackgroundWork,
+  shownElsewhere,
   stopKey,
   type ActiveWorkspaceModal,
   type TuiSessionState,
@@ -211,7 +212,7 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.query}|${wm.selectedIndex}|${list.length}|${list[0]?.key ?? ''}|${list[list.length - 1]?.key ?? ''}`;
     }
     case 'mcp':
-      return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${wm.servers.map((sv) => `${sv.id}:${sv.status}:${sv.toolCount}`).join(',')}|${wm.confirmRemoveId ?? ''}|${wm.editingId ?? ''}|${wm.formField}|${wm.form.name}|${wm.form.scope}|${wm.form.transport}|${wm.form.target}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${JSON.stringify(wm.servers)}|${wm.confirmRemoveId ?? ''}|${wm.editingId ?? ''}|${wm.formField}|${wm.form.name}|${wm.form.scope}|${wm.form.otherProject ?? ''}|${wm.form.transport}|${wm.form.target}|${wm.statusNotice ?? ''}`;
     case 'model':
       return `${base}|${wm.models.length}|${wm.selectedProvider ?? ''}|${wm.query}|${wm.categoryFilter}|${wm.availableOnly ? 1 : 0}|${wm.groupBy}|${wm.selectedIndex}|${wm.refreshing ? 1 : 0}|${wm.fetchedAt ?? ''}|${wm.loadTicket}|${wm.statusNotice ?? ''}`;
     case 'providers':
@@ -598,7 +599,7 @@ function buildWorkspaceModalLayerUncached(
       query: wm.query,
       selectedIndex: wm.selectedIndex,
       ...(wm.confirmAction ? { confirmAction: wm.confirmAction } : {}),
-      ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
+      ...(wm.statusNotice ? { statusNotice: wm.statusNotice, statusFailed: wm.statusFailed } : {}),
       isLight,
       tokens,
     });
@@ -665,6 +666,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
   const cur = getActiveSession(s);
   const nextMessage = offeredNextMessage(s);
   const backgroundWork = shownBackgroundWork(s);
+  const elsewhere = shownElsewhere(s);
   const isBeingStopped = isStopping(st, s.activeSessionId);
   const pendingApproval = st.approvals.find(
     (a) => a.sessionId === s.activeSessionId && !s.resolvingApprovalIds.has(a.id),
@@ -765,7 +767,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
               // In an agent's session Esc goes back, and Ctrl+C leaves.
               ...(isBeingStopped || stopKey(s) !== 'esc' ? {} : { throbberKey: { key: 'esc', does: 'stop' } }),
             }
-          : {}),
+          : elsewhere !== undefined ? { throbberText: elsewhere } : {}),
     },
     splash: {
       workingDir: sessionFolder(s),

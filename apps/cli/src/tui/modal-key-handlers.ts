@@ -17,7 +17,6 @@ import {
   clearModalConfirm,
   getSettingsTopics,
   loadResourceInspector,
-  mapRpcMcpServerEntry,
 } from './modal-keys/loaders.ts';
 import {
   handleDriversModalKey,
@@ -56,7 +55,6 @@ export {
   getSettingsTopics,
   handleHostsModalHit,
   loadResourceInspector,
-  mapRpcMcpServerEntry,
   openChangesModal,
   openHostsWorkspaceModal,
   showSelectedChange,

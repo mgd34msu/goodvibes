@@ -84,6 +84,8 @@ export interface OpenTurnHost {
   readonly heardAt: () => number;
   /** Whether a command of an earlier turn still runs. */
   readonly hasEarlierCommand: () => boolean;
+  /** The agent ends each reply with a `usage_update`. Of any other, a text may be the end. */
+  readonly tellsReplyEnd: boolean;
   readonly showHelper: (helper: AcpHelper) => void;
   /** The turn ends without this command. `isExpected`: the agent still waits for it. */
   readonly leaveCommand: (callId: string, isExpected: boolean) => void;
@@ -145,6 +147,15 @@ export class OpenTurn {
     this.stopChecking();
   }
 
+  /** Call instead for a turn the agent began by itself: only what it still does holds that one. */
+  wentOnByItself(): void {
+    this.isAnswered = true;
+    this.isReplyOpen = !this.host.tellsReplyEnd;
+    this.watchCommands();
+    this.endSoon();
+    void this.readHelpers(false);
+  }
+
   outcome(stopReason: string): AcpPromptFailure | undefined {
     const outcome = this.watch?.outcome(stopReason);
     return outcome === 'completed' ? undefined : outcome;
@@ -173,7 +184,7 @@ export class OpenTurn {
     }
     if (kind === 'tool_call' || kind === 'tool_call_update') this.noteHelperCall(String(update['toolCallId'] ?? ''));
     if (this.isOutput(update)) {
-      this.isReplyOpen = true;
+      this.isReplyOpen = this.host.tellsReplyEnd || kind !== 'agent_message_chunk';
       this.stopChecking();
     }
     this.endSoon();

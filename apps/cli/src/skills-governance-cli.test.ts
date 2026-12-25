@@ -280,7 +280,8 @@ describe('CLI /skills slash command, goodvibes skills subcommand, and TUI Skills
       const initialScreen = gridText(ctrl!);
       expect(initialScreen).toContain('Workspace Skills');
       expect(initialScreen).toContain('Draft Ops');
-      expect(initialScreen).toContain('draft, disabled');
+      expect(initialScreen).toContain('draft-ops, all projects');
+      expect(initialScreen).toContain('Status: draft · disabled');
       expect(initialScreen).toContain('Ctrl+T: toggle on/off');
 
       // Enter previews disabled/draft skill using allowUnapproved: true
@@ -294,21 +295,21 @@ describe('CLI /skills slash command, goodvibes skills subcommand, and TUI Skills
       await flushMicrotasks();
       expect(client.calls.some((c) => c.method === 'skills.governance' && c.params['id'] === 'draft-ops' && c.params['enabled'] === true)).toBe(true);
       expect(gridText(ctrl!)).toContain('Draft Ops: enabled');
-      expect(gridText(ctrl!)).toContain('draft, enabled');
+      expect(gridText(ctrl!)).toContain('Status: draft · enabled');
 
       // Ctrl+A (\x01) approves skill and refreshes list
       ctrl!.feedInput('\x01');
       await flushMicrotasks();
       expect(client.calls.some((c) => c.method === 'skills.governance' && c.params['id'] === 'draft-ops' && c.params['reviewState'] === 'approved')).toBe(true);
       expect(gridText(ctrl!)).toContain('Draft Ops: approved');
-      expect(gridText(ctrl!)).toContain('approved, enabled');
+      expect(gridText(ctrl!)).toContain('Status: approved · enabled');
 
       // Ctrl+X (\x18) rejects skill and refreshes list
       ctrl!.feedInput('\x18');
       await flushMicrotasks();
       expect(client.calls.some((c) => c.method === 'skills.governance' && c.params['id'] === 'draft-ops' && c.params['reviewState'] === 'rejected')).toBe(true);
       expect(gridText(ctrl!)).toContain('Draft Ops: rejected');
-      expect(gridText(ctrl!)).toContain('rejected, enabled');
+      expect(gridText(ctrl!)).toContain('Status: rejected · enabled');
 
       ctrl!.exit();
       await loop;

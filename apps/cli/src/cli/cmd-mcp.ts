@@ -132,6 +132,10 @@ export async function handlePreDaemonMcpAndPluginCommand(input: {
           },
           fn,
         ),
+      reloadRunningService: async () => {
+        if (parsed.standalone || !(await readLiveDiscovery(dataDir))) return;
+        await invokeOneShotDaemonRpc({ method: 'plugins.reload', params: {}, standalone: false, dataDir, requireLiveDaemon: true });
+      },
     });
   }
 

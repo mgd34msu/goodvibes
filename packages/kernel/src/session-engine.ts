@@ -24,6 +24,7 @@ import {
   type FleetNodeRecord,
   type MessageRecord,
   type OptionValue,
+  type OwnTurnReason,
   type PermissionMode,
   type ProjectRecord,
   type QueuedMessageRecord,
@@ -35,6 +36,7 @@ import {
   type TurnUsage,
   unrefTimer,
   answerProblem,
+  ruleNoteId,
 } from '@goodvibes/contracts';
 import {
   checkOwnerApproval,
@@ -46,10 +48,12 @@ import {
   type KeptAnswer,
   type OwnerApproval,
   type RequestContext,
+  type RuleWarning,
   type TurnInputParty,
 } from '@goodvibes/policy';
 import { readTurnContinuation, type EventSink, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
 import { copyModelConversation } from './model-conversation.ts';
+import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 
 /**
  * Clean module-load AsyncLocalStorage snapshot used to detach global outbox draining
@@ -120,6 +124,8 @@ export interface TurnExecutionContext {
   readonly explicitOwnerTurn: boolean;
   /** Set when GoodVibes itself asks to go on with work that was cut off. */
   readonly continuation?: TurnContinuation | undefined;
+  /** Set when the outside program went on by itself. */
+  readonly ownTurn?: OwnTurnReason | undefined;
   readonly signal: AbortSignal;
 }
 
@@ -129,6 +135,8 @@ export interface PreHookOutcome {
   readonly reason?: string | undefined;
   readonly updatedInput?: Readonly<Record<string, unknown>> | undefined;
   readonly additionalContext?: string | undefined;
+  /** What the rules of hook packs say about a call that goes on. */
+  readonly warnings?: readonly RuleWarning[] | undefined;
 }
 
 export interface PostHookOutcome {
@@ -282,6 +290,7 @@ export class SessionEngine {
   private turnExecutor?: TurnExecutor | undefined;
   private lifecycleHooks?: SessionLifecycleHooks | undefined;
   private newSessionOptions?: NewSessionOptions | undefined;
+  private ownTurns?: OwnTurnOwner | undefined;
   private isSessionPaused?: ((sessionId: string) => boolean) | undefined;
   private isSessionTerminated?: ((sessionId: string) => boolean) | undefined;
   private approvalTruthCallback?: ((info: {
@@ -333,6 +342,10 @@ export class SessionEngine {
   /** What a new session starts with for the model of its program, unless the one who makes it says so. */
   setNewSessionOptions(fn: NewSessionOptions): void {
     this.newSessionOptions = fn;
+  }
+
+  setOwnTurnOwner(owner: OwnTurnOwner): void {
+    this.ownTurns = owner;
   }
 
   /** Whether the session's turn is being worked on; one that waits for a free place isn't yet. */
@@ -854,6 +867,34 @@ export class SessionEngine {
     return true;
   }
 
+  /**
+   * Shows a turn the outside program began by itself, or lets it wait behind the one that runs. Without
+   * `turnId` it waits; `undefined` when the session takes no turn any more.
+   */
+  startOwnTurn(sessionId: string, request: OwnTurnRequest): { readonly turnId?: string | undefined } | undefined {
+    const session = this.sink.getSession(sessionId);
+    if (!session || session.status === 'closed' || this.isSessionTerminated?.(sessionId)) return undefined;
+    const { messageId, driverId, reason, content } = request;
+    const known = this.sink.getMessage(messageId);
+    if (known) return { turnId: known.turnId };
+    const queued = this.sink.listQueued(sessionId);
+    if (queued.some((item) => item.id === messageId)) return {};
+    if (session.status === 'idle' && !session.activeTurnId && !this.isSessionPaused?.(sessionId)) {
+      return this.startTurnInternal(session, content, undefined, false, undefined, undefined, request);
+    }
+    const last = queued.at(-1);
+    this.sink.enqueueQueuedMessage({
+      id: messageId,
+      sessionId,
+      content,
+      writtenWith: { driverId, options: [] },
+      ownTurn: storedOwnTurn(reason),
+      position: last ? last.position + 1 : 0,
+      createdAt: Date.now(),
+    });
+    return {};
+  }
+
   steerMessage(
     sessionId: string,
     content: string,
@@ -894,21 +935,27 @@ export class SessionEngine {
     if (session.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
     const trimmed = content.trim();
     if (!trimmed) throw new Error('Queued message content cannot be empty');
-    const exists = this.sink.listQueued(sessionId).some((q) => q.id === itemId);
-    if (!exists) return false;
+    const item = this.sink.listQueued(sessionId).find((q) => q.id === itemId);
+    if (!item) return false;
+    if (item.ownTurn) throw new Error('The program goes on with this by itself. It is not a message that can be edited.');
     this.sink.commit([{ event: { type: 'queue.edited', sessionId, itemId, content: trimmed }, sessionId }]);
     return true;
   }
 
   deleteQueuedMessage(sessionId: string, itemId: string): boolean {
     if (this.sink.getSession(sessionId)?.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
-    if (!this.sink.listQueued(sessionId).some((q) => q.id === itemId)) return false;
+    const item = this.sink.listQueued(sessionId).find((q) => q.id === itemId);
+    if (!item) return false;
     this.sink.commit([{ event: { type: 'queue.deleted', sessionId, itemId }, sessionId }]);
+    if (item.ownTurn) this.ownTurns?.dropped(itemId);
     return true;
   }
 
-  /** Stop the running turn. */
+  /** Stop the running turn. What the program began by itself and still waits to be shown goes with it. */
   cancelTurn(sessionId: string): boolean {
+    if (this.sink.getSession(sessionId)?.status !== 'closed') {
+      for (const item of this.sink.listQueued(sessionId)) if (item.ownTurn?.isHeld) this.deleteQueuedMessage(sessionId, item.id);
+    }
     const stopped = this.interruptTurn(sessionId);
     if (stopped) this.stops.set(sessionId, this.stopCount(sessionId) + 1);
     return stopped;
@@ -952,11 +999,12 @@ export class SessionEngine {
   private startTurnInternal(
     session: SessionRecord, content: string, dequeuedItemId?: string,
     explicitOwnerTurn = dequeuedItemId === undefined, attachments?: readonly AttachmentRecord[],
-    continuation?: TurnContinuation,
+    continuation?: TurnContinuation, ownTurn?: Omit<OwnTurnRequest, 'content'>,
   ): { readonly userMessageId: string; readonly assistantMessageId: string; readonly turnId: string } {
     const now = Date.now();
     const turnId = randomUUID();
-    const userMessageId = dequeuedItemId ?? randomUUID();
+    const userMessageId = dequeuedItemId ?? ownTurn?.messageId ?? randomUUID();
+    const driverId = ownTurn?.driverId ?? session.driverId;
     const assistantMessageId = randomUUID();
     const resolvedAttachments = attachments ?? (dequeuedItemId ? this.sink.getQueuedAttachments(dequeuedItemId) : undefined);
     const written = dequeuedItemId ? this.sink.getQueuedChoice(dequeuedItemId) : undefined;
@@ -968,8 +1016,9 @@ export class SessionEngine {
       id: userMessageId, sessionId: session.id, turnId,
       ...(parentMessage ? { parentId: parentMessage.id } : {}),
       ...(activeBranchId ? { branchId: activeBranchId } : {}),
-      role: 'user', content, driverId: session.driverId, deliveryState: 'sent',
+      role: 'user', content, driverId, deliveryState: 'sent',
       ...(resolvedAttachments && resolvedAttachments.length > 0 ? { attachments: [...resolvedAttachments] } : {}),
+      ...(ownTurn ? { ownTurn: storedOwnTurn(ownTurn.reason) } : {}),
       createdAt: now, updatedAt: now,
     };
     const events: Array<{ readonly event: Parameters<EventSink['commit']>[0][number]['event']; readonly sessionId: string }> = [];
@@ -985,7 +1034,7 @@ export class SessionEngine {
           turnId,
           userMessageId,
           assistantMessageId,
-          driverId: session.driverId,
+          driverId,
           ...(activeBranchId ? { branchId: activeBranchId } : {}),
         },
         sessionId: session.id,
@@ -997,7 +1046,7 @@ export class SessionEngine {
             id: `session:${session.id}`,
             sessionId: session.id,
             kind: 'session',
-            driverId: session.driverId,
+            driverId,
             label: session.title,
             status: 'running',
             isBackgroundService: false,
@@ -1023,6 +1072,7 @@ export class SessionEngine {
           ...(resolvedAttachments && resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
           ...(options && options.length > 0 ? { options } : {}),
           ...(continuation ? { continuation } : {}),
+          ...(ownTurn ? { ownTurn: ownTurn.reason } : {}),
         },
       },
     ]);
@@ -1156,6 +1206,7 @@ export class SessionEngine {
           ...(error !== undefined ? { error } : {}),
           finishedAt: Date.now(),
           ...(kept ? { output: describeToolOutput(kept) } : {}),
+          ...(output?.files?.length ? { attachments: [...output.files] } : {}),
         },
         sessionId,
         ...(kept ? { toolOutput: kept.text } : {}),
@@ -1243,6 +1294,7 @@ export class SessionEngine {
           ...(result.error !== undefined ? { error: result.error } : {}),
           finishedAt,
           ...(kept ? { output: describeToolOutput(kept) } : {}),
+          ...(result.output?.files?.length ? { attachments: [...result.output.files] } : {}),
         },
         sessionId,
         ...(kept ? { toolOutput: kept.text } : {}),
@@ -1417,10 +1469,21 @@ export class SessionEngine {
     if (this.isSessionTerminated?.(sessionId)) return false;
     const session = this.sink.getSession(sessionId);
     if (!session || session.status !== 'idle') return false;
-    const next = this.sink.listQueued(sessionId)[0];
-    if (!next) return false;
-    this.startTurnInternal(session, next.content, next.id, false, next.attachments);
-    return true;
+    for (const next of this.sink.listQueued(sessionId)) {
+      const { id: messageId, ownTurn: reason } = next;
+      if (!reason) {
+        this.startTurnInternal(session, next.content, messageId, false, next.attachments);
+        return true;
+      }
+      const driverId = this.sink.getQueuedChoice(messageId)?.driverId ?? session.driverId;
+      const ownTurn = this.ownTurns?.ready(sessionId, { messageId, driverId, reason, content: next.content });
+      if (ownTurn) {
+        this.startTurnInternal(session, ownTurn.content, messageId, false, undefined, undefined, ownTurn);
+        return true;
+      }
+      this.sink.commit([{ event: { type: 'queue.deleted', sessionId, itemId: messageId }, sessionId }]);
+    }
+    return false;
   }
 
   private drainNextQueuedTurn(sessionId: string): void {
@@ -1497,6 +1560,7 @@ export class SessionEngine {
     let effectiveExactMatchFields = input.exactMatchFields;
     let effectiveStripQuotedFields = input.stripQuotedFields;
     let hookAdditionalContext: string | undefined;
+    let hookWarnings: readonly RuleWarning[] = [];
     const metaKey = SessionEngine.toolMetaKey(input.sessionId, input.turnId, input.callId);
     const recordToolExecMeta = (): void => {
       const rawCmd = effectiveCommand ?? (typeof effectiveRawInput?.['command'] === 'string' ? effectiveRawInput['command'] : undefined);
@@ -1584,6 +1648,7 @@ export class SessionEngine {
         if (hookRes.additionalContext) {
           hookAdditionalContext = hookRes.additionalContext;
         }
+        hookWarnings = hookRes.warnings ?? [];
         if (hookRes.decision === 'ask') {
           hookRequestedAsk = true;
           hookAskReason = hookRes.reason ?? 'Pre-tool hook requested owner confirmation';
@@ -1669,6 +1734,10 @@ export class SessionEngine {
       });
     }
     if (decision.action === 'deny') return { allowed: false, scope: 'once', reason: decision.reason, ...hookExtras };
+    // Once for a turn, however many calls a rule is about.
+    for (const { id, text } of [...hookWarnings, ...(decision.warnings ?? [])]) {
+      this.addNote({ sessionId: this.userSessionOf(input.sessionId), id: ruleNoteId(input.turnId, id), text, tone: 'plain' });
+    }
     const meta = this.activeToolMeta.get(metaKey);
     if (decision.deletes && meta) {
       this.activeToolMeta.set(metaKey, { ...meta, deletes: decision.deletes });
@@ -2383,6 +2452,7 @@ export class SessionEngine {
     const attachments = Array.isArray(rawAtts) ? (rawAtts as AttachmentRecord[]) : undefined;
     const options = OptionValueSchema.array().safeParse(row.payload['options']).data;
     const continuation = readTurnContinuation(row.payload['continuation']);
+    const ownTurn = readOwnTurn(row.payload['ownTurn']);
     const session = this.sink.getSession(sessionId);
     if (!session || session.status === 'closed' || session.status === 'suspended' || session.activeTurnId !== turnId) {
       this.sink.markOutboxDone(row.id);
@@ -2395,7 +2465,8 @@ export class SessionEngine {
     this.activeTurnEffectIds.set(turnKey, row.id);
     try {
       let effectivePrompt = prompt;
-      if (this.lifecycleHooks?.onPreTurn) {
+      // A hook changes or refuses what is sent, and a turn the program already does is sent nothing.
+      if (this.lifecycleHooks?.onPreTurn && !ownTurn?.isHeld) {
         try {
           const project = this.sink.listProjects().find((p) => p.id === session.projectId);
           const hookRes = await this.lifecycleHooks.onPreTurn({
@@ -2452,6 +2523,7 @@ export class SessionEngine {
         ...(options ? { options } : {}),
         explicitOwnerTurn,
         ...(continuation ? { continuation } : {}),
+        ...(ownTurn ? { ownTurn } : {}),
         signal: controller.signal,
       });
       if (this.disposed || this.sink.isClosed()) return;
@@ -2492,7 +2564,7 @@ export class SessionEngine {
       const hasExecutedTools =
         this.turnsWithExecutedTools.has(SessionEngine.turnKey(sessionId, turnId))
         || ((this.sink.getMessage(assistantMessageId)?.tools?.length ?? 0) > 0);
-      const isRetryable = isTransientEffectError(error) && !hasExecutedTools;
+      const isRetryable = isTransientEffectError(error) && !hasExecutedTools && !ownTurn?.isHeld;
       if (isRetryable) {
         const outcome = this.sink.retryOrDeadLetterOutbox(
           row.id,

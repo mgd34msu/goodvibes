@@ -832,7 +832,7 @@ export function createDaemonDrivers(deps: {
     const directToolsRegistry = new Proxy(tools, {
       get(target, prop, receiver) {
         if (prop === 'list') {
-          return () => target.listDirectTools();
+          return (sessionId?: string) => target.listDirectTools(sessionId);
         }
         const value: unknown = Reflect.get(target, prop, receiver);
         return typeof value === 'function'
@@ -1440,7 +1440,9 @@ export function attachDistributedAndExecutionServices(
   daemonCtx: DaemonContext,
   cleanupRefs?: { execution: DaemonContext['execution'] } | undefined,
 ): void {
-  daemonCtx.clusterBridges = createDaemonClusterBridges(() => daemonCtx);
+  const clusterBridges = createDaemonClusterBridges(() => daemonCtx);
+  daemonCtx.clusterBridges = clusterBridges;
+  daemonCtx.programActivities.stopElsewhere = clusterBridges.stopElsewhere;
   daemonCtx.handoffV2 = createDaemonHandoffV2Service(daemonCtx);
   daemonCtx.shareAndRooms = createDaemonShareAndRoomsService(daemonCtx);
   daemonCtx.oidcAuth = createDaemonOidcAuthService(daemonCtx);

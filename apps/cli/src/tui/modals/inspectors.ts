@@ -386,6 +386,8 @@ export function buildShortcutsHelpModal(input: {
 
 export interface ResourceInspectorItem {
   readonly id: string;
+  /** The folder of the project a skill is for; empty for all. */
+  readonly project?: string | undefined;
   readonly label: string;
   readonly desc?: string | undefined;
   readonly right?: string | undefined;

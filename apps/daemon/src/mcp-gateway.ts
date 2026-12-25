@@ -21,6 +21,7 @@ import {
   reclampSessionCeilingForLiveGlobal,
 } from './auth-principals.ts';
 import type { DaemonContext, McpClientEntry } from './daemon-context.ts';
+import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers } from './http/shared.ts';
 import {
@@ -30,6 +31,7 @@ import {
   SandboxedHtmlHardeningError,
   SandboxedHtmlTooLargeError,
 } from './mcp-app-html.ts';
+import { projectFolderOf } from './work-project.ts';
 
 // ---------------------------------------------------------------------------
 // Upstream MCP Gateway (`/mcp/up/:name`) & Opaque-Origin MCP Apps Route
@@ -423,7 +425,9 @@ export class McpUpstreamGateway {
    */
   buildExternalDriverMcpSpecs(sessionId: string): DriverMcpServerSpec[] {
     const out: DriverMcpServerSpec[] = [];
-    for (const [serverName] of this.daemon.mcpClients.entries()) {
+    const project = projectFolderOf(this.daemon.sink, sessionId);
+    for (const [serverName, entry] of this.daemon.mcpClients.entries()) {
+      if (entry.project !== undefined && entry.project !== project) continue;
       const minted = this.getOrMintToken(sessionId, serverName);
       if (!minted) continue;
       out.push({
@@ -466,6 +470,9 @@ export class McpUpstreamGateway {
     if (pending) {
       await pending.catch(() => {});
     }
+    if (this.daemon.mcpClients.get(serverName)?.client.endedBecause !== undefined) {
+      await this.daemon.whenToolsReady([`mcp:${serverName}:`], AbortSignal.timeout(MCP_RESTART_WAIT_MS));
+    }
   }
 
   private async handleGatewayJsonRpc(
@@ -495,7 +502,8 @@ export class McpUpstreamGateway {
       return jsonRpcResult(id, {});
     }
     if (method === 'tools/list') {
-      const rawTools = await entry.client.listRawTools();
+      const offered = new Set(entry.toolNames.map((name) => readToolNameSuffix(name, record.serverName)));
+      const rawTools = (await entry.client.listRawTools()).filter((tool) => offered.has(tool.name));
       const safeTools = rawTools.map((t) => ({
         name: t.name,
         ...(t.title ? { title: t.title } : {}),
@@ -602,7 +610,11 @@ export class McpUpstreamGateway {
         ...(isolateNetwork ? { isolateNetwork: true } : {}),
       });
       return jsonRpcResult(id, {
-        content: [{ type: 'text', text: res.ok ? res.output : (res.error || res.output || 'MCP tool call failed') }],
+        content: [
+          { type: 'text', text: res.ok ? res.output : (res.error || res.output || 'MCP tool call failed') },
+          ...(res.images ?? []).filter((image) => image.mimeType.startsWith('image/'))
+            .map((image) => ({ type: 'image', data: image.dataBase64, mimeType: image.mimeType })),
+        ],
         isError: !res.ok,
       });
     }

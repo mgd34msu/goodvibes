@@ -478,31 +478,26 @@ describe('mod-skills discovery, deltas, and ledger', () => {
       expect(userIdx).toBe(4);
       expect(roots.slice(0, userIdx).every((r) => r.tier === 'workspace')).toBe(true);
 
-      // 2. Single-pass multi-project autoDiscover keeps proj1's workspace `deploy` over user `deploy`
+      // 2. proj1 gets its own `deploy`, proj2 the user's
+      const offered = (from: SkillRegistry, project: string): readonly string[] =>
+        from.list({ onlyEnabled: true, project }).map((s) => s.description).sort();
+      const ofProj1 = ['Project 1 workspace deploy', 'User-only helper'];
+      const ofProj2 = ['Project 2 workspace lint', 'User-only helper', 'User-tier deploy fallback'];
       const reg = new SkillRegistry(db);
       const firstScan = reg.autoDiscover({ projectRoots: [proj1, proj2], dataDir });
-      expect(firstScan.map((s) => s.id).sort()).toEqual(['deploy', 'lint', 'user-only']);
-      const deploySkill = reg.list().find((s) => s.id === 'deploy');
-      expect(deploySkill?.sourceTier).toBe('workspace');
-      expect(deploySkill?.description).toBe('Project 1 workspace deploy');
+      expect(firstScan.map((s) => s.id).sort()).toEqual(['deploy', 'deploy', 'lint', 'user-only']);
+      expect(offered(reg, proj1)).toEqual(ofProj1);
+      expect(offered(reg, proj2)).toEqual(ofProj2);
 
-      // 3. Approve `deploy`, then re-run BOTH multi-project autoDiscover AND sequential proj2-only autoDiscover
-      reg.setGovernance('deploy', { reviewState: 'approved', enabled: true });
-
+      // 3. Another scan of both, or of proj2 alone, changes nothing for proj1
       reg.autoDiscover({ projectRoots: [proj1, proj2], dataDir });
-      expect(reg.list().find((s) => s.id === 'deploy')?.reviewState).toBe('approved');
-      expect(reg.list().find((s) => s.id === 'deploy')?.sourceTier).toBe('workspace');
-
-      // Sequential single-project scan for proj2 MUST NOT let <dataDir>/skills overwrite/demote proj1's workspace skill
       reg.autoDiscover({ projectRoot: proj2, dataDir });
-      expect(reg.list().find((s) => s.id === 'deploy')?.reviewState).toBe('approved');
-      expect(reg.list().find((s) => s.id === 'deploy')?.sourceTier).toBe('workspace');
-      expect(reg.list().find((s) => s.id === 'deploy')?.description).toBe('Project 1 workspace deploy');
+      expect(offered(reg, proj1)).toEqual(ofProj1);
 
-      // 4. Reloaded SQLite registry also retains approved status and workspace tier
+      // 4. Nor does a restart
       const reloaded = new SkillRegistry(db);
-      expect(reloaded.list().find((s) => s.id === 'deploy')?.reviewState).toBe('approved');
-      expect(reloaded.list().find((s) => s.id === 'deploy')?.sourceTier).toBe('workspace');
+      expect(offered(reloaded, proj1)).toEqual(ofProj1);
+      expect(offered(reloaded, proj2)).toEqual(ofProj2);
 
       // 5. skills.discover RPC supports projectRoots array cleanly
       const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
@@ -512,8 +507,7 @@ describe('mod-skills discovery, deltas, and ledger', () => {
         publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
       });
       await rpcs.get('skills.discover')!({ projectRoots: [proj1, proj2], dataDir });
-      expect(reloaded.list().find((s) => s.id === 'deploy')?.reviewState).toBe('approved');
-      expect(reloaded.list().find((s) => s.id === 'deploy')?.sourceTier).toBe('workspace');
+      expect(offered(reloaded, proj1)).toEqual(ofProj1);
       await mod.dispose?.();
     } finally {
       db.close();

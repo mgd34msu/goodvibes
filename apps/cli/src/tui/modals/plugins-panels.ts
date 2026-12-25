@@ -25,6 +25,8 @@ import { getDisplayWidth, wrapAnsiLine } from '../width.ts';
 
 export interface PluginModalEntry {
   readonly id: string;
+  /** What kind of bundle it comes from; none for a plugin. */
+  readonly kind?: string | undefined;
   readonly name?: string | undefined;
   readonly version?: string | undefined;
   readonly state: string;
@@ -55,6 +57,8 @@ export type PluginManagerListItem =
 export interface PluginConfirmAction {
   readonly kind: 'unload' | 'trust';
   readonly pluginId: string;
+  /** The kind of its bundle: a plugin and a skill may have the same id. */
+  readonly pluginKind?: string | undefined;
   readonly targetTier?: 'untrusted' | 'limited' | 'trusted' | undefined;
 }
 
@@ -104,6 +108,8 @@ export function buildPluginsManagerModal(input: {
   readonly selectedIndex: number;
   readonly confirmAction?: PluginConfirmAction | undefined;
   readonly statusNotice?: string | undefined;
+  /** What the notice is about did not work out. */
+  readonly statusFailed?: boolean | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -222,7 +228,10 @@ export function buildPluginsManagerModal(input: {
       lines.push({ text: promptMsg, style: { fg: tokens.warning, bold: true } });
       lines.push({ text: '' });
     } else if (input.statusNotice) {
-      lines.push({ text: `✓ ${sanitizeDisplayText(input.statusNotice)}`, style: { fg: tokens.success, bold: true } });
+      lines.push({
+        text: `${input.statusFailed ? '✕' : '✓'} ${sanitizeDisplayText(input.statusNotice)}`,
+        style: { fg: input.statusFailed ? tokens.error : tokens.success, bold: true },
+      });
       lines.push({ text: '' });
     }
 
@@ -292,7 +301,7 @@ export function buildPluginsManagerModal(input: {
         : undefined;
     if (banner && curTop <= frame.bottom) {
       frame.canvas.put(frame.l, curTop, clipText(banner, innerW), {
-        fg: input.confirmAction ? tokens.warning : tokens.success,
+        fg: input.confirmAction ? tokens.warning : input.statusFailed ? tokens.error : tokens.success,
         bold: true,
       });
       curTop += 1;

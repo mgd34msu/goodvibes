@@ -378,8 +378,11 @@ export const requestPrincipalStorage = new AsyncLocalStorage<AuthPrincipal>();
 export const requestTransportStorage = new AsyncLocalStorage<RequestTransportKind>();
 export const requestRpcTransportStorage = new AsyncLocalStorage<'http' | 'ws' | 'internal'>();
 export const requestRelayedStorage = new AsyncLocalStorage<boolean>();
-/** Told which session a workflow step run for this call works in. */
-export const stepSessionStorage = new AsyncLocalStorage<(sessionId: string) => void>();
+/** For a workflow step run for this call: told which session it works in, and ends it when aborted. */
+export const stepCallStorage = new AsyncLocalStorage<{
+  readonly onSession?: ((sessionId: string) => void) | undefined;
+  readonly signal: AbortSignal;
+}>();
 export const relayStepUpVerifiedStorage = new AsyncLocalStorage<boolean>();
 export const requestOriginStorage = new AsyncLocalStorage<string | null>();
 

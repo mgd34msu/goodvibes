@@ -4,7 +4,7 @@
  */
 import { z } from 'zod';
 import { partsOf, partTexts, type AttachmentRecord, type MessagePart, type MessageRecord, type ToolActivitySummary } from '@goodvibes/contracts';
-import type { ContextEditEntry, ConversationMessage } from '@goodvibes/driver-native';
+import { boundToolImages, type ContextEditEntry, type ConversationMessage } from '@goodvibes/driver-native';
 import {
   addModelMessages,
   listContextEdits,
@@ -15,6 +15,7 @@ import {
   type EventSink,
   type ModelMessagesPart,
 } from '@goodvibes/kernel';
+import { imagesOfCall } from '@goodvibes/tools-core';
 import { withAttachedTexts } from './attachment-files.ts';
 
 /** A message for the model as it is kept: without what the store has in another place. */
@@ -25,8 +26,13 @@ interface KeptMessage extends Omit<ConversationMessage, 'content' | 'written' | 
   readonly written?: string | undefined;
   /** The files of the stored message that went along, by id. */
   readonly files?: readonly string[] | undefined;
+  /** The pictures and PDFs of a tool's result that the reply keeps as attachments, by id. */
+  readonly pictures?: readonly string[] | undefined;
+  /** It had pictures that are kept nowhere. */
   readonly hadImages?: boolean | undefined;
 }
+
+type MessageOf = (messageId: string) => MessageRecord | undefined;
 
 interface Turn {
   readonly sessionId: string;
@@ -52,12 +58,14 @@ export function keepConversation(
   addModelMessages(sink.db, turn.sessionId, turn.turnId, messages.map((message): KeptMessage => {
     const { content, written, attachments, images, ...rest } = message;
     const text = storedText(message);
+    const pictures = images?.flatMap((image) => image.fileId ?? []);
     return {
       ...rest,
       ...(content === text ? {} : { content }),
       ...(written === undefined || written === text ? {} : { written }),
       ...(attachments?.length ? { files: attachments.map((a) => a.id) } : {}),
-      ...(images?.length ? { hadImages: true } : {}),
+      ...(pictures?.length ? { pictures } : {}),
+      ...(images?.some((image) => image.fileId === undefined) ? { hadImages: true } : {}),
     };
   }), options);
 }
@@ -65,8 +73,11 @@ export function keepConversation(
 /** What the model has of a session's conversation, without the instructions and without the turn `exceptTurnId`. */
 export function storedConversation(sink: EventSink, sessionId: string, exceptTurnId?: string): ConversationMessage[] {
   const kept = listModelMessageParts(sink.db, sessionId);
+  const all = sink.listMessages(sessionId);
+  const byId = new Map(all.map((m) => [m.id, m]));
+  const messageOf: MessageOf = (id) => byId.get(id) ?? sink.getMessage(id);
   const groups: Array<{ readonly turnId: string | undefined; readonly messages: MessageRecord[] }> = [];
-  for (const m of sink.listMessages(sessionId)) {
+  for (const m of all) {
     if (exceptTurnId !== undefined && m.turnId === exceptTurnId) continue;
     const last = groups.at(-1);
     if (last && m.turnId !== undefined && last.turnId === m.turnId) last.messages.push(m);
@@ -80,7 +91,7 @@ export function storedConversation(sink: EventSink, sessionId: string, exceptTur
     const parts = turnId === undefined || read.has(turnId) ? undefined : kept.get(turnId);
     if (turnId === undefined || !parts) return messages.flatMap((m) => fromStoredMessage(sink, m));
     read.add(turnId);
-    return keptTurn(sink, { sessionId, turnId }, messages, parts);
+    return keptTurn(sink, { sessionId, turnId }, messages, parts, messageOf);
   });
 }
 
@@ -103,23 +114,31 @@ function lastSummary(sink: EventSink, turn: Turn, messages: readonly MessageReco
   return summaries.findLast((p) => readPart(sink, turn, p).at(-1)?.id === lastId);
 }
 
-function keptTurn(sink: EventSink, turn: Turn, messages: readonly MessageRecord[], parts: readonly ModelMessagesPart[]): ConversationMessage[] {
+function keptTurn(
+  sink: EventSink,
+  turn: Turn,
+  messages: readonly MessageRecord[],
+  parts: readonly ModelMessagesPart[],
+  messageOf: MessageOf,
+): ConversationMessage[] {
   const user = messages.find((m) => m.role === 'user');
   const reply = messages.find((m) => m.role === 'assistant');
   const summary = lastSummary(sink, turn, messages, parts);
   const isWhole = summary !== undefined;
+  const again = (entry: KeptMessage, message?: MessageRecord): ConversationMessage =>
+    givenAgain(sink, turn, entry, message, entry.pictures && entry.turnMessageId ? messageOf(entry.turnMessageId) ?? reply : undefined);
   if (!reply) {
-    if (summary) return readPart(sink, turn, summary).map((entry) => givenAgain(sink, turn, entry));
+    if (summary) return readPart(sink, turn, summary).map((entry) => again(entry));
     // Only the user's message is left of the turn.
     const first = parts[0]?.summaryId === undefined && parts[0] ? readPart(sink, turn, parts[0])[0] : undefined;
-    return messages.flatMap((m) => (m === user && first ? [givenAgain(sink, turn, first, m)] : fromStoredMessage(sink, m)));
+    return messages.flatMap((m) => (m === user && first ? [again(first, m)] : fromStoredMessage(sink, m)));
   }
   const entries = parts.slice(summary ? parts.indexOf(summary) : 0).flatMap((p) => readPart(sink, turn, p));
   const given = entries.map((entry, i): ConversationMessage => {
     // A copy of the session has its messages under other ids.
-    if (i === 0 && !isWhole && user) return givenAgain(sink, turn, entry, user);
+    if (i === 0 && !isWhole && user) return again(entry, user);
     const isOfReply = !isWhole && entry.turnMessageId !== undefined;
-    return givenAgain(sink, turn, isOfReply
+    return again(isOfReply
       ? { ...entry, turnMessageId: reply.id, ...(entry.id === entry.turnMessageId ? { id: reply.id } : {}) }
       : entry);
   });
@@ -127,18 +146,25 @@ function keptTurn(sink: EventSink, turn: Turn, messages: readonly MessageRecord[
   return [...given, ...notKept(sink, reply, given), ...later.flatMap((m) => fromStoredMessage(sink, m))];
 }
 
-function givenAgain(sink: EventSink, turn: Turn, entry: KeptMessage, message?: MessageRecord): ConversationMessage {
-  const { content, files, hadImages, ...rest } = entry;
+/** `reply` is the message that keeps the pictures of the entry. */
+function givenAgain(sink: EventSink, turn: Turn, entry: KeptMessage, message?: MessageRecord, reply?: MessageRecord): ConversationMessage {
+  const { content, files, pictures = [], hadImages, ...rest } = entry;
   const stored = message ?? (files && entry.id ? sink.getMessage(entry.id) : undefined);
   const text = content
     ?? (entry.role === 'tool' && entry.toolCallId ? outputOf(sink, turn, entry.toolCallId) ?? '[The output was not kept.]' : stored?.content ?? '');
   const attachments = files ? stored?.attachments?.filter((a: AttachmentRecord) => files.includes(a.id)) : undefined;
+  const images = imagesOfCall(entry.toolCallId ?? '', reply?.attachments).filter(({ fileId }) => fileId !== undefined && pictures.includes(fileId));
   return {
     ...rest,
     ...(message ? { id: message.id } : {}),
     ...(message && content !== undefined && entry.written === undefined ? { written: message.content } : {}),
-    content: hadImages ? `${text}\n[The image is not here any more. Read the file again to see it.]` : text,
+    content: [
+      text,
+      ...(hadImages ? ['[The image is not here any more. Read the file again to see it.]'] : []),
+      ...(images.length < pictures.length ? ['[Not every picture or PDF of this result is here any more.]'] : []),
+    ].join('\n'),
     ...(attachments?.length ? { attachments } : {}),
+    ...(images.length > 0 ? { images } : {}),
   };
 }
 
@@ -166,6 +192,8 @@ function fromStoredMessage(sink: EventSink, m: MessageRecord): ConversationMessa
     return m.attachments?.length && reply.length === 0 ? [{ id: m.id, role: 'assistant', content: '', attachments: m.attachments }] : reply;
   }
   if (!m.content.trim() && !m.attachments?.length) return [];
+  // An outside program went on by itself. The model still needs something to stand between two replies.
+  if (m.ownTurn) return [{ id: m.id, role: 'user', content: `[The user did not write this. ${m.content}]`, written: '' }];
   return [{ id: m.id, role: m.role, content: m.content, ...(m.attachments?.length ? { attachments: m.attachments } : {}) }];
 }
 
@@ -215,13 +243,19 @@ function resultOf(sink: EventSink, reply: MessageRecord, call: ToolActivitySumma
   const output = reply.turnId === undefined ? undefined : outputOf(sink, { sessionId: reply.sessionId, turnId: reply.turnId }, call.callId);
   const failed = call.status !== 'done' || call.error !== undefined;
   const result = output || call.error || call.detail || (failed ? 'It did not finish.' : '');
+  const { images, droppedCount } = boundToolImages(imagesOfCall(call.callId, reply.attachments));
   return {
     id: `tool_${call.callId}`,
     turnMessageId: reply.id,
     role: 'tool',
     toolCallId: call.callId,
     toolName: call.toolName,
-    content: [call.label ? `[${call.label}]` : '', result === call.label ? '' : result].filter(Boolean).join('\n'),
+    content: [
+      call.label ? `[${call.label}]` : '',
+      result === call.label ? '' : result,
+      droppedCount > 0 ? '[Not every picture or PDF of this result is here: they are too many or too large.]' : '',
+    ].filter(Boolean).join('\n'),
+    ...(images.length > 0 ? { images } : {}),
     ...(failed ? { isError: true } : {}),
   };
 }
@@ -242,6 +276,7 @@ const MovedMessageSchema = z.object({
     thoughtSignature: z.string().optional(),
   })).optional(),
   files: z.array(z.string()).optional(),
+  pictures: z.array(z.string()).optional(),
   hadImages: z.boolean().optional(),
 }) satisfies z.ZodType<KeptMessage>;
 

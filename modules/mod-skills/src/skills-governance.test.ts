@@ -643,19 +643,28 @@ describe('mod-skills', () => {
     }
   });
 
-  test('migration v3 promotes legacy pre-v4.2.5 disk-backed draft rows to approved while preserving rejected, disabled, and DB drafts', () => {
+  test('upgrading keeps the state of every skill, approves disk drafts from before 4.2.5 and gives the skills of a project to it', () => {
     const db = new Database(':memory:');
     try {
       // Simulate a pre-v4.2.5 DB migrated only up to v2 with legacy disk-backed draft rows
       const regInit = new SkillRegistry(db);
       regInit.clear();
-      // Roll back migration tracking for v3 so we can simulate upgrading from v2 -> v3
-      db.query('DELETE FROM schema_migrations WHERE namespace = ? AND version = 3').run('mod-skills');
+      db.query('DELETE FROM schema_migrations WHERE namespace = ? AND version >= 3').run('mod-skills');
+      db.exec(`
+        DROP TABLE mod_skills;
+        CREATE TABLE mod_skills (
+          id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL, body TEXT NOT NULL,
+          source_path TEXT, root_dir TEXT, source_tier TEXT, updated_at INTEGER NOT NULL,
+          enabled INTEGER NOT NULL DEFAULT 1, review_state TEXT NOT NULL DEFAULT 'draft',
+          triggers_json TEXT NOT NULL DEFAULT '[]', tags_json TEXT NOT NULL DEFAULT '[]',
+          requires_env_json TEXT NOT NULL DEFAULT '[]', requires_cmds_json TEXT NOT NULL DEFAULT '[]'
+        );
+      `);
       const now = Date.now();
       db.query(
         `INSERT INTO mod_skills (id, name, description, body, source_path, root_dir, source_tier, updated_at, enabled, review_state)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run('legacy-ws-draft', 'legacy-ws-draft', 'Workspace draft', 'body', '/tmp/ws/a/SKILL.md', '/tmp/ws', 'workspace', now, 1, 'draft');
+      ).run('legacy-ws-draft', 'legacy-ws-draft', 'Workspace draft', 'body', '/tmp/ws/.goodvibes/skills/a/SKILL.md', '/tmp/ws/.goodvibes/skills', 'workspace', now, 1, 'draft');
       db.query(
         `INSERT INTO mod_skills (id, name, description, body, source_path, root_dir, source_tier, updated_at, enabled, review_state)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -673,16 +682,15 @@ describe('mod-skills', () => {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run('legacy-db-draft', 'legacy-db-draft', 'DB draft skill', 'body', 'db://mod_skills/legacy-db-draft', null, 'db', now, 1, 'draft');
 
-      // Re-instantiate SkillRegistry to trigger v3 migration
-      const upgraded = new SkillRegistry(db);
-      const byId = new Map(upgraded.list().map((s) => [s.id, s]));
-
-      expect(byId.get('legacy-ws-draft')?.reviewState).toBe('approved');
-      expect(byId.get('legacy-ws-draft')?.enabled).toBe(true);
-      expect(byId.get('legacy-null-tier-disk')?.reviewState).toBe('approved');
-      expect(byId.get('legacy-ws-rejected')?.reviewState).toBe('rejected');
-      expect(byId.get('legacy-ws-disabled')?.enabled).toBe(false);
-      expect(byId.get('legacy-db-draft')?.reviewState).toBe('draft');
+      new SkillRegistry(db);
+      const rows = db.query('SELECT project, id, body, enabled, review_state FROM mod_skills ORDER BY id').values();
+      expect(rows).toEqual([
+        ['', 'legacy-db-draft', 'body', 1, 'draft'],
+        ['', 'legacy-null-tier-disk', 'body', 1, 'approved'],
+        ['', 'legacy-ws-disabled', 'body', 0, 'approved'],
+        ['/tmp/ws', 'legacy-ws-draft', 'body', 1, 'approved'],
+        ['', 'legacy-ws-rejected', 'body', 1, 'rejected'],
+      ]);
     } finally {
       db.close();
     }

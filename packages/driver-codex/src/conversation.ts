@@ -26,6 +26,7 @@ import {
   type DriverTurnCallbacks,
   type DriverTurnPoint,
   type DriverTurnResult,
+  type DriverTurnUsage,
   type OptionValue,
   type SignInRun,
 } from '@goodvibes/driver-core';
@@ -37,7 +38,9 @@ import {
   type CodexRequestId,
   type CodexSubprocessLike,
 } from './app-server.ts';
+import { CodexEndedWork } from './ended-work.ts';
 import { record, words, type Fields } from './fields.ts';
+import { CodexGoal, NEXT_TURN_WAIT_MS } from './goal.ts';
 import {
   CYBER_OPTION,
   normalizeCodexModelId,
@@ -87,6 +90,11 @@ export class CodexConversation implements DriverSession {
 
   private readonly server: CodexAppServer;
   private readonly work: CodexRunningWork;
+  private readonly endedWork: CodexEndedWork;
+  private readonly goal: CodexGoal;
+  private nextTurnTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Resolves when a turn Codex began although nobody is there for it is over. */
+  private ownTurnStopped: Promise<void> | undefined;
   private readonly limits = new CodexAccountLimits();
   private readonly turnUsage = new CodexTurnUsage();
   private threadId = '';
@@ -144,9 +152,13 @@ export class CodexConversation implements DriverSession {
       onRequest: (id, method, params) => { void this.onRequest(id, method, params); },
       onEnd: () => { this.onServerEnd(); },
     });
+    this.goal = new CodexGoal(this.server);
+    this.endedWork = new CodexEndedWork(input.sessionOpts.onOwnTurn, () => !this.isAtTurnLimit());
     this.work = new CodexRunningWork(
       (params) => this.server.request('thread/backgroundTerminals/list', params),
       () => { this.onWorkChanged(); },
+      (ended) => { this.endedWork.add(ended); },
+      () => this.turn !== undefined,
     );
   }
 
@@ -282,18 +294,21 @@ export class CodexConversation implements DriverSession {
     if (this.server.hasEnded) throw this.server.endedError();
   }
 
+  private isAtTurnLimit(): boolean {
+    const { maxTurns } = this.input.sessionOpts;
+    return maxTurns !== undefined && maxTurns > 0 && this.completedTurns >= maxTurns;
+  }
+
   // --- A turn ------------------------------------------------------------------------------------
 
   async sendTurn(prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> {
     this.assertOpen();
     if (this.turn) throw new Error(`Codex session "${this.sessionId}" already has a turn in flight`);
     if (signal.aborted) return { content: '', cancelled: true };
-    const { maxTurns } = this.input.sessionOpts;
-    if (maxTurns !== undefined && maxTurns > 0 && this.completedTurns >= maxTurns) {
-      throw new Error(`Codex session reached maxTurns limit (${maxTurns})`);
-    }
+    if (this.isAtTurnLimit()) throw new Error(`Codex session reached maxTurns limit (${this.input.sessionOpts.maxTurns})`);
     const turn = new CodexTurn(callbacks, this.input.sessionOpts.cwd);
     this.turn = turn;
+    this.endedWork.sent(prompt);
     this.turnUsage.startTurn();
     const onStop = (): void => { void this.stopTurn(turn, 'cancelled'); };
     signal.addEventListener('abort', onStop, { once: true });
@@ -327,6 +342,8 @@ export class CodexConversation implements DriverSession {
       },
     });
     try {
+      // A message that came into such a turn would end with it.
+      if (this.ownTurnStopped) await doneOrAborted(this.ownTurnStopped, turn.over.signal);
       if (isCompaction) {
         await request('thread/compact/start', { threadId: this.threadId });
         return;
@@ -416,9 +433,31 @@ export class CodexConversation implements DriverSession {
   private settle(turn: CodexTurn, end: CodexTurnEnd): void {
     if (this.turn !== turn) return;
     this.turn = undefined;
+    clearTimeout(this.nextTurnTimer);
     if (end === 'done') this.completedTurns += 1;
     turn.settle(end);
     if (this.hasBackgroundWork()) this.onWorkChanged();
+  }
+
+  /** Codex begins the next turn for its goal at once, or not at all, as in plan mode. */
+  private waitForNextTurn(turn: CodexTurn): void {
+    turn.isBetween = true;
+    this.nextTurnTimer = setTimeout(() => { void this.endAtGoal(turn, 'done'); }, NEXT_TURN_WAIT_MS);
+    unrefTimer(this.nextTurnTimer);
+  }
+
+  /** Ends a turn between two of Codex, which must then not begin another. Unless it has: that one goes on. */
+  private async endAtGoal(turn: CodexTurn, end: CodexTurnEnd): Promise<void> {
+    await this.goal.pause(this.threadId);
+    if (turn.isBetween) this.settle(turn, turn.stopping?.as ?? end);
+  }
+
+  /** Codex works for its goal although nobody has sent anything and nobody would see it. */
+  private async stopOwnTurn(turnId: string): Promise<void> {
+    if (!await this.goal.isActiveIn(this.threadId)) return;
+    // The goal of a conversation that was just reopened stays, and goes on with the next message.
+    if (this.completedTurns > 0) await this.goal.pause(this.threadId);
+    await this.server.request('turn/interrupt', { threadId: this.threadId, turnId }, { timeoutMs: STOP_LIMIT_MS }).catch(() => {});
   }
 
   // --- Stop --------------------------------------------------------------------------------------
@@ -441,6 +480,9 @@ export class CodexConversation implements DriverSession {
 
   private async stopReply(turn: CodexTurn): Promise<void> {
     turn.over.abort();
+    clearTimeout(this.nextTurnTimer);
+    if (turn.isBetween) await this.endAtGoal(turn, 'cancelled');
+    if (this.turn !== turn) return;
     // Not `AbortSignal.timeout`: in Bun it no longer fires once a listener was taken off it.
     const limit = new AbortController();
     const timer = setTimeout(() => { limit.abort(); }, STOP_LIMIT_MS);
@@ -509,7 +551,7 @@ export class CodexConversation implements DriverSession {
     this.assertOpen();
     const { turn } = this;
     const assertSteerable = (): void => {
-      if (this.turn === turn && turn?.id && !turn.stopping) return;
+      if (this.turn === turn && turn?.id && !turn.stopping && !turn.isBetween) return;
       throw new SteerNotPossibleError(`Cannot steer Codex session "${this.sessionId}": no active turn in flight`);
     };
     assertSteerable();
@@ -642,19 +684,44 @@ export class CodexConversation implements DriverSession {
       if (method === 'item/started') turn?.noteChangedFiles(record(params['item']) ?? params);
       return;
     }
+    this.goal.note(method, params);
     const turnId = turnOf(params);
-    if (method === 'turn/started' && turnId) turn?.name(turnId);
+    if (method === 'turn/started' && turnId) {
+      if (turn?.isBetween) {
+        clearTimeout(this.nextTurnTimer);
+        turn.goOn(turnId);
+      } else if (turn) {
+        turn.name(turnId);
+      } else {
+        this.ownTurnStopped = this.stopOwnTurn(turnId);
+      }
+    }
     // Something an earlier turn left running can still report before the new one has its id.
     const isOfTurn = turn !== undefined && (!turnId || turnId === turn.id);
     if (method === 'thread/tokenUsage/updated') {
       // A notice of another turn still moves the thread's total.
       const usage = this.turnUsage.add(params, isOfTurn);
-      if (usage) turn?.noteUsage(usage);
+      if (!usage) return;
+      if (isOfTurn) turn.noteUsage(usage);
+      else this.noteUsageOutsideTurn(usage);
       return;
     }
-    if (!isOfTurn) return;
-    if (method === 'turn/completed') this.settle(turn, turn.stopping?.as ?? turn.endOf(params, this.limits));
-    else turn.note(method, params);
+    if (!isOfTurn || turn.isBetween) return;
+    if (method !== 'turn/completed') {
+      turn.note(method, params);
+      return;
+    }
+    const end = turn.stopping?.as ?? turn.endOf(params, this.limits);
+    if (end === 'done' && this.goal.isActive) this.waitForNextTurn(turn);
+    else this.settle(turn, end);
+  }
+
+  private noteUsageOutsideTurn(usage: DriverTurnUsage): void {
+    try {
+      this.input.sessionOpts.onUsageOutsideTurn?.(usage);
+    } catch {
+      // Its own affair.
+    }
   }
 }
 

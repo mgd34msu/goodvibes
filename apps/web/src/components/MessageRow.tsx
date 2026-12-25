@@ -17,6 +17,7 @@ import type { MessageRecord, ToolActivitySummary } from '@goodvibes/contracts';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { useActiveClientStore } from '../lib/client-store.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-parsers.ts';
+import type { OwnTurnPlace } from '../lib/own-turns.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';
 import { MarkdownMessage, isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
 import {
@@ -160,9 +161,15 @@ export interface MessageRowProps {
   readonly isEditing: boolean;
   readonly editingText: string;
   readonly isTurnActive: boolean;
+  /** For a reply of a turn the program began by itself. */
+  readonly ownTurn?: OwnTurnPlace | undefined;
+  /** The next reply shown goes on with this one. */
+  readonly isGoingOn?: boolean | undefined;
   readonly branchActionBusy: boolean;
   readonly showMemoryProvenance: boolean;
   readonly turnInjection?: TurnInjectionProvenanceRecord | undefined;
+  /** What rules of packs had to say about the calls of its turn. */
+  readonly ruleNotes?: readonly string[] | undefined;
   readonly client: GoodVibesClient | null;
   readonly trailingCompactionCard?: ReactNode | undefined;
   readonly onRegisterRef: (messageId: string, el: HTMLElement | null) => void;
@@ -193,9 +200,12 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     isEditing,
     editingText,
     isTurnActive,
+    ownTurn,
+    isGoingOn,
     branchActionBusy,
     showMemoryProvenance,
     turnInjection,
+    ruleNotes,
     client,
     trailingCompactionCard,
     onRegisterRef,
@@ -246,7 +256,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
           <Pencil size={13} />
         </button>
       )}
-      {m.role === 'assistant' && !isTurnActive && (
+      {m.role === 'assistant' && !isTurnActive && ownTurn?.isAsked !== false && (
         <button
           type="button"
           className="gv-icon-btn"
@@ -426,7 +436,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
 
   return (
     <div
-      className={`gv-message-wrap ${m.role === 'user' ? 'user-wrap' : ''}`}
+      className={`gv-message-wrap ${m.role === 'user' ? 'user-wrap' : ''} ${ownTurn?.isFolded ? 'gv-folded' : ''}`}
       data-message-index={idx}
     >
       <article
@@ -438,11 +448,11 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         {m.role === 'assistant' ? (
           <>
             <div className="gv-msg-gutter" aria-hidden="true">
-              <Spark size={16} />
+              {!ownTurn?.isFolded && <Spark size={16} />}
             </div>
             <div className="gv-msg-body">
               {bodyNodes}
-              <div className="gv-message-meta">
+              {!isGoingOn && <div className="gv-message-meta">
                 <span>
                   {m.driverId && m.driverId !== 'native' ? m.driverId : ''}
                   {m.deliveryState !== 'sent' && (
@@ -452,7 +462,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
                   )}
                 </span>
                 {actionButtons}
-              </div>
+              </div>}
             </div>
           </>
         ) : (
@@ -464,6 +474,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
           {actionButtons}
         </div>
       )}
+      {ruleNotes?.map((text) => <p key={text} className="gv-rule-note">{text}</p>)}
       {trailingCompactionCard}
     </div>
   );

@@ -6,6 +6,7 @@ import type { DriverBackgroundWork } from './background-work.ts';
 import type { DriverCommand } from './commands.ts';
 import type { DriverMcpServerSpec } from './env.ts';
 import type { DriverChoice } from './model-choice.ts';
+import type { DriverOwnTurn } from './own-turns.ts';
 import { isListedModel, type DriverModelList } from './program-models.ts';
 import type { ProgramInstaller } from './program-setup.ts';
 import type { ProgramAccount } from './provider-service.ts';
@@ -58,7 +59,7 @@ export {
   type StoredConversations,
   type StoredMessage,
 } from './stored-conversations.ts';
-export { attachedImages, attachedText, withAttachmentPaths, type AttachedImage } from './attachments.ts';
+export { attachedImages, attachedText, whoAttached, withAttachmentPaths, type AttachedImage } from './attachments.ts';
 export {
   backgroundWorkLabel,
   bringsResult,
@@ -66,6 +67,7 @@ export {
   STOPPED_ON_FAILURE_NOTE,
   type DriverBackgroundWork,
 } from './background-work.ts';
+export { type DriverOwnTurn, type DriverOwnTurnContent } from './own-turns.ts';
 export { answerValues, askQuestions, questionRequest } from './questions.ts';
 export {
   canShowMcpPrompt,
@@ -330,6 +332,10 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly onBackgroundWork?: (() => void) | undefined;
   /** Told when the program has ended by itself while no turn ran. */
   readonly onProgramGone?: (() => void) | undefined;
+  /** Asks for a turn nobody typed a message for. The program has asked for no other that still waits. */
+  readonly onOwnTurn?: ((turn: DriverOwnTurn) => void) | undefined;
+  /** What the program has used for work that is not shown in any turn. */
+  readonly onUsageOutsideTurn?: ((usage: DriverTurnUsage) => void) | undefined;
   /** For a program that is told once, when it starts, whether it may suggest what to say next. */
   readonly promptSuggestions?: boolean | undefined;
   readonly profileId?: string | undefined;
@@ -383,6 +389,11 @@ export interface DriverSession {
     callbacks: DriverTurnCallbacks,
     signal: AbortSignal,
   ): Promise<DriverTurnResult>;
+  /**
+   * Shows the turn the program began by itself: what has been kept of it, then the rest as it comes.
+   * The program is sent nothing.
+   */
+  showOwnTurn?(callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult>;
   /**
    * `attachments` go only to an outside program; the prompt already names the file of each. `isTyped`:
    * the user wrote it just now, so it does not wait for a command that is running.

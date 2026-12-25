@@ -47,6 +47,7 @@ import {
   foldSearchText,
   holdsEveryTerm,
   permissionModeToAutonomyLevel,
+  withToolAttachments,
   type AcpAgentRecord,
   type AgentRunRecord,
   type ApprovalRecord,
@@ -1325,9 +1326,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         const m = event.message;
         this.transcript.restarted(m.id);
         this.db.query(`
-          INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, parts_json, usage_json, model, error, is_steered, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, parts_json, usage_json, model, error, is_steered, own_turn_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
+            own_turn_json = COALESCE(excluded.own_turn_json, messages.own_turn_json),
             parts_json = COALESCE(excluded.parts_json, messages.parts_json),
             usage_json = COALESCE(excluded.usage_json, messages.usage_json),
             model = COALESCE(excluded.model, messages.model),
@@ -1344,7 +1346,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           m.id, m.sessionId, m.turnId ?? null, m.parentId ?? null, m.branchId ?? null, m.role, m.content,
           m.thinking ?? null, m.driverId ?? null, m.deliveryState, m.tools ? JSON.stringify(m.tools) : null,
           m.attachments ? JSON.stringify(m.attachments) : null, m.parts ? JSON.stringify(m.parts) : null,
-          m.usage ? JSON.stringify(m.usage) : null, m.model ?? null, m.error ?? null, m.isSteered ? 1 : null, m.createdAt, m.updatedAt,
+          m.usage ? JSON.stringify(m.usage) : null, m.model ?? null, m.error ?? null, m.isSteered ? 1 : null,
+          m.ownTurn ? JSON.stringify(m.ownTurn) : null, m.createdAt, m.updatedAt,
         );
         break;
       }
@@ -1356,8 +1359,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         }
         const attsJson = Array.isArray(q.attachments) && q.attachments.length > 0 ? JSON.stringify(q.attachments) : null;
         this.db.query(
-          'INSERT OR REPLACE INTO queued_messages (id, session_id, content, attachments_json, written_with_json, position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        ).run(q.id, q.sessionId, q.content, attsJson, q.writtenWith ? JSON.stringify(q.writtenWith) : null, q.position, q.createdAt);
+          'INSERT OR REPLACE INTO queued_messages (id, session_id, content, attachments_json, written_with_json, own_turn_json, position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        ).run(
+          q.id, q.sessionId, q.content, attsJson, q.writtenWith ? JSON.stringify(q.writtenWith) : null,
+          q.ownTurn ? JSON.stringify(q.ownTurn) : null, q.position, q.createdAt,
+        );
         break;
       }
       case 'queue.edited':
@@ -1385,7 +1391,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, driver_id, delivery_state, tools_json, parts_json, model, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, 'assistant', '', ?, 'streaming', '[]', '[]', (SELECT model FROM sessions WHERE id = ?), ?, ?)
           ON CONFLICT(id) DO UPDATE SET
-            parts_json = excluded.parts_json, model = excluded.model, usage_json = NULL, error = NULL, is_steered = NULL,
+            parts_json = excluded.parts_json, model = excluded.model, usage_json = NULL, error = NULL, is_steered = NULL, attachments_json = NULL,
             session_id = excluded.session_id, turn_id = excluded.turn_id,
             parent_id = COALESCE(excluded.parent_id, messages.parent_id), branch_id = COALESCE(excluded.branch_id, messages.branch_id),
             role = excluded.role, content = excluded.content, driver_id = excluded.driver_id,
@@ -1426,10 +1432,15 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         break;
       }
       case 'turn.tool_result': {
-        const msgRow = this.db.query<{ id: string; tools_json: string | null }, [string, string]>(
-          'SELECT id, tools_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = \'assistant\' LIMIT 1',
+        const msgRow = this.db.query<{ id: string; tools_json: string | null; attachments_json: string | null }, [string, string]>(
+          'SELECT id, tools_json, attachments_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = \'assistant\' LIMIT 1',
         ).get(event.sessionId, event.turnId);
         if (msgRow) {
+          if (event.attachments) {
+            const earlier = msgRow.attachments_json ? JSON.parse(msgRow.attachments_json) as AttachmentRecord[] : undefined;
+            this.db.query('UPDATE messages SET attachments_json = ? WHERE id = ?')
+              .run(JSON.stringify(withToolAttachments(earlier, event.attachments)), msgRow.id);
+          }
           const tools: ToolActivitySummary[] = msgRow.tools_json ? JSON.parse(msgRow.tools_json) as ToolActivitySummary[] : [];
           const idx = tools.findIndex((t) => t.callId === event.callId);
           if (idx >= 0) {
@@ -2156,7 +2167,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** The user's newest messages in a session, oldest first, up to `maxChars` together. */
   recentUserMessages(sessionId: string, count: number, maxChars: number): string[] {
     const rows = this.db.query<{ content: string }, [string, number]>(
-      "SELECT content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY created_at DESC, rowid DESC LIMIT ?",
+      "SELECT content FROM messages WHERE session_id = ? AND role = 'user' AND own_turn_json IS NULL ORDER BY created_at DESC, rowid DESC LIMIT ?",
     ).all(sessionId, count);
     const kept: string[] = [];
     let left = maxChars;
@@ -2322,9 +2333,9 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   listQueued(sessionId: string): QueuedMessageWithAttachments[] {
     return this.db.query<
-      { id: string; session_id: string; content: string; attachments_json: string | null; position: number; created_at: number },
+      { id: string; session_id: string; content: string; attachments_json: string | null; own_turn_json: string | null; position: number; created_at: number },
       [string]
-    >('SELECT id, session_id, content, attachments_json, position, created_at FROM queued_messages WHERE session_id = ? ORDER BY position ASC, created_at ASC')
+    >('SELECT id, session_id, content, attachments_json, own_turn_json, position, created_at FROM queued_messages WHERE session_id = ? ORDER BY position ASC, created_at ASC')
       .all(sessionId)
       .map((r) => {
         let attachments: AttachmentRecord[] | undefined;
@@ -2343,6 +2354,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           sessionId: r.session_id,
           content: r.content,
           ...(attachments ? { attachments } : {}),
+          ...(r.own_turn_json ? { ownTurn: JSON.parse(r.own_turn_json) as QueuedMessageRecord['ownTurn'] } : {}),
           position: r.position,
           createdAt: r.created_at,
         };

@@ -58,6 +58,18 @@ const MOD_CLUSTER_MESH_V2_JOB_LEASES_DDL = `
     ON mod_cluster_job_leases(worker_node_id, status);
 `;
 
+/** What a restart must not forget: who still has to hear of a Stop or a result, and which session here works for another machine. */
+const JOB_LEASE_V3_COLS: readonly (readonly [string, string])[] = [
+  ['stop_pending', 'INTEGER NOT NULL DEFAULT 0'],
+  ['result_due', 'INTEGER NOT NULL DEFAULT 0'],
+  ['worker_session_id', 'TEXT'],
+];
+const JOB_LEASE_V3_INDEXES = `
+  CREATE INDEX IF NOT EXISTS idx_mod_cluster_job_leases_stop ON mod_cluster_job_leases(owner_node_id) WHERE stop_pending = 1;
+  CREATE INDEX IF NOT EXISTS idx_mod_cluster_job_leases_result ON mod_cluster_job_leases(owner_node_id) WHERE result_due = 1;
+  CREATE INDEX IF NOT EXISTS idx_mod_cluster_job_leases_session ON mod_cluster_job_leases(worker_session_id) WHERE worker_session_id IS NOT NULL;
+`;
+
 export const MOD_CLUSTER_MESH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -77,6 +89,20 @@ export const MOD_CLUSTER_MESH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CLUSTER_MESH_V2_JOB_LEASES_DDL,
     up(db: Database): void {
       db.exec(MOD_CLUSTER_MESH_V2_JOB_LEASES_DDL);
+    },
+  },
+  {
+    version: 3,
+    name: 'mod_cluster_mesh_v3_jobs_after_a_break',
+    checksumSource: JOB_LEASE_V3_COLS.map(([col, def]) => `ALTER TABLE mod_cluster_job_leases ADD COLUMN ${col} ${def};`).join('\n') + JOB_LEASE_V3_INDEXES,
+    up(db: Database): void {
+      const known = new Set(
+        db.query<{ name: string }, []>('PRAGMA table_info(mod_cluster_job_leases)').all().map((c) => c.name),
+      );
+      for (const [col, def] of JOB_LEASE_V3_COLS) {
+        if (!known.has(col)) db.exec(`ALTER TABLE mod_cluster_job_leases ADD COLUMN ${col} ${def}`);
+      }
+      db.exec(JOB_LEASE_V3_INDEXES);
     },
   },
 ];

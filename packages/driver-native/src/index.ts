@@ -87,6 +87,7 @@ import {
   ProviderHttpError,
 } from './retry.ts';
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './tool-batch.ts';
+import { ToolPictures } from './tool-pictures.ts';
 import { executeToolCallRound } from './tool-round-executor.ts';
 import {
   compactConversationHistory,
@@ -145,6 +146,7 @@ export * from './routing-batteries.ts';
 export * from './prompt-cache.ts';
 export * from './retry.ts';
 export * from './tool-batch.ts';
+export { boundToolImages } from './tool-round-executor.ts';
 export * from './usage-probe.ts';
 export * from './credential-pool.ts';
 export {
@@ -327,6 +329,7 @@ export class NativeAgentDriver implements AgentDriver {
   readonly contextWindows: ContextWindowRegistry;
   readonly compactionSnapshots: CompactionSnapshotStore;
   readonly modelCatalog: ModelCatalogService;
+  private readonly toolPictures = new ToolPictures((model) => this.modelCatalog.readsNoPictures(model));
   readonly cacheHits = new CacheHitTracker();
   readonly geminiCache: GeminiExplicitCacheManager;
   readonly rateLimitTracker = new HeaderRateLimitTracker();
@@ -410,13 +413,13 @@ export class NativeAgentDriver implements AgentDriver {
     void this.geminiCache.dispose().catch(() => {});
   }
 
-  private directTools(): CoreToolDefinition[] {
-    return this.options.tools.list().filter((t) => t.exposure !== 'codemode');
+  private directTools(sessionId: string): CoreToolDefinition[] {
+    return this.options.tools.list(sessionId).filter((t) => t.exposure !== 'codemode');
   }
 
-  /** What the descriptions of the tools take in every request. */
-  private toolTokens(): number {
-    return estimateTextTokens(JSON.stringify(this.directTools().map((t) => [t.name, t.description, getToolJsonSchema(t)])));
+  /** What the descriptions of a session's tools take in every request. */
+  private toolTokens(sessionId: string): number {
+    return estimateTextTokens(JSON.stringify(this.directTools(sessionId).map((t) => [t.name, t.description, getToolJsonSchema(t)])));
   }
 
   /** A model of a provider the user is signed in to, for a session without one; `current` while it still will do. */
@@ -433,7 +436,7 @@ export class NativeAgentDriver implements AgentDriver {
     const isPool = session.model?.toLowerCase().startsWith('multi/') === true;
     const model = (isPool ? open?.model ?? (await this.modelCatalog.resolveSyntheticBackendsAsync(session.model!))[0] : undefined)
       ?? session.model ?? await this.automaticModel(open?.model) ?? open?.model ?? DEFAULT_MODEL;
-    const toolTokens = this.toolTokens();
+    const toolTokens = this.toolTokens(session.id);
     return {
       model,
       contextWindow: this.contextWindows.resolve(model).tokens,
@@ -681,7 +684,7 @@ export class NativeAgentDriver implements AgentDriver {
     let automaticModel: string | undefined;
     let reasoningEffort = ReasoningEffortSchema.safeParse(sessionOpts.reasoningEffort).data;
     const nextMessageId = (): string => `msg_${randomUUID().slice(0, 12)}`;
-    const listDirectWireTools = (): CoreToolDefinition[] => this.directTools();
+    const listDirectWireTools = (): CoreToolDefinition[] => this.directTools(sessionOpts.sessionId);
     const history: ConversationMessage[] = [];
     if (sessionOpts.systemPrompt) {
       history.push({ id: 'sys_0', role: 'system', content: sessionOpts.systemPrompt });
@@ -1163,13 +1166,16 @@ export class NativeAgentDriver implements AgentDriver {
               // Isolate observer callback errors
             }
           }
-          return [...pinnedWireTools];
+          // A server can describe a tool anew. While nothing changed, the request stays the same to the letter.
+          const live = new Map(liveTools.map((t) => [t.name, t]));
+          pinnedWireTools = pinnedWireTools.map((pinned) => live.get(pinned.name) ?? pinned);
+          return pinnedWireTools;
         };
 
         const invokeWithEndpoint = async (
           ep: NativeProviderEndpoint,
           mdl: string,
-          msgs: readonly ConversationMessage[],
+          messages: readonly ConversationMessage[],
           toolList: readonly CoreToolDefinition[],
           cbs: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
           extra?: {
@@ -1192,7 +1198,7 @@ export class NativeAgentDriver implements AgentDriver {
           const epWithSession: NativeProviderEndpoint = ep.kind === 'openai-responses'
             ? { ...ep, headers: { ...(ep.headers ?? {}), session_id: sessionOpts.sessionId } }
             : ep;
-          const runWireCall = (): Promise<ParsedLlmResponse> => {
+          const runWireCall = (msgs: readonly ConversationMessage[]): Promise<ParsedLlmResponse> => {
             if (epWithSession.kind === 'anthropic') {
               return callAnthropic(
                 epWithSession,
@@ -1268,7 +1274,7 @@ export class NativeAgentDriver implements AgentDriver {
               }
             },
             onPiece: callbacks.onSignOfLife,
-          }, runWireCall);
+          }, () => this.toolPictures.send(mdl, messages, runWireCall));
         };
 
         const systemTokens = (): number =>
@@ -1277,7 +1283,7 @@ export class NativeAgentDriver implements AgentDriver {
         const limitFor = (mdl: string): number | undefined => {
           const { tokens, provenance } = this.contextWindows.resolve(mdl);
           if (provenance === 'fallback' || provenance === 'accepted_floor') return undefined;
-          return tokens - this.toolTokens() - Math.min(4_096, Math.floor(tokens / 8));
+          return tokens - this.toolTokens(sessionOpts.sessionId) - Math.min(4_096, Math.floor(tokens / 8));
         };
         /** What the conversation can take of that. */
         const roomFor = (mdl: string): number | undefined => {
@@ -1976,7 +1982,7 @@ export class NativeAgentDriver implements AgentDriver {
                   }
                   hasRefusedFiles = !assistantCommitted && isRefusalOfFiles(effectivePrimaryErr);
                   const messageTokens = isContextLimitFailure ? newestMessageTokens(needed) : 0;
-                  if (messageTokens > (refusedTokens + this.toolTokens()) / 2) {
+                  if (messageTokens > (refusedTokens + this.toolTokens(sessionOpts.sessionId)) / 2) {
                     const tooLarge = new MessageTooLargeError(currentResolvedModel, messageTokens, roomFor(currentResolvedModel));
                     if (fallbackErrors.length > 0) tooLarge.message += ` (fallbacks failed: ${fallbackErrors.join('; ')})`;
                     throw tooLarge;
@@ -2368,7 +2374,7 @@ export class NativeAgentDriver implements AgentDriver {
       },
       contextUse: () => {
         const { tokens, source } = compactionManager.getEffectiveTokens(history as readonly CompactableMessage[]);
-        return { model: currentResolvedModel, usedTokens: source === 'reported' ? tokens : tokens + this.toolTokens() };
+        return { model: currentResolvedModel, usedTokens: source === 'reported' ? tokens : tokens + this.toolTokens(sessionOpts.sessionId) };
       },
       getHistoryMessageIds(): readonly { readonly index: number; readonly id: string; readonly role: ConversationMessage['role']; readonly turnMessageId?: string | undefined }[] {
         return history.map((m, index) => ({

@@ -78,6 +78,22 @@ export interface ForwardHandoffChunksOptions {
   readonly requestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
   readonly allowInsecureHttp?: boolean | undefined;
   readonly timeoutMs?: number | undefined;
+  /** For the last call, in which the other computer works on everything that arrived. */
+  readonly commitTimeoutMs?: number | undefined;
+}
+
+/** A call the linked computer did not answer, or refused. */
+export class PeerRpcError extends Error {
+  override readonly name = 'PeerRpcError';
+  constructor(
+    message: string,
+    readonly method: string,
+    readonly status?: number | undefined,
+    /** What the other computer said about it. */
+    readonly remoteMessage?: string | undefined,
+  ) {
+    super(message);
+  }
 }
 
 export interface ForwardHandoffChunksResult {
@@ -380,6 +396,7 @@ export class PeerLinkStore {
     };
     const body = JSON.stringify({ method, params: params ?? {} });
     const signal = AbortSignal.timeout(timeoutMs);
+    const clean = (text: string): string => redactKnownValues(text, [bearerToken]);
     try {
       const resp = target.usePinnedTransport && target.addresses.length > 0
         ? await target.requestFn(target.rpcUrl, target.addresses, {
@@ -400,12 +417,16 @@ export class PeerLinkStore {
         throw new Error(`Peer RPC "${method}" redirect rejected: HTTP ${resp.status}`);
       }
       if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
-        throw new Error(`Peer RPC "${method}" failed: HTTP ${resp.status}`);
+        const answer = await readBoundedJsonStrict(resp, 64 * 1024, 'Peer RPC response').catch(() => undefined);
+        const said = answer && typeof answer === 'object' && 'message' in answer && typeof answer.message === 'string'
+          ? clean(answer.message) : undefined;
+        throw new PeerRpcError(`Peer RPC "${method}" failed: HTTP ${resp.status}${said ? `: ${said}` : ''}`, method, resp.status, said);
       }
       return await readBoundedJsonStrict(resp, 1024 * 1024, 'Peer RPC response');
     } catch (err) {
-      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [bearerToken]));
+      if (err instanceof PeerRpcError) throw err;
+      const code = err instanceof Error && 'code' in err && typeof err.code === 'string' ? `${err.code}: ` : '';
+      throw new PeerRpcError(clean(`${code}${err instanceof Error ? err.message : String(err)}`), method);
     }
   }
 
@@ -463,7 +484,7 @@ export class PeerLinkStore {
       const resp = await this.postPeerRpc(target, chunkMethod, chunk, bearerToken, timeoutMs);
       chunkResponses.push(resp);
     }
-    const commitResponse = await this.postPeerRpc(target, commitMethod, commitPayload, bearerToken, timeoutMs);
+    const commitResponse = await this.postPeerRpc(target, commitMethod, commitPayload, bearerToken, opts.commitTimeoutMs ?? timeoutMs);
     return {
       initResponse,
       chunkResponses,

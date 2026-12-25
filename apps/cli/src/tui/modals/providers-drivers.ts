@@ -1,3 +1,4 @@
+import { basename } from 'node:path';
 import { rankProviders, type ProgramAccountRef } from '@goodvibes/client-runtime';
 import {
   ACCOUNT_STATE_LABELS,
@@ -51,6 +52,8 @@ export interface McpWorkspaceServerEntry {
   readonly id: string;
   readonly transport: 'stdio' | 'http' | 'sse';
   readonly scope: 'project' | 'global';
+  /** Folder of the project it is for, when that is not the project of the open session. */
+  readonly otherProject?: string | undefined;
   readonly status: 'connected' | 'reconnecting' | 'offline' | 'disconnected' | 'error';
   readonly toolCount: number;
   readonly target: string;
@@ -59,6 +62,14 @@ export interface McpWorkspaceServerEntry {
   readonly lastAttemptAt?: number | undefined;
   readonly nextRetryAt?: number | undefined;
   readonly attemptCount?: number | undefined;
+  /** New and changed tools, not used before the user says so. */
+  readonly changedTools?: readonly string[] | undefined;
+}
+
+/** Which projects get the tools of a server. */
+export function mcpProjectText(server: { readonly scope: 'project' | 'global'; readonly otherProject?: string | undefined }): string {
+  if (server.scope === 'global') return 'all projects';
+  return server.otherProject ? `project ${sanitizeModalInput(basename(server.otherProject))}` : 'this project';
 }
 
 export function filterMcpServers(
@@ -94,6 +105,7 @@ export function buildMcpWorkspaceModal(input: {
     readonly editingId?: string | undefined;
     readonly name: string;
     readonly scope: 'project' | 'global';
+    readonly otherProject?: string | undefined;
     readonly transport: 'stdio' | 'http' | 'sse';
     readonly target: string;
     readonly focusedField: 0 | 1 | 2 | 3;
@@ -133,7 +145,7 @@ export function buildMcpWorkspaceModal(input: {
     };
     const rows: KitRow[] = [
       { label: 'Name', right: formatEditable(f.name, f.focusedField === 0), selected: f.focusedField === 0, hitId: 'mcp-field:0' },
-      { label: 'Scope', right: `◀ ${f.scope} ▶`, selected: f.focusedField === 1, hitId: 'mcp-field:1' },
+      { label: 'Used in', right: `◀ ${mcpProjectText(f)} ▶`, selected: f.focusedField === 1, hitId: 'mcp-field:1' },
       { label: 'Transport', right: `◀ ${f.transport} ▶`, selected: f.focusedField === 2, hitId: 'mcp-field:2' },
       { label: 'Command / URL', right: formatEditable(f.target, f.focusedField === 3), selected: f.focusedField === 3, hitId: 'mcp-field:3' },
     ];
@@ -171,7 +183,11 @@ export function buildMcpWorkspaceModal(input: {
   const filtered = filterMcpServers(input.servers, input.query);
   const frame = beginModal(input.cols, input.rows, {
     title: 'MCP Workspace',
-    hints: [['⏎', 'reconnect'], ['ctrl+n', 'add'], ['ctrl+e', 'edit'], ['ctrl+d', 'del'], ['ctrl+o', 'import'], ['ctrl+r', 'reload'], ['esc', 'close']],
+    hints: [
+      ['⏎', 'reconnect'],
+      ...(input.servers.some((s) => s.changedTools) ? [['ctrl+t', 'use changed tools']] satisfies KitHint[] : []),
+      ['ctrl+n', 'add'], ['ctrl+e', 'edit'], ['ctrl+d', 'del'], ['ctrl+o', 'import'], ['ctrl+r', 'reload'], ['esc', 'close'],
+    ],
     height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
@@ -200,8 +216,10 @@ export function buildMcpWorkspaceModal(input: {
               ? tokens.error
               : tokens.textFaint,
         label: s.id,
-        desc: `${s.transport} · ${s.scope}`,
-        right: s.status === 'connected' ? `${s.toolCount} tools` : s.status,
+        desc: `${s.transport} · ${mcpProjectText(s)}`,
+        right: s.status !== 'connected'
+          ? s.status
+          : s.changedTools?.length ? `${s.toolCount} tools, ${s.changedTools.length} new` : `${s.toolCount} tools`,
         selected: idx === clamped,
         danger: input.confirmRemoveId === s.id,
         hitId: `mcp:${idx}`,
@@ -234,8 +252,9 @@ export function buildMcpWorkspaceModal(input: {
       ...(focused
         ? [
             { text: focused.id, style: { fg: tokens.text, bold: true } },
-            { text: `${focused.transport} · ${focused.scope} · ${focused.status}`, style: { fg: focusedStatusFg } },
+            { text: `${focused.transport} · ${focused.status}`, style: { fg: focusedStatusFg } },
             { text: '' },
+            { text: `Used in: ${focused.otherProject ? sanitizeModalInput(focused.otherProject) : mcpProjectText(focused)}`, style: { fg: tokens.textMuted } },
             { text: `Target: ${redactLocalText(focused.target)}`, style: { fg: tokens.textMuted } },
             { text: `Tools discovered: ${focused.toolCount}`, style: { fg: tokens.textMuted } },
             ...(focused.oauthConnected ? [{ text: 'OAuth: connected', style: { fg: tokens.success } }] : []),
@@ -257,6 +276,18 @@ export function buildMcpWorkspaceModal(input: {
               : []),
             ...(focused.status !== 'connected'
               ? [{ text: 'Press Enter to reconnect now.', style: { fg: tokens.textFaint } }]
+              : []),
+            ...(focused.changedTools
+              ? [
+                  { text: '' },
+                  {
+                    text: focused.changedTools.length > 0
+                      ? `New or changed tools, not used yet: ${focused.changedTools.join(', ')}`
+                      : 'Its tools changed.',
+                    style: { fg: tokens.warning },
+                  },
+                  { text: 'Press Ctrl+T to use them.', style: { fg: tokens.textFaint } },
+                ]
               : []),
           ]
         : [{ text: 'MCP servers run out-of-process and expose tools gated by PolicyGate.', style: { fg: tokens.textFaint } }]),

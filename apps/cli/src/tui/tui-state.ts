@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { backgroundWorkLine, isStopping, suggestedNextMessage, type GoodVibesClient, type RouteKind } from '@goodvibes/client-runtime';
+import { backgroundWorkLine, elsewhereLine, isStopping, suggestedNextMessage, type GoodVibesClient, type RouteKind } from '@goodvibes/client-runtime';
 import { UsageHistories, type UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import {
   autonomyLevelToPermissionMode,
@@ -8,6 +8,7 @@ import {
   partsOf,
   partTexts,
   permissionModeToAutonomyLevel,
+  shownMessage,
   type AgentRunRecord,
   type ApprovalRecord,
   type AttachmentRecord,
@@ -39,7 +40,7 @@ import { programOf } from '../program-models.ts';
 import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
 import { folderOfSession, folderOfSessionHere } from '../session-folder.ts';
 import { attachedFilesNotice, readSentPrompt } from '../tui-helpers.ts';
-import { sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
+import { sanitizeDisplayText, sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
 import { probeTermCaps, type Line } from './cell-grid.ts';
 import { ComposerBuffer, createPasteBurstGuard, type ComposerDraft } from './composer.ts';
 import {
@@ -163,7 +164,7 @@ export type ActiveWorkspaceModal =
       confirmRemoveId?: string | undefined;
       editingId?: string | undefined;
       formField: 0 | 1 | 2 | 3;
-      form: { name: string; scope: 'project' | 'global'; transport: 'stdio' | 'http' | 'sse'; target: string };
+      form: { name: string; scope: 'project' | 'global'; otherProject?: string | undefined; transport: 'stdio' | 'http' | 'sse'; target: string };
       statusNotice?: string | undefined;
     }
   | {
@@ -305,6 +306,7 @@ export type ActiveWorkspaceModal =
       selectedIndex: number;
       confirmAction?: PluginConfirmAction | undefined;
       statusNotice?: string | undefined;
+      statusFailed?: boolean | undefined;
     }
   | {
       readonly kind: 'panels';
@@ -983,6 +985,12 @@ export function shownBackgroundWork(s: TuiSessionState): string | undefined {
   return isTurnRunning(s) ? undefined : backgroundWorkLine(s.client.getState(), s.activeSessionId);
 }
 
+/** What a Stop or Pause of the session's agent has come to on another machine, as one line. */
+export function shownElsewhere(s: TuiSessionState): string | undefined {
+  const line = elsewhereLine(s.client.getState(), s.activeSessionId);
+  return line && sanitizeDisplayText(line);
+}
+
 /** Stops the running reply or, between two replies, what the program goes on with. */
 export function stopActiveSession(s: TuiSessionState, setTransientStatus: (msg: string) => void): void {
   void s.client.call('turn.cancel', { sessionId: s.activeSessionId }).catch(() => {});
@@ -1088,7 +1096,7 @@ function refreshTrees(s: TuiSessionState): void {
   const st = s.client.getState();
   const messages = activeMessages(s);
   const at = new Map(messages.map((m, i) => [m.id, i]));
-  const lastAsked = messages.findLastIndex((m) => m.role === 'user');
+  const lastAsked = messages.findLastIndex((m) => m.role === 'user' && !m.ownTurn);
   const session = getActiveSession(s);
   const workOf = agentWorkReader(s);
   for (const tree of trees) {
@@ -1229,6 +1237,12 @@ function showUserMessage(s: TuiSessionState, m: MessageRecord): void {
   putBlock(s, { kind: 'card', ...readSentPrompt(m.content), renderedCount: 0 }, () => false);
 }
 
+/** Show why the program went on by itself, where the user's message stands otherwise. */
+function showOwnTurn(s: TuiSessionState, m: MessageRecord): void {
+  s.shownMessages.add(m.id);
+  appendTextToTranscript(s, `\n${ansiWrap(getTuiTheme(s).muted, sanitizeDisplayText(shownMessage(m)))}\n`);
+}
+
 /** Show what is about to be sent from here. */
 export function showSentPrompt(s: TuiSessionState, text: string): SentPrompt {
   const sent: SentPrompt = {};
@@ -1271,7 +1285,8 @@ export function syncMessages(s: TuiSessionState): void {
 }
 
 function showMessage(s: TuiSessionState, m: MessageRecord, newest: MessageRecord | undefined, tree?: TurnTree): void {
-  if (m.role === 'user') showUserMessage(s, m);
+  if (m.ownTurn) showOwnTurn(s, m);
+  else if (m.role === 'user') showUserMessage(s, m);
   else if (m.role === 'assistant') showReply(s, m, hasEnded(m) || m !== newest, tree);
   else s.shownMessages.add(m.id);
 }
@@ -1389,6 +1404,8 @@ export function describeRunning(s: TuiSessionState): string {
   if (isStopping(s.client.getState(), s.activeSessionId)) {
     return `Stopping… Press ${stopKey(s) === 'esc' ? 'Esc' : 'Ctrl+C'} again to end the program at once`;
   }
+  const elsewhere = shownElsewhere(s);
+  if (elsewhere) return elsewhere;
   let calls = 0;
   let agents = 0;
   for (const tree of transcriptTrees(s)) {

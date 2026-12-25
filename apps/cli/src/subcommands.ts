@@ -1151,7 +1151,7 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1]) {
         return emitUsageError('Usage: goodvibes skills read <id>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.read', { id: subArgs[1], allowUnapproved: true }, { autoEnable: false }));
+      printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.read', { id: subArgs[1], project: cwd, allowUnapproved: true }, { autoEnable: false }));
       return 0;
     }
     if (act === 'approve' || act === 'reject' || act === 'enable' || act === 'disable') {
@@ -1166,7 +1166,7 @@ export async function handleExtendedSubcommand(input: {
             : act === 'enable'
               ? { id: subArgs[1], enabled: true }
               : { id: subArgs[1], enabled: false };
-      printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.governance', patch, { autoEnable: false }));
+      printVal(await ensureModuleRpc(client, 'mod-skills', 'skills.governance', { ...patch, project: cwd }, { autoEnable: false }));
       return 0;
     }
     if (act !== undefined && act !== 'list') {
@@ -1178,8 +1178,8 @@ export async function handleExtendedSubcommand(input: {
       );
     }
     const res = await ensureModuleRpc<{
-      skills?: Array<{ id: string; name: string; description: string; reviewState?: string; enabled?: boolean }>;
-    }>(client, 'mod-skills', 'skills.list', {}, { autoEnable: false });
+      skills?: Array<{ id: string; project?: string; name: string; description: string; reviewState?: string; enabled?: boolean }>;
+    }>(client, 'mod-skills', 'skills.list', { project: cwd }, { autoEnable: false });
     if (output === 'json' || output === 'stream-json') {
       printVal(res);
     } else {
@@ -1190,7 +1190,8 @@ export async function handleExtendedSubcommand(input: {
         for (const s of list) {
           const rev = sanitizeDisplayText(s.reviewState ?? 'approved');
           const en = s.enabled === false ? 'disabled' : 'enabled';
-          out(`  ${sanitizeDisplayText(s.id)} [${rev}, ${en}]  ${sanitizeDisplayText(s.name)} — ${sanitizeDisplayText(s.description)}\n`);
+          const where = s.project ? 'this project' : 'all projects';
+          out(`  ${sanitizeDisplayText(s.id)} [${rev}, ${en}]  ${sanitizeDisplayText(s.name)} — ${sanitizeDisplayText(s.description)} (${where})\n`);
         }
       }
     }

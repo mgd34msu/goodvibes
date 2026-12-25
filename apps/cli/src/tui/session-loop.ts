@@ -65,10 +65,10 @@ import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } 
 import { openImportScreen } from './import-screen.ts';
 import {
   loadResourceInspector,
-  mapRpcMcpServerEntry,
   openChangesModal,
   openHostsWorkspaceModal,
 } from './modal-key-handlers.ts';
+import { keepMcpModalUpToDate, readMcpServers } from './modal-keys/loaders.ts';
 import { loadSetupModels } from './modal-keys/settings-modules.ts';
 import {
   openPanelsWorkspaceModal,
@@ -82,7 +82,6 @@ import {
   type CompactionHistoryEntry,
   type DriverModalEntry,
   type ExposureEntry,
-  type McpWorkspaceServerEntry,
   type ModelCatalogEntry,
   type ModuleModalEntry,
   type NeverRunEntry,
@@ -1493,21 +1492,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
 
     if (kind === 'mcp') {
-      const [mcpRes, scopesRes] = await Promise.all([
-        tui.client.call<{
-          servers: Array<{ id: string; scope?: string; transport?: string; toolCount?: number; status?: string; target?: string; oauthConnected?: boolean }>;
-        }>('mcp.servers.list', {}).catch(() => ({ servers: [] })),
-        tui.client.call<{ value?: unknown }>('settings.get', { key: 'mcp.serverScopes' }).catch(() => null),
-      ]);
+      const servers = await readMcpServers(tui).catch(() => []);
       if (isStaleOpen()) return;
-      const savedScopes =
-        scopesRes?.value && typeof scopesRes.value === 'object' && !Array.isArray(scopesRes.value)
-          ? (scopesRes.value as Record<string, unknown>)
-          : {};
-      const servers: McpWorkspaceServerEntry[] = (Array.isArray(mcpRes?.servers) ? mcpRes.servers : []).map((s) =>
-        mapRpcMcpServerEntry(s, savedScopes),
-      );
-      tui.activeWorkspaceModal = {
+      const wm: Extract<ActiveWorkspaceModal, { kind: 'mcp' }> = {
         kind: 'mcp',
         mode: 'browse',
         servers,
@@ -1516,6 +1503,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         formField: 0,
         form: { name: '', scope: 'project', transport: 'stdio', target: '' },
       };
+      tui.activeWorkspaceModal = wm;
+      keepMcpModalUpToDate(tui, wm, renderNow);
       renderNow();
       return;
     }

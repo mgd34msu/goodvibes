@@ -127,6 +127,7 @@ import {
   createDaemonStopper,
   createEmptyCleanupRefs,
 } from './daemon-shutdown.ts';
+import { FinishedTurns } from './finished-turns.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CutOffWork } from './cut-off-work.ts';
 import { hasConversation } from './driver-reopen.ts';
@@ -134,6 +135,7 @@ import { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ModelChoices } from './model-choices.ts';
 import { storedContextEdits } from './model-conversation.ts';
 import { NextMessages } from './next-message.ts';
+import { OwnTurns } from './own-turns.ts';
 import { ProgramActivities } from './program-activity.ts';
 import { ProgramAccounts } from './program-accounts.ts';
 import { ProgramServers } from './program-servers.ts';
@@ -147,7 +149,7 @@ import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
-import { projectOfFolder } from './work-project.ts';
+import { projectFolderOf, projectOfFolder } from './work-project.ts';
 
 export {
   DAEMON_MIGRATIONS,
@@ -489,7 +491,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       });
     });
 
-    const tools = new ToolRegistry();
+    const tools = new ToolRegistry((sessionId) => projectFolderOf(sink, sessionId));
     const registeredOutboxKinds = new Set<string>();
     const registeredModuleHttpRoutes = new Set<string>();
     const registry = new ModuleRegistry(sink, {
@@ -596,9 +598,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       (sessionId) => live.hub?.isSessionOpen(sessionId) === true,
       (sessionId) => { void programActivities.refresh(sessionId); },
     );
-    const programActivities = new ProgramActivities(engine, sink, activeDriverSessions, idleDriverSessions, (event) => {
+    const finishedTurns = new FinishedTurns(sink, (turn) => channelBridge.announceFinished(turn));
+    const programActivities = new ProgramActivities(engine, sink, activeDriverSessions, idleDriverSessions, finishedTurns, (event) => {
       cleanupRefs.auth?.broadcastCustomEvent({ ...event });
     });
+    const ownTurns = new OwnTurns(
+      engine,
+      sink,
+      activeDriverSessions,
+      (driverId) => isDriverAllowedByManagedPolicy(driverId, managedPolicy),
+      async (turn) => daemonCtxRef?.execution?.createTurnCheckpoints({ ...turn, signal: daemonShutdownAbort.signal }),
+    );
     const nextMessages = new NextMessages(sink);
     const provenance = createSessionProvenanceTracker({ sink, live });
     const codeIndexStores = new Map<string, CodeIndexStore>();
@@ -769,6 +779,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           return undefined;
         }
       },
+      attachedFoldersOf: (sessionId) => (live.daemonStopped || sink.isClosed()
+        ? []
+        : sink.listSessionWorkspaces(sessionId).map((folder) => folder.worktreePath ?? folder.path)),
       getSkillsRegistry: () => live.skillsRegistry,
       getPolicyGate: () => policy,
       requireOsContainment: () => policy.requiresOsContainment(),
@@ -1046,7 +1059,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       const { driverId, ...account } = modelChoices.programOf(session);
       return programAccounts.refusal(driverId, account, session.projectId) === undefined
         && hasConversation({ ...account, place: programAccounts.conversationPlace(driverId, account) }, conversation);
-    });
+    }, (sessionId) => daemonCtxRef?.clusterBridges?.isJobOfAnother(sessionId) === true);
 
     // A driver may have to ask its program, so the start does not wait; clients ask `drivers.status`
     // while the list is empty.
@@ -1264,6 +1277,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       getPersistentTurnInjectionHistory: () => persistentTurnInjectionHistory,
       secretValuesProvider,
       isSurfaceLeader,
+      startOnLeader: async (run) => await daemonCtxRef?.clusterBridges?.startOnLeader(run) ?? null,
       resolveTargetProject,
       resolveSessionCwd,
       runPreSessionHooks,
@@ -1324,6 +1338,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       idleDriverSessions,
       programActivities,
       cutOffWork,
+      ownTurns,
       nextMessages,
       modelChoices,
       activeSubscriptionFlows: subscriptionFlows.activeSubscriptionFlows,
@@ -1406,7 +1421,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       connectAndPersistMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       reconnectMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       cancelMcpReconnect: () => {},
-      whenToolsReady: async (toolNames) => { await started.promise; await mcpManager.whenToolsReady(toolNames); },
+      whenToolsReady: async (toolNames, limit) => { await started.promise; await mcpManager.whenToolsReady(toolNames, limit); },
       disposeMcpReconnectTimers: () => {},
       evictExternalDriverSessionsForMcpChange: async () => {},
       collectDriverMcpSpecs: () => [],
@@ -1604,9 +1619,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       // (protecting both non-closed sessions AND unmerged Work Contract attempt worktrees!)
       const activeWorktrees = new Set<string>(getProtectedContractWorktreePaths());
       for (const s of sink.listSessions()) {
-        if (s.status !== 'closed' && s.worktreePath) {
-          activeWorktrees.add(resolve(s.worktreePath));
-          activeWorktrees.add(canonicalizeWorktreePath(s.worktreePath));
+        if (s.status === 'closed') continue;
+        for (const { worktreePath } of [s, ...sink.listSessionWorkspaces(s.id)]) {
+          if (!worktreePath) continue;
+          activeWorktrees.add(resolve(worktreePath));
+          activeWorktrees.add(canonicalizeWorktreePath(worktreePath));
         }
       }
       for (const proj of sink.listProjects()) {

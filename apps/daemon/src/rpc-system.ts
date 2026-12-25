@@ -55,7 +55,7 @@ import { buildDaemonPerfMetricsSnapshot, buildTransportMetricsSnapshot } from '.
 import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, validateEventRetentionSetting } from './daemon-storage.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
 import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
-import { discoverProjectSkills } from './work-project.ts';
+import { discoverProjectSkills, projectFolderFor } from './work-project.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
   'owner.',
@@ -350,7 +350,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             const sortedRoots = [
               ...new Set([
                 ...sink.listProjects().map((pr) => resolve(pr.path)),
-                record.path,
+                projectFolderFor(sink, record.path),
               ]),
             ].sort((a, b) => a.localeCompare(b));
             live.skillsRegistry.autoDiscover({

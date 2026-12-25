@@ -1,11 +1,12 @@
 /**
  * The user's Stop, and what an outside program goes on with after its reply. Both are shown in the
- * session, and a Stop between two replies ends that work.
+ * session, and a Stop between two replies ends that work. An agent on another machine is stopped there.
  */
 import { programKey, unrefTimer, type DriverId, type ProgramActivity, type SessionEvent } from '@goodvibes/contracts';
 import type { ProgramAccount } from '@goodvibes/driver-core';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { ActiveDriverSessionEntry } from './daemon-context.ts';
+import type { FinishedTurns } from './finished-turns.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { programAsking } from './turn-driver.ts';
 
@@ -16,6 +17,7 @@ interface SessionActivity {
   /** The Stop that has not been followed yet; without a turn it was pressed between two replies. */
   stop?: { readonly turnId: string | undefined } | undefined;
   background?: ProgramActivity['background'];
+  elsewhere?: string | undefined;
   /** Set while the program is asked about its work, so that only the newest answer counts. */
   asked?: object | undefined;
   askAgain?: ReturnType<typeof setTimeout> | undefined;
@@ -27,12 +29,15 @@ const NOTHING: ProgramActivity = { isStopping: false };
 
 export class ProgramActivities {
   private readonly bySession = new Map<string, SessionActivity>();
+  /** Stops the agent of a session that works on another machine; false when it does not work on one. */
+  stopElsewhere: ((sessionId: string) => boolean) | undefined;
 
   constructor(
     private readonly engine: SessionEngine,
     private readonly sink: EventSink,
     private readonly sessions: Map<string, ActiveDriverSessionEntry>,
     private readonly idle: IdleDriverSessions,
+    private readonly finished: FinishedTurns,
     private readonly tell: (event: SessionEvent) => void,
   ) {
     sink.subscribe(({ event }) => {
@@ -55,7 +60,16 @@ export class ProgramActivities {
   /** For a client that opens the session; `undefined` when there is nothing to show. */
   of(sessionId: string): ProgramActivity | undefined {
     const activity = this.bySession.get(sessionId);
-    return activity && (activity.stop ?? activity.background) ? shown(activity) : undefined;
+    return activity && (activity.stop ?? activity.background ?? activity.elsewhere) ? shown(activity) : undefined;
+  }
+
+  /** Shows what another machine still has to do with the session's agent; `undefined` once it has. */
+  showElsewhere(sessionId: string, text: string | undefined): void {
+    if (!this.bySession.has(sessionId) && (!text || this.sink.isClosed() || !this.sink.getSession(sessionId))) return;
+    const activity = this.bySession.get(sessionId) ?? this.begin(sessionId);
+    activity.elsewhere = text;
+    this.show(sessionId, activity);
+    this.forgetIfNothing(sessionId, activity);
   }
 
   /**
@@ -64,6 +78,7 @@ export class ProgramActivities {
    * pressed again before the first one has been followed, the program is ended at once.
    */
   stop(sessionId: string): { readonly cancelled: boolean; readonly ended: Promise<void> } {
+    if (this.stopElsewhere?.(sessionId)) return { cancelled: true, ended: Promise.resolve() };
     const entry = this.sessions.get(sessionId);
     const turnId = this.runningTurn(sessionId);
     if (!entry || entry.session.driverId === 'native') {
@@ -79,7 +94,10 @@ export class ProgramActivities {
       this.show(sessionId, activity);
     }
     // The next prompt still says what was lost, but nobody goes on with it by itself.
-    if (turnId === undefined) entry.isWorkStopped = true;
+    if (turnId === undefined) {
+      entry.isWorkStopped = true;
+      this.finished.drop(sessionId);
+    }
     const cancelled = this.engine.cancelTurn(sessionId);
     return { cancelled: cancelled || endsWork, ended: this.end(sessionId, entry, stop, isForced) };
   }
@@ -110,21 +128,29 @@ export class ProgramActivities {
   async refresh(sessionId: string): Promise<void> {
     const entry = this.sessions.get(sessionId);
     const known = this.bySession.get(sessionId);
-    if (!known && (!entry || entry.session.driverId === 'native')) return;
+    if (!known && (!entry || entry.session.driverId === 'native')) {
+      this.finished.look(sessionId, undefined);
+      return;
+    }
     const activity = known ?? this.begin(sessionId);
     clearTimeout(activity.askAgain);
     const asked = activity.asked = {};
     const work = entry && await this.idle.workOf(entry);
     if (activity.asked !== asked || this.bySession.get(sessionId) !== activity) return;
     const isCurrent = entry !== undefined && this.sessions.get(sessionId) === entry && !this.sink.isClosed();
-    activity.background = isCurrent && work ? { program: programAsking(entry.session.driverId), work: [...work] } : undefined;
+    activity.background = isCurrent && work ? { program: programAsking(entry.session.driverId), work: [...work.names] } : undefined;
     this.show(sessionId, activity);
+    this.finished.look(sessionId, isCurrent ? work : undefined);
     if (activity.background) {
       activity.askAgain = setTimeout(() => { void this.refresh(sessionId); }, ASK_AGAIN_MS);
       unrefTimer(activity.askAgain);
-    } else if (!activity.stop) {
-      this.bySession.delete(sessionId);
+    } else {
+      this.forgetIfNothing(sessionId, activity);
     }
+  }
+
+  private forgetIfNothing(sessionId: string, activity: SessionActivity): void {
+    if (!activity.stop && !activity.background && !activity.elsewhere) this.bySession.delete(sessionId);
   }
 
   private runningTurn(sessionId: string): string | undefined {
@@ -166,6 +192,6 @@ export class ProgramActivities {
   }
 }
 
-function shown({ stop, background }: SessionActivity): ProgramActivity {
-  return { isStopping: stop !== undefined, ...(background ? { background } : {}) };
+function shown({ stop, background, elsewhere }: SessionActivity): ProgramActivity {
+  return { isStopping: stop !== undefined, ...(background ? { background } : {}), ...(elsewhere ? { elsewhere } : {}) };
 }

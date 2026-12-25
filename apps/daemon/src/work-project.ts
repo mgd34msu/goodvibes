@@ -1,5 +1,6 @@
 import { resolve, sep } from 'node:path';
 import { FOLDER_WITHOUT_PROJECT, type ProjectRecord, type ProjectResolver, type SessionRecord } from '@goodvibes/contracts';
+import type { EventSink } from '@goodvibes/kernel';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import type { DaemonContext } from './daemon-context.ts';
 
@@ -33,6 +34,32 @@ export function projectOfFolder(
   const session = nearestAbove(written, sessions, (s) => (s.worktreePath ? resolve(s.worktreePath) : undefined))
     ?? nearestAbove(real, sessions, (s) => (s.worktreePath ? resolvePathThroughSymlinks(resolve(s.worktreePath)) : undefined));
   return session ? projects.find((p) => p.id === session.projectId) : undefined;
+}
+
+/**
+ * The folder of the project a session belongs to. A helper and a session in a worktree work in another
+ * folder and still belong to the project.
+ */
+export function projectFolderOf(sink: EventSink, sessionId: string): string | undefined {
+  if (sink.isClosed()) return undefined;
+  return sink.db
+    .query<{ path: string }, [string]>('SELECT p.path FROM sessions s JOIN projects p ON p.id = s.project_id WHERE s.id = ?')
+    .get(sessionId)?.path;
+}
+
+/** The project folder that is meant with a folder the user works in: a worktree belongs to the project of its session. */
+export function projectFolderFor(sink: EventSink, folder: string): string {
+  const project = sink.db
+    .query<{ path: string }, [string, string]>(`
+      SELECT p.path FROM projects p WHERE p.path = ?
+      UNION ALL
+      SELECT p.path FROM sessions s JOIN projects p ON p.id = s.project_id WHERE s.worktree_path = ?
+      LIMIT 1
+    `)
+    .get(folder, folder);
+  if (project) return project.path;
+  const real = resolvePathThroughSymlinks(folder);
+  return sink.listProjects().find((p) => resolvePathThroughSymlinks(p.path) === real)?.path ?? folder;
 }
 
 /** Finds the skills of the projects again, after one was added. */

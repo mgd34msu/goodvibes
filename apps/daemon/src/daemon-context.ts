@@ -82,6 +82,7 @@ import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { ModelChoices } from './model-choices.ts';
 import type { ContextEdits } from './model-conversation.ts';
 import type { NextMessages } from './next-message.ts';
+import type { OwnTurns } from './own-turns.ts';
 import type { ProgramActivities } from './program-activity.ts';
 import type { ProgramAccounts } from './program-accounts.ts';
 import type { ProgramServers } from './program-servers.ts';
@@ -277,6 +278,8 @@ export interface McpServerConnectionState {
   readonly lastAttemptAt: number;
   readonly nextRetryAt?: number | undefined;
   readonly attemptCount: number;
+  /** New and changed tools of the server; they are not used before the user says so. */
+  readonly changedTools?: readonly string[] | undefined;
 }
 
 export interface McpClientEntry {
@@ -286,6 +289,8 @@ export interface McpClientEntry {
   readonly requiresContainment?: boolean | undefined;
   readonly hasExplicitToolsPin?: boolean | undefined;
   readonly referencedSecretKeys?: ReadonlySet<string> | undefined;
+  /** The folder of the only project whose sessions get its tools. */
+  readonly project?: string | undefined;
 }
 
 export interface McpConnectConfig {
@@ -301,9 +306,25 @@ export interface McpConnectConfig {
   readonly isolateNetwork?: boolean | undefined;
   readonly expectedToolsDigest?: string | undefined;
   readonly hasExplicitToolsPin?: boolean | undefined;
+  /** The folder of the only project it is for; empty for every project. Without it a saved server stays where it is. */
+  readonly project?: string | undefined;
   readonly persist?: boolean | undefined;
   readonly isPersistedServer?: boolean | undefined;
   readonly replace?: boolean | undefined;
+  /** What isn't named here stays as it is saved. */
+  readonly keepsTheRest?: boolean | undefined;
+  /** The saved server that gets this name, with its sign-in and everything else that isn't named here. */
+  readonly renames?: string | undefined;
+}
+
+export type McpNotKept = 'headers' | 'variables' | 'sign-in';
+
+export interface McpConnectResult {
+  readonly id: string;
+  readonly toolNames: string[];
+  readonly digest: string | undefined;
+  /** What was saved for the address or the program the server had before, and not taken along. */
+  readonly notKept?: readonly McpNotKept[] | undefined;
 }
 
 export interface DecisionTargetInfo {
@@ -444,6 +465,7 @@ export interface DaemonContext {
   readonly idleDriverSessions: IdleDriverSessions;
   readonly programActivities: ProgramActivities;
   readonly cutOffWork: CutOffWork;
+  readonly ownTurns: OwnTurns;
   readonly nextMessages: NextMessages;
   readonly modelChoices: ModelChoices;
   readonly activeSubscriptionFlows: Map<string, ActiveSubscriptionFlow>;
@@ -558,15 +580,13 @@ export interface DaemonContext {
     readonly content: string;
     readonly sessionId?: string | undefined;
   }) => Promise<void>;
-  connectAndPersistMcpServer: (
-    cfg: McpConnectConfig,
-  ) => Promise<{ readonly id: string; readonly toolNames: string[]; readonly digest: string | undefined }>;
+  connectAndPersistMcpServer: (cfg: McpConnectConfig) => Promise<McpConnectResult>;
   reconnectMcpServer: (
     id: string,
   ) => Promise<{ readonly id: string; readonly toolNames: readonly string[]; readonly digest: string }>;
   cancelMcpReconnect: (id: string) => void;
-  /** Settles once the daemon has started and no server of these tools is still being connected. */
-  whenToolsReady: (toolNames: readonly string[]) => Promise<void>;
+  /** Settles once the daemon has started and no server of these tools is still being connected, or the limit is reached. */
+  whenToolsReady: (toolNames: readonly string[], limit?: AbortSignal) => Promise<void>;
   disposeMcpReconnectTimers: () => void;
   evictExternalDriverSessionsForMcpChange: () => Promise<void>;
   collectDriverMcpSpecs: (driverId?: DriverId, sessionId?: string) => DriverMcpServerSpec[];

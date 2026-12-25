@@ -1,13 +1,16 @@
-/** The one stream in which an OpenCode 2 server names what happens in all of its sessions. */
-import { discardBody, refusalOf, type OpenCodeServer } from './session-controls.ts';
+/** The one stream in which an OpenCode server names what happens in all of its sessions. */
+import { discardBody, refusalOf, type OpenCodeGeneration, type OpenCodeServer } from './session-controls.ts';
 
 /** A longer event is dropped: a picture a tool gave back can come inside one. */
 const MAX_EVENT_CHARS = 32 * 1024 * 1024;
 
 export interface OpenCodeEvent {
   readonly type: string;
+  /** What OpenCode 1 calls the `properties` of an event. */
   readonly data: Readonly<Record<string, unknown>>;
 }
+
+const EVENT_ROUTES: Record<OpenCodeGeneration, string> = { v1: '/event', v2: '/api/event' };
 
 /**
  * Opens the stream and hands on each event as it comes. Resolves once the server sends to it; `ended`
@@ -15,6 +18,7 @@ export interface OpenCodeEvent {
  */
 export async function openOpenCodeEvents(
   server: OpenCodeServer,
+  generation: OpenCodeGeneration,
   onEvent: (event: OpenCodeEvent) => void,
   opening: AbortSignal,
   closing: AbortSignal,
@@ -27,7 +31,7 @@ export async function openOpenCodeEvents(
     headers: { ...server.headers, accept: 'text/event-stream' },
     signal: closing,
   };
-  const answer = server.fetchImpl(`${server.baseClean}/api/event`, request);
+  const answer = server.fetchImpl(`${server.baseClean}${EVENT_ROUTES[generation]}`, request);
   const response = await orAborted(answer, opening);
   if (!response.ok) throw new Error(`OpenCode did not open its stream of events (${await refusalOf(response)}).`);
   const { body } = response;
@@ -81,8 +85,9 @@ function readEvent(line: string, onEvent: (event: OpenCodeEvent) => void): void 
   } catch {
     return;
   }
-  if (typeof event !== 'object' || event === null || !('type' in event) || !('data' in event)) return;
-  const { type, data } = event;
+  if (typeof event !== 'object' || event === null || !('type' in event)) return;
+  const { type } = event;
+  const data = 'data' in event ? event.data : 'properties' in event ? event.properties : undefined;
   if (typeof type !== 'string' || typeof data !== 'object' || data === null) return;
   onEvent({ type, data: data as Readonly<Record<string, unknown>> });
 }

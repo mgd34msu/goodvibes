@@ -13,6 +13,7 @@ import {
   type BundleManifestV1,
   type InstalledBundleReceipt,
 } from './bundles.ts';
+import { nearForms, pathFits } from './rule-paths.ts';
 import { isBundleAllowedByPolicy, normalizeAllowedPluginsSet } from './status-mappers.ts';
 import {
   capturePluginDirectorySnapshot,
@@ -331,16 +332,21 @@ function readDotPath(obj: Readonly<Record<string, unknown>>, dotPath: string): u
   return cur;
 }
 
-function collectPayloadPaths(payload: Readonly<Record<string, unknown>>): string[] {
+const PATH_FIELDS = ['path', 'filePath', 'file_path', 'targetPath', 'target_path'] as const;
+const PATH_FIELD_SET: ReadonlySet<string> = new Set(PATH_FIELDS);
+
+/** "Anything but": it is about the files of a call, not about the folder the call happens in. */
+const isAllBut = (expected: unknown): boolean =>
+  typeof expected === 'object' && expected !== null && Object.hasOwn(expected, 'not');
+
+/** The paths an event names, and with `withFolder` the folder it happens in. */
+function collectPayloadPaths(payload: Readonly<Record<string, unknown>>, withFolder: boolean): string[] {
   const out: string[] = [];
   const pushStr = (v: unknown): void => {
     if (typeof v === 'string' && v.trim().length > 0) out.push(v.trim());
   };
-  const pushFromObj = (obj: Readonly<Record<string, unknown>> | undefined): void => {
-    if (!obj) return;
-    for (const k of ['path', 'filePath', 'file_path', 'targetPath', 'target_path', 'cwd'] as const) {
-      pushStr(obj[k]);
-    }
+  const pushFromObj = (obj: Readonly<Record<string, unknown>>): void => {
+    for (const k of PATH_FIELDS) pushStr(obj[k]);
     for (const k of ['paths', 'files', 'targetPaths'] as const) {
       const arr = obj[k];
       if (Array.isArray(arr)) {
@@ -353,8 +359,10 @@ function collectPayloadPaths(payload: Readonly<Record<string, unknown>>): string
     const nested = payload[nestedKey];
     if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
       pushFromObj(nested as Record<string, unknown>);
+      pushStr((nested as Record<string, unknown>)['cwd']);
     }
   }
+  if (withFolder) pushStr(payload['cwd']);
   return out;
 }
 
@@ -380,16 +388,25 @@ function collectPayloadCommands(payload: Readonly<Record<string, unknown>>): str
  * Evaluate a declarative `hook-pack` entry's `match` predicate against a live hook event payload.
  * All keys in `match` use AND semantics; array values within a key use OR semantics.
  * Supports tool names, paths (glob/exact/regex), commands, regex patterns, and arbitrary event properties.
+ * `attachedFolders` gives the folders the session has besides its own; a path of a rule counts from each.
  */
 export function matchesHookPackPredicate(
   match: Readonly<Record<string, unknown>> | undefined,
   payload: Readonly<Record<string, unknown>>,
   stage: PluginHookStage,
   target: string,
+  attachedFolders?: () => readonly string[],
 ): boolean {
   if (!match) return true;
   const entries = Object.entries(match).filter(([k]) => !FORBIDDEN_JSON_KEYS.has(k));
   if (entries.length === 0) return true;
+  let knownFolders: readonly string[] | undefined;
+  const folders = (): readonly string[] => {
+    const own = payload['cwd'] ?? payload['workspaceRoot'];
+    return (knownFolders ??= typeof own === 'string' && own.trim() ? [own.trim(), ...(attachedFolders?.() ?? [])] : []);
+  };
+  const fitsPath = (path: string, expected: unknown): boolean =>
+    pathFits(path, expected, folders(), (value, wanted) => matchSingleValue(value, wanted, { allowRegexLiteral: false }));
 
   for (const [key, expected] of entries) {
     if (key === 'stage' || key === 'stages') {
@@ -407,10 +424,7 @@ export function matchesHookPackPredicate(
       continue;
     }
     if (key === 'path' || key === 'paths' || key === 'filePath' || key === 'targetPath') {
-      const paths = collectPayloadPaths(payload);
-      if (paths.length === 0 || !paths.some((p) => matchSingleValue(p, expected, { allowRegexLiteral: false }))) {
-        return false;
-      }
+      if (!collectPayloadPaths(payload, !isAllBut(expected)).some((p) => fitsPath(p, expected))) return false;
       continue;
     }
     if (key === 'command' || key === 'commands') {
@@ -424,7 +438,7 @@ export function matchesHookPackPredicate(
       const candidates: string[] = [];
       if (target) candidates.push(target);
       candidates.push(...collectPayloadCommands(payload));
-      candidates.push(...collectPayloadPaths(payload));
+      for (const path of collectPayloadPaths(payload, true)) candidates.push(...nearForms(path, folders()));
       for (const k of ['summary', 'prompt', 'detail', 'error'] as const) {
         if (typeof payload[k] === 'string' && payload[k]) candidates.push(payload[k] as string);
       }
@@ -459,11 +473,12 @@ export function matchesHookPackPredicate(
         }
       }
     }
-    if (Array.isArray(actual)) {
-      if (!actual.some((item) => matchSingleValue(item, expected))) return false;
-    } else if (!matchSingleValue(actual, expected)) {
-      return false;
-    }
+    const isPath = PATH_FIELD_SET.has(key.slice(key.lastIndexOf('.') + 1));
+    const fits = (value: unknown): boolean => {
+      if (!isPath || typeof value !== 'string') return matchSingleValue(value, expected);
+      return fitsPath(value, expected) || (!isAllBut(expected) && matchSingleValue(value, expected));
+    };
+    if (!(Array.isArray(actual) ? actual.some(fits) : fits(actual))) return false;
   }
   return true;
 }

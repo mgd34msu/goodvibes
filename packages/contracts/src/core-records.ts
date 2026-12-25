@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { SessionWorkspaceRootSchema } from './execution-schemas.ts';
+import { OWN_TURN_KINDS, OWN_TURN_RESULTS } from './own-turn.ts';
 import {
   DRIVER_IDS,
   REASONING_EFFORTS,
@@ -342,6 +343,18 @@ export const ToolActivitySummarySchema = z.object({
 });
 export type ToolActivitySummary= z.infer<typeof ToolActivitySummarySchema>;
 
+export const OwnTurnReasonSchema = z.object({
+  isHeld: z.boolean(),
+  causes: z.array(z.object({
+    kind: z.enum(OWN_TURN_KINDS),
+    result: z.enum(OWN_TURN_RESULTS),
+    name: z.string().optional(),
+    fullName: z.string().optional(),
+    exitCode: z.number().int().optional(),
+    callId: z.string().optional(),
+  })).min(1),
+});
+
 export const MessageRecordSchema = z.object({
   id: z.string().min(1),
   sessionId: z.string().min(1),
@@ -362,6 +375,8 @@ export const MessageRecordSchema = z.object({
   model: z.string().optional(),
   /** Why the turn failed. */
   error: z.string().optional(),
+  /** The user did not write this: the outside program went on by itself, for this reason. */
+  ownTurn: OwnTurnReasonSchema.optional(),
   /** The reply was stopped for the instruction that follows it. */
   isSteered: z.boolean().optional(),
   createdAt: z.number().int(),
@@ -397,6 +412,8 @@ export const QueuedMessageRecordSchema = z.object({
     model: z.string().optional(),
     options: z.array(OptionValueSchema),
   }).optional(),
+  /** No message of the user but a turn the outside program began by itself; it waits like one. */
+  ownTurn: OwnTurnReasonSchema.optional(),
   position: z.number().int().nonnegative(),
   createdAt: z.number().int(),
 });

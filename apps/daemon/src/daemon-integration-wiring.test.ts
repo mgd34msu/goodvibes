@@ -270,7 +270,8 @@ describe('Daemon integration wiring regressions', () => {
       {
         'policy.json': JSON.stringify({
           neverRunPatterns: [{ pattern: 'forbidden-pack-cmd', label: 'Blocked by policy pack' }],
-          rules: [],
+          // The form `goodvibes plugin init --kind policy-pack` writes.
+          rules: [{ id: 'keep', action: 'deny', toolPattern: 'wri*', pathPrefix: 'secret', message: 'secret/ is protected' }],
         }),
       },
     );
@@ -332,6 +333,12 @@ describe('Daemon integration wiring regressions', () => {
       // 4. Policy-pack top-level neverRunPatterns enforced via volatile policy-pack overlay (never leaking into owner permissions.neverRun.list)
       expect(daemon.engine.policy.listPolicyPackNeverRunPatterns().some((p) => p.pattern === 'forbidden-pack-cmd')).toBe(true);
       expect(daemon.engine.policy.checkNeverRun('forbidden-pack-cmd --run')).toMatch(/Blocked by policy pack/i);
+      const writing = (path: string) => daemon.engine.policy.evaluate({
+        sessionId: 'sess-1', workspaceRoot: workspaceDir, toolName: 'write', riskClass: 'write', summary: `Writing ${path}`,
+        targetPaths: [path], rawInput: { path }, mode: 'just-vibes',
+      });
+      expect(await writing('./secret/key.txt')).toMatchObject({ action: 'deny', reason: expect.stringContaining('secret/ is protected') });
+      expect((await writing('notes.txt')).action).toBe('allow');
       const neverRunList = await rpc<{ readonly patterns: readonly { pattern: string }[] }>(
         daemon.url,
         daemon.token,

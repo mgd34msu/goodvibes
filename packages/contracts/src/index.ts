@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   AgentRunRecordSchema,
   ApprovalRecordSchema,
+  AttachmentRecordSchema,
   AutonomyLevelSchema,
   CheckpointRecordSchema,
   DriverIdSchema,
@@ -35,12 +36,14 @@ import {
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
+export * from './command-line.ts';
 export * from './programs.ts';
 export * from './program-conversations.ts';
 export * from './usage.ts';
 export * from './core-records.ts';
 export * from './tool-output.ts';
 export * from './message-parts.ts';
+export * from './own-turn.ts';
 export * from './search-text.ts';
 export * from './file-text.ts';
 export * from './transcript.ts';
@@ -191,6 +194,8 @@ export const ProgramActivitySchema = z.object({
     /** The names of that work; none when the program does not give any. */
     work: z.array(z.string()),
   }).optional(),
+  /** What a Stop or Pause of an agent on another machine has come to there, in words to show. */
+  elsewhere: z.string().optional(),
 });
 export type ProgramActivity = z.infer<typeof ProgramActivitySchema>;
 
@@ -272,6 +277,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     error: z.string().optional(),
     finishedAt: z.number().int(),
     output: ToolOutputInfoSchema.optional(),
+    /** Pictures and files that came with it, added to those of the reply. */
+    attachments: z.array(AttachmentRecordSchema).optional(),
   }),
   /** A workflow the session started moved on. */
   z.object({ type: z.literal('workflow.updated'), sessionId: z.string(), run: WorkflowRunViewSchema }),

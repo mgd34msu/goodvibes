@@ -1004,6 +1004,15 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     },
   },
   {
+    version: 14,
+    name: 'core_v4_own_turns',
+    checksumSource: '-- additive:messages(own_turn_json),queued_messages(own_turn_json)',
+    up(db) {
+      ensureColumn(db, 'messages', 'own_turn_json', 'TEXT');
+      ensureColumn(db, 'queued_messages', 'own_turn_json', 'TEXT');
+    },
+  },
+  {
     version: 15,
     name: 'core_v4_session_account',
     checksumSource: '-- additive:sessions(account_id)',

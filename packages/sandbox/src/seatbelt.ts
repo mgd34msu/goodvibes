@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import type { GitCommand } from './git-command.ts';
 import {
   assertNotForbiddenSystemCwd,
   collectRelocatedSensitiveEnvPaths,
@@ -49,6 +50,8 @@ export function buildSeatbeltProfile(
     readonly around?: readonly string[] | undefined;
     /** The folder of `gitIdentityFolder`: it lies in GoodVibes' own folder, which stays closed otherwise. */
     readonly gitIdentity?: string | undefined;
+    /** The `git` of the command with its folders, which lie in GoodVibes' own folder as well. */
+    readonly gitCommand?: Pick<GitCommand, 'readable' | 'writable'> | null | undefined;
     /** The home folder and other folders of the person that a command may read and write, except for what is denied in them. */
     readonly ownFolders?: readonly string[] | undefined;
     /** `privateTmpDir` lies in GoodVibes' own folder, which stays closed otherwise. */
@@ -378,7 +381,10 @@ export function buildSeatbeltProfile(
     ? [`(allow file-read* ${worktreeReadTargets.map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`]
     : [];
   const worktreeWriteCarveOut = isGoodVibesWorktree && !cwdIsReadOnly ? [`(allow file-write* ${worktreeAllowExpr})`] : [];
-  const sessionTmpVariants = (extra?.isSessionTmp ? tmpVariants : []).map(escapeSbplString);
+  // What a command may use in GoodVibes' own folder. The folders themselves stay.
+  const variantsOf = (paths: readonly string[]): string[] => paths.flatMap((path) => macPathVariants(path)).map(escapeSbplString);
+  const ownWritable = [...(extra?.isSessionTmp ? tmpVariants.map(escapeSbplString) : []), ...variantsOf(extra?.gitCommand?.writable ?? [])];
+  const ownReadable = [...ownWritable, ...variantsOf(extra?.gitCommand?.readable ?? [])];
 
   // Explicitly deny writes to every read-only bind (and to cwd when cwdIsReadOnly) AFTER
   // `(allow file-write* ...)` so nested read-only roots inside writable roots are never writable
@@ -508,7 +514,7 @@ export function buildSeatbeltProfile(
     ...productHomeDenyReadRules,
     ...worktreeReadCarveOut,
     // Programs look at every folder above it to find its real path.
-    ...sessionTmpVariants.flatMap((p) => [
+    ...ownReadable.flatMap((p) => [
       `(allow file-read-metadata ${[1, 2, 3, 4].map((up) => `(literal "${resolve(p, '../'.repeat(up))}")`).join(' ')})`,
       `(allow file-read* (subpath "${p}"))`,
     ]),
@@ -519,8 +525,7 @@ export function buildSeatbeltProfile(
     `(allow file-write* ${writeAllowExpr})`,
     ...productHomeDenyWriteRules,
     ...worktreeWriteCarveOut,
-    // The folder itself stays for the next command.
-    ...sessionTmpVariants.flatMap((p) => [`(allow file-write* (subpath "${p}"))`, `(deny file-write-unlink (literal "${p}"))`]),
+    ...ownWritable.flatMap((p) => [`(allow file-write* (subpath "${p}"))`, `(deny file-write-unlink (literal "${p}"))`]),
     ...extraRoDenyWriteRules,
     ...otherDenyWriteRules,
     ...ancestorUnlinkDenyRules,

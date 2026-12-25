@@ -21,6 +21,8 @@ import {
   type Stats,
 } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
+import { runBackendSyncProbe } from './backends.ts';
+import { GIT_COMMAND_FOLDER, GitFolderCopy, writeGitCommand, type GitCommand } from './git-command.ts';
 import { GitSettingsCopy } from './git-settings.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { isPathStrictlyInside, isStandInContentPath, listStandInRoots } from './paths.ts';
@@ -130,6 +132,10 @@ function linkTargetOrNull(path: string): string | null {
 
 /** Start time of a process, so that a reused process number isn't taken for the old one. */
 function processStart(pid: number): string | null {
+  if (process.platform === 'darwin') {
+    const res = runBackendSyncProbe(['/usr/bin/env', '-i', 'LC_ALL=C', 'TZ=UTC', '/bin/ps', '-o', 'lstart=', '-p', String(pid)], { stdout: 'pipe', stderr: 'ignore' });
+    return res.exitCode === 0 ? new TextDecoder().decode(res.stdout).replace(/\W+/g, '') || null : null;
+  }
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? null;
@@ -289,6 +295,7 @@ export class StandInFolders {
   private readonly changedAt = new Map<string, number>();
   private readonly written = new Map<string, string>();
   private gitSettings: GitSettingsCopy[] = [];
+  private gitFolders: GitFolderCopy[] = [];
   private timer: ReturnType<typeof setInterval> | undefined;
   private isLeftToHelper = false;
   private folders: StandInFolder[];
@@ -301,7 +308,7 @@ export class StandInFolders {
   /** The folders of one command for these places, or null where that isn't possible. */
   static open(homeDir: string, places: readonly StandInPlace[]): StandInFolders | null {
     const root = listStandInRoots(homeDir)[0];
-    const start = processStart(process.pid);
+    const start = (ownStart ??= processStart(process.pid));
     if (!root || start === null) return null;
     if (!checkedForAbandoned.has(root)) StandInFolders.finishAbandoned(homeDir);
     const key = JSON.stringify([root, places]);
@@ -366,6 +373,24 @@ export class StandInFolders {
       return last?.file === file ? last : new GitSettingsCopy(this.dir, i, file);
     });
     return this.gitSettings.flatMap((copy) => copy.begin());
+  }
+
+  /**
+   * The same where nothing can be mounted: a `git` for the command that uses these copies. For each repository, its Git
+   * folder, the names in there that a command must not change, and a folder with files of its own.
+   */
+  makeGitCommand(repositories: readonly { readonly real: string; readonly never: readonly string[]; readonly top: string }[]): GitCommand | null {
+    this.gitFolders = repositories.flatMap(({ real, never, top }, i) => {
+      const copy = new GitFolderCopy(new GitSettingsCopy(this.dir, i, join(real, 'config')), real, never);
+      try {
+        return copy.begin(top) ? [copy] : [];
+      } catch {
+        copy.settings.remove();
+        return [];
+      }
+    });
+    this.gitSettings = this.gitFolders.map(({ settings }) => settings);
+    return this.gitFolders.length > 0 ? writeGitCommand(this.dir, this.gitFolders) : null;
   }
 
   /**
@@ -614,8 +639,9 @@ export class StandInFolders {
     this.timer = undefined;
     this.isLeftToHelper = false;
     if (running.delete(this)) this.look();
-    const notes: string[] = this.gitSettings.flatMap((settings) => settings.finish());
-    let isAsBefore = this.key !== null;
+    const notes: string[] = [...this.gitFolders, ...this.gitSettings].flatMap((git) => git.finish());
+    // Something the command has left running can still write to the folder of a repository, so the next one gets another.
+    let isAsBefore = this.key !== null && this.gitFolders.length === 0;
     for (const [i, folder] of this.folders.entries()) {
       if (this.isUntouched(folder)) continue;
       if (!lstatOrNull(folder.path)) {
@@ -711,6 +737,7 @@ export class StandInFolders {
   /** Removes the folders, except for what could not be carried over: the next start tries that again. */
   private remove(): void {
     for (const settings of this.gitSettings) settings.remove();
+    rmSync(join(this.dir, GIT_COMMAND_FOLDER), { recursive: true, force: true });
     for (const folder of this.folders) {
       this.clearMountPoints(folder);
       try {
@@ -762,7 +789,7 @@ export class StandInFolders {
         const [pid, start] = id.split('-');
         if (!pid || !start || processStart(Number(pid)) === start) continue;
         const dir = join(root, id);
-        for (const note of GitSettingsCopy.finishAbandoned(dir)) console.warn(`[goodvibes:sandbox] ${note}`);
+        for (const note of [...GitFolderCopy.carryOverAbandoned(dir), ...GitSettingsCopy.finishAbandoned(dir)]) console.warn(`[goodvibes:sandbox] ${note}`);
         let folders: StandInFolder[] = [];
         try {
           folders = readFolderList(readFileSync(join(dir, LIST_NAME), 'utf8'), dir);
@@ -806,6 +833,7 @@ function readFolderList(text: string, dir: string): StandInFolder[] {
 }
 
 let nextNumber = 0;
+let ownStart: string | null | undefined;
 const running = new Set<StandInFolders>();
 /** Folders of ended commands with nothing but mount points in them, for the next command that needs the same ones. */
 const unused: StandInFolders[] = [];

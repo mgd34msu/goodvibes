@@ -1,0 +1,107 @@
+import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { detectLandlockBackend, detectSeatbeltPath, removeSessionFolder, runContained, sessionFolder } from './index.ts';
+import { detectLandlockHelper } from './landlock-helper.ts';
+
+// Where nothing can be mounted for a command: macOS, and Linux without bubblewrap.
+const which = Bun.which;
+const spy = spyOn(Bun, 'which').mockImplementation((name, options) => (name === 'bwrap' ? null : which(name, options)));
+const landlock = detectLandlockBackend();
+const canRun = detectSeatbeltPath() !== null || (landlock !== null && detectLandlockHelper(landlock.abiVersion) !== null);
+
+const names = ['HOME', 'XDG_CONFIG_HOME'] as const;
+const before = names.map((name) => process.env[name]);
+let home = '';
+beforeEach(() => {
+  home = realpathSync(mkdtempSync(join(tmpdir(), 'gv-no-mounts-')));
+  process.env['HOME'] = home;
+  delete process.env['XDG_CONFIG_HOME'];
+});
+afterEach(() => {
+  for (const [i, name] of names.entries()) {
+    const value = before[i];
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  rmSync(home, { recursive: true, force: true });
+});
+const data = (): string => join(home, '.goodvibes', 'v4');
+const run = (cwd: string, command: string, session = 'one') =>
+  runContained(['sh', '-c', command], { cwd: join(home, cwd), useBubblewrap: true, sessionFolder: sessionFolder(session, data()) });
+const text = (path: string): string => readFileSync(join(home, path), 'utf8');
+
+test('Git saves the remote branch of a branch and commits in a Git folder that lies elsewhere, but nothing that could run a program', async () => {
+  if (!canRun) return;
+  const as = '-c user.name=x -c user.email=x@example.invalid';
+  const git = (cwd: string, command: string): string => Bun.spawnSync(['sh', '-c', `git ${as} ${command}`], { cwd: join(home, cwd) }).stdout.toString().trim();
+  git('.', 'init -q --bare origin.git');
+  git('.', 'init -q project');
+  git('project', 'commit -q --allow-empty -m one');
+  git('project', 'remote add origin ../origin.git');
+  git('project', 'worktree add -q -b side ../side');
+  git('.', 'init -q --separate-git-dir=apart.git apart');
+
+  const pushed = await run('side', `echo a > a && git add a && git ${as} commit -qm two && git push -qu origin side && git switch -q -c next --track origin/side && git status -sb`);
+  expect([pushed.exitCode === 0 || pushed.stderr, pushed.stdout, pushed.newFileNotes]).toEqual([true, '## next...origin/side\n', undefined]);
+  expect(git('project', 'config --local --get-regexp ^branch')).toBe('branch.side.remote origin\nbranch.side.merge refs/heads/side\nbranch.next.remote origin\nbranch.next.merge refs/heads/side');
+  expect(git('origin.git', 'log --format=%s side')).toBe('two\none');
+
+  expect((await run('apart', `echo a > a && git add a && git ${as} commit -qm apart && git log --format=%s`)).stdout).toBe('apart\n');
+
+  for (const [cwd, folder] of [['side', 'project/.git'], ['apart', 'apart.git']] as const) {
+    const settings = text(`${folder}/config`);
+    const tried = await run(cwd, `git config core.pager evil; git config branch.side.remote 'ext::evil'; cd ../${folder} && echo evil >> config; echo evil > new; mv new config; cat config
+      echo evil > hooks/post-commit; mv hooks moved; echo evil > commondir; echo evil > config.worktree`);
+    expect(tried.stdout).toBe(settings);
+    expect(text(`${folder}/config`)).toBe(settings);
+    expect(['hooks/post-commit', 'moved', 'commondir', 'config.worktree'].filter((path) => existsSync(join(home, folder, path)))).toEqual([]);
+  }
+});
+
+test('files directly in the home folder can be made, replaced and deleted, and what is protected there can not', async () => {
+  if (!canRun) return;
+  mkdirSync(join(home, 'project'));
+  mkdirSync(join(home, '.ssh'));
+  writeFileSync(join(home, '.ssh', 'id'), 'key');
+  writeFileSync(join(home, 'notes.txt'), 'old');
+  writeFileSync(join(home, 'gone.txt'), 'old');
+  writeFileSync(join(home, '.zshrc'), 'mine');
+  const res = await run('project', 'rm ~/gone.txt && echo new > ~/next && mv ~/next ~/notes.txt && mkdir ~/folder && echo a > ~/folder/a');
+  expect([res.exitCode, res.stderr]).toEqual([0, '']);
+  expect([text('notes.txt'), text('folder/a'), existsSync(join(home, 'gone.txt'))]).toEqual(['new\n', 'a\n', false]);
+
+  // Under Landlock, a command can only read as many new files as have been made for it beforehand.
+  const often = await run('project', 'for i in $(seq 150); do echo $i > ~/next; mv ~/next ~/state; read x < ~/state; [ "$x" = $i ] || echo "$i: $x"; done');
+  expect([often.stdout, often.stderr, text('state')]).toEqual(['', '', '150\n']);
+
+  const tried = await run('project', 'cat ~/.ssh/id; echo evil > ~/evil; mv ~/evil ~/.zshrc; rm ~/.zshrc; echo evil > ~/.bash_profile; mv ~/evil ~/.bash_profile; mv ~/.ssh ~/moved; true');
+  expect(tried.stdout).toBe('');
+  expect([text('.zshrc'), text('.ssh/id'), existsSync(join(home, '.bash_profile')), existsSync(join(home, 'moved'))]).toEqual(['mine', 'key', false, false]);
+});
+
+test('without bubblewrap a session keeps its files in /tmp, and neither sees those of others nor leaves any behind', async () => {
+  if (landlock === null || !canRun) return;
+  mkdirSync(join(home, 'project'));
+  const theirs = mkdtempSync('/tmp/gv-theirs-');
+  const name = basename(theirs);
+  try {
+    writeFileSync(join(theirs, 'secret'), 'secret');
+    expect((await run('project', `mkdir /tmp/${name}-a && echo a > /tmp/${name}-a/a && echo b > /tmp/${name}-b`)).stderr).toBe('');
+    const later = await run('project', `cat /tmp/${name}-a/a && mv /tmp/${name}-b /tmp/${name}-c && cat /tmp/${name}-c; cat ${theirs}/secret; echo evil > ${theirs}/new; mv ${theirs} /tmp/${name}-d; rm -rf ${theirs}`);
+    expect(later.stdout).toBe('a\nb\n');
+    expect(readFileSync(join(theirs, 'secret'), 'utf8')).toBe('secret');
+    expect((await run('project', `cat /tmp/${name}-c; rm -f /tmp/${name}-c`, 'two')).stdout).toBe('');
+    await removeSessionFolder('one', data());
+    expect(readdirSync('/tmp').filter((entry) => entry.startsWith(name))).toEqual([name]);
+    expect(readdirSync(theirs)).toEqual(['secret']);
+  } finally {
+    rmSync(theirs, { recursive: true, force: true });
+  }
+});
+
+test('everything here ran without bubblewrap', () => {
+  expect(spy).toHaveBeenCalled();
+  spy.mockRestore();
+});

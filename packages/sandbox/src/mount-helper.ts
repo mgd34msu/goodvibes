@@ -220,6 +220,84 @@ sub make_mounts {
 }
 `;
 
+/**
+ * What every helper in Perl needs to answer the calls that come to it. The program around it has `remove`, `move`,
+ * `make_file`, `make_folder` and `act_more`. Each of them returns the error for the command, 0 for none, and nothing to let
+ * the call go on.
+ */
+export const PERL_ANSWERS = String.raw`
+sub answer {
+  $request = "\0" x 80;
+  ioctl $calls, 0xC0502100, $request or return;
+  my ($id, $who, undef, $number, undef, undef, @given) = unpack 'Q L L l L Q Q6', $request;
+  $asker = $who;
+  # An older kernel lets a signal end the wait, and the same call is made once more. It has been done already.
+  my ($error, $value) = (delete $untold{$who . substr $request, 8});
+  ($error, $value) = act($id, $number, @given) unless defined $error;
+  return if defined $value && $value < 0;
+  my $reply = pack 'Q q l L', $id, $value || 0, -($error || 0), defined $error ? 0 : 1;
+  ioctl $calls, 0xC0182101, $reply or !defined $error or $untold{$who . substr $request, 8} = $error;
+}
+
+sub act {
+  my ($id, $number, @given) = @_;
+  my $here = 0xffffff9c;
+  my $error;
+  if ($number == $n{unlinkat}) { $error = remove(@given) }
+  elsif ($number == $n{unlink}) { $error = remove($here, $given[0], 0) }
+  elsif ($number == $n{rmdir}) { $error = remove($here, $given[0], 0x200) }
+  elsif ($number == $n{renameat2}) { $error = move(@given) }
+  elsif ($number == $n{rename}) { $error = move($here, $given[0], $here, $given[1], 0) }
+  elsif ($number == $n{renameat}) { $error = move(@given[0 .. 3], 0) }
+  elsif ($number == $n{openat}) { return make_file($id, @given) }
+  elsif ($number == $n{open}) { return make_file($id, $here, @given) }
+  elsif ($number == $n{creat}) { return make_file($id, $here, $given[0], 01101, $given[1]) }
+  elsif ($number == $n{openat2}) {
+    my $how = memory($given[2], 24);
+    return defined $how ? make_file($id, @given[0, 1], unpack 'Q2', $how) : undef;
+  }
+  elsif ($number == $n{mkdirat}) { $error = make_folder(@given) }
+  elsif ($number == $n{mkdir}) { $error = make_folder($here, @given) }
+  else { $error = act_more($number, @given) }
+  return $error;
+}
+
+sub memory {
+  my ($at, $length) = @_;
+  my $text = "\0" x $length;
+  # A buffer of its own: the text above is shared with every other one like it.
+  substr($text, 0, 1) = "\0";
+  my $first = 4096 - ($at & 4095);
+  $first = $length if $first > $length;
+  my $to = pack 'P Q', $text, $length;
+  my $from = pack 'Q4', $at, $first, $at + $first, $length - $first;
+  return syscall($n{process_vm_readv}, $asker, $to, 1, $from, 2, 0) > 0 ? $text : undef;
+}
+
+sub umask_of {
+  open my $status, '<', "/proc/$asker/status" or return 022;
+  while (<$status>) { return oct $1 if /^Umask:\s*(\d+)/ }
+  return 022;
+}
+
+# Gives the command a file that is open here, and closes it. Returns -1 if its call has been answered with that, the number
+# of the file if it hasn't, and nothing if there is nobody to give it to any more.
+sub hand_over {
+  my ($id, $open, $flags) = @_;
+  my ($value, $keep) = (undef, $flags & 0x80000);
+  my $given = pack 'Q L4', $id, 2, $open, 0, $keep;
+  if (ioctl $calls, 0x40182103, $given) { $value = -1 }
+  else {
+    $given = pack 'Q L4', $id, 0, $open, 0, $keep;
+    $value = ioctl $calls, 0x40182103, $given;
+  }
+  syscall($n{close}, $open);
+  return defined $value ? $value + 0 : undef;
+}
+
+sub rename_with { return syscall($n{renameat2}, -100, $_[0], -100, $_[1], $_[2]) == 0 ? 0 : $! + 0 }
+`;
+
 /** The part of the helper in Perl that watches. */
 export const PERL_WATCHER = String.raw`
 my ($calls, $space, $own_space, $view, @top, %known, %watched, %made_in, %guarded, $asker, $request, %untold);
@@ -290,53 +368,10 @@ sub cover_again {
   syscall($n{close}, $open);
 }
 
-sub answer {
-  $request = "\0" x 80;
-  ioctl $calls, 0xC0502100, $request or return;
-  my ($id, $who, undef, $number, undef, undef, @given) = unpack 'Q L L l L Q Q6', $request;
-  $asker = $who;
-  # An older kernel lets a signal end the wait, and the same call is made once more. It has been done already.
-  my ($error, $value) = (delete $untold{$who . substr $request, 8});
-  ($error, $value) = act($id, $number, @given) unless defined $error;
-  return if defined $value && $value < 0;
-  my $reply = pack 'Q q l L', $id, $value || 0, -($error || 0), defined $error ? 0 : 1;
-  ioctl $calls, 0xC0182101, $reply or !defined $error or $untold{$who . substr $request, 8} = $error;
-}
-
-sub act {
-  my ($id, $number, @given) = @_;
-  my $here = 0xffffff9c;
-  my $error;
-  if ($number == $n{unlinkat}) { $error = remove(@given) }
-  elsif ($number == $n{unlink}) { $error = remove($here, $given[0], 0) }
-  elsif ($number == $n{rmdir}) { $error = remove($here, $given[0], 0x200) }
-  elsif ($number == $n{renameat2}) { $error = move(@given) }
-  elsif ($number == $n{rename}) { $error = move($here, $given[0], $here, $given[1], 0) }
-  elsif ($number == $n{renameat}) { $error = move(@given[0 .. 3], 0) }
-  elsif ($number == $n{openat}) { return make_file($id, @given) }
-  elsif ($number == $n{open}) { return make_file($id, $here, @given) }
-  elsif ($number == $n{creat}) { return make_file($id, $here, $given[0], 01101, $given[1]) }
-  elsif ($number == $n{openat2}) {
-    my $how = memory($given[2], 24);
-    return defined $how ? make_file($id, @given[0, 1], unpack 'Q2', $how) : undef;
-  }
-  elsif ($number == $n{mkdirat}) { $error = make_folder(@given) }
-  elsif ($number == $n{mkdir}) { $error = make_folder($here, @given) }
-  elsif ($number == $n{fchmodat} || $number == $n{fchmodat2}) { $error = change_mode(@given) }
-  elsif ($number == $n{chmod}) { $error = change_mode($here, @given) }
-  return $error;
-}
-
-sub memory {
-  my ($at, $length) = @_;
-  my $text = "\0" x $length;
-  # A buffer of its own: the text above is shared with every other one like it.
-  substr($text, 0, 1) = "\0";
-  my $first = 4096 - ($at & 4095);
-  $first = $length if $first > $length;
-  my $to = pack 'P Q', $text, $length;
-  my $from = pack 'Q4', $at, $first, $at + $first, $length - $first;
-  return syscall($n{process_vm_readv}, $asker, $to, 1, $from, 2, 0) > 0 ? $text : undef;
+${PERL_ANSWERS}
+sub act_more {
+  my ($number, @given) = @_;
+  return $number == $n{chmod} ? change_mode(0xffffff9c, @given) : change_mode(@given);
 }
 
 sub place_of {
@@ -375,7 +410,6 @@ sub place_of {
 sub is_mark { my ($mode, $size) = @_[2, 7]; return $mode == 0040400 || $mode == 0100100 && !$size }
 sub mark { my @s = lstat $_[0]; return @s ? is_mark(@s) ? 1 : 0 : undef }
 sub take_mark { return rmdir $_[0] || unlink $_[0] }
-sub rename_with { return syscall($n{renameat2}, -100, $_[0], -100, $_[1], $_[2]) == 0 ? 0 : $! + 0 }
 
 # Whether there is a real entry under this name (1), one of the command's own (0), or none. What another program has just
 # made is shown first. A link is real if it is the same in both folders.
@@ -545,12 +579,6 @@ sub replace {
   return $done;
 }
 
-sub umask_of {
-  open my $status, '<', "/proc/$asker/status" or return 022;
-  while (<$status>) { return oct $1 if /^Umask:\s*(\d+)/ }
-  return 022;
-}
-
 sub make_file {
   my ($id, $folder, $at, $flags, $mode) = @_;
   return unless $flags & 0100;
@@ -564,15 +592,8 @@ sub make_file {
   my $error = $! + 0;
   umask $was;
   return $error if $open < 0;
-  my ($value, $keep) = (undef, $flags & 0x80000);
-  my $given = pack 'Q L4', $id, 2, $open, 0, $keep;
-  if (ioctl $calls, 0x40182103, $given) { $value = -1 }
-  else {
-    $given = pack 'Q L4', $id, 0, $open, 0, $keep;
-    $value = ioctl $calls, 0x40182103, $given;
-  }
-  syscall($n{close}, $open);
-  return (0, $value + 0) if defined $value;
+  my $value = hand_over($id, $open, $flags);
+  return (0, $value) if defined $value;
   # The program has ended meanwhile, or asks again. Its lock would stay for good.
   unlink $path if $flags & 0200;
   return;
@@ -724,57 +745,114 @@ sub read_changes {
 }
 `;
 
-/**
- * The same in JavaScript, sub by sub. Texts are kept byte for byte, as `latin1`. Bun can't go on in a second process after a
- * `fork`, so the process that becomes the command is a second Bun with the same program.
- */
-export const BUN_HELPER = String.raw`
-import { dlopen, FFIType, ptr, read } from "bun:ffi";
-import { readdirSync, readFileSync } from "node:fs";
+/** Runs the program in the arguments that begins with `BUN_CALLS`: Bun would go through all of it first if it was in here. */
+export const BUN_START = 'import * as ffi from "bun:ffi"; globalThis.ffi = ffi; (0, eval)(process.argv.find((one) => one.startsWith("/* A helper of GoodVibes. */")));';
+
+/** How a helper in JavaScript calls the kernel. Texts are kept byte for byte, as `latin1`. `all` are the arguments of Bun. */
+export const BUN_CALLS = String.raw`/* A helper of GoodVibes. */
+const { dlopen, FFIType, ptr, read } = ffi;
 const { i64, i64_fast, i32 } = FFIType;
 const numbered = (count, returns = i32) => ({ args: Array(count).fill(i64), returns });
-let c;
-for (const name of ["libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1", "libc.so"]) {
-  try {
-    c = dlopen(name, {
-      syscall: numbered(7, i64_fast), read: numbered(3, i64_fast), write: numbered(3, i64_fast), readlink: numbered(3, i64_fast),
-      open: numbered(3), close: numbered(1), rename: numbered(2), mkdir: numbered(2), rmdir: numbered(1), unlink: numbered(1),
-      link: numbered(2), symlink: numbered(2), chmod: numbered(2), fchmod: numbered(2), futimens: numbered(2), umask: numbered(1),
-      ioctl: numbered(3), pipe: numbered(1), setpgid: numbered(2), isatty: numbered(1), chdir: numbered(1), waitpid: numbered(3),
-      signal: numbered(2, i64), posix_spawn: numbered(6), execvpe: numbered(3), _exit: numbered(1),
-      strerror: { args: [i32], returns: FFIType.cstring }, __errno_location: { args: [], returns: FFIType.ptr },
-    }).symbols;
-    break;
-  } catch {}
-}
+/** Functions of the C library. Each one takes a third of a millisecond, so there are only a few. "node:fs" would take 6 ms. */
+const functions = (wanted) => {
+  for (const name of ["libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1", "libc.so"]) try { return dlopen(name, wanted).symbols; } catch {}
+};
+const c = functions({ syscall: numbered(7, i64_fast), __errno_location: { args: [], returns: FFIType.ptr } });
 const errorAt = c.__errno_location();
-const all = readFileSync("/proc/self/cmdline", "latin1").split("\0").slice(0, -1);
-const START = 4;
-const [list, watchingText, host, cwd, numbers, filter, , ...argv] = all.slice(START);
-const watching = Number(watchingText);
-const n = Object.fromEntries(numbers.split(",").map((part) => part.split("=")).map(([name, number]) => [name, Number(number)]));
+/** The numbers of the system calls. */
+const n = {};
+for (const part of process.argv.find((one) => /^\w+=\d+,[\w=,]+$/.test(one)).split(",")) { const [name, number] = part.split("="); n[name] = Number(number); }
 
+/** What not every kind of processor has as a call of its own. */
+const LONGER = {
+  open: (path, flags, mode = 0) => ["openat", -100, path, flags, mode],
+  readlink: (path, text, length) => ["readlinkat", -100, path, text, length],
+  mkdir: (path, mode) => ["mkdirat", -100, path, mode],
+  rmdir: (path) => ["unlinkat", -100, path, 0x200],
+  unlink: (path) => ["unlinkat", -100, path, 0],
+  rename: (path, to) => ["renameat2", -100, path, -100, to, 0],
+  link: (path, to) => ["linkat", -100, path, -100, to, 0],
+  symlink: (text, path) => ["symlinkat", text, -100, path],
+  chmod: (path, mode) => ["fchmodat", -100, path, mode],
+  futimens: (open, times) => ["utimensat", open, 0, times, 0],
+  pipe: (both) => ["pipe2", both, 0],
+  dup2: (open, number) => ["dup3", open, number, 0],
+  waitpid: (which, status, flags) => ["wait4", which, status, flags, 0],
+  exit: (code) => ["exit_group", code],
+};
 let error = 0;
 let inUse;
-/** Calls the kernel or the C library. Texts and buffers stay where they are until the next call. */
+/** Calls the kernel. Texts and buffers stay where they are until the next call. */
 const call = (name, ...given) => {
-  inUse = given.map((one) => (typeof one === "string" ? Buffer.from(one + "\0", "latin1") : one));
+  const [which, ...all] = LONGER[name]?.(...given) ?? [name, ...given];
+  inUse = all.map((one) => (typeof one === "string" ? Buffer.from(one + "\0", "latin1") : one));
   const values = inUse.map((one) => (typeof one === "object" ? ptr(one) : one));
-  const result = c[name] ? c[name](...values) : c.syscall(n[name], ...values, ...Array(6 - values.length).fill(0));
+  const result = c.syscall(n[which], ...values, ...Array(6 - values.length).fill(0));
   if (result < 0) error = read.i32(errorAt);
   return result;
 };
 const does = (name, ...given) => call(name, ...given) === 0;
-const say = (text) => { call("write", 2, Buffer.from(text, "latin1"), text.length); };
-const failed = (what) => { say("goodvibes: the sandbox could not be set up: " + what + ": " + c.strerror(error) + "\n"); c._exit(126); };
+const say = (text) => {
+  const reason = functions({ strerror: { args: [i32], returns: FFIType.cstring } })?.strerror(error) ?? error;
+  call("write", 2, Buffer.from("goodvibes: " + text + ": " + reason + "\n", "latin1"), text.length + reason.length + 14);
+};
+const failed = (what) => { say("the sandbox could not be set up: " + what); call("exit", 126); };
 const kept = [];
 const pointersTo = (texts) => new BigUint64Array([...texts.map((text) => {
   const part = Buffer.from(text + "\0", "latin1");
   kept.push(part);
   return BigInt(ptr(part));
 }), 0n]);
-const environment = () => readFileSync("/proc/self/environ", "latin1").split("\0").filter(Boolean);
-const rights = (which) => does("capset", new Uint32Array([0x20080522, 0]), new Uint32Array([which, which, 0, 0, 0, 0]));
+const readText = (path) => {
+  const open = call("open", path, 0x80000);
+  if (open < 0) return null;
+  const part = Buffer.allocUnsafe(65536);
+  let text = "";
+  for (let got; (got = call("read", open, part, part.length)) > 0;) text += part.toString("latin1", 0, got);
+  call("close", open);
+  return text;
+};
+const all = readText("/proc/self/cmdline").split("\0").slice(0, -1);
+const START = 4;
+const environment = () => readText("/proc/self/environ").split("\0").filter(Boolean);
+const readNumber = (from) => { const number = new Int32Array(1); return call("read", from, number, 4) === 4 ? number[0] : null; };
+/** Starts a second Bun with the same program and other arguments. */
+const startOther = (changed) => {
+  const [started, path, args, env] = [new Int32Array(1), pointersTo([all[0]]), pointersTo(changed), pointersTo(environment())];
+  error = functions({ posix_spawn: numbered(6) }).posix_spawn(ptr(started), path[0], 0, 0, ptr(args), ptr(env));
+  if (error) failed("bun");
+  return started[0];
+};
+/** The number of the other end of the filter. */
+const setFilter = (filter) => {
+  const code = Buffer.from(filter, "hex");
+  const program = Buffer.alloc(16);
+  program.writeUInt16LE(code.length / 8, 0);
+  program.writeBigUInt64LE(BigInt(ptr(code)), 8);
+  let listener = -1;
+  for (const flags of [44, 12, 8]) if (listener < 0) listener = call("seccomp", 1, flags, program);
+  if (listener < 0 || !code.length) failed("seccomp");
+  return listener;
+};
+/** Nothing of Bun's stays: what it has open is closed, and signals do what they do otherwise. */
+const becomeCommand = (argv, env) => {
+  call("close_range", 3, 0xffffffff, 4);
+  for (let signal = 1; signal < 32; signal += 1) call("rt_sigaction", signal, new BigUint64Array(4), 0, 8);
+  const [args, variables] = [pointersTo(argv), pointersTo(env)];
+  const folders = argv[0].includes("/") ? [""] : (env.find((one) => one.startsWith("PATH="))?.slice(5) ?? "/usr/bin:/bin").split(":").map((folder) => (folder || ".") + "/");
+  let isClosed = false;
+  for (const folder of argv[0] ? folders : []) {
+    call("execve", folder + argv[0], args, variables);
+    // A script without a first line that says what runs it.
+    if (error === 8) call("execve", "/bin/sh", pointersTo(["/bin/sh", folder + argv[0], ...argv.slice(1)]), variables);
+    isClosed ||= error === 13;
+    if (error !== 2 && error !== 13 && error !== 20) break;
+  }
+  if (!argv[0]) error = 2;
+  if (isClosed && error === 2) error = 13;
+  say(argv[0]);
+  call("exit", 127);
+};
 
 const modeAt = process.arch === "x64" ? 24 : 16;
 const statWith = (path, flags) => {
@@ -784,7 +862,7 @@ const statWith = (path, flags) => {
   const kind = mode & 0o170000;
   return {
     disk: all.readBigUInt64LE(0), number: all.readBigUInt64LE(8), permissions: mode & 0o7777, size: Number(all.readBigInt64LE(48)),
-    isFolder: kind === 0o040000, isFile: kind === 0o100000, isLink: kind === 0o120000,
+    owner: all.readUInt32LE(process.arch === "x64" ? 28 : 24), links: all.readUInt32LE(process.arch === "x64" ? 16 : 20), isFolder: kind === 0o040000, isFile: kind === 0o100000, isLink: kind === 0o120000,
     times: all.subarray(72, 104), changed: all.readBigInt64LE(88) + "." + all.readBigInt64LE(96),
   };
 };
@@ -797,12 +875,110 @@ const readlink = (path) => {
   return length < 0 ? null : text.toString("latin1", 0, length);
 };
 const namesIn = (path) => {
-  try { return readdirSync(Buffer.from(path, "latin1"), { encoding: "buffer" }).map((name) => Buffer.from(name).toString("latin1")); } catch { return []; }
+  const [names, part] = [[], Buffer.allocUnsafe(65536)];
+  const open = call("open", path, 0x90000);
+  if (open < 0) return names;
+  for (let got; (got = call("getdents64", open, part, part.length)) > 0;) {
+    for (let at = 0; at < got; at += part.readUInt16LE(at + 16)) names.push(part.toString("latin1", at + 19, part.indexOf(0, at + 19)));
+  }
+  call("close", open);
+  return names.filter((name) => name !== "." && name !== "..");
 };
+const folderKey = (s) => s.disk + " " + s.number;
+`;
+
+/** The same as `PERL_ANSWERS`. Here `remove` and the others return the error for the command, or what `act` says. */
+export const BUN_ANSWERS = String.raw`
+const answer = () => {
+  request = Buffer.alloc(80);
+  if (call("ioctl", listener, 0xC0502100, request) < 0) return;
+  const id = request.readBigUInt64LE(0);
+  asker = request.readUInt32LE(8);
+  const given = [0, 1, 2, 3, 4, 5].map((i) => request.readBigUInt64LE(32 + 8 * i));
+  // An older kernel lets a signal end the wait, and the same call is made once more. It has been done already.
+  const same = request.toString("latin1", 8);
+  let result = untold.get(same);
+  untold.delete(same);
+  result ??= act(id, request.readInt32LE(16), given);
+  if (result === true) return;
+  const reply = Buffer.alloc(24);
+  reply.writeBigUInt64LE(id, 0);
+  if (typeof result === "object" && result) reply.writeBigInt64LE(BigInt(result.value), 8);
+  else if (typeof result === "number") reply.writeInt32LE(-result, 16);
+  else reply.writeUInt32LE(1, 20);
+  if (call("ioctl", listener, 0xC0182101, reply) < 0 && result !== undefined) untold.set(same, result);
+};
+
+/** The error for the command, 0 for none, undefined to let the call go on. With a value: an object. true: answered already. */
+const act = (id, number, given) => {
+  const here = 0xffffff9cn;
+  const how = (i) => Number(given[i] & 0xffffffffn);
+  switch (number) {
+    case n.unlinkat: return remove(given[0], given[1], how(2));
+    case n.unlink: return remove(here, given[0], 0);
+    case n.rmdir: return remove(here, given[0], 0x200);
+    case n.renameat2: return move(given[0], given[1], given[2], given[3], how(4));
+    case n.rename: return move(here, given[0], here, given[1], 0);
+    case n.renameat: return move(given[0], given[1], given[2], given[3], 0);
+    case n.openat: return createFile(id, given[0], given[1], how(2), how(3));
+    case n.open: return createFile(id, here, given[0], how(1), how(2));
+    case n.creat: return createFile(id, here, given[0], 0o1101, how(1));
+    case n.openat2: {
+      const text = memory(given[2], 24);
+      return text ? createFile(id, given[0], given[1], Number(text.readBigUInt64LE(0)), Number(text.readBigUInt64LE(8))) : undefined;
+    }
+    case n.mkdirat: return makeFolder(given[0], given[1], how(2));
+    case n.mkdir: return makeFolder(here, given[0], how(1));
+  }
+  return actMore(number, given, how);
+};
+
+const memory = (at, length) => {
+  const text = Buffer.alloc(length);
+  const first = Math.min(4096 - Number(at & 4095n), length);
+  const to = new BigUint64Array([BigInt(ptr(text)), BigInt(length)]);
+  const from = new BigUint64Array([at, BigInt(first), at + BigInt(first), BigInt(length - first)]);
+  return call("process_vm_readv", asker, to, 1, from, 2, 0) > 0 ? text : null;
+};
+
+const textAt = (at) => {
+  const text = memory(at, 4096);
+  const length = text ? text.indexOf(0) : -1;
+  return length < 0 ? null : text.toString("latin1", 0, length);
+};
+
+const umaskOf = () => parseInt(/^Umask:\s*(\d+)/m.exec(readText("/proc/" + asker + "/status") ?? "")?.[1] ?? "22", 8);
+
+/** Gives the command a file that is open here, and closes it. Returns undefined if there is nobody to give it to any more. */
+const handOver = (id, open, flags) => {
+  const given = (how) => { const all = Buffer.alloc(24); all.writeBigUInt64LE(id, 0); [how, open, 0, flags & 0x80000].forEach((one, i) => all.writeUInt32LE(one, 8 + 4 * i)); return all; };
+  let value;
+  if (call("ioctl", listener, 0x40182103, given(2)) >= 0) value = true;
+  else {
+    const number = call("ioctl", listener, 0x40182103, given(0));
+    if (number >= 0) value = { value: number };
+  }
+  call("close", open);
+  return value;
+};
+
+const renameWith = (from, to, flags) => (does("renameat2", -100, from, -100, to, flags) ? 0 : error);
+// Opens a path only to refer to it, and not if there is a link in it.
+const openExactly = (path) => call("openat2", -100, path, new BigUint64Array([0x280000n, 0n, 4n]), 24);
+`;
+
+/**
+ * The same as the helper in Perl, sub by sub. Bun can't go on in a second process after a `fork`, so the process that
+ * becomes the command is a second Bun with the same program.
+ */
+export const BUN_HELPER = String.raw`${BUN_CALLS}
+const [list, watchingText, host, cwd, numbers, filter, , ...argv] = all.slice(START);
+const watching = Number(watchingText);
+const rights = (which) => does("capset", new Uint32Array([0x20080522, 0]), new Uint32Array([which, which, 0, 0, 0, 0]));
 const CLOSED = () => new BigUint64Array([1n, 0n, 0n, 0n]);
 
 const fields = (from, to) => {
-  const text = list.includes("\n") ? list.replaceAll("\n", "\0") : readFileSync(Buffer.from(list, "latin1"), "latin1");
+  const text = list.includes("\n") ? list.replaceAll("\n", "\0") : readText(list);
   const part = text.slice(from, to);
   return part === "" ? [] : part.slice(0, -1).split("\0");
 };
@@ -828,7 +1004,7 @@ const attach = (kind, source, path) => (kind === "tmpfs"
 const closeMount = (path) => { if (!does("mount", "none", path, 0, 4135, 0) && !does("mount", "none", path, 0, 4143, 0)) failed(path); };
 const closeAll = (path) => {
   if (does("mount_setattr", -100, path, 0x8000, CLOSED(), 32)) return;
-  for (const line of readFileSync("/proc/thread-self/mountinfo", "latin1").split("\n").filter(Boolean)) {
+  for (const line of readText("/proc/thread-self/mountinfo").split("\n").filter(Boolean)) {
     const at = line.split(" ")[4].replace(/\\(\d{3})/g, (_, code) => String.fromCharCode(parseInt(code, 8)));
     if (at === path || at.startsWith(path + "/")) closeMount(at);
   }
@@ -837,7 +1013,7 @@ const makeDevices = () => {
   const made = host + "/devices";
   call("mkdir", made, 0o755);
   if (!attach("tmpfs", "", made)) failed(made);
-  const terminal = call("isatty", 1) === 1 ? readlink("/proc/self/fd/1") : null;
+  const terminal = does("ioctl", 1, 0x5401, Buffer.alloc(64)) ? readlink("/proc/self/fd/1") : null;
   for (const name of ["null", "zero", "full", "random", "urandom", "tty", ...(terminal?.startsWith("/dev/") ? ["console"] : [])]) {
     const [source, path] = [name === "console" ? terminal : "/dev/" + name, made + "/" + name];
     makeFile(path);
@@ -891,52 +1067,29 @@ const makeMounts = (mounts) => {
   if (!does("mount", "tmpfs", host, "tmpfs", 7, "mode=0755")) failed(host);
 };
 const takeMark = (path) => does("rmdir", path) || does("unlink", path);
-const readNumber = (from) => { const number = new Int32Array(1); return call("read", from, number, 4) === 4 ? number[0] : null; };
 
 if (n.say) {
   makeMounts(fields(watching));
   if (!does("chdir", cwd)) failed(cwd);
-  let listener = -1;
-  if (watching) {
-    const code = Buffer.from(filter, "hex");
-    const program = Buffer.alloc(16);
-    program.writeUInt16LE(code.length / 8, 0);
-    program.writeBigUInt64LE(BigInt(ptr(code)), 8);
-    for (const flags of [44, 12, 8]) if (listener < 0) listener = call("seccomp", 1, flags, program);
-    if (listener < 0 || !code.length) failed("seccomp");
-  }
-  call("write", n.say, new Int32Array([listener]), 4);
-  if (readNumber(n.told) === null) c._exit(126);
+  call("write", n.say, new Int32Array([watching ? setFilter(filter) : -1]), 4);
+  if (readNumber(n.told) === null) call("exit", 126);
   for (let right = 0; right < 64; right += 1) if (!does("prctl", 24, right, 0, 0, 0)) break;
   call("prctl", 47, 4, 0, 0, 0);
   if (!rights(0)) failed("capset");
-  // Nothing of Bun's stays: what it has open is closed, and signals do what they do otherwise.
-  call("close_range", 3, 0xffffffff, 4);
-  for (let signal = 1; signal < 32; signal += 1) call("signal", signal, 0);
-  const env = environment().filter((one) => !/^(BUN_BE_BUN|PWD)=/.test(one));
-  call("execvpe", argv[0], pointersTo(argv), pointersTo([...env, "PWD=" + cwd]));
-  say("goodvibes: " + argv[0] + ": " + c.strerror(error) + "\n");
-  c._exit(127);
+  becomeCommand(argv, [...environment().filter((one) => !/^(BUN_BE_BUN|PWD)=/.test(one)), "PWD=" + cwd]);
 }
 
 call("setpgid", 0, 0);
 const [said, told] = [new Int32Array(2), new Int32Array(2)];
 if (!does("pipe", said) || !does("pipe", told)) failed("pipe");
-const started = new Int32Array(1);
-const other = all.with(START + 4, numbers + ",say=" + said[1] + ",told=" + told[0]);
-error = call("posix_spawn", started, all[0], 0, 0, pointersTo(other), pointersTo(environment()));
-if (error) failed("bun");
-const command = started[0];
+const command = startOther(all.with(START + 4, numbers + ",say=" + said[1] + ",told=" + told[0]));
 call("close", said[1]);
 call("close", told[0]);
-// To go to the mounts of the command and back, this thread must have a folder of its own that it is in.
-call("unshare", 0x200);
 rights(1 << 18 | 1 << 19 | 1 << 21);
 call("prctl", 4, 0, 0, 0, 0);
 
 let [changes, mustLook, view, top, space, ownSpace, asker, request] = [-1, false];
 const [known, watched, madeIn, guarded, untold] = [new Map(), new Map(), new Map(), new Map(), new Map()];
-const folderKey = (s) => s.disk + " " + s.number;
 
 // Gets the other end of the filter from the process that has set it. Until then, that one waits.
 const watch = () => {
@@ -1002,66 +1155,12 @@ const coverAgain = (cover) => {
   if (!isCovered) show(cover.isFixed ? open : s.isFolder ? host + "/empty" : host + "/real/dev/null", cover.path, true);
   call("close", open);
 };
-
-const answer = () => {
-  request = Buffer.alloc(80);
-  if (call("ioctl", listener, 0xC0502100, request) < 0) return;
-  const id = request.readBigUInt64LE(0);
-  asker = request.readUInt32LE(8);
-  const given = [0, 1, 2, 3, 4, 5].map((i) => request.readBigUInt64LE(32 + 8 * i));
-  // An older kernel lets a signal end the wait, and the same call is made once more. It has been done already.
-  const same = request.toString("latin1", 8);
-  let result = untold.get(same);
-  untold.delete(same);
-  result ??= act(id, request.readInt32LE(16), given);
-  if (result === true) return;
-  const reply = Buffer.alloc(24);
-  reply.writeBigUInt64LE(id, 0);
-  if (typeof result === "object" && result) reply.writeBigInt64LE(BigInt(result.value), 8);
-  else if (typeof result === "number") reply.writeInt32LE(-result, 16);
-  else reply.writeUInt32LE(1, 20);
-  if (call("ioctl", listener, 0xC0182101, reply) < 0 && result !== undefined) untold.set(same, result);
-};
-
-/** The error for the command, 0 for none, undefined to let the call go on. With a value: an object. true: answered already. */
-const act = (id, number, given) => {
-  const here = 0xffffff9cn;
-  const how = (i) => Number(given[i] & 0xffffffffn);
-  switch (number) {
-    case n.unlinkat: return remove(given[0], given[1], how(2));
-    case n.unlink: return remove(here, given[0], 0);
-    case n.rmdir: return remove(here, given[0], 0x200);
-    case n.renameat2: return move(given[0], given[1], given[2], given[3], how(4));
-    case n.rename: return move(here, given[0], here, given[1], 0);
-    case n.renameat: return move(given[0], given[1], given[2], given[3], 0);
-    case n.openat: return createFile(id, given[0], given[1], how(2), how(3));
-    case n.open: return createFile(id, here, given[0], how(1), how(2));
-    case n.creat: return createFile(id, here, given[0], 0o1101, how(1));
-    case n.openat2: {
-      const text = memory(given[2], 24);
-      return text ? createFile(id, given[0], given[1], Number(text.readBigUInt64LE(0)), Number(text.readBigUInt64LE(8))) : undefined;
-    }
-    case n.mkdirat: return makeFolder(given[0], given[1], how(2));
-    case n.mkdir: return makeFolder(here, given[0], how(1));
-    case n.fchmodat:
-    case n.fchmodat2: return changeMode(given[0], given[1], how(2));
-    case n.chmod: return changeMode(here, given[0], how(1));
-  }
-};
-
-const memory = (at, length) => {
-  const text = Buffer.alloc(length);
-  const first = Math.min(4096 - Number(at & 4095n), length);
-  const to = new BigUint64Array([BigInt(ptr(text)), BigInt(length)]);
-  const from = new BigUint64Array([at, BigInt(first), at + BigInt(first), BigInt(length - first)]);
-  return call("process_vm_readv", asker, to, 1, from, 2, 0) > 0 ? text : null;
-};
+${BUN_ANSWERS}
+const actMore = (number, given, how) => (number === n.chmod ? changeMode(0xffffff9cn, given[0], how(1)) : changeMode(given[0], given[1], how(2)));
 
 const placeOf = (given, at) => {
-  const text = memory(at, 4096);
-  const length = text ? text.indexOf(0) : -1;
-  if (length < 0) return null;
-  const path = text.toString("latin1", 0, length).replace(/\/+$/, "");
+  const path = textAt(at)?.replace(/\/+$/, "");
+  if (path === undefined) return null;
   const cut = path.lastIndexOf("/");
   const name = path.slice(cut + 1);
   if (name === "" || name === "." || name === "..") return null;
@@ -1088,8 +1187,8 @@ const placeOf = (given, at) => {
 };
 
 /** Whether there is a mark (true), something else (false) or nothing (undefined). */
-const mark = (path) => { const s = lstat(path); return s ? (s.isFolder ? s.permissions === 0o400 : s.isFile && s.permissions === 0o100 && !s.size) : undefined; };
-const renameWith = (from, to, flags) => (does("renameat2", -100, from, -100, to, flags) ? 0 : error);
+const isMarkAt = (s) => (s.isFolder ? s.permissions === 0o400 : s.isFile && s.permissions === 0o100 && !s.size);
+const mark = (path) => { const s = lstat(path); return s ? isMarkAt(s) : undefined; };
 
 // Whether there is a real entry under this name (true), one of the command's own (false), or none. What another program has
 // just made is shown first. A link is real if it is the same in both folders.
@@ -1259,10 +1358,6 @@ const replace = (f, from, to, name) => {
   return result;
 };
 
-const umaskOf = () => {
-  try { return parseInt(/^Umask:\s*(\d+)/m.exec(readFileSync("/proc/" + asker + "/status", "latin1"))?.[1] ?? "22", 8); } catch { return 0o022; }
-};
-
 const createFile = (id, folder, at, flags, mode) => {
   if (!(flags & 0o100)) return;
   const found = placeOf(folder, at);
@@ -1275,14 +1370,7 @@ const createFile = (id, folder, at, flags, mode) => {
   const result = error;
   call("umask", was);
   if (open < 0) return result;
-  const given = (how) => { const all = Buffer.alloc(24); all.writeBigUInt64LE(id, 0); [how, open, 0, flags & 0x80000].forEach((one, i) => all.writeUInt32LE(one, 8 + 4 * i)); return all; };
-  let value;
-  if (call("ioctl", listener, 0x40182103, given(2)) >= 0) value = true;
-  else {
-    const number = call("ioctl", listener, 0x40182103, given(0));
-    if (number >= 0) value = { value: number };
-  }
-  call("close", open);
+  const value = handOver(id, open, flags);
   // The program has ended meanwhile, or asks again. Its lock would stay for good.
   if (value === undefined && flags & 0o200) call("unlink", path);
   return value;
@@ -1309,17 +1397,18 @@ const changeMode = (folder, at, mode) => {
   return result;
 };
 
-// Opens a path only to refer to it, and not if there is a link in it.
-const openExactly = (path) => call("openat2", -100, path, new BigUint64Array([0x280000n, 0n, 4n]), 24);
+// Only a thread that shares the folder it is in with no other one may go to other mounts, and Bun can start one that shares
+// it at any time.
+const goTo = (space) => { call("unshare", 0x200); return does("setns", space, 0x20000); };
 
 // Mounts something for the command, whose mounts are not the ones of this process: it goes there and back. With isInstead
 // it takes the place of what is mounted there, with no moment in between. Needs Linux 6.5. The source is a path or the
 // number of something open.
-const show = (source, path, isClosed, isInstead) => {
+const show =(source, path, isClosed, isInstead) => {
   const tree = typeof source === "number" ? call("open_tree", source, "", 0x89001) : call("open_tree", -100, source, 0x88101);
   if (tree < 0) return false;
   if (isClosed) call("mount_setattr", tree, "", 0x9000, CLOSED(), 32);
-  let isShown = does("setns", space, 0x20000);
+  let isShown = goTo(space);
   // By its number: when another program replaces the file at this moment, the kernel has taken it away already.
   const before = isShown && isInstead ? call("openat", -100, path, 0x280000, 0) : -1;
   isShown = isShown && does("move_mount", tree, "", -100, path, isInstead ? 0x204 : 4);
@@ -1327,7 +1416,7 @@ const show = (source, path, isClosed, isInstead) => {
     if (isShown) call("umount2", "/proc/self/fd/" + before, 2);
     call("close", before);
   }
-  if (!does("setns", ownSpace, 0x20000)) c._exit(126);
+  if (!goTo(ownSpace)) failed("watching");
   call("close", tree);
   return isShown;
 };
@@ -1337,7 +1426,9 @@ const renew = (f, name, isReplaced = false) => {
   if (f.never.has(name)) return;
   const [here, next] = [f.at + "/" + name, f.at + "/.goodvibes-next"];
   let source = f.real + "/" + name;
-  const isMark = mark(here);
+  // Read once: what the command makes from now on is never taken for what was there.
+  const own = lstat(here);
+  const isMark = own ? isMarkAt(own) : undefined;
   const put = f.put.get(name);
   const was = f.carried.get(name);
   let s = lstat(source);
@@ -1348,7 +1439,6 @@ const renew = (f, name, isReplaced = false) => {
     if (!s) { call("unlink", here); return; }
     isReplaced = true;
   }
-  const own = lstat(here);
   if (isMark === false && !isReplaced && !(put !== undefined && put === readlink(here))) return;
   let link = s?.isLink ? readlink(source) : null;
   if (link !== null && link === here.slice((host + "/real").length)) return;
@@ -1440,7 +1530,7 @@ for (;;) {
     // The last thing it did may still be waiting here. There are never more than 16384 changes.
     if (mustLook) look();
     else if (listener >= 0) for (let i = 0; i < 64 && readChanges(); i += 1);
-    c._exit(status[0] & 127 ? 128 + (status[0] & 127) : status[0] >> 8 & 255);
+    call("exit", status[0] & 127 ? 128 + (status[0] & 127) : status[0] >> 8 & 255);
   }
   if (count <= 0) continue;
   const [asks, changed] = [poll.readInt16LE(14), poll.readInt16LE(22)];

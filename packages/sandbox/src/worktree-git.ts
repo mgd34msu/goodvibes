@@ -7,6 +7,8 @@ import { isPathAtOrInside, isPathStrictlyInside, resolveRealOrParent } from './p
 /** A Git folder outside of the folders a command is shown. */
 export interface GitFolder {
   readonly path: string;
+  /** The top folder of the files it belongs to here. */
+  readonly top: string;
   readonly writable: boolean;
   /** Hooks, settings and what leads to them: not even writable if the folder is. */
   readonly fixed: readonly string[];
@@ -19,6 +21,12 @@ export interface GitFolder {
   /** Whether it is the one of a submodule and lies in a fixed folder of another one. */
   readonly isInFixed?: boolean | undefined;
 }
+
+/** What is closed in a writable Git folder, whether it is there or not. Git may start to follow a `config.worktree` at any time. */
+export const closedIn = (git: GitFolder): readonly string[] => {
+  const paths = [...git.fixed, ...git.missing];
+  return [...new Set([...paths, ...paths.map((path) => join(dirname(path), 'config.worktree'))])];
+};
 
 /** The settings of a Git folder. Which remote branch belongs to a branch is all of it that a command can change. */
 export const settingsFileOf = (git: GitFolder): string => join(git.path, 'config');
@@ -60,7 +68,7 @@ const smallFile = (path: string): string | null => {
 };
 
 /** A setting of the section `core` in the settings of a Git folder. */
-function coreSetting(own: string, name: 'worktree' | 'bare'): string | null {
+export function coreSetting(own: string, name: 'worktree' | 'bare' | 'hookspath'): string | null {
   const core = /^\[core\][^\n]*\n((?:(?!\s*\[)[^\n]*(?:\n|$))*)/im.exec(readFileSync(join(own, 'config'), 'utf8'))?.[1] ?? '';
   const value = new RegExp(`^\\s*${name}\\s*=\\s*(.*?)\\s*$`, 'im').exec(core)?.[1];
   return value ? value.replace(/^"(.*)"$/, '$1').replace(/\\(["\\])/g, '$1') : null;
@@ -229,6 +237,7 @@ export function gitAccessFor(options: {
     const fixed = isWritable(root) ? fixedParts(git.project, git.own) : null;
     folders.set(git.project, {
       path: git.project,
+      top,
       writable: fixed !== null,
       fixed: fixed ?? [],
       missing: [join(git.project, 'commondir')],
@@ -239,7 +248,7 @@ export function gitAccessFor(options: {
     if (fixed === null || git.own !== git.project) continue;
     for (const own of submodulesOf(git.project, isWritable)) {
       const parts = fixedParts(own, own);
-      if (parts) folders.set(own, { path: own, writable: true, fixed: parts, missing: [join(own, 'commondir')], onTheWay: [], isInFixed: true });
+      if (parts) folders.set(own, { path: own, top: filesOfSubmodule(own) ?? own, writable: true, fixed: parts, missing: [join(own, 'commondir')], onTheWay: [], isInFixed: true });
     }
   }
   return { folders: [...folders.values()], around: [...around] };

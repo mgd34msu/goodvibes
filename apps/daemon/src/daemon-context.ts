@@ -238,8 +238,7 @@ export interface ActiveDriverSessionEntry {
   model?: string | undefined;
   /** Which agent the generic ACP driver was started with. */
   acpAgentId?: string | undefined;
-  profileId?: string | undefined;
-  /** The settings of the account it was started with, and where that keeps its conversations. */
+  /** The settings of the account it was started with, and where the program keeps its conversations. */
   accountSettings?: string | undefined;
   place?: string | undefined;
   cwd: string;
@@ -451,7 +450,7 @@ export interface DaemonContext {
   readonly programSetups: ProgramSetups;
   /** The MCP servers Codex and Claude Code have in their own settings. */
   readonly programServers: ProgramServers;
-  /** What the user set for each account of an outside program. */
+  /** What the user set for the account of each outside program. */
   readonly programAccounts: ProgramAccounts;
   readonly usageHistory: DaemonUsageHistory;
   readonly fleet: FleetCoordinator;

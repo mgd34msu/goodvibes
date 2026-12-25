@@ -1,10 +1,9 @@
 import { StringDecoder } from 'node:string_decoder';
-import { approvalDetailLabel, loadConnections, type ProgramChoice } from '@goodvibes/client-runtime';
+import { approvalDetailLabel, loadConnections } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
   DRIVER_IDS,
-  FIRST_ACCOUNT,
   HISTORY_AS_TEXT,
   isHistoryTokens,
   isSignInLink,
@@ -20,6 +19,7 @@ import {
   type EventEnvelope,
   type PermissionMode,
   type ProgramModels,
+  type ProgramRef,
   unrefTimer,
 } from '@goodvibes/contracts';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
@@ -43,14 +43,12 @@ import {
   effortItems,
   loadPrograms,
   OPTIONS_ITEM,
-  pickedAccount,
   pickedProgramModel,
   pickModelOptions,
   programModelItems,
   programOf,
   programTitle,
   REFRESH_ITEM,
-  sessionAccounts,
   setSessionEffort,
   setSessionModel,
   SIGN_IN_ITEM,
@@ -324,23 +322,19 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
   /** Offers the models an outside program lists: the last list at once, then the one it gives now. */
-  const pickProgramModel = async (program: ProgramChoice, forceRefresh = false): Promise<void> => {
+  const pickProgramModel = async (program: ProgramRef, forceRefresh = false): Promise<void> => {
     const session = getActiveSession(tui);
     const hostGen = tui.hostGen;
-    const accounts = await sessionAccounts(tui.client, session);
-    if (tui.closed || tui.hostGen !== hostGen) return;
     let list: ProgramModels | undefined;
-    const atOnce = programModelItems(program, session, undefined, true, undefined, accounts);
     const picking = openModalPicker({
-      title: `${programTitle(program, accounts)}: models of your account`,
-      items: atOnce,
+      title: `${programTitle(program)}: models of your account`,
+      items: programModelItems(program, session, undefined, true),
       placeholder: 'Filter models...',
-      selectedIndex: Math.max(0, atOnce.findIndex((item) => !pickedAccount(item))),
     });
     const opened = tui.modalGen;
     const show = (isAsking: boolean, loadError?: string): void => {
       if (tui.closed || tui.modalGen !== opened || tui.modal?.kind !== 'picker') return;
-      const items = programModelItems(program, session, list, isAsking, loadError, accounts);
+      const items = programModelItems(program, session, list, isAsking, loadError);
       const focusedId = filterPickerItems(tui.modal.items, tui.modal.query)[tui.modal.selectedIndex]?.id;
       const kept = filterPickerItems(items, tui.modal.query).findIndex((item) => item.id === focusedId);
       tui.modal = { ...tui.modal, items, selectedIndex: Math.max(0, kept) };
@@ -353,14 +347,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const picked = await picking;
     if (!picked || tui.closed || tui.hostGen !== hostGen) return;
     if (picked.id === REFRESH_ITEM) return pickProgramModel(program, true);
-    const accountId = pickedAccount(picked);
-    if (accountId) return pickProgramModel({ ...program, accountId });
     if (picked.id === SIGN_IN_ITEM) {
-      const { driverId, acpAgentId } = program;
-      await openWorkspaceModal('providers', {
-        initialQuery: acpAgentId ?? driverId,
-        ...(accounts.length > 1 ? { signInTo: { driverId, acpAgentId, profileId: program.accountId } } : {}),
-      });
+      await openWorkspaceModal('providers', { initialQuery: program.acpAgentId ?? program.driverId });
       return;
     }
     if (picked.id === OPTIONS_ITEM) {
@@ -380,10 +368,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const choice = pickedProgramModel(picked);
     if (!choice) return;
     try {
-      const notice = await setSessionModel(tui.client, session, choice.modelId, program.accountId);
-      const title = programTitle(program, accounts);
-      const isOther = program.accountId !== (session.accountId ?? FIRST_ACCOUNT);
-      const changed = choice.modelId ? `Model set to "${choice.modelId}"${isOther ? ` with ${title}` : ''}` : `${title} uses its own default model`;
+      const notice = await setSessionModel(tui.client, session, choice.modelId);
+      const changed = choice.modelId ? `Model set to "${choice.modelId}"` : `${programTitle(program)} uses its own default model`;
       setTransientStatus(notice ? `${changed}. ${notice}` : changed);
     } catch (err) {
       setTransientStatus(`Model error: ${err instanceof Error ? err.message : String(err)}`);
@@ -2183,7 +2169,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:model', label: 'Model Workspace (/model)', category: 'Modal', detail: 'Live models.dev & provider catalog with context windows and pricing' },
       { id: '__modal:providers', label: 'Providers & Auth (/providers)', category: 'Modal', detail: 'Configure API keys, OAuth sign-in, and refresh live models across 50+ providers' },
       { id: '__modal:driver', label: 'Drivers & Harnesses (/drivers)', category: 'Modal', detail: 'GoodVibes Native, Claude Code, Codex, OpenCode, Muse, ACP' },
-      { id: '__modal:program-accounts', label: 'Accounts of Other Programs', category: 'Modal', detail: 'Several Claude Code or Codex accounts, their settings, variables and models' },
+      { id: '__modal:program-accounts', label: 'Accounts of Other Programs', category: 'Modal', detail: 'Claude Code, Codex and the other programs: their settings, variables and models' },
       { id: '__modal:permissions', label: 'Permissions & Safety (/permissions)', category: 'Modal', detail: 'Remembered rules, hard-deny never-run patterns, and session exposure' },
       { id: '__modal:mode', label: 'Switch Permission Mode (/mode)', category: 'Modal', detail: PERMISSION_MODES.join(' · ') },
       { id: '__modal:effort', label: 'Set Reasoning Effort (/effort)', category: 'Modal', detail: REASONING_EFFORTS.join(' · ') },

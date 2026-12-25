@@ -5,7 +5,6 @@ import { join, resolve } from 'node:path';
 import {
   acpSelection,
   DriverIdSchema,
-  FIRST_ACCOUNT,
   isSwitchOn,
   LOOK_FOR_UPDATES,
   unrefTimer,
@@ -96,9 +95,9 @@ import {
   validateExplicitDaemonToken,
 } from './daemon-boot.ts';
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
-import { codexAccount, codexFolders, CodexSignIns } from './codex-sign-ins.ts';
 import { Connections } from './connections.ts';
-import { programProfileId, resolveTurnDriver, sessionProfileId } from './turn-driver.ts';
+import { letGoOfFormerAccounts, takeOverNamedAccount } from './former-accounts.ts';
+import { resolveTurnDriver } from './turn-driver.ts';
 import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
 import { applyEventRetentionPolicyFromSettings, startDaemonIdleMaintenanceTimer } from './daemon-storage.ts';
 import { createDaemonChannelBridge } from './daemon-channel-bridge.ts';
@@ -990,26 +989,24 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     // Before any driver is used: stop external programs that a previous daemon left running.
     await stopLeftoverPrograms(dataDir);
 
+    takeOverNamedAccount({ dataDir, sink });
     const programAccounts = new ProgramAccounts({
       sink,
       secrets,
-      dataDir,
       programs: () => drivers.list().map(({ id }) => id)
         .filter((id) => id !== 'native' && id !== 'acp' && isDriverAllowedByManagedPolicy(id, managedPolicy)),
       agents: () => (isDriverAllowedByManagedPolicy('acp', managedPolicy) ? acpAgentsOf(drivers) : []),
-      running: ({ driverId, acpAgentId, id }) => programActivities.runningOn(driverId, { acpAgentId, profileId: id }),
+      running: (program) => programActivities.runningWith(program),
       changed: () => {
         if (sink.isClosed()) return;
-        const all = programAccounts.list();
-        codexSignIns.follow(codexFolders(all));
-        usageHistory.accountsChanged();
-        auth.broadcastCustomEvent({ type: 'settings.program_accounts', programAccounts: [...all] });
+        usageHistory.foldersChanged();
+        auth.broadcastCustomEvent({ type: 'settings.program_accounts', programAccounts: [...programAccounts.list()] });
       },
-      setAnew: ({ driverId, acpAgentId, id }) => {
-        harnessProviderService.accountSetAnew(driverId, { acpAgentId, profileId: id });
-        if (id === FIRST_ACCOUNT) readDriverStatuses();
+      setAnew: ({ driverId, acpAgentId }) => {
+        harnessProviderService.accountSetAnew(driverId, { acpAgentId });
+        readDriverStatuses();
       },
-      stop: async ({ driverId, acpAgentId, id }) => programActivities.closeAccount(driverId, { acpAgentId, profileId: id }),
+      stop: (program) => programActivities.closeProgram(program),
     });
     const driversBundle = createDaemonDrivers({
       programAccounts,
@@ -1040,34 +1037,18 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       || DriverIdSchema.safeParse(id).success
       || parseLocalEnvEndpoints(process.env).some((endpoint) => endpoint.id === id)
       || pluginHost.listProviders().some(({ name }) => name.toLowerCase() === id));
-    harnessProviderService.stopSessions = (driverId, account) => programActivities.closeAccount(driverId, account);
-    const codexSignIns = new CodexSignIns({
-      who: async (id) => {
-        const account = codexAccount(id);
-        if (harnessProviderService.isSigningIn('codex', account)) return undefined;
-        const status = await drivers.get('codex')?.authStatus?.(account);
-        return status && !status.isUnknown ? JSON.stringify([status.loggedIn, status.email, status.planLabel, status.detail]) : undefined;
-      },
-      changed: (id) => {
-        const account = codexAccount(id);
-        harnessProviderService.accountChanged('codex', account);
-        void idleDriverSessions.signInChanged('codex', account);
-      },
-    });
-    codexSignIns.follow(codexFolders(programAccounts.list()));
-    daemonShutdownAbort.signal.addEventListener('abort', () => codexSignIns.dispose(), { once: true });
+    harnessProviderService.stopSessions = (driverId, { acpAgentId }) => programActivities.closeProgram({ driverId, acpAgentId });
     const modelChoices = new ModelChoices(sink, engine, harnessProviderService, programAccounts);
-    engine.setNewSessionOptions(({ driverId, model, acpAgentId, accountId }) =>
+    engine.setNewSessionOptions(({ driverId, model, acpAgentId }) =>
       modelChoices.forNewSession({
         driverId,
         acpAgentId: acpAgentId ?? (driverId === 'acp' ? acpSelection(model).acpAgentId : undefined),
-        profileId: sessionProfileId(sink, { driverId, accountId }, driverId),
       }, model));
     const cutOffWork = new CutOffWork(engine, sink, idleDriverSessions.conversations, (session, conversation) => {
-      const { driverId, ...account } = modelChoices.programOf(session);
-      return programAccounts.refusal(driverId, account, session.projectId) === undefined
-        && hasConversation({ ...account, place: programAccounts.conversationPlace(driverId, account) }, conversation);
-    }, (sessionId) => daemonCtxRef?.clusterBridges?.isJobOfAnother(sessionId) === true);
+      const program = modelChoices.programOf(session);
+      return programAccounts.refusal(program, session.projectId) === undefined
+        && hasConversation(programAccounts.conversationPlace(program), conversation);
+    },(sessionId) => daemonCtxRef?.clusterBridges?.isJobOfAnother(sessionId) === true);
 
     // A driver may have to ask its program, so the start does not wait; clients ask `drivers.status`
     // while the list is empty.
@@ -1086,7 +1067,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       closeIdle: (driverId) => idleDriverSessions.closeIdle(driverId),
       changed: (driverId) => {
         if (live.daemonStopped || sink.isClosed()) return;
-        harnessProviderService.programUpdated(driverId, programProfileId(sink, driverId));
+        harnessProviderService.programUpdated(driverId);
         readDriverStatuses();
       },
       mayLookForUpdates: () => isSwitchOn(LOOK_FOR_UPDATES, sink.getSetting<unknown>(LOOK_FOR_UPDATES.key, undefined)),
@@ -1126,15 +1107,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         // If no custom driver is registered for an otherwise valid ID, let the turn executor surface driver availability.
       }
       if (answering === undefined || answering === 'native') return;
-      const { acpAgentId } = modelChoices.programOf(session);
-      const account = { acpAgentId, profileId: sessionProfileId(sink, session, answering, acpAgentId) };
+      const program = { driverId: answering, acpAgentId: modelChoices.programOf(session).acpAgentId };
       // A running reply, and a program whose settings were not changed since, go on as they began.
       const running = activeDriverSessions.get(session.id);
-      const isRunning = running?.session.driverId === answering && running.profileId === account.profileId
+      const isRunning = running?.session.driverId === answering
         && (Boolean(sink.getSession(session.id)?.activeTurnId)
-          || running.accountSettings === programAccounts.startNow(account, answering)?.fingerprint);
-      const refusal = programAccounts.refusal(answering, account, session.projectId)
-        ?? (isRunning ? undefined : await programAccounts.problem(answering, account));
+          || running.accountSettings === programAccounts.startNow(program)?.fingerprint);
+      const refusal = programAccounts.refusal(program, session.projectId)
+        ?? (isRunning ? undefined : await programAccounts.problem(program));
       if (refusal) throw new Error(refusal);
     };
 
@@ -1691,6 +1671,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       bootRollback.scheduleHealthyBootCommit();
     }
     const bootTiming = bootTimer.finish();
+    letGoOfFormerAccounts(daemonCtx).catch((err: unknown) => {
+      if (live.daemonStopped) return;
+      console.warn(`[goodvibes-daemon] What is left of removed accounts is cleared at the next start: ${err instanceof Error ? err.message : String(err)}`);
+    });
 
     const rawStopDaemon = createDaemonStopper({
       options,

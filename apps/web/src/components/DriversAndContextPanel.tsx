@@ -1,13 +1,11 @@
 import { Suspense, lazy, useState } from 'react';
-import { Cpu, KeyRound, Sliders } from 'lucide-react';
-import type { GoodVibesClient, ProgramAccountRef } from '@goodvibes/client-runtime';
-import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
+import { Sliders } from 'lucide-react';
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
-import { ProgramAccountCard } from './ProgramSignIn.tsx';
 
 const CredentialsAndAcpPanel = lazy(() =>
   import('./CredentialsAndAcpPanel.tsx').then((m) => ({ default: m.CredentialsAndAcpPanel })),
@@ -18,8 +16,6 @@ export interface DriversAndContextPanelProps {
   readonly connected: boolean;
   readonly onNotify?: ((msg: string, tone?: 'info' | 'success' | 'error') => void) | undefined;
 }
-
-const SELECTABLE_DRIVERS = DRIVER_IDS;
 
 function previewJson(val: unknown): string {
   try {
@@ -33,9 +29,6 @@ export function DriversAndContextPanel(props: DriversAndContextPanelProps) {
   const { client, connected, onNotify } = props;
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const [busy, setBusy] = useState(false);
-  const [driverId, setDriverId] = useState<DriverId>('claude-code');
-  const [profileId, setProfileId] = useState('');
-  const [shownAccount, setShownAccount] = useState<ProgramAccountRef>();
   const [ctxModel, setCtxModel] = useState('');
   const [ctxTokens, setCtxTokens] = useState('');
   const [resultTitle, setResultTitle] = useState('');
@@ -43,7 +36,6 @@ export function DriversAndContextPanel(props: DriversAndContextPanelProps) {
 
   const hostGuard = useHostEpoch(client, undefined, () => {
     setBusy(false);
-    setShownAccount(undefined);
     setResultTitle('');
     setResultJson('');
   });
@@ -76,64 +68,6 @@ export function DriversAndContextPanel(props: DriversAndContextPanelProps) {
 
   return (
     <div className="gv-dest-stack" data-testid="drivers-and-context-panel">
-      <div className="gv-card">
-        <div className="gv-row" style={{ marginBottom: 6 }}>
-          <KeyRound size={14} />
-          <strong>Models and Account of a Profile</strong>
-        </div>
-        <div className="gv-row-wrap" style={{ gap: 6 }}>
-          <select
-            aria-label="Target harness driver"
-            className="gv-select"
-            value={driverId}
-            onChange={(e) => setDriverId(e.target.value as DriverId)}
-          >
-            {SELECTABLE_DRIVERS.map((id) => (
-              <option key={id} value={id}>{id}</option>
-            ))}
-          </select>
-          <input
-            className="gv-input"
-            style={{ flex: 1 }}
-            placeholder="Profile ID (optional)"
-            value={profileId}
-            onChange={(e) => setProfileId(e.target.value)}
-          />
-        </div>
-
-        <div className="gv-row-wrap" style={{ gap: 6, marginTop: 8 }}>
-          <button
-            type="button"
-            className="gv-btn"
-            disabled={disabled}
-            onClick={() => void runRpc('drivers.models', () => client!.call('drivers.models', {
-              driverId,
-              ...(profileId.trim() ? { profileId: profileId.trim() } : {}),
-              forceRefresh: true,
-            }))}
-          >
-            <Cpu size={12} /> Probe Driver Models
-          </button>
-          <button
-            type="button"
-            className="gv-btn"
-            disabled={disabled}
-            onClick={() => setShownAccount({ driverId, ...(profileId.trim() ? { profileId: profileId.trim() } : {}) })}
-          >
-            <KeyRound size={12} /> Show Account
-          </button>
-        </div>
-      </div>
-      {client && shownAccount && (
-        <ProgramAccountCard
-          key={`${shownAccount.driverId} ${shownAccount.profileId ?? ''}`}
-          client={client}
-          account={shownAccount}
-          onNotify={(msg, tone) => onNotify?.(msg, tone)}
-          showsAbsent
-        />
-      )}
-
       <div className="gv-card">
         <div className="gv-row" style={{ marginBottom: 6 }}>
           <Sliders size={14} />

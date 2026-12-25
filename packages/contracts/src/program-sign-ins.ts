@@ -52,7 +52,6 @@ export interface ProgramSignIn {
   readonly id: string;
   readonly driverId: DriverId;
   readonly acpAgentId?: string | undefined;
-  readonly profileId?: string | undefined;
   /** An MCP server the program has in its own settings; without one it is the program's account. */
   readonly server?: string | undefined;
   readonly method: string;
@@ -76,7 +75,6 @@ export type SignInAnswer =
 export interface ProgramAccountStatus {
   readonly driverId: DriverId;
   readonly acpAgentId?: string | undefined;
-  readonly profileId?: string | undefined;
   readonly name: string;
   /** Of the program. */
   readonly version?: string | undefined;
@@ -96,10 +94,9 @@ export interface ProgramAccountStatus {
   readonly signIn?: ProgramSignIn | undefined;
 }
 
-/** An MCP server that is in the settings of a program itself, for one account of it. */
+/** An MCP server that is in the settings of a program itself. */
 export interface ProgramServerRef {
   readonly driverId: DriverId;
-  readonly profileId?: string | undefined;
   readonly name: string;
 }
 
@@ -115,7 +112,7 @@ export interface ProgramServer extends ProgramServerRef {
 export type ProgramServerChoice = 'use' | 'leave-out' | 'quiet';
 
 export function isSameServer(a: ProgramServerRef, b: ProgramServerRef): boolean {
-  return a.driverId === b.driverId && a.name === b.name && (a.profileId ?? '') === (b.profileId ?? '');
+  return a.driverId === b.driverId && a.name === b.name;
 }
 
 /** Whether the program can be told to work without the server: neither takes every name for that. */

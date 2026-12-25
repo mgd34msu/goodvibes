@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -11,7 +11,6 @@ import {
   logoutClaudeAuth,
   normalizeClaudeModelId,
   normalizeClaudeResumeSessionId,
-  resolveClaudeProfileDir,
   type ClaudeSubprocessLike,
 } from './index.ts';
 import { ProgramSignInNeededError, thinkingLevels } from '@goodvibes/driver-core';
@@ -46,7 +45,6 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     expect(env['CLAUDE_CONFIG_DIR']).toBeUndefined();
     expect(env['CLAUDE_CODE_ENTRYPOINT']).toBe('goodvibes');
 
-    // Non-default profile dir IS isolated with mode 0o700
     const tmp = mkdtempSync(join(tmpdir(), 'gv-claude-prof-'));
     try {
       // An entrypoint named in the user's settings replaces GoodVibes' own
@@ -54,22 +52,8 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
       writeFileSync(join(tmp, '.claude', 'settings.json'), JSON.stringify({ env: { CLAUDE_CODE_ENTRYPOINT: 'mine' } }));
       expect(buildClaudeCodeEnv({ HOME: tmp })['CLAUDE_CODE_ENTRYPOINT']).toBe('mine');
 
-      expect(resolveClaudeProfileDir(tmp, 'default')).toBeUndefined();
-      const profDir = resolveClaudeProfileDir(tmp, 'work-account');
-      expect(profDir).toBeDefined();
-      expect(existsSync(profDir!)).toBe(true);
-      expect(statSync(profDir!).mode & 0o777).toBe(0o700);
-      const profEnv = buildClaudeCodeEnv({ HOME: homedir() }, profDir);
-      expect(profEnv['CLAUDE_CONFIG_DIR']).toBe(profDir);
-
-      // When stateDir is inside ~/.goodvibes, isolated profile dir is placed outside ~/.goodvibes
-      // under ~/.cache/goodvibes-harness-profiles/claude/<sha256> so OS sandboxes can bind it safely
-      const gvHomeDir = join(homedir(), '.goodvibes', 'v4');
-      const gvProfDir = resolveClaudeProfileDir(gvHomeDir, 'sandbox-safe-profile');
-      expect(gvProfDir).toBeDefined();
-      expect(gvProfDir!.startsWith(join(homedir(), '.goodvibes'))).toBe(false);
-      expect(gvProfDir!).toContain('goodvibes-harness-profiles');
-      rmSync(gvProfDir!, { recursive: true, force: true });
+      // Another folder is named to Claude Code
+      expect(buildClaudeCodeEnv({ HOME: homedir() }, join(tmp, 'mine'))['CLAUDE_CONFIG_DIR']).toBe(join(tmp, 'mine'));
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -156,10 +140,10 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
 
     // POSIX same-machine BROWSER helper script captures URL via fs.watch before spawn race
     if (process.platform !== 'win32') {
-      const changed: Array<string | undefined> = [];
+      let changes = 0;
       const localMgr = new ClaudeAuthFlowManager({
         binaryPath: 'claude',
-        onChanged: (profileId) => { changed.push(profileId); },
+        onChanged: () => { changes += 1; },
         runImpl: async () => ({ exitCode: 0, stdout: JSON.stringify({ loggedIn: true }), stderr: '', timedOut: false }),
         spawnImpl: (_argv, opts) => {
           // Synchronously execute the generated BROWSER helper script as the claude CLI would
@@ -174,16 +158,16 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
           };
         },
       });
-      const localFlow = await localMgr.startLogin({ method: 'claudeai', profileId: 'work', remote: false });
+      const localFlow = await localMgr.startLogin({ method: 'claudeai', remote: false });
       // The link Claude Code opened leads to a page with a code, so a code is taken.
       expect(localMgr.getFlow(localFlow.flowId)).toMatchObject({
         step: { kind: 'page', url: 'https://claude.ai/oauth/authorize?state=posix_watch', bringsBack: 'code' },
         status: 'waiting',
       });
       // Claude Code can have saved an account although the sign-in was cancelled.
-      expect(changed).toEqual([]);
+      expect(changes).toBe(0);
       await localMgr.cancel(localFlow.flowId);
-      expect(changed).toEqual(['work']);
+      expect(changes).toBe(1);
       await localMgr.dispose();
     }
   });
@@ -296,7 +280,7 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
         }
       }),
     });
-    const sess = await driver.startSession({ sessionId: 's_claude_c', cwd: '/tmp', model: 'anthropic/claude-sonnet-4', profileId: 'profA' });
+    const sess = await driver.startSession({ sessionId: 's_claude_c', cwd: '/tmp', model: 'anthropic/claude-sonnet-4' });
     const turn = await sess.sendTurn(
       'run ls',
       {
@@ -321,8 +305,8 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     expect(capturedApprovalRaw).toEqual({ command: 'ls -la', file_path: '/tmp/a.ts' });
     expect(capturedUnverifiable).toContain('not a plain object');
     expect(seenLimits).toEqual([55]);
-    // Per-profile rate-limit cache isolation: profA has cached 55%, profB does NOT inherit profA's quota
-    expect((await driver.probeUsage({ profileId: 'profA' })).windows[0]?.usedPct).toBe(55);
+    // What a turn said of the limits is the answer where Claude Code itself gives none
+    expect((await driver.probeUsage()).windows[0]?.usedPct).toBe(55);
     await sess.stop();
     driver.dispose();
 
@@ -454,46 +438,6 @@ describe('Claude Code Auth, Profile Isolation, Capabilities Probe & Hygiene', ()
     ]);
     await netDenySess.stop();
     netDenyDriver.dispose();
-
-    // resolveClaudeProfileDir recognizes `..hidden` stateDir inside ~/.goodvibes and isolates it to ~/.cache
-    const { homedir } = await import('node:os');
-    const { mkdirSync, rmSync } = await import('node:fs');
-    const { join } = await import('node:path');
-    const gvDotDot = join(homedir(), '.goodvibes', '..hidden-state');
-    mkdirSync(gvDotDot, { recursive: true });
-    try {
-      const isolated = resolveClaudeProfileDir(gvDotDot, 'prof-dotdot');
-      expect(isolated).toBeDefined();
-      expect(isolated!).toContain('.cache');
-      expect(isolated!).not.toContain('.goodvibes');
-    } finally {
-      rmSync(gvDotDot, { recursive: true, force: true });
-    }
-
-    // Read-only authStatus/probeModels/probeUsage/logoutAuth MUST NOT create profile directories on disk
-    const roStateDir = mkdtempSync(join(tmpdir(), 'gv-claude-ro-'));
-    try {
-      const expectedUnseenDir = resolveClaudeProfileDir(roStateDir, 'unseen_ro', { create: false });
-      expect(expectedUnseenDir).toBeDefined();
-      expect(existsSync(expectedUnseenDir!)).toBe(false);
-      const roDriver = new ClaudeCodeAgentDriver({
-        binaryPath: 'claude',
-        stateDir: roStateDir,
-        authRunImpl: async () => ({ exitCode: 0, stdout: JSON.stringify({ loggedIn: false }), stderr: '', timedOut: false }),
-        spawnImpl: () => claudeStandIn(),
-      });
-      await roDriver.authStatus({ profileId: 'unseen_ro' });
-      expect(existsSync(expectedUnseenDir!)).toBe(false);
-      await roDriver.probeModels({ profileId: 'unseen_ro' });
-      expect(existsSync(expectedUnseenDir!)).toBe(false);
-      await roDriver.probeUsage({ profileId: 'unseen_ro' });
-      expect(existsSync(expectedUnseenDir!)).toBe(false);
-      await roDriver.logoutAuth({ profileId: 'unseen_ro' });
-      expect(existsSync(expectedUnseenDir!)).toBe(false);
-      roDriver.dispose();
-    } finally {
-      rmSync(roStateDir, { recursive: true, force: true });
-    }
 
     // Neither a model nor a conversation id can pass for an option of `claude`
     expect(normalizeClaudeModelId('anthropic:claude-opus-4-6')).toBe('claude-opus-4-6');

@@ -6,7 +6,6 @@ import {
   arrangeModels,
   DriverIdSchema,
   effortSettingKey,
-  FIRST_ACCOUNT,
   joinCommandLine,
   type DriverId,
   type ModuleContext,
@@ -75,7 +74,6 @@ import {
   registerPluginAdminRpcs,
   sanitizeRenderedPanelForRpc,
 } from './rpc-plugin-admin.ts';
-import { askedAccount, programProfileId } from './turn-driver.ts';
 import { projectFolderFor } from './work-project.ts';
 
 const mcpOAuthFlowMeta = new WeakMap<
@@ -214,7 +212,6 @@ export function registerProviderRpcs(
     description: 'Probe live subscription usage/rate-limit windows for external harnesses (generation-cached)',
     inputSchema: z.object({
       driverId: DriverIdSchema.optional(),
-      profileId: z.string().min(1).optional(),
       forceRefresh: z.boolean().optional(),
     }).optional(),
     handler: async (p) => {
@@ -225,10 +222,7 @@ export function registerProviderRpcs(
         ? [drivers.get(p.driverId)].filter((d): d is AgentDriver => Boolean(d && !d.e2eTestingPaused))
         : drivers.list().filter((d) => typeof d.probeUsage === 'function' && !d.e2eTestingPaused && isDriverAllowedByManagedPolicy(d.id));
       const results = await Promise.all(
-        targets.map((d) => harnessProviderService.getUsage(d.id, {
-          profileId: p?.profileId === FIRST_ACCOUNT ? undefined : p?.profileId,
-          forceRefresh: p?.forceRefresh,
-        })),
+        targets.map((d) => harnessProviderService.getUsage(d.id, { forceRefresh: p?.forceRefresh })),
       );
       return { usage: results };
     },
@@ -294,7 +288,6 @@ export function registerProviderRpcs(
     inputSchema: z.object({
       driverId: DriverIdSchema,
       acpAgentId: z.string().trim().min(1).max(64).optional(),
-      profileId: z.string().min(1).optional(),
       /** The last list, at once and without asking the program. */
       saved: z.boolean().optional(),
       forceRefresh: z.boolean().optional(),
@@ -303,16 +296,11 @@ export function registerProviderRpcs(
     }),
     handler: async (p): Promise<ProgramModels> => {
       assertDriverAllowedByManagedPolicy(p.driverId);
-      const account = askedAccount(sink, p);
+      const { acpAgentId, forceRefresh } = p;
       const found = p.saved
-        ? harnessProviderService.savedModels(p.driverId, account)
-        : await harnessProviderService.getModels(p.driverId, { ...account, forceRefresh: p.forceRefresh });
-      const name = account.profileId && programAccounts.accountName(p.driverId, account);
-      const list = {
-        ...found,
-        models: [...arrangeModels(found.models, programAccounts.models(p.driverId, account), p.hidden)],
-        ...(name && found.problem?.reason === 'not-signed-in' ? { problem: { ...found.problem, message: `${name} is not signed in.` } } : {}),
-      };
+        ? harnessProviderService.savedModels(p.driverId, { acpAgentId })
+        : await harnessProviderService.getModels(p.driverId, { acpAgentId, forceRefresh });
+      const list = { ...found, models: [...arrangeModels(found.models, programAccounts.models(p), p.hidden)] };
       const effort = sink.getSetting<string | null>(effortSettingKey(p.driverId, p.acpAgentId), null)
         ?? sink.getSetting<string | null>('model.reasoningEffort', null);
       return effort ? { ...list, effort } : list;
@@ -333,9 +321,8 @@ export function registerProviderRpcs(
       models: [
         ...catalog.models.filter((model) => !given.has(model.provider.toLowerCase())),
         ...programs.flatMap(([provider, driverId]) => {
-          const account = { profileId: programProfileId(sink, driverId) };
-          const list = harnessProviderService.savedModels(driverId, account);
-          if (list.stale) void harnessProviderService.getModels(driverId, account).catch(() => {});
+          const list = harnessProviderService.savedModels(driverId);
+          if (list.stale) void harnessProviderService.getModels(driverId).catch(() => {});
           return list.models
             .filter((model) => model.providerId === undefined || model.providerId === provider)
             .map((model): ModelCatalogRecord => ({
@@ -2201,7 +2188,7 @@ export function registerProviderRpcs(
     }).optional(),
     handler: async (p) => {
       if (p?.refresh) {
-        await Promise.all(drivers.list().map(({ id }) => harnessProviderService.refreshStatus(id, { profileId: programProfileId(sink, id) })));
+        await Promise.all(drivers.list().map(({ id }) => harnessProviderService.refreshStatus(id, {})));
       }
       const statuses = await drivers.probeAll();
       sink.setDriverStatuses(statuses);

@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient, type ProgramAccountRef } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   type ApprovalRecord,
   type ApprovalScope,
@@ -17,6 +17,7 @@ import {
   type FleetNodeRecord,
   type MessageRecord,
   type PermissionMode,
+  type ProgramRef,
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { USAGE_PERIODS } from '@goodvibes/contracts/usage';
@@ -148,7 +149,7 @@ export interface WorkspaceModalOptions {
   readonly initialTab?: string | undefined;
   readonly autoConfigure?: boolean | undefined;
   /** A program whose sign-in starts with the screen. */
-  readonly signInTo?: ProgramAccountRef | undefined;
+  readonly signInTo?: ProgramRef | undefined;
 }
 
 export interface SlashCommandContext {

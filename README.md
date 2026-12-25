@@ -11,7 +11,7 @@ Most AI coding tools live inside a single terminal tab: close the tab and work s
 
 Start a task in the terminal, spin up parallel agents in isolated git worktrees, and keep moving. Open `http://localhost:4878/` in your local browser (with seamless loopback auto-connect) or launch the native Tauri v2 Desktop app to steer running sessions, inspect diffs, or use xterm terminals. Approve high-stakes calls from your phone with WebAuthn passkey step-up, connect across machines via E2EE Noise-NK relay, Tailscale, Cloudflare Zero Trust, Peer Links, or Cluster Mesh, or check in from Telegram, Slack, Discord, Signal, WhatsApp, or Matrix.
 
-Bring your own models — **54 built-in providers** (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), your own proxies and model servers, automatic same-tier multi-provider failover (`multi/<slug>`), or the programs you already use (Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents), with your own settings, sign-in and accounts.
+Bring your own models — **54 built-in providers** (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), your own proxies and model servers, automatic same-tier multi-provider failover (`multi/<slug>`), or the programs you already use (Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents), with your own settings and sign-in.
 
 See [CHANGELOG.md](CHANGELOG.md) for the complete v4.4.0 release notes.
 

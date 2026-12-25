@@ -1,75 +1,49 @@
 /** Signing in to the outside programs from a client: how an account stands, and how a sign-in goes on. */
 import {
-  FIRST_ACCOUNT,
   isSignInOver,
-  programKey,
-  type AccountRef,
-  type DriverId,
   type ProgramAccountStatus,
+  type ProgramRef,
   type ProgramServerChoice,
   type ProgramServerRef,
   type ProgramSignIn,
   type SignInAnswer,
 } from '@goodvibes/contracts/programs';
-import type { ProgramRpcCall } from './program-models.ts';
+import { programParams, type ProgramRpcCall } from './program-models.ts';
 
 /** An ACP agent may take half a minute to say how it is signed in to. */
 const PROGRAM_TIMEOUT_MS = 90_000;
 const LOOK_EVERY_MS = 1_000;
 
-/** The account of a program, and for ACP of one agent. */
-export interface ProgramAccountRef {
-  readonly driverId: DriverId;
-  readonly acpAgentId?: string | undefined;
-  readonly profileId?: string | undefined;
+export async function loadProgramAccount(call: ProgramRpcCall, program: ProgramRef): Promise<ProgramAccountStatus> {
+  return await call('drivers.auth.status', programParams(program), { timeoutMs: PROGRAM_TIMEOUT_MS }) as ProgramAccountStatus;
 }
 
-function accountParams({ driverId, acpAgentId, profileId }: ProgramAccountRef): Record<string, unknown> {
-  return { driverId, ...(acpAgentId ? { acpAgentId } : {}), ...(profileId ? { profileId } : {}) };
-}
-
-export function signInRef({ driverId, acpAgentId, id }: AccountRef): ProgramAccountRef {
-  return { driverId, ...(acpAgentId ? { acpAgentId } : {}), profileId: id };
-}
-
-export function programAccountKey({ driverId, acpAgentId, profileId }: ProgramAccountRef): string {
-  return `${programKey(driverId, acpAgentId)} ${profileId ?? FIRST_ACCOUNT}`;
-}
-
-export async function loadProgramAccount(call: ProgramRpcCall, account: ProgramAccountRef): Promise<ProgramAccountStatus> {
-  return await call('drivers.auth.status', accountParams(account), { timeoutMs: PROGRAM_TIMEOUT_MS }) as ProgramAccountStatus;
-}
-
-/** One that runs already for this account is joined. */
+/** One that runs already for this program is joined. */
 export async function startProgramSignIn(
   call: ProgramRpcCall,
-  account: ProgramAccountRef,
+  program: ProgramRef,
   options: { readonly method?: string | undefined; readonly remote: boolean },
 ): Promise<ProgramSignIn> {
   const { method, remote } = options;
   return await call(
     'drivers.auth.start',
-    { ...accountParams(account), remote, ...(method ? { method } : {}) },
+    { ...programParams(program), remote, ...(method ? { method } : {}) },
     { timeoutMs: PROGRAM_TIMEOUT_MS },
   ) as ProgramSignIn;
-}
-
-function serverParams({ driverId, profileId, name }: ProgramServerRef): Record<string, unknown> {
-  return { driverId, ...(profileId ? { profileId } : {}), server: name };
 }
 
 /** To an MCP server of the program's own settings, in the conversation that said it needs a sign-in. */
 export async function signInToProgramServer(
   call: ProgramRpcCall,
   sessionId: string,
-  server: ProgramServerRef,
+  { driverId, name }: ProgramServerRef,
   remote: boolean,
 ): Promise<ProgramSignIn> {
-  return await call('drivers.mcp.signIn', { ...serverParams(server), sessionId, remote }, { timeoutMs: PROGRAM_TIMEOUT_MS }) as ProgramSignIn;
+  return await call('drivers.mcp.signIn', { driverId, server: name, sessionId, remote }, { timeoutMs: PROGRAM_TIMEOUT_MS }) as ProgramSignIn;
 }
 
-export async function chooseForProgramServer(call: ProgramRpcCall, server: ProgramServerRef, choice: ProgramServerChoice): Promise<void> {
-  await call('drivers.mcp.choose', { ...serverParams(server), choice });
+export async function chooseForProgramServer(call: ProgramRpcCall, { driverId, name }: ProgramServerRef, choice: ProgramServerChoice): Promise<void> {
+  await call('drivers.mcp.choose', { driverId, server: name, choice });
 }
 
 export async function answerProgramSignIn(call: ProgramRpcCall, id: string, answer: SignInAnswer): Promise<ProgramSignIn> {
@@ -80,8 +54,8 @@ export async function cancelProgramSignIn(call: ProgramRpcCall, id: string): Pro
   await call('drivers.auth.cancel', { id }, { timeoutMs: PROGRAM_TIMEOUT_MS });
 }
 
-export async function signOutOfProgram(call: ProgramRpcCall, account: ProgramAccountRef): Promise<void> {
-  await call('drivers.auth.logout', accountParams(account), { timeoutMs: PROGRAM_TIMEOUT_MS });
+export async function signOutOfProgram(call: ProgramRpcCall, program: ProgramRef): Promise<void> {
+  await call('drivers.auth.logout', programParams(program),{ timeoutMs: PROGRAM_TIMEOUT_MS });
 }
 
 /** Hands over each new state of a sign-in until it is over, and returns the last one. */

@@ -24,7 +24,7 @@ import {
   ProgramSignInNeededError,
   SteerNotPossibleError,
   SteerNotSentError,
-  withAccounts,
+  withAccount,
   type AgentDriver,
   type DriverModelList,
   type ProgramAccount,
@@ -78,7 +78,6 @@ export { isExecutionReservedHttpPath };
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { ProgramAccounts } from './program-accounts.ts';
 import { createDaemonShareAndRoomsService } from './share-and-rooms.ts';
-import { programProfileId } from './turn-driver.ts';
 import { ownPrices } from './usage-history.ts';
 
 const credentialPoolByRegistry = new WeakMap<DriverRegistry, CredentialPoolManager>();
@@ -714,7 +713,7 @@ export interface DaemonDriversBundle {
 }
 
 export function createDaemonDrivers(deps: {
-  readonly programAccounts: Pick<ProgramAccounts, 'start' | 'startNow' | 'noteWarnings'>;
+  readonly programAccounts: Pick<ProgramAccounts, 'start' | 'startNow'>;
   readonly options: DaemonOptions;
   readonly dataDir: string;
   readonly dbPath: string;
@@ -972,12 +971,12 @@ export function createDaemonDrivers(deps: {
     claudeDriver = new ClaudeCodeAgentDriver({
       stateDir: dataDir,
       requireOsContainment: requireOsContainmentFn,
-      onAuthChanged: (profileId) => harnessProviderService.accountChanged('claude-code', { profileId }),
+      onAuthChanged: () => harnessProviderService.accountChanged('claude-code', {}),
     });
     // Built per session, so the permission mode is clamped live and a session started from a channel gets a read-only ceiling.
     const baseAcpDriver = new AcpAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn });
-    const asSetUp = (account: ProgramAccount): Pick<DynamicAcpLaunchOptions, 'program' | 'arguments' | 'env'> => {
-      const set = programAccounts.startNow(account, 'acp');
+    const asSetUp = ({ acpAgentId }: ProgramAccount): Pick<DynamicAcpLaunchOptions, 'program' | 'arguments' | 'env'> => {
+      const set = programAccounts.startNow({ driverId: 'acp', acpAgentId });
       return set ? { program: set.path, arguments: set.arguments, env: accountEnv(process.env, set.variables) } : {};
     };
     const acpAgentDriver = (account: ProgramAccount, extraEnv: Record<string, string> = {}): AcpAgentDriver => {
@@ -995,7 +994,7 @@ export function createDaemonDrivers(deps: {
     const acpAccounts = new AcpAccounts({
       ...(dbPath !== ':memory:' ? { file: join(dataDir, 'acp-accounts.json') } : {}),
       driverFor: acpAgentDriver,
-      firstMethod: (account) => programAccounts.startNow(account, 'acp')?.fields[METHOD_FIELD],
+      firstMethod: ({ acpAgentId }) => programAccounts.startNow({ driverId: 'acp', acpAgentId })?.fields[METHOD_FIELD],
       secrets: {
         get: (key) => secrets.get(key),
         set: (key, value) => secrets.set(key, value, 'daemon-needed'),
@@ -1015,7 +1014,7 @@ export function createDaemonDrivers(deps: {
       probeAllAgents: async () => {
         const listed = acpRegistryByDriverRegistry.get(drivers)?.listAgents() ?? [];
         const agents = [...(isBareAcpAllowed() ? [undefined] : []), ...listed.map(({ acpAgentId }) => acpAgentId)]
-          .map((acpAgentId): ProgramAccount => ({ acpAgentId, profileId: programProfileId(sink, 'acp', acpAgentId) }));
+          .map((acpAgentId): ProgramAccount => ({ acpAgentId }));
         const statuses = await Promise.all(agents.map((account) => acpAgentDriver(account).probeStatus()));
         const seen = agents.flatMap((account, at) => (statuses[at]?.installed ? [acpAccounts.seenSignIn(account)] : []));
         const isSignedIn = seen.includes(true);
@@ -1050,7 +1049,7 @@ export function createDaemonDrivers(deps: {
       forgetAccount: (account) => { acpAccounts.remove(account); },
       dispose: () => { acpAccounts.dispose(); },
       startSession: async (sessionOpts) => {
-        const account: ProgramAccount = { acpAgentId: sessionOpts.acpAgentId, profileId: sessionOpts.profileId };
+        const account: ProgramAccount = { acpAgentId: sessionOpts.acpAgentId };
         const forAccount = {
           extraEnv: { ...acpAccounts.driver(account).ownVariables() },
           onModels: (list: DriverModelList) => harnessProviderService.noteModels('acp', list, account),
@@ -1112,7 +1111,7 @@ export function createDaemonDrivers(deps: {
     drivers.register(codex(accountDeps));
     drivers.register(openCode(accountDeps));
     drivers.register(muse(accountDeps));
-    drivers.register(withAccounts(dynamicAcpDriver, { accounts: programAccounts, create: () => dynamicAcpDriver }));
+    drivers.register(withAccount(dynamicAcpDriver, { accounts: programAccounts, create: () => dynamicAcpDriver }));
     drivers.register(antigravity(accountDeps));
   }
 

@@ -1,9 +1,7 @@
-/** The fields of an account of an outside program, as `@goodvibes/contracts` describes them for each program. */
+/** The fields of the account of an outside program, as `@goodvibes/contracts` describes them for each program. */
 import { useRef, type ReactNode } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import {
-  FIRST_ACCOUNT,
-  fieldValue,
   MAX_ACCOUNT_VALUE_CHARS,
   type AccountField,
   type AccountVariable,
@@ -61,17 +59,6 @@ function FieldControl({ field, form }: { readonly field: AccountField; readonly 
   const isStored = field.kind === 'secret' && account.storedFields.includes(field.id);
   const set = (next: string | null): void => onChange({ ...draft, fields: { ...draft.fields, [field.id]: next } });
   const problem = problems.fields[field.id];
-  if (field.kind === 'switch') {
-    return (
-      <div className="gv-row-between" style={{ alignItems: 'flex-start', gap: 12 }}>
-        <div>
-          <span>{field.label}</span>
-          {field.help && <div className="gv-muted" style={{ fontSize: 12 }}>{field.help}</div>}
-        </div>
-        <Switch label={field.label} isOn={fieldValue(field, { [field.id]: value }) === 'on'} onChange={(isOn) => set(isOn ? 'on' : 'off')} />
-      </div>
-    );
-  }
   if (field.kind === 'choice') {
     return (
       <Row label={field.label} help={field.help} problem={problem}>
@@ -129,32 +116,16 @@ export function AccountFields(form: AccountFormProps) {
   );
 }
 
-export function AccountNameFields({ account, draft, problems, onChange }: AccountFormProps) {
-  const color = draft.color === undefined ? account.color : draft.color ?? undefined;
+export function AccountNameField({ account, draft, problems, onChange }: AccountFormProps) {
   return (
-    <>
-      <Row label="Name" problem={problems.name}>
-        <input
-          {...AS_TYPED}
-          className="gv-input"
-          value={draft.name ?? account.name}
-          placeholder={account.id === FIRST_ACCOUNT ? undefined : 'Work'}
-          onChange={(event) => onChange({ ...draft, name: event.target.value })}
-        />
-      </Row>
-      <Row label="Colour" problem={problems.color}>
-        <span className="gv-row">
-          <input
-            type="color"
-            style={{ width: 44, height: 34, padding: 2, flexShrink: 0 }}
-            value={color ?? '#808080'}
-            onChange={(event) => onChange({ ...draft, color: event.target.value })}
-          />
-          <span className="gv-muted" style={{ fontSize: 12 }}>{color ?? 'None'}</span>
-          {color && <button type="button" className="gv-btn" onClick={() => onChange({ ...draft, color: null })}>No colour</button>}
-        </span>
-      </Row>
-    </>
+    <Row label="Name" problem={problems.name}>
+      <input
+        {...AS_TYPED}
+        className="gv-input"
+        value={draft.name ?? account.name}
+        onChange={(event) => onChange({ ...draft, name: event.target.value })}
+      />
+    </Row>
   );
 }
 

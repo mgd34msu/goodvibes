@@ -25,7 +25,7 @@ export {
   accountEnv,
   AccountUnavailableError,
   expandHome,
-  withAccounts,
+  withAccount,
   type AccountDriverOptions,
   type AccountStart,
 } from './program-accounts.ts';
@@ -107,7 +107,6 @@ export {
   resolvePathPreservingSymlinksBeforeDotDot,
   resolveHarnessSandboxBinds,
   codexHomeDir,
-  foldersIn,
   openCodeDirs,
   resolveIsolatedHarnessProfileDir,
   resolveSafeProbeCwd,
@@ -338,7 +337,6 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly onUsageOutsideTurn?: ((usage: DriverTurnUsage) => void) | undefined;
   /** For a program that is told once, when it starts, whether it may suggest what to say next. */
   readonly promptSuggestions?: boolean | undefined;
-  readonly profileId?: string | undefined;
   readonly claudeConfigDir?: string | undefined;
   readonly maxTurns?: number | undefined;
   readonly approvalMode?: 'interactive' | 'autonomous' | undefined;
@@ -562,9 +560,9 @@ export interface DriverSignInOptions extends ProgramAccount {
 
 /** Where a program keeps its conversations. Some of the folders may not be there. */
 export interface ProgramRecordFolders {
-  /** The folder of the account that was asked for. */
+  /** The folder GoodVibes runs it with. */
   readonly account: string;
-  /** Those of the other accounts, and of the program when the user starts it. */
+  /** Those it has when the user starts it. */
   readonly others: readonly string[];
 }
 
@@ -581,7 +579,7 @@ export interface AgentDriver {
   probeAllAgents?(): Promise<DriverStatusRecord>;
   /** Asks the program for what `probeStatus` tells from its last answer. */
   refreshStatus?(account?: ProgramAccount): Promise<void>;
-  probeUsage?(options?: { readonly profileId?: string | undefined; readonly providerId?: string | undefined }): Promise<DriverUsageLimits>;
+  probeUsage?(options?: { readonly providerId?: string | undefined }): Promise<DriverUsageLimits>;
   /**
    * Asks the program for the models of its signed-in account. Throws when it does not answer. With
    * `forceRefresh` the user asked for it.
@@ -589,7 +587,7 @@ export interface AgentDriver {
   probeModels?(options?: ProgramAccount & { readonly forceRefresh?: boolean | undefined }): Promise<DriverModelList>;
   authStatus?(options?: ProgramAccount): Promise<DriverAuthStatus>;
   /** Answered without starting the program. */
-  recordFolders?(account?: ProgramAccount): ProgramRecordFolders;
+  recordFolders?(): ProgramRecordFolders;
   /** The ways to sign in, the usual one first. */
   signInMethods?(account?: ProgramAccount): Promise<readonly SignInMethod[]>;
   startAuthLogin?(options?: DriverSignInOptions): Promise<DriverAuthFlowSnapshot>;

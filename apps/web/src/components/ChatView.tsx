@@ -15,6 +15,7 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  accountTrouble,
   approvalChoices,
   approvalDetailLabel,
   approvedText,
@@ -27,8 +28,6 @@ import {
   suggestedNextMessage,
   type ClientRuntimeState,
   type GoodVibesClient,
-  type ProgramAccountRef,
-  type ProgramChoice,
 } from '@goodvibes/client-runtime';
 import {
   acpSelection,
@@ -41,6 +40,7 @@ import {
   type DriverStatusRecord,
   type MessageRecord,
   type ProgramCommands,
+  type ProgramRef,
   type ReasoningEffort,
   type SessionRecord,
 } from '@goodvibes/contracts';
@@ -104,11 +104,9 @@ import {
   reconcileTurnFailures,
   savePersistedTurnFailures,
 } from '../lib/turn-failure.ts';
-import { useConversationAccounts } from '../lib/use-conversation-accounts.ts';
 import { useModelOptions } from '../lib/use-model-options.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { setWakeSettingsInStorage } from '../lib/voice/wake-settings.ts';
-import { AccountMark } from './AccountParts.tsx';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
 import { ConversationTotal } from './ConversationTotal.tsx';
@@ -129,9 +127,6 @@ import { TurnFailureRow } from './TurnFailureRow.tsx';
 import { WakeBanner, WakeChip } from './WakeIndicator.tsx';
 import { useChatVoice } from './useChatVoice.ts';
 
-const AccountTrouble = lazy(() =>
-  import('./AccountTrouble.tsx').then((m) => ({ default: m.AccountTrouble })),
-);
 const BranchCompareDrawer = lazy(() =>
   import('./BranchCompareDrawer.tsx').then((m) => ({ default: m.BranchCompareDrawer })),
 );
@@ -360,7 +355,7 @@ export function ChatView(props: {
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
-  const [signInAccount, setSignInAccount] = useState<ProgramAccountRef>();
+  const [signInTo, setSignInTo] = useState<ProgramRef>();
   const [optionsOpen, setOptionsOpen] = useState(false);
   const optionsButtonRef = useRef<HTMLButtonElement | null>(null);
   const [acpAgents, setAcpAgents] = useState<readonly { readonly id: string; readonly displayName: string }[]>([]);
@@ -1305,38 +1300,20 @@ export function ChatView(props: {
   const selectedAcpAgentId = useMemo(() => {
     return activeDriverId === 'acp' ? acpSelection(activeSession?.model).acpAgentId ?? '' : '';
   }, [activeDriverId, activeSession?.model]);
-  const programAccounts = useConversationAccounts({
-    client,
-    live: stateProp ? stateProp.programAccounts : storeAccounts,
-    session: activeSession,
-    driverId: activeDriverId,
-    acpAgentId: selectedAcpAgentId || undefined,
-    projectId: activeSession?.projectId,
-    hasBegun: !isNewChat,
-    isChoosing: modelPickerOpen,
-  });
-  const programName = programAccounts.name ?? (selectedAcpAgentId
+  const program: ProgramRef = { driverId: activeDriverId, acpAgentId: selectedAcpAgentId || undefined };
+  const programName = selectedAcpAgentId
     ? acpAgents.find((agent) => agent.id === selectedAcpAgentId)?.displayName ?? selectedAcpAgentId
-    : PROGRAM_NAMES[activeDriverId]);
-  const currentAccount = programAccounts.choices.find(({ isCurrent }) => isCurrent);
-  const program: ProgramChoice = {
-    driverId: activeDriverId,
-    acpAgentId: selectedAcpAgentId || undefined,
-    accountId: programAccounts.accountId,
-  };
-  const chooseModel = async (modelId: string | undefined, accountId: string | undefined): Promise<void> => {
+    : PROGRAM_NAMES[activeDriverId];
+  /** Why the program of the conversation takes no message now. */
+  const programTrouble = activeSession && accountTrouble(stateProp ? stateProp.programAccounts : storeAccounts, program, activeSession.projectId);
+  const chooseModel = async (modelId: string | undefined): Promise<void> => {
     const sid = activeSessionId ?? await onEnsureSession();
     if (!sid || !client) return;
     try {
-      const notice = await chooseProgramModel(callWithStepUp, sid, { ...program, accountId }, modelId, program.accountId);
-      const name = programAccounts.choices.find(({ account }) => account.id === accountId)?.account.name ?? programName;
-      const isOther = accountId !== program.accountId;
-      onNotify(modelId ? `Model set to ${modelId}${isOther ? ` with ${name}` : ''}` : `${name} uses its own default model`, 'success');
+      const notice = await chooseProgramModel(callWithStepUp, sid, program, modelId);
+      onNotify(modelId ? `Model set to ${modelId}` : `${programName} uses its own default model`, 'success');
       if (notice) onNotify(notice);
     } catch (err) { notifyRpcErr(err); }
-  };
-  const goOnWith = (accountId: string): void => {
-    if (activeSessionId) void callWithStepUp('session.update', { sessionId: activeSessionId, accountId }).catch(notifyRpcErr);
   };
   const modelOptions = useModelOptions({
     client,
@@ -1388,10 +1365,8 @@ export function ChatView(props: {
 
   const signInToProgram = (): void => {
     if (activeDriverId === 'native') onOpenSettings('providers');
-    else signInTo(program.accountId);
+    else setSignInTo(program);
   };
-  const signInTo = (profileId: string | undefined): void =>
-    setSignInAccount({ driverId: activeDriverId, acpAgentId: selectedAcpAgentId || undefined, profileId });
 
   const greeting = useMemo(() => {
     const hour = new Date().getHours();
@@ -1744,16 +1719,13 @@ export function ChatView(props: {
       </div>
       </section>
 
-      {programAccounts.trouble && (
-        <Suspense fallback={null}>
-          <AccountTrouble
-            trouble={programAccounts.trouble}
-            choices={programAccounts.choices}
-            onGoOn={goOnWith}
-            onChoose={() => setModelPickerOpen(true)}
-            onOpenSettings={() => onOpenSettings('providers')}
-          />
-        </Suspense>
+      {programTrouble && (
+        <div className="gv-banner-warn" style={{ margin: '0 14px 8px' }} role="status">
+          <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <span>{programTrouble}</span>
+            <button type="button" className="gv-btn" onClick={() => onOpenSettings('providers')}>Settings</button>
+          </div>
+        </div>
       )}
 
       {sentWhileEditingDraft && (
@@ -2339,7 +2311,6 @@ export function ChatView(props: {
                   : `Model: ${acpSelection(activeSession?.model).model || `${programName}'s own default`}`}
                 onClick={() => setModelPickerOpen(true)}
               >
-                <AccountMark mark={currentAccount?.mark} color={currentAccount?.account.color} />
                 <span className="gv-truncate" style={{ maxWidth: 165 }}>{shortModelLabel}</span>
                 {optionsView && (optionsView.summary || optionsView.isFast) && (
                   <span className="gv-model-options-inline">
@@ -2432,24 +2403,23 @@ export function ChatView(props: {
           <ProgramModelPicker
             client={client}
             program={program}
-            accounts={programAccounts.choices}
             programName={programName}
             currentModel={activeSession?.model}
             onClose={() => setModelPickerOpen(false)}
-            onSelectModel={(modelId, accountId) => void chooseModel(modelId, accountId)}
+            onSelectModel={(modelId) => void chooseModel(modelId)}
             options={optionsView}
             onChooseOption={modelOptions.choose}
             onOpenOptions={() => {
               setModelPickerOpen(false);
               setOptionsOpen(true);
             }}
-            onSignIn={signInTo}
+            onSignIn={() => setSignInTo(program)}
           />
         </Suspense>
       )}
-      {client && signInAccount && (
+      {client && signInTo && (
         <Suspense fallback={null}>
-          <ProgramSignInDialog client={client} account={signInAccount} onNotify={onNotify} onClose={() => setSignInAccount(undefined)} />
+          <ProgramSignInDialog client={client} program={signInTo} onNotify={onNotify} onClose={() => setSignInTo(undefined)} />
         </Suspense>
       )}
 

@@ -116,7 +116,7 @@ export interface MuseDriverOptions {
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
   readonly statusRunImpl?: MuseCommandRunner | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
-  /** The `META_API_KEY` of an account that has one of its own. */
+  /** The `META_API_KEY` the user has set for Muse in GoodVibes; the machine's own is not used. */
   readonly apiKey?: string | undefined;
 }
 

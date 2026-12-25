@@ -35,7 +35,6 @@ import type {
   WorkspaceModalOptions,
 } from '../commands.ts';
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
-import { accountLoginName } from '../program-login.ts';
 import { programOf } from '../program-models.ts';
 import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
 import { folderOfSession, folderOfSessionHere } from '../session-folder.ts';
@@ -1483,7 +1482,7 @@ function drawReplyEnd(s: TuiSessionState, { usage, state, error }: ReplyEnd): re
 
 function programToSignInTo(s: TuiSessionState): string | undefined {
   const program = programOf(getActiveSession(s));
-  return program && accountLoginName({ driverId: program.driverId, acpAgentId: program.acpAgentId, profileId: program.accountId });
+  return program?.acpAgentId ?? program?.driverId;
 }
 
 export function pruneTranscriptOverflow(s: TuiSessionState): void {

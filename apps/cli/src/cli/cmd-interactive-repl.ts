@@ -1,13 +1,12 @@
 import { join } from 'node:path';
 import { createInterface, emitKeypressEvents } from 'node:readline';
-import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient, type ProgramChoice } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   type ApprovalRecord,
   type ApprovalScope,
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
   DRIVER_IDS,
-  FIRST_ACCOUNT,
   MISSING_OWN_TURN_NOTE,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
@@ -18,6 +17,7 @@ import {
   type FleetNodeRecord,
   type PermissionMode,
   type ProgramModels,
+  type ProgramRef,
   type SessionRecord,
   type ShellSnapshot,
 } from '@goodvibes/contracts';
@@ -48,20 +48,18 @@ import {
   type ParsedPluginPromptEvent,
   type QuestionProgress,
 } from '../plugin-ui-events.ts';
-import { accountLoginName, isReachedOverSsh, type LineTerminal } from '../program-login.ts';
+import { isReachedOverSsh, type LineTerminal } from '../program-login.ts';
 import { readHiddenSecretFromTty } from '../subcommands.ts';
 import {
   effortItems,
   loadPrograms,
   OPTIONS_ITEM,
-  pickedAccount,
   pickedProgramModel,
   pickModelOptions,
   programModelItems,
   programOf,
   programTitle,
   REFRESH_ITEM,
-  sessionAccounts,
   setSessionEffort,
   setSessionModel,
   SIGN_IN_ITEM,
@@ -684,9 +682,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const activeSession = (): SessionRecord => activeClient.getState().sessions.find((s) => s.id === state.activeSessionId) ?? session;
 
     /** Offers the models an outside program lists: the last list when there is one, or else the one it gives now. */
-    const pickProgramModel = async (program: ProgramChoice, forceRefresh = false): Promise<void> => {
+    const pickProgramModel = async (program: ProgramRef, forceRefresh = false): Promise<void> => {
       const answered = activeSession();
-      const accounts = await sessionAccounts(activeClient, answered);
       let list: ProgramModels | undefined;
       let loadError: string | undefined;
       await new Promise<void>((resolve) => {
@@ -699,8 +696,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         });
       });
       const picked = await invokePicker({
-        title: `${programTitle(program, accounts)}: models of your account`,
-        items: programModelItems(program, answered, list, false, loadError, accounts),
+        title: `${programTitle(program)}: models of your account`,
+        items: programModelItems(program, answered, list, false, loadError),
         placeholder: 'Filter models...',
         theme: getEffectiveTheme(),
         out: writeInline,
@@ -708,11 +705,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       });
       if (!picked) return;
       if (picked.id === REFRESH_ITEM) return pickProgramModel(program, true);
-      const accountId = pickedAccount(picked);
-      if (accountId) return pickProgramModel({ ...program, accountId });
       if (picked.id === SIGN_IN_ITEM) {
-        const { driverId, acpAgentId } = program;
-        writeInline(`Sign in with /login ${sanitizeDisplayText(accountLoginName({ driverId, acpAgentId, profileId: program.accountId }))}\n`);
+        writeInline(`Sign in with /login ${sanitizeDisplayText(program.acpAgentId ?? program.driverId)}\n`);
         return;
       }
       if (picked.id === OPTIONS_ITEM) {
@@ -734,13 +728,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       const choice = pickedProgramModel(picked);
       if (!choice) return;
-      const notice = await setSessionModel(activeClient, answered, choice.modelId, program.accountId);
-      const title = programTitle(program, accounts);
-      const isOther = program.accountId !== (answered.accountId ?? FIRST_ACCOUNT);
+      const notice = await setSessionModel(activeClient, answered, choice.modelId);
       printStatus();
       writeInline(choice.modelId
-        ? `Session model set to "${sanitizeDisplayText(choice.modelId)}"${isOther ? ` with ${title}` : ''}.\n`
-        : `${title} uses its own default model.\n`);
+        ? `Session model set to "${sanitizeDisplayText(choice.modelId)}".\n`
+        : `${programTitle(program)} uses its own default model.\n`);
       if (notice) writeInline(`${notice}\n`);
     };
 

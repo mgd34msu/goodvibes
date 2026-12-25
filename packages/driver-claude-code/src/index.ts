@@ -1,11 +1,9 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname } from 'node:path';
 import type { DriverStatusRecord, SignInAnswer, SignInMethod } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
   buildNonOwnerPartyEnv,
-  foldersIn,
   isNonOwnerTurn,
   partitionWorkspaceBinds,
   ProgramNotInstalledError,
@@ -23,7 +21,6 @@ import {
   type DriverSessionOptions,
   type DriverUsageLimits,
   type DriverUsageWindow,
-  type ProgramAccount,
   type ProgramInstaller,
   type ProgramRecordFolders,
   type StoredConversations,
@@ -34,7 +31,6 @@ import {
   CLAUDE_SIGN_IN_METHODS,
   ClaudeAuthFlowManager,
   logoutClaudeAuth,
-  resolveClaudeProfileDir,
   type ClaudeCommandRunner,
 } from './auth.ts';
 import {
@@ -58,7 +54,6 @@ export {
   ClaudeAuthFlowManager,
   claudeSignInLink,
   logoutClaudeAuth,
-  resolveClaudeProfileDir,
   type ClaudeAuthMethod,
   type ClaudeAuthSpawnFn,
   type ClaudeCommandRunner,
@@ -84,7 +79,7 @@ export interface ClaudeCodeDriverOptions {
   readonly spawnImpl?: ClaudeSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
   readonly authRunImpl?: ClaudeCommandRunner | undefined;
-  readonly onAuthChanged?: ((profileId?: string) => void) | undefined;
+  readonly onAuthChanged?: (() => void) | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
   /** Launch arguments of an account, and at how many tokens it shortens a conversation. */
   readonly arguments?: readonly string[] | undefined;
@@ -121,10 +116,10 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     usageProbe: true,
   } as const;
 
-  private readonly lastRateLimitWindowsByProfile = new Map<string, DriverUsageWindow[]>();
+  private lastLimits: readonly DriverUsageWindow[] = [];
   /** The model a streamed "overage included" limit is about, as the last full check named it. */
-  private readonly overageModels = new Map<string, string>();
-  private readonly checks = new Map<string, Promise<ClaudeCapabilitiesSnapshot>>();
+  private overageModel: string | undefined;
+  private runningCheck: Promise<ClaudeCapabilitiesSnapshot> | undefined;
   private readonly slowServers = new SlowMcpServers();
   private readonly toldAboutServers = new Set<string>();
   private readonly stoppedWork = new Map<string, readonly DriverBackgroundWork[]>();
@@ -146,11 +141,10 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       env: options.env,
       runImpl: options.authRunImpl,
       spawnImpl: options.spawnImpl,
-      onChanged: (profileId) => {
-        const key = profileId?.trim() || 'default';
-        this.lastRateLimitWindowsByProfile.delete(key);
+      onChanged: () => {
+        this.lastLimits = [];
         this.forgetSignedIn();
-        this.options.onAuthChanged?.(profileId);
+        this.options.onAuthChanged?.();
       },
     });
   }
@@ -158,7 +152,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
   private forgetSignedIn(): void {
     this.signedInUntil = 0;
     this.signInCheck = undefined;
-    this.checks.clear();
+    this.runningCheck = undefined;
   }
 
   private installedBinary(): string | null | undefined {
@@ -166,34 +160,30 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     return this.options.spawnImpl ? bin : resolveHarnessBinary(bin, { env: this.options.env });
   }
 
-  /** What Claude Code says about an account. Models and limits asked for at once come from one start of it. */
-  private check(binaryPath: string, profileId: string | undefined): Promise<ClaudeCapabilitiesSnapshot> {
-    const key = profileId?.trim() || 'default';
-    const running = this.checks.get(key);
-    if (running) return running;
-    const check = probeClaudeCapabilities({
+  /** What Claude Code says about its account. Models and limits asked for at once come from one start of it. */
+  private check(binaryPath: string): Promise<ClaudeCapabilitiesSnapshot> {
+    if (this.runningCheck) return this.runningCheck;
+    const check: Promise<ClaudeCapabilitiesSnapshot> = probeClaudeCapabilities({
       binaryPath,
-      claudeConfigDir: this.configDirForProfile(profileId, { create: false }),
+      claudeConfigDir: this.options.configDir,
       requireOsContainment: this.options.requireOsContainment,
       env: this.options.env,
       stateDir: this.options.stateDir,
       spawnImpl: this.options.spawnImpl,
       spawnContainedImpl: this.options.spawnContainedImpl,
     }).then((answer) => {
-      if (answer.overageModel) this.overageModels.set(key, answer.overageModel);
-      else if (answer.usage) this.overageModels.delete(key);
+      if (answer.overageModel || answer.usage) this.overageModel = answer.overageModel;
       return answer;
     }).finally(() => {
-      if (this.checks.get(key) === check) this.checks.delete(key);
+      if (this.runningCheck === check) this.runningCheck = undefined;
     });
-    this.checks.set(key, check);
+    this.runningCheck = check;
     return check;
   }
 
   /**
-   * Whether Claude Code says it is signed in (default profile, the one the status reports). A
-   * signed-in answer is kept for 5 minutes and callers share a running check; a signed-out answer
-   * is never kept, so signing in shows at the next look.
+   * Whether Claude Code says it is signed in. A signed-in answer is kept for 5 minutes and callers
+   * share a running check; a signed-out answer is never kept, so signing in shows at the next look.
    */
   private isSignedIn(): Promise<boolean> {
     if (Date.now() < this.signedInUntil) return Promise.resolve(true);
@@ -209,27 +199,16 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     return check;
   }
 
-  private configDirForProfile(
-    profileId?: string,
-    options?: { readonly create?: boolean | undefined },
-  ): string | undefined {
-    return this.options.configDir ?? resolveClaudeProfileDir(this.options.stateDir, profileId, options);
-  }
-
-  recordFolders(opts?: { readonly profileId?: string | undefined }): ProgramRecordFolders {
-    const { stateDir, env = process.env } = this.options;
+  recordFolders(): ProgramRecordFolders {
+    const { configDir, env = process.env } = this.options;
     const own = claudeConfigDir(env, env['HOME'] ?? homedir());
-    const profile = resolveClaudeProfileDir(stateDir, opts?.profileId ?? 'any', { create: false });
-    return {
-      account: this.configDirForProfile(opts?.profileId, { create: false }) ?? own,
-      others: [own, ...(profile ? foldersIn(dirname(profile)) : [])],
-    };
+    return { account: configDir ?? own, others: [own] };
   }
 
-  async authStatus(opts?: { readonly profileId?: string | undefined }): Promise<DriverAuthStatus> {
+  async authStatus(): Promise<DriverAuthStatus> {
     return checkClaudeAuthStatus({
       binaryPath: this.options.binaryPath,
-      claudeConfigDir: this.configDirForProfile(opts?.profileId, { create: false }),
+      claudeConfigDir: this.options.configDir,
       env: this.options.env,
       runImpl: this.options.authRunImpl,
     });
@@ -239,8 +218,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     this.forgetSignedIn();
     return this.authFlows.startLogin({
       method: opts?.method,
-      profileId: opts?.profileId,
-      claudeConfigDir: this.configDirForProfile(opts?.profileId),
+      claudeConfigDir: this.options.configDir,
       remote: opts?.remote,
       stopSessions: opts?.stopSessions,
     });
@@ -265,14 +243,13 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
   async logoutAuth(
     opts?: Parameters<NonNullable<AgentDriver['logoutAuth']>>[0],
   ): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }> {
-    const profileKey = opts?.profileId?.trim() || 'default';
-    this.lastRateLimitWindowsByProfile.delete(profileKey);
+    this.lastLimits = [];
     this.forgetSignedIn();
     await opts?.stopSessions?.();
     try {
       return await logoutClaudeAuth({
         binaryPath: this.options.binaryPath,
-        claudeConfigDir: this.configDirForProfile(opts?.profileId, { create: false }),
+        claudeConfigDir: this.options.configDir,
         env: this.options.env,
         runImpl: this.options.authRunImpl,
       });
@@ -302,37 +279,34 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     };
   }
 
-  async probeModels(opts?: ProgramAccount): Promise<DriverModelList> {
+  async probeModels(): Promise<DriverModelList> {
     const found = this.installedBinary();
     if (!found) throw new Error('Claude Code is not installed.');
-    const answer = await this.check(found, opts?.profileId);
+    const answer = await this.check(found);
     if (!answer.signedIn) throw new ProgramSignInNeededError('Claude Code is not signed in.');
     return { models: answer.models, options: answer.options, account: answer.account.email };
   }
 
   /** Read from Claude Code's own files, so Claude Code is not started for them. */
-  async openConversations(opts: ProgramAccount): Promise<StoredConversations> {
-    const configDir = this.configDirForProfile(opts.profileId, { create: false });
-    const env = buildClaudeCodeEnv(this.options.env ?? process.env, configDir);
+  async openConversations(): Promise<StoredConversations> {
+    const env = buildClaudeCodeEnv(this.options.env ?? process.env, this.options.configDir);
     if (!this.installedBinary() && !existsSync(claudeProjectsDir(env, process.cwd()))) {
       throw new ProgramNotInstalledError('Claude Code is not installed.');
     }
     return claudeStoredConversations(env);
   }
 
-  async probeUsage(opts?: { readonly profileId?: string | undefined }): Promise<DriverUsageLimits> {
-    const profileKey = opts?.profileId?.trim() || 'default';
+  async probeUsage(): Promise<DriverUsageLimits> {
     const found = this.installedBinary();
     if (found) {
       try {
-        const { usage } = await this.check(found, opts?.profileId);
+        const { usage } = await this.check(found);
         if (usage?.available) return usage;
       } catch {
         // Fall through to cached partial windows if available
       }
     }
-    const cachedWindows = this.lastRateLimitWindowsByProfile.get(profileKey) ?? [];
-    if (cachedWindows.length > 0) return claudeUsageLimits(cachedWindows, { partial: true });
+    if (this.lastLimits.length > 0) return claudeUsageLimits(this.lastLimits, { partial: true });
     return {
       driverId: 'claude-code',
       available: false,
@@ -343,15 +317,14 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     };
   }
 
-  private noteLimit(profileKey: string, info: Readonly<Record<string, unknown>>): DriverUsageLimits | undefined {
-    const entry = claudeStreamedLimit(info, this.overageModels.get(profileKey));
+  private noteLimit(info: Readonly<Record<string, unknown>>): DriverUsageLimits | undefined {
+    const entry = claudeStreamedLimit(info, this.overageModel);
     if (!entry) return undefined;
-    const known = this.lastRateLimitWindowsByProfile.get(profileKey) ?? [];
-    const windows = known.some((window) => window.label === entry.label)
+    const known = this.lastLimits;
+    this.lastLimits = known.some((window) => window.label === entry.label)
       ? known.map((window) => (window.label === entry.label ? entry : window))
       : [...known, entry];
-    this.lastRateLimitWindowsByProfile.set(profileKey, windows);
-    return claudeUsageLimits(windows, { partial: true });
+    return claudeUsageLimits(this.lastLimits, { partial: true });
   }
 
   private launch(): ClaudeLaunch | undefined {
@@ -366,7 +339,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     if (session.model) normalizeClaudeModelId(session.model);
     const resumeSessionId = session.resumeSessionId ? normalizeClaudeResumeSessionId(session.resumeSessionId) : undefined;
     const bin = this.options.binaryPath ?? resolveHarnessBinary('claude', { env: this.options.env }) ?? 'claude';
-    const configDir = session.claudeConfigDir ?? this.configDirForProfile(session.profileId);
+    const configDir = session.claudeConfigDir ?? this.options.configDir;
     const sourceEnv = this.options.env ?? process.env;
     const party = resolveEffectiveTurnInputParty(session.turnInputParty, sourceEnv);
     const env = buildClaudeCodeEnv(sourceEnv, configDir, buildNonOwnerPartyEnv(party, sourceEnv));
@@ -387,7 +360,6 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       stateDir: this.options.stateDir,
       spawnContainedImpl: this.options.spawnContainedImpl,
     }));
-    const profileKey = session.profileId?.trim() || 'default';
     return new ClaudeConversation({
       sdk: await loadClaudeSdk(),
       bin,
@@ -401,7 +373,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       slowServers: this.slowServers,
       toldAboutServers: this.toldAboutServers,
       stoppedWork: this.stoppedWork,
-      noteLimit: (info) => this.noteLimit(profileKey, info),
+      noteLimit: (info) => this.noteLimit(info),
     });
   }
 }

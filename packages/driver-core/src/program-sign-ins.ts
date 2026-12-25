@@ -36,7 +36,7 @@ interface Kept {
   last: DriverAuthFlowSnapshot;
 }
 
-/** The sign-ins that run or have just ended, one for each account. Nothing of them outlives GoodVibes. */
+/** The sign-ins that run or have just ended, one for each program and server. Nothing of them outlives GoodVibes. */
 export class ProgramSignIns {
   private readonly byKey = new Map<string, Kept>();
   private readonly starts = new Map<string, Promise<unknown>>();
@@ -88,7 +88,6 @@ export class ProgramSignIns {
       id: flowId,
       driverId,
       ...(account.acpAgentId ? { acpAgentId: account.acpAgentId } : {}),
-      ...(account.profileId ? { profileId: account.profileId } : {}),
       ...(server ? { server } : {}),
       method,
       state: status,

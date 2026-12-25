@@ -733,7 +733,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
       : undefined);
 
   const program = programOf(cur);
-  const trouble = program && accountTrouble(st.programAccounts, { ...program, projectId: cur.projectId, hasBegun: true });
+  const trouble = program && accountTrouble(st.programAccounts, program, cur.projectId);
 
   const pluginStatuses = s.pluginStatusItems.size > 0
     ? [...s.pluginStatusItems.entries()].map(([key, text]) => ({ key, text }))
@@ -797,7 +797,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
     fleetPaneOpen: s.fleetPaneOpen,
     fleetNodes: st.fleet.filter((n) => !n.isBackgroundService),
     ...(pluginWidgets ? { pluginWidgets } : {}),
-    ...(trouble ? { trouble: `${trouble} /model shows the accounts that can answer.` } : {}),
+    ...(trouble ? { trouble: `${trouble} Change it in /settings, "Accounts of Other Programs".` } : {}),
     modal: s.modal,
     search: { ...s.search, closedRows: closedMatches(s) },
     slashCompletions,

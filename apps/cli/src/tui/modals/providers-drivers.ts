@@ -1,10 +1,9 @@
 import { basename } from 'node:path';
-import { rankProviders, type ProgramAccountRef } from '@goodvibes/client-runtime';
+import { rankProviders } from '@goodvibes/client-runtime';
 import {
   ACCOUNT_STATE_LABELS,
   CONNECTION_FORMAT_NAMES,
   connectionKeyLine,
-  FIRST_ACCOUNT,
   KEEPS_CONVERSATIONS,
   PROGRAM_NAMES,
   programAccountLine,
@@ -14,6 +13,7 @@ import {
   updateForTerminal,
   type Connection,
   type ProgramAccountStatus,
+  type ProgramRef,
   type ProgramServer,
   type ProgramServerAction,
   type ProgramServerRef,
@@ -329,7 +329,7 @@ export type SubscriptionAuthKind = 'openai-codex' | 'github-copilot';
 
 /** One way to sign in to an outside program, or the program alone when there is none from here. */
 export interface ProgramAccountEntry {
-  readonly account: ProgramAccountRef;
+  readonly account: ProgramRef;
   readonly status: ProgramAccountStatus;
   readonly method?: SignInMethod | undefined;
 }
@@ -573,10 +573,7 @@ export function buildProvidersModal(input: {
       markFg: p.configured ? tokens.success : tokens.textFaint,
       ...(p.connection
         ? { label: sanitizeDisplayText(p.connection.name), desc: sanitizeDisplayText(p.connection.address) }
-        // The id of a further account of a program is a number that says nothing.
-        : (p.program?.account.profileId ?? FIRST_ACCOUNT) === FIRST_ACCOUNT
-          ? { label: p.id, desc: p.displayName ?? p.id }
-          : { label: p.displayName }),
+        : { label: p.id, desc: p.displayName ?? p.id }),
       right: p.connection?.problem
         ? 'not used'
         : p.program

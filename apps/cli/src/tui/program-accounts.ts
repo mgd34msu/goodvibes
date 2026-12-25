@@ -1,10 +1,9 @@
 /**
- * The accounts of the outside programs as a screen of the terminal app: their list, a page for each with
- * all that can be set, and adding one. What is typed counts once Enter has saved it.
+ * The outside programs as a screen of the terminal app: their list, a page for each with all that can be
+ * set, and adding an ACP agent. What is typed counts once Enter has saved it.
  */
 import {
-  accountRemoval,
-  addProgramAccount,
+  ACCOUNT_RESET_NOTE,
   addPublicAgent,
   addTypedAgent,
   beginProgramSetup,
@@ -14,24 +13,18 @@ import {
   loadProgramAccount,
   loadProgramAccounts,
   loadPublicAgents,
-  programAccountKey,
-  removeProgramAccount,
-  signInRef,
+  resetProgramAccount,
   signOutOfProgram,
 } from '@goodvibes/client-runtime';
 import {
   ACCOUNT_STATE_LABELS,
-  accountMarks,
   accountNameProblem,
   fieldProblem,
-  fieldValue,
-  FIRST_ACCOUNT,
   isAccountOn,
   movedOrder,
   programAccountLine,
-  PROGRAM_NAMES,
+  programKey,
   runningLine,
-  sameAccount,
   sameProgram,
   shownFields,
   typedLevels,
@@ -39,12 +32,12 @@ import {
   type AccountChange,
   type AccountField,
   type AccountModels,
-  type AccountRef,
   type OwnModel,
   type ProgramAccountList,
   type ProgramAccountSettings,
   type ProgramAccountStatus,
   type ProgramModels,
+  type ProgramRef,
   type PublicAgent,
 } from '@goodvibes/contracts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
@@ -65,11 +58,11 @@ import {
 import { getActiveSession, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
 
 type AccountPage =
-  | { readonly at: 'list' | 'programs' | 'agents' }
-  | { readonly at: 'account' | 'off' | 'remove' | 'variables' | 'models'; readonly account: AccountRef }
-  | { readonly at: 'field'; readonly account: AccountRef; readonly field: string }
-  | { readonly at: 'variable' | 'new-variable'; readonly account: AccountRef; readonly name: string }
-  | { readonly at: 'model'; readonly account: AccountRef; readonly model: string };
+  | { readonly at: 'list' | 'agents' }
+  | { readonly at: 'account' | 'off' | 'reset' | 'variables' | 'models'; readonly account: ProgramRef }
+  | { readonly at: 'field'; readonly account: ProgramRef; readonly field: string }
+  | { readonly at: 'variable' | 'new-variable'; readonly account: ProgramRef; readonly name: string }
+  | { readonly at: 'model'; readonly account: ProgramRef; readonly model: string };
 
 interface UsageWindow {
   readonly label: string;
@@ -90,7 +83,7 @@ type Row = PagesRow<AccountsVisit>;
 type View = PagesView<AccountsVisit>;
 type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal' | 'openWorkspaceModal'>;
 
-const keyOf = (account: AccountRef): string => programAccountKey(signInRef(account));
+const keyOf = ({ driverId, acpAgentId }: ProgramRef): string => programKey(driverId, acpAgentId);
 
 /** What the service has sent since is newer than the answer. */
 function accountsNow(tui: TuiSessionState, { answer }: ProgramAccountsScreen): readonly ProgramAccountSettings[] {
@@ -118,8 +111,8 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
     this.actions.renderNow();
   }
 
-  async readStatus(account: AccountRef): Promise<void> {
-    const status = await loadProgramAccount(this.call, signInRef(account));
+  async readStatus(account: ProgramRef): Promise<void> {
+    const status = await loadProgramAccount(this.call, account);
     this.screen.statuses.set(keyOf(account), status);
     if (!this.isOver()) this.actions.renderNow();
   }
@@ -129,16 +122,16 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
     for (const account of this.accounts) if (account.isOn) void this.readStatus(account).catch(() => {});
   }
 
-  async readLimits({ driverId, id }: AccountRef): Promise<void> {
+  async readLimits({ driverId }: ProgramRef): Promise<void> {
     if (driverId === 'acp') return;
-    const { usage } = await this.call('drivers.usage', { driverId, profileId: id }) as { usage: ReadonlyArray<{ readonly windows: readonly UsageWindow[] }> };
-    this.screen.limits.set(keyOf({ driverId, id }), usage[0]?.windows ?? []);
+    const { usage } = await this.call('drivers.usage', { driverId }) as { usage: ReadonlyArray<{ readonly windows: readonly UsageWindow[] }> };
+    this.screen.limits.set(keyOf({ driverId }), usage[0]?.windows ?? []);
     if (!this.isOver()) this.actions.renderNow();
   }
 
-  async readModels({ driverId, acpAgentId, id }: AccountRef): Promise<void> {
-    const list = await lastProgramModels(this.call, { driverId, acpAgentId, accountId: id }, true);
-    this.screen.models.set(keyOf({ driverId, acpAgentId, id }), list);
+  async readModels(account: ProgramRef): Promise<void> {
+    const list = await lastProgramModels(this.call, account, true);
+    this.screen.models.set(keyOf(account), list);
     if (!this.isOver()) this.actions.renderNow();
   }
 
@@ -146,7 +139,7 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
     const { screen } = this;
     super.open(page, selectedIndex);
     if (page.at === 'account') {
-      if (this.accounts.find((account) => sameAccount(account, page.account))?.isOn) {
+      if (this.accounts.find((account) => sameProgram(account, page.account))?.isOn) {
         void this.readStatus(page.account).catch(() => {});
         void this.readLimits(page.account).catch(() => {});
       }
@@ -188,12 +181,13 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
     void this.actions.openWorkspaceModal('providers', {
       initialQuery: account.acpAgentId ?? account.driverId,
       initialTab: 'subscriptions',
-      signInTo: signInRef(account),
+      signInTo: { driverId: account.driverId, acpAgentId: account.acpAgentId },
     });
   }
 
-  added(account: AccountRef): void {
+  addAgent(add: () => Promise<string>): void {
     this.attempt(async () => {
+      const account = { driverId: 'acp', acpAgentId: await add() } as const;
       await this.read();
       if (this.isOver()) return;
       this.back(this.screen.path.length - 1);
@@ -205,28 +199,23 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
 
 // --- What each page shows ----------------------------------------------------------------------------
 
-function markedName(account: ProgramAccountSettings, accounts: readonly ProgramAccountSettings[]): string {
-  const mark = accountMarks(accounts.filter((other) => sameProgram(other, account))).get(account);
-  return mark ? `${mark}  ${account.name}` : account.name;
-}
-
 function listView(screen: ProgramAccountsScreen, accounts: readonly ProgramAccountSettings[]): View {
   return {
     title: '',
-    lines: screen.answer || accounts.length > 0 ? [] : [{ text: 'Reading the accounts…' }],
+    lines: screen.answer || accounts.length > 0 ? [] : [{ text: 'Reading the programs…' }],
     rows: [
       ...accounts.map((account): Row => {
         const status = screen.statuses.get(keyOf(account));
         return {
           id: keyOf(account),
-          label: markedName(account, accounts),
+          label: account.name,
           ...(account.isOn && status?.version ? { detail: status.version } : {}),
           right: !account.isOn ? 'off' : account.problem ? 'cannot be used' : status ? ACCOUNT_STATE_LABELS[status.state] : '',
           isMuted: !account.isOn || status?.state === 'not-installed',
           run: (visit) => visit.open({ at: 'account', account }),
         };
       }),
-      ...(accounts.length > 0 ? [{ id: 'add', label: 'Add an account…', run: (visit: AccountsVisit) => visit.open({ at: 'programs' }) }] : []),
+      ...(accounts.length > 0 ? [{ id: 'add', label: 'Add an ACP agent…', run: (visit: AccountsVisit) => visit.open({ at: 'agents' }) }] : []),
     ],
     keys: [['space', 'on or off']],
   };
@@ -235,10 +224,6 @@ function listView(screen: ProgramAccountsScreen, accounts: readonly ProgramAccou
 function fieldRow(account: ProgramAccountSettings, field: AccountField, shortensAt: number | 'off' | undefined): Row {
   const value = account.fields[field.id] ?? '';
   const row = { id: field.id, label: field.label };
-  if (field.kind === 'switch') {
-    const isOn = fieldValue(field, account.fields) === 'on';
-    return { ...row, right: isOn ? 'on' : 'off', run: (visit) => visit.change(account, { fields: { [field.id]: isOn ? 'off' : 'on' } }) };
-  }
   if (field.kind === 'choice') {
     return {
       ...row,
@@ -277,7 +262,6 @@ function accountView(tui: TuiSessionState, screen: ProgramAccountsScreen, accoun
   const limits = screen.limits.get(key) ?? [];
   const { projectId } = getActiveSession(tui);
   const project = tui.client.getState().projects.find(({ id }) => id === projectId);
-  const isFirst = account.id === FIRST_ACCOUNT;
   const lines: PageLine[] = account.isOn
     ? [
         ...(status ? [{ text: [programAccountLine(status), status.version ? `Version ${status.version}` : ''].filter(Boolean).join('. ') }] : []),
@@ -285,9 +269,8 @@ function accountView(tui: TuiSessionState, screen: ProgramAccountsScreen, accoun
           ? [{ text: `Limits: ${limits.map(({ label, usedPct }) => `${label} ${usedPct === undefined ? 'ok' : `${Math.round(usedPct)}% used`}`).join(', ')}` }]
           : []),
         ...(account.problem ? [{ text: account.problem, isWarning: true }] : []),
-        ...(account.warning ? [{ text: account.warning }] : []),
       ]
-    : [{ text: 'This account is off. No conversation can use it.' }];
+    : [{ text: 'This program is off. No conversation can use it.' }];
   const canInstall = status?.state === 'not-installed' && !account.fields['path'] && (account.driverId === 'claude-code' || account.driverId === 'antigravity');
   return {
     title: account.name,
@@ -302,7 +285,7 @@ function accountView(tui: TuiSessionState, screen: ProgramAccountsScreen, accoun
             id: 'sign-out',
             label: 'Sign out',
             run: (visit: AccountsVisit) => visit.attempt(async () => {
-              await signOutOfProgram(visit.call, signInRef(account));
+              await signOutOfProgram(visit.call, account);
               await visit.readStatus(account);
             }, `Signed out of ${account.name}.`),
           }]
@@ -310,7 +293,7 @@ function accountView(tui: TuiSessionState, screen: ProgramAccountsScreen, accoun
       ...(account.isOn && account.canReadAgain
         ? [{ id: 'read-again', label: 'Read the password manager again', run: (visit: AccountsVisit) => visit.attempt(() => visit.read(true)) }]
         : []),
-      { id: 'on', label: 'Use this account', right: account.isOn ? 'on' : 'off', run: (visit) => visit.turn(account, !account.isOn) },
+      { id: 'on', label: 'Use this program', right: account.isOn ? 'on' : 'off', run: (visit) => visit.turn(account, !account.isOn) },
       ...(account.isOn && project
         ? [{
             id: 'project',
@@ -326,40 +309,34 @@ function accountView(tui: TuiSessionState, screen: ProgramAccountsScreen, accoun
         run: (visit) => visit.edit({
           label: 'Name',
           before: account.name,
-          problemOf: (text) => accountNameProblem(account, text, visit.accounts),
+          problemOf: accountNameProblem,
           save: (_, text) => visit.change(account, { name: text.trim() }),
         }),
       },
-      ...shownFields(account, account.fields).map((field) => fieldRow(account, field, screen.answer?.list.shortening[account.id])),
+      ...shownFields(account.driverId, account.fields).map((field) => fieldRow(account, field, screen.answer?.list.shortening)),
       { id: 'variables', label: 'Environment variables…', right: String(account.variables.length), run: (visit) => visit.open({ at: 'variables', account }) },
       ...(account.isOn ? [{ id: 'models', label: 'Models…', run: (visit: AccountsVisit) => visit.open({ at: 'models', account }) }] : []),
-      {
-        id: 'remove',
-        label: isFirst ? 'Reset to defaults…' : 'Remove account…',
-        isDanger: true,
-        run: (visit) => visit.attempt(async () => {
-          await visit.read();
-          if (!visit.isOver()) visit.open({ at: 'remove', account }, 0);
-        }),
-      },
+      { id: 'reset', label: 'Reset to defaults…', isDanger: true, run: (visit) => visit.open({ at: 'reset', account }) },
     ],
   };
 }
 
-function removeView(account: ProgramAccountSettings, accounts: readonly ProgramAccountSettings[]): View {
-  const { title, message, confirm, canSignOut } = accountRemoval(account, accounts);
-  const remove = (signOut: boolean) => (visit: AccountsVisit): void => visit.attempt(async () => {
-    await removeProgramAccount(visit.call, account, signOut);
-    await visit.read();
-    visit.back(account.id === FIRST_ACCOUNT ? 1 : 2);
-  }, account.id === FIRST_ACCOUNT ? `${account.name} is back at its defaults.` : `${account.name} was removed.`);
+function resetView(account: ProgramAccountSettings): View {
   return {
-    title,
-    lines: [{ text: message }],
+    title: `Reset ${account.name}?`,
+    lines: [{ text: ACCOUNT_RESET_NOTE }],
     rows: [
       { id: 'keep', label: 'Leave it as it is', run: (visit) => visit.back() },
-      { id: 'remove', label: confirm, isDanger: true, run: remove(false) },
-      ...(canSignOut ? [{ id: 'remove-sign-out', label: 'Remove and sign out', isDanger: true, run: remove(true) }] : []),
+      {
+        id: 'reset',
+        label: 'Reset',
+        isDanger: true,
+        run: (visit) => visit.attempt(async () => {
+          await resetProgramAccount(visit.call, account);
+          await visit.read();
+          visit.back();
+        }, `${account.name} is back at its defaults.`),
+      },
     ],
   };
 }
@@ -609,33 +586,8 @@ function modelView(screen: ProgramAccountsScreen, account: ProgramAccountSetting
   };
 }
 
-function programsView(accounts: readonly ProgramAccountSettings[]): View {
-  return {
-    title: 'Add an account',
-    lines: [{ text: 'Another account of a program has its own sign-in, limits and settings.' }],
-    rows: [
-      ...accounts.filter(({ id }) => id === FIRST_ACCOUNT).map((first): Row => ({
-        id: keyOf(first),
-        label: first.driverId === 'acp' ? first.name : PROGRAM_NAMES[first.driverId],
-        run: (visit) => visit.edit({
-          label: `Name of the new ${first.driverId === 'acp' ? first.name : PROGRAM_NAMES[first.driverId]} account`,
-          help: 'Example: Work',
-          before: '',
-          problemOf: (text) => (text ? accountNameProblem({ ...first, id: 'new' }, text, visit.accounts) : undefined),
-          save: (_, text) => {
-            if (text.trim()) visit.attempt(async () => visit.added(await addProgramAccount(visit.call, first, { name: text.trim() })));
-          },
-        }),
-      })),
-      { id: 'agent', label: 'Another ACP agent…', run: (visit) => visit.open({ at: 'agents' }) },
-    ],
-  };
-}
-
 function agentsView(screen: ProgramAccountsScreen, accounts: readonly ProgramAccountSettings[]): View {
   const known = new Set(accounts.flatMap(({ acpAgentId }) => acpAgentId ?? []));
-  const add = (visit: AccountsVisit, adding: () => Promise<string>): void =>
-    visit.attempt(async () => visit.added({ driverId: 'acp', acpAgentId: await adding(), id: FIRST_ACCOUNT }));
   return {
     title: 'Add an ACP agent',
     lines: screen.agents || screen.statusNotice ? [] : [{ text: 'Reading the public list of ACP agents…' }],
@@ -653,7 +605,7 @@ function agentsView(screen: ProgramAccountsScreen, accounts: readonly ProgramAcc
               label: `Command or path of ${name.trim()}`,
               help: 'Its arguments are set on the next page.',
               before: '',
-              save: (__, command) => { if (command.trim()) add(visit, () => addTypedAgent(visit.call, { name, command, args: '' }, known)); },
+              save: (__, command) => { if (command.trim()) visit.addAgent(() => addTypedAgent(visit.call, { name, command, args: '' }, known)); },
             });
           },
         }),
@@ -663,30 +615,27 @@ function agentsView(screen: ProgramAccountsScreen, accounts: readonly ProgramAcc
         label: name,
         ...(description ? { detail: description } : {}),
         ...(known.has(id) ? { right: 'added', isMuted: true } : {}),
-        run: (visit) => { if (!known.has(id)) add(visit, () => addPublicAgent(visit.call, id)); },
+        run: (visit) => { if (!known.has(id)) visit.addAgent(() => addPublicAgent(visit.call, id)); },
       })),
     ],
   };
 }
 
-const GONE: View = { title: 'Removed', lines: [{ text: 'This account was removed.' }], rows: [] };
+const GONE: View = { title: 'Removed', lines: [{ text: 'This program was removed.' }], rows: [] };
 
 function shownView(tui: TuiSessionState, screen: ProgramAccountsScreen): View {
   const accounts = accountsNow(tui, screen);
   const page: AccountPage = screen.path.at(-1)?.page ?? { at: 'list' };
-  if (!('account' in page)) {
-    if (page.at === 'programs') return programsView(accounts);
-    return page.at === 'agents' ? agentsView(screen, accounts) : listView(screen, accounts);
-  }
-  const account = accounts.find((known) => sameAccount(known, page.account));
+  if (!('account' in page)) return page.at === 'agents' ? agentsView(screen, accounts) : listView(screen, accounts);
+  const account = accounts.find((known) => sameProgram(known, page.account));
   if (!account) return GONE;
   switch (page.at) {
     case 'account':
       return accountView(tui, screen, account);
     case 'off':
       return offView(account);
-    case 'remove':
-      return removeView(account, accounts);
+    case 'reset':
+      return resetView(account);
     case 'variables':
       return variablesView(account);
     case 'variable':
@@ -698,7 +647,7 @@ function shownView(tui: TuiSessionState, screen: ProgramAccountsScreen): View {
     case 'model':
       return modelView(screen, account, page.model);
     case 'field': {
-      const field = shownFields(account, account.fields).find(({ id }) => id === page.field);
+      const field = shownFields(account.driverId, account.fields).find(({ id }) => id === page.field);
       return field ? fieldView(account, field) : GONE;
     }
   }
@@ -710,7 +659,7 @@ export function programAccountsOnScreen(tui: TuiSessionState, screen: ProgramAcc
   return { ...pagesOnScreen(screen, shownView(tui, screen)), machine: screen.answer?.list.machine };
 }
 
-/** `wanted`: the program whose first account is selected. */
+/** `wanted`: the program that is selected. */
 export function openProgramAccounts(tui: TuiSessionState, actions: Actions, wanted?: string): void {
   const screen: ProgramAccountsScreen = {
     kind: 'program-accounts',

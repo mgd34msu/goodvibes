@@ -1,32 +1,30 @@
-/** The accounts of the outside programs in the settings: one card for each, with its switch and its own page. */
+/** The accounts of the outside programs in the settings: one card for each program, with its switch and its own page. */
 import { useState, type ReactNode } from 'react';
 import { Plus, SlidersHorizontal } from 'lucide-react';
-import { changeProgramAccount, programAccountKey, signInRef, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { changeProgramAccount, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
-  accountMarks,
-  FIRST_ACCOUNT,
   isAccountOn,
+  programKey,
   runningLine,
-  sameAccount,
   sameProgram,
-  type AccountRef,
   type ProgramAccountSettings,
+  type ProgramRef,
 } from '@goodvibes/contracts/programs';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useProgramAccounts } from '../lib/use-program-accounts.ts';
-import { AccountMark, AccountRemarks } from './AccountParts.tsx';
-import { AddProgramAccount } from './AddProgramAccount.tsx';
+import { AccountProblem } from './AccountProblem.tsx';
+import { AddAgent } from './AddAgent.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
 import { ProgramAccountPage, type AccountProject } from './ProgramAccountPage.tsx';
 import { ProgramAccountCard, programCallOf } from './ProgramSignIn.tsx';
 
-const keyOf = (account: AccountRef): string => programAccountKey(signInRef(account));
+const keyOf = ({ driverId, acpAgentId }: ProgramRef): string => programKey(driverId, acpAgentId);
 
 /** Whether it is shown although its program is not on this computer. */
-function isAlwaysListed({ driverId, id, fields }: ProgramAccountSettings): boolean {
-  return driverId === 'codex' || driverId === 'claude-code' || id !== FIRST_ACCOUNT || Object.keys(fields).length > 0;
+function isAlwaysListed({ driverId, fields }: ProgramAccountSettings): boolean {
+  return driverId === 'codex' || driverId === 'claude-code' || Object.keys(fields).length > 0;
 }
 
 export function ProgramAccounts(props: {
@@ -39,17 +37,17 @@ export function ProgramAccounts(props: {
   const { client, live, project, onNotify } = props;
   const { accounts, shortening, machine, problem, read } = useProgramAccounts(client, live);
   const [absent, setAbsent] = useState<ReadonlySet<string>>(new Set());
-  const [openedRef, setOpened] = useState<AccountRef>();
+  const [openedRef, setOpened] = useState<ProgramRef>();
   const [isAdding, setAdding] = useState(false);
   /** Just added: its sign-in comes next. */
-  const [newRef, setNew] = useState<AccountRef>();
-  /** The account to turn off, with how many conversations ran when that was asked. */
+  const [newRef, setNew] = useState<ProgramRef>();
+  /** The program to turn off, with how many conversations ran when that was asked. */
   const [turningOff, setTurningOff] = useState<ProgramAccountSettings>();
   const all = accounts ?? [];
-  const opened = openedRef && all.find((account) => sameAccount(account, openedRef));
+  const opened = openedRef && all.find((account) => sameProgram(account, openedRef));
   const notFound = all.filter((account) => account.isOn && absent.has(keyOf(account)) && !isAlwaysListed(account));
 
-  const change = async (account: AccountRef, isOn: boolean): Promise<void> => {
+  const change = async (account: ProgramRef, isOn: boolean): Promise<void> => {
     try {
       await changeProgramAccount(programCallOf(client), account, { isOn });
       await read();
@@ -59,7 +57,7 @@ export function ProgramAccounts(props: {
   };
   const turn = (account: ProgramAccountSettings, isOn: boolean): void => {
     if (isOn) void change(account, true);
-    else void read().then((now) => setTurningOff(now?.find((other) => sameAccount(other, account)) ?? account));
+    else void read().then((now) => setTurningOff(now?.find((other) => sameProgram(other, account)) ?? account));
   };
   const noteFound = (key: string, isFound: boolean): void => setAbsent((known) => {
     if (known.has(key) !== isFound) return known;
@@ -71,7 +69,6 @@ export function ProgramAccounts(props: {
 
   const card = (account: ProgramAccountSettings): ReactNode => {
     const key = keyOf(account);
-    const mark = <AccountMark mark={accountMarks(all.filter((other) => sameProgram(other, account))).get(account)} color={account.color} />;
     const controls = (
       <>
         <button type="button" className="gv-btn" aria-label={`Settings of ${account.name}`} onClick={() => setOpened(account)}>
@@ -84,7 +81,7 @@ export function ProgramAccounts(props: {
       return (
         <div key={key} className="gv-card">
           <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-            <span className="gv-row">{mark}<strong className="gv-muted">{account.name}</strong></span>
+            <strong className="gv-muted">{account.name}</strong>
             <div className="gv-row-wrap"><span className="gv-pill">off</span>{controls}</div>
           </div>
         </div>
@@ -95,15 +92,14 @@ export function ProgramAccounts(props: {
         // With another path, folder or key there is another program or sign-in to ask about.
         key={`${key} ${JSON.stringify([account.name, account.fields, account.storedFields, account.variables, account.problem])}`}
         client={client}
-        account={signInRef(account)}
+        program={account}
         onNotify={onNotify}
         showsAbsent={isAlwaysListed(account)}
         onStatus={({ state }) => noteFound(key, state !== 'not-installed')}
-        mark={mark}
         controls={controls}
       >
         {project && !isAccountOn(account, project.id) && <span className="gv-muted" style={{ fontSize: 12 }}>Off in {project.name}.</span>}
-        <AccountRemarks account={account} onReadAgain={() => void read(true)} />
+        <AccountProblem account={account} onReadAgain={() => void read(true)} />
       </ProgramAccountCard>
     );
   };
@@ -112,7 +108,7 @@ export function ProgramAccounts(props: {
     <>
       <div className="gv-row-between">
         <strong>Accounts of other agent programs{machine ? ` on ${machine}` : ''}</strong>
-        <button type="button" className="gv-btn" disabled={!accounts} onClick={() => setAdding(true)}><Plus size={12} /> Add an account</button>
+        <button type="button" className="gv-btn" disabled={!accounts} onClick={() => setAdding(true)}><Plus size={12} /> Add an ACP agent</button>
       </div>
       {problem && !accounts && <span role="alert" style={{ color: 'var(--warn)', fontSize: 12 }}>{problem}</span>}
       {all.map(card)}
@@ -131,10 +127,9 @@ export function ProgramAccounts(props: {
           key={keyOf(opened)}
           client={client}
           account={opened}
-          accounts={all}
-          shortensAt={opened.driverId === 'claude-code' ? shortening[opened.id] : undefined}
+          shortensAt={opened.driverId === 'claude-code' ? shortening : undefined}
           project={project}
-          isNew={newRef !== undefined && sameAccount(newRef, opened)}
+          isNew={newRef !== undefined && sameProgram(newRef, opened)}
           read={read}
           onTurn={(isOn) => turn(opened, isOn)}
           onNotify={onNotify}
@@ -145,15 +140,16 @@ export function ProgramAccounts(props: {
         />
       )}
       {isAdding && (
-        <AddProgramAccount
+        <AddAgent
           client={client}
-          accounts={all}
+          known={new Set(all.flatMap(({ acpAgentId }) => acpAgentId ?? []))}
           onNotify={onNotify}
           onClose={() => setAdding(false)}
-          onAdded={(account) => {
+          onAdded={(acpAgentId) => {
+            const agent = { driverId: 'acp', acpAgentId } as const;
             setAdding(false);
-            setNew(account);
-            void read().then(() => setOpened(account));
+            setNew(agent);
+            void read().then(() => setOpened(agent));
           }}
         />
       )}

@@ -476,7 +476,7 @@ export class NativeAgentDriver implements AgentDriver {
   }
 
   /** Return live header-derived provider rate-limit usage limits. */
-  async probeUsage(options?: { readonly profileId?: string | undefined; readonly providerId?: string | undefined }): Promise<DriverUsageLimits> {
+  async probeUsage(options?: { readonly providerId?: string | undefined }): Promise<DriverUsageLimits> {
     return this.rateLimitTracker.toDriverUsageLimits(options?.providerId ? { providerId: options.providerId } : undefined);
   }
 

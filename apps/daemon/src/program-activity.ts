@@ -2,8 +2,7 @@
  * The user's Stop, and what an outside program goes on with after its reply. Both are shown in the
  * session, and a Stop between two replies ends that work. An agent on another machine is stopped there.
  */
-import { programKey, unrefTimer, type DriverId, type ProgramActivity, type SessionEvent } from '@goodvibes/contracts';
-import type { ProgramAccount } from '@goodvibes/driver-core';
+import { sameProgram, unrefTimer, type ProgramActivity, type ProgramRef, type SessionEvent } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { ActiveDriverSessionEntry } from './daemon-context.ts';
 import type { FinishedTurns } from './finished-turns.ts';
@@ -102,26 +101,23 @@ export class ProgramActivities {
     return { cancelled: cancelled || endsWork, ended: this.end(sessionId, entry, stop, isForced) };
   }
 
-  /** Stops and closes every conversation that runs on one account of a program. */
-  async closeAccount(driverId: DriverId, account: ProgramAccount): Promise<void> {
-    await Promise.all(this.onAccount(driverId, account).map(async ([sessionId, entry]) => {
+  /** Stops and closes every conversation that runs with a program. */
+  async closeProgram(program: ProgramRef): Promise<void> {
+    await Promise.all(this.sessionsOf(program).map(async ([sessionId, entry]) => {
       await this.stop(sessionId).ended;
       if (this.sessions.get(sessionId) === entry) await this.idle.close(sessionId, entry);
     }));
   }
 
-  /** In how many conversations one account of a program replies now, or works on after a reply. */
-  runningOn(driverId: DriverId, account: ProgramAccount): number {
-    return this.onAccount(driverId, account)
+  /** In how many conversations a program replies now, or works on after a reply. */
+  runningWith(program: ProgramRef): number {
+    return this.sessionsOf(program)
       .filter(([sessionId]) => this.runningTurn(sessionId) !== undefined || this.bySession.get(sessionId)?.background !== undefined)
       .length;
   }
 
-  private onAccount(driverId: DriverId, account: ProgramAccount): readonly (readonly [string, ActiveDriverSessionEntry])[] {
-    const program = programKey(driverId, account.acpAgentId);
-    const profile = account.profileId?.trim() || 'default';
-    return [...this.sessions].filter(([, entry]) => programKey(entry.session.driverId, entry.acpAgentId) === program
-      && (entry.profileId?.trim() || 'default') === profile);
+  private sessionsOf(program: ProgramRef): readonly (readonly [string, ActiveDriverSessionEntry])[] {
+    return [...this.sessions].filter(([, { session, acpAgentId }]) => sameProgram({ driverId: session.driverId, acpAgentId }, program));
   }
 
   /** Call when a program may have begun or ended something, or is gone. */

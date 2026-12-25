@@ -1405,12 +1405,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
         return;
       }
       const known = [...before, ...found].filter(({ kind }) => kind === 'subagent');
+      for (const { id, label } of known) ownReplies.noteHelper(id, { name: label });
       if (sessionOpts.onOwnTurn && !ownReplies.isFollowing) {
         await ownReplies.follow();
         found = await readWork().catch(() => []);
         if (isOver()) return;
       }
-      for (const { id, label } of known) ownReplies.noteHelper(id, { name: label });
       const isReplying = found.some(({ id }) => id === remoteSessionId);
       if (isReplying || known.some((helper) => !found.some(({ id }) => id === helper.id))) {
         await ownReplies.catchUp(isReplying).catch(() => {});

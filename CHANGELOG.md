@@ -110,10 +110,10 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVi
 
 #### MCP servers, skills and plugins
 
-- **Results of MCP tools**: Pictures, files, links and structured results reach the model and show in the conversation.
+- **Results of MCP tools**: Pictures, files, links and structured results reach the model and show in the conversation, also after a restart. When a model cannot look at pictures, the conversation goes on without them.
 - **Servers with many tools**: All tools are available, also when a server lists them on several pages.
 - **Servers that crash or hang**: They show why and are started again. After five failures in ten minutes a server stays off until you press **Reconnect**.
-- **Saving an MCP server**: Only what you edited changes.
+- **Saving an MCP server**: Only what you edited changes. A server keeps its sign-in when you rename it, and its old name when the new one does not work.
 - **MCP servers of one project**: A server can be for one project or for all, and only those projects get its tools.
 - **Skills of a project**: Each project has its own, plus your global ones. A skill whose file is gone leaves the list.
 - **Trusting a plugin**: In the terminal app and on the command line it takes effect at once, and a plugin that stays off says why.

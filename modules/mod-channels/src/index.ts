@@ -1936,17 +1936,25 @@ export class ChannelManager implements MessageTaker {
     return true;
   }
 
-  /** Writes to the user's own Telegram chats that are listened to, the ones an answer about a purchase is taken from. */
-  tellOwner(text: string): void {
+  /**
+   * Writes to the user's own Telegram chats that are listened to, the ones an answer about a purchase is taken from,
+   * or only to `askedIn` when that is one of them. False when there is none.
+   */
+  tellOwner(text: string, askedIn?: string): boolean {
+    /** One channel for each chat. */
+    const chats = new Map<string, string>();
     for (const { id, kind, enabled } of this.listProfiles()) {
       if (kind !== 'telegram' || !enabled || !this.isListenerActive(id)) continue;
       try {
-        if (!/^[1-9]\d*$/.test(parseTelegramTarget(this.getRawProfile(id)?.target ?? '').chatId)) continue;
-        void this.send(id, text).catch(() => {});
+        const { chatId } = parseTelegramTarget(this.getRawProfile(id)?.target ?? '');
+        if (/^[1-9]\d*$/.test(chatId) && (id === askedIn || !chats.has(chatId))) chats.set(chatId, id);
       } catch {
         // A chat whose target can't be read gets nothing.
       }
     }
+    const ids = [...chats.values()];
+    for (const id of ids.filter((each) => each === askedIn || !ids.includes(askedIn ?? ''))) void this.send(id, text).catch(() => {});
+    return ids.length > 0;
   }
 
   async send(

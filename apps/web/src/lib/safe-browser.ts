@@ -61,6 +61,39 @@ export function safeRemoveSessionStorage(key: string): boolean {
   }
 }
 
+/**
+ * Runs one request on a store of the browser's database, in a database of its own.
+ * Undefined where the browser keeps none, as in some private windows, or when the request fails.
+ */
+export function withBrowserStore<T>(
+  database: string,
+  storeName: string,
+  mode: IDBTransactionMode,
+  run: (store: IDBObjectStore) => IDBRequest<T>,
+): Promise<T | undefined> {
+  return new Promise((resolve) => {
+    try {
+      const opening = indexedDB.open(database, 1);
+      opening.onupgradeneeded = () => opening.result.createObjectStore(storeName);
+      opening.onerror = () => resolve(undefined);
+      opening.onsuccess = () => {
+        const db = opening.result;
+        try {
+          const transaction = db.transaction(storeName, mode);
+          const request = run(transaction.objectStore(storeName));
+          transaction.oncomplete = () => { db.close(); resolve(request.result); };
+          transaction.onabort = () => { db.close(); resolve(undefined); };
+        } catch {
+          db.close();
+          resolve(undefined);
+        }
+      };
+    } catch {
+      resolve(undefined);
+    }
+  });
+}
+
 export function safeAtob(encoded: string): string | null {
   try {
     const clean = encoded.replace(/\s+/g, '');

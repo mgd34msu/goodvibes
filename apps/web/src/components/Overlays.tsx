@@ -890,6 +890,7 @@ export function ConnectionGate(props: {
   };
 
   const isAuthError = /\b401\b|unauthorized|authentication failed/i.test(props.lastError ?? '');
+  const isPairingRefused = isAuthError && props.client?.getActiveRoute?.()?.kind === 'relay';
   const canLocalBootstrap = isLoopbackBrowserOrigin() && !props.initialPairCode && !props.blockedExternalNotice;
   const showDesktopBootRecovery = isDesktop && props.connection !== 'connected' && (
     props.connection === 'disconnected'
@@ -986,12 +987,16 @@ export function ConnectionGate(props: {
           <strong>
             {props.connection === 'connected' && hasPendingPair
               ? 'Pairing handoff ready'
+              : isPairingRefused
+                ? 'This browser is not paired any more'
               : isAuthError
                 ? 'Disconnected from local daemon'
                 : `Daemon: ${props.connection}`}
           </strong>
           {props.connection === 'connected' && hasPendingPair
             ? <> — redeem pairing code below or dismiss to keep your current daemon</>
+            : isPairingRefused
+              ? <> — pair it again to connect over the relay</>
             : isAuthError
               ? <> — reconnect locally or sign in with a pairing code</>
               : props.lastError

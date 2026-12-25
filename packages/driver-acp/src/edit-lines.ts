@@ -6,6 +6,7 @@
 import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { displayPath } from '@goodvibes/driver-core';
+import { isGoodVibesDatabaseFile } from '@goodvibes/sandbox';
 import { asRecord } from './protocol.ts';
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
@@ -30,7 +31,8 @@ function textOf(path: string, cwd: string): string | undefined {
   if (isAbsolute(displayPath(full, cwd))) return undefined;
   try {
     const stat = statSync(full);
-    return stat.isFile() && stat.size <= MAX_FILE_BYTES ? plain(readFileSync(full, 'utf8')) : undefined;
+    if (!stat.isFile() || stat.size > MAX_FILE_BYTES || isGoodVibesDatabaseFile(full)) return undefined;
+    return plain(readFileSync(full, 'utf8'));
   } catch {
     return undefined;
   }

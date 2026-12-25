@@ -1846,6 +1846,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   }
 }
 
+export { CRASH_LOOP_FAILED_START_THRESHOLD } from './boot-rollback.ts';
 export {
   INHERITED_SUPERVISOR_ENV_KEYS,
   isDaemonSupervised,

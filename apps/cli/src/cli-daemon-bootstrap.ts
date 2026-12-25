@@ -41,6 +41,8 @@ export interface DiscoveryFile {
   readonly url?: string | undefined;
   readonly wsUrl: string;
   readonly token: string;
+  /** The version it says it is. */
+  readonly version?: string | undefined;
 }
 
 const MAX_HEALTH_BODY_BYTES = 64 * 1024;
@@ -220,6 +222,7 @@ export async function readLiveDiscovery(dataDir: string): Promise<DiscoveryFile 
       url: parsed.url ?? canonicalHttpOrigin,
       wsUrl: parsed.wsUrl,
       token: parsed.token,
+      version: rec['version'],
     };
   } catch {
     // Stale or invalid discovery file from dead/untrusted daemon

@@ -241,7 +241,7 @@ export class Replay {
       detail,
       ...(status === 'error' ? { error: detail ?? 'Tool failed' } : {}),
       ...(status === 'cancelled' ? {} : { output: acpToolOutput(call, this.cwd) }),
-    }, this.at);
+    }, undefined);
   }
 
   private steps(entries: unknown): void {
@@ -250,6 +250,6 @@ export class Replay {
     if (!shown) return;
     const callId = `plan-${this.requests}`;
     this.said.call({ callId, ...shown.call }, this.at);
-    this.said.result(callId, { status: 'done', ...shown.result }, this.at);
+    this.said.result(callId, { status: 'done', ...shown.result }, undefined);
   }
 }

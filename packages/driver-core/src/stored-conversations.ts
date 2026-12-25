@@ -173,15 +173,20 @@ export class StoredMessages {
       readonly detail?: string | undefined;
       readonly error?: string | undefined;
       readonly output?: ToolOutput | undefined;
+      /** From a program that says how long the call took, but not when it ended. */
+      readonly tookMs?: number | undefined;
     },
+    /** When it ended; undefined when the program does not say it. */
     at: number | undefined,
   ): void {
     const reply = this.calls.get(callId.trim());
     const index = reply?.tools.findIndex((tool) => tool.callId === callId.trim()) ?? -1;
     if (!reply || index < 0) return;
-    const finishedAt = this.passed(at);
-    if (finishedAt !== undefined) reply.endedAt = finishedAt;
+    const now = this.passed(at);
+    if (now !== undefined) reply.endedAt = now;
     const { callId: id, toolName, label, startedAt } = reply.tools[index]!;
+    const finishedAt = result.tookMs !== undefined ? startedAt + Math.max(0, Math.round(result.tookMs))
+      : at !== undefined ? now : undefined;
     const output = result.output?.text ? boundToolOutput(result.output) : undefined;
     const detail = result.detail?.trim().slice(0, MAX_LABEL_CHARS);
     const error = result.error?.trim().slice(0, MAX_LABEL_CHARS);
@@ -190,7 +195,7 @@ export class StoredMessages {
       toolName,
       label,
       startedAt,
-      finishedAt: finishedAt ?? startedAt,
+      ...(finishedAt === undefined ? {} : { finishedAt }),
       status: result.status,
       ...(detail ? { detail } : {}),
       ...(error ? { error } : {}),

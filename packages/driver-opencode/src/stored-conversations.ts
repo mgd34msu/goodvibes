@@ -206,7 +206,7 @@ function putCall(said: StoredMessages, part: Fields, cwd: string, planId: string
   const input = record(state['input']);
   const tool = words(part['tool']) ?? 'tool';
   const startedAt = time(record(state['time'])['start']) ?? createdAt;
-  const endedAt = time(record(state['time'])['end']) ?? startedAt;
+  const endedAt = time(record(state['time'])['end']);
   if (tool === 'todowrite') {
     putPlan(said, planId, status === 'completed' ? input['todos'] : undefined, startedAt);
     return;
@@ -226,7 +226,7 @@ function putPlan(said: StoredMessages, callId: string, steps: unknown, at: numbe
   const shown = describeTaskList(readTaskList(steps) ?? []);
   if (!shown) return;
   said.call({ callId, ...shown.call }, at);
-  said.result(callId, { status: 'done', ...shown.result }, at);
+  said.result(callId, { status: 'done', ...shown.result }, undefined);
 }
 
 function attachment(id: unknown, name: unknown, url: unknown): AttachmentRecord | undefined {
@@ -343,7 +343,7 @@ function putSecondCall(
     return;
   }
   const callId = `${messageId}:${String(part['id'])}`;
-  const endedAt = time(times['completed']) ?? startedAt;
+  const endedAt = time(times['completed']);
   said.call({ callId, toolName: name, label: callLabel(name, input) }, startedAt);
   if (state['status'] === 'completed') {
     said.result(callId, { status: 'done', ...callResult(name, input, state['content'], state['metadata'] ?? state['structured'], cwd) }, endedAt);

@@ -181,13 +181,14 @@ function reasoningOf(item: Fields): string {
 
 function putWork(said: StoredMessages, callId: string, item: Fields, cwd: string, at: number | undefined): void {
   said.call({ callId, toolName: String(item['type']), label: codexItemLabel(item, cwd) }, at);
-  const { status } = item;
+  const { status, durationMs } = item;
   if (status === 'inProgress') return;
   said.result(callId, {
     status: status === 'failed' ? 'error' : status === 'declined' ? 'cancelled' : 'done',
     ...codexItemOutcome(item),
     output: codexItemOutput(item, cwd),
-  }, at);
+    ...(typeof durationMs === 'number' ? { tookMs: durationMs } : {}),
+  }, undefined);
 }
 
 async function putRequest(said: StoredMessages, item: Fields, at: number | undefined): Promise<void> {

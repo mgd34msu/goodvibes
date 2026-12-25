@@ -44,7 +44,8 @@ const turns = [
     items: [
       { id: 'i1', type: 'userMessage', content: [{ type: 'text', text: 'Make the lamp green' }] },
       { id: 'i2', type: 'reasoning', summary: ['It is in one place.'], content: [] },
-      { id: 'i3', type: 'commandExecution', command: 'grep -rn colour .', status: 'completed', aggregatedOutput: 'lamp.ts:3', exitCode: 0 },
+      { id: 'i3', type: 'commandExecution', command: 'grep -rn colour .', status: 'completed', aggregatedOutput: 'lamp.ts:3', exitCode: 0, durationMs: 40 },
+      { id: 'i7', type: 'commandExecution', command: 'make lamp', status: 'completed', aggregatedOutput: '', exitCode: 0, durationMs: 50 },
       { id: 'i4', type: 'agentMessage', text: 'The lamp is green now.' },
     ],
   },
@@ -94,10 +95,11 @@ test.each([
   ]);
   expect(read.messages[1]).toMatchObject({
     thinking: 'It is in one place.',
-    tools: [{ toolName: 'commandExecution', status: 'done' }],
+    tools: [{ toolName: 'commandExecution', status: 'done' }, { toolName: 'commandExecution', status: 'done' }],
     outputs: [{ text: 'lamp.ts:3' }],
     startedAt: 1_793_000_000_000,
     endedAt: 1_793_000_009_000,
   });
+  expect(read.messages[1]!.tools.map(({ startedAt, finishedAt }) => finishedAt! - startedAt)).toEqual([40, 50]);
   expect(read.messages[3]!.tools).toMatchObject([{ status: 'cancelled' }]);
 });

@@ -187,7 +187,7 @@ export function putTogether(messages: readonly Fields[], results: ReadonlyMap<st
     if (!list) return;
     const callId = `plan-${plan}`;
     said.call({ callId, ...list.call }, at);
-    said.result(callId, { status: 'done', ...list.result }, at);
+    said.result(callId, { status: 'done', ...list.result }, undefined);
   };
 
   for (const entry of messages) {

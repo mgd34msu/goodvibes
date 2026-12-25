@@ -540,7 +540,8 @@ export function replyEvents(reply: MessageRecord, look: ReplyLook, cache: EventC
     id: `turn:${reply.id}`,
     ...(holdsOnlyStarted(reply) ? { label: 'started by you' } : {
       label: reply.model ?? look.model,
-      ...timesOf(reply.createdAt, isOver ? reply.updatedAt : undefined),
+      // An imported reply has a single time when its program does not say how long it took.
+      ...(isOver && reply.updatedAt === reply.createdAt ? {} : timesOf(reply.createdAt, isOver ? reply.updatedAt : undefined)),
     }),
     ...factsOf(sum),
     result: headResult(reply, sum),

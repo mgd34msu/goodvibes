@@ -139,7 +139,7 @@ function putCall(said: StoredMessages, item: Json, planId: string, at: number | 
     const shown = describeTaskList(steps ?? []);
     if (!shown) return;
     said.call({ callId: planId, ...shown.call }, at);
-    said.result(planId, { status: 'done', ...shown.result }, at);
+    said.result(planId, { status: 'done', ...shown.result }, undefined);
     return;
   }
   const callId = words(item['itemId'], item['callId']);
@@ -153,5 +153,5 @@ function putCall(said: StoredMessages, item: Json, planId: string, at: number | 
     detail: text,
     ...(isError ? { error: text ?? 'Tool error' } : {}),
     ...(text ? { output: { kind: 'text', text } } : {}),
-  }, at);
+  }, undefined);
 }

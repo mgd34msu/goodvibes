@@ -9,8 +9,10 @@ import {
   resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { FALLBACK_CONTEXT_WINDOW, resolveModelPricing } from './catalog.ts';
-import type { BuiltinProviderSpec } from './provider-catalog.ts';
+import { SUBSCRIPTION_PROVIDERS, type ProviderWithStatus } from './provider-catalog.ts';
+import { NoModelListError } from './provider-discovery.ts';
 import { lookupCredentialAsync, parseLocalEnvEndpoints } from './wire-shared.ts';
 
 export type ModelCatalogFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -64,7 +66,8 @@ export interface ModelCatalogRecord {
 export interface ProviderDiscoveryReport {
   readonly providerId: string;
   readonly count: number;
-  readonly source: 'live' | 'cache' | 'builtin';
+  /** `none`: a subscription whose list could not be read and that has no saved one; `error` says why. */
+  readonly source: 'live' | 'cache' | 'builtin' | 'none';
   readonly added: number;
   readonly removed: number;
   readonly listedAt?: number | undefined;
@@ -121,6 +124,8 @@ interface ProviderModelsCacheFile {
   readonly fetchedAt: number;
   readonly ttlMs: number;
   readonly models: readonly string[];
+  /** The account of a subscription this list belongs to. */
+  readonly account?: string | undefined;
 }
 
 export const DEFAULT_MODELS_DEV_URL = 'https://models.dev/api.json';
@@ -195,15 +200,6 @@ const MODELS_DEV_PROVIDER_MAP: ReadonlyMap<string, string> = new Map<string, str
   zenmux: 'zenmux',
 }));
 
-const SUBSCRIPTION_PROVIDERS: ReadonlySet<string> = new Set([
-  'openai-codex',
-  'github-copilot',
-  'qwen-token-plan',
-  'xiaomi-token-plan',
-  'zai-coding',
-  'kimi-code',
-  'opencode-go',
-]);
 
 const LOCAL_PROVIDERS: ReadonlySet<string> = new Set([
   'ollama',
@@ -512,11 +508,6 @@ function inferPricingTier(
   return 'unknown';
 }
 
-function isOpenAiCodexCompatibleModel(rawId: string): boolean {
-  const lower = rawId.toLowerCase();
-  return !lower.includes('audio') && !lower.includes('realtime') && !lower.includes('transcribe');
-}
-
 function isNonChatModel(rawId: string, outputModalities?: readonly string[]): boolean {
   const lower = rawId.toLowerCase();
   if (
@@ -618,34 +609,6 @@ export function parseModelsDevApiJson(
         },
         ...(releaseDate ? { releaseDate } : {}),
       });
-      // Project OpenAI ChatGPT/Codex-compatible models onto `openai-codex` (models.dev publishes them under `openai`)
-      if (
-        providerId === 'openai'
-        && isOpenAiCodexCompatibleModel(rawId)
-        && (!knownProviderIds || knownProviderIds.size === 0 || knownProviderIds.has('openai-codex'))
-      ) {
-        const codexQualified = qualifyModel('openai-codex', rawId);
-        if (codexQualified && !seen.has(codexQualified.toLowerCase())) {
-          seen.add(codexQualified.toLowerCase());
-          entries.push({
-            id: codexQualified,
-            rawId,
-            provider: 'openai-codex',
-            displayName,
-            ...(family ? { family } : {}),
-            pricingTier: 'subscription',
-            qualityTier: inferQualityTier(rawId, inputPerMTok, reasoning),
-            ...(contextWindow && contextWindow > 0 ? { contextWindow: Math.floor(contextWindow) } : {}),
-            ...(maxOutputTokens && maxOutputTokens > 0 ? { maxOutputTokens: Math.floor(maxOutputTokens) } : {}),
-            capabilities: {
-              ...(toolCalling ? { toolCalling: true } : {}),
-              ...(reasoning ? { reasoning: true } : {}),
-              ...(multimodal ? { multimodal: true } : {}),
-            },
-            ...(releaseDate ? { releaseDate } : {}),
-          });
-        }
-      }
     }
   }
   return entries;
@@ -654,8 +617,8 @@ export function parseModelsDevApiJson(
 export interface ModelCatalogServiceOptions {
   readonly cacheDir?: string | undefined;
   readonly modelsDevUrl?: string | undefined;
-  readonly listProviders: () => readonly (BuiltinProviderSpec & { readonly configured: boolean })[];
-  readonly listProvidersAsync?: (() => Promise<readonly (BuiltinProviderSpec & { readonly configured: boolean })[]>) | undefined;
+  readonly listProviders: () => readonly ProviderWithStatus[];
+  readonly listProvidersAsync?: (() => Promise<readonly ProviderWithStatus[]>) | undefined;
   readonly discoverProviderModels: (providerId: string) => Promise<string[]>;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
@@ -671,6 +634,7 @@ export interface ModelCatalogServiceOptions {
  * - Caches per-provider live `/models` discovery on disk with 1h TTL.
  * - Probes local OpenAI-compatible runtimes (Ollama, LM Studio, llama.cpp, vLLM, SGLang).
  * - Merges live provider lists with `models.dev` metadata and built-in fallbacks so the catalog is never empty and never silently stale.
+ * - A subscription shows only the list of the account that is signed in: `models.dev` adds details to it, never models.
  */
 export class ModelCatalogService {
   private modelsDevCache: ModelsDevCacheFile | null = null;
@@ -684,6 +648,8 @@ export class ModelCatalogService {
   private readonly providerRefreshSeq = new Map<string, number>();
   private readonly providerLastCommittedSeq = new Map<string, number>();
   private readonly inFlightProviders = new Map<string, Promise<void>>();
+  /** Subscriptions whose service has no model list; they show what `models.dev` has for exactly that plan. */
+  private readonly withoutList = new Set<string>();
 
   constructor(private readonly options: ModelCatalogServiceOptions) {}
 
@@ -769,6 +735,7 @@ export class ModelCatalogService {
           fetchedAt: rec['fetchedAt'],
           ttlMs: typeof rawTtl === 'number' && Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : PROVIDER_MODELS_TTL_MS,
           models: rec['models'].filter((m): m is string => typeof m === 'string' && m.trim().length > 0),
+          ...(typeof rec['account'] === 'string' ? { account: rec['account'] } : {}),
         };
         this.providerCaches.set(key, entry);
         return entry;
@@ -784,10 +751,16 @@ export class ModelCatalogService {
     return this.now() - this.modelsDevCache.fetchedAt >= this.modelsDevCache.ttlMs;
   }
 
-  private isProviderCacheStale(providerId: string): boolean {
-    const cached = this.loadProviderCacheFromDisk(providerId);
+  private isStale(cached: ProviderModelsCacheFile | undefined): boolean {
     if (!cached || cached.models.length === 0) return true;
     return this.now() - cached.fetchedAt >= cached.ttlMs;
+  }
+
+  /** The saved list of a provider; that of a subscription only while the account it belongs to is signed in. */
+  private savedList(provider: ProviderWithStatus): ProviderModelsCacheFile | undefined {
+    const saved = this.loadProviderCacheFromDisk(provider.id);
+    if (!saved || !SUBSCRIPTION_PROVIDERS.has(provider.id.toLowerCase())) return saved;
+    return provider.configured && saved.account === provider.account ? saved : undefined;
   }
 
   /** Build the unified merged catalog synchronously from memory/disk caches + built-in defaults (instant, zero network). */
@@ -808,10 +781,10 @@ export class ModelCatalogService {
   }
 
   private buildSnapshot(
-    providers: readonly (BuiltinProviderSpec & { readonly configured: boolean })[],
+    providers: readonly ProviderWithStatus[],
     opts: { readonly providerId?: string | undefined; readonly includeUnconfigured?: boolean | undefined } = {},
   ): ModelCatalogSnapshot {
-    const providerById = new Map<string, BuiltinProviderSpec & { readonly configured: boolean }>();
+    const providerById = new Map<string, ProviderWithStatus>();
     const localProviderIds = new Set<string>(LOCAL_PROVIDERS);
     for (const p of providers) {
       const pid = p.id.toLowerCase();
@@ -927,7 +900,7 @@ export class ModelCatalogService {
       visitedProviders.add(pid);
       if (directFilter && pid !== directFilter) continue;
       if (!includeUnconfigured && !p.configured && !p.localOnly) continue;
-      const cached = this.loadProviderCacheFromDisk(pid);
+      const cached = this.savedList(p);
       if (cached && cached.models.length > 0) {
         liveProvidersCount += 1;
         const report = this.lastReports.get(pid);
@@ -969,6 +942,7 @@ export class ModelCatalogService {
       const spec = providerById.get(pid);
       const available = Boolean(spec?.configured);
       if (!includeUnconfigured && !available) continue;
+      if (SUBSCRIPTION_PROVIDERS.has(pid) && !(available && this.withoutList.has(pid))) continue;
       const k = entry.id.toLowerCase();
       if (merged.has(k)) continue;
       merged.set(k, {
@@ -1010,7 +984,7 @@ export class ModelCatalogService {
       return a.id.localeCompare(b.id);
     });
 
-    const anyConfiguredStale = providers.some((p) => p.configured && this.isProviderCacheStale(p.id.toLowerCase()));
+    const anyConfiguredStale = providers.some((p) => p.configured && this.isStale(this.savedList(p)));
     const stale = this.isModelsDevStale() || anyConfiguredStale;
 
     return {
@@ -1079,7 +1053,7 @@ export class ModelCatalogService {
       const dest = await resolveSafePublicDestination(targetUrl, this.options.dnsLookupFn, { requireHttps: true });
       const headers: Record<string, string> = {
         accept: 'application/json',
-        'user-agent': 'GoodVibes/4.1.0',
+        'user-agent': `GoodVibes/${GOODVIBES_VERSION}`,
       };
       if (!force && this.modelsDevCache?.etag) {
         headers['if-none-match'] = this.modelsDevCache.etag;
@@ -1199,10 +1173,11 @@ export class ModelCatalogService {
       return next;
     };
 
-    const refreshOneProvider = async (spec: BuiltinProviderSpec & { readonly configured: boolean }): Promise<void> => {
+    const refreshOneProvider = async (spec: ProviderWithStatus): Promise<void> => {
       const pid = spec.id.toLowerCase();
-      const prev = this.loadProviderCacheFromDisk(pid);
-      if (!force && prev && !this.isProviderCacheStale(pid)) {
+      const subscription = SUBSCRIPTION_PROVIDERS.has(pid);
+      const prev = this.savedList(spec);
+      if (!force && prev && !this.isStale(prev)) {
         this.lastReports.set(pid, {
           providerId: pid,
           count: prev.models.length,
@@ -1227,11 +1202,13 @@ export class ModelCatalogService {
           if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) {
             return;
           }
-          const latestPrev = this.loadProviderCacheFromDisk(pid) ?? prev;
+          this.withoutList.delete(pid);
+          const latestPrev = this.savedList(spec) ?? prev;
           const unique = [...new Set(discovered.map((m) => qualifyModel(pid, m)).filter(Boolean))];
           const defaultsSet = new Set(spec.defaultModels.map((m) => qualifyModel(pid, m).toLowerCase()));
           const isOnlyFallbackDefaults =
-            unique.length === spec.defaultModels.length
+            !subscription
+            && unique.length === spec.defaultModels.length
             && unique.every((m) => defaultsSet.has(m.toLowerCase()));
           // Never cache fallback defaultModels with a 1-hour TTL or overwrite an existing richer cache
           // (even on force: true) — preserve latestPrev when present, and let buildSnapshot Step 3
@@ -1262,6 +1239,7 @@ export class ModelCatalogService {
             fetchedAt: nowTs,
             ttlMs: PROVIDER_MODELS_TTL_MS,
             models: unique,
+            ...(spec.account ? { account: spec.account } : {}),
           };
           this.providerCaches.set(pid, entry);
           const path = this.getProviderCachePath(pid);
@@ -1281,11 +1259,12 @@ export class ModelCatalogService {
           if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) {
             return;
           }
-          const latestPrev = this.loadProviderCacheFromDisk(pid) ?? prev;
+          if (err instanceof NoModelListError) this.withoutList.add(pid);
+          const latestPrev = this.savedList(spec) ?? prev;
           this.lastReports.set(pid, {
             providerId: pid,
             count: latestPrev?.models.length ?? spec.defaultModels.length,
-            source: latestPrev ? 'cache' : 'builtin',
+            source: latestPrev ? 'cache' : subscription ? 'none' : 'builtin',
             added: 0,
             removed: 0,
             ...(latestPrev ? { listedAt: latestPrev.fetchedAt } : {}),
@@ -1336,7 +1315,7 @@ export class ModelCatalogService {
         localEntries.map(async (rt) => {
           const pid = rt.pid;
           const prev = this.loadProviderCacheFromDisk(pid);
-          if (!force && prev && !this.isProviderCacheStale(pid)) {
+          if (!force && prev && !this.isStale(prev)) {
             updatedLocalIds.add(pid);
             this.lastReports.set(pid, {
               providerId: pid,

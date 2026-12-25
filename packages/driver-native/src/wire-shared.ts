@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import type { AttachmentRecord, ReasoningEffort } from '@goodvibes/contracts';
+import type { AttachmentRecord } from '@goodvibes/contracts';
 import {
   inferProviderFamily,
   type DriverSession,
@@ -53,7 +53,7 @@ export interface NativePriorHistoryMessage {
 }
 
 export interface NativeDriverSession extends DriverSession {
-  setReasoningEffort(effort: ReasoningEffort | undefined): void;
+  setReasoningEffort(effort: string | undefined): void;
   addContextEdit?(edit: ContextEditInput): ContextEditEntry;
   getContextEdits?(): readonly ContextEditEntry[];
   clearContextEdits?(): void;

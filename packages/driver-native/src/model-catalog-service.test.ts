@@ -92,16 +92,12 @@ describe('ModelCatalogService (models.dev + live provider refresh + disk TTL cac
     const parsed = parseModelsDevApiJson(rawPayload, new Set(['openai', 'openai-codex', 'together', 'openrouter', 'lm-studio', 'qwen-token-plan']));
     expect(parsed.map((m) => m.id)).toEqual([
       'openai/gpt-5.4',
-      'openai-codex/gpt-5.4',
       'together/meta-llama/Llama-3.3-70B',
       'openrouter/qwen/qwen3-coder:free',
       'qwen-token-plan/qwen3.5-plus',
     ]);
     // Local servers (LM Studio) are never imported as static models.dev entries or classified as subscription
     expect(parsed.some((m) => m.provider === 'lm-studio')).toBe(false);
-    const codexSub = parsed.find((m) => m.id === 'openai-codex/gpt-5.4')!;
-    expect(codexSub.pricingTier).toBe('subscription');
-    expect(codexSub.contextWindow).toBe(400_000);
     const qwenSub = parsed.find((m) => m.id === 'qwen-token-plan/qwen3.5-plus')!;
     expect(qwenSub.pricingTier).toBe('subscription');
     const gpt = parsed.find((m) => m.id === 'openai/gpt-5.4')!;
@@ -292,6 +288,60 @@ describe('ModelCatalogService (models.dev + live provider refresh + disk TTL cac
     expect(bundle.accessToken).toBe('synthetic-codex-access-value');
     expect(bundle.refreshToken).toBe('synthetic-codex-refresh-value');
     expect(typeof bundle.expiresAt).toBe('number');
+  });
+
+  test('a subscription shows the list of the signed-in account and nothing else, and says why when there is none', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'goodvibes-plan-list-'));
+    try {
+      let account = 'first';
+      let listed: string[] | Error = ['openai-codex/gpt-5.4', 'openai-codex/only-for-this-account'];
+      const open = (): ModelCatalogService => new ModelCatalogService({
+        cacheDir,
+        listProviders: () => BUILTIN_PROVIDERS
+          .filter((p) => p.id === 'openai' || p.id === 'openai-codex')
+          .map((p) => ({ ...p, configured: true, ...(p.id === 'openai-codex' ? { account } : {}) })),
+        discoverProviderModels: async (id) => {
+          if (id !== 'openai-codex') return [];
+          if (listed instanceof Error) throw listed;
+          return listed;
+        },
+        env: {},
+        dnsLookupFn: PUBLIC_DNS_STUB,
+        fetchImpl: async (input) => {
+          if (!String(input).includes('models.dev')) throw new Error('unreachable');
+          return Response.json({
+            openai: {
+              models: {
+                'gpt-5.4': { id: 'gpt-5.4', name: 'GPT-5.4', limit: { context: 272_000 }, cost: { input: 2, output: 8 } },
+                'gpt-api-only': { id: 'gpt-api-only', name: 'API only' },
+              },
+            },
+          });
+        },
+      });
+      const plan = (svc: ModelCatalogService) => svc.getSnapshot({ providerId: 'openai-codex' }).models;
+
+      const svc = open();
+      await svc.refresh({ force: true });
+      expect(plan(svc).map((m) => m.id)).toEqual(['openai-codex/gpt-5.4', 'openai-codex/only-for-this-account']);
+      expect(plan(svc)[0]).toMatchObject({ displayName: 'GPT-5.4', contextWindow: 272_000, pricingTier: 'subscription' });
+
+      // After a restart the saved list is there at once, also when the service does not answer.
+      listed = new Error('The service answered with HTTP 503.');
+      const reopened = open();
+      await reopened.refresh({ force: true });
+      expect(plan(reopened)).toHaveLength(2);
+
+      // Another account never sees it.
+      account = 'second';
+      expect(plan(reopened)).toEqual([]);
+      const res = await reopened.refresh({ force: true, providerId: 'openai-codex' });
+      expect(res.models).toEqual([]);
+      expect(res.reports.find((r) => r.providerId === 'openai-codex'))
+        .toMatchObject({ source: 'none', count: 0, error: 'The service answered with HTTP 503.' });
+    } finally {
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
   });
 
   test('builds same-tier synthetic multi-provider pools (multi/<slug>) and resolves ordered failover backends without crossing billing tiers', async () => {

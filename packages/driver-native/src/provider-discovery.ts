@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   assertSafeServiceBaseUrl,
   discoverOpenAiModels,
@@ -12,7 +14,9 @@ import {
 import {
   BUILTIN_PROVIDER_MAP,
   BUILTIN_PROVIDERS,
+  SUBSCRIPTION_PROVIDERS,
   type BuiltinProviderSpec,
+  type ProviderWithStatus,
 } from './provider-catalog.ts';
 import {
   assertValidCloudRegion,
@@ -264,7 +268,35 @@ export function loadCustomProviders(customProvidersPath: string | undefined): Bu
     }
   }
 
-/** Live `/models` discovery for OpenAI-compatible, Anthropic, and Google Gemini provider endpoints. */
+/** The service of a subscription has no model list at all, as opposed to one that could not be read just now. */
+export class NoModelListError extends Error {
+  constructor() {
+    super('This service has no model list.');
+    this.name = 'NoModelListError';
+  }
+}
+
+const MAX_SUBSCRIPTION_MODELS = 500;
+
+/** The entries of a subscription's model list. Anything but a list says why there is none. */
+async function readSubscriptionModels(resp: Response, label: string): Promise<Record<string, unknown>[]> {
+  if (!resp.ok) {
+    await resp.body?.cancel().catch(() => {});
+    if (resp.status === 404 || resp.status === 405 || resp.status === 501) throw new NoModelListError();
+    if (resp.status === 401 || resp.status === 403) {
+      throw new Error(`The service refused the sign-in (HTTP ${resp.status}).`);
+    }
+    throw new Error(`The service answered with HTTP ${resp.status}.`);
+  }
+  const body = asRecord(await readBoundedJsonStrict(resp, 4 * 1024 * 1024, label));
+  const entries = Array.isArray(body?.['models']) ? body['models'] : Array.isArray(body?.['data']) ? body['data'] : [];
+  return entries.flatMap((entry) => {
+    const model = asRecord(entry);
+    return model ? [model] : [];
+  });
+}
+
+/** Live `/models` list of a provider. A subscription without one throws; with an API key the built-in names stand in. */
 export async function discoverProviderModelsLive(
   ctx: ProviderDiscoveryContext,
   providerId: string,
@@ -273,6 +305,7 @@ export async function discoverProviderModelsLive(
     const spec = BUILTIN_PROVIDER_MAP.get(providerId.toLowerCase())
       ?? loadCustomProviders(ctx.customProvidersPath).find((p) => p.id === providerId.toLowerCase());
     if (!spec) return [];
+    if (SUBSCRIPTION_PROVIDERS.has(spec.id)) return discoverSubscriptionModels(ctx, spec, env);
     const rawBaseUrl = (spec.baseUrlEnv && Object.hasOwn(env, spec.baseUrlEnv) ? env[spec.baseUrlEnv]?.trim() : undefined) || spec.defaultBaseUrl;
     const apiKey =
       (await lookupCredentialAsync(spec.apiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver))
@@ -363,97 +396,10 @@ export async function discoverProviderModelsLive(
         });
         return listed.length > 0 ? listed : [...spec.defaultModels];
       }
-      // GitHub Copilot session exchange + live /models discovery (derive GHE/proxy host and enforce public HTTPS destination)
-      if (spec.id === 'github-copilot') {
-        if (!apiKey) return [...spec.defaultModels];
-        const session = await ctx.copilotAuth.resolveSession(apiKey);
-        const copilotDest = await resolveSafePublicDestination(session.apiBaseUrl, ctx.dnsLookupFn, {
-          requireHttps: true,
-        });
-        const copilotBase = `${copilotDest.url.origin}${copilotDest.url.pathname.replace(/\/$/, '')}`;
-        const resp = await fetchPinnedDiscovery(copilotDest, fetchImpl, {
-          method: 'GET',
-          headers: {
-            accept: 'application/json',
-            'Editor-Version': 'GoodVibes/4.1.0',
-            'Editor-Plugin-Version': 'copilot-chat/0.26.0',
-            authorization: `Bearer ${session.token}`,
-          },
-          signal: AbortSignal.timeout(8_000),
-        }, new URL(`${copilotBase}/models`));
-        if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          return [...spec.defaultModels];
-        }
-        const rawData = await readBoundedJsonStrict(resp, 512 * 1024, 'Provider models');
-        const dataRec = asRecord(rawData);
-        const entries = Array.isArray(dataRec?.['data']) ? dataRec['data'] : [];
-        const ids: string[] = [];
-        for (const item of entries) {
-          const m = asRecord(item);
-          if (!m) continue;
-          const caps = asRecord(m['capabilities']);
-          if (typeof caps?.['type'] === 'string' && caps['type'] && caps['type'] !== 'chat') continue;
-          if (m['model_picker_enabled'] === false) continue;
-          const rawId = typeof m['id'] === 'string' ? m['id'].trim() : '';
-          if (!rawId) continue;
-          ids.push(qualifyDiscoveredModelId(spec.id, rawId));
-          if (ids.length >= 100) break;
-        }
-        return ids.length > 0 ? ids : [...spec.defaultModels];
-      }
-      if (spec.id === 'openai-codex' && !apiKey) return [...spec.defaultModels];
       const baseDest = await resolveSafeServiceDestination(rawBaseUrl, `Provider "${spec.id}" baseUrl`, {
         ...(ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : {}),
       });
       const safeBase = `${baseDest.url.origin}${baseDest.url.pathname.replace(/\/$/, '')}`;
-      if (spec.id === 'openai-codex') {
-        if (!apiKey) return [...spec.defaultModels];
-        const refreshToken = await lookupCredentialAsync('OPENAI_CODEX_REFRESH_TOKEN', env, ctx.secretResolverAsync, ctx.secretResolver);
-        const fresh = await ctx.codexAuth.resolveFreshToken({
-          accessToken: apiKey,
-          ...(refreshToken ? { refreshToken } : {}),
-        });
-        const accountId = extractChatGptAccountId(fresh.accessToken);
-        const resp = await fetchPinnedDiscovery(baseDest, fetchImpl, {
-          method: 'GET',
-          headers: {
-            accept: 'application/json',
-            authorization: `Bearer ${fresh.accessToken}`,
-            originator: 'goodvibes',
-            'OpenAI-Beta': 'responses=experimental',
-            'User-Agent': 'goodvibes/4.1.0',
-            ...(accountId ? { 'chatgpt-account-id': accountId } : {}),
-          },
-          signal: AbortSignal.timeout(8_000),
-        }, new URL(`${safeBase}/models?client_version=4.1.0`));
-        if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          return [...spec.defaultModels];
-        }
-        const rawData = await readBoundedJsonStrict(resp, 512 * 1024, 'OpenAI Codex models');
-        const dataRec = asRecord(rawData);
-        const entries = Array.isArray(dataRec?.['models'])
-          ? dataRec['models']
-          : Array.isArray(dataRec?.['data'])
-            ? dataRec['data']
-            : [];
-        const ids: string[] = [];
-        for (const item of entries) {
-          const m = asRecord(item);
-          if (!m) continue;
-          if (m['visibility'] === 'hide' || m['visibility'] === 'hidden') continue;
-          const rawId = typeof m['slug'] === 'string' && m['slug'].trim()
-            ? m['slug'].trim()
-            : typeof m['id'] === 'string'
-              ? m['id'].trim()
-              : '';
-          if (!rawId) continue;
-          ids.push(qualifyDiscoveredModelId(spec.id, rawId));
-          if (ids.length >= 100) break;
-        }
-        return ids.length > 0 ? ids : [...spec.defaultModels];
-      }
       if (spec.protocol === 'anthropic') {
         const anthBase = safeBase.replace(/\/$/, '');
         const v1Base = /\/v1$/i.test(anthBase) ? anthBase : `${anthBase}/v1`;
@@ -524,6 +470,86 @@ export async function discoverProviderModelsLive(
       return [...spec.defaultModels];
     }
   }
+
+/** The models the service of a subscription lists for the signed-in account; throws with the reason when there is no list. */
+async function discoverSubscriptionModels(
+  ctx: ProviderDiscoveryContext,
+  spec: BuiltinProviderSpec,
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<string[]> {
+  const key =
+    (await lookupCredentialAsync(spec.apiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver))
+    ?? (await lookupCredentialAsync(spec.altApiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver));
+  if (!key) throw new Error('Not signed in.');
+
+  let entries: Record<string, unknown>[];
+  if (spec.id === 'github-copilot') {
+    // The session exchange also names the host of the account (GitHub Enterprise, proxies).
+    const session = await ctx.copilotAuth.resolveSession(key);
+    const dest = await resolveSafePublicDestination(session.apiBaseUrl, ctx.dnsLookupFn, { requireHttps: true });
+    const listed = await fetchSubscriptionModels(ctx, dest, '/models', {
+      'Editor-Version': `GoodVibes/${GOODVIBES_VERSION}`,
+      'Editor-Plugin-Version': 'copilot-chat/0.26.0',
+      authorization: `Bearer ${session.token}`,
+    });
+    entries = listed.filter((m) => {
+      const type = asRecord(m['capabilities'])?.['type'];
+      return (typeof type !== 'string' || !type || type === 'chat')
+        && m['model_picker_enabled'] !== false
+        && asRecord(m['policy'])?.['state'] !== 'disabled';
+    });
+  } else {
+    const rawBaseUrl = (spec.baseUrlEnv && Object.hasOwn(env, spec.baseUrlEnv) ? env[spec.baseUrlEnv]?.trim() : undefined) || spec.defaultBaseUrl;
+    const dest = await resolveSafeServiceDestination(rawBaseUrl, `Provider "${spec.id}" baseUrl`, {
+      ...(ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : {}),
+    });
+    if (spec.id === 'openai-codex') {
+      const refreshToken = await lookupCredentialAsync('OPENAI_CODEX_REFRESH_TOKEN', env, ctx.secretResolverAsync, ctx.secretResolver);
+      const fresh = await ctx.codexAuth.resolveFreshToken({ accessToken: key, ...(refreshToken ? { refreshToken } : {}) });
+      const accountId = extractChatGptAccountId(fresh.accessToken);
+      const listed = await fetchSubscriptionModels(ctx, dest, `/models?client_version=${GOODVIBES_VERSION}`, {
+        authorization: `Bearer ${fresh.accessToken}`,
+        originator: 'goodvibes',
+        'OpenAI-Beta': 'responses=experimental',
+        'User-Agent': `goodvibes/${GOODVIBES_VERSION}`,
+        ...(accountId ? { 'chatgpt-account-id': accountId } : {}),
+      });
+      entries = listed.filter((m) => m['visibility'] !== 'hide' && m['visibility'] !== 'hidden');
+    } else {
+      entries = await fetchSubscriptionModels(ctx, dest, '/models', { authorization: `Bearer ${key}` });
+    }
+  }
+
+  const ids = entries.flatMap((m) => {
+    const id = [m['slug'], m['id']].find((v): v is string => typeof v === 'string' && v.trim().length > 0);
+    return id ? [qualifyDiscoveredModelId(spec.id, id.trim())] : [];
+  });
+  if (ids.length === 0) throw new Error('The service listed no models for this account.');
+  return ids.slice(0, MAX_SUBSCRIPTION_MODELS);
+}
+
+async function fetchSubscriptionModels(
+  ctx: ProviderDiscoveryContext,
+  dest: ResolvedDestination,
+  path: string,
+  headers: Record<string, string>,
+): Promise<Record<string, unknown>[]> {
+  const base = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
+  const resp = await fetchPinnedDiscovery(dest, ctx.fetchImpl ?? fetch, {
+    method: 'GET',
+    headers: { accept: 'application/json', ...headers },
+    signal: AbortSignal.timeout(8_000),
+  }, new URL(`${base}${path}`));
+  return readSubscriptionModels(resp, 'Subscription models');
+}
+
+/** Tells the accounts of a subscription apart without keeping the sign-in itself. */
+function subscriptionAccount(providerId: string, key: string | undefined): { readonly account?: string } {
+  if (!key || !SUBSCRIPTION_PROVIDERS.has(providerId)) return {};
+  // A ChatGPT token is renewed every few days; the account inside it stays the same.
+  const who = (providerId === 'openai-codex' ? extractChatGptAccountId(key) : undefined) ?? key;
+  return { account: createHash('sha256').update(`${providerId}\n${who}`).digest('hex').slice(0, 24) };
+}
 
 /** Resolve a live endpoint for `model`, transparently exchanging cloud/OAuth tokens when needed. */
 export async function resolveLiveProviderEndpoint(
@@ -731,7 +757,7 @@ export async function resolveLiveProviderEndpoint(
             ...ep.headers,
             originator: 'goodvibes',
             'OpenAI-Beta': 'responses=experimental',
-            'User-Agent': 'goodvibes/4.1.0',
+            'User-Agent': `goodvibes/${GOODVIBES_VERSION}`,
             ...(accountId ? { 'chatgpt-account-id': accountId } : {}),
           },
         },
@@ -756,7 +782,7 @@ export async function resolveLiveProviderEndpoint(
           ...(dynamicDest.addresses.length > 0 ? { resolvedAddresses: dynamicDest.addresses } : {}),
           headers: {
             ...ep.headers,
-            'Editor-Version': 'GoodVibes/4.1.0',
+            'Editor-Version': `GoodVibes/${GOODVIBES_VERSION}`,
             'Editor-Plugin-Version': 'copilot-chat/0.26.0',
             'Openai-Intent': 'conversation-edits',
             'X-Initiator': 'user',
@@ -772,7 +798,7 @@ export async function resolveLiveProviderEndpoint(
 /** Return all built-in + custom providers with live configured status (secret store + env + cloud ADC/SigV4). */
 export function listProvidersWithStatus(
   ctx: Pick<ProviderDiscoveryContext, 'env' | 'secretResolver' | 'customProvidersPath'>,
-): Array<BuiltinProviderSpec & { readonly configured: boolean }> {
+): ProviderWithStatus[] {
     const env = ctx.env ?? process.env;
     const hasAwsSigV4 = Boolean(
       lookupCredential('AWS_ACCESS_KEY_ID', env, ctx.secretResolver)
@@ -782,15 +808,16 @@ export function listProvidersWithStatus(
       (env['GOOGLE_APPLICATION_CREDENTIALS']?.trim() && existsSync(env['GOOGLE_APPLICATION_CREDENTIALS'].trim()))
       || existsSync(resolveWellKnownAdcPath(env)),
     );
-    const formatProvider = (p: BuiltinProviderSpec, isCustom: boolean): BuiltinProviderSpec & { readonly configured: boolean } => {
+    const formatProvider = (p: BuiltinProviderSpec, isCustom: boolean): ProviderWithStatus => {
+      const key = lookupCredential(p.apiKeyEnv, env, ctx.secretResolver)
+        || lookupCredential(p.altApiKeyEnv, env, ctx.secretResolver);
       const hasKey = Boolean(
-        lookupCredential(p.apiKeyEnv, env, ctx.secretResolver)
-        || lookupCredential(p.altApiKeyEnv, env, ctx.secretResolver)
+        key
         || (p.localOnly && (isCustom || Boolean(p.baseUrlEnv && Object.hasOwn(env, p.baseUrlEnv) && env[p.baseUrlEnv])))
         || ((p.id === 'amazon-bedrock' || p.id === 'amazon-bedrock-mantle') && hasAwsSigV4)
         || (p.id === 'anthropic-vertex' && hasGoogleAdc),
       );
-      return { ...p, configured: hasKey };
+      return { ...p, configured: hasKey, ...subscriptionAccount(p.id, key) };
     };
     return [
       ...BUILTIN_PROVIDERS.map((p) => formatProvider(p, false)),
@@ -801,7 +828,7 @@ export function listProvidersWithStatus(
 /** Async provider status discovery honoring async external secret resolvers such as 1Password `op://`. */
 export async function listProvidersWithStatusAsync(
   ctx: Pick<ProviderDiscoveryContext, 'env' | 'secretResolver' | 'secretResolverAsync' | 'customProvidersPath'>,
-): Promise<Array<BuiltinProviderSpec & { readonly configured: boolean }>> {
+): Promise<ProviderWithStatus[]> {
   if (!ctx.secretResolverAsync) {
     return listProvidersWithStatus(ctx);
   }
@@ -818,7 +845,7 @@ export async function listProvidersWithStatusAsync(
   const formatProvider = async (
     p: BuiltinProviderSpec,
     isCustom: boolean,
-  ): Promise<BuiltinProviderSpec & { readonly configured: boolean }> => {
+  ): Promise<ProviderWithStatus> => {
     const primaryKey = await lookupCredentialAsync(p.apiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver);
     const altKey = primaryKey
       ? primaryKey
@@ -829,7 +856,7 @@ export async function listProvidersWithStatusAsync(
       || ((p.id === 'amazon-bedrock' || p.id === 'amazon-bedrock-mantle') && hasAwsSigV4)
       || (p.id === 'anthropic-vertex' && hasGoogleAdc),
     );
-    return { ...p, configured: hasKey };
+    return { ...p, configured: hasKey, ...subscriptionAccount(p.id, altKey) };
   };
   const custom = loadCustomProviders(ctx.customProvidersPath);
   return Promise.all([

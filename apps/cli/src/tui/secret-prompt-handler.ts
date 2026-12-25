@@ -23,6 +23,8 @@ interface SecretField {
   /** Ephemeral in-memory input buffer — NEVER echoed to terminal or logged. */
   draft: string;
   submitting: boolean;
+  /** Why the service has not taken the answer. It stands in place of the dots until the next key. */
+  problem?: string | undefined;
   /** Set when the prompt ended elsewhere while the person was in the field: what they still type must not reach the message. */
   over?: string | undefined;
 }
@@ -76,9 +78,34 @@ function shownSecretField(tui: TuiSessionState): SecretField | undefined {
 function closeSecretField(tui: TuiSessionState, field: SecretField): void {
   const fields = secretFieldsOf(tui);
   const { id } = field.prompt;
+  field.draft = '';
   fields.byPrompt.delete(id);
   if (fields.entered === field) fields.entered = undefined;
   if (tui.client.getState().pendingSecretPrompts.some((prompt) => prompt.id === id)) fields.answered.add(id);
+}
+
+/** The request and what was typed stay until the service has taken the answer. */
+function answerSecretPrompt(
+  tui: TuiSessionState,
+  actions: TuiSessionActions,
+  field: SecretField,
+  method: string,
+  params: Record<string, unknown>,
+  done: string,
+  notDone: string,
+): void {
+  field.submitting = true;
+  void tui.client.call(method, { promptId: field.prompt.id, ...params }).then(() => {
+    closeSecretField(tui, field);
+    actions.setTransientStatus(`${done} "${sanitizeDisplayText(field.prompt.label)}"`, 3_000);
+    actions.renderNow();
+  }, (err: unknown) => {
+    field.submitting = false;
+    const problem = `${notDone}: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`;
+    if (secretFieldsOf(tui).entered === field) field.problem = problem;
+    else actions.setTransientStatus(problem, 5_000);
+    actions.renderNow();
+  });
 }
 
 /** The window goes to another session: keys belong to the message again. What was typed stays for when it comes back. */
@@ -90,7 +117,7 @@ export function leaveSecretField(tui: TuiSessionState): void {
 export function getSecretPromptRow(tui: TuiSessionState): SecretPromptRow | undefined {
   const field = shownSecretField(tui);
   if (!field) return undefined;
-  const { prompt, draft, submitting, over } = field;
+  const { prompt, draft, submitting, problem, over } = field;
   const label = sanitizeDisplayText(prompt.label);
   const fieldKey = (tui.keybindings.getBindings('secret.field')[0] ?? 'ctrl+s').toLowerCase();
   if (over) return { title: label, text: over, controls: [{ id: 'back', key: 'esc', label: 'back to your message' }], inField: true };
@@ -98,7 +125,7 @@ export function getSecretPromptRow(tui: TuiSessionState): SecretPromptRow | unde
   if (secretFieldsOf(tui).entered === field) {
     return {
       title: label,
-      text: draft ? '•'.repeat(Math.min([...draft].length, 32)) : '',
+      text: problem ?? '•'.repeat(Math.min([...draft].length, 32)),
       controls: [
         { id: 'send', key: 'enter', label: 'send' },
         { id: 'cancel', key: 'esc', label: 'cancel' },
@@ -265,6 +292,7 @@ export function handleTuiSecretPromptInput(
   }
   if (fields.entered !== current) return false;
   if (current.submitting) return true;
+  current.problem = undefined;
   if (current.over) {
     if (ev.kind === 'key' && (ev.name === 'escape' || ev.name === 'enter' || ev.name === 'return')) switchSecretField(fields, current, actions);
     return true;
@@ -280,15 +308,7 @@ export function handleTuiSecretPromptInput(
   }
 
   if (ev.name === 'escape' || (ev.ctrl && ev.name.toLowerCase() === 'c')) {
-    current.submitting = true;
-    current.draft = '';
-    const promptId = current.prompt.id;
-    const label = current.prompt.label;
-    void tui.client.call('secretPrompt.cancel', { promptId }).catch(() => {}).finally(() => {
-      closeSecretField(tui, current);
-      actions.setTransientStatus(`Cancelled secret prompt "${sanitizeDisplayText(label)}"`, 3_000);
-      actions.renderNow();
-    });
+    answerSecretPrompt(tui, actions, current, 'secretPrompt.cancel', {}, 'Cancelled secret prompt', "The request for the secret wasn't cancelled");
     return true;
   }
 
@@ -297,23 +317,7 @@ export function handleTuiSecretPromptInput(
       actions.setTransientStatus('Type the secret first, or press Esc to cancel', 4_000);
       return true;
     }
-    current.submitting = true;
-    const promptId = current.prompt.id;
-    const label = current.prompt.label;
-    const valueToSend = current.draft;
-    current.draft = '';
-    void tui.client.call('secretPrompt.submit', { promptId, value: valueToSend })
-      .then(() => {
-        closeSecretField(tui, current);
-        actions.setTransientStatus(`Sent the secret "${sanitizeDisplayText(label)}"`, 3_000);
-        actions.renderNow();
-      })
-      .catch((err) => {
-        current.submitting = false;
-        const msg = err instanceof Error ? err.message : String(err);
-        actions.setTransientStatus(`The secret wasn't sent: ${sanitizeDisplayText(msg)}`, 5_000);
-        actions.renderNow();
-      });
+    answerSecretPrompt(tui, actions, current, 'secretPrompt.submit', { value: current.draft }, 'Sent the secret', "The secret wasn't sent");
     return true;
   }
 

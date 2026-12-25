@@ -59,6 +59,7 @@ function createFakeClient(
     approvals: [...initialApprovals] as readonly ApprovalRecord[],
     fleet: [],
     queuedBySession: {},
+    pendingSecretPrompts: [],
     checkpointsBySession: {},
     activeToolsBySession: {},
     activeTurnBySession: {},

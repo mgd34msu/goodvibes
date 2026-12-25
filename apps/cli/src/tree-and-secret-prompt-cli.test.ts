@@ -289,7 +289,11 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt & MCP App fall
         ...createInitialClientState(),
         sessions: [session],
       };
-      const client = new StubGoodVibesClient(state, () => ({ ok: true }));
+      let refusal: string | undefined;
+      const client = new StubGoodVibesClient(state, () => {
+        if (refusal) throw new Error(refusal);
+        return { ok: true };
+      });
       const statusLines: string[] = [];
       const tui = createInitialTuiState({
         client,
@@ -408,6 +412,18 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt & MCP App fall
       handleTerminalEvent(tui, actions, goToField);
       handleTuiSecretPromptInput(tui, actions, { kind: 'paste', text: 'do-not-submit' });
       expect(JSON.stringify([getSecretPromptRow(tui), statusLines])).not.toContain('do-not-submit');
+
+      // The agent still waits when the service did not take the answer, so the request stays, with what was typed.
+      refusal = 'the service is busy';
+      for (const name of ['escape', 'enter']) {
+        handleTuiSecretPromptInput(tui, actions, { kind: 'key', name });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(getSecretPromptRow(tui)?.text).toContain(refusal);
+        expect(getActiveTuiSecretPrompt(tui)).toMatchObject({ enteredLength: 'do-not-submit'.length, submitting: false });
+      }
+      refusal = undefined;
+      client.calls.length = 1;
 
       handleTuiSecretPromptInput(tui, actions, { kind: 'key', name: 'escape' });
       await Promise.resolve();

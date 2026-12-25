@@ -35,6 +35,7 @@ import type {
   DaemonLiveServices,
   NarrowSessionCeilingOverrides,
 } from './daemon-context.ts';
+import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ensureChannelSessionBindingsSchema } from './daemon-migrations.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 
@@ -93,6 +94,7 @@ export function createDaemonChannelBridge(deps: {
   readonly live: DaemonLiveServices;
   readonly daemonShutdownAbort: AbortController;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
+  readonly idleDriverSessions: IdleDriverSessions;
   readonly sessionMutationLocks: Map<string, Promise<void>>;
   readonly sessionCwdCache: Map<string, string>;
   readonly pausedFleetSessions: Set<string>;
@@ -149,6 +151,7 @@ export function createDaemonChannelBridge(deps: {
     live,
     daemonShutdownAbort,
     activeDriverSessions,
+    idleDriverSessions,
     sessionMutationLocks,
     sessionCwdCache,
     pausedFleetSessions,
@@ -580,8 +583,7 @@ export function createDaemonChannelBridge(deps: {
         exposure.record(lockedTargetSessionId, 'channel', msg.channelId);
         policy.taintLedger.recordRead(lockedTargetSessionId, 'channel', msg.channelId, `${safeSender}\n${screened.text}`);
         if (cached && (securityBoundaryChanged || (lockedSess.status === 'idle' && !lockedSess.activeTurnId))) {
-          activeDriverSessions.delete(lockedTargetSessionId);
-          await cached.session.stop().catch(() => {});
+          await idleDriverSessions.close(lockedTargetSessionId, cached);
         }
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
         const postStopSess = sink.getSession(lockedTargetSessionId);
@@ -1018,11 +1020,7 @@ export function createDaemonChannelBridge(deps: {
       }]);
       return `Request quarantined by security screening (${holdReason}) and was not sent to the model.`;
     }
-    const cachedHa = activeDriverSessions.get(sess.id);
-    if (cachedHa) {
-      activeDriverSessions.delete(sess.id);
-      await cachedHa.session.stop().catch(() => {});
-    }
+    await idleDriverSessions.closeOf(sess.id);
     if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
       throw new Error('Daemon shutting down');
     }

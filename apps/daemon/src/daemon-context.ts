@@ -7,6 +7,7 @@ import type {
   PermissionMode,
   ProjectRecord,
   ReasoningEffort,
+  SessionRecord,
 } from '@goodvibes/contracts';
 import type {
   AgentDriver,
@@ -14,6 +15,7 @@ import type {
   DriverRegistry,
   DriverSession,
   HarnessProviderService,
+  ProgramSetups,
 } from '@goodvibes/driver-core';
 import type { ContextEditEntry, DecisionRouterTier, NativeAgentDriver } from '@goodvibes/driver-native';
 import type { FleetCoordinator } from '@goodvibes/fleet';
@@ -73,6 +75,10 @@ import type { DaemonHandoffV2Service } from './handoff-v2.ts';
 import type { ExternalProtocolsHandler } from './external-protocols.ts';
 import type { DaemonOidcAuthService } from './oidc-routes.ts';
 import type { DaemonExecutionRuntime } from './execution-runtime.ts';
+import type { CutOffWork } from './cut-off-work.ts';
+import type { IdleDriverSessions } from './idle-driver-sessions.ts';
+import type { NextMessages } from './next-message.ts';
+import type { ProgramActivities } from './program-activity.ts';
 import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
@@ -157,9 +163,16 @@ export interface RunningDaemon {
   stop(): Promise<void>;
 }
 
+/** Subscriptions a program on this machine signs in to itself. */
+export const PROGRAM_SIGN_INS = ['claude-code', 'codex', 'antigravity'] as const;
+export type ProgramSignIn = (typeof PROGRAM_SIGN_INS)[number];
+export function isProgramSignIn(provider: string): provider is ProgramSignIn {
+  return (PROGRAM_SIGN_INS as readonly string[]).includes(provider);
+}
+
 export interface ActiveSubscriptionFlow {
   readonly flowId: string;
-  readonly provider: 'openai-codex' | 'github-copilot' | 'claude-code' | 'codex';
+  readonly provider: 'openai-codex' | 'github-copilot' | ProgramSignIn;
   readonly kind: 'pkce' | 'device-code' | 'harness';
   status: 'pending' | 'authorized' | 'error' | 'expired' | 'cancelled';
   message?: string | undefined;
@@ -176,6 +189,8 @@ export interface ActiveSubscriptionFlow {
   readonly deviceCode?: string | undefined;
   readonly domain?: string | undefined;
   readonly harnessFlowId?: string | undefined;
+  /** The program's sign-in page shows a code to paste. */
+  acceptsCode?: boolean | undefined;
   callbackServers?: Array<{ stop: (closeActive?: boolean) => void }> | undefined;
   callbackStopTimer?: ReturnType<typeof setTimeout> | undefined;
   timeoutTimer?: ReturnType<typeof setTimeout> | undefined;
@@ -222,14 +237,34 @@ export interface PhoneCommandResultRecord {
 export interface ActiveDriverSessionEntry {
   session: DriverSession;
   model?: string | undefined;
+  /** Which agent the generic ACP driver was started with. */
+  acpAgentId?: string | undefined;
   profileId?: string | undefined;
   cwd: string;
-  reasoningEffort?: ReasoningEffort | undefined;
+  reasoningEffort?: string | undefined;
   systemPrompt?: string | undefined;
   exposed: boolean;
   permissionMode: PermissionMode;
+  /** The level the program's own mode was set from. */
+  autonomyLevel: AutonomyLevel;
   isNonOwner: boolean;
   mcpGeneration: number;
+  /** Set while the program waits to be closed for being idle. */
+  idleTimer?: ReturnType<typeof setTimeout> | undefined;
+  /** When the last turn ended. */
+  idleSince?: number | undefined;
+  /** A server the agent started was found running when the program would have been closed for being idle. */
+  hasServer?: boolean | undefined;
+  /** The program runs with other additional folders than the session has now. */
+  hasOldFolders?: boolean | undefined;
+  /** The user has stopped what the program did after its last reply. */
+  isWorkStopped?: boolean | undefined;
+  /** The newest message the program has; none while it has not been given one. */
+  seenThrough?: string | undefined;
+  /** The message the program's newest turn began with; `seenThrough` ends that turn. */
+  turnMessageId?: string | undefined;
+  /** Which instructions of GoodVibes and the user the program's conversation holds. */
+  instructionsHash: string;
 }
 
 export interface McpServerConnectionState {
@@ -384,6 +419,8 @@ export interface DaemonContext {
   readonly drivers: DriverRegistry;
   readonly nativeDriver: NativeAgentDriver | undefined;
   readonly harnessProviderService: HarnessProviderService;
+  /** Installs and updates Claude Code and Antigravity. */
+  readonly programSetups: ProgramSetups;
   readonly fleet: FleetCoordinator;
   readonly pluginHost: DaemonPluginHost;
   readonly exposure: ExposureTracker;
@@ -395,6 +432,10 @@ export interface DaemonContext {
   readonly auth: DaemonAuthManager;
   readonly containment: WorkspaceContainmentTools;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
+  readonly idleDriverSessions: IdleDriverSessions;
+  readonly programActivities: ProgramActivities;
+  readonly cutOffWork: CutOffWork;
+  readonly nextMessages: NextMessages;
   readonly activeSubscriptionFlows: Map<string, ActiveSubscriptionFlow>;
   readonly cleanupSubscriptionFlow: (flowId: string, opts?: { readonly graceful?: boolean | undefined }) => void;
   readonly activeMcpToolCallStorage: AsyncLocalStorage<ActiveMcpToolCallContext>;
@@ -440,7 +481,7 @@ export interface DaemonContext {
   readonly secretValuesProvider: () => readonly string[];
   readonly assertDriverAllowedByManagedPolicy: (driverId: DriverId) => void;
   readonly assertModuleAllowedByManagedPolicy: (moduleId: string) => void;
-  readonly assertSessionTurnDriverAllowed: (session: { readonly driverId: DriverId; readonly model?: string | undefined }) => void;
+  readonly assertSessionTurnDriverAllowed: (session: SessionRecord, prompt: string) => Promise<void>;
   readonly buildManagedPolicySummary: () => ManagedPolicySummary | null;
   readonly buildJevEvaluator: () => ReturnType<typeof createJudgmentPolicyEvaluator> | undefined;
   readonly buildJevEvaluatorAsync: () => Promise<ReturnType<typeof createJudgmentPolicyEvaluator> | undefined>;

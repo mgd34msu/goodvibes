@@ -3,10 +3,14 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, statSync, watch } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import {
+  isSwitchOn,
+  LOOK_FOR_UPDATES,
   unrefTimer,
   type DriverId,
   type ProjectRecord,
+  type SessionRecord,
 } from '@goodvibes/contracts';
+import { ProgramSetups, stopLeftoverPrograms } from '@goodvibes/driver-core';
 import type { ContextEditEntry, DecisionRouterTier } from '@goodvibes/driver-native';
 import type { FleetCoordinator } from '@goodvibes/fleet';
 import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
@@ -86,6 +90,7 @@ import {
   validateExplicitDaemonToken,
 } from './daemon-boot.ts';
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
+import { programProfileId, resolveTurnDriver } from './turn-driver.ts';
 import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
 import { applyEventRetentionPolicyFromSettings, startDaemonIdleMaintenanceTimer } from './daemon-storage.ts';
 import { createDaemonChannelBridge } from './daemon-channel-bridge.ts';
@@ -118,6 +123,10 @@ import {
   createEmptyCleanupRefs,
 } from './daemon-shutdown.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
+import { CutOffWork } from './cut-off-work.ts';
+import { IdleDriverSessions } from './idle-driver-sessions.ts';
+import { NextMessages } from './next-message.ts';
+import { ProgramActivities } from './program-activity.ts';
 import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { createDaemonJudgmentTools } from './judgment-wiring.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
@@ -302,7 +311,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     cleanupRefs.sink = sink;
     runDaemonMigrations(sink);
     // Recover any sessions/outbox rows left stuck from an unclean prior crash (scrubbing split-chunk secrets)
-    sink.recoverInterruptedWork(secrets.allSecretValuesForRedaction());
+    const { cutOffTurns } = sink.recoverInterruptedWork(secrets.allSecretValuesForRedaction());
     const sharedCardRedactor = new CardMaterialRedactor();
     const secretValuesProvider = (): readonly string[] => [
       ...secrets.allSecretValuesForRedaction(),
@@ -566,6 +575,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const activeTurnPowerReasons = new Map<string, string>();
     const activeDriverSessions = new Map<string, ActiveDriverSessionEntry>();
     cleanupRefs.activeDriverSessions = activeDriverSessions;
+    const idleDriverSessions = new IdleDriverSessions(
+      activeDriverSessions,
+      sink,
+      (sessionId) => live.hub?.isSessionOpen(sessionId) === true,
+      (sessionId) => { void programActivities.refresh(sessionId); },
+    );
+    const programActivities = new ProgramActivities(engine, sink, activeDriverSessions, idleDriverSessions, (event) => {
+      cleanupRefs.auth?.broadcastCustomEvent({ ...event });
+    });
+    const cutOffWork = new CutOffWork(engine, sink, idleDriverSessions.conversations);
+    const nextMessages = new NextMessages(sink);
     const provenance = createSessionProvenanceTracker({ sink, live });
     const codeIndexStores = new Map<string, CodeIndexStore>();
     cleanupRefs.codeIndexStores = codeIndexStores;
@@ -950,6 +970,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
     let getActiveTurnSignalRef: (sessionId: string) => AbortSignal | undefined = () => undefined;
 
+    // Before any driver is used: stop external programs that a previous daemon left running.
+    await stopLeftoverPrograms(dataDir);
+
     const driversBundle = createDaemonDrivers({
       options,
       dataDir,
@@ -973,27 +996,48 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     cleanupRefs.drivers = drivers;
     cleanupRefs.nativeDriver = nativeDriver;
     cleanupRefs.claudeDriver = claudeDriver;
+    harnessProviderService.stopSessions = (driverId, profileId) => programActivities.closeAccount(driverId, profileId);
 
-    // Probe driver availability cleanly (never spawns live Antigravity!)
-    sink.setDriverStatuses(await drivers.probeAll());
+    // A driver may have to ask its program, so the start does not wait; clients ask `drivers.status`
+    // while the list is empty.
+    const readDriverStatuses = (): void => {
+      void drivers.probeAll().then(
+        (statuses) => {
+          if (!live.daemonStopped && !sink.isClosed()) sink.setDriverStatuses(statuses);
+        },
+        (err: unknown) => {
+          console.warn(`[goodvibes-daemon] Could not read the drivers' status: ${err instanceof Error ? err.message : String(err)}`);
+        },
+      );
+    };
+    readDriverStatuses();
 
-    const assertSessionTurnDriverAllowed = (session: { readonly driverId: DriverId; readonly model?: string | undefined }): void => {
+    const programSetups = new ProgramSetups((id) => drivers.get(id), {
+      closeIdle: (driverId) => idleDriverSessions.closeIdle(driverId),
+      changed: (driverId) => {
+        if (live.daemonStopped || sink.isClosed()) return;
+        harnessProviderService.programUpdated(driverId, programProfileId(sink, driverId));
+        readDriverStatuses();
+      },
+      mayLookForUpdates: () => isSwitchOn(LOOK_FOR_UPDATES, sink.getSetting<unknown>(LOOK_FOR_UPDATES.key, undefined)),
+      forbidden: () => policy.requiresOsContainment()
+        ? 'A managed policy keeps programs contained on this machine, so GoodVibes cannot install or update any.'
+        : undefined,
+    });
+    harnessProviderService.isUpdating = (driverId) => programSetups.busy(driverId) !== undefined;
+    daemonShutdownAbort.signal.addEventListener('abort', () => programSetups.dispose(), { once: true });
+
+    const assertSessionTurnDriverAllowed = async (session: SessionRecord, prompt: string): Promise<void> => {
       assertDriverAllowedByManagedPolicy(session.driverId);
-      const providerDrivers = sink.getSetting<Record<string, DriverId>>('drivers.providers', {});
-      const defaultDriver = sink.getSetting<DriverId>('drivers.default', 'native');
-      const rawDefaultModel = sink.getSetting<unknown>('model.default', null);
-      const fallbackDefaultModel = typeof rawDefaultModel === 'string' && rawDefaultModel.trim().length > 0 && rawDefaultModel.trim().toLowerCase() !== 'auto'
-        ? rawDefaultModel.trim()
-        : undefined;
-      const effectiveModel = session.model ?? fallbackDefaultModel;
       try {
-        const resolvedDriver = drivers.resolveForTurn({
+        const { driver } = await resolveTurnDriver({ sink, drivers, pluginHost }, {
           sessionDriverId: session.driverId,
-          model: effectiveModel,
-          defaultDriver,
-          providerDrivers,
+          model: session.model,
+          prompt,
+          sessionId: session.id,
+          cwd: resolveSessionCwd(session.id) ?? dataDir,
         });
-        assertDriverAllowedByManagedPolicy(resolvedDriver.id);
+        assertDriverAllowedByManagedPolicy(driver.id);
       } catch (err) {
         if (err instanceof Error && err.message.startsWith('Managed policy (')) {
           throw err;
@@ -1020,6 +1064,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       sink, engine, policy, exposure, live,
       pausedFleetSessions,
       activeDriverSessions,
+      idleDriverSessions,
+      programActivities,
       delegatedChildSessions: provenance.delegatedChildSessions,
       sessionMutationLocks,
       secretValuesProvider,
@@ -1072,6 +1118,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       if (live.daemonStopped || sink.isClosed()) return false;
       if (live.activeTurnCount > 0 || engine.getOutboxWorkerStats().activeEffects > 0) return false;
       if (sink.getNextOutboxDelayMs() !== null) return false;
+      // A card asked after a reply leaves its session idle, and a restart would drop it.
+      if (sink.listApprovals(true).length > 0) return false;
       return !sink.listSessions().some((s) => s.status === 'running' || s.status === 'waiting_approval');
     };
     let stopDaemonRef: (() => Promise<void>) | undefined;
@@ -1126,6 +1174,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       live,
       daemonShutdownAbort,
       activeDriverSessions,
+      idleDriverSessions,
       sessionMutationLocks,
       sessionCwdCache,
       pausedFleetSessions,
@@ -1178,6 +1227,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       drivers,
       nativeDriver,
       harnessProviderService,
+      programSetups,
       fleet,
       pluginHost,
       exposure,
@@ -1187,6 +1237,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       auth,
       containment,
       activeDriverSessions,
+      idleDriverSessions,
+      programActivities,
+      cutOffWork,
+      nextMessages,
       activeSubscriptionFlows: subscriptionFlows.activeSubscriptionFlows,
       cleanupSubscriptionFlow: subscriptionFlows.cleanupSubscriptionFlow,
       activeMcpToolCallStorage,
@@ -1491,6 +1545,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     // Lift boot outbox drain hold ONLY now that hooks, opt-in modules, plugins, MCP servers, and HTTP/WS
     // listener are ready, then drain any recovered replay_safe outbox rows AND persisted queued prompts for idle sessions.
     void engine.startOutboxDrain();
+    cutOffWork.continueAfterStart(cutOffTurns);
     for (const s of sink.listSessions()) {
       if (s.status === 'idle' && !pausedFleetSessions.has(s.id) && sink.listQueued(s.id).length > 0) {
         engine.drainSessionQueue(s.id);
@@ -1545,6 +1600,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       pluginHost,
       engine,
       activeDriverSessions,
+      idleDriverSessions,
       nativeDriver,
       claudeDriver,
       drivers,

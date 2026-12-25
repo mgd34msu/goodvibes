@@ -74,6 +74,7 @@ import type {
   DaemonOptions,
   OptInModuleEntry,
 } from './daemon-context.ts';
+import { firstPromptOfLastTurns } from './driver-reopen.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
@@ -575,12 +576,8 @@ export function populateOptInCatalog(deps: {
         } catch {
           // Session may already be idle or deleted
         }
-        const ds = activeDriverSessions.get(trimmed);
-        if (ds) {
-          activeDriverSessions.delete(trimmed);
-          await ds.session.interrupt().catch(() => {});
-          await ds.session.stop().catch(() => {});
-        }
+        await activeDriverSessions.get(trimmed)?.session.interrupt().catch(() => {});
+        await daemonCtx.idleDriverSessions.closeOf(trimmed);
         await nativeDriver?.evictSession(trimmed).catch(() => {});
         releaseDelegatedChild(trimmed);
         try {
@@ -1171,7 +1168,7 @@ export async function registerCoreAndBuiltinModules(deps: {
     rollbackDriverForSession: async (sessionId, turns) => {
       const ds = activeDriverSessions.get(sessionId);
       if (!ds?.session.rollback) return false;
-      return ds.session.rollback(turns);
+      return ds.session.rollback(turns, firstPromptOfLastTurns(sink.listMessages(sessionId), turns));
     },
   });
   await registry.register(
@@ -1319,15 +1316,10 @@ export async function registerCoreAndBuiltinModules(deps: {
                         }
                       }
                     }
-                    // When no live driver session (or rollback-capable driver) is attached—such as after a
-                    // daemon restart or rewind—complete file + stored-timeline restore cleanly instead of failing.
-                    const dsBeforeRestore = activeDriverSessions.get(sessionId);
-                    const hasLiveDriverRollback = Boolean(dsBeforeRestore?.session.rollback);
                     const forwardedInput = rec
                       ? {
                           ...rec,
                           cwd: effectiveRestoreCwd,
-                          ...(forceFsOnly || !hasLiveDriverRollback ? { forceFilesystemOnly: true } : {}),
                           ...(!forceFsOnly ? { rollbackTurns: effectiveRollbackTurns } : {}),
                         }
                       : input;
@@ -1345,11 +1337,15 @@ export async function registerCoreAndBuiltinModules(deps: {
                     }
                     const shouldEvictDriverSession = !forceFsOnly && !res?.driverRolledBack;
                     const liveDs = activeDriverSessions.get(sessionId);
-                    if (shouldEvictDriverSession && liveDs) {
-                      activeDriverSessions.delete(sessionId);
-                    }
+                    const closing = shouldEvictDriverSession
+                      ? deps.daemonCtx.idleDriverSessions.closeOf(sessionId)
+                      : undefined;
                     if (!forceFsOnly && rewindAnchorMessageId !== undefined) {
                       sink.rewindSessionMessages(sessionId, rewindAnchorMessageId, secretValuesProvider());
+                      if (res?.driverRolledBack && liveDs) {
+                        liveDs.seenThrough = sink.listMessages(sessionId).at(-1)?.id;
+                        deps.daemonCtx.idleDriverSessions.remember(sessionId, liveDs);
+                      }
                     }
                     pendingContextEdits.delete(sessionId);
                     try {
@@ -1363,9 +1359,7 @@ export async function registerCoreAndBuiltinModules(deps: {
                       // Ignore concurrently stopped native driver session
                     }
                     if (shouldEvictDriverSession) {
-                      if (liveDs) {
-                        await liveDs.session.stop().catch(() => {});
-                      }
+                      await closing;
                       await nativeDriver?.evictSession(sessionId).catch(() => {});
                     }
                     return sanitizeGitResult(res);

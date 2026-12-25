@@ -1,0 +1,158 @@
+/**
+ * The user's Stop, and what an outside program goes on with after its reply. Both are shown in the
+ * session, and a Stop between two replies ends that work.
+ */
+import { unrefTimer, type DriverId, type ProgramActivity, type SessionEvent } from '@goodvibes/contracts';
+import type { EventSink, SessionEngine } from '@goodvibes/kernel';
+import type { ActiveDriverSessionEntry } from './daemon-context.ts';
+import type { IdleDriverSessions } from './idle-driver-sessions.ts';
+import { programAsking } from './turn-driver.ts';
+
+/** Not every program says when its work has ended, so it is asked while the work is shown. */
+const ASK_AGAIN_MS = 5_000;
+
+interface SessionActivity {
+  /** The Stop that has not been followed yet; without a turn it was pressed between two replies. */
+  stop?: { readonly turnId: string | undefined } | undefined;
+  background?: ProgramActivity['background'];
+  /** Set while the program is asked about its work, so that only the newest answer counts. */
+  asked?: object | undefined;
+  askAgain?: ReturnType<typeof setTimeout> | undefined;
+  /** What the clients have been told, as text. */
+  told: string;
+}
+
+const NOTHING: ProgramActivity = { isStopping: false };
+
+export class ProgramActivities {
+  private readonly bySession = new Map<string, SessionActivity>();
+
+  constructor(
+    private readonly engine: SessionEngine,
+    private readonly sink: EventSink,
+    private readonly sessions: Map<string, ActiveDriverSessionEntry>,
+    private readonly idle: IdleDriverSessions,
+    private readonly tell: (event: SessionEvent) => void,
+  ) {
+    sink.subscribe(({ event }) => {
+      switch (event.type) {
+        case 'turn.completed':
+        case 'turn.cancelled':
+        case 'turn.failed': {
+          const activity = this.bySession.get(event.sessionId);
+          if (activity?.stop?.turnId === event.turnId) activity.stop = undefined;
+          void this.refresh(event.sessionId);
+          return;
+        }
+        case 'session.deleted':
+          clearTimeout(this.bySession.get(event.sessionId)?.askAgain);
+          this.bySession.delete(event.sessionId);
+      }
+    });
+  }
+
+  /** For a client that opens the session; `undefined` when there is nothing to show. */
+  of(sessionId: string): ProgramActivity | undefined {
+    const activity = this.bySession.get(sessionId);
+    return activity && (activity.stop ?? activity.background) ? shown(activity) : undefined;
+  }
+
+  /**
+   * The user's Stop, however it is pressed. The program is told too: a turn that has not reached it yet,
+   * a request it makes after its reply, or its work in the background ends only that way. When it is
+   * pressed again before the first one has been followed, the program is ended at once.
+   */
+  stop(sessionId: string): { readonly cancelled: boolean; readonly ended: Promise<void> } {
+    const entry = this.sessions.get(sessionId);
+    const turnId = this.runningTurn(sessionId);
+    if (!entry || entry.session.driverId === 'native') {
+      const cancelled = this.engine.cancelTurn(sessionId);
+      return { cancelled, ended: entry?.session.interrupt().catch(() => {}) ?? Promise.resolve() };
+    }
+    const activity = this.bySession.get(sessionId) ?? this.begin(sessionId);
+    const isForced = activity.stop !== undefined && activity.stop.turnId === turnId;
+    const endsWork = turnId === undefined && activity.background !== undefined;
+    const stop = { turnId };
+    if (turnId !== undefined || endsWork) {
+      activity.stop = stop;
+      this.show(sessionId, activity);
+    }
+    // The next prompt still says what was lost, but nobody goes on with it by itself.
+    if (turnId === undefined) entry.isWorkStopped = true;
+    const cancelled = this.engine.cancelTurn(sessionId);
+    return { cancelled: cancelled || endsWork, ended: this.end(sessionId, entry, stop, isForced) };
+  }
+
+  /** Stops and closes every conversation that runs on one account of a program. */
+  async closeAccount(driverId: DriverId, profileId: string | undefined): Promise<void> {
+    const account = profileId?.trim() || 'default';
+    await Promise.all([...this.sessions].map(async ([sessionId, entry]) => {
+      if (entry.session.driverId !== driverId || (entry.profileId?.trim() || 'default') !== account) return;
+      await this.stop(sessionId).ended;
+      if (this.sessions.get(sessionId) === entry) await this.idle.close(sessionId, entry);
+    }));
+  }
+
+  /** Call when a program may have begun or ended something, or is gone. */
+  async refresh(sessionId: string): Promise<void> {
+    const entry = this.sessions.get(sessionId);
+    const known = this.bySession.get(sessionId);
+    if (!known && (!entry || entry.session.driverId === 'native')) return;
+    const activity = known ?? this.begin(sessionId);
+    clearTimeout(activity.askAgain);
+    const asked = activity.asked = {};
+    const work = entry && await this.idle.workOf(entry);
+    if (activity.asked !== asked || this.bySession.get(sessionId) !== activity) return;
+    const isCurrent = entry !== undefined && this.sessions.get(sessionId) === entry && !this.sink.isClosed();
+    activity.background = isCurrent && work ? { program: programAsking(entry.session.driverId), work: [...work] } : undefined;
+    this.show(sessionId, activity);
+    if (activity.background) {
+      activity.askAgain = setTimeout(() => { void this.refresh(sessionId); }, ASK_AGAIN_MS);
+      unrefTimer(activity.askAgain);
+    } else if (!activity.stop) {
+      this.bySession.delete(sessionId);
+    }
+  }
+
+  private runningTurn(sessionId: string): string | undefined {
+    return this.sink.isClosed() ? undefined : this.sink.getSession(sessionId)?.activeTurnId ?? undefined;
+  }
+
+  private begin(sessionId: string): SessionActivity {
+    const activity: SessionActivity = { told: JSON.stringify(NOTHING) };
+    this.bySession.set(sessionId, activity);
+    return activity;
+  }
+
+  private async end(
+    sessionId: string,
+    entry: ActiveDriverSessionEntry,
+    stop: { readonly turnId: string | undefined },
+    isForced: boolean,
+  ): Promise<void> {
+    await entry.session.interrupt(isForced ? { isForced } : undefined).catch(() => {});
+    const isBetweenReplies = stop.turnId === undefined;
+    const isSameTurn = (): boolean => this.runningTurn(sessionId) === stop.turnId;
+    // Not every program follows: some end neither at once nor what they do beside a reply.
+    const mustClose = isForced || (isBetweenReplies && await this.idle.workOf(entry) !== undefined);
+    if (isSameTurn() && this.sessions.get(sessionId) === entry) {
+      if (mustClose) await this.idle.close(sessionId, entry);
+      else if (isBetweenReplies) this.idle.remember(sessionId, entry);
+    }
+    const activity = this.bySession.get(sessionId);
+    if (activity?.stop === stop && (isBetweenReplies || !isSameTurn())) activity.stop = undefined;
+    await this.refresh(sessionId);
+  }
+
+  private show(sessionId: string, activity: SessionActivity): void {
+    const now = shown(activity);
+    const told = JSON.stringify(now);
+    if (told === activity.told) return;
+    activity.told = told;
+    this.tell({ type: 'session.activity', sessionId, activity: now });
+  }
+}
+
+function shown({ stop, background }: SessionActivity): ProgramActivity {
+  return { isStopping: stop !== undefined, ...(background ? { background } : {}) };
+}

@@ -273,11 +273,11 @@ describe('MCP OAuth callback route (/api/mcp/oauth/callback) & context.autoCompa
       expect(restoreRes.ok).toBe(true);
       expect(daemon.sink.listMessages(sess.id).length).toBe(12);
 
-      // Non-native fallback path also preserves [Compaction Focus] when compacting
+      // An ACP agent without a command for it: the transcript is shortened, and keeps [Compaction Focus]
       const fallbackSess = daemon.engine.createSession({
         projectId: proj.id,
         title: 'Fallback Compact Session',
-        driverId: 'codex',
+        driverId: 'acp',
       });
       for (let i = 0; i < 6; i += 1) {
         daemon.sink.commit([

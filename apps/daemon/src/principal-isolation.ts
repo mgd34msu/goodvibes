@@ -987,9 +987,11 @@ export function sanitizeSessionDetailForPrincipal(
 ): SessionDetailSnapshot {
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
   const cleaning = cleaningFor(principal, redactionContext, isExport);
-  const { session, messages, queued, checkpoints, agents, notes, ...rest } = detail;
+  const { session, messages, queued, checkpoints, agents, notes, suggestion, activity, ...rest } = detail;
   return {
     ...rest,
+    ...(suggestion ? { suggestion: cleanValue(suggestion, cleaning) } : {}),
+    ...(activity ? { activity: cleanValue(activity, cleaning) } : {}),
     session: cleanValue(stripPaths ? stripSessionHostPaths(session) : session, cleaning),
     messages: messages.map((m) => cleanMessage(m, cleaning)),
     queued: queued.map((q) => cleanValue(q, cleaning)),

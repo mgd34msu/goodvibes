@@ -5,7 +5,7 @@ import type { NetworkInterfaceInfo } from 'node:os';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { defineModule, getEventDomain, type EventEnvelope, type ReasoningEffort } from '@goodvibes/contracts';
+import { defineModule, getEventDomain, type EventEnvelope } from '@goodvibes/contracts';
 import type { AgentDriver, DriverMcpServerSpec, DriverSessionOptions } from '@goodvibes/driver-core';
 import { NativeAgentDriver, ProviderHttpError } from '@goodvibes/driver-native';
 import { isoTime, SqliteDecisionLog } from '@goodvibes/judgment';
@@ -342,7 +342,7 @@ describe('origin and transport security', () => {
     });
 
     const nativeStarts: DriverSessionOptions[] = [];
-    const nativeReasoningUpdates: Array<ReasoningEffort | undefined> = [];
+    const nativeReasoningUpdates: Array<string | undefined> = [];
     let nativeStops = 0;
 
     const nativeWithReasoning: AgentDriver = {

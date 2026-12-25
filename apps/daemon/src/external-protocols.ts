@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { holdsOnlyStarted, type EventEnvelope, type SessionRecord } from '@goodvibes/contracts';
+import { holdsOnlyStarted, type DriverId, type EventEnvelope, type ProjectRecord, type SessionRecord } from '@goodvibes/contracts';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 import { redactExportText, redactLocalText } from '@goodvibes/redaction';
 import {
@@ -22,6 +22,7 @@ import { getPrincipalRedactionContext } from './principal-isolation.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers } from './http/shared.ts';
+import { resolveTurnDriver } from './turn-driver.ts';
 
 // ---------------------------------------------------------------------------
 // External Protocol Surfaces:
@@ -328,6 +329,7 @@ export class ExternalProtocolsHandler {
       readonly projectId?: string | undefined;
       readonly model?: string | undefined;
       readonly title: string;
+      readonly driverId?: DriverId | undefined;
     },
   ): { readonly ok: true; readonly session: SessionRecord } | { readonly ok: false; readonly status: number; readonly message: string } {
     if (opts.sessionId) {
@@ -360,14 +362,7 @@ export class ExternalProtocolsHandler {
         message: 'Forbidden: caller role cannot create brand-new sessions; specify an existing allowed session_id',
       };
     }
-    const projects = this.daemon.sink.listProjects();
-    let project = opts.projectId ? projects.find((p) => p.id === opts.projectId) : projects[0];
-    if (principal.kind === 'user' && principal.workspaceIds !== undefined) {
-      const allowed = new Set(principal.workspaceIds);
-      project = opts.projectId
-        ? projects.find((p) => p.id === opts.projectId && allowed.has(p.id))
-        : projects.find((p) => allowed.has(p.id));
-    }
+    const project = this.projectForNewSession(principal, opts.projectId);
     if (!project) {
       return { ok: false, status: 400, message: 'No accessible registered project available to create session' };
     }
@@ -376,9 +371,61 @@ export class ExternalProtocolsHandler {
       projectId: project.id,
       title: safeTitle,
       ...(opts.model ? { model: opts.model } : {}),
+      ...(opts.driverId ? { driverId: opts.driverId } : {}),
     });
     this.daemon.narrowSessionCeiling(created.id, undefined, linkSessionLimit(this.daemon.live.peerLinksStore, principal));
     return { ok: true, session: created };
+  }
+
+  private projectForNewSession(principal: AuthPrincipal, projectId: string | undefined): ProjectRecord | undefined {
+    const projects = this.daemon.sink.listProjects();
+    if (principal.kind === 'user' && principal.workspaceIds !== undefined) {
+      const allowed = new Set(principal.workspaceIds);
+      return projectId
+        ? projects.find((p) => p.id === projectId && allowed.has(p.id))
+        : projects.find((p) => allowed.has(p.id));
+    }
+    return projectId ? projects.find((p) => p.id === projectId) : projects[0];
+  }
+
+  /**
+   * `/v1/chat/completions` offers GoodVibes' own agent only. Returns why a message cannot be taken
+   * when the turn it would start runs in another program, before any session is created or changed.
+   * A session the caller cannot use is left to `resolveOrCreateSession` to refuse.
+   */
+  private async refuseExternalProgramTurn(
+    principal: AuthPrincipal,
+    opts: {
+      readonly sessionId?: string | undefined;
+      readonly projectId?: string | undefined;
+      readonly model?: string | undefined;
+      readonly prompt: string;
+    },
+  ): Promise<string | undefined> {
+    const targetId = opts.sessionId ?? principal.sessionId;
+    let turn: { readonly sessionDriverId: DriverId; readonly model?: string | undefined; readonly sessionId: string; readonly cwd: string };
+    if (targetId) {
+      const session = this.daemon.sink.getSession(targetId);
+      if (!session || session.status === 'closed') return undefined;
+      if (opts.sessionId && !this.canReadSession(principal, session.id)) return undefined;
+      turn = {
+        sessionDriverId: session.driverId,
+        model: session.model,
+        sessionId: session.id,
+        cwd: this.daemon.resolveSessionCwd(session.id) ?? this.daemon.dataDir,
+      };
+    } else {
+      const project = this.projectForNewSession(principal, opts.projectId);
+      if (!project) return undefined;
+      turn = { sessionDriverId: 'native', model: opts.model, sessionId: '', cwd: project.path };
+    }
+    try {
+      const { driver, model } = await resolveTurnDriver(this.daemon, { ...turn, prompt: opts.prompt });
+      if (driver.id === 'native') return undefined;
+      return `This address answers with GoodVibes' own agent. ${model ?? 'This session'} runs in ${driver.displayName}, which GoodVibes uses only in its own sessions. Choose another model, or start a session in GoodVibes.`;
+    } catch (err) {
+      return redactLocalText(err instanceof Error ? err.message : String(err), this.daemon.secretValuesProvider());
+    }
   }
 
   private async verifyPostAwaitContinuity(
@@ -856,7 +903,7 @@ export class ExternalProtocolsHandler {
       };
 
       const onAbort = (): void => {
-        try { this.daemon.engine.cancelTurn(sessionId); } catch { /* ignore */ }
+        try { this.daemon.programActivities.stop(sessionId); } catch { /* ignore */ }
         finish({ status: 'canceled', content: accumulated, turnId: targetTurnId });
       };
       if (signal.aborted) {
@@ -1018,11 +1065,24 @@ export class ExternalProtocolsHandler {
       );
     }
 
+    const refusal = await this.refuseExternalProgramTurn(livePrincipal, {
+      sessionId: sessionIdParam,
+      projectId: projectIdParam,
+      model,
+      prompt,
+    });
+    if (refusal !== undefined) {
+      return helpers.withCors(
+        Response.json({ error: { message: refusal, type: 'invalid_request_error' } }, { status: 400 }),
+      );
+    }
+
     const sessionRes = this.resolveOrCreateSession(livePrincipal, {
       sessionId: sessionIdParam,
       projectId: projectIdParam,
       model,
       title: `API Chat: ${prompt.slice(0, 48)}`,
+      driverId: 'native',
     });
     if (!sessionRes.ok) {
       return helpers.withCors(
@@ -1449,7 +1509,7 @@ export class ExternalProtocolsHandler {
         return a2aError(-32003, 'Forbidden: caller lacks scope for task session', 403);
       }
       try {
-        this.daemon.engine.cancelTurn(task.sessionId);
+        this.daemon.programActivities.stop(task.sessionId);
       } catch {
         // Turn may already be idle/completed
       }

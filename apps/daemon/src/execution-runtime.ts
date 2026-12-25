@@ -168,6 +168,7 @@ export function createDaemonExecutionRuntime(
   const acpRegistry = new DynamicAcpRegistry({
     policy: () => daemon.managedPolicy,
     requireOsContainment: () => daemon.policy.requiresOsContainment(),
+    stateDir: daemon.dataDir,
     includeFirstPartyAdapters: true,
   });
 
@@ -184,7 +185,7 @@ export function createDaemonExecutionRuntime(
           source: rec.sourceUrl ? 'registry' : 'custom',
         });
       } catch {
-        // Ignore persisted entries now blocked by ManagedPolicy or Antigravity blocklist
+        // Ignore persisted entries now blocked by ManagedPolicy
       }
     }
   };
@@ -486,7 +487,6 @@ export function createDaemonExecutionRuntime(
           const restored = await restoreMultiRepoCheckpointGroup({
             groupId: firstWithGroup.groupId,
             entries,
-            forceFilesystemOnly: true,
             requireOsContainment: requireOs,
           });
           return {
@@ -505,7 +505,6 @@ export function createDaemonExecutionRuntime(
     const restoreRes = await restoreHiddenCheckpoint({
       cwd: targetCwd,
       checkpoint: targetCp,
-      forceFilesystemOnly: true,
       requireOsContainment: requireOs,
     });
     return {

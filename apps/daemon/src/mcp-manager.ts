@@ -1,7 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
 import { unrefTimer, type DriverId, type PermissionMode } from '@goodvibes/contracts';
-import type { DriverMcpServerSpec, DriverSession } from '@goodvibes/driver-core';
+import {
+  canShowMcpPrompt,
+  mcpPromptAnswer,
+  type DriverMcpServerSpec,
+  type McpPrompt,
+} from '@goodvibes/driver-core';
 import { redactLocalText } from '@goodvibes/redaction';
 import { ensurePrivateSafeTmpCwd } from '@goodvibes/sandbox';
 import { isUnresolvedSecretRefValue, type EncryptedSecretsStore } from '@goodvibes/secrets';
@@ -19,6 +24,7 @@ import {
   type McpOAuthTokenRecord,
 } from '@goodvibes/tools-core';
 import { validateWorkspacePath, withKeyedLock } from './auth-principals.ts';
+import { programAsking } from './turn-driver.ts';
 import type {
   ActiveMcpToolCallContext,
   DaemonContext,
@@ -233,6 +239,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     daemonShutdownAbort,
     live,
     activeDriverSessions,
+    idleDriverSessions,
     activeMcpToolCallStorage,
     mcpClients,
     mcpServerLocks,
@@ -319,17 +326,13 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
 
   const evictExternalDriverSessionsForMcpChange = async (): Promise<void> => {
     live.mcpConfigGeneration += 1;
-    daemon.execution?.mcpGateway.revokeAll();
-    const toStop: DriverSession[] = [];
-    for (const [sid, active] of [...activeDriverSessions.entries()]) {
-      if (active.session.driverId !== 'native') {
-        if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
-        toStop.push(active.session);
-      }
-    }
-    for (const sess of toStop) {
-      await sess.stop().catch(() => {});
-    }
+    // A program at work is left to finish: the next message starts it anew.
+    await Promise.all([...activeDriverSessions].map(async ([sid, active]) => {
+      if (active.session.driverId === 'native' || await idleDriverSessions.hasSomethingToLose(sid, active)) return;
+      if (activeDriverSessions.get(sid) !== active) return;
+      daemon.execution?.mcpGateway.revokeBySession(sid);
+      await idleDriverSessions.close(sid, active);
+    }));
   };
 
   // Track active in-flight tool calls per MCP server so stdio and SSE background reader loops
@@ -414,16 +417,52 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     },
   });
 
+  /**
+   * A question a server asks during a call of another program goes to the user at every level.
+   * Sessions a channel writes in, and GoodVibes' own agent, are answered as before.
+   */
+  const answerElicitation = async (req: ElicitationRequest): Promise<ElicitationResponse> => {
+    const call = activeMcpToolCallStorage.getStore();
+    if (!call || live.daemonStopped || sink.isClosed()) return mcpElicitationHandler(req);
+    const sess = sink.getSession(call.sessionId);
+    const fromChannel = engine.getSessionOverrides(call.sessionId)?.turnInputParty?.party === 'other';
+    if (!sess || sess.driverId === 'native' || fromChannel) return mcpElicitationHandler(req);
+
+    const mode = req.rawParams['mode'];
+    const prompt: McpPrompt = {
+      serverName: req.serverName,
+      message: req.message,
+      mode: typeof mode === 'string' ? mode : undefined,
+      requestedSchema: req.requestedSchema,
+      codex: false,
+    };
+    // A prompt a yes cannot answer is cancelled: the server may keep a decline.
+    if (!canShowMcpPrompt(prompt)) return { action: 'cancel', wasHandedBackToAgent: true };
+    const asked = await engine.askOwner({
+      sessionId: call.sessionId,
+      turnId: sess.activeTurnId ?? `elicit_${String(req.requestId)}`,
+      callId: `elicit_${req.serverName}_${String(req.requestId)}_${Date.now().toString(36)}`,
+      toolName: mcpElicitationGateToolName(req.serverName),
+      riskClass: 'admin',
+      summary: req.message.replace(/\s+/g, ' ').trim() || `${req.serverName} asks for approval`,
+      askedBy: `${programAsking(sess.driverId)} · ${req.serverName}`,
+      scopes: ['once'],
+      signal: call.signal,
+    });
+    if (call.signal?.aborted) return { action: 'cancel' };
+    return mcpPromptAnswer(prompt, asked.allowed ? 'once' : 'no');
+  };
+
   const createServerElicitationHandler = (serverId: string) =>
     async (req: ElicitationRequest): Promise<ElicitationResponse> => {
       if (activeMcpToolCallStorage.getStore()) {
-        return mcpElicitationHandler(req);
+        return answerElicitation(req);
       }
       const fallbackCall = resolveFallbackMcpCall(serverId);
       if (fallbackCall) {
-        return activeMcpToolCallStorage.run(fallbackCall, () => mcpElicitationHandler(req));
+        return activeMcpToolCallStorage.run(fallbackCall, () => answerElicitation(req));
       }
-      return mcpElicitationHandler(req);
+      return answerElicitation(req);
     };
 
   const connectAndPersistMcpServer = async (

@@ -1151,7 +1151,8 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
               const nextOv = daemon.engine.getSessionOverrides(targetSessionId);
               if (prevOv?.permissionMode !== nextOv?.permissionMode) {
                 const active = daemon.activeDriverSessions.get(targetSessionId);
-                if (active) {
+                // Another program takes a narrower mode at its next turn; it is not closed for it.
+                if (active?.session.driverId === 'native') {
                   daemon.activeDriverSessions.delete(targetSessionId);
                   await active.session.stop().catch(() => {});
                 }

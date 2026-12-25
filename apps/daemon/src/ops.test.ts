@@ -720,7 +720,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
         };
       },
       async probeModels() {
-        return [{ id: 'openai/gpt-5-codex', displayName: 'GPT-5 Codex', providerId: 'openai' }];
+        return { models: [{ id: 'gpt-5-codex', displayName: 'GPT-5 Codex' }] };
       },
       async probeUsage() {
         usageProbeCount += 1;
@@ -829,7 +829,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
       await wsClient.connect();
 
       const modelsRes = await wsClient.call<{ models: Array<{ id: string }> }>('drivers.models', { driverId: 'codex' });
-      expect(modelsRes.models[0]?.id).toBe('openai/gpt-5-codex');
+      expect(modelsRes.models[0]?.id).toBe('gpt-5-codex');
 
       const usageRes1 = await wsClient.call<{ usage: Array<{ driverId: string; windows: Array<{ usedPct: number }> }> }>('drivers.usage', { driverId: 'codex' });
       expect(usageRes1.usage[0]?.windows[0]?.usedPct).toBe(10);

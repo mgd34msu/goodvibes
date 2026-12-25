@@ -215,12 +215,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         sink.commit([{ sessionId: p.sessionId, event: { type: 'session.updated', session: updatedSession } }]);
       }
 
-      // Evict cached driver session so next turn launches with updated additionalWorkspaceRoots
-      const ds = activeDriverSessions.get(p.sessionId);
-      if (ds) {
-        activeDriverSessions.delete(p.sessionId);
-        await ds.session.stop().catch(() => {});
-      }
+      await daemon.idleDriverSessions.foldersChanged(p.sessionId);
 
       const stripPaths = shouldStripHostPathsForPrincipal(caller);
       const allRoots = sink.listSessionWorkspaces(p.sessionId);
@@ -266,13 +261,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         sink.commit([{ sessionId: p.sessionId, event: { type: 'session.updated', session: updatedSession } }]);
       }
 
-      if (detached) {
-        const ds = activeDriverSessions.get(p.sessionId);
-        if (ds) {
-          activeDriverSessions.delete(p.sessionId);
-          await ds.session.stop().catch(() => {});
-        }
-      }
+      if (detached) await daemon.idleDriverSessions.foldersChanged(p.sessionId);
 
       const stripPaths = shouldStripHostPathsForPrincipal(requestPrincipalStorage.getStore());
       const remaining = sink.listSessionWorkspaces(p.sessionId);
@@ -420,10 +409,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       // Evict external harness sessions cleanly so next turn starts fresh with the switched branch history
       const ds = activeDriverSessions.get(p.sessionId);
       const externalDriverEvicted = ds !== undefined && ds.session.driverId !== 'native';
-      if (externalDriverEvicted) {
-        activeDriverSessions.delete(p.sessionId);
-        await ds.session.stop().catch(() => {});
-      }
+      if (externalDriverEvicted) await daemon.idleDriverSessions.close(p.sessionId, ds);
 
       return {
         ok: true,
@@ -538,7 +524,8 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         const targetId = p.agentId?.trim().toLowerCase();
         const selected = targetId
           ? fetched.accepted.filter((a) => a.id === targetId)
-          : fetched.accepted;
+          // Installing a whole list leaves out `agy`: Antigravity is its own driver.
+          : fetched.accepted.filter((a) => basename(a.binary) !== 'agy');
         if (targetId && selected.length === 0) {
           const rej = fetched.rejected.find((r) => r.id.toLowerCase() === targetId);
           throw new Error(
@@ -761,7 +748,9 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       const wsRoot = daemon.resolveSessionCwd(sessionId) ?? daemon.dataDir;
       const ov = daemon.engine.getSessionOverrides(sessionId);
       let effectiveUri = trimmedUri;
-      if (p.sessionId && targetSess) {
+      // The page belongs to a tool the program ran: in a session of another program it is not judged
+      // a second time, unless a channel writes in it.
+      if (p.sessionId && targetSess && (targetSess.driverId === 'native' || ov?.turnInputParty?.party === 'other')) {
         const gate = await daemon.engine.gateToolAction({
           sessionId: p.sessionId,
           turnId: targetSess.activeTurnId ?? 'mcp_apps',
@@ -790,7 +779,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           }
           effectiveUri = rewrittenUri.trim();
         }
-      } else {
+      } else if (!targetSess) {
         const effectiveMode = policy.clampPermissionMode(
           ov?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'ask'),
         );

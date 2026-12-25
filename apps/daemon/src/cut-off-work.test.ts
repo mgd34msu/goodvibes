@@ -1,0 +1,128 @@
+import { afterAll, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { DriverBackgroundWork } from '@goodvibes/driver-core';
+import { EventSink, SessionEngine } from '@goodvibes/kernel';
+import { CutOffWork } from './cut-off-work.ts';
+import { runDaemonMigrations } from './daemon-migrations.ts';
+import { DriverConversations } from './driver-reopen.ts';
+
+const dir = mkdtempSync(join(tmpdir(), 'gv-cut-off-'));
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+const HELPER: DriverBackgroundWork = { id: 'a1', kind: 'subagent', label: 'Look through the tests' };
+const SERVER: DriverBackgroundWork = { id: 'b1', kind: 'shell', label: 'npm run dev' };
+
+/** One life of the daemon: what it takes up again when it starts. */
+function boot(name: string, whileUp: (sink: EventSink, engine: SessionEngine, conversations: DriverConversations) => void): readonly string[] {
+  const sink = new EventSink(join(dir, name));
+  runDaemonMigrations(sink);
+  const { cutOffTurns } = sink.recoverInterruptedWork();
+  const engine = new SessionEngine(sink, undefined, { deferOutboxDrain: true });
+  const conversations = new DriverConversations(sink);
+  const before = new Set(sink.listSessions().flatMap(({ id }) => sink.listMessages(id).map((message) => message.id)));
+  new CutOffWork(engine, sink, conversations).continueAfterStart(cutOffTurns);
+  const prompts = sink.listSessions().flatMap(({ id }) =>
+    sink.listMessages(id).filter((message) => message.role === 'user' && !before.has(message.id)).map((message) => message.content.split('.')[0]!),
+  );
+  whileUp(sink, engine, conversations);
+  engine.dispose();
+  sink.close();
+  return prompts;
+}
+
+/** A turn a program is working on when the daemon ends. */
+function leaveRunning(
+  sink: EventSink,
+  engine: SessionEngine,
+  conversations: DriverConversations,
+  options: { readonly driverId?: 'claude-code' | 'native'; readonly isAgent?: boolean; readonly text?: string } = {},
+): string {
+  const project = engine.upsertProject({ name: 'p', path: dir });
+  const parent = options.isAgent ? engine.createSession({ projectId: project.id, title: 'Parent', driverId: 'claude-code' }).id : undefined;
+  const session = engine.createSession({
+    projectId: project.id,
+    title: 'Work',
+    driverId: options.driverId ?? 'claude-code',
+    ...(parent ? { parentSessionId: parent, agent: true } : {}),
+  });
+  engine.sendMessage(session.id, options.text ?? 'Fix the tests');
+  programHasIt(sink, conversations, session.id, sink.listMessages(session.id).at(-1)!.id);
+  return session.id;
+}
+
+function programHasIt(
+  sink: EventSink,
+  conversations: DriverConversations,
+  sessionId: string,
+  lastMessageId: string,
+  backgroundWork: readonly DriverBackgroundWork[] = [],
+  isWorkStopped = false,
+): void {
+  sink.claimPendingOutbox(10);
+  conversations.set(sessionId, 'claude-code', {
+    profileId: 'default', cwd: dir, isNonOwner: false, isWorkStopped, instructionsHash: '',
+    resume: { sessionId: 'c1', turns: [], backgroundWork }, lastMessageId,
+  }, undefined);
+}
+
+test('A cut-off reply goes on, but not one that waited for an answer, was turned off, or belongs to an agent, the own agent or a command', () => {
+  boot('a.db', (sink, engine, conversations) => { leaveRunning(sink, engine, conversations); });
+  expect(boot('a.db', () => {})).toEqual(['GoodVibes was restarted while you were replying']);
+
+  boot('b.db', (sink, engine, conversations) => {
+    leaveRunning(sink, engine, conversations, { isAgent: true });
+    leaveRunning(sink, engine, conversations, { driverId: 'native' });
+    leaveRunning(sink, engine, conversations, { text: '/compact' });
+    const sessionId = leaveRunning(sink, engine, conversations);
+    sink.commit([{
+      event: {
+        type: 'approval.requested',
+        approval: {
+          id: 'q1', sessionId, turnId: sink.getSession(sessionId)!.activeTurnId!, callId: 'c1', toolName: 'AskUserQuestion',
+          riskClass: 'read', summary: 'Which one?', status: 'pending', createdAt: Date.now(),
+        },
+      },
+      sessionId,
+    }]);
+  });
+  expect(boot('b.db', () => {})).toEqual([]);
+
+  boot('c.db', (sink, engine, conversations) => {
+    leaveRunning(sink, engine, conversations);
+    sink.setSetting('drivers.continueAfterRestart', false);
+  });
+  expect(boot('c.db', () => {})).toEqual([]);
+});
+
+test('A reply that crashes the daemon each time is taken up three times; one that was stopped with it always', () => {
+  const again = (stopped: boolean) => (sink: EventSink, _engine: SessionEngine, conversations: DriverConversations): void => {
+    const session = sink.listSessions()[0]!;
+    if (!session.activeTurnId) return;
+    programHasIt(sink, conversations, session.id, sink.listMessages(session.id).at(-1)!.id);
+    if (stopped) sink.markTurnsStopped();
+  };
+  for (const [name, stopped, expected] of [['crash.db', false, [1, 1, 1, 0]], ['stop.db', true, [1, 1, 1, 1]]] as const) {
+    boot(name, (sink, engine, conversations) => {
+      leaveRunning(sink, engine, conversations);
+      if (stopped) sink.markTurnsStopped();
+    });
+    expect(expected.map(() => boot(name, again(stopped)).length)).toEqual([...expected]);
+  }
+});
+
+test('Work that was left in the background is taken up only when the program waits for its result and the user has not stopped it', () => {
+  for (const [name, work, isStopped, expected] of [
+    ['helper.db', HELPER, false, 1], ['server.db', SERVER, false, 0], ['stopped.db', HELPER, true, 0],
+  ] as const) {
+    boot(name, (sink, engine, conversations) => {
+      const sessionId = leaveRunning(sink, engine, conversations);
+      const { activeTurnId } = sink.getSession(sessionId)!;
+      const { id } = sink.listMessages(sessionId).at(-1)!;
+      sink.commit([{ event: { type: 'turn.completed', sessionId, turnId: activeTurnId!, assistantMessageId: id, content: 'Started.' }, sessionId }]);
+      programHasIt(sink, conversations, sessionId, id, [work], isStopped);
+    });
+    expect(boot(name, () => {})).toHaveLength(expected);
+  }
+});

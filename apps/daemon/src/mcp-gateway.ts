@@ -140,7 +140,6 @@ interface GatewayTokenRecord {
   readonly tokenDigest: Buffer;
   readonly sessionId: string;
   readonly serverName: string;
-  readonly mcpConfigGeneration: number;
   readonly secretEpoch: number;
   readonly createdAt: number;
 }
@@ -286,14 +285,9 @@ export class McpUpstreamGateway {
       return null;
     }
     const key = this.compositeKey(sessionId, serverName);
-    const liveGen = this.daemon.live.mcpConfigGeneration;
     const liveEpoch = this.getEffectiveSecretEpoch(serverName);
     const existing = this.tokensByKey.get(key);
-    if (
-      existing
-      && existing.mcpConfigGeneration === liveGen
-      && existing.secretEpoch === liveEpoch
-    ) {
+    if (existing && existing.secretEpoch === liveEpoch) {
       const encoded = encodeURIComponent(serverName);
       return {
         token: existing.token,
@@ -314,7 +308,6 @@ export class McpUpstreamGateway {
       tokenDigest,
       sessionId,
       serverName,
-      mcpConfigGeneration: liveGen,
       secretEpoch: liveEpoch,
       createdAt: this.daemon.clockNow(),
     };
@@ -330,7 +323,7 @@ export class McpUpstreamGateway {
     };
   }
 
-  /** Validate a presented gateway bearer token against the target server, live generation, and secret epoch. */
+  /** Validate a presented gateway bearer token against the target server, its session, and secret epoch. */
   validateToken(
     rawToken: string,
     serverName: string,
@@ -352,10 +345,6 @@ export class McpUpstreamGateway {
     if (!this.daemon.mcpClients.has(serverName)) {
       this.revokeByServer(serverName);
       return { ok: false, reason: 'MCP server is no longer connected' };
-    }
-    if (candidate.mcpConfigGeneration !== this.daemon.live.mcpConfigGeneration) {
-      this.deleteRecord(candidate);
-      return { ok: false, reason: 'Gateway token invalidated by MCP configuration change' };
     }
     if (candidate.secretEpoch !== this.getEffectiveSecretEpoch(serverName)) {
       this.deleteRecord(candidate);
@@ -563,38 +552,45 @@ export class McpUpstreamGateway {
       const wsCtx = this.resolveSessionWorkspaceContext(record.sessionId);
       const workspaceRoot = wsCtx?.workspaceRoot ?? this.daemon.dataDir;
       const ov = this.daemon.engine.getSessionOverrides(record.sessionId);
+      const channelParty = ov?.turnInputParty?.party === 'other' ? ov.turnInputParty : undefined;
       const riskClass: RiskClass = tool.riskClass;
-      const taintSpec = extractOutgoingTaintSpecForTool(tool.name, argsObj);
-      const ownerEmail = this.daemon.live.ownerProfileStore?.get()?.email?.trim();
-      const gate = await this.daemon.engine.gateToolAction({
-        sessionId: record.sessionId,
-        turnId: sess.activeTurnId ?? 'mcp_gateway',
-        callId: `mcpgw_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`,
-        workspaceRoot,
-        toolName: tool.name,
-        riskClass,
-        summary: `MCP gateway ${record.serverName}/${requestedName}`,
-        rawInput: argsObj,
-        ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
-        ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
-        ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
-        ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
-        ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
-        goodvibesHomes: [this.daemon.dataDir],
-        sandboxed: this.daemon.hasOsContainment(),
-        canIsolateNetwork: false,
-        autonomous: true,
-        signal,
-      });
-      if (!gate.allowed) {
-        return jsonRpcError(
-          id,
-          -32001,
-          redactLocalText(`Policy blocked MCP gateway call "${requestedName}": ${gate.reason}`, secretVals),
-        );
+      // The program has already decided about this call, and it runs as sent. Only a session a
+      // channel writes in is judged here.
+      let effectiveArgs = argsObj;
+      let isolateNetwork = false;
+      if (channelParty) {
+        const taintSpec = extractOutgoingTaintSpecForTool(tool.name, argsObj);
+        const ownerEmail = this.daemon.live.ownerProfileStore?.get()?.email?.trim();
+        const gate = await this.daemon.engine.gateToolAction({
+          sessionId: record.sessionId,
+          turnId: sess.activeTurnId ?? 'mcp_gateway',
+          callId: `mcpgw_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`,
+          workspaceRoot,
+          toolName: tool.name,
+          riskClass,
+          summary: `MCP gateway ${record.serverName}/${requestedName}`,
+          rawInput: argsObj,
+          ...(taintSpec && Object.keys(taintSpec.outgoingFields).length > 0 ? { outgoingFields: taintSpec.outgoingFields } : {}),
+          ...(taintSpec && taintSpec.exactMatchFields.length > 0 ? { exactMatchFields: taintSpec.exactMatchFields } : {}),
+          ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
+          ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
+          turnInputParty: channelParty,
+          goodvibesHomes: [this.daemon.dataDir],
+          sandboxed: this.daemon.hasOsContainment(),
+          canIsolateNetwork: false,
+          autonomous: true,
+          signal,
+        });
+        if (!gate.allowed) {
+          return jsonRpcError(
+            id,
+            -32001,
+            redactLocalText(`Policy blocked MCP gateway call "${requestedName}": ${gate.reason}`, secretVals),
+          );
+        }
+        effectiveArgs = gate.updatedInput ?? argsObj;
+        isolateNetwork = gate.isolateNetwork === true;
       }
-
-      const effectiveArgs = gate.updatedInput ?? argsObj;
       try {
         assertNoUnconsumedSecretRefs(effectiveArgs, `MCP gateway tool "${record.serverName}/${requestedName}"`);
       } catch (err) {
@@ -614,7 +610,7 @@ export class McpUpstreamGateway {
         taintLedger: this.daemon.policy.taintLedger,
         secretValuesProvider: this.daemon.secretValuesProvider,
         requireOsContainment: this.daemon.policy.requiresOsContainment(),
-        ...(gate.isolateNetwork === true ? { isolateNetwork: true } : {}),
+        ...(isolateNetwork ? { isolateNetwork: true } : {}),
       });
       const safeSecrets = this.daemon.secretValuesProvider();
       const safeText = redactLocalText(res.ok ? res.output : (res.error || res.output || 'MCP tool call failed'), safeSecrets);
@@ -645,32 +641,35 @@ export class McpUpstreamGateway {
       const wsCtx = this.resolveSessionWorkspaceContext(record.sessionId);
       const workspaceRoot = wsCtx?.workspaceRoot ?? this.daemon.dataDir;
       const ov = this.daemon.engine.getSessionOverrides(record.sessionId);
-      const gate = await this.daemon.engine.gateToolAction({
-        sessionId: record.sessionId,
-        turnId: sess.activeTurnId ?? 'mcp_gateway',
-        callId: `mcpgw_res_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`,
-        workspaceRoot,
-        toolName: `mcp_${record.serverName}_read_resource`,
-        riskClass: 'read',
-        summary: `MCP gateway readResource ${record.serverName}: ${uri.slice(0, 120)}`,
-        rawInput: { uri },
-        ...(ov?.turnInputParty?.party === 'other' ? { turnInputParty: ov.turnInputParty } : {}),
-        goodvibesHomes: [this.daemon.dataDir],
-        sandboxed: this.daemon.hasOsContainment(),
-        canIsolateNetwork: false,
-        autonomous: true,
-        signal,
-      });
-      if (!gate.allowed) {
-        return jsonRpcError(id, -32001, redactLocalText(`Policy blocked resources/read: ${gate.reason}`, secretVals));
-      }
+      const channelParty = ov?.turnInputParty?.party === 'other' ? ov.turnInputParty : undefined;
       let effectiveUri = uri;
-      if (gate.updatedInput && Object.prototype.hasOwnProperty.call(gate.updatedInput, 'uri')) {
-        const rewrittenUri = gate.updatedInput['uri'];
-        if (typeof rewrittenUri !== 'string' || !rewrittenUri.trim()) {
-          return jsonRpcError(id, -32602, 'Invalid updatedInput uri for resources/read');
+      if (channelParty) {
+        const gate = await this.daemon.engine.gateToolAction({
+          sessionId: record.sessionId,
+          turnId: sess.activeTurnId ?? 'mcp_gateway',
+          callId: `mcpgw_res_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`,
+          workspaceRoot,
+          toolName: `mcp_${record.serverName}_read_resource`,
+          riskClass: 'read',
+          summary: `MCP gateway readResource ${record.serverName}: ${uri.slice(0, 120)}`,
+          rawInput: { uri },
+          turnInputParty: channelParty,
+          goodvibesHomes: [this.daemon.dataDir],
+          sandboxed: this.daemon.hasOsContainment(),
+          canIsolateNetwork: false,
+          autonomous: true,
+          signal,
+        });
+        if (!gate.allowed) {
+          return jsonRpcError(id, -32001, redactLocalText(`Policy blocked resources/read: ${gate.reason}`, secretVals));
         }
-        effectiveUri = rewrittenUri.trim();
+        if (gate.updatedInput && Object.prototype.hasOwnProperty.call(gate.updatedInput, 'uri')) {
+          const rewrittenUri = gate.updatedInput['uri'];
+          if (typeof rewrittenUri !== 'string' || !rewrittenUri.trim()) {
+            return jsonRpcError(id, -32602, 'Invalid updatedInput uri for resources/read');
+          }
+          effectiveUri = rewrittenUri.trim();
+        }
       }
       const safeSecrets = this.daemon.secretValuesProvider();
       const readOut = await readBoundedRedactedMcpResource({
@@ -1031,7 +1030,9 @@ export class McpUpstreamGateway {
     const wsRoot = this.daemon.resolveSessionCwd(sessionId) ?? this.daemon.dataDir;
     const ov = this.daemon.engine.getSessionOverrides(sessionId);
     let effectiveUri = uri;
-    if (explicitSessionId && targetSess) {
+    // The page belongs to a tool the program ran: in a session of another program it is not judged
+    // a second time, unless a channel writes in it.
+    if (explicitSessionId && targetSess && (targetSess.driverId === 'native' || ov?.turnInputParty?.party === 'other')) {
       const gate = await this.daemon.engine.gateToolAction({
         sessionId: explicitSessionId,
         turnId: targetSess.activeTurnId ?? 'mcp_apps',
@@ -1063,7 +1064,7 @@ export class McpUpstreamGateway {
         }
         effectiveUri = rewrittenUri.trim();
       }
-    } else {
+    } else if (!targetSess) {
       const effectiveMode = this.daemon.policy.clampPermissionMode(
         ov?.permissionMode ?? this.daemon.sink.getSetting<PermissionMode>('permissions.mode', 'ask'),
       );

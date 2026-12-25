@@ -10,9 +10,11 @@ import {
   autonomyLevelToPermissionMode,
   DriverIdSchema,
   getAutonomyLevelSpec,
+  isProgramChoiceKey,
   parseAutonomyLevel,
   PermissionModeSchema,
   permissionModeToAutonomyLevel,
+  PROGRAM_SWITCHES,
   ReasoningEffortSchema,
   type AutonomyLevel,
   type DriverId,
@@ -384,11 +386,12 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     }),
   });
 
+  // An external program is left running: it takes the new level at its next turn (turn-pipeline.ts).
   const reclampAndEvictForGlobalPermissionChange = async (): Promise<void> => {
     const reclampedSessions = reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
     const toStop: Array<{ readonly session: DriverSession }> = [];
     for (const [sid, active] of [...activeDriverSessions.entries()]) {
-      if (active.session.driverId !== 'native' || reclampedSessions.has(sid)) {
+      if (active.session.driverId === 'native' && reclampedSessions.has(sid)) {
         if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
         toStop.push(active);
       }
@@ -408,7 +411,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       const clampedAutonomy = policy.clampAutonomyLevel(permissionModeToAutonomyLevel(clampedMode));
       sink.setSetting('autonomy.level', clampedAutonomy);
       const mode = engine.setPermissionMode(clampedMode, clampedAutonomy);
-      // Re-clamp dynamic session ceilings and evict affected / external driver sessions
+      // Re-clamp dynamic session ceilings and evict affected native driver sessions
       await reclampAndEvictForGlobalPermissionChange();
       notifySettingChanged('permissions.mode', clampedMode);
       notifySettingChanged('autonomy.level', clampedAutonomy);
@@ -1294,14 +1297,17 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       if (p.key === 'permissions.neverRun') {
         throw new Error('Use permissions.neverRun.add / permissions.neverRun.remove to modify never-run patterns');
       }
-      if (p.key === 'model.default') {
+      if (p.key === 'model.default' || isProgramChoiceKey(p.key)) {
         if (p.value !== null && typeof p.value !== 'string') {
-          throw new Error('model.default must be a string or null');
+          throw new Error(`${p.key} must be a string or null`);
         }
-        const nextDefault = engine.setDefaultModel(p.value);
+        const nextDefault = engine.setDefaultModel(p.value, p.key);
         notifySettingChanged(p.key, nextDefault);
         syncClusterSetting(p.key, nextDefault);
         return { ok: true };
+      }
+      if (PROGRAM_SWITCHES.some((option) => option.key === p.key) && p.value !== null && typeof p.value !== 'boolean') {
+        throw new Error(`${p.key} must be true or false`);
       }
       if (p.key === 'model.reasoningEffort') {
         const parsed = ReasoningEffortSchema.safeParse(p.value);
@@ -1594,7 +1600,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         : undefined;
       const prevMode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
       const report = importFromV3({ sourceDir: validatedSourceDir, sink, activeDataDir: dataDir });
-      // Always synchronize live policy rules, autonomy level, session ceilings, and external drivers
+      // Always synchronize live policy rules, autonomy level, session ceilings, and driver sessions
       // immediately after `importFromV3` commits — even if optional `archiveLegacyV3ToSubdir` throws.
       policy.reloadRules();
       const rawNextMode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
@@ -1612,7 +1618,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         const reclampedSessions = reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
         const toStop: Array<{ readonly session: DriverSession }> = [];
         for (const [sid, active] of [...activeDriverSessions.entries()]) {
-          if (active.session.driverId !== 'native' || reclampedSessions.has(sid)) {
+          if (active.session.driverId === 'native' && reclampedSessions.has(sid)) {
             if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
             toStop.push(active);
           }

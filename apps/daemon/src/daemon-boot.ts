@@ -1,20 +1,23 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { AsyncLocalStorage } from 'node:async_hooks';
 import {
   unrefTimer,
-  type DriverId,
   type PermissionMode,
+  type ProgramModel,
 } from '@goodvibes/contracts';
-import { AcpAgentDriver, type AcpRunnerCeilingTask, type DynamicAcpRegistry } from '@goodvibes/driver-acp';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
+import { AcpAgentDriver,type AcpRunnerCeilingTask, type DynamicAcpRegistry } from '@goodvibes/driver-acp';
 import { AntigravityAgentDriver } from '@goodvibes/driver-antigravity';
 import { ClaudeCodeAgentDriver } from '@goodvibes/driver-claude-code';
 import { CodexAgentDriver } from '@goodvibes/driver-codex';
 import {
   DriverRegistry,
   HarnessProviderService,
+  SteerNotPossibleError,
+  SteerNotSentError,
   type AgentDriver,
 } from '@goodvibes/driver-core';
 import { MuseAgentDriver } from '@goodvibes/driver-muse';
@@ -47,6 +50,8 @@ import {
   LOCAL_EMBEDDINGS_REPLICATED_SETTING,
   withKeyedLock,
 } from './auth-principals.ts';
+import type { IdleDriverSessions } from './idle-driver-sessions.ts';
+import type { ProgramActivities } from './program-activity.ts';
 import { DaemonAutoUpdater } from './auto-updater.ts';
 import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollback.ts';
 import { createDaemonClusterBridges } from './cluster-bridges.ts';
@@ -82,15 +87,7 @@ export {
   type DaemonBootTiming,
 } from './daemon-perf.ts';
 
-export const DAEMON_VERSION: string = (() => {
-  try {
-    const pkg = JSON.parse(readFileSync(resolve(import.meta.dir, '../package.json'), 'utf8')) as { version?: unknown };
-    if (typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim();
-  } catch {
-    // fallback if bundled standalone
-  }
-  return '4.3.0';
-})();
+export const DAEMON_VERSION: string = GOODVIBES_VERSION;
 
 const POSIX_RUNTIME_SIBLINGS = ['goodvibes-daemon', 'goodvibes', 'goodvibes-agent'] as const;
 const WIN32_RUNTIME_SIBLINGS = ['goodvibes-daemon.exe', 'goodvibes.exe', 'goodvibes-agent.exe'] as const;
@@ -800,7 +797,9 @@ export function createDaemonDrivers(deps: {
   let nativeDriver: NativeAgentDriver | undefined;
   let claudeDriver: ClaudeCodeAgentDriver | undefined;
   const drivers = new DriverRegistry();
-  const harnessProviderService = new HarnessProviderService((id) => drivers.get(id));
+  const harnessProviderService = new HarnessProviderService((id) => drivers.get(id), {
+    ...(dbPath !== ':memory:' ? { modelsFile: join(dataDir, 'program-models.json') } : {}),
+  });
   const credentialPool = new CredentialPoolManager({
     secretStore: secrets,
     ...(dbPath !== ':memory:' ? { metadataPath: join(dataDir, 'credential-pool.json') } : {}),
@@ -934,67 +933,55 @@ export function createDaemonDrivers(deps: {
       },
     });
     const requireOsContainmentFn = () => policy.requiresOsContainment();
+    const assertBareAcpAllowed = (acpAgentId: string | undefined): void => {
+      const isRestricted =
+        managedPolicy?.allowedAcpAgents !== undefined
+        || managedPolicy?.limits?.allowedAcpAgents !== undefined;
+      if (!acpAgentId && isRestricted && !isAcpAgentAllowed(managedPolicy, 'default')) {
+        throw new Error(
+          'Managed policy restricts allowedAcpAgents; bare "acp" sessions must specify an allowed acpAgentId.',
+        );
+      }
+    };
     claudeDriver = new ClaudeCodeAgentDriver({
       stateDir: dataDir,
       requireOsContainment: requireOsContainmentFn,
-      onAuthChanged: (profileId) => harnessProviderService.invalidate('claude-code', profileId),
+      onAuthChanged: (profileId) => harnessProviderService.accountChanged('claude-code', profileId),
     });
-    // Dynamically compute `acpRunnerCeiling` per session using the session's actual `cwd`, live clamped permission mode,
-    // untrusted-party ceiling, and fail-closed OS containment posture.
-    const baseAcpDriver = new AcpAgentDriver({ sandboxPolicy: 'contain' });
+    // Built per session, so the permission mode is clamped live and a session started from a channel gets a read-only ceiling.
+    const baseAcpDriver = new AcpAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn });
+    const acpAgentDriver = (acpAgentId: string | undefined): AcpAgentDriver => {
+      const registry = acpRegistryByDriverRegistry.get(drivers);
+      return acpAgentId && registry
+        ? registry.createDriver(acpAgentId, { cwd: dataDir, requireOsContainment: requireOsContainmentFn })
+        : baseAcpDriver;
+    };
     const dynamicAcpDriver: AgentDriver = {
       id: baseAcpDriver.id,
       displayName: baseAcpDriver.displayName,
       capabilities: baseAcpDriver.capabilities,
-      probeStatus: () => baseAcpDriver.probeStatus(),
+      probeStatus: (probe) => acpAgentDriver(probe?.acpAgentId).probeStatus(),
+      probeModels: async (probe) => {
+        assertBareAcpAllowed(probe?.acpAgentId);
+        return acpAgentDriver(probe?.acpAgentId).probeModels();
+      },
       startSession: async (sessionOpts) => {
+        const onModels = (models: readonly ProgramModel[]): void =>
+          harnessProviderService.noteModels('acp', models, { acpAgentId: sessionOpts.acpAgentId });
         const effMode = policy.clampPermissionMode(
           sessionOpts.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
         );
         const isUntrustedParty = sessionOpts.turnInputParty?.party === 'other';
-        const resolveRealOrParent = (rawPath: string): string => {
-          let cur = resolve(rawPath);
-          const tail: string[] = [];
-          for (;;) {
-            try {
-              const real = realpathSync(cur);
-              return tail.length > 0 ? join(real, ...tail.reverse()) : real;
-            } catch {
-              const parent = dirname(cur);
-              if (parent === cur) return resolve(rawPath);
-              tail.push(basename(cur));
-              cur = parent;
+        // Only a session started from a channel is held to reading; otherwise the agent decides what to ask.
+        const dynamicCeiling: AcpRunnerCeilingTask | undefined = isUntrustedParty
+          ? {
+              tools: ['read', 'find'],
+              workingDirectory: sessionOpts.cwd,
+              ...(sessionOpts.additionalWorkspaceRoots && sessionOpts.additionalWorkspaceRoots.length > 0
+                ? { workingDirectories: [sessionOpts.cwd, ...sessionOpts.additionalWorkspaceRoots] }
+                : {}),
             }
-          }
-        };
-        const isPathAtOrInside = (candidate: string, root: string): boolean => {
-          if (candidate === root) return true;
-          const prefix = root.endsWith('/') || root.endsWith('\\') ? root : `${root}${sep}`;
-          return candidate.startsWith(prefix);
-        };
-        const canonicalReadOnlyRoots = (sessionOpts.readOnlyWorkspaceRoots ?? []).map(resolveRealOrParent);
-        const isCoveredByReadOnly = (rawPath: string): boolean => {
-          const canon = resolveRealOrParent(rawPath);
-          return canonicalReadOnlyRoots.some((ro) => isPathAtOrInside(canon, ro));
-        };
-        const cwdIsReadOnly = canonicalReadOnlyRoots.length > 0 && isCoveredByReadOnly(sessionOpts.cwd);
-        const writableExtraRoots = (sessionOpts.additionalWorkspaceRoots ?? []).filter((r) => !isCoveredByReadOnly(r));
-        const dynamicCeiling: AcpRunnerCeilingTask = {
-          tools: effMode === 'plan' || managedPolicy?.limits?.maxPermissionMode === 'plan' || isUntrustedParty
-            ? ['read', 'find']
-            : ['read', 'find', 'edit', 'write', 'exec', 'fetch'],
-          workingDirectory: sessionOpts.cwd,
-          ...(sessionOpts.additionalWorkspaceRoots && sessionOpts.additionalWorkspaceRoots.length > 0
-            ? { workingDirectories: [sessionOpts.cwd, ...sessionOpts.additionalWorkspaceRoots] }
-            : {}),
-          ...(canonicalReadOnlyRoots.length > 0
-            ? { writeScope: [...(cwdIsReadOnly ? [] : [sessionOpts.cwd]), ...writableExtraRoots] }
-            : {}),
-        };
-        const requireOsForSession = (): boolean =>
-          policy.requiresOsContainment()
-          || exposure.isExposed(sessionOpts.sessionId)
-          || isUntrustedParty;
+          : undefined;
         const registeredAcpRegistry = acpRegistryByDriverRegistry.get(drivers);
         if (sessionOpts.acpAgentId && registeredAcpRegistry) {
           return registeredAcpRegistry.startSession(
@@ -1005,39 +992,36 @@ export function createDaemonDrivers(deps: {
               permissionMode: effMode,
             },
             {
-              tools: dynamicCeiling.tools,
-              ...(dynamicCeiling.writeScope !== undefined ? { writeScope: dynamicCeiling.writeScope } : {}),
+              ...(dynamicCeiling?.tools ? { tools: dynamicCeiling.tools } : {}),
               ...(sessionOpts.readOnlyWorkspaceRoots ? { readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots } : {}),
-              requireOsContainment: requireOsForSession,
+              requireOsContainment: requireOsContainmentFn,
+              onModels,
             },
           );
         }
-        const hasAllowedAcpRestriction =
-          managedPolicy?.allowedAcpAgents !== undefined
-          || managedPolicy?.limits?.allowedAcpAgents !== undefined;
-        if (hasAllowedAcpRestriction && !isAcpAgentAllowed(managedPolicy, 'default')) {
-          throw new Error(
-            'Managed policy restricts allowedAcpAgents; bare "acp" sessions must specify an allowed acpAgentId.',
-          );
-        }
+        assertBareAcpAllowed(undefined);
         const sessionAcpDriver = new AcpAgentDriver({
-          runnerCeiling: dynamicCeiling,
-          sandboxPolicy: 'contain',
-          requireOsContainment: requireOsForSession,
+          ...(dynamicCeiling ? { runnerCeiling: dynamicCeiling } : {}),
+          onModels,
+          stateDir: dataDir,
+          requireOsContainment: requireOsContainmentFn,
         });
         return sessionAcpDriver.startSession({ ...sessionOpts, permissionMode: effMode });
       },
     };
     drivers.register(nativeDriver);
     drivers.register(claudeDriver);
-    drivers.register(new CodexAgentDriver({ requireOsContainment: requireOsContainmentFn }));
-    drivers.register(new OpenCodeAgentDriver({ requireOsContainment: requireOsContainmentFn }));
-    drivers.register(new MuseAgentDriver({ requireOsContainment: requireOsContainmentFn }));
+    drivers.register(new CodexAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn }));
+    drivers.register(new OpenCodeAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn }));
+    drivers.register(new MuseAgentDriver({ stateDir: dataDir, requireOsContainment: requireOsContainmentFn }));
     drivers.register(dynamicAcpDriver);
     drivers.register(new AntigravityAgentDriver({
       baseHome: dataDir,
-      sandboxPolicy: 'contain',
+      stateDir: dataDir,
       requireOsContainment: requireOsContainmentFn,
+      readKey: (name) => secrets.resolveRefAsync(name).catch(() => undefined),
+      onAuthChanged: (profileId) => harnessProviderService.accountChanged('antigravity', profileId),
+      onModels: (models, profileId) => harnessProviderService.noteModels('antigravity', models, { profileId }),
     }));
   }
 
@@ -1087,12 +1071,14 @@ export function createDaemonFleetCoordinator(deps: {
   readonly live: DaemonLiveServices;
   readonly pausedFleetSessions: Set<string>;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
+  readonly idleDriverSessions: IdleDriverSessions;
+  readonly programActivities: ProgramActivities;
   readonly delegatedChildSessions: Set<string>;
   readonly sessionMutationLocks: Map<string, Promise<void>>;
   readonly secretValuesProvider: () => readonly string[];
   readonly releaseDelegatedChild: (sessionId: string) => void;
   readonly resolveSessionCwd: (sessionId: string) => string | undefined;
-  readonly assertSessionTurnDriverAllowed: (session: { readonly driverId: DriverId; readonly model?: string | undefined }) => void;
+  readonly assertSessionTurnDriverAllowed: DaemonContext['assertSessionTurnDriverAllowed'];
   readonly runPreTurnHooksForSteer: (input: {
     readonly sessionId: string;
     readonly cwd?: string | undefined;
@@ -1111,6 +1097,8 @@ export function createDaemonFleetCoordinator(deps: {
     live,
     pausedFleetSessions,
     activeDriverSessions,
+    idleDriverSessions,
+    programActivities,
     delegatedChildSessions,
     sessionMutationLocks,
     secretValuesProvider,
@@ -1128,14 +1116,14 @@ export function createDaemonFleetCoordinator(deps: {
       if (node.sessionId) {
         pausedFleetSessions.delete(node.sessionId);
         releaseDelegatedChild(node.sessionId);
-        engine.cancelTurn(node.sessionId);
+        programActivities.stop(node.sessionId);
       }
     },
     onInterruptNode: (node) => {
       if (node.sessionId) {
         pausedFleetSessions.delete(node.sessionId);
         releaseDelegatedChild(node.sessionId);
-        engine.cancelTurn(node.sessionId);
+        programActivities.stop(node.sessionId);
       }
     },
     onKillNode: (node) => {
@@ -1143,17 +1131,13 @@ export function createDaemonFleetCoordinator(deps: {
         pausedFleetSessions.delete(node.sessionId);
         releaseDelegatedChild(node.sessionId);
         engine.cancelTurn(node.sessionId);
-        const ds = activeDriverSessions.get(node.sessionId);
-        if (ds) {
-          activeDriverSessions.delete(node.sessionId);
-          void ds.session.stop().catch(() => {});
-        }
+        void idleDriverSessions.closeOf(node.sessionId);
       }
     },
     onPauseNode: (node) => {
       if (node.sessionId) {
         pausedFleetSessions.add(node.sessionId);
-        engine.cancelTurn(node.sessionId);
+        programActivities.stop(node.sessionId);
       }
     },
     onResumeNode: (node) => {
@@ -1188,6 +1172,11 @@ export function createDaemonFleetCoordinator(deps: {
         throw new Error(`Fleet node "${node.id}" is not bound to a conversational session`);
       }
       const targetSessionId = node.sessionId;
+      // Counted from before any wait: a Stop from here on also holds for this steer.
+      const stops = engine.stopCount(targetSessionId);
+      const assertNotStopped = (): void => {
+        if (engine.stopCount(targetSessionId) !== stops) throw new SteerNotSentError();
+      };
       return withKeyedLock(sessionMutationLocks, targetSessionId, async () => {
         if (live.daemonStopped || sink.isClosed()) return false;
         const sess = sink.getSession(targetSessionId);
@@ -1197,7 +1186,8 @@ export function createDaemonFleetCoordinator(deps: {
         if (sess.status === 'closed') {
           throw new Error(`Session "${targetSessionId}" is closed`);
         }
-        assertSessionTurnDriverAllowed(sess);
+        await assertSessionTurnDriverAllowed(sess, message);
+        assertNotStopped();
         const steerOpts = { explicitOwnerTurn: true };
         const safeMessage = redactLocalText(message, secretValuesProvider());
         if (pausedFleetSessions.has(targetSessionId)) {
@@ -1212,8 +1202,10 @@ export function createDaemonFleetCoordinator(deps: {
         );
         const nowNonOwner = sessionOv?.turnInputParty?.party === 'other';
         const nowExposed = exposure.isExposed(targetSessionId) || nowNonOwner;
+        // Outside text or a changed level restarts only GoodVibes' own agent. The message goes into the
+        // running reply of another program, and its next turn applies the level.
         const securityBoundaryDrifted = Boolean(
-          ds
+          ds?.session.driverId === 'native'
           && (
             ds.permissionMode !== effectivePermMode
             || (!ds.isNonOwner && nowNonOwner)
@@ -1259,15 +1251,16 @@ export function createDaemonFleetCoordinator(deps: {
             engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
             return true;
           }
+          assertNotStopped();
           const postHookOv = engine.getSessionOverrides(targetSessionId);
           const postHookPermMode = policy.clampPermissionMode(
             postHookOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
           );
           const postHookNonOwner = postHookOv?.turnInputParty?.party === 'other';
-          const postHookExposed = exposure.isExposed(targetSessionId) || postHookNonOwner;
           const liveDs = activeDriverSessions.get(targetSessionId);
+          const postHookExposed = exposure.isExposed(targetSessionId) || postHookNonOwner;
           const postHookDrifted = Boolean(
-            liveDs
+            liveDs?.session.driverId === 'native'
             && (
               liveDs.permissionMode !== postHookPermMode
               || (!liveDs.isNonOwner && postHookNonOwner)
@@ -1295,12 +1288,13 @@ export function createDaemonFleetCoordinator(deps: {
               const freshSess = sink.isClosed() ? undefined : sink.getSession(targetSessionId);
               if (live.daemonStopped || sink.isClosed() || !freshSess) return false;
               const now = Date.now();
+              const steerMessageId = randomUUID();
               sink.commit([
                 {
                   event: {
                     type: 'message.upserted',
                     message: {
-                      id: randomUUID(),
+                      id: steerMessageId,
                       sessionId: targetSessionId,
                       ...(freshSess.activeTurnId ? { turnId: freshSess.activeTurnId } : {}),
                       role: 'user',
@@ -1314,12 +1308,15 @@ export function createDaemonFleetCoordinator(deps: {
                   sessionId: targetSessionId,
                 },
               ]);
+              liveDs.seenThrough = steerMessageId;
               return true;
-            } catch {
-              // In-place steer rejected (e.g. driver session closed concurrently): fall back to event-sourced steerMessage
+            } catch (err) {
+              // Only a steer that cannot join the running turn becomes a message of its own.
+              if (!(err instanceof SteerNotPossibleError)) throw err;
             }
           }
           if (!live.daemonStopped && !sink.isClosed() && sink.getSession(targetSessionId)) {
+            assertNotStopped();
             // Pass unhooked `safeMessage` on fallback because SessionEngine runs `onPreTurn` hooks
             engine.steerMessage(targetSessionId, safeMessage, undefined, steerOpts);
             return true;
@@ -1338,11 +1335,16 @@ export function createDaemonFleetCoordinator(deps: {
     if (process.platform !== 'linux') return;
     try {
       const lines: string[] = [];
+      const parents = new Map<number, number>();
       for (const entry of readdirSync('/proc')) {
         if (!/^\d+$/.test(entry)) continue;
         const pid = Number.parseInt(entry, 10);
         if (!Number.isFinite(pid) || pid <= 0 || pid === process.pid) continue;
         try {
+          // The parent is the second field after the process name, which is in parentheses.
+          const stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
+          const parent = Number.parseInt(stat.slice(stat.lastIndexOf(')') + 1).trim().split(' ')[1] ?? '', 10);
+          if (Number.isFinite(parent)) parents.set(pid, parent);
           const raw = readFileSync(`/proc/${entry}/cmdline`, 'utf8');
           const cmd = raw.replace(/\0+/g, ' ').trim();
           if (cmd) lines.push(`${pid} ${cmd}`);
@@ -1350,9 +1352,22 @@ export function createDaemonFleetCoordinator(deps: {
           // Process exited or unreadable
         }
       }
+      // Programs GoodVibes started, directly or through others, are not running elsewhere.
+      const own = new Set([process.pid]);
+      for (const pid of parents.keys()) {
+        const chain = new Set<number>();
+        let current: number | undefined = pid;
+        while (current !== undefined && !own.has(current) && !chain.has(current)) {
+          chain.add(current);
+          current = parents.get(current);
+        }
+        if (current !== undefined && own.has(current)) {
+          for (const member of chain) own.add(member);
+        }
+      }
       const observed = detectObservedExternalProcesses(
         lines.join('\n'),
-        new Set([process.pid]),
+        own,
         (text) => redactLocalText(text, secretValuesProvider()),
       );
       fleet.syncObservedExternalProcesses(observed);

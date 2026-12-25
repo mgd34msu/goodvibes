@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { defineModule, type PermissionMode, type ReasoningEffort } from '@goodvibes/contracts';
+import { defineModule, type PermissionMode } from '@goodvibes/contracts';
 import type { AgentDriver } from '@goodvibes/driver-core';
 import { EncryptedSecretsStore } from '@goodvibes/secrets';
 import { startDaemon, type OptInModuleEntry } from './server.ts';
@@ -231,7 +231,7 @@ describe('regressions', () => {
     }
   });
 
-  test('cached DriverSession evicted by permissions.setMode(plan) mid-setModel never invokes sendTurn on stopped yolo session and recreates in plan mode', async () => {
+  test('permissions.setMode(plan) mid-setModel never invokes sendTurn on the yolo program and recreates it in plan mode', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r8-toctou-'));
     const wsDir = join(dir, 'ws');
     mkdirSync(wsDir, { recursive: true });
@@ -245,7 +245,7 @@ describe('regressions', () => {
       readonly index: number;
       readonly permissionMode: PermissionMode | undefined;
       model: string | undefined;
-      reasoningEffort: ReasoningEffort | undefined;
+      reasoningEffort: string | undefined;
       stopped: boolean;
       readonly sendTurnPrompts: string[];
     }
@@ -369,11 +369,11 @@ describe('regressions', () => {
         const t2Settled = waitForTurnSettled(t2.result!.turnId);
         await setModelEnteredPromise;
 
-        // Tighten global permission mode to 'plan' mid-setModel — this evicts & stops session #0!
+        // Tighten global permission mode to 'plan' mid-setModel: the program is left running until the turn looks again.
         expect((await callRpc(daemon.url, daemon.token, 'permissions.setMode', { mode: 'plan' })).ok).toBe(true);
-        expect(startedSessions[0]!.stopped).toBe(true);
+        expect(startedSessions[0]!.stopped).toBe(false);
 
-        // Release setModel; Turn 2 MUST detect the eviction/mode change, NOT call sendTurn on stopped yolo session #0,
+        // Release setModel; Turn 2 MUST detect the mode change, NOT call sendTurn on yolo session #0,
         // and instead recreate a fresh 'plan'-mode DriverSession!
         releaseSetModel();
         expect(await t2Settled).toBe('completed');

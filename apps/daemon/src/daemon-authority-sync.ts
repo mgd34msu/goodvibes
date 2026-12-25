@@ -751,7 +751,7 @@ export function createDaemonAuthoritySync(deps: {
         } catch { /* ignore */ }
         const reclampedSessions = reclampAllSessionCeilingsForLiveGlobal(sink, engine, policy);
         for (const [sid, active] of [...activeDriverSessions.entries()]) {
-          if (active.session.driverId !== 'native' || reclampedSessions.has(sid)) {
+          if (active.session.driverId === 'native' && reclampedSessions.has(sid)) {
             if (activeDriverSessions.get(sid) === active) activeDriverSessions.delete(sid);
             void active.session.stop().catch(() => {});
           }

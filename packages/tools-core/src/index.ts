@@ -106,6 +106,7 @@ export * from './mcp/tool-pinning.ts';
 export * from './quickjs-module.ts';
 export * from './plugins/trust.ts';
 export * from './plugins/bundles.ts';
+export { removePluginFolders } from './plugins/plugin-folders.ts';
 export * from './plugins/sandbox-worker.ts';
 export * from './plugins/runtime-host.ts';
 export {

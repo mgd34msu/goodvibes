@@ -24,6 +24,7 @@ import {
   planBundleActivation,
   PluginTrustStore,
   readRegularFileNoFollow,
+  removePluginFolders,
   resolveEffectiveRuntimeTrustTier,
   SHA256_HEX_RE,
   uninstallBundle,
@@ -695,6 +696,8 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       if (removed && (effectiveKind === undefined || effectiveKind === 'plugin')) {
         pluginHost.clearPluginStorage(targetId);
       }
+      // A plugin that is installed again starts without them, also while they are still being deleted.
+      if (removed && effectiveKind !== undefined) void removePluginFolders(daemon.dataDir, effectiveKind, targetId).catch(() => {});
       const plugins = await pluginHost.reload();
       if (removed) {
         if (!listInstalledBundles(ecosystemDir).some(({ id }) => id === targetId)) pluginHost.clearLog(targetId);

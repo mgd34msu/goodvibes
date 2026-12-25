@@ -59,7 +59,7 @@ Every management slash command opens a live, borderless two-column modal instead
 | `/setup` (`/onboarding`) | **Onboarding & Setup Wizard** | Guided first-run provider, model, and workspace setup |
 | `/bookmarks` | **Bookmarks & Saved Blocks** | Browse, copy, and manage saved transcript snippets |
 | `/help` (`/?`) | **Keyboard Shortcuts** | Two-column reference of all navigation, Work Tree, and slash shortcuts |
-| `/memory`, `/knowledge`, `/skills`, `/hooks`, `/workflows`, `/schedules`, `/channels`, `/templates`, `/browser`, `/ssh`, `/cluster`, `/worktrees`, `/work`, `/checkpoint list` | **Resource Inspectors** | Searchable two-column live inspectors with per-item detail panes and in-place actions (`Enter`, `Ctrl+D`, `Ctrl+R`). `→` opens an item with its whole text, which scrolls |
+| `/memory`, `/knowledge`, `/skills`, `/hooks`, `/workflows`, `/schedules`, `/channels`, `/templates`, `/browser`, `/ssh`, `/cluster`, `/worktrees`, `/work`, `/checkpoint list` | **Resource Inspectors** | Searchable two-column live inspectors with per-item detail panes and in-place actions (`Enter`, `Ctrl+D`, `Ctrl+R`). `→` opens an item with its whole text, which scrolls. In `/memory` the text you type filters the list, and the row below it searches the memories for any of the words and for similar ones |
 
 ### Additional Daily-Driver & Power Slash Commands
 

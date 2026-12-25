@@ -80,6 +80,7 @@ import {
   refreshPluginCommandsLive,
 } from './modal-keys/plugins-panels.ts';
 import { followAccountCodes } from './modal-keys/channel-account-code.ts';
+import { searchMemories } from './modal-keys/inspector-items.ts';
 import {
   filterProviderModalEntries,
   resolveModelWorkspaceView,
@@ -1741,6 +1742,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       };
       renderNow();
       followAccountCodes(tui, { renderNow }, tui.activeWorkspaceModal);
+      if (kind === 'memory') void searchMemories(tui, { renderNow }, tui.activeWorkspaceModal);
       return;
     }
 

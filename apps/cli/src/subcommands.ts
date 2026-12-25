@@ -1086,7 +1086,14 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1]) {
         return emitUsageError('Usage: goodvibes memory search <query>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-memory', 'memory.search', { query: subArgs.slice(1).join(' ') }, { autoEnable: false }));
+      const found = await readWholeList(async (offset) => {
+        const page = await ensureModuleRpc<{ hits: Array<{ record: { id: string } }>; total?: number }>(
+          client, 'mod-memory', 'memory.search', { query: subArgs.slice(1).join(' '), limit: 100, offset }, { autoEnable: false },
+        );
+        // A daemon up to 4.4.0 gives no total, and only the first ones
+        return { items: page.hits.map((hit) => ({ id: hit.record.id, hit })), total: page.total ?? 0 };
+      });
+      printVal({ memories: found.map(({ hit }) => hit.record), hits: found.map(({ hit }) => hit), total: found.length });
       return 0;
     }
     if (act !== 'list') {

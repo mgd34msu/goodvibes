@@ -38,6 +38,7 @@ import { buildImportModal } from './modals/import-conversations.ts';
 import { buildProgramAccountsModal } from './modals/program-accounts.ts';
 import { buildMailModal } from './modals/mail.ts';
 import { buildUsageModal } from './modals/usage.ts';
+import { foundItems, shownItems } from './modal-keys/inspector-items.ts';
 import { programAccountsOnScreen } from './program-accounts.ts';
 import { programServerOnScreen } from './program-sign-in.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
@@ -229,7 +230,7 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.tab}|${permMode}|${wm.rules.length}|${wm.neverRun.length}|${wm.exposures.length}|${wm.selectedIndex}|${wm.addingNeverRun ? 1 : 0}|${wm.neverRunDraft}|${wm.statusNotice ?? ''}`;
     }
     case 'inspector':
-      return `${base}|${wm.resourceKind}|${wm.title}|${wm.query}|${wm.selectedIndex}|${wm.readFrom ?? ''}|${keyOf(wm.items)}|${wm.statusNotice ?? ''}`;
+      return `${base}|${wm.resourceKind}|${wm.title}|${wm.query}|${wm.selectedIndex}|${wm.readFrom ?? ''}|${keyOf(wm.items)}|${wm.found ? keyOf(wm.found.items) : ''}|${wm.statusNotice ?? ''}`;
     case 'settings': {
       const lvl = getCurrentAutonomyLevel(s);
       const st = s.client.getState();
@@ -488,6 +489,8 @@ function buildWorkspaceModalLayerUncached(
       deleteHint: wm.deleteHint,
       items: wm.items,
       query: wm.query,
+      shown: shownItems(wm),
+      foundCount: foundItems(wm)?.total,
       selectedIndex: wm.selectedIndex,
       readFrom: wm.readFrom,
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),

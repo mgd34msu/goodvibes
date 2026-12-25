@@ -212,6 +212,22 @@ function channelItem(c: ChannelProfileEntry): ResourceInspectorItem {
   };
 }
 
+export interface MemoryEntry {
+  readonly id: string;
+  readonly title: string;
+  readonly content: string;
+}
+
+export function memoryItem(m: MemoryEntry): ResourceInspectorItem {
+  return {
+    id: m.id,
+    label: m.title,
+    desc: m.id,
+    status: 'ok',
+    detailLines: [m.content, '', `ID: ${m.id}`, 'Press Ctrl+D to delete this memory.'],
+  };
+}
+
 export async function loadResourceInspector(
   tui: TuiSessionState,
   resourceKind: ResourceInspectorModalKind,
@@ -226,7 +242,7 @@ export async function loadResourceInspector(
   switch (resourceKind) {
     case 'memory': {
       const list = await readWholeList(async (offset) => {
-        const res = await callAutoEnableRpc<{ memories: Array<{ id: string; title: string; content: string }>; total?: number }>(
+        const res = await callAutoEnableRpc<{ memories: MemoryEntry[]; total?: number }>(
           tui, 'mod-memory', 'memory.list', { limit: 500, offset },
         );
         // A daemon up to 4.4.0 gives no total, and always the first 500
@@ -236,13 +252,7 @@ export async function loadResourceInspector(
         title: 'Persistent Memory',
         emptyMessage: 'No memories saved yet. Use /memory save <title> :: <content>.',
         deleteHint: 'delete',
-        items: list.map((m) => ({
-          id: m.id,
-          label: m.title,
-          desc: m.id,
-          status: 'ok' as const,
-          detailLines: [m.content, '', `ID: ${m.id}`, 'Press Ctrl+D to delete this memory.'],
-        })),
+        items: list.map(memoryItem),
       };
     }
     case 'knowledge': {

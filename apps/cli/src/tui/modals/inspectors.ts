@@ -396,6 +396,8 @@ export interface ResourceInspectorItem {
   readonly status?: 'ok' | 'off' | 'warn' | undefined;
   /** A channel's one-time code while it waits to be sent. */
   readonly accountCode?: string | undefined;
+  /** Not an entry, but the way to search for the typed text. */
+  readonly isSearch?: boolean | undefined;
   readonly detailLines: readonly string[];
 }
 
@@ -429,6 +431,10 @@ export interface ResourceInspectorView {
   readonly emptyMessage: string;
   readonly items: readonly ResourceInspectorItem[];
   readonly query: string;
+  /** What stands in the list, when it is more than the items filtered by the typed text. */
+  readonly shown?: readonly ResourceInspectorItem[] | undefined;
+  /** How many a search found. */
+  readonly foundCount?: number | undefined;
   readonly selectedIndex: number;
   /** The selected item is open to be read whole, from this row on. */
   readonly readFrom?: number | undefined;
@@ -495,7 +501,8 @@ function buildOpenItem(item: ResourceInspectorItem, view: ResourceInspectorView,
 
 export function buildResourceInspectorModal(input: ResourceInspectorView): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
-  const filtered = filterInspectorItems(input.items, input.query);
+  const filtered = input.shown ?? filterInspectorItems(input.items, input.query);
+  const entries = filtered.filter((item) => !item.isSearch).length;
   const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
   const focused = filtered[clamped];
   if (focused && input.readFrom !== undefined) return buildOpenItem(focused, input, input.readFrom);
@@ -516,9 +523,11 @@ export function buildResourceInspectorModal(input: ResourceInspectorView): Surfa
 
   const hints: KitHint[] = [
     ['↑↓', 'move'],
-    ...(input.primaryHint ? [['⏎', input.primaryHint] as KitHint] : []),
-    ...(focused ? [[input.primaryHint ? '→' : '⏎', 'open'] as KitHint] : []),
-    ...(input.deleteHint ? [['ctrl+d', input.deleteHint] as KitHint] : []),
+    ...(focused?.isSearch ? [['⏎', 'search'] as KitHint] : [
+      ...(input.primaryHint ? [['⏎', input.primaryHint] as KitHint] : []),
+      ...(focused ? [[input.primaryHint ? '→' : '⏎', 'open'] as KitHint] : []),
+      ...(input.deleteHint ? [['ctrl+d', input.deleteHint] as KitHint] : []),
+    ]),
     ['ctrl+r', 'refresh'],
     ['esc', 'close'],
   ];
@@ -533,7 +542,7 @@ export function buildResourceInspectorModal(input: ResourceInspectorView): Surfa
     isLight: input.isLight,
   });
 
-  searchRow(frame, frame.top, input.query, `Filter ${input.title.toLowerCase()}`, `${filtered.length} shown`);
+  searchRow(frame, frame.top, input.query, `Filter ${input.title.toLowerCase()}`, input.foundCount === undefined ? `${entries} shown` : `${input.foundCount} found`);
   const bodyTop = frame.top + 2;
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   if (twoCol) {
@@ -553,7 +562,7 @@ export function buildResourceInspectorModal(input: ResourceInspectorView): Surfa
         : [{ text: input.emptyMessage, style: { fg: tokens.textFaint } }]),
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
-    if (focused) frame.canvas.hitTargets.push({ id: 'insp-open', x: p.x, y: p.y, width: p.w, height: p.h });
+    if (focused && !focused.isSearch) frame.canvas.hitTargets.push({ id: 'insp-open', x: p.x, y: p.y, width: p.w, height: p.h });
   } else {
     let curTop = bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);

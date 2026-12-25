@@ -7,7 +7,6 @@ import { describeChangesError, loadCutFile } from '../git-changes.ts';
 import {
   buildSteerMessageFromReviewComments,
   filterBookmarks,
-  filterInspectorItems,
   isUnstaging,
   measureChangesDiffMaxScroll,
   maxOpenItemScroll,
@@ -45,7 +44,8 @@ import {
   checkOrArmModalConfirm,
   clearModalConfirm,
 } from './loaders.ts';
-import { createAccountCode, followAccountCodes, showItems } from './channel-account-code.ts';
+import { createAccountCode, followAccountCodes } from './channel-account-code.ts';
+import { foundItems, searchMemories, showItems, shownItems } from './inspector-items.ts';
 
 type ChangesModal = Extract<ActiveWorkspaceModal, { kind: 'changes' }>;
 type Screen = Pick<TuiSessionActions, 'renderNow'>;
@@ -596,8 +596,13 @@ export function handleInspectorModalKey(
   ev: ModalKeyEvent,
   nav: ModalNav,
 ): void {
-  const filtered = filterInspectorItems(wm.items, wm.query);
-  const focused = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
+  const filtered = shownItems(wm);
+  const selected = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
+  if (selected?.isSearch && (nav === 'choose' || ev.name === 'return')) {
+    void searchMemories(tui, actions, wm);
+    return;
+  }
+  const focused = selected?.isSearch ? undefined : selected;
   if (focused && wm.readFrom !== undefined) {
     if (handleOpenItemKey(tui, wm, focused, wm.readFrom, ev, nav)) {
       actions.renderNow();
@@ -635,6 +640,7 @@ export function handleInspectorModalKey(
         wm.statusNotice = `✓ Refreshed (${fresh.items.length} items)`;
         actions.renderNow();
         followAccountCodes(tui, actions, wm);
+        if (foundItems(wm)) void searchMemories(tui, actions, wm);
       })
       .catch((err) => {
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && inspectorRefreshTicketMap.get(wm) === ticket) {
@@ -751,7 +757,7 @@ export function handleInspectorModalKey(
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
             const lines = stripAllAnsi(res.content).split(/\r?\n/);
             wm.items = wm.items.map((item) => item.id === focused.id && item.project === focused.project ? { ...item, detailLines: lines } : item);
-            const shown = filterInspectorItems(wm.items, wm.query)[wm.selectedIndex];
+            const shown = shownItems(wm)[wm.selectedIndex];
             if (shown?.id === focused.id && shown.project === focused.project) wm.readFrom = 0;
             wm.statusNotice = undefined;
             actions.renderNow();

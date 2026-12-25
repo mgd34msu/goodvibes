@@ -1,22 +1,11 @@
 import { unrefTimer } from '@goodvibes/contracts';
-import { filterInspectorItems, type ResourceInspectorItem } from '../modals.ts';
-import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
+import type { ResourceInspectorItem } from '../modals.ts';
+import type { TuiSessionActions, TuiSessionState } from '../tui-state.ts';
+import { showItems, type InspectorModal } from './inspector-items.ts';
 import { callAutoEnableRpc, inspectorRefreshTicketMap, isModalInFlight, loadResourceInspector, setModalInFlight } from './loaders.ts';
-
-type InspectorModal = Extract<ActiveWorkspaceModal, { kind: 'inspector' }>;
 
 const LOOK_EVERY_MS = 3_000;
 const looking = new WeakSet<InspectorModal>();
-
-/** Shows the items as they are now. The selected one stays selected, and open if it was, as long as it is among them. */
-export function showItems(wm: InspectorModal, items: ResourceInspectorItem[]): void {
-  const before = filterInspectorItems(wm.items, wm.query)[wm.selectedIndex];
-  wm.items = items;
-  const shown = filterInspectorItems(items, wm.query);
-  const at = shown.findIndex((item) => item.id === before?.id && item.project === before.project);
-  if (at < 0) wm.readFrom = undefined;
-  wm.selectedIndex = at < 0 ? Math.max(0, Math.min(wm.selectedIndex, shown.length - 1)) : at;
-}
 
 /** While a one-time code waits to be sent and the channel list is open, look whether it has arrived. */
 export function followAccountCodes(tui: TuiSessionState, actions: Pick<TuiSessionActions, 'renderNow'>, wm: InspectorModal): void {

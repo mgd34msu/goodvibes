@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient, type ProgramAccountRef } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, readWholeList, unofferedApprovalText, type GoodVibesClient, type ProgramAccountRef } from '@goodvibes/client-runtime';
 import {
   type ApprovalRecord,
   type ApprovalScope,
@@ -1562,11 +1562,15 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('memory', q ? { initialQuery: q } : undefined);
           return;
         }
-        const res = q
-          ? await callWithAutoEnable<{ memories: Array<{ id: string; title: string; content: string }> }>(ctx, 'mod-memory', 'memory.search', { query: q })
-          : await callWithAutoEnable<{ memories: Array<{ id: string; title: string; content: string }> }>(ctx, 'mod-memory', 'memory.list', {});
-        if (res.memories.length === 0) { ctx.write('No memories found.\n'); return; }
-        for (const m of res.memories.slice(0, 15)) ctx.write(`  [${sanitizeDisplayText(m.id)}] ${sanitizeDisplayText(m.title)}: ${sanitizeDisplayText(m.content).slice(0, 100)}\n`);
+        const memories = await readWholeList(async (offset) => {
+          const res = await callWithAutoEnable<{ memories: Array<{ id: string; title: string; content: string }>; total?: number }>(
+            ctx, 'mod-memory', q ? 'memory.search' : 'memory.list', q ? { query: q, limit: 100, offset } : { limit: 500, offset },
+          );
+          // A daemon up to 4.4.0 gives no total, and only the first ones
+          return { items: res.memories, total: res.total ?? 0 };
+        });
+        if (memories.length === 0) { ctx.write('No memories found.\n'); return; }
+        for (const m of memories) ctx.write(`  [${sanitizeDisplayText(m.id)}] ${sanitizeDisplayText(m.title)}: ${sanitizeDisplayText(m.content).slice(0, 100)}\n`);
       },
     }),
     defineCommand({

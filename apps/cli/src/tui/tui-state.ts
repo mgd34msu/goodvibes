@@ -242,6 +242,8 @@ export type ActiveWorkspaceModal =
       deleteHint?: string | undefined;
       items: ResourceInspectorItem[];
       query: string;
+      /** What the daemon found for a query, best match first, as far as it is read. */
+      found?: { readonly query: string; readonly items: readonly ResourceInspectorItem[]; readonly total: number } | undefined;
       selectedIndex: number;
       /** The selected item is open to be read whole, from this row on. */
       readFrom?: number | undefined;

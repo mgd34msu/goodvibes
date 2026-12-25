@@ -84,8 +84,6 @@ export function LibraryView(props: {
   const [readyTab, setReadyTab] = useState<LibraryTab | null>(null);
 
   const [memQuery, setMemQuery] = useState('');
-  /** What a search found; without one the list of all memories is shown. */
-  const [foundMemories, setFoundMemories] = useState<readonly MemoryItem[] | null>(null);
   const [memTitle, setMemTitle] = useState('');
   const [memContent, setMemContent] = useState('');
 
@@ -153,9 +151,11 @@ export function LibraryView(props: {
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
   };
-  const memoryList = usePagedList<MemoryItem>(client, async (c, { limit, offset }) => {
-    const res = await c.call<{ memories: MemoryItem[]; total?: number }>('memory.list', { limit, offset });
-    // A daemon up to 4.4.0 gives no total, and always the first 500
+  const memoryList = usePagedList<MemoryItem>(client, async (c, { query, ...page }) => {
+    const res = query
+      ? await c.call<{ memories: MemoryItem[]; total?: number }>('memory.search', { query, ...page })
+      : await c.call<{ memories: MemoryItem[]; total?: number }>('memory.list', page);
+    // A daemon up to 4.4.0 gives no total: of the list always the first 500, of a search the 100 best
     return { items: res.memories, total: res.total ?? res.memories.length };
   }, notifyRpcErr);
   const nodeList = usePagedList<KnowledgeNode>(client, async (c, page) => {
@@ -211,7 +211,6 @@ export function LibraryView(props: {
       setConfirmAction(null);
       setDisabledMod(null);
       setReadyTab(null);
-      setFoundMemories(null);
       setNodeTitles([]);
       setSkills([]);
       setSkillPreview(null);
@@ -237,11 +236,9 @@ export function LibraryView(props: {
     setReadyTab(null);
     try {
       if (targetTab === 'memory') {
-        const found = memQuery.trim()
-          ? (await reqClient.call<{ memories: MemoryItem[] }>('memory.search', { query: memQuery.trim() })).memories
-          : await memoryList.reload().then(() => null);
+        const wanted = memQuery.trim();
+        await (wanted === memoryList.shownQuery ? memoryList.reload() : memoryList.search(wanted));
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setFoundMemories(found);
         setReadyTab('memory');
       } else if (targetTab === 'knowledge') {
         await nodeList.reload();
@@ -427,8 +424,8 @@ export function LibraryView(props: {
                   <button type="button" className="gv-btn" onClick={() => void loadActive()}>Search</button>
                 </div>
                 <div className="gv-long-list">
-                  <MemoryRows memories={foundMemories ?? memoryList.items} onDelete={confirmDeleteMemory} />
-                  {!foundMemories && <ListEnd shown={memoryList.items.length} hasMore={memoryList.hasMore} onMore={memoryList.loadMore} />}
+                  <MemoryRows memories={memoryList.items} onDelete={confirmDeleteMemory} />
+                  <ListEnd shown={memoryList.items.length} hasMore={memoryList.hasMore} onMore={memoryList.loadMore} />
                 </div>
               </div>
               {readyTab === 'memory' && (

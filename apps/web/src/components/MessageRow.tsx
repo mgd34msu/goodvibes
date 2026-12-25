@@ -1,4 +1,4 @@
-import { Suspense, lazy, memo, useState, type ReactNode } from 'react';
+import { Suspense, lazy, memo, useEffect, useState, type ReactNode } from 'react';
 import {
   Brain,
   ChevronDown,
@@ -12,7 +12,7 @@ import {
   RotateCcw,
   Volume2,
 } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { formatElapsed, progressText, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord, ToolActivitySummary } from '@goodvibes/contracts';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { useActiveClientStore } from '../lib/client-store.ts';
@@ -69,6 +69,17 @@ function resolveClientHttpBaseUrl(client: GoodVibesClient | null | undefined): s
   }
 }
 
+/** How long a call has been running, by the second. */
+function RunningTime({ since }: { readonly since: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, []);
+  const seconds = Math.floor((now - since) / 1_000);
+  return seconds < 1 ? null : <span>{seconds < 60 ? `${seconds}s` : formatElapsed(seconds * 1_000)}</span>;
+}
+
 export interface ToolCallCardProps {
   readonly tool: ToolActivitySummary;
   readonly expanded: boolean;
@@ -112,11 +123,12 @@ export const ToolCallCard = memo(function ToolCallCard(props: ToolCallCardProps)
           <span className="gv-tool-label">{tool.label}</span>
         </span>
         <span className="gv-tool-right">
-          {durationMs !== null && <span>{durationMs}ms</span>}
+          {durationMs !== null && <span>{formatElapsed(durationMs)}</span>}
+          {tool.status === 'running' && <RunningTime since={tool.startedAt} />}
           <span className="gv-pill">{tool.status}</span>
         </span>
       </button>
-      {tool.status === 'running' && tool.progress && <div className="gv-tool-progress">{tool.progress}</div>}
+      {tool.status === 'running' && tool.progress && <div className="gv-tool-progress">{progressText(tool)}</div>}
       {expanded && (tool.detail || tool.error) && (
         <div className="gv-tool-detail">
           {tool.detail && <pre className="gv-code"><AnsiText text={tool.detail} /></pre>}

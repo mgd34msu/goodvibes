@@ -2,7 +2,9 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
+import { checkConnectionsTo } from './connection-checks.ts';
 import { Pace } from './pace.ts';
+import { unrefTimer } from './spawn.ts';
 
 const RESTRICTED_HOSTS = new Set([
   'localhost',
@@ -564,21 +566,39 @@ function withinLimit<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+export interface PinnedRequestInit {
+  readonly method?: string | undefined;
+  readonly headers?: Record<string, string> | undefined;
+  readonly body?: Uint8Array | string | undefined;
+  readonly signal?: AbortSignal | undefined;
+  /** For a request that waits as long as it takes: it ends when the other side is gone without having said so. */
+  readonly isOpenEnded?: boolean | undefined;
+}
+
+const LOOK_FOR_CONNECTION_MS = 30_000;
+
+function proxyPort(isHttps: boolean): number | undefined {
+  const proxy = isHttps ? process.env['https_proxy'] || process.env['HTTPS_PROXY'] : process.env['http_proxy'] || process.env['HTTP_PROXY'];
+  if (!proxy || !URL.canParse(proxy)) return undefined;
+  const { port, protocol } = new URL(proxy);
+  return Number(port) || (protocol === 'https:' ? 443 : 80);
+}
+
+/** Has the system check the connection once it has been open for a while. Ends with the function it gives back. */
+function keepChecked(address: string, port: number, isHttps: boolean): () => void {
+  const timer = setInterval(() => {
+    if (checkConnectionsTo(address, port, proxyPort(isHttps))) clearInterval(timer);
+  }, LOOK_FOR_CONNECTION_MS);
+  unrefTimer(timer);
+  return () => clearInterval(timer);
+}
+
 /**
  * Perform a single HTTP/HTTPS request pinned to a pre-validated IP address using `node:http`/`node:https`
  * while preserving the original `Host` header, TLS SNI (`servername`), and certificate hostname verification,
  * eliminating DNS-rebinding TOCTOU windows.
  */
-export function pinnedHttpRequest(
-  targetUrl: URL,
-  pinnedAddress: string,
-  init?: {
-    readonly method?: string | undefined;
-    readonly headers?: Record<string, string> | undefined;
-    readonly body?: Uint8Array | string | undefined;
-    readonly signal?: AbortSignal | undefined;
-  },
-): Promise<Response> {
+export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: PinnedRequestInit): Promise<Response> {
   const isHttps = targetUrl.protocol === 'https:';
   const family = pinnedAddress.includes(':') ? 6 : 4;
   const hostname = targetUrl.hostname.replace(/^\[|\]$/g, '');
@@ -624,7 +644,9 @@ export function pinnedHttpRequest(
     let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
     let streamClosed = false;
     let activeRes: http.IncomingMessage | null = null;
+    const endChecks = init?.isOpenEnded ? keepChecked(pinnedAddress, port, isHttps) : undefined;
     const onAbort = (): void => {
+      endChecks?.();
       const abortErr = makeAbortError();
       if (streamController && !streamClosed) {
         streamClosed = true;
@@ -641,6 +663,7 @@ export function pinnedHttpRequest(
       settleReject(abortErr);
     };
     const cleanupAbort = (): void => {
+      endChecks?.();
       init?.signal?.removeEventListener('abort', onAbort);
     };
 
@@ -764,12 +787,7 @@ export function pinnedHttpRequest(
 export async function pinnedHttpRequestAnyAddress(
   targetUrl: URL,
   addresses: readonly string[],
-  init?: {
-    readonly method?: string | undefined;
-    readonly headers?: Record<string, string> | undefined;
-    readonly body?: Uint8Array | string | undefined;
-    readonly signal?: AbortSignal | undefined;
-  },
+  init?: PinnedRequestInit,
 ): Promise<Response> {
   if (addresses.length === 0) {
     throw new Error(`No validated IP addresses available for "${targetUrl.hostname}"`);

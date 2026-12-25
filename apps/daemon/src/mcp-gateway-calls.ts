@@ -14,7 +14,7 @@ interface CallRequest {
 
 export interface GatewayCallContext {
   readonly signal: AbortSignal;
-  readonly onProgress?: ((said: string) => void) | undefined;
+  readonly onProgress?: ((said: string, since?: number) => void) | undefined;
 }
 
 const field = (value: unknown, name: string): unknown =>
@@ -51,12 +51,14 @@ export class GatewayCalls {
     let updates = 0;
     let lastSaid: string | undefined;
     let write: ((event: string) => void) | undefined;
-    const onProgress = (said: string): void => {
-      lastSaid = said;
+    const tell = (message: string): void => {
+      lastSaid = message;
       write?.(`event: message\ndata: ${JSON.stringify({
-        jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress: ++updates, message: said },
+        jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress: ++updates, message },
       })}\n\n`);
     };
+    const onProgress = (said: string, since?: number): void => tell(!said ? 'The server answers again'
+      : since === undefined ? said : `${said} since ${new Date(since).toISOString().slice(11, 16)} UTC`);
 
     const answer = work({ signal: ended.signal, ...(isRpcId(progressToken) ? { onProgress } : {}) })
       .catch((err: unknown) => Response.json({
@@ -88,7 +90,7 @@ export class GatewayCalls {
         life = setInterval(() => write?.(': running\n\n'), SHOW_LIFE_EVERY_MS);
         unrefTimer(life);
         write(': running\n\n');
-        if (lastSaid !== undefined) onProgress(lastSaid);
+        if (lastSaid !== undefined) tell(lastSaid);
         void answer.then((response) => response.text()).then((text) => {
           if (!write) return;
           write(`event: message\ndata: ${text}\n\n`);

@@ -69,8 +69,7 @@ import {
   type McpToolInfo,
 } from './mcp/app-resources.ts';
 import { readMcpToolResult } from './mcp/tool-result.ts';
-import { cpuTimeOfTree, hasWorkedBetween } from './mcp/process-work.ts';
-import { describeMcpProgress, paceProgress } from './mcp/progress.ts';
+import { describeMcpProgress, paceProgress, type CallProgress } from './mcp/progress.ts';
 import { assertNoUnconsumedSecretRefs } from './secret-ref-store.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
@@ -423,15 +422,15 @@ async function readToolList(serverId: string, request: (method: string, params: 
   }
 }
 
-/** A server that is busy with a long call is silent too: only one that says nothing for this long hangs. */
+/** A server without a call that says nothing for this long hangs, and is started again. */
 const HUNG_AFTER_MS = 5 * 60_000;
 
-/** So often a server that is silent during a call is asked whether it is still there. */
+/** So often a server that is silent during a call is asked whether it is still there. Its call goes on either way. */
 const ASK_DURING_CALL_MS = 60_000;
 
 const DEFAULT_REQUEST_LIMIT_MS = 30_000;
 
-/** A tool call has no time limit: it ends with the answer, with the server, or when `signal` says so. */
+/** A tool call has no time limit: it ends with the answer, with the server or its connection, or when `signal` says so. */
 interface RunningCall {
   readonly signal: AbortSignal;
   /** The id of the request it was last sent as. */
@@ -443,6 +442,12 @@ type CallContext = Pick<ToolExecutionContext, 'signal' | 'onProgress'>;
 function whyStopped(signal: AbortSignal): Error {
   return signal.reason instanceof Error ? signal.reason : new Error('The call was stopped');
 }
+
+/** It stood, and then was reset, closed, or given up by the system because nothing answered on the other side. */
+const isConnectionLost = (err: unknown): boolean => err instanceof Error
+  && (('code' in err && err.code === 'ECONNRESET') || err.message === 'Pinned HTTP response stream closed prematurely');
+
+const connectionLostText = (serverId: string): string => `The connection to the MCP server "${serverId}" was lost before the answer came`;
 
 /** The answer to the request `id`, which whoever hears it hands to the entry in `pending`. */
 function waitForAnswer(
@@ -507,10 +512,14 @@ abstract class McpClientBase {
   private toolsChanged = false;
   private isAsking = false;
   private isWaitingForLife = false;
+  private askedForLifeAt = 0;
   private readonly runningCalls = new Set<AbortController>();
   private callWatch?: ReturnType<typeof setInterval> | undefined;
   private callsRunSince = 0;
-  private readonly progressOf = new Map<string, (said: string) => void>();
+  /** Since when it says nothing although it was asked, while a call runs. */
+  private silentSince?: number | undefined;
+  /** By the token a call was sent with. */
+  private readonly progressOf = new Map<string, CallProgress>();
   private lastProgressToken = 0;
 
   constructor(readonly config: McpServerConfig) {
@@ -543,13 +552,19 @@ abstract class McpClientBase {
   }
 
   /**
-   * A request did not get through to the server. A call that runs has a connection of its own, so while there is
-   * one the server only counts as gone when nothing was heard of it for long.
+   * A request did not get through to the server. A call that runs has a connection of its own, and as long as that
+   * stands the server does not count as gone.
    */
   protected reportUnreachable(why: string, ofCall: boolean): void {
-    const isCallLeft = this.runningCalls.size > (ofCall ? 1 : 0);
-    if (isCallLeft && Date.now() - Math.max(this.lastAnswerAt, this.callsRunSince) < HUNG_AFTER_MS) return;
-    this.reportEnd(why);
+    if (this.runningCalls.size <= (ofCall ? 1 : 0)) this.reportEnd(why);
+  }
+
+  /** Anything at all came from the server. */
+  protected heard(): void {
+    this.lastAnswerAt = Date.now();
+    if (this.silentSince === undefined) return;
+    this.silentSince = undefined;
+    for (const call of this.progressOf.values()) call.silent();
   }
 
   protected reportChangedTools(): void {
@@ -559,37 +574,43 @@ abstract class McpClientBase {
 
   /** Every message of the server passes here. */
   protected hear(msg: JsonRpcMessage): void {
-    this.lastAnswerAt = Date.now();
+    this.heard();
     if (msg.id !== undefined) return;
     if (msg.method === 'notifications/tools/list_changed') this.reportChangedTools();
     if (msg.method !== 'notifications/progress') return;
     const params = roundLongNumbers(msg.params);
     if (!isPlainJsonObject(params)) return;
     const said = describeMcpProgress(params);
-    if (said !== undefined) this.progressOf.get(String(params['progressToken']))?.(said);
+    if (said !== undefined) this.progressOf.get(String(params['progressToken']))?.said(said);
   }
 
-  /** What a local server has computed so far, in ms of processor time. */
-  protected async workDone(): Promise<number | undefined> {
-    return undefined;
-  }
-
-  /** The server is silent: from now on it has a while to say anything at all. */
+  /** The server is silent: from now on it has a while to say anything at all. What a call waits for is never given up. */
   protected noticeSilence(): void {
-    if (this.isWaitingForLife || this.closed || this.why !== undefined) return;
-    this.isWaitingForLife = true;
+    if (this.closed || this.why !== undefined) return;
     const since = Date.now();
-    const doneBefore = this.workDone();
+    this.askedForLifeAt = since;
+    if (this.isWaitingForLife) return;
+    this.isWaitingForLife = true;
     void this.askForTools(HUNG_AFTER_MS)
-      .catch(async () => {
-        if (this.lastAnswerAt >= since || Date.now() - since < HUNG_AFTER_MS - 1_000) return;
+      .catch(() => {
         // Many servers do a call in the one thread they answer with, and cannot say a word until it is done.
-        if (this.runningCalls.size > 0 && hasWorkedBetween(await doneBefore, await this.workDone(), Date.now() - since)) return;
-        if (this.lastAnswerAt < since) this.reportEnd(`it has not answered for ${HUNG_AFTER_MS / 60_000} minutes`);
+        if (this.runningCalls.size > 0 || this.lastAnswerAt >= since || Date.now() - since < HUNG_AFTER_MS - 1_000) return;
+        this.reportEnd(`it has not answered for ${HUNG_AFTER_MS / 60_000} minutes`);
       })
       .finally(() => {
         this.isWaitingForLife = false;
       });
+  }
+
+  /** While calls run: a server that is silent is asked, and one that does not answer is said to be silent at its calls. */
+  private watchCalls(): void {
+    const since = Math.max(this.lastAnswerAt, this.callsRunSince);
+    if (Date.now() - since < ASK_DURING_CALL_MS) return;
+    if (this.askedForLifeAt > since) {
+      this.silentSince = since;
+      for (const call of this.progressOf.values()) call.silent(since);
+    }
+    this.noticeSilence();
   }
 
   private async callTool(name: string, args: unknown, { signal, onProgress }: CallContext): Promise<unknown> {
@@ -604,17 +625,19 @@ abstract class McpClientBase {
     signal.addEventListener('abort', onStop, { once: true });
     if (this.runningCalls.size === 0) {
       this.callsRunSince = Date.now();
-      this.callWatch = setInterval(() => {
-        if (Date.now() - Math.max(this.lastAnswerAt, this.callsRunSince) >= ASK_DURING_CALL_MS) this.noticeSilence();
-      }, ASK_DURING_CALL_MS);
+      this.silentSince = undefined;
+      this.callWatch = setInterval(() => this.watchCalls(), ASK_DURING_CALL_MS);
       unrefTimer(this.callWatch);
     }
     this.runningCalls.add(ended);
     const token = onProgress ? String(++this.lastProgressToken) : undefined;
     const progress = onProgress ? paceProgress(onProgress) : undefined;
-    if (token !== undefined && progress) this.progressOf.set(token, progress.said);
+    if (token !== undefined && progress) this.progressOf.set(token, progress);
+    if (this.silentSince !== undefined) progress?.silent(this.silentSince);
     try {
       return await this.sendCall({ name, arguments: args, ...(token !== undefined ? { _meta: { progressToken: token } } : {}) }, call);
+    } catch (err) {
+      throw isConnectionLost(err) ? new Error(connectionLostText(this.config.id)) : err;
     } finally {
       signal.removeEventListener('abort', onStop);
       progress?.end();
@@ -951,16 +974,11 @@ function sendMcpHttpRequest(
     readonly headers: Record<string, string>;
     readonly body?: string | undefined;
     readonly signal?: AbortSignal | undefined;
+    /** A call hangs on it, for as long as that takes. */
+    readonly isOpenEnded?: boolean | undefined;
   },
 ): Promise<Response> {
-  if (fetchImpl === fetch) {
-    return pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
-      method: init.method,
-      headers: init.headers,
-      ...(init.body !== undefined ? { body: init.body } : {}),
-      ...(init.signal !== undefined ? { signal: init.signal } : {}),
-    });
-  }
+  if (fetchImpl === fetch) return pinnedHttpRequestAnyAddress(dest.url, dest.addresses, init);
   return fetchImpl(dest.url.toString(), {
     method: init.method,
     redirect: 'manual',
@@ -1065,13 +1083,6 @@ export class McpStdioPluginClient extends McpClientBase {
 
   protected sendCall(params: unknown, call: RunningCall): Promise<unknown> {
     return this.request('tools/call', params, call);
-  }
-
-  protected override async workDone(): Promise<number | undefined> {
-    const pid = this.proc?.pid;
-    if (pid === undefined) return undefined;
-    return cpuTimeOfTree(pid, (argv) => new Response(Bun.spawn([...argv], { stdin: 'ignore', stdout: 'pipe', stderr: 'ignore' }).stdout).text())
-      .catch(() => undefined);
   }
 
   async start(): Promise<void> {
@@ -1493,6 +1504,7 @@ export class McpHttpSseClient extends McpClientBase {
           Accept: 'text/event-stream',
         }),
         signal: abort.signal,
+        isOpenEnded: true,
       });
       if (r.status >= 300 && r.status < 400) {
         const loc = r.headers.get('location') ?? undefined;
@@ -1597,7 +1609,7 @@ export class McpHttpSseClient extends McpClientBase {
         const { value, done } = await reader.read();
         if (done) break;
         if (!value) continue;
-        this.lastAnswerAt = Date.now();
+        this.heard();
         const events = parser.push(decoder.decode(value, { stream: true }));
         for (const evt of events) {
           if (evt.event === 'endpoint' && !resolvedEndpoint) {
@@ -1632,10 +1644,10 @@ export class McpHttpSseClient extends McpClientBase {
         this.sseAbort = undefined;
         this.messageEndpoint = undefined;
         for (const p of this.pending.values()) {
-          p.reject(new Error(`MCP HTTP+SSE "${this.config.id}" stream closed`));
+          p.reject(new Error(connectionLostText(this.config.id)));
         }
         this.pending.clear();
-        this.reportEnd('it closed the connection');
+        this.reportEnd('the connection was closed');
       }
     }
   }
@@ -1749,6 +1761,7 @@ export class McpHttpSseClient extends McpClientBase {
       }),
       signal,
       body: JSON.stringify(payload),
+      isOpenEnded: true,
     });
     if (resp.status >= 300 && resp.status < 400) {
       const loc = resp.headers.get('location') ?? undefined;
@@ -2052,7 +2065,7 @@ export class McpHttpClient extends McpClientBase {
         const { value, done } = await reader.read();
         if (done) break;
         if (!value) continue;
-        this.lastAnswerAt = Date.now();
+        this.heard();
         for (const evt of parser.push(decoder.decode(value, { stream: true }))) {
           await inspectEvent(evt);
           if (matched) break;
@@ -2098,6 +2111,7 @@ export class McpHttpClient extends McpClientBase {
         method: 'GET',
         headers,
         signal: call ? stopped : AbortSignal.any([stopped, AbortSignal.timeout(DEFAULT_REQUEST_LIMIT_MS)]),
+        isOpenEnded: call !== undefined,
       });
       if (resp.status >= 300 && resp.status < 400) {
         const loc = resp.headers.get('location') ?? undefined;
@@ -2180,6 +2194,7 @@ export class McpHttpClient extends McpClientBase {
         headers: this.buildHeaders(url, method, { name: routingName }),
         signal: AbortSignal.any([this.lifecycleAbort.signal, tooLate]),
         body: JSON.stringify({ jsonrpc: '2.0', id, method, params: payloadParams }),
+        isOpenEnded: call !== undefined,
       });
     } catch (err) {
       if (this.closed || this.lifecycleAbort.signal.aborted) throw err;
@@ -2188,13 +2203,13 @@ export class McpHttpClient extends McpClientBase {
         this.noticeSilence();
         throw new Error(`MCP HTTP "${this.config.id}" request "${method}" timed out after ${timeoutMs}ms`);
       }
-      const why = `it cannot be reached: ${err instanceof Error ? err.message : String(err)}`;
+      const why = isConnectionLost(err) ? 'the connection was lost' : `it cannot be reached: ${err instanceof Error ? err.message : String(err)}`;
       this.reportUnreachable(why, call !== undefined);
-      throw new Error(`MCP server "${this.config.id}" is not running: ${why}`);
+      throw call && isConnectionLost(err) ? err : new Error(`MCP server "${this.config.id}" is not running: ${why}`);
     }
     // A proxy says this of a server behind it that is gone.
     if (resp.status === 502 || resp.status === 503) this.reportUnreachable(`it answered HTTP ${resp.status}`, call !== undefined);
-    else this.lastAnswerAt = Date.now();
+    else this.heard();
 
     if (resp.status >= 300 && resp.status < 400) {
       const loc = resp.headers.get('location') ?? undefined;
@@ -2500,6 +2515,7 @@ export class McpHttpClient extends McpClientBase {
             const { value, done } = await reader.read();
             if (done) break;
             if (!value) continue;
+            this.heard();
             for (const evt of parser.push(decoder.decode(value, { stream: true }))) {
               await handleStandaloneEvent(evt);
             }

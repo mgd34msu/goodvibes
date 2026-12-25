@@ -25,7 +25,7 @@ import type {
   ShellSnapshot,
   TurnUsage,
 } from '@goodvibes/contracts';
-import { addTextPart, addThinkingPart, putPart, settleParts, withToolAttachments } from '@goodvibes/contracts/message-parts';
+import { addTextPart, addThinkingPart, putPart, settleParts, withProgress, withToolAttachments } from '@goodvibes/contracts/message-parts';
 import { nameProgramWork } from '@goodvibes/contracts/programs';
 import { permissionModeToAutonomyLevel } from './runtime-helpers.ts';
 
@@ -1198,7 +1198,7 @@ export function applySessionEvent(
       const updated = prev.map((m) => {
         if (m.turnId !== ev.turnId || m.role !== 'assistant' || !m.tools) return m;
         touchedIds.push(m.id);
-        const tools = m.tools.map((t) => (t.callId === ev.callId && t.status === 'running' ? { ...t, progress: ev.progress } : t));
+        const tools = m.tools.map((t) => (t.callId === ev.callId && t.status === 'running' ? withProgress(t, ev.progress, ev.since) : t));
         return { ...m, tools, updatedAt: Math.max(m.updatedAt, effectiveTs) };
       });
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, touchedIds, eventSeq);
@@ -1217,9 +1217,8 @@ export function applySessionEvent(
         touchedIds.push(m.id);
         const tools = (m.tools ?? []).map((t) => {
           if (t.callId !== ev.callId) return t;
-          const { progress: _over, ...call } = t;
           return {
-            ...call,
+            ...withProgress(t),
             status: ev.status,
             ...(ev.detail !== undefined ? { detail: ev.detail } : {}),
             ...(ev.error !== undefined ? { error: ev.error } : {}),

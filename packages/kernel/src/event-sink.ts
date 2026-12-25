@@ -48,6 +48,7 @@ import {
   foldSearchText,
   holdsEveryTerm,
   permissionModeToAutonomyLevel,
+  withProgress,
   withToolAttachments,
   type AcpAgentRecord,
   type AgentRunRecord,
@@ -1438,7 +1439,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         ).get(event.sessionId, event.turnId);
         if (msgRow?.tools_json) {
           const tools = (JSON.parse(msgRow.tools_json) as ToolActivitySummary[])
-            .map((tool) => (tool.callId === event.callId && tool.status === 'running' ? { ...tool, progress: event.progress } : tool));
+            .map((tool) => (tool.callId === event.callId && tool.status === 'running' ? withProgress(tool, event.progress, event.since) : tool));
           this.db.query('UPDATE messages SET tools_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(tools), now, msgRow.id);
         }
         break;
@@ -1456,9 +1457,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           const tools: ToolActivitySummary[] = msgRow.tools_json ? JSON.parse(msgRow.tools_json) as ToolActivitySummary[] : [];
           const idx = tools.findIndex((t) => t.callId === event.callId);
           if (idx >= 0) {
-            const { progress: _over, ...existing } = tools[idx]!;
             tools[idx] = {
-              ...existing,
+              ...withProgress(tools[idx]!),
               status: event.status,
               finishedAt: event.finishedAt,
               ...(event.detail !== undefined ? { detail: event.detail } : {}),
@@ -2191,6 +2191,14 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       left -= text.length;
     }
     return kept;
+  }
+
+  /** The calls of a turn that still run. */
+  runningCalls(sessionId: string, turnId: string): readonly ToolActivitySummary[] {
+    const row = this.db.query<{ tools_json: string | null }, [string, string]>(
+      "SELECT tools_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant' LIMIT 1",
+    ).get(sessionId, turnId);
+    return (JSON.parse(row?.tools_json ?? '[]') as ToolActivitySummary[]).filter(({ status }) => status === 'running');
   }
 
   /** What a turn's tool calls gave back, for those whose output was kept. */

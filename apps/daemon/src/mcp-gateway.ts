@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import type { PermissionMode, RiskClass } from '@goodvibes/contracts';
+import type { PermissionMode, RiskClass, ToolActivitySummary } from '@goodvibes/contracts';
 import type { DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { parseJsonExactly } from '@goodvibes/redaction';
@@ -239,6 +239,17 @@ function callIdOfProgram(meta: unknown): string | undefined {
   if (!meta || typeof meta !== 'object') return undefined;
   const { callId, 'claudecode/toolUseId': toolUseId, tool_use_id: otherToolUseId } = meta as Record<string, unknown>;
   return [callId, toolUseId, otherToolUseId].find((id): id is string => typeof id === 'string' && id !== '');
+}
+
+/**
+ * The call in the chat, for a program that doesn't say which of its calls it is: the only running one that has the
+ * tool's name. OpenCode 2 uses the tools of servers from code, which it shows as one call named `execute`.
+ */
+function callWithTool(running: readonly ToolActivitySummary[], tool: string): string | undefined {
+  const spelled = tool.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const named = running.filter(({ toolName, label }) => [toolName, label].some((name) => name.includes(tool) || name.includes(spelled)));
+  if (named.length > 0) return named.length === 1 ? named[0]!.callId : undefined;
+  return running.length === 1 && running[0]!.toolName === 'execute' ? running[0]!.callId : undefined;
 }
 
 function readToolNameSuffix(registeredToolName: string, serverName: string): string {
@@ -612,11 +623,12 @@ export class McpUpstreamGateway {
         return jsonRpcError(id, -32602, `Invalid arguments: ${parsedArgs.error.message}`);
       }
       const { activeTurnId } = sess;
-      const shownCallId = callIdOfProgram(params['_meta']);
-      const isShown = activeTurnId !== null && shownCallId !== undefined;
-      const tellProgress = (said: string): void => {
-        onProgress?.(said);
-        if (isShown) this.daemon.engine.emitToolProgress(record.sessionId, activeTurnId, shownCallId, said);
+      let shownCallId = callIdOfProgram(params['_meta']);
+      const tellProgress = (said: string, since?: number): void => {
+        onProgress?.(said, since);
+        if (activeTurnId === null) return;
+        shownCallId ??= callWithTool(this.daemon.sink.runningCalls(record.sessionId, activeTurnId), requestedName);
+        if (shownCallId !== undefined) this.daemon.engine.emitToolProgress(record.sessionId, activeTurnId, shownCallId, said, since);
       };
       const res = await tool.execute(parsedArgs.data, {
         sessionId: record.sessionId,
@@ -624,7 +636,7 @@ export class McpUpstreamGateway {
         ...(wsCtx?.additionalWorkspaceRoots ? { additionalWorkspaceRoots: wsCtx.additionalWorkspaceRoots } : {}),
         ...(wsCtx?.readOnlyWorkspaceRoots ? { readOnlyWorkspaceRoots: wsCtx.readOnlyWorkspaceRoots } : {}),
         signal,
-        ...(onProgress || isShown ? { onProgress: tellProgress } : {}),
+        ...(onProgress || activeTurnId !== null ? { onProgress: tellProgress } : {}),
         exposure: this.daemon.exposure,
         taintLedger: this.daemon.policy.taintLedger,
         requireOsContainment: this.daemon.policy.requiresOsContainment(),

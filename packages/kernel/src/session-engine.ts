@@ -1218,9 +1218,12 @@ export class SessionEngine {
   }
 
   /** Shown at the call as long as it runs. */
-  emitToolProgress(sessionId: string, turnId: string, callId: string, progress: string): void {
+  emitToolProgress(sessionId: string, turnId: string, callId: string, progress: string, since?: number): void {
     if (this.disposed || this.sink.isClosed()) return;
-    this.sink.commit([{ event: { type: 'turn.tool_progress', sessionId, turnId, callId, progress }, sessionId }]);
+    this.sink.commit([{
+      event: { type: 'turn.tool_progress', sessionId, turnId, callId, progress, ...(since !== undefined ? { since } : {}) },
+      sessionId,
+    }]);
   }
 
   emitToolResult(

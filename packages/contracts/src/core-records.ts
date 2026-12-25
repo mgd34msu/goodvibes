@@ -338,6 +338,8 @@ export const ToolActivitySummarySchema = z.object({
   error: z.string().optional(),
   /** How far it is, in one line, while it runs. */
   progress: z.string().optional(),
+  /** Since when that has been so, where the time matters. */
+  progressSince: z.number().int().optional(),
   startedAt: z.number().int(),
   finishedAt: z.number().int().optional(),
   /** What it gave back, when that was kept; `session.toolOutputs` has the text. */

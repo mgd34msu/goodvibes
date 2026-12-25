@@ -1,6 +1,6 @@
 import { shownMessage, type ApprovalRecord, type AutonomyLevel, type FleetNodeRecord, type PermissionMode, type QueuedMessageRecord } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { approvalChoices, approvalDetailLabel } from '@goodvibes/client-runtime';
+import { approvalChoices, approvalDetailLabel, formatElapsed } from '@goodvibes/client-runtime';
 import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import {
@@ -49,7 +49,6 @@ import {
   type TuiThemePalette,
   type TuiThemeTokens,
 } from './themes.ts';
-import { formatElapsed } from './tool-words.ts';
 import { fitDisplayWidth, getDisplayWidth, segmentGraphemes, stripAnsi, truncateDisplay, wrapAnsiLine, wrapAnsiLineDetailed } from './width.ts';
 import { computeWrappedTranscriptRows, TranscriptWrapCache, type TranscriptRow, type WrapCacheStats, type WrappedTranscriptRow } from './wrap-cache.ts';
 

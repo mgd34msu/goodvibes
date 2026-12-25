@@ -5,6 +5,8 @@ const MAX_SAID_CHARS = 200;
 /** Updates of a call that come faster than this are left out, except the last one. */
 const PROGRESS_EVERY_MS = 1_000;
 
+const NO_ANSWER = 'No answer from the server';
+
 const numberText = (value: number): string => String(Math.round(value * 100) / 100);
 
 /** How far a call is, in one line, from what a server says in `notifications/progress`. */
@@ -21,10 +23,18 @@ export function describeMcpProgress(params: unknown): string | undefined {
   return text ? text.slice(0, MAX_SAID_CHARS) : undefined;
 }
 
+export interface CallProgress {
+  readonly said: (text: string) => void;
+  /** The server has been silent since then, or, without a time, it says something again. */
+  readonly silent: (since?: number) => void;
+  readonly end: () => void;
+}
+
 /** Passes on the first update at once and then one a second at most; the newest one is never lost. */
-export function paceProgress(tell: (said: string) => void): { readonly said: (text: string) => void; readonly end: () => void } {
+export function paceProgress(tell: (said: string, since?: number) => void): CallProgress {
   let last: string | undefined;
   let next: string | undefined;
+  let isSilent = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const pass = (): void => {
     timer = undefined;
@@ -39,6 +49,12 @@ export function paceProgress(tell: (said: string) => void): { readonly said: (te
     said: (text) => {
       next = text;
       if (timer === undefined) pass();
+    },
+    silent: (since) => {
+      if (isSilent === (since !== undefined)) return;
+      isSilent = since !== undefined;
+      if (since === undefined) tell(last ?? '');
+      else tell(NO_ANSWER, since);
     },
     end: () => clearTimeout(timer),
   };

@@ -274,7 +274,9 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     sessionId: z.string(),
     turnId: z.string(),
     callId: z.string(),
+    /** Empty when there is nothing to say any more. */
     progress: z.string(),
+    since: z.number().int().optional(),
   }),
   z.object({
     type: z.literal('turn.tool_result'),

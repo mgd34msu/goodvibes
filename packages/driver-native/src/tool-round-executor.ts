@@ -555,7 +555,7 @@ export async function executeToolCallRound(
                   ...(readOnlyWorkspaceRoots && readOnlyWorkspaceRoots.length > 0 ? { readOnlyWorkspaceRoots } : {}),
                   ...(isReadOnlySession?.() ? { isReadOnlySession: true } : {}),
                   signal,
-                  onProgress: (said) => callbacks.onToolProgress?.(item.callId, said),
+                  onProgress: (said, since) => callbacks.onToolProgress?.(item.callId, said, since),
                   exposure,
                   taintLedger,
                   judgmentPort: typeof judgmentPort === 'function' ? judgmentPort() : judgmentPort,

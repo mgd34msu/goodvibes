@@ -210,8 +210,8 @@ export interface ToolExecutionContext {
   readonly workspaceRoot: string;
   /** Set for a tool that a script calls: the script gets the text, its caller the pictures and files. */
   readonly passFiles?: ((given: Pick<ToolRunOutput, 'images' | 'files'>) => void) | undefined;
-  /** Shows at the call, in one line, how far the tool is. */
-  readonly onProgress?: ((said: string) => void) | undefined;
+  /** Shows at the call, in one line, how far the tool is, and since when, where the time matters; empty text takes it away. */
+  readonly onProgress?: ((said: string, since?: number) => void) | undefined;
   /** Optional attached workspace roots permitted for multi-repo sessions. */
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   /** Optional read-only workspace roots that may be read/searched but NEVER written. */

@@ -215,8 +215,8 @@ export interface DriverTurnCallbacks {
   readonly onDelta: (delta: string) => void;
   readonly onThinkingDelta?: ((delta: string) => void) | undefined;
   readonly onToolCall: (tool: ToolActivitySummary) => void;
-  /** How far a call that still runs is, in one line. */
-  readonly onToolProgress?: ((callId: string, progress: string) => void) | undefined;
+  /** How far a call that still runs is, in one line, and since when, where the time matters; empty when there is nothing to say any more. */
+  readonly onToolProgress?: ((callId: string, progress: string, since?: number) => void) | undefined;
   readonly onToolResult:
     | ((
         callId: string,

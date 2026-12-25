@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
@@ -20,6 +21,8 @@ import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import {
   acquireHomeSingleWriterLock,
+  CORE_MIGRATIONS,
+  getSchemaVersion,
   HomeLockBusyError,
   HomeLockUnavailableError,
   type HeldHomeLock,
@@ -71,6 +74,7 @@ export interface BackupImportOptionsLike {
   readonly secretsStoreOptions?: {
     readonly keychainRunner?: ContainedKeychainCommandRunner | undefined;
   } | undefined;
+  readonly checkDatabase?: ((dbPath: string) => void | Promise<void>) | undefined;
 }
 
 export interface BackupImportResultLike {
@@ -130,6 +134,21 @@ export function resolveBackupVaultOptions(
     ...(keyStorage !== undefined ? { importKeyStorage: keyStorage } : {}),
     importSecretsStoreOptions: { keychainRunner },
   };
+}
+
+/** A newer GoodVibes may have changed how its data is stored; this one would then refuse to start on it. */
+async function assertBackupIsNotNewer(dbPath: string): Promise<void> {
+  const { DAEMON_MIGRATIONS } = await import('@goodvibes/daemon');
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    for (const [namespace, known] of [['core', CORE_MIGRATIONS], ['daemon', DAEMON_MIGRATIONS]] as const) {
+      if (getSchemaVersion(db, namespace) > Math.max(...known.map((migration) => migration.version))) {
+        throw new Error('This backup was made by a newer version of GoodVibes. Update GoodVibes here first. Nothing has been changed.');
+      }
+    }
+  } finally {
+    db.close();
+  }
 }
 
 const MAX_SECRET_FILE_BYTES = 64 * 1024;
@@ -748,6 +767,7 @@ export async function runBackupCommand(
           passphrase: capturedPassphrase,
           mode: effectiveMode,
           force,
+          checkDatabase: assertBackupIsNotNewer,
           ...(vaultOpts.importKeyStorage !== undefined ? { keyStorage: vaultOpts.importKeyStorage } : {}),
           ...(vaultOpts.importSecretsStoreOptions !== undefined ? { secretsStoreOptions: vaultOpts.importSecretsStoreOptions } : {}),
         });
@@ -948,6 +968,7 @@ export async function runBackupCommand(
           passphrase: capturedPassphrase,
           mode: effectiveMode,
           force,
+          checkDatabase: assertBackupIsNotNewer,
           ...(vaultOpts.importKeyStorage !== undefined ? { keyStorage: vaultOpts.importKeyStorage } : {}),
           ...(vaultOpts.importSecretsStoreOptions !== undefined ? { secretsStoreOptions: vaultOpts.importSecretsStoreOptions } : {}),
         });

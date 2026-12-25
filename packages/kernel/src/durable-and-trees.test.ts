@@ -158,9 +158,12 @@ describe('Kernel: multi-repo workspaces, checkpoints, durable suspensions/signal
     const sink2 = new EventSink(dbPath);
     try {
       expect(sink2.getActiveSuspension('sess_dur')?.id).toBe(suspId);
-      const consumed = sink2.consumeTurnSignal('sess_dur', 'approval_ready', 2_100);
-      expect(consumed?.deliveredAt).toBe(2_100);
-      expect(sink2.consumeTurnSignal('sess_dur', 'approval_ready', 2_200)).toBeUndefined();
+      const repeat = { sessionId: 'sess_dur', signalName: 'approval_ready', idempotencyKey: 'idem-sig-1', payload: {} };
+      const { signal } = sink2.recordTurnSignal(repeat);
+      expect(signal.deliveredAt).toBeUndefined();
+      expect(sink2.markTurnSignalDelivered(signal.id, 2_100)).toBe(true);
+      expect(sink2.markTurnSignalDelivered(signal.id, 2_200)).toBe(false);
+      expect(sink2.recordTurnSignal(repeat).signal.deliveredAt).toBe(2_100);
 
       const resumed = sink2.resumeSuspension(suspId, { resumedAt: 2_200, resumedBy: 'signal', signalName: 'approval_ready' });
       expect(resumed?.status).toBe('resumed');

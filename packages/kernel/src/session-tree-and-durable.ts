@@ -448,26 +448,11 @@ export function recordTurnSignalInDb(
   });
 }
 
-export function consumeTurnSignalInDb(
-  db: Database,
-  sessionId: string,
-  signalName: string,
-  deliveredAt = Date.now(),
-): TurnSignalRecord | undefined {
-  return db.transaction(() => {
-    const row = db.query<RawTurnSignalRow, [string, string]>(
-      'SELECT * FROM turn_signals WHERE session_id = ? AND signal_name = ? AND delivered_at IS NULL ORDER BY created_at ASC, rowid ASC LIMIT 1',
-    ).get(sessionId, signalName);
-    if (!row) return undefined;
-    const res = db.query(
-      'UPDATE turn_signals SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL',
-    ).run(deliveredAt, row.id);
-    if (res.changes === 0) return undefined;
-    return {
-      ...rowToTurnSignal(row),
-      deliveredAt,
-    };
-  })();
+/** Keeps that this signal has woken what waited for it. False when it had done so before. */
+export function markTurnSignalDeliveredInDb(db: Database, signalId: string, deliveredAt = Date.now()): boolean {
+  return db.query(
+    'UPDATE turn_signals SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL',
+  ).run(deliveredAt, signalId).changes > 0;
 }
 
 // ---------------------------------------------------------------------------

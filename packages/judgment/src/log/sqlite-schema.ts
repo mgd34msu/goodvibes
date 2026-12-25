@@ -1,17 +1,8 @@
-import {
-  chmodSync,
-  closeSync,
-  constants as fsConstants,
-  existsSync,
-  fchmodSync,
-  fstatSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-} from 'node:fs';
+import { existsSync, lstatSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
 import type { Database } from 'bun:sqlite';
+import { chmodPrivateFile } from '@goodvibes/sandbox';
 
 /**
  * bun:sqlite is a Bun-only builtin, and a static import of it makes the whole
@@ -171,37 +162,9 @@ function assertNoSymlinkForSqlitePaths(dbPath: string): void {
   }
 }
 
-function chmodPrivateSqliteFile(filePath: string): void {
-  if (process.platform === 'win32' || !existsSync(filePath)) return;
-  if (fsConstants.O_NOFOLLOW !== undefined) {
-    try {
-      const fd = openSync(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0));
-      try {
-        if (fstatSync(fd).isFile()) {
-          fchmodSync(fd, 0o600);
-        }
-      } finally {
-        closeSync(fd);
-      }
-      return;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === 'ELOOP' || code === 'EMLINK' || code === 'ENOENT' || code === 'ENXIO') return;
-    }
-  }
-  try {
-    const st = lstatSync(filePath);
-    if (!st.isSymbolicLink() && st.isFile()) {
-      chmodSync(filePath, 0o600);
-    }
-  } catch {
-    // Ignore on filesystems without POSIX chmod
-  }
-}
-
 function chmodPrivateSqliteFiles(dbPath: string): void {
   for (const candidate of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
-    chmodPrivateSqliteFile(candidate);
+    chmodPrivateFile(candidate);
   }
 }
 

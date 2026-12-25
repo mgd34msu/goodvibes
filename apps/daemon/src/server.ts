@@ -13,7 +13,7 @@ import {
 } from '@goodvibes/contracts';
 import { ProgramSetups, stopLeftoverPrograms } from '@goodvibes/driver-core';
 import type { ContextEditEntry, DecisionRouterTier } from '@goodvibes/driver-native';
-import type { FleetCoordinator } from '@goodvibes/fleet';
+import { PausedSessions, type FleetCoordinator } from '@goodvibes/fleet';
 import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
 import { SqliteDecisionLog } from '@goodvibes/judgment';
 import {
@@ -143,6 +143,7 @@ import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { projectOfFolder } from './work-project.ts';
 
 export {
+  DAEMON_MIGRATIONS,
   bindDualStackLoopbackCallbackServer,
   isValidWildcardOriginPattern,
   ownBrowserOrigins,
@@ -309,6 +310,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     bootTimer.startPhase('vaultMs');
     const secrets = await EncryptedSecretsStore.open(dataDir, {
       keychainRunner: createContainedKeychainRunner(),
+      needsKeyAtEveryStart: true,
       ...(options.keyStorage !== undefined ? { keyStorage: options.keyStorage } : {}),
     });
     bootTimer.endPhase('vaultMs');
@@ -465,7 +467,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       }
     }
 
-    const pausedFleetSessions = new Set<string>();
+    const pausedFleetSessions = new PausedSessions(sink);
     const engine = new SessionEngine(sink, policy, {
       isSessionPaused: (sessionId) => pausedFleetSessions.has(sessionId),
       deferOutboxDrain: true,

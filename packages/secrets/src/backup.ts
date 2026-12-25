@@ -2,12 +2,19 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import {
   chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync,
-  renameSync, rmSync, type Stats,
+  rmdirSync, rmSync, type Stats,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import type { CredentialScopeClass } from '@goodvibes/policy';
+import {
+  commitHomeReplacement,
+  dropHomeReplacement,
+  finishHomeReplacement,
+  HOME_REPLACEMENT_NAMES,
+  prepareHomeReplacement,
+} from '@goodvibes/sandbox';
 import {
   assertNotSymlinkIfExists,
   copyFileNoFollow,
@@ -24,14 +31,13 @@ import {
   MAX_BACKUP_HEADER_BYTES,
   readRegularFileNoFollow,
   sealEncryptedBackupArchive,
-  syncDirBestEffort,
   unsealEncryptedBackupArchive,
   validateKdfN,
   writeFileAtomicPrivateNoFollow,
   type ParsedTarEntry,
   type TarEntryInput,
 } from './backup-archive.ts';
-import { EncryptedSecretsStore, type EncryptedSecretsStoreAsyncOptions, type MasterKeyStorageMode } from './index.ts';
+import { EncryptedSecretsStore, resolveKeyStorageMode, type EncryptedSecretsStoreAsyncOptions, type MasterKeyStorageMode } from './index.ts';
 import {
   createPlatformAsyncOsKeychainBackend,
   zeroBuffer,
@@ -106,10 +112,15 @@ export function isCloneModeExcludedVaultKey(key: string): boolean {
   return CLONE_MODE_EXCLUDED_VAULT_PREFIXES.some((prefix) => lower.startsWith(prefix));
 }
 
+/** What an import replaces as a whole: the old one goes even when the backup has none. Other files stay unless the backup has them. */
+const REPLACED_HOME_FILES: readonly string[] = [
+  'goodvibes.db', 'decisions.db', 'secrets.enc', 'secrets.key', 'secrets.key.meta', 'secrets.key.dpapi',
+];
+
 const FORBIDDEN_TOP_LEVEL_NAMES: ReadonlySet<string> = new Set([
   'secrets.enc', 'secrets.key', 'secrets.key.meta', 'secrets.key.dpapi',
   'secrets.lock.sqlite', 'secrets.init.lock.sqlite', 'daemon.json', 'lifecycle.json',
-  'locks', 'cache', 'worktrees', 'backups',
+  'locks', 'cache', 'worktrees', 'backups', ...HOME_REPLACEMENT_NAMES,
 ]);
 
 const OUTBOX_EXPORT_QUARANTINE_ERROR = 'Quarantined during backup export (outcome unknown)';
@@ -173,6 +184,8 @@ export interface ImportEncryptedHomeBackupOptions {
   readonly force?: boolean | undefined;
   readonly keyStorage?: MasterKeyStorageMode | undefined;
   readonly secretsStoreOptions?: Omit<EncryptedSecretsStoreAsyncOptions, 'keyStorage'> | undefined;
+  /** Throws when this GoodVibes could not work with the backup's `goodvibes.db`. Called before anything is replaced. */
+  readonly checkDatabase?: ((dbPath: string) => void | Promise<void>) | undefined;
 }
 
 export interface ImportEncryptedHomeBackupResult {
@@ -576,6 +589,7 @@ export async function exportEncryptedHomeBackup(
   let portableVaultBuf: Buffer | null = null;
 
   try {
+    if (releaseLock) finishHomeReplacement(canonicalDataDir);
     const entries: TarEntryInput[] = [];
     const includedDatabases: string[] = [];
     const includedFiles: string[] = [];
@@ -585,7 +599,7 @@ export async function exportEncryptedHomeBackup(
     // 1. Export portable secrets vault (in-memory decrypt, NEVER copying secrets.key*)
     const vaultEntries: PortableVaultEntry[] = [];
     if (existsSync(join(canonicalDataDir, 'secrets.enc'))) {
-      const store = await EncryptedSecretsStore.open(canonicalDataDir, opts.secretsStoreOptions);
+      const store = await EncryptedSecretsStore.open(canonicalDataDir, { ...opts.secretsStoreOptions, leaveKeyInPlace: true });
       try {
         for (const meta of store.list()) {
           const val = store.get(meta.key);
@@ -710,6 +724,7 @@ export async function importEncryptedHomeBackup(
     if (!targetSt.isDirectory()) {
       throw new Error(`Backup import target "${resolvedTargetDir}" exists and is not a directory`);
     }
+    finishHomeReplacement(resolvedTargetDir);
     if (readdirSync(resolvedTargetDir).length > 0 && opts.force !== true) {
       throw new Error(
         `Refusing to import backup into non-empty target directory "${resolvedTargetDir}" without force: true`,
@@ -717,8 +732,30 @@ export async function importEncryptedHomeBackup(
     }
   }
 
+  const sOpts = opts.secretsStoreOptions;
+  const keychain = sOpts?.asyncKeychain ?? sOpts?.keychain ?? createPlatformAsyncOsKeychainBackend({
+    dataDir: resolvedTargetDir,
+    runner: sOpts?.asyncKeychainRunner ?? sOpts?.keychainRunner,
+    ...(sOpts?.platform !== undefined ? { platform: sOpts.platform } : {}),
+    ...(sOpts?.env !== undefined ? { env: sOpts.env } : {}),
+  });
+  if (
+    opts.force === true
+    && !(sOpts?.asyncKeychain || sOpts?.keychain || sOpts?.asyncKeychainRunner || sOpts?.keychainRunner)
+    && opts.keyStorage !== 'file'
+    && existsSync(join(resolvedTargetDir, 'secrets.key.meta'))
+  ) {
+    throw new Error(
+      `Cannot force-overwrite keychain-backed vault in "${resolvedTargetDir}" without an OS keychain backend or runner (provide secretsStoreOptions.keychainRunner/asyncKeychainRunner, or set keyStorage: "file" explicitly).`,
+    );
+  }
+  const isKeychainEnforced = resolveKeyStorageMode({ keyStorage: opts.keyStorage, env: sOpts?.env }) === 'keychain';
+  if (isKeychainEnforced && !(await keychain?.isAvailable())) {
+    throw new Error('OS keychain is unavailable while keyStorage="keychain" is enforced. Nothing has been changed.');
+  }
+
   const raw = readRegularFileNoFollow(resolvedInFile, MAX_BACKUP_DECOMPRESSED_BYTES + MAX_BACKUP_HEADER_BYTES + 1024);
-  let stagingDir: string | null = null;
+  let isPreparing = false;
   const buffersToZero: Buffer[] = [];
 
   try {
@@ -756,15 +793,10 @@ export async function importEncryptedHomeBackup(
       throw new Error(`Refused unexpected top-level entry in backup archive: "${entry.path}"`);
     }
 
-    // 2. Extract into private 0700 staging directory
-    const targetParent = dirname(resolvedTargetDir);
-    if (!existsSync(targetParent)) {
-      mkdirSync(targetParent, { recursive: true, mode: 0o700 });
-    }
-    stagingDir = mkdtempSync(join(targetParent, '.gvbackup-import-'));
-    try { chmodSync(stagingDir, 0o700); } catch { /* ignore */ }
-    const stagedHomeDir = join(stagingDir, 'home');
-    ensurePrivateDirectory(stagedHomeDir);
+    // 2. Write the new files into a private folder inside targetDir. Until step 5 nothing of the old data is touched.
+    ensurePrivateDirectory(resolvedTargetDir);
+    isPreparing = true;
+    const stagedHomeDir = prepareHomeReplacement(resolvedTargetDir);
 
     const restoredDatabases: string[] = [];
     const restoredFiles: string[] = [];
@@ -810,6 +842,7 @@ export async function importEncryptedHomeBackup(
 
     const stagedGoodvibesDb = join(stagedHomeDir, 'goodvibes.db');
     if (existsSync(stagedGoodvibesDb)) {
+      await opts.checkDatabase?.(stagedGoodvibesDb);
       const gdb = new Database(stagedGoodvibesDb);
       try {
         gdb.exec('PRAGMA trusted_schema = OFF;');
@@ -844,102 +877,8 @@ export async function importEncryptedHomeBackup(
       }
     }
 
-    // 4. Commit staged home files into targetDir
-    ensurePrivateDirectory(resolvedTargetDir);
-    if (opts.force === true) {
-      // Clear any prior OS keychain master-key slot bound to targetDir before wiping secrets.key.meta
-      // so force-restoring an empty vault never leaves an orphaned master key in the OS keychain.
-      const sOpts = opts.secretsStoreOptions;
-      const effectiveKeyStorage = opts.keyStorage;
-      const hasInjectedKeychainOrRunner = Boolean(
-        sOpts?.asyncKeychain
-        || sOpts?.keychain
-        || sOpts?.asyncKeychainRunner
-        || sOpts?.keychainRunner,
-      );
-      if (
-        !hasInjectedKeychainOrRunner
-        && effectiveKeyStorage !== 'file'
-        && existsSync(join(resolvedTargetDir, 'secrets.key.meta'))
-      ) {
-        throw new Error(
-          `Cannot force-overwrite keychain-backed vault in "${resolvedTargetDir}" without an OS keychain backend or runner (provide secretsStoreOptions.keychainRunner/asyncKeychainRunner, or set keyStorage: "file" explicitly).`,
-        );
-      }
-      try {
-        if (sOpts?.asyncKeychain) {
-          if (await sOpts.asyncKeychain.isAvailable()) {
-            await sOpts.asyncKeychain.deleteMasterKey();
-          }
-        } else if (sOpts?.keychain) {
-          if (sOpts.keychain.isAvailable()) {
-            sOpts.keychain.deleteMasterKey();
-          }
-        } else if (sOpts?.asyncKeychainRunner || sOpts?.keychainRunner) {
-          const kc = createPlatformAsyncOsKeychainBackend({
-            dataDir: resolvedTargetDir,
-            runner: sOpts.asyncKeychainRunner ?? sOpts.keychainRunner,
-            ...(sOpts.platform !== undefined ? { platform: sOpts.platform } : {}),
-            ...(sOpts.env !== undefined ? { env: sOpts.env } : {}),
-          });
-          if (kc && await kc.isAvailable()) {
-            await kc.deleteMasterKey();
-          }
-        }
-      } catch {
-        // Best-effort keychain cleanup when a backend/runner is configured; file-level wipe continues below
-      }
-      for (const name of [
-        'goodvibes.db', 'goodvibes.db-wal', 'goodvibes.db-shm', 'goodvibes.db-journal',
-        'decisions.db', 'decisions.db-wal', 'decisions.db-shm', 'decisions.db-journal',
-        'secrets.enc', 'secrets.key', 'secrets.key.meta', 'secrets.key.dpapi',
-      ]) {
-        const p = join(resolvedTargetDir, name);
-        assertNotSymlinkIfExists(p);
-        rmSync(p, { force: true });
-      }
-    }
-
-    const moveFileAtomicallyWithExdev = (srcItem: string, dstItem: string): void => {
-      assertNotSymlinkIfExists(dstItem);
-      try {
-        renameSync(srcItem, dstItem);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code !== 'EXDEV') {
-          throw err;
-        }
-        const tmpDst = `${dstItem}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`;
-        try {
-          copyFileNoFollow(srcItem, tmpDst);
-          try { chmodSync(tmpDst, 0o600); } catch { /* ignore */ }
-          renameSync(tmpDst, dstItem);
-          rmSync(srcItem, { force: true });
-        } catch (copyErr) {
-          try { rmSync(tmpDst, { force: true }); } catch { /* ignore */ }
-          throw copyErr;
-        }
-      }
-      try { chmodSync(dstItem, 0o600); } catch { /* ignore */ }
-    };
-
-    const moveTreeIntoTarget = (srcRoot: string, dstRoot: string): void => {
-      for (const name of readdirSync(srcRoot)) {
-        const srcItem = join(srcRoot, name);
-        const dstItem = join(dstRoot, name);
-        const st = lstatSync(srcItem);
-        if (st.isDirectory()) {
-          ensurePrivateDirectory(dstItem);
-          moveTreeIntoTarget(srcItem, dstItem);
-        } else if (st.isFile()) {
-          moveFileAtomicallyWithExdev(srcItem, dstItem);
-        }
-      }
-    };
-    moveTreeIntoTarget(stagedHomeDir, resolvedTargetDir);
-    syncDirBestEffort(resolvedTargetDir);
-
-    // 5. Filter host-bound cryptographic identities in clone mode, then mint a fresh local
-    //    32-byte master key bound to targetDir & re-encrypt all imported secrets.
+    // 4. Filter host-bound cryptographic identities in clone mode, then mint a fresh local
+    //    32-byte master key & re-encrypt all imported secrets beside the other new files.
     const strippedHostBoundVaultKeys: string[] = [];
     const entriesToImport: PortableVaultEntry[] = [];
     for (const entry of portableVaultEntries) {
@@ -951,17 +890,34 @@ export async function importEncryptedHomeBackup(
     }
 
     if (entriesToImport.length > 0) {
-      const targetStore = await EncryptedSecretsStore.open(resolvedTargetDir, {
-        ...opts.secretsStoreOptions,
-        ...(opts.keyStorage !== undefined ? { keyStorage: opts.keyStorage } : {}),
-      });
+      // The key goes into `secrets.key`, where every service can read it. One that has an OS keychain moves it there itself.
+      const newVault = new EncryptedSecretsStore(stagedHomeDir, { keyStorage: 'file' });
       try {
         for (const entry of entriesToImport) {
-          targetStore.set(entry.key, entry.value, entry.scope);
+          newVault.set(entry.key, entry.value, entry.scope);
         }
       } finally {
-        targetStore.dispose();
+        newVault.dispose();
       }
+      rmSync(join(stagedHomeDir, 'secrets.lock.sqlite'), { force: true });
+    }
+
+    // 5. Everything is there and has been checked: replace the old data in one step
+    const superseded = REPLACED_HOME_FILES.filter((name) => !existsSync(join(stagedHomeDir, name)));
+    commitHomeReplacement(resolvedTargetDir, superseded.flatMap(
+      (name) => (name.endsWith('.db') ? [name, `${name}-wal`, `${name}-shm`, `${name}-journal`] : [name]),
+    ));
+
+    if (opts.force === true) {
+      // The key of the vault that was replaced is of no more use in the OS keychain.
+      try {
+        if (await keychain?.isAvailable()) await keychain?.deleteMasterKey();
+      } catch {
+        // Best-effort: the vault does not refer to it any more
+      }
+    }
+    if (isKeychainEnforced && entriesToImport.length > 0) {
+      (await EncryptedSecretsStore.open(resolvedTargetDir, { ...sOpts, keyStorage: 'keychain' })).dispose();
     }
 
     return {
@@ -982,8 +938,11 @@ export async function importEncryptedHomeBackup(
     for (const buf of buffersToZero) {
       zeroBuffer(buf);
     }
-    if (stagingDir) {
-      try { rmSync(stagingDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    if (isPreparing) {
+      try {
+        dropHomeReplacement(resolvedTargetDir);
+        if (!targetSt && readdirSync(resolvedTargetDir).length === 0) rmdirSync(resolvedTargetDir);
+      } catch { /* the next one to claim the folder drops it */ }
     }
   }
 }

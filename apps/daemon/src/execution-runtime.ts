@@ -156,6 +156,11 @@ export interface DaemonExecutionRuntime {
   readonly dispose: () => Promise<void>;
 }
 
+/** What is sent after a signal when whoever waited for it left no message of their own. */
+export function promptOfSignal(signalName: string, payload: unknown): string {
+  return `[Resumed from signal "${signalName}"] Payload: ${payload === undefined ? '{}' : JSON.stringify(payload).slice(0, 2_000)}`;
+}
+
 const SUSPENSION_WAKEUP_OUTBOX_KIND = 'turn.suspension.wakeup';
 const SUSPENSION_POLL_CAP_MS = 30_000;
 
@@ -816,21 +821,16 @@ export function createDaemonExecutionRuntime(
         }
       }
       if (!resumePrompt && opts?.signalName) {
-        const payloadSnippet =
-          opts.signalPayload !== undefined
-            ? JSON.stringify(opts.signalPayload).slice(0, 2_000)
-            : '{}';
-        resumePrompt = `[Resumed from signal "${opts.signalName}"] Payload: ${payloadSnippet}`;
+        resumePrompt = promptOfSignal(opts.signalName, opts.signalPayload);
       } else if (!resumePrompt && opts?.resumedBy === 'timer') {
         resumePrompt = `[Resumed after durable suspension "${suspension.reason}"]`;
       }
-      let turnTriggered = false;
-      if (resumePrompt && sess.status === 'idle' && !daemon.pausedFleetSessions.has(sess.id)) {
-        const ov = daemon.engine.getSessionOverrides(sess.id);
-        daemon.engine.sendMessage(sess.id, resumePrompt, { explicitOwnerTurn: ov?.turnInputParty?.party !== 'other' });
-        turnTriggered = true;
-      }
-      return { resumed: true, turnTriggered };
+      if (!resumePrompt) return { resumed: true, turnTriggered: false };
+      // In a session that is paused the message waits in the queue.
+      const explicitOwnerTurn = daemon.engine.getSessionOverrides(sess.id)?.turnInputParty?.party !== 'other';
+      const sent = daemon.externalProtocols?.sendAfterWait(suspension, resumePrompt, explicitOwnerTurn)
+        ?? daemon.engine.sendMessage(sess.id, resumePrompt, { explicitOwnerTurn });
+      return { resumed: true, turnTriggered: sent.turnId !== undefined };
     } finally {
       resumingSuspensions.delete(suspension.id);
     }

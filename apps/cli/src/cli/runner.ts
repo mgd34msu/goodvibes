@@ -173,6 +173,17 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     if (earlyResult.kind === 'exit') return earlyResult.exitCode;
     parsed = earlyResult.parsed;
 
+    const { isHomeReplacementReady } = await import('@goodvibes/sandbox');
+    if (isHomeReplacementReady(dataDir)) {
+      // A backup import was cut off: claiming the home folder finishes it. When someone else has claimed it, they do.
+      const { acquireHomeSingleWriterLock, HomeLockBusyError } = await import('@goodvibes/kernel');
+      try {
+        acquireHomeSingleWriterLock(dataDir).release();
+      } catch (err) {
+        if (!(err instanceof HomeLockBusyError)) throw err;
+      }
+    }
+
     if (parsed.command === 'plugin' || parsed.command === 'mcp') {
       const { handlePreDaemonMcpAndPluginCommand } = await import('./cmd-mcp.ts');
       const preMcpExit = await handlePreDaemonMcpAndPluginCommand({ parsed, options, cwd, dataDir, out, errOut });

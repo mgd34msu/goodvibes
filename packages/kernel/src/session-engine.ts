@@ -827,7 +827,7 @@ export class SessionEngine {
   /** Starts a turn that goes on with work that was cut off; false when the session cannot take one now. */
   continueWork(sessionId: string, content: string, explicitOwnerTurn: boolean, continuation: TurnContinuation): boolean {
     const session = this.sink.getSession(sessionId);
-    if (session?.status !== 'idle' || session.activeTurnId || this.isSessionPaused?.(sessionId)) return false;
+    if (session?.status !== 'idle' || session.activeTurnId || this.isSessionPaused?.(sessionId) || this.isSessionTerminated?.(sessionId)) return false;
     this.startTurnInternal(session, content, undefined, explicitOwnerTurn, undefined, continuation);
     return true;
   }

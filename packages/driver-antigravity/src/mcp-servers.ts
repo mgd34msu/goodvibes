@@ -4,7 +4,7 @@
  */
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { askLocalPort } from './local-port.ts';
+import { askLocalPort } from '@goodvibes/driver-core';
 
 const WAIT_LIMIT_MS = 10_000;
 /** The answer comes from this machine and costs next to nothing, so it is asked for often. */

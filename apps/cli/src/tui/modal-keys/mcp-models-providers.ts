@@ -14,7 +14,7 @@ import {
   type ProviderFilterTab,
 } from '../modals.ts';
 import { changeProgram } from '../program-setups.ts';
-import { handleSignInKey, signInToProgram, signOutOfProgramAccount } from '../program-sign-in.ts';
+import { handleSignInKey, signInToProgram, signOutOfProgramAccount, useProgramServersAgain } from '../program-sign-in.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import type { ActiveWorkspaceModal, RpcModelCatalogResponse, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
@@ -962,6 +962,10 @@ export function handleProvidersModalKey(
   if (ev.ctrl && ev.name === 'e' && focused?.program?.status.email) {
     wm.showsEmail = !wm.showsEmail;
     actions.renderNow();
+    return;
+  }
+  if (ev.ctrl && ev.name === 's' && focused) {
+    useProgramServersAgain(tui, actions, wm, focused);
     return;
   }
   if (ev.ctrl && ev.name === 'o') {

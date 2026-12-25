@@ -4,6 +4,7 @@ import { KeyRound, X } from 'lucide-react';
 import {
   answerProgramSignIn,
   cancelProgramSignIn,
+  chooseForProgramServer,
   followProgramSignIn,
   listProgramAccounts,
   loadProgramAccount,
@@ -395,6 +396,14 @@ export function ProgramAccountCard(props: {
       if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
     }
   };
+  const allowServer = async (server: string): Promise<void> => {
+    try {
+      await chooseForProgramServer(call, { driverId: status.driverId, profileId: status.profileId, name: server }, 'use');
+      await load();
+    } catch (err) {
+      if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
+    }
+  };
 
   return (
     <div className="gv-card">
@@ -458,6 +467,12 @@ export function ProgramAccountCard(props: {
         </div>
       )}
       {status.help && <span className="gv-muted" style={{ fontSize: 12 }}>{status.help}</span>}
+      {status.leftOutServers?.map((server) => (
+        <div key={server} className="gv-row-between" style={{ fontSize: 12 }}>
+          <span>The MCP server "{server}" is not used in GoodVibes.</span>
+          <button type="button" className="gv-btn" onClick={() => void allowServer(server)}>Use it again</button>
+        </div>
+      ))}
       <ConfirmDialog
         open={asksSignOut}
         title={`Sign out of ${name}`}

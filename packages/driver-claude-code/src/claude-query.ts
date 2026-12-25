@@ -127,6 +127,14 @@ export interface ClaudeQuery {
   close(): void;
 }
 
+/** Asks the running program something the SDK has no method for in its types. */
+export async function askClaude(query: Query, request: Readonly<Record<string, unknown>>): Promise<Record<string, unknown>> {
+  const send: unknown = Reflect.get(query, 'request');
+  if (typeof send !== 'function') throw new Error(`The Agent SDK has no way to ask for ${String(request['subtype'])}`);
+  const answer: unknown = await Reflect.apply(send, query, [request]);
+  return asPlainRecord(asPlainRecord(answer)?.['response']) ?? {};
+}
+
 /** The messages for a running program, which stays open for the next one. */
 class Prompts implements AsyncIterable<SDKUserMessage> {
   private readonly waiting: SDKUserMessage[] = [];

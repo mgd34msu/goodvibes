@@ -128,6 +128,7 @@ import { CutOffWork } from './cut-off-work.ts';
 import { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { NextMessages } from './next-message.ts';
 import { ProgramActivities } from './program-activity.ts';
+import { ProgramServers } from './program-servers.ts';
 import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { createDaemonJudgmentTools } from './judgment-wiring.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
@@ -1018,6 +1019,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     });
     harnessProviderService.isUpdating = (driverId) => programSetups.busy(driverId) !== undefined;
     daemonShutdownAbort.signal.addEventListener('abort', () => programSetups.dispose(), { once: true });
+    const programServers = new ProgramServers(
+      sink,
+      drivers,
+      harnessProviderService,
+      activeDriverSessions,
+      resolveSessionCwd,
+      (servers) => { auth.broadcastCustomEvent({ type: 'settings.program_servers', programServers: servers }); },
+    );
+    daemonShutdownAbort.signal.addEventListener('abort', () => { void programServers.dispose(); }, { once: true });
 
     const assertSessionTurnDriverAllowed = async (session: SessionRecord, prompt: string): Promise<void> => {
       assertDriverAllowedByManagedPolicy(session.driverId);
@@ -1225,6 +1235,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       nativeDriver,
       harnessProviderService,
       programSetups,
+      programServers,
       fleet,
       pluginHost,
       exposure,

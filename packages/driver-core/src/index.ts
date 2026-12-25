@@ -8,6 +8,7 @@ import type { DriverMcpServerSpec } from './env.ts';
 import { isListedModel, type DriverModelList } from './program-models.ts';
 import type { ProgramInstaller } from './program-setup.ts';
 import type { ProgramAccount } from './provider-service.ts';
+import type { SignInRun } from './sign-in-flow.ts';
 export { redactLocalText };
 export { ProgramChecks, programIdentity, versionIn, type ProgramCheck } from './program-check.ts';
 export {
@@ -119,6 +120,8 @@ export {
 } from './provider-service.ts';
 export { ProgramSignIns, type SignInRequest, type SignInSource } from './program-sign-ins.ts';
 export { orAborted, SignInFlows, type SignInRun, type SignInStage } from './sign-in-flow.ts';
+export { checkedReturnAddress, deliverReturn, signInReturnOf, type SignInReturn } from './sign-in-return.ts';
+export { askLocalPort, type LocalRequest } from './local-port.ts';
 
 export interface DriverApprovalRequest {
   readonly callId: string;
@@ -236,6 +239,8 @@ export interface DriverTurnCallbacks {
   readonly promptSuggestions?: boolean | undefined;
   /** What the user might want to say next, as the program sees it; empty takes the last one back. */
   readonly onPromptSuggestion?: ((text: string) => void) | undefined;
+  /** An MCP server of the program's own settings needs a sign-in, so the program works without it. */
+  readonly onServerNeedsSignIn?: ((name: string) => void) | undefined;
 }
 
 export interface DriverRetry {
@@ -276,6 +281,8 @@ export interface DriverSessionOptions {
   readonly systemPrompt?: string | undefined;
   readonly history?: ReadonlyArray<{ readonly role: 'user' | 'assistant' | 'system'; readonly content: string }> | undefined;
   readonly mcpServers?: readonly DriverMcpServerSpec[] | undefined;
+  /** MCP servers of the program's own settings that the user does not want in GoodVibes, by name. */
+  readonly leftOutServers?: readonly string[] | undefined;
   readonly resumeSessionId?: string | undefined;
   /** The cost a reopened conversation had reached, for a program that reports running totals. */
   readonly resumeTotalCostUsd?: number | undefined;
@@ -385,6 +392,10 @@ export interface DriverSession {
   lastHeardAt?(): number;
   /** The program's own commands; `undefined` while it has not said which it has. */
   commands?(): readonly DriverCommand[] | undefined;
+  /** Signs in to an MCP server of the program's own settings; `undefined` while no program runs. */
+  signInToServer?(name: string, remote: boolean): SignInRun | undefined;
+  /** Another conversation has signed in to the server, so the program can connect to it now. */
+  reconnectServer?(name: string): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -521,8 +532,12 @@ export interface AgentDriver {
   answerAuthLogin?(flowId: string, answer: SignInAnswer): Promise<DriverAuthFlowSnapshot>;
   cancelAuthLogin?(flowId: string): Promise<boolean>;
   logoutAuth?(options?: ProgramAccount & Pick<DriverSignInOptions, 'stopSessions'>): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }>;
+  /** Where to sign in to a program that cannot be signed in to from GoodVibes. */
+  readonly signInHelp?: string | undefined;
   /** The program was removed from GoodVibes: what is stored for its account goes too. */
   forgetAccount?(account: ProgramAccount): void;
+  /** The same as `DriverSession.signInToServer`, with a program started for it alone. */
+  signInToServer?(name: string, options: { readonly remote: boolean; readonly cwd: string }): SignInRun;
   rebuildSessionHistory?(sessionId: string, messages: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
   resetSessionHistory?(sessionId: string, messages?: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
   dispose?(): void;

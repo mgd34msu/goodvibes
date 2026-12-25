@@ -1591,6 +1591,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'pty.output':
       case 'pty.exited':
       case 'settings.updated':
+      case 'settings.program_servers':
         break;
     }
   }

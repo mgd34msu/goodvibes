@@ -1,11 +1,16 @@
 import { rankProviders, type ProgramAccountRef } from '@goodvibes/client-runtime';
 import {
   ACCOUNT_STATE_LABELS,
+  PROGRAM_NAMES,
   programAccountLine,
+  programServerNote,
   programSetupAction,
   programVersionLine,
   updateForTerminal,
   type ProgramAccountStatus,
+  type ProgramServer,
+  type ProgramServerAction,
+  type ProgramServerRef,
   type ProgramSetup,
   type ProgramSignIn,
   type SignInField,
@@ -411,6 +416,9 @@ function programAccountLines({ status, method }: ProgramAccountEntry, showsEmail
     ...(method ? [{ text: `Press Enter to sign in${isSignedIn ? ' with another account' : ''}.`, style: { fg: tokens.brand } }] : []),
     ...(method ? [{ text: 'Running conversations of this account end then. They go on with your next message.', style: { fg: tokens.textFaint } }] : []),
     ...(status.canSignOut ? [{ text: 'Ctrl+X signs out.', style: { fg: tokens.textFaint } }] : []),
+    ...(status.leftOutServers?.length
+      ? [{ text: said(`MCP servers not used in GoodVibes: ${status.leftOutServers.join(', ')}. Ctrl+S uses them again.`), style: { fg: tokens.textMuted } }]
+      : []),
     ...(status.signIn?.isElsewhere ? [{ text: 'A sign-in is running on another device.', style: { fg: tokens.textMuted } }] : []),
     ...(status.help ? [{ text: said(status.help), style: { fg: tokens.textMuted } }] : []),
   ];
@@ -690,6 +698,51 @@ export function buildProvidersModal(input: {
       const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
       frame.hintRight = scrollCountText(res.above, res.below);
     }
+  }
+  return finishModal(frame);
+}
+
+/** An MCP server of a program's own settings that needs a sign-in, opened from the line that says so. */
+export function buildProgramServerModal(input: {
+  readonly server: ProgramServerRef;
+  readonly known: ProgramServer | undefined;
+  readonly choices: readonly ProgramServerAction[];
+  readonly selectedIndex: number;
+  readonly programSignIn?: ProgramSignInView | undefined;
+  readonly codeDraft: string;
+  readonly statusNotice?: string | undefined;
+  readonly cols: number;
+  readonly rows: number;
+  readonly isLight?: boolean | undefined;
+  readonly tokens?: TuiThemeTokens | undefined;
+}): SurfaceLayer {
+  const tokens = resolveKitTokens(input.tokens, input.isLight);
+  const { programSignIn: view, choices } = input;
+  const program = PROGRAM_NAMES[input.server.driverId];
+  const frame = beginModal(input.cols, input.rows, {
+    title: 'MCP Server',
+    sub: sanitizeDisplayText(`${input.server.name} · ${program}`),
+    hints: view ? programSignInHints(view) : [...(choices.length > 0 ? [['↑↓', 'move'], ['⏎', 'choose']] satisfies KitHint[] : []), ['esc', 'close']],
+    height: fitModalPresetHeight(input.rows, 'standard'),
+    center: true,
+    tokens,
+    isLight: input.isLight,
+  });
+  const width = Math.max(1, frame.r - frame.l + 1);
+  const room = frame.bottom - frame.top + 1;
+  const lines: InsetLine[] = [
+    ...(input.statusNotice ? [{ text: input.statusNotice, style: { fg: tokens.warning, bold: true } }] : []),
+    ...(view
+      ? programSignInLines(view, input.codeDraft, tokens)
+      : [{ text: programServerNote(input.known, program) ?? `${program} works without this server until you sign in.`, style: { fg: tokens.text } }]),
+  ];
+  const listHeight = view ? 0 : choices.length + 1;
+  const p = inset(frame.canvas, frame.l, frame.top, width, Math.max(1, room - listHeight));
+  insetLines(frame.canvas, p, p.l, p.top, lines);
+  if (listHeight > 1) {
+    const selected = Math.min(choices.length - 1, input.selectedIndex);
+    const rows: KitRow[] = choices.map((choice, idx) => ({ label: choice.label, selected: idx === selected, hitId: `pserver:${idx}` }));
+    drawList(frame.canvas, { rows, top: frame.bottom - choices.length + 1, bottom: frame.bottom, x0: frame.l, x1: frame.r });
   }
   return finishModal(frame);
 }

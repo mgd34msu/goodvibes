@@ -254,6 +254,8 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'drivers.auth.status': 'ui',
   'drivers.cancelInstall': 'ui',
   'drivers.install': 'ui',
+  'drivers.mcp.choose': 'ui',
+  'drivers.mcp.signIn': 'ui',
   'drivers.models': 'ui',
   'drivers.removeCopy': 'ui',
   'drivers.setDefault': 'ui',

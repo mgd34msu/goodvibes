@@ -14,6 +14,7 @@ import type {
   PermissionMode,
   PreviewTargetRecord,
   ProgramActivity,
+  ProgramServer,
   ProjectRecord,
   QueuedMessageRecord,
   SessionDetailSnapshot,
@@ -81,6 +82,8 @@ export interface ClientRuntimeState {
   readonly notesBySession?: Readonly<Record<string, readonly SessionNote[]>> | undefined;
   readonly suggestionBySession?: Readonly<Record<string, NextMessageSuggestion>> | undefined;
   readonly activityBySession?: Readonly<Record<string, ProgramActivity>> | undefined;
+  /** What came of the sign-ins that MCP servers of the programs needed. */
+  readonly programServers?: readonly ProgramServer[] | undefined;
   readonly suspendedBySession?: Readonly<Record<string, SessionSuspensionSummary>> | undefined;
   readonly lastSignalBySession?: Readonly<Record<string, SessionSignalSummary>> | undefined;
   readonly rewindBySession?: Readonly<Record<string, SessionRewindWatermark>> | undefined;
@@ -576,6 +579,7 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
     ...(detail.suggestion ? { suggestionBySession: setOwnRecordEntry(state.suggestionBySession ?? {}, sid, detail.suggestion) } : {}),
     ...(detail.activity ? { activityBySession: setOwnRecordEntry(state.activityBySession ?? {}, sid, detail.activity) }
       : state.activityBySession ? { activityBySession: deleteOwnRecordEntry(state.activityBySession, sid) } : {}),
+    ...(detail.programServers ? { programServers: detail.programServers } : {}),
     thinkingByMessage: thinkingByMessage ?? state.thinkingByMessage,
     lastUsageBySession,
     ...(nextMessageCursorById ? { messageCursorById: nextMessageCursorById } : {}),
@@ -1490,6 +1494,8 @@ export function applySessionEvent(
         defaultDriver: ev.defaultDriver,
         providerDrivers: ev.providerDrivers,
       };
+    case 'settings.program_servers':
+      return { ...state, programServers: ev.programServers };
     default:
       // Custom broadcast events (e.g. phone.command, plugin.notify, plugin.prompt, plugin.event)
       // or unknown future event variants leave core ClientRuntimeState intact.

@@ -22,6 +22,7 @@ import {
   buildPanelsModal,
   buildPermissionsModal,
   buildPluginsManagerModal,
+  buildProgramServerModal,
   buildProvidersModal,
   buildResourceInspectorModal,
   buildSessionPickerModal,
@@ -30,6 +31,7 @@ import {
   ONBOARDING_TOPICS,
   type SettingsLiveContext,
 } from './modals.ts';
+import { programServerOnScreen } from './program-sign-in.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
 import { getThemeTokens, isLightTuiTheme } from './themes.ts';
 import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
@@ -181,6 +183,8 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${wm.providers.length}|${wm.providers.filter((p) => p.configured).length}|${wm.query}|${wm.filter}|${wm.selectedIndex}|${wm.mode}|${wm.keyDraft}|${wm.codeDraft}|${wm.setKeyTarget?.id ?? ''}|${wm.oauthInfo?.flowId ?? ''}:${wm.oauthInfo?.message ?? ''}:${wm.oauthInfo?.userCode ?? ''}|${wm.refreshing ? 1 : 0}|${wm.loadTicket}|${wm.statusNotice ?? ''}|${wm.showsEmail ? 1 : 0}|${JSON.stringify([wm.programSignIn, wm.providers.map((p) => p.program?.status)])}`;
     case 'drivers':
       return `${base}|${wm.drivers.length}|${wm.drivers.map((d) => `${d.id}:${d.installed ? 1 : 0}:${d.authenticated ? 1 : 0}:${d.active ? 1 : 0}`).join(',')}|${wm.selectedIndex}|${wm.statusNotice ?? ''}`;
+    case 'program-server':
+      return `${base}|${wm.selectedIndex}|${JSON.stringify([wm.server, programServerOnScreen(s, wm).known, wm.programSignIn])}|${wm.codeDraft}|${wm.statusNotice ?? ''}`;
     case 'permissions': {
       const permMode = s.activeModeOverride ?? s.client.getState().permissionMode;
       return `${base}|${wm.tab}|${permMode}|${wm.rules.length}|${wm.neverRun.length}|${wm.exposures.length}|${wm.selectedIndex}|${wm.addingNeverRun ? 1 : 0}|${wm.neverRunDraft}|${wm.statusNotice ?? ''}`;
@@ -388,6 +392,21 @@ function buildWorkspaceModalLayerUncached(
       tokens,
     });
     return { kind: 'surface', title: 'Agent Drivers & Harnesses', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+  }
+  if (wm.kind === 'program-server') {
+    const layer = buildProgramServerModal({
+      cols,
+      rows,
+      server: wm.server,
+      ...programServerOnScreen(s, wm),
+      selectedIndex: wm.selectedIndex,
+      programSignIn: wm.programSignIn,
+      codeDraft: wm.codeDraft,
+      statusNotice: wm.statusNotice,
+      isLight,
+      tokens,
+    });
+    return { kind: 'surface', title: 'MCP Server', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'permissions') {
     const layer = buildPermissionsModal({

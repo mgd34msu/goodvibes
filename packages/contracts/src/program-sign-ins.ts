@@ -87,14 +87,59 @@ export interface ProgramAccountStatus {
   readonly canSignOut: boolean;
   /** Where to do what GoodVibes cannot. */
   readonly help?: string | undefined;
+  /** MCP servers of the program itself that the user does not want in GoodVibes. */
+  readonly leftOutServers?: readonly string[] | undefined;
   readonly signIn?: ProgramSignIn | undefined;
 }
 
-/** What GoodVibes does about an MCP server that is in a program's own settings. */
-export interface ProgramServerChoice {
+/** An MCP server that is in the settings of a program itself, for one account of it. */
+export interface ProgramServerRef {
+  readonly driverId: DriverId;
+  readonly profileId?: string | undefined;
+  readonly name: string;
+}
+
+/** What came of its missing sign-in. */
+export interface ProgramServer extends ProgramServerRef {
   readonly signedIn?: boolean | undefined;
+  /** The program works without it in GoodVibes. */
   readonly leftOut?: boolean | undefined;
+  /** The user is not told again that it needs a sign-in. */
   readonly quiet?: boolean | undefined;
+}
+
+export type ProgramServerChoice = 'use' | 'leave-out' | 'quiet';
+
+export function isSameServer(a: ProgramServerRef, b: ProgramServerRef): boolean {
+  return a.driverId === b.driverId && a.name === b.name && (a.profileId ?? '') === (b.profileId ?? '');
+}
+
+/** Whether the program can be told to work without the server: neither takes every name for that. */
+export function canLeaveOutServer({ driverId, name }: ProgramServerRef): boolean {
+  return driverId === 'codex' ? !name.includes('.') : /^[\w-]+$/.test(name);
+}
+
+export interface ProgramServerAction {
+  readonly id: 'sign-in' | ProgramServerChoice;
+  readonly label: string;
+}
+
+/** What the user can do about a server that needs a sign-in, as things stand with it. */
+export function programServerActions(ref: ProgramServerRef, known: ProgramServer | undefined): readonly ProgramServerAction[] {
+  if (known?.signedIn) return [];
+  if (known?.leftOut) return [{ id: 'use', label: 'Use it again' }];
+  return [
+    { id: 'sign-in', label: 'Sign in' },
+    ...(canLeaveOutServer(ref) ? [{ id: 'leave-out', label: 'Do not use this server in GoodVibes' } as const] : []),
+    known?.quiet ? { id: 'use', label: 'Tell me again' } : { id: 'quiet', label: 'Do not tell me again' },
+  ];
+}
+
+/** What came of the sign-in a server needs; nothing while it still needs it. */
+export function programServerNote(server: ProgramServer | undefined, program: string): string | undefined {
+  if (server?.leftOut) return `Not used in GoodVibes, from the next start of ${program} on.`;
+  if (server?.signedIn) return 'Signed in.';
+  return server?.quiet ? 'You are not told about it again.' : undefined;
 }
 
 const NEEDS_SIGN_IN = 'needs a sign-in';

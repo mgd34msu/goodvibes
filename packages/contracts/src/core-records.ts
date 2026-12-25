@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { SessionWorkspaceRootSchema } from './execution-schemas.ts';
-import { DRIVER_IDS, REASONING_EFFORTS } from './programs.ts';
+import { DRIVER_IDS, REASONING_EFFORTS, type ProgramServer, type ProgramServerRef } from './programs.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { MessagePartSchema } from './transcript.ts';
 
@@ -231,6 +231,18 @@ export const SessionRecordSchema = z.object({
 });
 export type SessionRecord = z.infer<typeof SessionRecordSchema>;
 
+const ProgramServerRefSchema = z.object({
+  driverId: DriverIdSchema,
+  profileId: z.string().min(1).optional(),
+  name: z.string().min(1),
+}) satisfies z.ZodType<ProgramServerRef>;
+
+export const ProgramServerSchema = ProgramServerRefSchema.extend({
+  signedIn: z.boolean().optional(),
+  leftOut: z.boolean().optional(),
+  quiet: z.boolean().optional(),
+}) satisfies z.ZodType<ProgramServer>;
+
 export const ToolActivitySummarySchema = z.object({
   callId: z.string().min(1),
   toolName: z.string().min(1),
@@ -242,6 +254,8 @@ export const ToolActivitySummarySchema = z.object({
   finishedAt: z.number().int().optional(),
   /** What it gave back, when that was kept; `session.toolOutputs` has the text. */
   output: ToolOutputInfoSchema.optional(),
+  /** The row says that this MCP server needs a sign-in. */
+  server: ProgramServerRefSchema.optional(),
 });
 export type ToolActivitySummary= z.infer<typeof ToolActivitySummarySchema>;
 

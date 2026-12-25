@@ -127,34 +127,45 @@ async function signInWithKey(server: CodexAppServer, stage: SignInStage): Promis
   });
 }
 
+/** Starts an app-server for one sign-in and ends it when that is over. */
+export async function withOwnServer(
+  startProgram: () => CodexSubprocessLike,
+  signal: AbortSignal,
+  onNotice: (method: string, params: Fields) => void,
+  work: (server: CodexAppServer) => Promise<void>,
+): Promise<void> {
+  const program = startProgram();
+  const gone = Promise.withResolvers<never>();
+  gone.promise.catch(() => {});
+  const server = new CodexAppServer(program, {
+    onNotice,
+    onRequest: (id, name) => server.answer(id, name, undefined),
+    onEnd: () => gone.reject(server.endedError('Codex ended before the sign-in was finished')),
+  });
+  try {
+    await Promise.race([orAborted(server.initialize(START_TIMEOUT_MS), signal).then(() => work(server)), gone.promise]);
+  } finally {
+    await server.close();
+    await stopChildGracefully(program, { graceMs: 250, forcedExitMs: 2_000 });
+  }
+}
+
 export function codexSignIn({ method, remote, startProgram, stopSessions }: CodexSignInOptions): SignInRun {
   return async (stage) => {
     const { signal } = stage;
     await orAborted(stopSessions(), signal);
-    const program = startProgram();
     const ends = new LoginEnds();
-    const gone = Promise.withResolvers<never>();
-    gone.promise.catch(() => {});
-    const server = new CodexAppServer(program, {
-      onNotice: (name, params) => { if (name === 'account/login/completed') ends.note(params); },
-      onRequest: (id, name) => server.answer(id, name, undefined),
-      onEnd: () => gone.reject(server.endedError('Codex ended before the sign-in was finished')),
-    });
-    const work = async (): Promise<void> => {
-      await orAborted(server.initialize(START_TIMEOUT_MS), signal);
-      if (method === 'api-key') await signInWithKey(server, stage);
-      else await signInWithChatGpt(server, ends, remote, stage);
-      stage.checking('Codex checks the account…');
-      const status = codexAuthStatus(record(await orAborted(server.request('account/read', { refreshToken: false }), signal)) ?? {});
-      if (!status.loggedIn) throw new Error('Codex says that it is not signed in.');
-    };
+    const noteEnd = (name: string, params: Fields): void => { if (name === 'account/login/completed') ends.note(params); };
     try {
-      await Promise.race([work(), gone.promise]);
+      await withOwnServer(startProgram, signal, noteEnd, async (server) => {
+        if (method === 'api-key') await signInWithKey(server, stage);
+        else await signInWithChatGpt(server, ends, remote, stage);
+        stage.checking('Codex checks the account…');
+        const status = codexAuthStatus(record(await orAborted(server.request('account/read', { refreshToken: false }), signal)) ?? {});
+        if (!status.loggedIn) throw new Error('Codex says that it is not signed in.');
+      });
     } catch (err) {
       throw isTooOld(err) ? new Error(CODEX_TOO_OLD) : err;
-    } finally {
-      await server.close();
-      await stopChildGracefully(program, { graceMs: 250, forcedExitMs: 2_000 });
     }
   };
 }

@@ -300,6 +300,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     tools,
     harnessProviderService,
     programSetups,
+    programServers,
     fleet,
     pluginHost,
     exposure,
@@ -1813,6 +1814,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               attemptNonOwner || (driver.id === 'native' && attemptPermMode === 'plan')
                 ? []
                 : daemon.collectDriverMcpSpecs(driver.id, ctx.session.id);
+            const leftOutServers = programServers.leftOut(driver.id, attemptProfileId);
             const sessionWsCtx = daemon.execution?.getSessionWorkspaceContext(ctx.session.id);
             const effectiveTurnInputParty = attemptOv?.turnInputParty;
             // The conversation is no longer that of the transcript once a rewind or another branch has
@@ -1866,6 +1868,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(attemptReasoning ? { reasoningEffort: attemptReasoning } : {}),
               ...(attemptSystemPrompt ? { systemPrompt: attemptSystemPrompt } : {}),
               ...(mcpServers.length > 0 ? { mcpServers } : {}),
+              ...(leftOutServers.length > 0 ? { leftOutServers } : {}),
               ...(priorMessages.length > 0 ? { history: priorMessages } : {}),
               startSignal: ctx.signal,
             });
@@ -2409,6 +2412,22 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               if (live.daemonStopped) return;
               const suggestion = nextMessages.suggest(ctx, redactLocalText(text, secretValuesProvider()));
               if (suggestion) daemon.auth?.broadcastCustomEvent({ type: 'session.suggested', sessionId: ctx.session.id, suggestion });
+            },
+            onServerNeedsSignIn: (name) => {
+              if (!isCurrentTurnActive()) return;
+              const { profileId } = program;
+              const server = { driverId: driver.id, ...(profileId ? { profileId } : {}), name };
+              if (!programServers.noteMissingSignIn(ctx.session.id, server)) return;
+              const at = Date.now();
+              engine.emitToolCall(ctx.session.id, ctx.turnId, {
+                callId: `mcp-sign-in-${randomUUID()}`,
+                toolName: 'mcp_sign_in',
+                label: `The MCP server "${name}" needs a sign-in, so ${programAsking(driver.id)} works without it.`,
+                status: 'done',
+                startedAt: at,
+                finishedAt: at,
+                server,
+              });
             },
             onSignOfLife: () => noteSignOfLife(ctx.session.id),
             onToolCall: (tool) => {

@@ -7,6 +7,8 @@ import {
   type DriverId,
   type ModuleContext,
   type ProgramAccountStatus,
+  type ProgramServer,
+  type ProgramServerRef,
   type ProgramSignIn,
 } from '@goodvibes/contracts';
 import type { ProgramAccount } from '@goodvibes/driver-core';
@@ -21,6 +23,16 @@ const AccountSchema = z.object({
   acpAgentId: z.string().trim().min(1).max(64).optional(),
   profileId: z.string().trim().min(1).max(128).optional(),
 });
+
+const ServerSchema = z.object({
+  driverId: z.enum(['codex', 'claude-code']),
+  profileId: z.string().trim().min(1).max(128).optional(),
+  server: z.string().min(1).max(256),
+});
+
+function serverOf({ driverId, profileId, server }: z.infer<typeof ServerSchema>): ProgramServerRef {
+  return { driverId, ...(profileId ? { profileId } : {}), name: server };
+}
 
 const SignInIdSchema = z.object({ id: z.string().min(1).max(128) });
 
@@ -41,7 +53,7 @@ function askingDevice(): string {
 }
 
 export function registerProgramSignInRpcs(ctx: ModuleContext, daemon: DaemonContext): void {
-  const { sink, harnessProviderService, assertDriverAllowedByManagedPolicy } = daemon;
+  const { sink, harnessProviderService, programServers, assertDriverAllowedByManagedPolicy } = daemon;
 
   const accountOf = (asked: { readonly driverId: DriverId } & ProgramAccount): ProgramAccount => {
     assertDriverAllowedByManagedPolicy(asked.driverId);
@@ -57,9 +69,34 @@ export function registerProgramSignInRpcs(ctx: ModuleContext, daemon: DaemonCont
     description: 'Whether an outside program is signed in, with which account, how it can be signed in, and the sign-in that runs for it',
     inputSchema: AccountSchema,
     handler: async (p): Promise<ProgramAccountStatus> => {
-      const status = await harnessProviderService.accountStatus(p.driverId, accountOf(p), askingDevice());
-      return status.signIn ? { ...status, signIn: shown(status.signIn) } : status;
+      const account = accountOf(p);
+      const status = await harnessProviderService.accountStatus(p.driverId, account, askingDevice());
+      const leftOutServers = programServers.leftOut(p.driverId, account.profileId);
+      return {
+        ...status,
+        ...(leftOutServers.length > 0 ? { leftOutServers } : {}),
+        ...(status.signIn ? { signIn: shown(status.signIn) } : {}),
+      };
     },
+  });
+
+  ctx.registerRpc({
+    method: 'drivers.mcp.signIn',
+    riskClass: 'admin',
+    description: "Start signing in to an MCP server that is in the settings of Codex or Claude Code. `drivers.auth.flow`, `answer` and `cancel` go on with it.",
+    inputSchema: ServerSchema.extend({ sessionId: z.string().min(1).max(256), remote: z.boolean().optional() }),
+    handler: async (p): Promise<ProgramSignIn> => {
+      assertDriverAllowedByManagedPolicy(p.driverId);
+      return shown(await programServers.signIn(p.sessionId, serverOf(p), { remote: p.remote === true, device: askingDevice() }));
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'drivers.mcp.choose',
+    riskClass: 'admin',
+    description: 'Whether Codex or Claude Code uses an MCP server of its own settings in GoodVibes, and whether the user is told that it needs a sign-in',
+    inputSchema: ServerSchema.extend({ choice: z.enum(['use', 'leave-out', 'quiet']) }),
+    handler: async (p): Promise<ProgramServer> => programServers.choose(serverOf(p), p.choice),
   });
 
   ctx.registerRpc({

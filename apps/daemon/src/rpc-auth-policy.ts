@@ -345,6 +345,8 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'drivers.auth.status': SCOPED_READ_FORBIDDEN,
   'drivers.cancelInstall': ADMIN_FORBIDDEN_RELAY,
   'drivers.install': ADMIN_FORBIDDEN_RELAY,
+  'drivers.mcp.choose': ADMIN_FORBIDDEN_RELAY,
+  'drivers.mcp.signIn': ADMIN_FORBIDDEN_RELAY,
   'drivers.models': SCOPED_READ_PEER_SESSION_FILTERED,
   'drivers.removeCopy': ADMIN_FORBIDDEN_RELAY,
   'drivers.setDefault': ADMIN_FORBIDDEN_RELAY,

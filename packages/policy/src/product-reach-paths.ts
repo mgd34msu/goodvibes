@@ -44,6 +44,8 @@ export const MODEL_NEVER_CAPABILITIES: ReadonlySet<string> = new Set([
   'drivers.auth.start',
   'drivers.auth.answer',
   'drivers.auth.logout',
+  'drivers.mcp.signIn',
+  'drivers.mcp.choose',
   'auth.deviceFlow.start',
   'auth.deviceFlow.poll',
   'mcp.servers.add',

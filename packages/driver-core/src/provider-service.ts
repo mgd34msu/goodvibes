@@ -387,6 +387,7 @@ export class HarnessProviderService {
       ? { driverId, loggedIn: false, supported: true, isUnknown: true }
       : await driver.authStatus?.(account) ?? { driverId, loggedIn: found.authenticated, supported: false };
     const methods = under ? [] : await driver.signInMethods?.(account) ?? [];
+    const help = auth.help ?? driver.signInHelp;
     if (auth.loggedIn) this.signIns.forget(key);
     const signIn = this.signIns.of(key, device);
     return {
@@ -397,7 +398,7 @@ export class HarnessProviderService {
       ...(auth.detail ? { detail: auth.detail } : {}),
       methods,
       canSignOut: auth.canSignOut ?? (auth.loggedIn && driver.logoutAuth !== undefined),
-      ...(auth.help ? { help: auth.help } : {}),
+      ...(help ? { help } : {}),
       ...(signIn ? { signIn } : {}),
     };
   }

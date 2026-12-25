@@ -14,6 +14,7 @@ import {
   type MessageRecord,
   type NextMessageSuggestion,
   type PermissionMode,
+  type ProgramServerRef,
   type SessionNote,
   type SessionRecord,
 } from '@goodvibes/contracts';
@@ -195,6 +196,17 @@ export type ActiveWorkspaceModal =
       statusNotice?: string | undefined;
     }
   | {
+      /** An MCP server of a program's own settings that needs a sign-in. */
+      readonly kind: 'program-server';
+      readonly sessionId: string;
+      readonly server: ProgramServerRef;
+      selectedIndex: number;
+      mode: 'browse' | 'sign-in';
+      codeDraft: string;
+      programSignIn?: ProgramSignInView | undefined;
+      statusNotice?: string | undefined;
+    }
+  | {
       readonly kind: 'permissions';
       readonly sessionId?: string | undefined;
       tab: PermissionsTab;
@@ -323,6 +335,7 @@ export function isSessionScopedWorkspaceModal(wm: ActiveWorkspaceModal | null): 
     case 'context':
     case 'model':
     case 'drivers':
+    case 'program-server':
     case 'settings':
     case 'setup':
     case 'sessions':
@@ -1047,6 +1060,7 @@ function refreshTrees(s: TuiSessionState): void {
       thinking: st.thinkingByMessage[message.id] ?? message.thinking ?? '',
       showThinking: s.showThinking,
       isPast: hasEnded(message) && i < lastAsked,
+      programServers: st.programServers,
       workOf,
     });
   }

@@ -4,6 +4,8 @@ import {
   programKey,
   type DriverId,
   type ProgramAccountStatus,
+  type ProgramServerChoice,
+  type ProgramServerRef,
   type ProgramSignIn,
   type SignInAnswer,
 } from '@goodvibes/contracts/programs';
@@ -51,6 +53,24 @@ export async function startProgramSignIn(
     { ...accountParams(account), remote, ...(method ? { method } : {}) },
     { timeoutMs: PROGRAM_TIMEOUT_MS },
   ) as ProgramSignIn;
+}
+
+function serverParams({ driverId, profileId, name }: ProgramServerRef): Record<string, unknown> {
+  return { driverId, ...(profileId ? { profileId } : {}), server: name };
+}
+
+/** To an MCP server of the program's own settings, in the conversation that said it needs a sign-in. */
+export async function signInToProgramServer(
+  call: ProgramRpcCall,
+  sessionId: string,
+  server: ProgramServerRef,
+  remote: boolean,
+): Promise<ProgramSignIn> {
+  return await call('drivers.mcp.signIn', { ...serverParams(server), sessionId, remote }, { timeoutMs: PROGRAM_TIMEOUT_MS }) as ProgramSignIn;
+}
+
+export async function chooseForProgramServer(call: ProgramRpcCall, server: ProgramServerRef, choice: ProgramServerChoice): Promise<void> {
+  await call('drivers.mcp.choose', { ...serverParams(server), choice });
 }
 
 export async function answerProgramSignIn(call: ProgramRpcCall, id: string, answer: SignInAnswer): Promise<ProgramSignIn> {

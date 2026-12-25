@@ -10,6 +10,7 @@ import {
   MessageRecordSchema,
   PermissionModeSchema,
   PreviewTargetRecordSchema,
+  ProgramServerSchema,
   ProjectRecordSchema,
   QueuedMessageRecordSchema,
   SessionRecordSchema,
@@ -306,6 +307,7 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     defaultDriver: DriverIdSchema,
     providerDrivers: z.record(z.string(), DriverIdSchema),
   }),
+  z.object({ type: z.literal('settings.program_servers'), programServers: z.array(ProgramServerSchema) }),
   RoomCreatedEventSchema,
   RoomMessageEventSchema,
   RoomParticipantUpdatedEventSchema,
@@ -360,6 +362,8 @@ export const SessionDetailSnapshotSchema = z.object({
   suggestion: NextMessageSuggestionSchema.optional(),
   /** Absent when its program does nothing beside its reply. */
   activity: ProgramActivitySchema.optional(),
+  /** What came of the sign-ins that MCP servers of the programs needed, in any session. */
+  programServers: z.array(ProgramServerSchema).optional(),
 });
 export type SessionDetailSnapshot = z.infer<typeof SessionDetailSnapshotSchema>;
 
@@ -440,6 +444,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'pty.exited':
       return 'pty';
     case 'settings.updated':
+    case 'settings.program_servers':
       return 'settings';
     case 'room.created':
     case 'room.message':

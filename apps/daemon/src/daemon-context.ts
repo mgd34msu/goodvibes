@@ -80,6 +80,7 @@ import type { CutOffWork } from './cut-off-work.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { NextMessages } from './next-message.ts';
 import type { ProgramActivities } from './program-activity.ts';
+import type { ProgramServers } from './program-servers.ts';
 import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
@@ -245,6 +246,8 @@ export interface ActiveDriverSessionEntry {
   idleSince?: number | undefined;
   /** A server the agent started was found running when the program would have been closed for being idle. */
   hasServer?: boolean | undefined;
+  /** Sign-ins to MCP servers that this program is busy with. */
+  serverSignIns?: number | undefined;
   /** The program runs with other additional folders than the session has now. */
   hasOldFolders?: boolean | undefined;
   /** The user has stopped what the program did after its last reply. */
@@ -412,6 +415,8 @@ export interface DaemonContext {
   readonly harnessProviderService: HarnessProviderService;
   /** Installs and updates Claude Code and Antigravity. */
   readonly programSetups: ProgramSetups;
+  /** The MCP servers Codex and Claude Code have in their own settings. */
+  readonly programServers: ProgramServers;
   readonly fleet: FleetCoordinator;
   readonly pluginHost: DaemonPluginHost;
   readonly exposure: ExposureTracker;

@@ -194,7 +194,7 @@ export class IdleDriverSessions {
   /** Whether closing the program would cut something off. */
   private async isWorking(sessionId: string, entry: ActiveDriverSessionEntry): Promise<boolean> {
     const hasWork = await Promise.resolve(entry.session.hasBackgroundWork?.()).catch(() => false);
-    if (hasWork || this.sink.isClosed()) return Boolean(hasWork);
+    if (hasWork || entry.serverSignIns || this.sink.isClosed()) return Boolean(hasWork || entry.serverSignIns);
     // A program that waits for an answer is not idle.
     return this.sink.listApprovals(true).some((approval) => approval.sessionId === sessionId)
       || Boolean(this.sink.getSession(sessionId)?.activeTurnId);

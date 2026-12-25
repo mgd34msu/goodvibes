@@ -18,6 +18,7 @@ import {
   buildCompactionModal,
   buildContextInspectorModal,
   buildDriversModal,
+  buildProgramServerModal,
   buildHostsModal,
   buildMcpWorkspaceModal,
   buildModelWorkspaceModal,
@@ -493,6 +494,44 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
       ],
     },
     {
+      name: 'program-server',
+      states: [
+        {
+          stateLabel: 'choices',
+          build: (cols, rows) => buildProgramServerModal({
+            server: { driverId: 'codex', name: 'docs 日本語' },
+            known: undefined,
+            choices: [{ id: 'sign-in', label: 'Sign in' }, { id: 'quiet', label: 'Do not tell me again' }],
+            selectedIndex: 1,
+            codeDraft: '',
+            cols,
+            rows,
+          }),
+        },
+        {
+          stateLabel: 'page+notice',
+          build: (cols, rows) => buildProgramServerModal({
+            server: { driverId: 'codex', name: 'docs 日本語' },
+            known: undefined,
+            choices: [],
+            selectedIndex: 0,
+            programSignIn: {
+              name: 'docs 日本語',
+              filled: {},
+              signIn: {
+                id: 'one', driverId: 'codex', server: 'docs 日本語', method: 'mcp-server', state: 'waiting', startedAt: 0, endsAt: 1,
+                step: { kind: 'page', url: `https://login.example.com/authorize?state=${'s'.repeat(900)}`, bringsBack: 'address' },
+              },
+            },
+            codeDraft: 'http://127.0.0.1:1/callback',
+            statusNotice: 'That is not the page this sign-in ends on.',
+            cols,
+            rows,
+          }),
+        },
+      ],
+    },
+    {
       name: 'permissions',
       states: [
         {
@@ -774,7 +813,7 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
     },
   ];
 
-  test('all 22 modal views across 6 terminal sizes maintain 0 height/y jitter, strict bounds, and wide-char safety', () => {
+  test('all modal views across 6 terminal sizes maintain 0 height/y jitter, strict bounds, and wide-char safety', () => {
     for (const [cols, rows] of TERMINAL_SIZES) {
       for (const scenario of scenarios) {
         let baselineH: number | undefined;
@@ -867,7 +906,7 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
 });
 
 describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
-  test('all 19 modal contexts are registered with zero default conflicts', () => {
+  test('all modal contexts are registered with zero default conflicts', () => {
     const kb = new KeybindingsManager();
     const ids = kb.getRegisteredContextIds();
     expect(ids).toContain('global');
@@ -875,6 +914,7 @@ describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
       'modal.picker',
       'modal.model',
       'modal.providers',
+      'modal.program-server',
       'modal.changes',
       'modal.mcp',
       'modal.settings',

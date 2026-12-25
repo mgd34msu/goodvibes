@@ -24,6 +24,7 @@ import {
   type DriverSessionOptions,
   type DriverSignInOptions,
   type DriverUsageLimits,
+  type SignInRun,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
 import { CodexAppServer, type CodexSubprocessLike } from './app-server.ts';
@@ -31,7 +32,8 @@ import { CodexConversation } from './conversation.ts';
 import { record, type Fields } from './fields.ts';
 import { listCodexModels } from './models.ts';
 import { codexPermissionsForLevel } from './permissions.ts';
-import { CODEX_SIGN_IN_METHODS, CODEX_TOO_OLD, codexAuthStatus, codexSignIn, isTooOld } from './sign-in.ts';
+import { ServerSignInEnds, signInToCodexServer } from './server-sign-in.ts';
+import { CODEX_SIGN_IN_METHODS, CODEX_TOO_OLD, codexAuthStatus, codexSignIn, isTooOld, withOwnServer } from './sign-in.ts';
 import { codexUsageLimits } from './usage-limits.ts';
 
 export type { CodexSubprocessLike } from './app-server.ts';
@@ -175,6 +177,19 @@ export class CodexAgentDriver implements AgentDriver {
     } catch (err) {
       return { ok: false, detail: isTooOld(err) ? CODEX_TOO_OLD : err instanceof Error ? err.message : String(err) };
     }
+  }
+
+  /** The folder counts, because a project can have servers of its own. */
+  signInToServer(name: string, { remote, cwd }: { readonly remote: boolean; readonly cwd: string }): SignInRun {
+    return async (stage) => {
+      const ends = new ServerSignInEnds();
+      await withOwnServer(
+        () => this.spawnAppServer(cwd),
+        stage.signal,
+        (method, params) => { if (method === 'mcpServer/oauthLogin/completed') ends.note(params); },
+        (server) => signInToCodexServer({ server, ends, name, remote }, stage),
+      );
+    };
   }
 
   dispose(): void {

@@ -867,7 +867,7 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
 });
 
 describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
-  test('all 19 modal contexts are registered with zero default conflicts', () => {
+  test('all modal contexts are registered with zero default conflicts', () => {
     const kb = new KeybindingsManager();
     const ids = kb.getRegisteredContextIds();
     expect(ids).toContain('global');
@@ -892,6 +892,7 @@ describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
       'modal.resource',
       'modal.onboarding',
       'modal.hosts',
+      'modal.usage',
     ];
     expect(MODAL_KEY_CONTEXTS.length).toBe(expectedModalContexts.length);
     for (const ctxId of expectedModalContexts) {

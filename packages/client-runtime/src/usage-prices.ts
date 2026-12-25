@@ -7,7 +7,7 @@ export type UsageSaving = ReadonlyMap<string, string | undefined>;
 
 async function saveOn(machines: readonly UsageMachine[], method: string, params: Record<string, unknown>): Promise<UsageSaving> {
   return new Map(await Promise.all(machines.map(async ({ id, client, isReachable }): Promise<readonly [string, string | undefined]> => {
-    if (!isReachable) return [id, 'not reachable'];
+    if (!isReachable) return [id, 'no connection'];
     try {
       await client.call(method, params, { timeoutMs: USAGE_TIMEOUT_MS });
       return [id, undefined];

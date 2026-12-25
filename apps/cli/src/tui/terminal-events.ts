@@ -71,6 +71,7 @@ import {
   type TuiSessionState,
 } from './tui-state.ts';
 import { withBlockText } from './tool-outputs.ts';
+import { handleUsageHit } from './usage-screen.ts';
 import type { PaintedWorkTreeBlock, WorkTreeKeyAction } from './work-tree.ts';
 
 const APPROVAL_KEY_GRACE_MS = 600;
@@ -423,7 +424,7 @@ export function handleTerminalEvent(
             }
           } else if (handlePluginsPanelsMouseHit(tui, actions, hit.id)) {
             return;
-          } else if (handleHostsModalHit(tui, actions, hit.id)) {
+          } else if (handleHostsModalHit(tui, actions, hit.id) || handleUsageHit(tui, actions, hit.id)) {
             return;
           } else if (tui.activeWorkspaceModal?.kind === 'model') {
             if (hit.id === 'tab:back') {
@@ -759,6 +760,7 @@ export function handleTerminalEvent(
         if (fHit.id === 'autonomy') safeOpenModal('autonomy');
         else if (fHit.id === 'changes') safeOpenModal('changes');
         else if (fHit.id === 'context') safeOpenModal('context');
+        else if (fHit.id === 'usage') safeOpenModal('usage');
         else if (fHit.id === 'model') safeOpenModal('model');
         else if (fHit.id === 'palette') {
           void actions.openCommandPalette().catch((err) => {

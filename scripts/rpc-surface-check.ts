@@ -408,7 +408,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'observe.otlp.status': 'ui',
   'observe.recordUsage': 'ui',
   'observe.spans.list': 'ui',
-  'observe.summary': 'ui',
+  'observe.summary': 'agent',
   'occasions.ack': 'agent',
   'occasions.classify': 'agent',
   'occasions.delete': 'ui',

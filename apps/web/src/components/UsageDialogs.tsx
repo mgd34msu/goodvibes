@@ -212,7 +212,7 @@ export function UsagePriceDialog(props: {
                   type="checkbox" checked={chosen.has(id)} disabled={!isReachable}
                   onChange={() => setChosen((before) => new Set(before.has(id) ? [...before].filter((other) => other !== id) : [...before, id]))}
                 />
-                {name}{isReachable ? saving?.has(id) && saving.get(id) === undefined ? ': saved' : '' : ': not reachable'}
+                {name}{isReachable ? saving?.has(id) && saving.get(id) === undefined ? ': saved' : '' : ': no connection'}
               </label>
             ))}
           </fieldset>

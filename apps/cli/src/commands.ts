@@ -17,6 +17,7 @@ import {
   type PermissionMode,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { USAGE_PERIODS } from '@goodvibes/contracts/usage';
 import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
 import { redactLocalText } from '@goodvibes/redaction';
 import { isDisallowedSshDriverSetting } from './cli-daemon-bootstrap.ts';
@@ -45,6 +46,7 @@ import {
   runTreeSlashCommand,
   type RollbackAnswer,
 } from './tree-and-checkpoints.ts';
+import { usageAsText, usagePeriodOf } from './usage-text.ts';
 
 export type SlashCommandCategory = 'session' | 'model' | 'permissions' | 'fleet' | 'workspace' | 'modules' | 'system';
 
@@ -122,6 +124,7 @@ export type WorkspaceModalKind =
   | 'plugins'
   | 'panels'
   | 'hosts'
+  | 'usage'
   | 'help'
   | ResourceInspectorModalKind;
 
@@ -597,27 +600,21 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       },
     }),
     defineCommand({
-      name: 'cost',
-      aliases: ['usage'],
+      name: 'usage',
+      aliases: ['cost'],
       category: 'session',
-      summary: 'Show session and 7-day token/cost usage summary',
-      usage: '/cost [windowHours]',
+      summary: 'Tokens and cost over time, by program, model, project and conversation',
+      usage: `/usage [${USAGE_PERIODS.join('|')}]`,
+      complete: (a) => (a.length <= 1 ? USAGE_PERIODS : []),
       async run(args, ctx) {
-        const last = ctx.client.getState().lastUsageBySession[ctx.sessionId];
-        if (last) {
-          ctx.write(`Last turn: ${last.inputTokens} in / ${last.outputTokens} out${last.costUsd !== undefined ? ` ($${last.costUsd.toFixed(4)})` : ''}\n`);
+        const words = args.join(' ');
+        const period = usagePeriodOf(words);
+        if (words && !period) {
+          ctx.write(`Usage: /usage [${USAGE_PERIODS.join('|')}]\n`);
+          return;
         }
-        const windowHours = args[0] ? Math.max(1, Number.parseInt(args[0], 10) || 168) : 168;
-        const summary = await callWithAutoEnable<{
-          totalInputTokens: number;
-          totalOutputTokens: number;
-          totalCostUsd: number;
-          byModel: Array<{ model: string; turns: number; costUsd: number }>;
-        }>(ctx, 'mod-observe', 'observe.summary', { windowHours });
-        ctx.write(`Window (${windowHours}h): ${summary.totalInputTokens.toLocaleString()} in / ${summary.totalOutputTokens.toLocaleString()} out · $${summary.totalCostUsd.toFixed(4)}\n`);
-        for (const m of summary.byModel.slice(0, 10)) {
-          ctx.write(`  ${sanitizeDisplayText(m.model)}: ${m.turns} turns ($${m.costUsd.toFixed(4)})\n`);
-        }
+        if (ctx.openWorkspaceModal) await ctx.openWorkspaceModal('usage', { initialQuery: period });
+        else ctx.write(await usageAsText(ctx.client, period ?? '30d'));
       },
     }),
     defineCommand({

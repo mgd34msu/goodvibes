@@ -236,7 +236,7 @@ export function usageMachineLine({ status, reading, error }: UsageMachineState):
     case 'firstReading': return `reading the records for the first time${progress}`;
     case 'refreshing': return `refreshing${progress}`;
     case 'done': return 'up to date';
-    case 'unreachable': return 'not reachable';
+    case 'unreachable': return 'no connection';
     case 'tooOld': return 'its GoodVibes is too old for this; update it there';
     case 'failed': return `no answer: ${error ?? 'unknown error'}`;
   }

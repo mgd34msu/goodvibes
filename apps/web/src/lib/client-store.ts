@@ -45,6 +45,7 @@ function hasStructuralChange(prev: ClientRuntimeState, next: ClientRuntimeState)
     || prev.drivers !== next.drivers
     || prev.projects !== next.projects
     || prev.sessions !== next.sessions
+    || prev.loadedSessions !== next.loadedSessions
     || prev.approvals !== next.approvals
     || prev.pendingSecretPrompts !== next.pendingSecretPrompts
     || prev.suspendedBySession !== next.suspendedBySession
@@ -283,6 +284,10 @@ export function useSessionMessages(
   sessionId: string | undefined,
 ): readonly MessageRecord[] {
   return useClientStore(store, (s) => (sessionId ? (s.messagesBySession[sessionId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES));
+}
+
+export function useIsSessionLoaded(store: ClientStore, sessionId: string | undefined): boolean {
+  return useClientStore(store, (s) => sessionId !== undefined && s.loadedSessions?.[sessionId] === true);
 }
 
 /** How many messages of a session come before the loaded ones. */

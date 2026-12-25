@@ -70,6 +70,8 @@ export interface ClientRuntimeState {
   readonly fleet: readonly FleetNodeRecord[];
   readonly previews: readonly PreviewTargetRecord[];
   readonly messagesBySession: Readonly<Record<string, readonly MessageRecord[]>>;
+  /** The sessions whose messages were loaded. Of others, `messagesBySession` may hold what came in meanwhile. */
+  readonly loadedSessions?: Readonly<Record<string, true>> | undefined;
   /** How many messages come before the loaded ones, for sessions of which only the newest part is loaded. */
   readonly olderMessagesBySession?: Readonly<Record<string, number>> | undefined;
   readonly queuedBySession: Readonly<Record<string, readonly QueuedMessageRecord[]>>;
@@ -358,6 +360,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
   const nextResyncEpoch = clearDetailCaches ? (state.resyncEpoch ?? 0) + 1 : (state.resyncEpoch ?? 0);
   const {
     olderMessagesBySession: prevOlderMessages,
+    loadedSessions: prevLoadedSessions,
     suspendedBySession: _prevSuspended,
     lastSignalBySession: _prevSignal,
     rewindBySession: _prevRewind,
@@ -383,6 +386,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     fleet: snap.fleet,
     previews: snap.previews,
     messagesBySession,
+    ...(prevLoadedSessions && !clearDetailCaches ? { loadedSessions: prevLoadedSessions } : {}),
     ...(prevOlderMessages && !clearDetailCaches ? { olderMessagesBySession: prevOlderMessages } : {}),
     queuedBySession,
     checkpointsBySession,
@@ -564,6 +568,7 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
     ...baseState,
     sessions: nextSessions,
     messagesBySession: setOwnRecordEntry(withRunningAgents(state.messagesBySession, detail.agents), sid, messages),
+    loadedSessions: getOwn(state.loadedSessions, sid) ? state.loadedSessions : setOwnRecordEntry(state.loadedSessions, sid, true as const),
     ...withOlderCount(state, sid, olderMessages),
     agentRunsBySession: setOwnRecordEntry(
       state.agentRunsBySession ?? {}, sid, isStaleSnapshot || keepsOlder ? mergeAgentRuns(knownRuns, detail.agents ?? []) : detail.agents ?? [],
@@ -866,6 +871,7 @@ export function applySessionEvent(
         pendingSecretPrompts: state.pendingSecretPrompts.filter((p) => p.sessionId !== ev.sessionId),
         fleet: state.fleet.filter((f) => f.sessionId !== ev.sessionId),
         messagesBySession: restMessages,
+        ...(state.loadedSessions ? { loadedSessions: deleteOwnRecordEntry(state.loadedSessions, ev.sessionId) } : {}),
         ...withOlderCount(state, ev.sessionId, 0),
         queuedBySession: restQueued,
         checkpointsBySession: restCheckpoints,

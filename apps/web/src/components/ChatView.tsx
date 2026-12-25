@@ -65,6 +65,7 @@ import {
   useDriverState,
   useElsewhereLine,
   useHasCursor,
+  useIsSessionLoaded,
   useIsStopping,
   useOlderMessageCount,
   usePendingApprovals,
@@ -244,6 +245,11 @@ export function ChatView(props: {
   /** The computer whose sessions these are. */
   readonly hostId?: string | undefined;
   readonly activeSession?: SessionRecord | undefined;
+  /** The user has just made this session here, so there is nothing to wait for. */
+  readonly isFresh?: boolean | undefined;
+  /** Why the messages of the session could not be loaded. */
+  readonly loadError?: string | undefined;
+  readonly onLoadAgain?: (() => void) | undefined;
   readonly activeProjectName?: string | undefined;
   readonly activeCwd: string;
   readonly reasoningEffort: ReasoningEffort;
@@ -262,6 +268,9 @@ export function ChatView(props: {
     clientStore: storeProp,
     hostId = 'default',
     activeSession,
+    isFresh = false,
+    loadError,
+    onLoadAgain,
     activeCwd,
     reasoningEffort,
     onChangeReasoningEffort,
@@ -290,6 +299,9 @@ export function ChatView(props: {
   const storeAccounts = useClientStore(effectiveStore, (known) => known.programAccounts);
   const storeHasCursor = useHasCursor(effectiveStore);
   const storeMessages = useSessionMessages(effectiveStore, activeSessionId);
+  const isLoaded = useIsSessionLoaded(effectiveStore, activeSessionId);
+  const isFirstConnecting = useClientStore(effectiveStore, (known) =>
+    known.cursor === 0 && known.connection !== 'connected' && !(known.connection === 'disconnected' && known.lastError));
   const storeOlderCount = useOlderMessageCount(effectiveStore, activeSessionId);
   const storeNotes = useSessionNotes(effectiveStore, activeSessionId);
   const storeQueued = useSessionQueued(effectiveStore, activeSessionId);
@@ -315,7 +327,10 @@ export function ChatView(props: {
   const olderCount = stateProp
     ? (activeSessionId ? (stateProp.olderMessagesBySession?.[activeSessionId] ?? 0) : 0)
     : storeOlderCount;
-  const isNewChat = olderCount === 0 && messages.every(holdsOnlyStarted);
+  // Without a session: while the list of them is on its way, or the app is about to open one of it.
+  const isLoading = !stateProp && !isFresh && !isLoaded
+    && (activeSessionId !== undefined || sessions.length > 0 || isFirstConnecting);
+  const isNewChat = !isLoading && olderCount === 0 && messages.every(holdsOnlyStarted);
   const queued = stateProp
     ? (activeSessionId ? (stateProp.queuedBySession[activeSessionId] ?? []) : [])
     : storeQueued;
@@ -1530,7 +1545,14 @@ export function ChatView(props: {
         onClickCapture={scroll.onClick}
       >
       <div ref={scroll.contentRef} className="gv-chat-content">
-        {(() => {
+        {isLoading ? (
+          loadError !== undefined && connection === 'connected' ? (
+            <div className="gv-lazy-fallback gv-row-wrap" role="alert">
+              <span>The messages could not be loaded: {loadError}</span>
+              {onLoadAgain && <button type="button" className="gv-btn" onClick={onLoadAgain}>Try again</button>}
+            </div>
+          ) : <div className="gv-lazy-fallback">Loading Chat…</div>
+        ) : (() => {
           const compactionBoundaryIdx = messages.findIndex(
             (m) => m.role === 'system' && /compaction|compacted|summary/i.test(m.content),
           );
@@ -1730,7 +1752,7 @@ export function ChatView(props: {
               })
             : undefined;
           const failureText = liveFailure ?? failedTrailingDisplay?.extractedError ?? (failedTrailing ? failedTrailing.content || 'Turn failed' : undefined);
-          if (!failureText || isTurnActive) return null;
+          if (!failureText || isTurnActive || isLoading) return null;
           return (
             <TurnFailureRow
               errorText={failureText}

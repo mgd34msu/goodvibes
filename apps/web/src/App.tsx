@@ -276,6 +276,10 @@ export function App() {
   const [pendingApprovalAction, setPendingApprovalAction] = useState<PendingApprovalActionState | null>(null);
   const [confirmDenyApproval, setConfirmDenyApproval] = useState<ConfirmDenyApprovalState | null>(null);
   const [activeSessionId, setActiveSessionId] = useState<string | undefined>(undefined);
+  /** The session made here last, until the service was asked for it once. */
+  const [freshSessionId, setFreshSessionId] = useState<string | undefined>(undefined);
+  const [chatLoadError, setChatLoadError] = useState<string | null>(null);
+  const [chatLoadAttempt, setChatLoadAttempt] = useState(0);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => !isMobileViewport(900));
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() => isMobileViewport(900));
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(false);
@@ -913,19 +917,25 @@ export function App() {
 
   useEffect(() => {
     const activeClient = activeClientState ?? clientRef.current;
+    setChatLoadError(null);
     if (activeSessionId && connection === 'connected' && activeClient) {
       const reqEpoch = hostEpochRef.current;
       const targetSid = activeSessionId;
-      void activeClient.loadSessionDetail(targetSid).catch((err) => {
-        if (
-          hostEpochRef.current === reqEpoch
-          && /not found|unknown session|does not exist/i.test(errMsg(err))
-        ) {
+      let cancelled = false;
+      void activeClient.loadSessionDetail(targetSid).then(() => {
+        setFreshSessionId((prev) => (prev === targetSid ? undefined : prev));
+      }).catch((err) => {
+        if (hostEpochRef.current !== reqEpoch) return;
+        if (/not found|unknown session|does not exist/i.test(errMsg(err))) {
           setActiveSessionId((prev) => (prev === targetSid ? undefined : prev));
+        } else if (!cancelled) {
+          setChatLoadError(errMsg(err));
         }
       });
+      return () => { cancelled = true; };
     }
-  }, [activeClientState, activeEnvId, activeSessionId, connection, resyncEpoch]);
+    return undefined;
+  }, [activeClientState, activeEnvId, activeSessionId, chatLoadAttempt, connection, resyncEpoch]);
 
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId),
@@ -1047,6 +1057,7 @@ export function App() {
       }, { idempotencyKey: newIdempotencyKey() });
       if (hostEpochRef.current !== reqEpoch || clientRef.current !== client) return undefined;
       recentlyCreatedSessionRef.current = { id: created.id, hostEpoch: reqEpoch };
+      setFreshSessionId(created.id);
       setActiveSessionId(created.id);
       return created.id;
     } catch (err) {
@@ -1073,6 +1084,7 @@ export function App() {
       });
       if (hostEpochRef.current !== reqEpoch || clientRef.current !== client) return;
       recentlyCreatedSessionRef.current = { id: created.id, hostEpoch: reqEpoch };
+      setFreshSessionId(created.id);
       setActiveSessionId(created.id);
       navigate('chat');
     } catch (err) {
@@ -1650,6 +1662,9 @@ export function App() {
                 clientStore={clientStore}
                 hostId={activeEnvId}
                 activeSession={activeSession}
+                isFresh={activeSessionId !== undefined && activeSessionId === freshSessionId}
+                loadError={chatLoadError ?? undefined}
+                onLoadAgain={() => setChatLoadAttempt((n) => n + 1)}
                 activeProjectName={activeProject?.name}
                 activeCwd={activeCwd}
                 reasoningEffort={reasoningEffort}

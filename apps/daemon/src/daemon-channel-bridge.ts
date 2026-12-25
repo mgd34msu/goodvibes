@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import {
+  PURCHASE_TOOL,
   unrefTimer,
   type EventEnvelope,
   type ProjectRecord,
@@ -1224,7 +1225,7 @@ export function createDaemonChannelBridge(deps: {
       if (live.remoteAccessService) {
         if (ev.type === 'approval.requested') {
           dispatchScopedPush({
-            title: `Approval needed: ${ev.approval.toolName}`,
+            title: ev.approval.toolName === PURCHASE_TOOL ? 'Approve a purchase?' : `Approval needed: ${ev.approval.toolName}`,
             body: ev.approval.summary,
             data: {
               kind: 'approval',

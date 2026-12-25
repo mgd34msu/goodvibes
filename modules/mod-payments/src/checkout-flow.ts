@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { redactPaymentCards } from '@goodvibes/redaction';
@@ -38,37 +38,50 @@ export interface PurchaseWindowRecord {
   readonly currency: string;
   readonly amountUsd: number;
   readonly fxRateToUsd?: number | undefined;
-  readonly verificationId?: string | undefined;
   readonly shippingAddressId?: string | undefined;
-  readonly standingRuleId?: string | undefined;
-  readonly exposedSession?: boolean | undefined;
   readonly state: PurchaseWindowState;
+  /** The agent asked the user about it and goes on once it is decided. */
+  readonly agentWaits: boolean;
+  /**
+   * When it may be bought without an answer. None when only the user's confirmation counts. An approved purchase that
+   * still has it was approved without an answer.
+   */
+  readonly buysAt?: number | undefined;
   readonly createdAt: number;
   readonly expiresAt: number;
   readonly resolvedAt?: number | undefined;
   readonly resolutionNote?: string | undefined;
 }
 
-export interface CheckoutVerificationRecord {
+interface PurchaseWindowRow {
   readonly id: string;
-  readonly sessionId?: string | undefined;
-  readonly merchantDomain: string;
-  readonly merchantName: string;
-  readonly totalMinor: MinorUnits | null;
+  readonly session_id: string;
+  readonly profile_id: string;
+  readonly merchant_name: string;
+  readonly merchant_domain: string;
+  readonly summary: string;
+  readonly total_minor: number;
   readonly currency: string;
-  readonly itemDigest?: string | undefined;
-  readonly approved: boolean;
-  readonly shippingAddressId?: string | undefined;
-  readonly createdAt: number;
-  readonly expiresAt: number;
-  readonly consumedAt?: number | undefined;
+  readonly amount_usd: number;
+  readonly fx_rate_to_usd: number | null;
+  readonly shipping_address_id: string | null;
+  readonly state: string;
+  readonly agent_waits: number;
+  readonly buys_at: number | null;
+  readonly created_at: number;
+  readonly expires_at: number;
+  readonly resolved_at: number | null;
+  readonly resolution_note: string | null;
 }
 
-export function computeVerificationItemDigest(item: string, quantity: number): string {
-  const normalizedItem = item.trim().toLowerCase().replace(/\s+/g, ' ');
-  const normalizedQty = Number.isFinite(quantity) ? Math.trunc(quantity) : 0;
-  return createHash('sha256').update(`${normalizedItem}::${normalizedQty}`).digest('hex');
-}
+/** How long a purchase waits for the user's confirmation, and how long an approved one stays good for filling the card in and ordering. */
+export const WAITS_FOR_CONFIRMATION_MS = 15 * 60_000;
+const GOOD_AFTER_APPROVAL_MS = 30 * 60_000;
+
+// Kept with a purchase as what became of it. The agent reads it as well.
+export const CONFIRMED = 'The user confirmed it.';
+export const DECLINED = 'The user declined it.';
+export const NOT_CONFIRMED_IN_TIME = 'The user did not confirm it in time.';
 
 export interface CheckoutJournalEntry {
   readonly id: string;
@@ -104,7 +117,7 @@ const TERMINAL_WINDOW_STATES: ReadonlySet<PurchaseWindowState> = new Set<Purchas
 
 const ALLOWED_WINDOW_TRANSITIONS: Readonly<Record<PurchaseWindowState, ReadonlySet<PurchaseWindowState>>> = {
   pending_approval: new Set<PurchaseWindowState>(['approved', 'awaiting_security_code', 'denied', 'cancelled', 'expired']),
-  awaiting_security_code: new Set<PurchaseWindowState>(['approved', 'denied', 'cancelled', 'expired']),
+  awaiting_security_code: new Set<PurchaseWindowState>(['approved', 'confirmed', 'denied', 'cancelled', 'expired']),
   approved: new Set<PurchaseWindowState>(['filling', 'submitted', 'awaiting_security_code', 'denied', 'cancelled', 'expired']),
   filling: new Set<PurchaseWindowState>(['approved', 'filled', 'submitted', 'awaiting_security_code', 'denied', 'cancelled', 'aborted_on_boot']),
   filled: new Set<PurchaseWindowState>(['filling', 'submitted', 'awaiting_security_code', 'denied', 'cancelled', 'expired']),
@@ -142,10 +155,6 @@ export function isAllowedCardEntryTransport(transport: PaymentEntryTransport): b
   return TRUSTED_CARD_ENTRY_TRANSPORTS.has(transport);
 }
 
-export function isAllowedApprovalTransport(transport: PaymentEntryTransport): boolean {
-  return TRUSTED_APPROVAL_TRANSPORTS.has(transport);
-}
-
 /**
  * Entry-policy guard lifted from v3 `platform/payments/entry-policy.ts`:
  * Two strictly separate axes that MUST NEVER be merged:
@@ -159,8 +168,12 @@ export function assertAllowedCardEntryTransport(transport: PaymentEntryTransport
   }
 }
 
+export function isAllowedApprovalTransport(transport: PaymentEntryTransport): boolean {
+  return TRUSTED_APPROVAL_TRANSPORTS.has(transport);
+}
+
 export function assertAllowedApprovalTransport(transport: PaymentEntryTransport): void {
-  if (!TRUSTED_APPROVAL_TRANSPORTS.has(transport)) {
+  if (!isAllowedApprovalTransport(transport)) {
     throw new Error(`Refused payment approval reply over untrusted transport "${transport}" (must be local-cli, local-webui, or paired-channel).`);
   }
 }
@@ -177,6 +190,12 @@ export class PurchaseWindowManager {
     private readonly cardStore?: CardMaterialStore,
     private readonly judgmentPort?: () => JudgmentPort | undefined,
     private readonly redactor?: CardFieldGuard,
+    private readonly listener?: {
+      /** The state of a purchase changed. */
+      readonly onTransition: (win: PurchaseWindowRecord) => void;
+      /** The user answered, but neither confirmed nor declined. */
+      readonly onUnclearAnswer: (windowId: string) => void;
+    },
   ) {
     runSchemaMigrations(this.db, 'mod-payments-checkout', MOD_PAYMENTS_CHECKOUT_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
@@ -187,28 +206,8 @@ export class PurchaseWindowManager {
     });
   }
 
-  private mapWindow(row: {
-    id: string;
-    session_id: string;
-    profile_id: string;
-    merchant_name: string;
-    merchant_domain: string;
-    summary: string;
-    total_minor: number;
-    currency: string;
-    amount_usd?: number | null;
-    fx_rate_to_usd?: number | null;
-    verification_id?: string | null;
-    shipping_address_id?: string | null;
-    standing_rule_id?: string | null;
-    exposed_session?: number | null;
-    state: string;
-    created_at: number;
-    expires_at: number;
-    resolved_at: number | null;
-    resolution_note: string | null;
-  }): PurchaseWindowRecord {
-    const amountUsd = typeof row.amount_usd === 'number' && row.amount_usd > 0
+  private mapWindow(row: PurchaseWindowRow): PurchaseWindowRecord {
+    const amountUsd = row.amount_usd > 0
       ? row.amount_usd
       : (row.currency === 'USD' ? minorUnitsToUsd(row.total_minor) : 0);
     return {
@@ -221,107 +220,16 @@ export class PurchaseWindowManager {
       totalMinor: row.total_minor,
       currency: row.currency,
       amountUsd,
-      ...(row.fx_rate_to_usd !== null && row.fx_rate_to_usd !== undefined ? { fxRateToUsd: row.fx_rate_to_usd } : {}),
-      ...(row.verification_id ? { verificationId: row.verification_id } : {}),
+      ...(row.fx_rate_to_usd !== null ? { fxRateToUsd: row.fx_rate_to_usd } : {}),
       ...(row.shipping_address_id ? { shippingAddressId: row.shipping_address_id } : {}),
-      ...(row.standing_rule_id ? { standingRuleId: row.standing_rule_id } : {}),
-      ...(row.exposed_session ? { exposedSession: true } : {}),
       state: row.state as PurchaseWindowState,
+      agentWaits: row.agent_waits === 1,
+      ...(row.buys_at !== null ? { buysAt: row.buys_at } : {}),
       createdAt: row.created_at,
       expiresAt: row.expires_at,
       ...(row.resolved_at !== null ? { resolvedAt: row.resolved_at } : {}),
       ...(row.resolution_note !== null ? { resolutionNote: row.resolution_note } : {}),
     };
-  }
-
-  recordVerification(input: {
-    readonly sessionId?: string | undefined;
-    readonly merchantDomain: string;
-    readonly merchantName: string;
-    readonly totalMinor: MinorUnits | null;
-    readonly currency?: string | undefined;
-    readonly item?: string | undefined;
-    readonly quantity?: number | undefined;
-    readonly itemDigest?: string | undefined;
-    readonly approved: boolean;
-    readonly shippingAddressId?: string | undefined;
-    readonly ttlMs?: number | undefined;
-  }): CheckoutVerificationRecord {
-    const id = `pver_${randomUUID().slice(0, 10)}`;
-    const now = Date.now();
-    // Prune expired verification rows on write so the table stays bounded
-    this.db.query('DELETE FROM mod_payment_verifications WHERE expires_at <= ?').run(now);
-    const expiresAt = now + Math.max(60_000, Math.min(input.ttlMs ?? 15 * 60_000, 60 * 60_000));
-    const currency = normalizeCurrencyCode(input.currency);
-    const merchantDomain = input.merchantDomain.trim().toLowerCase();
-    const merchantName = this.withoutCards(input.merchantName.trim());
-    const sessionId = input.sessionId?.trim() || undefined;
-    const itemDigest = input.itemDigest
-      ?? (input.item !== undefined ? computeVerificationItemDigest(input.item, input.quantity ?? 1) : undefined);
-    this.db.query(
-      `INSERT INTO mod_payment_verifications
-       (id, session_id, merchant_domain, merchant_name, total_minor, currency, item_digest, approved, shipping_address_id, created_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      id,
-      sessionId ?? null,
-      merchantDomain,
-      merchantName,
-      input.totalMinor,
-      currency,
-      itemDigest ?? null,
-      input.approved ? 1 : 0,
-      input.shippingAddressId ?? null,
-      now,
-      expiresAt,
-    );
-    return {
-      id,
-      ...(sessionId ? { sessionId } : {}),
-      merchantDomain,
-      merchantName,
-      totalMinor: input.totalMinor,
-      currency,
-      ...(itemDigest ? { itemDigest } : {}),
-      approved: input.approved,
-      ...(input.shippingAddressId ? { shippingAddressId: input.shippingAddressId } : {}),
-      createdAt: now,
-      expiresAt,
-    };
-  }
-
-  getVerification(verificationId: string): CheckoutVerificationRecord | null {
-    const row = this.db.query<
-      {
-        id: string; session_id: string | null; merchant_domain: string; merchant_name: string; total_minor: number | null;
-        currency: string; item_digest: string | null; approved: number; shipping_address_id: string | null; created_at: number; expires_at: number;
-        consumed_at: number | null;
-      },
-      [string]
-    >('SELECT * FROM mod_payment_verifications WHERE id = ?').get(verificationId);
-    if (!row) return null;
-    return {
-      id: row.id,
-      ...(row.session_id ? { sessionId: row.session_id } : {}),
-      merchantDomain: row.merchant_domain,
-      merchantName: row.merchant_name,
-      totalMinor: row.total_minor,
-      currency: row.currency,
-      ...(row.item_digest ? { itemDigest: row.item_digest } : {}),
-      approved: row.approved === 1,
-      ...(row.shipping_address_id ? { shippingAddressId: row.shipping_address_id } : {}),
-      createdAt: row.created_at,
-      expiresAt: row.expires_at,
-      ...(row.consumed_at !== null && row.consumed_at !== undefined ? { consumedAt: row.consumed_at } : {}),
-    };
-  }
-
-  /** Atomically mark a checkout verification single-use consumed; returns false if missing or already consumed. */
-  consumeVerification(verificationId: string, nowMs = Date.now()): boolean {
-    const res = this.db.query(
-      'UPDATE mod_payment_verifications SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL',
-    ).run(nowMs, verificationId);
-    return res.changes > 0;
   }
 
   /**
@@ -391,15 +299,15 @@ export class PurchaseWindowManager {
     readonly currency?: string | undefined;
     readonly amountUsd?: number | undefined;
     readonly fxRateToUsd?: number | undefined;
-    readonly verificationId?: string | undefined;
     readonly shippingAddressId?: string | undefined;
-    readonly standingRuleId?: string | undefined;
-    readonly exposedSession?: boolean | undefined;
+    readonly agentWaits?: boolean | undefined;
+    readonly buysAt?: number | undefined;
+    /** How long it waits for the user. */
     readonly ttlMs?: number | undefined;
   }): PurchaseWindowRecord {
     const id = `pwin_${randomUUID().slice(0, 10)}`;
     const now = Date.now();
-    const ttlMs = Math.max(30_000, Math.min(input.ttlMs ?? 15 * 60_000, 60 * 60_000));
+    const ttlMs = Math.max(30_000, Math.min(input.ttlMs ?? WAITS_FOR_CONFIRMATION_MS, 60 * 60_000));
     const expiresAt = now + ttlMs;
     const currency = normalizeCurrencyCode(input.currency);
     const amountUsd = input.amountUsd ?? (currency === 'USD' ? minorUnitsToUsd(input.totalMinor) : 0);
@@ -429,8 +337,8 @@ export class PurchaseWindowManager {
 
     this.db.query(
       `INSERT INTO mod_payment_windows
-       (id, session_id, profile_id, merchant_name, merchant_domain, summary, total_minor, currency, amount_usd, fx_rate_to_usd, verification_id, shipping_address_id, standing_rule_id, exposed_session, state, created_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?, ?)`,
+       (id, session_id, profile_id, merchant_name, merchant_domain, summary, total_minor, currency, amount_usd, fx_rate_to_usd, shipping_address_id, agent_waits, buys_at, state, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?, ?)`,
     ).run(
       id,
       input.sessionId,
@@ -442,55 +350,48 @@ export class PurchaseWindowManager {
       currency,
       amountUsd,
       input.fxRateToUsd ?? null,
-      input.verificationId ?? null,
       input.shippingAddressId ?? null,
-      input.standingRuleId ?? null,
-      input.exposedSession ? 1 : 0,
+      input.agentWaits ? 1 : 0,
+      input.buysAt ?? null,
       now,
       expiresAt,
     );
 
-    this.recordJournal(id, input.sessionId, 'opened', `Awaiting owner approval for ${merchantName} (${formatMinorUnits(input.totalMinor, currency)})`);
+    this.recordJournal(id, input.sessionId, 'opened', `Opened for ${merchantName} (${formatMinorUnits(input.totalMinor, currency)})`);
     return this.getWindow(id)!;
   }
 
   getWindow(windowId: string): PurchaseWindowRecord | null {
-    const row = this.db.query<
-      {
-        id: string; session_id: string; profile_id: string; merchant_name: string; merchant_domain: string;
-        summary: string; total_minor: number; currency: string; amount_usd: number | null; fx_rate_to_usd: number | null;
-        verification_id: string | null; shipping_address_id: string | null; standing_rule_id: string | null;
-        exposed_session: number | null; state: string; created_at: number;
-        expires_at: number; resolved_at: number | null; resolution_note: string | null;
-      },
-      [string]
-    >('SELECT * FROM mod_payment_windows WHERE id = ?').get(windowId);
+    const row = this.db.query<PurchaseWindowRow, [string]>('SELECT * FROM mod_payment_windows WHERE id = ?').get(windowId);
     return row ? this.mapWindow(row) : null;
   }
 
   listWindows(sessionId?: string): PurchaseWindowRecord[] {
     const rows = sessionId
-      ? this.db.query<
-          {
-            id: string; session_id: string; profile_id: string; merchant_name: string; merchant_domain: string;
-            summary: string; total_minor: number; currency: string; amount_usd: number | null; fx_rate_to_usd: number | null;
-            verification_id: string | null; shipping_address_id: string | null; standing_rule_id: string | null;
-            exposed_session: number | null; state: string; created_at: number;
-            expires_at: number; resolved_at: number | null; resolution_note: string | null;
-          },
-          [string]
-        >('SELECT * FROM mod_payment_windows WHERE session_id = ? ORDER BY created_at DESC LIMIT 50').all(sessionId)
-      : this.db.query<
-          {
-            id: string; session_id: string; profile_id: string; merchant_name: string; merchant_domain: string;
-            summary: string; total_minor: number; currency: string; amount_usd: number | null; fx_rate_to_usd: number | null;
-            verification_id: string | null; shipping_address_id: string | null; standing_rule_id: string | null;
-            exposed_session: number | null; state: string; created_at: number;
-            expires_at: number; resolved_at: number | null; resolution_note: string | null;
-          },
-          []
-        >('SELECT * FROM mod_payment_windows ORDER BY created_at DESC LIMIT 50').all();
+      ? this.db.query<PurchaseWindowRow, [string]>(
+          'SELECT * FROM mod_payment_windows WHERE session_id = ? ORDER BY created_at DESC LIMIT 50',
+        ).all(sessionId)
+      : this.db.query<PurchaseWindowRow, []>('SELECT * FROM mod_payment_windows ORDER BY created_at DESC LIMIT 50').all();
     return rows.map((r) => this.mapWindow(r));
+  }
+
+  /** The purchases the agent asked about that are not decided. */
+  listAgentWaits(): PurchaseWindowRecord[] {
+    return this.db.query<PurchaseWindowRow, []>(
+      "SELECT * FROM mod_payment_windows WHERE agent_waits = 1 AND state = 'pending_approval' ORDER BY created_at ASC",
+    ).all().map((r) => this.mapWindow(r));
+  }
+
+  /** Until when a purchase waits for the user, and from when it may be bought without an answer. */
+  setWait(windowId: string, wait: { readonly buysAt?: number | undefined; readonly expiresAt: number }): PurchaseWindowRecord {
+    this.db.query("UPDATE mod_payment_windows SET buys_at = ?, expires_at = ? WHERE id = ? AND state = 'pending_approval'")
+      .run(wait.buysAt ?? null, wait.expiresAt, windowId);
+    return this.getWindow(windowId)!;
+  }
+
+  /** From here on only the user's confirmation counts. */
+  private needsConfirmation(windowId: string): void {
+    this.db.query("UPDATE mod_payment_windows SET buys_at = NULL WHERE id = ? AND state = 'pending_approval'").run(windowId);
   }
 
   /**
@@ -512,12 +413,14 @@ export class PurchaseWindowManager {
     const now = Date.now();
     const terminal = TERMINAL_WINDOW_STATES.has(toState);
     const safeNote = note ? this.withoutCards(note, existingWin?.sessionId) : null;
+    // The wait for the user is over: from here on the time for filling the card in and ordering runs.
+    const waited = toState === 'approved' && allowedFrom.every((s) => s === 'pending_approval' || s === 'awaiting_security_code');
     const placeholders = allowedFrom.map(() => '?').join(', ');
     const res = this.db.query(
       `UPDATE mod_payment_windows
-       SET state = ?, resolved_at = COALESCE(?, resolved_at), resolution_note = COALESCE(?, resolution_note)
+       SET state = ?, resolved_at = COALESCE(?, resolved_at), resolution_note = COALESCE(?, resolution_note), expires_at = COALESCE(?, expires_at)
        WHERE id = ? AND state IN (${placeholders})`,
-    ).run(toState, terminal ? now : null, safeNote, windowId, ...allowedFrom);
+    ).run(toState, terminal ? now : null, safeNote, waited ? now + GOOD_AFTER_APPROVAL_MS : null, windowId, ...allowedFrom);
     if (res.changes === 0) {
       const current = this.getWindow(windowId);
       if (!current) throw new Error(`Unknown purchase window: ${windowId}`);
@@ -528,6 +431,7 @@ export class PurchaseWindowManager {
     const updated = this.getWindow(windowId)!;
     if (toState === 'denied') this.dropUnconfirmedOrder(windowId);
     this.recordJournal(windowId, updated.sessionId, `state:${toState}`, safeNote ?? `Transitioned to ${toState}`);
+    this.listener?.onTransition(updated);
     return updated;
   }
 
@@ -561,29 +465,37 @@ export class PurchaseWindowManager {
       );
     }
     if (fresh.expiresAt <= Date.now()) {
-      this.claimTransition(windowId, ['pending_approval'], 'expired', 'Window expired before approval');
+      this.claimTransition(windowId, ['pending_approval'], 'expired', NOT_CONFIRMED_IN_TIME);
       throw new Error(`Purchase window "${windowId}" has expired`);
     }
+    return this.confirmWindow(windowId, note);
+  }
+
+  /** The user confirmed it on a question that is still open. */
+  confirmWindow(windowId: string, note = CONFIRMED): PurchaseWindowRecord {
+    this.needsConfirmation(windowId);
     return this.claimTransition(windowId, ['pending_approval'], 'approved', note);
   }
 
-  approveWindow(windowId: string, note = 'Approved by owner'): PurchaseWindowRecord {
+  approveWindow(windowId: string, note = CONFIRMED): PurchaseWindowRecord {
     const existing = this.getWindow(windowId);
     this.assertSafeWindowNote(windowId, note, existing);
     if (!existing) throw new Error(`Unknown purchase window: ${windowId}`);
     if (existing.expiresAt <= Date.now()) {
       if (existing.state === 'pending_approval' || existing.state === 'awaiting_security_code') {
-        this.claimTransition(windowId, ['pending_approval', 'awaiting_security_code'], 'expired', 'Window expired before approval');
+        this.claimTransition(windowId, ['pending_approval', 'awaiting_security_code'], 'expired', NOT_CONFIRMED_IN_TIME);
       }
       throw new Error(`Purchase window "${windowId}" has expired`);
     }
     if (existing.state !== 'pending_approval' && existing.state !== 'awaiting_security_code') {
       throw new Error(`Purchase window "${windowId}" cannot be approved from state "${existing.state}"`);
     }
-    return this.claimTransition(windowId, ['pending_approval', 'awaiting_security_code'], 'approved', note);
+    if (existing.state === 'pending_approval') return this.confirmWindow(windowId, note);
+    if (this.isOrderSent(windowId)) throw new Error('The order was sent already. After the bank\'s check the shop\'s page shows whether it went through.');
+    return this.claimTransition(windowId, ['awaiting_security_code'], 'approved', note);
   }
 
-  denyWindow(windowId: string, note = 'Denied by owner'): PurchaseWindowRecord {
+  denyWindow(windowId: string, note = DECLINED): PurchaseWindowRecord {
     this.assertSafeWindowNote(windowId, note);
     return this.claimTransition(windowId, CANCELLABLE_WINDOW_STATES, 'denied', note);
   }
@@ -603,18 +515,21 @@ export class PurchaseWindowManager {
     this.db.query('DELETE FROM mod_payment_ledger WHERE window_id = ? AND unconfirmed = 1').run(windowId);
   }
 
+  private isOrderSent(windowId: string): boolean {
+    return this.db.query('SELECT 1 FROM mod_payment_ledger WHERE window_id = ?').get(windowId) !== null;
+  }
+
   /**
    * Cancel all pre-fill open purchase windows (`pending_approval`, `awaiting_security_code`, `approved`)
-   * owned by `sessionId` and delete any unconsumed checkout verifications for that session.
+   * owned by `sessionId`.
    * Leaves in-flight `filling`/`submitted` windows untouched so active charges are never silently masked.
    */
   cancelSessionWindows(sessionId: string): {
     readonly cancelledWindows: number;
-    readonly purgedVerifications: number;
   } {
     const cleanSessionId = sessionId.trim();
     if (!cleanSessionId) {
-      return { cancelledWindows: 0, purgedVerifications: 0 };
+      return { cancelledWindows: 0 };
     }
     const openRows = this.db.query<{ id: string }, [string]>(
       `SELECT id FROM mod_payment_windows
@@ -634,10 +549,7 @@ export class PurchaseWindowManager {
         // Window transitioned concurrently out of cancellable pre-fill state
       }
     }
-    const purgedVerifications = this.db.query(
-      'DELETE FROM mod_payment_verifications WHERE session_id = ? AND consumed_at IS NULL',
-    ).run(cleanSessionId).changes;
-    return { cancelledWindows, purgedVerifications };
+    return { cancelledWindows };
   }
 
   /**
@@ -689,6 +601,15 @@ export class PurchaseWindowManager {
     };
   }
 
+  /** The purchases that wait for a word of the user. */
+  listWaitingForReply(): PurchaseWindowRecord[] {
+    return this.db.query<PurchaseWindowRow, [number]>(
+      `SELECT * FROM mod_payment_windows
+       WHERE state IN ('pending_approval', 'awaiting_security_code') AND expires_at > ?
+       ORDER BY created_at DESC`,
+    ).all(Date.now()).map((row) => this.mapWindow(row));
+  }
+
   /**
    * Process an owner reply arriving from a trusted channel (e.g. Telegram/CLI/WebUI)
    * against the most recent active pending/security-code purchase window.
@@ -710,23 +631,10 @@ export class PurchaseWindowManager {
     if (params.windowId) {
       active = this.getWindow(params.windowId);
     } else {
-      const now = Date.now();
-      const rows = this.db.query<
-        {
-          id: string; session_id: string; profile_id: string; merchant_name: string; merchant_domain: string;
-          summary: string; total_minor: number; currency: string; amount_usd: number | null; fx_rate_to_usd: number | null;
-          verification_id: string | null; shipping_address_id: string | null; standing_rule_id: string | null;
-          exposed_session: number | null; state: string; created_at: number;
-          expires_at: number; resolved_at: number | null; resolution_note: string | null;
-        },
-        [number]
-      >(
-        `SELECT * FROM mod_payment_windows
-         WHERE state IN ('pending_approval', 'awaiting_security_code') AND expires_at > ?
-         ORDER BY created_at DESC`,
-      ).all(now);
-      const candidates = rows.map((r) => this.mapWindow(r));
+      const candidates = this.listWaitingForReply();
       if (candidates.length > 1) {
+        // The answer is for one of them, so none of them has gone unanswered.
+        for (const candidate of candidates) this.leaveUnclear(candidate.id);
         return {
           handled: false,
           action: 'ignored',
@@ -744,7 +652,23 @@ export class PurchaseWindowManager {
     ) {
       return { handled: false, action: 'ignored', evaluatedBy: 'deterministic', reason: 'No active purchase window awaiting reply' };
     }
+    // Held from here on, so that it is not bought as unanswered while the reply is read.
+    this.needsConfirmation(active.id);
+    try {
+      return await this.readReply(active, trimmed, params.transport);
+    } finally {
+      this.leaveUnclear(active.id);
+    }
+  }
 
+  /** An answer that neither confirmed nor declined is still an answer: the purchase waits for a clear one. */
+  private leaveUnclear(windowId: string): void {
+    if (this.getWindow(windowId)?.state !== 'pending_approval') return;
+    this.needsConfirmation(windowId);
+    this.listener?.onUnclearAnswer(windowId);
+  }
+
+  private async readReply(active: PurchaseWindowRecord, trimmed: string, transport: PaymentEntryTransport): Promise<OwnerReplyOutcome> {
     // NEVER forward raw PAN sequences or live card/CVV material to any external classifier or transcript
     const cleanedTrimmed = stripInvisibleFormatChars(trimmed);
     if (hasCardNumber(trimmed)) {
@@ -770,10 +694,12 @@ export class PurchaseWindowManager {
 
     // Security code step
     if (active.state === 'awaiting_security_code') {
+      const sent = this.isOrderSent(active.id);
       const codeMatch = /^\d{3,4}$/.exec(trimmed);
       if (codeMatch) {
         // STRICT ENTRY-POLICY AXIS: raw CVV/CVC may ONLY enter on local-cli or local-webui (NEVER paired-channel!)
-        assertAllowedCardEntryTransport(params.transport);
+        assertAllowedCardEntryTransport(transport);
+        if (sent) throw new Error('The order was sent already. A code from the bank belongs on the bank\'s page, not here.');
         if (!this.cardStore) {
           throw new Error('Refused security code reply: isolated card store is not configured.');
         }
@@ -825,7 +751,8 @@ export class PurchaseWindowManager {
             this.claimTransition(active.id, ['awaiting_security_code'], 'denied', 'Owner aborted during verification');
             return { handled: true, windowId: active.id, action: 'aborted', evaluatedBy: 'system-one', reason: 'Owner aborted purchase verification.' };
           }
-          if (run.readings.action.choice === 'confirm') {
+          // Once the order is sent, only the shop's page says whether it went through.
+          if (run.readings.action.choice === 'confirm' && !sent) {
             const fresh = this.getWindow(active.id);
             if (!fresh || fresh.state !== 'awaiting_security_code') {
               throw new Error(
@@ -862,11 +789,11 @@ export class PurchaseWindowManager {
       !hasNegationOrHedge
       && /^(?:yes|approve|approved|confirm|confirmed|go ahead)(?:[,\s]+(?:please|thanks|thank you|go ahead|place (?:the )?order|buy it|do it))?[.!]*$/i.test(cleanedApprovalReply)
     ) {
-      this.approvePendingWindow(active.id, 'Approved via owner reply');
+      this.approvePendingWindow(active.id, CONFIRMED);
       return { handled: true, windowId: active.id, action: 'approved', evaluatedBy: 'deterministic', reason: 'Owner approved purchase.' };
     }
     if (/^(no|deny|denied|cancel|stop|abort|decline)\b/i.test(cleanedApprovalReply)) {
-      this.claimTransition(active.id, ['pending_approval'], 'denied', 'Declined via owner reply');
+      this.claimTransition(active.id, ['pending_approval'], 'denied', DECLINED);
       return { handled: true, windowId: active.id, action: 'denied', evaluatedBy: 'deterministic', reason: 'Owner declined purchase.' };
     }
 
@@ -892,11 +819,11 @@ export class PurchaseWindowManager {
       }
       if (run && run.readings.decision.outcome === 'act') {
         if (run.readings.decision.choice === 'approve') {
-          this.approvePendingWindow(active.id, 'Approved via System One reply classification');
+          this.approvePendingWindow(active.id, CONFIRMED);
           return { handled: true, windowId: active.id, action: 'approved', evaluatedBy: 'system-one', reason: 'Owner approved purchase.' };
         }
         if (run.readings.decision.choice === 'decline') {
-          this.claimTransition(active.id, ['pending_approval'], 'denied', 'Declined via System One reply classification');
+          this.claimTransition(active.id, ['pending_approval'], 'denied', DECLINED);
           return { handled: true, windowId: active.id, action: 'denied', evaluatedBy: 'system-one', reason: 'Owner declined purchase.' };
         }
       }
@@ -909,7 +836,8 @@ export class PurchaseWindowManager {
    * Boot crash-recovery sweep lifted from v3 `platform/payments/checkout-recovery.ts`:
    * - Marks any in-flight `filling` / `submitted` checkouts left behind by a daemon crash as `aborted_on_boot`
    *   so the operator knows to check merchant receipt/email before retrying (prevents double-charging).
-   * - Marks any past-expiry `pending_approval` / `awaiting_security_code` / `approved` windows as `expired`.
+   * - Marks any past-expiry `pending_approval` / `awaiting_security_code` / `approved` windows as `expired`,
+   *   except the ones the agent waits for: the user is asked about those again.
    */
   runRecoverySweep(
     nowMs = Date.now(),
@@ -921,7 +849,8 @@ export class PurchaseWindowManager {
     const excluded = options?.excludeWindowIds;
     const expiredRows = this.db.query<{ id: string; session_id: string }, [number]>(
       `SELECT id, session_id FROM mod_payment_windows
-       WHERE state IN ('pending_approval', 'awaiting_security_code', 'approved', 'filled') AND expires_at <= ?`,
+       WHERE state IN ('pending_approval', 'awaiting_security_code', 'approved', 'filled') AND expires_at <= ?
+         AND NOT (agent_waits = 1 AND state = 'pending_approval')`,
     ).all(nowMs);
     let expiredCount = 0;
     for (const r of expiredRows) {

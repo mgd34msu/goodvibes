@@ -28,7 +28,6 @@ const EXPECTED_GROUP_B_TABLES: Readonly<Record<string, readonly string[]>> = {
     'mod_standing_merchants',
     'mod_payment_windows',
     'mod_payment_checkout_journal',
-    'mod_payment_verifications',
   ],
   'mod-peer-links': ['mod_peer_links'],
   'mod-remote-access': [

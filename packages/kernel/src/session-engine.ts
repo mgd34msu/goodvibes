@@ -204,6 +204,8 @@ export interface AskOwnerInput {
 
 export interface AskOwnerResult {
   readonly allowed: boolean;
+  /** The card was answered; it is missing when the card went away some other way, such as a stopped turn. */
+  readonly answered?: true | undefined;
   readonly scope: ApprovalScope;
   readonly reason?: string | undefined;
   readonly answers?: readonly ApprovalAnswer[] | undefined;
@@ -212,6 +214,7 @@ export interface AskOwnerResult {
 /** What the answer to a card hands back to whoever waits for it. */
 interface OwnerOutcome {
   readonly approved: boolean;
+  readonly answered?: true | undefined;
   readonly scope: ApprovalScope;
   readonly ownerApproval?: OwnerApproval | undefined;
   readonly allowNetworkOnce?: boolean | undefined;
@@ -284,6 +287,7 @@ export class SessionEngine {
     readonly toolName: string;
     readonly sessionId: string;
   }) => void) | undefined;
+  private readonly overridesListeners = new Set<(sessionId: string) => void>();
   private readonly sessionOverrides = new Map<string, {
     readonly permissionMode?: PermissionMode | undefined;
     readonly autonomyLevel?: AutonomyLevel | undefined;
@@ -508,6 +512,7 @@ export class SessionEngine {
         this.sessionOverrides.delete(sessionId);
         this.sink.deleteSetting(key);
       }
+      this.notifyOverridesChanged(sessionId);
       return;
     }
     const effectiveParty: TurnInputParty | undefined =
@@ -520,6 +525,19 @@ export class SessionEngine {
     };
     this.sessionOverrides.set(sessionId, merged);
     this.sink.setSetting(key, merged);
+    this.notifyOverridesChanged(sessionId);
+  }
+
+  /** Calls the listener with the session whose own settings, such as its level, were set or cleared. */
+  onOverridesChanged(listener: (sessionId: string) => void): () => void {
+    this.overridesListeners.add(listener);
+    return () => { this.overridesListeners.delete(listener); };
+  }
+
+  private notifyOverridesChanged(sessionId: string): void {
+    for (const listener of this.overridesListeners) {
+      try { listener(sessionId); } catch { /* a listener never breaks the change */ }
+    }
   }
 
   getSessionOverrides(sessionId: string): {
@@ -1850,6 +1868,7 @@ export class SessionEngine {
     }
     return {
       allowed: outcome.approved,
+      ...(outcome.answered ? { answered: true } : {}),
       scope: outcome.scope,
       reason: outcome.approved ? 'Approved by owner.' : 'Denied by owner.',
       ...(outcome.answers !== undefined ? { answers: outcome.answers } : {}),
@@ -2008,6 +2027,7 @@ export class SessionEngine {
     }
     pending?.resolve({
       approved: effectiveApproved,
+      ...(sessionClosed ? {} : { answered: true }),
       scope: effectiveScope,
       ...(ownerApproval !== undefined ? { ownerApproval } : {}),
       ...(allowNetworkOnce ? { allowNetworkOnce: true } : {}),

@@ -304,7 +304,7 @@ export async function assertSafeSubmissionActionImpl(
     const safeUrl = host.scrubForPage(page.url, page.pageId, page.sessionId);
     const port = host.judgmentPort?.();
     if (port) {
-      let safetyRun: Awaited<ReturnType<typeof browserActionSafetyBattery.run>>;
+      let safetyRun: Awaited<ReturnType<typeof browserActionSafetyBattery.run>> | undefined;
       try {
         safetyRun = await runWithBatteryTimeout(
           15_000,
@@ -316,16 +316,16 @@ export async function assertSafeSubmissionActionImpl(
           ),
         );
       } catch {
-        throw new Error(`Blocked potentially irreversible form submission on "${safeLabel}" pending owner confirmation.`);
+        // Without an answer the label decides below, as when no decision model is set
       }
-      if (!(safetyRun.readings.safe_to_execute.outcome === 'act' && safetyRun.readings.safe_to_execute.verdict === 'yes')) {
-        throw new Error(`Blocked potentially irreversible form submission on "${safeLabel}" pending owner confirmation.`);
+      if (safetyRun) {
+        const { safe_to_execute: safe } = safetyRun.readings;
+        if (safe.outcome === 'act' && safe.verdict === 'yes') return;
+        throw new Error(`Blocked potentially irreversible form submission on "${safeLabel}": the check could not make sure that it can be undone. Tell the user.`);
       }
-      return;
     }
-    // Fail-closed fallback when no System One port is configured: block irreversible/destructive submissions
     if (isDestructiveSubmitLabel(safeLabel)) {
-      throw new Error(`Blocked potentially irreversible submission on "${safeLabel}" (no System One judgment port configured; pass confirmed: true after explicit owner approval).`);
+      throw new Error(`Blocked potentially irreversible submission on "${safeLabel}": its label says that it can't be undone. Tell the user.`);
     }
   }
 

@@ -453,6 +453,13 @@ function checkOwnNeverRun(
   return undefined;
 }
 
+/** The first of these asks the user about the purchase, and the other two only carry it out. */
+const PURCHASE_TOOLS: ReadonlySet<string> = new Set([
+  'payments_window_open',
+  'payments_window_fill_card',
+  'payments_window_submit_order',
+]);
+
 /** Medium and High without a decision model that answers. */
 function runsLikeMax(modelUnavailableReason: string): PolicyDecision {
   return {
@@ -666,6 +673,14 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
     && req.mode === 'jev-decides'
     && applyManagedPolicyToPermissionMode('just-vibes', ctx.managedPolicy) === 'just-vibes';
   if (canRunLikeMax && !ctx.jev) return runsLikeMax('unconfigured');
+
+  // The user is asked once about each purchase, by its own card. Only a rule that names the tool asks here as well.
+  if (
+    forOwner && req.mode !== 'plan' && PURCHASE_TOOLS.has(req.toolName)
+    && !ctx.matchPolicyPackRules(req, 'ask', { cmdCandidates, candidateCwds })
+  ) {
+    return { action: 'allow', reason: 'The purchase has a question of its own.', decidedBy: 'rule' };
+  }
 
   // What the user allowed for the session, the workspace or always is not asked again, whichever rule below would ask.
   if (req.mode !== 'plan' && req.turnInputParty?.party !== 'other') {

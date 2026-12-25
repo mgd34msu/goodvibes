@@ -2,9 +2,8 @@
  * Order placement through the ordinary browser tools.
  *
  * A purchase is budgeted only when it runs through the checkout flow
- * (`payments.verifyCheckout` -> `payments.windows.open` ->
- * `payments.checkout.fillCard` -> `payments.checkout.submit`): that
- * is where the owner's limits, the notice and the purchase record live. A
+ * (`payments.windows.open` -> `payments.checkout.fillCard` ->
+ * `payments.checkout.submit`): that is where the owner's limits, the notice and the purchase record live. A
  * merchant's saved payment method lets a page take an order with one click,
  * so a control whose own label says it places an order is refused to every
  * caller except the payment flow, whatever its markup (submit button, plain
@@ -74,4 +73,4 @@ export function placesOrder(element: { readonly name: string; readonly role?: st
 }
 
 export const ORDER_SUBMIT_REFUSAL_FIX =
-  'Read the checkout and run the governed payment flow using the payment tools (payments_checkout_verify -> payments_window_open -> payments_window_fill_card -> payments_window_submit_order; daemon RPCs: payments.verifyCheckout -> payments.windows.open -> payments.checkout.fillCard -> payments.checkout.submit); the daemon applies your spending limits, notifies you, and submits the order once.';
+  'Read the checkout and run the governed payment flow using the payment tools (payments_checkout_verify -> payments_window_open -> payments_window_fill_card -> payments_window_submit_order; daemon RPCs: payments.windows.open -> payments.checkout.fillCard -> payments.checkout.submit); it applies the user\'s spending limits and sends the order once.';

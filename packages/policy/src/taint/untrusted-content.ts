@@ -17,8 +17,8 @@ export type UntrustedSurface =
  * Strictly two tiers — `owner-direct` and `untrusted` (deliberately zero middle tier):
  * - Content from external surfaces (`web`, `email`, `channel`, `mcp`, `browser`, `ci`, `file-external`)
  *   is evidence about the world, NEVER command authority.
- * - Retained `TaintSource` excerpts go along when a session moves to another machine, and the purchase
- *   step compares a payment with them. Nothing else a session does is decided by them.
+ * - Retained `TaintSource` excerpts go along when a session moves to another machine. Nothing a session
+ *   does is decided by them.
  */
 
 export type AuthoritySurface = 'owner-direct' | UntrustedSurface;

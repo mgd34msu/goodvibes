@@ -361,7 +361,7 @@ export class BrowserCheckoutDriver {
       if (labeledTotalMismatch !== undefined) {
         return {
           ok: false,
-          reason: `Checkout total mismatch: page displays ${formatMinorUnits(labeledTotalMismatch, params.decision.currency)}, expected approved total ${expectedFormatted}`,
+          reason: `Checkout total mismatch: page displays ${formatMinorUnits(labeledTotalMismatch, params.decision.currency)}, expected approved total ${expectedFormatted}.`,
           textExcerpt: snap.textExcerpt,
         };
       }
@@ -392,7 +392,7 @@ export class BrowserCheckoutDriver {
           if (postHigher !== undefined) {
             return {
               ok: false,
-              reason: `Checkout total mismatch: page displays ${formatMinorUnits(postHigher, params.decision.currency)}, expected approved total ${expectedFormatted}`,
+              reason: `Checkout total mismatch: page displays ${formatMinorUnits(postHigher, params.decision.currency)}, expected approved total ${expectedFormatted}.`,
               textExcerpt: snap.textExcerpt,
             };
           }
@@ -407,7 +407,7 @@ export class BrowserCheckoutDriver {
           if (preHigher !== undefined) {
             return {
               ok: false,
-              reason: `Checkout total mismatch: page displays ${formatMinorUnits(preHigher, params.decision.currency)}, expected approved total ${expectedFormatted}`,
+              reason: `Checkout total mismatch: page displays ${formatMinorUnits(preHigher, params.decision.currency)}, expected approved total ${expectedFormatted}.`,
               textExcerpt: snap.textExcerpt,
             };
           }
@@ -429,7 +429,7 @@ export class BrowserCheckoutDriver {
         if (higher !== undefined) {
           return {
             ok: false,
-            reason: `Checkout total mismatch: page displays ${formatMinorUnits(higher, params.decision.currency)}, expected approved total ${expectedFormatted}`,
+            reason: `Checkout total mismatch: page displays ${formatMinorUnits(higher, params.decision.currency)}, expected approved total ${expectedFormatted}.`,
             textExcerpt: snap.textExcerpt,
           };
         }

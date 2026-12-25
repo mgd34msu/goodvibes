@@ -468,7 +468,6 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'payments.removePurchase': 'ui',
   'payments.standing.add': 'ui',
   'payments.standing.list': 'ui',
-  'payments.verifyCheckout': 'agent',
   'payments.windows.approve': 'admin',
   'payments.windows.cancel': 'ui',
   'payments.windows.deny': 'admin',

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, type ToolSecretUse } from '@goodvibes/contracts';
 import { BrowserController } from './controller.ts';
 import { describeActionReport } from './opened-tabs.ts';
 import { PageBoxOpenError } from './page-box.ts';
@@ -73,6 +73,14 @@ export function createBrowserModule(
         return activeCtrl;
       };
       options?.onReady?.(activeCtrl);
+      /** A secret the person typed for the agent may be written into the page, when the page is on the host it was asked for. */
+      const intoPage = (...fields: readonly string[]): ToolSecretUse => ({
+        fields,
+        goesTo: (input, host) => {
+          const url = activeCtrl.getPageUrl((input as { pageId: string }).pageId) ?? '';
+          return URL.canParse(url) && new URL(url).hostname === host;
+        },
+      });
       const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
         assertActive();
         if (sessionId !== undefined && sessionId.trim().length === 0) {
@@ -469,6 +477,7 @@ export function createBrowserModule(
         name: 'browser_act',
         description: 'Interact with a ref-indexed control (`e1`, `e2`, ...) via click, type, select, press, or scroll.',
         riskClass: 'write',
+        takesSecrets: intoPage('text', 'value'),
         inputSchema: z.object({
           pageId: z.string().min(1),
           ref: z.string().min(1),
@@ -496,6 +505,7 @@ export function createBrowserModule(
         name: 'browser_dialog',
         description: 'Answer the message or question box that is open on a browser page: accept true for OK, false for Cancel, and the text for a box that asks for one.',
         riskClass: 'write',
+        takesSecrets: intoPage('text'),
         inputSchema: z.object({
           pageId: z.string().min(1),
           accept: z.boolean(),
@@ -538,6 +548,7 @@ export function createBrowserModule(
         name: 'browser_type',
         description: 'Type text into a DOM input on an open CDP browser page.',
         riskClass: 'write',
+        takesSecrets: intoPage('text'),
         inputSchema: z.object({ pageId: z.string().min(1), selector: z.string().min(1), text: z.string() }),
         activityLabel: (input) => activeCtrl.redactActivityText(`Typing into ${(input as { selector?: string }).selector ?? ''}`),
         execute: async (input, toolCtx) => {

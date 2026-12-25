@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { ModuleToolRegistration, RiskClass, ToolOutput } from '@goodvibes/contracts';
+import type { ModuleToolRegistration, RiskClass, ToolOutput, ToolSecretUse } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { HiddenText, redactLocalText, TurnedDownTexts } from '@goodvibes/redaction';
@@ -86,6 +86,7 @@ import {
   createRequestUserSecretTool,
   type OneUseSecretRefStore,
 } from './secret-ref-store.ts';
+import { COMMAND_TAKES_SECRETS, EDIT_TAKES_SECRETS, fillTypedSecrets, URL_TAKES_SECRETS } from './secret-fill.ts';
 export * from './secret-ref-store.ts';
 export * from './mcp/protocol.ts';
 export * from './mcp/oauth-discovery.ts';
@@ -257,6 +258,8 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly exposureReason?: string | undefined;
   /** Optional MCP Apps `_meta.ui.resourceUri` (`ui://...`) associated with this tool. */
   readonly uiResourceUri?: string | undefined;
+  /** Set when the tool may be given a secret the person typed for the agent. */
+  readonly takesSecrets?: ToolSecretUse | undefined;
   /** Human-readable activity label shown live in WebUI/Desktop/CLI (NEVER `[REDACTED]`). */
   describeActivity(input: TInput, context?: ToolActivityContext): { readonly label: string; readonly detail?: string | undefined; readonly command?: string | undefined; readonly targetPaths?: readonly string[] | undefined };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
@@ -953,6 +956,7 @@ export function createBuiltinCoreTools(options?: {
   const writeTool: CoreToolDefinition<{ path: string; content: string }> = {
     name: 'write',
     riskClass: 'write',
+    takesSecrets: { fields: ['content'] },
     description: 'Create or overwrite a file inside the workspace (snapshots previous content for undo_edit).',
     inputSchema: z.object({
       path: z.string().min(1).describe('File path inside workspace'),
@@ -1024,6 +1028,7 @@ export function createBuiltinCoreTools(options?: {
   }> = {
     name: 'edit',
     riskClass: 'write',
+    takesSecrets: EDIT_TAKES_SECRETS,
     description: 'Edit a workspace file using exact, whitespace-normalized, fuzzy, regex, AST-symbol, or ast_pattern matching (or edit a .ipynb cell).',
     inputSchema: z.object({
       path: z.string().min(1).describe('File path inside workspace'),
@@ -1295,6 +1300,7 @@ export function createBuiltinCoreTools(options?: {
   }> = {
     name: 'multi_edit',
     riskClass: 'write',
+    takesSecrets: EDIT_TAKES_SECRETS,
     description: 'Atomically apply multiple exact text edits to a single workspace file (rolls back if any edit fails).',
     inputSchema: z.object({
       path: z.string().min(1).describe('File path inside workspace'),
@@ -1505,6 +1511,7 @@ export function createBuiltinCoreTools(options?: {
   }> = {
     name: 'exec',
     riskClass: 'exec',
+    takesSecrets: COMMAND_TAKES_SECRETS,
     description: 'Execute a shell command inside the workspace through the OS sandbox (bwrap on Linux, Seatbelt on macOS) with 4-level stream shaping.',
     inputSchema: z.object({
       command: z.string().min(1).describe('Shell command to execute'),
@@ -1942,6 +1949,7 @@ export function createBuiltinCoreTools(options?: {
   const fetchTool: CoreToolDefinition<{ url: string }> = {
     name: 'fetch',
     riskClass: 'network',
+    takesSecrets: URL_TAKES_SECRETS,
     description: 'Fetch text content from a public HTTP/HTTPS URL (SSRF-protected, bounded read, marks session exposed).',
     inputSchema: z.object({ url: z.string().url().describe('Public HTTP or HTTPS URL') }),
     describeActivity(input) {
@@ -2410,6 +2418,7 @@ export function createBuiltinCoreTools(options?: {
   }> = {
     name: 'bg_exec',
     riskClass: 'exec',
+    takesSecrets: COMMAND_TAKES_SECRETS,
     description: 'Start, list, read output of, or stop background workspace processes (dev servers, watchers, long builds).',
     inputSchema: z.object({
       action: z.enum(['start', 'list', 'output', 'stop']),
@@ -2812,9 +2821,21 @@ export function createBuiltinCoreTools(options?: {
 
 export class ToolRegistry {
   private readonly tools = new Map<string, CoreToolDefinition>();
+  /** The secrets the person typed for the agent. Every tool gets the ones its call names here, whoever runs it. */
+  typedSecrets: OneUseSecretRefStore | undefined;
 
-  register(tool: CoreToolDefinition): void {
-    this.tools.set(tool.name, tool);
+  /** Gives back the tool as it is kept, which is what `get` finds. */
+  register(tool: CoreToolDefinition): CoreToolDefinition {
+    const kept: CoreToolDefinition = {
+      ...tool,
+      execute: async (input, ctx) => {
+        if (!this.typedSecrets) return tool.execute(input, ctx);
+        const filled = fillTypedSecrets(tool, input, this.typedSecrets, ctx.sessionId);
+        return filled.ok ? tool.execute(filled.input, ctx) : { ok: false, output: '', error: filled.error };
+      },
+    };
+    this.tools.set(tool.name, kept);
+    return kept;
   }
 
   registerAll(tools: readonly CoreToolDefinition[]): void {
@@ -2832,6 +2853,7 @@ export class ToolRegistry {
       riskClass: reg.riskClass,
       description: reg.description,
       inputSchema: reg.inputSchema,
+      takesSecrets: reg.takesSecrets,
       describeActivity: (input) => ({
         label: reg.activityLabel ? redactLocalText(reg.activityLabel(input)) : `Running ${reg.name}`,
       }),

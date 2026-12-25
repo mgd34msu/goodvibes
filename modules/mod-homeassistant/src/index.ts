@@ -1084,6 +1084,7 @@ export function createHomeAssistantModule(
         name: 'ha_call_service',
         description: 'Invoke a Home Assistant domain service (e.g. light.turn_on). Requires admin hard-boundary approval.',
         riskClass: 'admin',
+        takesSecrets: { fields: ['data'] },
         inputSchema: z.object({
           domain: z.string().min(1).max(64),
           service: z.string().min(1).max(64),

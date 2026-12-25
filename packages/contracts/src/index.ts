@@ -545,12 +545,29 @@ export interface ModuleManifest {
   readonly capabilities: readonly string[];
 }
 
+/**
+ * How a tool is given a secret the person typed for the agent. The agent only ever has a handle for it;
+ * the value takes the handle's place in the arguments when the tool runs.
+ */
+export interface ToolSecretUse {
+  /** The arguments a handle may stand in. Left out, every one. */
+  readonly fields?: readonly string[] | undefined;
+  /** How the value has to be written in an argument that isn't taken as it is: a shell command, an address, or a text in which `$1` means something. */
+  readonly writtenAs?: ((argument: string, input: unknown) => 'shell' | 'address' | 'template' | undefined) | undefined;
+  /** Whether a call goes to the host a secret was asked for. Left out, such a secret can't be used with the tool. */
+  readonly goesTo?: ((input: unknown, host: string) => boolean) | undefined;
+  /** The tool only passes handles on to other tools, which get the value. */
+  readonly passesOn?: true | undefined;
+}
+
 export interface ModuleToolRegistration {
   readonly name: string;
   readonly description: string;
   readonly riskClass: RiskClass;
   readonly inputSchema: z.ZodTypeAny;
   readonly activityLabel?: ((input: unknown) => string) | undefined;
+  /** Set when the tool may be given a secret the person typed for the agent. */
+  readonly takesSecrets?: ToolSecretUse | undefined;
   readonly execute: (
     input: unknown,
     ctx: {

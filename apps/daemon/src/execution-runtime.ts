@@ -225,6 +225,7 @@ export function createDaemonExecutionRuntime(
       }
     },
   });
+  daemon.tools.typedSecrets = secretRefStore;
 
   const isAutonomousSession = (sid: string): boolean =>
     (daemon.triggerOriginSessions.has(sid) || daemon.isTriggerOrigin(sid))
@@ -944,7 +945,8 @@ export function createDaemonExecutionRuntime(
 
   const registerExecutionTools = (): void => {
     if (!daemon.tools.get('request_user_secret')) {
-      daemon.tools.register(createRequestUserSecretTool(secretRefStore));
+      daemon.tools.register(createRequestUserSecretTool(secretRefStore, () =>
+        daemon.tools.list().filter((tool) => tool.takesSecrets && !tool.takesSecrets.passesOn).map((tool) => tool.name)));
     }
     if (!daemon.tools.get('python_ptc')) {
       daemon.tools.register(createPythonPtcTool(pythonPtc));

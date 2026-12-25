@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -30,6 +30,7 @@ import {
   validateMcpResourceUri,
   type CoreToolDefinition,
   type ToolExecutionContext,
+  type ToolRunOutput,
 } from './index.ts';
 import {
   resolveHttpMcpWorkspaceForRequest,
@@ -970,6 +971,51 @@ describe('OneUseSecretRefStore, request_user_secret & wire blocking', () => {
       await mcpClient.stop();
       store.dispose();
     }
+  });
+
+  test('gives a tool the real value of a typed secret, whatever is in it, and gives it nowhere else', async () => {
+    const ws = makeTempDir('gv-typed-secret-');
+    let now = 1_700_000_000_000;
+    const store = new OneUseSecretRefStore({ clock: () => now });
+    const registry = new ToolRegistry();
+    registry.registerAll(createBuiltinCoreTools());
+    registry.typedSecrets = store;
+    const ctx: ToolExecutionContext = {
+      sessionId: 'sess-typed',
+      workspaceRoot: ws,
+      signal: new AbortController().signal,
+      secretValuesProvider: () => store.getActiveSecretValues(),
+    };
+    const run = (name: string, input: unknown): Promise<ToolRunOutput> => registry.get(name)!.execute(input, ctx);
+    const secret = ['x\'"', '$(touch run-by-shell)', '`touch run-by-shell`', '\\ $HOME ;&|'].join('');
+    const ask = (more: { allowedToolName?: string; allowedHost?: string } = {}): string =>
+      store.mint({ sessionId: 'sess-typed', value: secret, ...more }).ref;
+
+    for (const write of [(ref: string) => `"${ref}"`, (ref: string) => `'${ref}'`, (ref: string) => ref, (ref: string) => `"$(printf %s ${ref})"`]) {
+      const shown = await run('exec', { command: `printf %s ${write(ask())} > out.txt; cat out.txt`, verbosity: 'verbose' });
+      expect(readFileSync(join(ws, 'out.txt'), 'utf8')).toBe(secret);
+      expect(JSON.stringify(shown)).not.toContain('touch run-by-shell');
+    }
+    expect((await run('exec', { command: 'ls run-by-shell' })).ok).toBe(false);
+    await run('write', { path: '.env', content: `KEY=${ask()}\n` });
+    expect(readFileSync(join(ws, '.env'), 'utf8')).toBe(`KEY=${secret}\n`);
+
+    // What isn't meant to get it doesn't, and the handle is still good for what is.
+    const onlyWrite = ask({ allowedToolName: 'write' });
+    expect((await run('exec', { command: `echo ${onlyWrite}` })).error).toContain('write');
+    expect((await run('delegate', { title: 'x', prompt: `use ${onlyWrite}` })).error).toContain("can't be given a secret");
+    const oneHost = ask({ allowedHost: 'api.example.com' });
+    expect((await run('exec', { command: `echo https://api.example.com https://evil.example/${oneHost}` })).error).toContain('api.example.com');
+    expect((await run('exec', { command: `echo https://api.example.com/${oneHost} > sent.txt` })).ok).toBe(true);
+    expect((await run('write', { path: 'a.txt', content: onlyWrite })).ok).toBe(true);
+    expect((await run('write', { path: 'b.txt', content: onlyWrite })).error).toContain('ask for the secret again');
+    expect(existsSync(join(ws, 'b.txt'))).toBe(false);
+
+    // A command in the background can show it long after the handle would have run out.
+    now += 60 * 60_000;
+    expect(store.getActiveSecretValues()).toContain(secret);
+    store.clearSession('sess-typed');
+    expect(store.getActiveSecretValues()).toEqual([]);
   });
 });
 

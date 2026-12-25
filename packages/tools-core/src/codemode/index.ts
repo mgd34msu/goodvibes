@@ -603,6 +603,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
   }> = {
     name: 'codemode',
     riskClass: 'exec',
+    takesSecrets: { passesOn: true },
     description: 'Execute TypeScript/JavaScript orchestration code inside an isolated QuickJS-WASM sandbox with access to workspace tools, BM25 searchTools, and branch-scoped KV store.',
     inputSchema: z.object({
       code: z.string().min(1).describe('TypeScript/JavaScript body executed inside async QuickJS sandbox (no imports/exports)'),
@@ -615,7 +616,6 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       return { label: `Codemode: ${firstLine}` };
     },
     async execute(input, ctx) {
-      assertNoUnconsumedSecretRefs({ code: input.code, replay_run_id: input.replay_run_id }, 'codemode input');
       if (host.settings?.enabled === false) {
         return { ok: false, output: '', error: 'codemode is disabled by settings.' };
       }

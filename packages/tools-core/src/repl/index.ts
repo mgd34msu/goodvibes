@@ -917,6 +917,7 @@ export function createReplTool(historyStore = new ReplHistoryStore()): CoreToolD
   return {
     name: 'repl',
     riskClass: 'exec',
+    takesSecrets: { fields: ['bindings'] },
     description: 'Stateless contained REPL for javascript, typescript, python, sql (in-memory SQLite), and graphql (parse/validate), with 200-entry session history.',
     inputSchema: z.object({
       mode: z.enum(['eval', 'history']).describe('Evaluate an expression or inspect session REPL history'),

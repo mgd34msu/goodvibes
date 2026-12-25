@@ -538,7 +538,10 @@ describe('OneUseSecretRefStore bypass fixes & outbound tool wire guards', () => 
     await expect(registry.get('bg_exec')!.execute({ action: 'start', command: `echo ${ref}` }, ctx)).rejects.toThrow(/secret-ref/i);
     await expect(registry.get('repl')!.execute({ mode: 'eval', expression: `"${ref}"` }, ctx)).rejects.toThrow(/secret-ref/i);
     await expect(ptcTool.execute({ code: `x = "${ref}"` }, ctx)).rejects.toThrow(/secret-ref/i);
-    await expect(codemodeTool!.execute({ code: `return "${ref}";` }, ctx)).rejects.toThrow(/secret-ref/i);
+    // A script only passes a handle on; the tool it calls refuses it.
+    const script = await codemodeTool!.execute({ code: `return await tools.exec({ command: "echo ${ref}" });` }, ctx);
+    expect(script.ok).toBe(false);
+    expect(script.error).toMatch(/secret-ref/i);
 
     const pluginCtx: HostConfinementContext = {
       callbacks: {},

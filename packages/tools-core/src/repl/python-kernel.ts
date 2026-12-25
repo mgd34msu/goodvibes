@@ -1211,6 +1211,7 @@ export function createPythonPtcTool(
   return {
     name: 'python_ptc',
     riskClass: 'exec',
+    takesSecrets: { fields: ['bindings'] },
     description:
       'Execute Python 3 code in a persistent per-session contained kernel with policy-gated host tool callbacks (`call_tool(name, args)` / `tools.<name>(...)`).',
     inputSchema: z.object({

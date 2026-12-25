@@ -1394,12 +1394,13 @@ export class DaemonPluginHost {
     ]);
     const riskClass: RiskClass = clampPluginToolRiskClass(tool.riskClass, grantedCaps);
 
-    const def: CoreToolDefinition = {
+    const def = this.tools.register({
       name: tool.name,
       riskClass,
       description,
       inputSchema: tool.zodSchema,
       rawJsonSchema,
+      takesSecrets: {},
       describeActivity: () => ({
         label: `Plugin ${tool.pluginId}: ${tool.name}`,
       }),
@@ -1448,9 +1449,7 @@ export class DaemonPluginHost {
           };
         }
       },
-    };
-
-    this.tools.register(def);
+    });
     this.toolOwners.set(tool.name, { pluginId: tool.pluginId, def });
     let owned = this.toolsByPlugin.get(tool.pluginId);
     if (!owned) {

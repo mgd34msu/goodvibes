@@ -1696,13 +1696,13 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
   // SSH tool wrappers after startup.
   const lockedRemoteTools = new Set<string>(overridden);
   const originalRegister = registry.register.bind(registry);
-  registry.register = (tool: CoreToolDefinition): void => {
+  registry.register = (tool: CoreToolDefinition): CoreToolDefinition => {
     if (!SSH_SAFE_TOOL_ALLOWLIST.has(tool.name) || lockedRemoteTools.has(tool.name)) {
       throw new Error(
         `Refused registering local tool "${tool.name}" while --ssh remote-only isolation is active`,
       );
     }
-    originalRegister(tool);
+    return originalRegister(tool);
   };
   registry.registerModuleTool = (reg): void => {
     throw new Error(

@@ -67,6 +67,7 @@ import {
   type McpToolExposure,
   type McpToolInfo,
 } from './mcp/app-resources.ts';
+import { addressGoesTo } from './secret-fill.ts';
 import { assertNoUnconsumedSecretRefs } from './secret-ref-store.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
@@ -398,6 +399,7 @@ function buildCoreTools(
     readonly content?: ReadonlyArray<{ readonly type: string; readonly text?: string | undefined }> | undefined;
     readonly isError?: boolean | undefined;
   }>,
+  serverUrl?: () => string | undefined,
 ): CoreToolDefinition[] {
   validateRawMcpToolNames(serverId, rawTools);
   return rawTools.map((t): CoreToolDefinition => {
@@ -416,6 +418,7 @@ function buildCoreTools(
       exposure,
       ...(!declarability.declarable && declarability.reason ? { exposureReason: declarability.reason } : {}),
       ...(uiResourceUri !== undefined ? { uiResourceUri } : {}),
+      takesSecrets: { goesTo: (_input, host) => addressGoesTo(serverUrl?.(), host) },
       describeActivity: () => ({ label: `MCP ${serverId}:${t.name}`, detail: t.name }),
       execute: async (input, ctx) => {
         assertNoUnconsumedSecretRefs(input, `MCP tool "${serverId}:${t.name}" arguments`);
@@ -1554,6 +1557,7 @@ export class McpHttpSseClient {
         content?: ReadonlyArray<{ type: string; text?: string }>;
         isError?: boolean;
       }>,
+      () => this.config.url,
     );
   }
 
@@ -2284,6 +2288,7 @@ export class McpHttpClient {
         content?: ReadonlyArray<{ type: string; text?: string }>;
         isError?: boolean;
       }>,
+      () => this.config.url,
     );
   }
 

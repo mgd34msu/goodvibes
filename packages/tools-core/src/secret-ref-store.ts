@@ -22,6 +22,8 @@ export const DEFAULT_SECRET_PROMPT_TTL_MS = 5 * 60_000;
 export const MAX_SECRET_PROMPT_TTL_MS = 15 * 60_000;
 export const MAX_ACTIVE_SECRET_REFS = 256;
 export const MAX_PENDING_SECRET_PROMPTS = 64;
+/** Every value is looked for in every text that is hidden from, so the oldest used ones are let go of. */
+const MAX_HIDDEN_SECRETS = 512;
 const MAX_DEREF_DEPTH = 12;
 
 export function isOneUseSecretRef(value: string): boolean {
@@ -272,6 +274,59 @@ export class OneUseSecretRefStore {
   }
 
   consume(rawRef: string, scope: ConsumeOneUseSecretRefScope): ConsumeOneUseSecretRefResult {
+    const usable = this.check(rawRef, scope);
+    if (usable.ok) this.markUsed(rawRef.trim());
+    return usable;
+  }
+
+  /**
+   * The values behind all the handles one tool call names. When one of them can't be used, none is
+   * used up: the call doesn't run, and the others are still good for the next one.
+   */
+  takeForCall(
+    refs: readonly string[],
+    scope: { readonly sessionId: string; readonly toolName: string; readonly goesTo: (host: string) => boolean },
+  ): { readonly ok: true; readonly values: ReadonlyMap<string, string> } | Extract<ConsumeOneUseSecretRefResult, { ok: false }> {
+    const values = new Map<string, string>();
+    for (const ref of refs) {
+      const host = this.refs.get(ref)?.allowedHost;
+      const usable = this.check(ref, {
+        sessionId: scope.sessionId,
+        toolName: scope.toolName,
+        ...(host !== undefined && scope.goesTo(host) ? { targetHost: host } : {}),
+      });
+      if (!usable.ok) return usable;
+      values.set(ref, usable.value);
+    }
+    for (const ref of refs) this.markUsed(ref);
+    return { ok: true, values };
+  }
+
+  /** Hides another way a used secret was written, such as the one with the quotes of a shell command in it. */
+  alsoHide(ref: string, written: string): void {
+    const used = this.redactionEntries.get(ref);
+    if (used && !written.includes(used.value)) this.redactionEntries.set(`${ref} ${written}`, { ...used, value: written });
+  }
+
+  /**
+   * A handle works once. Its value stays hidden for as long as the session is there, and not only until the
+   * handle would have run out: what it was used for, such as a command in the background, can show it later.
+   */
+  private markUsed(ref: string): void {
+    const used = this.refs.get(ref);
+    if (!used) return;
+    this.refs.delete(ref);
+    this.redactionEntries.delete(ref);
+    this.redactionEntries.set(ref, { value: used.value, sessionId: used.sessionId, expiresAt: Number.POSITIVE_INFINITY });
+    this.alsoHide(ref, JSON.stringify(used.value).slice(1, -1));
+    this.alsoHide(ref, encodeURIComponent(used.value));
+    for (const oldest of this.redactionEntries.keys()) {
+      if (this.redactionEntries.size <= MAX_HIDDEN_SECRETS) break;
+      if (!this.refs.has(oldest)) this.redactionEntries.delete(oldest);
+    }
+  }
+
+  private check(rawRef: string, scope: ConsumeOneUseSecretRefScope): ConsumeOneUseSecretRefResult {
     const ref = rawRef.trim();
     if (!ONE_USE_SECRET_REF_RE.test(ref)) {
       return { ok: false, reason: 'invalid', error: 'Malformed one-use secret-ref handle.' };
@@ -312,15 +367,12 @@ export class OneUseSecretRefStore {
         };
       }
     }
-    // Single-use: delete immediately before returning plaintext value.
-    this.refs.delete(ref);
     return { ok: true, value: entry.value };
   }
 
   /**
-   * Return all active (unexpired) secret values held in memory for `secretValuesProvider` redaction.
-   * Includes values until their TTL expires or their session is cleared/disposed so echoed outputs
-   * immediately following single-use consumption are also scrubbed cleanly.
+   * Return the secret values held in memory for `secretValuesProvider` redaction: unused ones until
+   * their handle runs out, used ones until their session is cleared or the store disposed.
    */
   getActiveSecretValues(): string[] {
     this.pruneExpired();
@@ -682,27 +734,38 @@ export interface RequestUserSecretInput {
 
 export function createRequestUserSecretTool(
   store: OneUseSecretRefStore,
+  /** The names of the tools a secret can be used with, to say so before the person types one for nothing. */
+  usableWith?: () => readonly string[],
 ): CoreToolDefinition<RequestUserSecretInput> {
   return {
     name: 'request_user_secret',
     riskClass: 'read',
     description:
-      'Ask the operator for a secret via an interactive masked prompt and receive an opaque, single-use, TTL-bounded `secret-ref:<uuid>` handle (plaintext is never returned to the model or persisted).',
+      'Ask the user for a secret, which they type where you can\'t see it. You get a handle, `secret-ref:<uuid>`, for a single tool call within a few minutes: write it where the secret belongs, for example in a shell command, the content of a file, an address to fetch, a field on a browser page, or an argument of an MCP tool. The real value takes its place when the tool runs; you never see it.',
     inputSchema: z.object({
       label: z.string().trim().min(1).max(160).describe('Short human-readable label for the requested secret'),
       description: z.string().trim().max(500).optional().describe('Why the secret is needed and how it will be used'),
-      allowedToolName: z.string().trim().min(1).max(128).optional().describe('Optional tool name allowed to consume the handle'),
-      allowedHost: z.string().trim().min(1).max(255).optional().describe('Optional target hostname allowed to consume the handle'),
+      allowedToolName: z.string().trim().min(1).max(128).optional().describe('Name of the only tool that may use the secret, exactly as you call it (e.g. exec)'),
+      allowedHost: z.string().trim().min(1).max(255).optional().describe('The only host the secret may go to. It then works just in calls whose address is on that host.'),
       timeoutMs: z.number().int().positive().max(MAX_SECRET_PROMPT_TTL_MS).optional().describe('Prompt expiration timeout in ms'),
     }),
     describeActivity(input) {
       const safeLabel = redactLocalText(input.label);
       return {
-        label: `Requesting secret: ${safeLabel.slice(0, 64)}`,
+        // Not "secret: …": what stands behind that is hidden, as if it were the secret.
+        label: `Asking for a secret (${safeLabel.slice(0, 64)})`,
         detail: safeLabel,
       };
     },
     async execute(input, ctx) {
+      const usable = usableWith?.();
+      if (input.allowedToolName && usable && !usable.includes(input.allowedToolName)) {
+        return {
+          ok: false,
+          output: '',
+          error: `"${input.allowedToolName}" can't be given a secret, so the user wasn't asked. These can: ${usable.slice(0, 60).join(', ')}.`,
+        };
+      }
       const handle = store.requestSecretPrompt({
         sessionId: ctx.sessionId,
         label: input.label,

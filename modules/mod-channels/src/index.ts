@@ -1950,12 +1950,13 @@ export class ChannelManager implements MessageTaker {
       ? await this.resolvePinnedNtfyAccessTokenAsync(profile.target)
       : this.resolvePinnedNtfyAccessTokenSync(profile.target);
     if (this.disposed || this.ntfyStartGen.get(channelId) !== gen) return;
-    const sub = new NtfySubscriber({
+    const isListening = (): boolean => this.ntfySubscribers.get(channelId) === sub;
+    const sub: NtfySubscriber = new NtfySubscriber({
       topicUrl: profile.target,
       ...(accessToken ? { accessToken } : {}),
       fetchImpl: this.options?.fetchImpl,
       dnsLookupFn: this.options?.dnsLookupFn,
-      ...this.ntfyIntake(channelId, () => this.ntfySubscribers.get(channelId) === sub, (ev) => this.pass({
+      ...this.ntfyIntake(channelId, isListening, (ev) => this.pass({
         place: `ntfy:${profile.target}`,
         id: `ntfy_${ev.id}`,
         sender: ev.title ?? ev.topic,

@@ -653,7 +653,11 @@ export interface StopChildOptions {
  * 4. Escalate to `SIGKILL` + wait up to `forcedExitMs` (default 5000ms)
  */
 export async function stopChildGracefully(
-  child: Pick<ContainedProcessHandle, 'exited' | 'kill'> & { readonly pid?: number | undefined; readonly stdin?: ContainedProcessHandle['stdin'] | undefined },
+  child: Pick<ContainedProcessHandle, 'kill'> & {
+    readonly exited: Promise<unknown>;
+    readonly pid?: number | undefined;
+    readonly stdin?: ContainedProcessHandle['stdin'] | undefined;
+  },
   options?: StopChildOptions,
 ): Promise<void> {
   const graceMs = Math.max(10, options?.graceMs ?? 250);

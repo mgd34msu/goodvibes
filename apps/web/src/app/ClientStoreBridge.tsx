@@ -2,9 +2,12 @@ import { Suspense, lazy, type ReactNode } from 'react';
 import type { ClientRuntimeState } from '@goodvibes/client-runtime';
 import {
   useClientState,
+  useOlderMessageCount,
   useSessionMessages,
   type ClientStore,
 } from '../lib/client-store.ts';
+import { useOlderMessages } from '../lib/older-messages.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
 
 const ArtifactsPanel = lazy(() =>
   import('../components/ArtifactsPanel.tsx').then((m) => ({ default: m.ArtifactsPanel })),
@@ -26,11 +29,19 @@ export function ArtifactsPanelBridge(props: {
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
   const messages = useSessionMessages(props.store, props.sessionId);
+  const { isLoading } = useOlderMessages({
+    client: props.store.getClient(),
+    sessionId: props.sessionId,
+    olderCount: useOlderMessageCount(props.store, props.sessionId),
+    wantsAll: true,
+    onError: (err) => props.onNotify(errMsg(err), 'error'),
+  });
   return (
     <Suspense fallback={null}>
       <ArtifactsPanel
         open
         messages={messages}
+        isLoading={isLoading}
         activeCwd={props.activeCwd}
         onClose={props.onClose}
         onNotify={props.onNotify}

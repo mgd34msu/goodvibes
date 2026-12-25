@@ -82,11 +82,13 @@ export function extractSessionArtifacts(messages: readonly MessageRecord[]): Ses
 export function ArtifactsPanel(props: {
   readonly open: boolean;
   readonly messages: readonly MessageRecord[];
+  /** Earlier messages, and what they hold, are still on their way. */
+  readonly isLoading?: boolean | undefined;
   readonly activeCwd?: string | undefined;
   readonly onClose: () => void;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { open, messages, activeCwd, onClose, onNotify } = props;
+  const { open, messages, isLoading, activeCwd, onClose, onNotify } = props;
   const artifacts = useMemo(() => extractSessionArtifacts(messages), [messages]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const portalTarget = useModalPortalTarget();
@@ -173,6 +175,7 @@ export function ArtifactsPanel(props: {
           <div className="gv-row">
             <FileCode2 size={16} />
             <strong>Session Artifacts ({artifacts.length})</strong>
+            {isLoading && <span className="gv-muted">Looking through earlier messages…</span>}
           </div>
           <div className="gv-row">
             <kbd className="gv-kbd">Esc</kbd>
@@ -180,7 +183,7 @@ export function ArtifactsPanel(props: {
           </div>
         </div>
 
-        {artifacts.length === 0 ? (
+        {artifacts.length === 0 ? !isLoading && (
           <div className="gv-muted" style={{ padding: '24px 8px' }}>
             No code, JSON, Markdown, or SVG artifacts generated in this chat yet.
           </div>

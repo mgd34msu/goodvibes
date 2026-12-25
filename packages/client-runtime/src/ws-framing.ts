@@ -63,6 +63,11 @@ export interface GoodVibesClientOptions {
   readonly reconnect?: boolean | undefined;
   readonly maxReconnectDelayMs?: number | undefined;
   readonly rpcTimeoutMs?: number | undefined;
+  /**
+   * How many characters of a session to load at once, newest messages first; `loadOlderMessages` loads the ones before.
+   * Unset, and on the daemon's own computer, a session comes whole.
+   */
+  readonly sessionPartChars?: number | undefined;
   readonly heartbeatIntervalMs?: number | undefined;
   readonly stateFlushMode?: ClientStateFlushMode | undefined;
   readonly trackPtyOutputInState?: boolean | undefined;

@@ -776,11 +776,20 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     method: 'session.detail',
     riskClass: 'read',
     description: 'Fetch session messages, queued follow-ups, and checkpoints',
-    inputSchema: z.object({ sessionId: z.string().min(1) }),
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      /** Only the newest messages, up to about this many characters. */
+      maxChars: z.number().int().positive().optional(),
+      /** With `maxChars`: only messages before this one, without queue and checkpoints. */
+      before: z.string().min(1).optional(),
+    }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
-      const detail = await sink.getSessionDetailAsync(p.sessionId);
+      const detail = await sink.getSessionDetailAsync(
+        p.sessionId,
+        p.maxChars !== undefined ? { maxChars: p.maxChars, before: p.before } : undefined,
+      );
       if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
       return sanitizeSessionDetailForPrincipal(detail, caller, buildExportRedactionContext());
     },

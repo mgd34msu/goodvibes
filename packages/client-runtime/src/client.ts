@@ -6,6 +6,7 @@ import type {
   WsClientFrame,
   WsServerFrame,
 } from '@goodvibes/contracts';
+import { isLoopbackRelayHost } from '@goodvibes/relay-protocol';
 import {
   checkProtocolCompatibility,
   PROTOCOL_VERSION,
@@ -63,6 +64,7 @@ import {
 } from './rpc-error.ts';
 import {
   applyEnvelope,
+  applyOlderMessages,
   applySessionDetail,
   applyShellSnapshot,
   createInitialClientState,
@@ -98,6 +100,9 @@ const RECENTLY_HEARD_MS = 5_000;
 const CONNECTION_ANSWER_MS = 10_000;
 /** How long a call that may be repeated waits for the connection to come back. */
 const RESEND_WITHIN_MS = 10 * 60_000;
+/** How long a session may take to come in. A line that died is noticed long before. */
+const SESSION_TIMEOUT_MS = 5 * 60_000;
+const DEFAULT_PART_CHARS = 150_000;
 /** What a slow line carries in a millisecond. */
 const SLOW_LINE_CHARS_PER_MS = 10;
 /** How long a request may take to leave, a picture for example, before the time for its answer starts. */
@@ -123,6 +128,9 @@ export class GoodVibesClient {
   private readonly deliveredThinkingLen = new Map<string, number>();
   private readonly ptyBuffers = new Map<string, { chunks: string[]; chars: number }>();
   private readonly sessionResyncInFlight = new Set<string>();
+  private readonly olderLoads = new Map<string, Promise<boolean>>();
+  /** Goes up when sessions asked for before must not be shown any more: after a logout, a disconnect, a change of computer. */
+  private sourceEpoch = 0;
   private stateFlushScheduled = false;
   private stateFlushPending = false;
   private stateFlushRafId: number | null = null;
@@ -418,6 +426,7 @@ export class GoodVibesClient {
             && r.kind === prevActive.kind,
         )
       : undefined;
+    if (prevActive && !matchingUpdated) this.sourceEpoch += 1;
 
     if (t.state.connection === 'disconnected' || !matchingUpdated) {
       t.activeRoute = t.routeSelector.selectBestRoute({
@@ -809,7 +818,7 @@ export class GoodVibesClient {
         }
         if (
           !isDuplicateDurable
-          && ev.type === 'turn.delta_ack'
+          && (ev.type === 'turn.delta_ack' || ev.type === 'session.rewound')
           && nextState.needsResync
           && nextState.resyncSessionIds?.includes(ev.sessionId)
           && !t.closed
@@ -895,7 +904,13 @@ export class GoodVibesClient {
     const callOptions: GoodVibesRpcCallOptions = typeof idempotencyKeyOrOptions === 'object' && idempotencyKeyOrOptions !== null
       ? { ...idempotencyKeyOrOptions, timeoutMs: idempotencyKeyOrOptions.timeoutMs ?? timeoutMs }
       : { idempotencyKey: idempotencyKeyOrOptions, timeoutMs };
-    if (callOptions.idempotencyKey === undefined) return this.callOnce<TResult>(method, params, callOptions);
+    return callOptions.idempotencyKey === undefined
+      ? this.callOnce<TResult>(method, params, callOptions)
+      : this.callUntilAnswered<TResult>(method, params, callOptions);
+  }
+
+  /** For a call that may be repeated: when its connection breaks before the answer is in, it goes out again on the next one. */
+  private async callUntilAnswered<TResult>(method: string, params: unknown, callOptions: GoodVibesRpcCallOptions): Promise<TResult> {
     const giveUpAt = Date.now() + RESEND_WITHIN_MS;
     for (;;) {
       const connection = this.currentConnection();
@@ -1104,13 +1119,28 @@ export class GoodVibesClient {
     });
   }
 
+  /** Whether the daemon runs on the same computer as this client. */
+  isDaemonHere(): boolean {
+    const url = this.resolveCurrentWsUrl();
+    return this.transport.activeRoute?.kind !== 'relay' && URL.canParse(url) && isLoopbackRelayHost(new URL(url).hostname);
+  }
+
+  /** How much of a session to load at once, or undefined for all of it. */
+  private partChars(): number | undefined {
+    return this.isDaemonHere() ? undefined : this.options.sessionPartChars;
+  }
+
+  /** Loads a session: its newest messages when it is large and the daemon runs elsewhere, else all of them. */
   async loadSessionDetail(sessionId: string): Promise<SessionDetailSnapshot> {
     const t = this.transport;
-    const startGen = t.connectGen;
-    const detail = await this.call<SessionDetailSnapshot>('session.detail', { sessionId });
-    if (t.closed || t.connectGen !== startGen) {
-      return detail;
-    }
+    const epoch = this.sourceEpoch;
+    const maxChars = this.partChars();
+    const detail = await this.callUntilAnswered<SessionDetailSnapshot>(
+      'session.detail',
+      { sessionId, ...(maxChars !== undefined ? { maxChars } : {}) },
+      { timeoutMs: SESSION_TIMEOUT_MS },
+    );
+    if (t.closed || this.sourceEpoch !== epoch) return detail;
     const nextState = applySessionDetail(t.state, detail);
     if (nextState === t.state) {
       return detail;
@@ -1127,6 +1157,32 @@ export class GoodVibesClient {
       }
     }
     return detail;
+  }
+
+  /** Loads the messages before the ones loaded so far. False when there are none, or the session changed meanwhile. */
+  async loadOlderMessages(sessionId: string): Promise<boolean> {
+    const running = this.olderLoads.get(sessionId);
+    if (running) return running;
+    const load = this.loadPartBefore(sessionId).finally(() => { this.olderLoads.delete(sessionId); });
+    this.olderLoads.set(sessionId, load);
+    return load;
+  }
+
+  private async loadPartBefore(sessionId: string): Promise<boolean> {
+    const t = this.transport;
+    const epoch = this.sourceEpoch;
+    const before = getOwn(t.state.messagesBySession, sessionId)?.[0]?.id;
+    if (before === undefined || !getOwn(t.state.olderMessagesBySession, sessionId)) return false;
+    const detail = await this.callUntilAnswered<SessionDetailSnapshot>(
+      'session.detail',
+      { sessionId, maxChars: this.options.sessionPartChars ?? DEFAULT_PART_CHARS, before },
+      { timeoutMs: SESSION_TIMEOUT_MS },
+    );
+    if (t.closed || this.sourceEpoch !== epoch) return false;
+    const nextState = applyOlderMessages(t.state, detail, before);
+    if (nextState === t.state) return false;
+    this.setState(nextState, true);
+    return true;
   }
 
   /**
@@ -1457,6 +1513,7 @@ export class GoodVibesClient {
   private teardownTransport(reason: string): void {
     const t = this.transport;
     t.closed = true;
+    this.sourceEpoch += 1;
     cleanupActiveTransport(t, reason);
     this.pendingGapReset = false;
     t.snapshotResyncInFlight = false;

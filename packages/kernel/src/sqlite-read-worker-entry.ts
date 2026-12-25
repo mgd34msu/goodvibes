@@ -20,12 +20,13 @@ import {
 } from '@goodvibes/contracts';
 import {
   listAllSessionWorkspacesBySessionInDb,
-  listMessagesTreeAwareInDb,
   listSessionWorkspacesInDb,
+  readMessagesInDb,
   rowToCheckpointWithGroup,
   rowToMessageWithTree,
   type RawCheckpointRowWithGroup,
   type RawMessageRowWithTree,
+  type SessionPart,
 } from './session-tree-and-durable.ts';
 import { withTranscript } from './transcript.ts';
 import {
@@ -436,6 +437,7 @@ function executeShellSnapshot(db: Database, timeoutMs: number): WorkerShellSnaps
 function executeSessionDetail(
   db: Database,
   sessionId: string,
+  part: SessionPart | undefined,
   timeoutMs: number,
 ): SessionDetailSnapshot | undefined {
   return withReadSnapshot(db, () => {
@@ -452,7 +454,8 @@ function executeSessionDetail(
     const cursor = readCurrentSeqFromDb(db);
     checkDeadline(deadline, 'getSessionDetail', timeoutMs);
 
-    const messages = listMessagesTreeAwareInDb(db, sessionId);
+    const read = readMessagesInDb(db, sessionId, part);
+    if (part?.before !== undefined) return withTranscript(db, { cursor, session, ...read, queued: [], checkpoints: [] }, part);
 
     checkDeadline(deadline, 'getSessionDetail', timeoutMs);
 
@@ -497,7 +500,7 @@ function executeSessionDetail(
 
     checkDeadline(deadline, 'getSessionDetail', timeoutMs);
 
-    return withTranscript(db, { cursor, session, messages, queued, checkpoints });
+    return withTranscript(db, { cursor, session, ...read, queued, checkpoints }, part);
   });
 }
 
@@ -600,7 +603,7 @@ if (isWorkerRuntime) {
           break;
         }
         case 'sessionDetail': {
-          const result = executeSessionDetail(db, req.sessionId, req.timeoutMs);
+          const result = executeSessionDetail(db, req.sessionId, req.part, req.timeoutMs);
           workerPostMessage({
             kind: 'sessionDetail',
             id: req.id,

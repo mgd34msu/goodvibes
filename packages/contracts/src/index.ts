@@ -329,6 +329,8 @@ export const SessionDetailSnapshotSchema = z.object({
   /** The agents and workflow steps its messages started, and those they started; the newest with their work. */
   agents: z.array(AgentRunRecordSchema).optional(),
   notes: z.array(SessionNoteSchema).optional(),
+  /** How many messages come before these, when only a part of the session was asked for. */
+  olderMessages: z.number().int().positive().optional(),
 });
 export type SessionDetailSnapshot = z.infer<typeof SessionDetailSnapshotSchema>;
 

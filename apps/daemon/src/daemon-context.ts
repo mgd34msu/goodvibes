@@ -58,6 +58,7 @@ import type { PtyManager } from '@goodvibes/pty';
 import type { EncryptedSecretsStore, MasterKeyStorageMode } from '@goodvibes/secrets';
 import type {
   AuthorizationServerMetadata,
+  BearerChallenge,
   CodeIndexReindexScheduler,
   CodeIndexStore,
   EmbeddingProvider,
@@ -284,6 +285,8 @@ export interface McpServerConnectionState {
   readonly changedTools?: readonly string[] | undefined;
   /** The server refuses requests until the user signs in to it. */
   readonly needsSignIn?: boolean | undefined;
+  /** What the running server said about its sign-in when it refused a request. */
+  readonly refusal?: BearerChallenge | undefined;
 }
 
 export interface McpClientEntry {

@@ -12,20 +12,24 @@ import {
   type SignInReturn,
   type SignInStage,
 } from '@goodvibes/driver-core';
-import { isCloudMetadataHost } from '@goodvibes/sandbox';
+import { ensurePrivateSafeTmpCwd, isCloudMetadataHost } from '@goodvibes/sandbox';
 import {
+  assertSafeOAuthUrl,
   buildMcpOAuthPkceAuthorization,
   discoverAuthorizationServerMetadata,
   discoverProtectedResourceMetadata,
   exchangeMcpOAuthCode,
+  McpHttpClient,
   mcpOAuthSecretKey,
+  McpUnauthorizedError,
   oauthTokenMatchesServerUrl,
   registerMcpOAuthClient,
   validateMcpOAuthRedirectUri,
+  type BearerChallenge,
   type McpOAuthClientRegistration,
 } from '@goodvibes/tools-core';
 import type { DaemonContext, PendingMcpOAuthFlow } from './daemon-context.ts';
-import { mcpSignInReach, normalizeMcpUrlForComparison, runWithMcpServerLock } from './mcp-manager.ts';
+import { mcpSignInReach, normalizeMcpUrlForComparison, resolveMcpRecordSecretRefs, runWithMcpServerLock } from './mcp-manager.ts';
 import { askingDevice } from './rpc-program-sign-ins.ts';
 
 const SERVER_ID = z.string().regex(/^[A-Za-z0-9._-]{1,64}$/);
@@ -57,6 +61,34 @@ function serverAt({ mcpClients, sink }: DaemonContext, id: string): { readonly t
     .get(id);
   if (!running && !saved) return undefined;
   return { transport: running?.transport ?? saved?.transport, url: running?.url ?? saved?.url ?? undefined };
+}
+
+/** The refusal of a server that is asked without a sign-in, in the way it is connected: it may name the place of the details for one. */
+async function refusalWithoutSignIn(
+  { mcpClients, secrets }: DaemonContext,
+  id: string,
+  url: string,
+  transport: 'http' | 'sse',
+): Promise<BearerChallenge | undefined> {
+  let client: McpHttpClient | undefined;
+  try {
+    const saved = secrets.get(`mcp.${id}.headers`);
+    const headers = mcpClients.get(id)?.client.config.headers
+      ?? await resolveMcpRecordSecretRefs(secrets, id, saved ? JSON.parse(saved) as Record<string, string> : undefined, 'header');
+    client = new McpHttpClient({
+      id,
+      transport,
+      url,
+      headers: Object.fromEntries(Object.entries(headers ?? {}).filter(([name]) => name.toLowerCase() !== 'authorization')),
+      cwd: ensurePrivateSafeTmpCwd('goodvibes-mcp'),
+    });
+    await client.start();
+    return undefined;
+  } catch (err) {
+    return err instanceof McpUnauthorizedError ? err.challenge : undefined;
+  } finally {
+    await client?.stop().catch(() => {});
+  }
 }
 
 interface McpOAuthStart {
@@ -100,7 +132,9 @@ async function startMcpOAuth(daemon: DaemonContext, p: McpOAuthStart, onEnd?: Pe
     ...(p.allowHttp ? { allowHttp: true } : {}),
     ...(approvedPrivateHosts ? { approvedPrivateHosts } : {}),
   };
-  const prm = await discoverProtectedResourceMetadata(p.serverUrl, fetchOpts);
+  await assertSafeOAuthUrl(p.serverUrl, fetchOpts);
+  const challenge = daemon.mcpServerStates?.get(p.id)?.refusal ?? await refusalWithoutSignIn(daemon, p.id, p.serverUrl, existing?.transport === 'sse' ? 'sse' : 'http');
+  const prm = await discoverProtectedResourceMetadata(p.serverUrl, { ...fetchOpts, challenge });
   if (existing?.url && !oauthTokenMatchesServerUrl(prm.resource, existing.url)) {
     throw new Error(
       `Refused mcp.oauthStart for "${p.id}": discovered OAuth resource "${prm.resource}" does not match configured server URL "${expectedServerUrl}"`,

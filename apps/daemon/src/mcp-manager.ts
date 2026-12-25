@@ -696,7 +696,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         status: 'connected',
         lastAttemptAt: before?.lastAttemptAt ?? Date.now(),
         attemptCount: 0,
-        ...(before?.needsSignIn ? { needsSignIn: true } : {}),
+        ...(before?.needsSignIn ? { needsSignIn: true, refusal: before.refusal } : {}),
         ...(listed.changed.length > 0 ? { changedTools: listed.changed } : {}),
       });
       if (toolNames.join('\n') !== entry.toolNames.join('\n')) await evictExternalDriverSessionsForMcpChange();
@@ -861,12 +861,12 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             onToolsChanged: () => readToolsAgain(cfg.id, client),
             onEnded: (why) => serverEnded(cfg.id, client, why),
             onUnauthorized: (why) => {
-              if (saysItNeedsSignIn(why, client.config)) noteSignIn(cfg.id, client, 'missing');
+              if (saysItNeedsSignIn(why, client.config)) noteSignIn(cfg.id, client, why);
             },
             oauthToken: signInIsForAnother ? undefined : storedSignIn.load(),
             onOAuthTokenRefreshed: (renewed) => {
               storedSignIn.keepRenewed(renewed);
-              noteSignIn(cfg.id, client, 'renewed');
+              noteSignIn(cfg.id, client);
             },
             oauthOptions: {
               // Only to this computer; everywhere else a sign-in is renewed over HTTPS.
@@ -1148,10 +1148,14 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   };
 
   /** A running server refused a request for want of a sign-in, or took one again. */
-  const noteSignIn = (id: string, client: McpHttpClient | McpStdioPluginClient, sign: 'missing' | 'renewed'): void => {
+  const noteSignIn = (id: string, client: McpHttpClient | McpStdioPluginClient, refused?: McpUnauthorizedError | McpSignInOverError): void => {
     const state = mcpServerStates.get(id);
     if (!state || mcpClients.get(id)?.client !== client) return;
-    mcpServerStates.set(id, { ...state, needsSignIn: sign === 'missing' });
+    mcpServerStates.set(id, {
+      ...state,
+      needsSignIn: refused !== undefined,
+      refusal: refused instanceof McpUnauthorizedError ? refused.challenge : undefined,
+    });
   };
 
   /** A server ended or could not be started: start it again after a while, a program not again and again. */

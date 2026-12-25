@@ -408,7 +408,8 @@ export function oauthTokenMatchesServerUrl(tokenResource: string, serverUrl: str
 }
 
 /**
- * RFC 9728 Protected Resource Metadata discovery.
+ * RFC 9728 Protected Resource Metadata discovery: at the address the server named in its refusal, then at the
+ * usual places, which many servers have right when what they name is wrong.
  */
 export async function discoverProtectedResourceMetadata(
   serverUrl: string,
@@ -416,24 +417,20 @@ export async function discoverProtectedResourceMetadata(
 ): Promise<ProtectedResourceMetadata> {
   const parsedServer = await assertSafeOAuthUrl(serverUrl, opts);
   const pathSuffix = parsedServer.pathname === '/' ? '' : parsedServer.pathname.replace(/\/+$/, '');
-  const candidates: Array<{ readonly url: string; readonly isRootFallback: boolean }> = [];
-  if (opts?.challenge?.resourceMetadata) {
-    candidates.push({ url: opts.challenge.resourceMetadata, isRootFallback: false });
-  } else {
-    if (pathSuffix) {
-      candidates.push({ url: `${parsedServer.origin}/.well-known/oauth-protected-resource${pathSuffix}`, isRootFallback: false });
-    }
-    candidates.push({ url: `${parsedServer.origin}/.well-known/oauth-protected-resource`, isRootFallback: pathSuffix.length > 0 });
-  }
+  const named = opts?.challenge?.resourceMetadata;
+  const usual = `${parsedServer.origin}/.well-known/oauth-protected-resource`;
+  /** Details at the place for the server's own path are for exactly that address, those elsewhere may be for all of the server. */
+  const candidates: ReadonlyArray<{ readonly url: string; readonly mayCoverMore: boolean }> = [
+    ...(named ? [{ url: named, mayCoverMore: true }] : []),
+    { url: `${usual}${pathSuffix}`, mayCoverMore: false },
+    ...(pathSuffix ? [{ url: usual, mayCoverMore: true }] : []),
+  ];
 
-  let lastErr: Error | undefined;
+  const failures: Error[] = [];
   for (const cand of candidates) {
     try {
       const { status, json } = await fetchSafeOAuthJson(cand.url, opts);
-      if (status !== 200) {
-        lastErr = new Error(`PRM discovery at "${cand.url}" returned HTTP ${status}`);
-        continue;
-      }
+      if (status !== 200) throw new Error(`PRM discovery at "${cand.url}" returned HTTP ${status}`);
       const resource = typeof json['resource'] === 'string' ? json['resource'] : '';
       const authServers = Array.isArray(json['authorization_servers'])
         ? json['authorization_servers'].filter((x): x is string => typeof x === 'string' && x.length > 0)
@@ -443,7 +440,7 @@ export async function discoverProtectedResourceMetadata(
       }
       const canonServer = canonicalizeResourceUrl(serverUrl);
       const canonRes = canonicalizeResourceUrl(resource);
-      const validResource = cand.isRootFallback
+      const validResource = cand.mayCoverMore
         ? oauthTokenMatchesServerUrl(canonRes, canonServer)
         : canonRes === canonServer;
       if (!validResource) {
@@ -465,10 +462,11 @@ export async function discoverProtectedResourceMetadata(
         ...(bearerMethods ? { bearer_methods_supported: bearerMethods } : {}),
       };
     } catch (err) {
-      lastErr = err instanceof Error ? err : new Error(String(err));
+      failures.push(err instanceof Error ? err : new Error(String(err)));
     }
   }
-  throw lastErr ?? new Error(`Failed RFC 9728 PRM discovery for "${serverUrl}"`);
+  // What is wrong with the address the server names says more than that the usual places have nothing.
+  throw (named ? failures[0] : failures.at(-1)) ?? new Error(`Failed RFC 9728 PRM discovery for "${serverUrl}"`);
 }
 
 /**

@@ -60,6 +60,7 @@ import {
   acpLevelAllows,
   acpLevelNote,
 } from './level-modes.ts';
+import { acpGoesOnByItself, AcpOwnReplies, endedHelper, NO_LONG_WORK, type AcpOwnReply } from './own-replies.ts';
 import { acpPromptBlocks } from './prompt-blocks.ts';
 import {
   ACP_AUTH_REQUIRED_CODE,
@@ -741,6 +742,12 @@ export class AcpAgentDriver implements AgentDriver {
     const leftCommands = new Map<string, { call: AcpToolCallState; heardAt: number; readonly isExpected: boolean }>();
     /** What the agent says by itself between two turns, until its reply ends. */
     let lateText = '';
+    /** Takes the place of the late text for an agent that is known to go on by itself, once its conversation is open. */
+    let ownReplies: AcpOwnReplies | undefined;
+    /** Only an agent of version 2 says so. */
+    let isAtWork = false;
+    /** Ends the turn an agent of version 2 began by itself. */
+    let endOwnTurn: ((err: Error | undefined) => void) | undefined;
     let lateTimer: ReturnType<typeof setTimeout> | undefined;
     const deliverLateText = (): void => {
       clearTimeout(lateTimer);
@@ -881,6 +888,13 @@ export class AcpAgentDriver implements AgentDriver {
     const handleServerRequest = async (id: number | string, method: string, sentParams: Record<string, unknown>): Promise<void> => {
       const asksPermission = method === 'session/request_permission' || method === 'request_permission';
       const params = version2 && asksPermission ? permissionFromVersion2(sentParams) : sentParams;
+      if ((asksPermission || method === 'elicitation/create') && !activeCallbacks && !isReplaced && pendingAbortedPrompts === 0
+        && ownReplies && (longWork || version2 || ownReplies.isWaiting) && ownReplies.keepRequest({
+        ask: () => { void handleServerRequest(id, method, sentParams); },
+        refuse: () => {
+          writeMsg({ jsonrpc: '2.0', id, result: asksPermission ? { outcome: { outcome: 'cancelled' } } : { action: 'cancel' } });
+        },
+      })) return;
       if (asksPermission) {
         const sentToolCall = asRecord(params['toolCall']);
         const toolCallId = typeof sentToolCall?.['toolCallId'] === 'string' && sentToolCall['toolCallId'].trim()
@@ -1191,7 +1205,21 @@ export class AcpAgentDriver implements AgentDriver {
 
     /** Takes a report that comes while no turn runs. */
     const noteLateReport = (update: Readonly<Record<string, unknown>>): void => {
-      if (!longWork || isReplaced) return;
+      if (isReplaced) return;
+      if (ownReplies) {
+        const callId = String(update['toolCallId'] ?? '');
+        const call = activeToolCalls.get(callId);
+        if (!call) {
+          ownReplies.keep(update);
+          return;
+        }
+        // A step of the reply before.
+        const now = mergeAcpToolCall(call, update);
+        activeToolCalls.set(callId, now);
+        if (!acpFinalStatus(call.status) && acpFinalStatus(now.status)) ownReplies.noteEnded(now, true);
+        return;
+      }
+      if (!lastCallbacks) return;
       if (update['sessionUpdate'] === 'usage_update') deliverLateText();
       if (update['sessionUpdate'] !== 'agent_message_chunk') return;
       lateText = `${lateText}${messageChunkText(update)}`.slice(0, MAX_ACP_OUTPUT_BYTES);
@@ -1207,7 +1235,10 @@ export class AcpAgentDriver implements AgentDriver {
       if (!left) return false;
       left.call = mergeAcpToolCall(left.call, update);
       left.heardAt = Date.now();
-      if (acpFinalStatus(left.call.status)) leftCommands.delete(callId);
+      if (acpFinalStatus(left.call.status)) {
+        leftCommands.delete(callId);
+        ownReplies?.noteEnded(left.call, left.isExpected && !activeCallbacks && !isReplaced);
+      }
       return true;
     };
 
@@ -1364,8 +1395,13 @@ export class AcpAgentDriver implements AgentDriver {
       if (notifSessionId && acpSessionId && notifSessionId !== acpSessionId) return;
       const reported = asRecord(params['update']) ?? params;
       if (version2 && reported['sessionUpdate'] === 'state_update') {
-        if (!promptInWork) return;
         const end = endFromVersion2(reported);
+        isAtWork = !end;
+        if (end) {
+          ownReplies?.over(end.error);
+          endOwnTurn?.(end.error);
+        }
+        if (!promptInWork) return;
         if (!end) promptInWork.hasBegun = true;
         // The agent also says it is idle when something in the background has changed.
         else if (promptInWork.isTaken || promptInWork.hasBegun) promptInWork.end = end;
@@ -1512,6 +1548,8 @@ export class AcpAgentDriver implements AgentDriver {
         // A turn that only waits for what the program does beside its reply has no request open.
         if (openTurn?.isHeld) endTurn?.(gone);
         deliverLateText();
+        isAtWork = false;
+        ownReplies?.over(gone);
         leftCommands.clear();
         notifyAbortedPromptDrainWaiters();
       }
@@ -1772,9 +1810,24 @@ export class AcpAgentDriver implements AgentDriver {
       this.activeUsageProbers.add(sessionUsageProber);
     }
 
+    const { onOwnTurn } = sessionOpts;
+    if (onOwnTurn && (longWork || version2 || acpGoesOnByItself(initResult))) {
+      ownReplies = new AcpOwnReplies({
+        onOwnTurn,
+        endedHelpers: async () => {
+          const before = new Set(helpersAtWork.map(({ callId }) => callId));
+          if (!longWork || before.size === 0) return [];
+          return (await longWork.helpers(acpSessionId, before))
+            .filter(({ callId, isWorking }) => !isWorking && before.has(callId))
+            .map(endedHelper);
+        },
+        isAtWork: () => (version2 ? isAtWork : undefined),
+      });
+    }
+
     // The signal is the turn's: once started, the program outlives its Stop.
     sessionOpts.startSignal?.removeEventListener('abort', onStartAbort);
-    return {
+    const session = {
       driverId: this.id,
       sessionId: sessionOpts.sessionId,
       isAlive: () => !closed && !disconnected && !isReplaced,
@@ -1785,6 +1838,7 @@ export class AcpAgentDriver implements AgentDriver {
         : undefined),
       hasLostConversation: () => isConversationLost,
       hasBackgroundWork: async () => {
+        if (isAtWork || ownReplies?.isWaiting) return true;
         if (!longWork || closed || disconnected || isReplaced) return false;
         const now = Date.now();
         if ([...leftCommands.values()].some((command) => command.isExpected && now - command.heardAt < LEFT_COMMAND_MS)) return true;
@@ -1799,12 +1853,13 @@ export class AcpAgentDriver implements AgentDriver {
         ];
       },
       lastHeardAt: () => heardAt,
-      sendTurn: async (prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
-        if (closed || stopping || disconnected) throw goneError('prompt');
+      /** `own`: what the agent does by itself, which is shown in place of an answer to a prompt. */
+      sendTurn: async (prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal, own?: AcpOwnReply): Promise<DriverTurnResult> => {
+        if (!own && (closed || stopping || disconnected)) throw goneError('prompt');
         if (turnInFlight) {
           throw new AcpHostError('prompt', `ACP session "${sessionOpts.sessionId}" already has a turn in flight`);
         }
-        if (sessionOpts.maxTurns !== undefined && sessionOpts.maxTurns > 0 && turnsCompleted >= sessionOpts.maxTurns) {
+        if (!own && sessionOpts.maxTurns !== undefined && sessionOpts.maxTurns > 0 && turnsCompleted >= sessionOpts.maxTurns) {
           throw new AcpHostError('prompt', `ACP session "${sessionOpts.sessionId}" reached maxTurns (${sessionOpts.maxTurns})`);
         }
         if (signal.aborted) {
@@ -1823,7 +1878,7 @@ export class AcpAgentDriver implements AgentDriver {
           }
         }
         turnInFlight = true;
-        if (settings.isDue) {
+        if (settings.isDue && !own) {
           try {
             await settings.apply(undefined, chosen);
           } catch (err) {
@@ -1835,11 +1890,11 @@ export class AcpAgentDriver implements AgentDriver {
             return { content: '', cancelled: true };
           }
         }
-        if (startedAnew) {
+        if (startedAnew && !own) {
           startedAnew = false;
           try { callbacks.onStartedAnew?.(); } catch { /* isolate observer callback error */ }
         }
-        const refused = settings.takeRefused();
+        const refused = own ? [] : settings.takeRefused();
         if (refused.length > 0) {
           try { callbacks.onOptionsRefused?.(refused); } catch { /* isolate observer callback error */ }
         }
@@ -1913,7 +1968,7 @@ export class AcpAgentDriver implements AgentDriver {
           permissionWire.cancelAllPending('ACP turn aborted');
           writeMsg({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: acpSessionId } });
           // The prompt may have its answer already. None comes for the work that goes on.
-          if (isForced || openTurn?.isHeld) {
+          if (isForced || (longWork && openTurn?.isHeld)) {
             settleWithoutProgram(isForced);
             return;
           }
@@ -1958,7 +2013,8 @@ export class AcpAgentDriver implements AgentDriver {
         stopActiveTurn = stopTurn;
         signal.addEventListener('abort', onAbort, { once: true });
         try {
-          if (!hasBegun && this.options.beforeFirstPrompt) {
+          if (!own) for (const { ask } of ownReplies?.promptSending() ?? []) ask();
+          if (!own && !hasBegun && this.options.beforeFirstPrompt) {
             await this.options.beforeFirstPrompt(effectiveTurnSignal);
             if (effectiveTurnSignal.aborted) return { content: '', cancelled: true };
             if (closed || stopping || disconnected) throw goneError('prompt');
@@ -1970,13 +2026,14 @@ export class AcpAgentDriver implements AgentDriver {
           // Due again if the agent refuses the prompt that carries them.
           const sentPrefix = ownCommand ? '' : handoffPrefix;
           const effectivePrompt = `${sentNotes ? `${sentNotes}\n\n` : ''}${sentPrefix}${prompt}`;
-          if (longWork) {
+          if (longWork || own) {
             openTurn = new OpenTurn({
-              work: longWork,
+              work: longWork ?? NO_LONG_WORK,
               sessionId: acpSessionId,
               startedAt,
               calls: activeToolCalls,
-              isAsking,
+              tellsReplyEnd: longWork !== undefined,
+              isAsking: () => isAsking() || isAtWork,
               heardAt: () => heardAt,
               hasEarlierCommand: () => leftCommands.size > 0,
               showHelper,
@@ -2084,13 +2141,21 @@ export class AcpAgentDriver implements AgentDriver {
             );
             return sentId !== undefined && pending.has(sentId);
           };
-          if (sendPrompt(effectivePrompt, callbacks.attachments, true)) {
+          if (own) {
+            openTurn?.wentOnByItself();
+            if (!own.isOver) endOwnTurn = (err) => settle(err ? { error: err } : resultNow(abortHandled));
+            for (const kept of own.kept) {
+              if ('ask' in kept) kept.ask();
+              else showReport(kept.update);
+            }
+            if (own.isOver) settle(own.error ? { error: own.error } : resultNow(false));
+          } else if (sendPrompt(effectivePrompt, callbacks.attachments, true)) {
             if (sentPrefix) handoffPrefix = '';
             if (sentNotes) startNotes = '';
             try { callbacks.onPromptSent?.(); } catch { /* isolate observer callback error */ }
           }
           steerWithPrompt = (text, attachments) => !turnSettled && sendPrompt(text, attachments, false);
-          const { silenceLimitMs } = this.options;
+          const silenceLimitMs = own ? undefined : this.options.silenceLimitMs;
           if (silenceLimitMs !== undefined) {
             const isPaused = (): boolean => openTurn?.isHeld === true || openTurn?.hasHelpers === true || isAsking()
               || [...activeToolCalls.values()].some((call) => !acpFinalStatus(call.status) && longWork?.outlivesPrompt(call) !== 'daemon');
@@ -2134,7 +2199,7 @@ export class AcpAgentDriver implements AgentDriver {
           }
           const result = await ended;
           if (result.cancelled) return result;
-          turnsCompleted += 1;
+          if (!own) turnsCompleted += 1;
           const model = result.usage && await longWork?.usedModel(acpSessionId).catch(() => undefined);
           return result.usage && model ? { ...result, usage: { ...result.usage, model } } : result;
         } finally {
@@ -2142,6 +2207,9 @@ export class AcpAgentDriver implements AgentDriver {
           openTurn?.close();
           openTurn = undefined;
           endTurn = null;
+          endOwnTurn = undefined;
+          version2?.replyEnded();
+          if (abortHandled && !isReplaced) ownReplies?.stopped();
           openRows.clear();
           if (cancelFallbackTimer) {
             clearTimeout(cancelFallbackTimer);
@@ -2211,6 +2279,7 @@ export class AcpAgentDriver implements AgentDriver {
           return;
         }
         permissionWire.cancelAllPending('ACP turn interrupted');
+        ownReplies?.stopped();
         writeMsg({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: acpSessionId } });
         // The agent may not have answered the prompt of the turn stopped before.
         if ((isForced && pendingAbortedPrompts > 0) || await isWorkingByItself().catch(() => true)) await endProgram(isForced);
@@ -2251,6 +2320,13 @@ export class AcpAgentDriver implements AgentDriver {
           pending.clear();
         })();
         return stopPromise;
+      },
+    } satisfies DriverSession;
+    return {
+      ...session,
+      showOwnTurn: async (callbacks, signal) => {
+        const own = ownReplies?.take();
+        return own ? session.sendTurn('', callbacks, signal, own) : { content: '', cancelled: false };
       },
     };
   }

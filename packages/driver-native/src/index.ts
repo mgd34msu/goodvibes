@@ -1166,7 +1166,10 @@ export class NativeAgentDriver implements AgentDriver {
               // Isolate observer callback errors
             }
           }
-          return [...pinnedWireTools];
+          // A server can describe a tool anew. While nothing changed, the request stays the same to the letter.
+          const live = new Map(liveTools.map((t) => [t.name, t]));
+          pinnedWireTools = pinnedWireTools.map((pinned) => live.get(pinned.name) ?? pinned);
+          return pinnedWireTools;
         };
 
         const invokeWithEndpoint = async (

@@ -5,7 +5,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./sandbox-html": "./src/sandbox-html.ts"
+    "./sandbox-html": "./src/sandbox-html.ts",
+    "./usage-history": "./src/usage-history.ts"
   },
   "dependencies": {
     "@goodvibes/contracts": "workspace:*",

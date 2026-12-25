@@ -36,7 +36,6 @@ import {
   MAX_STREAM_TOOL_CALLS,
   nonEmptyString,
   notePieceOfAnswer,
-  providerCostOrFallback,
   readSseLines,
   readWireJsonResponse,
   setHeaderCaseInsensitive,
@@ -798,6 +797,7 @@ export async function callAnthropic(
       let cacheReadTokens = 0;
       let cacheWriteTokens = 0;
       let cacheWriteLongTokens = 0;
+      let thinkingTokens: number | undefined;
       let finishReason: string | undefined;
       let sawMessageStop = false;
 
@@ -823,6 +823,7 @@ export async function callAnthropic(
         if (cacheRead !== undefined && (!isDelta || cacheRead > 0)) cacheReadTokens = cacheRead;
         if (cacheWrite !== undefined && (!isDelta || cacheWrite > 0)) cacheWriteTokens = cacheWrite;
         if (cacheWriteLong !== undefined && (!isDelta || cacheWriteLong > 0)) cacheWriteLongTokens = cacheWriteLong;
+        thinkingTokens = nonNegativeFiniteNumber(asRecord(u['output_tokens_details'])?.['thinking_tokens']) ?? thinkingTokens;
       };
 
       const handleAnthropicEvent = (data: string): void => {
@@ -1085,15 +1086,6 @@ export async function callAnthropic(
       }
 
       const totalInputTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
-      const costUsd = endpoint.localOnly
-        ? undefined
-        : providerCostOrFallback(model, {
-            inputTokens,
-            outputTokens,
-            cacheReadTokens,
-            cacheWriteTokens,
-            cacheWriteLongTokens,
-          });
       return {
         text,
         ...(thinkingBlocks.length > 0 ? { thinkingBlocks } : {}),
@@ -1105,7 +1097,7 @@ export async function callAnthropic(
           cacheReadTokens,
           cacheWriteTokens,
           cacheWriteLongTokens,
-          ...(costUsd !== undefined ? { costUsd } : {}),
+          ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
         },
       };
     },

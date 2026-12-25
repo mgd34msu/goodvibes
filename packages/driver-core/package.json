@@ -6,6 +6,14 @@
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"
+    },
+    "./price-list": {
+      "types": "./src/price-list.ts",
+      "default": "./src/price-list.ts"
+    },
+    "./protobuf": {
+      "types": "./src/protobuf.ts",
+      "default": "./src/protobuf.ts"
     }
   },
   "dependencies": {

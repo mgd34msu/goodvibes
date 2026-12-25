@@ -32,12 +32,10 @@ import {
   documentedAnthropicOutputCap,
   documentedMaxOutput,
   encodeSafePathSegment,
-  estimateCostUsd,
   extractChatGptAccountId,
   extractCopilotProxyEndpoint,
   extractStatedContextLimit,
   GeminiExplicitCacheManager,
-  getModelPricing,
   GitHubCopilotSessionManager,
   GoogleVertexAuthManager,
   hasOrphanToolResult,
@@ -1705,18 +1703,9 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       expect(inferProviderFamily(nonDirect)).toBeUndefined();
     }
 
-    // 3. P1-10, P2-1, P2-3: sglang/* local pricing, getModelPricing/estimateCostUsd honesty, splitModelKey & Bedrock geo caps
+    // 3. P1-10, P2-1, P2-3: sglang/* local pricing, splitModelKey & Bedrock geo caps
     expect(resolveModelPricing('sglang/gpt-4o')).toEqual({ status: 'unknown' });
     expect(resolveModelPricing('sglang/claude-sonnet-4')).toEqual({ status: 'unknown' });
-    expect(getModelPricing('ollama/qwen3-coder')).toBeUndefined();
-    expect(getModelPricing('sglang/default')).toBeUndefined();
-    expect(getModelPricing('unknown-provider/mystery-model')).toBeUndefined();
-    expect(estimateCostUsd('ollama/qwen3-coder', 100_000, 50_000)).toBeUndefined();
-    expect(estimateCostUsd('unknown-provider/mystery-model', 100_000, 50_000)).toBeUndefined();
-    expect(getModelPricing('anthropic/claude-opus-4-6')?.maxOutputTokens).toBe(128_000);
-    expect(getModelPricing('anthropic/claude-sonnet-4-6')?.maxOutputTokens).toBe(128_000);
-    expect(getModelPricing('anthropic/claude-haiku-4-5')?.maxOutputTokens).toBe(64_000);
-    expect(estimateCostUsd('anthropic/claude-sonnet-4-6', 1_000_000, 100_000)).toBe(4.5);
 
     // Unprefixed Bedrock IDs with `:0` and Ollama tags with `:latest`
     const unprefBedrock = resolveModelPricing('anthropic.claude-sonnet-4-20250514-v1:0');

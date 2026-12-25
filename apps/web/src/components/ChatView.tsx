@@ -101,6 +101,7 @@ import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { setWakeSettingsInStorage } from '../lib/voice/wake-settings.ts';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
+import { ConversationTotal } from './ConversationTotal.tsx';
 import type { InspectorTab } from './InspectorPanels.tsx';
 import {
   fetchSessionTurnInjections,
@@ -2143,6 +2144,9 @@ export function ChatView(props: {
                   {lastUsage.inputTokens.toLocaleString()}in/{lastUsage.outputTokens.toLocaleString()}out
                   {lastUsage.costUsd !== undefined ? ` · $${lastUsage.costUsd.toFixed(4)}` : ''}
                 </span>
+              )}
+              {client && activeSessionId && !isNewChat && connection === 'connected' && (
+                <ConversationTotal client={client} sessionId={activeSessionId} isAnswering={isTurnActive} onNotify={onNotify} />
               )}
             </div>
 

@@ -45,6 +45,7 @@ import {
   type DriverTurnResult,
   type DriverTurnUsage,
   type DriverUsageLimits,
+  type ProgramRecordFolders,
 } from '@goodvibes/driver-core';
 import {
   ContainmentUnavailableError,
@@ -220,6 +221,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
       summary: 'OpenCode server did not advertise usage limits',
       windows: [],
     };
+  }
+
+  recordFolders(): ProgramRecordFolders {
+    const chosen = (process.env['OPENCODE_DATA_DIR'] ?? '').split(',').map((folder) => folder.trim()).filter(Boolean);
+    const [account = openCodeDirs(process.env).data, ...others] = chosen;
+    return { account, others };
   }
 
   async probeStatus(): Promise<DriverStatusRecord> {

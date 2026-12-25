@@ -19,7 +19,7 @@ GoodVibes v4.3.0 keeps its core spine small and fast by packaging **37 opt-in mo
 | `mod-ci-watch` | `@goodvibes/mod-ci-watch` | Continuous CI workflow & check monitoring |
 | `mod-contracts` | `@goodvibes/mod-contracts` | Verifiable task contracts & acceptance checks |
 | `mod-hooks` | `@goodvibes/mod-hooks` | Lifecycle hooks (`pre-session`, pre/post tool, custom actions) |
-| `mod-observe` | `@goodvibes/mod-observe` | Telemetry, spans, metrics, and cost observability (tier-3 redacted) |
+| `mod-observe` | `@goodvibes/mod-observe` | Telemetry, spans and metrics (tier-3 redacted). The [usage history](providers-and-models.md#usage-history) works without it |
 | `mod-ssh` | `@goodvibes/mod-ssh` | Remote SSH hosts, remote tool execution, and `--ssh` workspaces |
 
 ### Memory, Knowledge & Reuse (6)

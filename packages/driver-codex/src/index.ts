@@ -24,6 +24,7 @@ import {
   type DriverSessionOptions,
   type DriverSignInOptions,
   type DriverUsageLimits,
+  type ProgramRecordFolders,
   type SignInRun,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
@@ -214,6 +215,10 @@ export class CodexAgentDriver implements AgentDriver {
 
   dispose(): void {
     void this.signIns.dispose();
+  }
+
+  recordFolders(): ProgramRecordFolders {
+    return { account: codexHomeDir(this.env), others: [] };
   }
 
   private hasSignInFile(): boolean {

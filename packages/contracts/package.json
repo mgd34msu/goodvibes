@@ -19,6 +19,10 @@
       "types": "./src/search-text.ts",
       "default": "./src/search-text.ts"
     },
+    "./usage": {
+      "types": "./src/usage.ts",
+      "default": "./src/usage.ts"
+    },
     "./version": {
       "types": "./src/version.ts",
       "default": "./src/version.ts"

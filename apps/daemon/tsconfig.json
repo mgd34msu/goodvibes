@@ -31,6 +31,7 @@
     { "path": "../../packages/preview" },
     { "path": "../../packages/fleet" },
     { "path": "../../packages/import-v3" },
+    { "path": "../../packages/usage-history" },
     { "path": "../../modules/mod-memory" },
     { "path": "../../modules/mod-knowledge" },
     { "path": "../../modules/mod-schedules" },

@@ -160,6 +160,16 @@ export class DriverConversations {
     return row && conversation ? { program: row.program, conversation } : undefined;
   }
 
+  /** What the programs call their conversations: those of one session, or of all. */
+  programIds(sessionId?: string): ReadonlyArray<{ readonly sessionId: string; readonly program: string; readonly conversation: string | null }> {
+    return this.sink.db
+      .query<{ sessionId: string; program: string; conversation: string | null }, [string | null]>(
+        `SELECT session_id AS sessionId, program, json_extract(conversation_json, '$.resume.sessionId') AS conversation
+         FROM daemon_driver_conversations WHERE ?1 IS NULL OR session_id = ?1`,
+      )
+      .all(sessionId ?? null);
+  }
+
   /** Conversations whose program was working on something by itself when it was last heard of. */
   withBackgroundWork(): readonly { readonly sessionId: string; readonly lastMessageId: string }[] {
     return this.sink.db

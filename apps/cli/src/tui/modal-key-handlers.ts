@@ -46,6 +46,7 @@ import {
 } from './modal-keys/settings-modules.ts';
 import { cancelShownSignIn, handleProgramServerKey } from './program-sign-in.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
+import { handleUsageKey, leaveUsagePart } from './usage-screen.ts';
 
 export {
   activateSettingsEntry,
@@ -182,6 +183,7 @@ export function handleWorkspaceModalKey(
       actions.renderNow();
       return;
     }
+    if (wm.kind === 'usage' && !(ev.ctrl && ev.name === 'c') && leaveUsagePart(actions, wm)) return;
     if (wm.kind === 'theme') {
       actions.setThemeId(wm.originalThemeId);
     }
@@ -249,6 +251,9 @@ export function handleWorkspaceModalKey(
       return;
     case 'setup':
       handleOnboardingModalKey(tui, actions, wm, ev, nav);
+      return;
+    case 'usage':
+      handleUsageKey(tui, actions, wm, ev, nav);
       return;
   }
 }

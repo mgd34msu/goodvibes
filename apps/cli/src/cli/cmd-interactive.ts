@@ -40,6 +40,7 @@ import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/an
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
 import { attachedFilesNotice, expandAtFileMentions, loadCliHistory } from '../tui-helpers.ts';
+import { TerminalUsageMachines } from '../usage-machines.ts';
 import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import {
   runInlineReplSession,
@@ -109,6 +110,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       switchableClient.swap(nextClient);
     },
   });
+  const usageMachines = new TerminalUsageMachines(hostController);
   lifecycle.isStillOnBootstrapHost = () => hostController.isOnInitialHost();
   const switchInteractiveHost = async (
     target: string,
@@ -776,6 +778,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       }),
       saveHostProfile: (profile) => hostController.saveHostProfile(profile),
       removeHostProfile: (id) => hostController.removeHostProfile(id),
+      ...(parsed.sshTarget ? {} : { usageMachines: () => usageMachines.list() }),
     });
     return 0;
   }
@@ -804,6 +807,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       errOut,
     });
   } finally {
+    usageMachines.disconnect();
     hostController.dispose();
     if (sshClient) {
       try { await sshClient.close(); } catch { /* ignore */ }

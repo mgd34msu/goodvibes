@@ -50,6 +50,7 @@ export class HarnessProviderService {
   private readonly inflightUsage = new Map<string, Promise<DriverUsageLimits>>();
   private readonly generations = new Map<string, number>();
   private readonly usageProbeSeq = new Map<string, number>();
+  private readonly subscriptions = new Map<string, boolean>();
   private readonly savedLists: SavedModelLists;
   /** The lists that were read since the start; a saved one is shown, and the program asked again. */
   private readonly askedModels = new Set<string>();
@@ -100,9 +101,16 @@ export class HarnessProviderService {
     return nextGen;
   }
 
+  /** Whether a subscription pays for an account, once its program has said so since the start. Asks nobody. */
+  isSubscription(driverId: DriverId, profileId?: string): boolean | undefined {
+    const key = this.cacheKey(driverId, profileId);
+    return this.subscriptions.get(key) ?? (this.usageCache.get(key)?.usage.windows.length ? true : undefined);
+  }
+
   /** Another account is signed in, or none: the earlier one's list goes, and the program is asked again. */
   accountChanged(driverId: DriverId, account: ProgramAccount): void {
     this.invalidate(driverId, account.profileId);
+    this.subscriptions.delete(this.cacheKey(driverId, account.profileId));
     const key = this.accountKey(driverId, account);
     this.savedLists.delete(key);
     this.askAgain(key);
@@ -392,6 +400,7 @@ export class HarnessProviderService {
     const auth: DriverAuthStatus = under
       ? { driverId, loggedIn: false, supported: true, isUnknown: true }
       : await driver.authStatus?.(account) ?? { driverId, loggedIn: found.authenticated, supported: false };
+    if (auth.loggedIn && auth.supported) this.subscriptions.set(this.cacheKey(driverId, account.profileId), auth.subscriptionType !== undefined);
     const methods = under ? [] : await driver.signInMethods?.(account) ?? [];
     const help = auth.help ?? driver.signInHelp;
     const latest = this.signIns.of(key, device);

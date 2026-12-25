@@ -19,6 +19,7 @@ import {
   type ProgramModels,
   unrefTimer,
 } from '@goodvibes/contracts';
+import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { launchDetachedCommand } from '@goodvibes/sandbox';
 import {
   CORE_SLASH_COMMANDS,
@@ -50,9 +51,11 @@ import {
   SIGN_IN_ITEM,
 } from '../program-models.ts';
 import { completeAtFileCandidates, expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
+import { usagePeriodOf } from '../usage-text.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { openExternalEditor, type ComposerDraft } from './composer.ts';
 import { buildTuiShortcutsHelpLines } from './compositor.ts';
+import { loadConversationTotal } from './conversation-total.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import {
   loadChangesModalFiles,
@@ -141,6 +144,7 @@ import {
 } from './tui-state.ts';
 import { openSearchedRow } from './closed-matches.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
+import { openUsageScreen } from './usage-screen.ts';
 import { invalidateTreeProse } from './turn-tree.ts';
 
 export type { FullScreenTuiController, FullScreenTuiDeps, WorkspaceModalKind };
@@ -154,6 +158,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     renderTuiFrame(tui);
     loadWantedOutputs(tui, renderNow);
     openSearchedRow(tui, renderNow);
+    loadConversationTotal(tui, renderNow);
     syncSpinner();
   }, { syncRender, ...deps.frameSchedulerOptions });
   const scheduleRender = (priority: RenderPriority = 'immediate'): void => frameScheduler.scheduleRender(priority);
@@ -1040,6 +1045,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       return;
     }
     if (kind === 'hosts') { await openHostsWorkspaceModal(tui, actions, opts, isStaleOpen); return; }
+    if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
 
     if (kind === 'settings') {
       const cur = getActiveSession(tui);
@@ -1080,12 +1086,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         tui.client.call<{ fallbackActive?: boolean; decisionModelAvailable?: boolean }>('autonomy.get', {}).catch(() => null),
         tui.client.call<{ providers?: Array<{ id: string; configured: boolean }> }>('providers.list', {}).catch(() => null),
         tui.client.call<{ servers?: Array<unknown> }>('mcp.servers.list', {}).catch(() => null),
-        Promise.all(PROGRAM_SWITCHES.map(async (option): Promise<SettingsModalEntry> => {
+        Promise.all([...PROGRAM_SWITCHES, ...USAGE_SWITCHES].map(async (option): Promise<SettingsModalEntry> => {
           const stored = await tui.client.call<{ value?: unknown }>('settings.get', { key: option.key }).catch(() => null);
           return {
             id: `toggle:${option.key}`,
             category: 'Models',
-            label: option.label,
+            label: USAGE_SWITCHES.includes(option) ? `Usage History: ${option.label}` : option.label,
             description: option.description,
             kind: 'toggle',
             settingKey: option.key,
@@ -1184,6 +1190,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           settingKey: 'model.reasoningEffort',
           value: effortVal,
           choices: [...REASONING_EFFORTS],
+        },
+        {
+          id: 'open:usage',
+          category: 'Models',
+          label: 'Usage History',
+          description: 'Tokens and cost over time, by program, model, project and conversation, with your own prices.',
+          kind: 'action',
+          value: 'Show Usage',
         },
         ...programSwitches,
         {
@@ -2132,7 +2146,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       'settings', 'autonomy', 'model', 'models', 'providers', 'driver', 'drivers', 'mode', 'effort',
       'permissions', 'rules', 'exposure',
       'diff', 'changes', 'context', 'bookmarks', 'mcp', 'sessions', 'theme', 'themes',
-      'modules', 'setup', 'onboarding', 'help', 'menu', 'palette',
+      'modules', 'setup', 'onboarding', 'usage', 'help', 'menu', 'palette',
     ]);
     const items: PickerItem[] = [
       { id: '__modal:settings', label: 'Settings (/settings)', category: 'Modal', detail: 'Autonomy, model, driver, theme, compaction, telemetry, modules' },
@@ -2144,6 +2158,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:mode', label: 'Switch Permission Mode (/mode)', category: 'Modal', detail: PERMISSION_MODES.join(' · ') },
       { id: '__modal:effort', label: 'Set Reasoning Effort (/effort)', category: 'Modal', detail: REASONING_EFFORTS.join(' · ') },
       { id: '__modal:context', label: 'Context Inspector (/context)', category: 'Modal', detail: 'Inspect token budget, breakdown, and active messages' },
+      { id: '__modal:usage', label: 'Usage (/usage)', category: 'Modal', detail: 'Tokens and cost over time, by program, model, project and conversation' },
       { id: '__modal:compaction', label: 'Compaction Preview & History', category: 'Modal', detail: 'Inspect context compaction eligibility and snapshots' },
       { id: '__modal:diff', label: 'Changes & Diff Review (/diff)', category: 'Modal', detail: 'Working tree diff, semantic symbols, and review comments' },
       { id: '__modal:blocks', label: 'Transcript Block Actions (Copy/Save/Bookmark)', category: 'Modal', detail: 'Copy, save, or bookmark any assistant reply or code block' },
@@ -2185,6 +2200,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:panels') { await openWorkspaceModal('panels'); return; }
     if (picked.id === '__modal:hosts') { await openWorkspaceModal('hosts'); return; }
     if (picked.id === '__modal:context') { await openWorkspaceModal('context'); return; }
+    if (picked.id === '__modal:usage') { await openWorkspaceModal('usage'); return; }
     if (picked.id === '__modal:compaction') { await openWorkspaceModal('compaction'); return; }
     if (picked.id === '__modal:bookmarks') { await openWorkspaceModal('bookmarks'); return; }
     if (picked.id === '__modal:mcp') { await openWorkspaceModal('mcp'); return; }

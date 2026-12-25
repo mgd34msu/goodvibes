@@ -257,6 +257,23 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
       { id: 'hosts.form-save', label: 'Save host profile form', defaultBindings: ['enter', 'ctrl+s'], scope: 'form' },
     ],
   },
+  {
+    id: 'modal.usage',
+    title: 'Usage',
+    actions: [
+      { id: 'usage.table-next', label: 'Next table', defaultBindings: ['tab', 'right'] },
+      { id: 'usage.table-prev', label: 'Previous table', defaultBindings: ['shift+tab', 'left'] },
+      { id: 'usage.open', label: 'Open model details or a conversation', defaultBindings: ['enter'] },
+      { id: 'usage.show', label: 'Show or hide a program or a machine', defaultBindings: ['space'] },
+      { id: 'usage.measure', label: 'Cost or tokens', defaultBindings: ['c'] },
+      { id: 'usage.period', label: 'Next period', defaultBindings: ['d'] },
+      { id: 'usage.price', label: 'Set a price of your own', defaultBindings: ['p'] },
+      { id: 'usage.count', label: 'Leave a model out, or count it again', defaultBindings: ['x'] },
+      { id: 'usage.read', label: 'Read the records again', defaultBindings: ['r'] },
+      { id: 'usage.close', label: 'Back / close', defaultBindings: ['escape'] },
+      { id: 'usage.price-save', label: 'Save the price', defaultBindings: ['ctrl+s'], scope: 'form' },
+    ],
+  },
 ];
 
 function formatLeaderDisplay(raw: string, leaderPrefix: string): string {

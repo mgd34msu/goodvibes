@@ -82,6 +82,7 @@ export {
   resolvePathPreservingSymlinksBeforeDotDot,
   resolveHarnessSandboxBinds,
   codexHomeDir,
+  foldersIn,
   openCodeDirs,
   resolveIsolatedHarnessProfileDir,
   resolveSafeProbeCwd,
@@ -159,9 +160,14 @@ export interface DriverApprovalOutcome {
 }
 
 export interface DriverTurnUsage {
+  /** Contains what was read from the cache and written to it, except in what Claude Code reports. */
   readonly inputTokens: number;
+  /** Contains `thinkingTokens`. */
   readonly outputTokens: number;
   readonly cacheReadTokens?: number | undefined;
+  readonly cacheWriteTokens?: number | undefined;
+  readonly thinkingTokens?: number | undefined;
+  /** Missing when nobody knows it; 0 is said only of what cost nothing. */
   readonly costUsd?: number | undefined;
   /** The model that did the work, when the program says which it was. */
   readonly model?: string | undefined;
@@ -525,6 +531,14 @@ export interface DriverSignInOptions extends ProgramAccount {
   readonly openTerminal?: OpenSignInTerminal | undefined;
 }
 
+/** Where a program keeps its conversations. Some of the folders may not be there. */
+export interface ProgramRecordFolders {
+  /** The folder of the account that was asked for. */
+  readonly account: string;
+  /** Those of the other accounts, and of the program when the user starts it. */
+  readonly others: readonly string[];
+}
+
 export interface AgentDriver {
   readonly id: DriverId;
   readonly displayName: string;
@@ -545,6 +559,8 @@ export interface AgentDriver {
    */
   probeModels?(options?: ProgramAccount & { readonly forceRefresh?: boolean | undefined }): Promise<DriverModelList>;
   authStatus?(options?: ProgramAccount): Promise<DriverAuthStatus>;
+  /** Answered without starting the program. */
+  recordFolders?(account?: ProgramAccount): ProgramRecordFolders;
   /** The ways to sign in, the usual one first. */
   signInMethods?(account?: ProgramAccount): Promise<readonly SignInMethod[]>;
   startAuthLogin?(options?: DriverSignInOptions): Promise<DriverAuthFlowSnapshot>;

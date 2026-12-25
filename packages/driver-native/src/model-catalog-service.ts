@@ -10,7 +10,8 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { FALLBACK_CONTEXT_WINDOW, resolveModelPricing } from './catalog.ts';
+import { readListedPrice, readPriceList, savedPriceList, type ListedPrice, type PriceList } from '@goodvibes/driver-core/price-list';
+import { FALLBACK_CONTEXT_WINDOW, resolveModelPricing, type ModelPrice } from './catalog.ts';
 import { SUBSCRIPTION_PROVIDERS, type ProviderWithStatus } from './provider-catalog.ts';
 import { NoModelListError } from './provider-discovery.ts';
 import { lookupCredentialAsync, parseLocalEnvEndpoints } from './wire-shared.ts';
@@ -107,6 +108,7 @@ interface StoredModelsDevEntry {
   readonly outputPerMTok?: number | undefined;
   readonly cacheReadPerMTok?: number | undefined;
   readonly cacheWritePerMTok?: number | undefined;
+  readonly longRequests?: ListedPrice['longRequests'];
   readonly capabilities?: ModelCatalogCapabilities | undefined;
   readonly releaseDate?: string | undefined;
 }
@@ -117,6 +119,8 @@ interface ModelsDevCacheFile {
   readonly ttlMs: number;
   readonly etag?: string | undefined;
   readonly models: readonly StoredModelsDevEntry[];
+  /** What the makers take for all models in the list. A file from an older version does not have it. */
+  readonly prices?: PriceList | undefined;
 }
 
 interface ProviderModelsCacheFile {
@@ -283,6 +287,7 @@ function sanitizeStoredModelsDevEntry(raw: unknown): StoredModelsDevEntry | null
     ...(outputPerMTok !== undefined ? { outputPerMTok } : {}),
     ...(cacheReadPerMTok !== undefined ? { cacheReadPerMTok } : {}),
     ...(cacheWritePerMTok !== undefined ? { cacheWritePerMTok } : {}),
+    ...(!stripStoredPaidRates && Array.isArray(rec['longRequests']) ? { longRequests: rec['longRequests'] as ListedPrice['longRequests'] } : {}),
     ...(capabilities ? { capabilities } : {}),
     ...(releaseDate ? { releaseDate } : {}),
   };
@@ -575,6 +580,7 @@ export function parseModelsDevApiJson(
       const outputPerMTok = asFiniteNumber(cost?.['output']);
       const cacheReadPerMTok = asFiniteNumber(cost?.['cache_read']);
       const cacheWritePerMTok = asFiniteNumber(cost?.['cache_write']);
+      const longRequests = readListedPrice(m)?.longRequests;
       const limit = asRecord(m['limit']);
       const contextWindow = asFiniteNumber(limit?.['context']);
       const maxOutputTokens = asFiniteNumber(limit?.['output']);
@@ -602,6 +608,7 @@ export function parseModelsDevApiJson(
         ...(!omitPaidRates && outputPerMTok !== undefined ? { outputPerMTok } : {}),
         ...(!omitPaidRates && cacheReadPerMTok !== undefined ? { cacheReadPerMTok } : {}),
         ...(!omitPaidRates && cacheWritePerMTok !== undefined ? { cacheWritePerMTok } : {}),
+        ...(!omitPaidRates && longRequests ? { longRequests } : {}),
         capabilities: {
           ...(toolCalling ? { toolCalling: true } : {}),
           ...(reasoning ? { reasoning: true } : {}),
@@ -638,6 +645,7 @@ export interface ModelCatalogServiceOptions {
  */
 export class ModelCatalogService {
   private modelsDevCache: ModelsDevCacheFile | null = null;
+  private pricesOfProviders: { readonly from: ModelsDevCacheFile | null; readonly prices: Readonly<Record<string, ModelPrice>> } = { from: null, prices: {} };
   private readonly providerCaches = new Map<string, ProviderModelsCacheFile>();
   private readonly lastReports = new Map<string, ProviderDiscoveryReport>();
   private diskHydrated = false;
@@ -694,6 +702,7 @@ export class ModelCatalogService {
             ttlMs: typeof rawTtl === 'number' && Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : MODELS_DEV_TTL_MS,
             etag: typeof rec['etag'] === 'string' ? rec['etag'] : undefined,
             models: sanitizedModels,
+            prices: savedPriceList(rec['prices']),
           };
         }
       } catch {
@@ -747,8 +756,28 @@ export class ModelCatalogService {
   }
 
   private isModelsDevStale(): boolean {
-    if (!this.modelsDevCache || this.modelsDevCache.models.length === 0) return true;
+    if (!this.modelsDevCache?.prices || this.modelsDevCache.models.length === 0) return true;
     return this.now() - this.modelsDevCache.fetchedAt >= this.modelsDevCache.ttlMs;
+  }
+
+  /** What the makers take for their models; `undefined` while the list was never fetched. */
+  priceList(): PriceList | undefined {
+    this.hydrateFromDisk();
+    return this.modelsDevCache?.prices;
+  }
+
+  /** What each provider takes for the models it offers, by `provider/model`. */
+  providerPrices(): Readonly<Record<string, ModelPrice>> {
+    this.hydrateFromDisk();
+    if (this.pricesOfProviders.from !== this.modelsDevCache) {
+      const prices = (this.modelsDevCache?.models ?? []).flatMap((entry): Array<[string, ModelPrice]> => {
+        const { id, inputPerMTok, outputPerMTok, cacheReadPerMTok, cacheWritePerMTok, longRequests } = entry;
+        if (inputPerMTok === undefined || outputPerMTok === undefined) return [];
+        return [[id, { inputPerMTok, outputPerMTok, cacheReadPerMTok, cacheWritePerMTok, longRequests }]];
+      });
+      this.pricesOfProviders = { from: this.modelsDevCache, prices: Object.fromEntries(prices) };
+    }
+    return this.pricesOfProviders.prices;
   }
 
   private isStale(cached: ProviderModelsCacheFile | undefined): boolean {
@@ -834,15 +863,16 @@ export class ModelCatalogService {
           effectiveTier === 'subscription'
           || isLocalProviderId(providerId, localProviderIds)
           || (effectiveTier === 'free' && ((md.inputPerMTok ?? 0) > 0 || (md.outputPerMTok ?? 0) > 0));
+        const { longRequests: _longRates, ...shown } = md;
         const {
           inputPerMTok: _inRate,
           outputPerMTok: _outRate,
           cacheReadPerMTok: _crRate,
           cacheWritePerMTok: _cwRate,
           ...mdBase
-        } = md;
+        } = shown;
         return {
-          ...(stripRates ? mdBase : md),
+          ...(stripRates ? mdBase : shown),
           id: qualifiedId,
           rawId,
           bareModelName,
@@ -853,8 +883,10 @@ export class ModelCatalogService {
           ...(listedAt !== undefined ? { listedAt } : {}),
         };
       }
-      const pricing = resolveModelPricing(qualifiedId, { localProviderIds });
+      const pricing = resolveModelPricing(qualifiedId, { localProviderIds, list: this.modelsDevCache?.prices });
       const rawRates = pricing.status === 'priced' ? pricing.rates : undefined;
+      const builtin = resolveModelPricing(qualifiedId, { localProviderIds });
+      const sizes = builtin.status === 'priced' && builtin.source === 'catalog' ? builtin.rates : undefined;
       const pricingTier: ModelCatalogPricingTier =
         pricing.status === 'subscription' || SUBSCRIPTION_PROVIDERS.has(providerId)
           ? 'subscription'
@@ -867,7 +899,7 @@ export class ModelCatalogService {
         && (pricingTier !== 'free' || (rawRates.inputPerMTok === 0 && rawRates.outputPerMTok === 0))
           ? rawRates
           : undefined;
-      const contextWindow = rawRates?.contextWindow
+      const contextWindow = sizes?.contextWindow
         ?? (rawId.toLowerCase().includes('gemini') ? 1_048_576
           : rawId.toLowerCase().includes('claude') ? 200_000
             : rawId.toLowerCase().includes('gpt-5') ? 400_000
@@ -883,7 +915,7 @@ export class ModelCatalogService {
         pricingTier,
         qualityTier: inferQualityTier(rawId, attachRates?.inputPerMTok),
         contextWindow,
-        ...(rawRates?.maxOutputTokens ? { maxOutputTokens: rawRates.maxOutputTokens } : {}),
+        ...(sizes?.maxOutputTokens ? { maxOutputTokens: sizes.maxOutputTokens } : {}),
         ...(attachRates ? { inputPerMTok: attachRates.inputPerMTok, outputPerMTok: attachRates.outputPerMTok } : {}),
         ...(attachRates?.cacheReadPerMTok !== undefined ? { cacheReadPerMTok: attachRates.cacheReadPerMTok } : {}),
         ...(attachRates?.cacheWritePerMTok !== undefined ? { cacheWritePerMTok: attachRates.cacheWritePerMTok } : {}),
@@ -1055,7 +1087,7 @@ export class ModelCatalogService {
         accept: 'application/json',
         'user-agent': `GoodVibes/${GOODVIBES_VERSION}`,
       };
-      if (!force && this.modelsDevCache?.etag) {
+      if (!force && this.modelsDevCache?.etag && this.modelsDevCache.prices) {
         headers['if-none-match'] = this.modelsDevCache.etag;
       }
       const timeoutSignal = AbortSignal.timeout(MODELS_DEV_TIMEOUT_MS);
@@ -1107,12 +1139,14 @@ export class ModelCatalogService {
       }
       this.modelsDevLastCommittedSeq = mySeq;
       const etag = resp.headers.get('etag')?.trim() || undefined;
+      const fetchedAt = this.now();
       const nextCache: ModelsDevCacheFile = {
         version: MODELS_DEV_CACHE_VERSION,
-        fetchedAt: this.now(),
+        fetchedAt,
         ttlMs: MODELS_DEV_TTL_MS,
         ...(etag ? { etag } : {}),
         models: parsed,
+        prices: readPriceList(rawJson, fetchedAt),
       };
       this.modelsDevCache = nextCache;
       const path = this.getModelsDevCachePath();

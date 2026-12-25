@@ -21,6 +21,7 @@ import {
   type ModuleContext,
   type PermissionMode,
   unrefTimer,
+  USAGE_SWITCHES,
 } from '@goodvibes/contracts';
 import { assertProviderDriverCompatible, type DriverSession } from '@goodvibes/driver-core';
 import { MAX_CONFIGURABLE_TOOL_ROUNDS } from '@goodvibes/driver-native';
@@ -1291,7 +1292,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         syncClusterSetting(p.key, nextDefault);
         return { ok: true };
       }
-      if (PROGRAM_SWITCHES.some((option) => option.key === p.key) && p.value !== null && typeof p.value !== 'boolean') {
+      if ([...PROGRAM_SWITCHES, ...USAGE_SWITCHES].some((option) => option.key === p.key) && p.value !== null && typeof p.value !== 'boolean') {
         throw new Error(`${p.key} must be true or false`);
       }
       if (p.key === 'model.reasoningEffort') {

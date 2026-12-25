@@ -7,6 +7,7 @@ import { Database } from 'bun:sqlite';
 import { lstatSync, readFileSync, realpathSync, rmSync, type Stats } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { byteFields } from '@goodvibes/driver-core/protobuf';
 import { ANTIGRAVITY_APP_DATA_NAME, type AntigravityProfilePaths } from './profile.ts';
 
 type Paths = Pick<AntigravityProfilePaths, 'geminiDir'>;
@@ -53,44 +54,6 @@ export function conversationDatabase(paths: Paths, sessionId: string): ProfileEn
   return conversationFile(paths, sessionId, '.db');
 }
 
-const VARINT = 0;
-const LENGTH_DELIMITED = 2;
-/** Bytes a number of fixed size takes, by wire type. */
-const FIXED_BYTES: Readonly<Record<number, number>> = { 1: 8, 5: 4 };
-
-/** The fields of a protobuf message that hold bytes, a text or a message. Throws when it is no such message. */
-export function protobufFields(bytes: Uint8Array): ReadonlyArray<readonly [field: number, value: Uint8Array]> {
-  const found: Array<readonly [number, Uint8Array]> = [];
-  let at = 0;
-  const varint = (): number => {
-    let value = 0;
-    for (let place = 1, read = 0; read < 10; read += 1, place *= 128) {
-      const byte = bytes[at];
-      if (byte === undefined) break;
-      at += 1;
-      value += (byte & 0x7f) * place;
-      if (byte < 0x80) return value;
-    }
-    throw new Error('A number in the message does not end');
-  };
-  while (at < bytes.length) {
-    const tag = varint();
-    const field = Math.floor(tag / 8);
-    const type = tag % 8;
-    if (field < 1) throw new Error('A field of the message has no number');
-    if (type === VARINT) {
-      varint();
-      continue;
-    }
-    const length = type === LENGTH_DELIMITED ? varint() : FIXED_BYTES[type];
-    if (length === undefined) throw new Error(`The message has a field of the unknown type ${type}`);
-    if (length > bytes.length - at) throw new Error('The message ends in the middle of a field');
-    if (type === LENGTH_DELIMITED) found.push([field, bytes.subarray(at, at + length)]);
-    at += length;
-  }
-  return found;
-}
-
 function text(bytes: Uint8Array): string {
   return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
 }
@@ -113,11 +76,11 @@ function foldersInDatabase(databasePath: string, sessionId: string): readonly st
   const metadata = readMetadata(databasePath);
   if (!metadata) return [];
   const addresses: string[] = [];
-  for (const [field, value] of protobufFields(metadata)) {
+  for (const [field, value] of byteFields(metadata)) {
     if (field === OWNER && text(value).toLowerCase() !== sessionId.toLowerCase()) return [];
     if (field === FOLDER_ADDRESS) addresses.push(text(value));
     if (field !== FOLDER_ENTRY) continue;
-    for (const [part, address] of protobufFields(value)) {
+    for (const [part, address] of byteFields(value)) {
       if (part === FOLDER_ENTRY_ADDRESS) addresses.push(text(address));
     }
   }

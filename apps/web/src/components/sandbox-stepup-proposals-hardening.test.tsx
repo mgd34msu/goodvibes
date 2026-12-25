@@ -1810,6 +1810,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up, P
         if (!opts?.stepUpAssertion) throw makeStepUpError('turn.send');
         return { ok: true };
       },
+      'usage.conversation': () => ({ figures: {}, uncounted: [] }),
     });
 
     const notices: Array<{ readonly msg: string; readonly tone?: string | undefined }> = [];

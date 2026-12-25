@@ -1,6 +1,7 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { backgroundWorkLine, isStopping, suggestedNextMessage, type GoodVibesClient, type RouteKind } from '@goodvibes/client-runtime';
+import { UsageHistories, type UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import {
   autonomyLevelToPermissionMode,
   endedForSignIn,
@@ -80,6 +81,7 @@ import type {
   SettingsModalEntry,
   SubscriptionAuthKind,
 } from './modals.ts';
+import type { UsageScreen } from './modals/usage.ts';
 import type { PickerItem } from './palette.ts';
 import {
   createBracketedPasteTrackerState,
@@ -325,7 +327,12 @@ export type ActiveWorkspaceModal =
         routeTier: RouteKind;
         isDefault: boolean;
       };
-    };
+    }
+  | (UsageScreen & {
+      readonly kind: 'usage';
+      /** Goes up when something on it changes, which draws it again. */
+      change: number;
+    });
 
 export function isSessionScopedWorkspaceModal(wm: ActiveWorkspaceModal | null): boolean {
   if (!wm) return false;
@@ -454,6 +461,8 @@ export interface FullScreenTuiDeps {
   readonly switchHost?: ((target: string) => Promise<CliHostSwitchResult>) | undefined;
   readonly saveHostProfile?: ((profile: SavedHostProfile) => Promise<readonly SavedHostProfile[]> | readonly SavedHostProfile[]) | undefined;
   readonly removeHostProfile?: ((id: string) => Promise<readonly SavedHostProfile[]> | readonly SavedHostProfile[]) | undefined;
+  /** Every machine whose usage can be shown; without it only the one the terminal works on. */
+  readonly usageMachines?: (() => readonly UsageMachine[]) | undefined;
   readonly buildCmdContext?: (() => SlashCommandContext) | undefined;
   /** Optional testable I/O hooks (defaulting to `process.stdout`/`process.stdin`). */
   readonly writeStdout?: ((ansi: string) => void) | undefined;
@@ -621,6 +630,10 @@ export interface TuiSessionState {
   dismissedSuggestion: string | undefined;
   readonly pluginStatusItems: Map<string, string>;
   readonly pluginWidgets: Map<string, string>;
+  /** The usage history as the machines last gave it, also while its screen is closed. */
+  readonly usage: UsageHistories;
+  /** What sessions used since they began, in a few words, and the one this was asked for after its last reply. */
+  readonly conversationTotals: { askedFor: string | undefined; readonly known: Map<string, string> };
 }
 
 export interface TuiSessionActions {
@@ -917,6 +930,8 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     dismissedSuggestion: undefined,
     pluginStatusItems: new Map(),
     pluginWidgets: new Map(),
+    usage: new UsageHistories(),
+    conversationTotals: { askedFor: undefined, known: new Map() },
   };
 
   hydrateSessionFolds(state, state.activeSessionId);

@@ -56,6 +56,9 @@ export {
   MAX_BACKUP_HEADER_BYTES,
 };
 
+/** The usage history. It holds what the programs used and have since deleted from their own records. */
+const USAGE_DATABASE = 'usage.db';
+
 export const DURABLE_HOME_FILES: readonly string[] = [
   'providers.json', 'mcp-tool-pins.json', 'calibration.json', 'gate-calibration.json',
   'context-window-overrides.json', 'plugin-trust.json', 'plugin-skill-bundles.json',
@@ -114,7 +117,7 @@ export function isCloneModeExcludedVaultKey(key: string): boolean {
 
 /** What an import replaces as a whole: the old one goes even when the backup has none. Other files stay unless the backup has them. */
 const REPLACED_HOME_FILES: readonly string[] = [
-  'goodvibes.db', 'decisions.db', 'secrets.enc', 'secrets.key', 'secrets.key.meta', 'secrets.key.dpapi',
+  'goodvibes.db', 'decisions.db', USAGE_DATABASE, 'secrets.enc', 'secrets.key', 'secrets.key.meta', 'secrets.key.dpapi',
 ];
 
 const FORBIDDEN_TOP_LEVEL_NAMES: ReadonlySet<string> = new Set([
@@ -616,10 +619,11 @@ export async function exportEncryptedHomeBackup(
     bytesBudget.total += portableVaultBuf.byteLength;
     entries.push({ path: 'vault/secrets.portable.json', data: portableVaultBuf, mode: 0o600, mtimeSec });
 
-    // 2. Capture consistent SQLite DB snapshots (goodvibes.db & decisions.db)
-    const dbSpecs: ReadonlyArray<readonly ['goodvibes.db' | 'decisions.db', string | undefined]> = [
+    // 2. Capture consistent SQLite DB snapshots
+    const dbSpecs: ReadonlyArray<readonly [string, string | undefined]> = [
       ['goodvibes.db', opts.dbSnapshots?.goodvibesDb],
       ['decisions.db', opts.dbSnapshots?.decisionsDb],
+      [USAGE_DATABASE, undefined],
     ];
     for (const [dbName, preCaptured] of dbSpecs) {
       const livePath = join(canonicalDataDir, dbName);
@@ -812,7 +816,7 @@ export async function importEncryptedHomeBackup(
         continue;
       }
       writeFileAtomicPrivateNoFollow(destPath, entry.data, 0o600);
-      if (relPosix === 'goodvibes.db' || relPosix === 'decisions.db') {
+      if (relPosix === 'goodvibes.db' || relPosix === 'decisions.db' || relPosix === USAGE_DATABASE) {
         restoredDatabases.push(relPosix);
       } else {
         restoredFiles.push(relPosix);
@@ -828,15 +832,16 @@ export async function importEncryptedHomeBackup(
     let rotatedClusterNodeId: string | undefined;
     const clearedHostBoundTables: string[] = [];
 
-    const stagedDecisionsDb = join(stagedHomeDir, 'decisions.db');
-    if (existsSync(stagedDecisionsDb)) {
-      const ddb = new Database(stagedDecisionsDb);
+    for (const name of ['decisions.db', USAGE_DATABASE]) {
+      const stagedDb = join(stagedHomeDir, name);
+      if (!existsSync(stagedDb)) continue;
+      const db = new Database(stagedDb);
       try {
-        ddb.exec('PRAGMA trusted_schema = OFF;');
-        ddb.exec('PRAGMA journal_mode = DELETE;');
-        verifySqliteIntegrity(ddb, 'decisions.db');
+        db.exec('PRAGMA trusted_schema = OFF;');
+        db.exec('PRAGMA journal_mode = DELETE;');
+        verifySqliteIntegrity(db, name);
       } finally {
-        ddb.close();
+        db.close();
       }
     }
 

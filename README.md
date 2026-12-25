@@ -131,10 +131,10 @@ Slide live between autonomy stops with `Shift+Tab`, `/autonomy`, `/settings`, or
 | `low` | `ask` | Prompts before writes, shell execution, network egress, and admin actions. |
 | `medium` | `jev-decides` | An optional System One / Jev decision model runs what it is sure about and asks you about the rest. Without a model it acts like `max`. |
 | `high` | `jev-decides` | The decision model decides alone and asks you only about extremely serious damage that can't be undone. Without a model it acts like `max`. |
-| `max` | `just-vibes` | Runs everything without asking, except what is on the `never-run` list, such as wiping the system, and what your own rules refuse. |
+| `max` | `just-vibes` | Runs everything but purchases without asking, except what is on the `never-run` list, such as wiping the system, and what your own rules refuse. |
 | `yolo` | `yolo` | Like `max`, and it also skips your saved deny rules. |
 
-At every stop the `never-run` list, OS sandboxing (unless you switch it off in the settings), SSRF guards, and payment-card containment stay in force, purchases keep their own approval step, and a deletion has to name the actual path: no wildcards or variables.
+At every stop the `never-run` list, OS sandboxing (unless you switch it off in the settings), SSRF guards, and payment-card containment stay in force, and a deletion has to name the actual path: no wildcards or variables. You are asked about every purchase. Only at `max` and `yolo` does the agent buy without an answer, after 10 minutes and within your limits.
 
 ### Runs Everywhere You Work
 

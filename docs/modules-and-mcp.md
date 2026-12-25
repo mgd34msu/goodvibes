@@ -54,7 +54,7 @@ GoodVibes v4.3.0 keeps its core spine small and fast by packaging **37 opt-in mo
 | `mod-occasions` | `@goodvibes/mod-occasions` | Important dates, reminders, and recurring occasions |
 | `mod-voice` | `@goodvibes/mod-voice` | Speech-to-text / text-to-speech voice pipelines |
 | `mod-homeassistant` | `@goodvibes/mod-homeassistant` | Home Assistant entity inspection and service calls |
-| `mod-payments` | `@goodvibes/mod-payments` | Tokenized-only payment workflows (never stores raw PAN/CVV) |
+| `mod-payments` | `@goodvibes/mod-payments` | Payment cards with their CVV, stored encrypted, and [purchases](autonomy-and-permissions.md#purchases) by the agent within the limit you set per card |
 
 #### Your Account on Chat Channels
 

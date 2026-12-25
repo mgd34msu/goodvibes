@@ -1,6 +1,7 @@
 import { accessSync, closeSync, constants as fsConstants, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
+import { withoutPersonalHooks } from '@goodvibes/sandbox';
 
 const MAX_GIT_CONFIG_BYTES = 512 * 1024;
 const MAX_GITFILE_BYTES = 8 * 1024;
@@ -1708,9 +1709,10 @@ export interface RepositoryFilters {
 }
 
 /**
- * Build hardened git argv that neutralizes repo-local hooks (both `core.hooksPath` and Git 2.55+
- * `hook.<name>.{event,command,enabled}`), fsmonitor, SSH/ext helpers, credential helpers (including
- * URL-scoped `credential.<url>.helper`), `core.alternateRefsCommand`, GPG signing & key commands
+ * Build hardened git argv that neutralizes hooks (both `core.hooksPath` and Git 2.55+
+ * `hook.<name>.{event,command,enabled}`, the repository's and the person's own), fsmonitor, SSH/ext
+ * helpers, credential helpers (including URL-scoped `credential.<url>.helper`),
+ * `core.alternateRefsCommand`, GPG signing & key commands
  * (`commit.gpgSign`, `tag.gpgSign`, `gpg.program`, `gpg.<fmt>.program`, `gpg.<fmt>.defaultKeyCommand`),
  * and any `filter.<name>.{smudge,clean,process}`, `diff.<name>.{textconv,command}`, `diff.external`,
  * or `merge.<name>.driver` entries discovered in `.git/config` (GHSA-7x36-8jrh-v4pw).
@@ -1723,7 +1725,7 @@ export function buildHardenedGitArgs(
   args: readonly string[],
   onRepository?: (found: RepositoryFilters) => void,
 ): string[] {
-  const hardenedFlags: string[] = [...STATIC_HARDENED_GIT_FLAGS];
+  const hardenedFlags: string[] = [...STATIC_HARDENED_GIT_FLAGS, ...withoutPersonalHooks()];
 
   if (repoRoot !== undefined) {
     const layout = discoverRepoLayout(repoRoot);

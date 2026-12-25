@@ -145,7 +145,7 @@ function isProgramFile(path: string): boolean {
 }
 
 /** The top of the Python environment a program belongs to: it needs the libraries that lie there. */
-function pythonEnvironment(program: string): string | undefined {
+export function pythonEnvironment(program: string): string | undefined {
   const top = dirname(dirname(program));
   return existsSync(join(top, 'pyvenv.cfg')) ? top : undefined;
 }

@@ -76,7 +76,7 @@ export function isUnstaging(scope: ChangesViewScope, file: ChangedFileEntry): bo
   return file.toUnstage.length > 0 && (scope === 'staged' || file.toStage.length === 0);
 }
 
-/** What the window says about a commit and the repository's own hooks around it. */
+/** What the window says about a commit and the Git hooks around it. */
 export interface CommitView {
   /** The commit that is being made. */
   readonly run?: CommitRun | undefined;

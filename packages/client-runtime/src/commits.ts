@@ -60,12 +60,12 @@ export function commitRunLine(run: CommitRun | null): string {
   return run.isStopping ? `Stopping the hook ${run.hook}…` : `Running the hook ${run.hook}…`;
 }
 
-/** What the user has to know about the hooks of this repository before they commit. */
+/** What the user has to know about the Git hooks of this folder before they commit. */
 export function commitHooksLine(state: Pick<CommitState, 'hooks' | 'skippedHooks' | 'isTrusted'>): string {
   const lines: string[] = [];
   const [hook, isOne] = [state.hooks.join(', '), state.hooks.length === 1];
   if (hook && !state.isTrusted) {
-    lines.push(`This folder isn't trusted, so the repository's ${isOne ? 'hook' : 'hooks'} ${hook} ${isOne ? "doesn't" : "don't"} run on commits.`);
+    lines.push(`This folder isn't trusted, so the Git ${isOne ? 'hook' : 'hooks'} ${hook} ${isOne ? "doesn't" : "don't"} run on commits.`);
   }
   const skipped = state.skippedHooks.join(', ');
   if (skipped) {

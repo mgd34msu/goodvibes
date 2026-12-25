@@ -1,42 +1,80 @@
 import { randomUUID } from 'node:crypto';
-import type { DriverId, DriverStatusRecord, RiskClass } from '@goodvibes/contracts';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { ApprovalQuestion, AttachmentRecord, AutonomyLevel, DriverId, DriverStatusRecord, RiskClass } from '@goodvibes/contracts';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { TurnInputParty } from '@goodvibes/policy';
 import {
+  backgroundWorkLabel,
   buildAcpHarnessEnv,
   buildClaudeHarnessEnv,
-  collectPreservedSecretEnvKeys,
   createStderrRingBuffer,
   drainStream,
-  evaluateReadOnlyWorkspaceRootDeny,
   extractHarnessApprovalTargets,
   formatHandoffPrefix,
+  readOnlyFoldersNote,
   isPathWithinAnyBindRoot,
-  isPausedAntigravityArgv,
   NdjsonLineBuffer,
   partitionWorkspaceBinds,
-  redactLocalText,
+  programCommand,
+  askQuestions,
+  questionRequest,
   resolveEffectiveHarnessRiskClass,
   resolveHarnessBinary,
-  resolveHarnessSandboxBinds,
+  mergeSessionModels,
+  readTaskList,
   sanitizeMcpServers,
+  showTaskList,
+  SteerNotPossibleError,
+  sessionAutonomyLevel,
+  spawnExternalProgram,
+  ProgramSignInNeededError,
+  PROGRAM_STOP_GRACE_MS,
   type AgentDriver,
   type DriverApprovalRequest,
+  type DriverCommand,
+  type DriverModelInfo,
+  type DriverModelList,
   type DriverSession,
   type DriverSessionOptions,
   type DriverTurnCallbacks,
   type DriverTurnResult,
+  type DriverTurnUsage,
   type DriverUsageLimits,
   type DriverUsageWindow,
 } from '@goodvibes/driver-core';
-import { spawnContainedProcess, stopChildGracefully, type SpawnSandboxPolicy } from '@goodvibes/sandbox';
+import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
+import type { AcpAgentTraits } from './agent-traits.ts';
+import { readClientFile } from './client-files.ts';
 import { acpChildEnvironment, acpConnectionParty } from './connection-party.ts';
+import { FilesBeforeEdits } from './edit-lines.ts';
+import { formAsQuestions } from './elicitation-form.ts';
 import { AcpHostError, parseAcpAgentCommandEnv } from './manager.ts';
+import { type AcpHelper, type AcpPromptFailure, OpenTurn } from './open-turn.ts';
 import { AcpPermissionWire } from './permission-wire.ts';
 import {
+  acpAllowResponse,
+  acpDiffPaths,
+  acpLevelAllows,
+  acpLevelNote,
+  acpModeChanges,
+  acpSessionModes,
+  type AcpSessionModes,
+} from './level-modes.ts';
+import { acpPromptBlocks } from './prompt-blocks.ts';
+import {
+  ACP_AUTH_REQUIRED_CODE,
   ACP_CHILD_FORCED_EXIT_MS,
   ACP_CHILD_GRACE_MS,
   ACP_HANDSHAKE_TIMEOUT_MS,
-  ACP_PROTOCOL_VERSION,
+  ACP_SIGN_IN_TIMEOUT_MS,
+  acpInitializeParams,
+  AcpRequestError,
+  acpSuggestedPrompt,
+  acpUnfinishedReason,
+  antigravityTakesPromptsWhileBusy,
+  asRecord,
   extractAcpPlainText,
   mapAcpKindToRiskClass,
   mapAcpUsage,
@@ -44,18 +82,43 @@ import {
   MAX_ACP_OUTPUT_BYTES,
   messageChunkText,
   permissionOutcomeFor,
+  permissionScopesFor,
+  usageWithPrompt,
   wellFormedPermissionOptions,
   type AcpPermissionResponseResult,
 } from './protocol.ts';
+import {
+  answerFromVersion2,
+  endFromVersion2,
+  permissionFromVersion2,
+  ReportsFromVersion2,
+  requestToVersion2,
+  setupFromVersion2,
+  speaksVersion2,
+} from './protocol-v2.ts';
 import { hasRawInputCommandPayload, hasRawInputWritePayload, runnerCeilingRefusal, type AcpRunnerCeilingTask } from './runner-ceiling.ts';
-import { acpToolOutput, mergeAcpToolCall, type AcpToolCallState } from './tool-display.ts';
+import {
+  acpFinalStatus,
+  acpRequestToolCall,
+  acpToolOutput,
+  acpToolResultChanged,
+  antigravityInput,
+  commandInTitle,
+  filesToEdit,
+  mergeAcpToolCall,
+  type AcpToolCallState,
+} from './tool-display.ts';
+import { joinWriteTargets, writesOnlyInside, writeTargets } from './write-targets.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 
 export {
+  ACP_AUTH_REQUIRED_CODE,
   ACP_CHILD_FORCED_EXIT_MS,
   ACP_CHILD_GRACE_MS,
   ACP_HANDSHAKE_TIMEOUT_MS,
   ACP_PROTOCOL_VERSION,
+  acpInitializeParams,
+  AcpRequestError,
   extractAcpPlainText,
   mapAcpKindToRiskClass,
   mapAcpUsage,
@@ -70,6 +133,9 @@ export {
   type AcpPermissionOptionKind,
   type AcpPermissionResponseResult,
 } from './protocol.ts';
+export type { AcpAgentTraits, AcpProgramTraits, AcpReportFilter } from './agent-traits.ts';
+export type { AcpHelper, AcpLongWork, AcpPromptFailure, AcpPromptWatch, AcpUnseenWork } from './open-turn.ts';
+export type { AcpToolCallState } from './tool-display.ts';
 export {
   AcpPermissionWire,
   MAX_PENDING_PERMISSION_ASKS,
@@ -146,26 +212,58 @@ export interface AcpDriverOptions {
   readonly id?: DriverId | undefined;
   readonly displayName?: string | undefined;
   readonly command?: readonly string[] | undefined;
-  /** CLI flag used to forward `additionalWorkspaceRoots` (default: `'--add-dir'`; set `false` to disable CLI flag injection). */
+  /** The agent's own option for an additional folder, given once for each. Most agents have none. */
   readonly addDirFlag?: string | false | undefined;
   readonly extraEnv?: Record<string, string> | undefined;
   readonly extraStripEnv?: readonly string[] | undefined;
   readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
-  /** Optional explicit dangerous-env allowlist forwarded to `spawnContainedProcess` (e.g. verified Linux system CA `SSL_CERT_FILE`). */
-  readonly allowDangerousEnvKeys?: readonly string[] | undefined;
   readonly buildEnv?: ((baseEnv: NodeJS.ProcessEnv, partyEnv: Record<string, string>) => Record<string, string>) | undefined;
   readonly spawnImpl?: AcpSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
-  readonly onContainmentFallback?: ((warning: string) => void) | undefined;
-  readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
-  /** Require OS sandbox containment fail-closed on ACP child process launch (e.g. from ManagedPolicy or exposed sessions). */
+  /** A managed policy that requires OS containment: the program is contained, or it does not start. */
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
+  /** Where running programs are recorded, so that the next daemon start can stop ones left behind. */
+  readonly stateDir?: string | undefined;
   readonly runnerCeiling?: AcpRunnerCeilingTask | undefined;
   readonly handshakeTimeoutMs?: number | undefined;
+  /** Sign-in method to use before the session is set up, for an agent that must be told up front. */
+  readonly signInFirst?: string | undefined;
+  readonly onStarted?: ((program: AcpSubprocessLike) => void) | undefined;
+  /** Called with the agent's answer to the opening message. An error it throws ends the start. */
+  readonly onInitialized?: ((answer: Readonly<Record<string, unknown>>) => void) | undefined;
+  /**
+   * Takes the page the agent wants opened to sign in. Without it, the start or the turn ends because
+   * a sign-in is needed. An error it throws ends the program.
+   */
+  readonly onSignInLink?: ((url: string) => void) | undefined;
+  /** Whether a stored conversation can go on here. When it cannot, a new one gets the history. */
+  readonly canReopen?: ((sessionId: string) => boolean) | undefined;
+  /** Waited for before the first prompt to the program. The signal ends the wait with the turn. */
+  readonly beforeFirstPrompt?: ((stopped: AbortSignal) => Promise<void>) | undefined;
+  /** What to say about a program that ended by itself; the code is unknown when it came too late. */
+  readonly exitError?: ((code: number | undefined) => Error | undefined) | undefined;
+  /** Called with the models a session says it offers, and the one it is on. */
+  readonly onModels?: ((models: readonly DriverModelInfo[], current: string | undefined) => void) | undefined;
+  /** The model to begin on when none was chosen. Asked once the session's own list is known. */
+  readonly defaultModel?: ((isReopened: boolean) => string | undefined) | undefined;
+  /** The session is only opened to read its models: no sign-in is started, and it is deleted again. */
+  readonly onlyListsModels?: boolean | undefined;
+  /** The mode in which the agent reviews its own requests: it is put in it at High, and in `default` otherwise. */
+  readonly autoMode?: string | undefined;
+  /** Cancel requests that name another session. Without it they are a helper's and are shown. */
+  readonly cancelOtherSessions?: boolean | undefined;
+  /** The agent's work goes on after its reply: show what it asks then, and keep open requests. */
+  readonly lateRequests?: boolean | undefined;
+  /**
+   * End a turn when the agent has sent nothing for this long while no tool runs and no request is open.
+   * The program is replaced before the next turn.
+   */
+  readonly silenceLimitMs?: number | undefined;
   readonly e2eTestingPaused?: boolean | undefined;
   readonly testingNote?: string | undefined;
   readonly beforeStart?: ((options: DriverSessionOptions) => Promise<void> | void) | undefined;
+  readonly traits?: AcpAgentTraits | undefined;
 }
 
 interface PendingReq {
@@ -175,16 +273,124 @@ interface PendingReq {
   readonly onSettle?: (() => void) | undefined;
 }
 
-function asRecord(v: unknown): Record<string, unknown> | null {
-  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+/**
+ * A permission request that is really a question: it comes as an interaction, or its options are
+ * neither a yes nor a no. The answer is the chosen option's id.
+ */
+function antigravityQuestion(
+  toolCallId: string | undefined,
+  toolCall: Readonly<Record<string, unknown>> | null,
+  rawOptions: unknown,
+): { readonly question: ApprovalQuestion; readonly optionIds: readonly string[] } | undefined {
+  const options = (Array.isArray(rawOptions) ? rawOptions : []).map(asRecord);
+  const isQuestion = Boolean(toolCallId?.startsWith('interaction_'))
+    || !options.some((o) => /^(?:allow|reject)_/.test(String(o?.['kind'] ?? '')));
+  const optionIds = options.map((o) => (typeof o?.['optionId'] === 'string' ? o['optionId'] : ''));
+  if (!isQuestion || optionIds.length === 0 || optionIds.some((id) => !id.trim()) || new Set(optionIds).size !== optionIds.length) {
+    return undefined;
+  }
+  const title = typeof toolCall?.['title'] === 'string' ? toolCall['title'].trim() : '';
+  return {
+    optionIds,
+    question: {
+      question: title || 'Which of these should the agent go on with?',
+      options: options.map((o, i) => {
+        const name = typeof o?.['name'] === 'string' ? o['name'].trim() : '';
+        return { label: name || optionIds[i]! };
+      }),
+    },
+  };
 }
 
+/** The select option a session offers under one of these categories; agents name the option as they like. */
+function selectOption(setup: Record<string, unknown> | null, ...categories: readonly string[]): Record<string, unknown> | undefined {
+  const selects = (Array.isArray(setup?.['configOptions']) ? setup['configOptions'] : [])
+    .map((o) => asRecord(o))
+    .filter((o): o is Record<string, unknown> => typeof o?.['id'] === 'string' && Array.isArray(o['options']));
+  return selects.find((o) => categories.includes(String(o['category']))) ?? selects.find((o) => categories.includes(String(o['id'])));
+}
+
+/** The choices of a select option, with the name of the group each is in. */
+function selectChoices(option: Record<string, unknown> | undefined): { readonly value: string; readonly name: string; readonly group?: string }[] {
+  const listed = Array.isArray(option?.['options']) ? option['options'] : [];
+  return listed.flatMap((entry) => {
+    const rec = asRecord(entry);
+    const grouped = Array.isArray(rec?.['options']) ? rec['options'] : undefined;
+    const group = grouped && typeof rec?.['name'] === 'string' ? rec['name'] : undefined;
+    return (grouped ?? [entry]).flatMap((raw) => {
+      const choice = asRecord(raw);
+      const value = choice?.['value'];
+      if (typeof value !== 'string' || !value.trim()) return [];
+      const name = choice?.['name'];
+      return [{ value, name: typeof name === 'string' && name.trim() ? name : value, ...(group ? { group } : {}) }];
+    });
+  });
+}
+
+/**
+ * The models a session offers: its model select option, or else `models.availableModels`. The
+ * thinking levels it lists are those of the model it is on, and the one it is set to is that model's
+ * default while nobody has chosen one.
+ */
+function offeredModels(setup: Record<string, unknown> | null, isUntouched: boolean): {
+  readonly models: readonly DriverModelInfo[];
+  readonly current: string | undefined;
+} {
+  const select = selectOption(setup, 'model');
+  const listed = asRecord(setup?.['models']);
+  const current = select ? select['currentValue'] : listed?.['currentModelId'];
+  const offered = new Map<string, DriverModelInfo>();
+  if (select) {
+    const thinking = selectOption(setup, 'thought_level', 'thinking');
+    const levels = selectChoices(thinking).map((c) => c.value);
+    const level = isUntouched ? thinking?.['currentValue'] : undefined;
+    for (const { value, name, group } of selectChoices(select)) {
+      const isCurrent = value === current;
+      offered.set(value, {
+        id: value,
+        displayName: name,
+        ...(group ? { providerId: group, providerName: group } : {}),
+        ...(isCurrent ? { effortLevels: levels } : {}),
+        ...(isCurrent && typeof level === 'string' ? { defaultEffort: level } : {}),
+      });
+    }
+  } else {
+    const available = listed?.['availableModels'];
+    for (const raw of Array.isArray(available) ? available : []) {
+      const { modelId, name } = asRecord(raw) ?? {};
+      if (typeof modelId !== 'string' || !modelId.trim()) continue;
+      offered.set(modelId, { id: modelId, displayName: typeof name === 'string' && name.trim() ? name : modelId });
+    }
+  }
+  return { models: [...offered.values()], current: typeof current === 'string' ? current : undefined };
+}
+
+/** Reports that show the prompt has arrived. Others may come at any time. */
+const PROMPT_ACTIVITY: ReadonlySet<string> = new Set([
+  'user_message_chunk',
+  'agent_message_chunk',
+  'agent_thought_chunk',
+  'tool_call',
+  'tool_call_update',
+  'plan',
+]);
+
 const MAX_ACP_ERROR_CHARS = 512;
+/** Of a line on stderr that has not ended yet. A sign-in address has at most half of this. */
+const MAX_SIGN_IN_LINE_CHARS = 32_768;
+const ACP_MODELS_TIMEOUT_MS = 60_000;
+const ACP_LATE_MODELS_MS = 5_000;
+const ACP_DELETE_TIMEOUT_MS = 5_000;
+/** A reply between two turns that does not end is handed over after this long. */
+const LATE_REPLY_QUIET_MS = 2 * 60_000;
+/** A command that has reported nothing for this long no longer keeps its program from being closed. */
+const LEFT_COMMAND_MS = 30 * 60_000;
+/** How long the helpers read last are shown before they are read again. */
+const HELPERS_CURRENT_MS = 2_000;
 
 function sanitizeDriverErrorText(raw: unknown): string {
-  const str = raw instanceof Error ? raw.message : String(raw ?? '');
-  const redacted = redactLocalText(str).trim();
-  return redacted.length <= MAX_ACP_ERROR_CHARS ? redacted : `${redacted.slice(0, MAX_ACP_ERROR_CHARS - 3)}...`;
+  const str = (raw instanceof Error ? raw.message : String(raw ?? '')).trim();
+  return str.length <= MAX_ACP_ERROR_CHARS ? str : `${str.slice(0, MAX_ACP_ERROR_CHARS - 3)}...`;
 }
 
 function normalizeAcpUsageLimits(driverId: DriverId, raw: unknown): DriverUsageLimits | undefined {
@@ -222,7 +428,7 @@ function normalizeAcpUsageLimits(driverId: DriverId, raw: unknown): DriverUsageL
   if (!available) return undefined;
   const tier = typeof rec['tier'] === 'string' && rec['tier'].trim() ? rec['tier'].trim() : undefined;
   const summary = typeof rec['summary'] === 'string' && rec['summary'].trim()
-    ? redactLocalText(rec['summary'].trim()).slice(0, 240)
+    ? rec['summary'].trim().slice(0, 240)
     : windows.length > 0
       ? windows.map((w) => `${w.label}: ${w.usedPct}%`).join(' · ')
       : undefined;
@@ -243,12 +449,12 @@ function isAcpMethodUnsupportedError(err: unknown): boolean {
 
 /**
  * Full Agent Client Protocol (ACP) stdio NDJSON JSON-RPC 2.0 client driver:
- * - Spawns through `@goodvibes/sandbox`'s `spawnContainedProcess` (OS `bwrap`/Seatbelt containment)
+ * - Starts the agent with the user's own environment (contained only when a managed policy requires it)
  * - Enforces `AcpPermissionWire` synchronous pre-write fence & deterministic `runnerCeilingRefusal`
  * - Validates permission options strictly via `wellFormedPermissionOptions` + `permissionOutcomeFor`
- * - Supports `initialize` (15s timeout), optional `authenticate`, `session/resume` fallback to `session/new`,
+ * - Supports `initialize` (15s timeout), `authenticate` when the agent asks for it, `session/resume` fallback to `session/new`,
  *   `session/set_config_option` (`model` + `thought_level`) + fallback `session/set_model`,
- *   capability-negotiated `session/steer`, `session/rollback`, and `session/usage` / `usage/probe`,
+ *   capability-negotiated `session/steer` and `session/usage` / `usage/probe`,
  *   `agent_thought_chunk`, `tool_call`/`tool_call_update`, bounded 64 KiB output capture,
  *   and `stopChildGracefully` teardown.
  */
@@ -261,7 +467,7 @@ export class AcpAgentDriver implements AgentDriver {
     streaming: true,
     tools: true,
     steer: true,
-    rollback: true,
+    rollback: false,
     usageProbe: true,
   } as const;
 
@@ -313,7 +519,7 @@ export class AcpAgentDriver implements AgentDriver {
     const bin = cmd[0] ?? 'acp';
     const found = this.options.spawnImpl
       ? bin
-      : resolveHarnessBinary(bin, { allowPausedAntigravity: false });
+      : resolveHarnessBinary(bin);
     return {
       id: this.id,
       displayName: this.displayName,
@@ -327,6 +533,48 @@ export class AcpAgentDriver implements AgentDriver {
     };
   }
 
+  /** Asks the agent for its models by opening a session, in an empty folder, that nothing is sent to. */
+  async probeModels(): Promise<DriverModelList> {
+    let models: readonly DriverModelInfo[] = [];
+    let gotModels: () => void = () => {};
+    const listed = new Promise<void>((done) => { gotModels = done; });
+    const asking = new AcpAgentDriver({
+      ...this.options,
+      onlyListsModels: true,
+      signInFirst: undefined,
+      // Kilo keeps its sessions in a database; this one is not to appear there.
+      extraEnv: { ...this.options.extraEnv, KILO_DB: ':memory:' },
+      onModels: (offered) => {
+        models = mergeSessionModels(models, offered);
+        gotModels();
+      },
+    });
+    const cwd = await mkdtemp(join(tmpdir(), 'goodvibes-models-'));
+    try {
+      const session = await asking.startSession({
+        sessionId: 'models',
+        cwd,
+        startSignal: AbortSignal.timeout(ACP_MODELS_TIMEOUT_MS),
+      });
+      if (models.length === 0) {
+        // Some agents read their list only after the session has been set up.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([listed, new Promise<void>((done) => { timer = setTimeout(done, ACP_LATE_MODELS_MS); })]);
+        clearTimeout(timer);
+      }
+      await session.stop();
+      return { models };
+    } catch (err) {
+      const cause = err instanceof AcpHostError ? err.causeError : err;
+      if (cause instanceof AcpRequestError && cause.code === ACP_AUTH_REQUIRED_CODE) {
+        throw new ProgramSignInNeededError(`${this.displayName} is not signed in.`);
+      }
+      throw err;
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  }
+
   async startSession(sessionOpts: DriverSessionOptions): Promise<DriverSession> {
     await this.options.beforeStart?.(sessionOpts);
     const baseCmd = this.resolveCommand();
@@ -338,18 +586,23 @@ export class AcpAgentDriver implements AgentDriver {
       ...(sessionOpts.readOnlyWorkspaceRoots ?? []),
       ...(this.options.runnerCeiling?.readOnlyWorkspaceRoots ?? []),
     ];
+    const level = sessionAutonomyLevel(sessionOpts);
+    const folderMarks = partitionWorkspaceBinds(
+      sessionOpts.cwd,
+      rawCombinedAdditional,
+      combinedReadOnlyRoots.length > 0 ? combinedReadOnlyRoots : undefined,
+    );
     const initialWorkspaceBinds = partitionWorkspaceBinds(
       sessionOpts.cwd,
       rawCombinedAdditional,
       combinedReadOnlyRoots.length > 0 ? combinedReadOnlyRoots : undefined,
-      sessionOpts.permissionMode === 'plan',
+      level === 'off',
     );
     const extraWorkspaceRoots = initialWorkspaceBinds.allAdditionalRoots;
-    const addDirFlag = this.options.addDirFlag === undefined ? '--add-dir' : this.options.addDirFlag;
-    const cmd: readonly string[] =
-      extraWorkspaceRoots.length > 0 && addDirFlag !== false
-        ? [...baseCmd, ...extraWorkspaceRoots.flatMap((dir) => [addDirFlag, dir])]
-        : baseCmd;
+    const { addDirFlag } = this.options;
+    const cmd: readonly string[] = addDirFlag
+      ? [...baseCmd, ...extraWorkspaceRoots.flatMap((dir) => [addDirFlag, dir])]
+      : baseCmd;
     const inheritedParty = acpConnectionParty(process.env);
     const extraEnvParty = this.options.extraEnv
       ? acpConnectionParty(this.options.extraEnv)
@@ -390,34 +643,12 @@ export class AcpAgentDriver implements AgentDriver {
     const isNonOwnerSession =
       effectiveParty?.party === 'other'
       || acpConnectionParty(baseEnv).party === 'other';
-    const isPlanMode = sessionOpts.permissionMode === 'plan';
-    if (
-      this.id !== 'antigravity'
-      && !this.options.spawnImpl
-      && !this.options.spawnContainedImpl
-      && cmd.length > 0
-      && isPausedAntigravityArgv(cmd, baseEnv, sessionOpts.cwd)
-    ) {
-      throw new AcpHostError(
-        'spawn',
-        `Refusing to spawn Antigravity command "${cmd.join(' ').slice(0, 120)}" via generic ACP driver; use the dedicated Antigravity driver instead.`,
-      );
-    }
-
+    const isPlanMode = level === 'off';
     let proc: AcpSubprocessLike;
-    let pendingContainmentWarning: string | undefined;
     try {
       if (this.options.spawnImpl) {
         proc = this.options.spawnImpl(cmd, { cwd: sessionOpts.cwd, env: baseEnv });
       } else {
-        const requireOsContainment =
-          typeof this.options.requireOsContainment === 'function'
-            ? this.options.requireOsContainment()
-            : this.options.requireOsContainment === true;
-        const requestedSandboxPolicy = sessionOpts.sandboxPolicy ?? this.options.sandboxPolicy ?? 'contain';
-        const effectiveSandboxPolicy: SpawnSandboxPolicy =
-          requireOsContainment && requestedSandboxPolicy === 'host' ? 'contain' : requestedSandboxPolicy;
-        const binds = resolveHarnessSandboxBinds(this.id, { env: baseEnv, claudeConfigDir: sessionOpts.claudeConfigDir });
         const isReadOnlyLaunch = isPlanMode || isNonOwnerSession;
         const activeBinds = partitionWorkspaceBinds(
           sessionOpts.cwd,
@@ -435,72 +666,31 @@ export class AcpAgentDriver implements AgentDriver {
             optionRwBinds.push(rwEntry);
           }
         }
-        const mergedRoBinds = [
-          ...new Set([
-            ...binds.extraRoBinds,
-            ...(this.options.extraRoBinds ?? []),
-            ...(this.options.runnerCeiling?.extraRoBinds ?? []),
-            ...activeBinds.roRoots,
-            ...movedRoBinds,
-          ]),
-        ];
-        const baseRwBinds = optionRwBinds.length > 0
-          ? [...new Set([...binds.extraRwBinds, ...optionRwBinds])]
-          : binds.extraRwBinds;
-        const mergedRwBinds = activeBinds.rwRoots.length > 0
-          ? [...new Set([...baseRwBinds, ...activeBinds.rwRoots])]
-          : baseRwBinds;
-        const allowedSecretEnvKeys = collectPreservedSecretEnvKeys(baseEnv);
-        const VERIFIED_LINUX_CA_BUNDLES = new Set([
-          '/etc/ssl/certs/ca-certificates.crt',
-          '/etc/pki/tls/certs/ca-bundle.crt',
-          '/etc/ssl/ca-bundle.pem',
-        ]);
-        const sslCertEntries = Object.entries(baseEnv).filter(([k]) => k.toUpperCase() === 'SSL_CERT_FILE');
-        const allSslCertsVerified =
-          sslCertEntries.length > 0
-          && sslCertEntries.every(([, v]) => typeof v === 'string' && VERIFIED_LINUX_CA_BUNDLES.has(v.trim()));
-        if (allSslCertsVerified && (sslCertEntries.length > 1 || sslCertEntries[0]?.[0] !== 'SSL_CERT_FILE')) {
-          const verifiedVal = sslCertEntries[0]![1]!.trim();
-          for (const [k] of sslCertEntries) delete baseEnv[k];
-          baseEnv['SSL_CERT_FILE'] = verifiedVal;
+        // Start by the path `probeStatus` finds it at. A stand-in spawner takes made-up names.
+        let argv = cmd;
+        if (!this.options.spawnContainedImpl) {
+          const name = cmd[0]!;
+          const bin = resolveHarnessBinary(name, { env: baseEnv, cwd: sessionOpts.cwd });
+          if (!bin) throw new Error(`There is no program "${name}" on this computer. Install it, or add its folder to the search path (PATH).`);
+          argv = [bin, ...cmd.slice(1)];
         }
-        const allowedDangerousEnvKeys = (this.options.allowDangerousEnvKeys ?? []).filter((k) => {
-          const upper = k.trim().toUpperCase();
-          if (!upper) return false;
-          if (upper === 'SSL_CERT_FILE') {
-            return allSslCertsVerified;
-          }
-          return true;
-        });
-        const spawnContained = this.options.spawnContainedImpl ?? spawnContainedProcess;
-        let fallbackNotified = false;
-        const notifyFallback = (warning: string): void => {
-          if (fallbackNotified) return;
-          fallbackNotified = true;
-          pendingContainmentWarning = warning;
-          if (this.options.onContainmentFallback) {
-            this.options.onContainmentFallback(warning);
-          } else {
-            console.warn(`[goodvibes:${this.id}] ${warning}`);
-          }
-        };
-        const handle = spawnContained(cmd, {
+        const handle = spawnExternalProgram(argv, {
           cwd: sessionOpts.cwd,
           env: baseEnv,
-          ...(allowedSecretEnvKeys.length > 0 ? { allowSecretEnvKeys: allowedSecretEnvKeys } : {}),
-          ...(allowedDangerousEnvKeys.length > 0 ? { allowDangerousEnvKeys: allowedDangerousEnvKeys } : {}),
-          sandboxPolicy: effectiveSandboxPolicy,
-          boundary: requireOsContainment ? 'required' : 'host-allowed',
-          isolateNetwork: false,
-          ...(activeBinds.primaryReadOnly ? { readOnlyCwd: true } : {}),
-          extraRoBinds: mergedRoBinds,
-          extraRwBinds: mergedRwBinds,
-          onContainmentFallback: notifyFallback,
+          driverId: this.id,
+          requireOsContainment: this.options.requireOsContainment,
+          claudeConfigDir: sessionOpts.claudeConfigDir,
+          workspaceRoots: activeBinds,
+          extraRoBinds: [
+            ...(this.options.extraRoBinds ?? []),
+            ...(this.options.runnerCeiling?.extraRoBinds ?? []),
+            ...movedRoBinds,
+            ...(sessionOpts.attachmentsDir ? [sessionOpts.attachmentsDir] : []),
+          ],
+          extraRwBinds: optionRwBinds,
+          stateDir: this.options.stateDir,
+          spawnContainedImpl: this.options.spawnContainedImpl,
         });
-        if (handle.containmentStatus === 'unavailable' && handle.containmentWarning) {
-          notifyFallback(handle.containmentWarning);
-        }
         if (!handle.stdin || !handle.stdout) {
           try { handle.kill(); } catch { /* ignore */ }
           throw new Error(`ACP driver "${this.id}" failed to open stdio pipes`);
@@ -517,9 +707,13 @@ export class AcpAgentDriver implements AgentDriver {
     } catch (err) {
       throw new AcpHostError('spawn', err instanceof Error ? err.message : String(err), err);
     }
+    this.options.onStarted?.(proc);
 
     const handshakeTimeoutMs = Math.max(500, this.options.handshakeTimeoutMs ?? ACP_HANDSHAKE_TIMEOUT_MS);
     const permissionWire = new AcpPermissionWire();
+    const { traits } = this.options;
+    const { reports, longWork } = traits?.program?.() ?? {};
+    const startedAt = Date.now();
     const stderrRing = createStderrRingBuffer();
     const streamAbort = new AbortController();
     let nextId = 1;
@@ -527,12 +721,56 @@ export class AcpAgentDriver implements AgentDriver {
     let stopping = false;
     let disconnected = false;
     let acpSessionId = '';
+    /** What the agent reports, for one that speaks version 2 of the protocol. */
+    let version2: ReportsFromVersion2 | undefined;
+    /** The prompt a version 2 agent works on. Its answer only says that the agent has it; the end comes as a report. */
+    let promptInWork: { readonly id: number; isTaken: boolean; hasBegun: boolean; end?: ReturnType<typeof endFromVersion2> } | undefined;
     const pending = new Map<number, PendingReq>();
     let activeCallbacks: DriverTurnCallbacks | null = null;
     const activeToolCalls = new Map<string, AcpToolCallState>();
+    let sessionModes: AcpSessionModes = acpSessionModes(null);
     let activeTurnSignal: AbortSignal | null = null;
+    // For late requests: who takes them between turns, and a signal only the user's stop aborts.
+    let lastCallbacks: DriverTurnCallbacks | null = null;
+    let activeStopSignal: AbortSignal | null = null;
     let activeOutput = '';
     let outputTruncated = false;
+    // Whether anything of the running reply has come: until then an error for an answer is a refusal of the prompt.
+    let replyBegan = false;
+    /** A reply has ended, and the text of the next one starts a paragraph of its own. */
+    let paragraphDue = false;
+    /** Forms of the agent the user has not answered. */
+    let openForms = 0;
+    let openTurn: OpenTurn | undefined;
+    /** Ends the running turn because the program is gone. */
+    let endTurn: ((err: Error) => void) | null = null;
+    /** The next message starts the program again: a Stop can leave Antigravity stuck in its prompt. */
+    let isReplaced = false;
+    /** The program cannot go on with its conversation, so nobody reopens it. */
+    let isConversationLost = false;
+    /** Commands that went on after their turn; the program is not closed for being idle while one `isExpected`. */
+    const leftCommands = new Map<string, { call: AcpToolCallState; heardAt: number; readonly isExpected: boolean }>();
+    /** What the agent says by itself between two turns, until its reply ends. */
+    let lateText = '';
+    let lateTimer: ReturnType<typeof setTimeout> | undefined;
+    const deliverLateText = (): void => {
+      clearTimeout(lateTimer);
+      const text = lateText.trim();
+      lateText = '';
+      if (text) lastCallbacks?.onLateReply?.(text);
+    };
+    /**
+     * Whether the agent has got to work on its first prompt, or that turn is over. A message for the
+     * running turn waits for it: right after the start, the agent takes two prompts in any order.
+     */
+    let hasBegun = false;
+    let settleBegun!: () => void;
+    const begun = new Promise<void>((resolve) => { settleBegun = resolve; });
+    const noteBegun = (): void => {
+      hasBegun = true;
+      settleBegun();
+    };
+    let heardAt = 0;
     let pendingAbortedPrompts = 0;
     const abortedPromptDrainWaiters = new Set<() => void>();
     const notifyAbortedPromptDrainWaiters = (): void => {
@@ -560,15 +798,35 @@ export class AcpAgentDriver implements AgentDriver {
       return tail ? ` (stderr: ${tail})` : '';
     };
 
-    const writeMsg = (payload: Record<string, unknown>): { readonly ok: true } | { readonly ok: false; readonly error: Error } => {
-      if (closed || disconnected) {
-        return {
-          ok: false,
-          error: disconnected && !closed && !stopping
-            ? new AcpHostError('session', `ACP driver "${this.id}" disconnected${disconnectSuffix()}`)
-            : new AcpHostError('session', `ACP session "${sessionOpts.sessionId}" is closed`),
-        };
+    /** Why GoodVibes gave the program up. Every request still open ends with it. */
+    let failure: Error | undefined;
+    const giveUp = (err: Error): void => {
+      if (failure || closed || stopping || disconnected) return;
+      failure = err;
+      disconnected = true;
+      streamAbort.abort();
+    };
+    /** Looks for the sign-in page in a line that is no message of the protocol. */
+    const lookForSignIn = (line: string, from: 'stdout' | 'stderr'): void => {
+      try {
+        const url = traits?.signInLink?.(line, from);
+        if (url === undefined) return;
+        if (!this.options.onSignInLink) {
+          throw new AcpRequestError(`${this.displayName} asks for a sign-in.`, ACP_AUTH_REQUIRED_CODE);
+        }
+        this.options.onSignInLink(url);
+      } catch (err) {
+        giveUp(err instanceof Error ? err : new Error(String(err)));
       }
+    };
+    /** Why nothing can be sent any more: the program ended, or the session was closed. */
+    const goneError = (stage: 'session' | 'prompt'): Error =>
+      disconnected && !closed && !stopping
+        ? failure ?? new AcpHostError(stage, `ACP driver "${this.id}" disconnected${disconnectSuffix()}`)
+        : new AcpHostError(stage, `ACP session "${sessionOpts.sessionId}" is closed`);
+
+    const writeMsg = (payload: Record<string, unknown>): { readonly ok: true } | { readonly ok: false; readonly error: Error } => {
+      if (closed || disconnected) return { ok: false, error: goneError('session') };
       try {
         proc.stdin.write(`${JSON.stringify(payload)}\n`);
         return { ok: true };
@@ -581,7 +839,7 @@ export class AcpAgentDriver implements AgentDriver {
 
     const request = (
       method: string,
-      params: unknown,
+      params: Readonly<Record<string, unknown>>,
       timeoutMs?: number,
       onSettle?: () => void,
       allowWhileStopping?: boolean,
@@ -589,10 +847,7 @@ export class AcpAgentDriver implements AgentDriver {
     ): Promise<unknown> => {
       if (closed || disconnected || (stopping && !allowWhileStopping)) {
         onSettle?.();
-        if (disconnected && !closed && !stopping) {
-          return Promise.reject(new AcpHostError('session', `ACP driver "${this.id}" disconnected${disconnectSuffix()}`));
-        }
-        return Promise.reject(new AcpHostError('session', `ACP session "${sessionOpts.sessionId}" is closed`));
+        return Promise.reject(goneError('session'));
       }
       const id = nextId++;
       onAssignedId?.(id);
@@ -608,7 +863,11 @@ export class AcpAgentDriver implements AgentDriver {
           unrefTimer(timer);
         }
         pending.set(id, { resolve, reject, timer, onSettle });
-        const writeRes = writeMsg({ jsonrpc: '2.0', id, method, params });
+        if (version2 && method === 'session/prompt') promptInWork = { id, isTaken: false, hasBegun: false };
+        const sent = version2
+          ? requestToVersion2(method, params, (name) => resolveHarnessBinary(name, { env: baseEnv, cwd: sessionOpts.cwd }) ?? name)
+          : { method, params };
+        const writeRes = writeMsg({ jsonrpc: '2.0', id, ...sent });
         if (!writeRes.ok && pending.delete(id)) {
           if (timer) clearTimeout(timer);
           onSettle?.();
@@ -617,21 +876,44 @@ export class AcpAgentDriver implements AgentDriver {
       });
     };
 
-    const handleServerRequest = async (id: number | string, method: string, params: Record<string, unknown>): Promise<void> => {
-      if (method === 'session/request_permission' || method === 'request_permission') {
-        const toolCall = asRecord(params['toolCall']);
-        const toolCallId = typeof toolCall?.['toolCallId'] === 'string' && toolCall['toolCallId'].trim()
-          ? toolCall['toolCallId'].trim()
+    /** Settles the prompt of a version 2 agent, once it both has taken it and has come to its end. */
+    const endPromptInWork = (): void => {
+      if (!promptInWork?.isTaken || !promptInWork.end) return;
+      const { id, end } = promptInWork;
+      promptInWork = undefined;
+      const prompt = pending.get(id);
+      if (!prompt) return;
+      pending.delete(id);
+      prompt.onSettle?.();
+      if (end.error) prompt.reject(end.error);
+      else prompt.resolve({ stopReason: end.stopReason ?? 'end_turn' });
+    };
+
+    const handleServerRequest = async (id: number | string, method: string, sentParams: Record<string, unknown>): Promise<void> => {
+      const asksPermission = method === 'session/request_permission' || method === 'request_permission';
+      const params = version2 && asksPermission ? permissionFromVersion2(sentParams) : sentParams;
+      if (asksPermission) {
+        const sentToolCall = asRecord(params['toolCall']);
+        const toolCallId = typeof sentToolCall?.['toolCallId'] === 'string' && sentToolCall['toolCallId'].trim()
+          ? sentToolCall['toolCallId'].trim()
           : undefined;
         const reqSessionId = typeof params['sessionId'] === 'string' && params['sessionId'].trim()
           ? params['sessionId'].trim()
           : undefined;
         const isForeignSession = Boolean(reqSessionId && acpSessionId && reqSessionId !== acpSessionId);
+        // Tool call ids are the session's own, so a helper's request never takes one of our calls.
+        const reported = toolCallId && !isForeignSession ? activeToolCalls.get(toolCallId) : undefined;
+        const subject = asRecord(params['subject']);
+        const runsCommand = subject?.['type'] === 'command';
+        const toolCall = acpRequestToolCall(sentToolCall, runsCommand, reported);
+        if (toolCallId && toolCall && !isForeignSession) {
+          filesBefore.read(toolCallId, filesToEdit(mergeAcpToolCall(reported, toolCall)), true);
+        }
         // Observe synchronously BEFORE any sessionId return or await so duplicate rpcIds with mismatched
-        // sessionId still trip AcpPermissionWire's single-incarnation fence and invalidate any prior ask,
-        // while foreign-session toolCallIds cannot cancel our own session's live permission ask.
-        const permHandle = permissionWire.observeIncoming(id, isForeignSession ? undefined : toolCallId);
-        if (isForeignSession) {
+        // sessionId still trip AcpPermissionWire's single-incarnation fence and invalidate any prior ask.
+        const permHandle = permissionWire.observeIncoming(id);
+        // Another session on this connection is a helper the agent started.
+        if (isForeignSession && this.options.cancelOtherSessions) {
           const cancelledResp: AcpPermissionResponseResult = { outcome: { outcome: 'cancelled' } };
           permHandle.bindDecision(cancelledResp, () => !closed && !stopping);
           permHandle.write(writeMsg, cancelledResp);
@@ -639,18 +921,39 @@ export class AcpAgentDriver implements AgentDriver {
         }
 
         // Capture active turn callbacks & signal SYNCHRONOUSLY BEFORE any await so stale/replaced turns can never authorize late replies
-        const expectedCallbacks = activeCallbacks;
-        const turnSignal = activeTurnSignal;
+        const late = this.options.lateRequests === true && !isNonOwnerSession;
+        const expectedCallbacks = activeCallbacks ?? (late ? lastCallbacks : null);
+        const turnSignal = late ? activeStopSignal : activeTurnSignal;
         const effectiveSignal = turnSignal ? AbortSignal.any([permHandle.signal, turnSignal]) : permHandle.signal;
+        const outlivesTurn = late ? { outlivesTurn: true } : {};
+        // A late request stays asked after its turn; any other ends with it.
+        const sameTurn = (): boolean => late || activeCallbacks === expectedCallbacks;
 
         let response: AcpPermissionResponseResult;
         try {
           const optionsList = wellFormedPermissionOptions(params['options']);
-          if (pendingAbortedPrompts > 0 || !expectedCallbacks || !optionsList || effectiveSignal.aborted) {
+          // Antigravity asks its questions this way.
+          const asked = this.id === 'antigravity' ? antigravityQuestion(toolCallId, toolCall, params['options']) : undefined;
+          if (asked && pendingAbortedPrompts === 0 && expectedCallbacks && !effectiveSignal.aborted) {
+            const answers = isNonOwnerSession
+              ? undefined
+              : await askQuestions(
+                expectedCallbacks,
+                {
+                  ...questionRequest({ callId: toolCallId ?? randomUUID(), toolName: 'question', questions: [asked.question] }),
+                  ...outlivesTurn,
+                },
+                effectiveSignal,
+              );
+            const chosen = asked.optionIds[answers?.[0]?.options[0] ?? -1];
+            response = chosen !== undefined && !closed && !stopping && !effectiveSignal.aborted && sameTurn()
+              ? { outcome: { outcome: 'selected', optionId: chosen } }
+              : { outcome: { outcome: 'cancelled' } };
+          } else if (pendingAbortedPrompts > 0 || !expectedCallbacks || !optionsList || effectiveSignal.aborted) {
             response = { outcome: { outcome: 'cancelled' } };
           } else {
-            const acpKind = typeof toolCall?.['kind'] === 'string' ? toolCall['kind'] : undefined;
-            const title = typeof toolCall?.['title'] === 'string' && toolCall['title'].trim()
+            const acpKind = runsCommand ? 'execute' : typeof toolCall?.['kind'] === 'string' ? toolCall['kind'] : undefined;
+            const title =typeof toolCall?.['title'] === 'string' && toolCall['title'].trim()
               ? toolCall['title'].trim()
               : (acpKind ?? 'acp_tool');
             // Pass raw `rawInput` and `locations` UNMODIFIED into `runnerCeilingRefusal` so non-plain
@@ -659,14 +962,17 @@ export class AcpAgentDriver implements AgentDriver {
             const locationsUnknown = toolCall?.['locations'];
             const rawInput = asRecord(rawInputUnknown) ?? undefined;
             const baseRiskClass = mapAcpKindToRiskClass(acpKind);
+            const own = this.id === 'antigravity' ? antigravityInput(rawInputUnknown) : undefined;
             const extracted = extractHarnessApprovalTargets({
               toolName: title,
               riskClass: baseRiskClass,
               acpKind,
+              command: typeof subject?.['command'] === 'string' ? subject['command'] : own?.command,
               rawInput,
             });
+            const command = extracted.primaryCommand ?? commandInTitle(title, acpKind);
             const carriesWritePayload = hasRawInputWritePayload(rawInputUnknown);
-            const hasCommands = extracted.commands.length > 0 || hasRawInputCommandPayload(rawInputUnknown);
+            const hasCommands = command !== undefined || hasRawInputCommandPayload(rawInputUnknown);
             const lowerAcpKind = (acpKind ?? '').trim().toLowerCase();
             // Never clobber write/network/admin or write-carrying payloads down to 'exec':
             // PolicyGate fast-paths read-only 'exec' commands in Plan mode, Jev-decides, and
@@ -678,28 +984,11 @@ export class AcpAgentDriver implements AgentDriver {
               { acpKind },
             );
 
-            // 1. Deterministic runner ceiling check (tools + canonicalized writeScope + readOnlyWorkspaceRoots) BEFORE asking owner/Jev.
+            // 1. The ceiling of a bounded task, when one was given, is checked before anyone is asked.
             //    Pass the original `acpKind` so `runnerCeilingRefusal` enforces the CAPABILITY UNION of
             //    `acpKind` AND any smuggled command/write payloads in `rawInputUnknown` (never kind replacement).
-            const effectiveRunnerCeiling: AcpRunnerCeilingTask | undefined =
-              this.options.runnerCeiling && combinedReadOnlyRoots.length === 0
-                ? this.options.runnerCeiling
-                : (this.options.runnerCeiling || combinedReadOnlyRoots.length > 0)
-                  ? {
-                      workingDirectory: this.options.runnerCeiling?.workingDirectory ?? sessionOpts.cwd,
-                      ...(this.options.runnerCeiling?.workingDirectories
-                        ? { workingDirectories: this.options.runnerCeiling.workingDirectories }
-                        : {}),
-                      ...(this.options.runnerCeiling?.tools ? { tools: this.options.runnerCeiling.tools } : {}),
-                      ...(this.options.runnerCeiling?.writeScope ? { writeScope: this.options.runnerCeiling.writeScope } : {}),
-                      ...(combinedReadOnlyRoots.length > 0 ? { readOnlyWorkspaceRoots: combinedReadOnlyRoots } : {}),
-                      ...(this.options.runnerCeiling?.extraRoBinds
-                        ? { extraRoBinds: this.options.runnerCeiling.extraRoBinds }
-                        : {}),
-                    }
-                  : undefined;
-            const ceilingRefusal = effectiveRunnerCeiling
-              ? runnerCeilingRefusal(effectiveRunnerCeiling, {
+            const ceilingRefusal = this.options.runnerCeiling
+              ? runnerCeilingRefusal(this.options.runnerCeiling, {
                 kind: acpKind,
                 title,
                 locations: locationsUnknown as readonly unknown[] | undefined,
@@ -763,51 +1052,67 @@ export class AcpAgentDriver implements AgentDriver {
                 : (lowerAcpKind === 'edit' || lowerAcpKind === 'delete' || lowerAcpKind === 'move' || carriesWritePayload)
                   ? 'file-change'
                   : 'tool';
-            const roDenyReason = evaluateReadOnlyWorkspaceRootDeny({
-              readOnlyWorkspaceRoots: combinedReadOnlyRoots,
-              workspaceRoot: sessionOpts.cwd,
-              toolName: title,
-              riskClass: effectiveRiskClass,
-              kind: approvalKind,
-              acpKind,
-              targetPaths,
-              rawInput: extracted.normalizedRawInput ?? rawInput,
-              carriesWritePayload,
-            });
-
-            // 2. Driver-layer read-only & non-owner enforcement (even when caller bypasses approval router)
+            // 2. The agent decides what needs asking; only a channel's turn is refused here.
             const driverHardDeny =
-              (isNonOwnerSession && (effectiveRiskClass !== 'read' || Boolean(unverifiableReason)))
-              || (isPlanMode && ((effectiveRiskClass !== 'read' && effectiveRiskClass !== 'exec') || Boolean(unverifiableReason)))
-              || Boolean(roDenyReason);
+              isNonOwnerSession && (effectiveRiskClass !== 'read' || Boolean(unverifiableReason));
+
+            // 3. What the level itself already says yes to.
+            const levelAllows = !isNonOwnerSession && acpLevelAllows({
+              level,
+              autoMode: this.options.autoMode,
+              modes: sessionModes,
+              kind: acpKind,
+              changesStayInside: () => writesOnlyInside(
+                joinWriteTargets(reported?.writes, writeTargets(toolCall)),
+                { cwd: sessionOpts.cwd, writable: folderMarks.rwRoots, readOnly: folderMarks.roRoots },
+              ),
+            });
 
             if (ceilingRefusal || driverHardDeny) {
               response = permissionOutcomeFor(optionsList, { approved: false, scope: 'once' });
-            } else if (!expectedCallbacks) {
-              response = { outcome: { outcome: 'cancelled' } };
+            } else if (levelAllows) {
+              response = acpAllowResponse(optionsList);
             } else {
               const callId = toolCallId ?? randomUUID();
+              // A file tool may name its action in a field called `command`: its card names the files too.
+              const fileTool = ['read', 'search', 'edit', 'delete', 'move'].includes(lowerAcpKind);
+              // The input and locations may leave a file out that the change itself names.
+              const named = [...new Set([...targetPaths, ...acpDiffPaths(toolCall)])];
+              const files = named.length === 0 && fileTool && own?.file ? [own.file] : named;
+              const shown: Pick<DriverApprovalRequest, 'detail' | 'detailKind'> = command && !(fileTool && files.length > 0)
+                ? { detail: command, detailKind: 'command' }
+                : files.length > 0
+                  ? { detail: [...(command ? [command] : []), ...files].join('\n'), detailKind: command ? 'input' : 'files' }
+                  : rawInput && Object.keys(rawInput).length > 0
+                    ? { detail: JSON.stringify(rawInput, null, 2), detailKind: 'input' }
+                    : {};
+              const lasting = optionsList.find((option) => option.kind === 'allow_always')?.warning;
               const approvalReq: DriverApprovalRequest = {
                 callId,
                 toolName: title,
                 riskClass: effectiveRiskClass,
-                summary: redactLocalText(`ACP ${title}`),
+                summary: title,
+                ...shown,
+                ...(command && own?.folder ? { folder: own.folder } : {}),
+                ...(lasting ? { reason: `Before you allow this for the whole conversation: ${lasting}` } : {}),
                 kind: approvalKind,
                 acpKind,
-                command: extracted.primaryCommand,
+                command,
                 ...(targetPaths.length > 0 ? { targetPaths } : {}),
                 rawInput: extracted.normalizedRawInput ?? rawInput,
                 ...(unverifiableReason ? { unverifiableReason } : {}),
+                scopes: permissionScopesFor(optionsList),
+                ...outlivesTurn,
                 signal: effectiveSignal,
               };
               const detailed = expectedCallbacks.onApprovalDetailed
                 ? await expectedCallbacks.onApprovalDetailed(approvalReq, effectiveSignal)
                 : { approved: await expectedCallbacks.onApproval(approvalReq, effectiveSignal), scope: 'once' as const };
-              response = effectiveSignal.aborted || closed || stopping || activeCallbacks !== expectedCallbacks
+              response = effectiveSignal.aborted || closed || stopping || !sameTurn()
                 ? { outcome: { outcome: 'cancelled' } }
                 : permissionOutcomeFor(optionsList, {
                     approved: detailed.approved,
-                    scope: detailed.approved ? 'once' : detailed.scope,
+                    scope: detailed.scope,
                   });
             }
           }
@@ -817,31 +1122,180 @@ export class AcpAgentDriver implements AgentDriver {
 
         permHandle.bindDecision(
           response,
-          () => !closed && !stopping && !effectiveSignal.aborted && activeCallbacks === expectedCallbacks,
+          () => !closed && !stopping && !effectiveSignal.aborted && sameTurn(),
         );
         permHandle.write(writeMsg, response);
+        openTurn?.requestAnswered();
+        return;
+      }
+      if (method === 'elicitation/create') {
+        openForms += 1;
+        const callbacks = activeCallbacks;
+        const turnSignal = activeTurnSignal;
+        const stopped = (): boolean => closed || stopping || pendingAbortedPrompts > 0
+          || !callbacks || activeCallbacks !== callbacks || !turnSignal || turnSignal.aborted;
+        const message = typeof params['message'] === 'string' ? params['message'] : '';
+        const form = params['mode'] === 'form' ? formAsQuestions(params['requestedSchema'], message) : undefined;
+        // Codex's adapter asks before a server's tool in this way: only Off and Low want that asked.
+        const forServerTool = asRecord(params['_meta'])?.['codex_approval_kind'] === 'mcp_tool_call';
+        let result: Record<string, unknown> = { action: 'decline' };
+        if (stopped() || !callbacks || !turnSignal) {
+          result = { action: 'cancel' };
+        } else if (isNonOwnerSession || !form) {
+          // Declined.
+        } else if (forServerTool && level !== 'off' && level !== 'low') {
+          result = { action: 'accept', content: {} };
+        } else if (form.questions.length === 0) {
+          // Nothing to fill in: a plain yes or no.
+          const answer = await callbacks.onApprovalDetailed?.({
+            callId: randomUUID(),
+            toolName: 'elicitation',
+            riskClass: 'network',
+            summary: message || `${this.displayName} asks to go on`,
+            scopes: ['once'],
+            signal: turnSignal,
+          }, turnSignal).catch(() => undefined);
+          if (stopped()) result = { action: 'cancel' };
+          else if (answer?.approved) result = { action: 'accept', content: {} };
+        } else {
+          const answers = await askQuestions(
+            callbacks,
+            questionRequest({ callId: randomUUID(), toolName: 'elicitation', questions: form.questions }),
+            turnSignal,
+          ).catch(() => undefined);
+          const content = answers ? form.content(answers) : undefined;
+          if (stopped()) result = { action: 'cancel' };
+          else if (content) result = { action: 'accept', content };
+        }
+        openForms -= 1;
+        writeMsg({ jsonrpc: '2.0', id, result });
+        openTurn?.requestAnswered();
+        return;
+      }
+      if (method === 'fs/read_text_file' && traits?.readsFilesThroughUs) {
+        const roots = [sessionOpts.cwd, ...extraWorkspaceRoots, ...(sessionOpts.attachmentsDir ? [sessionOpts.attachmentsDir] : [])];
+        const answer = await readClientFile(params, sessionOpts.cwd, roots).then(
+          (result) => ({ result }),
+          (err: unknown) => ({
+            error: err instanceof AcpRequestError ? { code: err.code, message: err.message } : { code: -32603, message: 'Could not read the file.' },
+          }),
+        );
+        const done = reports?.fileRead(String(params['path']), 'result' in answer);
+        if (done) showReport(done);
+        writeMsg({ jsonrpc: '2.0', id, ...answer });
         return;
       }
       writeMsg({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unsupported client method: ${method}` } });
     };
 
-    const handleNotification = (method: string, params: Record<string, unknown>): void => {
-      if (method === 'session/usage' || method === 'usage/update' || method === 'usage/changed') {
-        const parsedLimits = normalizeAcpUsageLimits(this.id, params);
-        if (parsedLimits) {
-          this.lastUsageLimits = parsedLimits;
-          activeCallbacks?.onUsageLimitsUpdate?.(parsedLimits);
-        }
+    let commands: readonly DriverCommand[] | undefined;
+    const noteCommands = (listed: unknown): void => {
+      if (!Array.isArray(listed)) return;
+      commands = listed.flatMap((entry) => {
+        const { name, description } = asRecord(entry) ?? {};
+        if (typeof name !== 'string' || !name) return [];
+        return [{ name: name.replace(/^\//u, ''), ...(typeof description === 'string' && description ? { description } : {}) }];
+      });
+    };
+    /** What the agent calls its model and thinking options. */
+    let modelOptionId = 'model';
+    let thinkingOptionId = 'thought_level';
+    const noteOptions = (setup: Record<string, unknown> | null, isNew = false): void => {
+      modelOptionId = String(selectOption(setup, 'model')?.['id'] ?? modelOptionId);
+      thinkingOptionId = String(selectOption(setup, 'thought_level', 'thinking')?.['id'] ?? thinkingOptionId);
+      const { models, current } = offeredModels(setup, isNew || this.options.onlyListsModels === true);
+      if (models.length > 0) this.options.onModels?.(models, current);
+    };
+
+    const applyModel = async (model: string): Promise<void> => {
+      try {
+        // The answer lists the options as they are with this model.
+        const changed = await request('session/set_config_option', {
+          sessionId: acpSessionId,
+          configId: modelOptionId,
+          value: model,
+        }, handshakeTimeoutMs);
+        noteOptions(asRecord(version2 ? setupFromVersion2(changed) : changed));
+      } catch (err) {
+        if (closed || stopping || disconnected || version2 || traits?.decidesOnModels) throw err;
+        await request('session/set_model', { sessionId: acpSessionId, modelId: model }, handshakeTimeoutMs);
+      }
+    };
+
+    /** Puts the agent in its plan mode at Off, and out of it at any other level. */
+    const applyLevel = async (): Promise<void> => {
+      // A channel's turn never gets more than the Low level's mode.
+      const modeLevel: AutonomyLevel = isNonOwnerSession && level !== 'off' ? 'low' : level;
+      for (const { configId, mode } of acpModeChanges(sessionModes, modeLevel, this.options.autoMode)) {
+        await (configId === undefined
+          ? request('session/set_mode', { sessionId: acpSessionId, modeId: mode }, handshakeTimeoutMs)
+          : request('session/set_config_option', { sessionId: acpSessionId, configId, value: mode }, handshakeTimeoutMs));
+      }
+    };
+
+    const isAsking = (): boolean => permissionWire.pendingCount > 0 || openForms > 0;
+
+    /** Takes a report that comes while no turn runs. */
+    const noteLateReport = (update: Readonly<Record<string, unknown>>): void => {
+      if (!longWork || isReplaced) return;
+      if (update['sessionUpdate'] === 'usage_update') deliverLateText();
+      if (update['sessionUpdate'] !== 'agent_message_chunk') return;
+      lateText = `${lateText}${messageChunkText(update)}`.slice(0, MAX_ACP_OUTPUT_BYTES);
+      clearTimeout(lateTimer);
+      lateTimer = setTimeout(deliverLateText, LATE_REPLY_QUIET_MS);
+      unrefTimer(lateTimer);
+    };
+
+    /** Whether the report is about a command that went on after its turn. */
+    const isOfLeftCommand = (update: Readonly<Record<string, unknown>>): boolean => {
+      const callId = String(update['toolCallId'] ?? '');
+      const left = leftCommands.get(callId);
+      if (!left) return false;
+      left.call = mergeAcpToolCall(left.call, update);
+      left.heardAt = Date.now();
+      if (acpFinalStatus(left.call.status)) leftCommands.delete(callId);
+      return true;
+    };
+
+    /** The rows of the running turn that say a step still runs. */
+    const openRows = new Set<string>();
+    const filesBefore = new FilesBeforeEdits(sessionOpts.cwd);
+
+    const showHelper = ({ callId, title, isWorking, report }: AcpHelper): void => {
+      if (!activeCallbacks) return;
+      const call = activeToolCalls.get(callId);
+      const label = call?.label ?? title.slice(0, 200);
+      if (isWorking) {
+        openRows.add(callId);
+        activeCallbacks.onToolCall({ callId, toolName: call?.kind ?? 'tool', label, status: 'running', startedAt: call?.startedAt ?? Date.now() });
         return;
       }
-      if (pendingAbortedPrompts > 0 || method !== 'session/update' || !activeCallbacks) return;
-      const notifSessionId = typeof params['sessionId'] === 'string' && params['sessionId'].trim()
-        ? params['sessionId'].trim()
-        : undefined;
-      if (notifSessionId && acpSessionId && notifSessionId !== acpSessionId) return;
-      const update = asRecord(params['update']) ?? params;
+      openRows.delete(callId);
+      activeCallbacks.onToolResult(callId, 'done', report?.slice(0, 200) || label, undefined, report
+        ? { kind: 'text', text: report }
+        : call && acpToolOutput(call, sessionOpts.cwd));
+    };
+
+    /** The turn is over, and nothing will end these rows any more. */
+    const endOpenRows = (how: 'done' | 'error' | 'cancelled'): void => {
+      for (const callId of openRows) {
+        const label = activeToolCalls.get(callId)?.label;
+        activeCallbacks?.onToolResult(callId, how, label, how === 'error' ? 'The turn ended first' : undefined);
+      }
+      openRows.clear();
+    };
+
+    /** Shows a report in the running turn. */
+    const showReport = (update: Readonly<Record<string, unknown>>): void => {
+      if (isOfLeftCommand(update) || pendingAbortedPrompts > 0) return;
+      if (!activeCallbacks) {
+        noteLateReport(update);
+        return;
+      }
       const kind = String(update['sessionUpdate'] ?? update['type'] ?? '');
+      if (kind !== 'tool_call' && kind !== 'tool_call_update') openTurn?.heard(update);
       if (kind === 'usage_update' || kind === 'rate_limit') {
+        paragraphDue = longWork !== undefined;
         const parsedLimits = normalizeAcpUsageLimits(this.id, update);
         if (parsedLimits) {
           this.lastUsageLimits = parsedLimits;
@@ -849,9 +1303,14 @@ export class AcpAgentDriver implements AgentDriver {
         }
         return;
       }
+      if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk' || kind === 'tool_call' || kind === 'tool_call_update' || kind === 'plan') {
+        replyBegan = true;
+      }
       if (kind === 'agent_message_chunk') {
-        const text = messageChunkText(update);
-        if (text) {
+        const said = messageChunkText(update);
+        if (said) {
+          const text = paragraphDue && activeOutput ? `\n\n${said}` : said;
+          paragraphDue = false;
           if (activeOutput.length + text.length <= MAX_ACP_OUTPUT_BYTES) {
             activeOutput += text;
           } else if (!outputTruncated) {
@@ -866,34 +1325,119 @@ export class AcpAgentDriver implements AgentDriver {
         if (thought) {
           activeCallbacks.onThinkingDelta?.(thought);
         }
+      } else if (kind === 'plan') {
+        const steps = readTaskList(update['entries']);
+        if (steps) showTaskList(activeCallbacks, 'tasks', steps);
+      } else if (kind === 'compaction_update') {
+        const { status, error } = update;
+        const reason = typeof error === 'string' && error ? error : undefined;
+        activeCallbacks.onCompaction?.(status === 'completed' ? 'done' : status === 'failed' || status === 'cancelled' ? 'failed' : 'running', reason);
+      } else if (kind === 'notice') {
+        const title = typeof update['title'] === 'string' ? update['title'].trim().slice(0, 1024) : '';
+        if (!title) return;
+        const text = typeof update['description'] === 'string' ? update['description'].trim() : '';
+        const callId = randomUUID();
+        const now = Date.now();
+        activeCallbacks.onToolCall({ callId, toolName: 'notice', label: title, status: 'done', startedAt: now, finishedAt: now });
+        if (text) activeCallbacks.onToolResult(callId, 'done', title, undefined, { kind: 'text', text });
       } else if (kind === 'tool_call' || kind === 'tool_call_update') {
         const callId = String(update['toolCallId'] ?? randomUUID());
-        const call = mergeAcpToolCall(activeToolCalls.get(callId), update);
-        const { title } = call;
-        const status = String(update['status'] ?? 'in_progress').trim().toLowerCase();
-        const extractedDetail = extractAcpPlainText(update['error'])
-          || extractAcpPlainText(call.content)
-          || extractAcpPlainText(call.rawOutput);
-        const detailText = extractedDetail ? redactLocalText(extractedDetail).slice(0, 200) : undefined;
-        if (status === 'completed') {
-          activeCallbacks.onToolResult(callId, 'done', detailText ?? title, undefined, acpToolOutput(call, sessionOpts.cwd));
-        } else if (status === 'failed' || status === 'error') {
-          activeCallbacks.onToolResult(callId, 'error', detailText ?? title, detailText ?? 'Tool failed', acpToolOutput(call, sessionOpts.cwd));
-        } else if (status === 'cancelled' || status === 'canceled' || status === 'declined' || status === 'aborted') {
-          activeCallbacks.onToolResult(callId, 'cancelled', detailText ?? title);
-        } else {
-          activeToolCalls.set(callId, call);
+        const known = activeToolCalls.get(callId);
+        const call = mergeAcpToolCall(known, update);
+        activeToolCalls.set(callId, call);
+        if (!acpFinalStatus(call.status)) filesBefore.read(callId, filesToEdit(call), false);
+        openTurn?.heard(update);
+        if (!call.shown) return;
+        const prev = known?.shown ? known : undefined;
+        const { label: title } = call;
+        const toolName = call.kind ?? 'tool';
+        const finalStatus = acpFinalStatus(call.status);
+        if (!finalStatus || (finalStatus === 'done' && openTurn?.holdsRow(callId))) {
+          openRows.add(callId);
           activeCallbacks.onToolCall({
             callId,
-            toolName: call.kind,
+            toolName,
             label: title,
             status: 'running',
             startedAt: call.startedAt,
           });
           return;
         }
-        activeToolCalls.delete(callId);
+        const reported = prev !== undefined && acpFinalStatus(prev.status) !== undefined;
+        if (reported && prev.status === call.status && !acpToolResultChanged(prev, call)) return;
+        openRows.delete(callId);
+        // A step that arrives already finished was never announced; a result alone would be dropped.
+        if (!prev) {
+          activeCallbacks.onToolCall({
+            callId,
+            toolName,
+            label: title,
+            status: finalStatus,
+            startedAt: call.startedAt,
+            finishedAt: Date.now(),
+          });
+        }
+        const extractedDetail = extractAcpPlainText(update['error'])
+          || extractAcpPlainText(call.content)
+          || extractAcpPlainText(call.rawOutput);
+        const detailText = extractedDetail ? extractedDetail.slice(0, 200) : undefined;
+        if (finalStatus === 'done') {
+          const output = acpToolOutput(call, sessionOpts.cwd, (path) => filesBefore.of(callId, path));
+          activeCallbacks.onToolResult(callId, 'done', detailText ?? title, undefined, output);
+        } else if (finalStatus === 'error') {
+          activeCallbacks.onToolResult(callId, 'error', detailText ?? title, detailText ?? 'Tool failed', acpToolOutput(call, sessionOpts.cwd));
+        } else {
+          activeCallbacks.onToolResult(callId, 'cancelled', detailText ?? title);
+        }
+        filesBefore.ended(callId);
       }
+    };
+
+    const handleNotification = (method: string, params: Record<string, unknown>): void => {
+      if (method === 'session/usage' || method === 'usage/update' || method === 'usage/changed') {
+        const parsedLimits = normalizeAcpUsageLimits(this.id, params);
+        if (parsedLimits) {
+          this.lastUsageLimits = parsedLimits;
+          activeCallbacks?.onUsageLimitsUpdate?.(parsedLimits);
+        }
+        return;
+      }
+      // Another session on this connection is a helper: what it reports is not this session's.
+      const notifSessionId = typeof params['sessionId'] === 'string' && params['sessionId'].trim()
+        ? params['sessionId'].trim()
+        : undefined;
+      if (method !== 'session/update') return;
+      if (notifSessionId && acpSessionId && notifSessionId !== acpSessionId) return;
+      const reported = asRecord(params['update']) ?? params;
+      if (version2 && reported['sessionUpdate'] === 'state_update') {
+        if (!promptInWork) return;
+        const end = endFromVersion2(reported);
+        if (!end) promptInWork.hasBegun = true;
+        // The agent also says it is idle when something in the background has changed.
+        else if (promptInWork.isTaken || promptInWork.hasBegun) promptInWork.end = end;
+        endPromptInWork();
+        return;
+      }
+      const sent = version2 ? version2.translate(reported) : reported;
+      if (!sent) return;
+      // The model list can change at any time, also between turns.
+      if (sent['sessionUpdate'] === 'config_option_update') {
+        noteOptions(sent);
+        return;
+      }
+      if (sent['sessionUpdate'] === 'available_commands_update') {
+        noteCommands(sent['availableCommands']);
+        return;
+      }
+      if (sent['sessionUpdate'] === 'prompt_suggestions_update') {
+        if (sessionOpts.promptSuggestions && lastCallbacks?.promptSuggestions) {
+          lastCallbacks.onPromptSuggestion?.(acpSuggestedPrompt(sent['suggestions']));
+        }
+        return;
+      }
+      if (activeCallbacks && PROMPT_ACTIVITY.has(String(sent['sessionUpdate']))) noteBegun();
+      const update = reports ? reports.report(sent, acpSessionId) : sent;
+      if (update) showReport(update);
     };
 
     const readLoop = async (): Promise<void> => {
@@ -919,10 +1463,12 @@ export class AcpAgentDriver implements AgentDriver {
         try {
           parsed = JSON.parse(line);
         } catch {
+          lookForSignIn(line, 'stdout');
           return;
         }
         const msg = asRecord(parsed);
         if (!msg) return;
+        heardAt = Date.now();
         const id = msg['id'];
         const method = typeof msg['method'] === 'string' ? msg['method'] : undefined;
         if (method && (typeof id === 'number' || typeof id === 'string')) {
@@ -935,12 +1481,24 @@ export class AcpAgentDriver implements AgentDriver {
           }
         } else if (typeof id === 'number') {
           const p = pending.get(id);
-          if (p) {
+          const err = asRecord(msg['error']);
+          if (p && promptInWork?.id === id && !err) {
+            promptInWork.isTaken = true;
+            endPromptInWork();
+          } else if (p) {
+            if (promptInWork?.id === id) promptInWork = undefined;
             pending.delete(id);
             if (p.timer) clearTimeout(p.timer);
-            const err = asRecord(msg['error']);
             p.onSettle?.();
-            if (err) p.reject(new Error(sanitizeDriverErrorText(err['message'] ?? 'ACP error')));
+            if (err) {
+              const code = typeof err['code'] === 'number' ? err['code'] : undefined;
+              const details = asRecord(err['data'])?.['details'];
+              p.reject(new AcpRequestError(
+                sanitizeDriverErrorText(err['message'] ?? 'ACP error'),
+                code,
+                typeof details === 'string' ? sanitizeDriverErrorText(details) : undefined,
+              ));
+            }
             else p.resolve(msg['result']);
           }
         }
@@ -974,48 +1532,85 @@ export class AcpAgentDriver implements AgentDriver {
         reader.releaseLock();
         streamAbort.abort();
         permissionWire.dispose('ACP process stdout closed');
-        if (readLoopErrored && !closed && !stopping) {
-          void stopChildGracefully(proc, { graceMs: ACP_CHILD_GRACE_MS, forcedExitMs: ACP_CHILD_FORCED_EXIT_MS }).catch(() => {});
+        if ((readLoopErrored || failure) && !closed && !stopping) {
+          void stopChildGracefully(proc, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: ACP_CHILD_FORCED_EXIT_MS }).catch(() => {});
         }
-        const suffix = disconnectSuffix();
+        if (!failure && !closed && !stopping && this.options.exitError) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const code = await Promise.race([
+            proc.exited.catch(() => undefined),
+            new Promise<undefined>((done) => { timer = setTimeout(() => done(undefined), ACP_CHILD_GRACE_MS); }),
+          ]);
+          clearTimeout(timer);
+          failure = this.options.exitError(code);
+        }
+        const gone = failure ?? new Error(`ACP driver "${this.id}" exited${disconnectSuffix()}`);
         for (const p of pending.values()) {
           if (p.timer) clearTimeout(p.timer);
           p.onSettle?.();
-          p.reject(new Error(`ACP driver "${this.id}" exited${suffix}`));
+          p.reject(gone);
         }
         pending.clear();
+        // A turn that only waits for what the program does beside its reply has no request open.
+        if (openTurn?.isHeld) endTurn?.(gone);
+        deliverLateText();
+        leftCommands.clear();
         notifyAbortedPromptDrainWaiters();
       }
     };
 
-    let handoffPrefix = formatHandoffPrefix(sessionOpts);
-    void drainStream(proc.stderr, stderrRing, streamAbort.signal);
+    let handoffPrefix = '';
+    /** What goes with the first message, for an agent that takes no instructions when it is set up. */
+    let startNotes = '';
+    let hasInstructions = false;
+    let stderrRest = '';
+    void drainStream(proc.stderr, {
+      tail: () => stderrRing.tail(),
+      append: (text) => {
+        stderrRing.append(text);
+        if (!traits?.signInLink) return;
+        const lines = `${stderrRest}${text}`.split('\n');
+        stderrRest = (lines.pop() ?? '').slice(-MAX_SIGN_IN_LINE_CHARS);
+        for (const line of lines) lookForSignIn(line.trimEnd(), 'stderr');
+      },
+    }, streamAbort.signal);
     void readLoop();
 
     const cleanupOnStartupError = async (): Promise<void> => {
       closed = true;
       streamAbort.abort();
       permissionWire.dispose('ACP startup failed');
-      await stopChildGracefully(proc, { graceMs: ACP_CHILD_GRACE_MS, forcedExitMs: ACP_CHILD_FORCED_EXIT_MS });
+      await stopChildGracefully(proc, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: ACP_CHILD_FORCED_EXIT_MS });
+    };
+
+    // A stopped start, one that waits for a sign-in included, ends the program and every wait with it.
+    const onStartAbort = (): void => { void cleanupOnStartupError().catch(() => {}); };
+    sessionOpts.startSignal?.addEventListener('abort', onStartAbort, { once: true });
+    if (sessionOpts.startSignal?.aborted) onStartAbort();
+    const authenticate = async (methodId: string): Promise<void> => {
+      await request('authenticate', { methodId }, ACP_SIGN_IN_TIMEOUT_MS);
     };
 
     let initResult: Record<string, unknown> | null = null;
+    let authMethods: readonly Record<string, unknown>[] = [];
     try {
-      initResult = asRecord(await request('initialize', {
-        protocolVersion: ACP_PROTOCOL_VERSION,
-        clientInfo: { name: 'GoodVibes', version: '4.3.0' },
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-      }, handshakeTimeoutMs));
+      const answer = asRecord(await request('initialize', acpInitializeParams({
+        version: GOODVIBES_VERSION,
+        readsFiles: traits?.readsFilesThroughUs === true,
+        promptSuggestions: sessionOpts.promptSuggestions === true,
+      }), handshakeTimeoutMs));
+      if (answer && speaksVersion2(answer)) version2 = new ReportsFromVersion2();
+      initResult = answer && version2 ? answerFromVersion2(answer) : answer;
+      this.options.onInitialized?.(initResult ?? {});
 
-      // Authenticate if agent advertises `oauth-personal` auth method (propagate auth errors)
-      const authMethods = Array.isArray(initResult?.['authMethods']) ? initResult['authMethods'] : [];
-      if (authMethods.length > 0) {
-        const oauthMethod = authMethods
-          .map((m) => asRecord(m))
-          .find((m) => m?.['id'] === 'oauth-personal');
-        if (oauthMethod) {
-          await request('authenticate', { methodId: 'oauth-personal' }, handshakeTimeoutMs);
-        }
+      authMethods = (Array.isArray(initResult?.['authMethods']) ? initResult['authMethods'] : [])
+        .map((m) => asRecord(m))
+        .filter((m): m is Record<string, unknown> => m !== null);
+      const signInFirst = this.options.signInFirst;
+      if (signInFirst) {
+        // Antigravity accepts methods it does not list; only the business one needs the personal one.
+        const listed = authMethods.some((m) => m['id'] === signInFirst);
+        await authenticate(signInFirst === 'oauth-business' && !listed ? 'oauth-personal' : signInFirst);
       }
     } catch (err) {
       await cleanupOnStartupError();
@@ -1023,15 +1618,22 @@ export class AcpAgentDriver implements AgentDriver {
     }
 
     let supportsSteer = false;
-    let supportsRollback = false;
+    const promptSteers = this.id === 'antigravity' && !version2 && antigravityTakesPromptsWhileBusy(asRecord(initResult?.['agentInfo'])?.['version']);
+    let steerWithPrompt: ((text: string, attachments: readonly AttachmentRecord[] | undefined) => boolean) | null = null;
     let supportsUsageProbe = false;
+    let canDelete = false;
+    let canReopen = false;
+    /** The conversation that was to be reopened is gone, and this one is new. */
+    let startedAnew = false;
+    let promptCaps: Record<string, unknown> | null = null;
     try {
-      const isReadOnlySession = isPlanMode || isNonOwnerSession;
       const agentCaps = asRecord(initResult?.['agentCapabilities']);
+      promptCaps = asRecord(agentCaps?.['promptCapabilities']);
       const sessionCaps = asRecord(agentCaps?.['sessionCapabilities']);
       const capEnabled = (val: unknown): boolean => val === true || asRecord(val) !== null;
+      canReopen = agentCaps?.['loadSession'] === true || Boolean(sessionCaps && Object.hasOwn(sessionCaps, 'resume'));
+      canDelete = capEnabled(sessionCaps?.['delete']);
       supportsSteer = capEnabled(agentCaps?.['steer']) || capEnabled(sessionCaps?.['steer']);
-      supportsRollback = capEnabled(agentCaps?.['rollback']) || capEnabled(sessionCaps?.['rollback']);
       supportsUsageProbe =
         capEnabled(agentCaps?.['usage'])
         || capEnabled(agentCaps?.['usageProbe'])
@@ -1040,7 +1642,7 @@ export class AcpAgentDriver implements AgentDriver {
       const mcpCaps = asRecord(agentCaps?.['mcpCapabilities']);
       const supportsHttpMcp = mcpCaps?.['http'] !== false;
       const acpMcpServers: Array<Record<string, unknown>> = [];
-      if (!isReadOnlySession) {
+      if (!isNonOwnerSession) {
         for (const s of sanitizeMcpServers(sessionOpts.mcpServers)) {
           if (s.url) {
             if (!supportsHttpMcp) continue;
@@ -1050,7 +1652,7 @@ export class AcpAgentDriver implements AgentDriver {
               url: s.url,
               headers: Object.entries(s.headers ?? {}).map(([name, value]) => ({ name, value })),
             });
-          } else if (s.command && s.command.length > 0 && s.command[0]) {
+          } else if (mcpCaps?.['stdio'] !== false && s.command && s.command.length > 0 && s.command[0]) {
             acpMcpServers.push({
               name: s.id,
               command: s.command[0],
@@ -1061,79 +1663,105 @@ export class AcpAgentDriver implements AgentDriver {
         }
       }
 
-      const multiRootParams = extraWorkspaceRoots.length > 0
-        ? {
-            workingDirectories: [sessionOpts.cwd, ...extraWorkspaceRoots],
-            additionalWorkingDirectories: extraWorkspaceRoots,
-          }
+      const folderParams = extraWorkspaceRoots.length > 0 && capEnabled(sessionCaps?.['additionalDirectories'])
+        ? { additionalDirectories: extraWorkspaceRoots }
         : {};
+
+      const notesFor = (isReopened: boolean): string =>
+        [acpLevelNote(level, isReopened), readOnlyFoldersNote(combinedReadOnlyRoots)].filter(Boolean).join('\n\n');
+      const setupExtras = (isReopened: boolean): { readonly _meta?: Readonly<Record<string, unknown>> } => {
+        const instructions = [sessionOpts.systemPrompt?.trim(), notesFor(isReopened)].filter(Boolean).join('\n\n');
+        const extras = this.options.onlyListsModels
+          ? undefined
+          : traits?.sessionExtras?.(initResult ?? {}, { instructions, mcpServers: acpMcpServers.map((s) => String(s['name'])) });
+        hasInstructions = extras?.takesInstructions === true;
+        return extras?.meta ? { _meta: extras.meta } : {};
+      };
 
       // Attempt session/load or session/resume when resumeSessionId is supplied (honoring
       // agentCapabilities.loadSession and JSON-RPC `result: null`); fall back cleanly to session/new.
-      let sessionCreated: Record<string, unknown> | null = null;
-      let resumedExisting = false;
-      if (sessionOpts.resumeSessionId) {
-        const supportsLoadSession = agentCaps?.['loadSession'] === true;
-        const supportsResumeSession = sessionCaps ? Object.hasOwn(sessionCaps, 'resume') : false;
-        const resumeMethods: readonly ('session/load' | 'session/resume')[] =
-          supportsLoadSession && !supportsResumeSession
-            ? ['session/load', 'session/resume']
-            : ['session/resume', 'session/load'];
-        for (const resumeMethod of resumeMethods) {
-          try {
-            const rawResumed = await request(resumeMethod, {
-              sessionId: sessionOpts.resumeSessionId,
-              cwd: sessionOpts.cwd,
-              mcpServers: acpMcpServers,
-              ...multiRootParams,
-            }, handshakeTimeoutMs);
-            sessionCreated = asRecord(rawResumed);
-            resumedExisting = true;
-            break;
-          } catch (err) {
-            if (closed || stopping || disconnected) throw err;
-            sessionCreated = null;
+      const setUpSession = async (): Promise<{ created: Record<string, unknown> | null; resumed: boolean }> => {
+        if (sessionOpts.resumeSessionId && this.options.canReopen?.(sessionOpts.resumeSessionId) !== false) {
+          const supportsLoadSession = agentCaps?.['loadSession'] === true;
+          const supportsResumeSession = sessionCaps ? Object.hasOwn(sessionCaps, 'resume') : false;
+          const resumeMethods: readonly ('session/load' | 'session/resume')[] = traits?.onlyResumes || version2
+            ? ['session/resume']
+            : supportsLoadSession && !supportsResumeSession
+              ? ['session/load', 'session/resume']
+              : ['session/resume', 'session/load'];
+          for (const resumeMethod of resumeMethods) {
+            try {
+              const rawResumed = await request(resumeMethod, {
+                sessionId: sessionOpts.resumeSessionId,
+                cwd: sessionOpts.cwd,
+                mcpServers: acpMcpServers,
+                ...folderParams,
+                ...setupExtras(true),
+              }, handshakeTimeoutMs);
+              return { created: asRecord(version2 ? setupFromVersion2(rawResumed) : rawResumed), resumed: true };
+            } catch (err) {
+              if (closed || stopping || disconnected) throw err;
+              if (err instanceof AcpRequestError && err.code === ACP_AUTH_REQUIRED_CODE) throw err;
+            }
           }
         }
-      }
-      if (!resumedExisting) {
-        sessionCreated = asRecord(await request('session/new', {
+        const created = await request('session/new', {
           cwd: sessionOpts.cwd,
           mcpServers: acpMcpServers,
-          ...multiRootParams,
-        }, handshakeTimeoutMs));
-      } else {
-        // Resumed/loaded session already retains its history on the agent; avoid duplicating handoff text
-        handoffPrefix = '';
+          ...folderParams,
+          ...setupExtras(false),
+        }, handshakeTimeoutMs);
+        return { created: asRecord(version2 ? setupFromVersion2(created) : created), resumed: false };
+      };
+      // The agent says when it needs a sign-in; only then is it signed in, and the setup tried once more.
+      let setup: Awaited<ReturnType<typeof setUpSession>>;
+      try {
+        setup = await setUpSession();
+      } catch (err) {
+        if (!(err instanceof AcpRequestError) || err.code !== ACP_AUTH_REQUIRED_CODE || authMethods.length === 0) throw err;
+        if (this.options.onlyListsModels) throw err;
+        const wanted = this.options.signInFirst;
+        const method = wanted
+          ? authMethods.find((m) => m['id'] === wanted)
+          : authMethods.find((m) => m['type'] === undefined || m['type'] === 'agent');
+        const methodId = wanted ?? (typeof method?.['id'] === 'string' ? method['id'] : undefined);
+        if (!methodId) {
+          throw new Error(`${this.displayName} needs a sign-in that only works in a terminal. Run it there once, then try again.`);
+        }
+        await authenticate(methodId);
+        setup = await setUpSession();
       }
+      const { created: sessionCreated, resumed: resumedExisting } = setup;
+      // A resumed or loaded session already holds its history on the agent; do not send the handoff text again.
+      if (!resumedExisting) {
+        handoffPrefix = formatHandoffPrefix({
+          systemPrompt: hasInstructions ? undefined : sessionOpts.systemPrompt,
+          history: sessionOpts.history,
+        });
+        startedAnew = sessionOpts.resumeSessionId !== undefined;
+      }
+      if (!hasInstructions) startNotes = notesFor(resumedExisting);
       const createdSessionId =
         typeof sessionCreated?.['sessionId'] === 'string' && sessionCreated['sessionId'].trim()
           ? sessionCreated['sessionId'].trim()
           : undefined;
       acpSessionId = createdSessionId ?? (resumedExisting ? sessionOpts.resumeSessionId! : sessionOpts.sessionId);
 
-      if (sessionOpts.model) {
-        try {
-          await request('session/set_config_option', {
-            sessionId: acpSessionId,
-            configId: 'model',
-            value: sessionOpts.model,
-          }, handshakeTimeoutMs);
-        } catch (err) {
-          if (closed || stopping || disconnected) throw err;
-          await request('session/set_model', {
-            sessionId: acpSessionId,
-            modelId: sessionOpts.model,
-          }, handshakeTimeoutMs).catch((fallbackErr) => {
-            if (closed || stopping || disconnected) throw fallbackErr;
-          });
-        }
+      noteOptions(sessionCreated, !resumedExisting);
+      noteCommands(sessionCreated?.['availableCommands']);
+      sessionModes = acpSessionModes(sessionCreated);
+      if (!this.options.onlyListsModels) await applyLevel();
+      const model = sessionOpts.model || this.options.defaultModel?.(resumedExisting);
+      if (model) {
+        await applyModel(model).catch((err) => {
+          if (closed || stopping || disconnected || (sessionOpts.model && traits?.decidesOnModels)) throw err;
+        });
       }
 
       if (sessionOpts.reasoningEffort && sessionOpts.reasoningEffort !== 'none') {
         await request('session/set_config_option', {
           sessionId: acpSessionId,
-          configId: 'thought_level',
+          configId: thinkingOptionId,
           value: sessionOpts.reasoningEffort,
         }, handshakeTimeoutMs).catch((err) => {
           if (closed || stopping || disconnected) throw err;
@@ -1151,7 +1779,32 @@ export class AcpAgentDriver implements AgentDriver {
     let turnInFlight = false;
     let turnsCompleted = 0;
     let stopPromise: Promise<void> | null = null;
-    let activeTurnInterruptFn: (() => void) | null = null;
+    let stopActiveTurn: ((isForced: boolean) => void) | null = null;
+
+    /** Ends the program for the user's Stop, and with it all it works on. Comes back when it is gone. */
+    const endProgram = async (isForced: boolean): Promise<void> => {
+      isReplaced = true;
+      await stopChildGracefully(proc, {
+        graceMs: isForced ? 0 : PROGRAM_STOP_GRACE_MS,
+        forcedExitMs: ACP_CHILD_FORCED_EXIT_MS,
+      }).catch(() => {});
+      disconnected = true;
+      streamAbort.abort();
+    };
+
+    /** The helpers at work as last read. */
+    let helpersAtWork: readonly AcpHelper[] = [];
+    let helpersReadAt = 0;
+    const readHelpers = async (): Promise<readonly AcpHelper[]> => {
+      if (!longWork || closed || disconnected) return [];
+      helpersReadAt = Date.now();
+      helpersAtWork = (await longWork.helpers(acpSessionId, new Set())).filter((helper) => helper.isWorking);
+      return helpersAtWork;
+    };
+    const isWorkingByItself = async (): Promise<boolean> => {
+      if (!longWork || closed || disconnected) return false;
+      return leftCommands.size > 0 || (await readHelpers()).length > 0 || await longWork.unseenWork(acpSessionId, startedAt) !== undefined;
+    };
 
     const sessionUsageProber = async (): Promise<DriverUsageLimits | undefined> => {
       if (closed || stopping || disconnected || !supportsUsageProbe) return undefined;
@@ -1174,18 +1827,33 @@ export class AcpAgentDriver implements AgentDriver {
       this.activeUsageProbers.add(sessionUsageProber);
     }
 
+    // The signal is the turn's: once started, the program outlives its Stop.
+    sessionOpts.startSignal?.removeEventListener('abort', onStartAbort);
     return {
       driverId: this.id,
       sessionId: sessionOpts.sessionId,
+      isAlive: () => !closed && !disconnected && !isReplaced,
+      commands: () => commands,
+      hasInstructions,
+      resumeState: () => (canReopen && acpSessionId ? { sessionId: acpSessionId } : undefined),
+      hasLostConversation: () => isConversationLost,
+      hasBackgroundWork: async () => {
+        if (!longWork || closed || disconnected || isReplaced) return false;
+        const now = Date.now();
+        if ([...leftCommands.values()].some((command) => command.isExpected && now - command.heardAt < LEFT_COMMAND_MS)) return true;
+        return (await readHelpers()).length > 0;
+      },
+      backgroundWork: () => {
+        if (!longWork || closed || disconnected || isReplaced) return [];
+        if (Date.now() - helpersReadAt > HELPERS_CURRENT_MS) void readHelpers().catch(() => {});
+        return [
+          ...[...leftCommands].map(([id, { call }]) => ({ id, kind: 'shell' as const, label: backgroundWorkLabel(call.label, 'command', '') })),
+          ...helpersAtWork.map(({ callId, title }) => ({ id: callId, kind: 'subagent' as const, label: backgroundWorkLabel(title, 'helper', '') })),
+        ];
+      },
+      lastHeardAt: () => heardAt,
       sendTurn: async (prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
-        if (closed || stopping || disconnected) {
-          throw new AcpHostError(
-            'prompt',
-            disconnected && !closed && !stopping
-              ? `ACP driver "${this.id}" disconnected${disconnectSuffix()}`
-              : `ACP session "${sessionOpts.sessionId}" is already closed`,
-          );
-        }
+        if (closed || stopping || disconnected) throw goneError('prompt');
         if (turnInFlight) {
           throw new AcpHostError('prompt', `ACP session "${sessionOpts.sessionId}" already has a turn in flight`);
         }
@@ -1195,22 +1863,6 @@ export class AcpAgentDriver implements AgentDriver {
         if (signal.aborted) {
           return { content: '', cancelled: true };
         }
-        if (pendingContainmentWarning) {
-          const warnText = pendingContainmentWarning;
-          pendingContainmentWarning = undefined;
-          const warnCallId = `sandbox-warning-${this.id}-${Date.now()}`;
-          const warnTs = Date.now();
-          callbacks.onToolCall({
-            callId: warnCallId,
-            toolName: 'sandbox_warning',
-            status: 'done',
-            label: `Unconfined launch (${this.id}): running without OS sandbox`,
-            detail: warnText,
-            startedAt: warnTs,
-            finishedAt: warnTs,
-          });
-          callbacks.onToolResult(warnCallId, 'done', warnText);
-        }
         // Block new turns until any previously cancelled `session/prompt` settles (or is force-killed),
         // preventing single-flight rejection ("A prompt is already active") and dropped updates/permissions.
         if (pendingAbortedPrompts > 0) {
@@ -1218,61 +1870,107 @@ export class AcpAgentDriver implements AgentDriver {
           if (signal.aborted) {
             return { content: '', cancelled: true };
           }
-          if (closed || stopping || disconnected) {
-            throw new AcpHostError(
-              'prompt',
-              disconnected && !closed && !stopping
-                ? `ACP driver "${this.id}" disconnected${disconnectSuffix()}`
-                : `ACP session "${sessionOpts.sessionId}" is already closed`,
-            );
-          }
+          if (closed || stopping || disconnected) throw goneError('prompt');
           if (turnInFlight) {
             throw new AcpHostError('prompt', `ACP session "${sessionOpts.sessionId}" already has a turn in flight`);
           }
         }
         turnInFlight = true;
+        if (startedAnew) {
+          startedAnew = false;
+          try { callbacks.onStartedAnew?.(); } catch { /* isolate observer callback error */ }
+        }
         const turnInterruptAbort = new AbortController();
         const effectiveTurnSignal = AbortSignal.any([signal, turnInterruptAbort.signal]);
         activeCallbacks = callbacks;
         activeToolCalls.clear();
         activeTurnSignal = effectiveTurnSignal;
+        const userStopped = new AbortController();
+        activeStopSignal = userStopped.signal;
+        deliverLateText();
+        lastCallbacks = callbacks;
+        openRows.clear();
+        filesBefore.clear();
+        helpersAtWork = [];
+        helpersReadAt = 0;
+        paragraphDue = false;
         activeOutput = '';
         outputTruncated = false;
+        replyBegan = false;
         let cancelFallbackTimer: ReturnType<typeof setTimeout> | null = null;
         let hardCancelKillTimer: ReturnType<typeof setTimeout> | null = null;
-        let promptRpcId: number | undefined;
-        let promptSettled = false;
+        let silenceTimer: ReturnType<typeof setTimeout> | undefined;
+        /** Prompts of this turn the agent has not answered: the first, and those sent to steer it. */
+        const openPrompts = new Set<number>();
         let countedAbortedPrompt = false;
+        let turnUsage: DriverTurnUsage | undefined;
         let turnSettled = false;
         let abortHandled = false;
-        let resolveCancelFallback!: (res: DriverTurnResult) => void;
-        const cancelFallbackPromise = new Promise<DriverTurnResult>((r) => { resolveCancelFallback = r; });
+        let settle!: (how: DriverTurnResult | { readonly error: unknown }) => void;
+        const ended = new Promise<DriverTurnResult>((resolve, reject) => {
+          settle = (how) => {
+            if (turnSettled) return;
+            turnSettled = true;
+            openTurn?.close();
+            endOpenRows('error' in how ? 'error' : how.cancelled ? 'cancelled' : 'done');
+            if ('error' in how) reject(how.error);
+            else resolve(how);
+          };
+        });
+        // The turn may be over before anyone waits for its end.
+        ended.catch(() => {});
+        endTurn = (error) => {
+          // A stopped turn ends as such, once its program is gone.
+          if (!abortHandled) settle({ error });
+        };
+        const resultNow = (cancelled: boolean): DriverTurnResult => ({
+          content: activeOutput,
+          cancelled,
+          ...(turnUsage ? { usage: turnUsage } : {}),
+        });
         const clearHardCancelKillTimer = (): void => {
           if (hardCancelKillTimer) {
             clearTimeout(hardCancelKillTimer);
             hardCancelKillTimer = null;
           }
         };
-        const onAbort = (): void => {
-          if (abortHandled) return;
+        const settleWithoutProgram = (isForced: boolean): void => {
+          void endProgram(isForced).then(() => settle(resultNow(true)));
+        };
+        const stopTurn = (isForced: boolean): void => {
+          if (abortHandled) {
+            if (isForced) settleWithoutProgram(true);
+            return;
+          }
           abortHandled = true;
+          if (traits?.stopLimitMs !== undefined) isReplaced = true;
           turnInterruptAbort.abort();
+          userStopped.abort();
+          lastCallbacks = null;
           permissionWire.cancelAllPending('ACP turn aborted');
           writeMsg({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: acpSessionId } });
-          if (!cancelFallbackTimer) {
+          // The prompt may have its answer already. None comes for the work that goes on.
+          if (isForced || openTurn?.isHeld) {
+            settleWithoutProgram(isForced);
+            return;
+          }
+          if (traits?.stopLimitMs !== undefined) {
+            cancelFallbackTimer = setTimeout(() => settleWithoutProgram(false), traits.stopLimitMs);
+            unrefTimer(cancelFallbackTimer);
+          } else {
             cancelFallbackTimer = setTimeout(() => {
-              if (!promptSettled && !countedAbortedPrompt) {
+              if (openPrompts.size > 0 && !countedAbortedPrompt) {
                 countedAbortedPrompt = true;
                 pendingAbortedPrompts += 1;
                 // Bound hung-cancel teardown: if the child still ignores `session/cancel`,
                 // evict the leaked RPC entry and terminate the wedged child so the session never wedges forever.
                 hardCancelKillTimer = setTimeout(() => {
                   hardCancelKillTimer = null;
-                  if (promptSettled) return;
-                  if (promptRpcId !== undefined) {
-                    const leaked = pending.get(promptRpcId);
+                  if (openPrompts.size === 0) return;
+                  for (const rpcId of [...openPrompts]) {
+                    const leaked = pending.get(rpcId);
                     if (leaked) {
-                      pending.delete(promptRpcId);
+                      pending.delete(rpcId);
                       if (leaked.timer) clearTimeout(leaked.timer);
                       leaked.onSettle?.();
                       leaked.reject(new AcpHostError('prompt', `ACP driver "${this.id}" hung after session/cancel`));
@@ -1283,97 +1981,220 @@ export class AcpAgentDriver implements AgentDriver {
                   permissionWire.dispose('ACP process hung after session/cancel');
                   notifyAbortedPromptDrainWaiters();
                   if (!closed && !stopping) {
-                    void stopChildGracefully(proc, { graceMs: ACP_CHILD_GRACE_MS, forcedExitMs: ACP_CHILD_FORCED_EXIT_MS }).catch(() => {});
+                    void stopChildGracefully(proc, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: ACP_CHILD_FORCED_EXIT_MS }).catch(() => {});
                   }
                 }, 5_000);
                 unrefTimer(hardCancelKillTimer);
               }
-              turnSettled = true;
-              resolveCancelFallback({ content: activeOutput, cancelled: true });
+              settle(resultNow(true));
             }, 2_000);
             unrefTimer(cancelFallbackTimer);
           }
         };
-        activeTurnInterruptFn = onAbort;
+        const onAbort = (): void => stopTurn(false);
+        stopActiveTurn = stopTurn;
         signal.addEventListener('abort', onAbort, { once: true });
         try {
-          const effectivePrompt = handoffPrefix ? `${handoffPrefix}${prompt}` : prompt;
-          handoffPrefix = '';
-          const promptPromise = request(
-            'session/prompt',
-            {
-              sessionId: acpSessionId,
-              prompt: [{ type: 'text', text: effectivePrompt }],
-            },
-            undefined,
-            () => {
-              promptSettled = true;
-              clearHardCancelKillTimer();
-              if (countedAbortedPrompt) {
-                countedAbortedPrompt = false;
-                pendingAbortedPrompts = Math.max(0, pendingAbortedPrompts - 1);
-                notifyAbortedPromptDrainWaiters();
-              }
-            },
-            false,
-            (rpcId) => {
-              promptRpcId = rpcId;
-            },
-          ).then(
-            (rawRes) => {
-              const res = asRecord(rawRes);
-              const stopReason = String(res?.['stopReason'] ?? 'end_turn');
-              const usage = mapAcpUsage(res?.['usage']);
-              if (usage && !turnSettled && !effectiveTurnSignal.aborted) {
-                try { callbacks.onUsage?.(usage); } catch { /* isolate observer callback error */ }
-              }
-              turnSettled = true;
-              return {
-                content: activeOutput,
-                cancelled: effectiveTurnSignal.aborted || stopReason === 'cancelled',
-                ...(usage ? { usage } : {}),
-              } as DriverTurnResult;
-            },
-            (err) => {
-              if (effectiveTurnSignal.aborted && !disconnected && !closed && !stopping) {
-                turnSettled = true;
-                return { content: activeOutput, cancelled: true } as DriverTurnResult;
-              }
-              throw err;
-            },
-          );
-          // Prevent unhandled rejection if `cancelFallbackPromise` wins the race and child disconnects later
-          promptPromise.catch(() => {});
-          const result = await Promise.race([promptPromise, cancelFallbackPromise]);
-          if (!result.cancelled) {
-            turnsCompleted += 1;
+          if (!hasBegun && this.options.beforeFirstPrompt) {
+            await this.options.beforeFirstPrompt(effectiveTurnSignal);
+            if (effectiveTurnSignal.aborted) return { content: '', cancelled: true };
+            if (closed || stopping || disconnected) throw goneError('prompt');
           }
-          return result;
+          // The agent takes one of its own commands only when nothing stands before it: the rest waits.
+          const typed = programCommand(prompt);
+          const ownCommand = typed !== undefined && (commands === undefined || commands.some(({ name }) => name === typed.name));
+          const sentNotes = ownCommand ? '' : startNotes;
+          // Due again if the agent refuses the prompt that carries them.
+          const sentPrefix = ownCommand ? '' : handoffPrefix;
+          const effectivePrompt = `${sentNotes ? `${sentNotes}\n\n` : ''}${sentPrefix}${prompt}`;
+          if (longWork) {
+            openTurn = new OpenTurn({
+              work: longWork,
+              sessionId: acpSessionId,
+              startedAt,
+              calls: activeToolCalls,
+              isAsking,
+              heardAt: () => heardAt,
+              hasEarlierCommand: () => leftCommands.size > 0,
+              showHelper,
+              leaveCommand: (callId, isExpected) => {
+                const call = activeToolCalls.get(callId);
+                if (!call) return;
+                leftCommands.set(callId, { call, heardAt: Date.now(), isExpected });
+                if (openRows.delete(callId)) callbacks.onToolResult(callId, 'done', 'Still running in the background');
+              },
+              finish: ({ isCancelled, needsNewProgram }) => {
+                if (needsNewProgram) isReplaced = true;
+                settle(resultNow(isCancelled));
+              },
+            });
+          }
+          /** The turn ends with the prompt sent last. */
+          let lastPrompt = 0;
+          let wentOn = false;
+          let quietSince = Date.now();
+          const failWith = (failure: AcpPromptFailure): void => {
+            isReplaced = true;
+            if (failure.losesConversation) isConversationLost = true;
+            settle({ error: new Error(failure.message) });
+          };
+          /** The agent has answered the prompt sent last. */
+          const promptAnswered = (stopReason: string): void => {
+            const isCancelled = effectiveTurnSignal.aborted || stopReason === 'cancelled';
+            if (!isCancelled) {
+              const failure = openTurn?.outcome(stopReason);
+              if (failure?.goOnWith && !wentOn) {
+                wentOn = true;
+                try { callbacks.onRetry?.({ reason: failure.message }); } catch { /* isolate observer callback error */ }
+                if (sendPrompt(failure.goOnWith, undefined, false)) return;
+              }
+              if (failure) {
+                failWith(failure);
+                return;
+              }
+              const unfinished = acpUnfinishedReason(stopReason);
+              if (unfinished) {
+                settle({ error: new Error(unfinished) });
+                return;
+              }
+            }
+            if (openTurn && !effectiveTurnSignal.aborted) void openTurn.promptAnswered(isCancelled);
+            else settle(resultNow(isCancelled));
+          };
+          /** True when the prompt was written and waits for its answer. */
+          const sendPrompt = (text: string, attachments: readonly AttachmentRecord[] | undefined, isFirst: boolean): boolean => {
+            let sentId: number | undefined;
+            const promptNumber = ++lastPrompt;
+            quietSince = Date.now();
+            reports?.promptSent();
+            version2?.promptSent();
+            openTurn?.promptSending();
+            request(
+              'session/prompt',
+              { sessionId: acpSessionId, prompt: acpPromptBlocks(text, attachments, promptCaps, this.id === 'antigravity') },
+              undefined,
+              () => {
+                if (sentId !== undefined) openPrompts.delete(sentId);
+                if (openPrompts.size > 0) return;
+                clearHardCancelKillTimer();
+                if (countedAbortedPrompt) {
+                  countedAbortedPrompt = false;
+                  pendingAbortedPrompts = Math.max(0, pendingAbortedPrompts - 1);
+                  notifyAbortedPromptDrainWaiters();
+                }
+              },
+              false,
+              (rpcId) => {
+                sentId = rpcId;
+                openPrompts.add(rpcId);
+              },
+            ).then(
+              (rawRes) => {
+                const res = asRecord(rawRes);
+                const usage = mapAcpUsage(res?.['usage'], traits?.countsCachedApart);
+                if (usage && !turnSettled && !effectiveTurnSignal.aborted) {
+                  const total = usageWithPrompt(turnUsage, usage);
+                  turnUsage = total;
+                  try { callbacks.onUsage?.(total); } catch { /* isolate observer callback error */ }
+                }
+                // What an earlier prompt ended with does not count once a later one steers the turn.
+                if (promptNumber === lastPrompt && !turnSettled) promptAnswered(String(res?.['stopReason'] ?? 'end_turn'));
+              },
+              (err: unknown) => {
+                if (abortHandled && !closed && !stopping) {
+                  if (disconnected) settleWithoutProgram(false);
+                  else settle(resultNow(true));
+                  return;
+                }
+                if (isFirst && err instanceof AcpRequestError && !replyBegan) {
+                  if (sentPrefix) handoffPrefix = sentPrefix;
+                  if (sentNotes) startNotes = sentNotes;
+                  try { callbacks.onPromptRefused?.(); } catch { /* isolate observer callback error */ }
+                }
+                if (promptNumber !== lastPrompt || turnSettled) return;
+                if (wentOn) isReplaced = true;
+                settle({ error: err });
+              },
+            );
+            return sentId !== undefined && pending.has(sentId);
+          };
+          if (sendPrompt(effectivePrompt, callbacks.attachments, true)) {
+            if (sentPrefix) handoffPrefix = '';
+            if (sentNotes) startNotes = '';
+            try { callbacks.onPromptSent?.(); } catch { /* isolate observer callback error */ }
+          }
+          steerWithPrompt = (text, attachments) => !turnSettled && sendPrompt(text, attachments, false);
+          const { silenceLimitMs } = this.options;
+          if (silenceLimitMs !== undefined) {
+            const isPaused = (): boolean => openTurn?.isHeld === true || openTurn?.hasHelpers === true || isAsking()
+              || [...activeToolCalls.values()].some((call) => !acpFinalStatus(call.status) && longWork?.outlivesPrompt(call) !== 'daemon');
+            let marks: readonly string[] = [];
+            const watchSilence = async (): Promise<void> => {
+              const checkedAt = Date.now();
+              const left = Math.max(quietSince, heardAt) + silenceLimitMs - checkedAt;
+              let goesOn = left > 0 || isPaused();
+              const unseen = goesOn ? undefined : await openTurn?.unseenWork();
+              if (turnSettled) return;
+              if (!goesOn) {
+                goesOn = heardAt > checkedAt || quietSince > checkedAt || isPaused()
+                  || (unseen !== undefined && (unseen.isBusy || unseen.marks.some((mark) => !marks.includes(mark))));
+                marks = unseen?.marks ?? [];
+              }
+              if (goesOn) {
+                if (left <= 0) quietSince = Date.now();
+                const pauseMs = Math.min(left > 0 ? left : silenceLimitMs, 60_000);
+                const pausedAt = Date.now();
+                silenceTimer = setTimeout(() => {
+                  // A computer that slept in between is not a silent agent.
+                  if (Date.now() - pausedAt > pauseMs + 10_000) quietSince = Date.now();
+                  void watchSilence();
+                }, pauseMs);
+                unrefTimer(silenceTimer);
+                return;
+              }
+              isReplaced = true;
+              writeMsg({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: acpSessionId } });
+              const outcome = openTurn?.unansweredOutcome();
+              if (outcome === 'completed' && !unseen) {
+                settle(resultNow(false));
+                return;
+              }
+              const minutes = Math.round(silenceLimitMs / 60_000);
+              failWith(outcome !== undefined && outcome !== 'completed' ? outcome : {
+                message: `Nothing has come from ${this.displayName} in ${minutes} minutes, so this reply was given up. Write again to go on: the agent is opened anew with this conversation.`,
+              });
+            };
+            void watchSilence();
+          }
+          const result = await ended;
+          if (result.cancelled) return result;
+          turnsCompleted += 1;
+          const model = result.usage && await longWork?.usedModel(acpSessionId).catch(() => undefined);
+          return result.usage && model ? { ...result, usage: { ...result.usage, model } } : result;
         } finally {
+          clearTimeout(silenceTimer);
+          openTurn?.close();
+          openTurn = undefined;
+          endTurn = null;
+          openRows.clear();
           if (cancelFallbackTimer) {
             clearTimeout(cancelFallbackTimer);
             cancelFallbackTimer = null;
           }
-          if (activeTurnInterruptFn === onAbort) {
-            activeTurnInterruptFn = null;
-          }
+          stopActiveTurn = null;
           signal.removeEventListener('abort', onAbort);
           turnInterruptAbort.abort();
-          permissionWire.cancelAllPending('ACP turn ended');
+          noteBegun();
+          steerWithPrompt = null;
+          if (!this.options.lateRequests || isNonOwnerSession) permissionWire.cancelAllPending('ACP turn ended');
           activeCallbacks = null;
           activeTurnSignal = null;
+          activeStopSignal = null;
           turnInFlight = false;
         }
       },
-      steer: async (prompt: string) => {
-        if (closed || stopping || disconnected) {
-          throw new AcpHostError(
-            'prompt',
-            disconnected && !closed && !stopping
-              ? `ACP driver "${this.id}" disconnected${disconnectSuffix()}`
-              : `ACP session "${sessionOpts.sessionId}" is closed`,
-          );
-        }
+      steer: async (prompt: string, attachments?: readonly AttachmentRecord[]) => {
+        if (closed || stopping || disconnected) throw goneError('prompt');
         if (pendingAbortedPrompts > 0) {
           throw new AcpHostError(
             'prompt',
@@ -1381,101 +2202,46 @@ export class AcpAgentDriver implements AgentDriver {
           );
         }
         if (!turnInFlight) {
-          throw new AcpHostError(
-            'prompt',
-            `Cannot steer ACP session "${sessionOpts.sessionId}": no active turn in flight`,
-          );
+          throw new SteerNotPossibleError(`Cannot steer ACP session "${sessionOpts.sessionId}": no active turn in flight`);
         }
         const trimmed = prompt.trim();
         if (!trimmed) {
           throw new AcpHostError('prompt', 'Steer message cannot be empty');
         }
+        if (promptSteers) {
+          await begun;
+          // The agent takes no message while a request of its own waits for an answer.
+          if (isAsking() || activeStopSignal?.aborted ||!steerWithPrompt?.(trimmed, attachments)) {
+            throw new SteerNotPossibleError(`${this.displayName} cannot take a message right now`);
+          }
+          return;
+        }
         if (!supportsSteer) {
-          throw new AcpHostError(
-            'prompt',
-            `ACP agent "${this.displayName}" does not advertise steer capability`,
-          );
+          throw new SteerNotPossibleError(`ACP agent "${this.displayName}" does not advertise steer capability`);
         }
         await request(
           'session/steer',
           {
             sessionId: acpSessionId,
-            prompt: [{ type: 'text', text: trimmed }],
+            prompt: acpPromptBlocks(trimmed, attachments, promptCaps, this.id === 'antigravity'),
           },
           handshakeTimeoutMs,
         );
       },
-      rollback: async (turns: number): Promise<boolean> => {
-        if (closed || stopping || disconnected) {
-          throw new AcpHostError(
-            'session',
-            disconnected && !closed && !stopping
-              ? `ACP driver "${this.id}" disconnected${disconnectSuffix()}`
-              : `ACP session "${sessionOpts.sessionId}" is closed`,
-          );
-        }
-        if (turnInFlight || pendingAbortedPrompts > 0) {
-          throw new AcpHostError(
-            'session',
-            `ACP session "${sessionOpts.sessionId}" cannot roll back while a turn is in flight`,
-          );
-        }
-        if (!Number.isFinite(turns)) {
-          throw new AcpHostError('session', `Invalid rollback turn count: ${turns}`);
-        }
-        const requested = Math.floor(turns);
-        if (requested <= 0) return true;
-        if (!supportsRollback) {
-          return false;
-        }
-        try {
-          const rawRes = await request(
-            'session/rollback',
-            { sessionId: acpSessionId, turns: requested },
-            handshakeTimeoutMs,
-          );
-          const rec = asRecord(rawRes);
-          if (rec && rec['ok'] === false) {
-            return false;
-          }
-          turnsCompleted = Math.max(0, turnsCompleted - requested);
-          return true;
-        } catch (err) {
-          if (closed || stopping || disconnected) throw err;
-          if (isAcpMethodUnsupportedError(err)) return false;
-          throw err;
-        }
-      },
       setModel: async (model: string) => {
-        if (closed || stopping || disconnected) {
-          throw new AcpHostError(
-            'session',
-            disconnected && !closed && !stopping
-              ? `ACP driver "${this.id}" disconnected${disconnectSuffix()}`
-              : `ACP session "${sessionOpts.sessionId}" is closed`,
-          );
-        }
-        try {
-          await request('session/set_config_option', {
-            sessionId: acpSessionId,
-            configId: 'model',
-            value: model,
-          }, handshakeTimeoutMs);
-        } catch (err) {
-          if (closed || stopping || disconnected) throw err;
-          await request('session/set_model', {
-            sessionId: acpSessionId,
-            modelId: model,
-          }, handshakeTimeoutMs);
-        }
+        if (closed || stopping || disconnected) throw goneError('session');
+        await applyModel(model);
       },
-      interrupt: async () => {
-        if (activeTurnInterruptFn) {
-          activeTurnInterruptFn();
-        } else {
-          permissionWire.cancelAllPending('ACP turn interrupted');
-          writeMsg({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: acpSessionId } });
+      interrupt: async (stopOptions) => {
+        const isForced = stopOptions?.isForced === true;
+        if (stopActiveTurn) {
+          stopActiveTurn(isForced);
+          return;
         }
+        permissionWire.cancelAllPending('ACP turn interrupted');
+        writeMsg({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: acpSessionId } });
+        // The agent may not have answered the prompt of the turn stopped before.
+        if ((isForced && pendingAbortedPrompts > 0) || await isWorkingByItself().catch(() => true)) await endProgram(isForced);
       },
       stop: async () => {
         if (stopPromise) return stopPromise;
@@ -1488,6 +2254,10 @@ export class AcpAgentDriver implements AgentDriver {
           await stopChildGracefully(proc, {
             cancel: async () => {
               if (sid && !disconnected) {
+                if (this.options.onlyListsModels && canDelete) {
+                  await request('session/delete', { sessionId: sid }, ACP_DELETE_TIMEOUT_MS, undefined, true).catch(() => {});
+                  return;
+                }
                 try {
                   await request('session/close', { sessionId: sid }, ACP_CHILD_GRACE_MS, undefined, true);
                 } catch {
@@ -1495,7 +2265,7 @@ export class AcpAgentDriver implements AgentDriver {
                 }
               }
             },
-            graceMs: ACP_CHILD_GRACE_MS,
+            graceMs: PROGRAM_STOP_GRACE_MS,
             forcedExitMs: ACP_CHILD_FORCED_EXIT_MS,
           });
           closed = true;

@@ -86,6 +86,37 @@ describe('driver-acp', () => {
     await session.stop();
   });
 
+  test('an agent of protocol version 2 ends its reply with a report, after it has answered the prompt', async () => {
+    const received: string[] = [];
+    let isSignedIn = false;
+    const driver = new AcpAgentDriver({
+      command: ['fake-acp'],
+      spawnImpl: () => createFakeAcpProcess((msg, emit) => {
+        const report = (update: Record<string, unknown>): void => emit({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-2', update } });
+        received.push(String(msg['method']));
+        if (msg['method'] === 'initialize') {
+          emit({ jsonrpc: '2.0', id: msg['id'], result: { protocolVersion: 2, info: { name: 'fake' }, authMethods: [{ methodId: 'browser', name: 'Browser' }], capabilities: { session: {} } } });
+        } else if (msg['method'] === 'auth/login') {
+          isSignedIn = true;
+          emit({ jsonrpc: '2.0', id: msg['id'], result: {} });
+        } else if (msg['method'] === 'session/new') {
+          emit({ jsonrpc: '2.0', id: msg['id'], ...(isSignedIn ? { result: { sessionId: 'acp-2' } } : { error: { code: -32000, message: 'Sign in' } }) });
+        } else if (msg['method'] === 'session/prompt') {
+          emit({ jsonrpc: '2.0', id: msg['id'], result: { messageId: 'user-1' } });
+          report({ sessionUpdate: 'state_update', state: 'running' });
+          report({ sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'One' } });
+          report({ sessionUpdate: 'agent_message', messageId: 'm1', content: [{ type: 'text', text: 'One two' }] });
+          report({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' });
+        }
+      }),
+    });
+    const session = await driver.startSession({ sessionId: 's2', cwd: '/tmp' });
+    const callbacks = { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true };
+    expect((await session.sendTurn('Hi', callbacks, new AbortController().signal)).content).toBe('One two');
+    expect(received).toEqual(['initialize', 'session/new', 'auth/login', 'session/new', 'session/prompt']);
+    await session.stop();
+  });
+
   test('runnerCeilingRefusal and AcpAgentDriver fail closed on prototype-key kinds and evaluation errors', async () => {
     const protoRefusal = runnerCeilingRefusal(
       { tools: ['read'], workingDirectory: '/tmp' },
@@ -596,9 +627,9 @@ describe('driver-acp', () => {
 
     // 1. Stale ask with emitCancelledOnWrite (from cancelAllPending) superseded by a new live ask reusing rpcId=42
     const wire1 = new AcpPermissionWire({ onRefused: (reason, rpcId) => refused.push({ reason, rpcId }) });
-    const oldHandle = wire1.observeIncoming(42, 'tc-old');
+    const oldHandle = wire1.observeIncoming(42);
     wire1.cancelAllPending('ACP turn aborted');
-    const liveHandle = wire1.observeIncoming(42, 'tc-new');
+    const liveHandle = wire1.observeIncoming(42);
 
     const staleWrite = oldHandle.write(send);
     expect(staleWrite.sent).toBe(false);
@@ -616,13 +647,13 @@ describe('driver-acp', () => {
     // 2. Over-capacity ask superseded by a new live ask on the same rpcId after capacity frees up
     sentFrames.length = 0;
     const wire2 = new AcpPermissionWire({ maxPending: 1, onRefused: (reason, rpcId) => refused.push({ reason, rpcId }) });
-    const slotHolder = wire2.observeIncoming(1, 'tc-slot');
-    const overCapHandle = wire2.observeIncoming(2, 'tc-over');
+    const slotHolder = wire2.observeIncoming(1);
+    const overCapHandle = wire2.observeIncoming(2);
     slotHolder.bindDecision(allowResult);
     expect(slotHolder.write(send).sent).toBe(true);
     sentFrames.length = 0;
 
-    const liveOnTwo = wire2.observeIncoming(2, 'tc-live-2');
+    const liveOnTwo = wire2.observeIncoming(2);
     const overWrite = overCapHandle.write(send);
     expect(overWrite.sent).toBe(false);
     expect(overWrite.cancelledByFence).toBe(true);
@@ -739,6 +770,8 @@ describe('driver-acp', () => {
       id: 'acp',
       displayName: 'ACP R15',
       command: ['stub-acp'],
+      // As the Antigravity driver sets it.
+      cancelOtherSessions: true,
       spawnImpl: () => {
         let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
         const enc = new TextEncoder();
@@ -896,8 +929,13 @@ describe('driver-acp', () => {
     expect(deltas).toEqual(['OWN-DELTA']);
     expect(rpcReplies.get(501)).toEqual({ outcome: { outcome: 'selected', optionId: 'allow-1' } });
 
-    // None of the cancelled/canceled/DECLINED/Aborted tool_call_update events emitted onToolCall({ status: 'running' })
-    expect(toolCalls).toEqual([]);
+    // Steps that arrive already cancelled are shown as cancelled, never as running
+    expect(toolCalls).toEqual([
+      { callId: 'tc-1', status: 'cancelled' },
+      { callId: 'tc-2', status: 'cancelled' },
+      { callId: 'tc-3', status: 'cancelled' },
+      { callId: 'tc-4', status: 'cancelled' },
+    ]);
     expect(toolResults).toEqual([
       { callId: 'tc-1', status: 'cancelled', detail: 'User rejected' },
       { callId: 'tc-2', status: 'cancelled', detail: 'Run cmd' },
@@ -963,7 +1001,7 @@ describe('driver-acp', () => {
     expect(getStopGenMap(host).size).toBe(0);
   });
 
-  test('AcpAgentDriver enforces requireOsContainment boundary and upgrades host sandboxPolicy to contain', async () => {
+  test('AcpAgentDriver runs the agent uncontained unless requireOsContainment requires a sandbox', async () => {
     const capturedOpts: Array<{ readonly boundary?: string | undefined; readonly sandboxPolicy?: string | undefined }> = [];
     const makeFakeSpawnContained = (): NonNullable<ConstructorParameters<typeof AcpAgentDriver>[0]>['spawnContainedImpl'] =>
       ((_cmd, opts) => {
@@ -977,16 +1015,15 @@ describe('driver-acp', () => {
       spawnContainedImpl: makeFakeSpawnContained(),
     });
     await expect(defaultDriver.startSession({ sessionId: 's_def', cwd: '/tmp' })).rejects.toThrow('stopped_after_capture');
-    expect(capturedOpts.at(-1)).toEqual({ boundary: 'host-allowed', sandboxPolicy: 'contain' });
+    expect(capturedOpts.at(-1)).toEqual({ boundary: 'host-allowed', sandboxPolicy: 'host' });
 
-    // Static requireOsContainment: true => boundary 'required' and upgrades 'host' to 'contain'
+    // Static requireOsContainment: true => contained, or it does not start
     const strictDriver = new AcpAgentDriver({
       command: ['echo', 'acp'],
       requireOsContainment: true,
-      sandboxPolicy: 'host',
       spawnContainedImpl: makeFakeSpawnContained(),
     });
-    await expect(strictDriver.startSession({ sessionId: 's_strict', cwd: '/tmp', sandboxPolicy: 'host' })).rejects.toThrow('stopped_after_capture');
+    await expect(strictDriver.startSession({ sessionId: 's_strict', cwd: '/tmp' })).rejects.toThrow('stopped_after_capture');
     expect(capturedOpts.at(-1)).toEqual({ boundary: 'required', sandboxPolicy: 'contain' });
 
     // Dynamic predicate requireOsContainment: () => boolean honors live policy state

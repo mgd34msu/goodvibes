@@ -1,15 +1,13 @@
 import { describe, expect, test } from 'bun:test';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  AcpAgentDriver,
-  AcpHostError,
   createAcpStdioHost,
   runnerCeilingRefusal,
 } from './index.ts';
 
-describe('driver-acp patch ceiling, HTTP MCP SSRF, and wrapped Antigravity command guards', () => {
+describe('driver-acp patch ceiling and HTTP MCP SSRF guards', () => {
   test('runnerCeilingRefusal blocks timestamp/tab/dev-null patch escapes and nested object diff escapes', () => {
     const base = mkdtempSync(join(tmpdir(), 'gv-acp-d4-01-'));
     try {
@@ -103,28 +101,5 @@ describe('driver-acp patch ceiling, HTTP MCP SSRF, and wrapped Antigravity comma
     expect(okReply.error).toBeUndefined();
     expect(okReply.result?.sessionId).toBe('s-mcp-1');
     host.dispose();
-  });
-
-  test('AcpAgentDriver refuses wrapped env/symlink commands targeting paused Antigravity binary', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gv-acp-d4-32-'));
-    try {
-      const ws = join(dir, 'ws');
-      mkdirSync(ws, { recursive: true });
-      const cliBin = join(dir, 'cli');
-      writeFileSync(cliBin, '#!/bin/sh\nexit 0\n');
-      chmodSync(cliBin, 0o755);
-      const agyLink = join(dir, 'agy');
-      symlinkSync(cliBin, agyLink);
-      const wrapperLink = join(dir, 'wrapper');
-      symlinkSync(agyLink, wrapperLink);
-
-      const envWrapped = new AcpAgentDriver({ command: ['env', 'agy', 'acp'] });
-      await expect(envWrapped.startSession({ sessionId: 's-agy-env', cwd: ws })).rejects.toBeInstanceOf(AcpHostError);
-
-      const symlinkWrapped = new AcpAgentDriver({ command: [wrapperLink, 'acp'] });
-      await expect(symlinkWrapped.startSession({ sessionId: 's-agy-sym', cwd: ws })).rejects.toBeInstanceOf(AcpHostError);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 });

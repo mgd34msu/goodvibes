@@ -1,14 +1,16 @@
 import { isAbsolute } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { ApprovalScope } from '@goodvibes/contracts';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   FORBIDDEN_MCP_RECORD_KEYS,
   isForbiddenMcpEnvName,
-  redactLocalText,
   type DriverMcpServerSpec,
 } from '@goodvibes/driver-core';
 import { isCloudMetadataHost } from '@goodvibes/sandbox';
 import {
   ACP_PROTOCOL_VERSION,
+  asRecord,
   mapPermissionOutcome,
   PERMISSION_OPTIONS,
   type AcpPermissionOption,
@@ -43,8 +45,17 @@ export interface AcpHostPermissionRequest {
   readonly kind?: string | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
   readonly options?: readonly AcpPermissionOption[] | undefined;
+  /** The answers that work for this card; only those are offered to the editor. */
+  readonly scopes?: readonly ApprovalScope[] | undefined;
   readonly timeoutMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
+}
+
+export interface AcpHostPermissionAnswer {
+  readonly approved: boolean;
+  readonly scope: ApprovalScope;
+  /** The option the editor picked. */
+  readonly optionId?: string | undefined;
 }
 
 export type AcpPromptOutcome =
@@ -66,7 +77,7 @@ export interface AcpHostTurnHandler {
     onToolUpdate?: (update: AcpHostToolUpdate) => void,
     extra?: {
       readonly onThinkingDelta?: ((text: string) => void) | undefined;
-      readonly requestPermission?: ((req: AcpHostPermissionRequest) => Promise<{ readonly approved: boolean; readonly scope: ApprovalScope }>) | undefined;
+      readonly requestPermission?: ((req: AcpHostPermissionRequest) => Promise<AcpHostPermissionAnswer>) | undefined;
       readonly signal?: AbortSignal | undefined;
     },
   ): Promise<AcpPromptOutcome>;
@@ -74,7 +85,7 @@ export interface AcpHostTurnHandler {
 
 export interface AcpStdioHostHandle {
   handleLine(raw: string): Promise<void>;
-  requestPermission(req: AcpHostPermissionRequest): Promise<{ readonly approved: boolean; readonly scope: ApprovalScope }>;
+  requestPermission(req: AcpHostPermissionRequest): Promise<AcpHostPermissionAnswer>;
   dispose(): Promise<void>;
 }
 
@@ -90,19 +101,44 @@ interface ActivePromptState {
   readonly abortController: AbortController;
 }
 
-function asRecord(v: unknown): Record<string, unknown> | null {
-  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-}
-
 const MAX_ACP_HOST_ERROR_CHARS = 512;
 
 function sanitizeDriverErrorText(raw: unknown): string {
-  const str = raw instanceof Error ? raw.message : String(raw ?? '');
-  const redacted = redactLocalText(str).trim();
-  return redacted.length <= MAX_ACP_HOST_ERROR_CHARS ? redacted : `${redacted.slice(0, MAX_ACP_HOST_ERROR_CHARS - 3)}...`;
+  const str = (raw instanceof Error ? raw.message : String(raw ?? '')).trim();
+  return str.length <= MAX_ACP_HOST_ERROR_CHARS ? str : `${str.slice(0, MAX_ACP_HOST_ERROR_CHARS - 3)}...`;
 }
 
 const FORBIDDEN_RECORD_KEYS = FORBIDDEN_MCP_RECORD_KEYS;
+
+/**
+ * The words of a prompt. Text and file links are what every ACP agent has to accept; the other
+ * block types are not advertised, so they are refused rather than dropped.
+ */
+function promptText(
+  blocks: readonly unknown[],
+): { readonly ok: true; readonly text: string } | { readonly ok: false; readonly message: string } {
+  const lines: string[] = [];
+  for (const block of blocks) {
+    const b = (block && typeof block === 'object' ? block : {}) as {
+      type?: unknown; text?: unknown; name?: unknown; uri?: unknown;
+    };
+    if (b.type === 'text') {
+      if (typeof b.text === 'string') lines.push(b.text);
+    } else if (b.type === 'resource_link' && typeof b.uri === 'string') {
+      let target = b.uri;
+      if (target.startsWith('file://')) {
+        // A file address naming another host has no path here; it stays as sent.
+        try { target = fileURLToPath(target); } catch { /* keep the uri */ }
+      }
+      const name = typeof b.name === 'string' && b.name ? b.name : target.split(/[/\\]/).filter(Boolean).pop() ?? target;
+      lines.push(`${name}: ${target}`);
+    } else {
+      return { ok: false, message: `Unsupported prompt content: "${String(b.type ?? 'unknown')}"` };
+    }
+  }
+  const text = lines.join('\n').trim();
+  return text ? { ok: true, text } : { ok: false, message: 'The prompt is empty' };
+}
 
 function parseSessionMcpServers(
   rawList: unknown,
@@ -346,8 +382,16 @@ export function createAcpStdioHost(
 
   const requestPermission = async (
     req: AcpHostPermissionRequest,
-  ): Promise<{ readonly approved: boolean; readonly scope: ApprovalScope }> => {
-    const options = req.options && req.options.length > 0 ? req.options : PERMISSION_OPTIONS;
+  ): Promise<AcpHostPermissionAnswer> => {
+    const offered = req.scopes;
+    // The editor knows one lasting answer: it stands for the widest one kept for this session.
+    const lasting = offered?.find((s) => s !== 'once');
+    const options = (req.options && req.options.length > 0 ? req.options : PERMISSION_OPTIONS).filter((o) => {
+      if (!offered) return true;
+      if (o.kind === 'allow_once') return offered.includes('once');
+      if (o.kind === 'allow_always' || o.kind === 'reject_always') return lasting !== undefined;
+      return true;
+    });
     try {
       const result = await requestClient(
         'session/request_permission',
@@ -365,7 +409,14 @@ export function createAcpStdioHost(
         req.timeoutMs ?? defaultPermissionTimeoutMs,
         req.signal,
       );
-      return mapPermissionOutcome(result, options);
+      const answer = mapPermissionOutcome(result, options);
+      const picked = asRecord(asRecord(result)?.['outcome'])?.['optionId'];
+      const optionId = options.find((o) => o.optionId === picked)?.optionId;
+      return {
+        approved: answer.approved,
+        scope: answer.scope === 'session' && lasting ? lasting : answer.scope,
+        ...(optionId !== undefined ? { optionId } : {}),
+      };
     } catch {
       // Fail closed on timeout, cancel, or client disconnect
       return { approved: false, scope: 'once' };
@@ -422,7 +473,7 @@ export function createAcpStdioHost(
               id,
               result: {
                 protocolVersion: negotiatedVer,
-                agentInfo: { name: 'GoodVibes', version: '4.3.0' },
+                agentInfo: { name: 'GoodVibes', version: GOODVIBES_VERSION },
                 agentCapabilities: {
                   loadSession: Boolean(handler.loadSession),
                   promptCapabilities: {
@@ -568,11 +619,12 @@ export function createAcpStdioHost(
             }
             return;
           }
-          const blocks = Array.isArray(params['prompt']) ? params['prompt'] : [];
-          const prompt = blocks
-            .map((b) => (b && typeof b === 'object' && typeof (b as { text?: unknown }).text === 'string' ? (b as { text: string }).text : ''))
-            .join('\n')
-            .trim();
+          const read = promptText(Array.isArray(params['prompt']) ? params['prompt'] : []);
+          if (!read.ok) {
+            if (id !== undefined) send({ jsonrpc: '2.0', id, error: { code: -32602, message: read.message } });
+            return;
+          }
+          const prompt = read.text;
 
           const state: ActivePromptState = {
             phase: 'running',

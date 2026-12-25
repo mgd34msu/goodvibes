@@ -1,6 +1,6 @@
 # Terminal App (TUI) Guide
 
-GoodVibes v4.3.0 ships a single unified terminal application (`goodvibes`) backed by a 2D cell-grid ANSI compositor with frame coalescing, borderless workspace modals, **71 declarative slash commands**, mouse and Kitty keyboard support, and a shared WebSocket daemon connection.
+GoodVibes v4.3.0 ships a single unified terminal application (`goodvibes`) backed by a 2D cell-grid ANSI compositor with frame coalescing, borderless workspace modals, **73 declarative slash commands**, mouse and Kitty keyboard support, and a shared WebSocket daemon connection.
 
 ---
 
@@ -29,14 +29,14 @@ goodvibes --standalone       # Isolated ephemeral in-process daemon (no shared s
 - **Search**: `Ctrl+F` also finds text inside closed rows, folded agents and the ends of long output. `Enter` opens the row the search is at, then goes to the next match.
 - **Links**: A web or mail link in a reply opens when you click it.
 - **Tables**: Drawn as boxes up to the full width of the terminal, with long text wrapped inside its cells. When a table has more columns than fit, the last column says how many are missing (`+3`), and `Open full table` under it opens the whole table as a temporary Markdown file, or inside the app over SSH. Copying a selection leaves out borders and copies each table row once, with every column.
-- **Code & Changes**: An edit shows what it changed right under its row: the file's own line numbers, removed and added lines on red and green, and the exact words that changed picked out brighter. The first 12 lines are shown, and `→` or a click on `show all` opens the rest. Reads and command output stay closed until opened, unless the call failed. Code in replies has line numbers and its language on a light tint, and long blocks fold. Copying gives only the code, without numbers or marks. Tool output is kept with the session up to a size limit, with secrets removed.
+- **Code & Changes**: An edit shows what it changed right under its row: the file's own line numbers, removed and added lines on red and green, and the exact words that changed picked out brighter. The first 12 lines are shown, and `→` or a click on `show all` opens the rest. Reads and command output stay closed until opened, unless the call failed. Code in replies has line numbers and its language on a light tint, and long blocks fold. Copying gives only the code, without numbers or marks. Tool output is kept with the session up to a size limit.
 - **Borderless Composer & Status Footer**: Multi-line input box with `@file` completion, text and image paste (`Ctrl+V`), bracketed paste folding, Autonomy Slider pill (`Shift+Tab`), context usage indicator, what the conversation cost so far (a click opens the usage history), active model, and Command Palette hint (`Ctrl+K`).
 
 ---
 
 ## Interactive Workspace Modals & Slash Commands
 
-Every management slash command opens a live, borderless two-column modal instead of dumping raw text walls. Press `Ctrl+K` (or `/menu`) to fuzzy-search all **71 declarative slash commands** or run `/help all` to list them.
+Every management slash command opens a live, borderless two-column modal instead of dumping raw text walls. Press `Ctrl+K` (or `/menu`) to fuzzy-search all **73 declarative slash commands** or run `/help all` to list them.
 
 ### Workspace Modals
 

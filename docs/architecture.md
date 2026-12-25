@@ -23,7 +23,7 @@ Spine packages form the foundational core and **must never import upward** from 
 | `@goodvibes/contracts` | Canonical Zod schemas, RPC envelopes, 7 `DriverId`s, 5 `PermissionMode`s, 6 `AutonomyLevel`s, and event types |
 | `@goodvibes/redaction` | Deterministic redactor for logs, traces, support bundles and exports (tiers `local`, `export`, `log`, `telemetry`), credential detectors, and Luhn+IIN payment card masking |
 | `@goodvibes/judgment` | Model-agnostic System One / Jev decision client, ordered fallbacks, confidence calibration, and decision battery framework |
-| `@goodvibes/policy` | Policy evaluator, autonomy-to-mode resolution, bounded shell AST walker (`walkShellCommand`), `ProductReachProbe`, `never-run` hard-deny rail, 22 core security batteries, managed policy overlays, `ExposureTracker`, `UntrustedContentLedger`, and 148-key `CredentialScopeRegistry` |
+| `@goodvibes/policy` | Policy evaluator, autonomy-to-mode resolution, bounded shell AST walker (`walkShellCommand`), `ProductReachProbe`, `never-run` hard-deny rail, 22 core security batteries, managed policy overlays, `ExposureTracker`, `UntrustedContentLedger`, and 146-key `CredentialScopeRegistry` |
 | `@goodvibes/sandbox` | Canonical OS process containment (`runContained`, `wrapContainedCommand` for Linux `bwrap` + Landlock fallback and macOS Seatbelt), symlink/workspace boundary validation, local runtime discovery, safe regex compilation, and canonical SSRF / DNS-rebinding guards (`ssrf.ts`) |
 | `@goodvibes/secrets` | Write-only AES-256-GCM v2 AAD-bound encrypted secret store (`~/.goodvibes/v4/secrets.enc`), OS keychain master-key custody (macOS Keychain, Linux Secret Service, Windows DPAPI), cross-process SQLite locking, atomic writes, external ref resolvers, and scope enforcement |
 | `@goodvibes/kernel` | Atomic WAL `bun:sqlite` `EventSink`, `SessionEngine`, `EffectWorker`, command receipts, WebSocket outbox, and durable turn/session projections |
@@ -33,7 +33,7 @@ Spine packages form the foundational core and **must never import upward** from 
 All engines implement the single `AgentDriver` contract in `@goodvibes/driver-core`:
 
 - `@goodvibes/driver-native` — GoodVibes Native engine (default for unmapped providers), 54 built-in providers plus custom `~/.goodvibes/v4/providers.json`, `ModelCatalogService` (`models.dev` + live `/models` + local runtimes + same-tier `multi/<slug>` failover pools), resilient SSE stream sniffing across all 4 wire protocols (`openai`, `openai-responses`, `anthropic`, `google`), prompt caching, multi-strategy compaction, cloud/subscription OAuth, and parallel tool execution.
-- `@goodvibes/driver-claude-code` — Claude Code CLI harness.
+- `@goodvibes/driver-claude-code` — Your installed Claude Code, run through Anthropic's Agent SDK.
 - `@goodvibes/driver-codex` — OpenAI Codex CLI harness.
 - `@goodvibes/driver-opencode` — OpenCode CLI harness.
 - `@goodvibes/driver-muse` — Muse CLI harness.
@@ -56,10 +56,10 @@ All engines implement the single `AgentDriver` contract in `@goodvibes/driver-co
 
 ### 4. Unified Applications (`apps/`)
 
-- `apps/daemon` — Single-process WAL SQLite daemon serving 643 classified HTTP/WS RPCs, cursor-resumable delta streams, SSE fallback, WAL read worker, versioned schema migrations, multi-user OIDC/SSO & rooms, Thread Handoff v2, unified MCP Gateway, `/v1` + A2A endpoints, per-principal auth isolation, seamless loopback same-origin browser bootstrap, dual-stack (`127.0.0.1` + `::1`) OAuth callbacks, durable `PhoneCommandStore`, multi-binary auto-updater with boot rollback, and live module/plugin lifecycles.
+- `apps/daemon` — Single-process WAL SQLite daemon serving 678 classified HTTP/WS RPCs, cursor-resumable delta streams, SSE fallback, WAL read worker, versioned schema migrations, multi-user OIDC/SSO & rooms, Thread Handoff v2, unified MCP Gateway, `/v1` + A2A endpoints, per-principal auth isolation, seamless loopback same-origin browser bootstrap, dual-stack (`127.0.0.1` + `::1`) OAuth callbacks, durable `PhoneCommandStore`, multi-binary auto-updater with boot rollback, and live module/plugin lifecycles.
 - `apps/web` — Code-split React WebUI & installable mobile PWA (Chat, Work, Library, Personal, Automation, Places, Infra, Phone Node, Fleet DAG, Diff Multibuffer, Multi-tab xterm PTY, Live Preview, Service Worker offline/update lifecycle) enforced under a 550 KB eager JS bundle budget.
 - `apps/desktop` — Thin Tauri v2 (Rust) desktop shell wrapping `apps/web` with hardened CSP, single-instance handoff, multi-monitor window-state clamping, deep-link validation, host switcher, dedicated preview window, native screenshot capture + annotator, native speech dictation hook, and workspace-contained file reveal/open.
-- `apps/cli` — Unified `goodvibes` CLI/TUI (with `--agent` and legacy `goodvibes-agent` alias), 2D cell-grid ANSI TUI compositor with frame coalescing, borderless modal kit, 71 declarative slash commands, `--inline`/`--accessible`/`--ssh`/`--standalone` modes, `/hosts` multi-host switching, `db salvage` / `backup` CLI, and headless `goodvibes run`.
+- `apps/cli` — Unified `goodvibes` CLI/TUI (with `--agent` and legacy `goodvibes-agent` alias), 2D cell-grid ANSI TUI compositor with frame coalescing, borderless modal kit, 73 declarative slash commands, `--inline`/`--accessible`/`--ssh`/`--standalone` modes, `/hosts` multi-host switching, `db salvage` / `backup` CLI, and headless `goodvibes run`.
 
 ---
 
@@ -110,18 +110,18 @@ Never run plain `bun test`; always use `bun run test` or `bun run validate` (`sc
 | --- | --- | --- |
 | `any:check` | `bun run any:check` | Zero `any` types and zero production double-casts via TypeScript AST |
 | `architecture:check` | `bun run architecture:check` | Spine layering, daemon opt-in module decoupling, contained-spawn allowlist, canonical SSRF boundary, zero live Antigravity spawns in tests |
-| `commands:check` | `bun run commands:check` | All 71 slash commands declarative via `defineCommand` with valid metadata |
+| `commands:check` | `bun run commands:check` | All 73 slash commands declarative via `defineCommand` with valid metadata |
 | `credential-literals:check` | `bun run credential-literals:check` | 16 secret/token/PEM/JWT/URL-password/Luhn-card detectors |
 | `credential-scope:check` | `bun run credential-scope:check` | All declared `secrets.set(...)` keys classified in `packages/policy/src/credential-scope.ts` |
 | `contracts:check` | `bun run contracts:check` | Core Zod schemas, 7 driver IDs, 5 permission modes |
-| `ddl:check` | `bun run ddl:check` | All 149 SQLite tables unique across production files (0 duplicates) |
+| `ddl:check` | `bun run ddl:check` | All 171 SQLite tables unique across production files (0 duplicates) |
 | `module-abi:check` | `bun run module-abi:check` | All 37 opt-in modules use `ModuleContext` ABI with zero cross-module queries and zero eager `mod_*` tables at boot |
-| `rpc-auth:check` | `bun run rpc-auth:check` | All 643 RPC methods classified across owner-only, admin, and scoped principals |
+| `rpc-auth:check` | `bun run rpc-auth:check` | All 678 RPC methods classified across owner-only, admin, and scoped principals |
 | `rpc-surface:check` | `bun run rpc-surface:check` | Full client-to-daemon RPC surface coverage (`ui-planned=0`, `uncovered=0`) |
 | `shortcuts:check` | `bun run shortcuts:check` | Zero WebUI/TUI keyboard shortcut collisions and allowlisted `keydown` listeners |
 | `llms:check` | `bun run llms:check` | `docs/llms-full.txt` matches `bun run llms:generate` |
 | `typecheck` | `bun run typecheck` | Full `tsc -b` strict composite build |
-| `test` | `bun run test` | Full isolated, network-blocked test suite (`421` test files across `packages/`, `modules/`, and `apps/`) |
+| `test` | `bun run test` | Full isolated, network-blocked test suite (`525` test files across `packages/`, `modules/`, and `apps/`) |
 | `build:web` | `bun run build:web` | Production Vite build of `apps/web` |
 | `web:bundle-budget` | `bun run web:bundle-budget` | Eager WebUI JS (`<= 550 KB`) and font budgets |
 | `desktop:bundle-check` | `bun run desktop:bundle-check` | Tauri `index.html` assets, `visible=false`, hardened CSP, and 19/19 IPC capabilities |

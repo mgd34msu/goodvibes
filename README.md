@@ -11,7 +11,7 @@ Most AI coding tools live inside a single terminal tab: close the tab and work s
 
 Start a task in the terminal, spin up parallel agents in isolated git worktrees, and keep moving. Open `http://localhost:4878/` in your local browser (with seamless loopback auto-connect) or launch the native Tauri v2 Desktop app to steer running sessions, inspect diffs, or use xterm terminals. Approve high-stakes calls from your phone with WebAuthn passkey step-up, connect across machines via E2EE Noise-NK relay, Tailscale, Cloudflare Zero Trust, Peer Links, or Cluster Mesh, or check in from Telegram, Slack, Discord, Signal, WhatsApp, or Matrix.
 
-Bring your own models — **54 built-in providers** (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), custom `~/.goodvibes/v4/providers.json` endpoints, automatic same-tier multi-provider failover (`multi/<slug>`), or external CLI harnesses (`claude-code`, `codex`, `opencode`, `muse`, `acp`).
+Bring your own models — **54 built-in providers** (Anthropic, OpenAI API or ChatGPT/Codex subscription, Gemini, OpenRouter, GitHub Copilot, AWS Bedrock, Vertex AI, and local servers like Ollama, LM Studio, llama.cpp, vLLM, and SGLang), custom `~/.goodvibes/v4/providers.json` endpoints, automatic same-tier multi-provider failover (`multi/<slug>`), or the programs you already use (Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents), with your own settings, sign-in and accounts.
 
 See [CHANGELOG.md](CHANGELOG.md) for the complete v4.3.0 release notes.
 
@@ -48,7 +48,7 @@ goodvibes              # unified terminal app (coding, personal assistant, auton
 
 - **Background daemon service (`systemd --user` / `launchd`):** `goodvibes service install && goodvibes service start`
 - **Local Web UI:** `goodvibes web --port 4878` and open `http://localhost:4878/`
-- **Local development:** `bun run validate` (20 automated CI checks), `bun run dev:daemon`, `bun run dev:cli`, `bun run dev:web`
+- **Local development:** `bun run validate` (19 automated CI checks), `bun run dev:daemon`, `bun run dev:cli`, `bun run dev:web`
 - **Uninstall binaries/shims (keeps `~/.goodvibes/`):** `./scripts/uninstall.sh`
 
 Full options and Desktop build prerequisites: [docs/installation.md](docs/installation.md).
@@ -63,7 +63,7 @@ One install ships unified surfaces backed by the same local daemon, settings, me
 
 | Surface | Role |
 | --- | --- |
-| **`goodvibes`** | Unified borderless 2D cell-grid terminal app with 71 declarative slash commands, workspace modals, parallel worktree agents, checkpoints/rewind, MCP/ACP, `--ssh` remote mode, `/hosts` switching, and headless `goodvibes run`. ([guide](docs/terminal-app.md)) |
+| **`goodvibes`** | Unified borderless 2D cell-grid terminal app with 73 declarative slash commands, workspace modals, parallel worktree agents, checkpoints/rewind, MCP/ACP, `--ssh` remote mode, `/hosts` switching, and headless `goodvibes run`. ([guide](docs/terminal-app.md)) |
 | **`goodvibes-daemon`** | Always-on local control plane (`127.0.0.1:4878`) holding WAL SQLite sessions, versioned migrations, WAL read worker, OS-keychain-backed encrypted secrets, unified MCP Gateway, multi-user OIDC/SSO & shared rooms, Thread Handoff v2, schedules, watchers, workflows, chat channels, QR remote pairing, E2EE Noise-NK relay, Cloudflare Zero Trust, and Cluster Mesh. ([guide](docs/architecture.md)) |
 | **Web UI** | Shared React browser app served at `http://localhost:4878/` (`goodvibes web`) with local loopback auto-connect and installable as a mobile PWA (`goodvibes pair`) for live chat, approvals, Fleet DAG, Diff Multibuffer, xterm PTY, Phone Node, and multi-host switching. ([guide](docs/web-desktop-and-remote.md)) |
 | **Desktop App** | Native Tauri v2 desktop shell (`apps/desktop`) wrapping the shared Web UI with hardened CSP, deep-link validation, and daemon lifecycle integration. ([guide](docs/web-desktop-and-remote.md)) |
@@ -164,7 +164,7 @@ At every stop the `never-run` list, OS sandboxing (unless you switch it off in t
 | [docs/modules-and-mcp.md](docs/modules-and-mcp.md) | All 37 opt-in modules, MCP pinning/OAuth 2.1/elicitation, skills, hooks, and QuickJS-isolated signed plugins |
 | [docs/cli-flags.md](docs/cli-flags.md) | Complete CLI subcommands, headless `goodvibes run`, and flag reference |
 | [docs/exit-codes.md](docs/exit-codes.md) | Standard process exit codes across all binaries |
-| [docs/architecture.md](docs/architecture.md) | Monorepo layout (25 packages, 37 modules, 4 apps), spine layering, event sourcing, wire protocol, and 20 automated CI checks |
+| [docs/architecture.md](docs/architecture.md) | Monorepo layout (27 packages, 37 modules, 4 apps), spine layering, event sourcing, wire protocol, and 19 automated CI checks |
 | [docs/security.md](docs/security.md) | Threat model, shell AST walker, OS sandboxing, SSRF containment, OS-keychain vault, passwords and keys kept out of logs, Git hardening, per-principal isolation, and Antigravity safety policy |
 | [docs/llms-full.txt](docs/llms-full.txt) | Generated single-file reference index for LLMs (`bun run llms:generate`) |
 

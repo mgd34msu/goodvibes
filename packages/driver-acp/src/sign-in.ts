@@ -64,7 +64,7 @@ export interface AcpAccountsOptions {
   readonly driverFor: (acpAgentId: string | undefined, env: Record<string, string>) => AcpAgentDriver;
   readonly secrets: {
     get(key: string): string | undefined;
-    set(key: string, value: string): unknown;
+    set(key: string, value: string, scope: 'daemon-needed'): unknown;
     delete(key: string): unknown;
   };
   readonly onChanged: (account: ProgramAccount) => void;
@@ -410,7 +410,7 @@ export class AcpAccounts {
       await this.check(this.options.driverFor(account.acpAgentId, entered), stage.signal);
       return entered;
     });
-    this.options.secrets.set(this.secretKey(account), JSON.stringify(values));
+    this.options.secrets.set(`acp.agent.${this.key(account)}`, JSON.stringify(values), 'daemon-needed');
     this.update(account, { hasValuesFor: digest(driver.command()) });
   }
 

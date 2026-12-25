@@ -747,7 +747,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
           startedAt: Date.now(),
         };
       },
-      getAuthFlow: () => undefined,
+      getAuthFlow: (flowId) => ({ flowId, status: authLoggedIn ? 'signed-in' : 'waiting', method: 'chatgpt', startedAt: 0 }),
       async answerAuthLogin(flowId) {
         authLoggedIn = true;
         return { flowId, status: 'signed-in', method: 'chatgpt', startedAt: Date.now() };

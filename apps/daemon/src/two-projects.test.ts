@@ -42,7 +42,7 @@ test('two projects at work at the same time each get their own MCP servers and s
       if (requests.length === 2) bothAsked.resolve();
       await bothAsked.promise;
       const isAnswered = body.messages.some((message) => message.role === 'tool');
-      const calls = ['skills_read', 'mcp:docs-one:look'].map((name, index) => ({
+      const calls = ['skills_read', 'mcp__docs-one__look'].map((name, index) => ({
         index, id: `call_${index}`, type: 'function', function: { name, arguments: '{"id":"deploy"}' },
       }));
       const delta = isAnswered ? { role: 'assistant', content: 'done' } : { role: 'assistant', tool_calls: calls };
@@ -79,7 +79,7 @@ test('two projects at work at the same time each get their own MCP servers and s
     for (const [index, own, other] of [[0, 'one', 'two'], [1, 'two', 'one']] as const) {
       const ofSession = requests.filter((request) => JSON.stringify(request.messages).includes(`work in ${sessions[index]!.id}`));
       expect(ofSession.length).toBe(2);
-      expect(ofSession[0]!.tools.map((tool) => tool.function.name).filter((name) => name.startsWith('mcp:'))).toEqual([`mcp:docs-${own}:look`]);
+      expect(ofSession[0]!.tools.map((tool) => tool.function.name).filter((name) => name.startsWith('mcp_'))).toEqual([`mcp__docs-${own}__look`]);
       const answered = JSON.stringify(ofSession[1]!.messages);
       expect(answered).toContain(`the way of ${own}`);
       expect(answered).toContain(`steps of ${own}`);

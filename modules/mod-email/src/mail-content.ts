@@ -1,6 +1,6 @@
 /** What a mail says, in the order in which it says it: its texts as one, and where its files stand between them. */
+import { stripHtmlToText } from './html-text.ts';
 import { MAX_TEXT_BYTES, noteMissing, type MissingText } from './mail-text.ts';
-import { stripHtmlToText } from './mime.ts';
 
 /** A part of a mail. Each mail service adds what is needed to fetch it there. */
 export interface MailPart {
@@ -67,16 +67,23 @@ function rank(form: MailPart): number {
   return type === 'text/plain' ? 0 : type === 'text/html' ? 1 : 2;
 }
 
-/** `[cid:image1@host]` in the plain text of Outlook, `[image: name.png]` in that of Gmail; the mark is put in front here. */
+/** `[cid:image1@host]` in the plain text of Outlook, `[image: name.png]` in that of Gmail; one from HTML has a mark in front. */
 const PLACE = /(\ufffc?)\[(?:cid:([^\]\s]+)|image: ([^\]\n]+))\]/g;
-const FROM_HTML = '\ufffc';
+
+/** `text/enriched` of RFC 1896 as HTML: one line end is a space there, and each further one ends a line. */
+function enrichedAsHtml(written: string): string {
+  return written
+    .replace(/<param>[^<]*<\/param>/gi, '')
+    .replace(/&/g, '&amp;')
+    .replace(/<</g, '&lt;')
+    .replace(/(?:\r?\n)+/g, (ends) => '<br>'.repeat(ends.split('\n').length - 2) || ' ')
+    .replace(/<nl>/gi, '<br>');
+}
 
 function readableText(type: string, written: string): string {
-  if (!/html|enriched|richtext/.test(type)) return written.replace(/\r\n/g, '\n').trim();
-  return stripHtmlToText(written.replace(
-    /<img\b[^>]*?\bsrc\s*=\s*(?:"cid:([^"]+)"|'cid:([^']+)'|cid:([^\s>]+))[^>]*>/gi,
-    (_all, a?: string, b?: string, c?: string) => ` ${FROM_HTML}[cid:${(a ?? b ?? c!).replace(/[\]\s]/g, '')}] `,
-  ));
+  if (/html/.test(type)) return stripHtmlToText(written, { showsPictures: true });
+  if (/enriched|richtext/.test(type)) return stripHtmlToText(enrichedAsHtml(written));
+  return written.replace(/\r\n/g, '\n').trim();
 }
 
 function isSameName(a: string | undefined, b: string): boolean {
@@ -124,8 +131,10 @@ function placePictures<P extends MailPart>(content: MailContent<P>): MailContent
   };
 }
 
+/** The words of a text without the addresses its links go to, which not every form of a mail has. */
 function wordsOf(text: string): Array<{ readonly word: string; readonly at: number; readonly end: number }> {
-  return [...text.matchAll(/[\p{L}\p{N}]+/gu)].map((m) => ({ word: m[0].toLowerCase(), at: m.index, end: m.index + m[0].length }));
+  const said = text.replace(/<[^\s<>]+[:@][^\s<>]+>/g, (address) => ' '.repeat(address.length));
+  return [...said.matchAll(/[\p{L}\p{N}]+/gu)].map((m) => ({ word: m[0].toLowerCase(), at: m.index, end: m.index + m[0].length }));
 }
 
 /** So many words on each side are enough to tell a place from others like it. */

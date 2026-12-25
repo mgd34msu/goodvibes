@@ -6,9 +6,9 @@ import { GoodVibesRpcError } from './rpc-error.ts';
 const LOOK_TIMEOUT_MS = 90_000;
 const LOOK_EVERY_MS = 1_000;
 
-/** One line on the version, for a settings page or the terminal. */
-export function versionLine({ installed, newest, isNewer }: UpdateOverview): string {
-  if (isNewer) return `${installed}. ${newest} is out.`;
+/** One line on the version, for a settings page or the terminal. It says also why the newest one is not installed. */
+export function versionLine({ installed, newest, isNewer, problem }: UpdateOverview): string {
+  if (isNewer) return [`${installed}. ${newest} is out.`, problem?.message].filter(Boolean).join(' ');
   return newest === undefined ? installed : `${installed}, the newest`;
 }
 

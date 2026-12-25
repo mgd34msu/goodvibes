@@ -40,7 +40,7 @@ export interface UpdatePlan {
   /** The enabled modules that did not run in the old version either: they do not hold the new one up. */
   readonly brokenModules: readonly string[];
   /** Why it goes back. */
-  readonly why?: { readonly kind: 'update-error' | 'rollback'; readonly message: string } | undefined;
+  readonly why?: { readonly kind: 'update-error' | 'rollback'; readonly message: string; readonly reason?: string | undefined } | undefined;
 }
 
 export function readPlan(root: string): UpdatePlan | undefined {

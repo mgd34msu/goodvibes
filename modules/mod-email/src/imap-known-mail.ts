@@ -190,14 +190,15 @@ export async function fetchImapFile(
   return found.get(mail);
 }
 
-/** Whether a text was stored wrong for being written in letters that look like others. */
-function hasDisguisedText(part: ImapPart): boolean {
-  return part.parts?.some(hasDisguisedText) ?? (part.charset !== undefined && isWrittenInAscii(part.charset));
+/** Whether a text can have been stored wrong: HTML lost where its links go, and some sets write letters as others. */
+function wasReadWrong(part: ImapPart): boolean {
+  return part.parts?.some(wasReadWrong)
+    ?? (/^text\/(?:html|enriched|richtext)$/.test(part.type) || (part.charset !== undefined && isWrittenInAscii(part.charset)));
 }
 
 /**
  * Stored mails as the mailbox has them now. Those that are gone are missing from the answer. A text is only fetched
- * where the stored one can be wrong: a mail that is a single text was always read whole.
+ * where the stored one can be wrong: a mail that is a single plain text was always read whole.
  */
 export function readStoredImapMails<M extends KnownMail & { readonly isTextBroken: boolean }>(
   mailbox: ImapMailbox,
@@ -215,7 +216,7 @@ export function readStoredImapMails<M extends KnownMail & { readonly isTextBroke
     const shown = header ? shownHeaders(parseHeaderBlock(header, structure)) : {};
     const mail = parseBodyStructure(structure);
     if (!mail) return { ...shown, isUnread: false, attachments: [] };
-    if (isOnlyText(mail) && !isTextBroken && !hasDisguisedText(mail)) return { ...shown, isUnread: false, attachments: [] };
+    if (isOnlyText(mail) && !isTextBroken && !wasReadWrong(mail)) return { ...shown, isUnread: false, attachments: [] };
     const content = await readMailContent(mail, async (part) => {
       try {
         const raw = await readSection(connection, uid, part === mail ? 'TEXT' : part.section, MAX_TEXT_BYTES);

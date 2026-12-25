@@ -7,7 +7,7 @@ import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runCommand, type CommandOptions, type CommandRunner } from '@goodvibes/driver-core';
 import { acquireHomeSingleWriterLock, HomeLockBusyError, type HeldHomeLock } from '@goodvibes/kernel';
 import { writeFileAtomic } from '@goodvibes/sandbox';
-import { BootRollbackCoordinator, CRASH_LOOP_WINDOW_MS, type BootReceipt } from './boot-rollback.ts';
+import { BootRollbackCoordinator, crashedAgain, CRASH_LOOP_WINDOW_MS, type BootReceipt } from './boot-rollback.ts';
 import { whatIsKept } from './kept-database.ts';
 import {
   byHand,
@@ -247,7 +247,7 @@ export class CheckoutUpdate {
     const unlock = this.lock();
     if (!unlock) return undefined;
     try {
-      const why = { kind: 'rollback', message: `${plan.newest.label} crashed ${crashes} times in a row after its start` } as const;
+      const why = { kind: 'rollback', message: `${plan.newest.label} crashed ${crashes} times in a row after its start`, reason: crashedAgain(crashes) } as const;
       return { crashes, plan, told: await this.goBack({ ...plan, step: 'back', why }, bootRollback, true, false) };
     } finally {
       unlock();
@@ -322,7 +322,7 @@ export class CheckoutUpdate {
       return this.tell(bootRollback, 'update', `Updated from ${old.label} to ${newest.label}.`);
     }
     try {
-      const why = { kind: 'update-error', message: `The update to ${newest.label} failed: ${failure}` } as const;
+      const why = { kind: 'update-error', message: `The update to ${newest.label} failed: ${failure}`, reason: failure } as const;
       return await this.goBack({ ...plan, step: 'back', why }, bootRollback, home !== undefined, wasCutOff);
     } finally {
       again?.release();
@@ -331,6 +331,7 @@ export class CheckoutUpdate {
 
   private async goBack(plan: UpdatePlan, bootRollback: BootRollbackCoordinator, mayTouchData: boolean, wasCutOff: boolean): Promise<string> {
     const { old, newest, begun, why } = plan;
+    const failed = { version: newest.label, reason: why?.reason ?? why?.message ?? 'it did not run' };
     const isRollback = why?.kind === 'rollback';
     let kept = '';
     try {
@@ -343,19 +344,19 @@ export class CheckoutUpdate {
       }
       await this.flush(plan.dataDir);
     } catch (err) {
-      return this.tell(bootRollback, 'update-error', `${why?.message}. Going back failed too: ${messageOf(err)}. ${byHand(this.root, plan)}`);
+      return this.tell(bootRollback, 'update-error', `${why?.message}. Going back failed too: ${messageOf(err)}. ${byHand(this.root, plan)}`, failed);
     }
     if (isRollback) bootRollback.rejectCheckout(newest.label);
-    const told = this.tell(bootRollback, why?.kind ?? 'update-error', `${why?.message}. ${old.label} is back.${kept}`);
+    const told = this.tell(bootRollback, why?.kind ?? 'update-error', `${why?.message}. ${old.label} is back.${kept}`, failed);
     await this.cleanUp();
     return told;
   }
 
-  private tell(bootRollback: BootRollbackCoordinator, kind: BootReceipt['kind'], message: string): string {
+  private tell(bootRollback: BootRollbackCoordinator, kind: BootReceipt['kind'], message: string, failed?: BootReceipt['failed']): string {
     const kept = this.kept.splice(0);
     const told = kept.length > 0 ? `${message} What you had changed is in ${named(kept)}.` : message;
     // Each start tries again to finish it, and may fail for the same reason.
-    if (bootRollback.getReceipts().at(-1)?.message !== told) bootRollback.appendReceipt({ at: Date.now(), kind, message: told });
+    if (bootRollback.getReceipts().at(-1)?.message !== told) bootRollback.appendReceipt({ at: Date.now(), kind, message: told, failed });
     return told;
   }
 

@@ -1049,10 +1049,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'turn.cancel',
     riskClass: 'write',
-    description: 'Cancel the active turn in a session',
-    inputSchema: z.object({ sessionId: z.string().min(1) }),
+    description: 'Cancel the active turn in a session; with a turnId only when it is that one',
+    inputSchema: z.object({ sessionId: z.string().min(1), turnId: z.string().min(1).optional() }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
+      if (p.turnId !== undefined && sink.getSession(p.sessionId)?.activeTurnId !== p.turnId) return { ok: true, cancelled: false };
       // A program can take some seconds to end; the session shows it until then.
       return { ok: true, cancelled: programActivities.stop(p.sessionId).cancelled };
     },

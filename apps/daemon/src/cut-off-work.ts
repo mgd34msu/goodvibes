@@ -64,6 +64,7 @@ export class CutOffWork {
   continueAfterStart(cutOff: readonly CutOffTurn[]): void {
     this.cutOff = new Map(cutOff.map((turn) => [turn.sessionId, turn]));
     for (const turn of cutOff) {
+      if (turn.asked !== undefined) this.noteAsked(turn, turn.asked);
       if (this.jobs.stateOf(turn.sessionId) !== 'open') this.continueReply(turn);
     }
     this.jobs.goOn();
@@ -82,7 +83,9 @@ export class CutOffWork {
     if (!cutOff || session.status !== 'idle' || this.sink.listMessages(session.id).at(-1)?.id !== cutOff.reply.id) return otherwise;
     const restarted = 'GoodVibes was restarted there while the agent worked on this';
     if (!this.isSwitchedOn()) return `${restarted}, and "${CONTINUE_AFTER_RESTART.label}" is turned off there.`;
-    if (turn.isAsking) return 'GoodVibes was restarted there while the agent waited for your answer.';
+    if (turn.asked !== undefined) {
+      return `GoodVibes was restarted there while the agent waited for your answer to ${turn.asked}. Send a message and the agent goes on here.`;
+    }
     if (cutOff.crashes > MAX_IN_A_ROW) return `GoodVibes ended there ${cutOff.crashes} times in a row while the agent worked on this.`;
     if (session.driverId !== 'native' && !this.conversationOf(session, turn.assistantMessageId)) {
       return `${restarted}, and its program can't go on with the conversation.`;
@@ -106,6 +109,16 @@ export class CutOffWork {
     if (this.chats.goOn(sessionId, undefined, () => this.engine.continueWork(sessionId, CONTINUE_BACKGROUND_WORK, false, { continuesReply: false, crashes: 0 }))) {
       this.takenUp.set(sessionId, [...recent, now]);
     }
+  }
+
+  /** The question is gone with the restart. */
+  private noteAsked({ sessionId, turnId }: CutOffTurn, asked: string): void {
+    this.engine.addNote({
+      sessionId,
+      id: `asked_${turnId}`,
+      text: `GoodVibes was restarted while the agent waited for your answer to ${asked}. Send a message and the agent goes on.`,
+      tone: 'plain',
+    });
   }
 
   private continueReply(turn: CutOffTurn): void {
@@ -138,7 +151,7 @@ export class CutOffWork {
 
   private canContinue(turn: CutOffTurn): boolean {
     // What it asked has gone unanswered, so it is for the user to go on.
-    const session = turn.isAsking ? undefined : this.sessionToContinue(turn.sessionId);
+    const session = turn.asked !== undefined ? undefined : this.sessionToContinue(turn.sessionId);
     if (!session) return false;
     // A program has to have had the prompt, and still be the one the session uses.
     if (session.driverId !== 'native' && !this.conversationOf(session, turn.assistantMessageId)) return false;

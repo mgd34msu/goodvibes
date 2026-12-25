@@ -135,8 +135,8 @@ export interface CutOffTurn {
   readonly explicitOwnerTurn: boolean;
   /** GoodVibes was stopped, by an update for example, and did not crash. */
   readonly isStopped: boolean;
-  /** It waited for an answer. */
-  readonly isAsking: boolean;
+  /** What it waited for an answer to. */
+  readonly asked?: string | undefined;
   readonly continuation?: TurnContinuation | undefined;
 }
 
@@ -146,7 +146,7 @@ export function readTurnContinuation(value: unknown): TurnContinuation | undefin
   return typeof crashes === 'number' ? { continuesReply: continuesReply === true, crashes } : undefined;
 }
 
-function parseRunTurn(json: string): Omit<CutOffTurn, 'isAsking'> | undefined {
+function parseRunTurn(json: string): Omit<CutOffTurn, 'asked'> | undefined {
   try {
     const { sessionId, turnId, assistantMessageId, explicitOwnerTurn, isStopped, continuation } = JSON.parse(json) as Record<string, unknown>;
     if (typeof sessionId !== 'string' || typeof turnId !== 'string' || typeof assistantMessageId !== 'string') return undefined;
@@ -505,7 +505,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       });
     }
 
-    const sessionsWithPendingApproval = new Set<string>(pendingApprovals.map((a) => a.session_id));
+    const sessionsWithPendingApproval = new Map<string, string>();
+    for (const a of pendingApprovals) {
+      const asked = readApprovalExtra(a.extra_json).questions?.map(({ question }) => question) ?? [a.summary];
+      const before = sessionsWithPendingApproval.get(a.session_id);
+      sessionsWithPendingApproval.set(a.session_id, [...(before === undefined ? [] : [before]), ...asked.map((text) => `"${text}"`)].join(', '));
+    }
     const allSessions = this.listSessions();
     const sessionById = new Map<string, SessionRecord>(allSessions.map((s) => [s.id, s]));
 
@@ -559,7 +564,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     ).all().flatMap((row): CutOffTurn[] => {
       const payload = parseRunTurn(row.payload_json);
       if (!payload || activeTurnBySession.get(payload.sessionId) !== payload.turnId) return [];
-      return [{ ...payload, isAsking: sessionsWithPendingApproval.has(payload.sessionId) }];
+      return [{ ...payload, asked: sessionsWithPendingApproval.get(payload.sessionId) }];
     });
     const streamingMsgs = this.db.query<
       { id: string; session_id: string; turn_id: string | null; content: string },

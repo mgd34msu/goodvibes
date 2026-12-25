@@ -5,8 +5,17 @@ import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { DecisionLog } from '@goodvibes/judgment';
+import { runSchemaMigrations } from '@goodvibes/kernel';
 import { platformDecisionRegistry } from '@goodvibes/policy';
 import { redactExportText, redactLocalText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
+import {
+  clampTokenCount,
+  MAX_RECORDED_COST_USD,
+  MAX_RECORDED_TOKENS_PER_TURN,
+  recordedCost,
+  UsageLedger,
+  type ReplyUsage,
+} from '@goodvibes/usage-history/ledger';
 import {
   computeJudgmentAccuracy,
   computeJudgmentDrift,
@@ -20,6 +29,7 @@ import {
   type JudgmentVolumeMonitorSettings,
   type JudgmentVolumeMonitorSettingsPatch,
 } from './judgment-monitors.ts';
+import { MOD_OBSERVE_MIGRATIONS } from './migrations.ts';
 import {
   buildOtlpDeltaMetricsPayload,
   buildOtlpTracesPayload,
@@ -35,15 +45,6 @@ import {
   type OtlpDeltaMetricsParams,
   type OtlpStatusSnapshot,
 } from './otlp.ts';
-import {
-  clampTokenCount,
-  MAX_RECORDED_COST_USD,
-  MAX_RECORDED_TOKENS_PER_TURN,
-  recordedCost,
-  UsageLedger,
-  type ReplyUsage,
-} from './usage-ledger.ts';
-
 export * from './judgment-monitors.ts';
 export * from './otlp.ts';
 
@@ -147,7 +148,11 @@ export class ObserveService {
     this.getDecisionLog = opts.decisionLog;
     this.onVolumeAlert = opts.onVolumeAlert;
 
+    // First, for it takes over the ledger this module kept.
     this.ledger = new UsageLedger(db, opts.getExtraSecrets);
+    runSchemaMigrations(this.db, 'mod-observe', MOD_OBSERVE_MIGRATIONS, {
+      allowBaselineChecksumAdoption: true,
+    });
 
     const savedOtlp = this.loadOtlpConfig();
     let exporter: OtlpExporter;
@@ -465,7 +470,7 @@ export class ObserveService {
         SUM(CAST(output_tokens AS REAL)) AS total_out,
         SUM(CAST(cache_read_tokens AS REAL)) AS total_cache,
         SUM(CAST(cost_usd AS REAL)) AS total_cost
-      FROM mod_usage_ledger
+      FROM usage_ledger
       WHERE recorded_at >= ?
     `).get(cutoff);
 
@@ -478,7 +483,7 @@ export class ObserveService {
              SUM(CAST(output_tokens AS REAL)) AS out,
              SUM(CAST(cache_read_tokens AS REAL)) AS cache,
              SUM(CAST(cost_usd AS REAL)) AS cost
-      FROM mod_usage_ledger
+      FROM usage_ledger
       WHERE recorded_at >= ?
       GROUP BY model
       ORDER BY cost DESC, model ASC

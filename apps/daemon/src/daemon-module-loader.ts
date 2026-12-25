@@ -81,6 +81,7 @@ import { registerExecutionRpcs } from './execution-rpcs.ts';
 import { registerProviderRpcs } from './rpc-providers.ts';
 import { registerSessionRpcs } from './rpc-sessions.ts';
 import { registerSystemRpcs } from './rpc-system.ts';
+import { registerUsageRpcs } from './rpc-usage.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 import { createProjectResolver } from './work-project.ts';
 
@@ -1149,6 +1150,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       registerSessionRpcs(monitoredCtx, daemonCtx);
       registerProviderRpcs(monitoredCtx, daemonCtx);
       registerSystemRpcs(monitoredCtx, daemonCtx);
+      registerUsageRpcs(monitoredCtx, daemonCtx);
       daemonCtx.handoffV2?.registerRpcs(monitoredCtx);
       daemonCtx.shareAndRooms?.registerRpcs(monitoredCtx);
       daemonCtx.oidcAuth?.registerRpcs(monitoredCtx);

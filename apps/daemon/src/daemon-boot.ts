@@ -70,6 +70,7 @@ import { createDaemonExecutionRuntime, isExecutionReservedHttpPath } from './exe
 export { isExecutionReservedHttpPath };
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { createDaemonShareAndRoomsService } from './share-and-rooms.ts';
+import { ownPrices } from './usage-history.ts';
 
 const credentialPoolByRegistry = new WeakMap<DriverRegistry, CredentialPoolManager>();
 const acpRegistryByDriverRegistry = new WeakMap<DriverRegistry, DynamicAcpRegistry>();
@@ -842,6 +843,7 @@ export function createDaemonDrivers(deps: {
       compactionSnapshotDir: dbPath !== ':memory:' ? join(dataDir, 'compaction-snapshots') : undefined,
       contextWindowOverridesPath: dbPath !== ':memory:' ? join(dataDir, 'context-window-overrides.json') : undefined,
       modelCatalogCacheDir: dbPath !== ':memory:' ? join(dataDir, 'cache') : undefined,
+      ownPrices: () => ownPrices(sink),
       cacheConfig: { enabled: cacheEnabled, stableTtl },
       promptCacheWarming: livePromptCacheWarming,
       ...(promptCacheWarmingBudgetAlertUsd !== undefined ? { promptCacheWarmingBudgetAlertUsd } : {}),

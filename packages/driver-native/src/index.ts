@@ -18,7 +18,7 @@ import {
   type CoreToolDefinition,
   type ToolRegistry,
 } from '@goodvibes/tools-core';
-import { BUILTIN_PROVIDER_MAP, type BuiltinProviderSpec, type ProviderWithStatus } from './provider-catalog.ts';
+import { BUILTIN_PROVIDER_MAP, SUBSCRIPTION_PROVIDERS, type BuiltinProviderSpec, type ProviderWithStatus } from './provider-catalog.ts';
 import {
   computeUsageCostUsd,
   ContextWindowRegistry,
@@ -586,6 +586,13 @@ export class NativeAgentDriver implements AgentDriver {
       list,
       localProviderIds: this.getLocalProviderIds(),
     };
+  }
+
+  /** What the name of a model says: which provider it is used with, and who pays. */
+  usedModel(model: string): { readonly name: string; readonly provider?: string | undefined; readonly isLocal: boolean; readonly isSubscription: boolean } {
+    const { provider, bareModel } = parseProviderModel(model, this.getCustomProviderIds());
+    const isLocal = provider !== undefined && (BUILTIN_PROVIDER_MAP.get(provider)?.localOnly === true || this.getLocalProviderIds().has(provider));
+    return { name: bareModel || model, provider, isLocal, isSubscription: provider !== undefined && SUBSCRIPTION_PROVIDERS.has(provider) };
   }
 
   /** What a request cost; `undefined` when that is not known. */

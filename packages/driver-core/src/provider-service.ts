@@ -42,6 +42,7 @@ export class HarnessProviderService {
   private readonly inflightUsage = new Map<string, Promise<DriverUsageLimits>>();
   private readonly generations = new Map<string, number>();
   private readonly usageProbeSeq = new Map<string, number>();
+  private readonly subscriptions = new Map<string, boolean>();
   private readonly savedLists: SavedModelLists;
   /** The lists that were read since the start; a saved one is shown, and the program asked again. */
   private readonly askedModels = new Set<string>();
@@ -89,9 +90,16 @@ export class HarnessProviderService {
     return nextGen;
   }
 
+  /** Whether a subscription pays for an account, once its program has said so since the start. Asks nobody. */
+  isSubscription(driverId: DriverId, profileId?: string): boolean | undefined {
+    const key = this.cacheKey(driverId, profileId);
+    return this.subscriptions.get(key) ?? (this.usageCache.get(key)?.usage.windows.length ? true : undefined);
+  }
+
   /** Another account is signed in, or none: the earlier one's list goes, and the program is asked again. */
   accountChanged(driverId: DriverId, profileId?: string): void {
     this.invalidate(driverId, profileId);
+    this.subscriptions.delete(this.cacheKey(driverId, profileId));
     const key = this.modelsKey(driverId, { profileId });
     this.savedLists.delete(key);
     this.askAgain(key);
@@ -358,7 +366,11 @@ export class HarnessProviderService {
     const driver = this.getDriver(driverId);
     if (!driver) return { driverId, loggedIn: false, supported: false, detail: `Unknown driver: ${driverId}` };
     if (driver.authStatus) {
-      return driver.authStatus({ profileId });
+      const status = await driver.authStatus({ profileId });
+      if (status.loggedIn && status.supported) {
+        this.subscriptions.set(this.cacheKey(driverId, profileId), status.subscriptionType !== undefined);
+      }
+      return status;
     }
     const status = await driver.probeStatus();
     return { driverId, loggedIn: status.authenticated, supported: false };

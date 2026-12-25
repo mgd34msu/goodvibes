@@ -19,10 +19,10 @@ const WAIT_MS = 100;
 const OWN_SERVICES = new Set(['opencode', 'opencode-go']);
 
 /** OpenCode writes 0 for everything a subscription pays. Only its own free models cost nothing. */
-function costOf(cost: unknown, provider: string | undefined, model: string): number | undefined {
-  if (typeof cost !== 'number' || cost < 0) return undefined;
+function paidFor(cost: unknown, provider: string | undefined, model: string): Pick<UsageEntry, 'cost' | 'isSubscription'> {
+  if (typeof cost !== 'number' || cost < 0) return {};
   const isFree = provider !== undefined && OWN_SERVICES.has(provider) && model.endsWith('-free');
-  return cost > 0 || isFree ? cost : undefined;
+  return cost > 0 || isFree ? { cost, isSubscription: false } : { isSubscription: true };
 }
 
 interface Message {
@@ -57,7 +57,7 @@ function entryOf({ id, conversation, createdAt, data, folder }: Message): UsageE
     cacheWriteLong: 0,
     output: count(tokens['output']) + thinking,
     thinking,
-    cost: costOf(data['cost'], provider, model),
+    ...paidFor(data['cost'], provider, model),
     speed: 'standard',
   };
   return hasTokens(entry) ? entry : undefined;

@@ -21,6 +21,7 @@ import {
   type DriverSession,
   type DriverSessionOptions,
   type DriverUsageLimits,
+  type ProgramRecordFolders,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
 import { CodexAppServer, type CodexSubprocessLike } from './app-server.ts';
@@ -131,6 +132,10 @@ export class CodexAgentDriver implements AgentDriver {
       ...(typeof email === 'string' ? { email } : {}),
       ...(typeof planType === 'string' ? { subscriptionType: planType } : {}),
     };
+  }
+
+  recordFolders(): ProgramRecordFolders {
+    return { account: codexHomeDir(this.env), others: [] };
   }
 
   private hasSignInFile(): boolean {

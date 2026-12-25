@@ -6,11 +6,16 @@
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"
+    },
+    "./ledger": {
+      "types": "./src/ledger.ts",
+      "default": "./src/ledger.ts"
     }
   },
   "dependencies": {
     "@goodvibes/contracts": "workspace:*",
     "@goodvibes/driver-core": "workspace:*",
-    "@goodvibes/kernel": "workspace:*"
+    "@goodvibes/kernel": "workspace:*",
+    "@goodvibes/redaction": "workspace:*"
   }
 }

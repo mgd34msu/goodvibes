@@ -79,6 +79,7 @@ export {
   resolvePathPreservingSymlinksBeforeDotDot,
   resolveHarnessSandboxBinds,
   codexHomeDir,
+  foldersIn,
   openCodeDirs,
   resolveIsolatedHarnessProfileDir,
   resolveSafeProbeCwd,
@@ -471,6 +472,14 @@ export interface DriverAuthFlowSnapshot {
   readonly startedAt: number;
 }
 
+/** Where a program keeps its conversations. Some of the folders may not be there. */
+export interface ProgramRecordFolders {
+  /** The folder of the account that was asked for. */
+  readonly account: string;
+  /** Those of the other accounts, and of the program when the user starts it. */
+  readonly others: readonly string[];
+}
+
 export interface AgentDriver {
   readonly id: DriverId;
   readonly displayName: string;
@@ -487,6 +496,8 @@ export interface AgentDriver {
    */
   probeModels?(options?: ProgramAccount & { readonly forceRefresh?: boolean | undefined }): Promise<DriverModelList>;
   authStatus?(options?: { readonly profileId?: string | undefined }): Promise<DriverAuthStatus>;
+  /** Answered without starting the program. */
+  recordFolders?(options?: { readonly profileId?: string | undefined }): ProgramRecordFolders;
   /** `stopSessions` ends the conversations that run on the account which is about to change. */
   startAuthLogin?(options?: {
     readonly method?: string | undefined;

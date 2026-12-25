@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import type { ApprovalQuestion, ApprovalScope, AttachmentRecord, DriverStatusRecord, RiskClass } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
@@ -45,6 +45,7 @@ import {
   type DriverTurnResult,
   type DriverTurnUsage,
   type DriverUsageLimits,
+  type ProgramRecordFolders,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
 import {
@@ -311,7 +312,16 @@ export class MuseAgentDriver implements AgentDriver {
     windows: [],
   };
 
+  /** Muse's own folder, once a session has named it. */
+  private home: string | undefined;
+
   constructor(private readonly options: MuseDriverOptions = {}) {}
+
+  recordFolders(): ProgramRecordFolders {
+    const { env } = this.options;
+    const usual = join(getEnvCaseInsensitive(env, 'HOME') || getEnvCaseInsensitive(env, 'USERPROFILE') || homedir(), '.muse');
+    return { account: this.home ?? usual, others: [usual] };
+  }
 
   async probeStatus(): Promise<DriverStatusRecord> {
     if (this.options.statusRunImpl) {
@@ -1442,6 +1452,8 @@ export class MuseAgentDriver implements AgentDriver {
       if (schemaVersion !== undefined && schemaVersion !== 1) {
         throw new Error(`This Muse version speaks protocol ${String(schemaVersion)}; GoodVibes supports 1.`);
       }
+      const museHome = initResult?.['museHome'];
+      if (typeof museHome === 'string' && isAbsolute(museHome)) this.home = museHome;
       const initialized = writeMsg({ jsonrpc: '2.0', method: 'initialized' });
       if (!initialized.ok) throw initialized.error;
       const grantedCapabilities = Array.isArray(initResult?.['grantedCapabilities'])

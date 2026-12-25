@@ -2,22 +2,22 @@
 import { randomUUID } from 'node:crypto';
 import type { PriceList } from '@goodvibes/driver-core/price-list';
 import type {
-  ConversationUsage, OwnPrice, UsagePrices, UsageProgramState, UsageReadingProgress, UsageRequest,
+  OwnPrice, SentFigures, UsagePrices, UsageProgramState, UsageReadingProgress, UsageRequest,
 } from '@goodvibes/contracts/usage';
 import type { UsageEntry } from './entry.ts';
 import { readConversationUsage, readHistory, type UsageFigureRows } from './history.ts';
 import { UsagePricing } from './pricing.ts';
 import { RecordReading, recordsState, type ProgramFolders } from './reading.ts';
-import { UsageStore, type EntryOwner } from './store.ts';
+import { UsageStore } from './store.ts';
 
 export interface NotedEntry extends UsageEntry {
   readonly program: string;
-  readonly isSubscription: boolean;
 }
 
 export interface HistoryQuestion {
   readonly request: UsageRequest;
   readonly leftOutModels: readonly string[];
+  readonly leftOutPrograms: readonly string[];
   /** The mark of the answer the asker has already. */
   readonly known?: string | undefined;
 }
@@ -62,17 +62,15 @@ export class UsageEngine {
   }
 
   addNoted(entries: readonly NotedEntry[], upTo: number): void {
-    const groups = new Map<string, { readonly owner: EntryOwner; readonly entries: UsageEntry[] }>();
+    const groups = new Map<string, UsageEntry[]>();
     for (const entry of entries) {
-      const { program, isSubscription } = entry;
-      const key = `${isSubscription} ${program}`;
-      const group = groups.get(key) ?? { owner: { program, source: '', isSubscription }, entries: [] };
-      group.entries.push(entry);
-      groups.set(key, group);
+      const group = groups.get(entry.program) ?? [];
+      group.push(entry);
+      groups.set(entry.program, group);
     }
-    for (const group of groups.values()) this.store.save(group.owner, group.entries);
+    for (const [program, group] of groups) this.store.save({ program, source: '' }, group);
     const progress = { size: 0, changedAt: 0, inode: 0, reader: 1, offset: upTo, tail: new Uint8Array(), state: '', unreadLines: 0 };
-    this.store.save({ program: OWN_NOTES, source: '', isSubscription: false }, [], { path: '', progress });
+    this.store.save({ program: OWN_NOTES, source: '' }, [], { path: '', progress });
     this.pricing.priceNew();
   }
 
@@ -90,20 +88,20 @@ export class UsageEngine {
     await this.reading?.ended;
   }
 
-  history({ request, leftOutModels, known }: HistoryQuestion): StoredHistory {
+  history({ request, leftOutModels, leftOutPrograms, known }: HistoryQuestion): StoredHistory {
     const { reading } = this;
-    const mark = Bun.hash(JSON.stringify([this.launch, this.store.revision, request, leftOutModels])).toString(36);
+    const mark = Bun.hash(JSON.stringify([this.launch, this.store.revision, request, leftOutModels, leftOutPrograms])).toString(36);
     return {
       mark,
       programs: this.store.programs().map((program) => recordsState(this.store, program)),
       ...(reading ? { reading: reading.progress() } : {}),
       isPeriodRead: !reading || (reading.isPeriodRead && reading.since <= request.from),
-      ...(known === mark ? {} : { figures: readHistory(this.store, request, leftOutModels) }),
+      ...(known === mark ? {} : { figures: readHistory(this.store, request, { models: leftOutModels, programs: leftOutPrograms }) }),
     };
   }
 
   /** What a conversation used, by its ids in a program; first reads what its program wrote since the last time. */
-  async conversation(program: string, ids: readonly string[], folders: ProgramFolders | undefined): Promise<ConversationUsage | undefined> {
+  async conversation(program: string, ids: readonly string[], folders: ProgramFolders | undefined): Promise<SentFigures | undefined> {
     if (folders) await this.readNow(folders);
     return readConversationUsage(this.store, program, ids);
   }

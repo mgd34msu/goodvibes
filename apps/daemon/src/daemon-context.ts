@@ -84,6 +84,7 @@ import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
+import type { DaemonUsageHistory } from './usage-history.ts';
 
 export interface OptInModuleEntry {
   readonly manifest: ModuleManifest;
@@ -422,6 +423,7 @@ export interface DaemonContext {
   readonly harnessProviderService: HarnessProviderService;
   /** Installs and updates Claude Code and Antigravity. */
   readonly programSetups: ProgramSetups;
+  readonly usageHistory: DaemonUsageHistory;
   readonly fleet: FleetCoordinator;
   readonly pluginHost: DaemonPluginHost;
   readonly exposure: ExposureTracker;

@@ -78,6 +78,10 @@ export function sumFigures(all: Iterable<SentFigures>): UsageFigures {
   return sum;
 }
 
+export function sentFigures(figures: UsageFigures): SentFigures {
+  return Object.fromEntries(USAGE_FIGURES.filter((name) => figures[name] !== 0).map((name) => [name, figures[name]]));
+}
+
 /** Everything that was processed: new input, from the cache, into the cache, and output. */
 export function allTokens(figures: SentFigures): number {
   return (figures.input ?? 0) + (figures.cacheRead ?? 0) + (figures.cacheWrite ?? 0) + (figures.output ?? 0);
@@ -200,7 +204,11 @@ export interface UsagePrices {
 }
 
 /** What one conversation used since it began. */
-export type ConversationUsage = SentFigures;
+export interface ConversationUsage {
+  readonly figures: SentFigures;
+  /** The programs in it whose use is not known, by name. */
+  readonly uncounted: readonly string[];
+}
 
 const QUARTER_MS = 15 * 60_000;
 const HOUR_MS = 60 * 60_000;

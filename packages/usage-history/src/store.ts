@@ -9,6 +9,7 @@ import type { UsageEntry } from './entry.ts';
  * `cost` is what the program wrote; the `cost_...` columns are worked out from the prices.
  * `usage_prices` keeps every price of the list a model has had, so that last month keeps its cost.
  * `first_at` is the oldest entry of a program; what it did since `kept_since` was read before it could delete it.
+ * `is_subscription` is NULL while nobody knows whether a subscription paid; `usage_sources` has the last answer.
  */
 const V1 = `
   CREATE TABLE usage_names (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
@@ -22,7 +23,7 @@ const V1 = `
     conversation INTEGER NOT NULL,
     folder INTEGER NOT NULL,
     speed TEXT NOT NULL,
-    is_subscription INTEGER NOT NULL,
+    is_subscription INTEGER,
     input INTEGER NOT NULL,
     cache_read INTEGER NOT NULL,
     cache_write INTEGER NOT NULL,
@@ -71,6 +72,12 @@ const V1 = `
     kept_since INTEGER,
     is_unreadable INTEGER NOT NULL DEFAULT 0
   ) WITHOUT ROWID;
+  CREATE TABLE usage_sources (
+    program TEXT NOT NULL,
+    source TEXT NOT NULL,
+    is_subscription INTEGER NOT NULL,
+    PRIMARY KEY (program, source)
+  ) WITHOUT ROWID;
   CREATE TABLE usage_models (id INTEGER PRIMARY KEY);
   CREATE TABLE usage_prices (
     model TEXT NOT NULL,
@@ -115,7 +122,8 @@ export interface EntryOwner {
   readonly program: string;
   /** Empty for what GoodVibes noted itself. */
   readonly source: string;
-  readonly isSubscription: boolean;
+  /** Whether a subscription pays; missing while that is not known. */
+  readonly isSubscription?: boolean | undefined;
 }
 
 export interface UnreadRecords {
@@ -229,7 +237,7 @@ export class UsageStore {
           }
           changes += add.run(
             program, hashed(entry.key), source, Math.round(entry.at), model, this.nameId(entry.provider ?? ''),
-            this.nameId(entry.conversation), this.nameId(entry.folder ?? ''), entry.speed, owner.isSubscription ? 1 : 0,
+            this.nameId(entry.conversation), this.nameId(entry.folder ?? ''), entry.speed, entry.isSubscription ?? owner.isSubscription ?? null,
             entry.input, entry.cacheRead, entry.cacheWrite, entry.cacheWriteLong, entry.output, entry.thinking, entry.cost ?? null,
           ).changes;
         }
@@ -250,10 +258,25 @@ export class UsageStore {
     if (changes > 0) this.revision += 1;
   }
 
-  /** Every model there is an entry of. */
+  /** Whether a subscription pays for what is in a folder: as it is known now, else as it was known last. */
+  subscriptionOf(program: string, source: string, known: boolean | undefined): boolean | undefined {
+    const last = this.db.query<{ is: number }, [string, string]>('SELECT is_subscription AS "is" FROM usage_sources WHERE program = ? AND source = ?')
+      .get(program, source);
+    const before = last === null ? undefined : last.is === 1;
+    if (known === undefined || known === before) return before;
+    this.db.transaction(() => {
+      this.db.query('INSERT OR REPLACE INTO usage_sources (program, source, is_subscription) VALUES (?, ?, ?)').run(program, source, known);
+      this.db.query('UPDATE usage_entries SET is_subscription = ? WHERE program = ? AND source = ? AND is_subscription IS NULL')
+        .run(known, this.nameId(program), this.nameId(source));
+    })();
+    this.revision += 1;
+    return known;
+  }
+
+  /** Every model with a name there is an entry of. */
   modelNames(): ReadonlyArray<{ readonly id: number; readonly name: string }> {
     return this.db.query<{ id: number; name: string }, []>(
-      'SELECT usage_names.id, name FROM usage_models JOIN usage_names ON usage_names.id = usage_models.id ORDER BY name',
+      "SELECT usage_names.id, name FROM usage_models JOIN usage_names ON usage_names.id = usage_models.id WHERE name <> '' ORDER BY name",
     ).all();
   }
 

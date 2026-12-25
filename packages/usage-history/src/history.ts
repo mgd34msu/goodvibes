@@ -1,7 +1,7 @@
 /** Adds up the entries of a period: by day or hour, program, model, project and conversation. */
 import {
-  USAGE_FIGURES, usageSlots,
-  type ConversationUsage, type SentFigures, type UsageConversation, type UsageHistory, type UsageProject,
+  USAGE_FIGURES, sentFigures, usageSlots,
+  type SentFigures, type UsageConversation, type UsageFigures, type UsageHistory, type UsageProject,
   type UsageRequest, type UsageRow, type UsageSourceCount, type UsageSpeed,
 } from '@goodvibes/contracts/usage';
 import type { UsageStore } from './store.ts';
@@ -40,12 +40,6 @@ const FIRST_SUMS = USAGE_FIGURES.map((name) => `${SUMS[name]} AS "${name}"`).joi
 const SUMS_OF_SUMS = USAGE_FIGURES.map((name) => `sum("${name}") AS "${name}"`).join(', ');
 const SUMMED_COST = '("costInput" + "costCacheRead" + "costCacheWrite" + "costOutput" + "costUndivided")';
 
-type FigureRow = Readonly<Record<(typeof USAGE_FIGURES)[number], number>>;
-
-function sent(row: FigureRow): SentFigures {
-  return Object.fromEntries(USAGE_FIGURES.filter((name) => row[name] !== 0).map((name) => [name, row[name]]));
-}
-
 interface OwnerRow {
   readonly program: number;
   readonly source: number;
@@ -63,7 +57,11 @@ function slotOf(slots: readonly number[], at: number): number {
   return slots[low]!;
 }
 
-export function readHistory(store: UsageStore, request: UsageRequest, leftOutModels: readonly string[]): UsageFigureRows {
+export function readHistory(
+  store: UsageStore,
+  request: UsageRequest,
+  leftOut: { readonly models: readonly string[]; readonly programs: readonly string[] },
+): UsageFigureRows {
   const { db } = store;
   const names = new Map<number, string>();
   const nameOf = (id: number): string => {
@@ -75,45 +73,46 @@ export function readHistory(store: UsageStore, request: UsageRequest, leftOutMod
     const name = nameOf(source);
     return { program: nameOf(program), ...(name ? { source: name } : {}) };
   };
-  const leftOut = leftOutModels.map((name) => store.nameId(name));
+  const ids = (all: readonly string[]): string => all.map((name) => store.nameId(name)).join(', ');
 
   db.exec('DROP TABLE IF EXISTS temp.picked');
   db.query(`
     CREATE TEMP TABLE picked AS
     SELECT at / ${QUARTER_MS} AS quarter, program, source, model, speed, folder, conversation, max(at) AS last_at, ${FIRST_SUMS}
-    FROM usage_entries WHERE at >= ? AND at < ? AND model NOT IN (${leftOut.join(', ')})
+    FROM usage_entries
+    WHERE at >= ? AND at < ? AND model NOT IN (${ids(leftOut.models)}) AND program NOT IN (${ids(leftOut.programs)})
     GROUP BY 1, 2, 3, 4, 5, 6, 7
   `).run(request.from, request.to);
   try {
     const slots = usageSlots(request);
     const rows = new Map<string, UsageRow>();
-    const byQuarter = db.query<FigureRow & OwnerRow & { quarter: number; model: number; speed: UsageSpeed }, []>(
+    const byQuarter = db.query<UsageFigures & OwnerRow & { quarter: number; model: number; speed: UsageSpeed }, []>(
       `SELECT quarter, program, source, model, speed, ${SUMS_OF_SUMS} FROM picked GROUP BY 1, 2, 3, 4, 5`,
     );
     for (const row of byQuarter.iterate()) {
       const at = slotOf(slots, row.quarter * QUARTER_MS);
       const key = [at, row.program, row.source, row.model, row.speed].join(' ');
       const known = rows.get(key);
-      rows.set(key, known ? { ...known, ...summed(known, row) } : { at, ...owner(row), model: nameOf(row.model), speed: row.speed, ...sent(row) });
+      rows.set(key, known ? { ...known, ...summed(known, row) } : { at, ...owner(row), model: nameOf(row.model), speed: row.speed, ...sentFigures(row) });
     }
 
     const counts = db.query<OwnerRow & { conversations: number }, []>(
       'SELECT program, source, count(DISTINCT conversation) AS conversations FROM picked GROUP BY 1, 2',
     ).all().map((row): UsageSourceCount => ({ ...owner(row), conversations: row.conversations }));
 
-    const projects = db.query<FigureRow & OwnerRow & { folder: number; conversations: number }, []>(
+    const projects = db.query<UsageFigures & OwnerRow & { folder: number; conversations: number }, []>(
       `SELECT program, source, folder, count(DISTINCT conversation) AS conversations, ${SUMS_OF_SUMS} FROM picked GROUP BY 1, 2, 3`,
     ).all().map((row): UsageProject => {
       const folder = nameOf(row.folder);
-      return { ...owner(row), ...(folder ? { folder } : {}), conversations: row.conversations, ...sent(row) };
+      return { ...owner(row), ...(folder ? { folder } : {}), conversations: row.conversations, ...sentFigures(row) };
     });
 
-    const conversations = db.query<FigureRow & OwnerRow & { conversation: number; folder: number; last_at: number }, []>(`
+    const conversations = db.query<UsageFigures & OwnerRow & { conversation: number; folder: number; last_at: number }, []>(`
       SELECT program, source, conversation, folder, max(last_at) AS last_at, ${SUMS_OF_SUMS} FROM picked GROUP BY 1, 2, 3
       ORDER BY sum(${SUMMED_COST}) DESC, sum("input" + "cacheRead" + "cacheWrite" + "output") DESC LIMIT ${SHOWN_CONVERSATIONS}
     `).all().map((row): UsageConversation => {
       const folder = nameOf(row.folder);
-      return { ...owner(row), id: nameOf(row.conversation), ...(folder ? { folder } : {}), lastAt: row.last_at, ...sent(row) };
+      return { ...owner(row), id: nameOf(row.conversation), ...(folder ? { folder } : {}), lastAt: row.last_at, ...sentFigures(row) };
     });
     return { rows: [...rows.values()], counts, projects, conversations };
   } finally {
@@ -121,7 +120,7 @@ export function readHistory(store: UsageStore, request: UsageRequest, leftOutMod
   }
 }
 
-function summed(known: SentFigures, row: FigureRow): SentFigures {
+function summed(known: SentFigures, row: UsageFigures): SentFigures {
   return Object.fromEntries(USAGE_FIGURES.flatMap((name) => {
     const sum = (known[name] ?? 0) + row[name];
     return sum === 0 ? [] : [[name, sum]];
@@ -129,10 +128,10 @@ function summed(known: SentFigures, row: FigureRow): SentFigures {
 }
 
 /** Everything one conversation used since it began, or nothing when there are no records of it. */
-export function readConversationUsage(store: UsageStore, program: string, ids: readonly string[]): ConversationUsage | undefined {
+export function readConversationUsage(store: UsageStore, program: string, ids: readonly string[]): SentFigures | undefined {
   const conversations = ids.map((id) => store.nameId(id));
-  const row = store.db.query<FigureRow, [number]>(
+  const row = store.db.query<UsageFigures, [number]>(
     `SELECT ${FIRST_SUMS} FROM usage_entries WHERE conversation IN (${conversations.join(', ')}) AND program = ?`,
   ).get(store.nameId(program));
-  return row && row.requests > 0 ? sent(row) : undefined;
+  return row && row.requests > 0 ? sentFigures(row) : undefined;
 }

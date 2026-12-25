@@ -1,7 +1,10 @@
+import { homedir } from 'node:os';
+import { dirname } from 'node:path';
 import type { DriverStatusRecord } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
   buildNonOwnerPartyEnv,
+  foldersIn,
   isNonOwnerTurn,
   partitionWorkspaceBinds,
   ProgramSignInNeededError,
@@ -20,6 +23,7 @@ import {
   type DriverUsageWindow,
   type ProgramAccount,
   type ProgramInstaller,
+  type ProgramRecordFolders,
 } from '@goodvibes/driver-core';
 import type { spawnContainedProcess } from '@goodvibes/sandbox';
 import {
@@ -36,7 +40,7 @@ import {
   type ClaudeCapabilitiesSnapshot,
 } from './capabilities.ts';
 import { claudeSubprocess, loadClaudeSdk, type ClaudeSpawnFn } from './claude-query.ts';
-import { buildClaudeCodeEnv } from './claude-settings.ts';
+import { buildClaudeCodeEnv, claudeConfigDir } from './claude-settings.ts';
 import { ClaudeConversation, normalizeClaudeModelId } from './conversation.ts';
 import { SlowMcpServers } from './launch.ts';
 import { claudeInstaller } from './updates.ts';
@@ -197,6 +201,16 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     options?: { readonly create?: boolean | undefined },
   ): string | undefined {
     return this.options.configDir ?? resolveClaudeProfileDir(this.options.stateDir, profileId, options);
+  }
+
+  recordFolders(opts?: { readonly profileId?: string | undefined }): ProgramRecordFolders {
+    const { stateDir, env = process.env } = this.options;
+    const own = claudeConfigDir(env, env['HOME'] ?? homedir());
+    const profile = resolveClaudeProfileDir(stateDir, opts?.profileId ?? 'any', { create: false });
+    return {
+      account: this.configDirForProfile(opts?.profileId, { create: false }) ?? own,
+      others: [own, ...(profile ? foldersIn(dirname(profile)) : [])],
+    };
   }
 
   async authStatus(opts?: { readonly profileId?: string | undefined }): Promise<DriverAuthStatus> {

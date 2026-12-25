@@ -299,6 +299,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     tools,
     harnessProviderService,
     programSetups,
+    usageHistory,
     fleet,
     pluginHost,
     exposure,
@@ -2056,6 +2057,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             && latestUsage.inputTokens === u.inputTokens
             && latestUsage.outputTokens === u.outputTokens
             && latestUsage.cacheReadTokens === u.cacheReadTokens
+            && latestUsage.cacheWriteTokens === u.cacheWriteTokens
+            && latestUsage.thinkingTokens === u.thinkingTokens
             && latestUsage.costUsd === u.costUsd;
           if (isCounted && latestUsage?.model === u.model) return;
           const prevUsage = latestUsage;
@@ -2511,14 +2514,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         }
         if (!live.daemonStopped && !sink.isClosed() && latestUsage && (latestUsage.inputTokens > 0 || latestUsage.outputTokens > 0 || (latestUsage.costUsd ?? 0) > 0)) {
           try {
-            live.observeService?.recordUsage({
+            usageHistory.record({
+              ...latestUsage,
               sessionId: ctx.session.id,
               driverId: resolvedDriverId,
+              agent: resolvedDriverId === 'acp' ? idleEntry?.acpAgentId : undefined,
+              conversation: resolvedDriverId === 'native' ? undefined : idleEntry?.session.resumeState?.()?.sessionId,
+              folder: resolveSessionCwd(ctx.session.id),
               model: loggedModel,
-              inputTokens: latestUsage.inputTokens,
-              outputTokens: latestUsage.outputTokens,
-              ...(latestUsage.cacheReadTokens !== undefined ? { cacheReadTokens: latestUsage.cacheReadTokens } : {}),
-              ...(latestUsage.costUsd !== undefined ? { costUsd: latestUsage.costUsd } : {}),
             });
           } catch { /* ignore ledger write failure */ }
         }

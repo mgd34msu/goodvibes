@@ -44,12 +44,12 @@ function write(path: string, ...lines: readonly unknown[]): string {
 }
 
 async function read(program: RecordingProgram): Promise<void> {
-  engine.startReading([{ program, folders: [root], isSubscription: false }], NOON - HOUR);
+  engine.startReading([{ program, folders: [{ path: root }] }], NOON - HOUR);
   await engine.readingEnded();
 }
 
 function history(request: UsageRequest = MARCH_TO_DECEMBER): StoredHistory & { readonly sum: UsageFigures } {
-  const answer = engine.history({ request, leftOutModels: [] });
+  const answer = engine.history({ request, leftOutModels: [], leftOutPrograms: [] });
   return { ...answer, sum: sumFigures(answer.figures?.rows ?? []) };
 }
 
@@ -241,7 +241,7 @@ describe('Antigravity', () => {
 describe('prices', () => {
   const note = (id: string, atTime: number, more: object = {}): void => {
     engine.addNoted([{
-      program: 'native', isSubscription: false, key: id, at: atTime, model: 'gpt-6', conversation: 'c', speed: 'standard',
+      program: 'native', key: id, at: atTime, model: 'gpt-6', conversation: 'c', speed: 'standard',
       input: 1_000_000, cacheRead: 0, cacheWrite: 0, cacheWriteLong: 0, output: 0, thinking: 0, ...more,
     }], 1);
   };

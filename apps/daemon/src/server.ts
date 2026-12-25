@@ -137,6 +137,7 @@ import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
+import { DaemonUsageHistory } from './usage-history.ts';
 import { projectOfFolder } from './work-project.ts';
 
 export {
@@ -1197,6 +1198,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       clearCoreToolSession: (sid) => clearCoreToolSessionRef(sid),
     });
 
+    const usageHistory = new DaemonUsageHistory({
+      dataDir, dbPath, drivers, engine, harnessProviderService, idleDriverSessions, live, managedPolicy, nativeDriver, resolveSessionCwd,
+      secretValuesProvider, sink,
+      acpAgentName: (agentId) => daemonCtx.execution?.acpRegistry.getAgent(agentId)?.displayName,
+    });
+    daemonShutdownAbort.signal.addEventListener('abort', () => usageHistory.dispose(), { once: true });
+
     const started = Promise.withResolvers<void>();
     // Assemble typed DaemonContext shared cleanly across MCP manager, Turn pipeline, RPC modules, and HTTP router
     const daemonCtx: DaemonContext = {
@@ -1221,6 +1229,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       nativeDriver,
       harnessProviderService,
       programSetups,
+      usageHistory,
       fleet,
       pluginHost,
       exposure,

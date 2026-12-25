@@ -20,9 +20,11 @@ const READERS: Readonly<Record<RecordingProgram, RecordReader>> = {
 
 export interface ProgramFolders {
   readonly program: RecordingProgram;
-  readonly folders: readonly string[];
-  /** A subscription pays for what the program uses, as far as that is known now. */
-  readonly isSubscription: boolean;
+  readonly folders: ReadonlyArray<{
+    readonly path: string;
+    /** Whether a subscription pays for what is in there; missing while that is not known. */
+    readonly isSubscription?: boolean | undefined;
+  }>;
 }
 
 /** A file is written to for a while after the last request in it, and clocks differ. */
@@ -89,15 +91,16 @@ export class RecordReading {
     this.pricing.priceNew();
   }
 
-  private async find({ program, folders, isSubscription }: ProgramFolders): Promise<ReadonlyMap<string, Work> | undefined> {
+  private async find({ program, folders }: ProgramFolders): Promise<ReadonlyMap<string, Work> | undefined> {
     const reader = READERS[program];
     const known = this.store.files(program);
     const found = new Map<string, Work>();
     try {
       for (const folder of folders) {
-        const real = await sourceFolder(program, folder);
+        const real = await sourceFolder(program, folder.path);
         if (!real) continue;
-        const owner = { program, source: real.source, isSubscription };
+        const { source } = real;
+        const owner = { program, source, isSubscription: this.store.subscriptionOf(program, source, folder.isSubscription) };
         for (const file of await reader.files(real.path)) found.set(file.path, { owner, reader, file, known: known.get(file.path) });
       }
     } catch {

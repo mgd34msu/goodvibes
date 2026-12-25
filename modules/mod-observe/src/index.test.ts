@@ -8,14 +8,40 @@ import {
   type JsonValue,
   type JudgmentPort,
 } from '@goodvibes/judgment';
+import { runSchemaMigrations } from '@goodvibes/kernel';
+import { UsageLedger } from '@goodvibes/usage-history/ledger';
 import {
   buildOtlpDeltaMetricsPayload,
   computeJudgmentAccuracy,
   extractLoggedReadings,
   ObserveService,
 } from './index.ts';
+import { MOD_OBSERVE_MIGRATIONS } from './migrations.ts';
 
 describe('mod-observe', () => {
+  test('the ledger of 4.3.0 is carried forward: a cost no program named is unknown, and a running total becomes the cost of each reply', () => {
+    const db = new Database(':memory:');
+    try {
+      runSchemaMigrations(db, 'mod-observe', MOD_OBSERVE_MIGRATIONS.filter(({ version }) => version === 1));
+      const add = db.query('INSERT INTO mod_usage_ledger VALUES (?, ?, ?, ?, 100, 20, 40, ?, ?)');
+      const now = Date.now();
+      add.run('b', 's1', 'codex', 'gpt-6', 0, now - 4);
+      add.run('a', 's1', 'native', 'openai/gpt-6', 0.25, now - 5);
+      add.run('c', 's2', 'claude-code', 'opus', 0.5, now - 3);
+      add.run('d', 's2', 'claude-code', 'opus', 0.75, now - 2);
+      add.run('e', 's3', 'opencode', 'big-pickle', 0, now - 1);
+      const { byModel, totalInputTokens } = new ObserveService(db).summary(24);
+      expect(totalInputTokens).toBe(500);
+      expect(new Map(byModel.map(({ model, costUsd }) => [model, costUsd]))).toEqual(
+        new Map([['openai/gpt-6', 0.25], ['gpt-6', undefined], ['opus', 0.75], ['big-pickle', 0]]),
+      );
+      const rows = new UsageLedger(db).rowsAfter(0, ['native', 'codex', 'claude-code'], 10);
+      expect(rows.map(({ place, id, costUsd }) => [place, id, costUsd])).toEqual([[1, 'a', 0.25], [2, 'b', null], [3, 'c', 0.5], [4, 'd', 0.25]]);
+    } finally {
+      db.close();
+    }
+  });
+
   test('aggregates token/cost usage and exports redacted diagnostic support bundles', () => {
     const db = new Database(':memory:');
     try {
@@ -51,7 +77,7 @@ describe('mod-observe', () => {
       });
 
       const stored = db.query<{ session_id: string; driver_id: string; model: string }, []>(
-        'SELECT session_id, driver_id, model FROM mod_usage_ledger',
+        'SELECT session_id, driver_id, model FROM usage_ledger',
       ).get();
       expect(stored).toBeDefined();
       expect(stored!.session_id).not.toContain(secret);

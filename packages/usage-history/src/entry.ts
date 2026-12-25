@@ -20,6 +20,8 @@ export interface UsageEntry {
   readonly thinking: number;
   /** In US dollars, when the program wrote it down. */
   readonly cost?: number | undefined;
+  /** Whether a subscription paid, when the record itself says so. */
+  readonly isSubscription?: boolean | undefined;
   readonly speed: UsageSpeed;
 }
 

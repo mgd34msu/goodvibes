@@ -1576,13 +1576,11 @@ export function PlacesView(props: {
                     <div key={c.id} className="gv-row-between" style={{ gap: 8, alignItems: 'flex-start', flexWrap: 'wrap' }}>
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <strong>{c.label}</strong> ({c.kind})
-                        {c.projectId && <span className="gv-pill" style={{ marginLeft: 6 }}>project: {c.projectId}</span>}
                         {c.listenerActive && <span className="gv-pill gv-pill-ok" style={{ marginLeft: 6 }}>listening</span>}
                         {c.kind === 'telegram' && c.quarantineNonOwner && (
                           <span className="gv-pill gv-pill-warn" style={{ marginLeft: 6 }}>review for accounts you have not added</span>
                         )}
                         <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{c.target}</div>
-                        {isTelegramListener && senderIdsInput}
                       </div>
                       <div className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
                         {listenerMethods && c.enabled && (
@@ -1685,25 +1683,40 @@ export function PlacesView(props: {
                           <Trash2 size={13} />
                         </button>
                       </div>
-                      {c.accountRequired && (
-                        <div style={{ flexBasis: '100%' }}>
-                          {senderIdsInput}
-                          {c.enabled && (
-                            <ChannelAccountSetup
-                              kind={c.kind}
-                              label={c.label}
-                              hasAccount={(c.allowedSenderIds?.length ?? 0) > 0}
-                              code={c.accountCode}
-                              startLabel={listenerMethods && !c.listenerActive ? `Start ${listenerMethods.label}` : undefined}
-                              onCreateCode={() => void runStepUpAwareRemoteRpc(
-                                'channels.createAccountCode',
-                                { channelId: c.id },
-                                `Created a code for ${c.label}`,
-                              )}
-                            />
+                      <div style={{ flexBasis: '100%' }}>
+                        <select
+                          aria-label={`Target project of ${c.label}`}
+                          className="gv-select"
+                          style={{ fontSize: 11, width: '100%' }}
+                          value={c.projectId ?? ''}
+                          onChange={(e) => void runStepUpAwareRemoteRpc(
+                            'channels.upsertProfile',
+                            { id: c.id, kind: c.kind, label: c.label, enabled: c.enabled, projectId: e.target.value || null },
+                            `Saved the project of ${c.label}`,
                           )}
-                        </div>
-                      )}
+                        >
+                          <option value="">Target project: Auto (active project)</option>
+                          {c.projectId && !state.projects.some((p) => p.id === c.projectId) && (
+                            <option value={c.projectId}>Project is no longer in GoodVibes</option>
+                          )}
+                          {state.projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                        </select>
+                        {(isTelegramListener || c.accountRequired) && senderIdsInput}
+                        {c.accountRequired && c.enabled && (
+                          <ChannelAccountSetup
+                            kind={c.kind}
+                            label={c.label}
+                            hasAccount={(c.allowedSenderIds?.length ?? 0) > 0}
+                            code={c.accountCode}
+                            startLabel={listenerMethods && !c.listenerActive ? `Start ${listenerMethods.label}` : undefined}
+                            onCreateCode={() => void runStepUpAwareRemoteRpc(
+                              'channels.createAccountCode',
+                              { channelId: c.id },
+                              `Created a code for ${c.label}`,
+                            )}
+                          />
+                        )}
+                      </div>
                     </div>
                     );
                   })}

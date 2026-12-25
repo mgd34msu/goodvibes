@@ -86,8 +86,8 @@ export type ChannelOutboundFn = (profile: ChannelProfile, text: string) => Promi
 
 /** What the service around the channels does with what arrives there. */
 interface ChannelInboundPort {
-  /** Settles with false when the message can't be answered here. */
-  readonly onInboundMessage?: ((msg: ChannelInboundMessage) => Promise<boolean | void> | void) | undefined;
+  /** Settles with false when the message can't be answered here. The chat is told why, unless another machine may answer it. */
+  readonly onInboundMessage?: ((msg: ChannelInboundMessage, mayGoElsewhere?: boolean) => Promise<boolean | void> | void) | undefined;
   /** With `isOneOfSeveral`, purchases on other machines wait too, so the text answers none of them. */
   readonly onPaymentReplyOffer?: ((replyText: string, isOneOfSeveral: boolean) => Promise<{ readonly handled: boolean }> | { readonly handled: boolean }) | undefined;
   readonly isPaymentReplyAwaited?: (() => boolean) | undefined;
@@ -823,13 +823,17 @@ export class ChannelManager implements MessageTaker {
     return code !== undefined ? code === profile.accountCode : isKnownAccount(profile, message.sender);
   }
 
-  async take(message: ArrivedMessage): Promise<boolean> {
+  async take(message: ArrivedMessage, isLast = false): Promise<boolean> {
     const profile = this.channelAt(message.place);
     if (!profile) return false;
     const code = needsKnownAccount(profile.kind, profile.target) ? accountCodeIn(message.content) : undefined;
     if (code === undefined) {
       const record = this.store(profile, message);
-      if (await this.options?.onInboundMessage?.(record) === false) return false;
+      if (await this.options?.onInboundMessage?.(record, !isLast) === false && !isLast) {
+        // The machine that answers it keeps it.
+        this.db.query('DELETE FROM mod_channel_messages WHERE id = ?').run(record.id);
+        return false;
+      }
     } else if (!this.addAccountByCode(profile, code, message.sender)) {
       return false;
     }

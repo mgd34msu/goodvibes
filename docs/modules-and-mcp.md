@@ -64,6 +64,8 @@ A message you send from a chat channel runs at your level, as if you typed it in
 - **Telegram**: The private chat you set up can write. In a group, only the sender IDs on the list can. With the review on, messages from other senders wait in **Places** → **Channels** until you approve or deny them. One you approve is treated as text from outside, and its session is held to reading.
 - **ntfy, Home Assistant, and WhatsApp with your own number**: What arrives is you. There is nothing more to set up. With Home Assistant, that goes for typing and speaking.
 
+A channel works in the project you choose for it, and with **Auto** in the one you used last. You can change it any time on the channel in the web app. When there is no project for a message, GoodVibes says so in the chat, and what to do.
+
 You can set up the same channel on several of your linked machines: only one of them answers, and another takes over when that one goes off.
 
 The code and the account ID field are in the web app under **Places** → **Channels**. In the terminal app, open `/channels`, select the channel and press `Enter` for a code; press it again for a new one, which replaces the old one.

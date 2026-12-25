@@ -24,6 +24,7 @@ import {
   elsewhereLine,
   isStopping,
   newIdempotencyKey,
+  secretPromptIn,
   suggestedNextMessage,
   type ClientRuntimeState,
   type GoodVibesClient,
@@ -69,6 +70,7 @@ import {
   useIsStopping,
   useOlderMessageCount,
   usePendingApprovals,
+  usePendingSecretPrompts,
   usePermissionState,
   useProjectList,
   useReplyNotes,
@@ -148,6 +150,9 @@ const ProgramModelPicker = lazy(() =>
 );
 const ProgramSignInDialog = lazy(() =>
   import('./ProgramSignIn.tsx').then((m) => ({ default: m.ProgramSignInDialog })),
+);
+const SecretPromptCard = lazy(() =>
+  import('./SecretPromptCard.tsx').then((m) => ({ default: m.SecretPromptCard })),
 );
 const ScreenshotAnnotatorModal = lazy(() =>
   import('./ScreenshotAnnotatorModal.tsx').then((m) => ({ default: m.ScreenshotAnnotatorModal })),
@@ -297,6 +302,7 @@ export function ChatView(props: {
   const storeDrivers = useDriverState(effectiveStore);
   const { autonomyLevel: storeAutonomyLevel } = usePermissionState(effectiveStore);
   const storeApprovals = usePendingApprovals(effectiveStore);
+  const storeSecretPrompts = usePendingSecretPrompts(effectiveStore);
   const storeAccounts = useClientStore(effectiveStore, (known) => known.programAccounts);
   const storeHasCursor = useHasCursor(effectiveStore);
   const storeMessages = useSessionMessages(effectiveStore, activeSessionId);
@@ -321,6 +327,8 @@ export function ChatView(props: {
   const defaultDriver = stateProp ? stateProp.defaultDriver : storeDrivers.defaultDriver;
   const drivers = stateProp ? stateProp.drivers : storeDrivers.drivers;
   const approvals = stateProp ? stateProp.approvals : storeApprovals;
+  const secretPrompts = (stateProp ? stateProp.pendingSecretPrompts : storeSecretPrompts)
+    .filter((prompt) => secretPromptIn([prompt], activeSessionId));
   const hasCursor = stateProp ? stateProp.cursor > 0 : storeHasCursor;
   const messages = stateProp
     ? (activeSessionId ? (stateProp.messagesBySession[activeSessionId] ?? []) : [])
@@ -1812,8 +1820,13 @@ export function ChatView(props: {
         </div>
       )}
 
-      {sortedApprovals.length > 0 && (
+      {(sortedApprovals.length > 0 || secretPrompts.length > 0) && (
         <section className="gv-approval-tray" aria-label="Pending approvals">
+          {secretPrompts.map((prompt) => (
+            <Suspense key={prompt.id} fallback={null}>
+              <SecretPromptCard prompt={prompt} client={client} hostId={hostId} onNotify={onNotify} />
+            </Suspense>
+          ))}
           {sortedApprovals.map((app) => {
             const appSession = sessions.find((s) => s.id === app.sessionId);
             const isOtherSession = app.sessionId !== activeSessionId;

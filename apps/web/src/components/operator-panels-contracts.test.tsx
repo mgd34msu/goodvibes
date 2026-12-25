@@ -25,7 +25,7 @@ import { McpAppFrame, parseMcpServerNameFromToolName } from './McpAppFrame.tsx';
 import { OidcAdminPanel, OidcSsoLoginButton } from './OidcSsoControls.tsx';
 import { PluginPanelRenderer, type RenderedPluginPanel } from './PluginPanelRenderer.tsx';
 import { PluginsManagerTab } from './PluginsManagerTab.tsx';
-import { SecretPromptModal } from './SecretPromptModal.tsx';
+import { SecretPromptCard } from './SecretPromptCard.tsx';
 import { SessionOpsPanel } from './SessionOpsPanel.tsx';
 import { SessionTreeAndWorkspacesPanel, normalizeTreeNodes } from './SessionTreeAndWorkspacesPanel.tsx';
 
@@ -915,7 +915,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     await act(async () => { root.unmount(); });
   });
 
-  test('SecretPromptModal uses saveToVaultKey/saveToVaultScope (no sessionId); DaemonOpsPanel uses valid mod-power modes; SessionOpsPanel isolates chunked v2 to Receive card', async () => {
+  test('SecretPromptCard uses saveToVaultKey/saveToVaultScope (no sessionId); DaemonOpsPanel uses valid mod-power modes; SessionOpsPanel isolates chunked v2 to Receive card', async () => {
     const { win, rootEl } = installMiniDom();
     const client = new SchemaValidatingClient({
       'secretPrompt.submit': () => ({ ok: true, savedToVault: true }),
@@ -938,7 +938,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
 
     const root = createRoot(toDomContainer(rootEl));
     await act(async () => {
-      root.render(<SecretPromptModal prompt={prompt} client={client} />);
+      root.render(<SecretPromptCard prompt={prompt} client={client} />);
       await flushMicrotasks();
     });
     const secretInput = win.document.querySelector('input[type="password"]')!;
@@ -954,7 +954,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       await flushMicrotasks();
     });
     await act(async () => {
-      clickBtnByText(win.document.body, 'Submit');
+      clickBtnByText(win.document.body, 'Send');
       await flushMicrotasks();
     });
     expect(client.calls[0]).toEqual({

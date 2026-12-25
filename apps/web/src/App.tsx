@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { newIdempotencyKey, secretPromptIn, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, PermissionMode, ReasoningEffort, SessionRecord } from '@goodvibes/contracts';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import { ErrorBoundary, ToastStack, type ToastItem } from './components/AppChromeOverlays.tsx';
@@ -22,6 +22,7 @@ import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui
 import { resolvePushHostScope } from './lib/push-scope.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
 import { isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
+import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
 import { isStepUpCancelledError, submitConnectionStepUpAssertion } from './lib/step-up-rpc.ts';
 import { useBegunUpdate } from './lib/update-watch.ts';
 import { normalizeDeepLinkPath, type TabDeepLinkRequest, type WorkSubTab } from './lib/work-deeplink.ts';
@@ -237,7 +238,6 @@ const LazyCommandPaletteHost = lazy(() => import('./app/LazyCommandPaletteHost.t
 const ConfirmDialog = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })));
 const ConnectionGate = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConnectionGate })));
 const PluginPromptModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.PluginPromptModal })));
-const SecretPromptModal = lazy(() => import('./components/SecretPromptModal.tsx').then((m) => ({ default: m.SecretPromptModal })));
 const ShortcutsModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ShortcutsModal })));
 const StepUpVerificationModal = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.StepUpVerificationModal })));
 const LazySignedOutGate = lazy(() => import('./app/SignedOutGate.tsx').then((m) => ({ default: m.SignedOutGate })));
@@ -556,7 +556,7 @@ export function App() {
   const projects = useProjectList(clientStore);
   const approvals = usePendingApprovals(clientStore);
   const pendingSecretPrompts = usePendingSecretPrompts(clientStore);
-  const secretPrompt = secretPromptIn(pendingSecretPrompts, activeSessionId);
+  useEffect(() => forgetEndedSecretDrafts(activeEnvId, pendingSecretPrompts), [activeEnvId, pendingSecretPrompts]);
   const fleet = useFleet(clientStore);
   const { permissionMode, autonomyLevel } = usePermissionState(clientStore);
   const { defaultDriver, drivers } = useDriverState(clientStore);
@@ -1574,12 +1574,6 @@ export function App() {
           />
 
           {shareBanners}
-
-          {secretPrompt && (
-            <Suspense fallback={null}>
-              <SecretPromptModal key={secretPrompt.id} prompt={secretPrompt} client={activeClientState} onNotify={notify} />
-            </Suspense>
-          )}
 
           {workspaceTrustPrompt && connection === 'connected' && (
             <div

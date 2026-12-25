@@ -23,8 +23,11 @@ export interface MessageTaker {
   accounts?(): readonly string[];
   /** Whether it can be answered here at all. */
   accepts(message: ArrivedMessage): boolean;
-  /** Answers it here; false when that is not possible, so that another machine can. */
-  take(message: ArrivedMessage): Promise<boolean>;
+  /**
+   * Answers it here; false when that is not possible, so that another machine can. With `isLast`, no other machine
+   * could: the chat is told why, and the message is settled.
+   */
+  take(message: ArrivedMessage, isLast?: boolean): Promise<boolean>;
   /** Whether it has been answered before, here or on another machine. */
   isTaken(message: Pick<ArrivedMessage, 'place' | 'id'>): boolean;
   noteTaken(message: Pick<ArrivedMessage, 'place' | 'id'>): void;

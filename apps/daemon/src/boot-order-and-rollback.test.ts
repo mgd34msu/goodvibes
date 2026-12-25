@@ -1,5 +1,6 @@
+import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { defineModule } from '@goodvibes/contracts';
@@ -373,6 +374,76 @@ describe('Boot-order outbox draining & delayed crash-rollback stability window',
       }).readMarker();
       expect(afterGracefulStop.failedStartTimestamps).toEqual([]);
       expect(afterGracefulStop.lastStartedVersion).toBe(DAEMON_VERSION);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a module that ran before and does not start after it has changed the database brings the version before back with everything in it', () => {
+    const dir = makeTempDir('gv-module-start-');
+    const binPath = join(dir, 'goodvibes-daemon');
+    // In a process of its own, as each start of the service is: one that has had the database open keeps it from being put back.
+    const start = (moduleVersion: 1 | 2): string => Bun.spawnSync([process.execPath, '-e', `
+      const { defineModule } = await import('@goodvibes/contracts');
+      const { EventSink, runSchemaMigrations } = await import('@goodvibes/kernel');
+      const { startDaemon } = await import(${JSON.stringify(join(import.meta.dir, 'server.ts'))});
+      const dir = ${JSON.stringify(dir)};
+      const updates = ['CREATE TABLE shelf (id INTEGER PRIMARY KEY)', 'ALTER TABLE shelf ADD COLUMN color TEXT']
+        .map((sql, i) => ({ version: i + 1, name: 'shelf_v' + (i + 1), checksumSource: sql, up: (db) => db.exec(sql) }));
+      const probe = defineModule({
+        manifest: { id: 'mod-shelf', name: 'Shelf', version: '1.0.0', kind: 'tool-pack', description: 'Has a table of its own', capabilities: [] },
+        setup() {
+          const db = new (require('bun:sqlite').Database)(dir + '/goodvibes.db');
+          runSchemaMigrations(db, 'mod-shelf', updates.slice(0, ${moduleVersion}));
+          db.close();
+          if (${moduleVersion} === 2) throw new TypeError('the shelf is not a function.');
+        },
+      });
+      if (${moduleVersion} === 1) {
+        const seed = new EventSink(dir + '/goodvibes.db', { dataDir: dir });
+        seed.setSetting('modules.enabled', ['mod-shelf']);
+        seed.close();
+      }
+      try {
+        const daemon = await startDaemon({
+          host: '127.0.0.1',
+          port: 0,
+          dataDir: dir,
+          writeDiscoveryFile: false,
+          managedPolicy: null,
+          rollbackTargets: [{ label: 'goodvibes-daemon', path: ${JSON.stringify(binPath)} }],
+          optInCatalog: [{ manifest: probe.manifest, create: () => probe }],
+        });
+        const project = daemon.engine.upsertProject({ name: 'Shelf', path: dir + '/ws' });
+        daemon.engine.createSession({ projectId: project.id, title: 'From before', driverId: 'native' });
+        await daemon.stop();
+        console.log('ran');
+      } catch (err) {
+        console.log(err.name + ': ' + err.message);
+      }
+      process.exit(0);
+    `], { cwd: import.meta.dir, stderr: 'ignore' }).stdout.toString().trim();
+    try {
+      expect(start(1)).toBe('ran');
+      writeFileSync(binPath, 'the new version', 'utf8');
+      writeFileSync(`${binPath}.previous`, 'the version before', 'utf8');
+      writePreviousVersionSidecar(binPath, '1.0.0');
+      const old = new BootRollbackCoordinator({ dataDir: dir, currentVersion: '1.0.0' });
+      old.markBootHealthy();
+      old.recordPreviousVersion('1.0.0', DAEMON_VERSION, ['mod-shelf']);
+
+      const why = `BootRollbackTriggeredError: The module "Shelf" does not start in ${DAEMON_VERSION}: the shelf is not a function. 1.0.0`;
+      expect(start(2)).toBe(`${why} comes back with the next start.`);
+      expect(start(2)).toBe(`${why} is back. What was done since the update is still there.`);
+      expect(readFileSync(binPath, 'utf8')).toBe('the version before');
+      expect(readdirSync(dir).filter((file) => file.startsWith('goodvibes.db.from-'))).toEqual([]);
+      const db = new Database(join(dir, 'goodvibes.db'));
+      try {
+        expect(db.query("SELECT MAX(version) FROM schema_migrations WHERE namespace = 'mod-shelf'").values()).toEqual([[1]]);
+        expect(db.query('SELECT title FROM sessions').values()).toEqual([['From before']]);
+      } finally {
+        db.close();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

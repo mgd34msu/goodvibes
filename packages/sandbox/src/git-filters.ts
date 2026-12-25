@@ -240,7 +240,7 @@ function sandboxedCommand(
   commonDir: string,
   isolateNetwork: boolean,
   sessionFolder: string,
-): { readonly line: string; readonly release: WrappedCommand['release'] } {
+): Pick<WrappedCommand, 'release' | 'keepFor'> & { readonly line: string } {
   const onDisk = join(sessionFolder, 'tmp');
   const temp = detectBubblewrapPath() ? '/tmp' : onDisk;
   // Git puts the quoted name of the file where %f stands. Here it goes in as the first argument of the shell.
@@ -258,7 +258,7 @@ function sandboxedCommand(
     sessionFolder,
   });
   const line = `${wrapped.sandboxBackend === 'landlock' ? 'BUN_BE_BUN=1 ' : ''}${wrapped.cmd.map(quote).join(' ')}`;
-  return { line: key === 'process' ? line : `${line.replace(/%/g, '%%')} %f`, release: wrapped.release };
+  return { line: key === 'process' ? line : `${line.replace(/%/g, '%%')} %f`, release: wrapped.release, keepFor: wrapped.keepFor };
 }
 
 function explainFailure(stderr: string, reasons: ReadonlyMap<string, string>): string {
@@ -296,6 +296,7 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
   let flags: string[] = [...input.safetyFlags];
   const programs = new Set<string>();
   const releases: NonNullable<WrappedCommand['release']>[] = [];
+  const keeps: NonNullable<WrappedCommand['keepFor']>[] = [];
   const reasons = new Map<string, string>();
   const set = (name: string, key: FilterKey, value: string): void => {
     flags.push('-c', `filter.${name}.${key}=${value}`);
@@ -337,15 +338,16 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
           if (program.missing) reasons.set(def.name, `its program ${basename(program.missing)} is not installed on this computer.`);
           // A Git folder made up of parts from different places could show the filter another repository.
           if (!isPathAtOrInside(gitDir, commonDir)) throw new Error('the Git folder of this repository is spread over several places.');
-          ownFolder ??= new PrivateFolder('git-filters');
+          ownFolder ??= await PrivateFolder.make('git-filters');
           sessionFolder ??= ownFolder.makeSessionFolder();
           if (contained) {
             for (const shown of outOfSight(program.shown)) programs.add(shown);
             started = detectBubblewrapPath() ? `export TMPDIR=/tmp; ${program.command}` : program.command;
           } else {
-            const { line, release } = sandboxedCommand(key, program, worktree, commonDir, isolateNetwork, sessionFolder);
+            const { line, release, keepFor } = sandboxedCommand(key, program, worktree, commonDir, isolateNetwork, sessionFolder);
             started = line;
             if (release) releases.push(release);
+            if (keepFor) keeps.push(keepFor);
           }
         } catch (err) {
           reasons.set(def.name, err instanceof ContainmentUnavailableError
@@ -365,10 +367,16 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
     programs: [...programs],
     closeNetwork: contained && isolateNetwork,
     sessionFolder,
-    begun: (pid) => ownFolder?.begun(pid),
+    begun: (pid) => {
+      ownFolder?.begun(pid);
+      for (const keepFor of keeps) keepFor(pid);
+    },
     finish: () => {
-      ownFolder?.remove();
-      for (const note of releases.splice(0).flatMap((release) => release())) console.warn(`[goodvibes:sandbox] ${note}`);
+      try {
+        for (const note of releases.splice(0).flatMap((release) => release())) console.warn(`[goodvibes:sandbox] ${note}`);
+      } finally {
+        ownFolder?.remove();
+      }
     },
     explain: (stderr) => explainFailure(none.explain(stderr), reasons),
   };

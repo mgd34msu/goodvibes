@@ -58,6 +58,7 @@ interface Claim {
   /** A machine that asked for the message meanwhile and comes first. */
   leftTo?: string | undefined;
   isWon: boolean;
+  readonly isLast: boolean;
   done: Promise<boolean>;
 }
 
@@ -179,7 +180,7 @@ export class SharedMessages implements MessageSharing {
     for (;;) {
       const { svc } = this;
       const taker = this.takerOf(digest)?.taker;
-      if (!svc) return taker !== undefined && await this.takeHere(message, taker);
+      if (!svc) return taker !== undefined && await this.takeHere(message, taker, true);
       if (taker?.isTaken(message)) return true;
       const order = this.order(svc, digest, 'places').filter((nodeId) => !tried.has(nodeId));
       const unclear = this.firstUnclear(svc, order);
@@ -188,7 +189,7 @@ export class SharedMessages implements MessageSharing {
         continue;
       }
       const next = order[0];
-      if (next === undefined) return false;
+      if (next === undefined) return taker?.accepts(message) === true && await this.claim(message, digest, true);
       tried.add(next);
       if (next === svc.group.nodeId ? await this.claim(message, digest) : await this.offer(next, message, digest)) {
         taker?.noteTaken(message);
@@ -197,15 +198,18 @@ export class SharedMessages implements MessageSharing {
     }
   }
 
-  /** Answers a message here if no other machine has it or comes first; false when it can't be answered here. */
-  private claim(message: ArrivedMessage, digest: string): Promise<boolean> {
+  /**
+   * Answers a message here if no other machine has it or comes first; false when it can't be answered here. With
+   * `isLast`, none of them can, and the chat is told once.
+   */
+  private claim(message: ArrivedMessage, digest: string, isLast = false): Promise<boolean> {
     const key = `${digest}\0${message.id}`;
     const running = this.claims.get(key);
-    if (running) return running.done;
-    const claim: Omit<Claim, 'done'> = { isWon: false };
+    if (running && (running.isLast || !isLast)) return running.done;
+    const claim: Omit<Claim, 'done'> = { isWon: false, isLast };
     const done = (this.turns.get(digest) ?? Promise.resolve()).then(() => this.takeOver(message, digest, claim));
     const turn = done.catch(() => {}).then(() => {
-      this.claims.delete(key);
+      if (this.claims.get(key)?.done === done) this.claims.delete(key);
       if (this.turns.get(digest) === turn) this.turns.delete(digest);
     });
     this.turns.set(digest, turn);
@@ -219,7 +223,7 @@ export class SharedMessages implements MessageSharing {
       const taker = this.takerOf(digest)?.taker;
       if (!taker?.accepts(message)) return false;
       if (taker.isTaken(message)) return true;
-      if (!svc) return this.takeHere(message, taker);
+      if (!svc) return this.takeHere(message, taker, true);
       const others = this.order(svc, digest, 'places').filter((nodeId) => nodeId !== svc.group.nodeId);
       const unclear = svc.isLookingForPeers() ? this.firstUnclear(svc, others) : undefined;
       if (unclear !== undefined) {
@@ -241,7 +245,7 @@ export class SharedMessages implements MessageSharing {
         return true;
       }
       claim.isWon = true;
-      const isTaken = await this.takeHere(message, taker, answers.filter(({ awaitsReply }) => awaitsReply).map(({ nodeId }) => nodeId));
+      const isTaken = await this.takeHere(message, taker, claim.isLast, answers.filter(({ awaitsReply }) => awaitsReply).map(({ nodeId }) => nodeId));
       if (isTaken) for (const nodeId of linked) this.send(nodeId, TAKEN_KIND, { place: digest, id: message.id });
       return isTaken;
     }
@@ -251,7 +255,7 @@ export class SharedMessages implements MessageSharing {
    * Answers it. A message the user wrote to the bot alone may be the answer to a question about a purchase, here or on
    * one of `waiting`.
    */
-  private async takeHere(message: ArrivedMessage, taker: MessageTaker, waiting: readonly string[] = []): Promise<boolean> {
+  private async takeHere(message: ArrivedMessage, taker: MessageTaker, isLast: boolean, waiting: readonly string[] = []): Promise<boolean> {
     if (message.isDirect && !taker.isTaken(message)) {
       const isHere = taker.isReplyAwaited?.() === true;
       const isOneOfSeveral = waiting.length + Number(isHere) > 1;
@@ -266,7 +270,7 @@ export class SharedMessages implements MessageSharing {
         return true;
       }
     }
-    return taker.take(message);
+    return taker.take(message, isLast);
   }
 
   /** Hands the message to another machine; false when that one can't answer it or isn't there. */

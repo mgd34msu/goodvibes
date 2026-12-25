@@ -7,17 +7,21 @@ export function thrownText(err: unknown): string {
 
 /** A module that ran before an update does not start in the version that is there since. */
 export class ModuleStartError extends Error {
-  constructor(private readonly moduleName: string, private readonly why: string) {
+  private readonly why: string;
+
+  constructor(private readonly moduleName: string, reason: string) {
+    // Its sentence goes on after it.
+    const why = reason.replace(/\.$/, '');
     super(`The module "${moduleName}" does not start: ${why}`);
     this.name = 'ModuleStartError';
+    this.why = why;
   }
 
-  /** Why `version` has to go for it. */
+  /** Why `version`, in which that is so, has to go. */
   in(version: string): UndoReason {
-    const why = this.why.replace(/\.$/, '');
     return {
-      message: `The module "${this.moduleName}" does not start in ${version}: ${why}`,
-      reason: `the module "${this.moduleName}" does not start in it: ${why}`,
+      message: `The module "${this.moduleName}" does not start in ${version}: ${this.why}`,
+      reason: `the module "${this.moduleName}" does not start in it: ${this.why}`,
     };
   }
 }

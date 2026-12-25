@@ -78,7 +78,7 @@ async function openUp(folder: string): Promise<void> {
   for (const entry of await readdir(folder, { withFileTypes: true })) if (entry.isDirectory()) await openUp(join(folder, entry.name));
 }
 
-async function removeWithContents(path: string): Promise<void> {
+export async function removeWithContents(path: string): Promise<void> {
   try {
     await rm(path, { recursive: true, force: true });
   } catch (err) {
@@ -166,12 +166,12 @@ export async function removeSessionFolder(sessionId: string, dataDir?: string): 
 
 /**
  * Deletes the folders that belong to none of the sessions there are. From the call on, a program that starts gets a new
- * one, also under a name that is there from the last time.
+ * one, also under a name that is there from the last time. Returns false when something is still there.
  */
-export async function removeOldSessionFolders(sessionIds: () => ReadonlySet<string>, dataDir?: string): Promise<void> {
+export async function removeOldSessionFolders(sessionIds: () => ReadonlySet<string>, dataDir?: string): Promise<boolean> {
   const all = allSessions(dataDir);
   const entries = entriesOf(all);
-  if (entries.length === 0) return;
+  if (entries.length === 0) return true;
   const kept = new Set([...sessionIds()].map(nameOf));
   const old = entries.filter((entry) => !kept.has(entry.name));
   const shared = sharedBy(all, entries.filter((entry) => !old.includes(entry)));
@@ -181,8 +181,10 @@ export async function removeOldSessionFolders(sessionIds: () => ReadonlySet<stri
     const folder = join(all, name);
     return (name.startsWith(DISCARDED) ? folder : moveAway(folder, all)) ?? [];
   });
+  let isDone = true;
   // One that can't be deleted now is tried again at the next start.
-  for (const folder of discarded) await deleteFolder(folder).catch(() => {});
+  for (const folder of discarded) await deleteFolder(folder).catch(() => { isDone = false; });
+  return isDone;
 }
 
 /** What the commands of a session see of its folder. */

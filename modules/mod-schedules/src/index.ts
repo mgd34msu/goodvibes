@@ -602,6 +602,7 @@ interface RawScheduleRow {
   readonly last_run_at: number | null;
   readonly last_fired_utc_ms: number | null;
   readonly last_fired_slot_key: string | null;
+  readonly made_in_zone: string | null;
   readonly created_at: number;
 }
 
@@ -739,8 +740,8 @@ export class ScheduleStore {
 
     this.db.query(`
       INSERT INTO mod_schedules
-      (id, project_id, name, kind, cron, run_at, interval_ms, anchor_at, timezone, overlap_policy, prompt, enabled, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (id, project_id, name, kind, cron, run_at, interval_ms, anchor_at, timezone, overlap_policy, prompt, enabled, made_in_zone, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       projectId ?? null,
@@ -754,6 +755,7 @@ export class ScheduleStore {
       overlapPolicy,
       prompt,
       enabled ? 1 : 0,
+      kind === 'cron' && timezone === undefined ? userZone : null,
       createdAt,
     );
 
@@ -935,22 +937,36 @@ export class ScheduleStore {
   }
 
   /**
+   * Schedules that versions up to 4.4.0 made and never ran don't say which clock they went by. It was the one of the
+   * profile (`profileZone`), and UTC as long as the profile gave none. Asked at the start of the module, before the first
+   * look for times that came: from then on a later change of the profile is one.
+   */
+  settleClocks(profileZone: string | undefined): void {
+    this.db.query(`
+      UPDATE mod_schedules SET made_in_zone = ?
+      WHERE made_in_zone IS NULL AND kind = 'cron' AND COALESCE(timezone, '') = '' AND COALESCE(last_fired_slot_key, '') = ''
+    `).run(profileZone && isValidTimeZone(profileZone) ? profileZone : 'UTC');
+  }
+
+  /**
    * A cron schedule without a time zone of its own goes by the user's. Where that is no longer the one of its last run,
    * this carries the last run over, so that no time comes a second time. It gives those whose next time was still to
    * come on the old clock and has passed on the new one: they have to run now. One that has not run yet counts as run
-   * up to when it was made, by the clock of `formerUserZone`.
+   * up to when it was made, by the clock of that time.
    */
-  followTimeZone(userZone: string, now: Date, formerUserZone = userZone): Array<{ readonly schedule: ScheduleRecord; readonly missedSlotKey: string }> {
+  followTimeZone(userZone: string, now: Date): Array<{ readonly schedule: ScheduleRecord; readonly missedSlotKey: string }> {
     const timeZone = splitCronSlotKey(computeCronSlotKey(now, userZone))!.tz;
     const untilMs = Math.floor(now.getTime() / MINUTE_MS) * MINUTE_MS;
     const skipped: Array<{ readonly schedule: ScheduleRecord; readonly missedSlotKey: string }> = [];
-    const ofAnotherZone = this.db.query<RawScheduleRow, [string, string, string]>(`
+    const ofAnotherZone = this.db.query<RawScheduleRow, [string]>(`
       SELECT * FROM mod_schedules
       WHERE kind = 'cron' AND COALESCE(timezone, '') = ''
-        AND COALESCE(substr(last_fired_slot_key, instr(last_fired_slot_key, '@') + 1), CASE WHEN ? <> ? THEN '' END) <> ?
-    `).all(formerUserZone, userZone, timeZone).map(rowToScheduleRecord);
-    for (const schedule of ofAnotherZone) {
-      const lastSlotKey = schedule.lastFiredSlotKey ?? computeCronSlotKey(new Date(schedule.createdAt - MINUTE_MS), formerUserZone);
+        AND COALESCE(NULLIF(substr(last_fired_slot_key, instr(last_fired_slot_key, '@') + 1), ''), made_in_zone) <> ?
+    `).all(timeZone);
+    for (const row of ofAnotherZone) {
+      const schedule = rowToScheduleRecord(row);
+      const ranUntilMs = schedule.lastFiredUtcMs ?? schedule.lastRunAt ?? schedule.createdAt - MINUTE_MS;
+      const lastSlotKey = schedule.lastFiredSlotKey ?? computeCronSlotKey(new Date(ranUntilMs), row.made_in_zone ?? undefined);
       const formerZone = splitCronSlotKey(lastSlotKey)?.tz ?? 'UTC';
       let lastFiredSlotKey: string;
       try {
@@ -959,8 +975,10 @@ export class ScheduleStore {
         continue; // Its cron line cannot be read, so it does not run either.
       }
       const apartMs = Math.abs(clockTime(untilMs, timeZone) - clockTime(untilMs, isValidTimeZone(formerZone) ? formerZone : 'UTC'));
+      // The new clock may have passed a time before the schedule was made or ran last. Only its clock time counts here.
+      const byClock = { ...schedule, lastFiredSlotKey, createdAt: 0, lastFiredUtcMs: undefined, lastRunAt: undefined };
       const missedSlotKey = schedule.enabled && apartMs > 0
-        ? this.latestMissedCronSlot({ ...schedule, lastFiredSlotKey }, untilMs - apartMs, untilMs, timeZone)
+        ? this.latestMissedCronSlot(byClock, untilMs - apartMs, untilMs, timeZone)
         : undefined;
       if (missedSlotKey !== undefined) skipped.push({ schedule, missedSlotKey });
       else this.db.query('UPDATE mod_schedules SET last_fired_slot_key = ? WHERE id = ?').run(lastFiredSlotKey, schedule.id);
@@ -1264,7 +1282,6 @@ export class ScheduleTicker {
   private lastLookMs = 0;
   /** The switch was off when it was last looked at. */
   private wasOff = false;
-  private lastTimeZone: string | undefined;
 
   constructor(
     private readonly store: ScheduleStore,
@@ -1565,9 +1582,7 @@ export class ScheduleTicker {
 
   private runSkippedByZoneChange(now: Date, timeZone: string | undefined): void {
     if (!timeZone) return;
-    const skipped = this.store.followTimeZone(timeZone, now, this.lastTimeZone);
-    this.lastTimeZone = timeZone;
-    for (const { schedule, missedSlotKey } of skipped) {
+    for (const { schedule, missedSlotKey } of this.store.followTimeZone(timeZone, now)) {
       this.dispatchScheduled(schedule, now.getTime(), 'missed_catchup', 'Ran late: the time zone it goes by changed', missedSlotKey);
     }
   }
@@ -1830,6 +1845,7 @@ export function createSchedulesModule(
       const gen = setupGeneration;
       ctx.getStorageNamespace?.()?.registerOwnedTables(MOD_SCHEDULES_OWNED_TABLES);
       const activeStore = getStore();
+      activeStore.settleClocks(options?.getTimeZone?.());
       const assertActive = (): ScheduleStore => {
         if (disposed || gen !== setupGeneration || !store) {
           throw new Error('Schedules module disposed');

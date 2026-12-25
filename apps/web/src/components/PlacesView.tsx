@@ -98,6 +98,7 @@ interface ClusterStatusSnapshot {
   readonly mesh: {
     readonly listening: { readonly host: string; readonly port: number; readonly url: string } | null;
     readonly connectedPeers: readonly string[];
+    readonly waitingPeers?: readonly string[] | undefined;
   };
   readonly workerCount: number;
 }
@@ -2776,11 +2777,15 @@ export function PlacesView(props: {
                             Connect Peer
                           </button>
                         </div>
-                        {clusterStatus && clusterStatus.mesh.connectedPeers.length > 0 && (
+                        {clusterStatus && clusterStatus.mesh.connectedPeers.length + (clusterStatus.mesh.waitingPeers?.length ?? 0) > 0 && (
                           <div className="gv-row-wrap" style={{ gap: 6, fontSize: 11 }}>
-                            {clusterStatus.mesh.connectedPeers.map((pid) => (
+                            {[...clusterStatus.mesh.connectedPeers, ...(clusterStatus.mesh.waitingPeers ?? [])].map((pid) => (
                               <span key={pid} className="gv-row" style={{ gap: 4 }}>
-                                <code className="gv-pill gv-pill-ok">{pid}</code>
+                                {clusterStatus.mesh.connectedPeers.includes(pid) ? (
+                                  <code className="gv-pill gv-pill-ok">{pid}</code>
+                                ) : (
+                                  <span className="gv-pill gv-pill-warn"><code>{pid}</code> can&apos;t be reached right now. Trying again.</span>
+                                )}
                                 <button
                                   type="button"
                                   className="gv-btn"

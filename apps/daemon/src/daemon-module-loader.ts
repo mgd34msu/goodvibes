@@ -1480,39 +1480,53 @@ export async function registerCoreAndBuiltinModules(deps: {
   });
 }
 
-export async function autoLoadEnabledOptInModules(deps: {
-  readonly registry: ModuleRegistry;
+interface EnabledModulesDeps {
   readonly managedPolicy: ManagedPolicy | null;
   readonly allowThirdPartyPlugins: boolean;
   readonly optInMap: Map<string, OptInModuleEntry>;
   readonly thirdPartyOptInIds: ReadonlySet<string>;
-  readonly failedBootModules: Map<string, string>;
   readonly getEnabledModules: () => string[];
+}
+
+/** The modules the user has enabled, without those an active OS-native ManagedPolicy prohibits. */
+function enabledOptInEntries(deps: EnabledModulesDeps): OptInModuleEntry[] {
+  const { managedPolicy, allowThirdPartyPlugins, optInMap, thirdPartyOptInIds, getEnabledModules } = deps;
+  const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
+  return getEnabledModules().flatMap((modId) => {
+    if (modId === 'mod-browser' && managedPolicy?.limits?.allowLocalBrowser === false) return [];
+    if (REMOTE_ACCESS_OPT_IN_MODULES.has(modId) && managedPolicy?.limits?.allowRemoteAccess === false) return [];
+    if (thirdPartyOptInIds.has(modId) && (!allowThirdPartyPlugins || !isPluginAllowedByAllowlist(modId, allowedPlugins))) return [];
+    return optInMap.get(modId) ?? [];
+  });
+}
+
+/** Throws when an enabled module cannot be loaded, except for those that did not run before either. Starts none of them. */
+export async function expectEnabledModulesLoad(deps: EnabledModulesDeps, except: readonly string[]): Promise<void> {
+  for (const { manifest, load } of enabledOptInEntries(deps)) {
+    if (except.includes(manifest.id)) continue;
+    try {
+      await load?.();
+    } catch (err) {
+      // What Bun throws for a missing package has a message and is no `Error`.
+      const reason = err !== null && typeof err === 'object' && 'message' in err ? err.message : err;
+      throw new Error(`the module "${manifest.name}" cannot be loaded: ${String(reason)}`);
+    }
+  }
+}
+
+export async function autoLoadEnabledOptInModules(deps: EnabledModulesDeps & {
+  readonly registry: ModuleRegistry;
+  readonly failedBootModules: Map<string, string>;
   readonly createContainedOptInModule: (entry: OptInModuleEntry) => GoodVibesModule;
   readonly secretValuesProvider: () => readonly string[];
 }): Promise<void> {
-  const {
-    registry,
-    managedPolicy,
-    allowThirdPartyPlugins,
-    optInMap,
-    thirdPartyOptInIds,
-    failedBootModules,
-    getEnabledModules,
-    createContainedOptInModule,
-    secretValuesProvider,
-  } = deps;
+  const { registry, failedBootModules, createContainedOptInModule, secretValuesProvider } = deps;
 
-  const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
-  // Auto-load previously enabled opt-in modules (wrapped with workspace containment for non-admin devices,
-  // skipping any module prohibited by active OS-native ManagedPolicy; per-module fault boundary prevents a
-  // single broken module from aborting daemon boot or blocking sibling modules)
-  for (const modId of getEnabledModules()) {
-    if (modId === 'mod-browser' && managedPolicy?.limits?.allowLocalBrowser === false) continue;
-    if (REMOTE_ACCESS_OPT_IN_MODULES.has(modId) && managedPolicy?.limits?.allowRemoteAccess === false) continue;
-    if (thirdPartyOptInIds.has(modId) && (!allowThirdPartyPlugins || !isPluginAllowedByAllowlist(modId, allowedPlugins))) continue;
-    const entry = optInMap.get(modId);
-    if (entry && !registry.has(modId)) {
+  // Auto-load previously enabled opt-in modules (wrapped with workspace containment for non-admin devices;
+  // per-module fault boundary prevents a single broken module from aborting daemon boot or blocking sibling modules)
+  for (const entry of enabledOptInEntries(deps)) {
+    const modId = entry.manifest.id;
+    if (!registry.has(modId)) {
       const mod = createContainedOptInModule(entry);
       try {
         await registry.register(mod);

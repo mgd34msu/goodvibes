@@ -120,6 +120,7 @@ import {
   autoLoadEnabledOptInModules,
   createContainedOptInModuleFactory,
   createContractWorktreeTools,
+  expectEnabledModulesLoad,
   populateOptInCatalog,
   registerCoreAndBuiltinModules,
 } from './daemon-module-loader.ts';
@@ -151,6 +152,7 @@ import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { Updates } from './updates.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
+import { readPlan } from './whole-checkout.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
 
 export {
@@ -1250,6 +1252,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       updater: autoUpdater,
       bootRollback,
       checkout: restart ? checkout : undefined,
+      brokenModules: () => [...failedBootModules.keys()],
       isIdle: isDaemonIdle,
       waitsFor: () => {
         if (sink.listSessions().some((s) => s.status === 'running')) return 'Waiting until the running replies are finished';
@@ -1593,16 +1596,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       syncObservedFleetProcesses,
     });
 
-    // None of these can keep the service from coming up, and each may begin work: no part of a start that only checks.
-    if (!options.checkStartOnly) {
+    const enabledModules = { managedPolicy, allowThirdPartyPlugins, optInMap, thirdPartyOptInIds, getEnabledModules };
+    if (options.checkStartOnly) {
+      // Their setup, plugins and MCP servers may begin work, so a start that only checks goes no further than this.
+      await expectEnabledModulesLoad(enabledModules, options.checkout ? readPlan(options.checkout.root)?.brokenModules ?? [] : []);
+    } else {
+      // None of these can keep the service from coming up.
       await autoLoadEnabledOptInModules({
+        ...enabledModules,
         registry,
-        managedPolicy,
-        allowThirdPartyPlugins,
-        optInMap,
-        thirdPartyOptInIds,
         failedBootModules,
-        getEnabledModules,
         createContainedOptInModule,
         secretValuesProvider,
       });

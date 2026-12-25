@@ -182,17 +182,17 @@ export class CheckoutUpdate {
    * Changes the checkout to the prepared version, and back when that does not start. The service must have ended.
    * What came of it is in the receipts. Throws when nothing was changed.
    */
-  async change(old: CheckoutVersion, newest: CheckoutVersion, dataDir: string, bootRollback: BootRollbackCoordinator): Promise<void> {
+  async change(what: Pick<UpdatePlan, 'old' | 'newest' | 'dataDir' | 'brokenModules'>, bootRollback: BootRollbackCoordinator): Promise<void> {
     const unlock = this.lock();
     if (!unlock) throw new Error('another update is running');
     try {
       // Held so that nobody starts the service meanwhile.
-      const home = acquireHomeSingleWriterLock(dataDir);
+      const home = acquireHomeSingleWriterLock(what.dataDir);
       try {
-        await this.expectUntouched(newest);
+        await this.expectUntouched(what.newest);
         const { startCommand } = this.place;
         const packages = existsSync(join(this.root, PACKAGES)) ? readdirSync(join(this.root, PACKAGES)) : [];
-        const plan: UpdatePlan = { step: 'forward', old, newest, begun: Date.now(), dataDir, startCommand, cwd: process.cwd(), packages };
+        const plan: UpdatePlan = { ...what, step: 'forward', begun: Date.now(), startCommand, cwd: process.cwd(), packages };
         this.write(plan);
         await this.carryOut(plan, bootRollback, home, false);
       } finally {

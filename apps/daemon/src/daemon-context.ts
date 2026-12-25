@@ -97,6 +97,8 @@ import type { DaemonUsageHistory } from './usage-history.ts';
 export interface OptInModuleEntry {
   readonly manifest: ModuleManifest;
   readonly create: () => GoodVibesModule;
+  /** Brings in the code of the module and defines it, as the first step of its setup. Nothing begins work. */
+  readonly load?: (() => Promise<GoodVibesModule>) | undefined;
 }
 
 export interface DaemonOptions {

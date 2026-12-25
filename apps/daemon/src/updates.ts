@@ -15,6 +15,8 @@ export interface UpdatesHost {
   readonly bootRollback: BootRollbackCoordinator;
   /** Set when the service runs from a Git checkout. */
   readonly checkout?: CheckoutUpdate | undefined;
+  /** The enabled modules that could not be started here. */
+  brokenModules(): readonly string[];
   isIdle(): boolean;
   /** What a restart would cut off, for the user. */
   waitsFor(): string;
@@ -200,9 +202,10 @@ export class Updates {
   /** Ends the service, changes the checkout, and changes it back when the new version does not start. */
   private async switchCheckout(checkout: CheckoutUpdate, old: CheckoutVersion, newest: CheckoutVersion): Promise<void> {
     const { bootRollback, dataDir } = this.host;
+    const brokenModules = this.host.brokenModules();
     await this.host.stop();
     try {
-      await checkout.change(old, newest, dataDir, bootRollback);
+      await checkout.change({ old, newest, dataDir, brokenModules }, bootRollback);
     } catch (err) {
       // The next start finishes it.
       if (checkout.isHalfChanged()) throw err;

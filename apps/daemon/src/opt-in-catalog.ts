@@ -869,6 +869,7 @@ export function createDefaultOptInCatalog(deps: {
     return {
       manifest,
       create: () => createLazyOptInModule(manifest, loader),
+      load: loader,
     };
   };
 

@@ -84,7 +84,7 @@ async function change(root: string, run: CommandRunner, dataDir: string, receipt
   const update = new CheckoutUpdate({ root, startCommand: ['start'] }, run);
   const { installed, newest } = await update.look();
   await update.prepare(newest, new AbortController().signal);
-  await update.change(installed, newest, dataDir, receipts);
+  await update.change({ old: installed, newest, dataDir, brokenModules: [] }, receipts);
   return update;
 }
 

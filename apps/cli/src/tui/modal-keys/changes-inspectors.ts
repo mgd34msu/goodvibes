@@ -30,6 +30,7 @@ import {
 import {
   type ModalKeyEvent,
   type ModalNav,
+  listStep,
   callAutoEnableRpc,
   projectFolder,
   loadResourceInspector,
@@ -181,13 +182,11 @@ export function handleCompactionModalKey(
 ): void {
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
     clearModalConfirm(wm);
-    const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
+    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
     actions.renderNow();
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
     clearModalConfirm(wm);
-    const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
-    wm.selectedIndex = Math.min(Math.max(0, wm.entries.length - 1), wm.selectedIndex + step);
+    wm.selectedIndex = Math.min(Math.max(0, wm.entries.length - 1), wm.selectedIndex + listStep(ev));
     actions.renderNow();
   } else if (nav === 'choose' || ev.name === 'return') {
     const snap = wm.entries[wm.selectedIndex];
@@ -312,15 +311,13 @@ export function handleChangesModalKey(
   }
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
     clearModalConfirm(wm);
-    const step = ev.name === 'home' ? wm.files.length : ev.name === 'pageup' ? 5 : 1;
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
+    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
     wm.diffScrollOffset = 0;
     wm.statusNotice = undefined;
     showSelectedChange(tui, actions, wm);
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
     clearModalConfirm(wm);
-    const step = ev.name === 'end' ? wm.files.length : ev.name === 'pagedown' ? 5 : 1;
-    wm.selectedIndex = Math.min(Math.max(0, wm.files.length - 1), wm.selectedIndex + step);
+    wm.selectedIndex = Math.min(Math.max(0, wm.files.length - 1), wm.selectedIndex + listStep(ev));
     wm.diffScrollOffset = 0;
     wm.statusNotice = undefined;
     showSelectedChange(tui, actions, wm);
@@ -508,13 +505,11 @@ export function handleBookmarksModalKey(
   }
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
     clearModalConfirm(wm);
-    const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
+    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
     actions.renderNow();
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
     clearModalConfirm(wm);
-    const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
-    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + step);
+    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + listStep(ev));
     actions.renderNow();
   } else if (nav === 'choose' || ev.name === 'return') {
     clearModalConfirm(wm);
@@ -659,14 +654,12 @@ export function handleInspectorModalKey(
   }
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
     clearModalConfirm(wm);
-    const step = ev.name === 'home' ? Infinity : ev.name === 'pageup' ? 5 : 1;
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
+    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
     wm.statusNotice = undefined;
     actions.renderNow();
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
     clearModalConfirm(wm);
-    const step = ev.name === 'end' ? Infinity : ev.name === 'pagedown' ? 5 : 1;
-    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + step);
+    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + listStep(ev));
     wm.statusNotice = undefined;
     actions.renderNow();
   } else if ((nav === 'choose' || ev.name === 'return') && focused) {

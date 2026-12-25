@@ -21,6 +21,7 @@ import type { ActiveWorkspaceModal, RpcModelCatalogResponse, TuiSessionActions, 
 import {
   type ModalKeyEvent,
   type ModalNav,
+  listStep,
   projectFolder,
   readMcpServers,
   mcpFormGenMap,
@@ -248,14 +249,12 @@ export function handleMcpModalKey(
   }
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
     clearModalConfirm(wm);
-    const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
+    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
     wm.statusNotice = undefined;
     actions.renderNow();
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
     clearModalConfirm(wm);
-    const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
-    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + step);
+    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + listStep(ev));
     wm.statusNotice = undefined;
     actions.renderNow();
   } else if (ev.name === 'return') {
@@ -926,14 +925,12 @@ export function handleProvidersModalKey(
   }
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
     clearModalConfirm(wm);
-    const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
+    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
     wm.statusNotice = undefined;
     actions.renderNow();
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
     clearModalConfirm(wm);
-    const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
-    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + step);
+    wm.selectedIndex = Math.min(Math.max(0, filtered.length - 1), wm.selectedIndex + listStep(ev));
     wm.statusNotice = undefined;
     actions.renderNow();
   } else if (nav === 'choose' || ev.name === 'return') {
@@ -984,13 +981,11 @@ export function handleDriversModalKey(
   nav: ModalNav,
 ): void {
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
-    const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
+    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
     wm.statusNotice = undefined;
     actions.renderNow();
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
-    const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
-    wm.selectedIndex = Math.min(Math.max(0, wm.drivers.length - 1), wm.selectedIndex + step);
+    wm.selectedIndex = Math.min(Math.max(0, wm.drivers.length - 1), wm.selectedIndex + listStep(ev));
     wm.statusNotice = undefined;
     actions.renderNow();
   } else if (nav === 'choose' || ev.name === 'return') {
@@ -1100,13 +1095,11 @@ export function handlePermissionsModalKey(
     actions.renderNow();
   } else if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
     clearModalConfirm(wm);
-    const step = ev.name === 'home' ? 999 : ev.name === 'pageup' ? 5 : 1;
-    wm.selectedIndex = Math.max(0, wm.selectedIndex - step);
+    wm.selectedIndex = Math.max(0, wm.selectedIndex - listStep(ev));
     actions.renderNow();
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
     clearModalConfirm(wm);
-    const step = ev.name === 'end' ? 999 : ev.name === 'pagedown' ? 5 : 1;
-    wm.selectedIndex = Math.min(Math.max(0, listLen - 1), wm.selectedIndex + step);
+    wm.selectedIndex = Math.min(Math.max(0, listLen - 1), wm.selectedIndex + listStep(ev));
     actions.renderNow();
   } else if (wm.tab === 'never-run' && ev.char === 'a') {
     clearModalConfirm(wm);

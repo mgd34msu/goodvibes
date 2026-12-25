@@ -31,7 +31,7 @@ import {
 } from '@goodvibes/contracts';
 import { isReachedOverSsh } from '../program-login.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
-import { reconcileProviderSelection, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
+import { listStep, reconcileProviderSelection, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
 import { fieldToFill, filterProviderModalEntries, type ProviderModalEntry } from './modals.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -338,10 +338,10 @@ export function handleProgramServerKey(tui: TuiSessionState, actions: Actions, s
   }
   const { choices } = programServerOnScreen(tui, screen);
   const last = Math.max(0, choices.length - 1);
-  if (nav === 'move-up' || ev.name === 'up') {
-    screen.selectedIndex = Math.max(0, screen.selectedIndex - 1);
-  } else if (nav === 'move-down' || ev.name === 'down') {
-    screen.selectedIndex = Math.min(last, screen.selectedIndex + 1);
+  if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
+    screen.selectedIndex = Math.max(0, screen.selectedIndex - listStep(ev));
+  } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
+    screen.selectedIndex = Math.min(last, screen.selectedIndex + listStep(ev));
   } else if (nav === 'choose' || ev.name === 'return') {
     const choice = choices[Math.min(last, screen.selectedIndex)];
     if (!choice) return;

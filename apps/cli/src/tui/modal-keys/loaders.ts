@@ -25,6 +25,12 @@ import { sessionFolder, type ActiveWorkspaceModal, type TuiSessionState } from '
 export type ModalKeyEvent = Extract<TerminalEvent, { kind: 'key' }>;
 export type ModalNav = ReturnType<KeybindingsManager['translateNavigation']>;
 
+/** How far a key goes through a list: Home and End to its first and last entry, however many there are. */
+export function listStep(ev: ModalKeyEvent): number {
+  if (ev.name === 'home' || ev.name === 'end') return Number.POSITIVE_INFINITY;
+  return ev.name === 'pageup' || ev.name === 'pagedown' ? 5 : 1;
+}
+
 function safeFormatIsoTime(ts: unknown): string {
   const d = new Date(typeof ts === 'number' || typeof ts === 'string' ? ts : NaN);
   if (Number.isNaN(d.getTime())) return '--:--:--';

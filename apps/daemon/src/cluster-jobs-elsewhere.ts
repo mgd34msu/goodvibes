@@ -2,6 +2,7 @@
  * The agents and workflow steps of this machine that another of the user's machines works on. A Stop, Pause or
  * Resume reaches that machine as soon as it can be reached, and what is still to come is shown until then.
  */
+import { randomUUID } from 'node:crypto';
 import { unrefTimer, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import type { FleetControlVerb, FleetProcessNode } from '@goodvibes/fleet';
 import type {
@@ -24,6 +25,14 @@ const UNANSWERED_STOP_MS = 10 * 60_000;
 const KEPT_STOP_MS = 7 * 24 * 60 * 60_000;
 /** Begins what an agent's message says while the link is off, and goes again when the link is back. */
 const LINK_IS_OFF = '[The link to the other machines is off.';
+/** The ids of what the agent has written, and of what the user has written to it from the fleet. */
+const FROM_AGENT = 'rmsg_';
+const TO_AGENT = 'rsteer_';
+export const BETWEEN_REPLIES = '\n\n';
+
+export function newAgentMessageId(): string {
+  return `${FROM_AGENT}${randomUUID().slice(0, 12)}`;
+}
 
 /** What connects this machine with the others, from when the link is turned on until it is turned off. */
 export interface ClusterLink {
@@ -38,8 +47,15 @@ export interface AgentElsewhere {
   readonly nodeId: string;
   readonly fencingEpoch: number;
   /** The message here that shows what the agent writes. */
-  readonly messageId: string;
+  messageId: string;
+  /** All the agent has written. */
   text: string;
+  /** Where in it the text of that message begins; what is before it is in earlier messages. */
+  startsAt: number;
+  /** How many replies the agent has begun, as far as is known here. */
+  replies: number;
+  /** The user has written to the agent, so its next reply gets a message of its own below that. */
+  isWrittenTo: boolean;
   /** Set while the agent waits for an answer on its machine. */
   isWaiting: boolean;
   isPaused: boolean;
@@ -165,7 +181,7 @@ export class JobsElsewhere {
     const session = this.daemon.sink.getSession(lease.sessionId);
     if (!session || session.status === 'closed') return false;
     // One that was stopped here is over.
-    const written = this.daemon.sink.listMessages(session.id).findLast((message) => message.id.startsWith('rmsg_'));
+    const written = this.daemon.sink.listMessages(session.id).findLast((message) => message.id.startsWith(FROM_AGENT));
     if (written?.deliveryState !== 'failed') return false;
     this.takeUp(session, lease);
     return true;
@@ -174,9 +190,12 @@ export class JobsElsewhere {
   private takeUp(session: SessionRecord, lease: JobLeaseRecord): AgentElsewhere {
     const { daemon } = this;
     const node = daemon.fleet.getProcessNode(`sub_${session.id}`);
-    const messages = daemon.sink.listMessages(session.id);
-    const at = messages.findLastIndex((message) => message.id.startsWith('rmsg_'));
+    const all = daemon.sink.listMessages(session.id);
+    const messages = all.filter((message) => !message.id.startsWith(TO_AGENT));
+    const at = messages.findLastIndex((message) => message.id.startsWith(FROM_AGENT));
     const written = messages[at];
+    const earlierReplies = messages.slice(0, Math.max(at, 0)).filter((message) => message.id.startsWith(FROM_AGENT));
+    const earlier = earlierReplies.map(({ content }) => (content ? content + BETWEEN_REPLIES : '')).join('');
     // Without a word of the agent yet there is only its task.
     const isBeside = session.status !== 'idle' || messages.length > Math.max(at, 0) + 1;
     const agent: AgentElsewhere = {
@@ -185,15 +204,18 @@ export class JobsElsewhere {
       remoteSessionId: node?.remoteSessionId ?? lease.jobId,
       nodeId: lease.workerNodeId,
       fencingEpoch: lease.fencingEpoch,
-      messageId: written?.id ?? `rmsg_${lease.jobId}`,
-      text: written ? this.withoutNotice(written.content, lease.workerNodeId) : '',
+      messageId: written?.id ?? newAgentMessageId(),
+      text: earlier + (written ? this.withoutNotice(written.content, lease.workerNodeId) : ''),
+      startsAt: earlier.length,
+      replies: earlierReplies.length + 1,
+      isWrittenTo: all.findLastIndex((message) => message.id.startsWith(TO_AGENT)) > all.findLastIndex((message) => message.id === written?.id),
       isWaiting: false,
       isPaused: false,
       askedAt: 0,
       ...(isBeside ? { isBeside } : {}),
     };
     this.begin(agent, node?.label ?? session.title, node?.parentId);
-    if (written && written.content !== agent.text) this.write(agent, agent.text, 'streaming');
+    if (written && written.content !== agent.text.slice(agent.startsAt)) this.write(agent, agent.text, 'streaming');
     if (!isBeside) daemon.markDelegatedChild(session.id, 1);
     return agent;
   }
@@ -270,6 +292,7 @@ export class JobsElsewhere {
         reason: 'fleet.steer',
         meshSender: this.svc.group,
       });
+      if (text) this.showWritten(agent, text);
     } else {
       await this.ask(agent, verb);
     }
@@ -560,7 +583,10 @@ export class JobsElsewhere {
     if (frame.deltaKind === 'text') {
       const from = frame.metadata?.['from'];
       agent.text = (typeof from === 'number' ? agent.text.slice(0, from) : agent.text) + frame.content;
+      this.goOnBelow(agent, frame.metadata?.['starts']);
       this.write(agent, agent.text, 'streaming');
+      // Only says that the agent begins another reply.
+      if (!frame.content) return;
     }
     daemon.fleet.recordActivity(`sub_${agent.sessionId}`, {
       kind: frame.deltaKind === 'status' ? 'phase' : 'output-line',
@@ -580,6 +606,8 @@ export class JobsElsewhere {
     if (typeof frame.result === 'string' && frame.result.trim()) text = frame.result;
     else if (typeof result?.['output'] === 'string' && result['output'].trim()) text = result['output'];
     else if (typeof result?.['summary'] === 'string' && result['summary'].trim() && !text) text = result['summary'];
+    agent.text = text;
+    this.goOnBelow(agent, result?.['starts']);
     // Monotonic taint/exposure propagation back from remote worker result
     if (result && (result['exposed'] === true || Array.isArray(result['exposure']))) {
       const origin = `cluster-worker:${frame.workerNodeId}`;
@@ -605,15 +633,41 @@ export class JobsElsewhere {
     return agent?.fencingEpoch === of.fencingEpoch && !this.isClosing() && this.daemon.sink.getSession(agent.sessionId) ? agent : undefined;
   }
 
-  private write(agent: AgentElsewhere, content: string, deliveryState: 'streaming' | 'sent' | 'failed' | 'cancelled'): void {
+  /** Shows a message to the agent in its session. What is still to come of the reply it is writing stays above it. */
+  private showWritten(agent: AgentElsewhere, content: string): void {
+    const { sink } = this.daemon;
+    if (this.isClosing() || this.agents.get(agent.jobId) !== agent || !sink.getSession(agent.sessionId)) return;
+    if (!sink.getMessage(agent.messageId)) this.write(agent, agent.text, 'streaming');
+    const now = this.daemon.clockNow();
+    sink.commit(sink.asNewestMessage({
+      id: `${TO_AGENT}${randomUUID().slice(0, 12)}`, sessionId: agent.sessionId, role: 'user', content, deliveryState: 'sent', createdAt: now, updatedAt: now,
+    }));
+    agent.isWrittenTo = true;
+  }
+
+  /** The next reply after a message to the agent goes below that message. `starts` tells where its replies begin. */
+  private goOnBelow(agent: AgentElsewhere, starts: unknown): void {
+    if (!Array.isArray(starts)) return;
+    const next: unknown = agent.isWrittenTo ? starts[agent.replies] : undefined;
+    if (typeof next === 'number') {
+      this.write(agent, agent.text.slice(0, Math.max(agent.startsAt, next - BETWEEN_REPLIES.length)), 'sent');
+      agent.messageId = newAgentMessageId();
+      agent.startsAt = next;
+      agent.isWrittenTo = false;
+    }
+    agent.replies = Math.max(agent.replies, starts.length);
+  }
+
+  /** `text` is all the agent has written, with what is to be said about it. */
+  private write(agent: AgentElsewhere, text: string, deliveryState: 'streaming' | 'sent' | 'failed' | 'cancelled'): void {
     const { sink } = this.daemon;
     const now = this.daemon.clockNow();
-    const message: MessageRecord = {
-      id: agent.messageId, sessionId: agent.sessionId, role: 'assistant', content, deliveryState, createdAt: now, updatedAt: now,
-    };
-    sink.commit(sink.getMessage(message.id)
-      ? [{ event: { type: 'message.upserted', message }, sessionId: agent.sessionId }]
-      : sink.asNewestMessage(message));
+    const content = text.slice(agent.startsAt);
+    const written = sink.getMessage(agent.messageId);
+    const message: MessageRecord = written
+      ? { ...written, content, deliveryState, updatedAt: now }
+      : { id: agent.messageId, sessionId: agent.sessionId, role: 'assistant', content, deliveryState, createdAt: now, updatedAt: now };
+    sink.commit(written ? [{ event: { type: 'message.upserted', message }, sessionId: agent.sessionId }] : sink.asNewestMessage(message));
   }
 
   /** The agent is over here. Whoever stopped it settles its node in the fleet; `isStopped` is by the user on its machine. */
@@ -621,7 +675,7 @@ export class JobsElsewhere {
     if (!this.agents.delete(agent.jobId)) return;
     const { daemon } = this;
     if (daemon.sink.getSession(agent.sessionId)) {
-      if (text || state !== 'sent') this.write(agent, text, state);
+      if (text || state !== 'sent' || daemon.sink.getMessage(agent.messageId)) this.write(agent, text, state);
       this.setIdle(agent);
     }
     if (state !== 'cancelled') {

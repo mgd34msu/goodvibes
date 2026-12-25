@@ -23,7 +23,7 @@ import type {
 import { stepCallStorage } from './auth-principals.ts';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
 import { CiRepairSchema, type CiRepair } from './cluster-ci-failures.ts';
-import type { ClusterLink } from './cluster-jobs-elsewhere.ts';
+import { BETWEEN_REPLIES, type ClusterLink } from './cluster-jobs-elsewhere.ts';
 import type { ClusterRuntimePort } from './opt-in-ports.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
@@ -43,6 +43,8 @@ interface JobHere {
   /** What the agent has written, by message. */
   readonly written: Map<string, string>;
   sentText: string;
+  /** How many replies the other machine knows of. */
+  sentReplies: number;
   sentDeltas: number;
   /** The agent has worked in more than one turn, so its result is all it has written. */
   hasSeveralTurns: boolean;
@@ -85,6 +87,7 @@ export class JobsHere {
       detach: [],
       written: new Map(),
       sentText: '',
+      sentReplies: 1,
       sentDeltas: 0,
       hasSeveralTurns: false,
       isPaused: false,
@@ -297,6 +300,8 @@ export class JobsHere {
           return;
         case 'turn.started':
           if (event.sessionId !== session.id) return;
+          if (!job.written.has(event.assistantMessageId)) job.written.set(event.assistantMessageId, '');
+          if (job.written.size > 1) this.sendText(job);
           if (event.goesOnFrom) job.hasSeveralTurns = true;
           // Somebody goes on with it here.
           if (job.isPaused) this.showPaused(job, false);
@@ -431,6 +436,7 @@ export class JobsHere {
     }
     this.finish(job, true, {
       output: job.hasSeveralTurns ? writtenText(job) : content,
+      ...(job.hasSeveralTurns ? replyStarts(job) : {}),
       exposed: this.daemon.exposure.isExposed(sessionId),
     });
   }
@@ -466,7 +472,7 @@ export class JobsHere {
   /** Sends what the agent has written since the last time, or from a place in its text on. */
   private sendText(job: JobHere, fromPlace?: number): void {
     const text = writtenText(job);
-    if (fromPlace === undefined && text === job.sentText) return;
+    if (fromPlace === undefined && text === job.sentText && job.written.size === job.sentReplies) return;
     let from = fromPlace ?? (text.startsWith(job.sentText) ? job.sentText.length : 0);
     if (fromPlace === undefined && from === 0) {
       while (from < job.sentText.length && text[from] === job.sentText[from]) from += 1;
@@ -482,11 +488,15 @@ export class JobsHere {
       seq: job.sentDeltas,
       deltaKind: 'text',
       content: text.slice(from),
-      metadata: { from },
+      metadata: { from, ...replyStarts(job) },
       sentAt: this.daemon.clockNow(),
     });
-    if (isSent) job.sentText = text;
-    else job.isBehind = true;
+    if (isSent) {
+      job.sentText = text;
+      job.sentReplies = job.written.size;
+    } else {
+      job.isBehind = true;
+    }
   }
 
   private finish(job: JobHere, ok: boolean, result?: unknown, error?: string): void {
@@ -539,7 +549,18 @@ export class JobsHere {
 }
 
 function writtenText(job: JobHere): string {
-  return [...job.written.values()].filter(Boolean).join('\n\n');
+  return [...job.written.values()].filter(Boolean).join(BETWEEN_REPLIES);
+}
+
+/** Where in that text each reply begins, also one without a word yet; once there are several. */
+function replyStarts(job: JobHere): { readonly starts?: readonly number[] } {
+  let at = 0;
+  const starts = [...job.written.values()].map((reply) => {
+    const start = at;
+    if (reply) at += reply.length + BETWEEN_REPLIES.length;
+    return start;
+  });
+  return starts.length > 1 ? { starts } : {};
 }
 
 function textOf(value: unknown): string | undefined {

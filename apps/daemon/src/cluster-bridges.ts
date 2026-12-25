@@ -35,7 +35,7 @@ import type {
 import { redactKnownValues } from '@goodvibes/redaction';
 import { buildDefaultExportRedactionContext } from './auth-principals.ts';
 import { CiFailures, type CiRepair } from './cluster-ci-failures.ts';
-import { JobsElsewhere, stepText, type AgentElsewhere } from './cluster-jobs-elsewhere.ts';
+import { JobsElsewhere, newAgentMessageId, stepText, type AgentElsewhere } from './cluster-jobs-elsewhere.ts';
 import { JobsHere } from './cluster-jobs-here.ts';
 import { FoundProjectSchema, ProjectSearch } from './cluster-project-search.ts';
 import { postToWorker } from './cluster-worker-http.ts';
@@ -679,8 +679,11 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       remoteSessionId: `rsess_${randomUUID().slice(0, 12)}`,
       nodeId,
       fencingEpoch: lease.fencingEpoch,
-      messageId: `rmsg_${randomUUID().slice(0, 12)}`,
+      messageId: newAgentMessageId(),
       text: '',
+      startsAt: 0,
+      replies: 1,
+      isWrittenTo: false,
       isWaiting: false,
       isPaused: false,
       askedAt: 0,

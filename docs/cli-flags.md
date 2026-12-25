@@ -77,7 +77,7 @@ GoodVibes v4.3.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | Flag | Description |
 | --- | --- |
 | `--driver <id>` | Driver override (`native`, `claude-code`, `codex`, `opencode`, `muse`, `acp`, `antigravity`) |
-| `--model`, `-m <provider/model>` | Per-invocation model override (does not overwrite the saved model) |
+| `--model`, `-m <provider/model>` | Model for this session, new or continued (does not overwrite the saved model) |
 | `--effort <none\|low\|medium\|high\|max>` | Per-session reasoning effort override |
 | `--autonomy <off\|low\|medium\|high\|max\|yolo>` | Per-session Autonomy Slider stop (cannot be combined with `--mode`, `--just-vibes`, or `--yolo`) |
 | `--mode <ask\|jev-decides\|plan\|just-vibes\|yolo>` | Per-session permission mode override |

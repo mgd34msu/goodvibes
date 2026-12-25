@@ -18,6 +18,7 @@ import {
 } from '../cli-headless.ts';
 import { handleAcpCommand } from '../cli-management-commands.ts';
 import type { IntakeBinding } from '../intake-journal.ts';
+import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 
@@ -270,6 +271,19 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
       ...(effectiveDriverForCreate ? { driverId: effectiveDriverForCreate } : {}),
       ...(parsed.model ? { model: parsed.model } : {}),
     });
+  }
+  // A continued session goes on with the program and model named now; the saved defaults stay as they are.
+  if ((parsed.resumeSessionId || parsed.continueLast) && (effectiveDriverForCreate || parsed.model)) {
+    const isOtherProgram = effectiveDriverForCreate !== undefined && effectiveDriverForCreate !== session.driverId;
+    if (isOtherProgram || (parsed.model && parsed.model !== session.model)) {
+      const { notice, ...updated } = await activeClient.call<SessionRecord & { notice?: string }>('session.update', {
+        sessionId: session.id,
+        ...(isOtherProgram ? { driverId: effectiveDriverForCreate } : {}),
+        ...(parsed.model ? { model: parsed.model } : {}),
+      });
+      session = updated;
+      if (notice) errOut(`${sanitizeDisplayText(notice)}\n`);
+    }
   }
   if (parsed.sshTarget && session.driverId !== 'native') {
     return {

@@ -1157,7 +1157,6 @@ export function createDaemonFleetCoordinator(deps: {
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
   readonly idleDriverSessions: IdleDriverSessions;
   readonly programActivities: ProgramActivities;
-  readonly delegatedChildSessions: Set<string>;
   readonly sessionMutationLocks: Map<string, Promise<void>>;
   readonly releaseDelegatedChild: (sessionId: string) => void;
   readonly resolveSessionCwd: (sessionId: string) => string | undefined;
@@ -1180,7 +1179,6 @@ export function createDaemonFleetCoordinator(deps: {
     activeDriverSessions,
     idleDriverSessions,
     programActivities,
-    delegatedChildSessions,
     sessionMutationLocks,
     releaseDelegatedChild,
     resolveSessionCwd,

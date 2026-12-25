@@ -47,6 +47,7 @@ import { MAX_ROWS_TO_OPEN, searchedClosedRow } from './closed-matches.ts';
 import { openWithDesktop, writeFullTable } from './full-table.ts';
 import { handleMailHit, searchMails } from './mail-screen.ts';
 import { tableAsRecords } from './markdown-table.ts';
+import { changeMcpField, mcpFormFields } from './mcp-form.ts';
 import { filterPickerItems } from './palette.ts';
 import { clickConnection, pasteIntoConnection } from './connections.ts';
 import { clickProgramAccount, pasteIntoProgramAccounts } from './program-accounts.ts';
@@ -60,6 +61,7 @@ import {
   getCurrentAutonomyLevel,
   getTuiTheme,
   hydrateSessionTranscript,
+  isAnswering,
   isSessionScopedWorkspaceModal,
   isTurnRunning,
   lastVisibleTreeRow,
@@ -259,7 +261,11 @@ export function handleTerminalEvent(
   tui: TuiSessionState,
   actions: TuiSessionActions,
   ev: TerminalEvent,
-  opts?: { readonly isBurstBatch?: boolean | undefined },
+  opts?: {
+    readonly isBurstBatch?: boolean | undefined;
+    /** Typed before the chat was open. It comes all at once, so its speed says nothing about a paste. */
+    readonly isTypedAhead?: boolean | undefined;
+  },
 ): void {
   if (tui.closed) return;
 
@@ -527,7 +533,7 @@ export function handleTerminalEvent(
             if (tui.activeWorkspaceModal.mode === 'form') {
               if (hit.id.startsWith('mcp-field:')) {
                 const idx = Number.parseInt(hit.id.slice('mcp-field:'.length), 10);
-                if (idx === 0 || idx === 1 || idx === 2 || idx === 3) {
+                if (mcpFormFields(tui.activeWorkspaceModal.form)[idx] !== undefined) {
                   tui.activeWorkspaceModal.formField = idx;
                   actions.renderNow();
                 }
@@ -865,13 +871,8 @@ export function handleTerminalEvent(
         actions.renderNow();
       } else if (wm.kind === 'mcp') {
         if (wm.mode === 'form') {
-          if (wm.formField === 0) {
-            wm.form.name += singleLinePaste;
-            actions.renderNow();
-          } else if (wm.formField === 3) {
-            wm.form.target += singleLinePaste;
-            actions.renderNow();
-          }
+          wm.form = changeMcpField(wm.form, mcpFormFields(wm.form)[wm.formField], (typed) => typed + singleLinePaste);
+          actions.renderNow();
         } else if (wm.mode === 'sign-in') {
           wm.codeDraft += singleLinePaste;
           actions.renderNow();
@@ -1416,8 +1417,8 @@ export function handleTerminalEvent(
     tui.pendingApprovalScopeConfirm = null;
   }
 
-  // Shortcuts modal on `?` when composer empty (skip on unbracketed paste burst)
-  if (ev.char === '?' && !isBurstBatch && tui.composer.isEmpty() && !ev.ctrl && !ev.alt) {
+  // Shortcuts modal on `?` when composer empty (skip on unbracketed paste burst); an answer may begin with it.
+  if (ev.char === '?' && !isBurstBatch && tui.composer.isEmpty() && !isAnswering(tui) && !ev.ctrl && !ev.alt) {
     actions.openShortcutsModal();
     return;
   }
@@ -1529,7 +1530,7 @@ export function handleTerminalEvent(
     return;
   }
   if (ev.name === 'return') {
-    const guardRes = trackPasteFloodGuard(tui.pasteGuard, Date.now());
+    const guardRes = opts?.isTypedAhead ? { dispatch: true, showHintNow: false } : trackPasteFloodGuard(tui.pasteGuard, Date.now());
     if (!guardRes.dispatch) {
       tui.composer.insertNewline();
       if (guardRes.showHintNow) {

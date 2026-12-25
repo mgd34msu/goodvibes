@@ -29,7 +29,8 @@ import {
   type McpOAuthClientRegistration,
 } from '@goodvibes/tools-core';
 import type { DaemonContext, PendingMcpOAuthFlow } from './daemon-context.ts';
-import { mcpSignInReach, normalizeMcpUrlForComparison, resolveMcpRecordSecretRefs, runWithMcpServerLock } from './mcp-manager.ts';
+import { withoutAuthorization } from './mcp-keys.ts';
+import { mcpSignInReach, normalizeMcpUrlForComparison, parseSaved, resolveMcpRecordSecretRefs, runWithMcpServerLock } from './mcp-manager.ts';
 import { askingDevice } from './rpc-program-sign-ins.ts';
 
 const SERVER_ID = z.string().regex(/^[A-Za-z0-9._-]{1,64}$/);
@@ -167,6 +168,7 @@ async function startMcpOAuth(daemon: DaemonContext, p: McpOAuthStart, onEnd?: Pe
     redirectUri: validatedRedirectUri,
     resourceUrl: prm.resource,
     ...(p.scope ? { callerScope: p.scope } : {}),
+    ...(challenge?.scope ? { challengeScope: challenge.scope } : {}),
     ...(prm.scopes_supported ? { prmScopes: prm.scopes_supported } : {}),
     ...(p.allowHttp && approvedPrivateHosts ? { plainHttpHosts: approvedPrivateHosts } : {}),
   });
@@ -274,6 +276,9 @@ async function completeMcpOAuth(daemon: DaemonContext, p: McpOAuthEnd) {
     assertStillThatServer(daemon, pending);
     const oauthSuffix = mcpOAuthSecretKey(pending.serverId).slice('GOODVIBES_MCP_OAUTH_'.length);
     secrets.set(`GOODVIBES_MCP_OAUTH_${oauthSuffix}`, JSON.stringify(token), 'daemon-needed');
+    // It takes the place of a key that is sent in the same header.
+    const headers = parseSaved(secrets.get(`mcp.${pending.serverId}.headers`));
+    if (headers) secrets.set(`mcp.${pending.serverId}.headers`, JSON.stringify(withoutAuthorization(headers)), 'daemon-needed');
     return {
       ok: true,
       serverId: pending.serverId,
@@ -310,6 +315,7 @@ function connectAfterSignIn(daemon: DaemonContext, id: string): void {
     mcpServerStates.set(id, {
       ...state,
       needsSignIn: false,
+      needsKey: undefined,
       ...(state.status === 'connected' ? {} : { status: 'reconnecting', lastError: undefined, nextRetryAt: undefined }),
     });
   }

@@ -200,6 +200,8 @@ export function PersonalView(props: {
   const [ownerTz, setOwnerTz] = useState('');
   /** The profile as stored, so that saving sends only what was changed in the fields. */
   const [storedOwner, setStoredOwner] = useState<{ displayName?: string; email?: string; timezone?: string }>({});
+  const storedOwnerRef = useRef(storedOwner);
+  storedOwnerRef.current = storedOwner;
   const [ownerNotes, setOwnerNotes] = useState<Array<{
     readonly id: string;
     readonly section: 'preferences' | 'relationships' | 'routines' | 'work' | 'addresses' | 'general';
@@ -266,6 +268,7 @@ export function PersonalView(props: {
   const payCheckGenRef = useRef(0);
   const budgetGenRef = useRef(0);
   const giftsGenRef = useRef(0);
+  const notesGenRef = useRef(0);
   const sendingEmailRef = useRef(false);
   const callingHaServiceRef = useRef(false);
   const mountedRef = useRef(true);
@@ -459,16 +462,20 @@ export function PersonalView(props: {
         setStoredPurchaseWait(waitRes ? String(isPurchaseWait(waitRes.value) ? waitRes.value : PURCHASE_WAIT.default) : '');
         setRuleProfileId((prev) => (prev && profiles.some((p) => p.id === prev) ? prev : (profiles[0]?.id ?? '')));
       } else if (targetTab === 'profile') {
+        const notesGen = ++notesGenRef.current;
         const [res, notesRes] = await Promise.all([
           reqClient.call<{ profile: { displayName?: string; email?: string; timezone?: string } | null }>('owner.get', {}),
           reqClient.call<{ notes?: typeof ownerNotes }>('owner.notes.list', {}).catch(() => ({ notes: [] })),
         ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setOwnerName(res.profile?.displayName ?? '');
-        setOwnerEmail(res.profile?.email ?? '');
-        setOwnerTz(res.profile?.timezone ?? '');
-        setStoredOwner(res.profile ?? {});
-        setOwnerNotes(notesRes.notes ?? []);
+        // A field with unsaved text in it keeps that text, for example when the connection comes back.
+        const known = storedOwnerRef.current;
+        const next = res.profile ?? {};
+        setOwnerName((typed) => (typed.trim() === (known.displayName ?? '') ? (next.displayName ?? '') : typed));
+        setOwnerEmail((typed) => (typed.trim() === (known.email ?? '') ? (next.email ?? '') : typed));
+        setOwnerTz((typed) => (typed.trim() === (known.timezone ?? '') ? (next.timezone ?? '') : typed));
+        setStoredOwner(next);
+        if (notesGen === notesGenRef.current) setOwnerNotes(notesRes.notes ?? []);
       } else if (targetTab === 'home') {
         try {
           const res = await reqClient.call<{ states: typeof haStates }>('ha.states', {});
@@ -527,6 +534,16 @@ export function PersonalView(props: {
     listedPurchasesRef.current = openPurchases;
     if (tab === 'payments' && state.connection === 'connected') void loadTab('payments');
   }, [openPurchases]);
+
+  /** Only the notes, after one of them changed; the profile's fields may hold text that isn't saved yet. */
+  const reloadOwnerNotes = async (): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
+    const reqGen = ++notesGenRef.current;
+    const res = await reqClient.call<{ notes?: typeof ownerNotes }>('owner.notes.list', {});
+    if (reqGen === notesGenRef.current && isCurrentHost(reqClient, reqHostGen)) setOwnerNotes(res.notes ?? []);
+  };
 
   const enableMod = async (modId: string): Promise<void> => {
     const reqClient = client;
@@ -2415,7 +2432,7 @@ export function PersonalView(props: {
                     onClick={() => void runGuardedMutation(
                       (c) => c.call<{ undoneId?: string | null }>('owner.undo', {}),
                       async (res) => {
-                        await loadTab('profile');
+                        await reloadOwnerNotes();
                         onNotify(
                           res?.undoneId ? `Undid owner note ${res.undoneId}` : 'No owner notes to undo',
                           res?.undoneId ? 'info' : 'info',
@@ -2471,8 +2488,8 @@ export function PersonalView(props: {
                         ...(ownerNoteDisclosure !== 'auto' ? { disclosure: ownerNoteDisclosure } : {}),
                       }),
                       async () => {
-                        setOwnerNoteText('');
-                        await loadTab('profile');
+                        setOwnerNoteText((typed) => (typed === ownerNoteText ? '' : typed));
+                        await reloadOwnerNotes();
                         onNotify('Added owner note', 'success');
                       },
                     )}
@@ -2497,7 +2514,7 @@ export function PersonalView(props: {
                         onClick={() => void runGuardedMutation(
                           (c) => c.call('owner.undo', { noteId: n.id }),
                           async () => {
-                            await loadTab('profile');
+                            await reloadOwnerNotes();
                             onNotify('Removed owner note', 'info');
                           },
                         )}

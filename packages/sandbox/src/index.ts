@@ -147,7 +147,10 @@ export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-fi
 export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 export { setTrustedFolderCheck } from './worktree-git.ts';
 export { planGitFilters, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
-export { CommitHookRun, findCommitHooks, type CommitHook, type CommitHooks } from './git-hooks.ts';
+export {
+  CommitHookRun, findCommitHooks, hookLabel, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
+} from './git-hooks.ts';
+export { withoutPersonalHooks } from './git-identity.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfJob } from './workflow-jobs.ts';
 export { Pace, rest, STEP_MS } from './pace.ts';

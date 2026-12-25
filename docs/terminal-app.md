@@ -50,10 +50,10 @@ Every management slash command opens a live, borderless two-column modal instead
 | `/drivers`, `/driver` | **Agent Drivers & Harnesses** | Switch between GoodVibes Native and external CLI harnesses (`claude-code`, `codex`, `opencode`, `muse`, `acp`, `antigravity`) with automatic `drivers.default` persistence; install (`i`) and update (`u`) Claude Code and Antigravity; open the [accounts and settings](providers-and-models.md#accounts-and-settings-of-a-program) of a program (`a`), which are also under `/settings`; import a program's conversations (`o`) |
 | `/autonomy`, `/mode` | **Autonomy Slider** | 6-stop Autonomy Slider (`off`, `low`, `medium`, `high`, `max`, `yolo`) with explicit YOLO confirmation |
 | `/permissions`, `/rules`, `/exposure` | **Permissions & Safety** | Inspect/revoke durable allow/deny rules, add/remove `never-run` hard-deny patterns, and clear session taint exposure |
-| `/diff`, `/changes` | **Changes & Diff Review** | Inspect working/staged/HEAD/session diffs, stage/unstage, revert hunks/files, add inline review comments, and commit. In a folder you trust (`t`) the repository's Git hooks run on your commits; the window shows which one runs and stops it (`x`). See [Git hooks](security.md#git-execution-hardening-goodvibesvcs-git) |
+| `/diff`, `/changes` | **Changes & Diff Review** | Inspect working/staged/HEAD/session diffs, stage/unstage, revert hunks/files, add inline review comments, and commit. In a folder you trust (`t`) Git hooks run on your commits; the window shows which one runs and stops it (`x`). See [Git hooks](security.md#git-execution-hardening-goodvibesvcs-git) |
 | `/context`, `/compact` | **Context & Compaction** | Inspect token usage breakdown, trigger compaction, or restore a saved compaction snapshot. With another agent program, `/compact` lets that program shorten its own conversation |
 | `/usage` (`/cost`) | **Usage** | Cost and tokens of the past 24 hours, 7, 30 or 90 days by program, model, day, project and conversation; own prices (`p`); leave a program out (`Space`) or a model (`x`). See [Usage History](providers-and-models.md#usage-history) |
-| `/mcp` | **MCP Workspace** | Browse, add (`Ctrl+N`), edit (`Ctrl+E`), remove (`Ctrl+D`), import `.mcp.json` (`Ctrl+O`), and reload (`Ctrl+R`) MCP servers; sign in to a server that asks for it (`Enter`) and sign out (`Ctrl+X`) |
+| `/mcp` | **MCP Workspace** | Browse, add (`Ctrl+N`), edit (`Ctrl+E`), remove (`Ctrl+D`), import `.mcp.json` (`Ctrl+O`), and reload (`Ctrl+R`) MCP servers; sign in to a server or give it a key when it asks for it (`Enter`), and sign out (`Ctrl+X`) |
 | `/modules` | **Opt-In Modules** | Search and live-toggle all 37 opt-in modules |
 | `/sessions` (`/ls`) | **Sessions** | Search, inspect branch/message metadata, switch sessions, create a new session (`Ctrl+N`), or import conversations of another agent program (`Ctrl+O`) |
 | `/theme` (`/themes`) | **Theme Picker** | Live-preview 14 bundled themes (`goodvibes-dark`, `goodvibes-neon`, `dracula`, `nord`, `catppuccin`, `tokyo-night`, `gruvbox`, `solarized-dark`, `solarized-light`, `one-dark`, `monokai`, `rosepine`, `github-dark`, `github-light`) plus `auto` / `system` terminal palette probing |
@@ -69,7 +69,7 @@ Every management slash command opens a live, borderless two-column modal instead
 - **Fleet & Multi-Host**: `/fleet`, `/agent`, `/delegate`, `/hosts` (`/host` — list discovered cluster hosts or switch the active daemon host)
 - **Workspace & Checkpoints**: `/checkpoint [create|list|restore <id>]`, `/rollback <checkpointId>`, `/worktrees`
 - **Permissions & Secrets**: `/approve <id>`, `/deny <id>`, `/secret` (sensitive arguments are automatically redacted from command history)
-- **Plugins & System**: `/panels` (`/panel` — list, render, or invoke actions on plugin UI panels), `/reload` (hot-reload plugins and refresh daemon state), `/tailscale`, `/bug`, `/status`, `/update`, `/quit` (`/exit`)
+- **Plugins & System**: `/panels` (`/panel` — list, render, or invoke actions on plugin UI panels), `/reload` (hot-reload plugins and refresh daemon state), `/tailscale`, `/bug`, `/status`, `/update` ([update GoodVibes](installation.md#updating); `/update check` only shows the installed and the newest version), `/quit` (`/exit`)
 
 ---
 
@@ -91,12 +91,13 @@ Keybindings are rebindable via `~/.goodvibes/v4/keybindings.json` with conflict 
 | `Alt+Up` or click | Select a Work Tree row (`↑/↓` move, `Enter` or a second click opens, `←/→` fold and unfold, `n` next problem, `y` copy, `s` save, `b` bookmark, `Esc` back) |
 | `Alt+E` or `Ctrl+G E` | Open composer draft in `$VISUAL` / `$EDITOR` |
 | `Shift+Enter` or `Ctrl+J` | Insert newline in composer |
-| `Ctrl+V`, `Ctrl+Shift+V` or `Shift+Insert` | Paste text or an image (native sessions send images with the message; Linux needs `wl-clipboard` or `xclip`; over SSH use your terminal's own paste, text only) |
+| `Ctrl+V`, `Ctrl+Shift+V` or `Shift+Insert` | Paste text or an image (native sessions send images with the message; Linux needs `wl-clipboard` or `xclip`; over SSH use your terminal's own paste, text only). With `--inline` and `--accessible`, paste with your terminal too: several lines stay one message and go out with `Enter`. With `--accessible`, `Ctrl+C` throws them away |
 | `Ctrl+U` / `Ctrl+W` / `Alt+D` / `Alt+K` / `Ctrl+Y` / `Alt+Y` | Emacs Kill Ring editing (kill-to-start, kill-word, kill-line, yank, yank-pop) |
 | `Shift+Arrows` | Keyboard text selection (`y` copy, `Esc` clear) |
 | `?` (empty composer) | Open Keyboard Shortcuts modal |
 | `y` / `a` / `w` / `A` / `n` (pending approval, empty composer) | Approve once / session / workspace / always / deny |
-| `Ctrl+S` or click (while the agent asks for a secret) | Go to the hidden field for the secret, and back to your message |
+| A number or an answer, then `Enter` (while a question is open) | Answer it. An answer goes out as you typed it, also when it begins with `/`; `n` alone declines. `Esc` stops the reply, or `Ctrl+C` with `--inline` and `--accessible` |
+| `Ctrl+S` or click (while the agent asks for a secret) | Go to the hidden field for the secret, and back to your message. With `--inline` and `--accessible`, `Enter` on an empty line does this. With `--accessible` it does so too when another program asks a question whose answer is a secret; `--inline` shows dots for that answer |
 | `Ctrl+D` (empty composer) | Exit TUI |
 
 ### Leader Chords (`Ctrl+G`)
@@ -118,7 +119,7 @@ Every modal with a live search box routes **all printable characters directly in
 - **All search modals:** `Ctrl+U` clears search · `Esc` clears/steps back/closes · `↑/↓` / `PgUp/PgDn` / `Home/End` navigate · `Enter` activates
 - **Model Workspace:** `Tab` / `Shift+Tab` cycle tier (`all`/`free`/`paid`/`subscription`) · `Ctrl+G` cycle grouping · `Ctrl+A` toggle ready-only · `Ctrl+R` force live refresh · `Ctrl+P` jump to Providers & Auth
 - **Providers & Auth:** `Tab` cycle tabs (`all`/`subscriptions`/`ready`/`off`) · `Ctrl+O` jump to Model Workspace · `Ctrl+R` refresh · `Ctrl+X` sign out / remove key · `Ctrl+Y` copy OAuth URL or device code
-- **MCP Workspace:** `Enter` sign in to the server, or reconnect it · `Ctrl+X` sign out · `Ctrl+Y` copy the link of a sign-in · `Ctrl+N` add · `Ctrl+E` edit · `Ctrl+D`/`Del` remove · `Ctrl+O` import `.mcp.json` · `Ctrl+R` reload · `Ctrl+T` use new or changed tools of a server
+- **MCP Workspace:** `Enter` sign in to the server, give it the key it needs, or reconnect it · `Ctrl+X` sign out · `Ctrl+Y` copy the link of a sign-in · `Ctrl+N` add · `Ctrl+E` edit, with its key or variables · `Ctrl+D`/`Del` remove, also a key or variable in the form · `Ctrl+O` import `.mcp.json` · `Ctrl+R` reload · `Ctrl+T` use new or changed tools of a server
 - **Bookmarks & Resource Inspectors:** `Ctrl+D`/`Del` remove · `Ctrl+R` refresh
 
 ---

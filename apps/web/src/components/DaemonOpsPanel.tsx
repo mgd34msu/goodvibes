@@ -1,10 +1,11 @@
 import { useState } from 'react';
-import { Power, RefreshCw, RotateCcw, Server, ShieldAlert, Zap } from 'lucide-react';
+import { Power, RotateCcw, Server, ShieldAlert, Zap } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
+import { GoodVibesUpdate } from './GoodVibesUpdate.tsx';
 import { StepUpVerificationModal } from './Overlays.tsx';
 
 export interface DaemonOpsPanelProps {
@@ -92,6 +93,7 @@ export function DaemonOpsPanel(props: DaemonOpsPanelProps) {
             <Server size={14} />
             <strong>Daemon Lifecycle, Auto-Updater &amp; Outbox Dead Letters</strong>
           </div>
+          <GoodVibesUpdate client={client} connected={connected} callWithStepUp={callWithStepUp} onNotify={onNotify} />
           <div className="gv-row-wrap" style={{ gap: 6 }}>
             <button
               type="button"
@@ -108,18 +110,6 @@ export function DaemonOpsPanel(props: DaemonOpsPanelProps) {
               onClick={() => void runRpc('daemon.update.status', () => client!.call('daemon.update.status', {}))}
             >
               Update Status
-            </button>
-            <button
-              type="button"
-              className="gv-btn gv-btn-accent"
-              disabled={disabled}
-              onClick={() => void runRpc(
-                'daemon.update.check',
-                () => callWithStepUp('daemon.update.check', {}),
-                'Checked release feed for daemon updates',
-              )}
-            >
-              <RefreshCw size={12} /> Check Updates
             </button>
             <button
               type="button"

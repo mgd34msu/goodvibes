@@ -9,6 +9,7 @@ export * from './plugin-log.ts';
 export * from './program-accounts.ts';
 export * from './program-models.ts';
 export * from './program-setups.ts';
+export * from './updates.ts';
 export * from './program-sign-ins.ts';
 export * from './commits.ts';
 export * from './call-times.ts';
@@ -30,6 +31,9 @@ export {
   elsewhereLine,
   fleetNodeStatus,
   isStopping,
+  SECRET_WANTED,
+  secretEndText,
+  secretPromptIn,
   suggestedNextMessage,
   type ApplyEventOptions,
   type ClientRuntimeState,

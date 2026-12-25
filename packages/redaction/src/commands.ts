@@ -205,7 +205,7 @@ function valueOf(word: string, option: string): number | 'next' | undefined {
 function readCommand(scan: TextScan, all: readonly PasswordOptions[], start: number, end: number, outSpans: RedactionSpan[]): void {
   const { text } = scan;
   const words = new CommandWords(text, scan, start, text.startsWith('.exe', end) ? end + 4 : end);
-  let active = all.filter((options) => options.after === undefined);
+  let active: readonly PasswordOptions[] = all.filter((options) => options.after === undefined);
   for (let word = words.next(); word !== undefined; word = words.next()) {
     const written = text.slice(word.start, Math.min(word.end, word.start + 80));
     // Another program is looked at on its own, so that no text is read twice

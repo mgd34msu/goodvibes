@@ -50,7 +50,7 @@ import type {
   WorkflowStepRunner,
   WorkflowToolRunner,
 } from '@goodvibes/mod-workflows';
-import { classifyCredentialScope, type ExposureTracker, type UntrustedContentLedger } from '@goodvibes/policy';
+import { classifyCredentialScope, type ExposureTracker, type RuleWarning, type UntrustedContentLedger } from '@goodvibes/policy';
 import { CardMaterialRedactor, redactKnownValues } from '@goodvibes/redaction';
 import { asItCounts, type FailedJobMeans } from '@goodvibes/sandbox';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
@@ -538,6 +538,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly autoResumeInterruptedWorkflows?: boolean | undefined;
   readonly whenToolsReady?: ((toolNames: readonly string[]) => Promise<void>) | undefined;
   readonly onHooksReady?: ((engine: HookChainEngine | null) => void) | undefined;
+  readonly onHookWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
   readonly onMemoryReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
   readonly onKnowledgeReady?: ((store: KnowledgeGraphStore | null) => void) | undefined;
   readonly getEmbeddingProvider?: (() => EmbeddingProvider) | undefined;
@@ -881,6 +882,7 @@ export function createDefaultOptInCatalog(deps: {
     return {
       manifest,
       create: () => createLazyOptInModule(manifest, loader),
+      load: loader,
     };
   };
   const areSchedulesAndWatchersOn = (): boolean => isSwitchOn(SCHEDULES_AND_WATCHERS, deps.readSetting?.(SCHEDULES_AND_WATCHERS.key));
@@ -1196,6 +1198,7 @@ export function createDefaultOptInCatalog(deps: {
           secretStore: resolvedSecretPort,
           requireOsContainment: deps.requireOsContainment,
           commandFolder: deps.commandFolder,
+          onWarning: deps.onHookWarning,
         },
       ));
     }),

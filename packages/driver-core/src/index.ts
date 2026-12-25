@@ -29,7 +29,7 @@ export {
   type AccountDriverOptions,
   type AccountStart,
 } from './program-accounts.ts';
-export { runCommand, type CommandResult, type CommandRunner } from './run-command.ts';
+export { runCommand, type CommandOptions, type CommandResult, type CommandRunner } from './run-command.ts';
 export { saveJsonFile } from './json-file.ts';
 export {
   isListedModel,

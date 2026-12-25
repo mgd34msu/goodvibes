@@ -8,7 +8,10 @@ import {
   effortSettingKey,
   isSignInOver,
   joinCommandLine,
+  mcpServerSignInLine,
   type DriverId,
+  type McpServerKey,
+  type McpServerVariable,
   type ModuleContext,
   type ProgramModels,
   type ProgramSignIn,
@@ -55,9 +58,11 @@ import {
 } from './auth-principals.ts';
 import type { ActiveSubscriptionFlow, DaemonContext, McpServerConnectionState } from './daemon-context.ts';
 import { savedMcpFolder } from './daemon-migrations.ts';
+import { shownKey, shownNames, shownVariables } from './mcp-keys.ts';
 import {
   endPendingMcpSignIns,
   findUntrustedMcpSecretRef,
+  parseSaved,
   resolveMcpRecordSecretRefs,
   runWithMcpServerLock,
   storedMcpSignIn,
@@ -370,6 +375,10 @@ export function registerProviderRpcs(
         return redactLocalText(joinCommandLine(command ?? []), secretValues);
       };
       const device = askingDevice();
+      /** What the user gave a server, as it is saved, or as it runs when it isn't. */
+      const given = (id: string, kind: 'headers' | 'env', running: Readonly<Record<string, string | undefined>> | undefined): Record<string, string> => {
+        return parseSaved(secrets.get(`mcp.${id}.${kind}`)) ?? (running ?? {}) as Record<string, string>;
+      };
       /** How a server stands with its sign-in: missing or there, and the one that runs now or has failed. */
       const signInOf = (id: string, state: McpServerConnectionState | undefined) => {
         const needsSignIn = state?.needsSignIn === true;
@@ -377,6 +386,7 @@ export function registerProviderRpcs(
         const isNews = signIn && (!isSignInOver(signIn) || (signIn.state === 'failed' && (needsSignIn || state?.status !== 'connected')));
         return {
           ...(needsSignIn ? { needsSignIn } : secrets.has(mcpOAuthSecretKey(id)) ? { signedIn: true } : {}),
+          ...(state?.needsKey ? { needsKey: state.needsKey } : {}),
           ...(isNews ? { signIn } : {}),
         };
       };
@@ -394,8 +404,13 @@ export function registerProviderRpcs(
         readonly attemptCount: number;
         readonly changedTools?: readonly string[] | undefined;
         readonly needsSignIn?: boolean | undefined;
+        readonly needsKey?: 'missing' | 'refused' | undefined;
         readonly signedIn?: boolean | undefined;
         readonly signIn?: ProgramSignIn | undefined;
+        /** The key of an address; absent when it has none. */
+        readonly key?: McpServerKey | undefined;
+        /** The variables of a program. */
+        readonly variables?: readonly McpServerVariable[] | undefined;
         /** It connects anew when its running calls have ended, for a change or because the user wants that. */
         readonly afterCalls?: 'change' | 'reconnect' | undefined;
         readonly toolCount: number;
@@ -411,7 +426,9 @@ export function registerProviderRpcs(
           url: string | null;
           expected_digest: string | null;
           project: string;
-        }, []>('SELECT id, transport, command_json, url, expected_digest, project FROM mcp_servers')
+          key_header: string | null;
+          shown_variables_json: string | null;
+        }, []>('SELECT id, transport, command_json, url, expected_digest, project, key_header, shown_variables_json FROM mcp_servers')
         .all()
         .map((row) => [row.id, row]));
       for (const id of new Set([...mcpClients.keys(), ...saved.keys()])) {
@@ -424,6 +441,8 @@ export function registerProviderRpcs(
         const command = row ? savedCommand(row.command_json) : entry?.client.config.command;
         const project = row ? row.project : entry?.project;
         const transport = row ? row.transport : entry?.client.config.transport ?? (url ? 'http' : 'stdio');
+        const key = url ? shownKey(given(id, 'headers', entry?.client.config.headers), row?.key_header ?? undefined) : undefined;
+        const env = url ? {} : given(id, 'env', entry?.client.config.env);
         servers.push({
           id,
           transport: transport === 'http' || transport === 'sse' ? transport : 'stdio',
@@ -436,6 +455,8 @@ export function registerProviderRpcs(
           ...(connState?.changedTools ? { changedTools: connState.changedTools } : {}),
           ...(connState?.afterCalls ? { afterCalls: connState.afterCalls } : {}),
           ...(url ? signInOf(id, connState) : {}),
+          ...(key ? { key } : {}),
+          ...(Object.keys(env).length > 0 ? { variables: shownVariables(env, shownNames(row?.shown_variables_json, env)) } : {}),
           attemptCount: connState?.attemptCount ?? 0,
           toolCount: entry?.toolNames.length ?? 0,
           tools: entry?.toolNames ?? [],
@@ -485,6 +506,14 @@ export function registerProviderRpcs(
       url: z.string().url().optional(),
       headers: z.record(z.string(), z.string()).optional(),
       env: z.record(z.string(), z.string()).optional(),
+      key: z.object({
+        value: z.string().describe('The key, or a reference to one, such as op://…'),
+        header: z.string().optional().describe('The header it is sent in; without one it is sent as "Authorization: Bearer …"'),
+      }).nullable().optional().describe('Key for an address; null removes it. The other headers stay'),
+      variables: z.record(z.string(), z.object({
+        value: z.string(),
+        isShown: z.boolean().optional().describe('Not a secret: its value is shown again'),
+      }).nullable()).optional().describe('Environment variables of a local program to set, or to remove with null. The others stay'),
       cwd: z.string().optional(),
       useBubblewrap: z.boolean().optional(),
       boundary: z.enum(['host-allowed', 'required']).optional(),
@@ -599,7 +628,7 @@ export function registerProviderRpcs(
         if (name === undefined) continue;
         try {
           const command = spec.command ? [spec.command, ...(spec.args ?? [])] : undefined;
-          const { needsSignIn } = await daemon.connectAndPersistMcpServer({
+          const needs = await daemon.connectAndPersistMcpServer({
             id: name,
             transport: spec.url ? 'http' : 'stdio',
             command,
@@ -612,7 +641,8 @@ export function registerProviderRpcs(
             savesBeforeSignIn: true,
           });
           imported.push(name);
-          if (needsSignIn) warnings.push(`${name}: needs a sign-in`);
+          const line = mcpServerSignInLine(needs);
+          if (line) warnings.push(`${name}: ${line}`);
           if (name !== id) warnings.push(`${id}: saved as ${name}, because another project has a server called ${id}`);
         } catch (err) {
           warnings.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);

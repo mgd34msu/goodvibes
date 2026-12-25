@@ -70,6 +70,8 @@ export interface ClientRuntimeState {
   readonly fleet: readonly FleetNodeRecord[];
   readonly previews: readonly PreviewTargetRecord[];
   readonly messagesBySession: Readonly<Record<string, readonly MessageRecord[]>>;
+  /** The sessions whose messages were loaded. Of others, `messagesBySession` may hold what came in meanwhile. */
+  readonly loadedSessions?: Readonly<Record<string, true>> | undefined;
   /** How many messages come before the loaded ones, for sessions of which only the newest part is loaded. */
   readonly olderMessagesBySession?: Readonly<Record<string, number>> | undefined;
   readonly queuedBySession: Readonly<Record<string, readonly QueuedMessageRecord[]>>;
@@ -229,6 +231,7 @@ function sanitizeSecretPromptRecord(prompt: OneUseSecretPromptRecord): OneUseSec
   return {
     id: prompt.id,
     sessionId: prompt.sessionId,
+    ...(prompt.userSessionId !== undefined ? { userSessionId: prompt.userSessionId } : {}),
     ...(prompt.turnId !== undefined ? { turnId: prompt.turnId } : {}),
     label: prompt.label,
     ...(prompt.description !== undefined ? { description: prompt.description } : {}),
@@ -237,6 +240,23 @@ function sanitizeSecretPromptRecord(prompt: OneUseSecretPromptRecord): OneUseSec
     createdAt: prompt.createdAt,
     ...(prompt.resolvedAt !== undefined ? { resolvedAt: prompt.resolvedAt } : {}),
   };
+}
+
+/** What the lists of sessions say of one whose agent waits for a secret. */
+export const SECRET_WANTED = 'Waiting for a secret';
+
+/** How a request for a secret ended that wasn't answered in this window. */
+export const secretEndText = (status: Exclude<OneUseSecretPromptRecord['status'], 'pending'>): string =>
+  ({ submitted: 'given somewhere else', expired: 'the time ran out', cancelled: 'no longer wanted' })[status];
+
+/** The first secret that is asked for in a session, by its agent or by one that agent started. */
+export function secretPromptIn(
+  prompts: readonly OneUseSecretPromptRecord[],
+  sessionId: string | undefined,
+): OneUseSecretPromptRecord | undefined {
+  return sessionId === undefined
+    ? undefined
+    : prompts.find((prompt) => prompt.sessionId === sessionId || prompt.userSessionId === sessionId);
 }
 
 export function createInitialClientState(): ClientRuntimeState {
@@ -279,9 +299,9 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
   let messageCursorById: Record<string, number> | undefined;
   let suspendedBySession: Record<string, SessionSuspensionSummary> | undefined;
   let lastSignalBySession: Record<string, SessionSignalSummary> | undefined;
-  const pendingSecretPrompts = clearDetailCaches
-    ? []
-    : state.pendingSecretPrompts.filter((p) => validSessionIds.has(p.sessionId));
+  // Without a list the service is an older one, which tells of them only as they come up.
+  const pendingSecretPrompts = snap.secretPrompts?.map(sanitizeSecretPromptRecord)
+    ?? (clearDetailCaches ? [] : state.pendingSecretPrompts.filter((p) => validSessionIds.has(p.sessionId)));
   if (!clearDetailCaches) {
     const validMessageIds = new Set<string>();
     for (const [sid, msgs] of Object.entries(state.messagesBySession)) {
@@ -360,6 +380,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
   const nextResyncEpoch = clearDetailCaches ? (state.resyncEpoch ?? 0) + 1 : (state.resyncEpoch ?? 0);
   const {
     olderMessagesBySession: prevOlderMessages,
+    loadedSessions: prevLoadedSessions,
     suspendedBySession: _prevSuspended,
     lastSignalBySession: _prevSignal,
     rewindBySession: _prevRewind,
@@ -385,6 +406,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     fleet: snap.fleet,
     previews: snap.previews,
     messagesBySession,
+    ...(prevLoadedSessions && !clearDetailCaches ? { loadedSessions: prevLoadedSessions } : {}),
     ...(prevOlderMessages && !clearDetailCaches ? { olderMessagesBySession: prevOlderMessages } : {}),
     queuedBySession,
     checkpointsBySession,
@@ -566,6 +588,7 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
     ...baseState,
     sessions: nextSessions,
     messagesBySession: setOwnRecordEntry(withRunningAgents(state.messagesBySession, detail.agents), sid, messages),
+    loadedSessions: getOwn(state.loadedSessions, sid) ? state.loadedSessions : setOwnRecordEntry(state.loadedSessions, sid, true as const),
     ...withOlderCount(state, sid, olderMessages),
     agentRunsBySession: setOwnRecordEntry(
       state.agentRunsBySession ?? {}, sid, isStaleSnapshot || keepsOlder ? mergeAgentRuns(knownRuns, detail.agents ?? []) : detail.agents ?? [],
@@ -876,6 +899,7 @@ export function applySessionEvent(
         pendingSecretPrompts: state.pendingSecretPrompts.filter((p) => p.sessionId !== ev.sessionId),
         fleet: state.fleet.filter((f) => f.sessionId !== ev.sessionId),
         messagesBySession: restMessages,
+        ...(state.loadedSessions ? { loadedSessions: deleteOwnRecordEntry(state.loadedSessions, ev.sessionId) } : {}),
         ...withOlderCount(state, ev.sessionId, 0),
         queuedBySession: restQueued,
         checkpointsBySession: restCheckpoints,

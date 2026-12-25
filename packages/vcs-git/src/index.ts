@@ -3314,7 +3314,7 @@ export function createVcsGitModule(options?: {
       ctx.registerRpc({
         method: 'git.commit',
         riskClass: 'write',
-        description: 'Create a git commit from staged changes. In a folder the user trusts, the hooks of the repository run around it; it answers once they have ended',
+        description: 'Create a git commit from staged changes. In a folder the user trusts, Git hooks run around it; it answers once they have ended',
         inputSchema: z.object({ cwd: z.string().min(1), message: z.string().trim().min(1), commitId: z.string().min(1).optional() }),
         handler: async (input) => commits.commit(input.cwd, input.message, input.commitId),
       });

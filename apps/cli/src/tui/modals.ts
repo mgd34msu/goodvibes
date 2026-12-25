@@ -16,7 +16,6 @@ export {
   buildSteerMessageFromReviewComments,
   canStopCommit,
   commitViewOf,
-  FAILED,
   isUnstaging,
   measureChangesDiffMaxScroll,
   buildChangesModal,

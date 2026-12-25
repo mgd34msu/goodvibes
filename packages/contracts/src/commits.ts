@@ -1,4 +1,4 @@
-/** What `git.commit` and `git.commit.state` say about a commit the user makes and the repository's own hooks around it. */
+/** What `git.commit` and `git.commit.state` say about a commit the user makes and the Git hooks around it. */
 
 export interface CommitResult {
   readonly sha: string;

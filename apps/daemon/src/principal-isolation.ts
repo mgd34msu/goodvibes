@@ -646,7 +646,8 @@ export function sanitizeSnapshotForPrincipal(
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
 ): ReturnType<EventSink['getShellSnapshot']> {
-  let out = snap;
+  const { secretPrompts, ...rest } = snap;
+  let out: typeof snap = secretPrompts && isOwnerPrincipal(principal) ? snap : rest;
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
   const isRestricted = isRestrictedDevicePrincipal(principal);
 

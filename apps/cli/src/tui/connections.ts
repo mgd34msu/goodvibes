@@ -16,6 +16,7 @@ import {
 } from '@goodvibes/contracts';
 import { reconcileProviderSelection, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
 import { filterProviderModalEntries } from './modals.ts';
+import { doneNotice, failedNotice } from './modals/notice.ts';
 import {
   escapeOnPage,
   pagesOnScreen,
@@ -115,7 +116,8 @@ class ConnectionVisit extends PagesVisit<ConnectionPage, ConnectionVisit, Connec
           const next = check.needsKey ? 'key' : check.problem === undefined ? 'test' : 'models';
           screen.selectedIndex = connectionView(connection, screen.from).rows.findIndex(({ id }) => id === next);
         }
-        this.say(`Saved. ${connectionCheckLine(check, connection.models)}`);
+        const said = `Saved. ${connectionCheckLine(check, connection.models)}`;
+        this.say(check.problem === undefined ? doneNotice(said) : failedNotice(said));
       } finally {
         screen.isSaving = false;
       }
@@ -142,13 +144,16 @@ class ConnectionVisit extends PagesVisit<ConnectionPage, ConnectionVisit, Connec
 
   test({ id }: Connection): void {
     this.say('Testing…');
-    this.attempt(async () => this.say((await testConnection(this.call, id)).message));
+    this.attempt(async () => {
+      const { works, message } = await testConnection(this.call, id);
+      this.say(works ? doneNotice(message) : failedNotice(message));
+    });
   }
 
   remove({ id, name }: Connection): void {
     this.attempt(async () => {
       await removeConnection(this.call, id);
-      this.leave(`${name} is removed.`);
+      this.leave(doneNotice(`${name} is removed.`));
       await this.refreshProviders();
     });
   }
@@ -304,7 +309,7 @@ export function openConnection(tui: TuiSessionState, actions: Actions, from: Pro
   visit.askAddress();
   visit.attempt(async () => {
     const { problem } = await loadConnections(visit.call);
-    if (problem) visit.leave(problem);
+    if (problem) visit.leave(failedNotice(problem));
   });
 }
 

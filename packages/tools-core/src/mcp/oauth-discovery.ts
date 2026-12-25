@@ -325,6 +325,24 @@ export function validateClientIdMetadataUrl(rawUrl: string): URL {
   return parsed;
 }
 
+/** The address answered, with something else than what was asked for. */
+class OAuthAnswerError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+
+  /** The address has nothing, not only for now. */
+  get isFinal(): boolean {
+    return this.status < 500 && this.status !== 408 && this.status !== 429;
+  }
+}
+
+/** The server has no place for signing in. */
+export class NoSignInPlaceError extends Error {}
+
 export async function fetchSafeOAuthJson(
   rawUrl: string,
   opts?: OAuthFetchOptions & { readonly method?: 'GET' | 'POST' | undefined; readonly headers?: Record<string, string> | undefined; readonly body?: string | undefined },
@@ -355,21 +373,21 @@ export async function fetchSafeOAuthJson(
         });
     if (res.status >= 300 && res.status < 400) {
       await res.body?.cancel().catch(() => {});
-      throw new Error(`Refused HTTP ${res.status} redirect while fetching OAuth endpoint "${rawUrl}"`);
+      throw new OAuthAnswerError(`Refused HTTP ${res.status} redirect while fetching OAuth endpoint "${rawUrl}"`, res.status);
     }
     const bounded = await readBoundedTextStream(res, MAX_OAUTH_METADATA_BYTES);
     if (bounded.truncated || Buffer.byteLength(bounded.text, 'utf8') > MAX_OAUTH_METADATA_BYTES) {
-      throw new Error(`OAuth response from "${rawUrl}" exceeded ${MAX_OAUTH_METADATA_BYTES} bytes`);
+      throw new OAuthAnswerError(`OAuth response from "${rawUrl}" exceeded ${MAX_OAUTH_METADATA_BYTES} bytes`, res.status);
     }
     const text = bounded.text;
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
     } catch {
-      throw new Error(`OAuth endpoint "${rawUrl}" returned non-JSON body (HTTP ${res.status})`);
+      throw new OAuthAnswerError(`OAuth endpoint "${rawUrl}" returned non-JSON body (HTTP ${res.status})`, res.status);
     }
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      throw new Error(`OAuth endpoint "${rawUrl}" returned non-object JSON`);
+      throw new OAuthAnswerError(`OAuth endpoint "${rawUrl}" returned non-object JSON`, res.status);
     }
     return { status: res.status, json: parsed as Record<string, unknown> };
   } finally {
@@ -409,7 +427,8 @@ export function oauthTokenMatchesServerUrl(tokenResource: string, serverUrl: str
 
 /**
  * RFC 9728 Protected Resource Metadata discovery: at the address the server named in its refusal, then at the
- * usual places, which many servers have right when what they name is wrong.
+ * usual places, which many servers have right when what they name is wrong. Throws `NoSignInPlaceError` when
+ * none of them has anything.
  */
 export async function discoverProtectedResourceMetadata(
   serverUrl: string,
@@ -430,7 +449,7 @@ export async function discoverProtectedResourceMetadata(
   for (const cand of candidates) {
     try {
       const { status, json } = await fetchSafeOAuthJson(cand.url, opts);
-      if (status !== 200) throw new Error(`PRM discovery at "${cand.url}" returned HTTP ${status}`);
+      if (status !== 200) throw new OAuthAnswerError(`PRM discovery at "${cand.url}" returned HTTP ${status}`, status);
       const resource = typeof json['resource'] === 'string' ? json['resource'] : '';
       const authServers = Array.isArray(json['authorization_servers'])
         ? json['authorization_servers'].filter((x): x is string => typeof x === 'string' && x.length > 0)
@@ -466,7 +485,8 @@ export async function discoverProtectedResourceMetadata(
     }
   }
   // What is wrong with the address the server names says more than that the usual places have nothing.
-  throw (named ? failures[0] : failures.at(-1)) ?? new Error(`Failed RFC 9728 PRM discovery for "${serverUrl}"`);
+  const why = (named ? failures[0] : failures.at(-1)) ?? new Error(`Failed RFC 9728 PRM discovery for "${serverUrl}"`);
+  throw failures.every((err) => err instanceof OAuthAnswerError && err.isFinal) ? new NoSignInPlaceError(why.message) : why;
 }
 
 /**

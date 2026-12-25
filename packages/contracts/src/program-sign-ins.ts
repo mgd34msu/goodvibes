@@ -143,10 +143,24 @@ export function programServerNote(server: ProgramServer | undefined, program: st
   return server?.quiet ? 'You are not told about it again.' : undefined;
 }
 
-/** How an MCP server that GoodVibes connects itself stands with its sign-in, as `mcp.servers.list` answers. */
+/** Where the key of an MCP server is sent; without a header as `Authorization: Bearer …`. The key itself is never shown. */
+export interface McpServerKey {
+  readonly header?: string | undefined;
+}
+
+/** A variable of a local MCP server. A secret one comes without its value. */
+export interface McpServerVariable {
+  readonly name: string;
+  readonly value?: string | undefined;
+}
+
+/** How an MCP server that GoodVibes connects itself stands with its sign-in and its key, as `mcp.servers.list` answers. */
 export interface McpServerSignIn {
   /** It has none, or one that no longer holds. */
   readonly needsSignIn?: boolean | undefined;
+  /** It has no key, or not the right one. With `needsSignIn` as well when either may be what it wants. */
+  readonly needsKey?: 'missing' | 'refused' | undefined;
+  readonly key?: McpServerKey | undefined;
   readonly signedIn?: boolean | undefined;
   /** The one that runs, or the last one when that failed. */
   readonly signIn?: ProgramSignIn | undefined;
@@ -169,13 +183,24 @@ export function offersSignIn({ needsSignIn, signIn }: McpServerSignIn): boolean 
   return needsSignIn === true || signIn !== undefined;
 }
 
-/** One line on it; nothing for a server that works without a sign-in. */
+/** One line on it; nothing for a server that works without a sign-in and a key. */
 export function mcpServerSignInLine(server: McpServerSignIn): string | undefined {
-  const { needsSignIn, signedIn, signIn } = server;
+  const { needsSignIn, needsKey, signedIn, signIn } = server;
   if (signIn?.state === 'failed') return signIn.error ?? 'The sign-in did not succeed.';
   if (signIn && isSigningIn(server)) return signIn.isElsewhere ? 'A sign-in is running on another device.' : signIn.message ?? 'Signing in…';
+  if (needsKey === 'refused') return `The key was refused.${needsSignIn ? ' You can sign in instead.' : ''}`;
+  if (needsKey) return needsSignIn ? 'Needs a sign-in or a key.' : 'Needs a key.';
   if (needsSignIn) return 'Needs a sign-in.';
   return signedIn ? 'Signed in.' : undefined;
+}
+
+/** The same in two or three words, for a list. */
+export function mcpServerNeedLabel(server: McpServerSignIn): string | undefined {
+  const { needsSignIn, needsKey } = server;
+  if (isSigningIn(server)) return 'signing in';
+  if (needsKey === 'refused') return 'key refused';
+  if (needsKey) return needsSignIn ? 'sign-in or key needed' : 'key needed';
+  return needsSignIn ? 'sign-in needed' : undefined;
 }
 
 const NEEDS_SIGN_IN = 'needs a sign-in';

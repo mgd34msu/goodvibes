@@ -1,5 +1,3 @@
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
 import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   permissionModeToAutonomyLevel,
@@ -47,6 +45,7 @@ import {
 import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
+import type { TypedAhead } from '../tui/typed-ahead.ts';
 import { attachedFilesNotice, expandAtFileMentions, loadCliHistory } from '../tui-helpers.ts';
 import { TerminalUsageMachines } from '../usage-machines.ts';
 import type { DaemonSessionLifecycleState } from './cmd-daemon-relay.ts';
@@ -71,6 +70,8 @@ export interface RunInteractiveCliSessionInput {
   readonly session: SessionRecord;
   readonly activeAutonomyLevel: AutonomyLevel | undefined;
   readonly activeModeOverride: PermissionMode | undefined;
+  readonly startNote?: string | undefined;
+  readonly typedAhead?: TypedAhead | undefined;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
 }
@@ -508,118 +509,6 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
 
   const isDumbTerm = process.env['TERM'] === 'dumb';
   const isInteractiveTty = options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
-  const inputStreamForTrust = (options.stdin ?? process.stdin) as NodeJS.ReadableStream & {
-    isTTY?: boolean;
-    readableEnded?: boolean;
-    pause?: () => void;
-    resume?: () => void;
-    unshift?: (chunk: Buffer | string) => void;
-  };
-  const isRealTtyInput = options.stdin === undefined
-    ? Boolean(process.stdin.isTTY && process.stdout.isTTY)
-    : Boolean(inputStreamForTrust.isTTY);
-  // What is trusted is the project, whichever folder in it the window was started in.
-  const hasRepoLocalSkills =
-    existsSync(join(project.path, '.goodvibes', 'skills'))
-    || existsSync(join(project.path, '.agents', 'skills'));
-
-  // One-time interactive workspace folder trust prompt for unseen directories on real TTYs
-  // (or whenever repo-local skills exist). Never blocks `--resume`, `--continue`, `--trust`,
-  // SSH sessions, or piped/synthetic non-TTY streams without repo-local skills.
-  if (
-    isInteractiveTty
-    && !parsed.sshTarget
-    && !parsed.trust
-    && !parsed.resumeSessionId
-    && !parsed.continueLast
-    && (isRealTtyInput || hasRepoLocalSkills)
-  ) {
-    const trustCheck = await activeClient
-      .call<{ status?: 'trusted' | 'untrusted' | 'unknown'; trusted?: boolean }>('workspace.trust.status', { path: project.path })
-      .catch(() => null);
-    if (trustCheck?.status === 'unknown') {
-      const inputStream = inputStreamForTrust;
-      out(`Trust workspace ${sanitizeDisplayText(project.path)}? [Y/n] `);
-      let interrupted = false;
-      // Ctrl+D ends the input: that is a No, and no key could reach the app any more.
-      let ended = Boolean(inputStream.readableEnded);
-      const answer = ended
-        ? ''
-        : await new Promise<string>((resolveAns) => {
-            const chunks: Buffer[] = [];
-            let settled = false;
-            const cleanup = (val: string): void => {
-              if (settled) return;
-              settled = true;
-              inputStream.off('data', onData);
-              inputStream.off('end', onEnd);
-              inputStream.off('close', onEnd);
-              inputStream.off('error', onEnd);
-              try { inputStream.pause?.(); } catch { /* ignore */ }
-              resolveAns(val);
-            };
-            const onEnd = (): void => {
-              ended = true;
-              cleanup('');
-            };
-            const onData = (rawChunk: Buffer | string): void => {
-              const buf = typeof rawChunk === 'string' ? Buffer.from(rawChunk, 'utf8') : rawChunk;
-              if (buf.includes(0x03)) {
-                interrupted = true;
-                cleanup('');
-                return;
-              }
-              if (buf.includes(0x04)) {
-                onEnd();
-                return;
-              }
-              const lfIdx = buf.indexOf(0x0a);
-              const crIdx = buf.indexOf(0x0d);
-              const nlIdx = lfIdx === -1 ? crIdx : crIdx === -1 ? lfIdx : Math.min(lfIdx, crIdx);
-              if (nlIdx !== -1) {
-                chunks.push(buf.subarray(0, nlIdx));
-                const skipBytes = buf[nlIdx] === 0x0d && buf[nlIdx + 1] === 0x0a ? 2 : 1;
-                const rest = buf.subarray(nlIdx + skipBytes);
-                inputStream.off('data', onData);
-                inputStream.off('end', onEnd);
-                inputStream.off('close', onEnd);
-                inputStream.off('error', onEnd);
-                try { inputStream.pause?.(); } catch { /* ignore */ }
-                if (rest.byteLength > 0 && typeof inputStream.unshift === 'function') {
-                  inputStream.unshift(rest);
-                }
-                settled = true;
-                resolveAns(Buffer.concat(chunks).toString('utf8'));
-                return;
-              }
-              chunks.push(buf);
-            };
-            inputStream.on('data', onData);
-            inputStream.once('end', onEnd);
-            inputStream.once('close', onEnd);
-            inputStream.once('error', onEnd);
-            inputStream.resume?.();
-          });
-      if (interrupted) {
-        return 130;
-      }
-      const normAns = answer.trim().toLowerCase();
-      const trusted = !ended && (normAns === '' || normAns === 'y' || normAns === 'yes');
-      if (ended) out('\n');
-      await activeClient.call('workspace.trust.set', { path: project.path, trusted }).catch(() => {});
-      if (!parsed.quiet) {
-        out(
-          trusted
-            ? `Trusted workspace ${sanitizeDisplayText(project.path)} (repo-local skills enabled, Git hooks run on commits).\n`
-            : `Kept workspace ${sanitizeDisplayText(project.path)} restricted (repo-local skills and Git hooks inactive).\n`,
-        );
-      }
-      if (ended || inputStream.readableEnded) {
-        return 0;
-      }
-    }
-  }
-
   if (isInteractiveTty) getReadyForClosedTerminal();
 
   const useFullScreenCompositor = isInteractiveTty
@@ -792,6 +681,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       ...(parsed.prompt?.trim()
         ? { initialPrompt: parsed.prompt.trim() }
         : {}),
+      startNote: input.startNote,
+      typedAhead: input.typedAhead?.handOver(),
       onSessionChanged: (id) => {
         state.activeSessionId = id;
         state.activeModeOverride = undefined;
@@ -845,6 +736,8 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       persistedHistory,
       out,
       errOut,
+      startNote: input.startNote,
+      typedAhead: input.typedAhead?.handOver(),
     });
   } finally {
     usageMachines.disconnect();

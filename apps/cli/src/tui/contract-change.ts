@@ -15,6 +15,7 @@ import {
 import type { DriverId } from '@goodvibes/contracts';
 import { inspectorRefreshTicketMap, loadResourceInspector, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
 import { filterInspectorItems } from './modals.ts';
+import { doneNotice, failedNotice, failure } from './modals/notice.ts';
 import type { PageRow } from './modals/pages.ts';
 import { rowOfHit, type PagesOnScreen } from './pages.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -126,8 +127,6 @@ function whileShown(tui: TuiSessionState, screen: ContractChangeScreen): () => b
   return () => !tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === screen;
 }
 
-const words = (err: unknown): string => (err instanceof Error ? err.message : String(err));
-
 export function openContractChange(
   tui: TuiSessionState,
   actions: Actions,
@@ -165,7 +164,7 @@ function load(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
       if (isShown()) actions.renderNow();
     },
     (err: unknown) => {
-      screen.statusNotice = words(err);
+      screen.statusNotice = failure(err);
       if (isShown()) actions.renderNow();
     },
   );
@@ -209,7 +208,7 @@ function save(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
   if (!before || screen.isSaving) return;
   const { instruction, add, reword, dropIds, problem } = contractChange(before, screen.draft);
   if (problem) {
-    screen.statusNotice = problem;
+    screen.statusNotice = failedNotice(problem);
     return;
   }
   screen.isSaving = true;
@@ -217,10 +216,10 @@ function save(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
   void tui.client.call('contracts.amend', { contractId, instruction, add, reword, dropIds }).then(async () => {
     const fresh = await loadResourceInspector(tui, 'work');
     list.items = fresh.items;
-    if (isShown()) backToList(tui, actions, screen, 'Changed the contract. It has new rounds.');
+    if (isShown()) backToList(tui, actions, screen, doneNotice('Changed the contract. It has new rounds.'));
   }).catch((err: unknown) => {
     screen.isSaving = false;
-    screen.statusNotice = words(err);
+    screen.statusNotice = failure(err);
     if (isShown()) actions.renderNow();
   });
 }
@@ -236,8 +235,8 @@ function run(tui: TuiSessionState, actions: Actions, screen: ContractChangeScree
     if (isShown()) actions.renderNow();
   };
   void tui.client.call('contracts.run', { contractId, candidates: contractCandidates(candidates, drivers) }).then(
-    () => end(`Launched Best-of-${candidates} contract run`),
-    (err: unknown) => end(words(err)),
+    () => end(doneNotice(`Launched Best-of-${candidates} contract run`)),
+    (err: unknown) => end(failure(err)),
   );
 }
 

@@ -289,7 +289,7 @@ export class ProgramConversations {
     const now = Date.now();
     const added: ProjectRecord = { id: randomUUID(), name: basename(folder) || folder, path: folder, createdAt: now, updatedAt: now };
     const expected = this.projectAt(folder) ?? added;
-    await this.daemon.runPreSessionHooks({
+    const tellWarnings = await this.daemon.runPreSessionHooks({
       projectId: expected.id,
       title,
       cwd: expected.path,
@@ -353,6 +353,7 @@ export class ProgramConversations {
       await this.clearImport(sessionId).catch(() => {});
       throw err;
     }
+    tellWarnings(sessionId);
     if (isNewProject) discoverProjectSkills(this.daemon);
     return sessionId;
   }

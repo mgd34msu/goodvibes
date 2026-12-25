@@ -17,6 +17,7 @@ import {
   SECRET_ENV_PATTERN,
   stripDynamicLinkerEnv,
 } from './env.ts';
+import { isWithoutSystemGitSettings } from './git-identity.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace } from './paths.ts';
 import { wrapContainedCommand } from './wrap.ts';
 
@@ -204,6 +205,7 @@ export async function runContained(
 
     const wrapped = wrapContainedCommand(argv, {
       cwd,
+      withoutSystemGitSettings: isWithoutSystemGitSettings(env),
       useBubblewrap: options.useBubblewrap,
       boundary: options.boundary,
       isolateNetwork: options.isolateNetwork,
@@ -233,7 +235,6 @@ export async function runContained(
       stdout: 'pipe',
       stderr: 'pipe',
     });
-    options.onStart?.(proc.pid);
 
     let procExited = false;
     const procExitedPromise = proc.exited.finally(() => {
@@ -274,6 +275,7 @@ export async function runContained(
         terminateProcess();
       }, options.timeoutMs);
     }
+    options.onStart?.(proc.pid);
 
     const [stdoutRes, stderrRes, exitCode] = await Promise.all([
       readStreamBounded(proc.stdout, maxBytes, readerKillController.signal),
@@ -466,6 +468,7 @@ export function spawnContainedProcess(
     const wrapped = useSandbox
       ? wrapContainedCommand(argv, {
           cwd: safeCwd,
+          withoutSystemGitSettings: isWithoutSystemGitSettings(cleanEnv),
           useBubblewrap: true,
           boundary: options.boundary ?? 'host-allowed',
           isolateNetwork: options.isolateNetwork ?? false,

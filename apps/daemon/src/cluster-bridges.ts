@@ -38,6 +38,7 @@ import { CiFailures, type CiRepair } from './cluster-ci-failures.ts';
 import { JobsElsewhere, newAgentMessageId, stepText, type AgentElsewhere } from './cluster-jobs-elsewhere.ts';
 import { JobsHere } from './cluster-jobs-here.ts';
 import { FoundProjectSchema, ProjectSearch } from './cluster-project-search.ts';
+import { keepReadTexts, startedFrom } from './cluster-started-from.ts';
 import { postToWorker } from './cluster-worker-http.ts';
 import type {
   DaemonContext,
@@ -421,21 +422,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       if (isValidJobClaimFrame(claim) && claim.ownerNodeId === env.senderId) void here.begin(claim);
     }));
     detachFns.push(sessionReplication.attachToGroup(svc.group, (snap) => {
-      // Propagate monotonic untrusted exposure + taint from replicated session deltas into local trackers
-      if (snap.exposure.entries.length > 0 || snap.exposure.incomplete) {
-        for (const entry of snap.exposure.entries) {
-          daemon.exposure.record(snap.sessionId, 'mcp', `cluster-replica:${entry.origin}`);
-        }
-        if (snap.exposure.entries.length === 0 && snap.exposure.incomplete) {
-          daemon.exposure.record(snap.sessionId, 'mcp', `cluster-replica:${snap.ownerNodeId}`);
-        }
-      }
-      for (const src of snap.taintLedger.sources) {
-        daemon.policy.taintLedger.recordRead(snap.sessionId, 'mcp', `cluster-replica:${src.origin}`, src.text);
-      }
-      if (snap.taintLedger.incomplete) {
-        daemon.policy.taintLedger.recordRead(snap.sessionId, 'mcp', `cluster-replica:${snap.ownerNodeId}`, '', { isPartial: true });
-      }
+      const sessionId = here.sessionOf(snap.ownerNodeId, snap.sessionId);
+      if (sessionId) keepReadTexts(daemon, sessionId, snap.taintLedger);
     }));
 
     elsewhere.restore();
@@ -711,6 +699,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         ...(req.model ? { model: req.model } : {}),
         permissionCeiling: effectiveMode,
         autonomyCeiling: effectiveAutonomy,
+        startedFrom: startedFrom(daemon, child.id, req.parentSessionId),
       },
       permissionCeiling: effectiveMode,
       issuedAt: daemon.clockNow(),

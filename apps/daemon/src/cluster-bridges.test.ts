@@ -144,6 +144,8 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       });
 
       const workerExposure = new ExposureTracker();
+      const limits = new Map<string, object>();
+      const unattended: string[] = [];
       const daemonPort: ClusterBridgeDaemonPort = {
         sink: daemon.sink,
         engine: daemon.engine,
@@ -156,11 +158,11 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         clockNow: () => Date.now(),
         assertDriverAllowedByManagedPolicy: () => {},
         resolveTargetProject: () => proj,
-        narrowSessionCeiling: () => {},
+        narrowSessionCeiling: (sessionId, _source, limit) => { limits.set(sessionId, { ...limits.get(sessionId), ...limit }); },
         releaseDelegatedChild: () => {},
         markDelegatedChild: () => {},
         isTriggerOrigin: () => false,
-        markTriggerOrigin: () => {},
+        markTriggerOrigin: (sessionId) => { unattended.push(sessionId); },
         runPreSessionHooks: async () => {},
         delegationDepth: new Map<string, number>(),
         programActivities: { showElsewhere: () => {} },
@@ -212,6 +214,12 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
             prompt: 'analyze-cluster-task',
             driverId: 'native',
             permissionCeiling: 'plan',
+            startedFrom: {
+              exposure: [{ surface: 'web', origin: 'https://read.example.test' }],
+              turnInputParty: { party: 'other', who: 'somebody' },
+              isTriggerOrigin: true,
+              isInteractiveOwner: false,
+            },
           },
           permissionCeiling: 'plan',
           issuedAt: Date.now(),
@@ -219,6 +227,11 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         sendMeshExecutionFrame(ownerCluster.group, delegateClaim, 'worker-node-1');
 
         await waitForCondition(() => receivedResults.some((r) => r.jobId === 'cjob_test_1'));
+        // The agent is held to the rules of the session that started it.
+        const agentHere = daemon.sink.listSessions().find((s) => s.title === 'Remote Analysis')!;
+        expect(workerExposure.get(agentHere.id)).toMatchObject([{ surface: 'web', origin: 'https://read.example.test' }]);
+        expect(limits.get(agentHere.id)).toMatchObject({ permissionMode: 'plan', turnInputParty: { party: 'other', who: 'somebody' } });
+        expect(unattended).toEqual([agentHere.id]);
         const delegateResult = receivedResults.find((r) => r.jobId === 'cjob_test_1')!;
         expect(delegateResult.ok).toBe(true);
         expect(delegateResult.fencingEpoch).toBe(1);

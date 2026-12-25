@@ -24,6 +24,7 @@ import { stepCallStorage } from './auth-principals.ts';
 import type { ClusterBridgeDaemonPort } from './cluster-bridges.ts';
 import { CiRepairSchema, type CiRepair } from './cluster-ci-failures.ts';
 import { BETWEEN_REPLIES, type ClusterLink } from './cluster-jobs-elsewhere.ts';
+import { holdToStartedFrom, StartedFromSchema } from './cluster-started-from.ts';
 import type { ClusterRuntimePort } from './opt-in-ports.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
@@ -225,6 +226,12 @@ export class JobsHere {
     return Boolean(job.agentSessionId && this.daemon.sink.getSession(job.agentSessionId)?.activeTurnId);
   }
 
+  /** The session here of the agent that stands in this session of the machine that sent it. */
+  sessionOf(ownerNodeId: string, ownerSessionId: string): string | undefined {
+    return [...this.jobs.values()]
+      .find(({ frame }) => frame.ownerNodeId === ownerNodeId && frame.sessionId === ownerSessionId)?.agentSessionId;
+  }
+
   private async beginAgent(job: JobHere, params: Readonly<Record<string, unknown>>): Promise<void> {
     const { daemon } = this;
     const { frame } = job;
@@ -246,6 +253,7 @@ export class JobsHere {
     job.ci = ci;
     // Another machine that watches the branch may ask this one when the one that sent the job is away.
     if (ci) daemon.live.ciWatchService?.knownFailures.noteTakenBy(ci.runs, frame.ownerNodeId);
+    const from = StartedFromSchema.optional().parse(params['startedFrom']);
     const project = projectOfJob(daemon, params);
     if (isSchedule) {
       await daemon.runPreSessionHooks({ projectId: project.id, title, cwd: project.path, source: ci ? 'ci-watch' : 'schedule' });
@@ -266,6 +274,7 @@ export class JobsHere {
       daemon.exposure.record(session.id, 'ci', ci.repo);
       daemon.policy.taintLedger.recordRead(session.id, 'ci', ci.repo, ci.summary);
     }
+    if (from) holdToStartedFrom(daemon, session.id, from);
     job.agentSessionId = session.id;
     this.follow(job, session.id);
     // The job runs at the level it has on the machine that sent it, or at this machine's when that is lower

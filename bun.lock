@@ -561,6 +561,7 @@
       "name": "@goodvibes/documents",
       "version": "4.4.0",
       "dependencies": {
+        "@hyzyla/pdfium": "3.0.1",
         "@jsquash/avif": "2.1.1",
         "libheif-js": "1.23.7",
         "utif2": "4.1.0",
@@ -970,6 +971,8 @@
     "@goodvibes/web": ["@goodvibes/web@workspace:apps/web"],
 
     "@hono/node-server": ["@hono/node-server@2.2.0", "", { "peerDependencies": { "hono": "^4 || ^5.0.0-0" } }, "sha512-eRiJ2DMgLE5RPSUmU/MApJpXf5TqK3RnGdqXldPExzX/90FdXN4o92r4TDSXowMSEJ6HSNJB6XfBiuiGsqdP4g=="],
+
+    "@hyzyla/pdfium": ["@hyzyla/pdfium@3.0.1", "", {}, "sha512-/SyNGvZh/XVIKRrKtLpAzowo8nLKWXRz3bQ2yJxoHrYsvhkIuW1q2MlmvMqekMtfy7+eAHp5gOHlp2xwGj9niQ=="],
 
     "@jitl/quickjs-ffi-types": ["@jitl/quickjs-ffi-types@0.32.0", "", {}, "sha512-v9T+GQpmk43VDJ7d72sf0Nexhk+ArvtUihW27dy7lqAl0zBObFKtSBBIm5RBjwIhE8VwsPPm9PNuvPvNqLWUEg=="],
 

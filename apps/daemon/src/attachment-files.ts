@@ -11,6 +11,8 @@ import { pictureFiles } from '@goodvibes/documents/picture-files';
 import { COMMON_PICTURES, mediaTypeOf, pictureTypeOf } from '@goodvibes/documents/pictures';
 import { officeTextFile } from '@goodvibes/documents/text-file';
 import { attachedText, newestWithin, whoAttached, withAttachmentPaths, type DriverSessionOptions } from '@goodvibes/driver-core';
+import type { EventSink } from '@goodvibes/kernel';
+import type { ToolFile } from '@goodvibes/tools-core';
 
 /** Up to this size an outside program gets a text in the message too, and need not open the file. */
 const SHORT_TEXT_BYTES = 16_000;
@@ -67,6 +69,12 @@ async function saveAttachmentFiles(
   }))).flat();
 }
 
+/** Puts a file a tool brought beside the attachments of the session, where an outside program can open it, and gives its path. */
+export async function keepForProgram(dataDir: string, sessionId: string, { name, mimeType, dataBase64 }: ToolFile): Promise<string | undefined> {
+  const [kept] = await saveAttachmentFiles(dataDir, sessionId, [{ id: name, name, mimeType, sizeBytes: Buffer.byteLength(dataBase64, 'base64'), dataBase64 }]);
+  return kept?.path;
+}
+
 /** Whether a model is to look at the file itself. A drawing in SVG is a text, and browsers do not know every picture. */
 function isPictureOrPdf({ mimeType, dataBase64 = '' }: AttachmentRecord): boolean {
   const type = mimeType.split(';', 1)[0]!.trim().toLowerCase();
@@ -95,6 +103,19 @@ export async function withAttachedTexts<M extends MessageWithFiles>(dataDir: str
     content: [message.content, ...blocks].filter(Boolean).join('\n\n'),
     attachments: attachments.filter((a) => !isToRead(a)),
   };
+}
+
+/** A file of the conversation for the agent's own tool for reading, by the ID and the name a message has it under. */
+export async function readAttachment(
+  sink: EventSink,
+  dataDir: string,
+  sessionId: string,
+  idAndName: string,
+): Promise<{ readonly bytes: Buffer; readonly text?: string | undefined } | undefined> {
+  const file = sink.findAttachment(sessionId, idAndName.split('/', 1)[0]!) ?? sink.findAttachment(sessionId, idAndName.replace(/^[^/]*\/(?=.)/, ''));
+  if (!file?.dataBase64) return undefined;
+  const text = isPictureOrPdf(file) ? undefined : attachedText(file.dataBase64) ?? await officeText(dataDir, sessionId, file);
+  return { bytes: Buffer.from(file.dataBase64, 'base64'), ...(text === undefined ? {} : { text }) };
 }
 
 async function officeText(dataDir: string, sessionId: string, file: AttachmentRecord): Promise<string | undefined> {

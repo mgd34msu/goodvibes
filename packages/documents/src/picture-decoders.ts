@@ -26,7 +26,7 @@ function adlerOfBoth(a: number, b: number, lengthOfB: number): number {
 }
 
 /** A PNG without compression, which hands the pixels to `Bun.Image`: that takes a PNG on every system, but no pixels. */
-function plainPng({ width, height, rgba }: Pixels): Uint8Array {
+export function plainPng({ width, height, rgba }: Pixels): Uint8Array {
   const line = width * 4;
   const maxPart = 65_535;
   /** Every line begins a part. Five bytes stand before each part, and one before the pixels of a line. */

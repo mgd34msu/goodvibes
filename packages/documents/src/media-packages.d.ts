@@ -1,4 +1,9 @@
-/** The parts of the picture packages that are used and come without types of their own. */
+/** The parts of the packages for pictures and PDFs that are used and come without types of their own. */
+declare module '@hyzyla/pdfium/pdfium.wasm' {
+  const path: string;
+  export default path;
+}
+
 declare module 'libheif-js/libheif-wasm/libheif.wasm' {
   const path: string;
   export default path;

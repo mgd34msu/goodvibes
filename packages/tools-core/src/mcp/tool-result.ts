@@ -4,7 +4,7 @@
  */
 import { isDeepStrictEqual } from 'node:util';
 import { MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
-import { pictureTypeOf } from '@goodvibes/documents/pictures';
+import { mediaTypeOf } from '@goodvibes/documents/pictures';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import type { ReadImage, ToolFile } from '../index.ts';
 
@@ -89,9 +89,10 @@ export function readMcpToolResult(toolName: string, raw: unknown): McpToolResult
       texts.push(`[The tool gave an empty ${kind}${givenName ? `: ${givenName}` : ''}.]`);
       return;
     }
-    // Servers name some kinds of picture wrongly.
-    const picture = pictureTypeOf(bytes);
-    const mimeType = picture ?? (givenType || 'application/octet-stream');
+    // Servers name some kinds wrongly, or not at all.
+    const seenType = mediaTypeOf(bytes);
+    const picture = seenType === PDF ? undefined : seenType;
+    const mimeType = seenType ?? (givenType || 'application/octet-stream');
     const text = picture || kind === 'sound' ? undefined : textIn(bytes);
     const name = givenName || newName(mimeType);
     if (text !== undefined && mimeType !== PDF) {

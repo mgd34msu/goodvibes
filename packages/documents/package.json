@@ -11,6 +11,10 @@
       "types": "./src/text-file.ts",
       "default": "./src/text-file.ts"
     },
+    "./pdf": {
+      "types": "./src/pdf.ts",
+      "default": "./src/pdf.ts"
+    },
     "./pictures": {
       "types": "./src/pictures.ts",
       "default": "./src/pictures.ts"
@@ -21,6 +25,7 @@
     }
   },
   "dependencies": {
+    "@hyzyla/pdfium": "3.0.1",
     "@jsquash/avif": "2.1.1",
     "libheif-js": "1.23.7",
     "utif2": "4.1.0"

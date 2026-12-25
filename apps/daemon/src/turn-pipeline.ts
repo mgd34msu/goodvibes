@@ -82,7 +82,7 @@ import { projectFolderOf, projectOfFolder } from './work-project.ts';
 import { instructionsHash, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
 import { asHistory } from './own-turns.ts';
 import { conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel, sessionProfileId } from './turn-driver.ts';
-import { attachmentFilesDir, earlierMessages, removeAttachmentFiles, withAttachedFiles, withAttachedTexts } from './attachment-files.ts';
+import { attachmentFilesDir, earlierMessages, readAttachment, removeAttachmentFiles, withAttachedFiles, withAttachedTexts } from './attachment-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
@@ -934,6 +934,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const builtinCoreTools = createBuiltinCoreTools({
       secretResolver: (k) => secrets.resolveRef(k),
       sessionState: coreToolState,
+      readAttachment: (sessionId, idAndName) => readAttachment(sink, dataDir, sessionId, idAndName),
       onDelegate: async (req) => spawnDelegatedSession(req),
       onDelegateWait: async (req) => {
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
@@ -2373,8 +2374,10 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             const note = modelChoices.leaveOut(ctx.session.id, ctx.session.model, refused, why);
             if (note) sayNote(`options-refused-${ctx.turnId}-${refused.map(({ id }) => id).join('-')}`, note);
           };
+          let notesOnFiles = 0;
           const turnCallbacks: NativeDriverTurnCallbacks = {
             ...(attachments.length > 0 ? { attachments } : {}),
+            onNote: (note) => sayNote(`files-${ctx.turnId}-${++notesOnFiles}`, note),
             userMessageId: ctx.userMessageId,
             assistantMessageId: ctx.assistantMessageId,
             ...(driver.id === 'native' ? { userText: sink.getMessage(ctx.userMessageId)?.content ?? ctx.prompt } : {}),

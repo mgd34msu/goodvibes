@@ -71,7 +71,8 @@ export {
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
 export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
-export { imagesOfCall, mcpPictures, toolAttachments, withFileIds } from './tool-files.ts';
+export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';
+export * from './pdf-pages.ts';
 
 export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 export * from './batteries.ts';
@@ -179,6 +180,21 @@ export interface ReadImage {
   readonly path?: string | undefined;
   /** The attachment of the reply it is kept as. */
   readonly fileId?: string | undefined;
+  /** Of a PDF only these pages, from 1 on. */
+  readonly pages?: { readonly first: number; readonly last?: number | undefined } | undefined;
+}
+
+/** What the path of a file begins with that is attached to the conversation: "attachment:<id>/<name>". */
+export const ATTACHMENT_PATH = 'attachment:';
+
+const attachedName = (path: string): string => path.slice(ATTACHMENT_PATH.length).replace(/^[^/]*\/(?=.)/, '');
+
+/** "12", "12-30" or "12-" */
+function pageRange(pages: string): ReadImage['pages'] {
+  const [, from, dash, to] = /^\s*(\d{1,7})\s*(?:([-–])\s*(\d{1,7})?)?\s*$/.exec(pages) ?? [];
+  const first = Number(from);
+  const last = to === undefined ? (dash ? undefined : first) : Number(to);
+  return first >= 1 && (last ?? first) >= first ? { first, last } : undefined;
 }
 
 /** A picture or another file a tool gave, for the conversation. */
@@ -593,6 +609,8 @@ export function createBuiltinCoreTools(options?: {
   readonly runContainedImpl?: typeof runContained | undefined;
   readonly onDelegate?: ((req: DelegateToolRequest) => Promise<DelegateToolResponse>) | undefined;
   readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
+  /** A file of the conversation, by its ID and name, with its text when that is not what its bytes are. */
+  readonly readAttachment?: ((sessionId: string, idAndName: string) => Promise<{ readonly bytes: Buffer; readonly text?: string | undefined } | undefined>) | undefined;
   readonly sessionState?: CoreToolSessionState | undefined;
   readonly secretRefStore?: OneUseSecretRefStore | undefined;
 }): CoreToolDefinition[] {
@@ -846,20 +864,88 @@ export function createBuiltinCoreTools(options?: {
     return { ok: true, fullPath: postMkdirCheck.fullPath, bytes: encoded.bytes };
   };
 
-  const readTool: CoreToolDefinition<{ path: string; startLine?: number | undefined; endLine?: number | undefined }> = {
+  /** What `read` gives of a file it has opened. */
+  const readBytes = (
+    input: { readonly path: string; readonly startLine?: number | undefined; readonly endLine?: number | undefined; readonly pages?: string | undefined },
+    bytes: Buffer,
+    extracted?: string,
+  ): ToolRunOutput => {
+    const mime = mediaTypeOf(bytes)
+      // Something can stand before the head of a PDF.
+      ?? (/\.pdf$/i.test(input.path) && bytes.subarray(0, 1024).includes('%PDF-') ? 'application/pdf' : undefined);
+    if (input.pages !== undefined && mime !== 'application/pdf') {
+      return { ok: false, output: '', error: `"${input.path}" is not a PDF and has no pages.${mime ? '' : ' Use startLine and endLine.'}` };
+    }
+    if (mime) {
+      const pages = input.pages === undefined ? undefined : pageRange(input.pages);
+      if (input.pages !== undefined && !pages) return { ok: false, output: '', error: `"${input.pages}" is not a range of pages. Pass one like "12" or "12-30".` };
+      // The file goes beside the text, which would be flooded by it.
+      return {
+        ok: true,
+        output: `Attached ${mime} file "${input.path}" (${pages ? `pages ${input.pages}` : `${bytes.byteLength} bytes`}) as structured multimodal input.`,
+        images: [{ mimeType: mime, dataBase64: bytes.toString('base64'), path: input.path, ...(pages ? { pages } : {}) }],
+        summary: `${input.path} (${mime}, ${pages ? `pages ${input.pages}` : `${bytes.byteLength} bytes`})`,
+      };
+    }
+    const lines = (extracted ?? readableFileText(bytes)).split('\n');
+    const start = Math.max(1, input.startLine ?? 1);
+    if (input.endLine !== undefined && input.endLine < start) {
+      return {
+        ok: false,
+        output: '',
+        error: `Invalid line range for "${input.path}": endLine (${input.endLine}) must be >= startLine (${start}).`,
+      };
+    }
+    if (start > lines.length) {
+      return {
+        ok: true,
+        output: `[Requested startLine ${start} is past end of file "${input.path}" (${lines.length} lines). No lines to show.]`,
+        summary: `${input.path} (0/${lines.length} lines)`,
+      };
+    }
+    const end = Math.min(lines.length, input.endLine ?? Math.min(lines.length, start + 399));
+    const numberedBody = lines.slice(start - 1, end).map((l, idx) => `${start + idx}: ${l}`).join('\n');
+    const capped = truncateHeadTail(numberedBody, MAX_READ_OUTPUT_CHARS);
+    const notices: string[] = [];
+    if (start > 1 || end < lines.length) {
+      notices.push(`[Showing lines ${start}-${end} of ${lines.length}.${end < lines.length ? ` Pass startLine=${end + 1} to read more.` : ''}]`);
+    }
+    if (capped.truncated) {
+      notices.push(`[Output truncated to ${MAX_READ_OUTPUT_CHARS} chars; pass narrower startLine/endLine to inspect specific sections.]`);
+    }
+    const output = notices.length > 0 ? `${capped.text}\n${notices.join(' ')}` : capped.text;
+    return {
+      ok: true,
+      output,
+      summary: `${input.path} (${end - start + 1}/${lines.length} lines)`,
+      shown: { kind: 'code', text: lines.slice(start - 1, end).join('\n'), path: input.path, firstLine: start },
+    };
+  };
+
+  const readTool: CoreToolDefinition<{ path: string; startLine?: number | undefined; endLine?: number | undefined; pages?: string | undefined }> = {
     name: 'read',
     riskClass: 'read',
-    description: 'Read a text file (with optional 1-based line range), image (png/jpg/webp/gif/bmp/tiff/heic/avif/ico), or PDF inside the workspace.',
+    description: 'Read a text file (with optional 1-based line range), image (png/jpg/webp/gif/bmp/tiff/heic/avif/ico), or PDF (with optional range of pages) inside the workspace.',
     inputSchema: z.object({
-      path: z.string().min(1).describe('Workspace-relative or workspace-contained file path'),
+      path: z.string().min(1).describe(`Workspace-relative or workspace-contained file path, or "${ATTACHMENT_PATH}<id>/<name>" as a message of this conversation names it`),
       startLine: z.number().int().positive().optional().describe('1-based starting line number'),
       endLine: z.number().int().positive().optional().describe('1-based inclusive ending line number'),
+      pages: z.string().optional().describe('Pages of a PDF, e.g. "12" or "12-30"; all of it without them'),
     }),
     describeActivity(input) {
       const range = input.startLine ? `:${input.startLine}${input.endLine ? `-${input.endLine}` : ''}` : '';
-      return { label: `Reading ${input.path}${range}`, detail: `${input.path}${range}`, targetPaths: [input.path] };
+      const pages = input.pages === undefined ? '' : `, ${/^\s*\d+\s*$/.test(input.pages) ? 'page' : 'pages'} ${input.pages.trim()}`;
+      const isAttached = input.path.startsWith(ATTACHMENT_PATH);
+      const name = `${isAttached ? attachedName(input.path) : input.path}${range}${pages}`;
+      return { label: `Reading ${name}`, detail: name, targetPaths: isAttached ? [] : [input.path] };
     },
     async execute(input, ctx) {
+      if (input.path.startsWith(ATTACHMENT_PATH)) {
+        const file = await options?.readAttachment?.(ctx.sessionId, input.path.slice(ATTACHMENT_PATH.length));
+        return file
+          ? readBytes(input, file.bytes, file.text)
+          : { ok: false, output: '', error: `Nothing with the path "${input.path}" is attached to this conversation.` };
+      }
       const inspected = inspectMultiWorkspacePathNoSymlinks(ctx, input.path, {
         requireExisting: true,
         actionLabel: 'read',
@@ -895,51 +981,7 @@ export function createBuiltinCoreTools(options?: {
               : `${textRead.error} Use \`grep\` or \`exec\` to inspect slices of very large files.`,
         };
       }
-      const mime = mediaTypeOf(textRead.bytes)
-        // Something can stand before the head of a PDF.
-        ?? (/\.pdf$/i.test(full) && textRead.bytes.subarray(0, 1024).includes('%PDF-') ? 'application/pdf' : undefined);
-      if (mime) {
-        // The file goes beside the text, which would be flooded by it.
-        return {
-          ok: true,
-          output: `Attached ${mime} file "${input.path}" (${textRead.bytes.byteLength} bytes) as structured multimodal input.`,
-          images: [{ mimeType: mime, dataBase64: textRead.bytes.toString('base64'), path: input.path }],
-          summary: `${input.path} (${mime}, ${textRead.bytes.byteLength} bytes)`,
-        };
-      }
-      const lines = readableFileText(textRead.bytes).split('\n');
-      const start = Math.max(1, input.startLine ?? 1);
-      if (input.endLine !== undefined && input.endLine < start) {
-        return {
-          ok: false,
-          output: '',
-          error: `Invalid line range for "${input.path}": endLine (${input.endLine}) must be >= startLine (${start}).`,
-        };
-      }
-      if (start > lines.length) {
-        return {
-          ok: true,
-          output: `[Requested startLine ${start} is past end of file "${input.path}" (${lines.length} lines). No lines to show.]`,
-          summary: `${input.path} (0/${lines.length} lines)`,
-        };
-      }
-      const end = Math.min(lines.length, input.endLine ?? Math.min(lines.length, start + 399));
-      const numberedBody = lines.slice(start - 1, end).map((l, idx) => `${start + idx}: ${l}`).join('\n');
-      const capped = truncateHeadTail(numberedBody, MAX_READ_OUTPUT_CHARS);
-      const notices: string[] = [];
-      if (start > 1 || end < lines.length) {
-        notices.push(`[Showing lines ${start}-${end} of ${lines.length}.${end < lines.length ? ` Pass startLine=${end + 1} to read more.` : ''}]`);
-      }
-      if (capped.truncated) {
-        notices.push(`[Output truncated to ${MAX_READ_OUTPUT_CHARS} chars; pass narrower startLine/endLine to inspect specific sections.]`);
-      }
-      const output = notices.length > 0 ? `${capped.text}\n${notices.join(' ')}` : capped.text;
-      return {
-        ok: true,
-        output,
-        summary: `${input.path} (${end - start + 1}/${lines.length} lines)`,
-        shown: { kind: 'code', text: lines.slice(start - 1, end).join('\n'), path: input.path, firstLine: start },
-      };
+      return readBytes(input, textRead.bytes);
     },
   };
 

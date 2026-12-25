@@ -31,6 +31,7 @@ import {
   resolveVertexProjectId,
   resolveWellKnownAdcPath,
 } from './cloud-auth.ts';
+import { inputsOfEntry, type ModelInputs } from './model-inputs.ts';
 import { ProviderHttpError } from './retry.ts';
 import {
   asRecord,
@@ -217,6 +218,8 @@ export interface ProviderDiscoveryContext {
   readonly copilotAuth: GitHubCopilotSessionManager;
   /** Gets how much each model can read, when the list of the provider says it. */
   readonly onContextWindows?: ((windows: ReadonlyArray<readonly [model: string, tokens: number]>) => void) | undefined;
+  /** Gets what each model reads beside text, as far as the list of the provider says it. */
+  readonly onInputs?: ((models: ReadonlyArray<readonly [model: string, inputs: ModelInputs]>) => void) | undefined;
 }
 
 /** How much a model of a subscription can read: often less than the same model reads with an API key. */
@@ -429,14 +432,18 @@ export async function discoverProviderModelsLive(
         const dataRec = asRecord(rawData);
         const entries = Array.isArray(dataRec?.['data']) ? dataRec['data'] : [];
         const ids: string[] = [];
+        const said: Array<readonly [string, ModelInputs]> = [];
         for (const item of entries) {
           const m = asRecord(item);
           if (!m) continue;
           const rawId = typeof m['id'] === 'string' ? m['id'].trim() : '';
           if (!rawId) continue;
-          ids.push(qualifyDiscoveredModelId(spec.id, rawId));
+          const id = qualifyDiscoveredModelId(spec.id, rawId);
+          ids.push(id);
+          said.push([id, inputsOfEntry(m)]);
           if (ids.length >= 100) break;
         }
+        ctx.onInputs?.(said);
         return ids.length > 0 ? ids : [...spec.defaultModels];
       }
       if (spec.protocol === 'gemini') {
@@ -466,13 +473,16 @@ export async function discoverProviderModelsLive(
         }
         return ids.length > 0 ? ids : [...spec.defaultModels];
       }
+      const said: Array<readonly [string, ModelInputs]> = [];
       const discovered = await discoverOpenAiModels(safeBase, {
         apiKey,
         timeoutMs: 8_000,
         maxModels: 500,
         fetchImpl,
         ...(ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : {}),
+        onEntry: (id, entry) => said.push([qualifyDiscoveredModelId(spec.id, id), inputsOfEntry(entry)]),
       });
+      ctx.onInputs?.(said);
       const ids = discovered.map((id) => qualifyDiscoveredModelId(spec.id, id));
       return ids.length > 0 ? ids : [...spec.defaultModels];
     } catch {
@@ -531,9 +541,10 @@ async function discoverSubscriptionModels(
 
   const listed = entries.flatMap((m) => {
     const id = [m['slug'], m['id']].find((v): v is string => typeof v === 'string' && v.trim().length > 0);
-    return id ? [{ id: qualifyDiscoveredModelId(spec.id, id.trim()), window: subscriptionWindow(m) }] : [];
+    return id ? [{ id: qualifyDiscoveredModelId(spec.id, id.trim()), window: subscriptionWindow(m), inputs: inputsOfEntry(m) }] : [];
   }).slice(0, MAX_SUBSCRIPTION_MODELS);
   if (listed.length === 0) throw new Error('The service listed no models for this account.');
+  ctx.onInputs?.(listed.map(({ id, inputs }) => [id, inputs]));
   ctx.onContextWindows?.(listed.flatMap(({ id, window }) => (window === undefined ? [] : [[id, window] as const])));
   return listed.map((m) => m.id);
 }

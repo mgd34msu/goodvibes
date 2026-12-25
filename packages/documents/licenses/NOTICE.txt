@@ -1,8 +1,20 @@
-What GoodVibes reads pictures with
-==================================
+What GoodVibes reads pictures and PDFs with
+===========================================
 
 These packages come from npm as they are, unchanged, and are part of the
 compiled programs.
+
+
+@hyzyla/pdfium 3.0.1 (PDF)
+--------------------------
+
+  https://github.com/hyzyla/pdfium
+
+  Copyright (c) 2023 Yevhenii Hyzyla. License: MIT, whose text is below.
+  It holds a WebAssembly build of PDFium (https://pdfium.googlesource.com/pdfium/),
+  Copyright 2014 The PDFium Authors. License: BSD 3-clause and Apache License
+  2.0. The licenses of PDFium and of everything in the build are in
+  PDFium-THIRD_PARTY_NOTICES.md beside this file.
 
 
 libheif-js 1.23.7 (HEIC)

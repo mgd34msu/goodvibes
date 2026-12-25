@@ -2292,6 +2292,23 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return row ? treeDurable.rowToMessageWithTree(row) : undefined;
   }
 
+  /** The newest file with this ID, or else this name, in a session or in one that has it as its agent. */
+  findAttachment(sessionId: string, idOrName: string): AttachmentRecord | undefined {
+    let at: string | undefined = sessionId;
+    for (let depth = 0; at !== undefined && depth < 16; depth += 1) {
+      const rows = this.db.query<{ attachments_json: string }, [string, string]>(
+        'SELECT attachments_json FROM messages WHERE session_id = ? AND instr(attachments_json, ?) > 0 ORDER BY created_at DESC, rowid DESC',
+      ).all(at, JSON.stringify(idOrName));
+      for (const row of rows) {
+        const files = JSON.parse(row.attachments_json) as AttachmentRecord[];
+        const found = files.find(({ id }) => id === idOrName) ?? files.find(({ name }) => name === idOrName);
+        if (found?.dataBase64 !== undefined) return found;
+      }
+      at = this.getSession(at)?.parentSessionId;
+    }
+    return undefined;
+  }
+
   /** A message as the newest of the conversation shown, which can be one of several branches. */
   asNewestMessage(message: MessageRecord): CommitEntry[] {
     const session = this.getSession(message.sessionId);

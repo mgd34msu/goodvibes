@@ -28,6 +28,7 @@ import {
 } from './wire-shared.ts';
 
 function responsesPart(part: WirePart): Record<string, unknown> {
+  if (part.type === 'text') return { type: 'input_text', text: part.text };
   return part.type === 'picture'
     ? { type: 'input_image', image_url: `data:${part.mimeType};base64,${part.dataBase64}` }
     : { type: 'input_file', filename: part.name, file_data: `data:application/pdf;base64,${part.dataBase64}` };

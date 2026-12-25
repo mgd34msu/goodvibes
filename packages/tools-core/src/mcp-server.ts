@@ -4,7 +4,7 @@ import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { isLongNumber, parseJsonExactly } from '@goodvibes/redaction';
 import { getToolJsonSchema, type ToolRegistry } from './index.ts';
-import { mcpPictures } from './tool-files.ts';
+import { mcpFiles } from './tool-files.ts';
 import { parseToolInput } from './tool-input.ts';
 import {
   buildWorkspaceRejectionResponse,
@@ -627,7 +627,7 @@ export class OperatorMcpServer {
         }
         const content: Array<Record<string, unknown>> = [
           { type: 'text', text: out.ok ? out.output : (out.error ?? out.output) },
-          ...await mcpPictures(out.images, controller.signal),
+          ...await mcpFiles(out, controller.signal),
         ];
         return this.ok(id, { content, isError: !out.ok });
       } catch (err) {

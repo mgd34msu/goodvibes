@@ -5,11 +5,12 @@ import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import {
   assertNoUnconsumedSecretRefs,
-  mcpPictures,
+  mcpFiles,
   parseToolInput,
   type McpReadResourceResult,
   type McpResourceContentItem,
 } from '@goodvibes/tools-core';
+import { keepForProgram } from './attachment-files.ts';
 import {
   assertPrincipalCanAccessSession,
   FORWARDING_HEADERS,
@@ -632,7 +633,7 @@ export class McpUpstreamGateway {
       return jsonRpcResult(id, {
         content: [
           { type: 'text', text: res.ok ? res.output : (res.error || res.output || 'MCP tool call failed') },
-          ...await mcpPictures(res.images, signal),
+          ...await mcpFiles(res, signal, (file) => keepForProgram(this.daemon.dataDir, record.sessionId, file)),
         ],
         isError: !res.ok,
       });

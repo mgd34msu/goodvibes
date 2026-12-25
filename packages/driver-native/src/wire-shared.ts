@@ -14,7 +14,7 @@ import {
   resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
-import type { ReadImage } from '@goodvibes/tools-core';
+import type { PagePart, ReadImage } from '@goodvibes/tools-core';
 import { BUILTIN_PROVIDER_MAP } from './provider-catalog.ts';
 import { BARE_MODEL_TAG_SUFFIX_RE, KNOWN_COLON_PROVIDER_PREFIXES } from './catalog.ts';
 import type { AwsCredentials } from './cloud-auth.ts';
@@ -77,9 +77,7 @@ export interface ConversationMessage {
 }
 
 /** What goes to a model with the text of a message, in this order. */
-export type WirePart =
-  | { readonly type: 'picture'; readonly mimeType: string; readonly dataBase64: string }
-  | { readonly type: 'pdf'; readonly name: string; readonly dataBase64: string };
+export type WirePart = PagePart;
 
 /** A message as it goes to a provider: its files in the form the model gets them. */
 export interface WireMessage extends Omit<ConversationMessage, 'attachments' | 'images'> {

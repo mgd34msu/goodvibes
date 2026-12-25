@@ -476,11 +476,11 @@ const bareModelName = (model: string): string =>
   normalizedAnthropicCapKey(model.replace(/@default$/, '').replace(/:[a-z]+$/i, '')).replace(/^.*\//, '');
 
 /** Looks a model up in a downloaded list: as its provider has it, else as its maker has it. A local server decides by itself. */
-export function listedLimits(
-  models: ReadonlyArray<ModelLimits & { readonly id: string; readonly provider: string }>,
-): (model: string) => ModelLimits | undefined {
-  const byId = new Map<string, ModelLimits>();
-  const byMaker = new Map<string, ModelLimits>();
+export function listedModels<E extends { readonly id: string; readonly provider: string }>(
+  models: readonly E[],
+): (model: string) => { readonly entry: E; readonly isOfMaker: boolean } | undefined {
+  const byId = new Map<string, E>();
+  const byMaker = new Map<string, E>();
   for (const entry of models) {
     byId.set(entry.id.toLowerCase(), entry);
     const name = bareModelName(entry.id);
@@ -489,7 +489,9 @@ export function listedLimits(
   return (rawModel) => {
     const { provider, model } = splitModelKey(rawModel);
     if (provider && (LOCAL_UNPRICED_PROVIDERS.has(provider) || provider.startsWith('custom:') || provider.startsWith('local-endpoint-'))) return undefined;
-    return byId.get(`${provider === 'gemini' ? 'google' : provider}/${model}`.toLowerCase()) ?? byMaker.get(bareModelName(model));
+    const own = byId.get(`${provider === 'gemini' ? 'google' : provider}/${model}`.toLowerCase());
+    const entry = own ?? byMaker.get(bareModelName(model));
+    return entry && { entry, isOfMaker: own === undefined };
   };
 }
 

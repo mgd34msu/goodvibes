@@ -346,6 +346,7 @@ export function resolveAnthropicReasoningParams(
 }
 
 function anthropicPart(part: WirePart): Record<string, unknown> {
+  if (part.type === 'text') return { ...part };
   return part.type === 'picture'
     ? { type: 'image', source: { type: 'base64', media_type: part.mimeType, data: part.dataBase64 } }
     : { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: part.dataBase64 } };
@@ -501,7 +502,7 @@ export async function callAnthropic(
   if (endpoint.apiKey && !hasHeaderCaseInsensitive(headers, 'authorization')) {
     setHeaderCaseInsensitive(headers, 'x-api-key', endpoint.apiKey);
   }
-  const hasImages = messages.some((m) => m.parts?.some((part) => part.type === 'picture'));
+  const hasImages = messages.some((m) => m.parts?.some((part) => part.type !== 'text'));
   if (hasHeaderCaseInsensitive(headers, 'editor-version')) {
     const lastRole = messages[messages.length - 1]?.role;
     headers['X-Initiator'] = lastRole && lastRole !== 'user' ? 'agent' : 'user';

@@ -86,7 +86,8 @@ import {
   ProviderHttpError,
 } from './retry.ts';
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './tool-batch.ts';
-import { ModelFiles } from './model-files.ts';
+import { ModelFiles, type FileTarget } from './model-files.ts';
+import { askLocalServer, type ModelInputs } from './model-inputs.ts';
 import { executeToolCallRound } from './tool-round-executor.ts';
 import {
   compactConversationHistory,
@@ -194,6 +195,8 @@ export interface NativeDriverTurnCallbacks extends DriverTurnCallbacks {
    * summary has just made shorter; the id is that of its snapshot, or empty.
    */
   readonly onConversation?: ((messages: readonly ConversationMessage[], summaryId?: string) => void) | undefined;
+  /** What the user is to know of files the model did not get, or not whole. */
+  readonly onNote?: ((note: string) => void) | undefined;
 }
 
 export interface NativeDriverOptions {
@@ -331,7 +334,7 @@ export class NativeAgentDriver implements AgentDriver {
   readonly contextWindows: ContextWindowRegistry;
   readonly compactionSnapshots: CompactionSnapshotStore;
   readonly modelCatalog: ModelCatalogService;
-  private readonly modelFiles = new ModelFiles((model) => this.modelCatalog.readsNoPictures(model));
+  private readonly modelFiles = new ModelFiles();
   readonly cacheHits = new CacheHitTracker();
   readonly geminiCache: GeminiExplicitCacheManager;
   readonly rateLimitTracker = new HeaderRateLimitTracker();
@@ -575,6 +578,7 @@ export class NativeAgentDriver implements AgentDriver {
       codexAuth: this.codexAuth,
       copilotAuth: this.copilotAuth,
       onContextWindows: (windows) => this.contextWindows.recordProviderReportedWindows(windows),
+      onInputs: (models) => this.modelCatalog.inputs.list(models),
     };
   }
 
@@ -622,6 +626,51 @@ export class NativeAgentDriver implements AgentDriver {
     const { provider, bareModel } = parseProviderModel(model, this.getCustomProviderIds());
     const isLocal = provider !== undefined && (BUILTIN_PROVIDER_MAP.get(provider)?.localOnly === true || this.getLocalProviderIds().has(provider));
     return { name: bareModel || model, provider, isLocal, isSubscription: provider !== undefined && SUBSCRIPTION_PROVIDERS.has(provider) };
+  }
+
+  /** What a model reads beside text, as far as that is known. */
+  private async inputsOf(model: string, endpoint: NativeProviderEndpoint, signal: AbortSignal): Promise<ModelInputs> {
+    const known = this.modelCatalog.inputsOf(model);
+    const customIds = this.getCustomProviderIds();
+    const bare = stripProviderPrefix(model, customIds);
+    // All models of these two makers read both in the formats of their own.
+    if (endpoint.kind === 'google' || (endpoint.kind === 'anthropic' && /claude/i.test(bare))) {
+      return { pictures: known.pictures ?? true, pdfs: known.pdfs ?? true };
+    }
+    if (known.pictures !== undefined || known.pdfs !== undefined || this.modelCatalog.inputs.isAsked(model)) return known;
+    const provider = parseProviderModel(model, customIds).provider ?? endpoint.kind;
+    const said = await askLocalServer(endpoint, provider, bare, {
+      fetchImpl: this.options.fetchImpl ?? fetch,
+      dnsLookupFn: this.options.dnsLookupFn,
+      signal,
+    });
+    if (said) this.modelCatalog.inputs.answered(model, said);
+    return said ?? known;
+  }
+
+  /** Where the files of a conversation go. `room` is how many tokens it can have there. */
+  private fileTarget(model: string, endpoint: NativeProviderEndpoint, room: () => number, signal: AbortSignal): FileTarget {
+    return {
+      model,
+      providerId: normalizeHealthProviderKey(parseProviderModel(model, this.getCustomProviderIds()).provider ?? endpoint.kind),
+      kind: endpoint.kind,
+      room,
+      inputs: () => this.inputsOf(model, endpoint, signal),
+      onTooLong: (refusal) => this.learnLimit(model, refusal),
+      onPictures: (isTaken) => {
+        if (isTaken) this.modelCatalog.inputs.tookPicture(model);
+        else this.modelCatalog.inputs.refusedPictures(model);
+      },
+    };
+  }
+
+  /** Keeps how long a request can be, when the provider says it with its refusal. */
+  private learnLimit(model: string, refusal: unknown): void {
+    const text = refusal instanceof ProviderHttpError
+      ? `${refusal.message} ${refusal.body}`
+      : (refusal instanceof Error ? refusal.message : String(refusal));
+    const statedLimit = extractStatedContextLimit(text);
+    if (statedLimit !== null) this.contextWindows.recordContextWindowRejection(model, statedLimit);
   }
 
   /** What a request cost; `undefined` when that is not known. */
@@ -695,6 +744,13 @@ export class NativeAgentDriver implements AgentDriver {
       if (m.role === 'system' && sessionOpts.systemPrompt && (m.id === 'sys_0' || m.content === sessionOpts.systemPrompt)) continue;
       history.push({ ...m, id: m.id ?? nextMessageId() });
     }
+    const systemTokens = (): number =>
+      estimateConversationTokens(history.filter((m) => m.role === 'system') as readonly CompactableMessage[]);
+    /** What the instructions and the conversation can take beside the tools and an answer. */
+    const besideTools = (tokens: number): number =>
+      tokens - this.toolTokens(sessionOpts.sessionId) - Math.min(4_096, Math.floor(tokens / 8));
+    const fileTarget = (mdl: string, ep: NativeProviderEndpoint, fileSignal: AbortSignal): FileTarget =>
+      this.fileTarget(mdl, ep, () => Math.max(1_000, besideTools(this.contextWindows.resolve(mdl).tokens) - systemTokens()), fileSignal);
     let currentAbort: AbortController | null = null;
     let closed = false;
     let turnInFlight = false;
@@ -788,7 +844,7 @@ export class NativeAgentDriver implements AgentDriver {
           const warmRes = await callAnthropic(
             ep,
             mdl,
-            await this.modelFiles.asLastSent({ model: mdl, providerId: warmProvKey, kind: ep.kind }, warmMessages, warmSignal),
+            await this.modelFiles.asLastSent(fileTarget(mdl, ep, warmSignal), warmMessages, warmSignal),
             pinnedWireTools ?? listDirectWireTools(),
             { onDelta: () => {} },
             warmSignal,
@@ -1159,6 +1215,13 @@ export class NativeAgentDriver implements AgentDriver {
           return pinnedWireTools;
         };
 
+        const saidNotes = new Set<string>();
+        const sayNote = (note: string): void => {
+          if (saidNotes.has(note)) return;
+          saidNotes.add(note);
+          callbacks.onNote?.(note);
+        };
+
         const invokeWithEndpoint = async (
           ep: NativeProviderEndpoint,
           mdl: string,
@@ -1253,24 +1316,27 @@ export class NativeAgentDriver implements AgentDriver {
               extraSecrets,
             );
           };
+          let notesOnFiles: readonly string[] = [];
           return withResponseObserver({
             onHeaders: (headers, status) => {
               const limits = this.rateLimitTracker.recordResponseHeaders(normProvId, headers, status, extra?.slotId);
               if (limits) {
                 try { callbacks.onUsageLimitsUpdate?.(limits); } catch { /* isolate observer errors */ }
               }
+              // What another form of the files would have left out is not said.
+              if (status >= 200 && status < 300) for (const note of notesOnFiles) sayNote(note);
             },
             onPiece: callbacks.onSignOfLife,
-          }, () => this.modelFiles.send({ model: mdl, providerId: normProvId, kind: ep.kind }, messages, runWireCall, callSignal));
+          }, () => this.modelFiles.send(fileTarget(mdl, ep, callSignal), messages, (msgs, notes) => {
+            notesOnFiles = notes;
+            return runWireCall(msgs);
+          }, callSignal));
         };
 
-        const systemTokens = (): number =>
-          estimateConversationTokens(history.filter((m) => m.role === 'system') as readonly CompactableMessage[]);
-        /** What the instructions and the conversation can take beside the tools and an answer; `undefined` when that is not known. */
+        /** What the instructions and the conversation can take; `undefined` when that is not known. */
         const limitFor = (mdl: string): number | undefined => {
           const { tokens, provenance } = this.contextWindows.resolve(mdl);
-          if (provenance === 'fallback' || provenance === 'accepted_floor') return undefined;
-          return tokens - this.toolTokens(sessionOpts.sessionId) - Math.min(4_096, Math.floor(tokens / 8));
+          return provenance === 'fallback' || provenance === 'accepted_floor' ? undefined : besideTools(tokens);
         };
         /** What the conversation can take of that. */
         const roomFor = (mdl: string): number | undefined => {
@@ -1298,6 +1364,8 @@ export class NativeAgentDriver implements AgentDriver {
                 usage: turnUsage,
               };
             }
+            // Now it is known how much the files take.
+            await this.modelFiles.decide(fileTarget(resolvedModel, endpoint, localAbort.signal), history, localAbort.signal);
             // Proactive CompactionManager check against learned/catalog context window
             const resolvedWindow = this.contextWindows.resolve(resolvedModel).tokens;
             let isLeftToProvider = false;
@@ -1735,16 +1803,7 @@ export class NativeAgentDriver implements AgentDriver {
               ) {
                 roundContextOverflowRetried = true;
                 turnReactiveCompactionCount += 1;
-                const learnLimit = (refusal: unknown): void => {
-                  const errText = refusal instanceof ProviderHttpError
-                    ? `${refusal.message} ${refusal.body}`
-                    : (refusal instanceof Error ? refusal.message : String(refusal));
-                  const statedLimit = extractStatedContextLimit(errText);
-                  if (statedLimit !== null) {
-                    this.contextWindows.recordContextWindowRejection(resolvedModel, statedLimit);
-                  }
-                };
-                learnLimit(effectivePrimaryErr);
+                this.learnLimit(resolvedModel, effectivePrimaryErr);
                 try {
                   let reactiveAllowed = true;
                   if (this.options.onPreCompact) {
@@ -1802,7 +1861,7 @@ export class NativeAgentDriver implements AgentDriver {
                     });
                     const reactiveOutcome = await makeShorter().catch((err: unknown) => {
                       if (deliveredOutput || !isContextSizeExceededError(err)) throw err;
-                      learnLimit(err);
+                      this.learnLimit(resolvedModel, err);
                       return makeShorter();
                     });
                     const compactedMessages = reactiveOutcome.messages as ConversationMessage[];

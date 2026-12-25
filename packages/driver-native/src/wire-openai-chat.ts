@@ -40,10 +40,13 @@ export function openAiToolSchemas(tools: readonly CoreToolDefinition[]): unknown
   }));
 }
 
-function chatPart(part: WirePart): Record<string, unknown> {
-  return part.type === 'picture'
-    ? { type: 'image_url', image_url: { url: `data:${part.mimeType};base64,${part.dataBase64}` } }
-    : { type: 'text', text: `[The PDF "${part.name}" is not here: reading PDFs needs an Anthropic or Gemini model.]` };
+function chatPart(part: WirePart, providerId: string | undefined): Record<string, unknown> {
+  if (part.type === 'text') return { ...part };
+  if (part.type === 'picture') return { type: 'image_url', image_url: { url: `data:${part.mimeType};base64,${part.dataBase64}` } };
+  const data = `data:application/pdf;base64,${part.dataBase64}`;
+  return providerId === 'mistral'
+    ? { type: 'document_url', document_url: data, document_name: part.name }
+    : { type: 'file', file: { filename: part.name, file_data: data } };
 }
 
 export async function callOpenAiCompatible(
@@ -70,6 +73,7 @@ export async function callOpenAiCompatible(
   if (cacheOpts?.providerId === 'fireworks' && cacheOpts.sessionId) {
     headers['x-session-affinity'] = cacheOpts.sessionId;
   }
+  const partsOf = (m: WireMessage): Array<Record<string, unknown>> => (m.parts ?? []).map((part) => chatPart(part, cacheOpts?.providerId));
   const wireMessages: Array<Record<string, unknown>> = [];
   let pendingToolVisionParts: Array<Record<string, unknown>> = [];
   const flushToolVision = (): void => {
@@ -82,7 +86,7 @@ export async function callOpenAiCompatible(
     if (m.role === 'tool') {
       wireMessages.push({ role: 'tool', tool_call_id: m.toolCallId ?? 'call', content: m.content });
       if (m.parts?.length) {
-        pendingToolVisionParts.push({ type: 'text', text: `[Visual content from ${m.toolName ?? 'tool'}]` }, ...m.parts.map(chatPart));
+        pendingToolVisionParts.push({ type: 'text', text: `[Visual content from ${m.toolName ?? 'tool'}]` }, ...partsOf(m));
       }
       continue;
     }
@@ -100,7 +104,7 @@ export async function callOpenAiCompatible(
       continue;
     }
     if (m.role === 'user' && m.parts?.length) {
-      wireMessages.push({ role: 'user', content: [...(m.content ? [{ type: 'text', text: m.content }] : []), ...m.parts.map(chatPart)] });
+      wireMessages.push({ role: 'user', content: [...(m.content ? [{ type: 'text', text: m.content }] : []), ...partsOf(m)] });
       continue;
     }
     wireMessages.push({ role: m.role, content: m.content });
@@ -131,8 +135,13 @@ export async function callOpenAiCompatible(
     bodyObj['reasoning_effort'] = reasoningEffort === 'max' ? 'high' : reasoningEffort;
   }
 
+  if (endpoint.kind === 'openrouter' && messages.some((m) => m.parts?.some((part) => part.type === 'pdf'))) {
+    // The model reads the file itself. Otherwise it goes through a reader that costs money for each page.
+    bodyObj['plugins'] = [{ id: 'file-parser', pdf: { engine: 'native' } }];
+  }
+
   // Copilot vision header & dynamic X-Initiator when images/agent turns are present
-  const hasVision = messages.some((m) => m.parts?.some((part) => part.type === 'picture'));
+  const hasVision = messages.some((m) => m.parts?.some((part) => part.type !== 'text'));
   if (hasHeaderCaseInsensitive(headers, 'editor-version')) {
     const lastRole = messages[messages.length - 1]?.role;
     headers['X-Initiator'] = lastRole && lastRole !== 'user' ? 'agent' : 'user';

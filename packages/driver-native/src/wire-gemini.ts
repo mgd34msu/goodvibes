@@ -74,8 +74,9 @@ export function resolveGeminiThinkingConfig(
   return undefined;
 }
 
-const geminiPart = (part: WirePart): Record<string, unknown> =>
-  ({ inlineData: { mimeType: part.type === 'picture' ? part.mimeType : 'application/pdf', data: part.dataBase64 } });
+const geminiPart = (part: WirePart): Record<string, unknown> => (part.type === 'text'
+  ? { text: part.text }
+  : { inlineData: { mimeType: part.type === 'picture' ? part.mimeType : 'application/pdf', data: part.dataBase64 } });
 
 export async function callGemini(
   endpoint: NativeProviderEndpoint,

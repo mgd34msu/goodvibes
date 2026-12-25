@@ -1,5 +1,5 @@
 /** Tells the kind of a picture, and makes a PNG or JPEG of one that is not taken as it is. */
-import { readInWorker } from './media-worker.ts';
+import { inMediaWorker } from './media-worker.ts';
 
 export interface Picture {
   readonly mimeType: string;
@@ -73,7 +73,7 @@ async function converted(type: string | undefined, bytes: Uint8Array, signal?: A
     const picture = await (isPhoto(type, bytes) ? jpeg : png)(new Bun.Image(bytes)).catch(() => undefined);
     if (picture) return [picture];
   }
-  return readInWorker({ mimeType: type ?? '', bytes }, signal);
+  return inMediaWorker('pictures', { mimeType: type ?? '', bytes }, signal);
 }
 
 /** The picture as large as the limits let it be. */

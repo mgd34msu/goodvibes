@@ -1,9 +1,8 @@
-/** Starts the thread that reads pictures. It is there only while it has something to do. */
+/** Starts the thread that reads pictures and PDFs. It is there only while it has something to do. */
 import { existsSync } from 'node:fs';
-import type { MediaAnswer, MediaRequest } from './media-worker-entry.ts';
-import type { Picture } from './pictures.ts';
+import type { MediaAnswer, MediaTask, MediaTasks } from './media-worker-entry.ts';
 
-/** A large picture takes much memory while it is read. */
+/** A large file takes much memory while it is read. */
 const MAX_AT_ONCE = 2;
 const BUNDLED_WORKER = 'root/packages/documents/src/media-worker-entry.js';
 
@@ -60,19 +59,19 @@ function endTurn(): void {
   else active -= 1;
 }
 
-export async function readInWorker(request: MediaRequest, signal?: AbortSignal): Promise<readonly Picture[]> {
+export async function inMediaWorker<K extends MediaTask>(task: K, given: MediaTasks[K]['given'], signal?: AbortSignal): Promise<MediaTasks[K]['result']> {
   signal?.throwIfAborted();
   await takeTurn(signal);
   let worker: Worker | undefined;
   try {
-    return await untilStopped<readonly Picture[]>(signal, (resolve, reject) => {
+    return await untilStopped<MediaTasks[K]['result']>(signal, (resolve, reject) => {
       worker = new Worker(workerFile(), { type: 'module' });
-      worker.onmessage = ({ data }: MessageEvent<MediaAnswer>) => {
-        if ('pictures' in data) resolve(data.pictures);
+      worker.onmessage = ({ data }: MessageEvent<MediaAnswer<K>>) => {
+        if ('result' in data) resolve(data.result);
         else reject(new Error(data.error));
       };
       worker.onerror = (event) => reject(new Error(event.message || 'It could not be read.'));
-      worker.postMessage(request);
+      worker.postMessage({ task, given });
     });
   } finally {
     worker?.terminate();

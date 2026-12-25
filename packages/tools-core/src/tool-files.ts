@@ -1,6 +1,8 @@
 import type { AttachmentRecord } from '@goodvibes/contracts';
-import { encodedPictures, pictureTypeOf } from '@goodvibes/documents/pictures';
+import { drawPdf, readPdf } from '@goodvibes/documents/pdf';
+import { encodedPictures, pictureTypeOf, type EncodedPicture } from '@goodvibes/documents/pictures';
 import type { ReadImage, ToolExecutionContext, ToolFile, ToolRunOutput } from './index.ts';
+import { choosePages, pagesToDraw, partsOfPages, readWithTool, tokensOfPage, type PagesOfFile } from './pdf-pages.ts';
 
 const idPrefix = (callId: string): string => `${callId.slice(0, 240)}_file`;
 
@@ -32,15 +34,50 @@ export function imagesOfCall(callId: string, attachments: readonly AttachmentRec
       : []));
 }
 
-/** The pictures of a result as another program gets them: those that not every model reads as PNG or JPEG. */
-export async function mcpPictures(images: readonly ReadImage[] | undefined, signal?: AbortSignal): Promise<Array<Record<string, unknown>>> {
-  const pictures = (images ?? []).filter((image) => image.mimeType.startsWith('image/'));
-  return (await Promise.all(pictures.map(async ({ dataBase64, path }) => {
+/** What the files of one result can take: programs shorten what is much longer. */
+const MCP_FILE_TOKENS = 20_000;
+/** Of the pictures of a PDF's pages. */
+const MCP_PICTURE_BYTES = 5 * 1024 * 1024;
+
+type McpContent = Record<string, unknown>;
+
+const mcpPicture = ({ mimeType, dataBase64 }: EncodedPicture): McpContent => ({ type: 'image', data: dataBase64, mimeType });
+
+/** A PDF as the text and the pictures of its pages, as MCP has no form for the file itself that models get to see. */
+async function mcpPages({ dataBase64, path, pages: range }: ReadImage, howToRead: PagesOfFile['howToRead'], signal?: AbortSignal): Promise<McpContent[]> {
+  const bytes = Buffer.from(dataBase64, 'base64');
+  const pages = await readPdf(bytes, signal);
+  if (pages.length === 0) throw new Error('It is damaged.');
+  if (range && range.first > pages.length) throw new Error(`It has only ${pages.length} ${pages.length === 1 ? 'page' : 'pages'}.`);
+  const choice = choosePages(pages, range, { maxTokens: MCP_FILE_TOKENS, maxPictures: Infinity, tokensOf: tokensOfPage });
+  const drawn = await drawPdf(bytes, { pages: pagesToDraw(choice), maxBytes: MCP_PICTURE_BYTES }, signal);
+  const pictures = new Map([...drawn].map(([number, picture]) => [number, { mimeType: picture.mimeType, dataBase64: Buffer.from(picture.bytes).toString('base64') }]));
+  return partsOfPages({ name: path ?? 'document.pdf', choice, pictures, hasPictures: true, howToRead }).flatMap((part) => (
+    part.type === 'text' ? [{ type: 'text', text: part.text }] : part.type === 'picture' ? [mcpPicture(part)] : []));
+}
+
+/**
+ * The pictures and PDFs of a result as another program gets them. `keep` puts one that no file on disk holds where the
+ * program can open it, and gives the path.
+ */
+export async function mcpFiles(
+  { images, files }: Pick<ToolRunOutput, 'images' | 'files'>,
+  signal?: AbortSignal,
+  keep?: (file: ToolFile) => Promise<string | undefined>,
+): Promise<McpContent[]> {
+  return (await Promise.all((images ?? []).map(async (image) => {
+    const { mimeType, dataBase64, path } = image;
+    const isPdf = mimeType === 'application/pdf';
+    if (!isPdf && !mimeType.startsWith('image/')) return [];
     try {
-      const made = await encodedPictures(dataBase64, { alsoTakes: ['image/webp', 'image/gif'] }, signal);
-      return made.map((picture) => ({ type: 'image', data: picture.dataBase64, mimeType: picture.mimeType }));
+      if (!isPdf) return (await encodedPictures(dataBase64, { alsoTakes: ['image/webp', 'image/gif'] }, signal)).map(mcpPicture);
+      const brought = files?.find((file) => file.dataBase64 === dataBase64);
+      const keptAt = brought ? await keep?.(brought) : undefined;
+      const howToRead = keptAt !== undefined ? () => `The whole file is at "${keptAt}".` : brought || path === undefined ? undefined : readWithTool(path);
+      return await mcpPages(image, howToRead, signal);
     } catch (err) {
-      return [{ type: 'text', text: `[The picture${path ? ` "${path}"` : ''} cannot be shown to you. ${err instanceof Error ? err.message : String(err)}]` }];
+      signal?.throwIfAborted();
+      return [{ type: 'text', text: `[The ${isPdf ? 'PDF' : 'picture'}${path ? ` "${path}"` : ''} cannot be shown to you. ${err instanceof Error ? err.message : String(err)}]` }];
     }
   }))).flat();
 }

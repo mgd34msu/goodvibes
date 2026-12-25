@@ -37,6 +37,22 @@ export interface LineTerminal {
   isRemote(): boolean;
 }
 
+export type SubscriptionId = 'openai-codex' | 'github-copilot';
+
+export const SUBSCRIPTION_LOGINS: Readonly<Record<string, SubscriptionId>> = {
+  chatgpt: 'openai-codex',
+  'openai-codex': 'openai-codex',
+  copilot: 'github-copilot',
+  'github-copilot': 'github-copilot',
+};
+
+const SUBSCRIPTION_NAMES: Readonly<Record<SubscriptionId, string>> = {
+  'openai-codex': 'OpenAI ChatGPT',
+  'github-copilot': 'GitHub Copilot',
+};
+
+const LOOK_EVERY_MS = 1_000;
+const ADDRESS_QUESTION = 'Address the browser ended on';
 const CANCEL_HINT = 'Waiting for the sign-in. Ctrl+C cancels it.';
 const CANCELLED = 'The sign-in was cancelled.';
 
@@ -63,6 +79,20 @@ function oneLine(text: string): string {
 }
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** Until `ms` have passed or the signal is aborted. */
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
 
 /** What the call brings, or nothing once the user stopped waiting for it. `tooLate` gets what it brings after that. */
 async function unlessStopped<T>(call: Promise<T>, stopped: AbortSignal, tooLate?: (value: T) => void): Promise<T | undefined> {
@@ -92,7 +122,7 @@ class StepQuestions {
       const typed = await this.terminal.ask('Open this page? (y/n)', { signal: this.signal });
       return typed === undefined ? undefined : { kind: 'consent', agrees: /^y(?:es)?$/i.test(typed.trim()) };
     }
-    const text = await this.insist(step.bringsBack === 'code' ? 'Code from the page' : 'Address the browser ended on');
+    const text = await this.insist(step.bringsBack === 'code' ? 'Code from the page' : ADDRESS_QUESTION);
     return text === undefined ? undefined : { kind: 'text', text };
   }
 
@@ -235,4 +265,72 @@ async function followInLines({ call, name, begun, terminal, remote, say, stopped
   say(ended?.state === 'signed-in' ? `Signed in to ${name}.`
     : ended?.state === 'cancelled' ? CANCELLED
       : ended?.error ?? `The sign-in to ${name} did not succeed.`);
+}
+
+interface SubscriptionStart {
+  readonly flowId: string;
+  readonly kind: 'pkce' | 'device-code';
+  readonly authorizationUrl?: string | undefined;
+  readonly verificationUri?: string | undefined;
+  readonly userCode?: string | undefined;
+  readonly localCallbackListening?: boolean | undefined;
+  readonly intervalSec?: number | undefined;
+}
+
+/** The accounts of GoodVibes' own agent. */
+export async function signInToSubscriptionInLines(client: Client, provider: SubscriptionId, terminal: LineTerminal, remote: boolean): Promise<void> {
+  const name = SUBSCRIPTION_NAMES[provider];
+  const say = (text: string): void => terminal.write(`${oneLine(text)}\n`);
+  await terminal.untilStopped(async (stopped) => {
+    const giveUp = async (id: string): Promise<void> => { await client.call('auth.subscription.cancel', { flowId: id }); };
+    const flow = await unlessStopped(
+      client.call<SubscriptionStart>('auth.subscription.start', { provider, ...(remote ? { remote: true } : {}) }),
+      stopped,
+      ({ flowId: id }) => { void giveUp(id).catch((err: unknown) => say(errorText(err))); },
+    );
+    if (!flow) {
+      say(CANCELLED);
+      return;
+    }
+    const { flowId, userCode } = flow;
+    const page = flow.authorizationUrl ?? flow.verificationUri ?? '';
+    const asksAddress = flow.kind === 'pkce' && !flow.localCallbackListening;
+    say(`Open ${page} ${userCode ? `and enter the code ${userCode} ` : ''}to sign in to ${name}.`);
+    if (!asksAddress) say(CANCEL_HINT);
+
+    const over = new AbortController();
+    const cancel = async (): Promise<void> => {
+      over.abort();
+      await giveUp(flowId);
+      say(CANCELLED);
+    };
+    const takeAddress = async (): Promise<void> => {
+      const questions = new StepQuestions(terminal, AbortSignal.any([over.signal, stopped]));
+      while (!over.signal.aborted) {
+        const codeOrUrl = await questions.insist(ADDRESS_QUESTION);
+        if (over.signal.aborted || stopped.aborted) return;
+        if (codeOrUrl === undefined) return cancel();
+        await client.call('auth.subscription.complete', { flowId, codeOrUrl }).then(
+          () => { over.abort(); say(`Signed in to ${name}.`); },
+          (err: unknown) => say(errorText(err)),
+        );
+      }
+    };
+    const typing = asksAddress ? takeAddress().catch((err: unknown) => say(errorText(err))) : undefined;
+    // GitHub says how often it may be asked.
+    const lookEveryMs = Math.max(LOOK_EVERY_MS, (flow.intervalSec ?? 0) * 1_000);
+    const signal = AbortSignal.any([over.signal, stopped]);
+    while (!signal.aborted && !(terminal.isClosed() && !typing)) {
+      await pause(lookEveryMs, signal);
+      if (signal.aborted) break;
+      // A connection that is away for a moment does not end the sign-in.
+      const { status, message } = await client.call<{ status: string; message?: string }>('auth.subscription.status', { flowId })
+        .catch(() => ({ status: 'pending', message: undefined }));
+      if (status === 'pending' || over.signal.aborted) continue;
+      over.abort();
+      say(status === 'authorized' ? `Signed in to ${name}.` : message ?? `The sign-in to ${name} did not succeed.`);
+    }
+    if (stopped.aborted && !over.signal.aborted) await cancel();
+    await typing;
+  });
 }

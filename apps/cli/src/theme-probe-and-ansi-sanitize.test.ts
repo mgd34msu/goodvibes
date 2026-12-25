@@ -406,6 +406,14 @@ describe('theme probe and ansi sanitize', () => {
       cwd: dir,
       nextCheckpointNum: () => 1,
       write: (text) => { slashOut.push(text); },
+      lines: {
+        write: (text) => { slashOut.push(text); },
+        ask: async () => undefined,
+        choose: async () => undefined,
+        untilStopped: (work) => work(new AbortController().signal),
+        isClosed: () => true,
+        isRemote: () => false,
+      },
       toggleAgentPane: () => false,
       setSessionId: () => {},
       setTheme: () => {},
@@ -439,7 +447,7 @@ describe('theme probe and ansi sanitize', () => {
     expect(sshExecText).toContain('remote Click RED');
 
     await slashMap.get('login')!.run(['github-copilot'], ctx);
-    const loginLine = slashOut.pop()!;
+    const loginLine = slashOut.find((text) => text.includes('github.com/login'))!;
     expect(loginLine).not.toContain('\x1b');
     expect(loginLine.trim().split('\n')).toHaveLength(1);
     expect(loginLine).toContain('ABCD 1234');

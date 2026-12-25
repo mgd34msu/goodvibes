@@ -30,7 +30,14 @@ import {
   summarizePluginsReloadResponse,
 } from './plugin-command.ts';
 import { runPanelsSlashCommand } from './plugin-ui-events.ts';
-import { namedProgram, programLoginName, signInToProgramInLines, type LineTerminal } from './program-login.ts';
+import {
+  namedProgram,
+  programLoginName,
+  signInToProgramInLines,
+  signInToSubscriptionInLines,
+  SUBSCRIPTION_LOGINS,
+  type LineTerminal,
+} from './program-login.ts';
 import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -1981,56 +1988,32 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       secretArgIndices: [1],
       complete: (a) => (a.length <= 1 ? ['openai-codex', 'github-copilot', 'claude-code', 'codex', 'antigravity', 'openai', 'anthropic', 'google', 'openrouter'] : []),
       async run(args, ctx) {
-        const rawTarget = args[0]?.trim();
-        if (!rawTarget && ctx.openWorkspaceModal) {
-          await ctx.openWorkspaceModal('providers', { initialTab: 'subscriptions' });
+        const target = args[0]?.trim();
+        if (!target) {
+          await ctx.openWorkspaceModal?.('providers', { initialTab: 'subscriptions' });
           return;
         }
-        const target = rawTarget || 'github-copilot';
         const lower = target.toLowerCase();
         if (args[1]) {
           await ctx.client.call('secrets.set', { key: target, value: args.slice(1).join(' ') });
           ctx.write(`Stored encrypted credential "${sanitizeDisplayText(target)}".\n`);
           return;
         }
-        if (ctx.openWorkspaceModal) {
-          const aliasMap: Readonly<Record<string, string>> = {
-            chatgpt: 'openai-codex',
-            'openai-codex': 'openai-codex',
-            copilot: 'github-copilot',
-            'github-copilot': 'github-copilot',
-          };
-          const subscription = aliasMap[lower];
-          const program = subscription ? undefined : await namedProgram(ctx.client, programLoginName(lower)).catch(() => undefined);
-          if (program && ctx.lines) {
-            await signInToProgramInLines(ctx.client, program, ctx.lines, ctx.sshActive === true || ctx.lines.isRemote());
-            return;
-          }
-          await ctx.openWorkspaceModal('providers', {
+        const subscription = SUBSCRIPTION_LOGINS[lower];
+        const program = subscription ? undefined : await namedProgram(ctx.client, programLoginName(lower)).catch(() => undefined);
+        const { lines } = ctx;
+        const isRemote = ctx.sshActive === true || lines?.isRemote() === true;
+        if (lines && subscription) {
+          await signInToSubscriptionInLines(ctx.client, subscription, lines, isRemote);
+        } else if (lines && program) {
+          await signInToProgramInLines(ctx.client, program, lines, isRemote);
+        } else {
+          await ctx.openWorkspaceModal?.('providers', {
             initialQuery: subscription ?? program?.acpAgentId ?? program?.driverId ?? target,
             ...(subscription || program ? { initialTab: 'subscriptions' } : {}),
             ...(program ? { signInTo: program } : { autoConfigure: true }),
           });
-          return;
         }
-        if (lower === 'github-copilot') {
-          const flow = await ctx.client.call<{ flowId?: string; userCode?: string; verificationUri?: string; expiresInSec?: number }>('auth.subscription.start', {
-            provider: 'github-copilot',
-            ...(ctx.sshActive ? { remote: true } : {}),
-          });
-          const flowSuffix = flow.flowId ? ` (flow ${sanitizeDisplayText(flow.flowId)})` : '';
-          ctx.write(`Open ${sanitizeDisplayText(flow.verificationUri ?? '')} and enter code: ${sanitizeDisplayText(flow.userCode ?? '')} (expires in ${flow.expiresInSec ?? 900}s)${flowSuffix}\n`);
-          return;
-        }
-        if (lower === 'openai-codex' || lower === 'chatgpt') {
-          const flow = await ctx.client.call<{ authorizationUrl?: string; flowId: string }>('auth.subscription.start', {
-            provider: 'openai-codex',
-            ...(ctx.sshActive ? { remote: true } : {}),
-          });
-          ctx.write(`Open ${sanitizeDisplayText(flow.authorizationUrl ?? '')} to sign in to OpenAI ChatGPT / Codex subscription (flow ${sanitizeDisplayText(flow.flowId)}).\n`);
-          return;
-        }
-        ctx.write('Usage: /login [openai-codex|github-copilot|claude-code|codex|antigravity|<ACP agent>]  OR  /login <ENV_KEY> <value>\n');
       },
     }),
     defineCommand({

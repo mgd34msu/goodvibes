@@ -598,8 +598,19 @@ export class ContractEngine {
     return this.attempts.addAttempt(input);
   }
 
-  registerExpectedContractSession(sessionId: string): void {
-    this.attempts.registerExpectedContractSession(sessionId);
+  registerExpectedContractSession(sessionId: string, contractId: string): void {
+    this.attempts.registerExpectedContractSession(sessionId, contractId);
+  }
+
+  /** The contract that measures the work of a session: it works on an attempt, itself or for the agent that does. */
+  measuredBy(sessionId: string): string | undefined {
+    const seen = new Set<string>();
+    for (let id: string | undefined = sessionId; id && !seen.has(id); id = this.attemptSessions?.startedBy(id)) {
+      seen.add(id);
+      const contractId = this.attempts.contractOfSession(id);
+      if (contractId !== undefined) return contractId;
+    }
+    return undefined;
   }
 
   beginContractLaunch(): () => void {

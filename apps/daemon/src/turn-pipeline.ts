@@ -774,6 +774,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       },
       onPreTool: async (hctx) => {
         const toolDef = tools.get(hctx.toolName);
+        const withheld = toolDef?.whyWithheld?.(hctx.sessionId, hctx.rawInput);
+        if (withheld !== undefined) return { allow: false, decision: 'deny', reason: withheld };
         const effectiveRiskClass = hctx.riskClass ?? toolDef?.riskClass;
         const res = live.hooksEngine
           ? await live.hooksEngine.dispatchAsync('pre-tool', hctx.toolName, {

@@ -615,6 +615,11 @@ export interface ModuleToolRegistration {
   readonly riskClass: RiskClass;
   readonly inputSchema: z.ZodTypeAny;
   readonly activityLabel?: ((input: unknown) => string) | undefined;
+  /**
+   * Why a session doesn't get the tool, or with an input why not this call. The tool isn't offered then, and a call
+   * is turned away before the user would be asked about it.
+   */
+  readonly whyWithheld?: ((sessionId: string, input?: unknown) => string | undefined) | undefined;
   readonly execute: (
     input: unknown,
     ctx: {

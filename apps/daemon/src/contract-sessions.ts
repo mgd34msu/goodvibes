@@ -16,6 +16,9 @@ export function createContractAttemptSessions(deps: {
   readonly daemonCtx: Pick<DaemonContext, 'markDelegatedChild' | 'whenToolsReady'>;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
   readonly pausedSessions: Set<string>;
+  readonly delegationDepth: ReadonlyMap<string, number>;
+  /** The session that started the workflow a session works on a step of. */
+  readonly workflowCallerOf: (sessionId: string) => string | undefined;
   readonly isStopped: () => boolean;
 }): ContractAttemptSessions {
   const { sink, engine, fleet, daemonCtx, activeDriverSessions, pausedSessions } = deps;
@@ -54,6 +57,9 @@ export function createContractAttemptSessions(deps: {
       engine.sendMessage(sessionId, GO_ON_AFTER_RESTART, { explicitOwnerTurn: false });
     },
     isPaused: (sessionId) => pausedSessions.has(sessionId),
+    // A copy of a session also has a parent, but was started by the user.
+    startedBy: (sessionId) => (deps.delegationDepth.has(sessionId) ? sink.getSession(sessionId)?.parentSessionId : undefined)
+      ?? deps.workflowCallerOf(sessionId),
     stop: async (sessionId) => {
       if (deps.isStopped()) return false;
       const session = sink.getSession(sessionId);

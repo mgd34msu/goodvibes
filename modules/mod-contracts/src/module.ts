@@ -647,7 +647,7 @@ export function createContractsModule(
                 onSessionCreated: (sid) => {
                   const trimmed = sid.trim();
                   if (trimmed) spawnedSessionId = trimmed;
-                  eng.registerExpectedContractSession(sid);
+                  eng.registerExpectedContractSession(sid, p.contractId);
                 },
               });
               spawnedSessionId = spawned.sessionId;
@@ -1418,6 +1418,13 @@ export function createContractsModule(
           return { output: JSON.stringify(list, null, 2), detail: `${list.length} contracts` };
         },
       });
+      // An agent doesn't change what its own work is measured by.
+      const whyNoContractChange = (sessionId: string, input?: unknown): string | undefined => {
+        const measuredBy = !disposed && gen === generation ? engine?.measuredBy(sessionId) : undefined;
+        if (measuredBy === undefined) return undefined;
+        const contractId = input === undefined ? measuredBy : (input as { contractId?: unknown }).contractId;
+        return contractId === measuredBy ? `This agent works on contract "${measuredBy}", so it can't change it.` : undefined;
+      };
       ctx.registerTool?.({
         name: 'contract_change',
         description:
@@ -1431,8 +1438,11 @@ export function createContractsModule(
           dropIds: z.array(z.string().min(1)).optional(),
         }),
         activityLabel: (i) => `Changing contract ${(i as { contractId?: string }).contractId ?? ''}`.slice(0, 120),
+        whyWithheld: whyNoContractChange,
         execute: async (input, toolCtx) => {
           const eng = assertActive();
+          const withheld = whyNoContractChange(toolCtx?.sessionId?.trim() ?? '', input);
+          if (withheld !== undefined) return { output: withheld, isError: true };
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
             return { output: 'Non-owner session cannot change work contracts.', isError: true };
           }

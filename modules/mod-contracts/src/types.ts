@@ -154,6 +154,8 @@ export interface ContractAttemptSessions {
   /** Lets a session go on with what a restart interrupted. */
   readonly goOn: (sessionId: string) => void;
   readonly isPaused: (sessionId: string) => boolean;
+  /** The session whose agent started this one: as a subagent, or for a step of a workflow. */
+  readonly startedBy: (sessionId: string) => string | undefined;
   /** Ends what the session works on and waits until it has ended. False when it wasn't working. */
   readonly stop: (sessionId: string) => Promise<boolean>;
 }

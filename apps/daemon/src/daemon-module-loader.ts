@@ -502,6 +502,21 @@ export function populateOptInCatalog(deps: {
     clearTriggerSlots,
   } = deps;
 
+  /** The run of a workflow whose step a session works on. */
+  const workflowRunOf = (sessionId: string): string | undefined => {
+    if (live.daemonStopped || sink.isClosed()) return undefined;
+    const trimmed = sessionId.trim();
+    if (!trimmed) return undefined;
+    try {
+      const row = sink.db.query<{ run_id: string }, [string]>(
+        'SELECT run_id FROM daemon_workflow_run_sessions WHERE session_id = ? ORDER BY created_at DESC LIMIT 1',
+      ).get(trimmed);
+      return row?.run_id?.trim() || undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
   for (const entry of createDefaultOptInCatalog({
     db: sink.db,
     dataDir,
@@ -617,6 +632,11 @@ export function populateOptInCatalog(deps: {
       daemonCtx,
       activeDriverSessions,
       pausedSessions: pausedFleetSessions,
+      delegationDepth,
+      workflowCallerOf: (sessionId) => {
+        const runId = live.workflowsEngine ? workflowRunOf(sessionId) : undefined;
+        return runId === undefined ? undefined : live.workflowsEngine?.callerOf(runId);
+      },
       isStopped: () => live.daemonStopped || sink.isClosed(),
     }),
     contractWorktreeProvisioner,
@@ -655,19 +675,7 @@ export function populateOptInCatalog(deps: {
       daemonCtx.clusterBridges?.onWorkflowsReady(eng);
     },
     whenToolsReady: (toolNames) => daemonCtx.whenToolsReady(toolNames),
-    resolveWorkflowParentRunId: (sessionId) => {
-      if (live.daemonStopped || sink.isClosed()) return undefined;
-      const trimmed = sessionId.trim();
-      if (!trimmed) return undefined;
-      try {
-        const row = sink.db.query<{ run_id: string }, [string]>(
-          'SELECT run_id FROM daemon_workflow_run_sessions WHERE session_id = ? ORDER BY created_at DESC LIMIT 1',
-        ).get(trimmed);
-        return row?.run_id?.trim() || undefined;
-      } catch {
-        return undefined;
-      }
-    },
+    resolveWorkflowParentRunId: workflowRunOf,
     autoResumeInterruptedWorkflows: true,
     getEmbeddingProvider: resolveEmbeddingProvider,
     getProjectRoot: () => {

@@ -282,6 +282,8 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly uiResourceUri?: string | undefined;
   /** The folder of the only project whose sessions get this tool; without it every session does. */
   readonly project?: string | undefined;
+  /** Why a session doesn't get the tool, or with an input why not this call. */
+  readonly whyWithheld?: ((sessionId: string, input?: unknown) => string | undefined) | undefined;
   /** Human-readable activity label shown live in WebUI/Desktop/CLI. */
   describeActivity(input: TInput, context?: ToolActivityContext): { readonly label: string; readonly detail?: string | undefined; readonly command?: string | undefined; readonly targetPaths?: readonly string[] | undefined };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
@@ -2778,6 +2780,7 @@ export class ToolRegistry {
       riskClass: reg.riskClass,
       description: reg.description,
       inputSchema: reg.inputSchema,
+      ...(reg.whyWithheld ? { whyWithheld: reg.whyWithheld } : {}),
       describeActivity: (input) => ({
         label: reg.activityLabel ? reg.activityLabel(input) : `Running ${reg.name}`,
       }),
@@ -2804,7 +2807,7 @@ export class ToolRegistry {
     });
   }
 
-  /** With a session, only a tool that session gets. */
+  /** With a session, only a tool of its project. */
   get(name: string, sessionId?: string): CoreToolDefinition | undefined {
     const tool = this.tools.get(name);
     if (sessionId === undefined || tool?.project === undefined) return tool;
@@ -2813,8 +2816,10 @@ export class ToolRegistry {
 
   /** With a session, only the tools that session gets. */
   list(sessionId?: string): CoreToolDefinition[] {
-    const all = [...this.tools.values()];
-    if (sessionId === undefined || all.every((tool) => tool.project === undefined)) return all;
+    const known = [...this.tools.values()];
+    if (sessionId === undefined) return known;
+    const all = known.filter((tool) => tool.whyWithheld?.(sessionId) === undefined);
+    if (all.every((tool) => tool.project === undefined)) return all;
     const project = this.projectOf?.(sessionId);
     return all.filter((tool) => tool.project === undefined || tool.project === project);
   }

@@ -43,6 +43,8 @@ export function buildSeatbeltProfile(
     readonly extraRoFiles?: readonly string[] | undefined;
     /** Folders of the programs on `PATH`: readable, and no more writable than without them. */
     readonly programFolders?: readonly string[] | undefined;
+    /** The folder of `gitIdentityFolder`: it lies in GoodVibes' own folder, which stays closed otherwise. */
+    readonly gitIdentity?: string | undefined;
     readonly readOnlyCwd?: boolean | undefined;
     readonly ownExecPathOverride?: string | undefined;
   },
@@ -476,6 +478,9 @@ export function buildSeatbeltProfile(
     `(allow file-read* ${readAllowExpr})`,
     ...productHomeDenyReadRules,
     ...worktreeReadCarveOut,
+    ...(extra?.gitIdentity
+      ? [`(allow file-read* ${macPathVariants(extra.gitIdentity).map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`]
+      : []),
     ...otherDenyReadRules,
     `(allow file-write* ${writeAllowExpr})`,
     ...productHomeDenyWriteRules,

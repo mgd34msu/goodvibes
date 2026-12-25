@@ -119,6 +119,7 @@ const LANDLOCK_BUN_LAUNCHER = [
   '    }',
   '  }',
   '}',
+  'for (const [k, v] of Object.entries(cfg.env || {})) libc.setenv(Buffer.from(k + "\\0"), Buffer.from(v + "\\0"), 1);',
   'libc.unsetenv(Buffer.from("BUN_BE_BUN\\0"));',
   'const argvBufs = cmd.map((s) => Buffer.from(String(s) + "\\0"));',
   'const argvPtrs = new BigUint64Array(argvBufs.length + 1);',
@@ -146,6 +147,8 @@ export function buildLandlockWrappedCommand(
     readonly extraRwBinds?: readonly string[] | undefined;
     readonly readOnlyCwd?: boolean | undefined;
     readonly homeDir?: string | undefined;
+    /** The folder of `gitIdentityFolder`. */
+    readonly gitIdentity?: string | undefined;
   },
 ): string[] {
   if (options.isolateNetwork) {
@@ -540,11 +543,14 @@ export function buildLandlockWrappedCommand(
     }
   }
 
+  if (options.gitIdentity) roSet.add(options.gitIdentity);
   const configJson = JSON.stringify({
     ro: [...roSet],
     rw: [...rwSet],
     abi: options.abiVersion,
     tmpdir: tmpTarget,
+    // Git gives up when it can't open the person's own settings, so it gets others in their place.
+    env: { GIT_CONFIG_GLOBAL: options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null' },
   });
   const launcherPath = options.launcherPath?.trim() || process.execPath;
   return [launcherPath, '-e', LANDLOCK_BUN_LAUNCHER, '--', configJson, ...effectiveArgv];

@@ -11,6 +11,7 @@ import {
   detectSeatbeltPath,
   type SandboxBackend,
 } from './backends.ts';
+import { gitIdentityFolder, gitSettingsFiles } from './git-identity.ts';
 import { buildLandlockWrappedCommand } from './landlock.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
 import { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
@@ -1019,6 +1020,17 @@ export function wrapContainedCommand(
         [...coveredSensitiveTargets, ...postRwRoBindPaths, ...effectiveNonexistentNestedRoPaths],
       );
 
+      // In place of the settings of the computer, so that every other setting still comes before it. Only where the
+      // person's own settings files are covered it takes their place: Git gives up when it can't open them.
+      const settingsAreCovered = realHome !== '' && gitSettingsFiles(realHome).some((file) => isStrictlyInsideAnyRoot(file, hostBoundRoots));
+      const gitIdentity = gitIdentityFolder(realHome, [realCwd, ...addedRwBinds, ...safeExtraRoPaths], !settingsAreCovered);
+      const gitIdentityArgs = [
+        ...(gitIdentity ? ['--ro-bind', gitIdentity, '/run/goodvibes-git'] : []),
+        ...(settingsAreCovered
+          ? ['--setenv', 'GIT_CONFIG_GLOBAL', gitIdentity ? '/run/goodvibes-git/0' : '/dev/null']
+          : gitIdentity ? ['--setenv', 'GIT_CONFIG_SYSTEM', '/run/goodvibes-git/0'] : []),
+      ];
+
       return applyPostWrapResourceLimits(
         {
           ...(standIns ? { release: () => standIns.finish() } : {}),
@@ -1042,6 +1054,7 @@ export function wrapContainedCommand(
             ...postRwRoBinds,
             ...sensitiveCovers,
             ...readOnlyOverlays,
+            ...gitIdentityArgs,
             '--chdir', realCwd,
             '--unshare-pid',
             '--unshare-ipc',
@@ -1060,6 +1073,7 @@ export function wrapContainedCommand(
         options.resourceLimits,
       );
     }
+    const gitIdentity = gitIdentityFolder(realHome, [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? [])], false) ?? undefined;
     if (seatbelt) {
       const seatbeltRoFiles: string[] = [];
       const firstArg = argv[0];
@@ -1088,9 +1102,12 @@ export function wrapContainedCommand(
               extraRwBinds: options.extraRwBinds,
               extraRoFiles: seatbeltRoFiles,
               programFolders,
+              gitIdentity,
               readOnlyCwd: options.readOnlyCwd,
             }),
             '--',
+            // Git gives up when it can't open the person's own settings, so it gets others in their place.
+            '/usr/bin/env', `GIT_CONFIG_GLOBAL=${gitIdentity ? join(gitIdentity, '0') : '/dev/null'}`,
             ...argv,
           ],
           sandboxedWithBwrap: false,
@@ -1121,6 +1138,7 @@ export function wrapContainedCommand(
             extraRwBinds: options.extraRwBinds,
             readOnlyCwd: options.readOnlyCwd,
             homeDir: rawHome,
+            gitIdentity,
           }),
           sandboxedWithBwrap: false,
           sandboxBackend: 'landlock',

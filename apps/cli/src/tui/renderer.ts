@@ -9,7 +9,6 @@ import {
   type ToolActivitySummary,
 } from '@goodvibes/contracts';
 import { approvalChoices, approvalDetailLabel } from '@goodvibes/client-runtime';
-import { redactLocalText } from '@goodvibes/redaction';
 import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import {
@@ -145,7 +144,7 @@ export function renderStatusBar(info: TuiStatusBarInfo, theme: TuiThemePalette =
   return `${ansiWrap(theme.border, '─'.repeat(width))}\n${bar}\n${hints}\n${ansiWrap(theme.border, '─'.repeat(width))}\n`;
 }
 
-/** Render a human-readable ANSI tool activity card (never spurious [REDACTED]). */
+/** Render a human-readable ANSI tool activity card. */
 export function renderToolCard(tool: ToolActivitySummary, theme: TuiThemePalette = resolveTuiTheme()): string {
   const glyph =
     tool.status === 'running'
@@ -155,17 +154,16 @@ export function renderToolCard(tool: ToolActivitySummary, theme: TuiThemePalette
         : ansiWrap(theme.danger, '✗');
   const duration = tool.finishedAt ? ansiWrap(theme.muted, ` (${Math.max(0, tool.finishedAt - tool.startedAt)}ms)`) : '';
   const safeLabel = sanitizeDisplayText(tool.label);
-  const detail = tool.detail ? `\n    ${ansiWrap(theme.muted, sanitizeDisplayText(redactLocalText(tool.detail)).slice(0, 180))}` : '';
-  const error = tool.error ? `\n    ${ansiWrap(theme.danger, sanitizeDisplayText(redactLocalText(tool.error)).slice(0, 180))}` : '';
+  const detail = tool.detail ? `\n    ${ansiWrap(theme.muted, sanitizeDisplayText(tool.detail).slice(0, 180))}` : '';
+  const error = tool.error ? `\n    ${ansiWrap(theme.danger, sanitizeDisplayText(tool.error).slice(0, 180))}` : '';
   return `  ${glyph} ${ansiWrap(theme.code, safeLabel)}${duration}${detail}${error}\n`;
 }
 
 function wrapApprovalTextLines(raw: string, maxWidth: number, maxLines: number): { readonly lines: string[]; readonly truncated: boolean } {
   const safeWidth = Math.max(20, maxWidth);
-  const redacted = redactLocalText(raw).replace(/\r\n?/g, '\n');
   const out: string[] = [];
   let truncated = false;
-  for (const part of redacted.split('\n')) {
+  for (const part of raw.split(/\r\n?|\n/)) {
     const clean = sanitizeDisplayText(part).trim();
     if (!clean) continue;
     const wrapped = wrapAnsiLine(clean, safeWidth);

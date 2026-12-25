@@ -2,7 +2,6 @@ import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { unrefTimer, type PermissionMode } from '@goodvibes/contracts';
 import type { PolicyDecision, PolicyGate, PolicyRequest } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
 import {
   ContainmentUnavailableError,
   spawnContainedProcess,
@@ -23,7 +22,6 @@ import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
 import {
   applyPythonPtcUpdatedInput,
   capTextBytes,
-  redactUnknownForKernel,
   resolveDesiredPythonPtcPosture,
   shouldRespawnForPosture,
   type PythonPtcSecurityPosture,
@@ -436,7 +434,6 @@ export class PythonPtcKernelManager {
   }
 
   async eval(input: PythonPtcEvalInput, ctx: ToolExecutionContext): Promise<PythonPtcEvalResult> {
-    const extraSecrets = ctx.secretValuesProvider?.();
     assertNoUnconsumedSecretRefs({ code: input.code, bindings: input.bindings }, 'python_ptc input');
     if (Buffer.byteLength(input.code, 'utf8') > MAX_PTC_CODE_BYTES) {
       return {
@@ -481,7 +478,7 @@ export class PythonPtcKernelManager {
           ok: false,
           stdout: '',
           stderr: '',
-          error: redactLocalText(session.error, extraSecrets),
+          error: session.error,
           toolCalls: 0,
           backend,
         };
@@ -524,7 +521,7 @@ export class PythonPtcKernelManager {
             ok: false,
             stdout: '',
             stderr: '',
-            error: redactLocalText(postQueue.containment.blockedError, extraSecrets),
+            error: postQueue.containment.blockedError,
             toolCalls: 0,
             backend: kernel.kind,
           };
@@ -767,7 +764,7 @@ export class PythonPtcKernelManager {
       }
       const errDetail = session.stderrTail.trim();
       const exitErr = new Error(
-        `Python PTC kernel exited unexpectedly${errDetail ? `: ${redactLocalText(errDetail)}` : ''}`,
+        `Python PTC kernel exited unexpectedly${errDetail ? `: ${errDetail}` : ''}`,
       );
       session.rejectReady(exitErr);
       if (session.activeEval) {
@@ -895,12 +892,10 @@ export class PythonPtcKernelManager {
             );
             return;
           }
-          const extraSecrets = active.ctx.secretValuesProvider?.();
-          const msgText = redactLocalText(err instanceof Error ? err.message : String(err), extraSecrets);
           this.writeLocalFrame(session, {
             jsonrpc: '2.0',
             id: callId,
-            error: { code: -32002, message: msgText },
+            error: { code: -32002, message: err instanceof Error ? err.message : String(err) },
           });
         },
       );
@@ -914,7 +909,6 @@ export class PythonPtcKernelManager {
     if (active && msg['id'] === active.id) {
       session.activeEval = undefined;
       active.cleanup();
-      const extraSecrets = active.ctx.secretValuesProvider?.();
       const rawRes = msg['result'];
       if (!rawRes || typeof rawRes !== 'object' || Array.isArray(rawRes)) {
         active.resolve({
@@ -930,22 +924,14 @@ export class PythonPtcKernelManager {
       const rec = rawRes as Record<string, unknown>;
       const rawStdout = typeof rec['stdout'] === 'string' ? rec['stdout'] : '';
       const rawStderr = typeof rec['stderr'] === 'string' ? rec['stderr'] : '';
-      const safeStdout = capTextBytes(redactLocalText(rawStdout, extraSecrets), this.maxOutputBytes).text;
-      const safeStderr = capTextBytes(redactLocalText(rawStderr, extraSecrets), this.maxOutputBytes).text;
-      const toolCalls = active.hostToolCalls;
-      const ok = rec['ok'] === true;
-      const safeError = typeof rec['error'] === 'string' ? redactLocalText(rec['error'], extraSecrets) : undefined;
-      const safeResult = Object.hasOwn(rec, 'result')
-        ? redactUnknownForKernel(rec['result'], extraSecrets)
-        : undefined;
       session.evalCount += 1;
       active.resolve({
-        ok,
-        stdout: safeStdout,
-        stderr: safeStderr,
-        ...(safeResult !== undefined ? { result: safeResult } : {}),
-        ...(safeError !== undefined ? { error: safeError } : {}),
-        toolCalls,
+        ok: rec['ok'] === true,
+        stdout: capTextBytes(rawStdout, this.maxOutputBytes).text,
+        stderr: capTextBytes(rawStderr, this.maxOutputBytes).text,
+        ...(rec['result'] !== undefined ? { result: rec['result'] } : {}),
+        ...(typeof rec['error'] === 'string' ? { error: rec['error'] } : {}),
+        toolCalls: active.hostToolCalls,
         backend: 'local-contained',
       });
     }
@@ -965,7 +951,6 @@ export class PythonPtcKernelManager {
     ctx: ToolExecutionContext,
   ): Promise<PythonPtcEvalResult> {
     const timeoutMs = Math.max(100, Math.floor(input.timeoutMs ?? this.defaultEvalTimeoutMs));
-    const extraSecrets = ctx.secretValuesProvider?.();
 
     // Wait for kernel startup banner (bounded by timeoutMs)
     let readyTimer: ReturnType<typeof setTimeout> | undefined;
@@ -985,7 +970,7 @@ export class PythonPtcKernelManager {
         ok: false,
         stdout: '',
         stderr: '',
-        error: redactLocalText(err instanceof Error ? err.message : String(err), extraSecrets),
+        error: err instanceof Error ? err.message : String(err),
         toolCalls: 0,
         backend: 'local-contained',
       };
@@ -1063,7 +1048,7 @@ export class PythonPtcKernelManager {
           ok: false,
           stdout: '',
           stderr: '',
-          error: redactLocalText(err.message, extraSecrets),
+          error: err.message,
           toolCalls: session.activeEval?.hostToolCalls ?? 0,
           backend: 'local-contained',
         }),
@@ -1085,14 +1070,13 @@ export class PythonPtcKernelManager {
 
   /**
    * Route every Python -> host tool call through `PolicyGate` + `ExposureTracker` +
-   * `UntrustedContentLedger` + `redactLocalText`.
+   * `UntrustedContentLedger`.
    */
   private async handleToolCallback(
     name: string,
     args: Record<string, unknown>,
     ctx: ToolExecutionContext,
   ): Promise<{ readonly ok: true; readonly output: string } | { readonly ok: false; readonly error: string }> {
-    const extraSecrets = ctx.secretValuesProvider?.();
     if (!name || FORBIDDEN_RECURSIVE_TOOLS.has(name)) {
       return { ok: false, error: `Refused recursive or invalid tool call "${name}" from Python PTC kernel.` };
     }
@@ -1106,7 +1090,7 @@ export class PythonPtcKernelManager {
     if (!parsed.success) {
       return {
         ok: false,
-        error: redactLocalText(`Invalid arguments for "${name}": ${parsed.error.message}`, extraSecrets),
+        error: `Invalid arguments for "${name}": ${parsed.error.message}`,
       };
     }
 
@@ -1148,12 +1132,12 @@ export class PythonPtcKernelManager {
       if (decision.action === 'deny') {
         return {
           ok: false,
-          error: redactLocalText(`Policy denied tool "${name}": ${decision.reason}`, extraSecrets),
+          error: `Policy denied tool "${name}": ${decision.reason}`,
         };
       }
       let askRequest: PolicyRequest = policyRequest;
       if (decision.updatedInput !== undefined) {
-        const applied = applyPythonPtcUpdatedInput(tool, policyRequest, decision.updatedInput, ctx, extraSecrets);
+        const applied = applyPythonPtcUpdatedInput(tool, policyRequest, decision.updatedInput, ctx);
         if (!applied.ok) {
           return { ok: false, error: applied.error };
         }
@@ -1167,7 +1151,7 @@ export class PythonPtcKernelManager {
         if (!approved) {
           return {
             ok: false,
-            error: redactLocalText(`Policy blocked tool "${name}" (approval required): ${decision.reason}`, extraSecrets),
+            error: `Policy blocked tool "${name}" (approval required): ${decision.reason}`,
           };
         }
       }
@@ -1190,17 +1174,7 @@ export class PythonPtcKernelManager {
     };
 
     const res = await tool.execute(effectiveInput, subCtx);
-    const safeSecrets = subCtx.secretValuesProvider?.();
-    if (!res.ok) {
-      return {
-        ok: false,
-        error: redactLocalText(toolFailureText(name, res), safeSecrets),
-      };
-    }
-    return {
-      ok: true,
-      output: redactLocalText(res.output, safeSecrets),
-    };
+    return res.ok ? { ok: true, output: res.output } : { ok: false, error: toolFailureText(name, res) };
   }
 }
 
@@ -1220,7 +1194,6 @@ export function createPythonPtcTool(
   return {
     name: 'python_ptc',
     riskClass: 'exec',
-    takesSecrets: { fields: ['bindings'] },
     description:
       'Execute Python 3 code in a persistent per-session contained kernel with policy-gated host tool callbacks (`call_tool(name, args)` / `tools.<name>(...)`).',
     inputSchema: z.object({
@@ -1231,7 +1204,7 @@ export function createPythonPtcTool(
       isolateNetwork: z.boolean().optional().describe('Disable network access inside the OS sandbox'),
     }),
     describeActivity(input) {
-      const firstLine = redactLocalText(input.code.trim().split('\n', 1)[0] ?? 'script').slice(0, 60);
+      const firstLine = (input.code.trim().split('\n', 1)[0] ?? 'script').slice(0, 60);
       return { label: `Python PTC: ${firstLine}` };
     },
     async execute(input, ctx) {

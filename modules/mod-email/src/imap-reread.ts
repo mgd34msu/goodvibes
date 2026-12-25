@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { unrefTimer } from '@goodvibes/contracts';
+import { redactLocalText } from '@goodvibes/redaction';
 import { sanitizeInboundHeader } from './headers-and-attachments.ts';
 import { rereadViaImap, type ImapFetchedMessage, type ImapMailbox, type ImapReread } from './imap.ts';
 
@@ -34,11 +35,15 @@ function nextOldMails(db: Database, accountId: string): readonly OldMail[] {
   return mails.filter((m) => m.tries === REREAD_TRIES);
 }
 
-function isSameMail(stored: OldMail, found: ImapFetchedMessage, hide: (text: string) => string): boolean {
-  const header = (raw: string): string => hide(sanitizeInboundHeader(raw));
+function isSameMail(stored: OldMail, found: ImapFetchedMessage): boolean {
+  // 4.3.0 kept a header with its passwords hidden
+  const isHeader = (raw: string, kept: string): boolean => {
+    const header = sanitizeInboundHeader(raw);
+    return header === kept || redactLocalText(header) === kept;
+  };
   return stored.messageId !== null
-    ? header(found.messageId ?? '') === stored.messageId
-    : !found.messageId && header(found.fromAddr) === stored.fromAddr && header(found.subject) === stored.subject;
+    ? isHeader(found.messageId ?? '', stored.messageId)
+    : !found.messageId && isHeader(found.fromAddr, stored.fromAddr) && isHeader(found.subject, stored.subject);
 }
 
 function pause(ms: number, signal: AbortSignal): Promise<void> {
@@ -67,11 +72,9 @@ export async function rereadOldImapMails(job: {
   readonly uidValidity: number;
   /** The id under which the mail with a UID is stored, for the numbering `uidValidity` stands for. */
   readonly storedId: (uid: number) => string;
-  /** Takes out what may not be kept. */
-  readonly hide: (text: string) => string;
   readonly isStopped: () => boolean;
 }): Promise<void> {
-  const { db, accountId, hide, isStopped } = job;
+  const { db, accountId, isStopped } = job;
   const setTries = (mail: OldMail, tries: number | null): void => {
     db.query('UPDATE mod_emails SET reread_tries = ? WHERE id = ?').run(tries, mail.id);
   };
@@ -104,7 +107,7 @@ export async function rereadOldImapMails(job: {
     const found = new Map(answer.messages.map((m) => [m.uid, m]));
     for (const mail of reached) {
       const now = found.get(mail.uid);
-      if (now && isSameMail(mail, now, hide)) {
+      if (now && isSameMail(mail, now)) {
         const isLastTry = mail.tries === 1;
         // The date is right even when the text did not come whole; the text itself waits for a better try.
         const isTextUsable = now.incomplete === undefined || (now.incomplete === 'cut' && isLastTry);
@@ -113,7 +116,7 @@ export async function rereadOldImapMails(job: {
            WHERE id = ?`,
         ).run(
           now.receivedAt ?? null,
-          isTextUsable ? hide(now.body) : null,
+          isTextUsable ? now.body : null,
           isTextUsable ? null : mail.tries - 1,
           mail.id,
         );

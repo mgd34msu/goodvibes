@@ -1,6 +1,7 @@
 import { spawn as spawnChildProcess, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { cleanLogOutput } from '@goodvibes/redaction';
 import { BootRollbackTriggeredError } from './boot-rollback.ts';
 import { startDaemon, type RunningDaemon } from './server.ts';
 
@@ -243,5 +244,6 @@ async function runDaemonCli(): Promise<void> {
 }
 
 if (import.meta.main) {
+  cleanLogOutput();
   await runDaemonCli();
 }

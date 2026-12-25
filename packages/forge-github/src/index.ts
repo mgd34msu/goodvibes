@@ -5,7 +5,7 @@ import { isAbsolute, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   assertSafeWorkspaceDir,
@@ -847,7 +847,7 @@ export class GitHubForgeService {
     }
     if (stageAll) {
       const add = await this.runHardenedGit(safeCwd, ['add', '-A', '--', '.']);
-      if (add.exitCode !== 0) throw new Error(`git add failed: ${redactLocalText(add.stderr, this.secretValues())}`);
+      if (add.exitCode !== 0) throw new Error(`git add failed: ${redactKnownValues(add.stderr, this.secretValues())}`);
     }
     try {
       const { sha } = await commitStaged(safeCwd, message, {
@@ -856,7 +856,7 @@ export class GitHubForgeService {
       });
       return { sha };
     } catch (err) {
-      throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), this.secretValues()));
+      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), this.secretValues()));
     }
   }
 
@@ -927,9 +927,9 @@ export class GitHubForgeService {
     });
     const secrets = this.secretValues();
     if (res.exitCode !== 0) {
-      throw new Error(`git push failed: ${redactLocalText(res.stderr || res.stdout, secrets)}`);
+      throw new Error(`git push failed: ${redactKnownValues(res.stderr || res.stdout, secrets)}`);
     }
-    return { ok: true, output: redactLocalText(res.stdout || res.stderr, secrets) };
+    return { ok: true, output: redactKnownValues(res.stdout || res.stderr, secrets) };
   }
 
   async createPullRequest(input: {

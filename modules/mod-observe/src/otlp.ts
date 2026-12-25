@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { redactExportText, redactLocalText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
+import { redactLocalText, redactLogText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   pinnedHttpRequestAnyAddress,
@@ -85,7 +85,7 @@ export function sanitizeTelemetryAttributes(
   const ctx: ExportRedactionContext = Array.isArray(redactionContextOrSecrets)
     ? { secretValues: redactionContextOrSecrets }
     : ((redactionContextOrSecrets as ExportRedactionContext | undefined) ?? {});
-  const scrubbed = redactValue(raw, 'export', ctx) as Record<string, unknown>;
+  const scrubbed = redactValue(raw, 'log', ctx) as Record<string, unknown>;
   const out: Record<string, string | number | boolean> = {};
   for (const [k, v] of Object.entries(scrubbed)) {
     if (!SAFE_SPAN_ATTR_KEYS.has(k)) continue;
@@ -142,7 +142,7 @@ function toOtlpAttributes(
         ? { key, value: { intValue: String(val) } }
         : { key, value: { doubleValue: val } };
     }
-    return { key, value: { stringValue: redactExportText(val, redactionContext).slice(0, 128) } };
+    return { key, value: { stringValue: redactLogText(val, redactionContext).slice(0, 128) } };
   });
 }
 
@@ -182,8 +182,8 @@ export function buildOtlpTracesPayload(
   serviceVersion = GOODVIBES_VERSION,
   redactionContext?: ExportRedactionContext,
 ): Record<string, unknown> {
-  const safeServiceName = redactExportText(serviceName, redactionContext).slice(0, 128);
-  const safeServiceVersion = redactExportText(serviceVersion, redactionContext).slice(0, 128);
+  const safeServiceName = redactLogText(serviceName, redactionContext).slice(0, 128);
+  const safeServiceVersion = redactLogText(serviceVersion, redactionContext).slice(0, 128);
   return {
     resourceSpans: [
       {
@@ -205,7 +205,7 @@ export function buildOtlpTracesPayload(
                 traceId: normalizeTraceId(sp.traceId) ?? generateTraceId(),
                 spanId: normalizeSpanId(sp.spanId) ?? generateSpanId(),
                 ...(parentSpanId ? { parentSpanId } : {}),
-                name: redactExportText(sp.name, redactionContext).slice(0, 128),
+                name: redactLogText(sp.name, redactionContext).slice(0, 128),
                 kind: 1,
                 startTimeUnixNano: formatEpochMsAsUnixNano(startClamped),
                 endTimeUnixNano: formatEpochMsAsUnixNano(endClamped),
@@ -242,8 +242,8 @@ export function buildOtlpDeltaMetricsPayload(
   const safeInputTokens = clampFiniteInt(params.inputTokens);
   const safeOutputTokens = clampFiniteInt(params.outputTokens);
   const safeCostUsd = clampFiniteNonNegDouble(params.costUsd);
-  const safeServiceName = redactExportText(serviceName, redactionContext).slice(0, 128);
-  const safeServiceVersion = redactExportText(serviceVersion, redactionContext).slice(0, 128);
+  const safeServiceName = redactLogText(serviceName, redactionContext).slice(0, 128);
+  const safeServiceVersion = redactLogText(serviceVersion, redactionContext).slice(0, 128);
   return {
     resourceMetrics: [
       {

@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { z } from 'zod';
 import { defineModule, PermissionModeSchema, type GoodVibesModule, type PermissionMode } from '@goodvibes/contracts';
 import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 
 const MOD_PEER_LINKS_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_peer_links (
@@ -191,14 +191,14 @@ export class PeerLinkStore {
     readonly hostCeiling: PermissionMode;
     readonly allowInsecureHttp?: boolean | undefined;
   }): { readonly link: PeerLinkRecord; readonly bearerToken: string } {
-    const label = redactLocalText(input.label.trim());
+    const label = input.label.trim();
     if (!label) throw new Error('Peer link label cannot be empty');
     if (label.length > MAX_PEER_LABEL_LENGTH) {
       throw new Error(`Peer link label exceeds maximum length of ${MAX_PEER_LABEL_LENGTH} characters`);
     }
     const allowInsecureHttp = input.allowInsecureHttp === true;
     const url = validatePeerUrl(input.url, { allowInsecureHttp });
-    const linkOrigin = redactLocalText(input.linkOrigin.trim());
+    const linkOrigin = input.linkOrigin.trim();
     if (!linkOrigin) throw new Error('linkOrigin cannot be empty');
     if (linkOrigin.length > MAX_PEER_ORIGIN_LENGTH) {
       throw new Error(`linkOrigin exceeds maximum length of ${MAX_PEER_ORIGIN_LENGTH} characters`);
@@ -405,11 +405,7 @@ export class PeerLinkStore {
       }
       return await readBoundedJsonStrict(resp, 1024 * 1024, 'Peer RPC response');
     } catch (err) {
-      const safeMessage = redactLocalText(
-        err instanceof Error ? err.message : String(err),
-        bearerToken ? [bearerToken] : undefined,
-      );
-      throw new Error(safeMessage);
+      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [bearerToken]));
     }
   }
 
@@ -458,9 +454,7 @@ export class PeerLinkStore {
         allowInsecureHttp: opts.allowInsecureHttp,
       });
     } catch (err) {
-      throw new Error(
-        redactLocalText(err instanceof Error ? err.message : String(err), [bearerToken]),
-      );
+      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [bearerToken]));
     }
 
     const initResponse = await this.postPeerRpc(target, initMethod, initPayload, bearerToken, timeoutMs);

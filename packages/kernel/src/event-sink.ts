@@ -2,7 +2,6 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { chmodPrivateFile, ensurePrivateDir } from '@goodvibes/sandbox';
 import { approvalExtraJson, readApprovalExtra } from './approval-extra.ts';
 import { CLAUDE_COST_MIGRATIONS,CLAUDE_COST_MIGRATIONS_NAMESPACE } from './claude-cost-migration.ts';
@@ -38,7 +37,7 @@ import {
   type StreamingDeltaKind,
 } from './delta-coalescer.ts';
 import * as treeDurable from './session-tree-and-durable.ts';
-import { cleanMessageParts, newestMessageId, TranscriptProjection } from './transcript-projection.ts';
+import { newestMessageId, TranscriptProjection } from './transcript-projection.ts';
 import { listNotes, readAgentRuns, withTranscript } from './transcript.ts';
 import {
   AUTONOMY_LEVELS,
@@ -427,6 +426,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     runSchemaMigrations(this.db, CLAUDE_COST_MIGRATIONS_NAMESPACE, CLAUDE_COST_MIGRATIONS);
   }
 
+  /** Marks the turns that run now: they end because GoodVibes is stopped, not because it was cut off. */
+  markTurnsStopped(): void {
+    this.db.query("UPDATE outbox SET payload_json = json_set(payload_json, '$.isStopped', json('true')) WHERE kind = 'run_turn' AND status = 'running'").run();
+  }
+
   /**
    * Recover from an unclean daemon crash:
    * - Emits real domain events (`approval.resolved`, `turn.cancelled`, `session.updated`, `fleet.upserted`)
@@ -436,12 +440,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
    * - Fencing: transitions prior-epoch `running` outbox rows marked `'process_bound'` to `'unknown'`
    *   (never blindly replaying side-effecting work whose external outcome is ambiguous).
    */
-  /** Marks the turns that run now: they end because GoodVibes is stopped, not because it was cut off. */
-  markTurnsStopped(): void {
-    this.db.query("UPDATE outbox SET payload_json = json_set(payload_json, '$.isStopped', json('true')) WHERE kind = 'run_turn' AND status = 'running'").run();
-  }
-
-  recoverInterruptedWork(secretValues?: readonly string[]): {
+  recoverInterruptedWork(): {
     readonly recoveredSessions: number;
     readonly recoveredOutbox: number;
     readonly requeuedOutbox: number;
@@ -550,59 +549,15 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       return [{ ...payload, isAsking: sessionsWithPendingApproval.has(payload.sessionId) }];
     });
     const streamingMsgs = this.db.query<
-      { id: string; session_id: string; turn_id: string | null; content: string; thinking: string | null },
+      { id: string; session_id: string; turn_id: string | null; content: string },
       []
-    >("SELECT id, session_id, turn_id, content, thinking FROM messages WHERE delivery_state = 'streaming'").all();
+    >("SELECT id, session_id, turn_id, content FROM messages WHERE delivery_state = 'streaming'").all();
     const isPreservedStreamingMsg = (m: { readonly id: string; readonly session_id: string; readonly turn_id: string | null }): boolean =>
       preservedMessageIds.has(m.id)
       || (m.turn_id !== null && preservedTurnKeys.has(`${m.session_id}:${m.turn_id}`));
     const interruptedStreamingMsgs = streamingMsgs.filter((m) => !isPreservedStreamingMsg(m));
     const settledSessions = new Set<string>();
-    const updateMsgContent = this.db.query('UPDATE messages SET content = ? WHERE id = ?');
-    const updateMsgThinking = this.db.query('UPDATE messages SET thinking = ? WHERE id = ?');
-    const selectDeltaEvents = this.db.query<{ seq: number; type: string; payload_json: string }, [string]>(
-      "SELECT seq, type, payload_json FROM events WHERE session_id = ? AND type IN ('turn.delta', 'turn.thinking_delta')",
-    );
-    const updateEventPayload = this.db.query('UPDATE events SET payload_json = ? WHERE seq = ?');
     for (const m of interruptedStreamingMsgs) {
-      const safeContent = redactLocalText(m.content, secretValues);
-      const safeThinking = m.thinking ? redactLocalText(m.thinking, secretValues) : m.thinking;
-      const contentScrubbed = safeContent !== m.content;
-      const thinkingScrubbed = Boolean(m.thinking && safeThinking !== m.thinking);
-      if (contentScrubbed || thinkingScrubbed) {
-        cleanMessageParts(this.db, m.id, (text) => redactLocalText(text, secretValues));
-      }
-      if (contentScrubbed) {
-        updateMsgContent.run(safeContent, m.id);
-      }
-      if (thinkingScrubbed) {
-        updateMsgThinking.run(safeThinking, m.id);
-      }
-      if (contentScrubbed || thinkingScrubbed) {
-        const deltaRows = selectDeltaEvents.all(m.session_id);
-        for (const evRow of deltaRows) {
-          try {
-            const parsed = JSON.parse(evRow.payload_json) as { turnId?: string; assistantMessageId?: string; delta?: string };
-            if (
-              parsed.assistantMessageId === m.id
-              && (!m.turn_id || parsed.turnId === m.turn_id)
-              && typeof parsed.delta === 'string'
-            ) {
-              parsed.delta = '[REDACTED]';
-              updateEventPayload.run(JSON.stringify(parsed), evRow.seq);
-            }
-          } catch {
-            // ignore malformed row
-          }
-        }
-        const refreshed = this.getMessage(m.id);
-        if (refreshed) {
-          eventsToCommit.push({
-            sessionId: m.session_id,
-            event: { type: 'message.upserted', message: refreshed },
-          });
-        }
-      }
       if (m.turn_id) {
         if (activeTurnBySession.get(m.session_id) === m.turn_id) {
           settledSessions.add(m.session_id);
@@ -614,7 +569,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
             sessionId: m.session_id,
             turnId: m.turn_id,
             assistantMessageId: m.id,
-            partialContent: safeContent,
+            partialContent: m.content,
           },
         });
       }
@@ -1670,18 +1625,16 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.db.query('DELETE FROM outbox WHERE id = ?').run(id);
   }
 
-  markOutboxFailed(id: number, error?: string, secretValues?: readonly string[]): void {
+  markOutboxFailed(id: number, error?: string): void {
     if (this.closed) return;
-    const safeError = error !== undefined ? redactLocalText(error, secretValues) : null;
-    this.db.query('UPDATE outbox SET status = \'failed\', last_error = ? WHERE id = ?').run(safeError, id);
+    this.db.query('UPDATE outbox SET status = \'failed\', last_error = ? WHERE id = ?').run(error ?? null, id);
   }
 
-  deadLetterOutbox(id: number, error: string, now = Date.now(), secretValues?: readonly string[]): void {
+  deadLetterOutbox(id: number, error: string, now = Date.now()): void {
     if (this.closed) return;
-    const safeError = redactLocalText(error, secretValues);
     this.db.query(
       'UPDATE outbox SET status = \'dead_letter\', last_error = ?, dead_lettered_at = ? WHERE id = ?',
-    ).run(safeError, now, id);
+    ).run(error, now, id);
   }
 
   /**
@@ -1693,10 +1646,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     error: string,
     backoffMs: number,
     now = Date.now(),
-    secretValues?: readonly string[],
   ): { readonly status: 'pending' | 'dead_letter'; readonly nextAttemptAt?: number | undefined } {
     if (this.closed) return { status: 'dead_letter' as const };
-    const safeError = redactLocalText(error, secretValues);
     return this.db.transaction(() => {
       const row = this.db.query<{ attempts: number; max_attempts: number }, [number]>(
         'SELECT attempts, max_attempts FROM outbox WHERE id = ?',
@@ -1705,13 +1656,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       if (row.attempts >= row.max_attempts) {
         this.db.query(
           'UPDATE outbox SET status = \'dead_letter\', last_error = ?, dead_lettered_at = ? WHERE id = ?',
-        ).run(safeError, now, id);
+        ).run(error, now, id);
         return { status: 'dead_letter' as const };
       }
       const nextAttemptAt = now + Math.max(0, Math.floor(backoffMs));
       this.db.query(
         'UPDATE outbox SET status = \'pending\', next_attempt_at = ?, last_error = ? WHERE id = ?',
-      ).run(nextAttemptAt, safeError, id);
+      ).run(nextAttemptAt, error, id);
       return { status: 'pending' as const, nextAttemptAt };
     })();
   }
@@ -1733,9 +1684,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return Math.max(0, row.next_at - now);
   }
 
-  listDeadLetterOutbox(limit = 50, secretValues?: readonly string[]): OutboxRow[] {
+  listDeadLetterOutbox(limit = 50): OutboxRow[] {
     const clamped = Math.max(1, Math.min(200, Math.floor(limit)));
-    const redactionCtx = secretValues && secretValues.length > 0 ? { secretValues } : {};
     return this.db.query<
       {
         id: number;
@@ -1758,22 +1708,21 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         id: r.id,
         eventSeq: r.event_seq,
         kind: r.kind,
-        payload: redactValue(JSON.parse(r.payload_json), 'local', redactionCtx) as Record<string, unknown>,
+        payload: JSON.parse(r.payload_json) as Record<string, unknown>,
         ...(r.session_id ? { sessionId: r.session_id } : {}),
         replayClass: normalizeReplayClass(r.replay_class),
         ...(r.owner_epoch !== null ? { ownerEpoch: r.owner_epoch } : {}),
         attempts: r.attempts,
         maxAttempts: r.max_attempts,
         nextAttemptAt: r.next_attempt_at,
-        ...(r.last_error ? { lastError: redactLocalText(r.last_error, secretValues) } : {}),
+        ...(r.last_error ? { lastError: r.last_error } : {}),
         ...(r.dead_lettered_at !== null ? { deadLetteredAt: r.dead_lettered_at } : {}),
       }));
   }
 
   /** List `process_bound` outbox rows whose prior-epoch execution outcome is unknown after an unclean restart. */
-  listUnknownOutboxRows(limit = 50, secretValues?: readonly string[]): OutboxRow[] {
+  listUnknownOutboxRows(limit = 50): OutboxRow[] {
     const clamped = Math.max(1, Math.min(200, Math.floor(limit)));
-    const redactionCtx = secretValues && secretValues.length > 0 ? { secretValues } : {};
     return this.db.query<
       {
         id: number;
@@ -1796,14 +1745,14 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         id: r.id,
         eventSeq: r.event_seq,
         kind: r.kind,
-        payload: redactValue(JSON.parse(r.payload_json), 'local', redactionCtx) as Record<string, unknown>,
+        payload: JSON.parse(r.payload_json) as Record<string, unknown>,
         ...(r.session_id ? { sessionId: r.session_id } : {}),
         replayClass: normalizeReplayClass(r.replay_class),
         ...(r.owner_epoch !== null ? { ownerEpoch: r.owner_epoch } : {}),
         attempts: r.attempts,
         maxAttempts: r.max_attempts,
         nextAttemptAt: r.next_attempt_at,
-        ...(r.last_error ? { lastError: redactLocalText(r.last_error, secretValues) } : {}),
+        ...(r.last_error ? { lastError: r.last_error } : {}),
         ...(r.dead_lettered_at !== null ? { deadLetteredAt: r.dead_lettered_at } : {}),
       }));
   }
@@ -1935,14 +1884,9 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   saveIdempotentResponse(key: string, method: string, response: unknown): void {
     const serialized = JSON.stringify(response ?? null);
     // Bound entry size (64 KB) and total rows (512) so idempotency never causes unbounded SQLite growth,
-    // and refuse persisting responses containing unredacted secrets or GoodVibes bearer tokens.
+    // and refuse persisting responses containing GoodVibes bearer tokens.
     if (Buffer.byteLength(serialized, 'utf8') > 64 * 1024) return;
-    if (
-      /\bgv(?:dev|cont|pair|tok|sess)?_[A-Za-z0-9_-]{8,}/.test(serialized)
-      || redactLocalText(serialized) !== serialized
-    ) {
-      return;
-    }
+    if (/\bgv(?:dev|cont|pair|tok|sess)?_[A-Za-z0-9_-]{8,}/.test(serialized)) return;
     const now = Date.now();
     this.db.transaction(() => {
       this.db.query('INSERT OR REPLACE INTO idempotency (key, method, response_json, created_at) VALUES (?, ?, ?, ?)')
@@ -2086,13 +2030,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       purgeSessionDeltaTracking: (sessionId) => { this.purgeSessionDeltaTracking(sessionId); },
       getSession: (sessionId) => this.getSession(sessionId),
       commitAtomic: (build) => { this.commitAtomic(build); },
-      getEffectiveSecrets: (secretValues) => this.effectiveRedactionSecrets(secretValues),
     };
   }
 
   /** Rewind a session's messages (tree-aware when branches exist), or clear all messages when `upToMessageId` is `null`. */
-  rewindSessionMessages(sessionId: string, upToMessageId: string | null, secretValues?: readonly string[]): number {
-    return treeDurable.rewindSessionMessagesWithBridge(this.treeDurableBridge, sessionId, upToMessageId, secretValues);
+  rewindSessionMessages(sessionId: string, upToMessageId: string | null): number {
+    return treeDurable.rewindSessionMessagesWithBridge(this.treeDurableBridge, sessionId, upToMessageId);
   }
 
   // -------------------------------------------------------------------------
@@ -2362,20 +2305,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   attachSessionWorkspace(sessionId: string, root: Omit<SessionWorkspaceRoot, 'attachedAt'> & { readonly attachedAt?: number | undefined }): SessionWorkspaceRoot { return treeDurable.attachSessionWorkspaceInDb(this.db, sessionId, root); }
   detachSessionWorkspace(sessionId: string, path: string): boolean { return treeDurable.detachSessionWorkspaceInDb(this.db, sessionId, path); }
   listSessionWorkspaces(sessionId: string): SessionWorkspaceRoot[] { return treeDurable.listSessionWorkspacesInDb(this.db, sessionId); }
-  deleteSession(sessionId: string, secretValues?: readonly string[]): void {
+  deleteSession(sessionId: string): void {
     this.flushStreamingDeltas();
     this.purgeSessionDeltaTracking(sessionId);
-    this.commitAtomic(() => {
-      treeDurable.scrubStreamingDeltasForSessionInDb(this.db, sessionId, this.effectiveRedactionSecrets(secretValues));
-      return { events: [{ sessionId, event: { type: 'session.deleted', sessionId } }] };
-    });
-  }
-
-  private effectiveRedactionSecrets(secretValues?: readonly string[]): readonly string[] | undefined {
-    const providerSecrets = this.secretValuesProvider?.();
-    if (!secretValues?.length) return providerSecrets;
-    if (!providerSecrets?.length) return secretValues;
-    return [...secretValues, ...providerSecrets];
+    this.commitAtomic(() => ({ events: [{ sessionId, event: { type: 'session.deleted', sessionId } }] }));
   }
 
   suspendTurn(input: treeDurable.SuspendTurnInput): TurnSuspensionRecord { return treeDurable.suspendTurnWithBridge(this.treeDurableBridge, input); }
@@ -2403,13 +2336,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   consumeTurnSignal(sessionId: string, signalName: string, deliveredAt?: number): TurnSignalRecord | undefined { return treeDurable.consumeTurnSignalInDb(this.db, sessionId, signalName, deliveredAt); }
   createCodemodeRun(input: treeDurable.CreateCodemodeRunInput): CodemodeRunRecord { return treeDurable.createCodemodeRunInDb(this.db, input); }
   getCodemodeRun(runId: string): CodemodeRunRecord | undefined { return treeDurable.getCodemodeRunInDb(this.db, runId); }
-  appendCodemodeJournalEntry(input: treeDurable.AppendCodemodeJournalEntryInput, secretValues?: readonly string[]): CodemodeJournalEntry { return treeDurable.appendCodemodeJournalEntryInDb(this.db, input, this.effectiveRedactionSecrets(secretValues)); }
+  appendCodemodeJournalEntry(input: treeDurable.AppendCodemodeJournalEntryInput): CodemodeJournalEntry { return treeDurable.appendCodemodeJournalEntryInDb(this.db, input); }
   listCodemodeJournalEntries(runId: string): CodemodeJournalEntry[] { return treeDurable.listCodemodeJournalEntriesInDb(this.db, runId); }
   completeCodemodeRun(runId: string, status?: Exclude<CodemodeRunStatus, 'running'>, completedAt?: number, sessionId?: string): CodemodeRunRecord | undefined { return treeDurable.completeCodemodeRunInDb(this.db, runId, status, completedAt, sessionId); }
   appendMessage(input: Omit<MessageRecord, 'createdAt' | 'updatedAt'> & { readonly createdAt?: number | undefined; readonly updatedAt?: number | undefined }): MessageRecord { return treeDurable.appendMessageWithBridge(this.treeDurableBridge, input); }
   getSessionTree(sessionId: string): treeDurable.SessionMessageTree { this.flushStreamingDeltas(); return treeDurable.getSessionTreeInDb(this.db, sessionId); }
-  switchSessionBranch(sessionId: string, targetLeafId: string, secretValues?: readonly string[]): treeDurable.SwitchSessionBranchResult { return treeDurable.switchSessionBranchWithBridge(this.treeDurableBridge, sessionId, targetLeafId, secretValues); }
-  saveBranchSummary(input: treeDurable.SaveBranchSummaryInput, secretValues?: readonly string[]): BranchSummaryRecord { return treeDurable.saveBranchSummaryInDb(this.db, input, this.effectiveRedactionSecrets(secretValues)); }
+  switchSessionBranch(sessionId: string, targetLeafId: string): treeDurable.SwitchSessionBranchResult { return treeDurable.switchSessionBranchWithBridge(this.treeDurableBridge, sessionId, targetLeafId); }
+  saveBranchSummary(input: treeDurable.SaveBranchSummaryInput): BranchSummaryRecord { return treeDurable.saveBranchSummaryInDb(this.db, input); }
   listBranchSummaries(sessionId: string): BranchSummaryRecord[] { return treeDurable.listBranchSummariesInDb(this.db, sessionId); }
   upsertAcpAgent(agent: Omit<AcpAgentRecord, 'updatedAt'> & { readonly updatedAt?: number | undefined }): AcpAgentRecord { return treeDurable.upsertAcpAgentInDb(this.db, agent); }
   getAcpAgent(id: string): AcpAgentRecord | undefined { return treeDurable.getAcpAgentInDb(this.db, id); }

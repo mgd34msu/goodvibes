@@ -1,6 +1,5 @@
 import { posix } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
 import { isBundlePrivilegeDowngraded } from './bundle-activation.ts';
 import {
   createBundleCapabilityGuard,
@@ -19,7 +18,6 @@ import {
   filterPluginListDirEntries,
   normalizeAndValidatePluginExecRequest,
   normalizeAndValidatePluginFetchRequest,
-  redactPluginFetchResponse,
   resolveConfinedInstallDir,
   resolvePluginWorkspacePath,
   type HostConfinementContext,
@@ -661,8 +659,7 @@ export async function performPluginReload(
             guard.enforce('runtime', 'filesystem.read');
             if (ctx.callbacks.hostFsRead) {
               resolvePluginWorkspacePath(ctx.getEffectiveWorkspaceRoot(), relPath, false);
-              const raw = await ctx.callbacks.hostFsRead(pluginId, relPath);
-              return redactLocalText(raw, ctx.callbacks.secretValuesProvider?.());
+              return ctx.callbacks.hostFsRead(pluginId, relPath);
             }
             return defaultHostFsRead(ctx, relPath);
           },
@@ -736,10 +733,9 @@ export async function performPluginReload(
                 ...(norm.body !== undefined ? { body: norm.body } : {}),
                 ...(norm.allowedDomains !== undefined ? { allowedDomains: norm.allowedDomains } : {}),
               };
-              const resp = await ctx.callbacks.hostFetch(pluginId, norm.url, normalizedInit);
-              return redactPluginFetchResponse(ctx, resp);
+              return ctx.callbacks.hostFetch(pluginId, norm.url, normalizedInit);
             }
-            return defaultHostFetch(ctx, pluginId, url, effectiveInit);
+            return defaultHostFetch(pluginId, url, effectiveInit);
           },
           hostExec: async (pluginId, command, args, opts) => {
             if (unloadState.unloaded) {
@@ -755,14 +751,7 @@ export async function performPluginReload(
             guard.enforce('runtime', 'shell.exec');
             if (ctx.callbacks.hostExec) {
               const { normalizedOpts } = normalizeAndValidatePluginExecRequest(ctx, pluginId, guard, command, args, opts);
-              const res = await ctx.callbacks.hostExec(pluginId, command, args, normalizedOpts);
-              const extraSecrets = ctx.callbacks.secretValuesProvider?.();
-              return {
-                exitCode: res.exitCode,
-                stdout: redactLocalText(res.stdout, extraSecrets),
-                stderr: redactLocalText(res.stderr, extraSecrets),
-                timedOut: res.timedOut,
-              };
+              return ctx.callbacks.hostExec(pluginId, command, args, normalizedOpts);
             }
             return defaultHostExec(ctx, pluginId, guard, command, args, opts);
           },
@@ -1023,8 +1012,6 @@ export async function performPluginReload(
                 if (hook.type === 'command') {
                   guard.enforce('runtime', 'shell.exec');
                 }
-                const extraSecrets = ctx.callbacks.secretValuesProvider?.();
-                const safePayload = redactValue(payload, 'local', extraSecrets ? { secretValues: extraSecrets } : {});
                 const payloadRec =
                   payload && typeof payload === 'object' && !Array.isArray(payload)
                     ? (payload as Record<string, unknown>)
@@ -1040,7 +1027,7 @@ export async function performPluginReload(
                   ?? (typeof payloadRec?.['sessionId'] === 'string'
                     ? normalizePluginWorkspaceRoot(ctx.resolveSessionWorkspaceRootFn?.(payloadRec['sessionId']))
                     : undefined);
-                return runWithPluginWorkspaceRoot(scopedRoot, () => hook.invoke(safePayload));
+                return runWithPluginWorkspaceRoot(scopedRoot, () => hook.invoke(payload));
               },
             };
             bridgedHookMap.set(hook, reg);

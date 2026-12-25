@@ -1,6 +1,5 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { redactLocalText } from '@goodvibes/redaction';
 import { unrefTimer } from '@goodvibes/contracts';
 
 /**
@@ -152,7 +151,6 @@ export class InboundMailSupervisor {
   constructor(
     private readonly db: Database,
     private readonly onNotice?: (notice: InboundTriageNotice) => void,
-    private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
     private readonly options?: InboundMailSupervisorOptions,
   ) {
     this.db.exec(`
@@ -277,7 +275,7 @@ export class InboundMailSupervisor {
       ? input.ttlMs
       : 7 * 24 * 3600_000;
     const expiresAt = now + Math.max(60_000, Math.min(ttl, 30 * 24 * 3600_000));
-    const label = redactLocalText(input.label.trim(), this.getExtraSecrets?.()).slice(0, MAX_EXPECTATION_TEXT_CHARS);
+    const label = input.label.trim().slice(0, MAX_EXPECTATION_TEXT_CHARS);
     if (!label) {
       throw new Error('Email expectation label cannot be empty');
     }

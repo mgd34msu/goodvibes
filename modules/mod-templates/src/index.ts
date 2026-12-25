@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, MOD_TEMPLATES_DDL } from '@goodvibes/contracts';
 import { rebuildTableSafely, runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
-import { redactLocalText } from '@goodvibes/redaction';
 
 const MOD_TEMPLATES_V2_REBUILD_SQL = `
   CREATE TABLE mod_templates_migrated (
@@ -100,7 +99,6 @@ export interface TemplateStoreOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
-  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
 }
 
 const MAX_TEMPLATE_INCLUDE_DEPTH = 3;
@@ -358,10 +356,6 @@ export class TemplateStore {
     this.ensureSchema();
   }
 
-  private extraSecrets(): readonly string[] | undefined {
-    return this.options?.getExtraSecrets?.();
-  }
-
   hasSessionsTable(): boolean {
     try {
       const row = this.db.query<{ name: string }, []>(
@@ -450,17 +444,12 @@ export class TemplateStore {
     readonly sessionId?: string | undefined;
   }): TemplateRecord {
     this.assertWritable(input.sessionId);
-    const extra = this.extraSecrets();
-    const name = redactLocalText(input.name.trim(), extra);
+    const name = input.name.trim();
     if (!name) throw new Error('Template name cannot be empty');
     if (name.length > MAX_TEMPLATE_NAME_CHARS) {
       throw new Error(`Template name exceeds maximum length (${MAX_TEMPLATE_NAME_CHARS} chars)`);
     }
     if (input.body.length > MAX_TEMPLATE_OUTPUT_CHARS) {
-      throw new Error(`Template body exceeds maximum size (${MAX_TEMPLATE_OUTPUT_CHARS} chars)`);
-    }
-    const safeBody = redactLocalText(input.body, extra);
-    if (safeBody.length > MAX_TEMPLATE_OUTPUT_CHARS) {
       throw new Error(`Template body exceeds maximum size (${MAX_TEMPLATE_OUTPUT_CHARS} chars)`);
     }
     const scope: TemplateScope = input.scope ?? (input.projectId ? 'project' : 'global');
@@ -503,14 +492,14 @@ export class TemplateStore {
         name = excluded.name,
         body = excluded.body,
         updated_at = excluded.updated_at
-    `).run(id, name, scope, projectId, safeBody, updatedAt);
+    `).run(id, name, scope, projectId, input.body, updatedAt);
 
     const globalExists = scope === 'project' && Boolean(
       this.db.query<{ id: string }, [string]>(
         "SELECT id FROM mod_templates WHERE scope = 'global' AND project_id = '' AND name = ?",
       ).get(name),
     );
-    const meta = parseTemplateFrontmatter(safeBody);
+    const meta = parseTemplateFrontmatter(input.body);
     return {
       id,
       name,
@@ -518,8 +507,8 @@ export class TemplateStore {
       ...(scope === 'project' ? { projectId, shadowsGlobal: globalExists } : {}),
       ...(meta.description ? { description: meta.description } : {}),
       ...(meta.argumentHint ? { argumentHint: meta.argumentHint } : {}),
-      body: safeBody,
-      variables: extractTemplateVariables(safeBody),
+      body: input.body,
+      variables: extractTemplateVariables(input.body),
       updatedAt,
     };
   }

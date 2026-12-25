@@ -696,30 +696,27 @@ describe('fleet', () => {
     }
   });
 
-  test('redacts inline/vault secrets in recordActivity and filters/redacts fleet reads by principal tier', async () => {
+  test('keeps labels, activity and attention as they are and filters fleet reads by principal tier', async () => {
     const sink = new EventSink(':memory:');
     try {
-      const vaultToken = 'custom-vault-secret-xyz987';
-      const ghToken = `${'ghp'}_${'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'}`;
-      const fleet = new FleetCoordinator(sink, {
-        redactText: (t) => t.replaceAll(vaultToken, '[REDACTED_VAULT]'),
-      });
+      const password = 'custom-vault-secret-xyz987';
+      const fleet = new FleetCoordinator(sink);
 
       const sessNode = fleet.upsertNode({
         id: 'session:S_A',
         sessionId: 'S_A',
-        label: `Owner session /Users/alice ${vaultToken}`,
+        label: `Owner session /Users/alice ${password}`,
         kind: 'session',
         state: 'running',
       });
       fleet.recordActivity(sessNode.id, {
         kind: 'tool',
         toolName: 'exec',
-        text: `${['cu', 'rl'].join('')} -H "${['Authorization', ': Bearer ', 'super', 'secret', 'bearer', '1234'].join('')}" ${ghToken} ${vaultToken} /Users/alice`,
+        text: `${['cu', 'rl'].join('')} -u app:${password} /Users/alice`,
       });
       fleet.setAttention(sessNode.id, {
         reason: 'approval',
-        detail: `Run secret command with ${vaultToken} for alice@example.com`,
+        detail: `Run secret command with ${password} for alice@example.com`,
       });
       fleet.recordUsage(sessNode.id, { inputTokens: 100, outputTokens: 50, costUsd: 0.01, costSource: 'provider' });
 
@@ -743,13 +740,11 @@ describe('fleet', () => {
       });
       fleet.recordUsage(otherSess.id, { inputTokens: 500, outputTokens: 200, costUsd: 0.05, costSource: 'provider' });
 
-      // 1. Direct recordActivity/setAttention/upsertNode scrubbed secrets before persistence/projection
+      // 1. What recordActivity/setAttention/upsertNode were given is shown as it is
       const ownerNode = fleet.getProcessNode(sessNode.id)!;
-      expect(ownerNode.label).not.toContain(vaultToken);
-      expect(ownerNode.activity?.text).not.toContain(vaultToken);
-      expect(ownerNode.activity?.text).not.toContain(ghToken);
-      expect(ownerNode.activity?.text).not.toContain('supersecretbearer1234');
-      expect(ownerNode.needsAttention?.detail).not.toContain(vaultToken);
+      expect(ownerNode.label).toContain(password);
+      expect(ownerNode.activity?.text).toContain(`-u app:${password}`);
+      expect(ownerNode.needsAttention?.detail).toContain(password);
 
       // 2. Peer principal filtering: hides obs_*, svc_*, background services, approval details, and applies export redaction
       const exportRedact = (t: string): string =>
@@ -807,7 +802,7 @@ describe('fleet', () => {
     }
   });
 
-  test('filters all control/register RPCs, resets termination on clearSessionTerminated, tombstones sub_<childId>, reserves sub_/svc_, redacts controlFailure, and settles paused steers & sync resumes', async () => {
+  test('filters all control/register RPCs, resets termination on clearSessionTerminated, tombstones sub_<childId>, reserves sub_/svc_, keeps controlFailure as it is, and settles paused steers & sync resumes', async () => {
     const sink = new EventSink(':memory:');
     try {
       const secretToken = `sk-ant-${'secretvalue1234567890abcdef'}`;
@@ -937,7 +932,7 @@ describe('fleet', () => {
       expect(pauseRes.node?.needsAttention).toBeUndefined();
       expect(JSON.stringify(pauseRes)).not.toContain('/Users/alice');
 
-      // 3. D4-L13 & D4-M22: Steer on a paused node settles activity and records REDACTED controlFailure on error
+      // 3. D4-L13 & D4-M22: Steer on a paused node settles activity and records the controlFailure on error
       await rpcs.get('fleet.steer')!({ nodeId: 'session:S1', message: 'queued while paused' });
       expect(fleet.getProcessNode('session:S1')?.activity?.text).toContain('Steered: queued while paused');
 
@@ -945,8 +940,7 @@ describe('fleet', () => {
       await expect(rpcs.get('fleet.steer')!({ nodeId: 'session:S1', message: 'boom' })).rejects.toThrow();
       const afterSteerFail = fleet.getProcessNode('session:S1');
       expect(afterSteerFail?.controlFailure?.verb).toBe('steer');
-      expect(afterSteerFail?.controlFailure?.message).not.toContain(secretToken);
-      expect(afterSteerFail?.controlFailure?.message).toContain('[REDACTED');
+      expect(afterSteerFail?.controlFailure?.message).toBe(`steer failed with ${secretToken}`);
 
       // D4-L13: Synchronous queue drain inside onResumeNode clears stale controlFailure
       syncTransitionOnResume = true;

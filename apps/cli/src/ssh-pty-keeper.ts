@@ -1,11 +1,9 @@
-import { redactLocalText, StreamingSecretScrubber } from '@goodvibes/redaction';
 import type { RemotePtyOpenOptions, SshNotification, SshToolShimClient } from './ssh-remote.ts';
 
 /**
  * Persistent detached per-PTY remote keeper over SSH with a 4 MiB circular replay ring,
  * monotonic byte-sequence cursor (`seq`), mode-0700 per-user socket dir, mode-0600 Unix
- * domain sockets, `SO_PEERCRED` / `getpeereid` UID verification, idle TTL cleanup, and
- * mandatory client-side secret redaction via `@goodvibes/redaction`.
+ * domain sockets, `SO_PEERCRED` / `getpeereid` UID verification, and idle TTL cleanup.
  */
 
 export const PTY_KEEPER_REPLAY_MAX_BYTES = 4 * 1024 * 1024;
@@ -89,33 +87,6 @@ export function validateKeeperPtyId(ptyId: string): string {
     );
   }
   return trimmed;
-}
-
-/**
- * Scrub a whole replayed PTY buffer before returning or displaying it to callers.
- */
-export function scrubRemotePtyReplay(
-  text: string,
-  extraSecrets?: readonly string[],
-): string {
-  if (!text) return '';
-  return redactLocalText(text, extraSecrets);
-}
-
-/**
- * Scrub an incremental PTY stream chunk using a per-PTY `StreamingSecretScrubber`
- * (falling back to `redactLocalText` if no scrubber instance is supplied).
- */
-export function scrubRemotePtyChunk(
-  text: string,
-  scrubber?: StreamingSecretScrubber,
-  extraSecrets?: readonly string[],
-): string {
-  if (!text) return '';
-  if (scrubber) {
-    return scrubber.push(text);
-  }
-  return redactLocalText(text, extraSecrets);
 }
 
 /**
@@ -1010,7 +981,6 @@ export const PYTHON_SSH_PTY_KEEPER_DISPATCH = `
 
 interface ActivePtyAttachment {
   readonly ptyId: string;
-  readonly scrubber: StreamingSecretScrubber;
   readonly onData?: ((chunk: string, seq: number) => void) | undefined;
   readonly onExit?: ((exitCode: number | null, seq: number) => void) | undefined;
   lastSeq: number;
@@ -1018,29 +988,15 @@ interface ActivePtyAttachment {
 
 /**
  * TypeScript client for persistent detached remote SSH PTYs.
- * ALWAYS scrubs all replayed and live-streamed PTY chunks through `@goodvibes/redaction`
- * (`redactLocalText` + `StreamingSecretScrubber`) BEFORE returning or emitting to callers.
  */
 export class SshPersistentPtyClient {
   private readonly attachments = new Map<string, ActivePtyAttachment>();
   private readonly unsubNotifications: () => void;
-  private readonly secretValuesProvider?: (() => readonly string[]) | undefined;
 
-  constructor(
-    private readonly sshClient: SshToolShimClient,
-    options?: {
-      readonly secretValuesProvider?: (() => readonly string[]) | undefined;
-    },
-  ) {
-    this.secretValuesProvider = options?.secretValuesProvider;
+  constructor(private readonly sshClient: SshToolShimClient) {
     this.unsubNotifications = this.sshClient.onNotification((note) => {
       this.handleNotification(note);
     });
-  }
-
-  private getExtraSecrets(): readonly string[] | undefined {
-    const vals = this.secretValuesProvider?.();
-    return vals && vals.length > 0 ? vals : undefined;
   }
 
   private handleNotification(note: SshNotification): void {
@@ -1053,9 +1009,8 @@ export class SshPersistentPtyClient {
         ? note.params['seq']
         : att.lastSeq;
       att.lastSeq = seq;
-      const scrubbed = scrubRemotePtyChunk(rawData, att.scrubber, this.getExtraSecrets());
-      if (scrubbed.length > 0) {
-        att.onData?.(scrubbed, seq);
+      if (rawData.length > 0) {
+        att.onData?.(rawData, seq);
       }
       return;
     }
@@ -1067,10 +1022,6 @@ export class SshPersistentPtyClient {
         ? note.params['seq']
         : att.lastSeq;
       att.lastSeq = seq;
-      const flushed = att.scrubber.flush();
-      if (flushed.length > 0) {
-        att.onData?.(flushed, seq);
-      }
       const exitCode = typeof note.params['exitCode'] === 'number' ? note.params['exitCode'] : null;
       att.onExit?.(exitCode, seq);
     }
@@ -1119,22 +1070,10 @@ export class SshPersistentPtyClient {
     const stream = options?.stream ?? true;
     const fromSeq = options?.fromSeq !== undefined ? Math.max(0, Math.floor(options.fromSeq)) : 0;
 
-    // Flush and replace any existing local attachment scrubber before re-attaching
-    const prev = this.attachments.get(safeId);
-    if (prev) {
-      const rem = prev.scrubber.flush();
-      if (rem.length > 0) prev.onData?.(rem, prev.lastSeq);
-      this.attachments.delete(safeId);
-    }
-
-    const extraSecrets = this.getExtraSecrets();
-    const scrubber = new StreamingSecretScrubber(
-      extraSecrets ? { secretValues: extraSecrets } : undefined,
-    );
+    this.attachments.delete(safeId);
     if (stream) {
       this.attachments.set(safeId, {
         ptyId: safeId,
-        scrubber,
         onData: options?.onData,
         onExit: options?.onExit,
         lastSeq: fromSeq,
@@ -1152,13 +1091,9 @@ export class SshPersistentPtyClient {
       if (att && typeof raw.seq === 'number') {
         att.lastSeq = raw.seq;
       }
-      const scrubbedReplay = scrubRemotePtyReplay(
-        typeof raw.replay === 'string' ? raw.replay : '',
-        extraSecrets,
-      );
       return {
         ...raw,
-        replay: scrubbedReplay,
+        replay: typeof raw.replay === 'string' ? raw.replay : '',
       };
     } catch (err) {
       this.attachments.delete(safeId);
@@ -1168,12 +1103,7 @@ export class SshPersistentPtyClient {
 
   async detach(ptyId: string, signal?: AbortSignal): Promise<{ readonly detached: boolean; readonly ptyId: string }> {
     const safeId = validateKeeperPtyId(ptyId);
-    const att = this.attachments.get(safeId);
-    if (att) {
-      const flushed = att.scrubber.flush();
-      if (flushed.length > 0) att.onData?.(flushed, att.lastSeq);
-      this.attachments.delete(safeId);
-    }
+    this.attachments.delete(safeId);
     return await this.sshClient.invokeTool('pty_detach', { ptyId: safeId }, signal) as {
       readonly detached: boolean;
       readonly ptyId: string;
@@ -1218,9 +1148,8 @@ export class SshPersistentPtyClient {
       },
       signal,
     ) as PersistentPtyReadResult;
-    const extraSecrets = this.getExtraSecrets();
     return {
-      data: scrubRemotePtyReplay(typeof raw?.data === 'string' ? raw.data : '', extraSecrets),
+      data: typeof raw?.data === 'string' ? raw.data : '',
       seq: typeof raw?.seq === 'number' ? raw.seq : 0,
       exited: Boolean(raw?.exited),
       exitCode: typeof raw?.exitCode === 'number' ? raw.exitCode : null,
@@ -1234,22 +1163,13 @@ export class SshPersistentPtyClient {
 
   async close(ptyId: string, signal?: AbortSignal): Promise<{ readonly closed: boolean }> {
     const safeId = validateKeeperPtyId(ptyId);
-    const att = this.attachments.get(safeId);
-    if (att) {
-      const flushed = att.scrubber.flush();
-      if (flushed.length > 0) att.onData?.(flushed, att.lastSeq);
-      this.attachments.delete(safeId);
-    }
+    this.attachments.delete(safeId);
     return await this.sshClient.invokeTool('pty_close', { ptyId: safeId }, signal) as {
       readonly closed: boolean;
     };
   }
 
   dispose(): void {
-    for (const att of this.attachments.values()) {
-      const flushed = att.scrubber.flush();
-      if (flushed.length > 0) att.onData?.(flushed, att.lastSeq);
-    }
     this.attachments.clear();
     this.unsubNotifications();
   }

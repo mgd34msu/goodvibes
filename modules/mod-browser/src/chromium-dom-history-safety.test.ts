@@ -572,7 +572,7 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
     expect(guard.redact('Save 10% off — total $742.00', 's1', 'p1')).toBe('Save 10% off — total $742.00');
   });
 
-  test('H-4 & L-1: all history readers take sign-in and tracking data out of links and titles, keep the rest, and decode Safari XML entities', () => {
+  test('H-4 & L-1: all history readers give links and titles whole and decode Safari XML entities', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-hist-h4-l1-'));
     try {
       // Chromium history + bookmarks
@@ -616,11 +616,11 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
         bookmarksPath: chromeBmPath,
       });
       expect(chromeItems.length).toBe(3);
-      expect(JSON.stringify(chromeItems)).not.toContain('SYNTH_');
-      expect(chromeItems.find((i) => i.domain === 'shop.example.test')).toMatchObject({
-        url: 'https://shop.example.test/#/search?keyword=lamp&author=Smith',
-        title: 'https://shop.example.test/list?keyword=lamp#results',
-      });
+      expect(chromeItems.map((i) => [i.url, i.title]).sort()).toEqual([
+        ['https://app.example.test/oauth/callback?code=SYNTH_CHROME_URL', 'https://app.example.test/oauth/callback?code=SYNTH_CHROME_TITLE&state=st1#frag1'],
+        ['https://s3.amazonaws.com/b/r.pdf?X-Amz-Signature=SYNTH_BM_URL', 'https://s3.amazonaws.com/b/r.pdf?X-Amz-Signature=SYNTH_BM_SIG'],
+        ['https://shop.example.test/#/search?keyword=lamp&author=Smith', 'https://shop.example.test/list?keyword=lamp&utm_source=mail#results'],
+      ]);
 
       // Firefox history + bookmarks
       const ffPath = join(dir, 'places.sqlite');
@@ -648,7 +648,9 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
         historyDbPath: ffPath,
       });
       expect(ffItems.length).toBe(2);
-      for (const secret of ['SYNTH_FF_', '849201']) expect(JSON.stringify(ffItems)).not.toContain(secret);
+      for (const whole of ['sid=SYNTH_FF_URL', 'sid=SYNTH_FF_HIST_TITLE&otp=849201#fffrag', 'key=SYNTH_FF_BM_TITLE#ffbmfrag']) {
+        expect(JSON.stringify(ffItems)).toContain(whole);
+      }
 
       // Safari history + XML Bookmarks.plist (L-1 entity decoding!)
       const safariHistPath = join(dir, 'History.db');
@@ -683,11 +685,12 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
       });
       expect(safariItems.length).toBe(2);
       const safariHist = safariItems.find((i) => i.source === 'history')!;
-      expect(safariHist).toMatchObject({ url: 'https://example.test/safari/callback', title: 'https://example.test/safari/callback#sfrag' });
+      expect(safariHist).toMatchObject({
+        url: 'https://example.test/safari/callback?code=SYNTH_SAFARI_URL',
+        title: 'https://example.test/safari/callback?code=SYNTH_SAFARI_TITLE&state=s2#sfrag',
+      });
       const safariBm = safariItems.find((i) => i.source === 'bookmark')!;
-      expect(safariBm.url).toBe('https://example.test/path?a=1&b=2');
-      expect(safariBm.url).not.toContain('amp=');
-      expect(safariBm.url).not.toContain('SYNTH_PLIST_SECRET');
+      expect(safariBm.url).toBe('https://example.test/path?a=1&b=2&token=SYNTH_PLIST_SECRET');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -754,28 +757,6 @@ describe('mod-browser containment, DOM activation/mutation guards, card guard pa
     expect(keyCanSubmit('Shift+Spacebar', true)).toBe(true);
     expect(keyCanSubmit('spacebar', true)).toBe(true);
     expect(keyCanSubmit('Spacebar', false)).toBe(false);
-  });
-
-  test('DefaultCardFieldGuard redacts generic Luhn PANs adjacent to expiry/CVV/item digits without corrupting IPv4', () => {
-    const guard = new DefaultCardFieldGuard();
-    const panSpaced = ['4111', '1111', '1111', '1111'].join(' ');
-    const panDashed = ['4111', '1111', '1111', '1111'].join('-');
-    const panRaw = ['4111', '1111', '1111', '1111'].join('');
-    const panPct = ['4111', '1111', '1111', '1111'].join('%20');
-    const samples = [
-      `${panSpaced} 12/28`,
-      `${panSpaced} 742`,
-      `${panDashed} 08/29 742`,
-      `${panRaw} 12/28 742`,
-      `${panPct}%2012%2F28`,
-      `Card 1 ${panSpaced}`,
-    ];
-    for (const sample of samples) {
-      const out = guard.redact(sample);
-      expect(out).toMatch(/\[REDACTED_CARD(?:_FIELD)?\]/);
-      expect(out).not.toContain('4111');
-    }
-    expect(guard.redact('Host 192.168.100.100 ready')).toBe('Host 192.168.100.100 ready');
   });
 
   test('taintLedger records redirected URLs, non-sensitive control values, selectors, and scrubbed contained-page metadata', async () => {

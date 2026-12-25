@@ -8,7 +8,7 @@ import type { DecisionLog } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_OBSERVE_MIGRATIONS } from './migrations.ts';
 import { platformDecisionRegistry } from '@goodvibes/policy';
-import { redactExportText, redactLocalText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
+import { redactLocalText, redactLogText, redactValue, type ExportRedactionContext } from '@goodvibes/redaction';
 import {
   computeJudgmentAccuracy,
   computeJudgmentDrift,
@@ -350,7 +350,7 @@ export class ObserveService {
     return { id };
   }
 
-  private buildExportRedactionContext(): ExportRedactionContext {
+  private buildLogRedactionContext(): ExportRedactionContext {
     let currentUser: string | undefined;
     try { currentUser = userInfo().username; } catch { /* ignore */ }
     return {
@@ -391,13 +391,13 @@ export class ObserveService {
         attributes: {},
       };
     }
-    const redactionCtx = this.buildExportRedactionContext();
+    const redactionCtx = this.buildLogRedactionContext();
     const record: ObserveSpanRecord = {
       id: `spn_${randomUUID().slice(0, 10)}`,
       traceId: validTraceId,
       spanId: validSpanId,
       ...(validParentSpanId ? { parentSpanId: validParentSpanId } : {}),
-      name: redactExportText(input.name, redactionCtx).slice(0, 128),
+      name: redactLogText(input.name, redactionCtx).slice(0, 128),
       kind: input.kind,
       startTimeMs,
       endTimeMs,
@@ -568,7 +568,7 @@ export class ObserveService {
       usage7d: this.summary(168),
       otlp: this.getOtlpStatus(),
     };
-    return redactValue(raw, 'export', this.buildExportRedactionContext()) as Record<string, unknown>;
+    return redactValue(raw, 'log', this.buildLogRedactionContext()) as Record<string, unknown>;
   }
 
   private buildOtlpDeltaMetricsPayload(params: OtlpDeltaMetricsParams): Record<string, unknown> {
@@ -576,7 +576,7 @@ export class ObserveService {
       params,
       this.otlp.getConfig().serviceName,
       GOODVIBES_VERSION,
-      this.buildExportRedactionContext(),
+      this.buildLogRedactionContext(),
     );
   }
 
@@ -903,7 +903,7 @@ export function createObserveModule(
       ctx.registerRpc({
         method: 'support.bundle',
         riskClass: 'read',
-        description: 'Generate an export-tier redacted diagnostic support bundle',
+        description: 'Generate a diagnostic support bundle without passwords, home folder and user name',
         inputSchema: z.object({ note: z.string().max(1000).optional() }).optional(),
         handler: async (p) => ({ bundle: requireActiveSvc().exportSupportBundle(p?.note) }),
       });

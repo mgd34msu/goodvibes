@@ -5,7 +5,7 @@ import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contr
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_HOOKS_MIGRATIONS } from './migrations.ts';
-import { putBackHidden, redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpUrl,
   assertSafeServiceBaseUrl,
@@ -103,7 +103,7 @@ export function maskHookUrl(rawUrl: string): string {
   }
 }
 
-function scrubHookErrorMessage(rawMessage: string, hookUrl: string, extra?: readonly string[]): string {
+function scrubHookErrorMessage(rawMessage: string, hookUrl: string): string {
   const urlSecrets: string[] = [];
   const trimmedUrl = hookUrl.trim();
   if (trimmedUrl.length >= 4) urlSecrets.push(trimmedUrl);
@@ -137,7 +137,7 @@ function scrubHookErrorMessage(rawMessage: string, hookUrl: string, extra?: read
     const candidate = trailing ? match.slice(0, -trailing.length) : match;
     return `${maskHookUrl(candidate)}${trailing}`;
   });
-  return redactLocalText(maskedUrls, [...urlSecrets, ...(extra ?? [])]);
+  return redactKnownValues(maskedUrls, urlSecrets);
 }
 
 export interface HookRule {
@@ -476,7 +476,6 @@ export class HookChainEngine {
   private readonly db?: Database | undefined;
   private readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
   private readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
-  private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   private readonly secretStore?: HookSecretStore | undefined;
   private readonly requireOsContainment?: (() => boolean) | undefined;
   private readonly memoryTraces: HookTraceRecord[] = [];
@@ -487,7 +486,6 @@ export class HookChainEngine {
     options?: {
       readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
       readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
-      readonly getExtraSecrets?: (() => readonly string[]) | undefined;
       readonly secretStore?: HookSecretStore | undefined;
       readonly requireOsContainment?: (() => boolean) | undefined;
     },
@@ -495,7 +493,6 @@ export class HookChainEngine {
     this.db = db;
     this.isNeverRun = options?.isNeverRun;
     this.judgmentPort = options?.judgmentPort;
-    this.getExtraSecrets = options?.getExtraSecrets;
     this.secretStore = options?.secretStore;
     this.requireOsContainment = options?.requireOsContainment;
     if (db) {
@@ -535,15 +532,11 @@ export class HookChainEngine {
     }
   }
 
-  private extraSecrets(): readonly string[] | undefined {
-    return this.getExtraSecrets?.();
-  }
-
   private recordTrace(entry: Omit<HookTraceRecord, 'id' | 'createdAt'>): void {
     const rec: HookTraceRecord = {
       id: `htr_${randomUUID().slice(0, 10)}`,
       ...entry,
-      ...(entry.detail ? { detail: redactLocalText(entry.detail, this.extraSecrets()).slice(0, 300) } : {}),
+      ...(entry.detail ? { detail: entry.detail.slice(0, 300) } : {}),
       createdAt: Date.now(),
     };
     if (this.db) {
@@ -846,14 +839,9 @@ export class HookChainEngine {
         return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
       }
 
-      const extra = this.extraSecrets();
       const effectiveInput: Readonly<Record<string, unknown>> | undefined = updatedInput
         ? { ...(context?.input ?? {}), ...updatedInput }
         : context?.input;
-      const redactedSummary = context?.summary !== undefined ? redactLocalText(context.summary, extra) : undefined;
-      const redactedInput = effectiveInput !== undefined
-        ? (redactValue(effectiveInput, 'local', extra ? { secretValues: extra } : {}) as Record<string, unknown>)
-        : undefined;
 
       if (rule.runner === 'command') {
         const command = rule.command?.trim();
@@ -867,7 +855,7 @@ export class HookChainEngine {
         try {
           cwd = assertSafeWorkspaceDir(context?.cwd || process.cwd());
         } catch (err) {
-          const reason = redactLocalText(err instanceof Error ? err.message : 'Invalid hook workspace directory', extra);
+          const reason = err instanceof Error ? err.message : 'Invalid hook workspace directory';
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: Date.now() - t0, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `Hook command refused: ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
         }
@@ -880,20 +868,18 @@ export class HookChainEngine {
           stage,
           toolName,
           ...(context?.sessionId !== undefined ? { sessionId: context.sessionId } : {}),
-          ...(redactedSummary !== undefined ? { summary: redactedSummary } : {}),
+          ...(context?.summary !== undefined ? { summary: context.summary } : {}),
           ...(context?.effectClass !== undefined ? { effectClass: context.effectClass } : {}),
           ...(context?.eventPath !== undefined ? { eventPath: context.eventPath } : {}),
         };
-        // A command that may change the input gets the real one, or its change would save `[REDACTED]`.
-        const hookInput = stage.startsWith('pre-') ? effectiveInput : redactedInput;
         const fullPayloadJson = JSON.stringify({
           ...basePayloadObj,
-          ...(hookInput !== undefined ? { input: hookInput } : {}),
+          ...(effectiveInput !== undefined ? { input: effectiveInput } : {}),
         });
         const stdinPayloadJson = Buffer.byteLength(fullPayloadJson, 'utf8') <= 60_000
           ? fullPayloadJson
           : JSON.stringify({ ...basePayloadObj, inputTruncated: true });
-        const inputEnvJson = hookInput !== undefined ? JSON.stringify(hookInput) : undefined;
+        const inputEnvJson = effectiveInput !== undefined ? JSON.stringify(effectiveInput) : undefined;
         const safeInputEnv = inputEnvJson && Buffer.byteLength(inputEnvJson, 'utf8') <= 32_768 ? inputEnvJson : undefined;
         const boundary: 'host-allowed' | 'required' = this.requireOsContainment?.() ? 'required' : 'host-allowed';
         const runCmd = async (signal: AbortSignal) => (context?.commandRunner ?? runHookCommandWithStdin)(
@@ -943,7 +929,7 @@ export class HookChainEngine {
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
             continue;
           }
-          const reason = redactLocalText(err instanceof Error ? err.message : 'Hook command execution failed', extra).slice(0, 300);
+          const reason = (err instanceof Error ? err.message : 'Hook command execution failed').slice(0, 300);
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `Hook command execution failed (fail-closed): ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
         } finally {
@@ -967,7 +953,7 @@ export class HookChainEngine {
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
         }
         if (res.exitCode !== 0) {
-          const reason = redactLocalText((res.stderr || res.stdout || rule.message).trim(), extra).slice(0, 300);
+          const reason = (res.stderr || res.stdout || rule.message).trim().slice(0, 300);
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
         }
@@ -984,15 +970,15 @@ export class HookChainEngine {
         }
         if (richParsed.kind === 'ok') {
           const rich = richParsed.value;
-          if (rich.additionalContext) additionalContext.push(redactLocalText(rich.additionalContext, extra));
+          if (rich.additionalContext) additionalContext.push(rich.additionalContext);
           if (rich.updatedInput) updatedInput = { ...(updatedInput ?? {}), ...rich.updatedInput };
           if (rich.decision === 'deny' || rich.allow === false) {
-            const reason = redactLocalText(rich.reason ?? rule.message, extra);
+            const reason = rich.reason ?? rule.message;
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
             return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
           }
           if (rich.decision === 'ask') {
-            const reason = redactLocalText(rich.reason ?? rule.message, extra);
+            const reason = rich.reason ?? rule.message;
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'ask', durationMs: dur, detail: reason });
             pendingAsk ??= { ruleName: rule.name, reason };
             continue;
@@ -1045,7 +1031,7 @@ export class HookChainEngine {
           }
         } catch (err) {
           const dur = Date.now() - t0;
-          const reason = scrubHookErrorMessage(err instanceof Error ? err.message : 'Hook HTTP URL rejected', url, extra).slice(0, 300);
+          const reason = scrubHookErrorMessage(err instanceof Error ? err.message : 'Hook HTTP URL rejected', url).slice(0, 300);
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook URL blocked (fail-closed): ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
         }
@@ -1068,10 +1054,10 @@ export class HookChainEngine {
           stage,
           toolName,
           sessionId: context?.sessionId,
-          summary: redactedSummary,
+          summary: context?.summary,
           effectClass: context?.effectClass,
           eventPath: context?.eventPath,
-          ...(redactedInput !== undefined ? { input: redactedInput } : {}),
+          ...(effectiveInput !== undefined ? { input: effectiveInput } : {}),
         });
         const invokeHttp = async (safeDest: ResolvedDestination, signal: AbortSignal): Promise<Response> => {
           if (signal.aborted) {
@@ -1133,7 +1119,7 @@ export class HookChainEngine {
               this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
               continue;
             }
-            const reason = scrubHookErrorMessage(err instanceof Error ? err.message : 'Hook HTTP URL rejected', url, extra).slice(0, 300);
+            const reason = scrubHookErrorMessage(err instanceof Error ? err.message : 'Hook HTTP URL rejected', url).slice(0, 300);
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
             return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook URL blocked (fail-closed): ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
           }
@@ -1159,7 +1145,7 @@ export class HookChainEngine {
               this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
               continue;
             }
-            const reason = scrubHookErrorMessage(err instanceof Error ? err.message : 'HTTP hook request failed', url, extra).slice(0, 300);
+            const reason = scrubHookErrorMessage(err instanceof Error ? err.message : 'HTTP hook request failed', url).slice(0, 300);
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
             return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook request failed (fail-closed): ${reason}`, ...(additionalContext.length ? { additionalContext } : {}) };
           }
@@ -1194,7 +1180,7 @@ export class HookChainEngine {
                 this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: bodyDur, detail: 'Hook removed while executing' });
                 continue;
               }
-              const detail = scrubHookErrorMessage(err instanceof Error ? err.message : 'Malformed or oversized JSON from HTTP hook', url, extra);
+              const detail = scrubHookErrorMessage(err instanceof Error ? err.message : 'Malformed or oversized JSON from HTTP hook', url);
               this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: bodyDur, detail });
               return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `HTTP hook returned invalid JSON response: ${detail}`, ...(additionalContext.length ? { additionalContext } : {}) };
             }
@@ -1215,24 +1201,15 @@ export class HookChainEngine {
               return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: validated.reason, ...(additionalContext.length ? { additionalContext } : {}) };
             }
             const data = validated.value;
-            if (data.additionalContext) additionalContext.push(redactLocalText(data.additionalContext, extra));
-            if (data.updatedInput) {
-              // A web address gets the input with its secrets hidden, so they have to go back into what it changed.
-              const put = putBackHidden(data.updatedInput, effectiveInput, redactedInput, extra);
-              if (!put) {
-                const reason = `Hook "${rule.name}" changed text with hidden values, and it is not clear which value belongs where (fail-closed)`;
-                this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
-                return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
-              }
-              updatedInput = { ...(updatedInput ?? {}), ...(put.value as Record<string, unknown>) };
-            }
+            if (data.additionalContext) additionalContext.push(data.additionalContext);
+            if (data.updatedInput) updatedInput = { ...(updatedInput ?? {}), ...data.updatedInput };
             if (data.allow === false || data.decision === 'deny') {
-              const reason = redactLocalText(data.reason ?? rule.message, extra);
+              const reason = data.reason ?? rule.message;
               this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
               return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
             }
             if (data.decision === 'ask') {
-              const reason = redactLocalText(data.reason ?? rule.message, extra);
+              const reason = data.reason ?? rule.message;
               this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'ask', durationMs: dur, detail: reason });
               pendingAsk ??= { ruleName: rule.name, reason };
               continue;
@@ -1280,16 +1257,16 @@ export class HookChainEngine {
           'Prompt hook evaluation timed out',
         );
         try {
-          const updatedInputSummary = updatedInput !== undefined && redactedInput !== undefined
-            ? JSON.stringify(redactedInput).slice(0, 2_000)
+          const updatedInputSummary = updatedInput !== undefined
+            ? JSON.stringify(effectiveInput).slice(0, 2_000)
             : undefined;
           const promptSummary = updatedInputSummary !== undefined
-            ? (redactedSummary ? `${redactedSummary}\nUpdated input: ${updatedInputSummary}` : `Updated input: ${updatedInputSummary}`)
-            : (redactedSummary ?? '');
+            ? (context?.summary ? `${context.summary}\nUpdated input: ${updatedInputSummary}` : `Updated input: ${updatedInputSummary}`)
+            : (context?.summary ?? '');
           const run = await hookContractSearchBattery.run(
             port,
             {
-              ruleDescription: redactLocalText(rule.message, extra),
+              ruleDescription: rule.message,
               toolName,
               summary: promptSummary,
             },
@@ -1413,7 +1390,6 @@ export function createHooksModule(
   options?: {
     readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
-    readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly secretStore?: HookSecretStore | undefined;
     readonly requireOsContainment?: (() => boolean) | undefined;
   },

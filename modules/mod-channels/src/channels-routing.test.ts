@@ -512,20 +512,16 @@ describe('mod-channels', () => {
     }
   });
 
-  test('Telegram blocks labeled/punctuated CVV & PAN from payments and persistence; async stop() races leak zero sockets/streams', async () => {
+  test('Telegram offers what the owner writes to an open purchase first, and what it leaves arrives as written; async stop() races leak zero sockets/streams', async () => {
     const db = new Database(':memory:');
     try {
-      // 1. P1-1: Telegram poll drops labeled CVV, trailing-punctuated CVV, and raw PAN before onPaymentReplyOffer AND receiveInbound
+      // 1. Numbers are ordinary messages, too
       const paymentOffers: string[] = [];
-      const tgUpdates = [
-        { update_id: 200, message: { chat: { id: 777, type: 'private' }, from: { id: 777, username: 'owner' }, text: '742.' } },
-        { update_id: 201, message: { chat: { id: 777, type: 'private' }, from: { id: 777, username: 'owner' }, text: '742!' } },
-        { update_id: 202, message: { chat: { id: 777, type: 'private' }, from: { id: 777, username: 'owner' }, text: 'My CVV is 742' } },
-        { update_id: 203, message: { chat: { id: 777, type: 'private' }, from: { id: 777, username: 'owner' }, text: '742 is the security code' } },
-        { update_id: 204, message: { chat: { id: 777, type: 'private' }, from: { id: 777, username: 'owner' }, text: 'cvc2: 742' } },
-        { update_id: 205, message: { chat: { id: 777, type: 'private' }, from: { id: 777, username: 'owner' }, text: '0000 1111 2222 3333' } },
-        { update_id: 206, message: { chat: { id: 777, type: 'private' }, from: { id: 777, username: 'owner' }, text: 'Yes, approve order' } },
-      ];
+      const written = ['742', 'My CVV is 742', '0000 1111 2222 3333', 'Yes, approve order'];
+      const tgUpdates = written.map((text, i) => ({
+        update_id: 203 + i,
+        message: { chat: { id: 777, type: 'private' }, from: { id: 777, username: 'owner' }, text },
+      }));
       const mgr = new ChannelManager(db, undefined, undefined, {
         secretResolver: (k) => (k === 'TELEGRAM_BOT_TOKEN' ? '123456:ABCDEF_ghijklmnop' : undefined),
         fetchImpl: (async () => Response.json({ ok: true, result: tgUpdates })) as unknown as typeof fetch,
@@ -536,13 +532,8 @@ describe('mod-channels', () => {
       });
       const tgCh = mgr.upsertProfile({ kind: 'telegram', label: 'Owner TG R3', target: '777' });
       const ingested = await mgr.pollTelegramUpdates(tgCh.id);
-      expect(paymentOffers).toEqual(['Yes, approve order']);
-      expect(ingested.map((m) => m.content)).toEqual(['Yes, approve order']);
-      // Verify sensitive codes were NEVER persisted in mod_channel_messages
-      const persisted = db.query<{ content: string }, [string]>(
-        'SELECT content FROM mod_channel_messages WHERE channel_id = ?',
-      ).all(tgCh.id);
-      expect(persisted.map((r) => r.content)).toEqual(['Yes, approve order']);
+      expect(paymentOffers).toEqual(written);
+      expect(ingested.map((m) => m.content)).toEqual(written);
       expect(mgr.offsets.getOffset(tgCh.id)).toBe(207);
       mgr.dispose();
 
@@ -865,111 +856,6 @@ describe('mod-channels', () => {
       const okWa = mgr.upsertProfile({ kind: 'whatsapp', label: 'Good WA', target: '123456789012345:+15550001111' });
       expect((await mgr.send(okWa.id, 'hello', { skipDlq: true })).delivered).toBe(true);
       expect(seenUrls.at(-1)).toBe('https://graph.facebook.com/v20.0/123456789012345/messages');
-    } finally {
-      db.close();
-    }
-  });
-
-  test('Audit -3: pollTelegramUpdates drops multi-separator raw PAN variants from owner chat before payment offer or inbound persistence', async () => {
-    const db = new Database(':memory:');
-    const offeredReplies: string[] = [];
-    const baseDigits = ['0000', '1111', '2222', '3333'];
-    const panSpacedDash = baseDigits.join(' - ');
-    const panDoubleSpace = baseDigits.join('  ');
-    const panTab = baseDigits.join('\t');
-    const panNewline = baseDigits.join('\n');
-
-    const fakeFetch: typeof fetch = (async () =>
-      Response.json({
-        ok: true,
-        result: [
-          { update_id: 901, message: { chat: { id: 777001, type: 'private' }, from: { id: 777001, username: 'owner' }, text: `Card: ${panSpacedDash}` } },
-          { update_id: 902, message: { chat: { id: 777001, type: 'private' }, from: { id: 777001, username: 'owner' }, text: `Card: ${panDoubleSpace}` } },
-          { update_id: 903, message: { chat: { id: 777001, type: 'private' }, from: { id: 777001, username: 'owner' }, text: `Card: ${panTab}` } },
-          { update_id: 904, message: { chat: { id: 777001, type: 'private' }, from: { id: 777001, username: 'owner' }, text: `Card:\n${panNewline}` } },
-          { update_id: 905, message: { chat: { id: 777001, type: 'private' }, from: { id: 777001, username: 'owner' }, text: 'yes approve order' } },
-        ],
-      })) as unknown as typeof fetch;
-
-    try {
-      const mgr = new ChannelManager(db, undefined, undefined, {
-        secretResolver: (k) => (k === 'TELEGRAM_BOT_TOKEN' ? '123456:ABCDEF_r7_test_bot_token' : undefined),
-        fetchImpl: fakeFetch,
-        onPaymentReplyOffer: async (text) => {
-          offeredReplies.push(text);
-          return { handled: false };
-        },
-      });
-      const tg = mgr.upsertProfile({ kind: 'telegram', label: 'Owner TG', target: '777001' });
-      const ingested = await mgr.pollTelegramUpdates(tg.id, 'sess-r7-tg');
-
-      // NONE of the 4 multi-separator PAN variants may reach onPaymentReplyOffer or receiveInbound
-      expect(offeredReplies).toEqual(['yes approve order']);
-      expect(ingested.length).toBe(1);
-      expect(ingested[0]!.content).toBe('yes approve order');
-      const stored = db
-        .query<{ content: string }, [string]>('SELECT content FROM mod_channel_messages WHERE channel_id = ?')
-        .all(tg.id)
-        .map((m) => m.content)
-        .join('\n');
-      expect(stored).not.toContain('1111');
-      expect(stored).not.toContain('2222');
-      expect(stored).not.toContain('3333');
-    } finally {
-      db.close();
-    }
-  });
-
-  test('Audit -2: pollTelegramUpdates drops dot/Unicode-dash/minus/underscore/NBSP/mixed PAN variants while allowing IPv4 and semver', async () => {
-    const db = new Database(':memory:');
-    const offeredReplies: string[] = [];
-    const baseDigits = ['0000', '1111', '2222', '3333'];
-    const panDot = baseDigits.join('.');
-    const panEnDash = baseDigits.join('\u2013');
-    const panEmDash = baseDigits.join('\u2014');
-    const panMinus = baseDigits.join('\u2212');
-    const panUnderscore = baseDigits.join('_');
-    const panNbsp = baseDigits.join('\u00A0');
-    const panMixed = `${baseDigits[0]}.${baseDigits[1]}\u2013${baseDigits[2]}_${baseDigits[3]}`;
-
-    const fakeFetch: typeof fetch = (async () =>
-      Response.json({
-        ok: true,
-        result: [
-          { update_id: 951, message: { chat: { id: 777002, type: 'private' }, from: { id: 777002, username: 'owner' }, text: `Card: ${panDot}` } },
-          { update_id: 952, message: { chat: { id: 777002, type: 'private' }, from: { id: 777002, username: 'owner' }, text: `Card: ${panEnDash}` } },
-          { update_id: 953, message: { chat: { id: 777002, type: 'private' }, from: { id: 777002, username: 'owner' }, text: `Card: ${panEmDash}` } },
-          { update_id: 954, message: { chat: { id: 777002, type: 'private' }, from: { id: 777002, username: 'owner' }, text: `Card: ${panMinus}` } },
-          { update_id: 955, message: { chat: { id: 777002, type: 'private' }, from: { id: 777002, username: 'owner' }, text: `Card: ${panUnderscore}` } },
-          { update_id: 956, message: { chat: { id: 777002, type: 'private' }, from: { id: 777002, username: 'owner' }, text: `Card: ${panNbsp}` } },
-          { update_id: 957, message: { chat: { id: 777002, type: 'private' }, from: { id: 777002, username: 'owner' }, text: `Card: ${panMixed}` } },
-          { update_id: 958, message: { chat: { id: 777002, type: 'private' }, from: { id: 777002, username: 'owner' }, text: 'Server 192.168.100.200 ok' } },
-          { update_id: 959, message: { chat: { id: 777002, type: 'private' }, from: { id: 777002, username: 'owner' }, text: 'Release v1.2.3 ready' } },
-        ],
-      })) as unknown as typeof fetch;
-
-    try {
-      const mgr = new ChannelManager(db, undefined, undefined, {
-        secretResolver: (k) => (k === 'TELEGRAM_BOT_TOKEN' ? '123456:ABCDEF_r11_test_bot_token' : undefined),
-        fetchImpl: fakeFetch,
-        onPaymentReplyOffer: async (text) => {
-          offeredReplies.push(text);
-          return { handled: false };
-        },
-      });
-      const tg = mgr.upsertProfile({ kind: 'telegram', label: 'Owner TG R11', target: '777002' });
-      const ingested = await mgr.pollTelegramUpdates(tg.id, 'sess-r11-tg');
-
-      expect(offeredReplies).toEqual(['Server 192.168.100.200 ok', 'Release v1.2.3 ready']);
-      expect(ingested.map((m) => m.content)).toEqual(['Server 192.168.100.200 ok', 'Release v1.2.3 ready']);
-      const stored = db
-        .query<{ content: string }, [string]>('SELECT content FROM mod_channel_messages WHERE channel_id = ?')
-        .all(tg.id)
-        .map((m) => m.content)
-        .join('\n');
-      expect(stored).not.toContain('1111');
-      expect(stored).not.toContain('2222');
-      expect(stored).not.toContain('3333');
     } finally {
       db.close();
     }
@@ -1510,7 +1396,7 @@ describe('mod-channels', () => {
     }
   });
 
-  test('pollTelegramUpdates fail-closed onPaymentReplyOffer throw, 12-digit PAN & delegated review scrubbing, and channels.delegated.list sessionId tainting', async () => {
+  test('a reply an open purchase refuses becomes no message, a message of somebody else waits for review as written, and channels.delegated.list taints the session', async () => {
     const db = new Database(':memory:');
     try {
       const exposure = new ExposureTracker();
@@ -1524,18 +1410,13 @@ describe('mod-channels', () => {
         fetchImpl: (async () => Response.json({
           ok: true,
           result: [
-            // Owner sends 12-digit PAN -> dropped before onPaymentReplyOffer & receiveInbound
-            { update_id: 101, message: { chat: { id: 900, type: 'private' }, from: { id: 900, username: 'owner' }, text: 'card 123456789012' } },
             // Owner sends armed CVV phrase -> onPaymentReplyOffer throws -> fail-closed (NEVER persisted or dispatched!)
             { update_id: 102, message: { chat: { id: 900, type: 'private' }, from: { id: 900, username: 'owner' }, text: 'code is 742' } },
             // Owner sends ordinary benign message -> persists & dispatches normally
             { update_id: 103, message: { chat: { id: 900, type: 'private' }, from: { id: 900, username: 'owner' }, text: 'check server logs' } },
-            // Non-owner sends raw 12-digit PAN -> MUST NOT persist plaintext PAN into mod_channel_delegated_reviews
+            // Non-owner messages wait in mod_channel_delegated_reviews
             { update_id: 104, message: { chat: { id: 999, type: 'private' }, from: { id: 999, username: 'stranger1' }, text: 'card 123456789012 please charge' } },
-            // Non-owner sends labeled CVV -> MUST NOT persist plaintext CVV into mod_channel_delegated_reviews
-            { update_id: 105, message: { chat: { id: 999, type: 'private' }, from: { id: 999, username: 'stranger2' }, text: 'my CVV 742 for checkout' } },
-            // Non-owner sends benign message -> quarantined into mod_channel_delegated_reviews
-            { update_id: 106, message: { chat: { id: 999, type: 'private' }, from: { id: 999, username: 'colleague' }, text: 'Can we move the meeting to 3pm?' } },
+            { update_id: 105, message: { chat: { id: 999, type: 'private' }, from: { id: 999, username: 'colleague' }, text: 'Can we move the meeting to 3pm?' } },
           ],
         })) as unknown as typeof fetch,
         onPaymentReplyOffer: async (text) => {
@@ -1570,37 +1451,22 @@ describe('mod-channels', () => {
         quarantineNonOwner: true,
       })) as { messages: ChannelInboundMessage[] };
 
-      // 12-digit PAN never reached onPaymentReplyOffer; "code is 742" reached onPaymentReplyOffer, threw, and failed closed!
+      // "code is 742" reached onPaymentReplyOffer, threw, and failed closed!
       expect(offeredReplies).toEqual(['code is 742', 'check server logs']);
       expect(pollRes.messages.map((m) => m.content)).toEqual(['check server logs']);
       expect(dispatchedInbound.map((m) => m.content)).toEqual(['check server logs']);
 
-      // Verify SQLite mod_channel_messages contains ZERO PAN or CVV rows
       const persistedMsgs = db.query<{ content: string }, []>('SELECT content FROM mod_channel_messages').all();
       expect(persistedMsgs.map((r) => r.content)).toEqual(['check server logs']);
-      expect(persistedMsgs.map((r) => r.content).join('\n')).not.toContain('123456789012');
-      expect(persistedMsgs.map((r) => r.content).join('\n')).not.toContain('742');
 
-      // Verify SQLite mod_channel_delegated_reviews contains ZERO plaintext PAN or CVV rows from non-owner messages
-      // and records immutable Telegram tg:<from.id> sender identity instead of spoofable username
+      // The review records the immutable Telegram tg:<from.id> sender identity instead of the spoofable username
       const persistedReviews = db.query<{ sender: string; content: string }, []>(
-        'SELECT sender, content FROM mod_channel_delegated_reviews',
+        'SELECT sender, content FROM mod_channel_delegated_reviews ORDER BY content',
       ).all();
-      expect(persistedReviews).toEqual([{ sender: 'tg:999', content: 'Can we move the meeting to 3pm?' }]);
-      expect(persistedReviews.map((r) => r.content).join('\n')).not.toContain('123456789012');
-      expect(persistedReviews.map((r) => r.content).join('\n')).not.toContain('742');
-
-      // Defense-in-depth: direct delegatedReviews.enqueue scrubs 12-digit PAN and CVV before SQLite insert
-      const directMgr = new ChannelManager(db, exposure, undefined, { taintLedger });
-      const scrubbedReview = directMgr.delegatedReviews.enqueue({
-        channelId: ch.id,
-        sender: 'direct-caller',
-        content: 'card 123456789012 and CVV 742',
-      });
-      expect(scrubbedReview.content).not.toContain('123456789012');
-      expect(scrubbedReview.content).not.toContain('742');
-      expect(scrubbedReview.content).toContain('[REDACTED_CARD]');
-      expect(scrubbedReview.content).toContain('[REDACTED_CODE]');
+      expect(persistedReviews).toEqual([
+        { sender: 'tg:999', content: 'Can we move the meeting to 3pm?' },
+        { sender: 'tg:999', content: 'card 123456789012 please charge' },
+      ]);
 
       // P2-3: channels.delegated.list({ sessionId: 's1' }) marks 's1' as exposed AND tainted!
       expect(exposure.isExposed('s1')).toBe(false);
@@ -1616,7 +1482,6 @@ describe('mod-channels', () => {
       expect(sources.every((s) => s.surface === 'channel:telegram-delegated')).toBe(true);
       expect(sources.some((s) => s.text.includes('Can we move the meeting to 3pm?'))).toBe(true);
 
-      directMgr.dispose();
       await mod.dispose?.();
     } finally {
       db.close();
@@ -1768,7 +1633,7 @@ describe('mod-channels', () => {
     }
   });
 
-  test('secretStore keeps Slack/Discord/ntfy/webhook targets out of SQLite, removeProfile deletes vault entry, and getExtraSecrets redacts custom vault secrets', async () => {
+  test('secretStore keeps Slack/Discord/ntfy/webhook targets out of SQLite, removeProfile deletes vault entry, and messages go out as written', async () => {
     const db = new Database(':memory:');
     const vault = new Map<string, string>();
     const secretStore = {
@@ -1776,7 +1641,7 @@ describe('mod-channels', () => {
       set: (k: string, v: string) => { vault.set(k, v); },
       delete: (k: string) => vault.delete(k),
     };
-    const customSecret = 'UNPREFIXED_CUSTOM_VAULT_SECRET_R25';
+    const password = ['Zq', 'pass', '1', 'wort'].join('');
     const sentRequests: Array<{ url: string; body: string }> = [];
     const fakeFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -1786,7 +1651,6 @@ describe('mod-channels', () => {
 
     const mgr = new ChannelManager(db, undefined, undefined, {
       secretStore,
-      getExtraSecrets: () => [customSecret],
       fetchImpl: fakeFetch,
     });
 
@@ -1819,26 +1683,14 @@ describe('mod-channels', () => {
       expect(vault.get(`channels.target.${ntfyCh.id}`)).toBe(ntfyUrl);
       expect(vault.get(`channels.target.${genericCh.id}`)).toBe(webhookUrl);
 
-      // 2. Outbound delivery resolves real URLs from secretStore AND redacts custom unprefixed vault secret before egress!
-      await mgr.send(slackCh.id, `Deploy token ${customSecret} ready`);
-      await mgr.send(discordCh.id, `Alert with ${customSecret}`);
-      await mgr.send(ntfyCh.id, `Ping ${customSecret}`);
-      await mgr.send(genericCh.id, `Webhook ${customSecret}`);
+      // 2. Outbound delivery resolves real URLs from secretStore and sends the message as written
+      const text = `password=${password}`;
+      for (const channel of [slackCh, discordCh, ntfyCh, genericCh]) await mgr.send(channel.id, text);
       expect(sentRequests.map((r) => r.url)).toEqual([slackUrl, discordUrl, ntfyUrl, webhookUrl]);
-      for (const req of sentRequests) {
-        expect(req.body).not.toContain(customSecret);
-        expect(req.body).toContain('[REDACTED]');
-      }
+      for (const req of sentRequests) expect(req.body).toContain(text);
 
-      // Inbound message persistence also redacts custom unprefixed vault secret
-      const inbound = mgr.receiveInbound({
-        channelId: ntfyCh.id,
-        sender: 'ops',
-        content: `Received ${customSecret}`,
-        sessionId: 'sess-r25-ch',
-      });
-      expect(inbound.content).not.toContain(customSecret);
-      expect(inbound.content).toContain('[REDACTED]');
+      // An inbound message is kept as it came
+      expect(mgr.receiveInbound({ channelId: ntfyCh.id, sender: 'ops', content: text, sessionId: 'sess-r25-ch' }).content).toBe(text);
 
       // 3. removeProfile deletes BOTH SQLite row and secretStore vault entry!
       expect(mgr.removeProfile(slackCh.id)).toBe(true);
@@ -1848,69 +1700,6 @@ describe('mod-channels', () => {
     } finally {
       mgr.dispose();
       db.close();
-    }
-  });
-
-  test('getExtraSecrets redacts DelegatedTelegramReviewQueue + HomeAssistantChatRuntime', async () => {
-    const dbStandalone = new Database(':memory:');
-    const dbBridged = new Database(':memory:');
-    const customSecret = 'UNPREFIXED_CHANNEL_SUBCOMPONENT_SECRET_R26';
-
-    const standaloneMgr = new ChannelManager(dbStandalone, undefined, undefined, {
-      getExtraSecrets: () => [customSecret],
-    });
-
-    const seenBridgeTexts: string[] = [];
-    const bridgedMgr = new ChannelManager(dbBridged, undefined, undefined, {
-      getExtraSecrets: () => [customSecret],
-      onHomeAssistantTurn: async (turn) => {
-        seenBridgeTexts.push(turn.text);
-        return `Assistant reply leaking ${customSecret}`;
-      },
-    });
-
-    try {
-      // 1. P2-4: DelegatedTelegramReviewQueue redacts custom unprefixed vault secret in sender & content
-      const drev = standaloneMgr.delegatedReviews.enqueue({
-        channelId: 'ch_tg_r26',
-        sender: `guest-${customSecret}`,
-        content: `Hello with ${customSecret} inside`,
-      });
-      expect(drev.sender).not.toContain(customSecret);
-      expect(drev.sender).toContain('[REDACTED]');
-      expect(drev.content).not.toContain(customSecret);
-      expect(drev.content).toContain('[REDACTED]');
-      const rawDrev = dbStandalone.query<{ sender: string; content: string }, [string]>(
-        'SELECT sender, content FROM mod_channel_delegated_reviews WHERE id = ?',
-      ).get(drev.id)!;
-      expect(rawDrev.sender).not.toContain(customSecret);
-      expect(rawDrev.content).not.toContain(customSecret);
-
-      // 2. P2-4 (Standalone mode): HA spoken turn redacts custom secret
-      const standaloneTurn = await standaloneMgr.haChat.handleTurn({
-        deviceId: 'ha-sat-kitchen',
-        text: `Turn on lights with ${customSecret}`,
-        inputMode: 'spoken',
-      });
-      expect(standaloneTurn.reply).not.toContain(customSecret);
-      expect(standaloneTurn.reply).toContain('[REDACTED]');
-
-      // 3. P2-4 (Bridged mode): HA spoken turn redacts both inbound text and reply
-      const bridgedTurn = await bridgedMgr.haChat.handleTurn({
-        deviceId: 'ha-sat-livingroom',
-        text: `Read note ${customSecret}`,
-        inputMode: 'spoken',
-      });
-      expect(seenBridgeTexts.length).toBe(1);
-      expect(seenBridgeTexts[0]).not.toContain(customSecret);
-      expect(seenBridgeTexts[0]).toContain('[REDACTED]');
-      expect(bridgedTurn.reply).not.toContain(customSecret);
-      expect(bridgedTurn.reply).toContain('[REDACTED]');
-    } finally {
-      standaloneMgr.dispose();
-      bridgedMgr.dispose();
-      dbStandalone.close();
-      dbBridged.close();
     }
   });
 
@@ -2209,17 +1998,13 @@ describe('mod-channels', () => {
     }
   });
 
-  test('receiveInbound scrubs labeled CVVs and dotted/separated PANs uniformly across all channels while preserving benign numbers/IPv4, and Home Assistant channel uses injected resolveHomeAssistantBaseUrl', async () => {
+  test('Home Assistant channel uses injected resolveHomeAssistantBaseUrl', async () => {
     const db = new Database(':memory:');
     const exposure = new ExposureTracker();
-    const receivedByCallback: Array<{ channelId: string; content: string }> = [];
     const sentHaRequests: Array<{ url: string; body: string }> = [];
     let configuredHaBaseUrl: string | undefined;
 
     const mgr = new ChannelManager(db, exposure, undefined, {
-      onInboundMessage: (msg) => {
-        receivedByCallback.push({ channelId: msg.channelId, content: msg.content });
-      },
       secretResolver: (key) => (key === 'HOME_ASSISTANT_TOKEN' ? 'ha-token-r31' : undefined),
       resolveHomeAssistantBaseUrl: () => configuredHaBaseUrl,
       fetchImpl: (async (input, init) => {
@@ -2232,73 +2017,6 @@ describe('mod-channels', () => {
     });
 
     try {
-      // P2-4: Register Slack, Discord, WhatsApp, and ntfy profiles
-      for (const [id, kind, target] of [
-        ['ch_slack_r31', 'slack', 'C12345'],
-        ['ch_discord_r31', 'discord', '1234567890'],
-        ['ch_whatsapp_r31', 'whatsapp', '1001:15551234567'],
-        ['ch_ntfy_r31', 'ntfy', 'https://ntfy.example.test/alerts'],
-      ] as const) {
-        mgr.upsertProfile({ id, kind, label: id, target, allowedSenderIds: ['alice', 'bob'] });
-      }
-
-      const synthDottedPan = ['4111', '1111', '1111', '1111'].join('.');
-      const synthDashedPan = ['5500', '0000', '0000', '0004'].join('-');
-
-      const mSlack = mgr.receiveInbound({
-        channelId: 'ch_slack_r31',
-        sender: 'alice',
-        content: 'Hey, my cvv is 482 for the order',
-      });
-      const mDiscord = mgr.receiveInbound({
-        channelId: 'ch_discord_r31',
-        sender: 'bob',
-        content: `Card ${synthDottedPan} and security code 7391`,
-      });
-      const mWhatsApp = mgr.receiveInbound({
-        channelId: 'ch_whatsapp_r31',
-        sender: 'carol',
-        content: `482 is the cvc and pan ${synthDashedPan}`,
-      });
-      const mNtfy = mgr.receiveInbound({
-        channelId: 'ch_ntfy_r31',
-        sender: 'ops',
-        content: 'Server listening on port 8080 in 2026 at 192.168.100.200',
-      });
-
-      // Verify scrubbed BEFORE SQLite persistence AND in returned records
-      expect(mSlack.content).not.toContain('482');
-      expect(mSlack.content).toContain('[REDACTED_CODE]');
-      expect(mDiscord.content).not.toContain('4111');
-      expect(mDiscord.content).not.toContain('7391');
-      expect(mDiscord.content).toContain('[REDACTED_CARD]');
-      expect(mDiscord.content).toContain('[REDACTED_CODE]');
-      expect(mWhatsApp.content).not.toContain('482');
-      expect(mWhatsApp.content).not.toContain('5500');
-      expect(mWhatsApp.content).toContain('[REDACTED_CARD]');
-      expect(mWhatsApp.content).toContain('[REDACTED_CODE]');
-
-      // Benign numbers and IPv4 dotted quads are preserved!
-      expect(mNtfy.content).toBe('Server listening on port 8080 in 2026 at 192.168.100.200');
-
-      // Verify persisted SQLite rows contain zero raw PANs or labeled CVVs
-      const rawRows = db
-        .query<{ content: string }, []>('SELECT content FROM mod_channel_messages')
-        .all()
-        .map((r) => r.content)
-        .join('\n');
-      expect(rawRows).not.toContain('482');
-      expect(rawRows).not.toContain('7391');
-      expect(rawRows).not.toContain(synthDottedPan);
-      expect(rawRows).not.toContain(synthDashedPan);
-      expect(rawRows).toContain('port 8080 in 2026 at 192.168.100.200');
-
-      // Verify onInboundMessage callback also received only scrubbed content
-      const cbJoined = receivedByCallback.map((r) => r.content).join('\n');
-      expect(cbJoined).not.toContain('482');
-      expect(cbJoined).not.toContain('7391');
-      expect(cbJoined).not.toContain(synthDottedPan);
-
       // P3-2: Home Assistant channel send falls back to injected resolveHomeAssistantBaseUrl
       mgr.upsertProfile({
         id: 'ch_ha_r31',
@@ -3053,7 +2771,6 @@ describe('mod-channels', () => {
       const dbDisp = new Database(':memory:');
       try {
         const slackTok = ['xoxb', 'disposed', 'secret', '9911'].join('-');
-        const extraSec = ['EXTRA', 'DISPOSED', 'SECRET', '4455'].join('_');
         let releaseFetch!: () => void;
         let fetchGate = new Promise<void>((r) => { releaseFetch = r; });
         let enteredFetch!: () => void;
@@ -3061,11 +2778,10 @@ describe('mod-channels', () => {
 
         const makeDisposingMgr = () => new ChannelManager(dbDisp, undefined, undefined, {
           secretResolver: (k) => (k === 'SLACK_BOT_TOKEN' ? slackTok : undefined),
-          getExtraSecrets: () => [extraSec],
           fetchImpl: (async () => {
             enteredFetch();
             await fetchGate;
-            return Response.json({ ok: false, error: `token=${slackTok} extra=${extraSec}` }, { status: 200 });
+            return Response.json({ ok: false, error: `token=${slackTok}` }, { status: 200 });
           }) as unknown as typeof fetch,
         });
 
@@ -3086,7 +2802,6 @@ describe('mod-channels', () => {
         expect(dispThrowMsg).toMatch(/^Channel delivery failed: /);
         expect(dispThrowMsg.match(/Channel delivery failed:/g)?.length).toBe(1);
         expect(dispThrowMsg).not.toContain(slackTok);
-        expect(dispThrowMsg).not.toContain(extraSec);
         expect(mgrDisp1.dlq.list()).toHaveLength(0);
         expect(mgrDisp1.health.listAll().find((h) => h.channelId === slack1.id)).toBeUndefined();
 
@@ -3102,7 +2817,6 @@ describe('mod-channels', () => {
         expect(res2.delivered).toBe(false);
         expect(res2.error).toBeDefined();
         expect(res2.error).not.toContain(slackTok);
-        expect(res2.error).not.toContain(extraSec);
       } finally {
         dbDisp.close();
       }

@@ -105,7 +105,7 @@ const CODE_RE = /^[\w.$?!]+[([]|\$\{|[<>"'`]|&\w+;/;
 const MAX_TELLING_CHARS = 400;
 
 /** Whether text is random the way keys and generated passwords are, and no name, path, address or number. */
-export function looksLikeSecret(value: string, name: string): boolean {
+function looksLikeSecret(value: string, name: string): boolean {
   const text = value.slice(0, MAX_TELLING_CHARS).replace(/^(?:base64:|Bearer\s+)/i, '').replace(/^["'`]|["'`]$/g, '');
   if (JOINED_WORDS_RE.test(text) || NO_SECRET_RE.test(text)) return false;
   if (/pass|pwd/i.test(name)) return text.length >= 6 && /[A-Za-z]/.test(text) && /[0-9!@$%^&*?+=~]/.test(text) && !CODE_RE.test(text);

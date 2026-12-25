@@ -7,6 +7,8 @@ if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-v' || argv[0]
   process.exit(0);
 }
 
+const { cleanLogOutput } = await import('@goodvibes/redaction');
+cleanLogOutput();
 const { runCli } = await import('./cli/runner.ts');
 const code = await runCli({ argv, openAgentPaneByDefault: true });
 process.exit(code);

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import { writeFileAtomic } from '@goodvibes/sandbox';
 
 /**
@@ -589,7 +589,7 @@ export class CredentialPoolManager {
       failedMeta.consecutiveFailures += 1;
       failedMeta.lastErrorStatus = input.statusCode;
       if (input.errorMessage) {
-        failedMeta.lastErrorSummary = redactLocalText(input.errorMessage, this.getAllPoolSecretValues()).slice(0, 200);
+        failedMeta.lastErrorSummary = redactKnownValues(input.errorMessage, this.getAllPoolSecretValues()).slice(0, 200);
       }
       if (input.statusCode === 401 || input.statusCode === 403) {
         cooldownUntil = now + this.authCooldownMs;
@@ -780,7 +780,7 @@ export class CredentialPoolManager {
     }
     try {
       const probe = await input.testFn(val.trim(), normProv);
-      const safeDetail = redactLocalText(
+      const safeDetail = redactKnownValues(
         probe.detail ?? (probe.ok ? 'Credential probe succeeded' : 'Credential probe failed'),
         this.getAllPoolSecretValues(),
       ).slice(0, 200);
@@ -817,7 +817,7 @@ export class CredentialPoolManager {
         detail: safeDetail,
       };
     } catch (err) {
-      const safeDetail = redactLocalText(
+      const safeDetail = redactKnownValues(
         err instanceof Error ? err.message : String(err),
         this.getAllPoolSecretValues(),
       ).slice(0, 200);

@@ -391,14 +391,12 @@ describe('mod-contracts Kanban CAS & quarantined forge triage', () => {
     }
   });
 
-  test('triage screens url/repo/number, omits leaseToken from reads, prevents workerId hijack, clamps non-admin wipCap, enforces createCard WIP cap, and scrubs declaredSecrets', async () => {
+  test('triage screens url/repo/number, omits leaseToken from reads, prevents workerId hijack, clamps non-admin wipCap, and enforces createCard WIP cap', async () => {
     const db = new Database(':memory:');
-    const customSecret = 'custom-vault-secret-token-xyz987';
     try {
       let callerIsAdmin = false;
       const mod = createContractsModule(db, {
         isAdminCaller: () => callerIsAdmin,
-        declaredSecrets: () => [customSecret],
       });
       const harness = makeRpcHarness();
       await mod.setup(harness.ctx);
@@ -455,21 +453,15 @@ describe('mod-contracts Kanban CAS & quarantined forge triage', () => {
         expect(String(badNumber.card.title)).not.toContain('<system>');
       }
 
-      // 2. declaredSecrets scrubbing in createCard
-      const secretCard = await harness.call('kanban.cards.create', {
+      const readyCard = await harness.call('kanban.cards.create', {
         projectId: 'proj_hard',
-        title: `Deploy with ${customSecret}`,
-        description: `Secret value is ${customSecret}`,
-        sourceRef: `ref:${customSecret}`,
+        title: 'Deploy',
         status: 'ready',
       }) as KanbanCardRecord;
-      expect(secretCard.title).not.toContain(customSecret);
-      expect(secretCard.description).not.toContain(customSecret);
-      expect(secretCard.sourceRef ?? '').not.toContain(customSecret);
 
-      // 3. Lease token omitted from list/move/release + same workerId cannot hijack without leaseToken
+      // 2. Lease token omitted from list/move/release + same workerId cannot hijack without leaseToken
       const claimed = await harness.call('kanban.cards.claim', {
-        cardId: secretCard.id,
+        cardId: readyCard.id,
         workerId: 'worker-owner',
       }) as { ok: true; card: KanbanCardRecord; leaseToken: string };
       expect(claimed.ok).toBe(true);
@@ -483,14 +475,14 @@ describe('mod-contracts Kanban CAS & quarantined forge triage', () => {
 
       // Same workerId without leaseToken MUST fail with ALREADY_LEASED
       const hijackAttempt = await harness.call('kanban.cards.claim', {
-        cardId: secretCard.id,
+        cardId: readyCard.id,
         workerId: 'worker-owner',
       });
       expect(isRecord(hijackAttempt) && hijackAttempt.ok === false && hijackAttempt.code === 'ALREADY_LEASED').toBe(true);
 
       // Same workerId WITH valid leaseToken CAN renew
       const renewed = await harness.call('kanban.cards.claim', {
-        cardId: secretCard.id,
+        cardId: readyCard.id,
         workerId: 'worker-owner',
         leaseToken: claimed.leaseToken,
       }) as { ok: true; leaseToken: string };
@@ -499,13 +491,13 @@ describe('mod-contracts Kanban CAS & quarantined forge triage', () => {
 
       // Release with mismatched token lengths fails closed; valid renewed token succeeds
       const shortMismatch = await harness.call('kanban.cards.release', {
-        cardId: secretCard.id,
+        cardId: readyCard.id,
         leaseToken: 'x',
       });
       expect(isRecord(shortMismatch) && shortMismatch.ok === false && shortMismatch.code === 'LEASE_MISMATCH').toBe(true);
 
       const released = await harness.call('kanban.cards.release', {
-        cardId: secretCard.id,
+        cardId: readyCard.id,
         leaseToken: renewed.leaseToken,
         nextStatus: 'done',
       }) as { ok: true; card: KanbanCardRecord };

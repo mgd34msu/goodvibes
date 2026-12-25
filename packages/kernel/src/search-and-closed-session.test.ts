@@ -421,41 +421,13 @@ describe('FTS5 surrogate safety and closed-session lifecycle invariants', () => 
     }
   });
 
-  test('outbox diagnostic listings redact dynamic vault secretValues and pre/post tool hooks receive authoritative riskClass', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-hooks-redact-'));
+  test('pre/post tool hooks receive authoritative riskClass', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-hooks-risk-'));
     try {
       const sink = new EventSink(join(dir, 'kernel.db'));
       const engine = new SessionEngine(sink, new PolicyGate());
-      const customVaultSecret = ['custom', 'vault', 'opaque', 'needle', '98765'].join('_');
-      engine.setSecretValuesProvider(() => [customVaultSecret]);
 
-      // 1. Dynamic vault secret redaction in dead_letter and unknown outbox rows
-      const dlqId = sink.enqueueOutboxEffect({
-        kind: 'custom.dlq',
-        payload: { body: `contains ${customVaultSecret} inside payload` },
-      });
-      sink.deadLetterOutbox(dlqId, `failed with ${customVaultSecret}`, Date.now());
-
-      const unkId = Number(
-        sink.db.query(
-          "INSERT INTO outbox (event_seq, kind, payload_json, session_id, replay_class, status, attempts, next_attempt_at, max_attempts, last_error, created_at) VALUES (0, 'custom.unk', ?, NULL, 'process_bound', 'unknown', 1, 0, 3, ?, ?)",
-        ).run(
-          JSON.stringify({ token: customVaultSecret }),
-          `crash holding ${customVaultSecret}`,
-          Date.now(),
-        ).lastInsertRowid,
-      );
-      expect(unkId).toBeGreaterThan(0);
-
-      const dlqRows = engine.listDeadLetterOutbox(10);
-      expect(dlqRows).toHaveLength(1);
-      expect(JSON.stringify(dlqRows[0])).not.toContain(customVaultSecret);
-
-      const unkRows = engine.listUnknownOutboxRows(10);
-      expect(unkRows).toHaveLength(1);
-      expect(JSON.stringify(unkRows[0])).not.toContain(customVaultSecret);
-
-      // 2. Authoritative/escalated riskClass passed to both onPreTool and onPostTool hooks
+      // Authoritative/escalated riskClass passed to both onPreTool and onPostTool hooks
       const proj = engine.upsertProject({ name: 'HookRiskClass', path: dir });
       const sess = engine.createSession({ projectId: proj.id, title: 'Harness Escalation' });
       const preRisks: Array<{ toolName: string; riskClass?: string | undefined }> = [];

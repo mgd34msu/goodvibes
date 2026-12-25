@@ -96,7 +96,6 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     auth,
     codeIndexSchedulers,
     hasOsContainment,
-    secretValuesProvider,
   } = daemon;
   const { sessionScopeLookup, stepUpVerifiedWsTickets } = state;
 
@@ -367,7 +366,6 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
   const universalHttpMcp = createUniversalHttpMcpHandler({
     tools,
     resolveHttpWorkspaceRoot: (req, session) => resolveHttpMcpRegisteredProject(req, session),
-    secretValuesProvider,
     exposure,
     taintLedger: policy.taintLedger,
     requireOsContainment: () => policy.requiresOsContainment(),

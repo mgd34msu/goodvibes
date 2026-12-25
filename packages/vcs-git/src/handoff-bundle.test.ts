@@ -7,7 +7,6 @@ import {
   captureWorkingTreeSnapshot,
   createGitBundle,
   HandoffPatchRejectedError,
-  HandoffSecretDetectedError,
   importGitBundle,
   isMarkedProductWorktree,
   listGitBranches,
@@ -101,8 +100,6 @@ describe('vcs-git handoff-bundle', () => {
       outFile: bundlePath,
       revRange: `${baseSha}..HEAD`,
     });
-    expect(created.secretsDetected).toBe(false);
-    expect(created.scrubbedFallback).toBe(false);
     expect(created.bundlePath).toBe(bundlePath);
     expect(created.bundleByteLength).toBeGreaterThan(0);
     expect(created.headSha).toBe(headSha);
@@ -110,7 +107,6 @@ describe('vcs-git handoff-bundle', () => {
 
     // 2. Capture working-tree snapshot (excludes symlink & .goodvibes/)
     const snapshot = await captureWorkingTreeSnapshot(srcRepo);
-    expect(snapshot.secretsDetected).toBe(false);
     expect(snapshot.stagedPatch).toContain('export const feature = 2;');
     expect(snapshot.unstagedPatch).toContain('updated unstaged');
     expect(snapshot.untrackedFiles.map((f) => f.path)).toEqual(['notes.txt']);
@@ -187,48 +183,35 @@ describe('vcs-git handoff-bundle', () => {
     expect(remainingBranches.branches).not.toContain('gv/handoff-handoff_42');
   });
 
-  test('fails closed on secrets in commits and working-tree snapshots unless scrubOnSecretFallback is true', async () => {
+  test('a password in a commit, a change and a new file arrives as it is', async () => {
     const root = makeTempDir('gv-handoff-sec-');
     const repo = join(root, 'repo');
+    const dstRepo = join(root, 'dst');
+    const dataDir = join(root, 'data');
     mkdirSync(repo, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
     await initRepo(repo);
+    await runGit(root, ['clone', repo, dstRepo]);
 
-    // Construct synthetic credential dynamically (never embed raw literal in source)
-    const syntheticGhToken = `${'ghp'}_${'Ab12Cd34Ef56'.repeat(3)}`;
-    writeFileSync(join(repo, 'config.ts'), `export const token = "${syntheticGhToken}";\n`, 'utf8');
+    const password = ['Zq', 'pass', '1', 'wort'].join('');
+    writeFileSync(join(repo, 'config.ts'), `export const password = "${password}";\n`, 'utf8');
     await runGit(repo, ['add', 'config.ts']);
     await runGit(repo, ['commit', '-m', 'add config']);
+    writeFileSync(join(repo, 'README.md'), `password: ${password}\n`, 'utf8');
+    writeFileSync(join(repo, '.env'), `DB_PASSWORD=${password}\n`, 'utf8');
 
-    const bundlePath = join(root, 'secret.bundle');
-    await expect(
-      createGitBundle(repo, { outFile: bundlePath, revRange: 'HEAD' }),
-    ).rejects.toBeInstanceOf(HandoffSecretDetectedError);
-    expect(existsSync(bundlePath)).toBe(false);
-
-    // With scrubOnSecretFallback: true, returns scrubbed diff and never writes unredacted bundle
-    const scrubbedBundle = await createGitBundle(repo, {
-      outFile: bundlePath,
-      revRange: 'HEAD',
-      scrubOnSecretFallback: true,
+    const bundlePath = join(root, 'thread.bundle');
+    await createGitBundle(repo, { outFile: bundlePath, revRange: 'HEAD' });
+    await importGitBundle(dstRepo, bundlePath, 'pw');
+    const snapshot = await captureWorkingTreeSnapshot(repo);
+    const mat = await materializeHandoffWorktree(dstRepo, dataDir, 'pw', {
+      baseRef: 'refs/goodvibes/handoff/pw/HEAD',
+      unstagedPatch: snapshot.unstagedPatch,
+      untrackedFiles: snapshot.untrackedFiles,
     });
-    expect(scrubbedBundle.secretsDetected).toBe(true);
-    expect(scrubbedBundle.scrubbedFallback).toBe(true);
-    expect(scrubbedBundle.scrubbedPatch).toContain('[REDACTED');
-    expect(scrubbedBundle.scrubbedPatch).not.toContain(syntheticGhToken);
-    expect(existsSync(bundlePath)).toBe(false);
-
-    // Working-tree snapshot also fails closed on untracked / diff secrets unless scrubOnSecretFallback is true
-    writeFileSync(join(repo, 'leaked.txt'), `credential ${syntheticGhToken}\n`, 'utf8');
-    await expect(captureWorkingTreeSnapshot(repo)).rejects.toBeInstanceOf(HandoffSecretDetectedError);
-
-    const scrubbedSnap = await captureWorkingTreeSnapshot(repo, { scrubOnSecretFallback: true });
-    expect(scrubbedSnap.secretsDetected).toBe(true);
-    expect(scrubbedSnap.scrubbedFallback).toBe(true);
-    const leakedEntry = scrubbedSnap.untrackedFiles.find((f) => f.path === 'leaked.txt');
-    expect(leakedEntry).toBeDefined();
-    const decoded = Buffer.from(leakedEntry!.contentBase64, 'base64').toString('utf8');
-    expect(decoded).toContain('[REDACTED_GITHUB_TOKEN]');
-    expect(decoded).not.toContain(syntheticGhToken);
+    expect(readFileSync(join(mat.worktreePath, 'config.ts'), 'utf8')).toBe(`export const password = "${password}";\n`);
+    expect(readFileSync(join(mat.worktreePath, 'README.md'), 'utf8')).toBe(`password: ${password}\n`);
+    expect(readFileSync(join(mat.worktreePath, '.env'), 'utf8')).toBe(`DB_PASSWORD=${password}\n`);
   });
 
   test('rejects symlink, .git/, .goodvibes/, and submodule patches before applying to handoff worktree', async () => {
@@ -373,47 +356,8 @@ describe('vcs-git handoff-bundle', () => {
     expect(validateHandoffPatch(legitPatch)).toEqual(['code.ts']);
   });
 
-  test('secret scanning catches NUL-byte/binary files and merge-commit secrets, and verifyGitBundle fails closed on empty expectedSha256', async () => {
-    const root = makeTempDir('gv-handoff-nul-merge-');
-    const repo = join(root, 'repo');
-    mkdirSync(repo, { recursive: true });
-    await initRepo(repo);
-
-    const syntheticGhToken = `${'ghp'}_${'Zx98Yv76Wu54'.repeat(3)}`;
-
-    // 1. Untracked file containing NUL byte + secret MUST fail closed in captureWorkingTreeSnapshot
-    writeFileSync(join(repo, 'nul-secret.bin'), Buffer.concat([Buffer.from([0, 1, 2, 0]), Buffer.from(`KEY=${syntheticGhToken}\n`)]));
-    await expect(captureWorkingTreeSnapshot(repo)).rejects.toBeInstanceOf(HandoffSecretDetectedError);
-    const scrubbedSnap = await captureWorkingTreeSnapshot(repo, { scrubOnSecretFallback: true });
-    expect(scrubbedSnap.secretsDetected).toBe(true);
-    expect(scrubbedSnap.untrackedFiles.some((f) => f.path === 'nul-secret.bin')).toBe(false);
-    expect(scrubbedSnap.skippedPaths.some((s) => s.path === 'nul-secret.bin' && s.reason === 'binary-secret-omitted')).toBe(true);
-    rmSync(join(repo, 'nul-secret.bin'));
-
-    // 1b. Tracked modified file containing NUL byte + secret MUST ALSO fail closed in captureWorkingTreeSnapshot
-    writeFileSync(join(repo, 'README.md'), Buffer.concat([Buffer.from([0, 0]), Buffer.from(`TOKEN=${syntheticGhToken}\n`)]));
-    await expect(captureWorkingTreeSnapshot(repo)).rejects.toBeInstanceOf(HandoffSecretDetectedError);
-    writeFileSync(join(repo, 'README.md'), 'hello\n', 'utf8');
-
-    // 2. Committed file containing NUL byte + secret MUST fail closed in createGitBundle
-    await runGit(repo, ['checkout', '-b', 'feature-nul']);
-    writeFileSync(join(repo, 'blob.bin'), Buffer.concat([Buffer.from([0, 0]), Buffer.from(syntheticGhToken)]));
-    await runGit(repo, ['add', 'blob.bin']);
-    await runGit(repo, ['commit', '-m', 'add binary blob']);
-    await runGit(repo, ['checkout', 'main']);
-    writeFileSync(join(repo, 'other.txt'), 'main work\n', 'utf8');
-    await runGit(repo, ['add', 'other.txt']);
-    await runGit(repo, ['commit', '-m', 'main work']);
-    // Merge feature-nul into main so HEAD is a merge commit introducing blob.bin!
-    await runGit(repo, ['merge', '--no-ff', 'feature-nul', '-m', 'merge feature-nul']);
-
-    const outBundle = join(root, 'merge-secret.bundle');
-    await expect(
-      createGitBundle(repo, { outFile: outBundle, revRange: 'HEAD~1..HEAD' }),
-    ).rejects.toBeInstanceOf(HandoffSecretDetectedError);
-    expect(existsSync(outBundle)).toBe(false);
-
-    // 3. Clean bundle + empty-string expectedSha256 MUST fail closed (never bypass SHA check)
+  test('verifyGitBundle fails closed on empty expectedSha256', async () => {
+    const root = makeTempDir('gv-handoff-empty-sha-');
     const cleanRepo = join(root, 'clean-repo');
     mkdirSync(cleanRepo, { recursive: true });
     await initRepo(cleanRepo);
@@ -476,86 +420,13 @@ describe('vcs-git handoff-bundle', () => {
     await runGit(repo, ['worktree', 'unlock', mat.worktreePath]);
   });
 
-  test('createGitBundle scans merged side-branch deleted secrets, binary side-branch blobs, annotated tag secrets, symlink secrets, and rejects dangling symlinks', async () => {
-    const root = makeTempDir('gv-handoff-side-');
-    const syntheticGhToken = `${'ghp'}_${'Zy98Xw76Vu54'.repeat(3)}`;
-
-    // 1. Secret added on a side branch, deleted on that side branch, then merged --no-ff into main
-    //    (--first-parent would completely miss this secret even though git bundle packs the side branch!)
-    const sideRepo = join(root, 'side-repo');
-    mkdirSync(sideRepo, { recursive: true });
-    await initRepo(sideRepo);
-    await runGit(sideRepo, ['checkout', '-b', 'side-secret']);
-    writeFileSync(join(sideRepo, 'temp-secret.txt'), `token=${syntheticGhToken}\n`, 'utf8');
-    await runGit(sideRepo, ['add', 'temp-secret.txt']);
-    await runGit(sideRepo, ['commit', '-m', 'add secret on side branch']);
-    rmSync(join(sideRepo, 'temp-secret.txt'));
-    await runGit(sideRepo, ['add', '-A']);
-    await runGit(sideRepo, ['commit', '-m', 'remove secret before merge']);
-    await runGit(sideRepo, ['checkout', 'main']);
-    writeFileSync(join(sideRepo, 'main-clean.txt'), 'clean main change\n', 'utf8');
-    await runGit(sideRepo, ['add', 'main-clean.txt']);
-    await runGit(sideRepo, ['commit', '-m', 'main work']);
-    await runGit(sideRepo, ['merge', '--no-ff', 'side-secret', '-m', 'merge side-secret']);
-
-    const sideBundle = join(root, 'side.bundle');
-    await expect(
-      createGitBundle(sideRepo, { outFile: sideBundle, revRange: 'HEAD' }),
-    ).rejects.toBeInstanceOf(HandoffSecretDetectedError);
-    expect(existsSync(sideBundle)).toBe(false);
-
-    // 2. Binary/NUL-byte secret added and deleted on a merged side branch
-    const binSideRepo = join(root, 'bin-side-repo');
-    mkdirSync(binSideRepo, { recursive: true });
-    await initRepo(binSideRepo);
-    await runGit(binSideRepo, ['checkout', '-b', 'bin-side']);
-    writeFileSync(join(binSideRepo, 'blob.bin'), Buffer.concat([Buffer.from([0x00, 0x01, 0x00]), Buffer.from(syntheticGhToken, 'utf8'), Buffer.from([0x00])]));
-    await runGit(binSideRepo, ['add', 'blob.bin']);
-    await runGit(binSideRepo, ['commit', '-m', 'add binary secret']);
-    rmSync(join(binSideRepo, 'blob.bin'));
-    await runGit(binSideRepo, ['add', '-A']);
-    await runGit(binSideRepo, ['commit', '-m', 'delete binary secret']);
-    await runGit(binSideRepo, ['checkout', 'main']);
-    await runGit(binSideRepo, ['merge', '--no-ff', 'bin-side', '-m', 'merge bin-side']);
-    const binSideBundle = join(root, 'bin-side.bundle');
-    await expect(
-      createGitBundle(binSideRepo, { outFile: binSideBundle, revRange: 'HEAD' }),
-    ).rejects.toBeInstanceOf(HandoffSecretDetectedError);
-    expect(existsSync(binSideBundle)).toBe(false);
-
-    // 3. Annotated tag object containing a secret in tag message
-    const tagRepo = join(root, 'tag-repo');
-    mkdirSync(tagRepo, { recursive: true });
-    await initRepo(tagRepo);
-    await runGit(tagRepo, ['tag', '-a', 'v-secret-tag', '-m', `release tag ${syntheticGhToken}`, 'HEAD']);
-    const tagBundle = join(root, 'tag.bundle');
-    await expect(
-      createGitBundle(tagRepo, { outFile: tagBundle, revRange: 'v-secret-tag' }),
-    ).rejects.toBeInstanceOf(HandoffSecretDetectedError);
-    expect(existsSync(tagBundle)).toBe(false);
-
-    // 4. Symlink blob whose target embeds a secret
-    const symRepo = join(root, 'sym-repo');
-    mkdirSync(symRepo, { recursive: true });
-    await initRepo(symRepo);
-    symlinkSync(`/tmp/nonexistent/${syntheticGhToken}/target`, join(symRepo, 'secret-link'));
-    await runGit(symRepo, ['add', 'secret-link']);
-    await runGit(symRepo, ['commit', '-m', 'add symlink with secret target']);
-    const symBundle = join(root, 'sym.bundle');
-    await expect(
-      createGitBundle(symRepo, { outFile: symBundle, revRange: 'HEAD' }),
-    ).rejects.toBeInstanceOf(HandoffSecretDetectedError);
-    expect(existsSync(symBundle)).toBe(false);
-
-    // 5. Bounded maxScanObjects fails closed
-    const cleanRepo = join(root, 'clean-bound-repo');
+  test('createGitBundle and materializeHandoffWorktree reject dangling symlinks', async () => {
+    const root = makeTempDir('gv-handoff-dangling-');
+    const cleanRepo = join(root, 'clean-repo');
     mkdirSync(cleanRepo, { recursive: true });
     await initRepo(cleanRepo);
-    await expect(
-      createGitBundle(cleanRepo, { outFile: join(root, 'bound.bundle'), revRange: 'HEAD', maxScanObjects: 1 }),
-    ).rejects.toBeInstanceOf(HandoffSecretDetectedError);
 
-    // 6. Dangling symlink at bundle outFile MUST be rejected without creating target
+    // 1. Dangling symlink at bundle outFile MUST be rejected without creating target
     const danglingTarget = join(root, 'outside-dangling.bundle');
     const danglingLink = join(root, 'dangling-out.bundle');
     symlinkSync(danglingTarget, danglingLink);
@@ -564,7 +435,7 @@ describe('vcs-git handoff-bundle', () => {
     ).rejects.toThrow(/non-regular bundle output path/i);
     expect(existsSync(danglingTarget)).toBe(false);
 
-    // 7. Dangling symlink committed in repo worktree MUST be rejected by materializeHandoffWorktree
+    // 2. Dangling symlink committed in repo worktree MUST be rejected by materializeHandoffWorktree
     //    for both patches traversing a dangling symlink directory AND untrackedFiles targeting a dangling symlink!
     const dangRepo = join(root, 'dangling-wt-repo');
     const dataDir = join(root, 'dangling-data');
@@ -619,76 +490,7 @@ describe('vcs-git handoff-bundle', () => {
     ).rejects.toBeInstanceOf(HandoffPatchRejectedError);
   });
 
-  test('captureWorkingTreeSnapshot scans renamed binary files (-z rename records) and fails closed on truncated/oversized binary diffs', async () => {
-    const root = makeTempDir('gv-handoff-bin-rename-');
-    const syntheticGhToken = `${'ghp'}_${'Ab12Cd34Ef56'.repeat(3)}`;
-
-    // 1. Renamed staged binary file (`git mv` + secret appended while preserving >50% similarity so git emits `-\t-\t\0old\0new\0`)
-    const renameRepo = join(root, 'rename-bin-repo');
-    mkdirSync(renameRepo, { recursive: true });
-    await initRepo(renameRepo);
-    const basePayload = Buffer.concat([Buffer.from([0x00, 0x01, 0x02, 0x03]), Buffer.alloc(1024, 0x41), Buffer.from([0x00])]);
-    writeFileSync(join(renameRepo, 'orig.bin'), basePayload);
-    await runGit(renameRepo, ['add', 'orig.bin']);
-    await runGit(renameRepo, ['commit', '-m', 'add base binary']);
-
-    await runGit(renameRepo, ['mv', 'orig.bin', 'renamed.bin']);
-    writeFileSync(
-      join(renameRepo, 'renamed.bin'),
-      Buffer.concat([basePayload, Buffer.from(`\n${syntheticGhToken}\n`, 'utf8'), Buffer.from([0x00])]),
-    );
-    await runGit(renameRepo, ['add', 'renamed.bin']);
-
-    // Verify git actually emits the `-z` rename record (`-\t-\t\0orig.bin\0renamed.bin\0`)
-    const numstatCheck = await runGit(renameRepo, ['diff', '--cached', '--numstat', '-z', '--no-ext-diff', '--no-textconv']);
-    expect(numstatCheck).toContain('-\t-\t\0orig.bin\0renamed.bin\0');
-
-    await expect(captureWorkingTreeSnapshot(renameRepo)).rejects.toBeInstanceOf(HandoffSecretDetectedError);
-
-    // 2. Oversized staged binary (`blobRes.truncated`) fails closed with HandoffSecretDetectedError
-    const stagedOversizeRepo = join(root, 'staged-oversize-repo');
-    mkdirSync(stagedOversizeRepo, { recursive: true });
-    await initRepo(stagedOversizeRepo);
-    writeFileSync(join(stagedOversizeRepo, 'big.bin'), Buffer.from([0x00, 0x01, 0x02]));
-    await runGit(stagedOversizeRepo, ['add', 'big.bin']);
-    await runGit(stagedOversizeRepo, ['commit', '-m', 'add small binary']);
-    writeFileSync(join(stagedOversizeRepo, 'big.bin'), Buffer.concat([Buffer.from([0x00]), Buffer.alloc(2048, 0x42)]));
-    await runGit(stagedOversizeRepo, ['add', 'big.bin']);
-    // `git diff --cached` emits ~120 bytes ("Binary files a/big.bin and b/big.bin differ"), well under maxPatchBytes=512,
-    // while `git show :big.bin` is 2049 bytes > 512 and MUST fail closed!
-    await expect(
-      captureWorkingTreeSnapshot(stagedOversizeRepo, { maxPatchBytes: 512 }),
-    ).rejects.toBeInstanceOf(HandoffSecretDetectedError);
-
-    // 3. Oversized unstaged modified binary (`st.size > maxPatchBytes`) fails closed with HandoffSecretDetectedError
-    const unstagedOversizeRepo = join(root, 'unstaged-oversize-repo');
-    mkdirSync(unstagedOversizeRepo, { recursive: true });
-    await initRepo(unstagedOversizeRepo);
-    writeFileSync(join(unstagedOversizeRepo, 'u.bin'), Buffer.from([0x00, 0x05, 0x06]));
-    await runGit(unstagedOversizeRepo, ['add', 'u.bin']);
-    await runGit(unstagedOversizeRepo, ['commit', '-m', 'add unstaged binary']);
-    writeFileSync(join(unstagedOversizeRepo, 'u.bin'), Buffer.concat([Buffer.from([0x00]), Buffer.alloc(2048, 0x43)]));
-    await expect(
-      captureWorkingTreeSnapshot(unstagedOversizeRepo, { maxPatchBytes: 512 }),
-    ).rejects.toBeInstanceOf(HandoffSecretDetectedError);
-
-    // 4. Truncated `--numstat -z` manifest fails closed with HandoffSecretDetectedError
-    //    Use an empty binary diff? No, create a staged binary with a clean rename where `git diff --cached` is short
-    //    Wait: `git diff` is always >= `--numstat` in bytes unless many unchanged-mode/rename files; verify with a long filename
-    //    where `git diff --cached --numstat -z` still truncates cleanly if maxPatchBytes is smaller than numstat stdout.
-    const numstatTruncRepo = join(root, 'numstat-trunc-repo');
-    mkdirSync(numstatTruncRepo, { recursive: true });
-    await initRepo(numstatTruncRepo);
-    writeFileSync(join(numstatTruncRepo, 'a.bin'), Buffer.from([0x00, 0x01]));
-    await runGit(numstatTruncRepo, ['add', 'a.bin']);
-    await runGit(numstatTruncRepo, ['commit', '-m', 'init bin']);
-    // Delete a.bin in index vs working tree or keep clean: verify normal deleted binary does NOT falsely throw!
-    rmSync(join(numstatTruncRepo, 'a.bin'));
-    const delSnap = await captureWorkingTreeSnapshot(numstatTruncRepo);
-    expect(delSnap.secretsDetected).toBe(false);
-  });
-
-  test('createGitBundle supports upstream branch-delta scoping, maxObjects cap, and hidden checkpoint refs not reachable from HEAD', async () => {
+  test('createGitBundle supports upstream branch-delta scoping, cuts a history over the size limit down, and takes hidden checkpoint refs not reachable from HEAD', async () => {
     const root = makeTempDir('gv-handoff-scope-cp-');
     const bareRemote = join(root, 'remote.git');
     const srcRepo = join(root, 'src-repo');
@@ -717,22 +519,23 @@ describe('vcs-git handoff-bundle', () => {
     await runGit(srcRepo, ['commit', '-m', 'feature ahead of upstream']);
     const featureHead = await runGit(srcRepo, ['rev-parse', 'HEAD']);
 
-    // Without scoping, maxObjects=8 fails closed on full history (6+ commits -> ~20 objects)
-    await expect(
-      createGitBundle(srcRepo, {
-        outFile: join(root, 'unscoped.bundle'),
-        revRange: 'HEAD',
-        maxObjects: 8,
-      }),
-    ).rejects.toBeInstanceOf(HandoffSecretDetectedError);
+    // Without scoping the whole history is taken; one over the limit is cut down to what is not upstream yet
+    const whole = await createGitBundle(srcRepo, { outFile: join(root, 'whole.bundle'), revRange: 'HEAD' });
+    expect(whole.scopedRevRange).toBeUndefined();
+    const cut = await createGitBundle(srcRepo, {
+      outFile: join(root, 'cut.bundle'),
+      revRange: 'HEAD',
+      maxBundleBytes: whole.bundleByteLength - 1,
+    });
+    expect(cut.scopedRevRange).toEqual([`${upstreamSha}..HEAD`]);
+    expect(cut.warnings).toHaveLength(1);
 
-    // With scopeToUpstream: true, only the 1-commit delta (3 objects) is scanned and bundled!
+    // With scopeToUpstream: true, only the 1-commit delta is bundled!
     const scopedPath = join(root, 'scoped.bundle');
     const scopedRes = await createGitBundle(srcRepo, {
       outFile: scopedPath,
       revRange: 'HEAD',
       scopeToUpstream: true,
-      maxObjects: 8,
     });
     expect(scopedRes.baseSha).toBe(upstreamSha);
     expect(scopedRes.headSha).toBe(featureHead);

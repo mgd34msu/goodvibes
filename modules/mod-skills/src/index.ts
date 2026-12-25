@@ -21,7 +21,6 @@ import { MOD_SKILLS_OWNED_TABLES, publishSkillsCatalogEvent } from './events.ts'
 import { wireSkillAutoCurator } from './auto-curator.ts';
 export * from './auto-curator.ts';
 import { classifyCredentialScope } from '@goodvibes/policy';
-import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeWorkspaceDir,
   assertWithinWorkspace,
@@ -987,12 +986,6 @@ export function parseSkillFrontmatter(rawContent: string): {
   };
 }
 
-function assertNoSecretLiteralsInSkill(body: string, extraSecrets?: readonly string[]): void {
-  if (redactLocalText(body, extraSecrets) !== body) {
-    throw new Error('Refused saving or reading skill containing raw credential or secret literals (use requiresEnv instead).');
-  }
-}
-
 const SAFE_SKILL_COMMAND_RE = /^[a-zA-Z0-9._-]+$/;
 
 const SKILL_SECRET_ENV_KEY_RE =
@@ -1029,7 +1022,7 @@ export function isAllowedSkillEnvKey(rawKey: string): boolean {
   return true;
 }
 
-function sanitizeBundleSourceUrl(rawUrl: string, extra?: readonly string[]): string {
+function checkBundleSourceUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   let parsed: URL;
   try {
@@ -1043,19 +1036,7 @@ function sanitizeBundleSourceUrl(rawUrl: string, extra?: readonly string[]): str
   if (parsed.username || parsed.password) {
     throw new Error('Refused skill bundle sourceUrl: embedded URL credentials are not allowed.');
   }
-  const safeBase = redactLocalText(`${parsed.origin}${parsed.pathname}`, extra);
-  const rawSearch = parsed.search;
-  if (rawSearch.length > 1) {
-    const maskedParts = rawSearch.slice(1).split('&').map((part) => {
-      const eqIdx = part.indexOf('=');
-      if (eqIdx === -1) return 'REDACTED';
-      const key = part.slice(0, eqIdx);
-      const safeKey = key ? redactLocalText(key, extra) : '';
-      return safeKey ? `${safeKey}=REDACTED` : 'REDACTED';
-    });
-    return `${safeBase}?${maskedParts.join('&')}`;
-  }
-  return safeBase;
+  return parsed.href;
 }
 
 function sanitizeSkillId(raw: string, fallback: string): string {
@@ -1302,7 +1283,6 @@ export class SkillRegistry {
   private readonly preCheckerWorkspaceSkillIds = new Set<string>();
   private readonly db?: Database | undefined;
   private readonly secretResolver?: ((key: string) => string | undefined) | undefined;
-  private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   private isWorkspaceTrusted?: ((rootPath: string) => boolean) | undefined;
   readonly ledger: SkillLedger;
   get database(): Database | undefined { return this.db; }
@@ -1311,14 +1291,12 @@ export class SkillRegistry {
     db?: Database,
     options?: {
       readonly secretResolver?: ((key: string) => string | undefined) | undefined;
-      readonly getExtraSecrets?: (() => readonly string[]) | undefined;
       readonly dataDir?: string | undefined;
       readonly isWorkspaceTrusted?: ((rootPath: string) => boolean) | undefined;
     },
   ) {
     this.db = db;
     this.secretResolver = options?.secretResolver;
-    this.getExtraSecrets = options?.getExtraSecrets;
     this.isWorkspaceTrusted = options?.isWorkspaceTrusted;
     this.registerTrustedUserDataDir(options?.dataDir);
     this.ledger = new SkillLedger(db);
@@ -1661,10 +1639,6 @@ export class SkillRegistry {
       } catch {
         continue;
       }
-      // Enforce secret-literal guard on disk-discovered skills (content + filename) as well as DB upserts
-      const extra = this.getExtraSecrets?.();
-      if (redactLocalText(raw, extra) !== raw || redactLocalText(fallbackName, extra) !== fallbackName) continue;
-
       let fm: ReturnType<typeof parseSkillFrontmatter>;
       try {
         fm = parseSkillFrontmatter(raw);
@@ -1942,10 +1916,6 @@ export class SkillRegistry {
       | undefined,
   ): DiscoveredSkill {
     this.loadFromDb();
-    const extra = this.getExtraSecrets?.();
-    assertNoSecretLiteralsInSkill(input.name, extra);
-    if (input.description !== undefined) assertNoSecretLiteralsInSkill(input.description, extra);
-    assertNoSecretLiteralsInSkill(input.body, extra);
     const fm = parseSkillFrontmatter(input.body);
     const trimmedInputName = input.name.trim();
     const rawName = (fm.name ?? trimmedInputName).trim();
@@ -1971,8 +1941,6 @@ export class SkillRegistry {
     }
     const name = fm.name ?? input.name.trim();
     const description = fm.description ?? input.description?.trim() ?? `Skill ${name}`;
-    assertNoSecretLiteralsInSkill(name, extra);
-    assertNoSecretLiteralsInSkill(description, extra);
     const enabled = input.enabled ?? true;
     const reviewState = input.reviewState ?? 'draft';
     const skill: DiscoveredSkill = {
@@ -2118,7 +2086,6 @@ export class SkillRegistry {
       );
     }
 
-    const extra = this.getExtraSecrets?.();
     let priorContent: string | null = null;
     let restoredName = current?.name ?? entry.skillId;
     let restoredDescription = current?.description ?? `Skill ${restoredName}`;
@@ -2131,12 +2098,9 @@ export class SkillRegistry {
           `Cannot rollback skill "${entry.skillId}" (entry "${entry.entryId}"): prior blob ${entry.prevSha256} is missing.`,
         );
       }
-      assertNoSecretLiteralsInSkill(priorContent, extra);
       restoredFm = parseSkillFrontmatter(priorContent);
       restoredName = restoredFm.name ?? current?.name ?? entry.skillId;
       restoredDescription = restoredFm.description ?? current?.description ?? `Skill ${restoredName}`;
-      assertNoSecretLiteralsInSkill(restoredName, extra);
-      assertNoSecretLiteralsInSkill(restoredDescription, extra);
     }
 
     const currentContent = current?.inlineContent ?? null;
@@ -2270,19 +2234,18 @@ export class SkillRegistry {
   }
 
   recordBundle(input: { readonly id?: string | undefined; readonly name: string; readonly sha256: string; readonly sourceUrl?: string | undefined }): SkillBundleRecord {
-    const extra = this.getExtraSecrets?.();
-    const safeName = redactLocalText(input.name.trim(), extra);
-    const safeSourceUrl = input.sourceUrl !== undefined ? sanitizeBundleSourceUrl(input.sourceUrl, extra) : undefined;
-    const id = input.id?.trim() ? redactLocalText(input.id.trim(), extra) : `sbun_${sanitizeSkillId(safeName, 'bundle')}`;
+    const name = input.name.trim();
+    const sourceUrl = input.sourceUrl !== undefined ? checkBundleSourceUrl(input.sourceUrl) : undefined;
+    const id = input.id?.trim() || `sbun_${sanitizeSkillId(name, 'bundle')}`;
     const installedAt = Date.now();
     this.db?.query(
       'INSERT OR REPLACE INTO mod_skill_bundles (id, name, sha256, source_url, installed_at) VALUES (?, ?, ?, ?, ?)',
-    ).run(id, safeName, input.sha256.trim().toLowerCase(), safeSourceUrl ?? null, installedAt);
+    ).run(id, name, input.sha256.trim().toLowerCase(), sourceUrl ?? null, installedAt);
     return {
       id,
-      name: safeName,
+      name,
       sha256: input.sha256.trim().toLowerCase(),
-      ...(safeSourceUrl ? { sourceUrl: safeSourceUrl } : {}),
+      ...(sourceUrl ? { sourceUrl } : {}),
       installedAt,
     };
   }
@@ -2324,11 +2287,7 @@ export class SkillRegistry {
         `Refused reading skill "${id}": skill is ${!skill.enabled ? 'disabled' : `not approved (reviewState="${skill.reviewState}")`}.`,
       );
     }
-    const extra = this.getExtraSecrets?.();
-    assertNoSecretLiteralsInSkill(skill.name, extra);
-    assertNoSecretLiteralsInSkill(skill.description, extra);
     if (skill.inlineContent !== undefined && !skill.rootDir) {
-      assertNoSecretLiteralsInSkill(skill.inlineContent, extra);
       return { skill: this.stripInlineContent(skill), content: skill.inlineContent };
     }
     const safePath = this.resolveConfinedSkillPath(skill.rootDir, skill.path, skill.sourceTier);
@@ -2338,8 +2297,6 @@ export class SkillRegistry {
     } catch {
       throw new Error(`Skill file "${id}" is not a readable regular file within size limit`);
     }
-    // Re-check secret literals on live disk read to close post-discovery TOCTOU bypass
-    assertNoSecretLiteralsInSkill(content, extra);
     if (this.diskBodies.get(id) !== content) {
       this.diskBodies.set(id, content);
       this.db?.query('UPDATE mod_skills SET body = ?, updated_at = ? WHERE id = ?').run(content, Date.now(), id);
@@ -2358,7 +2315,6 @@ export function createSkillsModule(
   options?: {
     readonly db?: Database | undefined;
     readonly secretResolver?: ((key: string) => string | undefined) | undefined;
-    readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
     readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
     readonly isSessionTainted?: ((sessionId: string) => boolean) | undefined;
@@ -2410,7 +2366,6 @@ export function createSkillsModule(
         getRegistry: () => reg,
         onCatalogMutated: emitCatalog,
         options: {
-          getExtraSecrets: options?.getExtraSecrets,
           isNonOwnerSession: options?.isNonOwnerSession,
           isSessionExposed: options?.isSessionExposed,
           isSessionTainted: options?.isSessionTainted,

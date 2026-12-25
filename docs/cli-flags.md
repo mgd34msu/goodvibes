@@ -27,7 +27,7 @@ GoodVibes v4.3.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `goodvibes status` | Show live daemon connectivity, cursor, mode, default driver, sessions, and active Fleet count |
 | `goodvibes doctor [explain <tool\|cmd>\|routing\|hooks] [--strict] [--json]` | Run workspace, daemon, routing, hook, and live policy diagnostics |
 | `goodvibes service <print\|status\|check\|install\|start\|stop\|restart\|uninstall> [systemd\|launchd]` | Manage the OS user background daemon service (`systemd --user` / `launchd`) |
-| `goodvibes support-bundle [export [path]\|inspect <path>\|import <path>]` | Create, inspect, or import a tier-2 (`export`) redacted diagnostic support bundle |
+| `goodvibes support-bundle [export [path]\|inspect <path>\|import <path>]` | Create, inspect, or import a diagnostic support bundle, with passwords, keys and who you are taken out |
 
 ### Providers, Sessions, Fleet, MCP, Plugins & Resources
 
@@ -35,7 +35,7 @@ GoodVibes v4.3.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | --- | --- |
 | `goodvibes providers\|models [list\|current\|use <model>\|discover <provider>]` | List built-in & custom providers, show/set `model.default`, or run live `/models` discovery |
 | `goodvibes drivers [status\|models <program>\|install <program>\|update <program>]` | Probe status and versions of all 7 unified `AgentDriver` harnesses, list the models a program (`claude-code`, `acp:<agent>`, …) has for your account, or install and update `claude-code` and `antigravity` |
-| `goodvibes sessions [list\|show <id>\|export <id> [markdown\|json]\|resume <id>] [--json]` | Inspect, export (redacted), or resume persisted WAL SQLite sessions |
+| `goodvibes sessions [list\|show <id>\|export <id> [markdown\|json]\|resume <id>] [--json]` | Inspect, export (without your home folder, user name and profile), or resume persisted WAL SQLite sessions |
 | `goodvibes ps\|fleet [list\|inspect <id>\|stop <id>\|clean\|wait <id>]` | Inspect and control active Fleet / subagent nodes (`-w`/`--wide`, `--flat`, `--sort status\|label\|kind`, `-q`, `--all`, `--timeout`) |
 | `goodvibes mcp [list\|serve\|import\|remove <id>\|repin <server>\|oauth <server>]` | Manage external MCP servers, SHA-256 tool schema pins, OAuth 2.1 login, or run GoodVibes as an MCP stdio server |
 | `goodvibes plugin\|plugins <status\|reload\|panel\|run\|unload\|bundles\|init\|validate\|sign\|verify\|trust>` | Manage live plugins, panels, SHA-256 pinned capability bundles, Ed25519 signing/verification, and trust tiers (`untrusted\|limited\|trusted`) |

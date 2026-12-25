@@ -1,4 +1,3 @@
-import { assertNoRawSecretInReplica } from './config-replication.ts';
 import {
   MESH_EXECUTION_CHUNK_KIND,
   MeshFrameChunkAssembler,
@@ -13,8 +12,6 @@ import { validateMeshNodeId } from './mesh-framing.ts';
  *
  * SECURITY INVARIANTS:
  * - Opt-in `'global'` and `'project'` scopes ONLY — `'session'` memories NEVER replicate.
- * - Every outbound and inbound memory entry MUST pass `assertNoRawSecretInReplica`;
- *   any raw credential literal is rejected fail-closed.
  * - Foreign embeddings/vectors are strictly forbidden on the wire; receiving nodes
  *   re-embed locally using their own `EmbeddingProvider`.
  * - Oversized deltas automatically chunk under `WsMeshTransport`'s 32 KiB `MAX_ENVELOPE_BYTES`.
@@ -196,15 +193,6 @@ export function validateReplicatedMemoryEntryPayload(raw: unknown): ReplicatedMe
   if (typeof rec.updatedAt !== 'number' || !Number.isFinite(rec.updatedAt)) {
     throw new Error('Invalid replicated memory updatedAt');
   }
-
-  // Fail-closed secret inspection across every string field in the replica entry.
-  assertNoRawSecretInReplica(`memory.${rec.id}.title`, rec.title);
-  assertNoRawSecretInReplica(`memory.${rec.id}.content`, rec.content);
-  assertNoRawSecretInReplica(`memory.${rec.id}.tags`, rec.tags);
-  assertNoRawSecretInReplica(`memory.${rec.id}.provenance`, rec.provenance);
-  if (rec.scopeId !== undefined) assertNoRawSecretInReplica(`memory.${rec.id}.scopeId`, rec.scopeId);
-  if (rec.staleReason !== undefined) assertNoRawSecretInReplica(`memory.${rec.id}.staleReason`, rec.staleReason);
-  if (rec.writtenBy !== undefined) assertNoRawSecretInReplica(`memory.${rec.id}.writtenBy`, rec.writtenBy);
 
   return {
     id: rec.id,

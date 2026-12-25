@@ -2150,14 +2150,14 @@ END:VCALENDAR</c:calendar-data>
     }
   });
 
-  test('your own event is saved as you wrote it, and a vault secret in it stays out of what the agent reads and writes', async () => {
+  test('an event is saved as you or the agent wrote it, and the agent reads it as it is', async () => {
     const db = new Database(':memory:');
-    const customSecret = 'UNPREFIXED_CAL_VAULT_SECRET_R25';
+    const customSecret = `password=${['Zq', 'pass', '1', 'wort'].join('')}`;
     const taintLedger = new UntrustedContentLedger();
     try {
       const rpcs = new Map<string, (params: unknown) => Promise<unknown>>();
       const tools = new Map<string, (input: unknown) => Promise<{ readonly output: string }>>();
-      const mod = createCalendarModule(db, { getExtraSecrets: () => [customSecret], taintLedger });
+      const mod = createCalendarModule(db, { taintLedger });
       await mod.setup({
         registerRpc: (spec) => { rpcs.set(spec.method, async (p) => spec.handler(spec.inputSchema.parse(p))); },
         registerTool: (spec) => {
@@ -2169,7 +2169,7 @@ END:VCALENDAR</c:calendar-data>
         title: `Board sync ${customSecret}`,
         location: `Room ${customSecret}`,
         notes: 'door password: tulip-seven',
-        organizer: `org-${customSecret}@example.test`,
+        organizer: 'org@example.test',
       };
       const saved = await rpcs.get('calendar.upsert')!({ ...written, startIso: '2026-12-20T10:00:00Z', endIso: '2026-12-20T11:00:00Z' });
       expect(saved).toMatchObject(written);
@@ -2177,15 +2177,12 @@ END:VCALENDAR</c:calendar-data>
       expect(await rpcs.get('calendar.range')!(range)).toMatchObject({ events: [written] });
 
       const read = await tools.get('calendar_range')!(range);
-      expect(read.output).toContain('Board sync [REDACTED]');
-      expect(read.output).not.toContain(customSecret);
+      expect(read.output).toContain(`Board sync ${customSecret} (Room ${customSecret})`);
       expect(taintLedger.getSources('s1').length).toBe(1);
-      expect(JSON.stringify(taintLedger.getSources('s1'))).not.toContain(customSecret);
 
       await tools.get('calendar_upsert')!({ title: `By the agent ${customSecret}`, notes: customSecret, startIso: '2026-12-21T10:00:00Z', endIso: '2026-12-21T11:00:00Z' });
       const byAgent = db.query<{ title: string; notes: string }, []>("SELECT title, notes FROM mod_calendar_events WHERE title LIKE 'By the agent%'").get()!;
-      expect(byAgent.title).not.toContain(customSecret);
-      expect(byAgent.notes).not.toContain(customSecret);
+      expect(byAgent).toEqual({ title: `By the agent ${customSecret}`, notes: customSecret });
     } finally {
       db.close();
     }
@@ -2404,9 +2401,8 @@ END:VCALENDAR</c:calendar-data>
     }
   });
 
-  test('calendar_upsert refuses non-owner sessions and CalendarAccountRegistry propagates getExtraSecrets', async () => {
+  test('calendar_upsert refuses non-owner sessions', async () => {
     const db = new Database(':memory:');
-    const extraSecret = 'vault-cal-r29-secret-664422';
     const secrets = new Map<string, string>();
     const secretStore = {
       get: (k: string) => secrets.get(k),
@@ -2416,21 +2412,18 @@ END:VCALENDAR</c:calendar-data>
     const tools = new Map<
       string,
       {
-        readonly activityLabel: (input: unknown) => string;
         readonly execute: (input: unknown, ctx: { readonly cwd: string; readonly workspaceRoot: string; readonly sessionId: string }) => Promise<{ output: string; isError?: boolean }>;
       }
     >();
     const mod = createCalendarModule(db, {
       secretStore,
       isNonOwnerSession: (sid) => sid === 'sess-peer-non-owner',
-      getExtraSecrets: () => [extraSecret],
     });
     try {
       await mod.setup({
         registerRpc: () => {},
         registerTool: (t) => {
           tools.set(t.name, {
-            activityLabel: (i) => t.activityLabel?.(i) ?? '',
             execute: (i, ctx) => t.execute(i, ctx),
           });
         },
@@ -2438,7 +2431,6 @@ END:VCALENDAR</c:calendar-data>
       });
 
       const upsertTool = tools.get('calendar_upsert')!;
-      expect(upsertTool.activityLabel({ title: `Meet ${extraSecret}` })).not.toContain(extraSecret);
 
       // P1-1: non-owner session refused on calendar_upsert
       const denied = await upsertTool.execute(
@@ -2448,7 +2440,7 @@ END:VCALENDAR</c:calendar-data>
       expect(denied.isError).toBe(true);
       expect(denied.output).toMatch(/Refused calendar_upsert/);
 
-      const store = new CalendarStore(db, { secretStore, getExtraSecrets: () => [extraSecret] });
+      const store = new CalendarStore(db, { secretStore });
       expect(store.range('2026-12-16T00:00:00Z', '2026-12-17T00:00:00Z').length).toBe(0);
 
       // Positive control: owner session succeeds
@@ -2458,25 +2450,6 @@ END:VCALENDAR</c:calendar-data>
       );
       expect(ok.isError).toBeUndefined();
       expect(store.range('2026-12-16T00:00:00Z', '2026-12-17T00:00:00Z').length).toBe(1);
-
-      // P3-1: CalendarAccountRegistry redacts extraSecret in registerAccount & addSubscription
-      const acc = store.accounts.registerAccount({
-        label: `Primary ${extraSecret}`,
-        provider: 'caldav',
-        emailOrUser: `owner+${extraSecret}@example.test`,
-        caldavUrl: 'https://caldav.example.test/dav/',
-      });
-      expect(acc.label).not.toContain(extraSecret);
-      expect(acc.emailOrUser).not.toContain(extraSecret);
-
-      const sub = store.accounts.addSubscription({
-        label: `Feed ${extraSecret}`,
-        url: `https://feeds.example.test/private/${extraSecret}.ics`,
-        calendarId: `cal_${extraSecret}`,
-      });
-      expect(sub.label).not.toContain(extraSecret);
-      expect(sub.calendarId).not.toContain(extraSecret);
-      expect(sub.maskedUrl).not.toContain(extraSecret);
 
       await mod.dispose?.();
     } finally {
@@ -2763,27 +2736,23 @@ END:VCALENDAR</c:calendar-data>
     }
   });
 
-  test('2 regression: CalDAV discovery redacts href/displayName and caldavRequest errors using password + extraSecrets', async () => {
+  test('CalDAV discovery gives addresses and names as they are, and its errors hide the password of the account', async () => {
     const db = new Database(':memory:');
     const caldavPass = 'caldav-pass-r39-2-secret';
-    const vaultExtraSecret = 'custom-vault-extra-r39-2-val';
-    const fakePat = ['ghp_', '7'.repeat(36)].join('');
 
     let shouldThrow = false;
     const fakeFetch = (async () => {
       if (shouldThrow) {
-        throw new Error(
-          `CalDAV socket error auth=${caldavPass} vault=${vaultExtraSecret} pat=${fakePat}`,
-        );
+        throw new Error(`CalDAV socket error auth=${caldavPass}`);
       }
       return new Response(
         `<?xml version="1.0" encoding="utf-8"?>
 <d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
   <d:response>
-    <d:href>/dav/u/${caldavPass}/${vaultExtraSecret}/work/</d:href>
+    <d:href>/dav/u/${caldavPass}/work/</d:href>
     <d:propstat>
       <d:prop>
-        <d:displayname>Work (${caldavPass} / ${vaultExtraSecret} / ${fakePat})</d:displayname>
+        <d:displayname>Work (${caldavPass})</d:displayname>
         <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
       </d:prop>
     </d:propstat>
@@ -2797,7 +2766,6 @@ END:VCALENDAR</c:calendar-data>
       const rpcs = new Map<string, (p: unknown) => Promise<unknown>>();
       const mod = createCalendarModule(db, {
         fetchImpl: fakeFetch,
-        getExtraSecrets: () => [vaultExtraSecret],
       });
       await mod.setup({
         registerRpc: (spec) => {
@@ -2807,21 +2775,17 @@ END:VCALENDAR</c:calendar-data>
         publishEvent: () => ({ seq: 0, eventId: 'e', ts: 0, event: { type: 'project.deleted', projectId: 'p' } }),
       });
 
-      // 1. calendar.caldav.discover RPC redacts password, extraSecrets, and known tokens from href and displayName
+      // 1. calendar.caldav.discover gives the address the calendar really has
       const disc = (await rpcs.get('calendar.caldav.discover')!({
         url: 'https://dav.example.test/dav/',
         username: 'alice',
         password: caldavPass,
       })) as { calendars: Array<{ href: string; displayName: string }> };
       expect(disc.calendars).toHaveLength(1);
-      expect(disc.calendars[0]!.href).not.toContain(caldavPass);
-      expect(disc.calendars[0]!.href).not.toContain(vaultExtraSecret);
-      expect(disc.calendars[0]!.href).toContain('[REDACTED]');
-      expect(disc.calendars[0]!.displayName).not.toContain(caldavPass);
-      expect(disc.calendars[0]!.displayName).not.toContain(vaultExtraSecret);
-      expect(disc.calendars[0]!.displayName).not.toContain(fakePat);
+      expect(disc.calendars[0]!.href).toContain(`/dav/u/${caldavPass}/work/`);
+      expect(disc.calendars[0]!.displayName).toBe(`Work (${caldavPass})`);
 
-      // 2. Transport error thrown inside caldavRequest is wrapped with redactLocalText(..., [password, ...extraSecrets])
+      // 2. A transport error hides the password
       shouldThrow = true;
       let discoverErr = '';
       try {
@@ -2835,16 +2799,13 @@ END:VCALENDAR</c:calendar-data>
       }
       expect(discoverErr).toContain('CalDAV socket error');
       expect(discoverErr).not.toContain(caldavPass);
-      expect(discoverErr).not.toContain(vaultExtraSecret);
-      expect(discoverErr).not.toContain(fakePat);
 
-      // 3. Sibling CalDAV operations (report/get/put/delete) also redact password + extraSecrets on transport failure
+      // 3. Sibling CalDAV operations (report/get/put/delete) also hide it on transport failure
       const cfg = {
         baseUrl: 'https://dav.example.test/dav/',
         username: 'alice',
         password: caldavPass,
         fetchImpl: fakeFetch,
-        extraSecrets: [vaultExtraSecret],
       };
       for (const op of [
         () => reportCaldavEvents(cfg),
@@ -2859,8 +2820,6 @@ END:VCALENDAR</c:calendar-data>
         }
         expect(msg).toContain('CalDAV socket error');
         expect(msg).not.toContain(caldavPass);
-        expect(msg).not.toContain(vaultExtraSecret);
-        expect(msg).not.toContain(fakePat);
       }
 
       await mod.dispose?.();

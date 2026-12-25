@@ -34,6 +34,8 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVi
 ### Changed
 
 - **High decides on its own**: At `high` the decision model decides alone. It knows what you asked for in the conversation (passwords and keys are masked before it sees that), so a push or pull request you asked for simply runs. When it isn't sure, the agent is told why and finds another way. You get a card only for extremely serious damage that can't be undone, such as destroying production data or overwriting the shared history of a main branch.
+- **Passwords and keys stay readable**: The agent reads passwords, keys, tokens and card numbers in files, output, pages and mails as they are, and can use them in files, commands and messages. Conversations show the same text on all your screens, and exports, shared links and sessions you hand over carry it too, so treat an export as you treat the session. A secret the agent asks you to type can be used as often as needed, also after a restart. Before, all of these showed `[REDACTED]`. Cards you stored for purchases are still never shown to the agent.
+- **Logs without passwords**: Passwords, keys, tokens and card numbers are taken out of the service's log output, traces and support bundles.
 - **Max shows no cards**: `max` runs everything except what is on the `never-run` list, such as wiping the system, and what your own rules refuse. Outside tools, MCP servers and the browser follow the same rule. `yolo` is never stricter than `max`.
 - **Medium and High without a decision model**: They now act like `max` instead of `low`. If a model is set but doesn't answer, you are told once, not for every command.
 - **Schedules, triggers and other runs you don't watch**: Your level now means the same there as in a session you work in, also for the network. Only what would need your answer on a card is not run, and the run says so.
@@ -56,8 +58,12 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVi
 
 ### Fixed
 
-- **Allowed means allowed**: What you allow for the session, the workspace or always is not asked again there, at any level. The card says what a longer answer covers, for example `example.com` or exactly this command. Saved rules stay as they are.
+- **Allowed means allowed**: What you allow for the session, the workspace or always is not asked again there, at any level, also a command with a password in it. The card says what a longer answer covers, for example `example.com` or exactly this command. Saved rules stay as they are.
 - **Fewer cards about ordinary commands**: Commit messages, pull request texts and searches that only mention a dangerous command, `cd` into a folder followed by more commands, simple `for` loops and `xargs`, `python -m pytest` and similar tools, ordinary Python and JavaScript scripts, patterns such as `*`, work in a worktree GoodVibes made, and MCP tools with an argument called `environment` or `commands` no longer look like something to ask about or refuse.
+- **Files with passwords in them**: Writing or editing a file that holds a password no longer puts `[REDACTED]` in its place, also when a hook changed the call, and a plugin gets its stored text back as it wrote it.
+- **Files of MCP servers**: Pictures and other files that are not text reach programs unchanged through GoodVibes' own MCP server.
+- **Links from your browser's history**: They reach the agent whole.
+- **Telegram messages**: One with a card number in it, or with few digits, is no longer dropped.
 - **Backup decision models**: A backup model now also answers when the main one hangs or fails part of a long request, a hanging one is left out for a while, and its answers no longer count as a changed model. Saving the settings keeps the key and protocol of each backup model.
 - **Costs of Claude Code**: Each reply shows what it cost. It showed the running total of the session. Stored costs are corrected once when the new version first starts.
 - **Usage of Codex and Muse**: Every model request of a reply is counted.

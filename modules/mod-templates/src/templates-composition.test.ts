@@ -9,7 +9,7 @@ import {
   TemplateStore,
 } from './index.ts';
 
-describe('mod-templates scopes, shadowing, YAML frontmatter, recursive composition, positional args & redaction', () => {
+describe('mod-templates scopes, shadowing, YAML frontmatter, recursive composition & positional args', () => {
   test('strips YAML frontmatter, supports shell-style positional/default args, and blocks prototype pollution', () => {
     const raw = [
       '---',
@@ -42,7 +42,7 @@ describe('mod-templates scopes, shadowing, YAML frontmatter, recursive compositi
     expect(fallback).toBe('Hi {{toString}} {{1}} anon fallback ');
   });
 
-  test('supports project vs global scopes with shadowing, recursive {{template:name}} bounded to depth 3, redaction, conflict errors, and RPCs', async () => {
+  test('supports project vs global scopes with shadowing, recursive {{template:name}} bounded to depth 3, conflict errors, and RPCs', async () => {
     const db = new Database(':memory:');
     try {
       const store = new TemplateStore(db);
@@ -83,16 +83,7 @@ describe('mod-templates scopes, shadowing, YAML frontmatter, recursive compositi
       store.save({ name: 'cycleB', scope: 'global', body: 'B({{template:cycleA}})' });
       expect(() => store.render('cycleA', {})).toThrow(/Circular template include detected/i);
 
-      // 3. Secrets in template name and body are redacted before SQLite persistence
-      const syntheticSecret = ['pass', 'word', '=', 'tpl_secret_55'].join('');
-      const redacted = store.save({
-        name: `secret-${syntheticSecret}`,
-        body: `Connect using ${syntheticSecret} for {{env}}`,
-      });
-      expect(redacted.name).not.toContain('tpl_secret_55');
-      expect(redacted.body).not.toContain('tpl_secret_55');
-
-      // 4. Module RPCs (save, list, render, delete) and dispose lifecycle
+      // 3. Module RPCs (save, list, render, delete) and dispose lifecycle
       const rpcs = new Map<string, (input: unknown) => Promise<unknown>>();
       const mod = createTemplatesModule(db);
       mod.setup({

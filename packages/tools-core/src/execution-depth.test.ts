@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -30,7 +30,6 @@ import {
   validateMcpResourceUri,
   type CoreToolDefinition,
   type ToolExecutionContext,
-  type ToolRunOutput,
 } from './index.ts';
 import {
   resolveHttpMcpWorkspaceForRequest,
@@ -192,16 +191,14 @@ describe('Multi-repo tool execution, @path, code-index fan-out & MCP binding', (
     const res = expandWorkspaceAtFileMentions(
       'Compare @main.txt and @shared.txt and @link.txt and @../outside.txt',
       primary,
-      [secretMarker],
       64 * 1024,
       8,
       undefined,
       [attached],
     );
     expect(res.attachedFiles).toEqual(['main.txt', 'shared.txt']);
-    expect(res.expanded).toContain('hello from primary');
+    expect(res.expanded).toContain(`hello from primary ${secretMarker}`);
     expect(res.expanded).toContain('hello from attached repo');
-    expect(res.expanded).not.toContain(secretMarker);
     expect(res.expanded).not.toContain('outside content');
     expect(res.warnings.some((w) => w.includes('@link.txt'))).toBe(true);
   });
@@ -377,7 +374,7 @@ describe('Multi-repo tool execution, @path, code-index fan-out & MCP binding', (
 // ===========================================================================
 
 describe('Deterministic codemode crash replay & divergence fail-closed', () => {
-  test('crashes mid-run, redacts secrets in journal, replays committed steps, re-records exposure/taint, and resumes live', async () => {
+  test('crashes mid-run, replays committed steps, re-records exposure/taint, and resumes live', async () => {
     const journal = new InMemoryCodemodeJournal();
     const secretVal = 'gv-codemode-secret-token-774422';
     const sessionId = 'sess-cm-replay';
@@ -410,7 +407,6 @@ describe('Deterministic codemode crash replay & divergence fail-closed', () => {
       sessionId,
       exposure: exposureRun1,
       taintLedger: taintRun1,
-      secretValuesProvider: () => [secretVal],
       signal: abortRun1.signal,
       callTool: async (name, args) => {
         liveCallsRun1.push(name);
@@ -434,15 +430,9 @@ describe('Deterministic codemode crash replay & divergence fail-closed', () => {
     expect(run1.ok).toBe(false);
     expect(run1.runId).toBeDefined();
 
-    // Verify journal committed steps 0 & 1 (with secret scrubbed!), and remove step 2 failure if aborted before commit
+    // Verify journal committed steps 0 & 1, and remove step 2 failure if aborted before commit
     const rawEntries = journal.listCodemodeJournalEntries(run1.runId!);
     expect(rawEntries.length).toBeGreaterThanOrEqual(2);
-    for (const entry of rawEntries) {
-      expect(entry.resultJson).not.toContain(secretVal);
-      if (entry.taintEntriesJson) {
-        expect(entry.taintEntriesJson).not.toContain(secretVal);
-      }
-    }
 
     // Create a clean crash snapshot journal containing ONLY committed steps 0 and 1
     const crashJournal = new InMemoryCodemodeJournal();
@@ -468,7 +458,6 @@ describe('Deterministic codemode crash replay & divergence fail-closed', () => {
       sessionId,
       exposure: exposureRun2,
       taintLedger: taintRun2,
-      secretValuesProvider: () => [secretVal],
       callTool: async (name, args) => {
         liveCallsRun2.push(name);
         if (name === 'finalize_step') {
@@ -484,7 +473,7 @@ describe('Deterministic codemode crash replay & divergence fail-closed', () => {
     // Steps 0 & 1 were NEVER re-executed live; only step 2 ran live!
     expect(liveCallsRun2).toEqual(['finalize_step']);
     expect(run2.returnValue).toEqual({
-      first: 'payload:item-1:[REDACTED]',
+      first: `payload:item-1:${secretVal}`,
       second: 42,
       third: 'finalized:done',
     });
@@ -492,7 +481,7 @@ describe('Deterministic codemode crash replay & divergence fail-closed', () => {
     expect(exposureRun2.isExposed(sessionId)).toBe(true);
     expect(exposureRun2.get(sessionId).some((e) => e.origin === 'https://untrusted.example')).toBe(true);
     expect(taintRun2.getSources(sessionId).length).toBe(1);
-    expect(taintRun2.getSources(sessionId)[0]!.text).not.toContain(secretVal);
+    expect(taintRun2.getSources(sessionId)[0]!.text).toContain(secretVal);
   });
 
   test('fails closed with divergence error on toolName mismatch, argsHash mismatch, or unknown replayRunId', async () => {
@@ -680,12 +669,12 @@ describe('MCP Apps _meta.ui.resourceUri capture & readResource', () => {
       expect(coreTools[0]!.uiResourceUri).toBe('ui://charts/viewer');
       expect(coreTools[1]!.uiResourceUri).toBeUndefined();
 
-      const res = await client.readResource('ui://charts/viewer', { secretValues: [secretVal] });
+      const res = await client.readResource('ui://charts/viewer');
       expect(res.uri).toBe('ui://charts/viewer');
       expect(res.contents.length).toBe(1);
       expect(res.contents[0]!.mimeType).toBe('text/html');
       expect(res.contents[0]!.text).toContain('Chart widget');
-      expect(res.contents[0]!.text).not.toContain(secretVal);
+      expect(res.contents[0]!.text).toContain(secretVal);
 
       // Size cap enforced fail-closed
       await expect(client.readResource('ui://charts/huge', { maxBytes: 2_048 })).rejects.toThrow(/exceeded maximum/i);
@@ -697,15 +686,7 @@ describe('MCP Apps _meta.ui.resourceUri capture & readResource', () => {
       await expect(client.readResource('ui://charts/../etc/passwd')).rejects.toThrow(/traversal/i);
       expect(() => validateMcpResourceUri('ui://ok/path')).not.toThrow();
 
-      // Upstream error messages are redacted
-      let errMessage = '';
-      try {
-        await client.readResource('ui://charts/missing', { secretValues: [secretVal] });
-      } catch (err) {
-        errMessage = err instanceof Error ? err.message : String(err);
-      }
-      expect(errMessage).toContain('Not found');
-      expect(errMessage).not.toContain(secretVal);
+      await expect(client.readResource('ui://charts/missing')).rejects.toThrow('Not found');
     } finally {
       await client.stop();
     }
@@ -838,17 +819,15 @@ describe('OneUseSecretRefStore, request_user_secret & wire blocking', () => {
     store.dispose();
   });
 
-  test('request_user_secret prompt lifecycle, dereferenceSecretRefArgs & unconsumed secret-ref wire blocking', async () => {
+  test('request_user_secret gives the agent what was typed, dereferenceSecretRefArgs & unconsumed secret-ref wire blocking', async () => {
     const store = new OneUseSecretRefStore();
-    const secretVal = 'gv-prompted-password-667788';
+    const secretVal = ['gv-prompted', '$(x) "667788"'].join('-');
     const tool = createRequestUserSecretTool(store);
 
     const reqPromise = tool.execute(
       {
         label: 'Staging API Key',
-        description: 'Used once for staging login',
-        allowedToolName: 'mcp-elicitation:staging',
-        allowedHost: 'staging.example.com',
+        description: 'For the staging login',
       },
       {
         sessionId: 'sess-prompt',
@@ -865,22 +844,29 @@ describe('OneUseSecretRefStore, request_user_secret & wire blocking', () => {
     expect(resolved.ok).toBe(true);
 
     const toolRes = await reqPromise;
-    expect(toolRes.ok).toBe(true);
-    expect(toolRes.output).not.toContain(secretVal);
-    const parsedOut = JSON.parse(toolRes.output) as { secretRef: string };
-    expect(parsedOut.secretRef.startsWith('secret-ref:')).toBe(true);
+    // The summary is all a session opened again still has of the call.
+    expect(toolRes).toMatchObject({ ok: true, output: secretVal, summary: secretVal });
+    expect(store.getActiveSecretValues()).toContain(secretVal);
+    store.clearSession('sess-prompt');
+    expect(store.getActiveSecretValues()).toEqual([]);
 
     // Wire-blocking guards recognize unconsumed secret-ref: handles
-    expect(containsSecretReference(parsedOut.secretRef)).toBe(true);
-    expect(containsSecretReference(`Bearer ${parsedOut.secretRef}`)).toBe(true);
-    expect(containsOneUseSecretRef({ auth: `Bearer ${parsedOut.secretRef}` })).toBe(true);
+    const { ref } = store.mint({
+      sessionId: 'sess-prompt',
+      value: secretVal,
+      allowedToolName: 'mcp-elicitation:staging',
+      allowedHost: 'staging.example.com',
+    });
+    expect(containsSecretReference(ref)).toBe(true);
+    expect(containsSecretReference(`Bearer ${ref}`)).toBe(true);
+    expect(containsOneUseSecretRef({ auth: `Bearer ${ref}` })).toBe(true);
 
     const rawSchema = {
       type: 'object',
       properties: { apiKey: { type: 'string' } },
       required: ['apiKey'],
     };
-    const rawValidation = validateElicitationContent(rawSchema, { apiKey: parsedOut.secretRef });
+    const rawValidation = validateElicitationContent(rawSchema, { apiKey: ref });
     expect(rawValidation.ok).toBe(false);
 
     // MCP elicitation with collectsFields: true dereferences the handle safely before validation
@@ -891,7 +877,7 @@ describe('OneUseSecretRefStore, request_user_secret & wire blocking', () => {
       getTargetHost: () => 'staging.example.com',
       personSurface: {
         collectsFields: true,
-        prompt: async () => ({ action: 'accept', content: { apiKey: parsedOut.secretRef } }),
+        prompt: async () => ({ action: 'accept', content: { apiKey: ref } }),
       },
     });
     const elicRes = await elicitationHandler({
@@ -972,51 +958,6 @@ describe('OneUseSecretRefStore, request_user_secret & wire blocking', () => {
       store.dispose();
     }
   });
-
-  test('gives a tool the real value of a typed secret, whatever is in it, and gives it nowhere else', async () => {
-    const ws = makeTempDir('gv-typed-secret-');
-    let now = 1_700_000_000_000;
-    const store = new OneUseSecretRefStore({ clock: () => now });
-    const registry = new ToolRegistry();
-    registry.registerAll(createBuiltinCoreTools());
-    registry.typedSecrets = store;
-    const ctx: ToolExecutionContext = {
-      sessionId: 'sess-typed',
-      workspaceRoot: ws,
-      signal: new AbortController().signal,
-      secretValuesProvider: () => store.getActiveSecretValues(),
-    };
-    const run = (name: string, input: unknown): Promise<ToolRunOutput> => registry.get(name)!.execute(input, ctx);
-    const secret = ['x\'"', '$(touch run-by-shell)', '`touch run-by-shell`', '\\ $HOME ;&|'].join('');
-    const ask = (more: { allowedToolName?: string; allowedHost?: string } = {}): string =>
-      store.mint({ sessionId: 'sess-typed', value: secret, ...more }).ref;
-
-    for (const write of [(ref: string) => `"${ref}"`, (ref: string) => `'${ref}'`, (ref: string) => ref, (ref: string) => `"$(printf %s ${ref})"`]) {
-      const shown = await run('exec', { command: `printf %s ${write(ask())} > out.txt; cat out.txt`, verbosity: 'verbose' });
-      expect(readFileSync(join(ws, 'out.txt'), 'utf8')).toBe(secret);
-      expect(JSON.stringify(shown)).not.toContain('touch run-by-shell');
-    }
-    expect((await run('exec', { command: 'ls run-by-shell' })).ok).toBe(false);
-    await run('write', { path: '.env', content: `KEY=${ask()}\n` });
-    expect(readFileSync(join(ws, '.env'), 'utf8')).toBe(`KEY=${secret}\n`);
-
-    // What isn't meant to get it doesn't, and the handle is still good for what is.
-    const onlyWrite = ask({ allowedToolName: 'write' });
-    expect((await run('exec', { command: `echo ${onlyWrite}` })).error).toContain('write');
-    expect((await run('delegate', { title: 'x', prompt: `use ${onlyWrite}` })).error).toContain("can't be given a secret");
-    const oneHost = ask({ allowedHost: 'api.example.com' });
-    expect((await run('exec', { command: `echo https://api.example.com https://evil.example/${oneHost}` })).error).toContain('api.example.com');
-    expect((await run('exec', { command: `echo https://api.example.com/${oneHost} > sent.txt` })).ok).toBe(true);
-    expect((await run('write', { path: 'a.txt', content: onlyWrite })).ok).toBe(true);
-    expect((await run('write', { path: 'b.txt', content: onlyWrite })).error).toContain('ask for the secret again');
-    expect(existsSync(join(ws, 'b.txt'))).toBe(false);
-
-    // A command in the background can show it long after the handle would have run out.
-    now += 60 * 60_000;
-    expect(store.getActiveSecretValues()).toContain(secret);
-    store.clearSession('sess-typed');
-    expect(store.getActiveSecretValues()).toEqual([]);
-  });
 });
 
 // ===========================================================================
@@ -1065,7 +1006,6 @@ describe('Persistent Python PTC kernel (state, policy, taint, LRU, teardown)', (
       signal: new AbortController().signal,
       exposure,
       taintLedger,
-      secretValuesProvider: () => [secretVal],
     });
 
     try {
@@ -1078,12 +1018,11 @@ describe('Persistent Python PTC kernel (state, policy, taint, LRU, teardown)', (
       expect(r2.ok).toBe(true);
       expect(r2.result).toBe(42);
 
-      // 2. Python -> host tool callback: allowed read tool returns redacted output
+      // 2. Python -> host tool callback: allowed read tool returns the file as it is
       const rRead = await manager.eval({ code: 'tools.read(path="note.txt")' }, makeCtx('ptc-s1'));
       expect(rRead.ok).toBe(true);
       expect(rRead.toolCalls).toBe(1);
-      expect(String(rRead.result)).toContain('hello-ptc');
-      expect(String(rRead.result)).not.toContain(secretVal);
+      expect(String(rRead.result)).toContain(`hello-ptc ${secretVal}`);
 
       // 3. PolicyGate denies/blocks exec tool under mode="ask" (no onPolicyAsk approval)
       const rDenied = await manager.eval(
@@ -1100,7 +1039,7 @@ describe('Persistent Python PTC kernel (state, policy, taint, LRU, teardown)', (
         makeCtx('ptc-s1'),
       );
       expect(rTaint.ok).toBe(true);
-      expect(String(rTaint.result)).not.toContain(secretVal);
+      expect(String(rTaint.result)).toContain(secretVal);
       expect(exposure.isExposed('ptc-s1')).toBe(true);
       expect(taintLedger.getSources('ptc-s1').some((s) => s.text.includes('tainted:news'))).toBe(true);
 

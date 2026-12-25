@@ -440,7 +440,7 @@ describe('P1 High Fixes', () => {
     expect(diffOut).toContain('48;2;38;79;120');
   });
 
-  test('intake-resume refuses duplicate dispatch, --intake-status handles corrupt journal, stopReason & stream-json redaction', async () => {
+  test('intake-resume refuses duplicate dispatch, --intake-status handles corrupt journal, stopReason & stream-json bounds', async () => {
     const dir = makeTmp('gv-p1-4-');
     const journalPath = join(dir, 'headless-intake-journal.json');
     const journal = new NativeConversationIntakeJournal(journalPath);
@@ -509,7 +509,7 @@ describe('P1 High Fixes', () => {
     expect(classifyTurnFailureStopReason('Missing API key during preflight')).toBe('preflight_failed');
     expect(classifyTurnFailureStopReason('boom')).toBe('error');
 
-    // 4. stream-json sanitization strips args, redacts secrets, and bounds free text to 1000 chars
+    // 4. stream-json sanitization strips args and bounds free text to 1000 chars
     const hugeDetail = `prefix ${'x'.repeat(2500)} tail`;
     const fakeEnv = {
       seq: 5,
@@ -757,7 +757,7 @@ describe('P2 & P3 Parity & Edge Cases', () => {
     expect(mcpFormText).toContain('sse');
   });
 
-  test('Work Tree light bg, row clipping, turn/lane folding, per-session folds, atomic redacted bookmarks, and empty clipboard guard', async () => {
+  test('Work Tree light bg, row clipping, turn/lane folding, per-session folds, saved blocks, and empty clipboard guard', async () => {
     const events: LaneEvent[] = [
       { kind: 'head', id: 'h1', label: 'Session' },
       { kind: 'spawn', id: 's1', parent: 'spine', lane: 'sub1', label: 'research', agentId: 'ag-1' },
@@ -792,11 +792,10 @@ describe('P2 & P3 Parity & Edge Cases', () => {
     expect(foldStore.loadForSession('sess-A')).toEqual({ 'b1': true });
     expect(foldStore.loadForSession('sess-B')).toEqual({ 'b2': true });
 
-    // BookmarkStore.saveToFile redacts secrets atomically
+    // BookmarkStore.saveToFile writes the block as it is shown
     const bStore = new BookmarkStore(join(dir, 'bookmarks.json'), join(dir, 'saved'));
-    const fakeJwt = ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiIxMjMifQ', 'signaturevalue12345'].join('.');
-    const savedPath = bStore.saveToFile(`Authorization: Bearer ${fakeJwt}`, 'txt', 'k1');
-    expect(readFileSync(savedPath, 'utf8')).not.toContain('signaturevalue12345');
+    const savedPath = bStore.saveToFile('Password: sommer-regen', 'txt', 'k1');
+    expect(readFileSync(savedPath, 'utf8')).toContain('Password: sommer-regen');
 
     // P2-3: empty string returns 'failed'
     expect(await copyToClipboard('', { writeTerminal: () => {} })).toBe('failed');

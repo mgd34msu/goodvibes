@@ -273,33 +273,26 @@ describe('workspace dot-only path confinement in core read/write/edit tools', ()
   });
 });
 
-describe('files with secrets the model sees as [REDACTED]', () => {
-  test('keep their real values when the model writes or edits them, and stay as they are when it is not clear which value belongs where', async () => {
-    const ws = makeTempDir('gv-hidden-');
+describe('files with a password in them', () => {
+  test('are read as they are and hold exactly what the model writes', async () => {
+    const ws = makeTempDir('gv-password-file-');
     try {
       const file = join(ws, 'app.yml');
       const secret = ['Zq', 'pass', '1', 'wort'].join('');
-      const code = 'const db = { password: config.dbPassword, token: getToken() };\n';
-      const before = `prod:\n  password: ${secret}\nport: 1\n`;
-      writeFileSync(file, before, 'utf8');
-      writeFileSync(join(ws, 'db.ts'), code, 'utf8');
+      writeFileSync(file, `prod:\n  password: ${secret}\nport: 1\n`, 'utf8');
       const tools = createBuiltinCoreTools();
       const call = (name: string, input: unknown) =>
-        tools.find((t) => t.name === name)!.execute(input, { workspaceRoot: ws, sessionId: 'hidden', signal: new AbortController().signal });
+        tools.find((t) => t.name === name)!.execute(input, { workspaceRoot: ws, sessionId: 'password', signal: new AbortController().signal });
 
-      expect((await call('read', { path: 'db.ts' })).output).toContain('password: config.dbPassword');
-      expect((await call('read', { path: 'app.yml' })).output).not.toContain(secret);
+      expect((await call('read', { path: 'app.yml' })).output).toContain(`password: ${secret}`);
+      expect((await call('grep', { query: 'password:' })).output).toContain(secret);
 
-      await call('write', { path: 'app.yml', content: '# app\nprod:\n  password: [REDACTED]\nport: 2\n' });
-      expect(readFileSync(file, 'utf8')).toBe(`# app\nprod:\n  password: ${secret}\nport: 2\n`);
+      const edited = await call('edit', { path: 'app.yml', target: `  password: ${secret}\nport: 1`, replacement: `  password: ${secret}2\nport: 2` });
+      expect(JSON.stringify(edited.shown)).toContain(`${secret}2`);
+      expect(readFileSync(file, 'utf8')).toBe(`prod:\n  password: ${secret}2\nport: 2\n`);
 
-      await call('edit', { path: 'app.yml', target: '  password: [REDACTED]\nport: 2', replacement: '  password: [REDACTED]\n  user: app\nport: 3' });
-      const after = `# app\nprod:\n  password: ${secret}\n  user: app\nport: 3\n`;
-      expect(readFileSync(file, 'utf8')).toBe(after);
-
-      const unclear = await call('write', { path: 'app.yml', content: 'a:\n  password: [REDACTED]\nb:\n  password: [REDACTED]\n' });
-      expect(unclear.ok).toBe(false);
-      expect(readFileSync(file, 'utf8')).toBe(after);
+      await call('write', { path: 'app.yml', content: 'password: [REDACTED]\n' });
+      expect(readFileSync(file, 'utf8')).toBe('password: [REDACTED]\n');
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
@@ -390,7 +383,7 @@ describe('GraphQL REPL bounded parsing, complexity limits, and abort handling', 
   });
 });
 
-describe('auto-repair cycle/depth guards, DAG preservation, redaction, and boolean cap', () => {
+describe('auto-repair cycle/depth guards, DAG preservation, and boolean cap', () => {
   test('survives cyclic and deeply nested schemas/args while repairing shared DAG siblings', async () => {
     const cyclicSchema: Record<string, unknown> = {
       type: 'object',
@@ -446,7 +439,7 @@ describe('auto-repair cycle/depth guards, DAG preservation, redaction, and boole
     expect((dagRepaired.args['shipping'] as Record<string, unknown>)['zip_code']).toBe(94107);
   });
 
-  test('redacts secret values in semantic boolean repairs and caps pendingBooleans LLM fanout', async () => {
+  test('keeps values as they are in semantic boolean repairs and caps pendingBooleans LLM fanout', async () => {
     const secretVal = 'gv-test-bool-secret-value-887766';
     let calls = 0;
     const port = makeFixedJudgmentPort((_key, question) => {
@@ -474,13 +467,11 @@ describe('auto-repair cycle/depth guards, DAG preservation, redaction, and boole
     const schema: JsonSchemaObject = { type: 'object', properties: props, additionalProperties: false };
     const res = await repairToolCall('flags', rawArgs, schema, {
       judgmentPort: port,
-      secretValues: [secretVal],
     });
 
     expect(calls).toBe(16);
     expect(res.warnings.some((w) => w.includes('Skipped 8 additional semantic boolean coercion'))).toBe(true);
-    expect(res.repairs.join('\n')).not.toContain(secretVal);
-    expect(res.repairs[0]).toContain('[REDACTED');
+    expect(res.repairs[0]).toContain(`yes-${secretVal}`);
   });
 });
 

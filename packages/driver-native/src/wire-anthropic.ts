@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { REASONING_BUDGET_TOKENS } from './provider-catalog.ts';
 import { documentedMaxOutput, normalizedAnthropicCapKey } from './catalog.ts';
@@ -846,10 +846,10 @@ export async function callAnthropic(
           const errRec = asRecord(ev.error);
           const errType = nonEmptyString(errRec?.['type']) ?? 'api_error';
           const status = classifyAnthropicErrorStatus(errType);
-          const safeBody = redactLocalText(JSON.stringify(ev.error ?? ev) ?? 'error', allSecrets);
+          const safeBody = redactKnownValues(JSON.stringify(ev.error ?? ev) ?? 'error', allSecrets);
           const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(ev.error);
           const safeMsg = rawMsg !== undefined
-            ? redactLocalText(rawMsg, allSecrets)
+            ? redactKnownValues(rawMsg, allSecrets)
             : (errRec?.['message'] !== undefined ? safeBody : 'unknown error');
           throw new ProviderHttpError(`Anthropic stream error (${errType}): ${safeMsg}`, {
             statusCode: status,
@@ -1005,10 +1005,10 @@ export async function callAnthropic(
           const errRec = asRecord(json.error);
           const errType = nonEmptyString(errRec?.['type']);
           const status = classifyAnthropicErrorStatus(errType);
-          const safeBody = redactLocalText(JSON.stringify(json.error ?? json) ?? 'error', allSecrets);
+          const safeBody = redactKnownValues(JSON.stringify(json.error ?? json) ?? 'error', allSecrets);
           const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(json.error);
           const safeMsg = rawMsg !== undefined
-            ? redactLocalText(rawMsg, allSecrets)
+            ? redactKnownValues(rawMsg, allSecrets)
             : (errRec?.['message'] !== undefined ? safeBody : 'unknown error');
           throw new ProviderHttpError(`Anthropic error: ${safeMsg}`, {
             statusCode: status,

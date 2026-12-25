@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { ProviderHttpError, withRetry } from './retry.ts';
 import {
@@ -323,12 +323,12 @@ export async function callOpenAiResponses(
               code: errRec?.['code'] ?? code,
               type: errType,
             });
-            const safeBody = redactLocalText(JSON.stringify(rawErr ?? ev) ?? 'error', allSecrets);
+            const safeBody = redactKnownValues(JSON.stringify(rawErr ?? ev) ?? 'error', allSecrets);
             const rawMsg = nonEmptyString(errRec?.['message'])
               ?? nonEmptyString(rawErr)
               ?? nonEmptyString(ev.message);
             const safeMsg = rawMsg !== undefined
-              ? redactLocalText(rawMsg, allSecrets)
+              ? redactKnownValues(rawMsg, allSecrets)
               : (errRec?.['message'] !== undefined || ev.message !== undefined ? safeBody : `OpenAI Responses ${ev.type}`);
             throw new ProviderHttpError(`OpenAI Responses stream error: ${safeMsg}`, {
               statusCode: status,
@@ -439,10 +439,10 @@ export async function callOpenAiResponses(
                   code: errRec?.['code'] ?? code,
                   type: errType,
                 });
-                const safeBody = redactLocalText(JSON.stringify(rawErr ?? respRec) ?? 'error', allSecrets);
+                const safeBody = redactKnownValues(JSON.stringify(rawErr ?? respRec) ?? 'error', allSecrets);
                 const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(rawErr) ?? nonEmptyString(ev.message);
                 const safeMsg = rawMsg !== undefined
-                  ? redactLocalText(rawMsg, allSecrets)
+                  ? redactKnownValues(rawMsg, allSecrets)
                   : (errRec?.['message'] !== undefined || ev.message !== undefined ? safeBody : 'failed');
                 throw new ProviderHttpError(`OpenAI Responses stream error: ${safeMsg}`, {
                   statusCode: status,
@@ -561,10 +561,10 @@ export async function callOpenAiResponses(
           const errType = nonEmptyString(errRec?.['type']);
           const code = nonEmptyString(errRec?.['code']) ?? errType;
           const status = classifyOpenAiErrorStatus(errRec ?? undefined);
-          const safeBody = redactLocalText(JSON.stringify(json.error ?? json) ?? 'error', allSecrets);
+          const safeBody = redactKnownValues(JSON.stringify(json.error ?? json) ?? 'error', allSecrets);
           const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(json.error);
           const safeMsg = rawMsg !== undefined
-            ? redactLocalText(rawMsg, allSecrets)
+            ? redactKnownValues(rawMsg, allSecrets)
             : (errRec?.['message'] !== undefined ? safeBody : 'failed');
           throw new ProviderHttpError(`OpenAI Responses error: ${safeMsg}`, {
             statusCode: status,

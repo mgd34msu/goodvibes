@@ -11,7 +11,6 @@ import {
 } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_SCHEDULES_MIGRATIONS } from './migrations.ts';
-import { redactLocalText } from '@goodvibes/redaction';
 import { MOD_SCHEDULES_OWNED_TABLES, publishScheduleStatusEvent } from './events.ts';
 
 export type ScheduleKind = 'cron' | 'at' | 'every';
@@ -646,30 +645,18 @@ function parseIntervalMsInput(intervalMs: number | undefined, interval: string |
 
 const MAX_RETAINED_SCHEDULE_RUNS = 2_000;
 
-export interface ScheduleStoreOptions {
-  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
-}
-
 export class ScheduleStore {
   private readonly manuallyDisabledIds = new Set<string>();
 
-  constructor(
-    private readonly db: Database,
-    private readonly options?: ScheduleStoreOptions,
-  ) {
+  constructor(private readonly db: Database) {
     runSchemaMigrations(this.db, 'mod-schedules', MOD_SCHEDULES_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
     });
   }
 
-  extraSecrets(): readonly string[] | undefined {
-    return this.options?.getExtraSecrets?.();
-  }
-
   create(input: CreateScheduleInput): ScheduleRecord {
-    const extra = this.extraSecrets();
-    const name = redactLocalText(input.name.trim(), extra);
-    const prompt = redactLocalText(input.prompt.trim(), extra);
+    const name = input.name.trim();
+    const prompt = input.prompt.trim();
     if (!name || !prompt) throw new Error('Schedule name and prompt cannot be empty');
 
     const projectId = input.projectId?.trim() || undefined;
@@ -751,25 +738,15 @@ export class ScheduleStore {
     };
   }
 
-  private redactScheduleForRead(rec: ScheduleRecord): ScheduleRecord {
-    const extra = this.extraSecrets();
-    if (!extra || extra.length === 0) return rec;
-    return {
-      ...rec,
-      name: redactLocalText(rec.name, extra),
-      prompt: redactLocalText(rec.prompt, extra),
-    };
-  }
-
   get(id: string): ScheduleRecord | undefined {
     const row = this.db.query<RawScheduleRow, [string]>('SELECT * FROM mod_schedules WHERE id = ?').get(id);
-    return row ? this.redactScheduleForRead(rowToScheduleRecord(row)) : undefined;
+    return row ? rowToScheduleRecord(row) : undefined;
   }
 
   list(): ScheduleRecord[] {
     return this.db.query<RawScheduleRow, []>(
       'SELECT * FROM mod_schedules ORDER BY created_at DESC, rowid DESC',
-    ).all().map((row) => this.redactScheduleForRead(rowToScheduleRecord(row)));
+    ).all().map((row) => rowToScheduleRecord(row));
   }
 
   setEnabled(id: string, enabled: boolean): boolean {
@@ -1024,9 +1001,8 @@ export class ScheduleStore {
         ).run(at, at, slotKey, id);
       }
       const runId = `srun_${randomUUID().slice(0, 10)}`;
-      const safeNote = note !== undefined ? redactLocalText(note, this.extraSecrets()) : null;
       this.db.query('INSERT INTO mod_schedule_runs (id, schedule_id, ran_at, status, note) VALUES (?, ?, ?, ?, ?)')
-        .run(runId, id, at, status, safeNote);
+        .run(runId, id, at, status, note ?? null);
       this.db.query(`
         DELETE FROM mod_schedule_runs
         WHERE id NOT IN (SELECT id FROM mod_schedule_runs ORDER BY ran_at DESC, rowid DESC LIMIT ?)
@@ -1036,7 +1012,7 @@ export class ScheduleStore {
         scheduleId: id,
         ranAt: at,
         status,
-        ...(safeNote !== null ? { note: safeNote } : {}),
+        ...(note !== undefined ? { note } : {}),
       };
     });
     return runTx.immediate();
@@ -1054,9 +1030,8 @@ export class ScheduleStore {
 
   /** Update status/note on an existing run record WITHOUT mutating `mod_schedules.last_run_at`. */
   updateRunStatus(runId: string, status: ScheduleRunStatus, note?: string): boolean {
-    const safeNote = note !== undefined ? redactLocalText(note, this.extraSecrets()) : null;
     return this.db.query('UPDATE mod_schedule_runs SET status = ?, note = ? WHERE id = ?')
-      .run(status, safeNote, runId).changes > 0;
+      .run(status, note ?? null, runId).changes > 0;
   }
 
   /**
@@ -1119,13 +1094,12 @@ export class ScheduleStore {
       : this.db.query<{ id: string; schedule_id: string; ran_at: number; status: string; note: string | null }, [number]>(
           'SELECT * FROM mod_schedule_runs ORDER BY ran_at DESC, rowid DESC LIMIT ?',
         ).all(clamped);
-    const extra = this.extraSecrets();
     return rows.map((r) => ({
       id: r.id,
       scheduleId: r.schedule_id,
       ranAt: r.ran_at,
       status: r.status as ScheduleRunStatus,
-      ...(r.note ? { note: redactLocalText(r.note, extra) } : {}),
+      ...(r.note ? { note: r.note } : {}),
     }));
   }
 }
@@ -1148,7 +1122,6 @@ export interface ScheduleTickerOptions {
   readonly now?: (() => Date) | undefined;
   readonly setTimeoutFn?: ((fn: () => void, ms: number) => ReturnType<typeof setTimeout>) | undefined;
   readonly clearTimeoutFn?: ((handle: ReturnType<typeof setTimeout>) => void) | undefined;
-  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
 }
 
 /**
@@ -1388,8 +1361,7 @@ export class ScheduleTicker {
         if (!this.started || gen !== this.generation) return;
         const msg = err instanceof Error ? err.message : String(err);
         try {
-          const extra = this.options.getExtraSecrets?.() ?? this.store.extraSecrets();
-          this.store.updateRunStatus(runId, 'error', redactLocalText(msg, extra).slice(0, 300));
+          this.store.updateRunStatus(runId, 'error', msg.slice(0, 300));
         } catch {
           // Ignore if DB closed during shutdown
         }
@@ -1676,7 +1648,6 @@ export function createSchedulesModule(
     readonly maxConcurrentRuns?: number | undefined;
     readonly maxConcurrentPerSchedule?: number | undefined;
     readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
-    readonly getExtraSecrets?: (() => readonly string[]) | undefined;
     readonly now?: (() => Date) | undefined;
     readonly onTickerReady?: ((ticker: ScheduleTicker | null) => void) | undefined;
     readonly resolveProject?: ProjectResolver | undefined;
@@ -1688,7 +1659,7 @@ export function createSchedulesModule(
   let setupGeneration = 0;
   const currentNow = (): Date => (options?.now ? options.now() : new Date());
   const getStore = (): ScheduleStore => {
-    if (!store) store = new ScheduleStore(db, { getExtraSecrets: options?.getExtraSecrets });
+    if (!store) store = new ScheduleStore(db);
     return store;
   };
   return defineModule({
@@ -1717,12 +1688,12 @@ export function createSchedulesModule(
         const onDueCb = options.onDue;
         ticker = new ScheduleTicker(activeStore, {
           onDue: async (schedule, runCtx) => {
-            if (!disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, schedule, 'running', options.getExtraSecrets?.());
+            if (!disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, schedule, 'running');
             try {
               await onDueCb(schedule, runCtx);
-              if (!disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, schedule, 'done', options.getExtraSecrets?.());
+              if (!disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, schedule, 'done');
             } catch (err) {
-              if (!disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, schedule, 'error', options.getExtraSecrets?.());
+              if (!disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, schedule, 'error');
               throw err;
             }
           },
@@ -1730,7 +1701,6 @@ export function createSchedulesModule(
           maxTickIntervalMs: options.tickIntervalMs,
           maxConcurrentRuns: options.maxConcurrentRuns,
           maxConcurrentPerSchedule: options.maxConcurrentPerSchedule,
-          getExtraSecrets: options.getExtraSecrets,
           now: options.now,
         });
         ticker.start(true);
@@ -1809,8 +1779,7 @@ export function createSchedulesModule(
         description: 'Create a cron, one-shot (at), or interval (every) schedule with optional IANA timezone.',
         riskClass: 'admin',
         inputSchema: createScheduleInputSchema,
-        activityLabel: (i) =>
-          redactLocalText(`Creating schedule: ${(i as { name?: string }).name ?? ''}`, options?.getExtraSecrets?.()).slice(0, 120),
+        activityLabel: (i) => `Creating schedule: ${(i as { name?: string }).name ?? ''}`.slice(0, 120),
         execute: async (i, toolCtx) => {
           const s = assertActive();
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
@@ -1861,7 +1830,7 @@ export function createSchedulesModule(
         handler: async (p) => {
           const s = assertActive();
           const updated = s.markRun(p.id, p.atMs, 'dispatched', undefined, options?.getTimeZone?.());
-          if (updated && !disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, { id: p.id, name: p.id }, 'done', options?.getExtraSecrets?.());
+          if (updated && !disposed && gen === setupGeneration) publishScheduleStatusEvent(ctx, { id: p.id, name: p.id }, 'done');
           return { updated };
         },
       });

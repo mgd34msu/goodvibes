@@ -556,7 +556,7 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
     }
   });
 
-  test('hardening: forkSession overrides, split-chunk WAL scrubbing, readEventsSince(0) pruning, idempotency scoping, and retry delta offset reset', async () => {
+  test('hardening: forkSession overrides, crash recovery, readEventsSince(0) pruning, idempotency scoping, and retry delta offset reset', async () => {
     const sink = new EventSink(':memory:');
     const engine = new SessionEngine(sink);
     const registry = new ModuleRegistry(sink);
@@ -573,20 +573,13 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
       expect(engine.getSessionOverrides(forked.id)?.permissionMode).toBe('ask');
       expect(engine.getSessionOverrides(forked.id)?.turnInputParty).toEqual({ party: 'other', who: 'remote:peer' });
 
-      // 2. Split-chunk streaming secret is scrubbed from persisted WAL events AND messages on settle
-      const secretVal = ['split', 'wal', 'secret', '998877'].join('-');
-      engine.setSecretValuesProvider(() => [secretVal]);
-      const started = engine.sendMessage(sess.id, 'leak test');
+      // 2. A settled turn
+      const started = engine.sendMessage(sess.id, 'first try');
       const turnId = started.turnId!;
       const assistantMsg = sink.listMessages(sess.id).find((m) => m.role === 'assistant')!;
-      engine.emitDelta(sess.id, turnId, assistantMsg.id, secretVal.slice(0, 10));
+      engine.emitDelta(sess.id, turnId, assistantMsg.id, 'an answer');
       sink.flushStreamingDeltas();
-      engine.emitDelta(sess.id, turnId, assistantMsg.id, secretVal.slice(10));
-      sink.flushStreamingDeltas();
-      engine.settleTurnCompleted(sess.id, turnId, assistantMsg.id, secretVal);
-      const replayAfterScrub = sink.readEventsSince(0, sess.id);
-      const serializedReplay = JSON.stringify(replayAfterScrub.events);
-      expect(serializedReplay).not.toContain(secretVal);
+      engine.settleTurnCompleted(sess.id, turnId, assistantMsg.id, 'an answer');
 
       // 3. resetAssistantMessageForRetry resets deltaOffsets so attempt 2 starts at offset 0
       sink.resetAssistantMessageForRetry(sess.id, turnId, 'u_retry', assistantMsg.id, 'native');
@@ -654,13 +647,10 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
       expect(rDiffParams.ok).toBe(true);
       expect(handlerCalls).toBe(3);
 
-      // 6. A-R5 #4: Crash recovery (`recoverInterruptedWork`) scrubs split-chunk secrets from interrupted streaming messages & WAL deltas
-      const crashProj = engine.upsertProject({ name: 'Crash Scrub', path: '/tmp/crash-scrub' });
+      // 6. A-R5 #4: Crash recovery (`recoverInterruptedWork`) settles interrupted streaming messages with what they had
+      const crashProj = engine.upsertProject({ name: 'Crash Recovery', path: '/tmp/crash-recovery' });
       const crashSess = engine.createSession({ projectId: crashProj.id, title: 'Crash Session' });
       const beforeCrashSeq = sink.getCurrentSeq();
-      const splitVaultSecret = ['vault', 'split', 'secret', '9876543210abcdef'].join('_');
-      const ghpHalf1 = 'ghp' + '_';
-      const ghpHalf2 = 'a'.repeat(36);
       sink.commit([
         {
           sessionId: crashSess.id,
@@ -680,7 +670,7 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
             sessionId: crashSess.id,
             turnId: 't_crash_1',
             assistantMessageId: 'a_crash_1',
-            delta: `leaked ${ghpHalf1}`,
+            delta: 'half an ',
             offset: 0,
           },
         },
@@ -691,8 +681,8 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
             sessionId: crashSess.id,
             turnId: 't_crash_1',
             assistantMessageId: 'a_crash_1',
-            delta: `${ghpHalf2} done`,
-            offset: (`leaked ${ghpHalf1}`).length,
+            delta: 'answer',
+            offset: 'half an '.length,
           },
         },
         {
@@ -702,81 +692,46 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
             sessionId: crashSess.id,
             turnId: 't_crash_1',
             assistantMessageId: 'a_crash_1',
-            delta: `think ${splitVaultSecret.slice(0, 12)}`,
+            delta: 'a thought',
             offset: 0,
           },
         },
-        {
-          sessionId: crashSess.id,
-          event: {
-            type: 'turn.thinking_delta',
-            sessionId: crashSess.id,
-            turnId: 't_crash_1',
-            assistantMessageId: 'a_crash_1',
-            delta: splitVaultSecret.slice(12),
-            offset: (`think ${splitVaultSecret.slice(0, 12)}`).length,
-          },
-        },
       ]);
-      sink.recoverInterruptedWork([splitVaultSecret]);
-      const scrubbedMsg = sink.listMessages(crashSess.id).find((m) => m.id === 'a_crash_1');
-      expect(scrubbedMsg?.content).not.toContain(ghpHalf1 + ghpHalf2);
-      expect(scrubbedMsg?.thinking ?? '').not.toContain(splitVaultSecret);
+      sink.recoverInterruptedWork();
+      const recoveredMsg = sink.listMessages(crashSess.id).find((m) => m.id === 'a_crash_1');
+      expect(recoveredMsg?.content).toContain('half an answer');
+      expect(recoveredMsg?.thinking).toBe('a thought');
       const crashEvents = sink.readEventsSince(beforeCrashSeq, crashSess.id).events;
       const cancelledEv = crashEvents.find((e) => e.event.type === 'turn.cancelled');
-      expect(cancelledEv).toBeDefined();
-      if (cancelledEv?.event.type === 'turn.cancelled') {
-        expect(cancelledEv.event.partialContent).not.toContain(ghpHalf1 + ghpHalf2);
-      }
-      const persistedDeltas = crashEvents.filter((e) => e.event.type === 'turn.delta' || e.event.type === 'turn.thinking_delta');
-      for (const ev of persistedDeltas) {
-        if (ev.event.type === 'turn.delta' || ev.event.type === 'turn.thinking_delta') {
-          expect(ev.event.delta).toBe('[REDACTED]');
-        }
-      }
+      expect(cancelledEv?.event.type === 'turn.cancelled' ? cancelledEv.event.partialContent : '').toContain('half an answer');
 
-      // 7. A-R6 #2 Path A: transient retry after split-chunk secret scrubs persisted WAL delta events before resetAssistantMessageForRetry
+      // 7. A-R6 #2 Path A: a transient retry starts the answer over
       engine.configureOutboxWorker({ maxConcurrentEffects: 2, retryBaseMs: 0, retryMaxMs: 0 });
-      const retryScrubSecret = ['retry', 'split', 'secret', '5544332211'].join('-');
-      const retryThinkSecret = ['retry', 'think', 'secret', '1122334455'].join('-');
-      engine.setSecretValuesProvider(() => [secretVal, retryScrubSecret, retryThinkSecret]);
-      const retryScrubSess = engine.createSession({ projectId: proj.id, title: 'Retry Scrub', driverId: 'codex' });
-      let retryScrubAttempts = 0;
-      let resolveRetryScrubDone!: () => void;
-      const retryScrubDone = new Promise<void>((r) => { resolveRetryScrubDone = r; });
+      const retrySess = engine.createSession({ projectId: proj.id, title: 'Retry', driverId: 'codex' });
+      let retryAttempts = 0;
+      let resolveRetryDone!: () => void;
+      const retryDone = new Promise<void>((r) => { resolveRetryDone = r; });
       engine.setTurnExecutor(async (ctx) => {
-        retryScrubAttempts += 1;
-        if (retryScrubAttempts === 1) {
-          engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `out ${retryScrubSecret.slice(0, 11)}`);
-          sink.flushStreamingDeltas();
-          engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `${retryScrubSecret.slice(11)} end`);
-          sink.flushStreamingDeltas();
-          engine.emitThinkingDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `thk ${retryThinkSecret.slice(0, 11)}`);
-          sink.flushStreamingDeltas();
-          engine.emitThinkingDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, retryThinkSecret.slice(11));
+        retryAttempts += 1;
+        if (retryAttempts === 1) {
+          engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, 'out of the first try');
           sink.flushStreamingDeltas();
           throw Object.assign(new Error('transient upstream reset'), { retryable: true });
         }
         engine.settleTurnCompleted(ctx.session.id, ctx.turnId, ctx.assistantMessageId, 'clean-retry-result');
-        resolveRetryScrubDone();
+        resolveRetryDone();
       });
-      engine.sendMessage(retryScrubSess.id, 'trigger retry scrub');
-      await retryScrubDone;
-      expect(retryScrubAttempts).toBe(2);
-      const retryEventsRaw = sink.db.query<{ payload_json: string }, [string]>(
-        'SELECT payload_json FROM events WHERE session_id = ?',
-      ).all(retryScrubSess.id).map((r) => r.payload_json).join('\n');
-      expect(retryEventsRaw).not.toContain(retryScrubSecret.slice(0, 11));
-      expect(retryEventsRaw).not.toContain(retryScrubSecret.slice(11));
-      expect(retryEventsRaw).not.toContain(retryThinkSecret.slice(0, 11));
-      expect(retryEventsRaw).not.toContain(retryThinkSecret.slice(11));
+      engine.sendMessage(retrySess.id, 'trigger retry');
+      await retryDone;
+      expect(retryAttempts).toBe(2);
+      expect(sink.listMessages(retrySess.id).find((m) => m.role === 'assistant')?.content).toBe('clean-retry-result');
 
       // A-R6 #6.1 + D-R5 #9: fleet_nodes.driver_id persists across completed, cancelled, and failed settlements, and autonomyLevel override round-trips
-      engine.setSessionOverrides(retryScrubSess.id, { autonomyLevel: 'medium' });
-      expect(engine.getSessionOverrides(retryScrubSess.id)?.autonomyLevel).toBe('medium');
+      engine.setSessionOverrides(retrySess.id, { autonomyLevel: 'medium' });
+      expect(engine.getSessionOverrides(retrySess.id)?.autonomyLevel).toBe('medium');
       const fleetAfterCompleted = sink.db.query<{ driver_id: string | null }, [string]>(
         'SELECT driver_id FROM fleet_nodes WHERE id = ?',
-      ).get(`session:${retryScrubSess.id}`);
+      ).get(`session:${retrySess.id}`);
       expect(fleetAfterCompleted?.driver_id).toBe('codex');
 
       engine.setTurnExecutor(async () => {});
@@ -798,75 +753,8 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
       ).get(`session:${failFleetSess.id}`);
       expect(fleetAfterFailed?.driver_id).toBe('opencode');
 
-      // 8. A-R6 #2 Path B: mid-stream deleteSession flushes & scrubs split-chunk streaming secrets from WAL events before deleting messages
-      const delScrubSecret = ['delete', 'split', 'secret', '7788990011'].join('-');
-      const delThinkSecret = ['delete', 'think', 'secret', '0099887766'].join('-');
-      engine.setSecretValuesProvider(() => [delScrubSecret, delThinkSecret]);
-      const delSess = engine.createSession({ projectId: proj.id, title: 'Mid-Stream Delete' });
-      const delStarted = engine.sendMessage(delSess.id, 'mid-stream delete leak');
-      const delTurnId = delStarted.turnId!;
-      const delAsst = sink.listMessages(delSess.id).find((m) => m.role === 'assistant')!;
-      // First chunk flushed to WAL, second chunk still buffered in pendingDeltas when deleteSession runs!
-      engine.emitDelta(delSess.id, delTurnId, delAsst.id, `pre ${delScrubSecret.slice(0, 12)}`);
-      sink.flushStreamingDeltas();
-      engine.emitDelta(delSess.id, delTurnId, delAsst.id, delScrubSecret.slice(12));
-      engine.emitThinkingDelta(delSess.id, delTurnId, delAsst.id, `tpre ${delThinkSecret.slice(0, 12)}`);
-      sink.flushStreamingDeltas();
-      engine.emitThinkingDelta(delSess.id, delTurnId, delAsst.id, delThinkSecret.slice(12));
-      engine.deleteSession(delSess.id);
-      const delEventsRaw = sink.db.query<{ payload_json: string }, [string]>(
-        'SELECT payload_json FROM events WHERE session_id = ?',
-      ).all(delSess.id).map((r) => r.payload_json).join('\n');
-      expect(delEventsRaw).not.toContain(delScrubSecret.slice(0, 12));
-      expect(delEventsRaw).not.toContain(delScrubSecret.slice(12));
-      expect(delEventsRaw).not.toContain(delThinkSecret.slice(0, 12));
-      expect(delEventsRaw).not.toContain(delThinkSecret.slice(12));
-
-      // 8b. A-R7 #2: rewindSessionMessages scrubs split-chunk streaming secrets from WAL events before deleting streaming rows
-      const rwSecret = ['rewind', 'split', 'secret', '3141592653'].join('-');
-      const rwSess = engine.createSession({ projectId: proj.id, title: 'Rewind Scrub' });
-      const rwAnchorId = 'msg_rw_anchor';
-      sink.commit([
-        {
-          sessionId: rwSess.id,
-          event: {
-            type: 'message.upserted',
-            message: {
-              id: rwAnchorId,
-              sessionId: rwSess.id,
-              role: 'user',
-              content: 'anchor',
-              deliveryState: 'sent',
-              createdAt: Date.now() - 10,
-              updatedAt: Date.now() - 10,
-            },
-          },
-        },
-        {
-          sessionId: rwSess.id,
-          event: {
-            type: 'turn.started',
-            sessionId: rwSess.id,
-            turnId: 't_rw_1',
-            userMessageId: 'u_rw_1',
-            assistantMessageId: 'a_rw_1',
-            driverId: 'native',
-          },
-        },
-      ]);
-      engine.emitDelta(rwSess.id, 't_rw_1', 'a_rw_1', `pre ${rwSecret.slice(0, 12)}`);
-      sink.flushStreamingDeltas();
-      engine.emitDelta(rwSess.id, 't_rw_1', 'a_rw_1', rwSecret.slice(12));
-      sink.rewindSessionMessages(rwSess.id, rwAnchorId, [rwSecret]);
-      const rwEventsRaw = sink.db.query<{ payload_json: string }, [string]>(
-        'SELECT payload_json FROM events WHERE session_id = ?',
-      ).all(rwSess.id).map((r) => r.payload_json).join('\n');
-      expect(rwEventsRaw).not.toContain(rwSecret.slice(0, 12));
-      expect(rwEventsRaw).not.toContain(rwSecret.slice(12));
-
-      // 8c. A-R8 #1 & #5: deleted-session settle never resurrects fleet_nodes, late emitDelta is ignored,
+      // 8. A-R8 #1 & #5: deleted-session settle never resurrects fleet_nodes, late emitDelta is ignored,
       // and invalid-anchor rewindSessionMessages does not corrupt deltaOffsets for active streaming messages
-      engine.setSecretValuesProvider(undefined);
       const zSess = engine.createSession({ projectId: proj.id, title: 'Zombie Guard' });
       const zTurn = engine.sendMessage(zSess.id, 'zombie guard');
       const zTurnId = zTurn.turnId!;

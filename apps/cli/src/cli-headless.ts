@@ -3,7 +3,6 @@ import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { approvalChoices, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { ApprovalAnswerSchema, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { readLiveDiscovery } from './cli-daemon-bootstrap.ts';
 import {
@@ -124,11 +123,10 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
     }
   };
   const emitIntakeUnknownError = (msg: string): number => {
-    const safeMsg = redactLocalText(msg);
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
-      out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', error: safeMsg })}\n`);
+      out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'native-unknown', error: msg })}\n`);
     } else {
-      errOut(`Error: ${sanitizeDisplayText(safeMsg)}\n`);
+      errOut(`Error: ${sanitizeDisplayText(msg)}\n`);
     }
     return exitCodeForStopReason('native-unknown');
   };
@@ -441,9 +439,9 @@ export async function reconcileHeadlessIntakeResume(input: {
         const schemaErr = validateHeadlessSchemaOutput(recordedAssistant.content, parsedSchemaObj);
         if (schemaErr) {
           if (parsed.output === 'json') {
-            out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'schema_error', sessionId: resumedIntakeRecord.sessionId, content: redactLocalText(recordedAssistant.content), error: schemaErr })}\n`);
+            out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: false, stopReason: 'schema_error', sessionId: resumedIntakeRecord.sessionId, content: recordedAssistant.content, error: schemaErr })}\n`);
           } else if (parsed.output === 'stream-json') {
-            out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ok: false, stopReason: 'schema_error', sessionId: resumedIntakeRecord.sessionId, content: redactLocalText(recordedAssistant.content), error: schemaErr })}\n`);
+            out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ok: false, stopReason: 'schema_error', sessionId: resumedIntakeRecord.sessionId, content: recordedAssistant.content, error: schemaErr })}\n`);
           } else {
             errOut(`Error: ${stripAllAnsi(schemaErr)}.\n`);
           }
@@ -451,9 +449,9 @@ export async function reconcileHeadlessIntakeResume(input: {
         }
       }
       if (parsed.output === 'json') {
-        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-recorded', sessionId: resumedIntakeRecord.sessionId, content: redactLocalText(recordedAssistant.content) })}\n`);
+        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, ok: true, stopReason: 'native-recorded', sessionId: resumedIntakeRecord.sessionId, content: recordedAssistant.content })}\n`);
       } else if (parsed.output === 'stream-json') {
-        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ok: true, stopReason: 'native-recorded', sessionId: resumedIntakeRecord.sessionId, content: redactLocalText(recordedAssistant.content) })}\n`);
+        out(`${JSON.stringify({ schemaVersion: HEADLESS_SCHEMA_VERSION, type: 'TURN_RESULT', ok: true, stopReason: 'native-recorded', sessionId: resumedIntakeRecord.sessionId, content: recordedAssistant.content })}\n`);
       } else {
         const stdoutIsTty = isTty ?? Boolean(process.stdout.isTTY);
         out(`${stdoutIsTty ? stripAllAnsi(recordedAssistant.content) : recordedAssistant.content}\n`);
@@ -481,10 +479,9 @@ const STREAM_JSON_STRIPPED_TOOL_KEYS = new Set(['args', 'rawArgs', 'arguments', 
 
 function boundStreamJsonFreeText(value: unknown): unknown {
   if (typeof value !== 'string') return value;
-  const masked = redactLocalText(value);
-  return masked.length > MAX_STREAM_JSON_FREE_TEXT_CHARS
-    ? `${masked.slice(0, MAX_STREAM_JSON_FREE_TEXT_CHARS)}...`
-    : masked;
+  return value.length > MAX_STREAM_JSON_FREE_TEXT_CHARS
+    ? `${value.slice(0, MAX_STREAM_JSON_FREE_TEXT_CHARS)}...`
+    : value;
 }
 
 function sanitizeStreamJsonValue(value: unknown, insideFreeText = false): unknown {
@@ -494,10 +491,7 @@ function sanitizeStreamJsonValue(value: unknown, insideFreeText = false): unknow
   if (value && typeof value === 'object') {
     return sanitizeStreamJsonObject(value as Record<string, unknown>, false, false);
   }
-  if (typeof value === 'string') {
-    return insideFreeText ? boundStreamJsonFreeText(value) : redactLocalText(value);
-  }
-  return value;
+  return insideFreeText ? boundStreamJsonFreeText(value) : value;
 }
 
 function sanitizeStreamJsonObject(raw: object, isDeltaEvent: boolean, omitAccumulated: boolean): Record<string, unknown> {
@@ -505,16 +499,12 @@ function sanitizeStreamJsonObject(raw: object, isDeltaEvent: boolean, omitAccumu
   for (const [k, v] of Object.entries(raw)) {
     if (STREAM_JSON_STRIPPED_TOOL_KEYS.has(k)) continue;
     if (isDeltaEvent && omitAccumulated && (k === 'accumulated' || k === 'content')) continue;
-    if (k === 'delta' && typeof v === 'string') {
-      out[k] = redactLocalText(v);
-    } else if (STREAM_JSON_FREE_TEXT_KEYS.has(k)) {
+    if (STREAM_JSON_FREE_TEXT_KEYS.has(k)) {
       out[k] = typeof v === 'string' ? boundStreamJsonFreeText(v) : sanitizeStreamJsonValue(v, true);
     } else if (Array.isArray(v)) {
       out[k] = sanitizeStreamJsonValue(v, false);
     } else if (v && typeof v === 'object') {
       out[k] = sanitizeStreamJsonObject(v, false, false);
-    } else if (typeof v === 'string') {
-      out[k] = redactLocalText(v);
     } else {
       out[k] = v;
     }
@@ -1357,7 +1347,7 @@ export async function executeHeadlessRun(
           emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: partialContent });
         });
       } else if (env.event.type === 'turn.failed') {
-        const turnError = redactLocalText(env.event.error);
+        const turnError = env.event.error;
         const stopReason = classifyTurnFailureStopReason(turnError);
         finishAfterCancellingChildren(exitCodeForStopReason(stopReason), () => {
           if (parsed.output === 'json' || parsed.output === 'stream-json') {
@@ -1463,7 +1453,7 @@ export async function executeHeadlessRun(
         maybeFinishAfterChildSettled();
       } else if (env.event.type === 'turn.failed') {
         runningChildSessions.delete(env.sessionId);
-        childFailures.push(`${env.sessionId}: ${redactLocalText(env.event.error)}`);
+        childFailures.push(`${env.sessionId}: ${env.event.error}`);
         maybeFinishAfterChildSettled();
       }
     };
@@ -1538,7 +1528,7 @@ export async function executeHeadlessRun(
         );
       } catch (err) {
         if (!isReadOnlyFilesystemError(err)) {
-          const msg = redactLocalText(err instanceof Error ? err.message : String(err));
+          const msg = err instanceof Error ? err.message : String(err);
           if (parsed.output === 'json' || parsed.output === 'stream-json') {
             emitFinalFrame({ ok: false, stopReason: 'native-unknown', sessionId, error: msg });
           } else {
@@ -1577,7 +1567,7 @@ export async function executeHeadlessRun(
       })
       .catch((e: unknown) => {
         if (settled || cancelling) return;
-        const msg = redactLocalText(e instanceof Error ? e.message : String(e));
+        const msg = e instanceof Error ? e.message : String(e);
         // Only downgrade back to `captured` when the daemon explicitly refused `turn.send` via an RPC
         // error while connected and before any turn activity started; NEVER downgrade on disconnect,
         // timeout, signal, or transport error!

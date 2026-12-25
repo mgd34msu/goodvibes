@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
@@ -66,7 +66,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function validateProjectPath(raw: string): string {
   const path = raw.trim().replace(/^\/+|\/+$/g, '');
   if (path.length > 256 || !PROJECT_PATH_RE.test(path) || path.split('/').some((seg) => seg === '.' || seg === '..')) {
-    throw new Error(`Invalid GitLab projectPath: "${redactLocalText(raw).slice(0, 120)}"`);
+    throw new Error(`Invalid GitLab projectPath: "${raw.slice(0, 120)}"`);
   }
   return encodeURIComponent(path);
 }
@@ -113,7 +113,7 @@ export class GitLabForgeService {
     return { url: new URL(safeBase), addresses: [] };
   }
 
-  /** `readPage` picks what is needed out of a page of a list. Redaction looks at so many values only and drops the rest. */
+  /** `readPage` picks what is needed out of a page of a list. */
   private async request<T>(
     path: string,
     init?: { readonly method?: string; readonly body?: unknown },
@@ -197,16 +197,16 @@ export class GitLabForgeService {
         throw new Error(`GitLab API failed: HTTP ${resp.status}`);
       }
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_GL_RESPONSE_BYTES, 'GitLab response');
-      return redactValue(readPage ? readPage(json, resp.headers) : json, 'local', { secretValues: [token] }) as T;
+      return readPage ? readPage(json, resp.headers) : json as T;
     } catch (err) {
-      throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [token]));
+      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
     }
   }
 
   async listMergeRequests(projectPath: string, state: 'opened' | 'closed' | 'merged' | 'all' = 'opened'): Promise<GitLabMergeRequest[]> {
     const encoded = validateProjectPath(projectPath);
     if (typeof state !== 'string' || !GITLAB_MR_STATES.has(state)) {
-      throw new Error(`Invalid GitLab merge request state: "${redactLocalText(String(state))}"`);
+      throw new Error(`Invalid GitLab merge request state: "${String(state)}"`);
     }
     const path = `/projects/${encoded}/merge_requests?state=${encodeURIComponent(state)}&per_page=100`;
     return readAllPages((page) => this.request(page === 1 ? path : `${path}&page=${page}`, {}, (rows, headers) => ({
@@ -286,7 +286,7 @@ export class GitLabForgeService {
   async listIssues(projectPath: string, state: 'opened' | 'closed' | 'all' = 'opened'): Promise<GitLabIssue[]> {
     const encoded = validateProjectPath(projectPath);
     if (typeof state !== 'string' || !GITLAB_ISSUE_STATES.has(state)) {
-      throw new Error(`Invalid GitLab issue state: "${redactLocalText(String(state))}"`);
+      throw new Error(`Invalid GitLab issue state: "${String(state)}"`);
     }
     const rows = await this.request<unknown>(`/projects/${encoded}/issues?state=${encodeURIComponent(state)}`);
     return (Array.isArray(rows) ? rows.filter(isRecord) : []).map((r) => ({
@@ -442,7 +442,7 @@ export function createGitLabForgeModule(
           state: z.enum(['opened', 'closed', 'merged', 'all']).optional(),
         }),
         activityLabel: (i) =>
-          redactLocalText(`Listing GitLab MRs (${(i as { projectPath?: string }).projectPath ?? ''})`).slice(0, 120),
+          `Listing GitLab MRs (${(i as { projectPath?: string }).projectPath ?? ''})`.slice(0, 120),
         execute: async (i, toolCtx) => {
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
           const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';

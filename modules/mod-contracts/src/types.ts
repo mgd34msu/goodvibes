@@ -463,9 +463,7 @@ export interface ContractDetailBundle {
   readonly proofs: ContractProofRecord[];
 }
 
-export function buildHostExportRedactionContext(
-  secretValues?: readonly string[],
-): ExportRedactionContext {
+export function buildHostExportRedactionContext(): ExportRedactionContext {
   let currentUser: string | undefined;
   try {
     currentUser = userInfo().username;
@@ -475,25 +473,18 @@ export function buildHostExportRedactionContext(
   return {
     homeDirectory: homedir(),
     ...(currentUser ? { userName: currentUser } : {}),
-    ...(secretValues && secretValues.length > 0 ? { secretValues } : {}),
   };
 }
 
-export function sanitizeProofsForPeer(
-  proofs: readonly ContractProofRecord[],
-  secretValues?: readonly string[],
-): ContractProofRecord[] {
-  const ctx = buildHostExportRedactionContext(secretValues);
+export function sanitizeProofsForPeer(proofs: readonly ContractProofRecord[]): ContractProofRecord[] {
+  const ctx = buildHostExportRedactionContext();
   return proofs.map((prf) =>
     redactValue({ ...prf, workspaceRoot: '[workspace]' }, 'export', ctx) as ContractProofRecord,
   );
 }
 
-export function sanitizeContractDetailForPeer(
-  detail: ContractDetailBundle,
-  secretValues?: readonly string[],
-): ContractDetailBundle {
-  const ctx = buildHostExportRedactionContext(secretValues);
+export function sanitizeContractDetailForPeer(detail: ContractDetailBundle): ContractDetailBundle {
+  const ctx = buildHostExportRedactionContext();
   const sanitizedAttempts: ContractAttemptRecord[] = detail.attempts.map((att) => {
     const { worktreePath: _wt, ...rest } = att;
     return redactValue(rest, 'export', ctx) as ContractAttemptRecord;
@@ -504,6 +495,6 @@ export function sanitizeContractDetailForPeer(
     attempts: sanitizedAttempts,
     checks: redactValue(detail.checks, 'export', ctx) as ContractCheckReceipt[],
     amendments: redactValue(detail.amendments, 'export', ctx) as ContractAmendmentRecord[],
-    proofs: sanitizeProofsForPeer(detail.proofs, secretValues),
+    proofs: sanitizeProofsForPeer(detail.proofs),
   };
 }

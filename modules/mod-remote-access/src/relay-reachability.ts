@@ -778,7 +778,7 @@ export class RelayReachabilityController {
       r: identity.rendezvousId,
       k: identity.publicKeyBase64Url,
       c: code.trim(),
-      ...(cfg.label?.trim() ? { l: redactLocalText(cfg.label.trim(), this.options.getExtraSecrets?.()) } : {}),
+      ...(cfg.label?.trim() ? { l: cfg.label.trim() } : {}),
     };
     return {
       payload,

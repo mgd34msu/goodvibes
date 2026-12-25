@@ -62,7 +62,6 @@ export async function snapshotControlsInternalImpl(
         textExcerpt: secretContained && !allowInternalContainedText ? '[REDACTED_LIVE_SECRET_PAGE]' : page.textExcerpt,
         rawControls: [],
         guard: host.guard,
-        extraSecrets: host.secretValuesProvider?.(),
       });
       const redactedSnap: BrowserPageControlSnapshot = secretContained
         ? { ...rawSnap, textExcerpt: '[REDACTED_LIVE_SECRET_PAGE]' }
@@ -193,7 +192,6 @@ export async function snapshotControlsInternalImpl(
       textExcerpt: postContained && !allowInternalContainedText ? '[REDACTED_LIVE_SECRET_PAGE]' : pageText,
       rawControls: enrichedControls,
       guard: host.guard,
-      extraSecrets: host.secretValuesProvider?.(),
       secretContained: postContained,
       extraSensitiveSelectors: host.secretFilledSelectorsByPage.get(pageId),
     });

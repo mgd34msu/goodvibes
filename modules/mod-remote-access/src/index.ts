@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactLocalText } from '@goodvibes/redaction';
 import { pinnedHttpRequestAnyAddress, resolveSafePublicDestination, type DnsLookupFn } from '@goodvibes/sandbox';
 import {
   canonicalNativePushEndpoint,
@@ -212,18 +212,12 @@ export class RemoteAccessService {
       beforeQuery: (now) => {
         this.revokeExpiredPairingRelayCodes(now);
       },
-      getExtraSecrets: options?.getExtraSecrets,
     });
-    this.stepUp = new StepUpService(this.db, this.nowFn, options?.isStepUpRequired, options?.getExtraSecrets);
-    this.authority = new PairingAuthorityStore(
-      this.db,
-      this.nowFn,
-      options?.getExtraSecrets,
-      options?.authoritySigningKey,
-    );
+    this.stepUp = new StepUpService(this.db, this.nowFn, options?.isStepUpRequired);
+    this.authority = new PairingAuthorityStore(this.db, this.nowFn, options?.authoritySigningKey);
     this.grantDefaultScopesToEarlierDevices();
-    this.companionTokens = new CompanionTokenManager(this.db, this.nowFn, options?.getExtraSecrets);
-    this.continuations = new NativeContinuationStore(this.db, this.nowFn, options?.getExtraSecrets);
+    this.companionTokens = new CompanionTokenManager(this.db, this.nowFn);
+    this.continuations = new NativeContinuationStore(this.db, this.nowFn);
     this.authority.onPairingCodesInvalidated((ev) => {
       this.evictPairingCaches(ev);
     });
@@ -613,9 +607,8 @@ export class RemoteAccessService {
     readonly attemptId: string | null;
     readonly result: { readonly device: PairedDeviceRecord; readonly bearerToken: string; readonly offers: readonly HandoffOfferKind[] };
   } {
-    const extraSecrets = this.getExtraSecrets?.();
-    const deviceName = redactLocalText(input.deviceName.trim(), extraSecrets);
-    const principalId = redactLocalText(input.principalId.trim(), extraSecrets);
+    const deviceName = input.deviceName.trim();
+    const principalId = input.principalId.trim();
     if (!deviceName) throw new Error('deviceName cannot be empty');
     if (!principalId) throw new Error('principalId cannot be empty');
     const codeHash = sha256Hex(input.code.trim());
@@ -676,7 +669,7 @@ export class RemoteAccessService {
   }
 
   renameDevice(deviceId: string, newName: string): boolean {
-    const clean = redactLocalText(newName.trim(), this.getExtraSecrets?.());
+    const clean = newName.trim();
     if (!clean) throw new Error('Device name cannot be empty');
     const changed = this.db.query('UPDATE mod_paired_devices SET name = ? WHERE id = ? AND revoked_at IS NULL')
       .run(clean, deviceId).changes > 0;
@@ -776,9 +769,7 @@ export class RemoteAccessService {
         });
         let relayPairing: string | undefined;
         if (trimmedRelayUrl && identity) {
-          const safeLabel = input.label?.trim()
-            ? redactLocalText(input.label.trim(), this.getExtraSecrets?.())
-            : undefined;
+          const safeLabel = input.label?.trim() || undefined;
           const rc = this.relayCodes.mint({ deviceId: mintedTx.offer.id, name: safeLabel ?? 'Paired Device' });
           relayPairing = encodeRelayPairingPayload(
             {
@@ -1219,11 +1210,7 @@ export class RemoteAccessService {
       'SELECT id, endpoint, p256dh, auth, platform, device_token, topic FROM mod_push_subscriptions WHERE device_id = ? LIMIT 16',
     ).all(input.deviceId);
     const secretValues = this.getExtraSecrets?.() ?? [];
-    const safeTitle = redactLocalText(input.title.trim(), secretValues);
-    const safeBody = redactLocalText(input.body, secretValues);
-    const safeData = input.data
-      ? (redactValue(input.data, 'local', { secretValues }) as Readonly<Record<string, unknown>>)
-      : undefined;
+    const title = input.title.trim();
     let sent = 0;
     const errors: string[] = [];
     const isSubActive = (subId: string): boolean => {
@@ -1245,9 +1232,9 @@ export class RemoteAccessService {
             platform: subPlatform,
             deviceToken: sub.device_token,
             ...(sub.topic ? { topic: sub.topic } : {}),
-            title: safeTitle,
-            body: safeBody,
-            ...(safeData ? { data: safeData } : {}),
+            title,
+            body: input.body,
+            ...(input.data ? { data: input.data } : {}),
             secrets: this.secretStore,
             dnsLookupFn: this.pushDnsLookupFn,
             requestFn: this.pushRequestFn,
@@ -1267,9 +1254,9 @@ export class RemoteAccessService {
           if (!this.isDeviceActive(input.deviceId)) break;
           if (!isSubActive(sub.id)) continue;
           const res = await this.pushDispatcher(safeEndpoint, {
-            title: safeTitle,
-            body: safeBody,
-            ...(safeData ? { data: safeData } : {}),
+            title,
+            body: input.body,
+            ...(input.data ? { data: input.data } : {}),
           });
           if (res.delivered) sent++;
         } else {
@@ -1278,9 +1265,9 @@ export class RemoteAccessService {
           if (!isSubActive(sub.id)) continue;
           const requester = this.pushRequestFn ?? pinnedHttpRequestAnyAddress;
           const payloadJson = JSON.stringify({
-            title: safeTitle,
-            body: safeBody,
-            ...(safeData ? { data: safeData } : {}),
+            title,
+            body: input.body,
+            ...(input.data ? { data: input.data } : {}),
           });
           let resp: Response;
           if (sub.p256dh && sub.auth) {
@@ -1985,7 +1972,7 @@ export function createRemoteAccessModule(
       ctx.registerRpc({
         method: 'remote.dispatchPush',
         riskClass: 'network',
-        description: 'Dispatch a redacted push notification to a paired device',
+        description: 'Dispatch a push notification to a paired device',
         inputSchema: z.object({
           deviceId: z.string().min(1),
           title: z.string().trim().min(1),
@@ -2059,10 +2046,8 @@ export function createRemoteAccessModule(
           return db.transaction(() => {
             svc.revokeExpiredPairingRelayCodes();
             svc.assertRelayCodeTargetValid(p.deviceId, callerDeviceId);
-            const extraSecrets = options?.getExtraSecrets?.();
-            const safeName = redactLocalText(p.name, extraSecrets);
-            const safeLabel = p.label?.trim() ? redactLocalText(p.label.trim(), extraSecrets) : undefined;
-            const minted = svc.relayCodes.mint({ deviceId: p.deviceId, name: safeName });
+            const safeLabel = p.label?.trim() || undefined;
+            const minted = svc.relayCodes.mint({ deviceId: p.deviceId, name: p.name });
             const payload = encodeRelayPairingPayload({
               p: 1,
               u: relayUrl,

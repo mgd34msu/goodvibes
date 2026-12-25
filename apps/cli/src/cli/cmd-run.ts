@@ -10,7 +10,6 @@ import {
   type SessionRecord,
   type ShellSnapshot,
 } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from '../cli-args.ts';
 import {
   executeHeadlessRun,
@@ -208,9 +207,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
 
   // Resolve or create session (explicit error on --continue when no prior session exists)
   const effectiveDriverForCreate: DriverId | undefined = parsed.sshTarget ? 'native' : parsed.driver;
-  const redactedTitle = resolvedRunPrompt
-    ? redactLocalText(resolvedRunPrompt).slice(0, 48)
-    : (parsed.prompt ? redactLocalText(parsed.prompt).slice(0, 48) : 'Terminal session');
+  const title = (resolvedRunPrompt || parsed.prompt)?.slice(0, 48) || 'Terminal session';
   let session: SessionRecord;
   const existingSessions = snapshot.sessions;
   if (parsed.resumeSessionId) {
@@ -219,7 +216,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
       if ((parsed.intakeRetry || parsed.intakeResume) && !explicitResumeSessionId && resumedIntakeRecord?.sessionId === parsed.resumeSessionId) {
         session = await activeClient.call<SessionRecord>('session.create', {
           projectId: project.id,
-          title: redactedTitle,
+          title,
           ...(effectiveDriverForCreate ? { driverId: effectiveDriverForCreate } : {}),
           ...(parsed.model ? { model: parsed.model } : {}),
         });
@@ -269,7 +266,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
   } else {
     session = await activeClient.call<SessionRecord>('session.create', {
       projectId: project.id,
-      title: redactedTitle,
+      title,
       ...(effectiveDriverForCreate ? { driverId: effectiveDriverForCreate } : {}),
       ...(parsed.model ? { model: parsed.model } : {}),
     });

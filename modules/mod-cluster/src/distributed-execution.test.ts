@@ -148,7 +148,6 @@ describe('ClusterJobLeaseManager, chunked mesh frames, worker auth tokens & powe
       const manager = new ClusterJobLeaseManager(db, {
         nowFn: () => now,
         defaultLeaseTtlMs: 10_000,
-        getExtraSecrets: () => ['top-secret-worker-val'],
         controlDispatcher: (frame) => {
           dispatchedControls.push(frame);
         },
@@ -195,7 +194,8 @@ describe('ClusterJobLeaseManager, chunked mesh frames, worker auth tokens & powe
       expect(okRenew.ok).toBe(true);
       expect(okRenew.lease?.expiresAt).toBe(now + 10_000);
 
-      // 3. Streaming delta forwarding + redaction
+      // 3. Streaming deltas are passed on as the worker sent them
+      const progress = `Signed in with password=${['Zq', 'pass', '1', 'wort'].join('')}`;
       const deltaOk = manager.recordDelta({
         kind: 'job.delta',
         jobId: 'job-1',
@@ -204,12 +204,12 @@ describe('ClusterJobLeaseManager, chunked mesh frames, worker auth tokens & powe
         fencingEpoch: 1,
         seq: 1,
         deltaKind: 'text',
-        content: 'Progress update with top-secret-worker-val redacted',
+        content: progress,
         sentAt: now,
       });
       expect(deltaOk.accepted).toBe(true);
       expect(receivedDeltas).toHaveLength(1);
-      expect(receivedDeltas[0]!.content).not.toContain('top-secret-worker-val');
+      expect(receivedDeltas[0]!.content).toBe(progress);
 
       // 4. Remote job.control dispatch: pause -> resume -> steer
       const pauseFrame = await manager.dispatchControl({
@@ -499,7 +499,7 @@ describe('ClusterJobLeaseManager, chunked mesh frames, worker auth tokens & powe
 });
 
 describe('MemoryReplicationBridge & SessionReplicationManager', () => {
-  test('MemoryReplicationBridge syncs clean global/project deltas over encrypted mesh and blocks secret-bearing or foreign-vector entries', async () => {
+  test('MemoryReplicationBridge syncs clean global/project deltas over encrypted mesh and blocks foreign-vector entries', async () => {
     const clock = new FakeClusterClock(1_700_000_000_000);
     const { nodeA, nodeB, dispose } = await createPairedClusterGroup(clock);
     try {
@@ -562,18 +562,18 @@ describe('MemoryReplicationBridge & SessionReplicationManager', () => {
       expect(storeBEntries.get('mem-clean')?.writtenBy).toBe('agent');
       expect(storeBTombstones.has('mem-deleted')).toBe(true);
 
-      // Secret-bearing memory delta MUST be rejected fail-closed by assertNoRawSecretInReplica!
-      const syntheticSecret = ['sk', 'live', 'abcdef1234567890abcd'].join('-');
+      // A memory with a password in it arrives as it is; one that brings its own embedding does not
+      const withPassword = `The test server takes password=${['Zq', 'pass', '1', 'wort'].join('')}`;
       const secretRes = await bridgeB.ingestDeltaFrame('node-a', {
         kind: 'memory.delta',
         originNodeId: 'node-a',
         lamportRev: 5,
         entries: [
           {
-            id: 'mem-leaked',
+            id: 'mem-password',
             scope: 'global',
-            title: 'Leaked key',
-            content: `Use ${syntheticSecret} for prod`,
+            title: 'Test server',
+            content: withPassword,
             tags: [],
             cls: 'fact',
             confidence: 80,
@@ -604,9 +604,9 @@ describe('MemoryReplicationBridge & SessionReplicationManager', () => {
         tombstones: [],
         sentAt: clock.now(),
       });
-      expect(secretRes.acceptedEntries).toBe(0);
-      expect(secretRes.rejected).toBe(2);
-      expect(storeBEntries.has('mem-leaked')).toBe(false);
+      expect(secretRes.acceptedEntries).toBe(1);
+      expect(secretRes.rejected).toBe(1);
+      expect(storeBEntries.get('mem-password')?.content).toBe(withPassword);
       expect(storeBEntries.has('mem-foreign-vec')).toBe(false);
 
       detach();

@@ -812,7 +812,7 @@ describe('Sanitize ANSI / OSC 8 escape pass-through in exports and CLI/TUI outpu
     expect(out).toContain('Safe prefix RED and click-here end');
   });
 
-  test('goodvibes sessions export sanitizes stdout on TTY while keeping raw redacted content for non-TTY pipes and files', async () => {
+  test('goodvibes sessions export sanitizes stdout on TTY while keeping raw content for non-TTY pipes and files', async () => {
     const dataDir = makeTmpDir('gv-r16-exp-data-');
     const wsDir = makeTmpDir('gv-r16-exp-ws-');
     const daemon = startFakeR16Daemon(dataDir, wsDir, {
@@ -834,7 +834,7 @@ describe('Sanitize ANSI / OSC 8 escape pass-through in exports and CLI/TUI outpu
       expect(ttyOut.join('')).not.toContain('\x1b');
       expect(ttyOut.join('')).toContain('Safe prefix RED and click-here end');
 
-      // 2. Non-TTY pipe stdout -> preserves raw redacted content
+      // 2. Non-TTY pipe stdout -> preserves raw content
       const pipeOut: string[] = [];
       const codePipe = await runCli({
         argv: ['sessions', 'export', daemon.sessionId],
@@ -847,7 +847,7 @@ describe('Sanitize ANSI / OSC 8 escape pass-through in exports and CLI/TUI outpu
       expect(codePipe).toBe(0);
       expect(pipeOut.join('')).toContain(maliciousPayload);
 
-      // 3. Export to file -> file keeps raw redacted content
+      // 3. Export to file -> file keeps raw content
       const exportFile = join(wsDir, 'exported.md');
       const fileOut: string[] = [];
       const codeFile = await runCli({

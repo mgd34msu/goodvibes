@@ -18,7 +18,6 @@ import {
   type ProgramModels,
   unrefTimer,
 } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
 import { launchDetachedCommand } from '@goodvibes/sandbox';
 import {
   CORE_SLASH_COMMANDS,
@@ -417,8 +416,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     const pushSection = (target: string[], heading: string, raw: string): void => {
       target.push(heading);
-      const redacted = redactLocalText(raw).replace(/\r\n?/g, '\n');
-      for (const line of redacted.split('\n')) {
+      for (const line of raw.split(/\r\n?|\n/)) {
         const safe = sanitizeDisplayText(line);
         target.push(safe ? `  ${safe}` : '');
       }

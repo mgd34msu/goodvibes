@@ -1,7 +1,6 @@
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { redactLocalText } from '@goodvibes/redaction';
 import { buildSanitizedEnv, spawnContainedProcess, stopChildGracefully, type ContainedProcessHandle } from '@goodvibes/sandbox';
 import {
   CAPTURE_SAMPLE_RATE,
@@ -75,44 +74,44 @@ export function validateAudioCaptureDevice(
     throw new Error(`Invalid audio capture device identifier: exceeds maximum length (${MAX_AUDIO_DEVICE_LEN}).`);
   }
   if (dev.startsWith('-')) {
-    throw new Error(`Invalid audio capture device identifier "${redactLocalText(dev)}": must not start with "-".`);
+    throw new Error(`Invalid audio capture device identifier "${dev}": must not start with "-".`);
   }
   if (FORBIDDEN_DEVICE_CHAR_RE.test(dev)) {
-    throw new Error(`Invalid audio capture device identifier "${redactLocalText(dev)}": shell/pipe metacharacters and quotes are not allowed.`);
+    throw new Error(`Invalid audio capture device identifier "${dev}": shell/pipe metacharacters and quotes are not allowed.`);
   }
   if (FORBIDDEN_ALSA_PLUGIN_PREFIX_RE.test(dev)) {
-    throw new Error(`Invalid audio capture device identifier "${redactLocalText(dev)}": ALSA virtual plugin specifications are not allowed.`);
+    throw new Error(`Invalid audio capture device identifier "${dev}": ALSA virtual plugin specifications are not allowed.`);
   }
   if (!backend) {
     if (platform === 'darwin' && dev.includes(':') && !DARWIN_AVFOUNDATION_DEVICE_RE.test(dev)) {
-      throw new Error(`Invalid avfoundation audio capture device identifier "${redactLocalText(dev)}": audio-only specification (":<index|name>" or "none:<index|name>") is required.`);
+      throw new Error(`Invalid avfoundation audio capture device identifier "${dev}": audio-only specification (":<index|name>" or "none:<index|name>") is required.`);
     }
     if (!PIPEWIRE_PULSE_DEVICE_RE.test(dev) && !DARWIN_AVFOUNDATION_DEVICE_RE.test(dev) && !PLATFORM_AUDIO_DEVICE_RE.test(dev)) {
-      throw new Error(`Invalid audio capture device identifier "${redactLocalText(dev)}".`);
+      throw new Error(`Invalid audio capture device identifier "${dev}".`);
     }
     return dev;
   }
   if (backend === 'pw-record' || backend === 'parecord') {
     if (!PIPEWIRE_PULSE_DEVICE_RE.test(dev)) {
-      throw new Error(`Invalid ${backend} audio capture device identifier "${redactLocalText(dev)}".`);
+      throw new Error(`Invalid ${backend} audio capture device identifier "${dev}".`);
     }
     return dev;
   }
   const usesAlsa = backend === 'arecord' || platform !== 'darwin';
   if (usesAlsa) {
     if (!ALSA_SAFE_DEVICE_RE.test(dev)) {
-      throw new Error(`Invalid ALSA audio capture device identifier "${redactLocalText(dev)}": only safe hardware/default ALSA PCM names are allowed.`);
+      throw new Error(`Invalid ALSA audio capture device identifier "${dev}": only safe hardware/default ALSA PCM names are allowed.`);
     }
     return dev;
   }
   if (backend === 'ffmpeg' && platform === 'darwin') {
     if (!DARWIN_AVFOUNDATION_DEVICE_RE.test(dev)) {
-      throw new Error(`Invalid avfoundation audio capture device identifier "${redactLocalText(dev)}": audio-only specification (":<index|name>" or "none:<index|name>") is required.`);
+      throw new Error(`Invalid avfoundation audio capture device identifier "${dev}": audio-only specification (":<index|name>" or "none:<index|name>") is required.`);
     }
     return dev;
   }
   if (!PLATFORM_AUDIO_DEVICE_RE.test(dev)) {
-    throw new Error(`Invalid ${backend} audio capture device identifier "${redactLocalText(dev)}".`);
+    throw new Error(`Invalid ${backend} audio capture device identifier "${dev}".`);
   }
   return dev;
 }
@@ -274,7 +273,6 @@ export class PushToTalkSession {
       readonly maxDurationMs?: number | undefined;
       readonly silenceRmsFloor?: number | undefined;
       readonly enableNoiseSuppression?: boolean | undefined;
-      readonly extraSecrets?: (() => readonly string[]) | undefined;
       readonly spawnProcess?: typeof spawnContainedProcess | undefined;
       readonly stopChild?: typeof stopChildGracefully | undefined;
       readonly discoverBackends?: typeof discoverRecorderBackends | undefined;
@@ -539,7 +537,7 @@ export class PushToTalkSession {
 
     const rms = computePcmRms(finalSamples);
     const wav = encodePcm16ToWav(finalSamples, this.sampleRate);
-    const trimmedStderr = redactLocalText(this.stderrText.trim(), this.options?.extraSecrets?.());
+    const trimmedStderr = this.stderrText.trim();
     const diagnosis = finalSamples.length === 0 && trimmedStderr
       ? diagnoseRecorderFailure(trimmedStderr)
       : undefined;

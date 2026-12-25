@@ -7,7 +7,6 @@
   "include": ["src/**/*.ts"],
   "references": [
     { "path": "../contracts" },
-    { "path": "../redaction" },
     { "path": "../sandbox" }
   ]
 }

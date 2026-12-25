@@ -303,7 +303,7 @@ describe('Core daemon hardening, bug fixes, and platform wiring', () => {
     }
   });
 
-  test('a Home Assistant turn reaches the agent with secrets redacted, also when the decision service is down', async () => {
+  test('a Home Assistant turn reaches the agent as it was said, also when the decision service is down', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-ha-screen-'));
     const ws = join(dir, 'workspace');
     mkdirSync(ws, { recursive: true });
@@ -371,7 +371,7 @@ describe('Core daemon hardening, bug fixes, and platform wiring', () => {
       });
       const deviceId = redeemed.result!.device.id;
 
-      // 1. The stored secret is redacted before the text goes anywhere
+      // 1. The text arrives whole, a stored secret in it too
       const haRes1 = await callRpc<{ reply: string }>(daemon.url, daemon.token, 'channels.homeassistant.turn', {
         text: `Turn on office lights using ${syntheticSecret}`,
         conversationId: 'conv-1',
@@ -380,8 +380,7 @@ describe('Core daemon hardening, bug fixes, and platform wiring', () => {
       });
       expect(haRes1.ok).toBe(true);
       expect(receivedPrompts.length).toBe(1);
-      expect(receivedPrompts[0]).not.toContain(syntheticSecret);
-      expect(receivedPrompts[0]).toContain('Turn on office lights');
+      expect(receivedPrompts[0]).toContain(`Turn on office lights using ${syntheticSecret}`);
 
       // 2. The user's own words are not held back when the decision service does not answer, spoken or typed
       await callRpc(daemon.url, daemon.token, 'settings.set', {

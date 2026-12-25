@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { type SessionEvent, unrefTimer } from '@goodvibes/contracts';
-import { redactLocalText, type StreamingSecretScrubber } from '@goodvibes/redaction';
+import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeWorkspaceDir,
   assertWithinWorkspace,
@@ -30,10 +30,9 @@ import {
   adjustSplitIndexSafeUtf16,
   type EscapeStripState,
   sanitizeTerminalOutput,
+  sliceTailSafeUtf16,
   stripDangerousTerminalEscapesStreaming,
-  type VtScreenState,
 } from './sanitizer.ts';
-import { applyStreamingChunkRedaction, flushStreamingChunkRedaction } from './stream-redactor.ts';
 
 export interface PtyAccessContext {
   /** Authenticated principal identity (e.g. `owner`, `device:<id>`, `session:<id>`). */
@@ -105,40 +104,7 @@ interface ActivePty {
   terminal?: BunTerminalLike | undefined;
   stdinPipe?: { write(data: string | Uint8Array): unknown; end?: () => unknown } | undefined;
   buffer: string;
-  /** Retained for state shape compatibility; cross-chunk holdback is managed inside StreamingSecretScrubber. */
-  rawTail: string;
   totalChars: number;
-  scrubber?: StreamingSecretScrubber | undefined;
-  lineStartScrubber?: StreamingSecretScrubber | undefined;
-  latestSecrets?: readonly string[] | undefined;
-  /** Cross-chunk escape and VT line-edit state for native PTY stream. */
-  pendingEsc?: boolean | undefined;
-  pendingCsi?: string | undefined;
-  pendingCharsetEsc?: '(' | ')' | undefined;
-  inDangerousEscape?: boolean | undefined;
-  inDangerousEscapeIsOsc?: boolean | undefined;
-  dangerousEscapeSawEsc?: boolean | undefined;
-  inC1Csi?: boolean | undefined;
-  vtPendingCr?: boolean | undefined;
-  vtLineRaw?: string | undefined;
-  vtLineEmitted?: string | undefined;
-  vtLineVisibleLen?: number | undefined;
-  vtLineHasEdit?: boolean | undefined;
-  vtLinePushedToScrubber?: boolean | undefined;
-  vtLineTruncated?: boolean | undefined;
-  vtLineEvictedInPem?: boolean | undefined;
-  vtLineEvictedQuoteChar?: '"' | "'" | undefined;
-  vtLineEvictedQuoteEscaped?: boolean | undefined;
-  vtLineStartInPemBlock?: boolean | undefined;
-  vtInPemBlock?: boolean | undefined;
-  vtCommittedTail?: string | undefined;
-  vtOpenQuoteChar?: '"' | "'" | undefined;
-  vtOpenQuoteEscaped?: boolean | undefined;
-  vtPartialPending?: string | undefined;
-  vtScreen?: VtScreenState | undefined;
-  vtScreenUsedVerticalEdit?: boolean | undefined;
-  /** True once any VT-edited line or vertical screen edit triggered redaction (prevents raw pre-`\r` leaks in `vtBuffer`). */
-  hasRedactedVtEdit?: boolean | undefined;
   /** Active pipe reader cancellation callbacks so kill/exit can never hang drainPromise. */
   cancelReaders?: Array<() => void> | undefined;
   /** Active pipe drain promise so kill() can await cancellation before resolving. */
@@ -161,7 +127,6 @@ interface ExitedPtySnapshot {
   readonly info: PtySessionInfo;
   readonly buffer: string;
   readonly totalChars: number;
-  readonly hasRedactedVtEdit?: boolean | undefined;
 }
 
 interface KillingPtyEntry {
@@ -467,7 +432,6 @@ export class PtyManager {
       info: entry.info,
       buffer: entry.buffer,
       totalChars: entry.totalChars,
-      ...(entry.hasRedactedVtEdit ? { hasRedactedVtEdit: true } : {}),
     });
     while (this.exitedSessions.size > MAX_EXITED_PTY_SNAPSHOTS) {
       const oldestKey = this.exitedSessions.keys().next().value;
@@ -627,45 +591,17 @@ export class PtyManager {
       this.secretValuesProvider?.(),
     );
 
-    const emitDecoded = (
-      entry: ActivePty,
-      decoded: string,
-      escapeState?: EscapeStripState,
-      scrubberOverride?: StreamingSecretScrubber,
-    ): void => {
+    // An escape sequence cut off at the end of a stream stays in its state and is never sent on.
+    const emitDecoded = (entry: ActivePty, decoded: string, escapeState: EscapeStripState): void => {
       if (!decoded || entry.killed) return;
+      const chunk = stripDangerousTerminalEscapesStreaming(escapeState, decoded);
+      if (!chunk) return;
       const prevTotal = entry.totalChars;
-      const emittedChunk = applyStreamingChunkRedaction(
-        entry,
-        decoded,
-        this.maxBufferChars,
-        this.secretValuesProvider?.(),
-        escapeState,
-        scrubberOverride,
-      );
-      if (emittedChunk && !entry.killed) {
-        this.emitBoundedChunks(ptyId, prevTotal, emittedChunk);
-      }
+      entry.buffer = sliceTailSafeUtf16(entry.buffer + chunk, this.maxBufferChars);
+      entry.totalChars += chunk.length;
+      this.emitBoundedChunks(ptyId, prevTotal, chunk);
     };
-
-    const emitFlush = (
-      entry: ActivePty,
-      escapeState?: EscapeStripState,
-      scrubberOverride?: StreamingSecretScrubber,
-    ): void => {
-      if (entry.killed) return;
-      const prevTotal = entry.totalChars;
-      const flushed = flushStreamingChunkRedaction(
-        entry,
-        this.maxBufferChars,
-        this.secretValuesProvider?.(),
-        scrubberOverride,
-        escapeState,
-      );
-      if (flushed && !entry.killed) {
-        this.emitBoundedChunks(ptyId, prevTotal, flushed);
-      }
-    };
+    const nativeEscapeState: EscapeStripState = {};
 
     let entry!: ActivePty;
     let isNativePty = false;
@@ -719,7 +655,6 @@ export class PtyManager {
         proc,
         stdinPipe: proc.stdin,
         buffer: '',
-        rawTail: '',
         totalChars: 0,
         cancelReaders,
         ...(rootStat?.startTime !== undefined ? { rootStartTime: rootStat.startTime } : {}),
@@ -731,7 +666,7 @@ export class PtyManager {
       const pump = async (stream: ReadableStream<Uint8Array>): Promise<void> => {
         const reader = stream.getReader();
         const streamDecoder = new TextDecoder();
-        // Dedicated per-stream escape/VT state and scrubbers so stdout/stderr interleaving never corrupts either stream.
+        // Dedicated per-stream escape state so stdout/stderr interleaving never corrupts either stream.
         const streamEscapeState: EscapeStripState = {};
         let cancelled = false;
         cancelReaders.push(() => {
@@ -752,13 +687,9 @@ export class PtyManager {
             if (tail) {
               emitDecoded(entry, tail, streamEscapeState);
             }
-            emitFlush(entry, streamEscapeState);
           }
         } catch {
-          // Stream closed or cancelled during teardown; flush any safe tail only if not explicitly killed
-          if (!cancelled && !entry.killed) {
-            try { emitFlush(entry, streamEscapeState); } catch { /* ignore */ }
-          }
+          // Stream closed or cancelled during teardown
         } finally {
           try { reader.releaseLock(); } catch { /* already released */ }
         }
@@ -785,7 +716,7 @@ export class PtyManager {
               if (!entry || entry.killed) return;
               try {
                 const decoded = ptyDecoder.decode(chunk, { stream: true });
-                emitDecoded(entry, decoded);
+                emitDecoded(entry, decoded, nativeEscapeState);
               } catch {
                 // Isolate callback errors so native PTY stream never crashes the host process.
               }
@@ -834,7 +765,6 @@ export class PtyManager {
             proc,
             terminal: term,
             buffer: '',
-            rawTail: '',
             totalChars: 0,
             ...(rootStat?.startTime !== undefined ? { rootStartTime: rootStat.startTime } : {}),
             ...(leaderSessionId !== undefined ? { leaderSessionId } : {}),
@@ -908,26 +838,11 @@ export class PtyManager {
         if (nativeDecoder) {
           try {
             const tail = nativeDecoder.decode();
-            if (tail) emitDecoded(entry, tail);
+            if (tail) emitDecoded(entry, tail, nativeEscapeState);
           } catch { /* ignore */ }
         }
-        try {
-          emitFlush(entry);
-        } catch { /* ignore */ }
       } finally {
         entry.info = { ...entry.info, running: false, exitCode: code };
-        entry.rawTail = '';
-        entry.pendingEsc = false;
-        entry.inDangerousEscape = false;
-        entry.inDangerousEscapeIsOsc = false;
-        entry.dangerousEscapeSawEsc = false;
-        entry.inC1Csi = false;
-        entry.vtPendingCr = false;
-        entry.vtLineRaw = '';
-        entry.vtLineEmitted = '';
-        entry.vtLineVisibleLen = 0;
-        entry.vtLineHasEdit = false;
-        entry.vtInPemBlock = false;
         try { entry.terminal?.close(); } catch { /* already closed */ }
         if (!entry.killed) {
           // Reap any orphaned background descendants that outlived a normal shell exit — on both
@@ -1068,9 +983,7 @@ export class PtyManager {
     if (entry) {
       this.assertPtyAccess(entry.info, caller, 'readBuffer');
     }
-    const secrets = this.secretValuesProvider?.();
-    const raw = entry?.buffer ?? '';
-    return redactLocalText(sanitizeTerminalOutput(redactLocalText(raw, secrets)), secrets);
+    return sanitizeTerminalOutput(entry?.buffer ?? '');
   }
 
   readBufferSnapshot(
@@ -1082,16 +995,10 @@ export class PtyManager {
     if (entry) {
       this.assertPtyAccess(entry.info, caller, 'readBuffer');
     }
-    const secrets = this.secretValuesProvider?.();
-    const redactedRaw = redactLocalText(entry?.buffer ?? '', secrets);
-    const plainBefore = sanitizeTerminalOutput(redactedRaw);
-    const plainBuffer = redactLocalText(plainBefore, secrets);
-    const vtBuffer = entry?.hasRedactedVtEdit || plainBefore !== plainBuffer
-      ? plainBuffer
-      : redactLocalText(stripDangerousTerminalEscapesStreaming({}, redactedRaw), secrets);
+    const raw = entry?.buffer ?? '';
     return {
-      buffer: plainBuffer,
-      vtBuffer,
+      buffer: sanitizeTerminalOutput(raw),
+      vtBuffer: stripDangerousTerminalEscapesStreaming({}, raw),
       totalChars: entry?.totalChars ?? 0,
     };
   }
@@ -1250,8 +1157,6 @@ export class PtyManager {
       }
       try { entry.terminal?.close(); } catch { /* already closed */ }
       entry.info = { ...entry.info, running: false };
-      entry.rawTail = '';
-      entry.scrubber = undefined;
       this.exitedSessions.delete(ptyId);
     })();
 

@@ -1,7 +1,6 @@
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { redactLocalText } from '@goodvibes/redaction';
 import { launchDetachedCommand } from '@goodvibes/sandbox';
 import { ensurePrivateStateDir, writePrivateTextAtomic } from '../private-state-file.ts';
 import type { FullTable } from './cell-grid.ts';
@@ -18,7 +17,7 @@ export function writeFullTable(table: FullTable): string {
   tablesDir ??= mkdtempSync(join(tmpdir(), 'goodvibes-tables-'));
   ensurePrivateStateDir(tablesDir, 'tables');
   const path = join(tablesDir, `table-${table.id}.md`);
-  writePrivateTextAtomic(path, `${redactLocalText(table.markdown)}\n`, 'full table');
+  writePrivateTextAtomic(path, `${table.markdown}\n`, 'full table');
   return path;
 }
 

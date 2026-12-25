@@ -1,6 +1,5 @@
 import { Database } from 'bun:sqlite';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { redactLocalText } from '@goodvibes/redaction';
 
 /**
  * Pairing Authority Sync (versioned device & revocation snapshots with integrity digest &
@@ -183,7 +182,6 @@ export class PairingAuthorityStore {
   constructor(
     private readonly db: Database,
     private readonly nowFn: () => number = () => Date.now(),
-    private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
     private readonly signingKey?: Uint8Array | string | undefined,
   ) {
     this.db.exec(`
@@ -264,7 +262,7 @@ export class PairingAuthorityStore {
     const now = this.nowFn();
     this.db.query(
       'INSERT OR IGNORE INTO mod_pairing_revocations (device_id, revoked_at, reason, cascade_from) VALUES (?, ?, ?, ?)',
-    ).run(deviceId, now, redactLocalText(reason.trim(), this.getExtraSecrets?.()) || 'revoked', cascadeFrom ?? null);
+    ).run(deviceId, now, reason.trim() || 'revoked', cascadeFrom ?? null);
   }
 
   notifyRevocations(deviceIds: readonly string[], principalIds: readonly string[]): void {
@@ -425,9 +423,8 @@ export class PairingAuthorityStore {
           const tombstone = this.db.query<{ device_id: string }, [string]>(
             'SELECT device_id FROM mod_pairing_revocations WHERE device_id = ?',
           ).get(d.id);
-          const extraSecrets = this.getExtraSecrets?.();
-          const cleanName = redactLocalText(d.name.trim(), extraSecrets) || 'Remote Device';
-          const cleanPrincipal = redactLocalText(d.principalId.trim(), extraSecrets) || 'owner';
+          const cleanName = d.name.trim() || 'Remote Device';
+          const cleanPrincipal = d.principalId.trim() || 'owner';
           if (existing) {
             if (existing.revoked_at === null && !tombstone && d.revokedAt === undefined) {
               this.db.query(
@@ -457,7 +454,7 @@ export class PairingAuthorityStore {
       // 2. Always propagate revocations (monotonic revocation-wins!), ALWAYS running artifact cleanup
       // regardless of whether the device existed locally or was inserted pre-revoked in Step 1.
       for (const rev of incomingRevocations.values()) {
-        const reason = redactLocalText(rev.reason.trim(), this.getExtraSecrets?.()) || 'synced-revocation';
+        const reason = rev.reason.trim() || 'synced-revocation';
         const tombstoneAdded = this.db.query(
           'INSERT OR IGNORE INTO mod_pairing_revocations (device_id, revoked_at, reason, cascade_from) VALUES (?, ?, ?, ?)',
         ).run(rev.deviceId, rev.revokedAt, reason, rev.cascadeFrom ?? null).changes;
@@ -660,7 +657,6 @@ export class CompanionTokenManager {
   constructor(
     private readonly db: Database,
     private readonly nowFn: () => number = () => Date.now(),
-    private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
   ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_companion_tokens (
@@ -696,10 +692,8 @@ export class CompanionTokenManager {
   }
 
   mint(input: { readonly surface: string; readonly peerId?: string | undefined }): { readonly record: CompanionTokenRecord; readonly token: string } {
-    const extraSecrets = this.getExtraSecrets?.();
-    const surface = redactLocalText(input.surface.trim(), extraSecrets) || 'companion';
-    const rawPeerId = input.peerId?.trim();
-    const peerId = (rawPeerId ? redactLocalText(rawPeerId, extraSecrets) : '') || randomBytes(12).toString('hex');
+    const surface = input.surface.trim() || 'companion';
+    const peerId = input.peerId?.trim() || randomBytes(12).toString('hex');
     const id = `cmp_${randomUUID().slice(0, 10)}`;
     const token = `gv_${randomBytes(24).toString('base64url')}`;
     const now = this.nowFn();
@@ -847,7 +841,6 @@ export class NativeContinuationStore {
   constructor(
     private readonly db: Database,
     private readonly nowFn: () => number = () => Date.now(),
-    private readonly getExtraSecrets?: (() => readonly string[]) | undefined,
   ) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_native_continuations (
@@ -878,10 +871,9 @@ export class NativeContinuationStore {
     readonly maxExpiresAt?: number | undefined;
   }): { readonly record: NativeContinuationRecord; readonly continuationToken: string } {
     const deviceId = input.deviceId.trim();
-    const extraSecrets = this.getExtraSecrets?.();
-    const targetSurface = redactLocalText(input.targetSurface.trim(), extraSecrets) || 'desktop';
+    const targetSurface = input.targetSurface.trim() || 'desktop';
     let allowedScopes: readonly string[];
-    let principalId = redactLocalText(input.principalId.trim(), extraSecrets);
+    let principalId = input.principalId.trim();
     if (deviceId !== 'local-owner') {
       const dev = this.db.query<{ principal_id: string; scopes_json: string; revoked_at: number | null }, [string]>(
         'SELECT principal_id, scopes_json, revoked_at FROM mod_paired_devices WHERE id = ?',

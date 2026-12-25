@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomInt } from 'node:crypto';
-import { redactLocalText } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import { unrefTimer } from '@goodvibes/contracts';
 
 /**
@@ -426,7 +426,7 @@ export class ProviderHealthTracker {
   }
 
   private sanitizeReason(raw: string): string {
-    return redactLocalText(raw, this.secretValuesProvider?.()).slice(0, 400);
+    return redactKnownValues(raw, this.secretValuesProvider?.() ?? []).slice(0, 400);
   }
 
   private notifyWaiters(): void {

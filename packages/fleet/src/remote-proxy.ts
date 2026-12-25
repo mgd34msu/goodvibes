@@ -115,34 +115,17 @@ export interface FleetReadFilterOptions {
   readonly allowedSessionIds?: readonly string[] | ReadonlySet<string> | undefined;
   /** Optional stable principal identifier (e.g. `owner`, `device:<id>`, `user:<id>`, `guest:<id>`) used for per-principal registration quotas and fail-closed role detection. */
   readonly principalKey?: string | undefined;
-  /** Optional principal-tier text redactor (e.g., export redactor for restricted devices, local redactor for owners). */
+  /** What takes this machine's paths and the owner's details out of the text for devices with limited rights. */
   readonly redactText?: ((text: string) => string) | undefined;
 }
 
 export const RESERVED_OBSERVED_ID_RE = /^obs_/i;
 export const RESERVED_SERVICE_ID_RE = /^svc_/i;
 
-const INLINE_CREDENTIAL_SCRUB_PATTERNS: readonly RegExp[] = [
-  /([a-z][a-z0-9+.-]*:\/\/)([^:@/\s]+):([^@/\s]+)@/gi,
-  /\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}/gi,
-  /\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g,
-];
-
 const GUEST_ROLES: ReadonlySet<string> = new Set(['guest', 'view', 'comment', 'participate']);
 const NON_OWNER_USER_ROLES: ReadonlySet<string> = new Set(['user', 'viewer', 'participant', 'editor']);
 const PRIVILEGED_LOCAL_ROLES: ReadonlySet<string> = new Set(['owner', 'admin']);
 const PRIVILEGED_LOCAL_KINDS: ReadonlySet<string> = new Set(['owner', 'device']);
-
-export function scrubInlineCredentials(text: string, redactText?: (text: string) => string): string {
-  let out = text;
-  out = out.replace(INLINE_CREDENTIAL_SCRUB_PATTERNS[0]!, '$1[REDACTED]@');
-  out = out.replace(INLINE_CREDENTIAL_SCRUB_PATTERNS[1]!, '$1 [REDACTED]');
-  out = out.replace(INLINE_CREDENTIAL_SCRUB_PATTERNS[2]!, '[REDACTED]');
-  if (redactText) {
-    out = redactText(out);
-  }
-  return out;
-}
 
 /** True when a fleet node represents a session/worker hosted on a remote cluster node. */
 export function isRemoteFleetNode(node: Pick<FleetNodeRecord, 'hostNodeId'>): boolean {
@@ -288,7 +271,7 @@ export function filterFleetNodesForPrincipal(
   for (const node of nodes) {
     if (!isNodeVisibleToFilter(node, filter)) continue;
     const base = stripTopology ? stripClusterTopologyFields(node) : node;
-    const safeLabel = scrubInlineCredentials(base.label, filter.redactText);
+    const safeLabel = filter.redactText?.(base.label) ?? base.label;
     out.push(safeLabel === base.label ? base : { ...base, label: safeLabel });
   }
   return out;
@@ -307,21 +290,22 @@ export function filterFleetProcessNodesForPrincipal(
   const hideHost = shouldHideHostProcesses(filter);
   const hideApprovals = hideHost || filter.hideApprovalDetails === true;
   const stripTopology = isGuestOrNonOwnerUserFilter(filter);
+  const clean = (text: string): string => filter.redactText?.(text) ?? text;
   const out: FleetProcessNode[] = [];
   for (const node of nodes) {
     if (!isNodeVisibleToFilter(node, filter)) continue;
 
-    const safeLabel = scrubInlineCredentials(node.label, filter.redactText);
+    const safeLabel = clean(node.label);
     const safeActivity: ProcessActivity | undefined = node.activity
       ? {
           ...node.activity,
-          text: scrubInlineCredentials(node.activity.text, filter.redactText),
+          text: clean(node.activity.text),
         }
       : undefined;
     const safeControlFailure: ProcessControlFailure | undefined = node.controlFailure
       ? {
           ...node.controlFailure,
-          message: scrubInlineCredentials(node.controlFailure.message, filter.redactText),
+          message: clean(node.controlFailure.message),
         }
       : undefined;
 
@@ -332,7 +316,7 @@ export function filterFleetProcessNodesForPrincipal(
       } else if (safeAttention.detail !== undefined) {
         safeAttention = {
           ...safeAttention,
-          detail: scrubInlineCredentials(safeAttention.detail, filter.redactText),
+          detail: clean(safeAttention.detail),
         };
       }
     }

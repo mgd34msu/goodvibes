@@ -355,7 +355,6 @@ export interface PluginRuntimeHostCallbacks extends BundleActivationCallbacks {
   readonly uiPrompt?: ((request: PluginRuntimeUiPromptRequest) => Promise<string | boolean | undefined> | string | boolean | undefined) | undefined;
   readonly runHookCommand?: ((request: PluginHookCommandRequest) => Promise<PluginHookCommandResult> | PluginHookCommandResult) | undefined;
   readonly checkNeverRun?: ((command: string, cwd?: string) => { readonly blocked: boolean; readonly reason?: string | undefined } | string | undefined) | undefined;
-  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   readonly log?: ((pluginId: string, level: string, message: string) => void) | undefined;
   readonly getConfig?: ((pluginId: string, key: string) => unknown) | undefined;
   readonly onPluginUnloaded?: ((pluginId: string, reason?: string) => void) | undefined;

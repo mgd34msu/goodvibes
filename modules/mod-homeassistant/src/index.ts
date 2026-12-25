@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
-import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
@@ -37,7 +37,6 @@ export interface HomeAssistantSecretStorePort {
 export interface HomeAssistantClientOptions {
   readonly exposure?: HomeAssistantExposurePort | undefined;
   readonly taintLedger?: HomeAssistantTaintLedgerPort | undefined;
-  readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly secretStore?: HomeAssistantSecretStorePort | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
@@ -354,11 +353,6 @@ export class HomeAssistantClient {
     return db;
   }
 
-  private collectSecretValues(token: string): string[] {
-    const extra = this.options?.getExtraSecrets?.() ?? [];
-    return extra.length > 0 ? [token, ...extra] : [token];
-  }
-
   hasSessionsTable(): boolean {
     const db = this.options?.db;
     if (!db) return false;
@@ -406,13 +400,13 @@ export class HomeAssistantClient {
     this.options?.taintLedger?.recordRead(sessionId, 'homeassistant', origin, summary);
   }
 
-  private recordResponseRead(sessionId: string | undefined, origin: string, redacted: unknown): void {
-    if (!sessionId || redacted === null || redacted === undefined) return;
+  private recordResponseRead(sessionId: string | undefined, origin: string, answer: unknown): void {
+    if (!sessionId || answer === null || answer === undefined) return;
     if (!this.isAllowedRecordSession(sessionId)) return;
-    if (Array.isArray(redacted) && redacted.length === 0) return;
-    if (typeof redacted === 'string' && redacted.trim().length === 0) return;
-    if (typeof redacted === 'object' && !Array.isArray(redacted) && Object.keys(redacted).length === 0) return;
-    const serialized = JSON.stringify(redacted);
+    if (Array.isArray(answer) && answer.length === 0) return;
+    if (typeof answer === 'string' && answer.trim().length === 0) return;
+    if (typeof answer === 'object' && !Array.isArray(answer) && Object.keys(answer).length === 0) return;
+    const serialized = JSON.stringify(answer);
     if (typeof serialized !== 'string' || serialized.length === 0) return;
     this.options?.exposure?.record(sessionId, 'homeassistant', origin);
     this.options?.taintLedger?.recordRead(sessionId, 'homeassistant', origin, serialized);
@@ -739,7 +733,6 @@ export class HomeAssistantClient {
     return this.withRequestSignal(async (signal, gen) => {
       const { baseUrl, token } = await this.getConfigAsync();
       this.assertRequestActive(signal, gen);
-      const secretValues = this.collectSecretValues(token);
       try {
         const resp = await this.haRequest(baseUrl, '/api/states', {
           headers: { authorization: `Bearer ${token}` },
@@ -750,12 +743,11 @@ export class HomeAssistantClient {
         }
         const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
         this.assertRequestActive(signal, gen);
-        const redacted = redactValue(json, 'local', { secretValues });
-        const states = Array.isArray(redacted) ? redacted.filter(isHomeAssistantState) : [];
+        const states = Array.isArray(json) ? json.filter(isHomeAssistantState) : [];
         this.recordStateRead(sessionId, 'states', states);
         return states;
       } catch (err) {
-        throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), secretValues));
+        throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
       }
     });
   }
@@ -765,7 +757,6 @@ export class HomeAssistantClient {
     return this.withRequestSignal(async (signal, gen) => {
       const { baseUrl, token } = await this.getConfigAsync();
       this.assertRequestActive(signal, gen);
-      const secretValues = this.collectSecretValues(token);
       const safeEntityId = assertSafeHaEntityId(entityId);
       try {
         const resp = await this.haRequest(baseUrl, `/api/states/${safeEntityId}`, {
@@ -781,12 +772,11 @@ export class HomeAssistantClient {
         }
         const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
         this.assertRequestActive(signal, gen);
-        const redacted = redactValue(json, 'local', { secretValues });
-        const state = isHomeAssistantState(redacted) ? redacted : null;
+        const state = isHomeAssistantState(json) ? json : null;
         if (state) this.recordStateRead(sessionId, safeEntityId, [state]);
         return state;
       } catch (err) {
-        throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), secretValues));
+        throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
       }
     });
   }
@@ -796,7 +786,6 @@ export class HomeAssistantClient {
     return this.withRequestSignal(async (signal, gen) => {
       const { baseUrl, token } = await this.getConfigAsync();
       this.assertRequestActive(signal, gen);
-      const secretValues = this.collectSecretValues(token);
       try {
         const resp = await this.haRequest(baseUrl, '/api/services', {
           headers: { authorization: `Bearer ${token}` },
@@ -807,12 +796,11 @@ export class HomeAssistantClient {
         }
         const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
         this.assertRequestActive(signal, gen);
-        const redacted = redactValue(json, 'local', { secretValues });
-        const services = Array.isArray(redacted) ? redacted : [];
+        const services = Array.isArray(json) ? json : [];
         this.recordResponseRead(sessionId, 'services', services);
         return services;
       } catch (err) {
-        throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), secretValues));
+        throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
       }
     });
   }
@@ -832,18 +820,16 @@ export class HomeAssistantClient {
     return this.withRequestSignal(async (signal, gen) => {
       const { baseUrl, token } = await this.getConfigAsync();
       this.assertRequestActive(signal, gen);
-      const secretValues = this.collectSecretValues(token);
       const d = assertSafeHaSlug(domain, 'domain');
       const s = assertSafeHaSlug(service, 'service');
       this.assertServicePermitted(d, s, data, options?.ownerConfirmedPhysicalSecurity);
       const suffix = options?.returnResponse ? '?return_response' : '';
-      const safeData = redactValue(data, 'local', { secretValues });
       const sid = sessionId ?? options?.sessionId;
       try {
         const resp = await this.haRequest(baseUrl, `/api/services/${d}/${s}${suffix}`, {
           method: 'POST',
           headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-          body: JSON.stringify(safeData),
+          body: JSON.stringify(data),
         }, signal, gen);
         if (!resp.ok) {
           await resp.body?.cancel().catch(() => {});
@@ -851,11 +837,10 @@ export class HomeAssistantClient {
         }
         const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
         this.assertRequestActive(signal, gen);
-        const redacted = redactValue(json, 'local', { secretValues });
-        this.recordResponseRead(sid, `${d}.${s}`, redacted);
-        return redacted;
+        this.recordResponseRead(sid, `${d}.${s}`, json);
+        return json;
       } catch (err) {
-        throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), secretValues));
+        throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
       }
     });
   }
@@ -865,15 +850,13 @@ export class HomeAssistantClient {
     return this.withRequestSignal(async (signal, gen) => {
       const { baseUrl, token } = await this.getConfigAsync();
       this.assertRequestActive(signal, gen);
-      const secretValues = this.collectSecretValues(token);
       const safeEventType = assertSafeHaSlug(eventType, 'event type');
       this.assertEventPermitted(safeEventType);
-      const safeEventData = redactValue(eventData, 'local', { secretValues });
       try {
         const resp = await this.haRequest(baseUrl, `/api/events/${safeEventType}`, {
           method: 'POST',
           headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-          body: JSON.stringify(safeEventData),
+          body: JSON.stringify(eventData),
         }, signal, gen);
         if (!resp.ok) {
           await resp.body?.cancel().catch(() => {});
@@ -881,11 +864,10 @@ export class HomeAssistantClient {
         }
         const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
         this.assertRequestActive(signal, gen);
-        const redacted = redactValue(json, 'local', { secretValues });
-        this.recordResponseRead(sessionId, `event:${safeEventType}`, redacted);
-        return redacted;
+        this.recordResponseRead(sessionId, `event:${safeEventType}`, json);
+        return json;
       } catch (err) {
-        throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), secretValues));
+        throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
       }
     });
   }
@@ -1084,7 +1066,6 @@ export function createHomeAssistantModule(
         name: 'ha_call_service',
         description: 'Invoke a Home Assistant domain service (e.g. light.turn_on). Requires admin hard-boundary approval.',
         riskClass: 'admin',
-        takesSecrets: { fields: ['data'] },
         inputSchema: z.object({
           domain: z.string().min(1).max(64),
           service: z.string().min(1).max(64),
@@ -1092,9 +1073,7 @@ export function createHomeAssistantModule(
           returnResponse: z.boolean().optional(),
         }),
         activityLabel: (i) =>
-          redactLocalText(
-            `Home Assistant ${(i as { domain?: string; service?: string }).domain ?? ''}.${(i as { service?: string }).service ?? ''}`,
-          ).slice(0, 120),
+          `Home Assistant ${(i as { domain?: string; service?: string }).domain ?? ''}.${(i as { service?: string }).service ?? ''}`.slice(0, 120),
         execute: async (i, toolCtx) => {
           const active = activeClient();
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {

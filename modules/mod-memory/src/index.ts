@@ -321,8 +321,8 @@ function truncateToolSnippet(text: string, maxChars: number): string {
   return text.length > maxChars ? `${text.slice(0, Math.max(1, maxChars - 1))}…` : text;
 }
 
-function sanitizeUntrustedToolText(raw: string, extraSecrets?: readonly string[]): string {
-  return redactLocalText(raw, extraSecrets)
+function sanitizeUntrustedToolText(raw: string): string {
+  return raw
     .replace(/[\r\n\u2028\u2029\t]+/g, ' ')
     .replace(/[\x00-\x1f\x7f]+/g, '')
     .replace(/\s{2,}/g, ' ')
@@ -355,19 +355,16 @@ export class MemoryStore {
   private readonly backend: VectorBackend;
   private vec0Available = false;
   private provider: EmbeddingProvider;
-  private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   private readonly nodeId: string;
 
   constructor(
     private readonly db: Database,
     options?: {
       readonly embeddingProvider?: EmbeddingProvider | undefined;
-      readonly getExtraSecrets?: (() => readonly string[]) | undefined;
       readonly nodeId?: string | undefined;
     },
   ) {
     this.provider = options?.embeddingProvider ?? HASHED_EMBEDDING_PROVIDER;
-    this.getExtraSecrets = options?.getExtraSecrets;
     this.nodeId = options?.nodeId?.trim() || 'local';
     runSchemaMigrations(this.db, 'mod-memory', MOD_MEMORY_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
@@ -531,17 +528,15 @@ export class MemoryStore {
   }): MemoryRecord {
     const id = (input.id?.trim() || `mem_${randomUUID().slice(0, 10)}`).slice(0, 128);
     const scope = input.scope ?? 'global';
-    const extraSecrets = this.getExtraSecrets?.();
-    const trimmedScopeId = input.scopeId?.trim();
-    const safeScopeId = trimmedScopeId ? (redactLocalText(trimmedScopeId, extraSecrets).slice(0, 256) || undefined) : undefined;
-    const safeTitle = redactLocalText(input.title.trim(), extraSecrets).slice(0, MAX_MEMORY_TITLE_CHARS);
-    const safeContent = redactLocalText(input.content.trim(), extraSecrets).slice(0, MAX_MEMORY_CONTENT_CHARS);
+    const safeScopeId = input.scopeId?.trim().slice(0, 256) || undefined;
+    const safeTitle = input.title.trim().slice(0, MAX_MEMORY_TITLE_CHARS);
+    const safeContent = input.content.trim().slice(0, MAX_MEMORY_CONTENT_CHARS);
     if (!safeTitle || !safeContent) {
       throw new Error('Memory title and content cannot be empty');
     }
     const tags = [...new Set(
       (input.tags ?? [])
-        .map((t) => redactLocalText(t.trim(), extraSecrets).slice(0, MAX_MEMORY_TAG_CHARS).toLowerCase())
+        .map((t) => t.trim().slice(0, MAX_MEMORY_TAG_CHARS).toLowerCase())
         .filter(Boolean),
     )].slice(0, MAX_MEMORY_TAGS);
     const cls: MemoryClass = input.cls ?? 'fact';
@@ -556,13 +551,13 @@ export class MemoryStore {
       ? Math.floor(input.validUntil)
       : null;
     const reviewState: MemoryReviewState = input.reviewState ?? 'fresh';
-    const staleReason = input.staleReason ? redactLocalText(input.staleReason.trim(), extraSecrets).slice(0, 512) : undefined;
+    const staleReason = input.staleReason ? input.staleReason.trim().slice(0, 512) : undefined;
     const provenance = [...new Set(
       (input.provenance ?? [])
-        .map((p) => redactLocalText(p.trim(), extraSecrets).slice(0, MAX_MEMORY_PROVENANCE_CHARS))
+        .map((p) => p.trim().slice(0, MAX_MEMORY_PROVENANCE_CHARS))
         .filter(Boolean),
     )].slice(0, MAX_MEMORY_PROVENANCE);
-    const writtenBy = input.writtenBy ? redactLocalText(input.writtenBy.trim(), extraSecrets).slice(0, 128) : undefined;
+    const writtenBy = input.writtenBy ? input.writtenBy.trim().slice(0, 128) : undefined;
     const revision = computeContentRevision(safeTitle, safeContent, tags);
     const updatedAt = Date.now();
     const lamportRev = scope === 'session' ? 0 : nextMemoryLamportRev(this.db);
@@ -624,8 +619,7 @@ export class MemoryStore {
     if (records.length === 0 || signal?.aborted) return 0;
     const provider = this.provider;
     const spaceId = embeddingSpaceKey(provider);
-    const extraSecrets = this.getExtraSecrets?.();
-    const texts = records.map((r) => redactLocalText(`${r.title}\n${r.content}\n${r.tags.join(' ')}`, extraSecrets));
+    const texts = records.map((r) => `${r.title}\n${r.content}\n${r.tags.join(' ')}`);
     const vectors = await provider.embedBatch(texts, signal);
     if (signal?.aborted) return 0;
     const now = Date.now();
@@ -943,15 +937,14 @@ export class MemoryStore {
     let vectorSemanticAvailable = isSemanticProvider(this.provider);
     if (trimmed.length > 0 && mode !== 'lexical') {
       try {
-        const safeQueryForEmbedding = redactLocalText(trimmed, this.getExtraSecrets?.());
         let queryProvider = this.provider;
         let querySpaceId = embeddingSpaceKey(queryProvider);
-        let [qVec] = await queryProvider.embedBatch([safeQueryForEmbedding], opts?.signal);
+        let [qVec] = await queryProvider.embedBatch([trimmed], opts?.signal);
         if (opts?.signal?.aborted) return [];
         if (embeddingSpaceKey(this.provider) !== querySpaceId) {
           queryProvider = this.provider;
           querySpaceId = embeddingSpaceKey(queryProvider);
-          [qVec] = await queryProvider.embedBatch([safeQueryForEmbedding], opts?.signal);
+          [qVec] = await queryProvider.embedBatch([trimmed], opts?.signal);
           if (opts?.signal?.aborted) return [];
         }
         if (qVec && embeddingSpaceKey(this.provider) === querySpaceId) {
@@ -1104,13 +1097,12 @@ export class MemoryStore {
       const timer = setTimeout(() => controller.abort(new Error('Memory rerank timed out')), 8_000);
       unrefTimer(timer);
       try {
-        const extraSecrets = this.getExtraSecrets?.();
         const reranked = await memorySearchRerankBattery.rerank(
           opts.judgmentPort,
-          redactLocalText(trimmed, extraSecrets),
+          trimmed,
           shortlisted.slice(0, 10).map((h) => ({
             id: h.record.id,
-            content: `${redactLocalText(h.record.title, extraSecrets)}: ${redactLocalText(h.record.content, extraSecrets).slice(0, 400)}`,
+            content: `${h.record.title}: ${h.record.content.slice(0, 400)}`,
           })),
           { site: 'mod-memory.hybrid-search', signal: controller.signal },
         );
@@ -1137,10 +1129,6 @@ export class MemoryStore {
 
     if (opts?.signal?.aborted) return [];
     return shortlisted.slice(0, limit);
-  }
-
-  getExtraSecretsValues(): readonly string[] | undefined {
-    return this.getExtraSecrets?.();
   }
 
   get(id: string): MemoryRecord | undefined {
@@ -1191,10 +1179,6 @@ export class MemoryStore {
     return exportReplicableMemoriesFromDb(this.db, sinceLamportRev, {
       defaultOriginNodeId: this.nodeId,
       ...options,
-      redactionContext: {
-        ...(this.getExtraSecrets ? { secretValues: this.getExtraSecrets() } : {}),
-        ...options?.redactionContext,
-      },
     });
   }
 
@@ -1205,7 +1189,6 @@ export class MemoryStore {
     const res = ingestReplicatedMemoryIntoDb(this.db, entry, {
       ...options,
       vec0Available: this.vec0Available,
-      extraSecrets: options?.extraSecrets ?? this.getExtraSecrets?.(),
     });
     if (res.applied && res.needsReembed && options?.reembed !== false) {
       const rec = this.get(res.memoryId);
@@ -1339,13 +1322,12 @@ export class MemoryStore {
       const timer = setTimeout(() => controller.abort(new Error('Memory review priority timed out')), Math.min(8_000, remainingMs));
       unrefTimer(timer);
       try {
-        const extraSecrets = this.getExtraSecrets?.();
         const run = await memoryReviewPriorityBattery.run(
           opts.judgmentPort,
           {
             record: {
-              title: redactLocalText(rec.title, extraSecrets),
-              content: redactLocalText(rec.content, extraSecrets).slice(0, 300),
+              title: rec.title,
+              content: rec.content.slice(0, 300),
               reviewState: rec.reviewState,
               confidence: rec.confidence,
             },
@@ -1398,7 +1380,6 @@ export class MemoryStore {
   } {
     const recentItems = this.list(opts?.scope, undefined, 1000);
     const now = opts?.now !== undefined && Number.isFinite(opts.now) ? opts.now : Date.now();
-    const extraSecrets = this.getExtraSecrets?.();
     const staleThresholdMs = 90 * 24 * 60 * 60 * 1000;
     const staleItems = this.listStaleCandidates(opts?.scope, now, 1000);
     const seenIds = new Set<string>();
@@ -1430,17 +1411,16 @@ export class MemoryStore {
         const pairKey = [primary.id, secondary.id].sort().join('::');
         seenPairs.add(pairKey);
         const isExact = primary.content.trim().toLowerCase() === secondary.content.trim().toLowerCase();
-        const safePrimaryTitle = redactLocalText(primary.title, extraSecrets);
-        const rawSummary = isExact
-          ? `Exact duplicate of "${safePrimaryTitle}" (${primary.id} vs ${secondary.id})`
-          : `Divergent entries sharing title "${safePrimaryTitle}" (${primary.id} vs ${secondary.id})`;
+        const summary = isExact
+          ? `Exact duplicate of "${primary.title}" (${primary.id} vs ${secondary.id})`
+          : `Divergent entries sharing title "${primary.title}" (${primary.id} vs ${secondary.id})`;
         proposals.push({
           id: `prop_${randomUUID().slice(0, 10)}`,
           kind: isExact ? 'duplicate' : 'contradiction',
           status: 'pending',
           primaryId: primary.id,
           secondaryId: secondary.id,
-          summary: redactLocalText(rawSummary, extraSecrets),
+          summary,
           createdAt: now,
         });
       }
@@ -1465,18 +1445,13 @@ export class MemoryStore {
         const pairKey = [primary.id, secondary.id].sort().join('::');
         if (seenPairs.has(pairKey)) continue;
         seenPairs.add(pairKey);
-        const safePrimaryTitle = redactLocalText(primary.title, extraSecrets);
-        const safeSecondaryTitle = redactLocalText(secondary.title, extraSecrets);
         proposals.push({
           id: `prop_${randomUUID().slice(0, 10)}`,
           kind: 'duplicate',
           status: 'pending',
           primaryId: primary.id,
           secondaryId: secondary.id,
-          summary: redactLocalText(
-            `Exact duplicate content across "${safePrimaryTitle}" and "${safeSecondaryTitle}" (${primary.id} vs ${secondary.id})`,
-            extraSecrets,
-          ),
+          summary: `Exact duplicate content across "${primary.title}" and "${secondary.title}" (${primary.id} vs ${secondary.id})`,
           createdAt: now,
         });
       }
@@ -1487,18 +1462,14 @@ export class MemoryStore {
       const ageStale = now - item.updatedAt > staleThresholdMs;
       const unusedDecay = item.assessedCount >= 5 && item.referencedCount === 0;
       if (ageStale || unusedDecay) {
-        const safeTitle = redactLocalText(item.title, extraSecrets);
         proposals.push({
           id: `prop_${randomUUID().slice(0, 10)}`,
           kind: 'stale',
           status: 'pending',
           primaryId: item.id,
-          summary: redactLocalText(
-            unusedDecay
-              ? `Unreferenced memory "${safeTitle}" (0/${item.assessedCount} assessed turns)`
-              : `Stale memory "${safeTitle}" (>90 days since last update)`,
-            extraSecrets,
-          ),
+          summary: unusedDecay
+            ? `Unreferenced memory "${item.title}" (0/${item.assessedCount} assessed turns)`
+            : `Stale memory "${item.title}" (>90 days since last update)`,
           createdAt: now,
         });
       }
@@ -1637,14 +1608,11 @@ export class MemoryStore {
           );
           unrefTimer(timer);
           try {
-            const extraSecrets = this.getExtraSecrets?.();
-            const safeItemTitle = redactLocalText(item.title, extraSecrets);
-            const safeOtherTitle = redactLocalText(other.title, extraSecrets);
-            const safeItemText = `${safeItemTitle}: ${redactLocalText(item.content, extraSecrets)}`;
-            const safeOtherText = `${safeOtherTitle}: ${redactLocalText(other.content, extraSecrets)}`;
+            const itemText = `${item.title}: ${item.content}`;
+            const otherText = `${other.title}: ${other.content}`;
             const dupRun = await duplicateAlignmentBattery.run(
               opts.judgmentPort,
-              { existing: safeItemText, candidate: safeOtherText },
+              { existing: itemText, candidate: otherText },
               { site: 'mod-memory.consolidate', signal: controller.signal },
             );
             const isSameFact = dupRun.readings.same_fact.outcome === 'act' && dupRun.readings.same_fact.verdict === 'yes';
@@ -1654,13 +1622,13 @@ export class MemoryStore {
                 opts.judgmentPort,
                 {
                   a: {
-                    text: safeItemText,
+                    text: itemText,
                     updatedAt: item.updatedAt,
                     writtenBy: item.writtenBy ?? 'owner',
                     trustTier: isTrustedOwnerMemory(item) ? 'owner' : 'untrusted',
                   },
                   b: {
-                    text: safeOtherText,
+                    text: otherText,
                     updatedAt: other.updatedAt,
                     writtenBy: other.writtenBy ?? 'owner',
                     trustTier: isTrustedOwnerMemory(other) ? 'owner' : 'untrusted',
@@ -1683,7 +1651,7 @@ export class MemoryStore {
                   status: 'pending',
                   primaryId: primary.id,
                   secondaryId: secondary.id,
-                  summary: redactLocalText(`Semantic overlap (${choice}): "${safeItemTitle}" vs "${safeOtherTitle}"`, extraSecrets),
+                  summary: `Semantic overlap (${choice}): "${item.title}" vs "${other.title}"`,
                   createdAt: now,
                 });
               }
@@ -1937,7 +1905,7 @@ export class MemoryStore {
           ...(secondary.title.toLowerCase() === primary.title.toLowerCase() ? [] : [secondary.title]),
           ...(primary.content.includes(secondary.content) ? [] : [secondary.content]),
         ].join('\n\n');
-        const storedLength = redactLocalText(mergedContent.trim(), this.getExtraSecrets?.()).length;
+        const storedLength = mergedContent.trim().length;
         if (storedLength > MAX_MEMORY_CONTENT_CHARS) {
           throw new Error(
             `These two memories are too long to merge: together ${storedLength.toLocaleString('en-US')} characters, `
@@ -2053,7 +2021,6 @@ export function createMemoryModule(
     if (!store) {
       store = new MemoryStore(db, {
         embeddingProvider: options?.embeddingProvider,
-        getExtraSecrets: options?.getExtraSecrets,
       });
     }
     return store;
@@ -2108,7 +2075,6 @@ export function createMemoryModule(
       usageTracker = new MemoryUsageTracker({
         store: s,
         judgmentPort: options?.judgmentPort,
-        getExtraSecrets: options?.getExtraSecrets,
       });
       scheduler = new MemoryConsolidationScheduler({
         store: s,
@@ -2122,7 +2088,7 @@ export function createMemoryModule(
       ctx.registerRpc({
         method: 'memory.save',
         riskClass: 'write',
-        description: 'Save or update a durable redacted memory entry and index its vector',
+        description: 'Save or update a durable memory entry and index its vector',
         inputSchema: z.object({
           id: z.string().min(1).max(128).optional(),
           scope: z.enum(['global', 'project', 'session']).optional(),
@@ -2310,7 +2276,7 @@ export function createMemoryModule(
       });
       ctx.registerTool?.({
         name: 'memory_save',
-        description: 'Save a durable cross-session memory (secrets are automatically redacted).',
+        description: 'Save a durable cross-session memory.',
         riskClass: 'write',
         inputSchema: z.object({
           title: z.string().trim().min(1).max(MAX_MEMORY_TITLE_CHARS),
@@ -2319,7 +2285,7 @@ export function createMemoryModule(
           tags: z.array(z.string().max(MAX_MEMORY_TAG_CHARS)).max(MAX_MEMORY_TAGS).optional(),
           cls: z.enum(['preference', 'fact', 'procedure', 'project', 'decision', 'constraint', 'incident']).optional(),
         }),
-        activityLabel: (i) => `Saving memory "${redactLocalText(String((i as { title?: unknown })?.title ?? ''), options?.getExtraSecrets?.()).slice(0, 120)}"`,
+        activityLabel: (i) => `Saving memory "${String((i as { title?: unknown })?.title ?? '').slice(0, 120)}"`,
         execute: async (input, toolCtx) => {
           const activeStore = assertActive();
           const parsed = input as {
@@ -2415,7 +2381,7 @@ export function createMemoryModule(
         description: 'Search saved cross-session memories using hybrid FTS5 + semantic vectors.',
         riskClass: 'read',
         inputSchema: z.object({ query: z.string().max(16_384), limit: z.number().int().positive().max(25).optional() }),
-        activityLabel: (i) => `Searching memories for "${redactLocalText(String((i as { query?: unknown })?.query ?? ''), options?.getExtraSecrets?.()).slice(0, 120)}"`,
+        activityLabel: (i) => `Searching memories for "${String((i as { query?: unknown })?.query ?? '').slice(0, 120)}"`,
         execute: async (input, toolCtx) => {
           const activeStore = assertActive();
           const parsed = input as { query: string; limit?: number };
@@ -2451,7 +2417,6 @@ export function createMemoryModule(
             : rawHits.filter(
                 (h) => h.record.scope !== 'session' || (Boolean(trimmedSessionId) && h.record.scopeId === trimmedSessionId),
               );
-          const extraSecrets = options?.getExtraSecrets?.();
           const trustedLines: string[] = [];
           const untrustedLines: string[] = [];
           for (const h of hits) {
@@ -2469,26 +2434,20 @@ export function createMemoryModule(
               const safeMode = sanitizeToolProvenanceToken(h.retrievalMode);
               const safeWriter = sanitizeToolProvenanceToken(nonOwnerWriter);
               const safeTitle = truncateToolSnippet(
-                sanitizeUntrustedToolText(h.record.title, extraSecrets),
+                sanitizeUntrustedToolText(h.record.title),
                 MAX_MEMORY_TOOL_ITEM_TITLE_CHARS,
               );
               const safeContent = truncateToolSnippet(
-                sanitizeUntrustedToolText(h.record.content, extraSecrets),
+                sanitizeUntrustedToolText(h.record.content),
                 MAX_MEMORY_TOOL_ITEM_CONTENT_CHARS,
               );
               untrustedLines.push(
                 `- [${safeId} | ${safeCls} | ${safeMode}] [external-agent:${safeWriter}] ${safeTitle}: ${safeContent}`,
               );
             } else {
-              const safeTitle = truncateToolSnippet(
-                redactLocalText(h.record.title, extraSecrets),
-                MAX_MEMORY_TOOL_ITEM_TITLE_CHARS,
-              );
-              const safeContent = truncateToolSnippet(
-                redactLocalText(h.record.content, extraSecrets),
-                MAX_MEMORY_TOOL_ITEM_CONTENT_CHARS,
-              );
-              trustedLines.push(`- [${h.record.id} | ${h.record.cls} | ${h.retrievalMode}] ${safeTitle}: ${safeContent}`);
+              const title = truncateToolSnippet(h.record.title, MAX_MEMORY_TOOL_ITEM_TITLE_CHARS);
+              const content = truncateToolSnippet(h.record.content, MAX_MEMORY_TOOL_ITEM_CONTENT_CHARS);
+              trustedLines.push(`- [${h.record.id} | ${h.record.cls} | ${h.retrievalMode}] ${title}: ${content}`);
             }
           }
           const truncationSuffix = '\n...[truncated]';

@@ -520,7 +520,7 @@ describe('mod-remote-access', () => {
     // 3. RelayReachabilityController: start() error and forwarded registration lastError/lastRefusal redact extra secrets
     const idStore = new RelayIdentityStore();
     const ctrlFailStart = new RelayReachabilityController({
-      config: { enabled: true, url: 'ws://127.0.0.1:9999/ws', label: `Host ${customSecret}` },
+      config: { enabled: true, url: 'ws://127.0.0.1:9999/ws' },
       featureFlagEnabled: true,
       identityStore: idStore,
       allowLoopback: true,
@@ -535,9 +535,6 @@ describe('mod-remote-access', () => {
     expect(ctrlFailStart.lastError).toContain('[REDACTED]');
     expect(ctrlFailStart.lastRefusal?.message).not.toContain(customSecret);
     expect(ctrlFailStart.lastRefusal?.state).not.toContain(customSecret);
-    const pairing = await ctrlFailStart.mintPairing('gvrc_test_code');
-    expect(pairing?.payload.l).not.toContain(customSecret);
-    expect(pairing?.payload.l).toContain('[REDACTED]');
     ctrlFailStart.dispose();
 
     const mockSock = createControllableSocket();

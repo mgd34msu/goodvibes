@@ -34,6 +34,7 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVi
 - **Retries and limits**: The reply says when a program tries a failed request again, and why. When Claude Code or Codex reaches a usage limit, you see which one and when it resets. The settings show Antigravity's limits too, once for Gemini and once for the models of other providers.
 - **Importing conversations**: Bring what you began in Claude Code, Codex, OpenCode, Muse or an ACP agent into GoodVibes, read it there and go on in it. **Import conversations** is beside a project, in a new conversation and in the settings of each program, `Ctrl+O` in `/sessions` and `o` in `/drivers` open it in the terminal, and `goodvibes sessions import` does it from the command line. Each conversation comes in once, and one you began in GoodVibes is shown as already here. GoodVibes goes on working while long ones come in.
 - **Work in the background**: A line above the message box says what another program still does after its reply. Stop beside it, or Esc in the terminal, ends that work.
+- **Replies a program begins by itself**: When a helper, a background command or a monitor makes another program go on by itself, its reply appears in the conversation as a turn of its own, with the reason above it. Codex now goes on by itself when a command or helper it left running has ended, and its work toward a goal shows as one reply. Your phone says a reply has finished only once the program's helpers are done.
 - **Usage history**: See what every agent program and GoodVibes' own agent used and cost, by hour or day, program, model, project and conversation, in the web app, on the phone and in the terminal. The usage of several machines can be added up, and the same records are counted once. Beside its context display, a conversation shows what it used since it began.
 - **Your own prices**: Set a price for a model, count a name like another model, or leave a model out.
 - **Web pages without setup**: GoodVibes' own agent clicks and types on web pages in a browser of its own. It gets a page's text along with its controls, sees what is in frames from other sites, follows links into new tabs, and can answer the boxes a page brings up.
@@ -58,7 +59,7 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVi
 - **Closing idle programs**: A program closes after some minutes without work, and its conversation goes on with your next message, also after a restart of GoodVibes. One that waits for your answer, still works in the background or has started a server that still runs stays open.
 - **What a program has started**: Commands, servers and browsers another program started end with it, also when it crashes or GoodVibes ends.
 - **Rewind**: Claude Code, Codex and OpenCode go back inside their own conversation. What Claude Code wrote into its memory in the part you take back is undone too.
-- **Messages while it works**: Claude Code and OpenCode 2 read them at once, and commands they wait for go on in the background. Antigravity takes them into the running reply.
+- **Messages while it works**: GoodVibes' own agent stops its reply for a message you send with `/steer` or `Ctrl+Enter` and goes on from it at once, with everything it did so far. Claude Code and OpenCode 2 read such messages at once too, and commands they wait for go on in the background. Antigravity takes them into the running reply.
 - **How Claude Code is run**: GoodVibes runs your installed Claude Code through Anthropic's Agent SDK. Its conversations carry the name of the session, also after you rename it, PDFs reach it as documents, its task list outlives a restart and `/clear`, and an MCP server that does not start is named in the reply instead of holding it up.
 - **Signing in to another account**: Signing in to or out of Claude Code or Antigravity stops its running conversations first, so none goes on with the earlier account. They go on with your next message.
 - **Your profile and instructions**: Claude Code and Antigravity get them as instructions instead of in front of your first message.
@@ -87,6 +88,32 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVi
 - **Fewer cards about ordinary commands**: Commit messages, pull request texts and searches that only mention a dangerous command, `cd` into a folder followed by more commands, simple `for` loops and `xargs`, `python -m pytest` and similar tools, ordinary Python and JavaScript scripts, patterns such as `*`, work in a worktree GoodVibes made, and MCP tools with an argument called `environment` or `commands` no longer look like something to ask about or refuse.
 - **Backup decision models**: A backup model now also answers when the main one hangs or fails part of a long request, a hanging one is left out for a while, and its answers no longer count as a changed model. Saving the settings keeps the key and protocol of each backup model.
 
+#### Conversations with GoodVibes' own agent
+
+- **Stopped and failed replies**: Your message and what was done until then stay with the model. Before, it forgot them.
+- **After a restart**: The model still knows which commands ran and what they printed.
+- **Long pastes and results**: They reach the model whole. A message that can't fit isn't sent, and you see how large it is and how much fits.
+- **Summaries**: Your own words go unchanged from one summary into the next, up to a tenth of what the model takes. Undoing a summary brings back the labels and output of the tool rows too.
+- **Going back**: A checkpoint takes the same turns from the model as from the screen, and `/undo` after `/steer` undoes the whole turn.
+- **Forks and branches**: Messages you left out stay out after a fork or a move, a fork keeps attached folders, and a message sent during a reply no longer disappears in a session with branches.
+- **Length of answers**: New Claude models no longer stop after 4,096 tokens.
+- **New chats without a model**: They use a provider you are signed in to.
+- **Context display in the terminal app**: It uses the real size of the model.
+- **Several ChatGPT accounts**: Each request carries the ID of its own account.
+- **Helpers**: They start in the project's folder even when it is not in the last commit.
+- **Session search**: It finds titles with umlauts and accents.
+
+#### MCP servers, skills and plugins
+
+- **Results of MCP tools**: Pictures, files, links and structured results reach the model and show in the conversation.
+- **Servers with many tools**: All tools are available, also when a server lists them on several pages.
+- **Servers that crash or hang**: They show why and are started again. After five failures in ten minutes a server stays off until you press **Reconnect**.
+- **Saving an MCP server**: Only what you edited changes.
+- **MCP servers of one project**: A server can be for one project or for all, and only those projects get its tools.
+- **Skills of a project**: Each project has its own, plus your global ones. A skill whose file is gone leaves the list.
+- **Trusting a plugin**: In the terminal app and on the command line it takes effect at once, and a plugin that stays off says why.
+- **Rules of policy and hook packs**: They apply however a path is written, and their warnings show in the conversation.
+
 #### The agent's files, commands and scripts
 
 - **Files with passwords in them**: Writing or editing a file that holds a password no longer puts `[REDACTED]` in its place, also when a hook changed the call, and a plugin gets its stored text back as it wrote it.
@@ -98,7 +125,7 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents now run in GoodVi
 - **Programs in your home folder**: The agent's commands find Bun and others that are installed there.
 - **Background commands**: The agent can read their output.
 - **Searching**: A folder that can't be opened no longer ends a search, and the answer names it. The code search also finds code outside functions.
-- **Scripts**: They see the output of a command that failed and can change the values they load. Whole numbers from Python and SQL stay exact however long they are, and long texts and lists are saved whole, or the script is told why not. A Python script that ran out of time no longer runs its command when you say yes later.
+- **Scripts**: They see the output of a command that failed and can change the values they load. Whole numbers from Python and SQL stay exact however long they are, and long texts and lists are saved whole, or the script is told why not. A Python script that ran out of time no longer runs its command when you approve it later.
 - **Files of MCP servers**: Pictures and other files that are not text reach programs unchanged through GoodVibes' own MCP server.
 - **Links from your browser's history**: They reach the agent whole.
 

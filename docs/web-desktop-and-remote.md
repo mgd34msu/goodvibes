@@ -22,7 +22,7 @@ bun run dev:web
 
 ### Seamless Local Loopback Browser Auto-Connect
 
-Opening **`http://127.0.0.1:4878/`** from a browser on the same machine connects automatically without manually copying bearer tokens:
+Opening **`http://localhost:4878/`** from a browser on the same machine connects automatically without manually copying bearer tokens (`http://127.0.0.1:4878/` works too, but browsers have no passkeys there):
 
 - The daemon injects a per-process bootstrap token into the served local HTML (`<meta name="gv-local-bootstrap">`).
 - The WebUI exchanges it via same-origin `POST /api/local-session` with the `x-goodvibes-local-bootstrap` header, `Sec-Fetch-Site: same-origin`, and strict loopback `Host` / `Origin` matching.

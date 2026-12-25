@@ -2,6 +2,7 @@ import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, ShieldAlert, Smartphone, Trash2, Upload } from 'lucide-react';
 import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient } from '@goodvibes/client-runtime';
 import { relayBase64UrlDecode, relayBase64UrlEncode } from '@goodvibes/client-runtime';
+import { localhostAddress } from '../lib/address-settings.ts';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
 import { getSavedPushDeviceId, inspectBrowserPushState, sendTestPush, subscribeDevicePush, unsubscribeDevicePush } from '../lib/push-client.ts';
@@ -340,6 +341,7 @@ export function PlacesView(props: {
   const [passkeyCount, setPasskeyCount] = useState<number | null>(null);
   const [passkeyLabel, setPasskeyLabel] = useState('');
   const [registeringPasskey, setRegisteringPasskey] = useState(false);
+  const passkeyAddress = localhostAddress();
   const [stepUpScope, setStepUpScope] = useState<'off' | 'relay' | 'all-remote'>('off');
   const [stepUpScopeBusy, setStepUpScopeBusy] = useState(false);
   const [companionTokens, setCompanionTokens] = useState<CompanionTokenView[]>([]);
@@ -2017,6 +2019,11 @@ export function PlacesView(props: {
                     <option value="all-remote">All remote transports</option>
                   </select>
                 </label>
+                {passkeyAddress && (
+                  <div className="gv-banner-warn" style={{ fontSize: 12 }}>
+                    <span>Browsers have no passkeys at {window.location.hostname}. Open GoodVibes at <a href={passkeyAddress}>localhost</a> for this.</span>
+                  </div>
+                )}
                 <div className="gv-row" style={{ gap: 6 }}>
                   <input
                     className="gv-input"
@@ -2029,7 +2036,7 @@ export function PlacesView(props: {
                   <button
                     type="button"
                     className="gv-btn gv-btn-accent"
-                    disabled={registeringPasskey || !client}
+                    disabled={registeringPasskey || !client || passkeyAddress !== undefined}
                     onClick={async () => {
                       const reqClient = client;
                       if (!reqClient || registeringPasskey) return;

@@ -154,7 +154,7 @@ export function SettingsModal(props: {
   const [savingMaxToolRounds, setSavingMaxToolRounds] = useState(false);
   const [voiceProviders, setVoiceProviders] = useState<Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }>>([]);
   const [voicePrefProvider, setVoicePrefProvider] = useState('');
-  const [voicePrefName, setVoicePrefName] = useState('alloy');
+  const [voicePrefName, setVoicePrefName] = useState('');
   const [voiceLanguage, setVoiceLanguage] = useState('');
   const [savingVoice, setSavingVoice] = useState(false);
   const [wakeWordEnabled, setWakeWordEnabled] = useState<boolean>(isWakeEnabledInStorage);
@@ -263,7 +263,7 @@ export function SettingsModal(props: {
       setSavingMaxToolRounds(false);
       setVoiceProviders([]);
       setVoicePrefProvider('');
-      setVoicePrefName('alloy');
+      setVoicePrefName('');
       setSavingVoice(false);
       setCopilotFlow(null);
       setCodexSubFlow(null);
@@ -417,7 +417,7 @@ export function SettingsModal(props: {
       if (!cancelled) setVoicePrefProvider(typeof r.value === 'string' ? r.value : '');
     }).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsVoice' }).then((r) => {
-      if (!cancelled) setVoicePrefName(typeof r.value === 'string' && r.value.trim() ? r.value : 'alloy');
+      if (!cancelled) setVoicePrefName(typeof r.value === 'string' ? r.value : '');
     }).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING }).then((r) => {
       if (!cancelled) setVoiceLanguage(speechLanguage(r.value) ?? '');
@@ -1415,7 +1415,7 @@ export function SettingsModal(props: {
                 <div className="gv-card">
                   <strong>Voice Providers (TTS / STT)</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
-                    Used for chat microphone dictation (MediaRecorder fallback on Linux/Firefox) and read-aloud TTS.
+                    Used for chat microphone dictation (MediaRecorder fallback on Linux/Firefox) and read-aloud TTS. Without a voice name, the provider speaks each text in its language.
                   </div>
                   {voiceProviders.length === 0 ? (
                     <div className="gv-muted" style={{ fontSize: 12 }}>
@@ -1456,7 +1456,7 @@ export function SettingsModal(props: {
                     <input
                       className="gv-input"
                       style={{ flex: 1 }}
-                      placeholder="Voice name (e.g. alloy)"
+                      placeholder="Voice name (optional)"
                       value={voicePrefName}
                       onChange={(e) => setVoicePrefName(e.target.value)}
                     />
@@ -1469,7 +1469,7 @@ export function SettingsModal(props: {
                         if (!reqClient || state.connection !== 'connected' || savingVoice) return;
                         const reqHostGen = hostGenRef.current;
                         const nextProvider = voicePrefProvider;
-                        const nextVoice = voicePrefName.trim() || 'alloy';
+                        const nextVoice = voicePrefName.trim();
                         setSavingVoice(true);
                         try {
                           await callWithStepUp('settings.set', { key: 'voice.ttsProvider', value: nextProvider });
@@ -1497,6 +1497,7 @@ export function SettingsModal(props: {
                         try {
                           const res = await reqClient.call<{ mimeType: string; audioBase64: string }>('voice.synthesize', {
                             text: 'GoodVibes voice is ready.',
+                            language: navigator.language,
                             ...(voicePrefProvider ? { provider: voicePrefProvider } : {}),
                             ...(voicePrefName.trim() ? { voice: voicePrefName.trim() } : {}),
                           });

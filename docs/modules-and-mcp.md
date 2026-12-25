@@ -52,7 +52,7 @@ GoodVibes v4.4.0 keeps its core spine small and fast by packaging **37 opt-in mo
 | `mod-channels` | `@goodvibes/mod-channels` | External messaging channel connectors & routing profiles (Telegram, Slack, Discord, Signal, WhatsApp, Matrix) |
 | `mod-checkins` | `@goodvibes/mod-checkins` | Scheduled proactive check-ins governed by PolicyGate |
 | `mod-occasions` | `@goodvibes/mod-occasions` | Important dates, reminders, and recurring occasions |
-| `mod-voice` | `@goodvibes/mod-voice` | Speech-to-text / text-to-speech voice pipelines. The microphone and the wake word take the language of your browser, or the one you pick under **Language You Speak** in the settings (web and terminal) |
+| `mod-voice` | `@goodvibes/mod-voice` | Speech-to-text / text-to-speech voice pipelines. The microphone and the wake word take the language of your browser, or the one you pick under **Language You Speak** in the settings (web and terminal). Without a voice name in the settings, Google and Azure read each text with their voice for its language, and in the language you speak when the text doesn't tell; ElevenLabs and OpenAI speak every language with one voice |
 | `mod-homeassistant` | `@goodvibes/mod-homeassistant` | Home Assistant entity inspection and service calls |
 | `mod-payments` | `@goodvibes/mod-payments` | Payment cards with their CVV, stored encrypted, and [purchases](autonomy-and-permissions.md#purchases) by the agent within the limit you set per card |
 

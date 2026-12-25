@@ -81,6 +81,8 @@ export interface VoiceSpokenStatus {
 export interface VoiceSpeakOptions {
   readonly voice?: string | undefined;
   readonly provider?: string | undefined;
+  /** The language the person uses, for a text that doesn't tell its own. */
+  readonly language?: string | undefined;
   /** This text goes on with the reply of this generation (`getSpokenGeneration`), which may still be playing. */
   readonly follows?: number | undefined;
 }
@@ -357,15 +359,15 @@ export class VoiceStreamClient {
   }
 
   async startSpoken(
-    voiceOrOptions?: string | { readonly voice?: string | undefined; readonly provider?: string | undefined },
+    voiceOrOptions?: string | Pick<VoiceSpeakOptions, 'voice' | 'provider' | 'language'>,
     expectedGeneration?: number,
   ): Promise<string> {
     const gen = expectedGeneration ?? this.spokenGeneration;
-    const voice = typeof voiceOrOptions === 'string' ? voiceOrOptions : voiceOrOptions?.voice;
-    const provider = typeof voiceOrOptions === 'object' && voiceOrOptions !== null ? voiceOrOptions.provider : undefined;
+    const { voice, provider, language } = typeof voiceOrOptions === 'string' ? { voice: voiceOrOptions } : voiceOrOptions ?? {};
     const params: Record<string, unknown> = {
       ...(voice ? { voice } : {}),
       ...(provider ? { provider } : {}),
+      ...(language ? { language } : {}),
     };
     const res = await this.client.call<{ sessionId: string }>(
       'voice.spoken.start',
@@ -474,13 +476,7 @@ export class VoiceStreamClient {
     let shouldFallbackToBatch = false;
     let startedSessionId: string | null = null;
     try {
-      const sessionId = await this.startSpoken(
-        {
-          ...(options?.voice ? { voice: options.voice } : {}),
-          ...(options?.provider ? { provider: options.provider } : {}),
-        },
-        gen,
-      );
+      const sessionId = await this.startSpoken(options, gen);
       if (this.disposed || this.spokenGeneration !== gen) {
         return { mode: 'streaming', chunks: [], interrupted: true, sessionId };
       }
@@ -529,6 +525,7 @@ export class VoiceStreamClient {
           text: trimmed,
           ...(options?.provider ? { provider: options.provider } : {}),
           ...(options?.voice ? { voice: options.voice } : {}),
+          ...(options?.language ? { language: options.language } : {}),
         }, { timeoutMs: SPEECH_TIMEOUT_MS });
         if (this.disposed || this.spokenGeneration !== gen) {
           return { mode: 'batch', chunks: [], interrupted: true };

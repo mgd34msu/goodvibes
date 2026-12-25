@@ -34,6 +34,7 @@ import {
   transcribeGoogleCloud,
   whisperLanguage,
 } from './providers/cloud-providers.ts';
+import { azureVoice, googleVoiceLanguage, spokenLanguage } from './providers/voices.ts';
 import {
   MAX_SPOKEN_DELTA_CHARS,
   MAX_SPOKEN_SESSION_CHARS,
@@ -175,13 +176,15 @@ export class VoiceService {
       return normalized;
     };
     this.spokenSessions = new StreamingVoiceSessionManager(
-      (text, voice, provider, signal) => {
+      (text, voice, provider, signal, about) => {
         const resolvedProvider = validateSpokenProvider(provider);
         return this.synthesize({
           text,
           ...(voice ? { voice } : {}),
           ...(resolvedProvider ? { provider: resolvedProvider } : {}),
           ...(signal ? { signal } : {}),
+          language: about?.language,
+          message: about?.message,
         });
       },
       {
@@ -413,10 +416,16 @@ export class VoiceService {
     return redactLocalText(text, extra.length > 0 ? extra : undefined);
   }
 
+  /**
+   * Without a voice, Google and Azure speak with one for the language of the text; OpenAI and ElevenLabs hear it from the
+   * text themselves. `language` is that of the browser, `message` what is spoken up to the end of `text` when that is a piece.
+   */
   async synthesize(input: {
     readonly text: string;
     readonly voice?: string | undefined;
     readonly provider?: VoiceTtsProvider | 'auto' | undefined;
+    readonly language?: string | undefined;
+    readonly message?: string | undefined;
     readonly signal?: AbortSignal | undefined;
   }): Promise<{ readonly mimeType: string; readonly audioBase64: string }> {
     this.assertNotDisposed();
@@ -446,6 +455,9 @@ export class VoiceService {
     if (opSignal.aborted) {
       throw new Error('Voice synthesis aborted');
     }
+    // The settings stored OpenAI's "alloy" when the field was left empty. No other service has a voice of that name.
+    const voice = input.voice?.trim().toLowerCase() === 'alloy' ? undefined : input.voice;
+    const language = (): string => spokenLanguage(text, input.message ?? text, this.languagesOfPerson(input.language));
 
     if (provider === 'elevenlabs') {
       const apiKey = await this.lookupAsync('ELEVENLABS_API_KEY');
@@ -456,7 +468,7 @@ export class VoiceService {
         return await synthesizeElevenLabs({
           apiKey,
           text,
-          ...(input.voice ? { voiceId: input.voice } : {}),
+          ...(voice ? { voiceId: voice } : {}),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
           signal: opSignal,
@@ -475,7 +487,7 @@ export class VoiceService {
         return await synthesizeGoogleCloud({
           apiKey,
           text,
-          ...(input.voice ? { voiceName: input.voice } : {}),
+          ...(voice ? { voiceName: voice } : { languageCode: googleVoiceLanguage(language()) }),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
           signal: opSignal,
@@ -496,7 +508,7 @@ export class VoiceService {
           apiKey,
           region,
           text,
-          ...(input.voice ? { voiceName: input.voice } : {}),
+          voiceName: voice || azureVoice(language()),
           fetchImpl: this.fetchImpl,
           dnsLookupFn: this.dnsLookupFn,
           signal: opSignal,
@@ -562,6 +574,12 @@ export class VoiceService {
     return speechLanguage(this.env['LC_ALL'] || this.env['LC_MESSAGES'] || this.env['LANG']);
   }
 
+  /** The languages the person uses: the one chosen in the settings, that of the browser, and that of this computer. */
+  private languagesOfPerson(ofBrowser: string | undefined): readonly string[] {
+    const languages = [speechLanguage(this.chosenLanguage?.()), speechLanguage(ofBrowser), this.languageHere()];
+    return [...new Set(languages.filter((language) => language !== undefined))];
+  }
+
   /** `language` is the one of the browser the person speaks to. The one chosen in the settings goes first. */
   async transcribe(input: {
     readonly audioBase64: string;
@@ -592,7 +610,7 @@ export class VoiceService {
     }
     this.assertNotDisposed();
     const chosen = speechLanguage(this.chosenLanguage?.());
-    const language = chosen ?? speechLanguage(input.language) ?? this.languageHere() ?? 'en-US';
+    const language = this.languagesOfPerson(input.language)[0] ?? 'en-US';
     // OpenAI and Whisper hear by themselves which language it is, so they are only told a chosen one.
     const toWhisper = whisperLanguage(chosen);
 
@@ -954,6 +972,7 @@ export function createVoiceModule(
           text: z.string().trim().min(1).max(4096),
           voice: z.string().trim().min(1).max(128).regex(SAFE_VOICE_NAME_RE, 'Invalid voice identifier').optional(),
           provider: z.enum(['auto', 'openai', 'elevenlabs', 'google', 'azure', 'local-piper']).optional(),
+          language: z.string().trim().max(64).optional(),
         }),
         handler: async (p) => getService().synthesize(p),
       });
@@ -1069,9 +1088,11 @@ export function createVoiceModule(
           voice: z.string().trim().min(1).max(128).regex(SAFE_VOICE_NAME_RE, 'Invalid voice identifier').optional(),
           provider: z.enum(['auto', 'openai', 'elevenlabs', 'google', 'azure', 'local-piper']).optional(),
           turnId: z.string().trim().min(1).max(128).optional(),
+          language: z.string().trim().max(64).optional(),
         }).optional(),
         handler: async (p) => ({
           sessionId: getService().spokenSessions.start({
+            language: p?.language,
             ...(p?.voice ? { voice: p.voice } : {}),
             ...(p?.provider ? { provider: p.provider } : {}),
             ...(p?.turnId ? { turnId: p.turnId } : {}),

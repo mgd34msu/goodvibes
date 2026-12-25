@@ -551,7 +551,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     if (!isCurrent()) return parts;
     const ttsProvider = typeof provRes.value === 'string' && provRes.value.trim() ? provRes.value.trim() : undefined;
     const ttsVoice = typeof voiceRes.value === 'string' && voiceRes.value.trim() ? voiceRes.value.trim() : undefined;
-    const options = { ...(ttsProvider ? { provider: ttsProvider } : {}), ...(ttsVoice ? { voice: ttsVoice } : {}) };
+    const options = { provider: ttsProvider, voice: ttsVoice, language: languageRef.current };
     let next = activeStream.speakText(parts[0]!, options);
     for (let i = 0; i < parts.length; i += 1) {
       const result = await next;

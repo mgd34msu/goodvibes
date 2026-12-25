@@ -1,5 +1,6 @@
-/** `/login <program>` where there is no screen: starts the sign-in and says what to do in the browser. */
+/** `/login` where there is no screen: says what to do in the browser, and asks line by line for what comes back. */
 import {
+  answerProgramSignIn,
   cancelProgramSignIn,
   followProgramSignIn,
   listProgramAccounts,
@@ -9,10 +10,35 @@ import {
   type ProgramAccountRef,
   type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
-import { DRIVER_IDS, type ProgramSignIn, type SignInStep } from '@goodvibes/contracts';
+import {
+  DRIVER_IDS,
+  isSignInOver,
+  type ProgramSignIn,
+  type SignInAnswer,
+  type SignInField,
+  type SignInMethod,
+  type SignInStep,
+} from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
 type Client = Pick<GoodVibesClient, 'call'>;
+
+/** A terminal that shows and reads one line after another. */
+export interface LineTerminal {
+  write(text: string): void;
+  /** What the user types, kept out of the history. Nothing when they cancel, or once `signal` is aborted. */
+  ask(question: string, options: { readonly isHidden?: boolean | undefined; readonly signal: AbortSignal }): Promise<string | undefined>;
+  choose(title: string, choices: ReadonlyArray<{ readonly id: string; readonly label: string; readonly detail?: string | undefined }>): Promise<string | undefined>;
+  /** Ctrl+C aborts the signal `work` gets. */
+  untilStopped(work: (stopped: AbortSignal) => Promise<void>): Promise<void>;
+  /** Nobody can read or type here any more. */
+  isClosed(): boolean;
+  /** The browser of the user is on another machine than GoodVibes. */
+  isRemote(): boolean;
+}
+
+const CANCEL_HINT = 'Waiting for the sign-in. Ctrl+C cancels it.';
+const CANCELLED = 'The sign-in was cancelled.';
 
 const OTHER_NAMES: Readonly<Record<string, string>> = { claude: 'claude-code', agy: 'antigravity' };
 
@@ -32,34 +58,181 @@ export async function namedProgram(client: Client, name: string): Promise<Progra
   return accounts.find((account) => (account.acpAgentId ?? account.driverId) === name);
 }
 
-/** An address only has to be pasted when the browser is on another machine. */
-function endsByItself(page: Extract<SignInStep, { kind: 'page' }>, remote: boolean): boolean {
-  return !page.needsConsent && page.bringsBack !== 'code' && !(remote && page.bringsBack === 'address');
+function oneLine(text: string): string {
+  return sanitizeDisplayText(text).replace(/\s+/g, ' ').trim();
 }
 
-export async function signInOnCommandLine(
-  client: Client,
-  account: ProgramAccountRef,
-  options: { readonly sshActive: boolean; readonly write: (text: string) => void },
-): Promise<void> {
-  const call: ProgramRpcCall = (method, params, callOptions) => client.call(method, params, callOptions);
-  const say = (text: string): void => options.write(`${sanitizeDisplayText(text)}\n`);
-  const { methods, name, help } = await loadProgramAccount(call, account);
-  if (methods.length === 0) {
-    say(help ?? `${name} cannot be signed in to from GoodVibes.`);
-    return;
+const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** What the call brings, or nothing once the user stopped waiting for it. `tooLate` gets what it brings after that. */
+async function unlessStopped<T>(call: Promise<T>, stopped: AbortSignal, tooLate?: (value: T) => void): Promise<T | undefined> {
+  const { promise, resolve, reject } = Promise.withResolvers<T | undefined>();
+  const giveUp = (): void => resolve(undefined);
+  if (stopped.aborted) giveUp();
+  stopped.addEventListener('abort', giveUp, { once: true });
+  call.then((value) => (stopped.aborted ? tooLate?.(value) : resolve(value)), reject);
+  try {
+    return await promise;
+  } finally {
+    stopped.removeEventListener('abort', giveUp);
   }
-  const remote = options.sshActive || isReachedOverSsh();
-  const begun = await startProgramSignIn(call, account, { remote });
-  let latest: ProgramSignIn = begun;
-  // The program goes on by itself once its page is known.
-  await followProgramSignIn(call, begun, (signIn) => { latest = signIn; }, () => latest.step !== undefined);
-  const { step } = latest;
-  if (latest.isElsewhere) say(`A sign-in to ${name} is running on another device.`);
-  else if (step?.kind === 'code') say(`Open ${step.url} and enter the code ${step.code} to sign in to ${name}.`);
-  else if (step?.kind === 'page' && endsByItself(step, remote)) say(`Open ${step.url} to sign in to ${name}.`);
-  else if (step) {
-    await cancelProgramSignIn(call, latest.id);
-    say(`${name} asks more than fits here. Sign in from the full-screen terminal app or the settings of the web app.`);
-  } else say(latest.state === 'signed-in' ? `Signed in to ${name}.` : latest.error ?? `The sign-in to ${name} did not succeed.`);
+}
+
+/** Asks for one part of the answer after the other. Nothing when the user cancels. */
+class StepQuestions {
+  constructor(
+    private readonly terminal: LineTerminal,
+    private readonly signal: AbortSignal,
+  ) {}
+
+  async answerTo(step: SignInStep): Promise<SignInAnswer | undefined> {
+    if (step.kind === 'form') return this.fill(step.fields);
+    if (step.kind !== 'page') return undefined;
+    if (step.needsConsent) {
+      const typed = await this.terminal.ask('Open this page? (y/n)', { signal: this.signal });
+      return typed === undefined ? undefined : { kind: 'consent', agrees: /^y(?:es)?$/i.test(typed.trim()) };
+    }
+    const text = await this.insist(step.bringsBack === 'code' ? 'Code from the page' : 'Address the browser ended on');
+    return text === undefined ? undefined : { kind: 'text', text };
+  }
+
+  private async fill(fields: readonly SignInField[]): Promise<SignInAnswer | undefined> {
+    const values: Record<string, string> = {};
+    for (const { name, label, isSecret, isStored, isOptional } of fields) {
+      const question = `${oneLine(label)}${isStored ? ' (Enter keeps the stored one)' : isOptional ? ' (may stay empty)' : ''}`;
+      const typed = isStored || isOptional
+        ? await this.terminal.ask(question, { isHidden: isSecret, signal: this.signal })
+        : await this.insist(question, isSecret);
+      if (typed === undefined) return undefined;
+      values[name] = typed.trim();
+    }
+    return { kind: 'form', values };
+  }
+
+  async insist(question: string, isHidden = false): Promise<string | undefined> {
+    for (;;) {
+      const typed = await this.terminal.ask(question, { isHidden, signal: this.signal });
+      if (typed === undefined || typed.trim()) return typed?.trim();
+    }
+  }
+}
+
+/** The page returns to the program by itself, unless the browser is on another machine. */
+function needsTyping(step: SignInStep, remote: boolean): boolean {
+  if (step.kind === 'form') return true;
+  return step.kind === 'page' && (step.needsConsent === true || step.bringsBack === 'code' || (remote && step.bringsBack === 'address'));
+}
+
+function stepLines(name: string, step: SignInStep, message: string | undefined): readonly string[] {
+  if (step.kind === 'code') return [`Open ${step.url} and enter the code ${step.code} to sign in to ${name}.`];
+  if (step.kind === 'page' && !step.needsConsent) return [`Open ${step.url} to sign in to ${name}.`];
+  return [...(message ? [message] : []), ...(step.kind === 'page' ? [step.url] : [])];
+}
+
+function terminalOnly(name: string): string {
+  return `${name} asks its questions in a terminal of its own. Sign in from the settings of the web app, or from the terminal app started without --inline and --accessible.`;
+}
+
+async function chosenMethod(terminal: LineTerminal, name: string, methods: readonly SignInMethod[]): Promise<SignInMethod | undefined> {
+  if (methods.length === 1) return methods[0];
+  const id = await terminal.choose(`Sign in to ${oneLine(name)}`, methods.map((method) => ({
+    id: method.id,
+    label: oneLine(method.label),
+    ...(method.description ? { detail: oneLine(method.description) } : {}),
+  })));
+  return methods.find((method) => method.id === id);
+}
+
+export async function signInToProgramInLines(client: Client, account: ProgramAccountRef, terminal: LineTerminal, remote: boolean): Promise<void> {
+  const call: ProgramRpcCall = (method, params, callOptions) => client.call(method, params, callOptions);
+  const say = (text: string): void => terminal.write(`${sanitizeDisplayText(text)}\n`);
+  await terminal.untilStopped(async (stopped) => {
+    const known = await unlessStopped(loadProgramAccount(call, account), stopped);
+    if (!known) return;
+    const { methods, name, help, signIn } = known;
+    let running = signIn && !isSignInOver(signIn) ? signIn : undefined;
+    if (!running) {
+      if (methods.length === 0) {
+        say(help ?? `${name} cannot be signed in to from GoodVibes.`);
+        return;
+      }
+      const method = await chosenMethod(terminal, name, methods);
+      if (!method || stopped.aborted) return;
+      if (method.isInTerminal) {
+        say(terminalOnly(name));
+        return;
+      }
+      running = await unlessStopped(
+        startProgramSignIn(call, account, { method: method.id, remote }),
+        stopped,
+        ({ id }) => { void cancelProgramSignIn(call, id).catch((err: unknown) => say(errorText(err))); },
+      );
+      if (!running) {
+        say(CANCELLED);
+        return;
+      }
+    }
+    if (running.isElsewhere) {
+      say(`A sign-in to ${name} is running on another device.`);
+      return;
+    }
+    await followInLines({ call, name, begun: running, terminal, remote, say, stopped });
+  });
+}
+
+async function followInLines({ call, name, begun, terminal, remote, say, stopped }: {
+  readonly call: ProgramRpcCall;
+  readonly name: string;
+  readonly begun: ProgramSignIn;
+  readonly terminal: LineTerminal;
+  readonly remote: boolean;
+  readonly say: (text: string) => void;
+  readonly stopped: AbortSignal;
+}): Promise<void> {
+  const cancel = (): void => { void cancelProgramSignIn(call, begun.id).catch((err: unknown) => say(errorText(err))); };
+  if (stopped.aborted) cancel();
+  stopped.addEventListener('abort', cancel, { once: true });
+  let told: string | undefined;
+  let asked: { readonly about: string; readonly stop: AbortController } | undefined;
+  let isLeft = false;
+
+  const ask = (step: SignInStep, about: string): void => {
+    const stop = new AbortController();
+    asked = { about, stop };
+    void new StepQuestions(terminal, AbortSignal.any([stop.signal, stopped])).answerTo(step).then(async (answer) => {
+      if (stop.signal.aborted || stopped.aborted) return;
+      if (answer) await answerProgramSignIn(call, begun.id, answer);
+      else cancel();
+    }).catch((err: unknown) => say(errorText(err))).finally(() => { asked = undefined; });
+  };
+
+  const ended = await followProgramSignIn(call, begun, (signIn) => {
+    if (stopped.aborted || isSignInOver(signIn)) return;
+    const { step, message } = signIn;
+    const about = JSON.stringify([step, step ? undefined : message]);
+    if (asked) {
+      // What was asked for is no longer wanted.
+      if (step && asked.about !== about) asked.stop.abort();
+      return;
+    }
+    if (step?.kind === 'terminal') {
+      say(terminalOnly(name));
+      isLeft = true;
+      return;
+    }
+    const isAsking = step !== undefined && needsTyping(step, remote);
+    if (told !== about) {
+      told = about;
+      if (step) stepLines(name, step, message).forEach(say);
+      else if (message) say(message);
+      if (step && !isAsking) say(CANCEL_HINT);
+    }
+    if (isAsking) ask(step, about);
+  }, () => isLeft || (terminal.isClosed() && told !== undefined && !asked));
+  asked?.stop.abort();
+  stopped.removeEventListener('abort', cancel);
+  if (isLeft || terminal.isClosed()) return;
+  say(ended?.state === 'signed-in' ? `Signed in to ${name}.`
+    : ended?.state === 'cancelled' ? CANCELLED
+      : ended?.error ?? `The sign-in to ${name} did not succeed.`);
 }

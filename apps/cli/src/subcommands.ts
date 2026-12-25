@@ -222,6 +222,7 @@ export async function readHiddenSecretFromTty(
   keyName: string,
   out: (s: string) => void,
   stdinStream?: NodeJS.ReadableStream,
+  signal?: AbortSignal,
 ): Promise<string | null> {
   const inputStream = (stdinStream ?? process.stdin) as NodeJS.ReadableStream & {
     isTTY?: boolean;
@@ -241,6 +242,7 @@ export async function readHiddenSecretFromTty(
         inputStream.off('end', onTerminate);
         inputStream.off('close', onTerminate);
         inputStream.off('error', onTerminate);
+        signal?.removeEventListener('abort', onTerminate);
         try { inputStream.setRawMode?.(false); } catch { /* ignore */ }
         try { inputStream.pause?.(); } catch { /* ignore */ }
         out('\n');
@@ -273,6 +275,7 @@ export async function readHiddenSecretFromTty(
       inputStream.once('end', onTerminate);
       inputStream.once('close', onTerminate);
       inputStream.once('error', onTerminate);
+      signal?.addEventListener('abort', onTerminate, { once: true });
     });
   }
   return new Promise<string | null>((resolveSecret) => {

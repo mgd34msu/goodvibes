@@ -282,7 +282,12 @@ export class AcpAccounts {
 
   async signInMethods(account: ProgramAccount): Promise<readonly SignInMethod[]> {
     const about = await this.about(account, this.driver(account)).catch(() => undefined);
-    return readAcpSignInMethods(about?.authMethods).map(({ id, label, description }) => ({ id, label, ...(description ? { description } : {}) }));
+    return readAcpSignInMethods(about?.authMethods).map(({ id, label, description, type }) => ({
+      id,
+      label,
+      ...(description ? { description } : {}),
+      ...(type === 'terminal' ? { isInTerminal: true } : {}),
+    }));
   }
 
   async start(options: DriverSignInOptions): Promise<DriverAuthFlowSnapshot> {

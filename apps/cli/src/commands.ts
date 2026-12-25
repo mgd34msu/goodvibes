@@ -30,7 +30,7 @@ import {
   summarizePluginsReloadResponse,
 } from './plugin-command.ts';
 import { runPanelsSlashCommand } from './plugin-ui-events.ts';
-import { namedProgram, programLoginName, signInOnCommandLine } from './program-login.ts';
+import { namedProgram, programLoginName, signInToProgramInLines, type LineTerminal } from './program-login.ts';
 import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -150,6 +150,8 @@ export interface SlashCommandContext {
   readonly onAutonomyChanged?: ((level: AutonomyLevel, mode: PermissionMode) => Promise<void> | void) | undefined;
   readonly openPalette?: (() => Promise<void>) | undefined;
   readonly openWorkspaceModal?: ((kind: WorkspaceModalKind, opts?: WorkspaceModalOptions) => Promise<void> | void) | undefined;
+  /** Where the terminal has no screens. */
+  readonly lines?: LineTerminal | undefined;
   readonly clearScreen?: (() => void) | undefined;
   readonly pushUndoPrompt?: (prompt: string) => void;
   readonly popUndoPrompt?: () => string | undefined;
@@ -2000,6 +2002,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           };
           const subscription = aliasMap[lower];
           const program = subscription ? undefined : await namedProgram(ctx.client, programLoginName(lower)).catch(() => undefined);
+          if (program && ctx.lines) {
+            await signInToProgramInLines(ctx.client, program, ctx.lines, ctx.sshActive === true || ctx.lines.isRemote());
+            return;
+          }
           await ctx.openWorkspaceModal('providers', {
             initialQuery: subscription ?? program?.acpAgentId ?? program?.driverId ?? target,
             ...(subscription || program ? { initialTab: 'subscriptions' } : {}),
@@ -2022,11 +2028,6 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ...(ctx.sshActive ? { remote: true } : {}),
           });
           ctx.write(`Open ${sanitizeDisplayText(flow.authorizationUrl ?? '')} to sign in to OpenAI ChatGPT / Codex subscription (flow ${sanitizeDisplayText(flow.flowId)}).\n`);
-          return;
-        }
-        const account = await namedProgram(ctx.client, programLoginName(lower));
-        if (account) {
-          await signInOnCommandLine(ctx.client, account, { sshActive: ctx.sshActive === true, write: ctx.write });
           return;
         }
         ctx.write('Usage: /login [openai-codex|github-copilot|claude-code|codex|antigravity|<ACP agent>]  OR  /login <ENV_KEY> <value>\n');

@@ -17,6 +17,8 @@ export interface SignInMethod {
   readonly id: string;
   readonly label: string;
   readonly description?: string | undefined;
+  /** The program asks its questions in a terminal, which not every client can show. */
+  readonly isInTerminal?: boolean | undefined;
 }
 
 export interface SignInField {

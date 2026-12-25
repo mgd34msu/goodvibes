@@ -527,10 +527,9 @@ export function populateOptInCatalog(deps: {
     },
     onTriggerBusEvent: channelBridge.handleTriggerBusEvent,
     onClusterStateMutated: (method) => {
+      // Before the group's list takes the place of the one here. The rules of this machine alone would wipe the group's.
+      if (method === 'cluster.group.join') authoritySync.bringNeverRunRules();
       authoritySync.applyClusterStateToLocal();
-      // NEVER push local neverRun rules on `cluster.group.join` (when `!synced`): doing so would
-      // queue a held edit with `[]` that replays post-sync and wipes all owner neverRun rules cluster-wide!
-      // Only seed local neverRun rules when creating a brand-new cluster group.
       if (method === 'cluster.group.create') {
         if (policy.listNeverRunPatterns().length > 0) {
           authoritySync.syncClusterNeverRunRules();

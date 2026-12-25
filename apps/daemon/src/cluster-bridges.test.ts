@@ -485,6 +485,50 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
   });
 });
 
+test('a machine that joins a group keeps its never-run rules and gets those of the group', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gv-cluster-rules-'));
+  const start = (name: string): ReturnType<typeof startDaemon> => startDaemon({
+    host: '127.0.0.1', port: 0, dataDir: join(dir, name), writeDiscoveryFile: false, customDrivers: [createStubDriver()], managedPolicy: null,
+  });
+  const first = await start('first');
+  const second = await start('second');
+  const call = async (daemon: typeof first, method: string, params: Readonly<Record<string, unknown>> = {}): Promise<Record<string, unknown>> => {
+    const res = await fetch(`${daemon.url}/api/rpc`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${daemon.token}` },
+      body: JSON.stringify({ method, params }),
+    });
+    const body = await res.json() as { readonly result: Record<string, unknown> };
+    expect(res.ok).toBe(true);
+    return body.result;
+  };
+  try {
+    for (const daemon of [first, second]) await call(daemon, 'modules.setEnabled', { moduleId: 'mod-cluster', enabled: true });
+    await call(first, 'permissions.neverRun.add', { pattern: 'terraform destroy' });
+    await call(second, 'permissions.neverRun.add', { pattern: 'dropdb' });
+    const { joinKey } = await call(first, 'cluster.group.create', { name: 'mine' });
+    const { nodeId } = (await call(second, 'cluster.status'))['group'] as { readonly nodeId: string };
+    const nodeKeys = generateNodeKeyBundle();
+    const { bundle } = await call(first, 'cluster.group.admit', {
+      candidateNodeId: nodeId,
+      candidateLabel: 'Second',
+      candidateVersion: '4.3.0',
+      candidatePublicKeys: { identityPublicPem: nodeKeys.identityPublicPem, agreementPublicPem: nodeKeys.agreementPublicPem },
+      joinKey,
+    });
+    await call(second, 'cluster.group.join', { nodeKeys, bundle });
+    const rules = second.engine.policy.listNeverRunPatterns().map(({ pattern }) => pattern).sort();
+    expect(rules).toEqual(['dropdb', 'terraform destroy']);
+    // What it tells the group next
+    const { entries } = await call(second, 'cluster.config.get') as { readonly entries: Readonly<Record<string, { readonly value: readonly { readonly pattern: string }[] }>> };
+    expect(entries['automation.neverRunPatterns']?.value.map(({ pattern }) => pattern).sort()).toEqual(rules);
+  } finally {
+    await second.stop();
+    await first.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent caps, and approval-pausable workflow timeouts', () => {
   test('owner job.claim includes projectId/projectName/projectPath and multi-project worker resolves by id -> path -> name or fails closed', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-cluster-proj-id-'));

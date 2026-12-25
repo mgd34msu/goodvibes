@@ -68,6 +68,8 @@ const STEER_SPEED_TIMEOUT_MS = 5_000;
 
 export interface CodexConversationInput {
   readonly program: CodexSubprocessLike;
+  /** Throws when the account cannot be used with the user's settings of Codex. */
+  readonly checkConfig?: ((config: Fields | undefined) => void) | undefined;
   readonly sessionOpts: DriverSessionOptions;
   readonly level: AutonomyLevel;
   /** Someone other than the user writes in this session. */
@@ -152,6 +154,7 @@ export class CodexConversation implements DriverSession {
     const about = await this.server.initialize(startTimeoutMs);
     const request: CodexRequest = (method, params, timeoutMs = MODEL_LIST_TIMEOUT_MS) => this.server.request(method, params, { timeoutMs });
     const userConfig = readCodexConfig(request, sessionOpts.cwd);
+    if (this.input.checkConfig) this.input.checkConfig(await userConfig);
     this.offer = readCodexModels(request, userConfig).catch(() => undefined);
     const shortening = canShortenInBackground(about?.['userAgent']) ? shorteningSettings(await userConfig) : {};
     const { resumeSessionId } = sessionOpts;

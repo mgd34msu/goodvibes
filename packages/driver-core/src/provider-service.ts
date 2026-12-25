@@ -14,6 +14,7 @@ import {
   type DriverUsageLimits,
   type OpenSignInTerminal,
 } from './index.ts';
+import { AccountUnavailableError } from './program-accounts.ts';
 import { mergeSessionList, mergeSessionModels, ProgramSignInNeededError, SavedModelLists, type DriverModelList } from './program-models.ts';
 import { ProgramSignIns } from './program-sign-ins.ts';
 
@@ -114,6 +115,12 @@ export class HarnessProviderService {
     this.invalidate(driverId, profileId);
     this.askAgain(this.accountKey(driverId, { profileId }));
     this.refreshModels(driverId, { profileId });
+  }
+
+  /** The account is set up in another way: what is known of it is asked for again when somebody looks. */
+  accountSetAnew(driverId: DriverId, account: ProgramAccount): void {
+    this.invalidate(driverId, account.profileId);
+    this.askAgain(this.accountKey(driverId, account));
   }
 
   private askAgain(key: string): void {
@@ -352,7 +359,8 @@ export class HarnessProviderService {
     err: unknown,
   ): Promise<NonNullable<ProgramModels['problem']>> {
     if (err instanceof ProgramSignInNeededError) return { reason: 'not-signed-in', message: err.message };
-    const status = await driver.probeStatus({ acpAgentId: account?.acpAgentId }).catch(() => undefined);
+    if (err instanceof AccountUnavailableError) return { reason: 'no-answer', message: err.message };
+    const status = await driver.probeStatus(account).catch(() => undefined);
     const name = status?.displayName ?? driver.displayName;
     if (status && !status.installed) return { reason: 'not-installed', message: `${name} is not installed.` };
     const auth = await driver.authStatus?.({ profileId: account?.profileId, acpAgentId: account?.acpAgentId }).catch(() => undefined);
@@ -368,7 +376,7 @@ export class HarnessProviderService {
   /** Has a program say again whether it is signed in. Not while it or its account changes. */
   async refreshStatus(driverId: DriverId, account: ProgramAccount): Promise<void> {
     if (this.isUpdating?.(driverId) || this.isSigningIn(driverId, account)) return;
-    await this.getDriver(driverId)?.refreshStatus?.();
+    await this.getDriver(driverId)?.refreshStatus?.(account);
   }
 
   /** The account of a program as the program itself describes it, with the sign-in that runs for it. */
@@ -377,7 +385,7 @@ export class HarnessProviderService {
     if (!driver) throw new Error(`There is no program "${driverId}".`);
     const account = accountOf(wanted);
     const key = this.accountKey(driverId, account);
-    const found = await driver.probeStatus({ acpAgentId: account.acpAgentId });
+    const found = await driver.probeStatus(account);
     const shared = {
       driverId,
       ...account,

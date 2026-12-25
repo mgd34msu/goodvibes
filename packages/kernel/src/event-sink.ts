@@ -1271,14 +1271,15 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           this.transcript.agentStarted(s.parentSessionId, s.id, now);
         }
         this.db.query(`
-          INSERT INTO sessions (id, project_id, parent_session_id, title, driver_id, model, options_json, worktree_path, branch_name, active_leaf_id, origin_node_id, lease_fencing_token, status, active_turn_id, last_usage_json, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO sessions (id, project_id, parent_session_id, title, driver_id, model, options_json, account_id, worktree_path, branch_name, active_leaf_id, origin_node_id, lease_fencing_token, status, active_turn_id, last_usage_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
             title = excluded.title,
             driver_id = excluded.driver_id,
             model = excluded.model,
             options_json = excluded.options_json,
+            account_id = excluded.account_id,
             worktree_path = excluded.worktree_path,
             branch_name = excluded.branch_name,
             active_leaf_id = excluded.active_leaf_id,
@@ -1290,7 +1291,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
             updated_at = excluded.updated_at
         `).run(
           s.id, s.projectId, s.parentSessionId ?? null, s.title, s.driverId, s.model ?? null,
-          s.options ? JSON.stringify(s.options) : null, s.worktreePath ?? null, s.branchName ?? null,
+          s.options ? JSON.stringify(s.options) : null, s.accountId ?? null, s.worktreePath ?? null, s.branchName ?? null,
           s.activeLeafId ?? null, s.originNodeId ?? null, s.leaseFencingToken ?? null, s.status,
           s.activeTurnId, s.lastUsage !== undefined ? JSON.stringify(s.lastUsage) : null, s.createdAt, s.updatedAt,
         );
@@ -1548,6 +1549,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'pty.exited':
       case 'settings.updated':
       case 'settings.program_servers':
+      case 'settings.program_accounts':
         break;
     }
   }
@@ -2900,6 +2902,7 @@ interface RawSessionRow {
   driver_id: string;
   model: string | null;
   options_json?: string | null;
+  account_id?: string | null;
   worktree_path: string | null;
   branch_name: string | null;
   active_leaf_id?: string | null;
@@ -2928,6 +2931,7 @@ function rowToSession(
     driverId: r.driver_id as DriverId,
     ...(r.model ? { model: r.model } : {}),
     ...(r.options_json ? { options: JSON.parse(r.options_json) as SessionRecord['options'] } : {}),
+    ...(r.account_id ? { accountId: r.account_id } : {}),
     ...(r.worktree_path ? { worktreePath: r.worktree_path } : {}),
     ...(r.branch_name ? { branchName: r.branch_name } : {}),
     ...(workspaceRoots && workspaceRoots.length > 0 ? { workspaceRoots: [...workspaceRoots] } : {}),

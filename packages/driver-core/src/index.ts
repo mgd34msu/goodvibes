@@ -18,6 +18,14 @@ export {
   type ProgramSetupHost,
   type UpdateWay,
 } from './program-setup.ts';
+export {
+  accountEnv,
+  AccountUnavailableError,
+  expandHome,
+  withAccounts,
+  type AccountDriverOptions,
+  type AccountStart,
+} from './program-accounts.ts';
 export { runCommand, type CommandResult, type CommandRunner } from './run-command.ts';
 export { saveJsonFile } from './json-file.ts';
 export {
@@ -533,11 +541,11 @@ export interface AgentDriver {
   readonly capabilities: DriverStatusRecord['capabilities'];
   /** For a program that GoodVibes can install and update. */
   readonly installer?: ProgramInstaller | undefined;
-  probeStatus(options?: { readonly acpAgentId?: string | undefined }): Promise<DriverStatusRecord>;
+  probeStatus(options?: ProgramAccount): Promise<DriverStatusRecord>;
   /** All ACP agents together, for the list of programs. */
   probeAllAgents?(): Promise<DriverStatusRecord>;
   /** Asks the program for what `probeStatus` tells from its last answer. */
-  refreshStatus?(): Promise<void>;
+  refreshStatus?(account?: ProgramAccount): Promise<void>;
   probeUsage?(options?: { readonly profileId?: string | undefined; readonly providerId?: string | undefined }): Promise<DriverUsageLimits>;
   /**
    * Asks the program for the models of its signed-in account. Throws when it does not answer. With
@@ -557,7 +565,7 @@ export interface AgentDriver {
   /** The program was removed from GoodVibes: what is stored for its account goes too. */
   forgetAccount?(account: ProgramAccount): void;
   /** The same as `DriverSession.signInToServer`, with a program started for it alone. */
-  signInToServer?(name: string, options: { readonly remote: boolean; readonly cwd: string }): SignInRun;
+  signInToServer?(name: string, options: ProgramAccount & { readonly remote: boolean; readonly cwd: string }): SignInRun;
   rebuildSessionHistory?(sessionId: string, messages: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
   resetSessionHistory?(sessionId: string, messages?: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
   dispose?(): void;

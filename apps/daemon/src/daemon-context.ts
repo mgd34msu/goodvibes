@@ -82,6 +82,7 @@ import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { ModelChoices } from './model-choices.ts';
 import type { NextMessages } from './next-message.ts';
 import type { ProgramActivities } from './program-activity.ts';
+import type { ProgramAccounts } from './program-accounts.ts';
 import type { ProgramServers } from './program-servers.ts';
 import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
@@ -421,6 +422,8 @@ export interface DaemonContext {
   readonly programSetups: ProgramSetups;
   /** The MCP servers Codex and Claude Code have in their own settings. */
   readonly programServers: ProgramServers;
+  /** What the user set for each account of an outside program. */
+  readonly programAccounts: ProgramAccounts;
   readonly fleet: FleetCoordinator;
   readonly pluginHost: DaemonPluginHost;
   readonly exposure: ExposureTracker;

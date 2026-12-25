@@ -71,6 +71,7 @@ import {
   type SlowMcpServers,
 } from './launch.ts';
 import { claudeProjectsDir, findClaudeTranscript, undoRemovedNotes } from './memory-notes.ts';
+import { withLaunch, type ClaudeLaunch } from './launch-arguments.ts';
 import { claudeModeForLevel, forbiddenClaudeModes, type ClaudePermissionMode } from './mode-limits.ts';
 import { ClaudeAttachmentBudget, claudePromptContent, type ClaudePrompt } from './prompt-content.ts';
 import { claudeRequestHandlers, type ClaudeAsker } from './requests.ts';
@@ -103,6 +104,8 @@ export interface ClaudeConversationSetup {
   readonly session: DriverSessionOptions;
   readonly resumeSessionId: string | undefined;
   readonly isNonOwnerSession: boolean;
+  /** What the user set for the account. */
+  readonly launch?: ClaudeLaunch | undefined;
   /** The session's other folders. */
   readonly extraRoots: readonly string[];
   readonly slowServers: SlowMcpServers;
@@ -515,7 +518,7 @@ export class ClaudeConversation implements DriverSession {
     const point: ClaudeResumePoint = goesOn
       ? claudeResumePoint(await readClaudeHistory({ sessionId: resume, cwd }, env), this.resumeAt)
       : { at: this.resumeAt, endsOnFailedRequest: false };
-    const level = sessionAutonomyLevel(session);
+    const level = this.setup.launch?.level ?? sessionAutonomyLevel(session);
     // A message from a channel stays in plan mode, whatever the level.
     const { mode, warning } = isNonOwnerSession
       ? { mode: 'plan' as const, warning: undefined }
@@ -530,7 +533,8 @@ export class ClaudeConversation implements DriverSession {
     const specs = isNonOwnerSession ? [] : sanitizeMcpServers(session.mcpServers);
     running.servers = claudeMcpServers(specs);
     const { title } = this;
-    const options = this.queryOptions(running, mode, specs.map((spec) => spec.id));
+    const usual = this.queryOptions(running, mode, specs.map((spec) => spec.id));
+    const options = this.setup.launch ? withLaunch(usual, this.setup.launch) : usual;
     const childEnv: Record<string, string> = {
       ...env,
       // Claude Code keeps a list per conversation, so `/clear` would begin an empty one.
@@ -589,6 +593,7 @@ export class ClaudeConversation implements DriverSession {
     // With a name it does not take, Claude Code would leave the whole list aside.
     const denied = (session.leftOutServers ?? []).filter((name) => canLeaveOutServer({ driverId: 'claude-code', name }));
     const append = [
+      this.setup.launch?.appendPrompt,
       session.systemPrompt?.trim(),
       buildConciseHarnessAppendPrompt({
         cwd: session.cwd,

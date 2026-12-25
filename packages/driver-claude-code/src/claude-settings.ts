@@ -2,7 +2,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { buildClaudeHarnessEnv } from '@goodvibes/driver-core';
+import { buildClaudeHarnessEnv, expandHome } from '@goodvibes/driver-core';
 import { asPlainRecord } from './approval-guard.ts';
 
 export type ClaudeEnv = Readonly<Record<string, string | undefined>>;
@@ -70,10 +70,14 @@ export function buildClaudeCodeEnv(
   configDir?: string,
   extraOverrides?: ClaudeEnv,
 ): Record<string, string> {
-  const env = buildClaudeHarnessEnv(baseEnv, {
+  const built = buildClaudeHarnessEnv(baseEnv, {
     claudeConfigDir: configDir,
     ...(extraOverrides ? { extraOverrides } : {}),
   });
+  // On macOS the entry in the keychain is named after this text, so a link in it stays one.
+  const env = configDir && built['CLAUDE_CONFIG_DIR'] && !configDir.includes('..')
+    ? { ...built, CLAUDE_CONFIG_DIR: expandHome(configDir.trim()) }
+    : built;
   // The one variable of the settings that Claude Code does not take from there itself.
   const entrypoint = claudeSettingsVariables(env)['CLAUDE_CODE_ENTRYPOINT'];
   return entrypoint ? { ...env, CLAUDE_CODE_ENTRYPOINT: entrypoint } : env;

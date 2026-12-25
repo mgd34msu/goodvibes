@@ -104,6 +104,7 @@ interface RawSessionRow {
   driver_id: string;
   model: string | null;
   options_json?: string | null;
+  account_id?: string | null;
   worktree_path: string | null;
   branch_name: string | null;
   active_leaf_id?: string | null;
@@ -140,6 +141,7 @@ function rowToSession(
     driverId: r.driver_id as DriverId,
     ...(r.model ? { model: r.model } : {}),
     ...(r.options_json ? { options: JSON.parse(r.options_json) as SessionRecord['options'] } : {}),
+    ...(r.account_id ? { accountId: r.account_id } : {}),
     ...(r.worktree_path ? { worktreePath: r.worktree_path } : {}),
     ...(r.branch_name ? { branchName: r.branch_name } : {}),
     ...(workspaceRoots && workspaceRoots.length > 0 ? { workspaceRoots: [...workspaceRoots] } : {}),

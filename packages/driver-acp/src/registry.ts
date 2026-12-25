@@ -97,6 +97,10 @@ export interface DynamicAcpRegistryOptions {
 
 export interface DynamicAcpLaunchOptions {
   readonly cwd: string;
+  /** What the user set for an account of the agent, in place of what the agent was added with. */
+  readonly program?: string | undefined;
+  readonly arguments?: readonly string[] | undefined;
+  readonly env?: AcpDriverOptions['env'];
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
   readonly tools?: readonly string[] | undefined;
@@ -474,7 +478,8 @@ export class DynamicAcpRegistry {
     return {
       id: 'acp',
       displayName: entry.displayName,
-      command: [entry.binary, ...entry.args],
+      command: [launchOpts.program ?? entry.binary, ...(launchOpts.arguments ?? entry.args)],
+      env: launchOpts.env,
       ...(entry.addDirFlag !== undefined ? { addDirFlag: entry.addDirFlag } : {}),
       ...(effectiveRequireOsContainment !== undefined ? { requireOsContainment: effectiveRequireOsContainment } : {}),
       ...(this.options.stateDir !== undefined ? { stateDir: this.options.stateDir } : {}),

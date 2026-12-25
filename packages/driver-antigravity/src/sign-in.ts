@@ -17,7 +17,6 @@ import {
   antigravityKeyName,
   readAntigravitySettings,
   removeAntigravityState,
-  resolveAntigravityAuth,
   usesGoogleAccount,
   writeAntigravityState,
   type AntigravityAccount,
@@ -62,7 +61,9 @@ export interface AntigravityAuthHost {
   /** Makes the profile ready for a start with this method, its settings included. */
   prepare(profileId: string, auth: AntigravityAuthConfig): Promise<AntigravityProfilePaths>;
   paths(profileId: string): AntigravityProfilePaths;
-  readonly readKey?: AntigravityKeyReader | undefined;
+  readonly readKey: AntigravityKeyReader;
+  /** What a method needs. Throws with what is missing. */
+  authFor(method: AntigravityAuthMethod): Promise<AntigravityAuthConfig>;
   spawn(paths: AntigravityProfilePaths, auth: AntigravityAuthConfig, cwd: string, isLogin: boolean): AcpSubprocessLike;
   /** Opens a session and closes it again: proves that the account can be used, and says what it offers. */
   readAccount(check: AntigravityAccountCheck): Promise<AntigravityAccount>;
@@ -251,7 +252,7 @@ export class AntigravityAuthFlowManager {
     const { method = 'oauth-personal', profileId = 'default', stopSessions } = options;
     if (!isAntigravityAuthMethod(method)) throw new AntigravityError(`Antigravity has no sign-in called "${method}".`);
     if (this.signOuts.has(profileId)) throw new AntigravityError(SIGNING_OUT);
-    const auth = await resolveAntigravityAuth(method, this.host.readKey);
+    const auth = await this.host.authFor(method);
     await this.endSignIn(profileId);
     if (this.signOuts.has(profileId)) throw new AntigravityError(SIGNING_OUT);
     const signIn = new SignIn(profileId, auth);
@@ -393,7 +394,7 @@ export class AntigravityAuthFlowManager {
       // The sign-out is for the method the profile is set to, whether or not its key is still there.
       const settings = readAntigravitySettings(this.host.paths(profileId)) ?? { method: 'oauth-personal' };
       const keyName = antigravityKeyName(settings.method);
-      const auth = { ...settings, apiKey: keyName && await this.host.readKey?.(keyName) };
+      const auth = { ...settings, apiKey: keyName && await this.host.readKey(keyName) };
       const paths = await this.host.prepare(profileId, auth);
       await this.askToSignOut(paths, auth, stop.signal);
       removeAntigravityState(paths);

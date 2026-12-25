@@ -55,6 +55,7 @@ import {
   type ContainedProcessHandle,
 } from '@goodvibes/sandbox';
 import { listOpenCodeCommands, openCodeCommandOf, openCodeLastModel } from './commands.ts';
+import { checkGivenServer, givenServerBase, openCodeAuthorization, type GivenOpenCodeServer } from './given-server.ts';
 import { OpenCodeChoices, readAgentOption, readOpenCodeOffer } from './model-options.ts';
 import { openCodeToolOutput } from './tool-display.ts';
 import { OpenCodeHelperSessions, openCodeSessionReader } from './helper-sessions.ts';
@@ -111,6 +112,9 @@ export interface OpenCodeDriverOptions {
   /** Optional already-running loopback HTTP server URL (for managed or test servers). */
   readonly baseUrl?: string | undefined;
   readonly password?: string | undefined;
+  /** The user's own running server, which GoodVibes then uses in place of one it starts. */
+  readonly server?: GivenOpenCodeServer | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   /** A managed policy that requires OS containment: the program is contained, or it does not start. */
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   /** Where running programs are recorded, so that the next daemon start can stop ones left behind. */
@@ -124,6 +128,8 @@ export interface OpenCodeDriverOptions {
 const MAX_SSE_BUFFER_BYTES = 4 * 1024 * 1024;
 const MAX_SSE_STREAM_BYTES = 64 * 1024 * 1024;
 const DEFAULT_OPENCODE_TURN_TIMEOUT_MS = 15 * 60_000;
+/** Every program of this computer can reach a server GoodVibes starts, so a short password does not count. */
+const MIN_PASSWORD_CHARS = 16;
 /** A slow disk, or the first start after an update, can take this long. */
 const OPENCODE_START_TIMEOUT_MS = 30_000;
 /** A model probe has to be over, listing included, before the app that asked gives up after 30 seconds. */
@@ -222,10 +228,21 @@ export class OpenCodeAgentDriver implements AgentDriver {
     };
   }
 
+  private get env(): Readonly<Record<string, string | undefined>> {
+    return this.options.env ?? process.env;
+  }
+
+  /** For a server GoodVibes starts. One the user runs is never told the password of the machine's variable. */
+  private ownPassword(): string {
+    return [this.options.password, this.env['OPENCODE_SERVER_PASSWORD']].find((password) => password && password.length >= MIN_PASSWORD_CHARS)
+      ?? randomBytes(24).toString('base64url');
+  }
+
   async probeStatus(): Promise<DriverStatusRecord> {
     const bin = this.options.binaryPath ?? 'opencode';
-    const found = this.options.baseUrl ? bin : resolveHarnessBinary(bin);
-    const hasLocalAuth = Boolean(this.options.baseUrl) || existsSync(join(openCodeDirs(process.env).data, 'auth.json'));
+    const isElsewhere = Boolean(this.options.server ?? this.options.baseUrl);
+    const found = isElsewhere ? bin : resolveHarnessBinary(bin, { env: this.options.env });
+    const hasLocalAuth = isElsewhere || existsSync(join(openCodeDirs(this.env).data, 'auth.json'));
     return {
       id: 'opencode',
       displayName: this.displayName,
@@ -245,14 +262,17 @@ export class OpenCodeAgentDriver implements AgentDriver {
     let generation: OpenCodeGeneration | undefined;
     const probeStreamAbort = new AbortController();
     try {
-      if (this.options.baseUrl) {
+      if (this.options.server) {
+        baseClean = givenServerBase(this.options.server.address);
+        password = this.options.server.password;
+      } else if (this.options.baseUrl) {
         baseClean = assertLoopbackBaseUrl(this.options.baseUrl);
       } else {
-        const bin = this.options.binaryPath ?? resolveHarnessBinary('opencode') ?? 'opencode';
+        const bin = this.options.binaryPath ?? resolveHarnessBinary('opencode', { env: this.options.env }) ?? 'opencode';
         const port = await allocateLoopbackPort();
         baseClean = `http://127.0.0.1:${port}`;
-        password = password && password.length >= 16 ? password : randomBytes(24).toString('base64url');
-        const env = buildOpenCodeHarnessEnv(process.env, password);
+        password = this.ownPassword();
+        const env = buildOpenCodeHarnessEnv(this.env, password);
         ephemeralProc = spawnExternalProgram([bin, 'serve', '--hostname', '127.0.0.1', '--port', String(port)], {
           cwd: resolveSafeProbeCwd(),
           env,
@@ -266,7 +286,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         let childExited = false;
         void ephemeralProc.exited.then(() => { childExited = true; }).catch(() => { childExited = true; });
         const deadline = Date.now() + OPENCODE_PROBE_START_TIMEOUT_MS;
-        const probeAuth = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
+        const probeAuth = openCodeAuthorization(password);
         while (Date.now() < deadline && !childExited) {
           try {
             generation = await probeOpenCodeGeneration({
@@ -294,9 +314,10 @@ export class OpenCodeAgentDriver implements AgentDriver {
         'x-goodvibes-client': 'goodvibes',
       };
       if (password) {
-        headers['authorization'] = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
+        headers['authorization'] = openCodeAuthorization(password);
       }
       const server = { baseClean, headers, fetchImpl };
+      if (this.options.server) generation = await checkGivenServer(server);
       return generation === 'v2'
         ? { models: await listOpenCodeV2Models(server, resolveSafeProbeCwd()), options: [] }
         : await readOpenCodeOffer(server);
@@ -309,12 +330,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
   }
 
   async startSession(sessionOpts: DriverSessionOptions): Promise<DriverSession> {
-    const effectiveParty = resolveEffectiveTurnInputParty(sessionOpts.turnInputParty, process.env);
+    const effectiveParty = resolveEffectiveTurnInputParty(sessionOpts.turnInputParty, this.env);
     const effectiveSessionOpts: DriverSessionOptions =
       effectiveParty !== sessionOpts.turnInputParty
         ? { ...sessionOpts, turnInputParty: effectiveParty }
         : sessionOpts;
-    const permPolicy = buildOpenCodePermissionRules(effectiveSessionOpts, process.env);
+    const permPolicy = buildOpenCodePermissionRules(effectiveSessionOpts, this.env);
     const workspaceBinds = partitionWorkspaceBinds(
       sessionOpts.cwd,
       sessionOpts.additionalWorkspaceRoots,
@@ -322,11 +343,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
       permPolicy.isReadOnly,
     );
     const fetchImpl = this.options.fetchImpl ?? fetch;
-    const password = this.options.password ?? randomBytes(24).toString('base64url');
-    if (password.length < 16) {
-      throw new Error('OpenCode server password must be at least 16 characters');
-    }
-    const authHeader = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
+    const { server: given } = this.options;
+    const password = this.ownPassword();
+    const authHeader = given ? given.password && openCodeAuthorization(given.password) : openCodeAuthorization(password);
     let proc: ContainedProcessHandle | null = null;
     /** GoodVibes has ended the server, or is about to. */
     let closed = false;
@@ -334,12 +353,13 @@ export class OpenCodeAgentDriver implements AgentDriver {
     const childExitAbort = new AbortController();
     const procStreamAbort = new AbortController();
     const stderrRing = createStderrRingBuffer();
-    let baseUrl = this.options.baseUrl ? assertLoopbackBaseUrl(this.options.baseUrl) : undefined;
+    let baseUrl = given ? givenServerBase(given.address)
+      : this.options.baseUrl ? assertLoopbackBaseUrl(this.options.baseUrl) : undefined;
     let baseClean = '';
     const encodedDirectoryHeader = encodeOpenCodeDirectoryHeader(sessionOpts.cwd);
     const headers: Record<string, string> = {
       'content-type': 'application/json',
-      authorization: authHeader,
+      ...(authHeader ? { authorization: authHeader } : {}),
       'x-opencode-directory': encodedDirectoryHeader,
       'user-agent': `GoodVibes/${GOODVIBES_VERSION}`,
       'x-goodvibes-client': 'goodvibes',
@@ -368,12 +388,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
     let generation: OpenCodeGeneration = 'v1';
     try {
       if (!baseUrl) {
-        const bin = this.options.binaryPath ?? resolveHarnessBinary('opencode') ?? 'opencode';
+        const bin = this.options.binaryPath ?? resolveHarnessBinary('opencode', { env: this.options.env }) ?? 'opencode';
         const port = await allocateLoopbackPort();
-        baseUrl = `http://127.0.0.1:${port}`;
+        baseUrl =`http://127.0.0.1:${port}`;
         const partyEnv = buildNonOwnerPartyEnv(effectiveParty, {});
         // The user's own OpenCode configuration stays; the session's rules go with the session.
-        const env = buildOpenCodeHarnessEnv(process.env, password, partyEnv);
+        const env = buildOpenCodeHarnessEnv(this.env, password, partyEnv);
         proc = spawnExternalProgram([bin, 'serve', '--hostname', '127.0.0.1', '--port', String(port)], {
           cwd: sessionOpts.cwd,
           env,
@@ -399,13 +419,14 @@ export class OpenCodeAgentDriver implements AgentDriver {
         void drainStream(proc.stderr, stderrRing, procStreamAbort.signal);
       }
 
-      baseClean = assertLoopbackBaseUrl(baseUrl);
+      baseClean = given ? baseUrl : assertLoopbackBaseUrl(baseUrl);
       // Stop ends a server that is still starting: every request made for the start gives up with it.
       const { startSignal } = sessionOpts;
       const startFetch: OpenCodeFetchLike = startSignal
         ? (url, init) => fetchImpl(url, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, startSignal]) : startSignal })
         : fetchImpl;
 
+      if (given) generation = await checkGivenServer({ baseClean, headers, fetchImpl }, startSignal);
       // When we spawned `opencode serve`, wait until it names itself (with early child-exit detection)
       if (proc) {
         let ready: OpenCodeGeneration | undefined;
@@ -418,7 +439,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             ready = await probeOpenCodeGeneration({
               baseClean,
               fetchImpl: startFetch,
-              authorization: authHeader,
+              authorization: openCodeAuthorization(password),
               headers: { 'x-opencode-directory': encodedDirectoryHeader, 'user-agent': `GoodVibes/${GOODVIBES_VERSION}` },
               timeoutMs: 1_500,
             });
@@ -1529,7 +1550,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
                   timeout: false,
                   redirect: 'error',
                   headers: {
-                    authorization: authHeader,
+                    ...(authHeader ? { authorization: authHeader } : {}),
                     accept: 'text/event-stream',
                     'x-opencode-directory': encodedDirectoryHeader,
                     'user-agent': `GoodVibes/${GOODVIBES_VERSION}`,

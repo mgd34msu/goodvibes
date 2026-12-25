@@ -4,6 +4,7 @@ import { orAborted, type DriverAuthStatus, type SignInRun, type SignInStage } fr
 import { stopChildGracefully } from '@goodvibes/sandbox';
 import { CodexAppServer, CodexRefusalError, codexErrorText, type CodexSubprocessLike } from './app-server.ts';
 import { record, type Fields } from './fields.ts';
+import type { CodexRequest } from './models.ts';
 
 export type CodexSignInMethodId = 'chatgpt' | 'api-key';
 
@@ -86,8 +87,10 @@ export interface CodexSignInOptions {
   readonly method: CodexSignInMethodId;
   /** The browser is on another device: ChatGPT cannot return to this one, so its page asks for a code. */
   readonly remote: boolean;
-  readonly startProgram: () => CodexSubprocessLike;
+  readonly startProgram: () => Promise<CodexSubprocessLike>;
   readonly stopSessions: () => Promise<void>;
+  /** Throws when the sign-in cannot be kept as this account needs it. */
+  readonly check?: ((request: CodexRequest) => Promise<void>) | undefined;
 }
 
 async function signInWithChatGpt(server: CodexAppServer, ends: LoginEnds, remote: boolean, stage: SignInStage): Promise<void> {
@@ -135,12 +138,12 @@ async function signInWithKey(server: CodexAppServer, stage: SignInStage): Promis
 
 /** Starts an app-server for one sign-in and ends it when that is over. */
 export async function withOwnServer(
-  startProgram: () => CodexSubprocessLike,
+  startProgram: () => Promise<CodexSubprocessLike>,
   signal: AbortSignal,
   onNotice: (method: string, params: Fields) => void,
   work: (server: CodexAppServer) => Promise<void>,
 ): Promise<void> {
-  const program = startProgram();
+  const program = await startProgram();
   const gone = Promise.withResolvers<never>();
   gone.promise.catch(() => {});
   const server = new CodexAppServer(program, {
@@ -156,7 +159,7 @@ export async function withOwnServer(
   }
 }
 
-export function codexSignIn({ method, remote, startProgram, stopSessions }: CodexSignInOptions): SignInRun {
+export function codexSignIn({ method, remote, startProgram, stopSessions, check }: CodexSignInOptions): SignInRun {
   return async (stage) => {
     const { signal } = stage;
     await orAborted(stopSessions(), signal);
@@ -164,6 +167,7 @@ export function codexSignIn({ method, remote, startProgram, stopSessions }: Code
     const noteEnd = (name: string, params: Fields): void => { if (name === 'account/login/completed') ends.note(params); };
     try {
       await withOwnServer(startProgram, signal, noteEnd, async (server) => {
+        await check?.((name, params, timeoutMs) => server.request(name, params, { timeoutMs }));
         if (method === 'api-key') await signInWithKey(server, stage);
         else await signInWithChatGpt(server, ends, remote, stage);
         stage.checking('Codex checks the account…');

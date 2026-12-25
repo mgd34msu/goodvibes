@@ -214,11 +214,13 @@ export interface AcpDriverOptions {
   readonly command?: readonly string[] | undefined;
   /** The agent's own option for an additional folder, given once for each. Most agents have none. */
   readonly addDirFlag?: string | false | undefined;
+  /** The user's variables for the program; those of GoodVibes itself without it. */
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly extraEnv?: Record<string, string> | undefined;
   readonly extraStripEnv?: readonly string[] | undefined;
   readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
-  readonly buildEnv?: ((baseEnv: NodeJS.ProcessEnv, partyEnv: Record<string, string>) => Record<string, string>) | undefined;
+  readonly buildEnv?: ((baseEnv: Readonly<Record<string, string | undefined>>, partyEnv: Record<string, string>) => Record<string, string>) | undefined;
   readonly spawnImpl?: AcpSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
   /** A managed policy that requires OS containment: the program is contained, or it does not start. */
@@ -466,7 +468,7 @@ export class AcpAgentDriver implements AgentDriver {
 
   /** The agent's environment when it is not started for a conversation. */
   environment(): Record<string, string> {
-    return buildAcpHarnessEnv(process.env, this.options.extraEnv);
+    return buildAcpHarnessEnv(this.options.env ?? process.env, this.options.extraEnv);
   }
 
   /** Where the agent's program is. */
@@ -505,7 +507,7 @@ export class AcpAgentDriver implements AgentDriver {
     const bin = cmd[0] ?? 'acp';
     const found = this.options.spawnImpl
       ? bin
-      : resolveHarnessBinary(bin);
+      : resolveHarnessBinary(bin, { env: this.options.env });
     return {
       id: this.id,
       displayName: this.displayName,
@@ -609,14 +611,15 @@ export class AcpAgentDriver implements AgentDriver {
     const partyEnv = effectiveParty
       ? acpChildEnvironment(effectiveParty, this.options.extraEnv ?? {})
       : (this.options.extraEnv ?? {});
+    const userEnv = this.options.env ?? process.env;
     const baseEnv = this.options.buildEnv
-      ? this.options.buildEnv(process.env, partyEnv)
+      ? this.options.buildEnv(userEnv, partyEnv)
       : sessionOpts.claudeConfigDir?.trim()
-        ? buildClaudeHarnessEnv(process.env, {
+        ? buildClaudeHarnessEnv(userEnv, {
             claudeConfigDir: sessionOpts.claudeConfigDir,
             extraOverrides: partyEnv,
           })
-        : buildAcpHarnessEnv(process.env, partyEnv);
+        : buildAcpHarnessEnv(userEnv, partyEnv);
     if (this.options.extraStripEnv) {
       const stripUpper = new Set(this.options.extraStripEnv.map((k) => k.toUpperCase()));
       // Never allow extraStripEnv to strip non-owner confinement marker

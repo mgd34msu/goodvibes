@@ -178,6 +178,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'push.fcm.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon FCM service-account credentials for native Android push notifications.' },
   { key: 'mcp.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'MCP server headers/env credentials are stored and resolved by the daemon.' },
   { key: 'acp.agent.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Values for the variables of one ACP agent, given to that agent alone when the daemon starts it.' },
+  { key: 'drivers.account.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Keys, passwords and variables of one account of an outside program, given to that program alone when the daemon starts it.' },
   { key: 'GOODVIBES_MCP_OAUTH_', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'MCP OAuth 2.1 access and rotating refresh tokens are stored and refreshed by the daemon.' },
   { key: 'payments.card.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Encrypted payment card material used exclusively by isolated checkout autofill in mod-payments.' },
   { key: 'email.account.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Encrypted per-account IMAP/SMTP/OAuth email credentials managed by mod-email.' },

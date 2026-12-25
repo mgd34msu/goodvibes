@@ -2,7 +2,16 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { DriverIdSchema, effortSettingKey, type DriverId, type ModuleContext, type ProgramModels, unrefTimer } from '@goodvibes/contracts';
+import {
+  arrangeModels,
+  DriverIdSchema,
+  effortSettingKey,
+  FIRST_ACCOUNT,
+  type DriverId,
+  type ModuleContext,
+  type ProgramModels,
+  unrefTimer,
+} from '@goodvibes/contracts';
 import { assertProviderDriverCompatible, type AgentDriver } from '@goodvibes/driver-core';
 import {
   BUILTIN_PROVIDERS,
@@ -64,7 +73,7 @@ import {
   registerPluginAdminRpcs,
   sanitizeRenderedPanelForRpc,
 } from './rpc-plugin-admin.ts';
-import { programProfileId } from './turn-driver.ts';
+import { askedAccount, programProfileId } from './turn-driver.ts';
 
 const mcpOAuthFlowMeta = new WeakMap<
   PendingMcpOAuthFlow,
@@ -122,6 +131,7 @@ export function registerProviderRpcs(
     drivers,
     nativeDriver,
     harnessProviderService,
+    programAccounts,
     programSetups,
     pluginHost,
     live,
@@ -212,7 +222,10 @@ export function registerProviderRpcs(
         ? [drivers.get(p.driverId)].filter((d): d is AgentDriver => Boolean(d && !d.e2eTestingPaused))
         : drivers.list().filter((d) => typeof d.probeUsage === 'function' && !d.e2eTestingPaused && isDriverAllowedByManagedPolicy(d.id));
       const results = await Promise.all(
-        targets.map((d) => harnessProviderService.getUsage(d.id, { profileId: p?.profileId, forceRefresh: p?.forceRefresh })),
+        targets.map((d) => harnessProviderService.getUsage(d.id, {
+          profileId: p?.profileId === FIRST_ACCOUNT ? undefined : p?.profileId,
+          forceRefresh: p?.forceRefresh,
+        })),
       );
       return { usage: results };
     },
@@ -282,13 +295,16 @@ export function registerProviderRpcs(
       /** The last list, at once and without asking the program. */
       saved: z.boolean().optional(),
       forceRefresh: z.boolean().optional(),
+      /** Also the models the user hid. */
+      hidden: z.boolean().optional(),
     }),
     handler: async (p): Promise<ProgramModels> => {
       assertDriverAllowedByManagedPolicy(p.driverId);
-      const account = { acpAgentId: p.acpAgentId, profileId: p.profileId ?? programProfileId(sink, p.driverId) };
-      const list = p.saved
+      const account = askedAccount(sink, p);
+      const found = p.saved
         ? harnessProviderService.savedModels(p.driverId, account)
         : await harnessProviderService.getModels(p.driverId, { ...account, forceRefresh: p.forceRefresh });
+      const list = { ...found, models: [...arrangeModels(found.models, programAccounts.models(p.driverId, account), p.hidden)] };
       const effort = sink.getSetting<string | null>(effortSettingKey(p.driverId, p.acpAgentId), null)
         ?? sink.getSetting<string | null>('model.reasoningEffort', null);
       return effort ? { ...list, effort } : list;

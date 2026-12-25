@@ -86,14 +86,24 @@ export class ProgramActivities {
 
   /** Stops and closes every conversation that runs on one account of a program. */
   async closeAccount(driverId: DriverId, account: ProgramAccount): Promise<void> {
-    const program = programKey(driverId, account.acpAgentId);
-    const profile = account.profileId?.trim() || 'default';
-    await Promise.all([...this.sessions].map(async ([sessionId, entry]) => {
-      if (programKey(entry.session.driverId, entry.acpAgentId) !== program) return;
-      if ((entry.profileId?.trim() || 'default') !== profile) return;
+    await Promise.all(this.onAccount(driverId, account).map(async ([sessionId, entry]) => {
       await this.stop(sessionId).ended;
       if (this.sessions.get(sessionId) === entry) await this.idle.close(sessionId, entry);
     }));
+  }
+
+  /** In how many conversations one account of a program replies now, or works on after a reply. */
+  runningOn(driverId: DriverId, account: ProgramAccount): number {
+    return this.onAccount(driverId, account)
+      .filter(([sessionId]) => this.runningTurn(sessionId) !== undefined || this.bySession.get(sessionId)?.background !== undefined)
+      .length;
+  }
+
+  private onAccount(driverId: DriverId, account: ProgramAccount): readonly (readonly [string, ActiveDriverSessionEntry])[] {
+    const program = programKey(driverId, account.acpAgentId);
+    const profile = account.profileId?.trim() || 'default';
+    return [...this.sessions].filter(([, entry]) => programKey(entry.session.driverId, entry.acpAgentId) === program
+      && (entry.profileId?.trim() || 'default') === profile);
   }
 
   /** Call when a program may have begun or ended something, or is gone. */

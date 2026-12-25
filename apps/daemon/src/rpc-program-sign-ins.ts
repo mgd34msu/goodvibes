@@ -15,7 +15,7 @@ import type { ProgramAccount } from '@goodvibes/driver-core';
 import { requestPrincipalStorage } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { toPrincipalKey } from './principal-isolation.ts';
-import { programProfileId } from './turn-driver.ts';
+import { askedAccount } from './turn-driver.ts';
 
 const AccountSchema = z.object({
   driverId: DriverIdSchema,
@@ -56,7 +56,7 @@ export function registerProgramSignInRpcs(ctx: ModuleContext, daemon: DaemonCont
 
   const accountOf = (asked: { readonly driverId: DriverId } & ProgramAccount): ProgramAccount => {
     assertDriverAllowedByManagedPolicy(asked.driverId);
-    return { acpAgentId: asked.acpAgentId, profileId: asked.profileId ?? programProfileId(sink, asked.driverId) };
+    return askedAccount(sink, asked);
   };
 
   ctx.registerRpc({

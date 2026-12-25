@@ -110,6 +110,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     idleDriverSessions,
     programActivities,
     programServers,
+    programAccounts,
     nextMessages,
     modelChoices,
     getTurnInjectionHistory,
@@ -842,7 +843,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           ...(suggestion ? { suggestion } : {}),
           ...(activity ? { activity } : {}),
           // Part of the settings, which these callers do not see.
-          ...(isRestrictedDevicePrincipal(caller) ? {} : { programServers: [...programServers.list()] }),
+          ...(isRestrictedDevicePrincipal(caller) ? {} : {
+            programServers: [...programServers.list()],
+            programAccounts: [...programAccounts.list()],
+          }),
         },
         caller,
         buildExportRedactionContext(),

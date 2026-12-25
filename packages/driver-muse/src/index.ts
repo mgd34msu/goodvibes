@@ -105,6 +105,8 @@ export interface MuseDriverOptions {
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
   readonly statusRunImpl?: MuseCommandRunner | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
+  /** The `META_API_KEY` of an account that has one of its own. */
+  readonly apiKey?: string | undefined;
 }
 
 interface PendingReq {
@@ -344,6 +346,7 @@ export class MuseAgentDriver implements AgentDriver {
     const home = getEnvCaseInsensitive(this.options.env, 'HOME') || getEnvCaseInsensitive(this.options.env, 'USERPROFILE') || homedir();
     const hasAuthPresence = Boolean(
       this.options.spawnImpl
+      || this.options.apiKey
       || (home && (existsSync(join(home, '.muse', 'auth.json')) || existsSync(join(home, '.config', 'muse')))),
     );
     return {
@@ -361,6 +364,7 @@ export class MuseAgentDriver implements AgentDriver {
     const models = await probeMuseModels({
       binaryPath: this.options.binaryPath,
       env: this.options.env,
+      apiKey: this.options.apiKey,
       requireOsContainment: this.options.requireOsContainment,
       stateDir: this.options.stateDir,
       spawnImpl: this.options.spawnImpl,
@@ -379,7 +383,7 @@ export class MuseAgentDriver implements AgentDriver {
     const sourceEnv = this.options.env ?? process.env;
     const effectiveParty = resolveEffectiveTurnInputParty(sessionOpts.turnInputParty, sourceEnv);
     const partyEnv = buildNonOwnerPartyEnv(effectiveParty, sourceEnv);
-    const env = buildMuseHarnessEnv(sourceEnv, partyEnv);
+    const env = buildMuseHarnessEnv(sourceEnv, partyEnv, this.options.apiKey);
     const isNonOwnerSession = isNonOwnerTurn(effectiveParty, env);
     // Muse takes its permission profile and sandbox at start: a change of level starts it again.
     const level = sessionAutonomyLevel(sessionOpts);

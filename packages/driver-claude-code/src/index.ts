@@ -40,6 +40,7 @@ import { claudeSubprocess, loadClaudeSdk, type ClaudeSpawnFn } from './claude-qu
 import { buildClaudeCodeEnv } from './claude-settings.ts';
 import { ClaudeConversation, normalizeClaudeModelId } from './conversation.ts';
 import { SlowMcpServers } from './launch.ts';
+import { claudeLaunch, type ClaudeLaunch } from './launch-arguments.ts';
 import { claudeInstaller } from './updates.ts';
 
 export {
@@ -60,7 +61,7 @@ export {
   type ClaudeCapabilitiesSnapshot,
 } from './capabilities.ts';
 export { type ClaudeSpawnFn, type ClaudeSubprocessLike } from './claude-query.ts';
-export { buildClaudeCodeEnv } from './claude-settings.ts';
+export { buildClaudeCodeEnv, claudeConfigDir } from './claude-settings.ts';
 export { normalizeClaudeModelId } from './conversation.ts';
 export { claudeInstaller, claudeUpdateWay } from './updates.ts';
 
@@ -75,6 +76,11 @@ export interface ClaudeCodeDriverOptions {
   readonly authRunImpl?: ClaudeCommandRunner | undefined;
   readonly onAuthChanged?: ((profileId?: string) => void) | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
+  /** Launch arguments of an account, and at how many tokens it shortens a conversation. */
+  readonly arguments?: readonly string[] | undefined;
+  readonly compactAt?: number | undefined;
+  /** `false` where a managed policy sets a highest level, which no launch argument may pass. */
+  readonly mayLeaveLevel?: (() => boolean) | undefined;
 }
 
 const SIGNED_IN_KEPT_MS = 5 * 60_000;
@@ -318,6 +324,13 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     return claudeUsageLimits(windows, { partial: true });
   }
 
+  private launch(): ClaudeLaunch | undefined {
+    const { arguments: words = [], compactAt, mayLeaveLevel } = this.options;
+    if (words.length === 0 && compactAt === undefined) return undefined;
+    const launch = claudeLaunch(words, compactAt);
+    return mayLeaveLevel?.() === false ? { ...launch, level: undefined } : launch;
+  }
+
   async startSession(session: DriverSessionOptions): Promise<DriverSession> {
     assertDriverModelCompatible('claude-code', session.model);
     if (session.model) normalizeClaudeModelId(session.model);
@@ -353,6 +366,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       session,
       resumeSessionId,
       isNonOwnerSession,
+      launch: isNonOwnerSession ? undefined : this.launch(),
       extraRoots: partitionWorkspaceBinds(session.cwd, session.additionalWorkspaceRoots, session.readOnlyWorkspaceRoots).allAdditionalRoots,
       slowServers: this.slowServers,
       toldAboutServers: this.toldAboutServers,

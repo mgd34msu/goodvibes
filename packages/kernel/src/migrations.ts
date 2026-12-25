@@ -948,4 +948,12 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       ensureColumn(db, 'queued_messages', 'written_with_json', 'TEXT');
     },
   },
+  {
+    version: 13,
+    name: 'core_v4_session_account',
+    checksumSource: '-- additive:sessions(account_id)',
+    up(db) {
+      ensureColumn(db, 'sessions', 'account_id', 'TEXT');
+    },
+  },
 ];

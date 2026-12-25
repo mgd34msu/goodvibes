@@ -60,8 +60,10 @@ interface AgentRecord {
 
 export interface AcpAccountsOptions {
   readonly file?: string | undefined;
-  /** The agent, which is given these variables besides the user's own. */
-  readonly driverFor: (acpAgentId: string | undefined, env: Record<string, string>) => AcpAgentDriver;
+  /** The agent as the account is set up, which is given these variables besides the user's own. */
+  readonly driverFor: (account: ProgramAccount, env: Record<string, string>) => AcpAgentDriver;
+  /** The way to sign in the user wants for an account, by its id. */
+  readonly firstMethod?: ((account: ProgramAccount) => string | undefined) | undefined;
   readonly secrets: {
     get(key: string): string | undefined;
     set(key: string, value: string, scope: 'daemon-needed'): unknown;
@@ -170,10 +172,16 @@ export class AcpAccounts {
   /** The agent of an account with the values the user entered for it, which no other program gets. */
   driver(account: ProgramAccount): AcpAgentDriver {
     const { driverFor } = this.options;
-    const plain = driverFor(account.acpAgentId, {});
+    const plain = driverFor(account, {});
     // The same name can stand for another program by now.
     if (this.records.get(this.key(account))?.hasValuesFor !== digest(plain.command())) return plain;
-    return driverFor(account.acpAgentId, this.storedValues(account));
+    return driverFor(account, this.storedValues(account));
+  }
+
+  private methodsOf(account: ProgramAccount, about: AgentRecord | undefined): readonly AcpSignInMethod[] {
+    const methods = readAcpSignInMethods(about?.authMethods);
+    const first = this.options.firstMethod?.(account);
+    return [...methods.filter(({ id }) => id === first), ...methods.filter(({ id }) => id !== first)];
   }
 
   private storedValues(account: ProgramAccount): Record<string, string> {
@@ -288,7 +296,7 @@ export class AcpAccounts {
 
   async signInMethods(account: ProgramAccount): Promise<readonly SignInMethod[]> {
     const about = await this.about(account, this.driver(account)).catch(() => undefined);
-    return readAcpSignInMethods(about?.authMethods).map(({ id, label, description, type }) => ({
+    return this.methodsOf(account, about).map(({ id, label, description, type }) => ({
       id,
       label,
       ...(description ? { description } : {}),
@@ -298,7 +306,7 @@ export class AcpAccounts {
 
   async start(options: DriverSignInOptions): Promise<DriverAuthFlowSnapshot> {
     const driver = this.driver(options);
-    const methods = readAcpSignInMethods((await this.about(options, driver)).authMethods);
+    const methods = this.methodsOf(options, await this.about(options, driver));
     const method = options.method ? methods.find(({ id }) => id === options.method) : methods[0];
     if (!method) {
       throw new Error(options.method
@@ -314,7 +322,7 @@ export class AcpAccounts {
       if (method.type === 'env_var') await this.takeValues(driver, method.fields, stage, options);
       else {
         // With the values of an earlier sign-in the agent would stay with that account.
-        const plain = this.options.driverFor(options.acpAgentId, {});
+        const plain = this.options.driverFor(options, {});
         if (method.type === 'agent') await this.signInItself(plain, method.id, stage, options.remote === true);
         else await this.signInInTerminal(plain, method, stage, options);
         stage.checking(`${driver.displayName} opens a conversation to see whether the sign-in worked…`);
@@ -418,7 +426,7 @@ export class AcpAccounts {
         if (value) entered[field.name] = value;
         else if (!stored[field.name] && !field.isOptional) throw new Error(`Enter ${field.label}.`);
       }
-      await this.check(this.options.driverFor(account.acpAgentId, entered), stage.signal);
+      await this.check(this.options.driverFor(account, entered), stage.signal);
       return entered;
     });
     this.options.secrets.set(`acp.agent.${this.key(account)}`, JSON.stringify(values), 'daemon-needed');

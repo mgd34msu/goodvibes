@@ -4,6 +4,7 @@ import { existsSync, statSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   acpSelection,
+  FIRST_ACCOUNT,
   isSwitchOn,
   LOOK_FOR_UPDATES,
   unrefTimer,
@@ -75,6 +76,7 @@ import {
 import { BootRollbackCoordinator, BootRollbackTriggeredError } from './boot-rollback.ts';
 import { createDaemonAuthoritySync } from './daemon-authority-sync.ts';
 import {
+  acpAgentsOf,
   attachDistributedAndExecutionServices,
   canonicalizeWorktreePath,
   createDaemonAutoUpdater,
@@ -130,6 +132,7 @@ import { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ModelChoices } from './model-choices.ts';
 import { NextMessages } from './next-message.ts';
 import { ProgramActivities } from './program-activity.ts';
+import { ProgramAccounts } from './program-accounts.ts';
 import { ProgramServers } from './program-servers.ts';
 import { createEmptyOptInRuntimes } from './opt-in-ports.ts';
 import { createDaemonJudgmentTools } from './judgment-wiring.ts';
@@ -966,7 +969,25 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     // Before any driver is used: stop external programs that a previous daemon left running.
     await stopLeftoverPrograms(dataDir);
 
+    const programAccounts = new ProgramAccounts({
+      sink,
+      secrets,
+      dataDir,
+      programs: () => drivers.list().map(({ id }) => id)
+        .filter((id) => id !== 'native' && id !== 'acp' && isDriverAllowedByManagedPolicy(id, managedPolicy)),
+      agents: () => (isDriverAllowedByManagedPolicy('acp', managedPolicy) ? acpAgentsOf(drivers) : []),
+      running: ({ driverId, acpAgentId, id }) => programActivities.runningOn(driverId, { acpAgentId, profileId: id }),
+      changed: () => {
+        if (!sink.isClosed()) auth.broadcastCustomEvent({ type: 'settings.program_accounts', programAccounts: [...programAccounts.list()] });
+      },
+      setAnew: ({ driverId, acpAgentId, id }) => {
+        harnessProviderService.accountSetAnew(driverId, { acpAgentId, profileId: id });
+        if (id === FIRST_ACCOUNT) readDriverStatuses();
+      },
+      stop: async ({ driverId, acpAgentId, id }) => programActivities.closeAccount(driverId, { acpAgentId, profileId: id }),
+    });
     const driversBundle = createDaemonDrivers({
+      programAccounts,
       options,
       dataDir,
       dbPath,
@@ -1237,6 +1258,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       harnessProviderService,
       programSetups,
       programServers,
+      programAccounts,
       fleet,
       pluginHost,
       exposure,

@@ -16,6 +16,7 @@ import {
 
 export * from './model-options.ts';
 export * from './program-sign-ins.ts';
+export * from './program-accounts.ts';
 
 export const DRIVER_IDS = [
   'native',
@@ -48,9 +49,11 @@ export function programKey(driverId: DriverId, acpAgentId?: string): string {
   return driverId === 'acp' && acpAgentId ? `acp:${acpAgentId}` : driverId;
 }
 
-/** The setting that keeps the model last picked for a program, or for GoodVibes' own agent. */
-export function modelSettingKey(driverId: DriverId, acpAgentId?: string): string {
-  return driverId === 'native' ? 'model.default' : `drivers.${programKey(driverId, acpAgentId)}.model`;
+/** The setting that keeps the model last picked for an account of a program, or for GoodVibes' own agent. */
+export function modelSettingKey(driverId: DriverId, acpAgentId?: string, accountId?: string): string {
+  if (driverId === 'native') return 'model.default';
+  const key = `drivers.${programKey(driverId, acpAgentId)}.model`;
+  return accountId === undefined || accountId === 'default' ? key : `${key}.${accountId}`;
 }
 
 /** The setting that keeps the thinking level last picked for a program, or for GoodVibes' own agent. */
@@ -63,9 +66,14 @@ export function optionsSettingKey(driverId: DriverId, acpAgentId: string | undef
   return `drivers.${programKey(driverId, acpAgentId)}.options.${profileId ?? 'default'}`;
 }
 
-/** Whether a setting keeps the model or the thinking level of an outside program. */
+/** The setting that keeps the account of a program that new conversations use. */
+export function accountSettingKey(driverId: DriverId, acpAgentId?: string): string {
+  return `drivers.${programKey(driverId, acpAgentId)}.account`;
+}
+
+/** Whether a setting keeps the model, the thinking level or the account last picked for an outside program. */
 export function isProgramChoiceKey(key: string): boolean {
-  const program = /^drivers\.([a-z0-9][a-z0-9:._-]{0,79})\.(?:model|reasoningEffort)$/.exec(key)?.[1];
+  const program = /^drivers\.([a-z0-9][a-z0-9:._-]{0,79}?)\.(?:reasoningEffort|account|model(?:\.[\w-]{1,64})?)$/.exec(key)?.[1];
   if (program === undefined) return false;
   const driverId = program.startsWith('acp:') ? 'acp' : program;
   return driverId !== 'native' && DRIVER_IDS.some((id) => id === driverId);

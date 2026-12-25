@@ -336,6 +336,10 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'decision.drift': SCOPED_READ_FORBIDDEN,
   'delegate.spawn': SCOPED_WRITE_PEER_FORBIDDEN,
   'device.commandResult': SCOPED_WRITE_FORBIDDEN,
+  'drivers.accounts.add': ADMIN_FORBIDDEN_RELAY,
+  'drivers.accounts.change': ADMIN_FORBIDDEN_RELAY,
+  'drivers.accounts.list': SCOPED_READ_FORBIDDEN,
+  'drivers.accounts.remove': ADMIN_FORBIDDEN_RELAY,
   'drivers.auth.answer': ADMIN_FORBIDDEN_RELAY,
   'drivers.auth.cancel': ADMIN_FORBIDDEN_RELAY,
   // Asked every second while a sign-in runs. What it shows goes only to the device that started it with a passkey.

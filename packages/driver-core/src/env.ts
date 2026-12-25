@@ -357,13 +357,17 @@ export function buildClaudeHarnessEnv(
   });
 }
 
-/** Environment for Muse Code. With a `META_API_KEY` of GoodVibes in it, Muse would bill that key instead of its own account. */
+/**
+ * Environment for Muse Code. With the `META_API_KEY` of the machine in it, Muse would bill that key instead
+ * of its own account; `apiKey` is the one the user has given this account.
+ */
 export function buildMuseHarnessEnv(
   baseEnv: Readonly<Record<string, string | undefined>>,
   extraOverrides?: Readonly<Record<string, string | undefined>>,
+  apiKey?: string,
 ): Record<string, string> {
   const programEnv = buildProgramEnv(baseEnv, ['META_API_KEY'], extraOverrides ?? {});
-  return applyInternalOverrides(programEnv, { MUSE_NO_AUTO_UPDATE: '1' });
+  return applyInternalOverrides(programEnv, { MUSE_NO_AUTO_UPDATE: '1', ...(apiKey ? { META_API_KEY: apiKey } : {}) });
 }
 
 export const ACP_STARTED_FOR_ENV = 'GOODVIBES_ACP_STARTED_FOR';

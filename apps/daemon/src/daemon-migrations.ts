@@ -144,6 +144,18 @@ CREATE TABLE IF NOT EXISTS daemon_driver_conversations (
 );
 `;
 
+/** What the user set for the accounts of the outside programs, without the secrets. `acp_agent_id` is empty for all but ACP agents. */
+export const DAEMON_PROGRAM_ACCOUNTS_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_program_accounts (
+  driver_id TEXT NOT NULL,
+  acp_agent_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  account_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (driver_id, acp_agent_id, account_id)
+);
+`;
+
 export function ensureMcpServersSchema(db: Database): void {
   db.exec(MCP_SERVERS_DDL);
   const mcpCols = new Set(
@@ -476,6 +488,14 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up(db) {
       db.exec(DAEMON_DRIVER_CONVERSATIONS_DDL);
       giveProgramsTheirModel(db);
+    },
+  },
+  {
+    version: 7,
+    name: 'daemon_program_accounts_v7',
+    checksumSource: DAEMON_PROGRAM_ACCOUNTS_DDL,
+    up(db) {
+      db.exec(DAEMON_PROGRAM_ACCOUNTS_DDL);
     },
   },
 ];

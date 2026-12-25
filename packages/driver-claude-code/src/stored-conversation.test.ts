@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ClaudeCodeAgentDriver } from './index.ts';
@@ -23,7 +23,8 @@ function transcript(cwd: string, entries: ReadonlyArray<Readonly<Record<string, 
 
 test('a conversation of Claude Code is read whole, with what was said, thought and done, and without what nobody typed', async () => {
   const config = mkdtempSync(join(tmpdir(), 'gv-claude-import-'));
-  const cwd = mkdtempSync(join(tmpdir(), 'gv.claude-import-work-'));
+  // Claude Code names the folder after the real path, and the temp folder of macOS is behind a link.
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'gv.claude-import-work-')));
   const folder = join(config, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
   mkdirSync(folder, { recursive: true });
   const user = (content: unknown, more = {}) => ({ type: 'user', message: { role: 'user', content }, ...more });

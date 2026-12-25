@@ -39,7 +39,7 @@ describe('a deletion names the actual path', () => {
     const gate = new PolicyGate();
     for (const [command, paths] of [
       ['rm -rf dist', [join(project, 'dist')]],
-      ['rm -rf ~/x', [join(homedir(), 'x')]],
+      ['rm -rf ~/x', [join(realpathSync(homedir()), 'x')]],
       ['cd app; rm "a b.txt" ../c.txt', [join(project, 'app/a b.txt'), join(project, 'c.txt')]],
       ["rm 'app/[id].tsx'", [join(project, 'app/[id].tsx')]],
       ['rm link/file', [join(project, 'real/file')]],

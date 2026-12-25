@@ -1,12 +1,12 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import type { CommandRunner } from '@goodvibes/driver-core';
 import { claudeUpdateWay } from './updates.ts';
 
 const PACKAGE = '@anthropic-ai/claude-code';
-const root = mkdtempSync(join(tmpdir(), 'gv-claude-updates-'));
+const root = realpathSync(mkdtempSync(join(tmpdir(), 'gv-claude-updates-')));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 let homes = 0;

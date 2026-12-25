@@ -231,6 +231,12 @@ export function handleCompactionModalKey(
   return;
 }
 
+/** Say in the window what became of a key press, and with `failed` that it was not done. */
+function tell(wm: ChangesModal, notice: string, outcome?: 'failed'): void {
+  wm.statusNotice = notice;
+  wm.statusFailed = outcome === 'failed';
+}
+
 export function handleChangesModalKey(
   tui: TuiSessionState,
   actions: TuiSessionActions,
@@ -270,7 +276,7 @@ export function handleChangesModalKey(
       wm.commitDraft = '';
       if (tui.deps.sshActive) {
         const notice = 'Local Git commit is disabled while --ssh is active.';
-        wm.statusNotice = notice;
+        tell(wm, notice, 'failed');
         actions.setTransientStatus(notice);
         actions.renderNow();
         return;
@@ -285,7 +291,7 @@ export function handleChangesModalKey(
             if (tui.closed || tui.hostGen !== hostGen) return;
             if (isShown) {
               wm.recentCommits = commits;
-              wm.statusNotice = `Committed: ${msg.slice(0, 60)}`;
+              tell(wm, `Committed: ${msg.slice(0, 60)}`);
             }
             actions.refreshGitDirty();
             actions.setTransientStatus(`Committed: ${msg.slice(0, 60)}`);
@@ -293,7 +299,7 @@ export function handleChangesModalKey(
           .catch((err) => {
             if (tui.closed || tui.hostGen !== hostGen) return;
             const m = `Git commit error: ${err instanceof Error ? err.message : String(err)}`;
-            if (tui.activeWorkspaceModal === wm) wm.statusNotice = m;
+            if (tui.activeWorkspaceModal === wm) tell(wm, m, 'failed');
             actions.setTransientStatus(m);
           })
           .finally(() => {
@@ -352,7 +358,7 @@ export function handleChangesModalKey(
     clearModalConfirm(wm);
     if (tui.deps.sshActive) {
       const notice = 'Local Git staging is disabled while --ssh is active.';
-      wm.statusNotice = notice;
+      tell(wm, notice, 'failed');
       actions.setTransientStatus(notice);
       actions.renderNow();
       return;
@@ -369,13 +375,13 @@ export function handleChangesModalKey(
         .then(async () => {
           if (tui.closed || tui.hostGen !== hostGen) return;
           const msg = `${unstages ? 'Unstaged' : 'Staged'} ${cur.path}`;
-          if (await refreshChanges(tui, actions, wm)) wm.statusNotice = msg;
+          if (await refreshChanges(tui, actions, wm)) tell(wm, msg);
           actions.setTransientStatus(msg);
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
           const m = `Git stage error: ${err instanceof Error ? err.message : String(err)}`;
-          if (tui.activeWorkspaceModal === wm) wm.statusNotice = m;
+          if (tui.activeWorkspaceModal === wm) tell(wm, m, 'failed');
           actions.setTransientStatus(m);
         })
         .finally(() => {
@@ -385,16 +391,16 @@ export function handleChangesModalKey(
   } else if (ev.char === 'r' && !ev.ctrl && !ev.alt) {
     if (tui.deps.sshActive) {
       const notice = 'Local Git revert is disabled while --ssh is active.';
-      wm.statusNotice = notice;
+      tell(wm, notice, 'failed');
       actions.setTransientStatus(notice);
       actions.renderNow();
       return;
     }
     const cur = wm.files[wm.selectedIndex];
     if (cur?.isUnknownToGit || (cur?.oldPath && !cur.firstHunkPatch)) {
-      wm.statusNotice = cur.isUnknownToGit
+      tell(wm, cur.isUnknownToGit
         ? `${cur.path} is new, so Git has no copy to go back to. Delete the file yourself if you don't want it.`
-        : `${cur.path} was only renamed, there is no changed text to revert.`;
+        : `${cur.path} was only renamed, there is no changed text to revert.`, 'failed');
       actions.renderNow();
       return;
     }
@@ -403,13 +409,13 @@ export function handleChangesModalKey(
       const opKey = `changes:revert:${wm.scope}:${cur.path}:${revertingHunk ? 'hunk' : 'file'}`;
       if (isModalInFlight(wm, opKey)) return;
       if (!checkOrArmModalConfirm(wm, opKey)) {
-        wm.statusNotice = `Press "r" again within 5s to confirm reverting ${revertingHunk ? 'first hunk in' : 'ALL changes to'} ${cur.path} (Esc to cancel)`;
+        tell(wm, `Press "r" again within 5s to confirm reverting ${revertingHunk ? 'first hunk in' : 'ALL changes to'} ${cur.path} (Esc to cancel)`);
         actions.renderNow();
         return;
       }
       const hostGen = tui.hostGen;
       setModalInFlight(wm, opKey, true);
-      wm.statusNotice = `Reverting ${revertingHunk ? 'hunk in ' : ''}${cur.path}…`;
+      tell(wm, `Reverting ${revertingHunk ? 'hunk in ' : ''}${cur.path}…`);
       actions.renderNow();
       const revertPromise = revertingHunk
         ? tui.client.call('git.revertHunk', { cwd: sessionFolder(tui), patch: cur.firstHunkPatch })
@@ -417,9 +423,7 @@ export function handleChangesModalKey(
       void revertPromise
         .then(async () => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          if (await refreshChanges(tui, actions, wm)) {
-            wm.statusNotice = `Reverted ${revertingHunk ? 'hunk in ' : ''}${cur.path}`;
-          }
+          if (await refreshChanges(tui, actions, wm)) tell(wm, `Reverted ${revertingHunk ? 'hunk in ' : ''}${cur.path}`);
           if (tui.closed || tui.hostGen !== hostGen) return;
           actions.refreshGitDirty();
           actions.setTransientStatus(`Reverted ${revertingHunk ? 'hunk in ' : ''}${cur.path}`);
@@ -427,7 +431,7 @@ export function handleChangesModalKey(
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
           const m = `Git revert error: ${err instanceof Error ? err.message : String(err)}`;
-          if (tui.activeWorkspaceModal === wm) wm.statusNotice = m;
+          if (tui.activeWorkspaceModal === wm) tell(wm, m, 'failed');
           actions.setTransientStatus(m);
         })
         .finally(() => {
@@ -438,14 +442,14 @@ export function handleChangesModalKey(
     clearModalConfirm(wm);
     if (tui.deps.sshActive) {
       const notice = 'Opening local $EDITOR is disabled while --ssh is active.';
-      wm.statusNotice = notice;
+      tell(wm, notice, 'failed');
       actions.setTransientStatus(notice);
       actions.renderNow();
       return;
     }
     const cur = wm.files[wm.selectedIndex];
     if (cur && !isOnThisComputer(tui.client)) {
-      wm.statusNotice = 'This file is on another computer, so it cannot be opened here.';
+      tell(wm, 'This file is on another computer, so it cannot be opened here.', 'failed');
       actions.renderNow();
     } else if (cur) {
       try {
@@ -471,7 +475,7 @@ export function handleChangesModalKey(
     if (cur) {
       const nextRev = !cur.reviewed;
       wm.files[wm.selectedIndex] = { ...cur, reviewed: nextRev };
-      wm.statusNotice = `${nextRev ? 'Marked reviewed' : 'Cleared reviewed'}: ${cur.path}`;
+      tell(wm, `${nextRev ? 'Marked reviewed' : 'Cleared reviewed'}: ${cur.path}`);
       actions.renderNow();
     }
   } else if (ev.char === 'g') {

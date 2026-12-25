@@ -149,6 +149,7 @@ export type ActiveWorkspaceModal =
       /** Why the changes could not be read. */
       problem?: string | undefined;
       statusNotice?: string | undefined;
+      statusFailed?: boolean | undefined;
     }
   | {
       readonly kind: 'bookmarks';

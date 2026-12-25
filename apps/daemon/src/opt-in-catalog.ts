@@ -3,7 +3,9 @@ import { hostname } from 'node:os';
 import { resolve } from 'node:path';
 import { z } from 'zod';
 import {
+  isSwitchOn,
   PermissionModeSchema,
+  SCHEDULES_AND_WATCHERS,
   type GoodVibesModule,
   type ModuleContext,
   type ModuleManifest,
@@ -871,6 +873,7 @@ export function createDefaultOptInCatalog(deps: {
       create: () => createLazyOptInModule(manifest, loader),
     };
   };
+  const areSchedulesAndWatchersOn = (): boolean => isSwitchOn(SCHEDULES_AND_WATCHERS, deps.readSetting?.(SCHEDULES_AND_WATCHERS.key));
 
   return [
     // Intelligence, Browser & Automation
@@ -928,12 +931,15 @@ export function createDefaultOptInCatalog(deps: {
         resolveProject: deps.resolveProject,
         getTimeZone: deps.getTimeZone,
         isNonOwnerSession: deps.isNonOwnerSession,
+        isOn: areSchedulesAndWatchersOn,
+        ...(deps.subscribeSetting ? { onSwitch: (listener) => deps.subscribeSetting!(SCHEDULES_AND_WATCHERS.key, listener) } : {}),
       });
     }),
     entry('mod-watchers', async () => {
       const { createWatchersModule } = await import('@goodvibes/mod-watchers');
       return createWatchersModule(deps.db, {
         onChanges: deps.onWatcherChanges,
+        isOn: areSchedulesAndWatchersOn,
         onReady: deps.onWatchersReady,
         resolveProject: deps.resolveProject,
         pollIntervalMs: 10_000,

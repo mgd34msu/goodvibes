@@ -1,6 +1,6 @@
 import { relative, resolve } from 'node:path';
 import { readWholeList } from '@goodvibes/client-runtime';
-import { parseDiffLines, unrefTimer } from '@goodvibes/contracts';
+import { parseDiffLines, SCHEDULES_AND_WATCHERS, scheduleTimeText, unrefTimer, type ListedSchedule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { runContained } from '@goodvibes/sandbox';
 import type { ResourceInspectorModalKind } from '../../commands.ts';
@@ -338,21 +338,37 @@ export async function loadResourceInspector(
       };
     }
     case 'schedules': {
-      const res = await callAutoEnableRpc<{ schedules?: Array<{ id: string; name: string; projectId?: string; cron: string; enabled: boolean }> }>(tui, 'mod-schedules', 'schedules.list', {}).catch(() => ({ schedules: [] }));
+      const res = await callAutoEnableRpc<{
+        schedules?: Array<ListedSchedule & { id: string; name: string; projectId?: string; enabled: boolean }>;
+        defaultTimeZone?: string;
+        areOn?: boolean;
+      }>(tui, 'mod-schedules', 'schedules.list', {}).catch(() => undefined);
       const list = Array.isArray(res?.schedules) ? res.schedules : [];
+      const areOff = res?.areOn === false;
       return {
-        title: 'Cron Schedules',
-        emptyMessage: 'No cron schedules configured.',
+        title: 'Schedules',
+        emptyMessage: 'No schedules configured.',
         primaryHint: 'toggle on/off',
         deleteHint: 'delete',
-        items: list.map((s) => ({
-          id: s.id,
-          label: s.name,
-          desc: `${s.cron} · ${projectName(tui, s.projectId) ?? 'project used last'}`,
-          right: s.enabled ? 'on' : 'off',
-          status: s.enabled ? ('ok' as const) : ('off' as const),
-          detailLines: [`Cron: ${s.cron}`, `Runs in: ${projectName(tui, s.projectId) ?? 'the project used last'}`, `Status: ${s.enabled ? 'enabled' : 'disabled'}`, `ID: ${s.id}`, '', 'Press Enter to toggle enabled state, or Ctrl+D to delete.'],
-        })),
+        items: list.map((s) => {
+          const when = scheduleTimeText(s, res?.defaultTimeZone);
+          return {
+            id: s.id,
+            label: s.name,
+            desc: `${when} · ${projectName(tui, s.projectId) ?? 'project used last'}`,
+            right: s.enabled ? 'on' : 'off',
+            status: s.enabled ? ('ok' as const) : ('off' as const),
+            detailLines: [
+              `When: ${when}`,
+              `Runs in: ${projectName(tui, s.projectId) ?? 'the project used last'}`,
+              `Status: ${s.enabled ? 'enabled' : 'disabled'}`,
+              ...(areOff ? [`${SCHEDULES_AND_WATCHERS.whenOff} You turn them on in Settings.`] : []),
+              `ID: ${s.id}`,
+              '',
+              'Press Enter to toggle enabled state, or Ctrl+D to delete.',
+            ],
+          };
+        }),
       };
     }
     case 'channels': {

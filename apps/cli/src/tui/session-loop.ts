@@ -14,6 +14,7 @@ import {
   permissionModeToAutonomyLevel,
   PROGRAM_SWITCHES,
   REASONING_EFFORTS,
+  SCHEDULES_AND_WATCHERS,
   type ApprovalRecord,
   type AttachmentRecord,
   type AutonomyLevel,
@@ -1095,7 +1096,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'context.autoCompactThreshold' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'agent.maxToolRounds' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'safety.sandbox' }).catch(() => null),
-        tui.client.call<{ value?: unknown }>('settings.get', { key: 'automation.enabled' }).catch(() => null),
+        tui.client.call<{ value?: unknown }>('settings.get', { key: SCHEDULES_AND_WATCHERS.key }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'remote.cloudflareHostname' }).catch(() => null),
         readSignInProvider(tui.client),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'display.showThinking' }).catch(() => null),
@@ -1141,7 +1142,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         ? baseMaxToolRoundsChoices
         : [maxToolRoundsVal, ...baseMaxToolRoundsChoices];
       const sandboxOn = sandboxRes?.value !== false;
-      const automationOn = automationRes?.value === true;
+      const automationOn = isSwitchOn(SCHEDULES_AND_WATCHERS, automationRes?.value);
       const switchValue = (settingKey: string): 'on' | 'off' => (isModuleSwitchOn(settingKey, modRes?.modules) ? 'on' : 'off');
       const thinkingOn = showThinkingRes?.value !== undefined && showThinkingRes?.value !== null
         ? Boolean(showThinkingRes.value)
@@ -1364,9 +1365,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: 'toggle:automation',
           category: 'Automation',
           label: 'Background Schedules & Watchers',
-          description: 'Allow enabled schedule and watcher modules to run background triggers.',
+          description: SCHEDULES_AND_WATCHERS.description,
           kind: 'toggle',
-          settingKey: 'automation.enabled',
+          settingKey: SCHEDULES_AND_WATCHERS.key,
           value: automationOn ? 'on' : 'off',
         },
         {
@@ -1710,7 +1711,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       readBoolSetting('safety.sandbox', true),
       readStringSetting('model.reasoningEffort', 'medium'),
       readStringSetting('remote.cloudflareHostname', ''),
-      readBoolSetting('automation.enabled', false),
+      readBoolSetting(SCHEDULES_AND_WATCHERS.key, SCHEDULES_AND_WATCHERS.isOnByDefault),
       tui.client
         .call<{ modules?: Array<{ id?: string; enabled: boolean }> }>('modules.list', {})
         .catch(() => null),
@@ -1746,7 +1747,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         { id: 'telemetry.enabled', label: 'Local Observability Telemetry', kind: 'checklist', description: 'Keep on this computer how long replies, tools and decisions take', value: isOn('telemetry.enabled') },
       ],
       automation: [
-        { id: 'automation.enabled', label: 'Background Schedules & Watchers', kind: 'checklist', description: 'Enable scheduled jobs, watchers, and triggers', value: automationEnabled },
+        { id: SCHEDULES_AND_WATCHERS.key, label: 'Background Schedules & Watchers', kind: 'checklist', description: SCHEDULES_AND_WATCHERS.description, value: automationEnabled },
       ],
       'devices-voice': [
         { id: 'voice.enabled', label: 'Voice', kind: 'checklist', description: 'Speak to GoodVibes and have replies read aloud', value: isOn('voice.enabled') },

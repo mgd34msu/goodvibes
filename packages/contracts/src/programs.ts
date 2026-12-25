@@ -86,6 +86,8 @@ export interface ProgramSwitch {
   readonly key: string;
   readonly label: string;
   readonly description: string;
+  /** What the page says beside the switch while it is off. */
+  readonly whenOff?: string | undefined;
   readonly isOnByDefault: boolean;
 }
 

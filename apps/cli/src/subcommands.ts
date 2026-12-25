@@ -6,8 +6,10 @@ import { createInterface } from 'node:readline';
 import { readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   FOLDER_WITHOUT_PROJECT,
+  scheduleTimeText,
   type DriverId,
   type FleetNodeRecord,
+  type ListedSchedule,
   type PermissionMode,
   type ProjectRecord,
 } from '@goodvibes/contracts';
@@ -1253,7 +1255,13 @@ export async function handleExtendedSubcommand(input: {
     if (act !== undefined && act !== 'list') {
       return emitUsageError(`Unknown schedules subcommand "${act}". Usage: goodvibes schedules [list|delete <id>|toggle <id> <on|off>]`, output, out, errOut);
     }
-    printVal(await withProjectNames(client, await ensureModuleRpc(client, 'mod-schedules', 'schedules.list', {}, { autoEnable: false }), 'schedules'));
+    const listed = await ensureModuleRpc<{ readonly schedules: readonly ListedSchedule[]; readonly defaultTimeZone?: string }>(
+      client, 'mod-schedules', 'schedules.list', {}, { autoEnable: false },
+    );
+    printVal(await withProjectNames(client, {
+      ...listed,
+      schedules: listed.schedules.map((s) => ({ ...s, when: scheduleTimeText(s, listed.defaultTimeZone) })),
+    }, 'schedules'));
     return 0;
   }
 

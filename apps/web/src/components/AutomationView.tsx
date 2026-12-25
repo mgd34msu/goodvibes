@@ -17,10 +17,12 @@ import {
   Zap,
 } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedSchedule } from '@goodvibes/contracts/schedules';
 import { openExternalUrl } from '../lib/desktop-bridge.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { ConfirmDialog } from './Overlays.tsx';
+import { ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
 
 export type AutomationSubTab =
@@ -110,6 +112,8 @@ interface CiCheckView {
 const STALE_GRANT = '(none)';
 const commandLine = (grant: { readonly command: string; readonly args?: readonly string[] }): string => [grant.command, ...(grant.args ?? [])].join(' ');
 
+const SCHEDULE_SWITCHES = [SCHEDULES_AND_WATCHERS];
+
 const MAX_ENDED_CI_WATCHES = 10;
 const MAX_SHOWN_CI_CHECKS = 20;
 
@@ -165,7 +169,8 @@ export function AutomationView(props: {
   const [wfApprovalChoices, setWfApprovalChoices] = useState<Record<string, string>>({});
 
   // Schedules & Run History
-  const [schedules, setSchedules] = useState<Array<{ id: string; name: string; cron: string; prompt: string; enabled: boolean }>>([]);
+  const [schedules, setSchedules] = useState<Array<ListedSchedule & { id: string; name: string; prompt: string; enabled: boolean }>>([]);
+  const [defaultTimeZone, setDefaultTimeZone] = useState<string>();
   const [scheduleRuns, setScheduleRuns] = useState<Array<{ id: string; scheduleId: string; ranAt: number; status: string; note?: string }>>([]);
   const [scheduleRunFilterId, setScheduleRunFilterId] = useState('');
 
@@ -347,7 +352,7 @@ export function AutomationView(props: {
         setRuns(r.runs ?? []);
       } else if (targetTab === 'schedules') {
         const [schRes, runsRes] = await Promise.all([
-          reqClient.call<{ schedules?: typeof schedules }>('schedules.list', {}),
+          reqClient.call<{ schedules?: typeof schedules; defaultTimeZone?: string }>('schedules.list', {}),
           reqClient.call<{ runs?: typeof scheduleRuns }>(
             'schedules.runs',
             scheduleRunFilterId ? { scheduleId: scheduleRunFilterId, limit: 50 } : { limit: 50 },
@@ -355,6 +360,7 @@ export function AutomationView(props: {
         ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setSchedules(schRes.schedules ?? []);
+        setDefaultTimeZone(schRes.defaultTimeZone);
         setScheduleRuns(runsRes.runs ?? []);
       } else if (targetTab === 'triggers') {
         const [res, grantsRes] = await Promise.all([
@@ -493,6 +499,20 @@ export function AutomationView(props: {
         </div>
       ) : (
         <>
+          {(tab === 'schedules' || tab === 'watchers') && (
+            <ProgramSwitches
+              title="Schedules and Watchers"
+              switches={SCHEDULE_SWITCHES}
+              client={client}
+              isConnected={state.connection === 'connected'}
+              onSet={async (key, value) => {
+                await client?.call('settings.set', { key, value });
+                await loadTab();
+              }}
+              onError={notifyRpcErr}
+            />
+          )}
+
           {tab === 'workflows' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
@@ -910,7 +930,7 @@ export function AutomationView(props: {
                   >
                     <option value="">All schedules ({schedules.length})</option>
                     {schedules.map((s) => (
-                      <option key={s.id} value={s.id}>{s.name} ({s.cron})</option>
+                      <option key={s.id} value={s.id}>{s.name} ({scheduleTimeText(s, defaultTimeZone)})</option>
                     ))}
                   </select>
                   <button type="button" className="gv-btn" onClick={() => void loadTab('schedules')}>

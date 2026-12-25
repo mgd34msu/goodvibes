@@ -20,6 +20,7 @@ import {
   PROGRAM_SWITCHES,
   PURCHASE_WAIT,
   ReasoningEffortSchema,
+  SCHEDULES_AND_WATCHERS,
   type AutonomyLevel,
   type DriverId,
   type ModuleContext,
@@ -1291,7 +1292,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
         else syncClusterSetting(p.key, nextDefault);
         return { ok: true };
       }
-      if ([...PROGRAM_SWITCHES, ...USAGE_SWITCHES].some((option) => option.key === p.key) && p.value !== null && typeof p.value !== 'boolean') {
+      if ([...PROGRAM_SWITCHES, ...USAGE_SWITCHES, SCHEDULES_AND_WATCHERS].some((option) => option.key === p.key) && p.value !== null && typeof p.value !== 'boolean') {
         throw new Error(`${p.key} must be true or false`);
       }
       if (p.key === HISTORY_AS_TEXT.key && p.value !== null && !isHistoryTokens(p.value)) {

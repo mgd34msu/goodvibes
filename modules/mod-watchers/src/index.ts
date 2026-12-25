@@ -84,6 +84,8 @@ export interface WatcherRegistryOptions {
   readonly onChanges?: ((changes: readonly WatcherChange[]) => Promise<void> | void) | undefined;
   readonly onChange?: ((change: WatcherChange) => Promise<void> | void) | undefined;
   readonly publishWatcherEvent?: ((event: WatcherChangeEvent) => Promise<void> | void) | undefined;
+  /** The switch for all watchers. While it is off a change is only kept in the list of changes, and starts nothing. */
+  readonly isOn?: (() => boolean) | undefined;
   readonly enableLiveWatch?: boolean | undefined;
   readonly maxWatchedPaths?: number | undefined;
   readonly maxWalkFiles?: number | undefined;
@@ -324,6 +326,7 @@ export class WatcherRegistry {
   private readonly onChanges?: ((changes: readonly WatcherChange[]) => Promise<void> | void) | undefined;
   private readonly onChange?: ((change: WatcherChange) => Promise<void> | void) | undefined;
   private readonly publishWatcherEvent?: ((event: WatcherChangeEvent) => Promise<void> | void) | undefined;
+  private readonly isOn: () => boolean;
   private readonly enableLiveWatch: boolean;
   private readonly maxWatchedPaths: number;
   private readonly maxWalkFiles: number;
@@ -336,6 +339,7 @@ export class WatcherRegistry {
     this.onChanges = options?.onChanges;
     this.onChange = options?.onChange;
     this.publishWatcherEvent = options?.publishWatcherEvent;
+    this.isOn = options?.isOn ?? (() => true);
     this.enableLiveWatch = options?.enableLiveWatch ?? true;
     this.maxWatchedPaths = Math.max(1, Math.min(options?.maxWatchedPaths ?? FILE_WATCHER_MAX_PATHS, FILE_WATCHER_MAX_PATHS));
     this.maxWalkFiles = Math.max(1, Math.min(options?.maxWalkFiles ?? FILE_WATCHER_MAX_WALK_FILES, 10_000));
@@ -369,6 +373,7 @@ export class WatcherRegistry {
     if (this.recentEvents.length > MAX_RETAINED_WATCHER_EVENTS) {
       this.recentEvents.splice(0, this.recentEvents.length - MAX_RETAINED_WATCHER_EVENTS);
     }
+    if (!this.isOn()) return;
     if (this.onChanges) {
       const cb = this.onChanges;
       void Promise.resolve().then(() => cb(changes)).catch(() => {});
@@ -1923,6 +1928,7 @@ export function createWatchersModule(
     readonly publishWatcherEvent?: ((event: WatcherChangeEvent) => Promise<void> | void) | undefined;
     readonly mapToSessionEvent?: ((event: WatcherChangeEvent) => SessionEvent | null) | undefined;
     readonly pollIntervalMs?: number | undefined;
+    readonly isOn?: (() => boolean) | undefined;
     readonly enableLiveWatch?: boolean | undefined;
     readonly onReady?: ((registry: WatcherRegistry | null) => void) | undefined;
     readonly resolveProject?: ProjectResolver | undefined;
@@ -1954,6 +1960,7 @@ export function createWatchersModule(
       onChanges: options?.onChanges,
       onChange: options?.onChange,
       publishWatcherEvent: options?.publishWatcherEvent,
+      isOn: options?.isOn,
       enableLiveWatch: options?.enableLiveWatch ?? true,
     });
     return registry;

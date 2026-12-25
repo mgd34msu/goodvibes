@@ -1081,7 +1081,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       ctrl!.feedInput('/schedules\r');
       await flushMicrotasks();
       await flushMicrotasks();
-      expect(gridText(ctrl!)).toContain('Cron Schedules');
+      expect(gridText(ctrl!)).toContain('Schedules');
       expect(gridText(ctrl!)).toContain('Nightly Check');
       expect(gridText(ctrl!)).not.toContain('more lines');
       ctrl!.feedInput('\r'); // toggle off

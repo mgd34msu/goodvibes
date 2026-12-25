@@ -10,11 +10,14 @@ import {
   parseAutonomyLevel,
   PERMISSION_MODES,
   REASONING_EFFORTS,
+  SCHEDULES_AND_WATCHERS,
+  scheduleTimeText,
   shownMessage,
   type AutonomyLevel,
   type CheckpointRecord,
   type DriverId,
   type FleetNodeRecord,
+  type ListedSchedule,
   type MessageRecord,
   type PermissionMode,
   type SessionRecord,
@@ -1794,7 +1797,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'schedules',
       category: 'modules',
-      summary: 'List, toggle, or delete cron schedules',
+      summary: 'List, toggle, or delete schedules',
       usage: '/schedules [list|toggle <id> <on|off>|delete <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'toggle', 'delete'] : []),
       async run(args, ctx) {
@@ -1812,9 +1815,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('schedules');
           return;
         }
-        const res = await callWithAutoEnable<{ schedules: Array<{ id: string; name: string; projectId?: string; cron: string; enabled: boolean }> }>(ctx, 'mod-schedules', 'schedules.list', {});
+        const res = await callWithAutoEnable<{
+          schedules: Array<ListedSchedule & { id: string; name: string; projectId?: string; enabled: boolean }>;
+          defaultTimeZone?: string;
+          areOn?: boolean;
+        }>(ctx, 'mod-schedules', 'schedules.list', {});
         if (res.schedules.length === 0) { ctx.write('No schedules configured.\n'); return; }
-        for (const s of res.schedules) ctx.write(`  [${s.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(s.cron)}  ${sanitizeDisplayText(s.name)}${inProject(ctx, s.projectId)}\n`);
+        if (res.areOn === false) ctx.write(`  ${SCHEDULES_AND_WATCHERS.whenOff}\n`);
+        for (const s of res.schedules) ctx.write(`  [${s.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(scheduleTimeText(s, res.defaultTimeZone))}  ${sanitizeDisplayText(s.name)}${inProject(ctx, s.projectId)}\n`);
       },
     }),
     defineCommand({

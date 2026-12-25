@@ -24,6 +24,10 @@
       "types": "./src/programs.ts",
       "default": "./src/programs.ts"
     },
+    "./schedules": {
+      "types": "./src/schedules.ts",
+      "default": "./src/schedules.ts"
+    },
     "./search-text": {
       "types": "./src/search-text.ts",
       "default": "./src/search-text.ts"

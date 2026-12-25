@@ -20,9 +20,9 @@ export function localThread(accountId: string, inCommon: string): string {
   return `${LOCAL_THREAD}${createHash('sha256').update(`${accountId}:${inCommon}`).digest('base64url').slice(0, 12)}`;
 }
 
-/** The subject by which mails belong together that do not say which one they answer. */
+/** The subject by which mails belong together that do not say which one they answer. Empty for a mail without one. */
 export function bareSubject(subject: string): string {
-  return subject.replace(/^(?:re|fwd?):\s*/i, '').trim().toLowerCase();
+  return subject.replace(/^(?:re|fwd?):\s*/i, '').replace('(no subject)', '').trim().toLowerCase();
 }
 
 function idsIn(header: string | undefined): readonly string[] {

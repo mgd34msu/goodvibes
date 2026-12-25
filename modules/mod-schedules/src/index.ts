@@ -2,8 +2,10 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  computerTimeZone,
   defineModule,
   formatEveryInterval,
+  momentOfText,
   projectAskedOrFrom,
   SCHEDULES_AND_WATCHERS,
   StartedFromSchema,
@@ -145,12 +147,14 @@ export function computeNextEveryRun(anchorAt: number, intervalMs: number, afterM
   return anchorAt + periodsElapsed * intervalMs;
 }
 
-/** `userZone` is the time zone of a cron schedule that has none of its own. */
+/** `userZone` is the time zone of a schedule that has none of its own. */
 export function formatScheduleSpec(schedule: ScheduleRecord, userZone?: string): string {
+  const zone = schedule.timezone ?? userZone;
   if (schedule.kind === 'at') {
     if (schedule.runAt === undefined) return 'at (unset)';
     const d = new Date(schedule.runAt);
-    return `at ${Number.isFinite(d.getTime()) ? d.toISOString() : String(schedule.runAt)}`;
+    if (!Number.isFinite(d.getTime())) return `at ${String(schedule.runAt)}`;
+    return `at ${zone ? computeCronSlotKey(d, zone).replace(/@(.*)/, ' [$1]') : d.toISOString()}`;
   }
   if (schedule.kind === 'every') {
     if (schedule.intervalMs === undefined) return 'every (unset)';
@@ -158,7 +162,6 @@ export function formatScheduleSpec(schedule: ScheduleRecord, userZone?: string):
       ? `every ${formatEveryInterval(schedule.intervalMs)}`
       : `every ${String(schedule.intervalMs)}ms`;
   }
-  const zone = schedule.timezone ?? userZone;
   return zone ? `${schedule.cron} [${zone}]` : schedule.cron;
 }
 
@@ -592,11 +595,12 @@ function rowToScheduleRecord(r: RawScheduleRow): ScheduleRecord {
   };
 }
 
-function parseRunAtMs(raw: number | string | undefined): number {
+/** A date and time without an offset are those on the clock in `timeZone`. */
+function parseRunAtMs(raw: number | string | undefined, timeZone: string): number {
   if (raw === undefined) {
     throw new Error('One-shot schedule ("at") requires runAt');
   }
-  const rawMs = typeof raw === 'number' ? raw : Date.parse(raw);
+  const rawMs = typeof raw === 'number' ? raw : momentOfText(raw, timeZone);
   const ms = Math.floor(rawMs);
   if (
     !Number.isFinite(rawMs)
@@ -648,7 +652,8 @@ export class ScheduleStore {
     });
   }
 
-  create(input: CreateScheduleInput): ScheduleRecord {
+  /** `userZone` is the time zone of a schedule that has none of its own. */
+  create(input: CreateScheduleInput, userZone = computerTimeZone()): ScheduleRecord {
     const name = input.name.trim();
     const prompt = input.prompt.trim();
     if (!name || !prompt) throw new Error('Schedule name and prompt cannot be empty');
@@ -673,7 +678,7 @@ export class ScheduleStore {
       }
       cron = expr;
     } else if (kind === 'at') {
-      runAt = parseRunAtMs(input.runAt);
+      runAt = parseRunAtMs(input.runAt, timezone ?? userZone);
     } else if (kind === 'every') {
       intervalMs = parseIntervalMsInput(input.intervalMs, input.interval);
       if (input.anchorAt !== undefined) {
@@ -1651,19 +1656,13 @@ const createScheduleInputSchema = z.object({
         message: 'runAt is required when kind is "at"',
       });
     } else {
-      const rawMs = typeof val.runAt === 'number' ? val.runAt : Date.parse(val.runAt);
-      const ms = Math.floor(rawMs);
-      if (
-        !Number.isFinite(rawMs)
-        || !Number.isSafeInteger(ms)
-        || ms <= 0
-        || rawMs > MAX_SCHEDULE_EPOCH_MS
-        || ms > MAX_SCHEDULE_EPOCH_MS
-      ) {
+      try {
+        parseRunAtMs(val.runAt, 'UTC');
+      } catch (err) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['runAt'],
-          message: `runAt must be a positive safe epoch timestamp <= ${MAX_SCHEDULE_EPOCH_MS} or valid ISO date string`,
+          message: err instanceof Error ? err.message : 'Invalid runAt',
         });
       }
     }
@@ -1787,7 +1786,7 @@ export function createSchedulesModule(
           const created = assertActive().create({
             ...input,
             projectId: projectAskedOrFrom(options?.resolveProject, input.projectId, from),
-          });
+          }, userZone());
           ticker?.reschedule();
           return created;
         },
@@ -1860,7 +1859,7 @@ export function createSchedulesModule(
       });
       ctx.registerTool?.({
         name: 'schedules_create',
-        description: 'Create a cron, one-shot (at), or interval (every) schedule. Cron times are in the user\'s time zone; pass an IANA timezone only for another one.',
+        description: 'Create a cron, one-shot (at), or interval (every) schedule. Cron times and a runAt without an offset (2026-05-01T09:00) are in the user\'s time zone; pass an IANA timezone only for another one.',
         riskClass: 'admin',
         inputSchema: createScheduleInputSchema,
         activityLabel: (i) => `Creating schedule: ${(i as { name?: string }).name ?? ''}`.slice(0, 120),
@@ -1880,7 +1879,7 @@ export function createSchedulesModule(
               input.projectId,
               toolCtx?.sessionId ? { sessionId: toolCtx.sessionId } : undefined,
             ),
-          });
+          }, userZone());
           ticker?.reschedule();
           return {
             output: `Created schedule ${created.id}: ${created.name} (${formatScheduleSpec(created, userZone())})${isOn() ? '' : `. It does not run yet: the user turned schedules and watchers off (${SCHEDULES_AND_WATCHERS.key})`}`,

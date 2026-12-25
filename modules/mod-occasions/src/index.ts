@@ -287,12 +287,12 @@ function isValidStrictIso(raw: string): boolean {
   }
 }
 
-/** Where to count from. A date without a time is that day in every time zone. */
+/** Where to count from. A date without an offset is that day in every time zone. */
 function parseFrom(raw: string | undefined): Date | CalendarDay {
   if (!raw) return new Date();
   const { ms } = parseStrictIsoTimestamp(raw, 'fromIso');
-  const [, year, month, day, hour] = STRICT_ISO_RE.exec(raw.trim()) ?? [];
-  return hour === undefined ? { year: Number(year), month: Number(month), day: Number(day) } : new Date(ms);
+  const [, year, month, day, , , , , utc, sign] = STRICT_ISO_RE.exec(raw.trim()) ?? [];
+  return utc === undefined && sign === undefined ? { year: Number(year), month: Number(month), day: Number(day) } : new Date(ms);
 }
 
 export class OccasionStore {

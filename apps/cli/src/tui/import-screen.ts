@@ -75,7 +75,7 @@ function showFolders(screen: ImportScreen, isAll: boolean): void {
 }
 
 function showNextProgram(screen: ImportScreen, step: 1 | -1): void {
-  const choices = [undefined, ...screen.view.programs.map(({ key }) => key)];
+  const choices = [undefined, ...screen.view.programs.filter(({ key, isNotInstalled }) => !isNotInstalled || key === screen.program).map(({ key }) => key)];
   screen.program = choices[(choices.indexOf(screen.program) + step + choices.length) % choices.length];
   show(screen);
 }

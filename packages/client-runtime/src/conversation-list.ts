@@ -97,11 +97,15 @@ interface Reading {
   problem: ConversationPage['problem'];
 }
 
+const NOTHING_READ: Reading = { rows: [], cursor: undefined, isRead: false, isAsking: false, problem: undefined };
+
 export class ConversationList {
   private sources: ReadonlyArray<ConversationSource & { readonly key: string }> | undefined;
   private problem: string | undefined;
   private choice: ConversationListChoice = {};
   private readonly readings = new Map<string, Reading>();
+  /** Why a program gave no list. It is not asked for another folder or search until the user wants it. */
+  private readonly without = new Map<string, NonNullable<ConversationPage['problem']>>();
   private typing: ReturnType<typeof setTimeout> | undefined;
   private isClosed = false;
 
@@ -205,10 +209,13 @@ export class ConversationList {
   private shown(): ReadonlyArray<{ readonly source: ConversationSource & { readonly key: string }; readonly reading: Reading }> {
     return this.chosen().flatMap((source) => {
       const reading = this.readings.get(this.keyOf(source, this.searched(source)));
+      if (reading?.isRead) return [{ source, reading }];
+      const problem = this.without.get(source.key);
       const known = this.readings.get(this.keyOf(source, ''));
-      if (reading?.isRead || !known) return reading ? [{ source, reading }] : [];
       // Until the program has searched, what is here already is looked through.
-      return [{ source, reading: { ...known, isAsking: reading?.isAsking ?? true, problem: reading?.problem } }];
+      if (known) return [{ source, reading: { ...known, isAsking: reading?.isAsking ?? !problem, problem } }];
+      if (reading) return [{ source, reading }];
+      return problem ? [{ source, reading: { ...NOTHING_READ, problem } }] : [];
     });
   }
 
@@ -226,7 +233,7 @@ export class ConversationList {
     for (const source of this.chosen()) {
       const search = this.searched(source);
       const key = this.keyOf(source, search);
-      if (!this.readings.has(key)) void this.read(source, key, search);
+      if (!this.readings.has(key) && !this.without.has(source.key)) void this.read(source, key, search);
     }
   }
 
@@ -242,9 +249,10 @@ export class ConversationList {
   }
 
   private async read(source: ConversationSource & { readonly key: string }, key: string, search: string): Promise<void> {
-    const reading = this.readings.get(key) ?? { rows: [], cursor: undefined, isRead: false, isAsking: false, problem: undefined };
+    const reading = this.readings.get(key) ?? NOTHING_READ;
     if (reading.isAsking) return;
     const { cwd } = this.choice;
+    this.without.delete(source.key);
     this.readings.set(key, { ...reading, isAsking: true, problem: undefined });
     this.changed();
     let next: Reading;
@@ -272,7 +280,12 @@ export class ConversationList {
     } catch (err) {
       next = { ...reading, isAsking: false, problem: { reason: 'no-answer', message: reasonOf(err) } };
     }
-    this.readings.set(key, next);
+    if (next.problem && !next.isRead) {
+      this.readings.delete(key);
+      this.without.set(source.key, next.problem);
+    } else {
+      this.readings.set(key, next);
+    }
     if (this.isClosed) return;
     // Nothing found yet is no answer while the program has more to look through.
     const isShown = this.chosen().includes(source) && key === this.keyOf(source, this.searched(source));

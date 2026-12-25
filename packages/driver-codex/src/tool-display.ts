@@ -5,6 +5,13 @@ function asRecord(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null;
 }
 
+/** Codex items that are work. The rest are its words, thoughts and bookkeeping. */
+const CODEX_WORK_ITEMS: ReadonlySet<string> = new Set([
+  'commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'collabAgentToolCall',
+  'webSearch', 'imageView', 'imageGeneration', 'sleep',
+]);
+export const isCodexWorkItem = (type: string): boolean => CODEX_WORK_ITEMS.has(type);
+
 interface FileChange {
   readonly path: string;
   readonly kind: string;

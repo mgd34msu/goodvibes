@@ -1,5 +1,4 @@
 import { describe, expect, test } from 'bun:test';
-import { assertDriverModelCompatible } from '@goodvibes/driver-core';
 import { CodexAgentDriver, type CodexSubprocessLike } from './index.ts';
 
 function createCodexStub(onMessage: (msg: Record<string, unknown>, send: (obj: Record<string, unknown>) => void) => void): {
@@ -51,39 +50,30 @@ function createCodexStub(onMessage: (msg: Record<string, unknown>, send: (obj: R
   return { proc, send, received };
 }
 
-describe('CodexAgentDriver interrupt approval abort, probeModels filtering, and callback isolation', () => {
-  test('probeModels filters out non-OpenAI, Bedrock, and colon-prefixed malformed model IDs', async () => {
+describe('CodexAgentDriver interrupt approval abort, the model list, and callback isolation', () => {
+  test('the model list is every page Codex has for the account, and nothing else', async () => {
     const driver = new CodexAgentDriver({
       binaryPath: '/usr/bin/codex',
       spawnImpl: () =>
         createCodexStub((msg, send) => {
           if (msg['method'] === 'initialize') {
             send({ jsonrpc: '2.0', id: msg['id'], result: {} });
+          } else if (msg['method'] === 'account/read') {
+            send({ jsonrpc: '2.0', id: msg['id'], result: { account: { type: 'apiKey' } } });
           } else if (msg['method'] === 'model/list') {
+            const isSecondPage = (msg['params'] as Record<string, unknown>)['cursor'] === 'page-2';
             send({
               jsonrpc: '2.0',
               id: msg['id'],
-              result: {
-                data: [
-                  { id: 'gpt-5.4', displayName: 'GPT-5.4' },
-                  { id: 'openai/o3', displayName: 'o3' },
-                  { id: 'anthropic/claude-sonnet-4-6', displayName: 'Claude' },
-                  { id: 'anthropic.claude-3-5-sonnet-20241022-v2:0', displayName: 'Bedrock Claude' },
-                  { id: 'openrouter:qwen-72b', displayName: 'OpenRouter Qwen' },
-                  { id: 'openai:gpt-4o', displayName: 'Colon OpenAI' },
-                  { id: 'claude-sonnet-4-6', displayName: 'Bare Claude' },
-                ],
-              },
+              result: isSecondPage
+                ? { data: [{ id: 'o3', displayName: 'o3' }], nextCursor: null }
+                : { data: [{ id: 'gpt-5.4', displayName: 'GPT-5.4' }], nextCursor: 'page-2' },
             });
           }
         }).proc,
     });
 
-    const models = await driver.probeModels();
-    expect(models.map((m) => m.id)).toEqual(['openai/gpt-5.4', 'openai/o3']);
-    for (const m of models) {
-      expect(() => assertDriverModelCompatible('codex', m.id)).not.toThrow();
-    }
+    expect((await driver.probeModels()).models.map((m) => m.id)).toEqual(['gpt-5.4', 'o3']);
   });
 
   test('direct session.interrupt() immediately aborts in-flight approvals and denies post-interrupt approvals', async () => {
@@ -161,7 +151,7 @@ describe('CodexAgentDriver interrupt approval abort, probeModels filtering, and 
     await waitApprovalEntered;
 
     // Call public session.interrupt() WITHOUT aborting the outer AbortSignal
-    await session.interrupt!();
+    const stopped = session.interrupt!();
     await waitInterruptSeen;
     expect(approvalSignalAborted).toBe(true);
 
@@ -190,6 +180,7 @@ describe('CodexAgentDriver interrupt approval abort, probeModels filtering, and 
     });
     const res = await turnPromise;
     expect(res.cancelled).toBe(true);
+    await stopped;
 
     const resp901 = stub.received.find((m) => m['id'] === 901);
     const resp902 = stub.received.find((m) => m['id'] === 902);
@@ -197,6 +188,61 @@ describe('CodexAgentDriver interrupt approval abort, probeModels filtering, and 
     expect((resp902?.['result'] as Record<string, unknown> | undefined)?.['decision']).toBe('decline');
 
     await session.stop();
+  });
+
+  test('a stopped reply ends when Codex has ended it, and a second press ends Codex', async () => {
+    const callbacks = { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true };
+    let stub!: ReturnType<typeof createCodexStub>;
+    let turns = 0;
+    let interrupts = 0;
+    let onInterrupt = (): void => {};
+    const driver = new CodexAgentDriver({
+      binaryPath: '/usr/bin/codex',
+      spawnImpl: () => {
+        stub = createCodexStub(({ id, method, params }, send) => {
+          if (method === 'initialize') send({ id, result: {} });
+          else if (method === 'thread/start') send({ id, result: { thread: { id: 'thr_1' } } });
+          else if (method === 'turn/start') {
+            turns += 1;
+            // The first one is stopped before Codex has given it an id.
+            if (turns > 1) send({ id, result: { turn: { id: `turn_${turns}` } } });
+          } else if (method === 'turn/interrupt') {
+            interrupts += 1;
+            expect((params as Record<string, unknown>)['turnId']).toBe(`turn_${turns}`);
+            if (interrupts === 1) send({ id, error: { code: -32600, message: 'no active turn to interrupt' } });
+            else {
+              send({ id, result: {} });
+              onInterrupt();
+            }
+          }
+        });
+        return stub.proc;
+      },
+    });
+    const session = await driver.startSession({ sessionId: 'codex-stop', cwd: '/tmp', maxTurns: 1 });
+
+    let isSettled = false;
+    const taken = new Promise<void>((resolve) => { onInterrupt = resolve; });
+    const press = new AbortController();
+    const first = session.sendTurn('one', callbacks, press.signal).finally(() => { isSettled = true; });
+    press.abort();
+    const started = stub.received.find(({ method }) => method === 'turn/start');
+    stub.send({ id: started?.['id'], result: { turn: { id: 'turn_1' } } });
+    await taken;
+    expect(isSettled).toBe(false);
+    stub.send({ method: 'turn/completed', params: { threadId: 'thr_1', turn: { id: 'turn_1', status: 'interrupted' } } });
+    expect((await first).cancelled).toBe(true);
+    expect(session.isAlive?.()).toBe(true);
+
+    const takenAgain = new Promise<void>((resolve) => { onInterrupt = resolve; });
+    // A stopped reply does not count toward maxTurns.
+    const second = session.sendTurn('two', callbacks, new AbortController().signal);
+    const stopped = session.interrupt!();
+    await takenAgain;
+    await session.interrupt!({ isForced: true });
+    await stopped;
+    expect((await second).cancelled).toBe(true);
+    expect(session.isAlive?.()).toBe(false);
   });
 
   test('throwing observer callbacks do not kill the Codex app-server transport loop', async () => {

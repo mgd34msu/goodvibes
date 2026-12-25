@@ -37,6 +37,7 @@ import type { ExportRedactionContext } from '@goodvibes/redaction';
 import {
   assertSafeWorkspaceDir,
   assertWithinWorkspace,
+  isPathAtOrInside,
   resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
 import type { PreviewTunnelSession, PreviewTunnelTarget } from './preview-tunnel.ts';
@@ -2343,7 +2344,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
 }
 
 const WORKSPACE_ROOT_PARAM_KEYS = ['cwd', 'workspaceRoot', 'repoRoot', 'worktreePath', 'projectPath', 'root', 'dir', 'directory'] as const;
-const SUBPATH_STRING_PARAM_KEYS = ['filePath', 'targetPath', 'outputPath', 'sourcePath', 'inputPath'] as const;
+const SUBPATH_STRING_PARAM_KEYS = ['filePath', 'oldPath', 'targetPath', 'outputPath', 'sourcePath', 'inputPath'] as const;
 const SUBPATH_ARRAY_PARAM_KEYS = ['paths', 'touchedPaths'] as const;
 
 /**
@@ -2413,9 +2414,12 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
     if (rawTarget.includes('\0')) {
       throw new Error(`Forbidden: ${method} ${fieldLabel} contains invalid NUL byte`);
     }
-    const trimmed = rawTarget.trim();
-    if (method.startsWith('git.') && (trimmed.startsWith(':') || trimmed.startsWith('-'))) {
-      throw new Error(`Forbidden: ${method} ${fieldLabel} git pathspec magic or flag is not permitted for non-admin devices`);
+    if (method.startsWith('git.') && baseWorkspaceRoot !== undefined && !isAbsolute(rawTarget)) {
+      // For Git this is the name of a file, whatever it is: `:x` and `-x` too, and a link by its own name.
+      if (!isPathAtOrInside(resolve(baseWorkspaceRoot, rawTarget), resolve(baseWorkspaceRoot))) {
+        throw new Error(`Forbidden: ${method} ${fieldLabel} path must stay within workspace root`);
+      }
+      return rawTarget;
     }
     let canonicalTarget: string;
     if (baseWorkspaceRoot !== undefined) {
@@ -2446,9 +2450,6 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
       }
     } else {
       canonicalTarget = assertContainedInRegisteredProject(rawTarget, `${method} ${fieldLabel}`);
-    }
-    if (method.startsWith('git.') && (canonicalTarget.startsWith(':') || canonicalTarget.startsWith('-'))) {
-      throw new Error(`Forbidden: ${method} ${fieldLabel} git pathspec magic or flag is not permitted for non-admin devices`);
     }
     return canonicalTarget;
   };

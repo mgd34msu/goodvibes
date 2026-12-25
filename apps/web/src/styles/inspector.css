@@ -75,11 +75,17 @@
 .gv-diff-file-head {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   justify-content: space-between;
+  gap: 2px 8px;
   padding: 7px 10px;
   background: var(--surface);
   border-bottom: 1px solid var(--line);
   font-size: var(--text-xs);
+}
+
+.gv-diff-file-head > .gv-row {
+  margin-left: auto;
 }
 
 .gv-diff-file-toggle {
@@ -91,6 +97,12 @@
   gap: 5px;
   cursor: pointer;
   min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.gv-diff-file-toggle > svg {
+  flex-shrink: 0;
 }
 
 .gv-diff-body {

@@ -24,6 +24,9 @@ export interface DiffFileCardProps {
   readonly isUnstaged: boolean;
   /** Git was not told of the file yet. */
   readonly isNew?: boolean | undefined;
+  /** Not all of its lines are here yet; `onLoadLines` gets them. */
+  readonly isCut?: boolean | undefined;
+  readonly onLoadLines?: ((filePath: string) => void) | undefined;
   readonly hasSendToChat: boolean;
   readonly workspaceRoot?: string | undefined;
   readonly onNotify?: ((msg: string, tone?: 'info' | 'success' | 'error') => void) | undefined;
@@ -45,6 +48,8 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
     isStaged,
     isUnstaged,
     isNew,
+    isCut,
+    onLoadLines,
     hasSendToChat,
     workspaceRoot,
     onNotify,
@@ -106,7 +111,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
           onClick={() => onToggleCollapse(file.path)}
         >
           {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-          <span className="gv-mono">{file.path}</span>
+          <span className="gv-mono">{file.oldPath ? `${file.oldPath} → ${file.path}` : file.path}</span>
         </button>
         <div className="gv-row">
           {isStaged && <span className="gv-pill gv-pill-ok" style={{ fontSize: 10 }}>staged</span>}
@@ -197,7 +202,8 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                   <div className="gv-diff-line hunk gv-row-between" style={{ paddingRight: 6 }}>
                     <span>{hunk.header}</span>
                     <span className="gv-row" style={{ gap: 4 }}>
-                      {diffMode === 'unstaged' && (
+                      {/* A new file is one part, so its own buttons above do the same. */}
+                      {diffMode === 'unstaged' && !isNew && (
                         <button
                           type="button"
                           className="gv-icon-btn"
@@ -230,7 +236,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                           <MessageSquarePlus size={11} />
                         </button>
                       )}
-                      {diffMode !== 'staged' && (
+                      {diffMode !== 'staged' && !isNew && (
                         <button
                           type="button"
                           className="gv-icon-btn"
@@ -282,6 +288,14 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
             );
           })}
           {bottomSpacerPx > 0 && <div style={{ height: bottomSpacerPx }} aria-hidden="true" />}
+          {isCut && (
+            <div className="gv-row-between gv-muted" style={{ padding: '4px 8px', fontSize: 11 }}>
+              <span>There are too many changes to show them all at once.</span>
+              <button type="button" className="gv-btn" style={{ fontSize: 10, padding: '1px 6px' }} onClick={() => onLoadLines?.(file.path)}>
+                Show this file
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

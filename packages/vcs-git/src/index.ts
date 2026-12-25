@@ -22,6 +22,7 @@ import {
   parseStrictGitPointerPath,
   type RepositoryFilters,
 } from './hardening.ts';
+import { findNameBytes, isDamagedName, joinNames, listNameBytes, moveFile, onNames } from './file-names.ts';
 import { findHunkBytes, HUNK_PLACE, readPatchName, writePatchName, type PatchName } from './hunk-patch.ts';
 import { createNestedRepositoryLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 export { buildHardenedGitArgs, buildHardenedGitEnv, GitHardeningError };
@@ -1119,15 +1120,14 @@ export async function getGitChanges(
     const index = join(tmpDir, 'index');
     let opts: GitExecOptions = c;
     if (mode !== 'staged') {
-      const listed = await git(safeCwd, ['--literal-pathspecs', 'ls-files', '--others', '--exclude-standard', '-z', ...where], { ...c, maxOutputBytes: STATUS_LISTING_MAX_OUTPUT_BYTES });
-      // A folder with a repository of its own ends with a slash. A name that is not UTF-8 is damaged by now.
-      const names = listed.stdout.split('\0').filter((name) => name && !name.endsWith('/') && !name.includes('\ufffd'));
+      // A folder with a repository of its own ends with a slash.
+      const names = (await listNameBytes(safeCwd, ['ls-files', '--others', '--exclude-standard', ...where], c)).filter((name) => name.at(-1) !== 0x2f);
       if (names.length > 0) {
         opts = { ...c, env: { GIT_INDEX_FILE: index }, extraRwBinds: [tmpDir] };
         const { gitDir } = discoverRepoLayout(safeCwd);
         if (gitDir && existsSync(join(gitDir, 'index'))) copyFileSync(join(gitDir, 'index'), index);
         const list = join(tmpDir, 'new-files');
-        writeFileSync(list, names.join('\0'));
+        writeFileSync(list, joinNames(names));
         await git(safeCwd, ['--literal-pathspecs', 'add', '--intent-to-add', '--ignore-errors', `--pathspec-from-file=${list}`, '--pathspec-file-nul'], opts);
       }
     }
@@ -2159,17 +2159,11 @@ function isSafeRepoRelativePath(absRoot: string, relPath: string): string | null
   return relCheck;
 }
 
+/**
+ * The path of a file or folder in `absRoot`. Its name can be anything Git allows, also `-x`, `:(top)` or `a\b`: commands
+ * take it with `--literal-pathspecs` and after `--`, so that it is never an option or a pattern.
+ */
 function assertSafeGitPathspec(absRoot: string, rawPath: string, label: string, allowDot = false): string {
-  if (
-    !rawPath
-    || rawPath.startsWith('-')
-    || rawPath.startsWith(':')
-    || /[\0\r\n]/.test(rawPath)
-    || rawPath.includes('\\')
-    || isAbsolute(rawPath)
-  ) {
-    throw new Error(`Invalid ${label}: "${rawPath}"`);
-  }
   if (allowDot && rawPath === '.') {
     return '.';
   }
@@ -2180,13 +2174,11 @@ function assertSafeGitPathspec(absRoot: string, rawPath: string, label: string, 
   return relCheck;
 }
 
-function hasSafeRealAncestors(absRoot: string, relCheck: string): boolean {
-  const parts = relCheck.split('/').filter(Boolean);
-  let cur = absRoot;
-  for (let i = 0; i < parts.length - 1; i += 1) {
-    cur = join(cur, parts[i]!);
+function hasSafeRealAncestors(absRoot: string, relCheck: string | Buffer): boolean {
+  const name = typeof relCheck === 'string' ? Buffer.from(relCheck, 'utf8') : relCheck;
+  for (let at = name.indexOf('/'); at >= 0; at = name.indexOf('/', at + 1)) {
     try {
-      const ancStat = lstatSync(cur);
+      const ancStat = lstatSync(Buffer.concat([Buffer.from(`${absRoot}/`), name.subarray(0, at)]));
       if (ancStat.isSymbolicLink() || !ancStat.isDirectory()) {
         return false;
       }
@@ -2636,7 +2628,9 @@ export async function stageFiles(cwd: string, paths: readonly string[], containm
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const absRoot = resolve(safeCwd);
   const safePaths = paths.map((p) => assertSafeGitPathspec(absRoot, p, 'git path', true));
-  const res = await git(safeCwd, ['--literal-pathspecs', 'add', '--', ...safePaths], pickContainment(containment));
+  const c = pickContainment(containment);
+  const res = await onNames(safeCwd, await findNameBytes(safeCwd, safePaths, c), c, (where, opts) =>
+    git(safeCwd, ['--literal-pathspecs', 'add', ...where], opts));
   if (!res.ok) throw new Error(`git add failed: ${res.stderr}`);
 }
 
@@ -2645,7 +2639,12 @@ export async function unstageFiles(cwd: string, paths: readonly string[], contai
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const absRoot = resolve(safeCwd);
   const safePaths = paths.map((p) => assertSafeGitPathspec(absRoot, p, 'git path', true));
-  const res = await git(safeCwd, ['--literal-pathspecs', 'reset', '--', ...safePaths], pickContainment(containment));
+  const c = pickContainment(containment);
+  await unstageNames(safeCwd, await findNameBytes(safeCwd, safePaths, c), c);
+}
+
+async function unstageNames(cwd: string, names: readonly Buffer[], c: VcsContainmentOptions): Promise<void> {
+  const res = await onNames(cwd, names, c, (where, opts) => git(cwd, ['--literal-pathspecs', 'reset', ...where], opts));
   if (!res.ok) throw new Error(`git reset failed: ${res.stderr}`);
 }
 
@@ -2707,21 +2706,53 @@ export async function commitStaged(cwd: string, message: string, containment?: V
   return { sha: head.stdout.trim(), summary: res.stdout.trim().split('\n')[0] ?? 'Committed' };
 }
 
-export async function revertFileChanges(cwd: string, filePath: string, containment?: VcsContainmentOptions): Promise<void> {
+/** Whether `file` is there, also as a link that leads nowhere. */
+function isThere(file: string | Buffer): boolean {
+  try {
+    lstatSync(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Puts a file back as it is in the last commit. After a rename, `oldPath` is its name there: the file comes back under
+ * that name and the new one goes.
+ */
+export async function revertFileChanges(
+  cwd: string,
+  filePath: string,
+  options?: VcsContainmentOptions & { readonly oldPath?: string | undefined },
+): Promise<void> {
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const absRoot = resolve(safeCwd);
+  const c = pickContainment(options);
   const safePath = assertSafeGitPathspec(absRoot, filePath, 'filePath', false);
+  const oldPath = options?.oldPath !== undefined ? assertSafeGitPathspec(absRoot, options.oldPath, 'oldPath', false) : safePath;
+  const [name, oldName] = await findNameBytes(safeCwd, [safePath, oldPath], c) as [Buffer, Buffer];
+  const fileOf = (bytes: Buffer): Buffer => Buffer.concat([Buffer.from(`${absRoot}/`), bytes]);
+  const checkOut = (source: readonly string[], bytes: Buffer): ReturnType<typeof git> => onNames(safeCwd, [bytes], c, (where, opts) =>
+    git(safeCwd, ['--literal-pathspecs', 'checkout', ...source, ...where], opts));
+  const { gitDir } = discoverRepoLayout(safeCwd);
+  const kept = gitDir !== undefined ? join(gitDir, `gv-revert-${randomUUID()}`) : undefined;
+  if (oldPath !== safePath) {
+    await revertRename({ cwd: safeCwd, absRoot, path: safePath, oldPath, name, file: fileOf(name), oldFile: fileOf(oldName), kept, c, bringBack: async () => {
+      const res = await checkOut(['HEAD'], oldName);
+      // After two renames the name in between is only staged.
+      return res.ok ? res : await checkOut([], oldName);
+    } });
+    return;
+  }
   // Git clears a folder out of the way of a file it brings back, with any repository in it.
   if (isRepositoryDir(join(absRoot, safePath)) || findRepositoriesBelow(absRoot, safePath).length > 0) {
-    const kind = await git(safeCwd, ['cat-file', '-t', `HEAD:./${safePath}`], pickContainment(containment));
+    const kind = await git(safeCwd, ['cat-file', '-t', `HEAD:./${safePath}`], c);
     if (kind.stdout.trim() !== 'tree') {
       throw new Error(`Revert failed: "${safePath}" is now a folder with a repository in it. Move that folder away first.`);
     }
   }
   // Git deletes the file before it writes the old one. When a filter then fails, the file would be gone for good.
-  const file = join(absRoot, safePath);
-  const { gitDir } = discoverRepoLayout(safeCwd);
-  const kept = gitDir !== undefined ? join(gitDir, `gv-revert-${randomUUID()}`) : undefined;
+  const file = fileOf(name);
   let isKept = false;
   try {
     if (kept !== undefined && lstatSync(file).isFile()) {
@@ -2732,23 +2763,73 @@ export async function revertFileChanges(cwd: string, filePath: string, containme
     // The file is not there, or the Git folder lies on another disk.
   }
   try {
-    const res = await git(safeCwd, ['--literal-pathspecs', 'checkout', 'HEAD', '--', safePath], pickContainment(containment));
+    const res = await checkOut(['HEAD'], name);
     if (!res.ok) {
-      if (kept !== undefined && isKept && !existsSync(file)) {
+      if (kept !== undefined && isKept && !isThere(file)) {
         renameSync(kept, file);
         isKept = false;
       }
-      throw new Error(`Revert failed: ${/invalid reference: HEAD/.test(res.stderr) ? 'there is no commit yet to go back to.' : res.stderr}`);
+      throw new Error(describeRevertError(safePath, res.stderr));
     }
   } finally {
     if (kept !== undefined && isKept) rmSync(kept, { force: true });
   }
 }
 
+function describeRevertError(path: string, stderr: string): string {
+  if (/invalid reference: HEAD/.test(stderr)) return 'Revert failed: there is no commit yet to go back to.';
+  if (/did not match any file/.test(stderr)) return `"${path}" is new, so Git has no copy to go back to. Delete the file yourself if you don't want it.`;
+  return `Revert failed: ${stderr}`;
+}
+
+/** Puts a renamed file back under its old name. The new file is kept aside until that is done. */
+async function revertRename(input: {
+  readonly cwd: string;
+  readonly absRoot: string;
+  readonly path: string;
+  readonly oldPath: string;
+  readonly name: Buffer;
+  readonly file: Buffer;
+  readonly oldFile: Buffer;
+  readonly kept: string | undefined;
+  readonly c: VcsContainmentOptions;
+  readonly bringBack: () => ReturnType<typeof git>;
+}): Promise<void> {
+  const { cwd, absRoot, path, oldPath, name, file, oldFile, kept, c, bringBack } = input;
+  if (kept === undefined) throw new Error(`Not a git repository: "${cwd}"`);
+  const wasThere = isThere(file);
+  if (wasThere) {
+    if (!hasSafeRealAncestors(absRoot, name)) throw new Error(`Invalid filePath: "${path}"`);
+    if (lstatSync(file).isDirectory()) throw new Error(`Revert failed: "${path}" is a folder now.`);
+    moveFile(file, kept);
+    // The old name can be that of the folder the file was moved into.
+    removeEmptyParentDirs(absRoot, path);
+  }
+  try {
+    if (isThere(oldFile)) {
+      throw new Error(`Revert failed: there is something new at "${oldPath}". Move it away first, so that the file can go back there.`);
+    }
+    const res = await bringBack();
+    if (!res.ok) throw new Error(describeRevertError(oldPath, res.stderr));
+    await unstageNames(cwd, [name], c);
+  } catch (err) {
+    if (wasThere) {
+      try {
+        mkdirSync(file.subarray(0, file.lastIndexOf('/')), { recursive: true });
+        moveFile(kept, file);
+      } catch {
+        throw new Error(`${err instanceof Error ? err.message : String(err)}\n"${path}" is kept as ${kept}.`);
+      }
+    }
+    throw err;
+  }
+  rmSync(kept, { force: true });
+}
+
 function assertSafeRelativePatchPath({ path, exact }: PatchName): string {
   // Without a mark where the name ends, `git apply` could take a tab, a space at the end or a quote for something else.
-  const isUnclear = !exact && (/[\x00-\x1f\x7f"]/.test(path) || path !== path.trim());
-  if (isUnclear || /[\0\r\n\\]/.test(path)) {
+  const isUnclear = !exact && (/[\x00-\x1f\x7f"\\]/.test(path) || path !== path.trim());
+  if (isUnclear || path.includes('\0')) {
     throw new Error(`Unsafe hunk patch target path: "${path}"`);
   }
   for (const seg of path.split('/')) {
@@ -2807,8 +2888,9 @@ async function applyValidatedSingleHunk(
     }
   }
 
-  const canonicalOldLine = oldPath !== null ? `--- ${writePatchName(`a/${path}`)}` : '--- /dev/null';
-  const canonicalNewLine = newPath !== null ? `+++ ${writePatchName(`b/${path}`)}` : '+++ /dev/null';
+  const name = (newName ?? oldName)!;
+  const canonicalOldLine = oldPath !== null ? `--- ${writePatchName('a/', name)}` : '--- /dev/null';
+  const canonicalNewLine = newPath !== null ? `+++ ${writePatchName('b/', name)}` : '+++ /dev/null';
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const gitDirRes = await git(safeCwd, ['rev-parse', '--git-dir'], c);
   if (!gitDirRes.ok || gitDirRes.truncated) {
@@ -2821,7 +2903,7 @@ async function applyValidatedSingleHunk(
     throw new Error(`Invalid git directory: "${gitDir}"`);
   }
   if (oldPath === null && !applyArgs.includes('--cached')
-    && !(await git(safeCwd, ['--literal-pathspecs', 'ls-files', '--error-unmatch', '--', path], c)).ok) {
+    && !(await listNameBytes(safeCwd, ['ls-files', '--cached', ...(isDamagedName(path) ? [] : ['--', path])], c)).some((known) => known.equals(name.bytes))) {
     throw new Error(`${actionLabel} failed: "${path}" is a new file that Git has no copy of. Delete it yourself if you do not want it.`);
   }
   const patchPath = join(gitDir, `gv-hunk-${randomUUID()}.patch`);
@@ -2833,7 +2915,8 @@ async function applyValidatedSingleHunk(
       let found: Buffer | undefined;
       for (const mode of shownIn) {
         const paths = oldPath !== null && oldPath !== path ? [oldPath, path] : [path];
-        const shown = await git(safeCwd, [...DIFF_ARGS, `--output=${patchPath}`, ...DIFF_MODE_ARGS[mode], '--', ...paths], { ...c, extraRwBinds: [gitDir] });
+        const where = paths.some(isDamagedName) ? [] : ['--', ...paths];
+        const shown = await git(safeCwd, [...DIFF_ARGS, `--output=${patchPath}`, ...DIFF_MODE_ARGS[mode], ...where], { ...c, extraRwBinds: [gitDir] });
         found = shown.ok ? findHunkBytes(readFileSync(patchPath), place, bodyLines) : undefined;
         if (found) break;
       }
@@ -3055,9 +3138,9 @@ export function createVcsGitModule(options?: {
       ctx.registerRpc({
         method: 'git.revertFile',
         riskClass: 'write',
-        description: 'Revert unstaged changes to a tracked file back to HEAD',
-        inputSchema: z.object({ cwd: z.string().min(1), filePath: z.string().min(1) }),
-        handler: async (input) => { await revertFileChanges(input.cwd, input.filePath, containment); return { ok: true }; },
+        description: 'Put a tracked file back as it is in the last commit. After a rename also give oldPath: the file comes back under that name and filePath goes',
+        inputSchema: z.object({ cwd: z.string().min(1), filePath: z.string().min(1), oldPath: z.string().min(1).optional() }),
+        handler: async (input) => { await revertFileChanges(input.cwd, input.filePath, { ...containment, oldPath: input.oldPath }); return { ok: true }; },
       });
       ctx.registerRpc({
         method: 'git.revertHunk',

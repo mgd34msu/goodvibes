@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { redactExportText, redactLocalText, redactValue } from './index.ts';
+import { redactExportText, redactLocalText, redactValue, StreamingSecretScrubber } from './index.ts';
 
 describe('@goodvibes/redaction 3-tier policy', () => {
   test('local tier keeps normal truncated JSON, Rust lifetimes, and /home/<user> intact while masking secrets & cards', () => {
@@ -1016,5 +1016,29 @@ describe('@goodvibes/redaction 3-tier policy', () => {
     // Genuine standalone payment card numbers are still redacted
     const realCard = ['4111', '1111', '1111', '1111'].join('');
     expect(redactLocalText(`card=${realCard}`)).toBe('card=[REDACTED_CARD]');
+  });
+
+  test('hides the whole value behind every usual name of a secret, streamed as well, and leaves other names alone', () => {
+    const password = ['Tr0ub', '}4dor', ',x;', 'end]9'].join('');
+    const key = ['q8ZkP1mV7', 'tRw3Yx9L', 'n2Bc5Hd0aEw='].join('');
+    const streamed = (text: string): string => {
+      const scrubber = new StreamingSecretScrubber();
+      return [...text].map((ch) => scrubber.push(ch)).join('') + scrubber.flush();
+    };
+    const lines = [
+      ...['DB_PASSWORD', 'DB_PASS', 'SMTP_PASS', 'MYSQL_PWD', 'PASSWORD_OLD', 'JWT_SECRET_2'].map((name) => [`${name}=`, password]),
+      ...['AWS_SECRET_ACCESS_KEY', 'SECRET_KEY_BASE', 'ENCRYPTION_KEY', 'APP_KEY'].map((name) => [`${name}=`, key]),
+      ['password: ', password], ['secretAccessKey = ', key], ['Server=db;Uid=sa;Pwd=', password],
+    ];
+    for (const [name, value] of lines) {
+      expect(redactLocalText(`${name}${value}\nPORT=1`)).toBe(`${name}[REDACTED]\nPORT=1`);
+      expect(streamed(`${name}${value}\nPORT=1`)).toBe(`${name}[REDACTED]\nPORT=1`);
+    }
+    expect(redactValue({ smtpPass: password, env: [{ name: 'APP_KEY', value: key }] }, 'local')).toEqual({
+      smtpPass: '[REDACTED]',
+      env: [{ name: 'APP_KEY', value: '[REDACTED]' }],
+    });
+    const plain = 'PWD=/home/me/app2\nTOKEN_LIMIT=4096\n12 pass: ok\ncacheKey: "user:42:profile"\nPASSWORD_FILE=/run/secrets/db\ncompass=north99\n';
+    expect(redactLocalText(plain)).toBe(plain);
   });
 });

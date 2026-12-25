@@ -1,4 +1,4 @@
-import { endsSurroundingText } from './assignments.ts';
+import { findNameBeforeGap, findOpenAssignment, isInsideQuotedValue, unquotedStep, type UnquotedState } from './assignments.ts';
 import { findPaymentCardTailHoldStart } from './card-numbers.ts';
 import {
   isPayloadBearingAnsiIntroducer,
@@ -266,21 +266,6 @@ const ACTIVE_AUTH_COOKIE_LINE_RE =
 const ACTIVE_AUTH_COOKIE_SPACE_TAIL_RE =
   /\b((?:proxy-)?authorization|(?:set-)?cookie)[ \t]*:([ \t]*)$/i;
 
-const ASSIGN_KEY_SRC =
-  '(?:\\\\?["\'])?(?:[A-Za-z0-9_-]{0,48}[_-])?(?:api[_-]?key|password|passwd|passphrase|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key|signing[_-]?key|(?:set[_-])?cookie|(?:proxy[_-])?authorization|credentials?|secret|token)\\b(?:\\\\?["\'])?';
-const ASSIGN_PREFIX_DELIM_SRC = `${ASSIGN_KEY_SRC}\\s*[!?]?[:=]{1,3}[>~]?`;
-const ASSIGN_PREFIX_SRC = `${ASSIGN_PREFIX_DELIM_SRC}\\s*`;
-const QUOTED_NAME_RE = /["']\s*[:=][:=>~\s]*$/;
-
-const ACTIVE_ASSIGN_DQUOTE_RE = new RegExp(`${ASSIGN_PREFIX_SRC}("(?:\\\\[\\s\\S]|[^"\\\\])*\\\\?)$`, 'i');
-const ACTIVE_ASSIGN_SQUOTE_RE = new RegExp(`${ASSIGN_PREFIX_SRC}('(?:\\\\[\\s\\S]|[^'\\\\])*\\\\?)$`, 'i');
-const ACTIVE_ASSIGN_TEMPLATE_RE = new RegExp(`${ASSIGN_PREFIX_SRC}(\`(?:\\\\[\\s\\S]|[^\`\\\\\\n])*\\\\?)$`, 'i');
-const ACTIVE_ASSIGN_UNQUOTED_RE = new RegExp(`${ASSIGN_PREFIX_SRC}([^\\s,;}\\]"'][^\\s,;}\\]]*)$`, 'i');
-const ACTIVE_ASSIGN_SPACE_TAIL_RE = new RegExp(`${ASSIGN_PREFIX_DELIM_SRC}(\\s*)$`, 'i');
-const ACTIVE_ASSIGN_PRE_DELIM_SPACE_TAIL_RE = new RegExp(`(${ASSIGN_KEY_SRC})(\\s{64,})$`, 'i');
-const QUOTED_ASSIGN_OPEN_RE = new RegExp(`${ASSIGN_PREFIX_SRC}(["'])`, 'gi');
-const ESCAPED_QUOTED_ASSIGN_OPEN_RE = new RegExp(`${ASSIGN_PREFIX_SRC}(\\\\["'])`, 'gi');
-
 const CVV_DELIM_KEY_SRC =
   '(?:\\\\?["\'])?(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{0,48}[_-])?(?:cvv2?|cvc2?|csc|security[\\s_-]?code|card[\\s_-]?code)\\b(?:\\\\?["\'])?';
 const CVV_CAMEL_KEY_SRC =
@@ -294,141 +279,6 @@ const ACTIVE_CVV_DELIM_SPACE_TAIL_RE = new RegExp(`${CVV_DELIM_PREFIX_DELIM_SRC}
 const ACTIVE_CVV_CAMEL_SPACE_TAIL_RE = new RegExp(`${CVV_CAMEL_PREFIX_DELIM_SRC}(\\s*)$`);
 const ACTIVE_CVV_DELIM_PRE_DELIM_SPACE_TAIL_RE = new RegExp(`${CVV_DELIM_KEY_SRC}(\\s{64,})$`, 'i');
 const ACTIVE_CVV_CAMEL_PRE_DELIM_SPACE_TAIL_RE = new RegExp(`${CVV_CAMEL_KEY_SRC}(\\s{64,})$`);
-
-/** False when the quote at `valStart` only ends the text the name stands in (`'Password: '`). */
-function opensValue(context: string, matchStart: number, valStart: number, quote: string): boolean {
-  // What comes after the quote decides it, so at the very end it counts as open.
-  if (valStart + quote.length >= context.length || QUOTED_NAME_RE.test(context.slice(matchStart, valStart))) return true;
-  const nameStart = matchStart + /^(?:\\?["'])?/.exec(context.slice(matchStart, matchStart + 2))![0].length;
-  return !endsSurroundingText(context, nameStart, valStart, quote);
-}
-
-/** The quoted value still open at the end of `context`. */
-function findActiveQuotedAssign(re: RegExp, context: string): { readonly matchStart: number; readonly value: string } | null {
-  const match = re.exec(context);
-  if (!match) return null;
-  const value = match[1]!;
-  return opensValue(context, match.index, context.length - value.length, value[0]!) ? { matchStart: match.index, value } : null;
-}
-
-/**
- * Linear O(N) detector for an unclosed backslash-escaped quoted credential assignment
- * (`\"password\":\"...` or `\'password\':\'...`) extending to the end of `context`.
- */
-function findActiveEscapedQuotedAssign(
-  context: string,
-): {
-  readonly matchStart: number;
-  readonly valStart: number;
-  readonly quote: '"' | "'";
-  readonly trailingBackslashes: number;
-} | null {
-  ESCAPED_QUOTED_ASSIGN_OPEN_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = ESCAPED_QUOTED_ASSIGN_OPEN_RE.exec(context)) !== null) {
-    const matchStart = match.index;
-    const valStart = matchStart + match[0].length - 2;
-    const escQuote = match[1]![1] as '"' | "'";
-    if (!opensValue(context, matchStart, valStart, match[1]!)) continue;
-    let i = valStart + 2;
-    let backslashes = 0;
-    let closed = false;
-    while (i < context.length) {
-      const ch = context[i]!;
-      if (ch === '\\') {
-        backslashes += 1;
-        i += 1;
-        continue;
-      }
-      if (ch === escQuote) {
-        const k = backslashes;
-        backslashes = 0;
-        if ((k & 1) === 0 || (k & 3) === 1) {
-          closed = true;
-          ESCAPED_QUOTED_ASSIGN_OPEN_RE.lastIndex = i + 1;
-          break;
-        }
-        i += 1;
-        continue;
-      }
-      backslashes = 0;
-      i += 1;
-    }
-    if (!closed) {
-      return { matchStart, valStart, quote: escQuote, trailingBackslashes: backslashes };
-    }
-  }
-  return null;
-}
-
-/**
- * Returns true iff `targetIdxInCtx` lies strictly inside a (closed or unclosed)
- * quoted or backslash-escaped quoted credential assignment in `context`, so embedded
- * `Cookie:`/`Authorization:` lines or PEM headers inside a multiline quoted secret
- * do not prematurely terminate or fragment the surrounding quoted credential redaction.
- */
-function isInsideQuotedCredentialAssignment(context: string, targetIdxInCtx: number): boolean {
-  if (targetIdxInCtx <= 0) return false;
-  QUOTED_ASSIGN_OPEN_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = QUOTED_ASSIGN_OPEN_RE.exec(context)) !== null) {
-    const openQuoteIdx = match.index + match[0].length - 1;
-    if (openQuoteIdx >= targetIdxInCtx) break;
-    const quote = match[1]!;
-    if (!opensValue(context, match.index, openQuoteIdx, quote)) continue;
-    let i = openQuoteIdx + 1;
-    let closed = false;
-    while (i < context.length) {
-      const ch = context[i]!;
-      if (ch === '\\') {
-        i += 2;
-        continue;
-      }
-      if (ch === quote) {
-        closed = true;
-        if (i >= targetIdxInCtx) return true;
-        QUOTED_ASSIGN_OPEN_RE.lastIndex = i + 1;
-        break;
-      }
-      i += 1;
-    }
-    if (!closed) return true;
-  }
-  ESCAPED_QUOTED_ASSIGN_OPEN_RE.lastIndex = 0;
-  while ((match = ESCAPED_QUOTED_ASSIGN_OPEN_RE.exec(context)) !== null) {
-    const openQuoteIdx = match.index + match[0].length - 2;
-    if (openQuoteIdx >= targetIdxInCtx) break;
-    const escQuote = match[1]![1] as '"' | "'";
-    if (!opensValue(context, match.index, openQuoteIdx, match[1]!)) continue;
-    let i = openQuoteIdx + 2;
-    let backslashes = 0;
-    let closed = false;
-    while (i < context.length) {
-      const ch = context[i]!;
-      if (ch === '\\') {
-        backslashes += 1;
-        i += 1;
-        continue;
-      }
-      if (ch === escQuote) {
-        const k = backslashes;
-        backslashes = 0;
-        if ((k & 1) === 0 || (k & 3) === 1) {
-          closed = true;
-          if (i >= targetIdxInCtx) return true;
-          ESCAPED_QUOTED_ASSIGN_OPEN_RE.lastIndex = i + 1;
-          break;
-        }
-        i += 1;
-        continue;
-      }
-      backslashes = 0;
-      i += 1;
-    }
-    if (!closed) return true;
-  }
-  return false;
-}
 
 function sliceLastLine(text: string): { readonly line: string; readonly offset: number } {
   const lastLf = text.lastIndexOf('\n');
@@ -445,12 +295,12 @@ function isAlphaNum(code: number): boolean {
   );
 }
 
-function hasOddTrailingBackslashes(text: string): boolean {
+function trailingBackslashes(text: string): number {
   let count = 0;
   for (let i = text.length - 1; i >= 0 && text.charCodeAt(i) === 92; i -= 1) {
     count += 1;
   }
-  return (count & 1) === 1;
+  return count;
 }
 
 function commonPrefixLength(a: string, b: string): number {
@@ -466,8 +316,9 @@ type SwallowMode =
   | { readonly kind: 'line' }
   | { readonly kind: 'char_class'; readonly test: (ch: string) => boolean }
   | { readonly kind: 'quoted'; readonly quote: '"' | "'" | '`'; escaped: boolean }
+  | { readonly kind: 'triple_quoted'; readonly quote: '"' | "'" }
   | { readonly kind: 'escaped_quoted'; readonly quote: '"' | "'"; backslashes: number }
-  | { readonly kind: 'unquoted_assign' }
+  | { readonly kind: 'unquoted_assign'; readonly state: UnquotedState }
   | { readonly kind: 'await_ws_value'; readonly syntheticPrefix: string; readonly horizontalOnly: boolean };
 
 export interface StreamingSecretScrubberOptions {
@@ -571,7 +422,7 @@ export class StreamingSecretScrubber {
       PEM_BEGIN_GLOBAL_RE.lastIndex = 0;
       let pemCandidate: RegExpExecArray | null;
       while ((pemCandidate = PEM_BEGIN_GLOBAL_RE.exec(scanPending)) !== null) {
-        if (!isInsideQuotedCredentialAssignment(scanContext, scanLookbehind.length + pemCandidate.index)) {
+        if (!isInsideQuotedValue(scanContext, scanLookbehind.length + pemCandidate.index)) {
           standalonePemMatch = pemCandidate;
           break;
         }
@@ -921,14 +772,31 @@ export class StreamingSecretScrubber {
             return { emitted: '', after: '' };
           }
         }
-        const ch = input[i]!;
-        if (/\s/.test(ch) || ch === ',' || ch === ';' || ch === '}' || ch === ']' || ch === '\x07') {
+        const isComma = input[i] === ',' || input[i] === ';';
+        const step = input[i] === '\x07' ? 'end' : unquotedStep(input, i, mode.state);
+        if (step === 'open' || (isComma && step === 'end' && i + 1 >= input.length)) {
+          this.swallowAnsiCarry = input.slice(i);
+          return { emitted: '', after: '' };
+        }
+        if (step === 'end') {
           this.swallowMode = null;
           return { emitted: '', after: input.slice(i) };
         }
         i += 1;
       }
       return { emitted: '', after: '' };
+    }
+
+    if (mode.kind === 'triple_quoted') {
+      const closing = mode.quote.repeat(3);
+      const close = input.indexOf(closing);
+      if (close === -1) {
+        this.swallowAnsiCarry = input.slice(input.length - /["']{0,2}$/.exec(input)![0].length);
+        return { emitted: '', after: '' };
+      }
+      this.swallowMode = null;
+      this.appendLookbehind(closing);
+      return { emitted: closing, after: input.slice(close + 3) };
     }
 
     if (mode.kind === 'await_ws_value') {
@@ -1075,7 +943,7 @@ export class StreamingSecretScrubber {
     if (!m) return null;
     const headerStartInCtx = lineOffset + m.index;
     // Never prematurely exit a surrounding multiline quoted credential assignment on an embedded header line.
-    if (isInsideQuotedCredentialAssignment(context, headerStartInCtx)) return null;
+    if (isInsideQuotedValue(context, headerStartInCtx)) return null;
     const prefix = m[1]!;
     const value = m[2]!;
     // Only enter streaming line-header mode if the value starts within or extends through `scanPending`
@@ -1235,26 +1103,10 @@ export class StreamingSecretScrubber {
     }
 
     // 9. Inline credential assignment value & whitespace-tail candidates
-    const assignSpaceTail = ACTIVE_ASSIGN_SPACE_TAIL_RE.exec(context);
-    if (assignSpaceTail && assignSpaceTail[1] !== undefined) {
-      holdMatchValueOrKeyword(assignSpaceTail, assignSpaceTail[1]);
-    }
-    const assignPreDelimSpaceTail = ACTIVE_ASSIGN_PRE_DELIM_SPACE_TAIL_RE.exec(context);
-    if (assignPreDelimSpaceTail && assignPreDelimSpaceTail[2]) {
-      holdMatchValueOrKeyword(assignPreDelimSpaceTail, assignPreDelimSpaceTail[2]);
-    }
-    const escQuotedMatch = findActiveEscapedQuotedAssign(context);
-    if (escQuotedMatch) {
-      holdValueOrKeyword(escQuotedMatch.matchStart, escQuotedMatch.valStart);
-    }
-    for (const quotedRe of [ACTIVE_ASSIGN_DQUOTE_RE, ACTIVE_ASSIGN_SQUOTE_RE, ACTIVE_ASSIGN_TEMPLATE_RE]) {
-      const quoted = findActiveQuotedAssign(quotedRe, context);
-      if (quoted) holdValueOrKeyword(quoted.matchStart, context.length - quoted.value.length);
-    }
-    const uqMatch = ACTIVE_ASSIGN_UNQUOTED_RE.exec(context);
-    if (uqMatch && uqMatch[1]) {
-      holdMatchValueOrKeyword(uqMatch, uqMatch[1]);
-    }
+    const assignment = findOpenAssignment(context);
+    if (assignment) holdValueOrKeyword(assignment.nameStart, assignment.valueStart);
+    const nameBeforeGap = findNameBeforeGap(context);
+    if (nameBeforeGap) holdValueOrKeyword(nameBeforeGap.nameStart, nameBeforeGap.gapStart);
 
     // 10. Inline CVV / CVC / CSC value & whitespace-tail candidates
     const cvvDelimPreDelimSpaceTail = ACTIVE_CVV_DELIM_PRE_DELIM_SPACE_TAIL_RE.exec(context);
@@ -1354,20 +1206,10 @@ export class StreamingSecretScrubber {
     if (basicWs && basicWs[1]) {
       return enterWhitespaceWait(context.length - basicWs[1].length, 'Basic ', false);
     }
-    const assignWs = ACTIVE_ASSIGN_SPACE_TAIL_RE.exec(context);
-    if (assignWs && assignWs[1] !== undefined) {
-      return enterWhitespaceWait(context.length - assignWs[1].length, 'secret=', false);
-    }
-    const assignPreDelimWs = ACTIVE_ASSIGN_PRE_DELIM_SPACE_TAIL_RE.exec(context);
-    if (assignPreDelimWs && assignPreDelimWs[1] && assignPreDelimWs[2]) {
-      const key = assignPreDelimWs[1];
-      const syntheticPrefix = /^(?:set-)?cookie$/i.test(key)
-        ? 'Cookie '
-        : /^(?:proxy-)?authorization$/i.test(key)
-          ? 'Authorization '
-          : 'secret ';
-      return enterWhitespaceWait(context.length - assignPreDelimWs[2].length, syntheticPrefix, false);
-    }
+    const assignment = findOpenAssignment(context);
+    if (assignment?.kind === 'gap') return enterWhitespaceWait(assignment.valueStart, `${assignment.name}=`, false);
+    const nameBeforeGap = findNameBeforeGap(context);
+    if (nameBeforeGap) return enterWhitespaceWait(nameBeforeGap.gapStart, `${nameBeforeGap.name} `, false);
     const cvvDelimPreDelimWs = ACTIVE_CVV_DELIM_PRE_DELIM_SPACE_TAIL_RE.exec(context);
     if (cvvDelimPreDelimWs && cvvDelimPreDelimWs[1]) {
       return enterWhitespaceWait(context.length - cvvDelimPreDelimWs[1].length, 'cvv ', false);
@@ -1386,39 +1228,32 @@ export class StreamingSecretScrubber {
     }
 
     // 1. Oversized inline quoted/escaped-quoted/unquoted credential assignment
-    const escQ = findActiveEscapedQuotedAssign(context);
-    if (escQ) {
-      const pre = flushPrefixBefore(escQ.valStart);
-      const quotePrefix = escQ.quote === '"' ? '\\"' : "\\'";
-      const replacement = `${quotePrefix}[REDACTED]`;
+    if (assignment?.isHidden) {
+      const { valueStart, kind } = assignment;
+      const pre = flushPrefixBefore(valueStart);
+      const first = context[valueStart]!;
+      const opening = kind === 'triple' ? first.repeat(3) : kind === 'escaped' ? context.slice(valueStart, valueStart + 2) : kind === 'unquoted' ? '' : first;
+      const replacement = `${opening}[REDACTED]`;
+      const value = context.slice(valueStart + opening.length);
+      const backslashes = trailingBackslashes(value);
       this.redactedAny = true;
       this.appendLookbehind(replacement);
       this.pending = '';
-      this.swallowMode = { kind: 'escaped_quoted', quote: escQ.quote, backslashes: escQ.trailingBackslashes };
       this.swallowAnsiCarry = trailingIncompleteAnsi;
-      return pre + replacement;
-    }
-    for (const [quotedRe, quote] of [[ACTIVE_ASSIGN_DQUOTE_RE, '"'], [ACTIVE_ASSIGN_SQUOTE_RE, "'"], [ACTIVE_ASSIGN_TEMPLATE_RE, '`']] as const) {
-      const quoted = findActiveQuotedAssign(quotedRe, context);
-      if (!quoted) continue;
-      const pre = flushPrefixBefore(context.length - quoted.value.length);
-      const replacement = `${quote}[REDACTED]`;
-      this.redactedAny = true;
-      this.appendLookbehind(replacement);
-      this.pending = '';
-      this.swallowMode = { kind: 'quoted', quote, escaped: hasOddTrailingBackslashes(quoted.value) };
-      this.swallowAnsiCarry = trailingIncompleteAnsi;
-      return pre + replacement;
-    }
-    const uq = ACTIVE_ASSIGN_UNQUOTED_RE.exec(context);
-    if (uq && uq[1]) {
-      const pre = flushPrefixBefore(context.length - uq[1].length);
-      const replacement = '[REDACTED]';
-      this.redactedAny = true;
-      this.appendLookbehind(replacement);
-      this.pending = '';
-      this.swallowMode = { kind: 'unquoted_assign' };
-      this.swallowAnsiCarry = trailingIncompleteAnsi;
+      switch (kind) {
+        case 'escaped':
+          this.swallowMode = { kind: 'escaped_quoted', quote: opening[1] as '"' | "'", backslashes };
+          break;
+        case 'triple':
+          this.swallowMode = { kind: 'triple_quoted', quote: first as '"' | "'" };
+          this.swallowAnsiCarry = /["']{0,2}$/.exec(value)![0] + trailingIncompleteAnsi;
+          break;
+        case 'unquoted':
+          this.swallowMode = { kind: 'unquoted_assign', state: assignment.state ?? { inBrackets: false, depth: 0 } };
+          break;
+        default:
+          this.swallowMode = { kind: 'quoted', quote: first as '"' | "'" | '`', escaped: (backslashes & 1) === 1 };
+      }
       return pre + replacement;
     }
 

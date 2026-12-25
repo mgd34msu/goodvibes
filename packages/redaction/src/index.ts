@@ -1,7 +1,8 @@
 import { types as utilTypes } from 'node:util';
 import { collectAssignmentSpans } from './assignments.ts';
 import { collectPaymentCardSpans } from './card-numbers.ts';
-import { headerReferenceEnd } from './references.ts';
+import { isSecretContent, nameStrength } from './credential-names.ts';
+import { headerReferenceEnd, isEmptyContent } from './references.ts';
 import { applySpans, mergeSpanIntervals, mergeSpans, overlapsMergedIntervals, type Interval, type RedactionSpan } from './spans.ts';
 
 /**
@@ -946,6 +947,19 @@ function splitKeyWords(key: string): string[] {
     .filter(Boolean);
 }
 
+/** `DB_PASS` of `env.DB_PASS`. */
+function leafName(key: string): string {
+  return key.split(/[.[\]/:\s]+/).filter(Boolean).at(-1) ?? '';
+}
+
+/** Whether a value is secret by its look, where its name alone does not tell for certain. */
+function isLikelySecret(key: string, value: unknown): boolean {
+  if (typeof value !== 'string' || value === '') return false;
+  const name = leafName(key);
+  const strength = nameStrength(name);
+  return strength !== undefined && !isEmptyContent(value) && isSecretContent(strength, name, value);
+}
+
 function classifyKey(
   key: string,
   pathPrefix: readonly string[],
@@ -969,7 +983,7 @@ function classifyKey(
     }
   }
   const flat = normalizeToken(key);
-  if (SECRET_KEY_TOKENS.has(flat)) return 'secret';
+  if (SECRET_KEY_TOKENS.has(flat) || nameStrength(leafName(key)) === 'always') return 'secret';
   if (tier !== 'local' && ((leaf && PROFILE_KEY_TOKENS.has(leaf)) || (lastWord && PROFILE_KEY_TOKENS.has(lastWord)) || (lastTwoWords && PROFILE_KEY_TOKENS.has(lastTwoWords)))) {
     return 'profile';
   }
@@ -1194,6 +1208,7 @@ function redactValueInternal(
 
     let siblingSecret = false;
     let siblingProfile = false;
+    const siblingNames: string[] = [];
     const siblingPrefixes: string[][] = [];
     for (const k of keys) {
       const norm = normalizeToken(k);
@@ -1211,6 +1226,7 @@ function redactValueInternal(
           break;
         }
         if (kind === 'profile') siblingProfile = true;
+        siblingNames.push(v);
         const parts = v.split(/[.\[\]\/:]+/).filter(Boolean);
         if (parts.length > 0 && siblingPrefixes.length < 10) siblingPrefixes.push(parts);
       }
@@ -1247,7 +1263,10 @@ function redactValueInternal(
         safeVal = '[REDACTED]';
       } else {
         const v = prop.value;
-        if (keyRedacted || directKind === 'secret' || (siblingSecret && isSiblingVal)) {
+        if (
+          keyRedacted || directKind === 'secret' || isLikelySecret(k, v)
+          || (isSiblingVal && (siblingSecret || siblingNames.some((name) => isLikelySecret(name, v))))
+        ) {
           budget.nodes += 1;
           safeVal = '[REDACTED]';
         } else if (directKind === 'profile' || (siblingProfile && isSiblingVal)) {

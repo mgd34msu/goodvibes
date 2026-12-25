@@ -1,3 +1,5 @@
+import { splitNameWords } from './credential-names.ts';
+
 /**
  * Tells what stands behind a credential's name: a value that has to be hidden, or something that gives nothing away,
  * such as `config.dbPassword`, `getToken()`, `${TOKEN}`, `{{token}}` or `string`.
@@ -69,6 +71,9 @@ const TYPE_RE = new RegExp(
   `^[&*?]{0,2}(?:'[a-z]+)?(?:(?:Promise|Array|Option|Optional|Record|Map|Set|List|Vec|Result|Partial|Readonly|ReadonlyArray|Box|Arc|Rc|Union|Dict|Sequence|Callable|Awaited|ReturnType|Pick|Omit|Literal|Annotated|SecretBox|Secret)[<\\[]|${TYPE_WORD_SRC}(?:$|[\\[|?>)\`]|\\(\\d+\\)))`,
 );
 
+/** `"token":{"type":"string",...}`: what a JSON schema says of a field. */
+const SCHEMA_RE = /^\{\\?"(?:type\\?":(?:\\?"(?:string|number|integer|boolean|object|array|null)\\?"|$)|(?:description|title|\$ref|anyOf|oneOf|allOf)\\?":)/;
+
 /** Words before an expression that starts only after the next space. */
 const LEADING_WORDS: ReadonlySet<string> = new Set([
   'await', 'new', 'typeof', 'async', 'function', 'void', 'not', 'yield', 'lambda', 'if', 'case', 'match', 'switch', 'fn', 'func', 'keyof', 'readonly',
@@ -78,15 +83,6 @@ const ENVIRONMENT_RE =
   /^(?:process\.env|import\.meta\.env|os\.environ|Deno\.env|Bun\.env|std::env|env::var|System\.getenv|System\.getProperty|os\.getenv|os\.Getenv|getenv|ENV|env|environ|\$_(?:ENV|SERVER))(?=[.[(?!:])/;
 
 const SCHEME_RE = /(?:Bearer|Basic|Token|ApiKey|Digest)(?=[^\S\n]|$)[^\S\n]*/iy;
-
-export function splitNameWords(name: string): string[] {
-  return name
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean);
-}
 
 function namesCredential(name: string): boolean {
   return splitNameWords(name).some((word) => CREDENTIAL_WORDS.has(word));
@@ -324,6 +320,9 @@ function isPattern(code: string): boolean {
   return /\\[A-Za-z.]|\[\^|\.[*+]|.-.\]/.test(code) && code.replace(REGEX_PIECES_RE, '') === '';
 }
 
+/** `raw['private_key']` is `raw.private_key`. */
+const NAMED_INDEX_RE = /(?<=[\w)\]])(?:\?\.)?\[(["'])([A-Za-z_]\w*)(?:\1(?:\]|$)|$)/g;
+
 /** True when the unquoted text from `start` to `end` is a reference, a type or other code and holds no value. */
 export function isReference(site: ValueSite, start: number, end: number): boolean {
   const { text } = site;
@@ -348,10 +347,10 @@ export function isReference(site: ValueSite, start: number, end: number): boolea
     if (LEADING_WORDS.has(code)) return true;
     // The arguments of a function: `saveToken: (token: string) => void`
     if (/^\(\w+\??:$/.test(code)) return true;
-    if (site.delimiter === ':' && TYPE_RE.test(code)) return true;
+    if (site.delimiter === ':' && (TYPE_RE.test(code) || SCHEMA_RE.test(code))) return true;
     if (isPattern(code)) return true;
   }
-  return isExpression(site, code, end, settings, 0);
+  return isExpression(site, settings ? code : code.replace(NAMED_INDEX_RE, '.$2'), end, settings, 0);
 }
 
 function isExpression(site: ValueSite, code: string, end: number, settings: boolean, depth: number): boolean {

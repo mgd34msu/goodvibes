@@ -1,10 +1,13 @@
+import { isSecretContent, NAME_CORE_SRC, nameStrength, SPACED_KEY_RE, type NameStrength } from './credential-names.ts';
 import { headerReferenceEnd, isEmptyContent, isReference, type ValueSite } from './references.ts';
 import { overlapsMergedIntervals, type Interval, type RedactionSpan } from './spans.ts';
 
 /** Finds the values written behind a credential's name: `password: "..."`, `API_KEY=...`, `\"token\":\"...\"`. */
 
-const NAME_RE =
-  /(api[_-]?key|passw(?:or)?d|passphrase|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key|signing[_-]?key|(?:set[_-])?cookie|(?:proxy[_-])?authorization|credentials?|secret|token)\b(\\?["'])?\s*(?:!(?==)|\?(?==))?([:=])(\s*)/gi;
+const NAME_RE = new RegExp(`(?:${NAME_CORE_SRC})([\\w-]{0,40})(\\\\?["'])?\\s*(?:!(?==)|\\?(?==))?([:=])(\\s*)`, 'gi');
+/** A name at the end of a text. */
+const LAST_NAME_RE = /([\w-]{1,100})(?:\\?["'])?$/;
+const MIN_GAP_CHARS = 64;
 
 const REDACTED_AT_RE = /\[REDACTED(?:_[A-Z0-9_]+)*\]/y;
 
@@ -28,7 +31,7 @@ function isLetter(ch: string | undefined): boolean {
  * True when the quote at `quoteAt` ends the text the name stands in (`'Password: '`) and so starts no value:
  * an odd number of such quotes stands before it on its line, and code or the end of the line comes after it.
  */
-export function endsSurroundingText(text: string, nameStart: number, quoteAt: number, quote: string): boolean {
+function endsSurroundingText(text: string, nameStart: number, quoteAt: number, quote: string): boolean {
   const after = text[quoteAt + quote.length];
   if (after !== undefined && !/[)\],;}\s+.:<>?|&"'`\\]/.test(after)) return false;
   let count = 0;
@@ -50,6 +53,7 @@ const DECLARED_RE = /[\w<>[\]|. ]{0,60}?[^\S\n]=[^\S\n]*(?=["'`])/y;
 /** `getenv("KEY", "...")`, `env.get("KEY", default="...")` */
 const LOOKUP_RE = /(?:getenv|getProperty|env|\.(?:get|pop|fetch|getOrDefault|value_or))\(\s*["'`][^"'`]*["'`]$/i;
 const LOOKUP_DEFAULT_RE = /,[^\S\n]*(?:\w+[^\S\n]*=[^\S\n]*)?(?=["'`])/y;
+const MAX_JOINED_VALUES = 16;
 
 function matchEnd(re: RegExp, text: string, at: number): number {
   re.lastIndex = at;
@@ -67,6 +71,14 @@ function joinedValueStart(site: ValueSite, start: number, read: ReadValue): numb
   return site.delimiter === ':' ? matchEnd(DECLARED_RE, text, read.end) : -1;
 }
 
+interface FoundName {
+  readonly site: ValueSite;
+  readonly strength: NameStrength;
+  readonly isQuoted: boolean;
+  /** Where the value starts, or the length of the text when there is none yet. */
+  readonly at: number;
+}
+
 interface ReadValue {
   /** Where the value ends. */
   readonly end: number;
@@ -74,8 +86,68 @@ interface ReadValue {
   readonly resume: number;
   /** Code or a placeholder, left as it is. */
   readonly isReference?: boolean;
-  /** Nothing can be told after this, because a quote was never closed. */
-  readonly open?: boolean;
+  /** Its quote was never closed, so nothing can be told after it. */
+  readonly isOpen?: boolean;
+  /** Text still to come could change where it ends or whether it is hidden. */
+  readonly mayGoOn?: boolean;
+  /** Of a value without quotes. */
+  readonly state?: UnquotedState;
+}
+
+/** `Server=...;Uid=sa;` */
+const USER_BEFORE_RE = /(?:^|[;\s"'`])(?:uid|user(?: ?id|name)?|login|usr) ?=[^;\n]*;\s*$/i;
+
+function strengthAt(text: string, name: string, nameStart: number): NameStrength | undefined {
+  if (/^pwd$/i.test(name) && USER_BEFORE_RE.test(text.slice(Math.max(0, nameStart - 160), nameStart))) return 'always';
+  if (/^key$/i.test(name)) return SPACED_KEY_RE.test(text.slice(Math.max(0, nameStart - 24), nameStart)) ? 'likely' : undefined;
+  return nameStrength(name);
+}
+
+/** What stands in front of a value: its name and how the two are joined. A number tells where to look on instead. */
+function readName(text: string, match: RegExpExecArray, lineBound: boolean): FoundName | number {
+  const nameQuote = match[2];
+  const delimiter = match[3] as ':' | '=';
+  const spaceAfter = match[4]!;
+  const valStart = match.index + match[0].length;
+  let nameEnd = match.index;
+  while (nameEnd < text.length && isNameChar(text.charCodeAt(nameEnd))) nameEnd += 1;
+  let nameStart = match.index;
+  while (nameStart > 0 && match.index - nameStart < 64 && isNameChar(text.charCodeAt(nameStart - 1))) nameStart -= 1;
+  const name = text.slice(nameStart, nameEnd);
+  const strength = strengthAt(text, name, nameStart);
+  if (strength === undefined) return nameEnd;
+  if (lineBound) {
+    const lineBreak = text.slice(nameEnd, valStart).indexOf('\n');
+    if (lineBreak !== -1) return nameEnd + lineBreak + 1;
+  }
+
+  const tight = spaceAfter === '' && valStart - nameEnd - (nameQuote?.length ?? 0) === 1;
+  let site: ValueSite = { text, name, nameStart, delimiter, tight };
+  let at = valStart;
+  if (spaceAfter === '') {
+    const next = text[at];
+    if (delimiter === ':' && next === ':') return at + 1;
+    if (delimiter === '=' && next === '>') {
+      // `'password' => '...'` gives a value; `token => ...` is a function or a branch.
+      if (nameQuote === undefined && text[nameStart - 1] !== ':') return at + 1;
+      at += 1;
+    } else if (next === '=' || (delimiter === '=' && next === '~')) {
+      while (text[at] === '=' || text[at] === '~') at += 1;
+      // `$password == word` in a shell compares with the word itself.
+      if (delimiter === '=' && text[nameStart - 1] !== '$') site = { ...site, compared: true };
+    } else if (delimiter === ':' && text.startsWith('${', nameStart - 2) && next !== undefined && '-=?+'.includes(next)) {
+      // `${TOKEN:-default}`
+      const close = text.indexOf('}', at);
+      if (next === '?' || (close !== -1 && isEmptyContent(text.slice(at + 1, close)))) return at + 1;
+      at += 1;
+    }
+    if (at !== valStart) {
+      const isDefault = delimiter === ':' && text[at - 1] !== ':';
+      while (at < text.length && (text[at] === ' ' || text[at] === '\t')) at += 1;
+      site = { ...site, tight: false, isDefault };
+    }
+  }
+  return { site, strength, isQuoted: nameQuote !== undefined, at };
 }
 
 export function collectAssignmentSpans(
@@ -87,65 +159,16 @@ export function collectAssignmentSpans(
   NAME_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = NAME_RE.exec(text)) !== null) {
-    const coreStart = match.index;
-    const valStart = coreStart + match[0].length;
-    if (lineBound) {
-      const lineBreak = match[0].indexOf('\n');
-      if (lineBreak !== -1) {
-        NAME_RE.lastIndex = coreStart + lineBreak + 1;
-        continue;
-      }
+    const found = readName(text, match, lineBound);
+    if (typeof found === 'number') {
+      NAME_RE.lastIndex = found;
+      continue;
     }
-    if (valStart >= text.length) break;
-
-    let keyStart = coreStart;
-    let nameStart = coreStart;
-    while (nameStart > 0 && coreStart - nameStart < 64 && isNameChar(text.charCodeAt(nameStart - 1))) nameStart -= 1;
-    if (coreStart > 0 && (text[coreStart - 1] === '_' || text[coreStart - 1] === '-')) keyStart = Math.max(nameStart, coreStart - 49);
-    if (overlapsMergedIntervals(keyStart, valStart, preKeyIntervals)) continue;
-
-    const nameQuote = match[2];
-    const nameEnd = coreStart + match[1]!.length;
-    const delimiter = match[3] as ':' | '=';
-    const spaceAfter = match[4]!;
-    const tight = spaceAfter === '' && valStart - nameEnd - (nameQuote?.length ?? 0) === 1;
-    let site: ValueSite = { text, name: text.slice(nameStart, nameEnd), nameStart, delimiter, tight };
-
-    let at = valStart;
-    if (spaceAfter === '') {
-      const next = text[at];
-      if (delimiter === ':' && next === ':') {
-        NAME_RE.lastIndex = at + 1;
-        continue;
-      }
-      if (delimiter === '=' && next === '>') {
-        // `'password' => '...'` gives a value; `token => ...` is a function or a branch.
-        const paired = nameQuote !== undefined || text[nameStart - 1] === ':';
-        if (!paired) {
-          NAME_RE.lastIndex = at + 1;
-          continue;
-        }
-        at += 1;
-      } else if (next === '=' || (delimiter === '=' && next === '~')) {
-        while (text[at] === '=' || text[at] === '~') at += 1;
-        // `$password == word` in a shell compares with the word itself.
-        if (delimiter === '=' && text[nameStart - 1] !== '$') site = { ...site, compared: true };
-      } else if (delimiter === ':' && text.startsWith('${', nameStart - 2) && next !== undefined && '-=?+'.includes(next)) {
-        // `${TOKEN:-default}`
-        const close = text.indexOf('}', at);
-        if (next === '?' || (close !== -1 && isEmptyContent(text.slice(at + 1, close)))) {
-          NAME_RE.lastIndex = at + 1;
-          continue;
-        }
-        at += 1;
-      }
-      if (at !== valStart) {
-        const isDefault = delimiter === ':' && text[at - 1] !== ':';
-        while (at < text.length && (text[at] === ' ' || text[at] === '\t')) at += 1;
-        site = { ...site, tight: false, isDefault };
-      }
-    }
+    let { at } = found;
     if (at >= text.length) break;
+    const before = text[match.index - 1];
+    const keyStart = before === '_' || before === '-' ? Math.max(found.site.nameStart, match.index - 49) : match.index;
+    if (overlapsMergedIntervals(keyStart, match.index + match[0].length, preKeyIntervals)) continue;
 
     let limit = text.length;
     if (lineBound) {
@@ -158,35 +181,55 @@ export function collectAssignmentSpans(
     }
 
     let resume = at;
-    for (let pieces = 0; pieces < 16; pieces += 1) {
-      const read = readValue(site, at, limit, nameQuote !== undefined, outSpans);
+    for (let pieces = 0; pieces < MAX_JOINED_VALUES; pieces += 1) {
+      const read = readValue(found, at, limit, outSpans);
       resume = read.resume;
-      if (read.open) {
-        resume = limit;
-        break;
-      }
-      const next = joinedValueStart(site, at, read);
+      if (read.isOpen) break;
+      const next = joinedValueStart(found.site, at, read);
       if (next === -1 || next >= limit) break;
       at = next;
     }
     if (resume >= text.length) break;
-    NAME_RE.lastIndex = Math.max(resume, coreStart + 1);
+    NAME_RE.lastIndex = Math.max(resume, match.index + 1);
   }
 }
 
-function readValue(
-  site: ValueSite,
-  at: number,
-  limit: number,
-  nameIsQuoted: boolean,
-  outSpans: RedactionSpan[],
-): ReadValue {
-  const { text } = site;
+function isHidden({ site, strength }: FoundName, content: string, isTemplate = false): boolean {
+  return !isEmptyContent(content, isTemplate) && isSecretContent(strength, site.name, content);
+}
+
+/** Behind quotes. Text in them that is not hidden may have further names in it, unless there is nothing but placeholders. */
+function pastQuotes({ strength }: FoundName, at: number, end: number, hidden: boolean): ReadValue {
+  return { end, resume: hidden || strength === 'always' ? end : at + 1 };
+}
+
+/** A value whose quote is never closed goes on to the end of the text. */
+function readUnclosed(found: FoundName, at: number, limit: number, quotePrefix: '"' | "'" | '\\"' | "\\'", outSpans: RedactionSpan[]): ReadValue {
+  const start = at + quotePrefix.length;
+  if (found.strength === 'likely') {
+    const content = found.site.text.slice(start, limit);
+    // Several words are no secret, whatever comes after them.
+    if (/\s/.test(content.replace(/^Bearer\s+/i, ''))) return { end: start, resume: start };
+    if (!isHidden(found, content)) return { end: limit, resume: start, isOpen: true };
+  }
+  outSpans.push({ start: at, end: limit, replacement: `${quotePrefix}[REDACTED]`, priority: 60, quotePrefix });
+  return { end: limit, resume: limit, isOpen: true };
+}
+
+function readValue(found: FoundName, at: number, limit: number, outSpans: RedactionSpan[]): ReadValue {
+  const { text } = found.site;
   const first = text[at]!;
-  if (first === '\\' && (text[at + 1] === '"' || text[at + 1] === "'")) return readEscapedQuoted(site, at, limit, nameIsQuoted, outSpans);
-  if (first === '"' || first === "'") return readQuoted(site, at, limit, nameIsQuoted, outSpans);
-  if (first === '`') return readTemplate(site, at, limit, nameIsQuoted, outSpans);
-  return readUnquoted(site, at, limit, outSpans);
+  if (first === '\\' && (text[at + 1] === '"' || text[at + 1] === "'")) return readEscapedQuoted(found, at, limit, outSpans);
+  if (first === '"' || first === "'") return readQuoted(found, at, limit, outSpans);
+  if (first === '`') return readTemplate(found, at, limit, outSpans);
+  return readUnquoted(found, at, limit, outSpans);
+}
+
+/** What stands in front of the value is text in quotes that ends here. At the very end of a text that is not certain yet. */
+function readEndOfText({ site, isQuoted }: FoundName, at: number, quote: string): ReadValue | undefined {
+  if (isQuoted || !endsSurroundingText(site.text, site.nameStart, at, quote)) return undefined;
+  const end = at + quote.length;
+  return { end, resume: end, mayGoOn: end >= site.text.length };
 }
 
 /**
@@ -195,11 +238,12 @@ function readValue(
  * - `k % 4 === 1`: the inner string ends here.
  * - `k % 4 === 3`: a quote inside the inner string; go on.
  */
-function readEscapedQuoted(site: ValueSite, at: number, limit: number, nameIsQuoted: boolean, outSpans: RedactionSpan[]): ReadValue {
-  const { text } = site;
+function readEscapedQuoted(found: FoundName, at: number, limit: number, outSpans: RedactionSpan[]): ReadValue {
+  const { text } = found.site;
   const quote = text[at + 1] as '"' | "'";
   const quotePrefix: '\\"' | "\\'" = quote === '"' ? '\\"' : "\\'";
-  if (!nameIsQuoted && endsSurroundingText(text, site.nameStart, at, quotePrefix)) return { end: at + 2, resume: at + 2 };
+  const endOfText = readEndOfText(found, at, quotePrefix);
+  if (endOfText) return endOfText;
   let backslashes = 0;
   for (let i = at + 2; i < limit; i += 1) {
     const ch = text[i]!;
@@ -214,35 +258,33 @@ function readEscapedQuoted(site: ValueSite, at: number, limit: number, nameIsQuo
     const k = backslashes;
     backslashes = 0;
     if ((k & 1) === 0) {
-      if (!isEmptyContent(text.slice(at + 2, i))) {
-        outSpans.push({ start: at, end: i, replacement: `${quotePrefix}[REDACTED]`, priority: 60, quotePrefix });
-      }
-      return { end: i, resume: i };
+      const hidden = isHidden(found, text.slice(at + 2, i));
+      if (hidden) outSpans.push({ start: at, end: i, replacement: `${quotePrefix}[REDACTED]`, priority: 60, quotePrefix });
+      return pastQuotes(found, at, i, hidden);
     }
     if ((k & 3) === 1) {
-      if (!isEmptyContent(text.slice(at + 2, i - 1))) {
-        outSpans.push({ start: at, end: i + 1, replacement: `${quotePrefix}[REDACTED]${quotePrefix}`, priority: 60, quotePrefix });
-      }
-      return { end: i + 1, resume: i + 1 };
+      const hidden = isHidden(found, text.slice(at + 2, i - 1));
+      if (hidden) outSpans.push({ start: at, end: i + 1, replacement: `${quotePrefix}[REDACTED]${quotePrefix}`, priority: 60, quotePrefix });
+      return pastQuotes(found, at, i + 1, hidden);
     }
   }
-  outSpans.push({ start: at, end: limit, replacement: `${quotePrefix}[REDACTED]`, priority: 60, quotePrefix });
-  return { end: limit, resume: limit, open: true };
+  return readUnclosed(found, at, limit, quotePrefix, outSpans);
 }
 
-/** A value in quotes, of any length and over any number of lines. One that is never closed is hidden to the end. */
-function readQuoted(site: ValueSite, at: number, limit: number, nameIsQuoted: boolean, outSpans: RedactionSpan[]): ReadValue {
+/** A value in quotes, of any length and over any number of lines. */
+function readQuoted(found: FoundName, at: number, limit: number, outSpans: RedactionSpan[]): ReadValue {
+  const { site } = found;
   const { text } = site;
   const quote = text[at] as '"' | "'";
-  if (!nameIsQuoted && endsSurroundingText(text, site.nameStart, at, quote)) return { end: at + 1, resume: at + 1 };
+  const endOfText = readEndOfText(found, at, quote);
+  if (endOfText) return endOfText;
   const triple = quote.repeat(3);
   if (text.startsWith(triple, at)) {
     const close = text.indexOf(triple, at + 3);
     const end = close === -1 || close > limit ? limit : close;
-    if (!isEmptyContent(text.slice(at + 3, end))) {
-      outSpans.push({ start: at + 3, end, replacement: '[REDACTED]', priority: 60 });
-    }
-    return { end: Math.min(limit, end + 3), resume: Math.min(limit, end + 3) };
+    const hidden = isHidden(found, text.slice(at + 3, end));
+    if (hidden) outSpans.push({ start: at + 3, end, replacement: '[REDACTED]', priority: 60 });
+    return { ...pastQuotes(found, at + 2, Math.min(limit, end + 3), hidden), mayGoOn: close === -1 };
   }
   let i = at + 1;
   while (i < limit) {
@@ -257,21 +299,20 @@ function readQuoted(site: ValueSite, at: number, limit: number, nameIsQuoted: bo
       const isPlainOption = text[at - 1] === ' ' && (site.compared
         ? /^[a-z][a-z-]{1,15}$/.test(content)
         : text[at - 2] === '=' && text[site.nameStart - 1] === '$' && /^\$\{?[a-z_]+\}?$/.test(content));
-      if (!isPlainOption && !isEmptyContent(content)) {
-        outSpans.push({ start: at, end: i + 1, replacement: `${quote}[REDACTED]${quote}`, priority: 60, quotePrefix: quote });
-      }
-      return { end: i + 1, resume: i + 1 };
+      const hidden = !isPlainOption && isHidden(found, content);
+      if (hidden) outSpans.push({ start: at, end: i + 1, replacement: `${quote}[REDACTED]${quote}`, priority: 60, quotePrefix: quote });
+      return pastQuotes(found, at, i + 1, hidden);
     }
     i += 1;
   }
-  outSpans.push({ start: at, end: limit, replacement: `${quote}[REDACTED]`, priority: 60, quotePrefix: quote });
-  return { end: limit, resume: limit, open: true };
+  return readUnclosed(found, at, limit, quote, outSpans);
 }
 
 /** A value in backticks on one line: a template string, or a value set off in Markdown. */
-function readTemplate(site: ValueSite, at: number, limit: number, nameIsQuoted: boolean, outSpans: RedactionSpan[]): ReadValue {
-  const { text } = site;
-  if (!nameIsQuoted && endsSurroundingText(text, site.nameStart, at, '`')) return { end: at + 1, resume: at + 1 };
+function readTemplate(found: FoundName, at: number, limit: number, outSpans: RedactionSpan[]): ReadValue {
+  const { text } = found.site;
+  const endOfText = readEndOfText(found, at, '`');
+  if (endOfText) return endOfText;
   let i = at + 1;
   while (i < limit && text[i] !== '\n') {
     const ch = text[i]!;
@@ -280,44 +321,198 @@ function readTemplate(site: ValueSite, at: number, limit: number, nameIsQuoted: 
       continue;
     }
     if (ch === '`') {
-      if (!isEmptyContent(text.slice(at + 1, i), true)) {
-        outSpans.push({ start: at, end: i + 1, replacement: '`[REDACTED]`', priority: 60, quotePrefix: '`' });
-      }
-      return { end: i + 1, resume: i + 1 };
+      const hidden = isHidden(found, text.slice(at + 1, i), true);
+      if (hidden) outSpans.push({ start: at, end: i + 1, replacement: '`[REDACTED]`', priority: 60, quotePrefix: '`' });
+      return pastQuotes(found, at, i + 1, hidden);
     }
     i += 1;
   }
-  return readUnquoted(site, at, limit, outSpans);
+  return { ...readUnquoted(found, at, limit, outSpans), mayGoOn: i >= text.length };
 }
 
-function readUnquoted(site: ValueSite, at: number, limit: number, outSpans: RedactionSpan[]): ReadValue {
+/** How far back on its line a name is known to stand inside brackets. */
+const BRACKET_LOOKBACK_CHARS = 240;
+
+/** Whether a name stands inside brackets that are still open on its line, so that one of them may end its value. */
+function isInBrackets(text: string, nameStart: number): boolean {
+  let depth = 0;
+  for (let i = nameStart - 1; i >= 0 && nameStart - i <= BRACKET_LOOKBACK_CHARS; i -= 1) {
+    const ch = text[i];
+    if (ch === '\n') return false;
+    if (ch === '}' || ch === ']' || ch === ')') depth += 1;
+    else if (ch === '{' || ch === '[' || ch === '(') {
+      if (depth === 0) return true;
+      depth -= 1;
+    }
+  }
+  return false;
+}
+
+/** A comma or semicolon that ends a value: at the end of a word, or in front of the next name (`a=1,b=2`). */
+const VALUE_BREAK_RE = /[,;](?:$|[\s"'`{}[\](),;<\\]|[\w.-]{1,64}(?: [\w.-]{1,32}){0,2}\s?[=:])/y;
+/** One that may still become such, once more of the text is known. */
+const OPEN_VALUE_BREAK_RE = /[,;][\w.-]{0,64}(?: [\w.-]{0,32}){0,3}$/y;
+
+export interface UnquotedState {
+  readonly inBrackets: boolean;
+  /** Brackets opened inside the value. */
+  depth: number;
+}
+
+/** Whether a value without quotes ends before the character at `i`. `open` means that only text still to come can tell. */
+export function unquotedStep(text: string, i: number, state: UnquotedState): 'on' | 'end' | 'open' {
+  const ch = text[i]!;
+  if (/\s/.test(ch)) return 'end';
+  if (state.inBrackets) {
+    if (ch === '{' || ch === '[') state.depth += 1;
+    else if (ch === '}' || ch === ']' || ch === ',' || ch === ';') {
+      if (state.depth === 0) return 'end';
+      if (ch === '}' || ch === ']') state.depth -= 1;
+    }
+    return 'on';
+  }
+  if (ch !== ',' && ch !== ';') return 'on';
+  if (/["'`]/.test(text[i - 1] ?? '') || matchEnd(VALUE_BREAK_RE, text, i) !== -1) return 'end';
+  return matchEnd(OPEN_VALUE_BREAK_RE, text, i) === -1 ? 'on' : 'open';
+}
+
+/** Whether the brackets around a name, or those its value begins with, may end the value. */
+function endsAtBrackets(site: ValueSite, at: number): boolean {
+  return (site.delimiter === ':' && /[{[]/.test(site.text[at]!)) || isInBrackets(site.text, site.nameStart);
+}
+
+/** A plain word, which is only a name in code where nothing is attached to it. */
+const PLAIN_WORD_RE = /^(?!(?:null|undefined|none|nil|true|false)$)[A-Za-z_][\w-]*$/i;
+
+function readUnquoted(found: FoundName, at: number, limit: number, outSpans: RedactionSpan[]): ReadValue {
+  const { site } = found;
   const { text } = site;
   if (/^(?:(?:set|proxy)[_-])?(?:cookie|authorization)$/i.test(site.name)) {
     const lineBreak = text.slice(at, limit).search(/[\r\n]/);
     const end = headerReferenceEnd(site, at, lineBreak === -1 ? limit : at + lineBreak);
     if (end !== -1) return { end, resume: at, isReference: true };
   }
-  let i = at;
-  const marker = text[at] === '[' ? redactedMarkerEnd(text, at) : -1;
-  if (marker !== -1) {
-    // A marker on its own stays as it is, so that hiding twice changes nothing.
-    if (matchEnd(AFTER_MARKER_RE, text, marker) !== -1) return { end: marker, resume: marker };
-    i = marker;
-  }
-  while (i < limit) {
-    const ch = text[i]!;
-    if (ch === '[') {
-      const nested = redactedMarkerEnd(text, i);
-      if (nested !== -1) {
-        i = nested;
-        continue;
-      }
+  let marker = text[at] === '[' ? redactedMarkerEnd(text, at) : -1;
+  // A marker on its own stays as it is, so that hiding twice changes nothing.
+  if (marker !== -1 && matchEnd(AFTER_MARKER_RE, text, marker) !== -1) return { end: marker, resume: marker, mayGoOn: marker === text.length };
+  const isValue = marker !== -1;
+
+  const state: UnquotedState = { inBrackets: endsAtBrackets(site, at), depth: 0 };
+  let end = at;
+  let mayGoOn = false;
+  while (end < limit) {
+    if (marker === -1 && end > at && text[end] === '[') marker = redactedMarkerEnd(text, end);
+    if (marker !== -1) {
+      end = marker;
+      marker = -1;
+      continue;
     }
-    if (/[\s,;}\]]/.test(ch)) break;
-    i += 1;
+    // A bracket the value begins with is ended by the first one that closes.
+    const step = end === at && /[{[]/.test(text[at]!) ? 'on' : unquotedStep(text, end, state);
+    if (step === 'end') break;
+    if (step === 'open') mayGoOn = true;
+    end += 1;
   }
-  if (i === at) return { end: at, resume: at };
-  if (marker === -1 && isReference(site, at, i)) return { end: i, resume: at, isReference: true };
-  outSpans.push({ start: at, end: i, replacement: '[REDACTED]', priority: 60 });
-  return { end: i, resume: i };
+  if (end === at) return { end: at, resume: at };
+  mayGoOn ||= end + 1 >= text.length && (end === text.length || /[,;]/.test(text[end]!));
+
+  if (!isValue) {
+    // Code is read up to the first sign that may end it.
+    let stop = at;
+    while (stop < end && !/[,;}\]]/.test(text[stop]!)) stop += 1;
+    const goesOn = !state.inBrackets && !/^[)}\]]*$/.test(text.slice(stop, end)) && PLAIN_WORD_RE.test(text.slice(at, stop));
+    if (stop > at && !goesOn && isReference(site, at, stop)) return { end: stop, resume: at, isReference: true, mayGoOn };
+  }
+  if (!isSecretContent(found.strength, site.name, text.slice(at, end))) return { end, resume: at, isReference: true, mayGoOn };
+  outSpans.push({ start: at, end, replacement: '[REDACTED]', priority: 60 });
+  // `password: firstpassword: second`: what ends in a name again may have its own value behind it.
+  return { end, resume: /[:=]/.test(text[end - 1]!) ? at : end, mayGoOn, state };
+}
+
+/** A name whose value is not known yet or not complete at the end of a text, because more of the text is still to come. */
+export interface OpenAssignment {
+  readonly nameStart: number;
+  readonly name: string;
+  /** Where the value starts, or the space in front of it. */
+  readonly valueStart: number;
+  readonly kind: 'gap' | 'quoted' | 'triple' | 'escaped' | 'template' | 'unquoted';
+  /** Whether what is known of the value is hidden. */
+  readonly isHidden: boolean;
+  readonly state?: UnquotedState | undefined;
+}
+
+function kindOfValue(text: string, at: number): OpenAssignment['kind'] {
+  const first = text[at]!;
+  if (first === '"' || first === "'") return text.startsWith(first.repeat(3), at) ? 'triple' : 'quoted';
+  if (first === '\\' && /["']/.test(text[at + 1] ?? '')) return 'escaped';
+  return first === '`' && !text.includes('\n', at) ? 'template' : 'unquoted';
+}
+
+export function findOpenAssignment(text: string): OpenAssignment | undefined {
+  NAME_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = NAME_RE.exec(text)) !== null) {
+    const found = readName(text, match, false);
+    if (typeof found === 'number') {
+      NAME_RE.lastIndex = found;
+      continue;
+    }
+    const { site } = found;
+    let { at } = found;
+    const quoteBefore = /\\?["']$/.exec(text.slice(Math.max(0, site.nameStart - 2), site.nameStart));
+    const nameStart = site.nameStart - (quoteBefore?.[0].length ?? 0);
+    if (at >= text.length) return { nameStart, name: site.name, valueStart: text.trimEnd().length, kind: 'gap', isHidden: false };
+    let resume = at;
+    for (let pieces = 0; pieces < MAX_JOINED_VALUES; pieces += 1) {
+      const spans: RedactionSpan[] = [];
+      const read = readValue(found, at, text.length, spans);
+      if (read.isOpen || read.mayGoOn) {
+        return { nameStart, name: site.name, valueStart: at, kind: kindOfValue(text, at), isHidden: spans.length > 0, state: read.state };
+      }
+      resume = read.resume;
+      const next = joinedValueStart(site, at, read);
+      if (next === -1) break;
+      at = next;
+    }
+    NAME_RE.lastIndex = Math.max(resume, match.index + 1);
+  }
+  return undefined;
+}
+
+/** `password` and a wide gap at the end of a text: where the name starts and where the gap does. */
+export function findNameBeforeGap(text: string): { readonly nameStart: number; readonly name: string; readonly gapStart: number } | undefined {
+  const gapStart = text.trimEnd().length;
+  if (text.length - gapStart < MIN_GAP_CHARS) return undefined;
+  const match = LAST_NAME_RE.exec(text.slice(Math.max(0, gapStart - 104), gapStart));
+  if (!match || nameStrength(match[1]!) === undefined) return undefined;
+  return { nameStart: gapStart - match[0].length, name: match[1]!, gapStart };
+}
+
+/** Whether a place stands inside the quotes of a credential's value, which goes on over whatever is written there. */
+export function isInsideQuotedValue(text: string, place: number): boolean {
+  if (place <= 0) return false;
+  NAME_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = NAME_RE.exec(text)) !== null) {
+    const found = readName(text, match, false);
+    if (typeof found === 'number') {
+      NAME_RE.lastIndex = found;
+      continue;
+    }
+    let { at } = found;
+    let resume = at;
+    for (let pieces = 0; pieces < MAX_JOINED_VALUES; pieces += 1) {
+      if (at >= place) return false;
+      const spans: RedactionSpan[] = [];
+      const read = readValue(found, at, text.length, spans);
+      if (kindOfValue(text, at) !== 'unquoted' && spans.some((span) => span.start < place && span.end > place)) return true;
+      resume = read.resume;
+      if (read.isOpen) break;
+      const next = joinedValueStart(found.site, at, read);
+      if (next === -1) break;
+      at = next;
+    }
+    NAME_RE.lastIndex = Math.max(resume, match.index + 1);
+  }
+  return false;
 }

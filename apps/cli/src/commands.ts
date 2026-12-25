@@ -14,6 +14,7 @@ import {
   type CheckpointRecord,
   type DriverId,
   type FleetNodeRecord,
+  type MessageRecord,
   type PermissionMode,
   type SessionRecord,
 } from '@goodvibes/contracts';
@@ -204,6 +205,21 @@ function answeredSession(ctx: SlashCommandContext): Pick<SessionRecord, 'id' | '
 function backToBefore(messages: readonly { readonly id: string }[], index: number): { upToMessageId: string } | { clearAll: true } {
   const before = messages[index - 1];
   return before ? { upToMessageId: before.id } : { clearAll: true };
+}
+
+/**
+ * The last turn: where it begins, and what the user said in it, with what was sent into it while it ran.
+ * An instruction a reply was stopped for (`withSteered`) belongs to the turn of that reply, though it is answered in one of its own.
+ */
+function lastTurn(messages: readonly MessageRecord[], options: { readonly withSteered: boolean }): { readonly start: number; readonly prompt: string } | undefined {
+  let start = messages.findLastIndex((m) => m.role === 'user');
+  if (start < 0) return undefined;
+  for (; start > 0; start -= 1) {
+    const before = messages[start - 1]!;
+    const isSameTurn = before.turnId !== undefined && before.turnId === messages[start]!.turnId;
+    if (!isSameTurn && !(options.withSteered && before.isSteered)) break;
+  }
+  return { start, prompt: messages.slice(start).filter((m) => m.role === 'user').map((m) => m.content).join('\n\n') };
 }
 
 export function defineCommand(cmd: SlashCommandDef): SlashCommandDef {
@@ -505,15 +521,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(_args, ctx) {
         await ctx.client.loadSessionDetail(ctx.sessionId);
         const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
-        let lastUserIdx = -1;
-        for (let i = msgs.length - 1; i >= 0; i -= 1) {
-          if (msgs[i]?.role === 'user') { lastUserIdx = i; break; }
-        }
-        if (lastUserIdx < 0) {
+        const turn = lastTurn(msgs, { withSteered: true });
+        if (!turn) {
           ctx.write('Nothing to undo.\n');
           return;
         }
-        const undonePrompt = msgs[lastUserIdx]!.content;
+        const undonePrompt = turn.prompt;
         const res = await ctx.client.call<{
           removedMessages: number;
           workspaceRestored?: boolean;
@@ -522,7 +535,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           leftAlone?: readonly string[];
         }>('session.rewind', {
           sessionId: ctx.sessionId,
-          ...backToBefore(msgs, lastUserIdx),
+          ...backToBefore(msgs, turn.start),
           restoreWorkspace: !ctx.sshActive,
         });
         ctx.pushUndoPrompt?.(undonePrompt);
@@ -554,16 +567,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         await ctx.client.loadSessionDetail(ctx.sessionId);
         const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
-        let lastUserIdx = -1;
-        for (let i = msgs.length - 1; i >= 0; i -= 1) {
-          if (msgs[i]?.role === 'user') { lastUserIdx = i; break; }
-        }
-        if (lastUserIdx < 0) { ctx.write('No prior user prompt to retry.\n'); return; }
+        const turn = lastTurn(msgs, { withSteered: false });
+        if (!turn) { ctx.write('No prior user prompt to retry.\n'); return; }
         const replacement = args.join(' ').trim();
-        const prompt = replacement || msgs[lastUserIdx]!.content;
+        const prompt = replacement || turn.prompt;
         const rewound = await ctx.client.call<RollbackAnswer>('session.rewind', {
           sessionId: ctx.sessionId,
-          ...backToBefore(msgs, lastUserIdx),
+          ...backToBefore(msgs, turn.start),
           restoreWorkspace: !ctx.sshActive,
         });
         await ctx.client.loadSessionDetail(ctx.sessionId);

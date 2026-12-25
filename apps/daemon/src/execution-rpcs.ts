@@ -1,21 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import { basename, resolve } from 'node:path';
 import { z } from 'zod';
-import {
-  holdsOnlyStarted,
-  type ModuleContext,
-  type PermissionMode,
-  type RiskClass,
-  type SessionRecord,
-  type SessionWorkspaceRoot,
-} from '@goodvibes/contracts';
+import type { ModuleContext, PermissionMode, RiskClass, SessionRecord, SessionWorkspaceRoot } from '@goodvibes/contracts';
 import { discoverAcpPresets } from '@goodvibes/driver-core';
-import type { NativePriorHistoryMessage } from '@goodvibes/driver-native';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { redactExportText } from '@goodvibes/redaction';
 import { assertWithinWorkspace } from '@goodvibes/sandbox';
 import { assertNoUnconsumedSecretRefs } from '@goodvibes/tools-core';
-import { withAttachedTexts } from './attachment-files.ts';
 import {
   assertPrincipalCanAccessSession,
   authorizePrincipalSessionScope,
@@ -76,8 +67,6 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     policy,
     tools,
     activeDriverSessions,
-    nativeDriver,
-    pendingContextEdits,
     sessionMutationLocks,
   } = daemon;
   const sessionScopeLookup = createSessionScopeLookup(sink, daemon.fleet);
@@ -375,44 +364,17 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       // Non-destructive branch switch preserves monotonic exposure & taint (never clears exposure/taintLedger)
       const switched = sink.switchSessionBranch(p.sessionId, p.targetLeafId);
 
-      // Invalidate daemon pendingContextEdits & tear down stateful Python PTC kernel
-      pendingContextEdits.delete(p.sessionId);
       await daemon.execution?.pythonPtc.teardownSession(p.sessionId).catch(() => {});
 
-      // Rebuild driver-native history (also invalidating CompactionManager & context edits).
-      const activeMessages = await Promise.all(sink.listMessages(p.sessionId)
-        .filter((m) => (m.role === 'user' || m.role === 'assistant') && !holdsOnlyStarted(m))
-        .map((m) => withAttachedTexts(daemon.dataDir, p.sessionId, m)));
-      const rebuiltHistory: NativePriorHistoryMessage[] = activeMessages.map((m) => ({
-          id: m.id,
-          role: m.role === 'assistant' ? 'assistant' : 'user',
-          content: m.content,
-          ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments } : {}),
-          ...(m.tools && m.tools.length > 0
-            ? {
-                tools: m.tools.map((t) => ({
-                  callId: t.callId,
-                  toolName: t.toolName,
-                  label: t.label,
-                  ...(t.detail !== undefined ? { detail: t.detail } : {}),
-                  status: t.status,
-                  ...(t.error !== undefined ? { error: t.error } : {}),
-                })),
-              }
-            : {}),
-        }));
-      const nativeHistoryRebuilt = nativeDriver?.rebuildSessionHistory(p.sessionId, rebuiltHistory) ?? false;
-
-      // Evict external harness sessions cleanly so next turn starts fresh with the switched branch history
+      // The next turn opens the conversation of this branch.
       const ds = activeDriverSessions.get(p.sessionId);
-      const externalDriverEvicted = ds !== undefined && ds.session.driverId !== 'native';
-      if (externalDriverEvicted) await daemon.idleDriverSessions.close(p.sessionId, ds);
+      if (ds) await daemon.idleDriverSessions.close(p.sessionId, ds);
 
       return {
         ok: true,
         ...switched,
-        nativeHistoryRebuilt,
-        externalDriverEvicted,
+        nativeHistoryRebuilt: ds?.session.driverId === 'native',
+        externalDriverEvicted: ds !== undefined && ds.session.driverId !== 'native',
         exposurePreserved: daemon.exposure.isExposed(p.sessionId),
       };
     }),

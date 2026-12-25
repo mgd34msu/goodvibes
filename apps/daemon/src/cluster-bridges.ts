@@ -953,7 +953,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
             });
           } else if (ev.type === 'turn.failed') {
             finishWorkerJob(false, undefined, ev.error || 'Remote delegated turn failed');
-          } else if (ev.type === 'turn.cancelled') {
+          } else if (ev.type === 'turn.cancelled' && !ev.isSteered) {
             finishWorkerJob(false, undefined, 'Remote delegated turn cancelled');
           } else if (ev.type === 'session.deleted') {
             finishWorkerJob(false, undefined, 'Remote delegated session deleted');

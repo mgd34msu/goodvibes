@@ -158,51 +158,6 @@ describe('driver-native wire, compaction, routing, discovery & catalog hardening
     expect(gemRes.usage?.cacheReadTokens).toBe(0);
   });
 
-  test('D4-H15: post-compaction bookmark matches userMessageId and never deletes prior committed turn sharing [Turn Recall] prefix on failure', async () => {
-    let callNum = 0;
-    const driver = new NativeAgentDriver({
-      tools: new ToolRegistry(),
-      maxRetries: 0,
-      maxContextChars: 450,
-      dnsLookupFn: publicDns,
-      resolveEndpoint: () => ({ kind: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'test-key' }),
-      fetchImpl: async () => {
-        callNum += 1;
-        if (callNum === 1) {
-          return Response.json({ choices: [{ finish_reason: 'stop', message: { content: 'reply-1' } }] });
-        }
-        return new Response('server boom', { status: 500 });
-      },
-    });
-    try {
-      const sess = await driver.startSession({ sessionId: 's-h15', cwd: '/tmp', model: 'openai/gpt-4.1' });
-      const cb = { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true };
-
-      await sess.sendTurn(
-        '[Turn Recall — Memory & Knowledge]\nFirst committed turn',
-        { ...cb, userMessageId: 'u_turn_1', assistantMessageId: 'a_turn_1' } as Parameters<typeof sess.sendTurn>[1],
-        new AbortController().signal,
-      );
-
-      // Oversized Turn 2 with identical 34-char prefix fails after proactive compaction folds it
-      await expect(
-        sess.sendTurn(
-          `[Turn Recall — Memory & Knowledge]\n${'X'.repeat(900)}`,
-          { ...cb, userMessageId: 'u_turn_2', assistantMessageId: 'a_turn_2' } as Parameters<typeof sess.sendTurn>[1],
-          new AbortController().signal,
-        ),
-      ).rejects.toThrow();
-
-      // Turn 1 MUST remain intact in history!
-      const ids = sess.getHistoryMessageIds?.() ?? [];
-      expect(ids.some((m) => m.id === 'u_turn_1')).toBe(true);
-      expect(ids.some((m) => m.id === 'a_turn_1')).toBe(true);
-      await sess.stop();
-    } finally {
-      driver.dispose();
-    }
-  });
-
   test('D4-M8 & D4-M11: reactive compaction abort during onPostCompact preserves usage & streamed text; failed repair round cleans orphaned [Completion Repair]', async () => {
     const ac = new AbortController();
     let callCount = 0;

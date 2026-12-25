@@ -1388,34 +1388,19 @@ describe('origin and transport security', () => {
     }
   });
 
-  test('turn.steer commits steerMessage before slow stop() on permission/non-owner mismatch so steer wins ahead of queued turns', async () => {
+  test('turn.steer stops the reply and runs ahead of queued turns, with the level and party set meanwhile', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r2-steer-'));
     const executedPrompts: string[] = [];
     const startedOpts: Array<{ readonly permissionMode: string | undefined; readonly party?: string | undefined }> = [];
-    let inPlaceSteerCalls = 0;
 
     let turn1Started!: () => void;
     let turn1StartedPromise = new Promise<void>((r) => { turn1Started = r; });
-    let releaseTurn1!: () => void;
-    let turn1Gate = new Promise<void>((r) => { releaseTurn1 = r; });
-    let stopEntered!: () => void;
-    let stopEnteredPromise = new Promise<void>((r) => { stopEntered = r; });
-    let releaseStop!: () => void;
-    let stopGate = new Promise<void>((r) => { releaseStop = r; });
     let blockNextTurn = false;
-    let blockNextStop = false;
-
-    const resetGates = (): void => {
-      turn1StartedPromise = new Promise<void>((r) => { turn1Started = r; });
-      turn1Gate = new Promise<void>((r) => { releaseTurn1 = r; });
-      stopEnteredPromise = new Promise<void>((r) => { stopEntered = r; });
-      stopGate = new Promise<void>((r) => { releaseStop = r; });
-    };
 
     const stubDriver: AgentDriver = {
       id: 'native',
       displayName: 'Stub Steer Driver',
-      capabilities: { streaming: true, tools: true, steer: true, rollback: false, usageProbe: false },
+      capabilities: { streaming: true, tools: true, steer: false, rollback: false, usageProbe: false },
       async probeStatus() {
         return { id: 'native', displayName: 'Stub Steer Driver', installed: true, authenticated: true, models: ['openai/gpt-5'], capabilities: this.capabilities };
       },
@@ -1428,25 +1413,16 @@ describe('origin and transport security', () => {
             executedPrompts.push(prompt);
             if (blockNextTurn) {
               blockNextTurn = false;
-              turn1Started();
-              await turn1Gate;
-              return { content: `cancelled:${prompt}`, cancelled: Boolean(signal?.aborted) };
+              await new Promise<void>((resolve) => {
+                signal.addEventListener('abort', () => resolve(), { once: true });
+                turn1Started();
+              });
+              return { content: `cancelled:${prompt}`, cancelled: true };
             }
             return { content: `done:${prompt}`, cancelled: false };
           },
-          async steer(_content) {
-            inPlaceSteerCalls += 1;
-          },
           async interrupt() {},
-          async stop() {
-            if (blockNextStop) {
-              blockNextStop = false;
-              // Real driver stop unblocks the in-flight turn BEFORE stop() finishes tearing down
-              releaseTurn1();
-              stopEntered();
-              await stopGate;
-            }
-          },
+          async stop() {},
         };
       },
     };
@@ -1476,7 +1452,7 @@ describe('origin and transport security', () => {
     try {
       const proj = daemon.engine.upsertProject({ name: 'SteerProj', path: dir });
 
-      // Case A: Permission mismatch + slow stop() + pre-existing queued message -> steer MUST run ahead of queued message
+      // Case A: Permission mismatch + pre-existing queued message -> steer MUST run ahead of queued message
       const sessA = daemon.engine.createSession({ projectId: proj.id, title: 'Steer Perm Race' });
       blockNextTurn = true;
       await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: sessA.id, content: 'turn-1' });
@@ -1488,27 +1464,21 @@ describe('origin and transport security', () => {
       daemon.engine.setSessionOverrides(sessA.id, { permissionMode: 'plan' });
 
       const idleA = waitIdle(sessA.id);
-      blockNextStop = true;
-      const steerResA = callRpc<{ steeredInPlace: boolean; steered: boolean }>(daemon.url, daemon.token, 'turn.steer', {
+      const resA = await callRpc<{ steeredInPlace: boolean; steered: boolean }>(daemon.url, daemon.token, 'turn.steer', {
         sessionId: sessA.id,
         content: 'steer-priority',
       });
-      await stopEnteredPromise;
-      releaseStop();
-
-      const resA = await steerResA;
       expect(resA.ok).toBe(true);
       expect(resA.result?.steeredInPlace).toBe(false);
       expect(resA.result?.steered).toBe(true);
       await idleA;
 
-      expect(inPlaceSteerCalls).toBe(0);
       expect(executedPrompts).toEqual(['turn-1', 'steer-priority', 'queued-earlier']);
       expect(startedOpts.at(-1)?.permissionMode).toBe('plan');
 
-      // Case B: Non-owner narrowing with SAME permissionMode MUST still evict (never steerInPlace on owner session)
+      // Case B: Non-owner narrowing with SAME permissionMode
       executedPrompts.length = 0;
-      resetGates();
+      turn1StartedPromise = new Promise<void>((r) => { turn1Started = r; });
       const sessB = daemon.engine.createSession({ projectId: proj.id, title: 'Steer NonOwner Race' });
       blockNextTurn = true;
       await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: sessB.id, content: 'owner-turn-1' });
@@ -1522,20 +1492,14 @@ describe('origin and transport security', () => {
       });
 
       const idleB = waitIdle(sessB.id);
-      blockNextStop = true;
-      const steerResB = callRpc<{ steeredInPlace: boolean; steered: boolean }>(daemon.url, daemon.token, 'turn.steer', {
+      const resB = await callRpc<{ steeredInPlace: boolean; steered: boolean }>(daemon.url, daemon.token, 'turn.steer', {
         sessionId: sessB.id,
         content: 'nonowner-steer',
       });
-      await stopEnteredPromise;
-      releaseStop();
-
-      const resB = await steerResB;
       expect(resB.ok).toBe(true);
       expect(resB.result?.steeredInPlace).toBe(false);
       await idleB;
 
-      expect(inPlaceSteerCalls).toBe(0);
       expect(executedPrompts).toEqual(['owner-turn-1', 'nonowner-steer', 'owner-queued']);
       expect(startedOpts.at(-1)?.party).toBe('other');
     } finally {
@@ -2091,22 +2055,23 @@ describe('origin and transport security', () => {
     const turn1Gate = new Promise<void>((r) => { releaseTurn1 = r; });
 
     const stubDriver: AgentDriver = {
-      id: 'native',
+      id: 'codex',
       displayName: 'Exposure Steer Stub',
       capabilities: { streaming: true, tools: false, steer: true, rollback: false, usageProbe: false },
       async probeStatus() {
-        return { id: 'native', displayName: 'Exposure Steer Stub', installed: true, authenticated: true, models: ['test'], capabilities: this.capabilities };
+        return { id: 'codex', displayName: 'Exposure Steer Stub', installed: true, authenticated: true, models: ['test'], capabilities: this.capabilities };
       },
       async startSession(opts) {
         startOpts.push(opts);
         return {
-          driverId: 'native',
+          driverId: 'codex',
           sessionId: opts.sessionId,
           async steer() {
             steerCalls += 1;
             releaseTurn1();
           },
-          async sendTurn(prompt) {
+          async sendTurn(prompt, callbacks) {
+            callbacks.onPromptSent?.();
             turn1Started();
             await turn1Gate;
             return { content: `done:${prompt}`, cancelled: false };
@@ -2143,7 +2108,7 @@ describe('origin and transport security', () => {
 
     try {
       const proj = daemon.engine.upsertProject({ name: 'SteerExpProj', path: dir });
-      const sess = daemon.engine.createSession({ projectId: proj.id, title: 'Mid-Turn Read Steer' });
+      const sess = daemon.engine.createSession({ projectId: proj.id, title: 'Mid-Turn Read Steer', driverId: 'codex' });
 
       const turn1Done = waitTurnDone(sess.id);
       await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: sess.id, content: 'first prompt' });

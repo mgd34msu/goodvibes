@@ -18,7 +18,7 @@ import type {
   HarnessProviderService,
   ProgramSetups,
 } from '@goodvibes/driver-core';
-import type { ContextEditEntry, DecisionRouterTier, NativeAgentDriver } from '@goodvibes/driver-native';
+import type { DecisionRouterTier, NativeAgentDriver } from '@goodvibes/driver-native';
 import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
 import type { JudgmentAdapterKind, JudgmentPort } from '@goodvibes/judgment';
@@ -80,6 +80,7 @@ import type { DaemonExecutionRuntime } from './execution-runtime.ts';
 import type { CutOffWork } from './cut-off-work.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { ModelChoices } from './model-choices.ts';
+import type { ContextEdits } from './model-conversation.ts';
 import type { NextMessages } from './next-message.ts';
 import type { ProgramActivities } from './program-activity.ts';
 import type { ProgramServers } from './program-servers.ts';
@@ -465,7 +466,7 @@ export interface DaemonContext {
   readonly getTurnInjectionHistory: () => Promise<TurnInjectionHistory>;
   readonly sessionCwdCache: Map<string, string>;
   readonly pausedFleetSessions: Set<string>;
-  readonly pendingContextEdits: Map<string, ContextEditEntry[]>;
+  readonly pendingContextEdits: ContextEdits;
   readonly delegatedChildSessions: Set<string>;
   readonly delegationDepth: Map<string, number>;
   readonly triggerOriginSessions: Set<string>;

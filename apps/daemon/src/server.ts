@@ -12,7 +12,7 @@ import {
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { ProgramSetups, stopLeftoverPrograms } from '@goodvibes/driver-core';
-import type { ContextEditEntry, DecisionRouterTier } from '@goodvibes/driver-native';
+import type { DecisionRouterTier } from '@goodvibes/driver-native';
 import { PausedSessions, type FleetCoordinator } from '@goodvibes/fleet';
 import { GitHubForgeService, GitHubWebhookDeduplicator } from '@goodvibes/forge-github';
 import { SqliteDecisionLog } from '@goodvibes/judgment';
@@ -128,6 +128,7 @@ import { createDaemonHttpRouter } from './http-router.ts';
 import { CutOffWork } from './cut-off-work.ts';
 import { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ModelChoices } from './model-choices.ts';
+import { storedContextEdits } from './model-conversation.ts';
 import { NextMessages } from './next-message.ts';
 import { ProgramActivities } from './program-activity.ts';
 import { ProgramServers } from './program-servers.ts';
@@ -567,7 +568,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const activeRemotePowerIds = new Map<string, string>();
     const activeSchedulePowerIds = new Map<string, string>();
     const activeClusterPowerIds = new Map<string, string>();
-    const pendingContextEdits = new Map<string, ContextEditEntry[]>();
+    const pendingContextEdits = storedContextEdits(sink);
     const activeMcpToolCallStorage = new AsyncLocalStorage<ActiveMcpToolCallContext>();
     const turnVirtualModelOverridesStorage = new AsyncLocalStorage<{
       readonly fallbackModels?: readonly string[] | undefined;
@@ -1068,7 +1069,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const createContainedOptInModule = createContainedOptInModuleFactory(containment);
 
     const { fleet, syncObservedFleetProcesses } = createDaemonFleetCoordinator({
-      sink, engine, policy, live,
+      sink, engine, live,
       pausedFleetSessions,
       activeDriverSessions,
       idleDriverSessions,
@@ -1188,7 +1189,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       sessionMutationLocks,
       sessionCwdCache,
       pausedFleetSessions,
-      pendingContextEdits,
       skillsDeltaTrackers,
       skillsTurnOneRendered,
       skillsTurnOneIndex,
@@ -1407,7 +1407,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       activeDriverSessions,
       sessionMutationLocks,
       pausedFleetSessions,
-      pendingContextEdits,
       delegatedChildSessions: provenance.delegatedChildSessions,
       delegationDepth: provenance.delegationDepth,
       triggerOriginSessions: provenance.triggerOriginSessions,
@@ -1453,7 +1452,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       fleet,
       activeDriverSessions,
       sessionMutationLocks,
-      pendingContextEdits,
       sessionScopeLookup,
       getLatestCalibrationEndpoint: () => latestCalibrationEndpoint,
       buildJevEvaluator,

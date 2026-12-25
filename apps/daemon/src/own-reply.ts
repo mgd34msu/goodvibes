@@ -32,7 +32,8 @@ export class OwnReply {
   private constructor(
     private readonly deps: OwnReplyDeps,
     readonly sessionId: string,
-    readonly messageId: string,
+    /** The message it replies to: the one sent, or an instruction it was stopped for since. */
+    public messageId: string,
     turnId: string | undefined,
     private readonly listeners: OwnReplyListeners,
     earlier: readonly EventEnvelope[],
@@ -130,8 +131,19 @@ export class OwnReply {
       case 'turn.failed':
         if (event.turnId === this.turnId) this.settle('failed', undefined, event.error);
         return;
-      case 'turn.cancelled':
-        if (event.turnId === this.turnId) this.settle('canceled', event.partialContent, 'The reply was stopped.');
+      case 'turn.cancelled': {
+        if (event.turnId !== this.turnId) return;
+        // Stopped for an instruction, it goes on with that in the next turn.
+        const instruction = event.isSteered ? this.deps.sink.listQueued(this.sessionId)[0] : undefined;
+        if (!instruction) {
+          this.settle('canceled', event.partialContent, 'The reply was stopped.');
+          return;
+        }
+        this.messageId = instruction.id;
+        this.turnId = undefined;
+        this.status = 'queued';
+        this.listeners.onChange?.(this);
+      }
     }
   }
 }

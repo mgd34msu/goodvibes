@@ -50,6 +50,7 @@ import {
   type CompositorSearchState,
   type ScreenFrame,
 } from './compositor.ts';
+import type { ContextUse } from './context-use.ts';
 import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
 import { KeybindingsManager } from './keybindings.ts';
 import type {
@@ -591,6 +592,10 @@ export interface TuiSessionState {
   streamedRawMarkdown: string;
   /** Tool outputs being fetched, by row. */
   readonly loadingOutputs: Map<string, Promise<void>>;
+  contextUse: ContextUse | undefined;
+  /** What the conversation was like when `contextUse` was last asked for. */
+  contextUseOf: string;
+  isContextUseLoading: boolean;
   readonly mdStream: StreamingMarkdownRenderer;
 
   modal: CompositorModalState | null;
@@ -899,6 +904,9 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     streamedReplyId: null,
     streamedRawMarkdown: '',
     loadingOutputs: new Map(),
+    contextUse: undefined,
+    contextUseOf: '',
+    isContextUseLoading: false,
     mdStream,
     modal: null,
     activeWorkspaceModal: null,

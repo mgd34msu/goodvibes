@@ -281,12 +281,6 @@ export interface DriverTurnResult {
   readonly toolRoundsExecuted?: number | undefined;
 }
 
-export interface DriverHistoryMessage {
-  readonly id?: string | undefined;
-  readonly role: 'user' | 'assistant' | 'system' | 'tool';
-  readonly content: string;
-}
-
 export interface DriverSessionOptions extends DriverChoice {
   readonly sessionId: string;
   readonly cwd: string;
@@ -300,7 +294,7 @@ export interface DriverSessionOptions extends DriverChoice {
   /** The level an external program gets as its own mode; absent means Low. */
   readonly autonomyLevel?: AutonomyLevel | undefined;
   readonly systemPrompt?: string | undefined;
-  readonly history?: ReadonlyArray<{ readonly role: 'user' | 'assistant' | 'system'; readonly content: string }> | undefined;
+  readonly history?: ReadonlyArray<{ readonly role: 'user' | 'assistant' | 'system' | 'tool'; readonly content: string }> | undefined;
   readonly mcpServers?: readonly DriverMcpServerSpec[] | undefined;
   /** MCP servers of the program's own settings that the user does not want in GoodVibes, by name. */
   readonly leftOutServers?: readonly string[] | undefined;
@@ -407,7 +401,6 @@ export interface DriverSession {
    * that message. False: the driver has to be started again from the transcript.
    */
   rollback?(turns: number, firstRemovedUserMessageId?: string): Promise<boolean>;
-  replaceHistory?(messages: readonly DriverHistoryMessage[]): void | Promise<void>;
   /** False once the program behind the session is gone and the session cannot take another turn. */
   isAlive?(): boolean;
   /** The program was started with `systemPrompt` as its instructions, also when it reopened a conversation. */
@@ -594,8 +587,6 @@ export interface AgentDriver {
   forgetAccount?(account: ProgramAccount): void;
   /** The same as `DriverSession.signInToServer`, with a program started for it alone. */
   signInToServer?(name: string, options: { readonly remote: boolean; readonly cwd: string }): SignInRun;
-  rebuildSessionHistory?(sessionId: string, messages: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
-  resetSessionHistory?(sessionId: string, messages?: readonly DriverHistoryMessage[]): boolean | Promise<boolean>;
   dispose?(): void;
   startSession(options: DriverSessionOptions): Promise<DriverSession>;
 }

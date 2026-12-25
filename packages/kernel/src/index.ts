@@ -33,6 +33,22 @@ export {
   type SuspendTurnInput,
   type SwitchSessionBranchResult,
 } from './session-tree-and-durable.ts';
+export {
+  addModelMessages,
+  copyModelConversation,
+  dropSummaries,
+  listContextEdits,
+  listModelMessageParts,
+  putBackBesideMessages,
+  readKeptBesideMessages,
+  readModelMessages,
+  setContextEdits,
+  withMessageIds,
+  type KeptBesideMessages,
+  type KeptContextEdit,
+  type ModelMessage,
+  type ModelMessagesPart,
+} from './model-conversation.ts';
 export { costsFromRunningTotals } from './claude-cost-migration.ts';
 export {
   computeMigrationChecksum,

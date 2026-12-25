@@ -7,6 +7,7 @@ import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
 import { closedMatches } from './closed-matches.ts';
 import type { CompositorModalState, SlashCompletionOverlayState } from './compositor.ts';
+import { shownContextUse } from './context-use.ts';
 import { shownConversationTotal } from './conversation-total.ts';
 import {
   buildAutonomyModal,
@@ -133,26 +134,39 @@ export function getActiveSlashCompletions(s: TuiSessionState): SlashCompletionOv
 }
 
 export function getContextInspectorData(s: TuiSessionState): {
-  readonly contextWindow: number;
+  /** Missing until the service has told it. */
+  readonly contextWindow?: number | undefined;
   readonly systemTokens: number;
   readonly toolSchemaTokens: number;
+  /** What the whole conversation takes, when that was counted and not guessed from the texts shown. */
+  readonly usedTokens?: number | undefined;
   readonly messages: readonly { readonly role: 'system' | 'user' | 'assistant' | 'tool'; readonly label: string; readonly tokens: number }[];
   readonly warnCompact: boolean;
 } {
   const msgs = (s.client.getState().messagesBySession[s.activeSessionId] ?? []).filter((m) => !holdsOnlyStarted(m));
   const cur = getActiveSession(s);
-  const contextWindow = cur.model?.includes('claude') ? 200_000 : cur.model?.includes('gemini') ? 1_000_000 : 128_000;
-  const systemTokens = 1_200;
-  const toolSchemaTokens = s.toolCount * 110;
   const messages = msgs.map((m) => ({
     role: m.role,
     label: m.content.replace(/\s+/g, ' ').slice(0, 72) || '(empty)',
     tokens: Math.max(1, Math.ceil(m.content.length / 4)),
   }));
+  if (cur.driverId === 'native') {
+    const use = shownContextUse(s);
+    return {
+      contextWindow: use?.contextWindow,
+      systemTokens: 0,
+      toolSchemaTokens: use?.toolTokens ?? 0,
+      usedTokens: use?.usedTokens,
+      messages,
+      warnCompact: use !== undefined && use.usedTokens >= use.contextWindow * 0.8,
+    };
+  }
+  const contextWindow = cur.model?.includes('claude') ? 200_000 : cur.model?.includes('gemini') ? 1_000_000 : 128_000;
+  const systemTokens = 1_200;
+  const toolSchemaTokens = s.toolCount * 110;
   const totalMsgTokens = messages.reduce((a, m) => a + m.tokens, 0);
   const totalTokens = systemTokens + toolSchemaTokens + totalMsgTokens;
-  const pct = contextWindow > 0 ? (totalTokens / contextWindow) * 100 : 0;
-  return { contextWindow, systemTokens, toolSchemaTokens, messages, warnCompact: pct >= 80 };
+  return { contextWindow, systemTokens, toolSchemaTokens, messages, warnCompact: totalTokens >= contextWindow * 0.8 };
 }
 
 const listNumbers = new WeakMap<object, number>();
@@ -180,7 +194,8 @@ function computeWorkspaceModalCacheKey(
       const msgs = s.client.getState().messagesBySession[s.activeSessionId] ?? [];
       const cur = getActiveSession(s);
       const last = msgs[msgs.length - 1];
-      return `${base}|${wm.scrollBack}|${msgs.length}|${last?.id ?? ''}:${last?.content.length ?? 0}|${s.toolCount}|${cur.model ?? ''}`;
+      const use = shownContextUse(s);
+      return `${base}|${wm.scrollBack}|${msgs.length}|${last?.id ?? ''}:${last?.content.length ?? 0}|${s.toolCount}|${cur.model ?? ''}|${use?.usedTokens ?? ''}/${use?.contextWindow ?? ''}`;
     }
     case 'compaction':
       return `${base}|${wm.selectedIndex}|${wm.entries.length}|${wm.entries[0]?.snapshotId ?? ''}`;
@@ -297,6 +312,7 @@ function buildWorkspaceModalLayerUncached(
       contextWindow: ctxData.contextWindow,
       systemTokens: ctxData.systemTokens,
       toolSchemaTokens: ctxData.toolSchemaTokens,
+      usedTokens: ctxData.usedTokens,
       scrollBack: wm.scrollBack,
       messages: ctxData.messages,
       isLight,
@@ -469,7 +485,8 @@ function buildWorkspaceModalLayerUncached(
   }
   if (wm.kind === 'settings') {
     const ctxData = getContextInspectorData(s);
-    const usedTok = ctxData.systemTokens + ctxData.toolSchemaTokens + ctxData.messages.reduce((sum, m) => sum + m.tokens, 0);
+    const usedTok = ctxData.usedTokens
+      ?? ctxData.systemTokens + ctxData.toolSchemaTokens + ctxData.messages.reduce((sum, m) => sum + m.tokens, 0);
     const curSess = getActiveSession(s);
     const st = s.client.getState();
     const liveContext: SettingsLiveContext = {
@@ -679,8 +696,13 @@ export function renderTuiFrame(s: TuiSessionState): void {
 
   const effectivePermMode = s.activeModeOverride ?? st.permissionMode;
   const sessionMsgs = (st.messagesBySession[s.activeSessionId] ?? []).filter((m) => !holdsOnlyStarted(m));
-  const estTokens = sessionMsgs.reduce((acc, m) => acc + Math.ceil(m.content.length / 4), 0);
-  const contextPercent = sessionMsgs.length > 0 ? Math.min(100, Math.max(1, Math.round((estTokens / 200_000) * 100))) : undefined;
+  const contextUse = shownContextUse(s);
+  const usedShare = cur.driverId !== 'native'
+    ? sessionMsgs.reduce((acc, m) => acc + Math.ceil(m.content.length / 4), 0) / 200_000
+    : contextUse && contextUse.usedTokens / contextUse.contextWindow;
+  const contextPercent = sessionMsgs.length > 0 && usedShare !== undefined
+    ? Math.min(100, Math.max(1, Math.round(usedShare * 100)))
+    : undefined;
   const slashCompletions = getActiveSlashCompletions(s);
 
   const activePluginPrompt = s.pendingPluginPrompts[0];
@@ -700,7 +722,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
   const frame = s.compositor.render({
     header: {
       driverId: cur.driverId,
-      model: cur.model,
+      model: cur.model ?? contextUse?.model,
       permissionMode: effectivePermMode,
       autonomyLevel: getCurrentAutonomyLevel(s),
       gitBranch: cur.branchName,

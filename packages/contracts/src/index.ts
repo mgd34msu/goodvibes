@@ -287,6 +287,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     turnId: z.string(),
     assistantMessageId: z.string(),
     partialContent: z.string(),
+    /** Stopped for an instruction the user sent; the session goes on with that. */
+    isSteered: z.boolean().optional(),
   }),
   z.object({
     type: z.literal('turn.failed'),

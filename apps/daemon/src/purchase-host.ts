@@ -14,6 +14,8 @@ export function createPurchaseHost(deps: {
   readonly isTriggerOrigin: (sessionId: string) => boolean;
   readonly subscribeSetting: (key: string, listener: () => void) => () => void;
   readonly started: () => Promise<void>;
+  /** Whether a purchase on another machine waits for an answer from the same chat. */
+  readonly isOtherMachineWaiting: () => Promise<boolean>;
 }): PurchaseHost {
   const { engine, sink, live } = deps;
   const isStopped = (): boolean => live.daemonStopped || sink.isClosed();
@@ -34,7 +36,9 @@ export function createPurchaseHost(deps: {
       }
     },
     ask: async ({ sessionId, windowId, text, inReply, isOnlyOne, isRepeated }) => {
-      if (!isRepeated) live.channelManager?.tellOwner(`${text} ${isOnlyOne ? 'Answer "confirm" or "decline".' : 'Several purchases are waiting, so answer in the app.'}`);
+      if (!isRepeated) void deps.isOtherMachineWaiting().then((isOther) => {
+        live.channelManager?.tellOwner(`${text} ${isOnlyOne && !isOther ? 'Answer "confirm" or "decline".' : 'Several purchases are waiting, so answer in the app.'}`);
+      });
       const stops = engine.stopCount(sessionId);
       const answer = await engine.askOwner({
         sessionId,

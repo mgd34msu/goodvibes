@@ -579,7 +579,7 @@ export interface DaemonContext {
     readonly sender: string;
     readonly content: string;
     readonly sessionId?: string | undefined;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
   connectAndPersistMcpServer: (cfg: McpConnectConfig) => Promise<McpConnectResult>;
   reconnectMcpServer: (
     id: string,

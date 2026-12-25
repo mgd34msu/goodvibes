@@ -75,6 +75,7 @@ import type {
   OptInModuleEntry,
 } from './daemon-context.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
+import { MailNotices } from './mail-notices.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { createPurchaseHost } from './purchase-host.ts';
@@ -425,7 +426,6 @@ export function populateOptInCatalog(deps: {
   readonly getBoundPort: () => number;
   readonly isServerBound: () => boolean;
   readonly isDaemonIdle: () => boolean;
-  readonly isSurfaceLeader: (surface: string) => boolean;
   readonly secretValuesProvider: () => readonly string[];
   readonly resolvePrimaryWorkspaceRoot: () => string;
   readonly resolveEmbeddingProvider: () => import('@goodvibes/tools-core').EmbeddingProvider;
@@ -485,7 +485,6 @@ export function populateOptInCatalog(deps: {
     getBoundPort,
     isServerBound,
     isDaemonIdle,
-    isSurfaceLeader,
     secretValuesProvider,
     resolvePrimaryWorkspaceRoot,
     resolveEmbeddingProvider,
@@ -516,6 +515,11 @@ export function populateOptInCatalog(deps: {
       return undefined;
     }
   };
+
+  const messageSharing = daemonCtx.clusterBridges?.messages;
+  const mailNotices = new MailNotices(sink, channelBridge.dispatchScopedPush, () => messageSharing);
+  messageSharing?.addTaker(() => live.channelManager);
+  messageSharing?.addTaker(() => mailNotices);
 
   for (const entry of createDefaultOptInCatalog({
     db: sink.db,
@@ -576,6 +580,7 @@ export function populateOptInCatalog(deps: {
       isTriggerOrigin: daemonCtx.isTriggerOrigin,
       subscribeSetting,
       started: () => daemonCtx.whenToolsReady([]),
+      isOtherMachineWaiting: async () => await messageSharing?.isReplyAwaitedElsewhere() === true,
     }),
     onScheduleDue: channelBridge.handleScheduleDue,
     getTimeZone: () => live.ownerProfileStore?.get()?.timezone,
@@ -1019,18 +1024,10 @@ export function populateOptInCatalog(deps: {
     },
     onEmailTriageNotice: (notice) => {
       if (live.daemonStopped || sink.isClosed()) return;
-      if (!isSurfaceLeader('email')) return;
-      channelBridge.dispatchScopedPush({
-        title: `Expected email arrived: ${notice.subject.slice(0, 100)}`,
-        body: `From ${notice.fromAddr} (${notice.matchedExpectationIds.length} expectation${notice.matchedExpectationIds.length === 1 ? '' : 's'} matched)`.slice(0, 180),
-        data: {
-          kind: 'email-triage',
-          emailId: notice.emailId,
-          accountId: notice.accountId,
-        },
-        requiredAnyScopes: ['admin'],
-      });
+      return mailNotices.arrived(notice);
     },
+    onEmailAccounts: (accounts) => mailNotices.accountsChanged(accounts),
+    messageSharing,
     onOccasionDue: (due) => {
       if (live.daemonStopped || sink.isClosed() || due.length === 0) return;
       const first = due[0]!;

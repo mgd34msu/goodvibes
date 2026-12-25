@@ -737,13 +737,13 @@ export function createWebhookRouteHandlers(daemon: DaemonContext): WebhookRouteH
         const inboundItems = extractPluginChannelInboundMessages(invoked.result, invoked.surface);
         let routedInbound = 0;
         for (const msg of inboundItems) {
-          await daemon.handleChannelInbound({
+          const isRouted = await daemon.handleChannelInbound({
             channelId: `plugin:${invoked.pluginId}:${invoked.id}`,
             sender: msg.sender,
             content: msg.content,
             ...(msg.sessionId ? { sessionId: msg.sessionId } : {}),
           });
-          routedInbound += 1;
+          if (isRouted) routedInbound += 1;
         }
         return withCors(
           Response.json(

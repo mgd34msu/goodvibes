@@ -594,6 +594,7 @@ export class EmailService {
       subject,
       receivedAt,
       ...(input.arrivedAt !== undefined ? { arrivedAt: input.arrivedAt } : {}),
+      ...(messageId ? { messageId } : {}),
     });
     if (notice.matchedExpectationIds.length > 0) {
       this.db.query('UPDATE mod_emails SET triage_status = ? WHERE id = ?').run('matched', finalId);

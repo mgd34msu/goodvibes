@@ -50,7 +50,8 @@ export interface DaemonChannelBridge {
     readonly body: string;
     readonly data?: Readonly<Record<string, unknown>> | undefined;
     readonly requiredAnyScopes: readonly ('admin' | 'session:read')[];
-  }) => void;
+    /** Settles with how many devices were told. */
+  }) => Promise<number>;
   /** Tells the devices of the user's that a conversation is done. */
   readonly announceFinished: (turn: FinishedTurn) => void;
   readonly screenUntrustedContent: (
@@ -67,7 +68,8 @@ export interface DaemonChannelBridge {
       readonly fromReview?: true | undefined;
     },
     opts?: { readonly allowAdminImplicitBind?: boolean | undefined },
-  ) => Promise<void>;
+    /** False when no session here can take it. Rejects when GoodVibes ends before one has. */
+  ) => Promise<boolean>;
   readonly handleTriggerBusEvent: (env: EventEnvelope) => void;
   readonly handleScheduleDue: (
     sched: ScheduleRecord,
@@ -272,9 +274,9 @@ export function createDaemonChannelBridge(deps: {
     }
   };
 
-  const dispatchScopedPush: DaemonChannelBridge['dispatchScopedPush'] = (input) => {
+  const sendScopedPush: DaemonChannelBridge['dispatchScopedPush'] = async (input) => {
     const remote = live.remoteAccessService;
-    if (!remote || live.daemonStopped || sink.isClosed()) return;
+    if (!remote || live.daemonStopped || sink.isClosed()) return 0;
     const exportCtx = buildDefaultExportRedactionContext({
       profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
     });
@@ -287,18 +289,19 @@ export function createDaemonChannelBridge(deps: {
       if (d.revokedAt !== undefined) return false;
       return input.requiredAnyScopes.some((scope) => d.scopes.includes(scope));
     });
-    if (authorizedDevices.length === 0) return;
-    void Promise.all(
+    const sent = await Promise.all(
       authorizedDevices.map((d) =>
         remote.dispatchPush({
           deviceId: d.id,
           title: safeTitle,
           body: safeBody,
           ...(safeData ? { data: safeData } : {}),
-        }).catch(() => 0),
+        }).then((r) => r.sent, () => 0),
       ),
-    ).catch(() => {});
+    );
+    return sent.reduce((sum, n) => sum + n, 0);
   };
+  const dispatchScopedPush: DaemonChannelBridge['dispatchScopedPush'] = (input) => sendScopedPush(input).catch(() => 0);
 
   /** The names of the failed checks, cleaned; undefined when one of them is held back. */
   const screenCheckNames = async (target: CiWatchTarget): Promise<string[] | undefined> => {
@@ -469,15 +472,17 @@ export function createDaemonChannelBridge(deps: {
   };
 
   const handleChannelInbound: DaemonChannelBridge['handleChannelInbound'] = async (msg, opts) => {
-    if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
-    if (!isSurfaceLeader('channels')) return;
+    const assertNotEnding = (): void => {
+      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) throw new Error('GoodVibes is ending');
+    };
+    assertNotEnding();
     // What a channel passes on is the user's own message. It runs as if typed here: at the user's level,
     // unmarked, and without stopping what is running. Two things are text from outside instead: a
     // Telegram message from an account that is not added, let through from the review, and a plugin's
     // channel, whose public webhook names no account GoodVibes could check.
     const fromOutside = msg.fromReview === true || msg.channelId.startsWith('plugin:');
     const outside = fromOutside ? await screenOutsideMessage(msg) : undefined;
-    if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
+    assertNotEnding();
     const text = outside?.text ?? msg.content;
     const safeSender = outside?.sender ?? (msg.sender.replace(/[\r\n]+/g, ' ').trim() || 'you');
     let targetSessionId: string | undefined;
@@ -490,7 +495,7 @@ export function createDaemonChannelBridge(deps: {
       opts?.allowAdminImplicitBind === true && !isRestrictedDevicePrincipal(inboundCaller);
     if (msg.sessionId) {
       const existingTarget = sink.getSession(msg.sessionId);
-      if (!existingTarget || existingTarget.status === 'closed') return;
+      if (!existingTarget || existingTarget.status === 'closed') return false;
       const bound = sink.db.query<{ channel_id: string }, [string, string]>(
         'SELECT channel_id FROM channel_session_bindings WHERE channel_id = ? AND session_id = ?',
       ).get(msg.channelId, existingTarget.id);
@@ -498,7 +503,7 @@ export function createDaemonChannelBridge(deps: {
         if (!canImplicitBindExistingSession) {
           // Only a session the channel already writes to can be named here, so a public webhook can never
           // reach another live session.
-          return;
+          return false;
         }
         sink.db.query(
           'INSERT OR IGNORE INTO channel_session_bindings (channel_id, session_id, created_at, sender_key) VALUES (?, ?, ?, ?)',
@@ -531,9 +536,10 @@ export function createDaemonChannelBridge(deps: {
             source: 'channel',
           });
         } catch {
-          return;
+          // The user's hook has turned it down.
+          return true;
         }
-        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
+        assertNotEnding();
         const created = engine.createSession({ projectId: project.id, title: channelTitle });
         sink.db.query(
           'INSERT OR IGNORE INTO channel_session_bindings (channel_id, session_id, created_at, sender_key) VALUES (?, ?, ?, ?)',
@@ -542,45 +548,45 @@ export function createDaemonChannelBridge(deps: {
         isNewlyBoundSession = true;
       }
     }
-    if (targetSessionId) {
-      const lockedTargetSessionId = targetSessionId;
-      await withKeyedLock(sessionMutationLocks, lockedTargetSessionId, async () => {
-        if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
-        const lockedSess = sink.getSession(lockedTargetSessionId);
-        if (!lockedSess || lockedSess.status === 'closed') return;
-        if (outside?.holdReason !== undefined) {
-          if (isNewlyBoundSession) lockOutsideSession(lockedTargetSessionId, { channelId: msg.channelId, sender: safeSender });
-          // Fail closed: quarantine held channel sender/content without killing any active turn or injecting into a model turn
-          sink.commit([{
-            sessionId: lockedTargetSessionId,
-            event: {
-              type: 'message.upserted',
-              message: {
-                id: `ch_hold_${randomUUID()}`,
-                sessionId: lockedTargetSessionId,
-                role: 'system',
-                content: `[Inbound channel "${msg.channelId}" message from ${safeSender} quarantined by security screening: ${outside.holdReason}]`,
-                deliveryState: 'sent',
-                createdAt: Date.now(),
-                updatedAt: Date.now(),
-              },
+    if (!targetSessionId) return false;
+    const lockedTargetSessionId = targetSessionId;
+    return withKeyedLock(sessionMutationLocks, lockedTargetSessionId, async () => {
+      assertNotEnding();
+      const lockedSess = sink.getSession(lockedTargetSessionId);
+      if (!lockedSess || lockedSess.status === 'closed') return false;
+      if (outside?.holdReason !== undefined) {
+        if (isNewlyBoundSession) lockOutsideSession(lockedTargetSessionId, { channelId: msg.channelId, sender: safeSender });
+        // Fail closed: quarantine held channel sender/content without killing any active turn or injecting into a model turn
+        sink.commit([{
+          sessionId: lockedTargetSessionId,
+          event: {
+            type: 'message.upserted',
+            message: {
+              id: `ch_hold_${randomUUID()}`,
+              sessionId: lockedTargetSessionId,
+              role: 'system',
+              content: `[Inbound channel "${msg.channelId}" message from ${safeSender} quarantined by security screening: ${outside.holdReason}]`,
+              deliveryState: 'sent',
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
             },
-          }]);
-          return;
-        }
-        if (fromOutside) {
-          await holdOutsideSession(lockedSess, { channelId: msg.channelId, sender: safeSender, text }, wasAlreadyChannelBound);
-          if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) return;
-          const postStopSess = sink.getSession(lockedTargetSessionId);
-          if (!postStopSess || postStopSess.status === 'closed') return;
-        }
-        channelReplies.answerIn(lockedTargetSessionId, { channelId: msg.channelId, sender: safeSender }, () => engine.sendMessage(
-          lockedTargetSessionId,
-          `[Channel ${msg.channelId} from ${safeSender}]: ${text}`,
-          { explicitOwnerTurn: !fromOutside },
-        ));
-      });
-    }
+          },
+        }]);
+        return true;
+      }
+      if (fromOutside) {
+        await holdOutsideSession(lockedSess, { channelId: msg.channelId, sender: safeSender, text }, wasAlreadyChannelBound);
+        assertNotEnding();
+        const postStopSess = sink.getSession(lockedTargetSessionId);
+        if (!postStopSess || postStopSess.status === 'closed') return false;
+      }
+      channelReplies.answerIn(lockedTargetSessionId, { channelId: msg.channelId, sender: safeSender }, () => engine.sendMessage(
+        lockedTargetSessionId,
+        `[Channel ${msg.channelId} from ${safeSender}]: ${text}`,
+        { explicitOwnerTurn: !fromOutside },
+      ));
+      return true;
+    });
   };
 
   // Live `mod-triggers` EventSink evaluation handler, wired via `ModuleContext.subscribeEvents` so

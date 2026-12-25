@@ -30,6 +30,7 @@ export function createEmailModule(
     if (!service) service = new EmailService(db, exposure, sender, transport);
     return service;
   };
+  const tellAccounts = (): void => transport?.onAccounts?.(getService().accounts.listAccounts());
   return defineModule({
     manifest: {
       id: 'mod-email',
@@ -55,7 +56,7 @@ export function createEmailModule(
         'mod_email_expectations',
       ]);
       disposed = false;
-      getService();
+      tellAccounts();
       const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
         if (sessionId !== undefined && sessionId.trim().length === 0) {
           throw new Error(`Refused ${method}: sessionId cannot be empty or whitespace-only.`);
@@ -377,11 +378,13 @@ export function createEmailModule(
         }),
         handler: async (p): Promise<EmailAccountRecord> => {
           assertOwnerSession('email.accounts.register');
-          return getService().accounts.registerAccount({
+          const account = getService().accounts.registerAccount({
             ...p,
             provider: p.provider as EmailAccountProvider,
             ...(p.credentials ? { credentials: p.credentials as EmailAccountCredentials } : {}),
           });
+          tellAccounts();
+          return account;
         },
       });
       ctx.registerRpc({
@@ -402,7 +405,9 @@ export function createEmailModule(
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
           assertOwnerSession('email.accounts.remove');
-          return { removed: getService().accounts.removeAccount(p.id) };
+          const removed = getService().accounts.removeAccount(p.id);
+          tellAccounts();
+          return { removed };
         },
       });
       ctx.registerRpc({
@@ -465,6 +470,7 @@ export function createEmailModule(
       disposed = true;
       service?.dispose();
       service = null;
+      transport?.onAccounts?.([]);
     },
   });
 }

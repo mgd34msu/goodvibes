@@ -165,6 +165,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
         markTriggerOrigin: (sessionId) => { unattended.push(sessionId); },
         runPreSessionHooks: async () => {},
         delegationDepth: new Map<string, number>(),
+      whenToolsReady: async () => {},
         programActivities: { showElsewhere: () => {} },
         live: {
           daemonStopped: false,
@@ -355,6 +356,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       markTriggerOrigin: () => {},
       runPreSessionHooks: async () => {},
       delegationDepth: new Map<string, number>(),
+      whenToolsReady: async () => {},
       programActivities: { showElsewhere: () => {} },
       live: {
         daemonStopped: false,
@@ -629,6 +631,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       markTriggerOrigin: () => {},
       runPreSessionHooks: async () => {},
       delegationDepth: new Map<string, number>(),
+      whenToolsReady: async () => {},
       programActivities: { showElsewhere: () => {} },
       live: {
         daemonStopped: false,

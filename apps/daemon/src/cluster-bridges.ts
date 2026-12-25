@@ -35,6 +35,7 @@ import type {
 import { redactKnownValues } from '@goodvibes/redaction';
 import { buildDefaultExportRedactionContext } from './auth-principals.ts';
 import { CiFailures, type CiRepair } from './cluster-ci-failures.ts';
+import { SharedMessages } from './cluster-messages.ts';
 import { JobsElsewhere, newAgentMessageId, stepText, type AgentElsewhere } from './cluster-jobs-elsewhere.ts';
 import { JobsHere } from './cluster-jobs-here.ts';
 import { FoundProjectSchema, ProjectSearch } from './cluster-project-search.ts';
@@ -102,6 +103,8 @@ export interface DaemonClusterBridges {
   readonly tellCiRepairStopped: (branch: CiBranch) => void;
   /** The branch that a session here repairs for another machine, which goes on watching it. */
   readonly branchWatchedElsewhere: (sessionId: string) => CiBranch | undefined;
+  /** Settles which machine answers a chat or a mail account that several have set up. */
+  readonly messages: SharedMessages;
   readonly createWorkflowRemoteStepExecutor: () => WorkflowRemoteStepExecutor<WorkflowStepDef, WorkflowStepRunContext>;
   readonly publishMemoryDelta: () => {
     readonly sent: boolean;
@@ -165,6 +168,7 @@ export type ClusterBridgeDaemonPort = Pick<
   | 'markTriggerOrigin'
   | 'runPreSessionHooks'
   | 'delegationDepth'
+  | 'whenToolsReady'
 > & {
   readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore' | 'ciWatchService'>;
   readonly programActivities: Pick<DaemonContext['programActivities'], 'showElsewhere'>;
@@ -199,6 +203,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
   let jobsElsewhere: JobsElsewhere | null = null;
   let projectSearch: ProjectSearch | null = null;
   let ciFailures: CiFailures | null = null;
+  const messages = new SharedMessages(getDaemon);
   let memoryBridge: MemoryReplicationBridge | null = null;
   let sessionReplication: SessionReplicationManager | null = null;
 
@@ -215,6 +220,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     projectSearch = null;
     ciFailures?.dispose();
     ciFailures = null;
+    messages.disconnect();
     pendingClaimChunks.clear();
     while (detachFns.length > 0) {
       const fn = detachFns.pop();
@@ -378,6 +384,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const failures = new CiFailures(daemon.live, svc, (branch) =>
       here.isRepairing(branch) || daemon.live.ciWatchService?.isRepairing(branch) === true);
     ciFailures = failures;
+    messages.connect(svc);
     sessionReplication = new clusterRt.SessionReplicationManager({
       localNodeId: svc.group.nodeId,
       localManagedPolicy: toClusterManagedPolicy(daemon),
@@ -400,11 +407,13 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       here.lost(peerId);
       projects.lost(peerId);
       failures.lost(peerId);
+      messages.lost(peerId);
       elsewhere.show();
     }));
     detachFns.push(svc.group.onEnvelope((env) => {
       projects.receive(env);
       failures.receive(env);
+      messages.receive(env);
       if (env.senderId) {
         try {
           svc.coordinator.heartbeat(env.senderId);
@@ -1015,6 +1024,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       return true;
     },
     tellCiRepairStopped: (branch) => ciFailures?.tellStopped(branch),
+    messages,
     branchWatchedElsewhere: (sessionId) => jobs?.here.branchOf(sessionId),
     createWorkflowRemoteStepExecutor,
     publishMemoryDelta,

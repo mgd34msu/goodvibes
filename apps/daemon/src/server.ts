@@ -1511,7 +1511,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       getBoundPort,
       isServerBound: () => Boolean(cleanupRefs.server),
       isDaemonIdle,
-      isSurfaceLeader,
       secretValuesProvider,
       resolvePrimaryWorkspaceRoot,
       resolveEmbeddingProvider: embeddings.resolveEmbeddingProvider,

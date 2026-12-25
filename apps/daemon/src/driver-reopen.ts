@@ -32,7 +32,7 @@ export interface ReopenableConversation extends DriverConversationScope {
 const NOT_TOLD = '';
 
 /**
- * How far a stored conversation and the transcript agree.After a rewind, or on another branch, the
+ * How far a stored conversation and the transcript agree. After a rewind, or on another branch, the
  * program has to go back to before the turn `rewindTo` began. `undefined`: they share nothing.
  */
 export function sharedPart(

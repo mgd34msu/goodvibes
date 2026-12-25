@@ -895,6 +895,7 @@ export function formatHandoffPrefix(
   }
   return sections.length > 0 ? `${sections.join('\n\n')}\n\n` : '';
 }
+
 export const MAX_DRIVER_ERROR_CHARS = 512;
 
 /**

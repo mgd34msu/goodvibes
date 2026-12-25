@@ -259,7 +259,7 @@ export function putTogether(messages: readonly Fields[], results: ReadonlyMap<st
   return said;
 }
 
-/** What Claude Code puts before or behind the words of the user, or writes itself as if they were his. */
+/** What Claude Code puts before or behind the words of the user, or writes itself as if the user had written them. */
 const ADDED = 'system-reminder|task-notification|local-command-stdout|local-command-stderr|local-command-caveat|bash-stdout|bash-stderr'
   + '|user-prompt-submit-hook|ide_opened_file|ide_selection|ide_diagnostics|new-diagnostics|command-contents';
 const ADDED_BEFORE = new RegExp(`^\\s*<(${ADDED})(?:\\s[^>]*)?>[\\s\\S]*?</\\1>`);

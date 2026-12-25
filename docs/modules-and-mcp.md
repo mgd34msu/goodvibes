@@ -135,7 +135,7 @@ goodvibes mcp serve [--mode <mode> | --autonomy <level>] [--cwd <dir>]
     ```
     A running service takes up an install, a removal or a change of trust at once.
   - **Live Reload, Opt-In Dev Hot Reload & Panels**: Reload plugins on the fly with `goodvibes plugin reload` or `/reload`, opt into debounced file-watch hot reload for local `limited` dev plugins via setting `plugins.devHotReload = true` (ignores `.git/`, `node_modules/`, swap files, and symlinks; never escalates `untrusted` or silently rebinds `trusted`; broadcasts `plugin.changed` so WebUI/TUI refresh live), and inspect or trigger plugin UI panels with `goodvibes plugin panel [<panelId> [actionId]]` or `/panels`.
-  - **Log**: What a plugin writes with `api.log(level, message)` stands under "Log" in its row of the settings' Plugins tab, and in the terminal app beside the selected plugin in `/plugins`; Enter opens all of it. The view stays current while it is open. The last 200 lines of each plugin are kept until the service stops.
+  - **Log**: What a plugin writes with `api.log(level, message)` stands under "Log" in its row of the settings' Plugins tab, and in the terminal app beside the selected plugin in `/plugins`; Enter opens all of it. The view stays current while it is open. The last 200 lines of each plugin are kept, fewer of very long ones, and are still there after the service has restarted or crashed. They go when you uninstall the plugin.
 
 ### Building Plugins & Opt-In npm Bundling (`--bundle-npm`)
 

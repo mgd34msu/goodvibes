@@ -221,7 +221,7 @@ describe('@goodvibes/sandbox', () => {
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
     const { port } = server.address() as { port: number };
     const send = (method: string): Promise<Response> =>
-      pinnedHttpRequestAnyAddress(new URL(`http://shop.example:${port}/orders`), ['127.0.0.1', '127.0.0.1'], { method });
+      pinnedHttpRequestAnyAddress(new URL(`http://localhost:${port}/orders`), ['127.0.0.1', '127.0.0.1'], { method });
     try {
       await expect(send('POST')).rejects.toThrow();
       await expect(send('GET')).rejects.toThrow();

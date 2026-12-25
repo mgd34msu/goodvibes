@@ -52,8 +52,9 @@ import {
   type CliHostsListResult,
   type CliHostSwitchResult,
 } from './cli-hosts.ts';
+import { readKnowledge } from './knowledge-entries.ts';
 import {
-  runPluginsSlashCommand,
+runPluginsSlashCommand,
   summarizePluginsReloadResponse,
 } from './plugin-command.ts';
 import { runPanelsSlashCommand } from './plugin-ui-events.ts';
@@ -398,7 +399,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         const sessions = ctx.client.getState().sessions;
         if (sessions.length === 0) { ctx.write('No sessions found.\n'); return; }
-        const lines = sessions.slice(0, 20).map((s) =>
+        const lines = sessions.map((s) =>
           `  ${s.id === ctx.sessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)}  [${sanitizeDisplayText(s.driverId)}]  ${sanitizeDisplayText(s.title)} (${sanitizeDisplayText(s.status)})`,
         );
         ctx.write(`Sessions:\n${lines.join('\n')}\n`);
@@ -1630,9 +1631,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('knowledge', query ? { initialQuery: query } : undefined);
           return;
         }
-        const res = await callWithAutoEnable<{ nodes: Array<{ id: string; title: string; revision: number }> }>(ctx, 'mod-knowledge', 'knowledge.search', { query });
-        if (res.nodes.length === 0) { ctx.write('No knowledge nodes found.\n'); return; }
-        for (const n of res.nodes.slice(0, 15)) ctx.write(`  [${sanitizeDisplayText(n.id)}] ${sanitizeDisplayText(n.title)} (rev ${n.revision})\n`);
+        const { nodes } = await readKnowledge((method, params) => callWithAutoEnable(ctx, 'mod-knowledge', method, params), query, 0);
+        if (nodes.length === 0) { ctx.write('No knowledge nodes found.\n'); return; }
+        for (const n of nodes) ctx.write(`  [${sanitizeDisplayText(n.id)}] ${sanitizeDisplayText(n.title)} (rev ${n.revision})\n`);
       },
     }),
     defineCommand({
@@ -1814,8 +1815,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'runs') {
-          const res = await callWithAutoEnable<{ runs: Array<{ runId: string; workflowId: string; status: string }> }>(ctx, 'mod-workflows', 'workflows.runs', {});
-          for (const r of res.runs.slice(0, 15)) ctx.write(`  ${sanitizeDisplayText(r.runId)}  ${sanitizeDisplayText(r.workflowId)} [${sanitizeDisplayText(r.status)}]\n`);
+          const res = await callWithAutoEnable<{ runs: Array<{ runId: string; workflowId: string; status: string }> }>(ctx, 'mod-workflows', 'workflows.runs', { limit: 500 });
+          if (res.runs.length === 0) { ctx.write('No workflow has run yet.\n'); return; }
+          for (const r of res.runs) ctx.write(`  ${sanitizeDisplayText(r.runId)}  ${sanitizeDisplayText(r.workflowId)} [${sanitizeDisplayText(r.status)}]\n`);
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {

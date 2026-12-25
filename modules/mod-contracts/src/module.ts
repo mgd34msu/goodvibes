@@ -539,7 +539,7 @@ export function createContractsModule(
           }
           if (isFixRoundBudgetExhausted(detail.contract.status, detail.contract.fixRounds, detail.contract.maxFixRounds)) {
             throw new Error(
-              `Contract "${p.contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds}); amend the contract before running again`,
+              `Contract "${p.contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds}). Change the contract to give it new rounds.`,
             );
           }
           if (!options?.launchAttempt) throw new Error('Contract run launcher is not wired');
@@ -1416,6 +1416,41 @@ export function createContractsModule(
           }
           const list = eng.listContracts(parsed.limit ?? 20);
           return { output: JSON.stringify(list, null, 2), detail: `${list.length} contracts` };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'contract_change',
+        description:
+          'Change a work contract: add, reword or drop its acceptance criteria. It gets new rounds, so one that has used up its rounds can run again. Attempts that passed are judged again by new or reworded criteria. contract_list shows the ids of the contracts and of their criteria.',
+        riskClass: 'write',
+        inputSchema: z.object({
+          contractId: z.string().trim().min(1),
+          instruction: z.string().trim().min(1).describe('Why the contract is changed'),
+          add: z.array(z.string().trim().min(1)).optional(),
+          reword: z.record(z.string().trim().min(1)).optional().describe('New text by the id of the criterion'),
+          dropIds: z.array(z.string().min(1)).optional(),
+        }),
+        activityLabel: (i) => `Changing contract ${(i as { contractId?: string }).contractId ?? ''}`.slice(0, 120),
+        execute: async (input, toolCtx) => {
+          const eng = assertActive();
+          if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
+            return { output: 'Non-owner session cannot change work contracts.', isError: true };
+          }
+          const change = input as Parameters<ContractEngine['amendContract']>[0];
+          const known = new Set(eng.getContractDetail(change.contractId)?.contract.structuredCriteria.map(({ id }) => id));
+          const unknown = [...Object.keys(change.reword ?? {}), ...(change.dropIds ?? [])].filter((id) => !known.has(id));
+          if (unknown.length > 0) {
+            return { output: `Contract "${change.contractId}" has no criterion ${unknown.join(', ')}. Its criteria: ${[...known].join(', ') || 'none'}.`, isError: true };
+          }
+          const { notes } = eng.amendContract(change);
+          const { contract } = eng.getContractDetail(change.contractId)!;
+          return {
+            output: [
+              notes.length > 0 ? notes.join('\n') : 'The criteria stayed the same.',
+              `It has ${contract.maxFixRounds} new rounds. Status: ${contract.status}.`,
+            ].join('\n'),
+            detail: contract.title,
+          };
         },
       });
       ctx.registerTool?.({

@@ -1,5 +1,5 @@
 import { relative, resolve } from 'node:path';
-import { readWholeList } from '@goodvibes/client-runtime';
+import { contractRounds, readWholeList, unchangeableReason, type ChangeableContract } from '@goodvibes/client-runtime';
 import { parseDiffLines, SCHEDULES_AND_WATCHERS, scheduleTimeText, unrefTimer, type ListedSchedule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { runContained } from '@goodvibes/sandbox';
@@ -478,18 +478,27 @@ export async function loadResourceInspector(
       };
     }
     case 'work': {
-      const res = await callAutoEnableRpc<{ contracts?: Array<{ id: string; title: string; status: string }> }>(tui, 'mod-contracts', 'contracts.list', {}).catch(() => ({ contracts: [] }));
+      const res = await callAutoEnableRpc<{ contracts?: ChangeableContract[] }>(tui, 'mod-contracts', 'contracts.list', {}).catch(() => ({ contracts: [] }));
       const list = Array.isArray(res?.contracts) ? res.contracts : [];
       return {
         title: 'Work Contracts',
         emptyMessage: 'No autonomous work contracts yet. Use /work create <title> :: <goal>.',
+        primaryHint: 'change contract',
         items: list.map((c) => ({
           id: c.id,
           label: c.title,
           desc: c.id,
           right: c.status,
           status: c.status === 'active' || c.status === 'completed' ? ('ok' as const) : ('warn' as const),
-          detailLines: [`Status: ${c.status}`, `Contract ID: ${c.id}`],
+          detailLines: [
+            `Status: ${c.status}, ${contractRounds(c)}`,
+            `Goal: ${c.goal}`,
+            '',
+            c.structuredCriteria.length > 0 ? 'Criteria:' : 'No criteria.',
+            ...c.structuredCriteria.map(({ text }) => `- ${text}`),
+            '',
+            unchangeableReason(c) ?? 'Press Enter to change the contract. That gives it new rounds.',
+          ],
         })),
       };
     }

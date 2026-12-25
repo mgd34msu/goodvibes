@@ -1,6 +1,9 @@
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { Briefcase, Download, Plus, ShieldAlert } from 'lucide-react';
-import { approvalChoices, approvalDetailLabel, approvedText, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import {
+  approvalChoices, approvalDetailLabel, approvedText,
+  type ChangeableContract, type ClientRuntimeState, type ContractChange as ContractChangeInput, type GoodVibesClient,
+} from '@goodvibes/client-runtime';
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import type { ApprovalAnswer, ApprovalScope } from '@goodvibes/contracts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
@@ -18,6 +21,7 @@ import {
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { AttemptComparison, type ContractAttemptView } from './AttemptComparison.tsx';
 import { AutomationView } from './AutomationView.tsx';
+import { ContractChange } from './ContractChange.tsx';
 
 const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
@@ -26,13 +30,8 @@ const UsagePage = lazy(() => import('./UsagePage.tsx'));
 
 export { parseContractCriteria, parseWorkApprovalParams, type PendingApprovalDeepLink, type WorkSubTab };
 
-interface ContractRow {
-  readonly id: string;
+interface ContractRow extends ChangeableContract {
   readonly projectId: string;
-  readonly title: string;
-  readonly goal: string;
-  readonly criteria?: readonly string[] | undefined;
-  readonly status: string;
   readonly createdAt: number;
 }
 
@@ -237,6 +236,8 @@ export function WorkView(props: {
       );
       if (reqGen !== detailGenRef.current || !isCurrentHost(reqClient, reqHostGen) || selectedContractIdRef.current !== contractId) return;
       const nextTasks = Array.isArray(res?.tasks) ? res.tasks : [];
+      const fresh = res?.contract;
+      if (fresh) setContracts((prev) => prev.map((c) => (c.id === fresh.id ? fresh : c)));
       setTasks(nextTasks);
       setAttempts(Array.isArray(res?.attempts) ? res.attempts : []);
       setNewTaskDep((prev) => (prev && nextTasks.some((t) => t.id === prev && t.contractId === contractId) ? prev : ''));
@@ -325,6 +326,23 @@ export function WorkView(props: {
     }
   };
 
+  const changeContract = async (contractId: string, { instruction, add, reword, dropIds }: ContractChangeInput): Promise<boolean> => {
+    const reqClient = client;
+    if (!reqClient) return false;
+    const reqHostGen = hostGenRef.current;
+    try {
+      await callWithStepUp('contracts.amend', { contractId, instruction, add, reword, dropIds });
+      if (!isCurrentHost(reqClient, reqHostGen)) return false;
+      await loadContractDetail(contractId);
+      if (isCurrentHost(reqClient, reqHostGen)) onNotify('Changed the contract. It has new rounds.', 'success');
+      return true;
+    } catch (err) {
+      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+      return false;
+    }
+  };
+
+  const selectedContract = contracts.find((c) => c.id === selectedContractId);
   const projectId = activeProjectId ?? state.projects[0]?.id ?? 'default';
 
   return (
@@ -506,6 +524,13 @@ export function WorkView(props: {
               </div>
               {selectedContractId ? (
                 <>
+                  {selectedContract?.structuredCriteria && (
+                    <ContractChange
+                      key={selectedContract.id}
+                      contract={selectedContract}
+                      onSave={(change) => changeContract(selectedContract.id, change)}
+                    />
+                  )}
                   <div className="gv-row">
                     <input
                       className="gv-input"
@@ -638,7 +663,7 @@ export function WorkView(props: {
                     key={selectedContractId}
                     client={client}
                     contractId={selectedContractId}
-                    contractGoal={contracts.find((c) => c.id === selectedContractId)?.goal ?? ''}
+                    contractGoal={selectedContract?.goal ?? ''}
                     attempts={attempts}
                     onWinnerPicked={async () => {
                       await loadContractDetail(selectedContractId);

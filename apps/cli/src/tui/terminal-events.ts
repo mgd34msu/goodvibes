@@ -16,6 +16,7 @@ import { stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
 import { MAX_COMPOSER_IMAGE_BYTES, MAX_COMPOSER_IMAGES, trackPasteFloodGuard } from './composer.ts';
 import type { TerminalEvent } from './compositor.ts';
+import { clickContractChange, typeInContractChange } from './contract-change.ts';
 import { handleImportHit, searchImport } from './import-screen.ts';
 import {
   activateSettingsEntry,
@@ -579,6 +580,8 @@ export function handleTerminalEvent(
             }
           } else if (tui.activeWorkspaceModal?.kind === 'program-accounts') {
             clickProgramAccount(tui, actions, tui.activeWorkspaceModal, hit.id);
+          } else if (tui.activeWorkspaceModal?.kind === 'contract-change') {
+            clickContractChange(tui, actions, tui.activeWorkspaceModal, hit.id);
           } else if (tui.activeWorkspaceModal?.kind === 'program-server') {
             const idx = hit.id.startsWith('pserver:') ? Number.parseInt(hit.id.slice('pserver:'.length), 10) : -1;
             if (idx >= 0) {
@@ -883,6 +886,8 @@ export function handleTerminalEvent(
         actions.renderNow();
       } else if (wm.kind === 'program-accounts') {
         pasteIntoProgramAccounts(tui, actions, wm, singleLinePaste);
+      } else if (wm.kind === 'contract-change') {
+        typeInContractChange(actions, wm, singleLinePaste);
       } else if (wm.kind === 'program-server') {
         if (wm.mode === 'sign-in') {
           wm.codeDraft += singleLinePaste;

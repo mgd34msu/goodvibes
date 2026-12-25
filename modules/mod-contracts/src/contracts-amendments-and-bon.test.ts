@@ -116,7 +116,6 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
     expect(new Set(ids).size).toBe(ids.length);
     expect(ids).toEqual(['crit_2', 'crit_3', 'crit_4']);
 
-    // Verify contract_amend is NOT exposed as an autonomous agent tool (owner RPC only)
     const registeredTools: string[] = [];
     const mod = createContractsModule(db);
     mod.setup({
@@ -124,7 +123,7 @@ describe('mod-contracts amendments, acceptance policies, evidence proofs, and Be
       publishEvent: (event) => ({ seq: 0, eventId: 'e0', ts: Date.now(), event }),
       registerTool: (t) => { registeredTools.push(t.name); },
     });
-    expect(registeredTools).not.toContain('contract_amend');
+    expect(registeredTools).toContain('contract_change');
     expect(registeredTools).toContain('contract_list');
     db.close();
   });

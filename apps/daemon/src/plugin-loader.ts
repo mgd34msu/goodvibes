@@ -123,6 +123,7 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'calendar_upsert',
   'channel_send',
   'cloudflare_tunnels',
+  'contract_change',
   'contract_list',
   'contract_verify_citations',
   'email_list',

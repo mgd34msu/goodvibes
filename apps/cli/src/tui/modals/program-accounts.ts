@@ -55,6 +55,7 @@ const INSET_ROWS = 2;
 const INSET_COLUMNS = 4;
 
 export function buildProgramAccountsModal(input: {
+  readonly heading?: string | undefined;
   readonly view: AccountsView;
   readonly machine: string | undefined;
   readonly selectedIndex: number;
@@ -68,7 +69,7 @@ export function buildProgramAccountsModal(input: {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
   const { view, editor, notice } = input;
   const frame = beginModal(input.cols, input.rows, {
-    title: 'Accounts of Other Programs',
+    title: input.heading ?? 'Accounts of Other Programs',
     ...(view.title ? { crumbs: [sanitizeDisplayText(view.title)] } : input.machine ? { sub: `on ${sanitizeDisplayText(input.machine)}` } : {}),
     hints: editor
       ? [['⏎', 'save'], ['ctrl+u', 'empty'], ['esc', 'back']]

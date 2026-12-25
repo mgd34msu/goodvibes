@@ -950,7 +950,7 @@ export async function pickWinnerWithMergeImpl(
         return {
           ok: false,
           merged: false,
-          error: `Contract "${contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds}); amend the contract before picking a winner`,
+          error: `Contract "${contractId}" has exhausted its fix-round budget (${detail.contract.fixRounds}/${detail.contract.maxFixRounds}). Change the contract to give it new rounds.`,
         };
       }
       if (target.verificationStatus === 'failed') {

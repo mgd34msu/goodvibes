@@ -8,6 +8,7 @@ import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
 import { closedMatches } from './closed-matches.ts';
 import type { CompositorModalState, SlashCompletionOverlayState } from './compositor.ts';
 import { shownContextUse } from './context-use.ts';
+import { contractChangeOnScreen } from './contract-change.ts';
 import { shownConversationTotal } from './conversation-total.ts';
 import {
   buildAutonomyModal,
@@ -221,6 +222,8 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${JSON.stringify(wm.drivers.map(({ id, installed, authenticated, signInUnknown, active, setup }) => [id, installed, authenticated, signInUnknown, active, setup]))}|${wm.selectedIndex}|${wm.statusNotice ?? ''}`;
     case 'program-accounts':
       return `${base}|${JSON.stringify(programAccountsOnScreen(s, wm))}`;
+    case 'contract-change':
+      return `${base}|${JSON.stringify(contractChangeOnScreen(wm))}`;
     case 'program-server':
       return `${base}|${wm.selectedIndex}|${JSON.stringify([wm.server, programServerOnScreen(s, wm).known, wm.programSignIn])}|${wm.codeDraft}|${wm.statusNotice ?? ''}`;
     case 'permissions': {
@@ -441,6 +444,10 @@ function buildWorkspaceModalLayerUncached(
   if (wm.kind === 'program-accounts') {
     const layer = buildProgramAccountsModal({ cols, rows, ...programAccountsOnScreen(s, wm), isLight, tokens });
     return { kind: 'surface', title: 'Accounts of Other Programs', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
+  }
+  if (wm.kind === 'contract-change') {
+    const layer = buildProgramAccountsModal({ heading: 'Change Contract', cols, rows, ...contractChangeOnScreen(wm), isLight, tokens });
+    return { kind: 'surface', title: 'Change Contract', query: '', items: [], selectedIndex: wm.selectedIndex, surfaceLayer: layer };
   }
   if (wm.kind === 'program-server') {
     const layer = buildProgramServerModal({

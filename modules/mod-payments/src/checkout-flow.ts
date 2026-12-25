@@ -119,7 +119,7 @@ const ALLOWED_WINDOW_TRANSITIONS: Readonly<Record<PurchaseWindowState, ReadonlyS
   pending_approval: new Set<PurchaseWindowState>(['approved', 'awaiting_security_code', 'denied', 'cancelled', 'expired']),
   awaiting_security_code: new Set<PurchaseWindowState>(['approved', 'confirmed', 'denied', 'cancelled', 'expired']),
   approved: new Set<PurchaseWindowState>(['filling', 'submitted', 'awaiting_security_code', 'denied', 'cancelled', 'expired']),
-  filling: new Set<PurchaseWindowState>(['approved', 'filled', 'submitted', 'awaiting_security_code', 'denied', 'cancelled', 'aborted_on_boot']),
+  filling: new Set<PurchaseWindowState>(['approved', 'filled', 'submitted', 'awaiting_security_code', 'denied', 'cancelled']),
   filled: new Set<PurchaseWindowState>(['filling', 'submitted', 'awaiting_security_code', 'denied', 'cancelled', 'expired']),
   submitted: new Set<PurchaseWindowState>(['confirmed', 'approved', 'awaiting_security_code', 'cancelled', 'aborted_on_boot']),
   confirmed: new Set<PurchaseWindowState>(),
@@ -182,7 +182,7 @@ export function assertAllowedApprovalTransport(transport: PaymentEntryTransport)
  * Persisted checkout window, owner-reply inbox, and crash-recovery journal lifted from v3:
  * - `mod_payment_windows`: tracks every owner approval window & expiration.
  * - `mod_payment_checkout_journal`: append-only phase audit log (NEVER stores PAN/CVV).
- * - `runRecoverySweep()`: marks interrupted `filling` / expired `pending_approval` windows cleanly on boot.
+ * - `runRecoverySweep()`: settles interrupted and expired windows on boot.
  */
 export class PurchaseWindowManager {
   constructor(
@@ -836,8 +836,9 @@ export class PurchaseWindowManager {
 
   /**
    * Boot crash-recovery sweep lifted from v3 `platform/payments/checkout-recovery.ts`:
-   * - Marks any in-flight `filling` / `submitted` checkouts left behind by a daemon crash as `aborted_on_boot`
+   * - Marks any in-flight `submitted` checkouts left behind by a daemon crash as `aborted_on_boot`
    *   so the operator knows to check merchant receipt/email before retrying (prevents double-charging).
+   * - One that was only being filled in is approved as before: the page is gone with its card, and nothing was ordered.
    * - Marks any past-expiry `pending_approval` / `awaiting_security_code` / `approved` windows as `expired`,
    *   except the ones the agent waits for: the user is asked about those again.
    */
@@ -849,6 +850,15 @@ export class PurchaseWindowManager {
     readonly abortedInFlightIds: readonly string[];
   } {
     const excluded = options?.excludeWindowIds;
+    const filling = this.db.query<{ id: string }, []>("SELECT id FROM mod_payment_windows WHERE state = 'filling'").all();
+    for (const { id } of filling) {
+      if (excluded?.has(id)) continue;
+      try {
+        this.claimTransition(id, ['filling'], 'approved', 'GoodVibes ended while the card was filled in. Nothing was ordered.');
+      } catch {
+        // Transitioned meanwhile.
+      }
+    }
     const expiredRows = this.db.query<{ id: string; session_id: string }, [number]>(
       `SELECT id, session_id FROM mod_payment_windows
        WHERE state IN ('pending_approval', 'awaiting_security_code', 'approved', 'filled') AND expires_at <= ?
@@ -871,7 +881,7 @@ export class PurchaseWindowManager {
     }
 
     const inFlightRows = this.db.query<{ id: string; session_id: string }, []>(
-      `SELECT id, session_id FROM mod_payment_windows WHERE state IN ('filling', 'submitted')`,
+      `SELECT id, session_id FROM mod_payment_windows WHERE state = 'submitted'`,
     ).all();
     const abortedIds: string[] = [];
     for (const r of inFlightRows) {
@@ -879,7 +889,7 @@ export class PurchaseWindowManager {
       try {
         this.claimTransition(
           r.id,
-          ['filling', 'submitted'],
+          ['submitted'],
           'aborted_on_boot',
           'Daemon restarted while checkout was in progress; verify merchant confirmation before retrying to avoid duplicate charge.',
         );

@@ -11,6 +11,7 @@ import {
   type StartedFrom,
 } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
+import { asItCounts, type FailedJobMeans } from '@goodvibes/sandbox';
 import { MOD_CI_WATCH_MIGRATIONS } from './migrations.ts';
 import { GitHubForgeService, type GitHubCheckRun } from '@goodvibes/forge-github';
 import {
@@ -126,8 +127,20 @@ export function isCiWatchValidationError(err: unknown): err is CiWatchValidation
     || (err instanceof Error && err.name === 'CiWatchValidationError');
 }
 
+/** A failed check that a webhook tells of. */
+export interface ReportedFailure {
+  readonly forge: CiForgeKind;
+  readonly owner: string;
+  readonly repo: string;
+  readonly check: CiCheckRun;
+  /** The check suite of GitHub Actions it belongs to. */
+  readonly suiteId?: number | undefined;
+}
+
 export interface CiWatchServiceOptions {
   readonly forgeCheckFetcher?: ForgeCheckFetcher | undefined;
+  /** Asks the forge whether a failed job was allowed to fail. */
+  readonly meaningOfFailure?: ((failure: ReportedFailure) => Promise<FailedJobMeans>) | undefined;
   readonly onFailure?: ((target: CiWatchTarget, checks: readonly CiCheckRun[]) => Promise<void> | void) | undefined;
 }
 
@@ -1166,6 +1179,44 @@ export class CiWatchService {
     return typeof this.options?.onFailure === 'function';
   }
 
+  /** The running watches an event is about. */
+  private watchesOf(event: CiWebhookCheckEvent): CiWatchTarget[] {
+    const forge = parseForgeKind(event.forge);
+    const safeOwner = validateRepoSlug(event.owner, 'owner', forge === 'gitlab');
+    const safeRepo = validateRepoSlug(event.repo, 'repo');
+    const safeRef = validateWatchRef(event.ref);
+    const eventProjectId = event.projectId !== undefined ? event.projectId.trim() : undefined;
+    if (event.projectId !== undefined && !eventProjectId) {
+      throw new CiWatchValidationError('Invalid webhook projectId: must be non-empty when provided');
+    }
+    return [...this.targets.values()].filter((candidate) => {
+      if (candidate.retiredAt !== undefined || candidate.forge !== forge) return false;
+      if (candidate.owner !== safeOwner || candidate.repo !== safeRepo) return false;
+      const refMatches = candidate.ref === safeRef
+        || (event.prNumber !== undefined && candidate.prNumber !== undefined && candidate.prNumber === event.prNumber);
+      if (!refMatches) return false;
+      return eventProjectId !== undefined
+        ? candidate.projectId === eventProjectId
+        : event.strictProjectScope !== true || candidate.projectId === undefined;
+    });
+  }
+
+  /**
+   * The event with its failed jobs as they count: one that is allowed to fail is reported as failed all the same.
+   * The forge is asked about that only for a watched ref; where it can't be asked, a failure is a failure.
+   */
+  async weighFailures(event: CiWebhookCheckEvent, suiteId?: number): Promise<CiWebhookCheckEvent> {
+    const ask = this.options?.meaningOfFailure;
+    if (!ask || !event.checks.some(isFailingCheck) || this.watchesOf(event).length === 0) return event;
+    const { forge, owner, repo } = event;
+    const checks = await Promise.all(event.checks.map(async (check) => {
+      if (!isFailingCheck(check)) return check;
+      const means = await ask({ forge, owner, repo, check, suiteId }).catch(() => 'failure' as const);
+      return asItCounts(check, means);
+    }));
+    return { ...event, checks };
+  }
+
   /**
    * Ingest an inbound webhook check-run / pipeline event from GitHub, GitLab, or Forgejo
    * and update all matching active watch targets without requiring a polling roundtrip.
@@ -1178,34 +1229,16 @@ export class CiWatchService {
     if (this.disposed) {
       throw new Error('CiWatchService is disposed');
     }
-    const forge = parseForgeKind(event.forge);
-    const safeOwner = validateRepoSlug(event.owner, 'owner', forge === 'gitlab');
-    const safeRepo = validateRepoSlug(event.repo, 'repo');
-    const safeRef = validateWatchRef(event.ref);
+    const watches = this.watchesOf(event);
 
     const matched: CiWatchTarget[] = [];
     const newlyFailing: CiWatchTarget[] = [];
     let normalizedChecks: CiCheckRun[] = sanitizeCheckRuns(event.checks);
 
-    const eventProjectId = event.projectId !== undefined ? event.projectId.trim() : undefined;
-    if (event.projectId !== undefined && !eventProjectId) {
-      throw new CiWatchValidationError('Invalid webhook projectId: must be non-empty when provided');
-    }
-    const pipeline = forge === 'gitlab' ? event.pipeline ?? newestPipelineOf(event.checks) : undefined;
-    const group = pipelinesOf(safeRef, pipeline?.mergeRequest);
+    const pipeline = event.forge === 'gitlab' ? event.pipeline ?? newestPipelineOf(event.checks) : undefined;
+    const group = pipelinesOf(event.ref.trim(), pipeline?.mergeRequest);
 
-    for (const candidate of [...this.targets.values()]) {
-      if (candidate.retiredAt !== undefined) continue;
-      if (candidate.forge !== forge) continue;
-      if (candidate.owner !== safeOwner || candidate.repo !== safeRepo) continue;
-      const refMatches = candidate.ref === safeRef
-        || (event.prNumber !== undefined && candidate.prNumber !== undefined && candidate.prNumber === event.prNumber);
-      if (!refMatches) continue;
-      if (eventProjectId !== undefined) {
-        if (candidate.projectId !== eventProjectId) continue;
-      } else if (event.strictProjectScope === true && candidate.projectId !== undefined) {
-        continue;
-      }
+    for (const candidate of watches) {
       if (pipeline && this.isOlderThanNewest(candidate.id, group, pipeline)) continue;
 
       this.bumpTargetMutationRev(candidate.id);
@@ -1294,7 +1327,7 @@ export class CiWatchService {
     if (this.options?.forgeCheckFetcher) {
       rawChecks = await this.options.forgeCheckFetcher(existing);
     } else if (existing.forge === 'github') {
-      rawChecks = await this.github.getChecks(existing.owner, existing.repo, existing.ref);
+      rawChecks = await this.github.getChecks(existing.owner, existing.repo, existing.ref, { verdict: true });
     } else {
       throw new Error(`No forgeCheckFetcher configured for ${existing.forge} target "${existing.id}"`);
     }

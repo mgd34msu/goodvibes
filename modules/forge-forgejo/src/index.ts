@@ -7,12 +7,14 @@ import {
   isRestrictedHost,
   MAX_LIST_CURSOR_CHARS,
   MAX_LIST_PAGE_BYTES,
+  meaningOfFailedJob,
   nextPageQuery,
   pageQuery,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
   type DnsLookupFn,
+  type FailedJobMeans,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
 
@@ -87,6 +89,19 @@ function assertRef(raw: string): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+/** It is not there, or the token may not read it. */
+function isNotReadable(err: unknown): boolean {
+  return err instanceof Error && /HTTP 40[34]$/.test(err.message);
+}
+
+/** The same page, whether the address is given with the host or without it. */
+function isSamePage(url: unknown, other: string): boolean {
+  const pathOf = (raw: string): string | undefined =>
+    URL.canParse(raw, 'https://any.invalid') ? new URL(raw, 'https://any.invalid').pathname.toLowerCase() : undefined;
+  const path = typeof url === 'string' ? pathOf(url) : undefined;
+  return path !== undefined && path === pathOf(other);
 }
 
 function validateForgejoBaseUrl(raw: string): string {
@@ -304,6 +319,43 @@ export class ForgejoService {
       description: String(s['description'] ?? ''),
       ...(typeof s['target_url'] === 'string' && s['target_url'] ? { targetUrl: s['target_url'] } : {}),
     }));
+  }
+
+  /**
+   * What a failed job means, asked by the address its commit status leads to. Only Gitea (since 1.27) has jobs that are
+   * allowed to fail; at Forgejo, and for the status of another program, a failure is one.
+   */
+  async meaningOfFailedJob(owner: string, repo: string, statusUrl: string | undefined): Promise<FailedJobMeans> {
+    const [, runUrl, runId] = /^(.*\/actions\/runs\/(\d+))\/jobs\/\d+\/?$/.exec(statusUrl ?? '') ?? [];
+    if (!runUrl || !runId) return 'failure';
+    const repository = `/api/v1/repos/${assertSlug(owner, 'owner')}/${assertSlug(repo, 'repo')}`;
+    let run: unknown;
+    try {
+      run = await this.request<unknown>(`${repository}/actions/runs/${runId}`);
+    } catch (err) {
+      if (isNotReadable(err)) return 'failure';
+      throw err;
+    }
+    // Forgejo counts the runs in its addresses in another way than in its API, and names no workflow file here.
+    if (!isRecord(run) || typeof run['path'] !== 'string' || !isSamePage(run['html_url'], runUrl)) return 'failure';
+    const file = run['path'].split('@')[0] ?? '';
+    const commit = run['head_sha'];
+    return meaningOfFailedJob({
+      ...(run['status'] === 'completed' ? { passed: run['conclusion'] === 'success' } : {}),
+      workflow: async () => (typeof commit === 'string' ? this.workflowText(repository, file, commit) : undefined),
+    });
+  }
+
+  private async workflowText(repository: string, file: string, commit: string): Promise<string | undefined> {
+    for (const folder of ['.gitea/workflows', '.github/workflows']) {
+      try {
+        const entry = await this.request<unknown>(`${repository}/contents/${folder}/${encodeURIComponent(file)}?ref=${encodeURIComponent(commit)}`);
+        if (isRecord(entry) && typeof entry['content'] === 'string') return Buffer.from(entry['content'], 'base64').toString('utf8');
+      } catch (err) {
+        if (!isNotReadable(err)) throw err;
+      }
+    }
+    return undefined;
   }
 
   async listIssues(owner: string, repo: string, state: ForgejoListState = 'open'): Promise<ForgejoIssue[]> {

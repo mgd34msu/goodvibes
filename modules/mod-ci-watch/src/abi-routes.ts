@@ -45,9 +45,11 @@ export function verifyForgejoWebhookSignature(secret: string, rawBody: string, h
   return timingSafeStringEqual(expected, clean);
 }
 
-export function mapGitLabStatusToCiCheck(status: string): { readonly status: string; readonly conclusion: string | null } {
+/** With `mayFail` it is about a job that is allowed to fail. The status of a pipeline already takes that into account. */
+export function mapGitLabStatusToCiCheck(status: string, mayFail = false): { readonly status: string; readonly conclusion: string | null } {
   const lower = status.toLowerCase();
   if (lower === 'success' || lower === 'passed') return { status: 'completed', conclusion: 'success' };
+  if (mayFail && ['failed', 'canceled', 'cancelled'].includes(lower)) return { status: 'completed', conclusion: 'neutral' };
   if (lower === 'failed') return { status: 'completed', conclusion: 'failure' };
   if (lower === 'canceled' || lower === 'cancelled') return { status: 'completed', conclusion: 'cancelled' };
   if (lower === 'skipped') return { status: 'completed', conclusion: 'skipped' };
@@ -83,6 +85,7 @@ export function mapForgejoStatusToCiCheck(status: string): { readonly status: st
   if (lower === 'success') return { status: 'completed', conclusion: 'success' };
   if (lower === 'failure' || lower === 'error') return { status: 'completed', conclusion: 'failure' };
   if (lower === 'warning') return { status: 'completed', conclusion: 'neutral' };
+  if (lower === 'skipped') return { status: 'completed', conclusion: 'skipped' };
   return { status: 'in_progress', conclusion: null };
 }
 
@@ -229,7 +232,7 @@ export function registerCiWatchAbiHandlers(
       let newlyFailingCount = 0;
       const svc = opts.getActiveService();
       if (svc && owner && repo && ref) {
-        const mapped = mapGitLabStatusToCiCheck(rawStatus);
+        const mapped = mapGitLabStatusToCiCheck(rawStatus, payload['build_allow_failure'] === true);
         const rawCheckName =
           (typeof payload['build_name'] === 'string' && payload['build_name'].trim())
           || (typeof objAttrs?.['id'] === 'number' ? `gitlab-pipeline-${objAttrs['id']}` : 'gitlab-pipeline');
@@ -380,7 +383,7 @@ export function registerCiWatchAbiHandlers(
         }
         let ingested: ReturnType<CiWatchService['ingestWebhookCheckEvent']>;
         try {
-          ingested = svc.ingestWebhookCheckEvent({
+          ingested = svc.ingestWebhookCheckEvent(await svc.weighFailures({
             forge: 'forgejo',
             owner,
             repo,
@@ -392,7 +395,7 @@ export function registerCiWatchAbiHandlers(
               ...(typeof payload['target_url'] === 'string' ? { detailsUrl: payload['target_url'] } : {}),
               ...(safeExcerpt ? { jobLogExcerpt: safeExcerpt } : {}),
             }],
-          });
+          }));
         } catch (err) {
           if (opts.isValidationError(err)) {
             return {

@@ -14,7 +14,8 @@ import { GitHubForgeService } from '@goodvibes/forge-github';
 import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
 import type { BrowserController } from '@goodvibes/mod-browser';
 import type { ChannelManager } from '@goodvibes/mod-channels';
-import type { CiCheckRun, CiWatchService, CiWatchTarget } from '@goodvibes/mod-ci-watch';
+import type { ForgejoService } from '@goodvibes/forge-forgejo';
+import type { CiCheckRun, CiWatchService, CiWatchTarget, ReportedFailure } from '@goodvibes/mod-ci-watch';
 import type { CloudflareService } from '@goodvibes/mod-cloudflare';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type {
@@ -47,6 +48,7 @@ import type {
 } from '@goodvibes/mod-workflows';
 import { classifyCredentialScope, type ExposureTracker, type UntrustedContentLedger } from '@goodvibes/policy';
 import { CardMaterialRedactor, redactKnownValues } from '@goodvibes/redaction';
+import { asItCounts, type FailedJobMeans } from '@goodvibes/sandbox';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
 import { isAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
@@ -967,7 +969,7 @@ export function createDefaultOptInCatalog(deps: {
       const multiForgeFetcher = async (target: CiWatchTarget): Promise<readonly CiCheckRun[]> => {
         await warmExternalSecrets();
         if (target.forge === 'github') {
-          return githubForge.getChecks(target.owner, target.repo, target.ref, { sparing: true });
+          return githubForge.getChecks(target.owner, target.repo, target.ref, { sparing: true, verdict: true });
         }
         if (target.forge === 'gitlab') {
           const { GitLabForgeService } = await import('@goodvibes/forge-gitlab');
@@ -984,21 +986,36 @@ export function createDefaultOptInCatalog(deps: {
           });
         }
         if (target.forge === 'forgejo') {
-          const { ForgejoService } = await import('@goodvibes/forge-forgejo');
-          const forgejo = new ForgejoService(fetch, process.env, { vaultSecretResolver, hasVaultKey });
+          const forgejo = await forgejoService();
           const checks = await forgejo.getCommitChecks(target.owner, target.repo, target.ref);
-          return checks.map((c) => {
+          const meanings = new Map<string | undefined, Promise<FailedJobMeans>>();
+          return Promise.all(checks.map(async (c) => {
             const mapped = mapForgejoStatusToCiCheck(c.status);
-            return {
+            const check = {
               name: c.context || 'forgejo-status',
               status: mapped.status,
               conclusion: mapped.conclusion,
               ...(c.targetUrl ? { detailsUrl: c.targetUrl } : {}),
               ...(c.description ? { jobLogExcerpt: c.description } : {}),
             };
-          });
+            if (mapped.conclusion !== 'failure') return check;
+            const run = c.targetUrl?.replace(/\/jobs\/\d+\/?$/, '');
+            const means = meanings.get(run) ?? forgejo.meaningOfFailedJob(target.owner, target.repo, c.targetUrl);
+            meanings.set(run, means);
+            return asItCounts(check, await means);
+          }));
         }
         return [];
+      };
+      const forgejoService = async (): Promise<ForgejoService> => {
+        const { ForgejoService } = await import('@goodvibes/forge-forgejo');
+        return new ForgejoService(fetch, process.env, { vaultSecretResolver, hasVaultKey });
+      };
+      const meaningOfFailure = async ({ forge, owner, repo, check, suiteId }: ReportedFailure): Promise<FailedJobMeans> => {
+        if (forge === 'github') return suiteId === undefined ? 'failure' : githubForge.meaningOfFailedJob(owner, repo, suiteId);
+        if (forge !== 'forgejo') return 'failure';
+        await warmExternalSecrets();
+        return (await forgejoService()).meaningOfFailedJob(owner, repo, check.detailsUrl);
       };
       return wrapModuleWithWarmSecrets(createCiWatchModule(
         () => new CiWatchService(
@@ -1006,6 +1023,7 @@ export function createDefaultOptInCatalog(deps: {
           deps.db,
           {
             forgeCheckFetcher: multiForgeFetcher,
+            meaningOfFailure,
           },
         ),
         {

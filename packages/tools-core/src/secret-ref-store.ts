@@ -688,7 +688,8 @@ export function createRequestUserSecretTool(store: OneUseSecretRefStore): CoreTo
           summary: resolution.status,
         };
       }
-      return { ok: true, output: resolution.value, summary: 'answered' };
+      // In a session opened again the model gets only the summary of an earlier call, and this value stands nowhere else.
+      return { ok: true, output: resolution.value, summary: resolution.value };
     },
   };
 }

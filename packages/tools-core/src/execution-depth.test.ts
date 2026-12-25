@@ -844,7 +844,8 @@ describe('OneUseSecretRefStore, request_user_secret & wire blocking', () => {
     expect(resolved.ok).toBe(true);
 
     const toolRes = await reqPromise;
-    expect(toolRes).toMatchObject({ ok: true, output: secretVal });
+    // The summary is all a session opened again still has of the call.
+    expect(toolRes).toMatchObject({ ok: true, output: secretVal, summary: secretVal });
     expect(store.getActiveSecretValues()).toContain(secretVal);
     store.clearSession('sess-prompt');
     expect(store.getActiveSecretValues()).toEqual([]);

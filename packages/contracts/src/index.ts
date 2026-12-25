@@ -27,6 +27,7 @@ import {
   RoomParticipantUpdatedEventSchema,
 } from './handoff-and-rooms.ts';
 import {
+  OneUseSecretPromptRecordSchema,
   SecretPromptRequestedEventSchema,
   SecretPromptResolvedEventSchema,
   SignalDeliveredEventSchema,
@@ -358,6 +359,8 @@ export const ShellSnapshotSchema = z.object({
   projects: z.array(ProjectRecordSchema),
   sessions: z.array(SessionRecordSchema),
   approvals: z.array(ApprovalRecordSchema),
+  /** The secrets agents wait for now. Only the owner gets them. */
+  secretPrompts: z.array(OneUseSecretPromptRecordSchema).optional(),
   fleet: z.array(FleetNodeRecordSchema),
   previews: z.array(PreviewTargetRecordSchema),
 });

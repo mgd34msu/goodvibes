@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { newIdempotencyKey, secretPromptIn, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, PermissionMode, ReasoningEffort, SessionRecord } from '@goodvibes/contracts';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import { ErrorBoundary, ToastStack, type ToastItem } from './components/AppChromeOverlays.tsx';
@@ -554,6 +554,7 @@ export function App() {
   const projects = useProjectList(clientStore);
   const approvals = usePendingApprovals(clientStore);
   const pendingSecretPrompts = usePendingSecretPrompts(clientStore);
+  const secretPrompt = secretPromptIn(pendingSecretPrompts, activeSessionId);
   const fleet = useFleet(clientStore);
   const { permissionMode, autonomyLevel } = usePermissionState(clientStore);
   const { defaultDriver, drivers } = useDriverState(clientStore);
@@ -1509,6 +1510,7 @@ export function App() {
             filterText={filterText}
             onChangeFilterText={setFilterText}
             filteredSessions={filteredSessions}
+            secretPrompts={pendingSecretPrompts}
             activeSessionId={activeSessionId}
             renamingSessionId={renamingSessionId}
             renameText={renameText}
@@ -1571,9 +1573,9 @@ export function App() {
 
           {shareBanners}
 
-          {pendingSecretPrompts[0] && (
+          {secretPrompt && (
             <Suspense fallback={null}>
-              <SecretPromptModal key={pendingSecretPrompts[0].id} prompt={pendingSecretPrompts[0]} client={activeClientState} onNotify={notify} />
+              <SecretPromptModal key={secretPrompt.id} prompt={secretPrompt} client={activeClientState} onNotify={notify} />
             </Suspense>
           )}
 

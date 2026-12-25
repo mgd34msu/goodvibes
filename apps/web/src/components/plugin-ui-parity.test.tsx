@@ -940,6 +940,7 @@ describe('Plugin pageSlot persistence, sign-out/host-switch clearing, setStatus/
         filterText=""
         onChangeFilterText={() => {}}
         filteredSessions={[]}
+        secretPrompts={[]}
         activeSessionId={undefined}
         renamingSessionId={null}
         renameText=""

@@ -1,3 +1,5 @@
+import { SECRET_WANTED, secretPromptIn } from '@goodvibes/client-runtime';
+import type { OneUseSecretPromptRecord } from '@goodvibes/contracts';
 import { foldSearchText } from '@goodvibes/contracts/search-text';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { PickerItem } from '../palette.ts';
@@ -160,6 +162,8 @@ export function filterSessionModalEntries(
 
 export function buildSessionPickerModal(input: {
   readonly sessions: readonly SessionModalEntry[];
+  /** The secrets agents wait for now. */
+  readonly secretPrompts?: readonly OneUseSecretPromptRecord[] | undefined;
   readonly activeSessionId: string;
   readonly query: string;
   readonly selectedIndex: number;
@@ -172,6 +176,7 @@ export function buildSessionPickerModal(input: {
   const filtered = filterSessionModalEntries(input.sessions, input.query);
   const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
   const focused = filtered[clamped];
+  const waitsForSecret = (s: SessionModalEntry): boolean => secretPromptIn(input.secretPrompts ?? [], s.id) !== undefined;
 
   const frame = beginModal(input.cols, input.rows, {
     title: 'Sessions',
@@ -190,7 +195,9 @@ export function buildSessionPickerModal(input: {
         mark: s.id === input.activeSessionId ? '●' : undefined,
         markFg: tokens.success,
         label: s.title,
-        right: `${s.driverId}${s.model ? `:${s.model}` : ''}`,
+        ...(waitsForSecret(s)
+          ? { right: SECRET_WANTED, rightFg: tokens.warning }
+          : { right: `${s.driverId}${s.model ? `:${s.model}` : ''}` }),
         selected: idx === clamped,
         current: s.id === input.activeSessionId,
         hitId: `session:${idx}`,
@@ -212,6 +219,7 @@ export function buildSessionPickerModal(input: {
           ...(focused.branchName ? [{ text: `Branch: ${focused.branchName}`, style: { fg: tokens.textMuted } }] : []),
           ...(typeof focused.messageCount === 'number' ? [{ text: `Messages: ${focused.messageCount}`, style: { fg: tokens.textMuted } }] : []),
           { text: `Status: ${focused.status}`, style: { fg: focused.status === 'running' ? tokens.success : tokens.textMuted } },
+          ...(waitsForSecret(focused) ? [{ text: SECRET_WANTED, style: { fg: tokens.warning } }] : []),
           ...(focused.updatedAt ? [{ text: `Updated: ${new Date(focused.updatedAt).toLocaleString()}`, style: { fg: tokens.textFaint } }] : []),
         ]
       : [{ text: 'Select a session to switch to it, or press Ctrl+N to start a new one.', style: { fg: tokens.textFaint } }];

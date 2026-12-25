@@ -229,6 +229,12 @@
   flex: none;
 }
 
+.gv-session-waiting {
+  display: inline-flex;
+  flex: none;
+  color: var(--warn);
+}
+
 .gv-session-hover-actions {
   display: none;
   flex: none;

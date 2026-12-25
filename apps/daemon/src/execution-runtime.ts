@@ -207,10 +207,14 @@ export function createDaemonExecutionRuntime(
     onPromptRequested: (prompt) => {
       if (daemon.live.daemonStopped || daemon.sink.isClosed()) return;
       try {
+        const userSessionId = daemon.engine.userSessionOf(prompt.sessionId);
         daemon.sink.commit([
           {
             sessionId: prompt.sessionId,
-            event: { type: 'secret_prompt.requested', prompt },
+            event: {
+              type: 'secret_prompt.requested',
+              prompt: userSessionId === prompt.sessionId ? prompt : { ...prompt, userSessionId },
+            },
           },
         ]);
       } catch {

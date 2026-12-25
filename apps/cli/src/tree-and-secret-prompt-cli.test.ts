@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import {
+  applySessionEvent,
   createInitialClientState,
   GoodVibesClient,
   type ClientRuntimeState,
@@ -39,7 +40,7 @@ interface RecordedRpc {
 class StubGoodVibesClient extends GoodVibesClient {
   readonly calls: RecordedRpc[] = [];
   reloadCount = 0;
-  private readonly stubState: ClientRuntimeState;
+  private stubState: ClientRuntimeState;
   private readonly stubHandler: (method: string, params?: Record<string, unknown>) => unknown;
 
   constructor(
@@ -53,6 +54,10 @@ class StubGoodVibesClient extends GoodVibesClient {
 
   override getState(): ClientRuntimeState {
     return this.stubState;
+  }
+
+  apply(event: SessionEvent): void {
+    this.stubState = applySessionEvent(this.stubState, event);
   }
 
   override async call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
@@ -347,10 +352,14 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt & MCP App fall
         expiresAt: 9_000_000,
         createdAt: 1000,
       };
-      expect(handleTuiSessionControlEvent(tui, actions, {
-        type: 'secret_prompt.requested',
-        prompt: prompt1,
-      })).toBe(true);
+      const happens = (event: SessionEvent): boolean => {
+        client.apply(event);
+        return handleTuiSessionControlEvent(tui, actions, event);
+      };
+      // A session that isn't the one in this window asks in its own window.
+      expect(happens({ type: 'secret_prompt.requested', prompt: { ...prompt1, id: 'sp_elsewhere', sessionId: 'sess_2' } })).toBe(true);
+      expect(getSecretPromptRow(tui)).toBeUndefined();
+      expect(happens({ type: 'secret_prompt.requested', prompt: prompt1 })).toBe(true);
       expect(getActiveTuiSecretPrompt(tui)?.prompt.id).toBe('sp_cli_1');
 
       // Whoever is writing a message goes on writing it, and sends it as a message.
@@ -395,10 +404,7 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt & MCP App fall
         id: 'sp_cli_2',
         label: 'Secondary Passphrase',
       };
-      handleTuiSessionControlEvent(tui, actions, {
-        type: 'secret_prompt.requested',
-        prompt: prompt2,
-      });
+      happens({ type: 'secret_prompt.requested', prompt: prompt2 });
       handleTerminalEvent(tui, actions, goToField);
       handleTuiSecretPromptInput(tui, actions, { kind: 'paste', text: 'do-not-submit' });
       expect(JSON.stringify([getSecretPromptRow(tui), statusLines])).not.toContain('do-not-submit');
@@ -416,10 +422,10 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt & MCP App fall
       expect(getActiveTuiSecretPrompt(tui)).toBeNull();
 
       // The question ends while the secret is being typed: the rest of it must not land in the message.
-      handleTuiSessionControlEvent(tui, actions, { type: 'secret_prompt.requested', prompt: { ...prompt1, id: 'sp_cli_3' } });
+      happens({ type: 'secret_prompt.requested', prompt: { ...prompt1, id: 'sp_cli_3' } });
       handleTerminalEvent(tui, actions, goToField);
       handleTerminalEvent(tui, actions, { kind: 'key', name: 'a', char: 'a' });
-      handleTuiSessionControlEvent(tui, actions, {
+      happens({
         type: 'secret_prompt.resolved', promptId: 'sp_cli_3', sessionId: 'sess_1', status: 'expired', resolvedAt: 2000,
       });
       handleTerminalEvent(tui, actions, { kind: 'key', name: 'b', char: 'b' });

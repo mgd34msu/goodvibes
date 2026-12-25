@@ -245,7 +245,7 @@ function computeWorkspaceModalCacheKey(
     case 'theme':
       return `${base}|${wm.themes.length}|${wm.selectedIndex}`;
     case 'sessions':
-      return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${wm.sessions.length}`;
+      return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${wm.sessions.length}|${s.client.getState().pendingSecretPrompts.map((p) => p.id).join(',')}`;
     case 'import':
       return `${base}|${wm.revision}`;
     case 'modules':
@@ -565,6 +565,7 @@ function buildWorkspaceModalLayerUncached(
       cols,
       rows,
       sessions: wm.sessions,
+      secretPrompts: s.client.getState().pendingSecretPrompts,
       activeSessionId: s.activeSessionId,
       query: wm.query,
       selectedIndex: wm.selectedIndex,

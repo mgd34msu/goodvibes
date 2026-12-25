@@ -23,6 +23,8 @@ export {
   createInitialClientState,
   elsewhereLine,
   isStopping,
+  SECRET_WANTED,
+  secretPromptIn,
   suggestedNextMessage,
   type ApplyEventOptions,
   type ClientRuntimeState,

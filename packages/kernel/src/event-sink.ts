@@ -63,6 +63,7 @@ import {
   type EventEnvelope,
   type FleetNodeRecord,
   type MessageRecord,
+  type OneUseSecretPromptRecord,
   type PermissionMode,
   type PreviewTargetRecord,
   type ProjectRecord,
@@ -212,6 +213,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private readonly liveDeltaSubscribers = new Set<EventSubscriber>();
   private previewTargets: PreviewTargetRecord[] = [];
   private driverStatuses: DriverStatusRecord[] = [];
+  /** The secrets agents wait for. The wait doesn't outlive the service, so nothing of it is stored. */
+  private readonly openSecretPrompts = new Map<string, OneUseSecretPromptRecord>();
   private eventsSincePrune = 0;
   private readonly deltaCoalescer = new StreamingDeltaCoalescer();
   private readonly transcript: TranscriptProjection;
@@ -1530,8 +1533,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         ).run(now, event.sessionId);
         break;
       case 'signal.delivered':
+        break;
       case 'secret_prompt.requested':
+        this.openSecretPrompts.set(event.prompt.id, event.prompt);
+        break;
       case 'secret_prompt.resolved':
+        this.openSecretPrompts.delete(event.promptId);
         break;
       case 'fleet.upserted': {
         const f = event.node;
@@ -2494,6 +2501,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       projects: this.listProjects(),
       sessions: this.listSessions(),
       approvals: this.listApprovals(true),
+      secretPrompts: [...this.openSecretPrompts.values()],
       fleet: this.listFleetNodes(),
       previews: this.previewTargets,
     };
@@ -2602,6 +2610,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         ...data,
         drivers: this.driverStatuses,
         previews: this.previewTargets,
+        secretPrompts: [...this.openSecretPrompts.values()],
       };
     } catch (err) {
       if (err instanceof SqliteReadWorkerTimeoutError) throw err;

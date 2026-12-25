@@ -746,7 +746,7 @@ export class SessionEngine {
   }
 
   /** The session the user writes in: for an agent the one that started it, for any other session itself. */
-  private userSessionOf(sessionId: string): string {
+  userSessionOf(sessionId: string): string {
     let id = sessionId;
     for (let depth = 0; depth < 16 && this.agentSessions.has(id); depth += 1) {
       const parent = this.sink.getSession(id)?.parentSessionId;

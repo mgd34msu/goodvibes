@@ -106,6 +106,7 @@ import { openProgramAccounts } from './program-accounts.ts';
 import { showProgramSetups } from './program-setups.ts';
 import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts';
 import { renderTuiFrame } from './render-frame.ts';
+import { leaveSecretField } from './secret-prompt-handler.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
 import { isModuleSwitchOn, NO_SIGN_IN_PROVIDER, readSignInProvider, SIGN_IN_PROVIDERS, SIGN_IN_SETTING } from './setting-switches.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
@@ -1948,7 +1949,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     setSessionId: (id: string) => {
       tui.sessionSwitchGen += 1;
       tui.modalGen += 1;
-      if (id !== tui.activeSessionId) keepSessionView(tui);
+      if (id !== tui.activeSessionId) {
+        keepSessionView(tui);
+        leaveSecretField(tui);
+      }
       tui.activeSessionId = id;
       tui.openedFrom.length = 0;
       if (isSessionScopedWorkspaceModal(tui.activeWorkspaceModal)) {

@@ -229,6 +229,7 @@ function sanitizeSecretPromptRecord(prompt: OneUseSecretPromptRecord): OneUseSec
   return {
     id: prompt.id,
     sessionId: prompt.sessionId,
+    ...(prompt.userSessionId !== undefined ? { userSessionId: prompt.userSessionId } : {}),
     ...(prompt.turnId !== undefined ? { turnId: prompt.turnId } : {}),
     label: prompt.label,
     ...(prompt.description !== undefined ? { description: prompt.description } : {}),
@@ -237,6 +238,19 @@ function sanitizeSecretPromptRecord(prompt: OneUseSecretPromptRecord): OneUseSec
     createdAt: prompt.createdAt,
     ...(prompt.resolvedAt !== undefined ? { resolvedAt: prompt.resolvedAt } : {}),
   };
+}
+
+/** What the lists of sessions say of one whose agent waits for a secret. */
+export const SECRET_WANTED = 'Waiting for a secret';
+
+/** The first secret that is asked for in a session, by its agent or by one that agent started. */
+export function secretPromptIn(
+  prompts: readonly OneUseSecretPromptRecord[],
+  sessionId: string | undefined,
+): OneUseSecretPromptRecord | undefined {
+  return sessionId === undefined
+    ? undefined
+    : prompts.find((prompt) => prompt.sessionId === sessionId || prompt.userSessionId === sessionId);
 }
 
 export function createInitialClientState(): ClientRuntimeState {
@@ -279,9 +293,9 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
   let messageCursorById: Record<string, number> | undefined;
   let suspendedBySession: Record<string, SessionSuspensionSummary> | undefined;
   let lastSignalBySession: Record<string, SessionSignalSummary> | undefined;
-  const pendingSecretPrompts = clearDetailCaches
-    ? []
-    : state.pendingSecretPrompts.filter((p) => validSessionIds.has(p.sessionId));
+  // Without a list the service is an older one, which tells of them only as they come up.
+  const pendingSecretPrompts = snap.secretPrompts?.map(sanitizeSecretPromptRecord)
+    ?? (clearDetailCaches ? [] : state.pendingSecretPrompts.filter((p) => validSessionIds.has(p.sessionId)));
   if (!clearDetailCaches) {
     const validMessageIds = new Set<string>();
     for (const [sid, msgs] of Object.entries(state.messagesBySession)) {

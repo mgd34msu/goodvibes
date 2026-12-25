@@ -7,6 +7,7 @@ import {
   Filter,
   GitBranch,
   Globe,
+  KeyRound,
   MessageSquare,
   PanelLeft,
   Pencil,
@@ -17,7 +18,7 @@ import {
   Trash2,
   User,
 } from 'lucide-react';
-import type { ClientRuntimeState, EnvironmentPoolRecord } from '@goodvibes/client-runtime';
+import { SECRET_WANTED, secretPromptIn, type ClientRuntimeState, type EnvironmentPoolRecord } from '@goodvibes/client-runtime';
 import type { SessionRecord } from '@goodvibes/contracts';
 import { ImportButton } from '../components/ImportButton.tsx';
 import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
@@ -51,6 +52,7 @@ export interface AppSidebarProps {
   readonly filterText: string;
   readonly onChangeFilterText: (text: string) => void;
   readonly filteredSessions: readonly SessionRecord[];
+  readonly secretPrompts: ClientRuntimeState['pendingSecretPrompts'];
   readonly activeSessionId: string | undefined;
   readonly renamingSessionId: string | null;
   readonly renameText: string;
@@ -92,6 +94,8 @@ interface SidebarSessionRowProps {
   readonly renameText: string;
   readonly isPinned: boolean;
   readonly isArchived: boolean;
+  /** Its agent waits for a secret. */
+  readonly isSecretWanted: boolean;
   readonly onChangeRenameText: (text: string) => void;
   readonly onStartRename: (sessionId: string, currentTitle: string) => void;
   readonly onCommitRename: (sessionId: string) => Promise<void>;
@@ -114,6 +118,7 @@ export const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarS
     renameText,
     isPinned,
     isArchived,
+    isSecretWanted,
     onChangeRenameText,
     onStartRename,
     onCommitRename,
@@ -170,7 +175,9 @@ export const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarS
             onClick={openChat}
           >
             <span className="gv-truncate">{s.title}</span>
-            {s.status === 'running' && <span className="gv-session-running-dot" title="Running" />}
+            {isSecretWanted
+              ? <span className="gv-session-waiting" title={SECRET_WANTED}><KeyRound size={11} role="img" aria-label={SECRET_WANTED} /></span>
+              : s.status === 'running' && <span className="gv-session-running-dot" title="Running" />}
           </button>
           <div className="gv-session-hover-actions" onClickCapture={handleActionTap}>
             <button
@@ -250,6 +257,7 @@ export function AppSidebar(props: AppSidebarProps) {
     filterText,
     onChangeFilterText,
     filteredSessions,
+    secretPrompts,
     activeSessionId,
     renamingSessionId,
     renameText,
@@ -433,6 +441,7 @@ export function AppSidebar(props: AppSidebarProps) {
                 renameText={renamingSessionId === s.id ? renameText : ''}
                 isPinned={pinnedSet.has(s.id)}
                 isArchived={archivedSet.has(s.id)}
+                isSecretWanted={secretPromptIn(secretPrompts, s.id) !== undefined}
                 onChangeRenameText={onChangeRenameText}
                 onStartRename={onStartRename}
                 onCommitRename={onCommitRename}

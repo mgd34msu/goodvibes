@@ -147,7 +147,7 @@ export async function openAcpConversations({ program, name, handshakeTimeoutMs, 
 const NOT_TYPED = /<(system-reminder|task-notification|local-command-stdout|local-command-stderr)>[\s\S]*?<\/\1>/g;
 
 /** Puts what an agent reports of a conversation back together. */
-class Replay {
+export class Replay {
   heardAt = Date.now();
   private readonly said = new StoredMessages();
   private readonly calls = new Map<string, AcpToolCallState>();

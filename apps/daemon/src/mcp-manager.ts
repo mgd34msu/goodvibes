@@ -487,7 +487,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       requestedSchema: req.requestedSchema,
       codex: false,
     };
-    // A prompt a yes cannot answer is cancelled: the server may keep a decline.
+    // A prompt that approving cannot answer is cancelled: the server may keep a decline.
     if (!canShowMcpPrompt(prompt)) return { action: 'cancel', wasHandedBackToAgent: true };
     const asked = await engine.askOwner({
       sessionId: call.sessionId,

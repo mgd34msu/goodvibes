@@ -13,7 +13,7 @@ const prompt = (properties: Record<string, unknown> | undefined, extra: Partial<
 const buttonsWith = (value: string, title?: string): readonly string[] | undefined =>
   mcpPromptRequest(prompt({ answer: { type: 'string', oneOf: [{ const: 'accept', title: 'Yes' }, { const: value, title }] } }), 'c1', 'files').scopes;
 
-test('A button for longer than once is there only for a choice that clearly says yes for that long', () => {
+test('A button for longer than once is there only for a choice that clearly approves for that long', () => {
   for (const value of ['session', 'for this session', 'allowForSession', 'always_allow_in_this_session', 'remember for the session']) {
     expect([value, buttonsWith(value)]).toEqual([value, ['once', 'session']]);
   }
@@ -26,7 +26,7 @@ test('A button for longer than once is there only for a choice that clearly says
   expect(buttonsWith('session', 'Refuse for this session')).toEqual(['once']);
 });
 
-test('A yes fills in what the button says and nothing the user did not see', () => {
+test('Approving fills in what the button says and nothing the user did not see', () => {
   const form = prompt({
     answer: { type: 'string', enum: ['decline', 'allow_once', 'allow_session'], enumNames: ['No', 'Yes', 'Yes, this session'] },
   });

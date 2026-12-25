@@ -416,7 +416,7 @@ export class ClaudeConversation implements DriverSession {
   private saidModeWarning: string | undefined;
   /** Plans already added to a reply, by tool use. */
   private readonly shownPlans = new Set<string>();
-  /** Questions of MCP servers with a yes for the whole conversation. */
+  /** Questions of MCP servers that are approved for the whole conversation. */
   private readonly sessionAnswers = new Set<string>();
   /** Work that ended with a program, until Claude has a message that says so. */
   private lostWork: readonly DriverBackgroundWork[];

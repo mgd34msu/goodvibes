@@ -354,7 +354,7 @@ export function sessionAutonomyLevel(
   return opts.autonomyLevel ?? (opts.permissionMode === 'plan' ? 'off' : 'low');
 }
 
-/** Max and YOLO: the user's level already says yes. */
+/** Max and YOLO: the user's level allows it without a question. */
 export function isFullAccessLevel(level: AutonomyLevel): boolean {
   return level === 'max' || level === 'yolo';
 }

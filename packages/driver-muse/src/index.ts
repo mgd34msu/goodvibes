@@ -194,7 +194,7 @@ function museChoiceKind(choice: Record<string, unknown>): string {
   return String(choice['decision'] ?? choice['kind'] ?? choice['choiceId']).trim().toLowerCase();
 }
 
-/** How long an approving choice keeps the yes; undefined for any other choice. */
+/** For how long an approving choice approves; undefined for any other choice. */
 function museApprovingScope(choice: Record<string, unknown>): MuseApprovalScope | undefined {
   const kind = museChoiceKind(choice);
   const raw = choice['scope'];
@@ -287,7 +287,7 @@ function museApprovalCard(approvalId: string, params: Record<string, unknown>): 
   };
 }
 
-/** Changes when a card that is up no longer says what a yes would now be given for. */
+/** Changes when a card that is up no longer says what the user would now approve. */
 function museCardState(approvalId: string, params: Record<string, unknown>): string {
   return JSON.stringify([requirementOf(params), { ...museApprovalCard(approvalId, params), rawInput: undefined }]);
 }
@@ -601,7 +601,7 @@ export class MuseAgentDriver implements AgentDriver {
       const turnId = turnIds.at(-1);
       if (!turnId || closed || stopping || disconnected) return;
       endUnseenTurn(turnId);
-      // Muse waits for an answer to what nobody was asked: with no turn it is a no.
+      // Muse waits for an answer to what nobody was asked: with no turn it is declined.
       for (const { method, params } of kept) if (method.endsWith('/requested')) handleNotification(method, params);
     });
     /** Turns Muse began by itself that the running turn shows as well. They do not end it. */
@@ -817,7 +817,7 @@ export class MuseAgentDriver implements AgentDriver {
       return { superseded, approved, scope };
     };
 
-    /** The choice that says yes for `scope`, never a longer one; a no falls back to the abort choice. */
+    /** The choice that approves for `scope`, never for longer; without one that declines it is the abort choice. */
     const selectMuseChoice = (params: Record<string, unknown>, isApproved: boolean, scope: ApprovalScope = 'once'): string | undefined => {
       const desiredKinds = isApproved
         ? MUSE_APPROVE_KINDS

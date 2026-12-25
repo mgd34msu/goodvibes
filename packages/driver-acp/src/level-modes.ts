@@ -157,8 +157,8 @@ export function acpLevelAllows(input: {
   return LOOKS_ONLY.has(kind) || (level === 'medium' && CHANGES_FILES.has(kind) && input.changesStayInside());
 }
 
-/** A single yes: once where offered, else the lasting one. An agent that offers no yes gets no answer. */
+/** Approves once where that is offered, else for good. An agent that offers neither gets no answer. */
 export function acpAllowResponse(options: readonly AcpPermissionOption[]): AcpPermissionResponseResult {
-  const yes = options.find((o) => o.kind === 'allow_once') ?? options.find((o) => o.kind === 'allow_always');
-  return yes ? { outcome: { outcome: 'selected', optionId: yes.optionId } } : { outcome: { outcome: 'cancelled' } };
+  const approving = options.find((o) => o.kind === 'allow_once') ?? options.find((o) => o.kind === 'allow_always');
+  return approving ? { outcome: { outcome: 'selected', optionId: approving.optionId } } : { outcome: { outcome: 'cancelled' } };
 }

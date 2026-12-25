@@ -1215,7 +1215,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             const hardDenyReadOnly =
               permPolicy.isNonOwner && (riskClass !== 'read' || Boolean(unverifiableReason));
             if (!permPolicy.isNonOwner && isFullAccessLevel(permPolicy.level)) {
-              // The level already says yes to whatever OpenCode still asks.
+              // The level allows whatever OpenCode still asks about.
               decision = 'once';
             } else if (!hardDenyReadOnly && !permAbortSignal.aborted && !closed) {
               const card = { ...approvalReq, ...(reason ? { reason } : {}) };

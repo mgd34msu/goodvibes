@@ -283,7 +283,7 @@ interface PendingReq {
 
 /**
  * A permission request that is really a question: it comes as an interaction, or its options are
- * neither a yes nor a no. The answer is the chosen option's id.
+ * neither approve nor decline. The answer is the chosen option's id.
  */
 function antigravityQuestion(
   toolCallId: string | undefined,
@@ -1083,7 +1083,7 @@ export class AcpAgentDriver implements AgentDriver {
             const driverHardDeny =
               isNonOwnerSession && (effectiveRiskClass !== 'read' || Boolean(unverifiableReason));
 
-            // 3. What the level itself already says yes to.
+            // 3. What the level itself already allows.
             const levelAllows = !isNonOwnerSession && acpLevelAllows({
               level,
               autoMode: this.options.autoMode,

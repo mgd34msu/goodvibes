@@ -6,7 +6,7 @@ import type { ApprovalAnswer, ApprovalQuestion } from '@goodvibes/contracts';
 import { asRecord } from './protocol.ts';
 
 export interface ElicitationForm {
-  /** None when the form has no properties: the agent only wants a yes or a no. */
+  /** None when the form has no properties: the agent only wants it approved or declined. */
   readonly questions: readonly ApprovalQuestion[];
   /** What the agent gets back, or nothing when something it demands is missing or not allowed. */
   readonly content: (answers: readonly ApprovalAnswer[]) => Readonly<Record<string, unknown>> | undefined;

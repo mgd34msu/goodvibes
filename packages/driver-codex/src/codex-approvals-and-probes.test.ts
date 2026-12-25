@@ -114,7 +114,7 @@ describe('Codex CLI approvalPolicy, requestUserInput, acceptForSession & live pr
       new AbortController().signal,
     );
     expect(res.content).toBe('codex ok');
-    // A yes for the session is Codex's own `acceptForSession`.
+    // Approving for the session is Codex's own `acceptForSession`.
     expect(serverResponses[0]).toEqual({ jsonrpc: '2.0', id: 'srv_1', result: { decision: 'acceptForSession' } });
     // A declined question sends no answers, never a "no".
     expect(serverResponses[1]).toEqual({ jsonrpc: '2.0', id: 'srv_2', result: { answers: {} } });

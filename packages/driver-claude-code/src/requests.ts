@@ -30,7 +30,7 @@ export interface ClaudeRequestContext {
   readonly isNonOwnerSession: boolean;
   /** Claude Code runs without asking, so that what it still asks has a reason of its own. */
   readonly isFullAccess: () => boolean;
-  /** The questions of MCP servers the user has said yes to for the whole conversation. */
+  /** The questions of MCP servers the user has approved for the whole conversation. */
   readonly sessionAnswers: Set<string>;
   /** Waits until everything Claude wrote before the request is shown. `isHelpers`: not Claude itself asks. */
   readonly open: (withdrawn: AbortSignal, isHelpers: boolean) => Promise<ClaudeAsker>;
@@ -46,7 +46,7 @@ export interface ClaudeRequestHandlers {
 
 type PermissionOptions = Parameters<CanUseTool>[2];
 
-/** What Claude reads when it gets a no. */
+/** What Claude reads when something is not allowed. */
 const REFUSED = {
   byUser: 'The user did not allow this.',
   unasked: 'This needs the user\'s permission, and nobody could be asked for it.',
@@ -97,7 +97,7 @@ async function ask({ callbacks, signal }: ClaudeAsker, request: DriverApprovalRe
   } catch {
     return undefined;
   }
-  // A yes to something that was stopped or withdrawn in the meantime allows nothing.
+  // Approving something that was stopped or withdrawn in the meantime allows nothing.
   return signal.aborted ? undefined : outcome;
 }
 
@@ -241,7 +241,7 @@ export function claudeRequestHandlers(context: ClaudeRequestContext): ClaudeRequ
     return changed.ok ? allow(changed.effectiveToolInput, isForSession) : refuse(changed.denyReason);
   };
 
-  /** A server may keep a no for good, so it only gets one the user has given; anything else is a cancel. */
+  /** A server may keep a refusal for good, so it only gets one the user has given; anything else is a cancel. */
   const onElicitation: OnElicitation = async (request, { signal: withdrawn, requestId }) => {
     const prompt: McpPrompt = {
       serverName: request.serverName,

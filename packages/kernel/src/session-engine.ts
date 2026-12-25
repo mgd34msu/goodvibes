@@ -2031,7 +2031,7 @@ export class SessionEngine {
     const allowNetworkOnce = effectiveApproved && pending?.keep !== undefined && options?.allowNetworkOnce === true;
     const requestedScope: ApprovalScope = sessionClosed || allowNetworkOnce ? 'once' : (options?.scope ?? 'once');
     const offered = pending?.scopes ?? ['once'];
-    // A yes is never turned into a wider one than was asked for; the card stays open.
+    // An approval is never turned into a wider one than was asked for; the card stays open.
     if (effectiveApproved && !offered.includes(requestedScope) && !offered.includes('once')) {
       throw new Error('This agent offers only a lasting approval.');
     }

@@ -24,7 +24,7 @@ import { list, record, words, type Fields } from './fields.ts';
 /** The turn in which Codex asks, and who is there to answer. */
 export interface CodexAskingTurn {
   readonly callbacks: DriverTurnCallbacks;
-  /** Aborted when the turn ends or is being stopped. From then on every answer is a no. */
+  /** Aborted when the turn ends or is being stopped. From then on everything is declined. */
   readonly over: AbortSignal;
   readonly level: AutonomyLevel;
   /** The helper that asks; its requests come over the same connection. */
@@ -34,8 +34,8 @@ export interface CodexAskingTurn {
 }
 
 /**
- * The answer to a request of Codex. Without a turn nobody is asked and the answer is a no. Undefined for
- * a request that GoodVibes does not know.
+ * The answer to a request of Codex. Without a turn nobody is asked and the request is declined. Undefined
+ * for one that GoodVibes does not know.
  */
 export async function answerCodexRequest(
   method: string,
@@ -60,7 +60,7 @@ export async function answerCodexRequest(
 
 type Scope = NonNullable<DriverApprovalOutcome['scope']>;
 
-/** How long the user's yes holds; undefined for a no, and when the turn is over by the time it comes. */
+/** For how long the user approves; undefined when they decline, and when the turn is over by the time they answer. */
 async function askUser(request: DriverApprovalRequest, { callbacks, over }: CodexAskingTurn): Promise<Scope | undefined> {
   if (over.aborted) return undefined;
   const card = { ...request, signal: over };
@@ -93,8 +93,8 @@ async function answerAction(
   turn: CodexAskingTurn | undefined,
 ): Promise<'accept' | 'acceptForSession' | 'decline'> {
   if (!turn) return 'decline';
-  // Codex asks at Full access as well, about commands it takes for dangerous. The level has said yes to
-  // those. A request about the network comes from the list the user made for it, so the user decides.
+  // Codex asks at Full access as well, about commands it takes for dangerous. The level allows those. A
+  // request about the network comes from the list the user made for it, so the user decides.
   if (isFullAccessLevel(turn.level) && !(subject === 'command' && isAboutNetwork(params))) return 'accept';
   const scope = await askUser(approvalRequest(subject, params, turn), turn);
   return scope === undefined ? 'decline' : scope === 'session' ? 'acceptForSession' : 'accept';
@@ -162,7 +162,7 @@ async function answerServerPrompt(params: Fields, turn: CodexAskingTurn | undefi
     meta: params['_meta'],
     codex: true,
   };
-  // A server can take a no for the user's lasting answer, so a prompt nobody saw is called off instead.
+  // A server can take a refusal for the user's lasting answer, so a prompt nobody saw is called off instead.
   const calledOff = { action: 'cancel' };
   if (!turn || !canShowMcpPrompt(prompt)) return calledOff;
   if (isFullAccessLevel(turn.level)) return { ...mcpPromptAnswer(prompt, 'once') };
@@ -182,7 +182,7 @@ interface AskedQuestion {
   readonly shown: ApprovalQuestion;
 }
 
-/** The user's answers by question. Codex knows no answer for a no: then there are none. */
+/** The user's answers by question. Codex has no way to say that they declined: then there are none. */
 async function answerQuestions(params: Fields, turn: CodexAskingTurn | undefined): Promise<Fields> {
   if (!turn) return {};
   const questions = list(params['questions']).map(askedQuestion);

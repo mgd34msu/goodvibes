@@ -29,7 +29,7 @@ import {
 import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
 import { CodexAppServer, type CodexSubprocessLike } from './app-server.ts';
 import { CodexConversation } from './conversation.ts';
-import { record } from './fields.ts';
+import { record, type Fields } from './fields.ts';
 import { readCodexModels, type CodexRequest } from './models.ts';
 import { codexPermissionsForLevel } from './permissions.ts';
 import { ServerSignInEnds, signInToCodexServer } from './server-sign-in.ts';
@@ -77,6 +77,9 @@ export class CodexAgentDriver implements AgentDriver {
   } as const;
 
   private readonly signIns = new SignInFlows();
+  /** What Codex last said of its account. */
+  private isSignedIn: boolean | undefined;
+  private refreshing: Promise<unknown> | undefined;
 
   constructor(private readonly options: CodexDriverOptions = {}) {}
 
@@ -134,8 +137,23 @@ export class CodexAgentDriver implements AgentDriver {
   async authStatus(): Promise<DriverAuthStatus> {
     const answer = await this.askAppServer(async (request) => record(await request('account/read', { refreshToken: false }))).catch(() => undefined);
     return answer
-      ? codexAuthStatus(answer)
+      ? this.noteAccount(answer)
       : { driverId: 'codex', loggedIn: false, supported: false, isUnknown: true, detail: 'Codex did not answer when asked for its account.' };
+  }
+
+  private noteAccount(answer: Fields): DriverAuthStatus {
+    const status = codexAuthStatus(answer);
+    this.isSignedIn = status.loggedIn || status.isNotNeeded === true;
+    return status;
+  }
+
+  /** Several clients can ask at once. */
+  async refreshStatus(): Promise<void> {
+    // Isolated tests never ask a real `codex`: only a given one answers there.
+    const mayAsk = Boolean(this.options.spawnImpl) || process.env['GOODVIBES_TEST_ISOLATED'] !== '1';
+    if (!mayAsk || !this.installedBinary()) return;
+    this.refreshing ??= this.authStatus().finally(() => { this.refreshing = undefined; });
+    await this.refreshing;
   }
 
   async signInMethods(): Promise<readonly SignInMethod[]> {
@@ -153,6 +171,7 @@ export class CodexAgentDriver implements AgentDriver {
     });
     return this.signIns.start(method.id, 'Starting Codex…', async (stage) => {
       await signIn(stage);
+      this.isSignedIn = true;
       this.options.onAuthChanged?.();
     });
   }
@@ -173,6 +192,7 @@ export class CodexAgentDriver implements AgentDriver {
     await options.stopSessions?.();
     try {
       await this.askAppServer((request) => request('account/logout', {}), SIGN_OUT_TIMEOUT_MS);
+      this.isSignedIn = false;
       return { ok: true };
     } catch (err) {
       return { ok: false, detail: isTooOld(err) ? CODEX_TOO_OLD : err instanceof Error ? err.message : String(err) };
@@ -200,10 +220,16 @@ export class CodexAgentDriver implements AgentDriver {
     return existsSync(join(codexHomeDir(this.env), 'auth.json'));
   }
 
+  private installedBinary(): string | null {
+    const program = this.options.binaryPath ?? 'codex';
+    return this.options.spawnImpl ? program : resolveHarnessBinary(program, { env: this.options.env });
+  }
+
   async probeModels(): Promise<DriverModelList> {
     const startedAt = Date.now();
     return this.askAppServer(async (request) => {
       const answer = record(await request('account/read', {}));
+      if (answer) this.noteAccount(answer);
       const account = record(answer?.['account']);
       if (!account && answer?.['requiresOpenaiAuth'] === true) {
         throw new ProgramSignInNeededError('Codex is not signed in.');
@@ -244,13 +270,15 @@ export class CodexAgentDriver implements AgentDriver {
   }
 
   async probeStatus(): Promise<DriverStatusRecord> {
-    const program = this.options.binaryPath ?? 'codex';
-    const binaryPath = this.options.spawnImpl ? program : resolveHarnessBinary(program, { env: this.options.env });
+    const binaryPath = this.installedBinary();
+    // Codex can keep a sign-in elsewhere than in its file, so a missing file says nothing.
+    const isSignedIn = this.isSignedIn ?? (this.options.spawnImpl || this.hasSignInFile() ? true : undefined);
     return {
       id: 'codex',
       displayName: this.displayName,
       installed: Boolean(binaryPath),
-      authenticated: Boolean(binaryPath) && (Boolean(this.options.spawnImpl) || this.hasSignInFile()),
+      authenticated: Boolean(binaryPath) && isSignedIn === true,
+      ...(binaryPath && isSignedIn === undefined ? { signInUnknown: true } : {}),
       ...(binaryPath ? { binaryPath } : {}),
       models: [],
       capabilities: this.capabilities,

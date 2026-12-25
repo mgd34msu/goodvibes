@@ -490,6 +490,8 @@ export const DriverStatusRecordSchema = z.object({
   displayName: z.string(),
   installed: z.boolean(),
   authenticated: z.boolean(),
+  /** The program has not said yet whether it is signed in. */
+  signInUnknown: z.boolean().optional(),
   version: z.string().optional(),
   binaryPath: z.string().optional(),
   e2eTestingPaused: z.boolean().optional(),

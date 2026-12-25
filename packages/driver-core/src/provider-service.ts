@@ -365,6 +365,12 @@ export class HarnessProviderService {
     return { reason: 'no-answer', message: detail ? `${name} gave no model list: ${detail}` : `${name} gave no model list.` };
   }
 
+  /** Has a program say again whether it is signed in. Not while it or its account changes. */
+  async refreshStatus(driverId: DriverId, account: ProgramAccount): Promise<void> {
+    if (this.isUpdating?.(driverId) || this.isSigningIn(driverId, account)) return;
+    await this.getDriver(driverId)?.refreshStatus?.();
+  }
+
   /** The account of a program as the program itself describes it, with the sign-in that runs for it. */
   async accountStatus(driverId: DriverId, wanted: ProgramAccount, device: string): Promise<ProgramAccountStatus> {
     const driver = this.getDriver(driverId);

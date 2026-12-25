@@ -756,6 +756,7 @@ export interface DriverModalEntry {
   readonly displayName: string;
   readonly installed: boolean;
   readonly authenticated?: boolean | undefined;
+  readonly signInUnknown?: boolean | undefined;
   readonly e2eTestingPaused?: boolean | undefined;
   readonly active?: boolean | undefined;
   readonly models?: readonly string[] | undefined;
@@ -847,7 +848,7 @@ export function buildDriversModal(input: {
             { text: `ID: ${focused.id}`, style: { fg: tokens.brand } },
             { text: '' },
             { text: `Installed: ${focused.installed ? 'yes' : 'no'}`, style: { fg: focused.installed ? tokens.success : tokens.warning } },
-            { text: `Authenticated: ${focused.authenticated ? 'yes' : 'not detected'}`, style: { fg: focused.authenticated ? tokens.success : tokens.textMuted } },
+            { text: `Authenticated: ${focused.authenticated ? 'yes' : focused.signInUnknown ? 'not known' : 'not detected'}`, style: { fg: focused.authenticated ? tokens.success : tokens.textMuted } },
             ...setupLines,
             ...(focused.active ? [{ text: 'Current active harness for this session.', style: { fg: tokens.brand } }] : []),
             ...(focused.e2eTestingPaused

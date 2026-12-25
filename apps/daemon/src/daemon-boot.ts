@@ -71,6 +71,7 @@ import { createDaemonExecutionRuntime, isExecutionReservedHttpPath } from './exe
 export { isExecutionReservedHttpPath };
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { createDaemonShareAndRoomsService } from './share-and-rooms.ts';
+import { programProfileId } from './turn-driver.ts';
 
 const credentialPoolByRegistry = new WeakMap<DriverRegistry, CredentialPoolManager>();
 const acpRegistryByDriverRegistry = new WeakMap<DriverRegistry, DynamicAcpRegistry>();
@@ -934,11 +935,14 @@ export function createDaemonDrivers(deps: {
       },
     });
     const requireOsContainmentFn = () => policy.requiresOsContainment();
-    const assertBareAcpAllowed = (acpAgentId: string | undefined): void => {
+    const isBareAcpAllowed = (): boolean => {
       const isRestricted =
         managedPolicy?.allowedAcpAgents !== undefined
         || managedPolicy?.limits?.allowedAcpAgents !== undefined;
-      if (!acpAgentId && isRestricted && !isAcpAgentAllowed(managedPolicy, 'default')) {
+      return !isRestricted || isAcpAgentAllowed(managedPolicy, 'default');
+    };
+    const assertBareAcpAllowed = (acpAgentId: string | undefined): void => {
+      if (!acpAgentId && !isBareAcpAllowed()) {
         throw new Error(
           'Managed policy restricts allowedAcpAgents; bare "acp" sessions must specify an allowed acpAgentId.',
         );
@@ -977,6 +981,23 @@ export function createDaemonDrivers(deps: {
       displayName: baseAcpDriver.displayName,
       capabilities: baseAcpDriver.capabilities,
       probeStatus: (probe) => acpAgentDriver(probe?.acpAgentId).probeStatus(),
+      probeAllAgents: async () => {
+        const listed = acpRegistryByDriverRegistry.get(drivers)?.listAgents() ?? [];
+        const profileId = programProfileId(sink, 'acp');
+        const agents = [...(isBareAcpAllowed() ? [undefined] : []), ...listed.map(({ acpAgentId }) => acpAgentId)];
+        const statuses = await Promise.all(agents.map((acpAgentId) => acpAgentDriver(acpAgentId).probeStatus()));
+        const seen = agents.flatMap((acpAgentId, at) => (statuses[at]?.installed ? [acpAccounts.seenSignIn({ acpAgentId, profileId })] : []));
+        const isSignedIn = seen.includes(true);
+        return {
+          id: 'acp',
+          displayName: baseAcpDriver.displayName,
+          installed: seen.length > 0,
+          authenticated: isSignedIn,
+          ...(!isSignedIn && seen.includes(undefined) ? { signInUnknown: true } : {}),
+          models: [],
+          capabilities: baseAcpDriver.capabilities,
+        };
+      },
       probeModels: async (account = {}) => {
         try {
           const list = await acpAccounts.driver(allowed(account)).probeModels();

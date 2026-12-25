@@ -314,14 +314,8 @@ export function SettingsModal(props: {
   // The snapshot holds the drivers' status from when this client connected; ask again on opening.
   useEffect(() => {
     if (!open || !client || state.connection !== 'connected') return;
-    const refreshDrivers = async (): Promise<void> => {
-      try {
-        await client.refreshDrivers();
-      } catch {
-        // The list already shown stays.
-      }
-    };
-    void refreshDrivers();
+    // Without an answer the list already shown stays.
+    void client.openDrivers().catch(() => {});
   }, [open, client, state.connection]);
 
   const refreshUsage = async (forceRefresh = false): Promise<void> => {
@@ -740,7 +734,7 @@ export function SettingsModal(props: {
                           <span><strong>{d.displayName || d.id}</strong> ({d.id})</span>
                           <div className="gv-row">
                             <span className={`gv-pill ${d.installed ? 'gv-pill-ok' : ''}`}>{d.installed ? 'installed' : 'not found'}</span>
-                            <span className={`gv-pill ${d.authenticated ? 'gv-pill-ok' : ''}`}>{d.authenticated ? 'auth ok' : 'unauth'}</span>
+                            <span className={`gv-pill ${d.authenticated ? 'gv-pill-ok' : ''}`}>{d.authenticated ? 'auth ok' : d.signInUnknown ? 'sign-in not known' : 'unauth'}</span>
                           </div>
                         </div>
                         {setup && <ProgramSetupLine setup={setup} setups={programSetups} />}

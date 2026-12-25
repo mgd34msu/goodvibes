@@ -2135,8 +2135,14 @@ export function registerProviderRpcs(
     method: 'drivers.status',
     riskClass: 'read',
     description: 'Probe status of all registered AgentDrivers',
-    inputSchema: z.object({}).optional(),
-    handler: async () => {
+    inputSchema: z.object({
+      /** Ask the programs that do not show by themselves whether they are signed in. */
+      refresh: z.boolean().optional(),
+    }).optional(),
+    handler: async (p) => {
+      if (p?.refresh) {
+        await Promise.all(drivers.list().map(({ id }) => harnessProviderService.refreshStatus(id, { profileId: programProfileId(sink, id) })));
+      }
       const statuses = await drivers.probeAll();
       sink.setDriverStatuses(statuses);
       return { drivers: sanitizeDriverStatusesForPrincipal(statuses, requestPrincipalStorage.getStore()) };

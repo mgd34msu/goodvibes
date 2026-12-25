@@ -363,12 +363,13 @@ describe('Codex CLI approvalPolicy, requestUserInput, acceptForSession & live pr
     const { join } = await import('node:path');
     const fakeHome = mkdtempSync(join(tmpdir(), 'gv-codex-home-'));
     try {
-      mkdirSync(join(fakeHome, '.codex'), { recursive: true });
-      writeFileSync(join(fakeHome, '.codex', 'auth.json'), '{}', 'utf8');
       const ciHomeDriver = new CodexAgentDriver({
         binaryPath: process.execPath,
         env: { home: fakeHome },
       });
+      expect(await ciHomeDriver.probeStatus()).toMatchObject({ authenticated: false, signInUnknown: true });
+      mkdirSync(join(fakeHome, '.codex'), { recursive: true });
+      writeFileSync(join(fakeHome, '.codex', 'auth.json'), '{}', 'utf8');
       const st = await ciHomeDriver.probeStatus();
       expect(st.authenticated).toBe(true);
     } finally {

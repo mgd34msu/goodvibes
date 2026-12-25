@@ -770,19 +770,19 @@ export async function handleExtendedSubcommand(input: {
     const [secs, provs, drvs] = await Promise.all([
       client.call<{ secrets: Array<{ key: string; scope: string }> }>('secrets.list', {}),
       client.call<{ providers: Array<{ id: string; configured: boolean; apiKeyEnv?: string }> }>('providers.list', {}),
-      client.call<{ drivers: Array<{ id: string; installed: boolean; authenticated: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {}),
+      client.call<{ drivers: Array<{ id: string; installed: boolean; authenticated: boolean; signInUnknown?: boolean }> }>('drivers.status', {}),
     ]);
     const report = {
       storedSecrets: secs.secrets,
       configuredProviders: provs.providers.filter((p) => p.configured).map((p) => p.id),
-      drivers: drvs.drivers.map((d) => ({ id: d.id, installed: d.installed, authenticated: d.authenticated })),
+      drivers: drvs.drivers.map(({ id, installed, authenticated, signInUnknown }) => ({ id, installed, authenticated, ...(signInUnknown ? { signInUnknown } : {}) })),
     };
     if (output === 'json') printVal(report);
     else {
       out(`Stored Secrets (${secs.secrets.length}): ${secs.secrets.map((s) => sanitizeDisplayText(s.key)).join(', ') || '(none)'}\n`);
       out(`Configured Providers (${report.configuredProviders.length}): ${report.configuredProviders.map(sanitizeDisplayText).join(', ') || '(none)'}\n`);
       for (const d of report.drivers) {
-        out(`  driver ${sanitizeDisplayText(d.id).padEnd(13)} installed=${d.installed} authenticated=${d.authenticated}\n`);
+        out(`  driver ${sanitizeDisplayText(d.id).padEnd(13)} installed=${d.installed} authenticated=${d.signInUnknown ? 'unknown' : d.authenticated}\n`);
       }
     }
     return 0;

@@ -1006,7 +1006,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         },
       );
     };
-    readDriverStatuses();
 
     const programSetups = new ProgramSetups((id) => drivers.get(id), {
       closeIdle: (driverId) => idleDriverSessions.closeIdle(driverId),
@@ -1340,6 +1339,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     };
     daemonCtxRef = daemonCtx;
     attachDistributedAndExecutionServices(daemonCtx, cleanupRefs);
+    // Only now is the list of ACP agents there.
+    readDriverStatuses();
 
     const mcpManager = createDaemonMcpManager(daemonCtx);
     daemonCtx.connectAndPersistMcpServer = mcpManager.connectAndPersistMcpServer;

@@ -1125,9 +1125,19 @@ export class GoodVibesClient {
 
   /** Ask the daemon for the drivers' current state and put it in `state.drivers`. */
   async refreshDrivers(): Promise<void> {
+    await this.readDrivers({});
+  }
+
+  /** For a list of the programs that the user opens: at once what is known, then what the programs say now. */
+  async openDrivers(): Promise<void> {
+    await this.readDrivers({});
+    await this.readDrivers({ refresh: true });
+  }
+
+  private async readDrivers(params: { readonly refresh?: true }): Promise<void> {
     const t = this.transport;
     const startGen = t.connectGen;
-    const res = await this.call<{ drivers?: ClientRuntimeState['drivers'] }>('drivers.status', {});
+    const res = await this.call<{ drivers?: ClientRuntimeState['drivers'] }>('drivers.status', params);
     if (t.closed || t.connectGen !== startGen || !Array.isArray(res?.drivers)) return;
     this.setState({ ...t.state, drivers: res.drivers });
   }

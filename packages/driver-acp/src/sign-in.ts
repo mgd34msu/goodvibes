@@ -196,6 +196,12 @@ export class AcpAccounts {
     return digest(driver.command(), places, Object.entries(driver.ownVariables()).sort());
   }
 
+  /** Whether the agent was signed in when it last showed it, set up as it is now. This starts nothing. */
+  seenSignIn(account: ProgramAccount, driver = this.driver(account)): boolean | undefined {
+    const seen = this.records.get(this.key(account))?.signIn;
+    return seen?.setup === this.setupOf(driver) ? seen.isSignedIn : undefined;
+  }
+
   /** The agent has opened a conversation, or has said that it needs a sign-in for one. */
   noteSignIn(account: ProgramAccount, isSignedIn: boolean): void {
     const setup = this.setupOf(this.driver(account));
@@ -263,7 +269,7 @@ export class AcpAccounts {
         detail: `${name} did not start: ${sanitizeDriverErrorText(err)}`,
       };
     }
-    const seen = about.signIn?.setup === this.setupOf(driver) ? about.signIn.isSignedIn : undefined;
+    const seen = this.seenSignIn(account, driver);
     const values = Object.keys(driver.ownVariables());
     const canSignOut = seen !== false && (about.canLogOut === true || values.length > 0);
     const hasMethods = readAcpSignInMethods(about.authMethods).length > 0;

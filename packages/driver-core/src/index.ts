@@ -534,6 +534,10 @@ export interface AgentDriver {
   /** For a program that GoodVibes can install and update. */
   readonly installer?: ProgramInstaller | undefined;
   probeStatus(options?: { readonly acpAgentId?: string | undefined }): Promise<DriverStatusRecord>;
+  /** All ACP agents together, for the list of programs. */
+  probeAllAgents?(): Promise<DriverStatusRecord>;
+  /** Asks the program for what `probeStatus` tells from its last answer. */
+  refreshStatus?(): Promise<void>;
   probeUsage?(options?: { readonly profileId?: string | undefined; readonly providerId?: string | undefined }): Promise<DriverUsageLimits>;
   /**
    * Asks the program for the models of its signed-in account. Throws when it does not answer. With
@@ -813,7 +817,7 @@ export class DriverRegistry {
   }
 
   async probeAll(): Promise<DriverStatusRecord[]> {
-    return Promise.all(this.list().map((d) => d.probeStatus()));
+    return Promise.all(this.list().map((d) => d.probeAllAgents?.() ?? d.probeStatus()));
   }
 
   /**

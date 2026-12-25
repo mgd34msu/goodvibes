@@ -36,6 +36,7 @@ import {
   type ApprovalAnswer,
   type ApprovalScope,
   type DriverId,
+  type DriverStatusRecord,
   type MessageRecord,
   type ProgramCommands,
   type ReasoningEffort,
@@ -210,6 +211,13 @@ function readFileAsBase64(file: File): Promise<string> {
     };
     reader.readAsDataURL(file);
   });
+}
+
+function driverBadge({ e2eTestingPaused, installed, authenticated, signInUnknown }: DriverStatusRecord): string {
+  if (e2eTestingPaused) return 'paused';
+  if (!installed) return 'missing';
+  if (authenticated) return 'ready';
+  return signInUnknown ? 'installed' : 'unauth';
 }
 
 function StopButton({ isStopping: isBeingStopped, title, onStop }: {
@@ -2351,6 +2359,7 @@ export function ChatView(props: {
                 aria-label="Session harness"
                 className="gv-composer-harness-select"
                 value={activeDriverId}
+                onFocus={() => { void client?.openDrivers().catch(() => {}); }}
                 onChange={(e) => {
                   const nextDriver = e.target.value as DriverId;
                   void (async () => {
@@ -2367,13 +2376,8 @@ export function ChatView(props: {
               >
                 {quickSwitchDrivers.map((id) => {
                   const st = drivers.find((d) => d.id === id);
-                  const badge = st?.e2eTestingPaused
-                    ? ' (paused)'
-                    : st
-                      ? ` (${st.installed ? (st.authenticated ? 'ready' : 'unauth') : 'missing'})`
-                      : '';
                   return (
-                    <option key={id} value={id}>{id}{badge}</option>
+                    <option key={id} value={id}>{id}{st ? ` (${driverBadge(st)})` : ''}</option>
                   );
                 })}
               </select>

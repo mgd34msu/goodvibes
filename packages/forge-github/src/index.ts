@@ -27,6 +27,7 @@ import {
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   runContained,
+  runGitAlsoOutsideSparse,
   spawnContainedProcess,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
@@ -862,7 +863,7 @@ export class GitHubForgeService {
       throw new Error('Commit message cannot be empty');
     }
     if (stageAll) {
-      const add = await this.runHardenedGit(safeCwd, ['add', '-A', '--', '.']);
+      const add = await runGitAlsoOutsideSparse(['add', '-A', '--', '.'], () => discoverRepoLayout(safeCwd).gitDir, (args) => this.runHardenedGit(safeCwd, args));
       if (add.exitCode !== 0) throw new Error(`git add failed: ${redactKnownValues(add.stderr, this.secretValues())}`);
     }
     try {

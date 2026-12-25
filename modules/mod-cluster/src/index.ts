@@ -30,6 +30,7 @@ import {
   isValidX25519KeyPair,
   isValidX25519PublicPem,
 } from './group-crypto.ts';
+import { MeshLinks } from './mesh-links.ts';
 import {
   ClusterGroupRuntime,
   WsMeshTransport,
@@ -377,6 +378,7 @@ export class ClusterService {
   private wsMesh: WsMeshTransport | null = null;
   private disposed = false;
   private disposePromise: Promise<void> | null = null;
+  private readonly links: MeshLinks;
   private readonly dnsLookupFn: DnsLookupFn | undefined;
   private readonly clock: ClusterClock | undefined;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -404,9 +406,20 @@ export class ClusterService {
       graceWindowMs: options?.graceWindowMs,
     });
 
+    this.links = new MeshLinks(db, {
+      isInGroup: () => !this.disposed && this.group.getStatus().inGroup,
+      isRevoked: (peerId) => this.group.isMemberRevoked(peerId),
+      isListening: () => this.wsMesh?.getListeningInfo() != null,
+      listen: (place) => { this.openListener(place); },
+      connectedPeerIds: () => this.wsMesh?.connectedPeerIds() ?? [],
+      connect: (peer) => this.dialPeer(peer),
+      disconnect: (peerId) => this.wsMesh?.disconnectPeer(peerId),
+    });
+
     // Refresh worker node liveness whenever verified encrypted mesh traffic arrives from a peer.
     this.unsubEnvelopeLiveness = this.group.onEnvelope((env) => {
       if (this.disposed || !env.senderId) return;
+      this.links.heard(env.senderId);
       try {
         if (env.kind === 'node.heartbeat' && env.payload && typeof env.payload === 'object' && !Array.isArray(env.payload)) {
           const rec = env.payload as Record<string, unknown>;
@@ -436,6 +449,11 @@ export class ClusterService {
       }, Math.max(100, Math.floor(intervalMs)));
       unrefTimer(this.heartbeatTimer);
     }
+  }
+
+  /** Opens the listener and the links to the other machines again that were open when GoodVibes ended. */
+  openLinksAgain(): void {
+    this.links.start();
   }
 
   /**
@@ -481,9 +499,14 @@ export class ClusterService {
     if (!this.group.getStatus().inGroup || !this.group.hasTransport()) return false;
     if (this.group.isMemberRevoked(trimmed)) return false;
     if (this.wsMesh !== null) {
-      return this.wsMesh.connectedPeerIds().includes(trimmed);
+      return this.connectedPeerIds().includes(trimmed);
     }
     return true;
+  }
+
+  /** The machines that are connected and have been heard of lately; one that is frozen keeps its connection open. */
+  private connectedPeerIds(): string[] {
+    return this.wsMesh?.connectedPeerIds().filter((peerId) => !this.links.isSilent(peerId)) ?? [];
   }
 
   private ensureWsMesh(): WsMeshTransport {
@@ -503,11 +526,24 @@ export class ClusterService {
         throw err;
       }
       this.wsMesh = created;
+      created.onPeerAuthenticated((peerId) => {
+        this.links.connected(peerId);
+        // The other machine is to see at once that this one is there.
+        this.emitHeartbeatNow();
+      });
+      created.onPeerDisconnected((peerId) => this.links.disconnected(peerId));
+      this.links.watch();
     }
     return this.wsMesh;
   }
 
   listenMesh(options?: WsMeshListenOptions): WsMeshListeningInfo {
+    const info = this.openListener(options);
+    this.links.keepListening(info);
+    return info;
+  }
+
+  private openListener(options?: WsMeshListenOptions): WsMeshListeningInfo {
     if (this.disposed) {
       throw new Error('ClusterService is disposed');
     }
@@ -519,7 +555,12 @@ export class ClusterService {
     });
   }
 
-  async connectMeshPeer(peer: WsMeshPeerConfig): Promise<void> {
+  /** Connects to a machine, now and again whenever the link is lost, until `disconnectMeshPeer`. */
+  connectMeshPeer(peer: WsMeshPeerConfig): Promise<void> {
+    return this.links.open(peer);
+  }
+
+  private async dialPeer(peer: WsMeshPeerConfig): Promise<void> {
     if (this.disposed) {
       throw new Error('ClusterService is disposed');
     }
@@ -537,10 +578,23 @@ export class ClusterService {
   }
 
   disconnectMeshPeer(peerId: string): void {
+    this.links.close(peerId);
     this.wsMesh?.disconnectPeer(peerId);
   }
 
+  async leaveGroup(): Promise<void> {
+    await this.group.leaveGroup();
+    this.links.closeAll();
+  }
+
   stopMesh(): void {
+    this.links.stopListening();
+    this.links.closeAll();
+    this.links.stop();
+    this.closeMesh();
+  }
+
+  private closeMesh(): void {
     const mesh = this.wsMesh;
     if (!mesh) return;
     this.wsMesh = null;
@@ -554,11 +608,15 @@ export class ClusterService {
   getMeshStatus(): {
     readonly listening: WsMeshListeningInfo | null;
     readonly connectedPeers: readonly string[];
+    /** The machines this one connects to and can't reach right now. It keeps trying. */
+    readonly waitingPeers: readonly string[];
     readonly droppedOversizedFrames: number;
   } {
+    const connectedPeers = this.connectedPeerIds();
     return {
       listening: this.wsMesh?.getListeningInfo() ?? null,
-      connectedPeers: this.wsMesh?.connectedPeerIds() ?? [],
+      connectedPeers,
+      waitingPeers: this.links.waitingFor(connectedPeers),
       droppedOversizedFrames: this.wsMesh?.getDroppedOversizedFrames() ?? 0,
     };
   }
@@ -566,6 +624,7 @@ export class ClusterService {
   dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise;
     this.disposed = true;
+    this.links.stop();
     if (this.heartbeatTimer !== null) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -586,7 +645,7 @@ export class ClusterService {
           await new Promise<void>((resolve) => setImmediate(resolve));
         }
       } finally {
-        this.stopMesh();
+        this.closeMesh();
       }
     };
     this.disposePromise = run();
@@ -823,6 +882,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
         void created.dispose().catch(() => {});
         throw new Error('Cluster module is disposed');
       }
+      created.openLinksAgain();
     }
     return service;
   };
@@ -1027,7 +1087,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
         description: 'Leave the current cluster group and clear local key material',
         inputSchema: z.object({}).strict().optional(),
         handler: async () => {
-          await getService().group.leaveGroup();
+          await getService().leaveGroup();
           return { ok: true };
         },
       });

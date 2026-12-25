@@ -123,6 +123,11 @@ export class ReportsFromVersion2 {
     this.finished.clear();
   }
 
+  /** The next message is the first one of another reply. */
+  replyEnded(): void {
+    this.lastMessage = undefined;
+  }
+
   /** The report in version 1's words, or nothing when it is only of use later. */
   translate(update: Json): Json | undefined {
     const kind = String(update['sessionUpdate']);

@@ -32,11 +32,16 @@ export class CodexTurn {
   readonly named: Promise<void>;
   /** Set while the turn is being stopped, and what it then ends as. */
   stopping: { readonly as: 'cancelled' | Error; readonly finished: Promise<void> } | undefined;
+  /** Set while Codex has ended one turn for its goal and has not begun the next. */
+  isBetween = false;
 
+  /** Commands whose end Codex has not reported yet. */
+  private readonly openCommands = new Set<string>();
   private givenId: string | undefined;
   private readonly naming = Promise.withResolvers<void>();
   private readonly settling = Promise.withResolvers<DriverTurnResult>();
   private content = '';
+  private isSeparatorDue = false;
   private usage: DriverTurnUsage | undefined;
   /** The last error Codex does not get over by itself; the end of the turn can say less. */
   private lastError: { readonly reason: string | undefined; readonly isLimit: boolean; readonly needsSignIn: boolean } | undefined;
@@ -56,6 +61,14 @@ export class CodexTurn {
   name(id: string | undefined): void {
     this.givenId ??= id;
     this.naming.resolve();
+  }
+
+  /** Codex works on for its goal in a further turn, which the user sees as more of this one. */
+  goOn(id: string): void {
+    this.isBetween = false;
+    this.givenId = id;
+    this.lastError = undefined;
+    this.isSeparatorDue = this.content !== '';
   }
 
   /** What the user's side does with a report must not end the reply. */
@@ -88,8 +101,10 @@ export class CodexTurn {
   note(method: string, params: Fields): void {
     switch (method) {
       case 'item/agentMessage/delta': {
-        const { delta } = params;
-        if (typeof delta !== 'string' || !delta) return;
+        const said = params['delta'];
+        if (typeof said !== 'string' || !said) return;
+        const delta = this.isSeparatorDue ? `\n\n${said}` : said;
+        this.isSeparatorDue = false;
         this.content += delta.slice(0, MAX_REPLY_CHARS - this.content.length);
         this.tell((callbacks) => { callbacks.onDelta(delta); });
         return;
@@ -113,7 +128,10 @@ export class CodexTurn {
     const ended = record(params['turn']) ?? params;
     const status = ended['status'] ?? params['status'];
     if (status === 'interrupted' || status === 'cancelled') return 'cancelled';
-    if (status !== 'failed') return 'done';
+    if (status !== 'failed') {
+      this.leaveCommands();
+      return 'done';
+    }
     const error = ended['error'] ?? params['error'];
     if (this.lastError?.needsSignIn || needsSignIn(record(error))) return new Error(signInNeededText('Codex'));
     const reason = this.lastError?.reason ?? words(error) ?? words(record(error)?.['message']) ?? 'Codex could not answer and did not say why.';
@@ -121,8 +139,16 @@ export class CodexTurn {
     return isLimit ? limits.reachedError(codexErrorText(reason)) : new Error(codexErrorText(reason));
   }
 
+  private leaveCommands(): void {
+    for (const callId of this.openCommands) {
+      this.tell((callbacks) => { void callbacks.onToolResult(callId, 'done', 'Still running in the background'); });
+    }
+    this.openCommands.clear();
+  }
+
   private onItemStart(item: Fields): void {
     const type = String(item['type'] ?? 'tool');
+    if (type === 'commandExecution') this.openCommands.add(String(item['id']));
     if (type === 'contextCompaction') this.tell((callbacks) => { callbacks.onCompaction?.('running'); });
     this.noteChangedFiles(item);
     if (!isCodexWorkItem(type)) return;
@@ -141,6 +167,7 @@ export class CodexTurn {
     const type = String(item['type'] ?? 'tool');
     if (type === 'contextCompaction') this.tell((callbacks) => { callbacks.onCompaction?.('done'); });
     const callId = String(item['id'] ?? '');
+    this.openCommands.delete(callId);
     if (!callId || !isCodexWorkItem(type)) return;
     const status = item['status'] === 'failed' || item['status'] === 'declined' ? 'error' : 'done';
     const { detail, error } = codexItemOutcome(item);

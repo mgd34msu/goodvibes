@@ -637,6 +637,11 @@ export function backgroundWorkLine(state: ClientRuntimeState, sessionId: string)
   return `${background.program} still works in the background${names && `: ${names}`}`;
 }
 
+/** What a Stop or Pause of the session's agent has come to on the machine it works on. */
+export function elsewhereLine(state: ClientRuntimeState, sessionId: string): string | undefined {
+  return getOwn(state.activityBySession, sessionId)?.elsewhere;
+}
+
 /** What is known of agents comes with a session's detail alone, so an older one is still newer than the one before it. */
 function mergeAgentRuns(known: readonly AgentRunRecord[], incoming: readonly AgentRunRecord[]): readonly AgentRunRecord[] {
   const runs = new Map(known.map((r) => [r.sessionId, r]));

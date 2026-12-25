@@ -199,56 +199,53 @@ describe('Workflow DAG Step Placement & Failover Persistence', () => {
     }
   });
 
-  test('handleWorkerDisconnect persists failover state and resumeInterruptedRuns completes with incremented fencingToken', async () => {
+  test('a step that had begun on another machine before a restart is not run a second time', async () => {
     const db = new Database(':memory:');
     try {
-      const engine1 = new WorkflowEngine(db);
-      engine1.define({
-        id: 'wf-resume-failover',
-        name: 'Resume After Worker Loss',
+      const before = new WorkflowEngine(db);
+      before.define({
+        id: 'wf-resume',
+        name: 'Resume After Restart',
         steps: [
+          { id: 'finished-there', name: 'Finished There', prompt: 'deploy', placement: { affinity: 'prefer-remote' } },
           {
-            id: 'step-remote',
-            name: 'Remote Step',
-            prompt: 'compute',
-            placement: { affinity: 'require-remote', requiredCapabilities: ['cpu'] },
+            id: 'lost-there',
+            name: 'Lost There',
+            prompt: 'migrate',
+            dependsOn: ['finished-there'],
+            retry: { maxAttempts: 3 },
+            placement: { affinity: 'prefer-remote' },
           },
         ],
       });
-
-      // Simulate an in-flight run persisted on worker-dead at fencing_token = 4 before crash/disconnect
       const now = Date.now();
-      const defSnapshot = JSON.stringify(engine1.list().find((d) => d.id === 'wf-resume-failover'));
       db.query(`
         INSERT INTO mod_workflow_runs (run_id, workflow_id, status, started_at, finished_at, results_json, context_json, definition_json)
-        VALUES (?, ?, 'running', ?, NULL, '[]', '{}', ?)
-      `).run('run-failover-1', 'wf-resume-failover', now, defSnapshot);
+        VALUES ('run-1', 'wf-resume', 'running', ?, NULL, '[]', '{}', ?)
+      `).run(now, JSON.stringify(before.list().find((d) => d.id === 'wf-resume')));
       db.query(`
         INSERT INTO mod_workflow_step_runs (run_id, step_id, status, attempts, started_at, node_id, fencing_token)
-        VALUES (?, 'step-remote', 'running', 1, ?, 'worker-dead', 4)
-      `).run('run-failover-1', now);
+        VALUES ('run-1', 'finished-there', 'running', 1, ?, 'worker-a', 4)
+      `).run(now);
 
-      const summary = engine1.handleWorkerDisconnect('worker-dead');
-      expect(summary.affectedRunIds).toEqual(['run-failover-1']);
-      expect(summary.resetSteps).toHaveLength(1);
-      expect(summary.resetSteps[0]!.previousFencingToken).toBe(4);
-
-      const healthyExecutor: WorkflowRemoteStepExecutor<WorkflowStepDef, WorkflowStepRunContext> = {
-        selectNode: ({ minFencingToken }) => ({
-          nodeId: 'worker-healthy',
-          fencingToken: minFencingToken,
-        }),
-        executeRemoteStep: async ({ nodeId, fencingToken }) => `resumed:${nodeId}:epoch=${fencingToken}`,
-      };
-
-      const engine2 = new WorkflowEngine(db, { remoteExecutor: healthyExecutor });
-      const resumed = await engine2.resumeInterruptedRuns(async () => 'unused-local');
-      expect(resumed).toHaveLength(1);
-      expect(resumed[0]!.status).toBe('completed');
-      const stepRes = resumed[0]!.results[0]!;
-      expect(stepRes.executedOnNodeId).toBe('worker-healthy');
-      expect(stepRes.fencingToken).toBe(5); // strictly incremented past previous token 4!
-      expect(stepRes.output).toBe('resumed:worker-healthy:epoch=5');
+      const begun: string[] = [];
+      const after = new WorkflowEngine(db, {
+        remoteExecutor: {
+          selectNode: ({ minFencingToken }) => ({ nodeId: 'worker-a', fencingToken: minFencingToken }),
+          executeRemoteStep: async ({ step }) => {
+            begun.push(step.id);
+            throw Object.assign(new Error('worker-a is gone'), { code: 'REMOTE_STEP_LOST' });
+          },
+          resumeRemoteStep: async ({ stepId, nodeId, fencingToken }) => `${stepId}:${nodeId}:${fencingToken}`,
+        },
+      });
+      const [run] = await after.resumeInterruptedRuns(async (step) => {
+        begun.push(`here:${step.id}`);
+        return 'ran here';
+      });
+      expect(run?.results.find((r) => r.stepId === 'finished-there')?.output).toBe('finished-there:worker-a:4');
+      expect(run?.status).toBe('failed');
+      expect(begun).toEqual(['lost-there']);
     } finally {
       db.close();
     }

@@ -33,6 +33,7 @@ export {
   type SuspendTurnInput,
   type SwitchSessionBranchResult,
 } from './session-tree-and-durable.ts';
+export { type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 export {
   addModelMessages,
   copyModelConversation,

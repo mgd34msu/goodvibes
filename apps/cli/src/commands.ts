@@ -10,6 +10,7 @@ import {
   parseAutonomyLevel,
   PERMISSION_MODES,
   REASONING_EFFORTS,
+  shownMessage,
   type AutonomyLevel,
   type CheckpointRecord,
   type DriverId,
@@ -210,16 +211,20 @@ function backToBefore(messages: readonly { readonly id: string }[], index: numbe
 /**
  * The last turn: where it begins, and what the user said in it, with what was sent into it while it ran.
  * An instruction a reply was stopped for (`withSteered`) belongs to the turn of that reply, though it is answered in one of its own.
+ * `isTyped` passes over what a program went on with by itself, in which the user has said nothing.
  */
-function lastTurn(messages: readonly MessageRecord[], options: { readonly withSteered: boolean }): { readonly start: number; readonly prompt: string } | undefined {
-  let start = messages.findLastIndex((m) => m.role === 'user');
+function lastTurn(
+  messages: readonly MessageRecord[],
+  options: { readonly withSteered: boolean; readonly isTyped: boolean },
+): { readonly start: number; readonly prompt: string } | undefined {
+  let start = messages.findLastIndex((m) => m.role === 'user' && !(options.isTyped && m.ownTurn));
   if (start < 0) return undefined;
   for (; start > 0; start -= 1) {
     const before = messages[start - 1]!;
     const isSameTurn = before.turnId !== undefined && before.turnId === messages[start]!.turnId;
     if (!isSameTurn && !(options.withSteered && before.isSteered)) break;
   }
-  return { start, prompt: messages.slice(start).filter((m) => m.role === 'user').map((m) => m.content).join('\n\n') };
+  return { start, prompt: messages.slice(start).filter((m) => m.role === 'user' && !m.ownTurn).map((m) => m.content).join('\n\n') };
 }
 
 export function defineCommand(cmd: SlashCommandDef): SlashCommandDef {
@@ -521,7 +526,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(_args, ctx) {
         await ctx.client.loadSessionDetail(ctx.sessionId);
         const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
-        const turn = lastTurn(msgs, { withSteered: true });
+        const turn = lastTurn(msgs, { withSteered: true, isTyped: false });
         if (!turn) {
           ctx.write('Nothing to undo.\n');
           return;
@@ -538,12 +543,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ...backToBefore(msgs, turn.start),
           restoreWorkspace: !ctx.sshActive,
         });
-        ctx.pushUndoPrompt?.(undonePrompt);
+        // Nobody typed what a program went on with by itself, so there is nothing to send again.
+        if (undonePrompt) ctx.pushUndoPrompt?.(undonePrompt);
         await ctx.client.loadSessionDetail(ctx.sessionId);
+        const redoHint = undonePrompt ? ' Use /redo to resend.' : '';
         if (!ctx.sshActive && !res.workspaceRestored) {
-          ctx.write(`Undid last turn (${res.removedMessages} messages removed; files were not restored because no git checkpoint exists for that turn). Use /redo to resend.\n`);
+          ctx.write(`Undid last turn (${res.removedMessages} messages removed; files were not restored because no git checkpoint exists for that turn).${redoHint}\n`);
         } else {
-          ctx.write(formatUndoSummary(res, Boolean(ctx.sshActive)));
+          ctx.write(`${formatUndoSummary(res, Boolean(ctx.sshActive))}${redoHint}\n${formatLeftAlone(res)}`);
         }
       },
     }),
@@ -567,7 +574,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         await ctx.client.loadSessionDetail(ctx.sessionId);
         const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
-        const turn = lastTurn(msgs, { withSteered: false });
+        const turn = lastTurn(msgs, { withSteered: false, isTyped: true });
         if (!turn) { ctx.write('No prior user prompt to retry.\n'); return; }
         const replacement = args.join(' ').trim();
         const prompt = replacement || turn.prompt;
@@ -613,7 +620,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const items = ctx.client.getState().queuedBySession[ctx.sessionId] ?? [];
         if (items.length === 0) { ctx.write('No queued follow-ups.\n'); return; }
         for (const [idx, item] of items.entries()) {
-          ctx.write(`  #${idx + 1} [${sanitizeDisplayText(item.id)}] ${sanitizeDisplayText(item.content)}\n`);
+          ctx.write(`  #${idx + 1} [${sanitizeDisplayText(item.id)}] ${sanitizeDisplayText(shownMessage(item))}\n`);
         }
       },
     }),

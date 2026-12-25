@@ -1,4 +1,4 @@
-import type { EventEnvelope } from '@goodvibes/contracts';
+import type { EventEnvelope, QueuedMessageRecord } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { ProgramActivities } from './program-activity.ts';
 
@@ -15,6 +15,15 @@ export interface OwnReplyListeners {
 }
 
 export type OwnReplyStatus = 'queued' | 'running' | 'completed' | 'failed' | 'canceled';
+
+/** The instruction a reply was stopped for, first in the queue unless the user has taken it out. What a program goes on with by itself is none. */
+export function instructionAfter(
+  sink: EventSink,
+  { sessionId, isSteered }: { readonly sessionId: string; readonly isSteered?: boolean | undefined },
+): QueuedMessageRecord | undefined {
+  const next = isSteered ? sink.listQueued(sessionId)[0] : undefined;
+  return next?.ownTurn ? undefined : next;
+}
 
 /**
  * One message in a session and the reply to it. The session may work for others too: a reply to what its user or
@@ -134,7 +143,7 @@ export class OwnReply {
       case 'turn.cancelled': {
         if (event.turnId !== this.turnId) return;
         // Stopped for an instruction, it goes on with that in the next turn.
-        const instruction = event.isSteered ? this.deps.sink.listQueued(this.sessionId)[0] : undefined;
+        const instruction = instructionAfter(this.deps.sink, event);
         if (!instruction) {
           this.settle('canceled', event.partialContent, 'The reply was stopped.');
           return;

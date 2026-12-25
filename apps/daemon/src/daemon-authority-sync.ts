@@ -37,11 +37,14 @@ import {
   isAllowedEmbeddingsSecretKey,
 } from './judgment-wiring.ts';
 
+type SharedConfigEntry = ReturnType<ClusterService['group']['getConfigReplica']>['entries'][string];
+
 export interface DaemonAuthoritySync {
   readonly attachClusterTransportBridge: (svc: ClusterService) => void;
   readonly detachClusterTransportBridge: () => void;
   readonly syncClusterSetting: (key: string, value: unknown | undefined) => void;
   readonly syncClusterNeverRunRules: () => void;
+  readonly bringNeverRunRules: () => void;
   readonly syncClusterDevices: (revokedDeviceId?: string) => void;
   readonly applyClusterStateToLocal: () => void;
 }
@@ -98,6 +101,8 @@ export function createDaemonAuthoritySync(deps: {
 
   let unsubClusterTransportBridge: (() => void) | null = null;
   let isApplyingClusterState = false;
+  /** The group's never-run list that holds here now. */
+  let neverRunApplied: SharedConfigEntry | undefined;
 
   const detachClusterTransportBridge = (): void => {
     try { unsubClusterTransportBridge?.(); } catch { /* ignore */ }
@@ -142,6 +147,47 @@ export function createDaemonAuthoritySync(deps: {
     }
   };
 
+  /** The list of the group. It has two names; the one written last counts. */
+  const neverRunEntryOf = (cluster: ClusterService): SharedConfigEntry | undefined => {
+    const { 'automation.neverRunPatterns': list, 'permissions.neverRun': other } = cluster.group.getConfigReplica().entries;
+    if (!list || !other) return list ?? other;
+    if (other.updatedAt !== list.updatedAt) return other.updatedAt > list.updatedAt ? other : list;
+    return other.revision > list.revision ? other : list;
+  };
+
+  /** Pattern and label of each rule in a list of the group. */
+  const neverRunRulesOf = (value: unknown): Map<string, string> => {
+    const rules = new Map<string, string>();
+    for (const item of Array.isArray(value) ? value as unknown[] : []) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const pattern = typeof rec['pattern'] === 'string' ? rec['pattern'].trim() : '';
+      const label = typeof rec['label'] === 'string' && rec['label'].trim() ? rec['label'].trim() : 'Cluster never-run rule';
+      if (pattern) rules.set(pattern, label);
+    }
+    return rules;
+  };
+
+  const storeNeverRunRules = (): void => {
+    sink.setSetting('permissions.neverRun', policy.listNeverRunPatterns());
+    notifySettingChanged('permissions.neverRun', policy.listNeverRunPatterns());
+  };
+
+  /** Adds the rules that are not there yet, and says whether there was one. */
+  const addNeverRunRules = (rules: ReadonlyMap<string, string>): boolean => {
+    const present = new Set(policy.listNeverRunPatterns().map((p) => p.pattern));
+    let isChanged = false;
+    for (const [pattern, label] of rules) {
+      if (present.has(pattern)) continue;
+      try {
+        policy.addNeverRunPattern({ pattern, label });
+        isChanged = true;
+      } catch { /* skip invalid pattern */ }
+    }
+    if (isChanged) storeNeverRunRules();
+    return isChanged;
+  };
+
   const syncClusterNeverRunRules = (): void => {
     if (isApplyingClusterState) return;
     const cluster = live.clusterService;
@@ -151,6 +197,18 @@ export function createDaemonAuthoritySync(deps: {
     } catch {
       // Non-fatal if cluster group cannot replicate
     }
+    neverRunApplied = neverRunEntryOf(cluster);
+  };
+
+  /** A machine that joins a group keeps its own never-run rules and brings them along; those of the group are added. */
+  const bringNeverRunRules = (): void => {
+    const cluster = live.clusterService;
+    if (!cluster || !cluster.group.getStatus().inGroup) return;
+    const entry = neverRunEntryOf(cluster);
+    const shared = neverRunRulesOf(entry?.deleted ? undefined : entry?.value);
+    if (policy.listNeverRunPatterns().every(({ pattern }) => shared.has(pattern))) return;
+    addNeverRunRules(shared);
+    syncClusterNeverRunRules();
   };
 
   const syncClusterDevices = (revokedDeviceId?: string): void => {
@@ -226,21 +284,11 @@ export function createDaemonAuthoritySync(deps: {
           changed = true;
         }
       }
-      if (changed) {
-        sink.setSetting('permissions.neverRun', policy.listNeverRunPatterns());
-        notifySettingChanged('permissions.neverRun', policy.listNeverRunPatterns());
-      }
+      if (changed) storeNeverRunRules();
       return changed;
     }
     if (!Array.isArray(value)) return false;
-    const desiredByPattern = new Map<string, string>();
-    for (const item of value) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as Record<string, unknown>;
-      const pattern = typeof rec['pattern'] === 'string' ? rec['pattern'].trim() : '';
-      const label = typeof rec['label'] === 'string' && rec['label'].trim() ? rec['label'].trim() : 'Cluster never-run rule';
-      if (pattern) desiredByPattern.set(pattern, label);
-    }
+    const desiredByPattern = neverRunRulesOf(value);
     let changed = false;
     for (const existing of policy.listNeverRunPatterns()) {
       if (!desiredByPattern.has(existing.pattern)) {
@@ -249,20 +297,8 @@ export function createDaemonAuthoritySync(deps: {
         }
       }
     }
-    const remainingPatterns = new Set(policy.listNeverRunPatterns().map((p) => p.pattern));
-    for (const [pattern, label] of desiredByPattern.entries()) {
-      if (!remainingPatterns.has(pattern)) {
-        try {
-          policy.addNeverRunPattern({ pattern, label });
-          remainingPatterns.add(pattern);
-          changed = true;
-        } catch { /* skip invalid pattern */ }
-      }
-    }
-    if (changed) {
-      sink.setSetting('permissions.neverRun', policy.listNeverRunPatterns());
-      notifySettingChanged('permissions.neverRun', policy.listNeverRunPatterns());
-    }
+    if (addNeverRunRules(desiredByPattern)) return true;
+    if (changed) storeNeverRunRules();
     return changed;
   };
 
@@ -336,6 +372,7 @@ export function createDaemonAuthoritySync(deps: {
     let needsEmbeddingsRefresh = false;
     let needsPermissionEvict = false;
     let emitSettingsUpdated = false;
+    let hasNeverRunRulesToShare = false;
     const moduleToggleTargets = new Map<string, boolean>();
     try {
       // 1. Apply replicated CRDT config entries to local daemon settings & live subsystems
@@ -343,8 +380,6 @@ export function createDaemonAuthoritySync(deps: {
       const entries = replica.entries;
       const permModeEntry = entries['permissions.mode'];
       const autonomyEntry = entries['autonomy.level'];
-      const neverRunAutoEntry = entries['automation.neverRunPatterns'];
-      const neverRunPermEntry = entries['permissions.neverRun'];
 
       // Resolve linked permissions.mode & autonomy.level together without downgrading `high` -> `medium`:
       // `autonomy.level` is strictly more specific (`medium` and `high` both map to `jev-decides`).
@@ -430,17 +465,21 @@ export function createDaemonAuthoritySync(deps: {
         }
       }
 
-      // Resolve never-run patterns from either `automation.neverRunPatterns` or `permissions.neverRun`
-      const neverRunChoice =
-        neverRunAutoEntry && neverRunPermEntry
-          ? (
-              neverRunPermEntry.updatedAt !== neverRunAutoEntry.updatedAt
-                ? (neverRunPermEntry.updatedAt > neverRunAutoEntry.updatedAt ? neverRunPermEntry : neverRunAutoEntry)
-                : (neverRunPermEntry.revision > neverRunAutoEntry.revision ? neverRunPermEntry : neverRunAutoEntry)
-            )
-          : (neverRunAutoEntry ?? neverRunPermEntry);
-      if (neverRunChoice) {
-        if (applyReplicatedNeverRunPatterns(neverRunChoice.deleted, neverRunChoice.value)) {
+      const neverRunBefore = neverRunApplied;
+      neverRunApplied = neverRunEntryOf(cluster);
+      if (neverRunApplied) {
+        if (applyReplicatedNeverRunPatterns(neverRunApplied.deleted, neverRunApplied.value)) {
+          emitSettingsUpdated = true;
+        }
+        // Changed here and on another machine before either knew of it, only one list is left: the rules of both count.
+        if (
+          neverRunBefore?.origin === cluster.group.nodeId
+          && neverRunApplied.origin !== neverRunBefore.origin
+          && neverRunApplied.path === neverRunBefore.path
+          && neverRunApplied.revision === neverRunBefore.revision
+          && addNeverRunRules(neverRunRulesOf(neverRunBefore.value))
+        ) {
+          hasNeverRunRulesToShare = true;
           emitSettingsUpdated = true;
         }
       }
@@ -804,6 +843,7 @@ export function createDaemonAuthoritySync(deps: {
     } finally {
       isApplyingClusterState = false;
     }
+    if (hasNeverRunRulesToShare) syncClusterNeverRunRules();
   };
 
   return {
@@ -811,6 +851,7 @@ export function createDaemonAuthoritySync(deps: {
     detachClusterTransportBridge,
     syncClusterSetting,
     syncClusterNeverRunRules,
+    bringNeverRunRules,
     syncClusterDevices,
     applyClusterStateToLocal,
   };

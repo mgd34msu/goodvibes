@@ -82,6 +82,7 @@ import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { ModelChoices } from './model-choices.ts';
 import type { ContextEdits } from './model-conversation.ts';
 import type { NextMessages } from './next-message.ts';
+import type { OwnTurns } from './own-turns.ts';
 import type { ProgramActivities } from './program-activity.ts';
 import type { ProgramServers } from './program-servers.ts';
 import type { PhoneCommandStore } from './phone-command-store.ts';
@@ -458,6 +459,7 @@ export interface DaemonContext {
   readonly idleDriverSessions: IdleDriverSessions;
   readonly programActivities: ProgramActivities;
   readonly cutOffWork: CutOffWork;
+  readonly ownTurns: OwnTurns;
   readonly nextMessages: NextMessages;
   readonly modelChoices: ModelChoices;
   readonly activeSubscriptionFlows: Map<string, ActiveSubscriptionFlow>;

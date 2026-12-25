@@ -2,7 +2,15 @@
 import { randomUUID, type UUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { EffortLevel, HookCallback, McpServerStatus, Options } from '@anthropic-ai/claude-agent-sdk';
-import { canLeaveOutServer, CONTEXT_OPTION, LARGE_CONTEXT, SPEED_OPTION, unrefTimer, type AttachmentRecord } from '@goodvibes/contracts';
+import {
+  canLeaveOutServer,
+  CONTEXT_OPTION,
+  LARGE_CONTEXT,
+  ownTurnText,
+  SPEED_OPTION,
+  unrefTimer,
+  type AttachmentRecord,
+} from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
   buildConciseHarnessAppendPrompt,
@@ -72,6 +80,15 @@ import {
 } from './launch.ts';
 import { claudeProjectsDir, findClaudeTranscript, undoRemovedNotes } from './memory-notes.ts';
 import { claudeModeForLevel, forbiddenClaudeModes, type ClaudePermissionMode } from './mode-limits.ts';
+import {
+  BEGIN_WAIT_MS,
+  isPartOfReply,
+  isReceipt,
+  SHOWN_WAIT_MS,
+  SIGN_WAIT_MS,
+  type KeptFrame,
+  type OwnReply,
+} from './own-replies.ts';
 import { ClaudeAttachmentBudget, claudePromptContent, type ClaudePrompt } from './prompt-content.ts';
 import { claudeRequestHandlers, type ClaudeAsker } from './requests.ts';
 import { claudeServerSignIn } from './server-sign-in.ts';
@@ -155,9 +172,11 @@ interface Running {
   /** What it has shown about the ids of the messages sent to it. */
   repeatsIds: boolean;
   repeatsIdsBeforeResult: boolean;
-  /** Work of its own: what it left running, and a turn it began by itself. */
+  /** Work of its own: what it left running, and a reply it began by itself. */
   readonly work: ClaudeBackgroundWork;
-  ownTurn: boolean;
+  isInOwnReply: boolean;
+  /** The user wants to see nothing of that reply, or of one that begins before this time. */
+  skipsOwnReplyUntil: number;
   isStoppedByUser: boolean;
 }
 
@@ -184,6 +203,12 @@ interface Stopping {
 interface Turn extends TokenCounts {
   readonly callbacks: DriverTurnCallbacks;
   readonly signal: AbortSignal;
+  /** Claude began it by itself: there is no prompt. */
+  readonly isOwn: boolean;
+  /** Of a turn of its own: Claude has begun to reply, and what was kept has a further reply behind this one. */
+  hasBegun: boolean;
+  hasMoreKept: boolean;
+  beginTimer: ReturnType<typeof setTimeout> | undefined;
   /** Aborted only when the turn is stopped, not when its reply ends. */
   readonly stopped: AbortController;
   stopping: Stopping | undefined;
@@ -266,6 +291,16 @@ function answeredMessages({ user_message_uuids: several, user_message_uuid: one 
   return ids.filter((id) => typeof id === 'string');
 }
 
+/** Claude Code shortens its conversation, or has. */
+function compactionOf(frame: Frame): { readonly state: 'running' | 'done' | 'failed'; readonly error: string | undefined } | undefined {
+  const { type, subtype, status, compact_result: result, compact_error: error } = frame;
+  if (type !== 'system' || (subtype !== 'compact_boundary' && result === undefined && status !== 'compacting')) return undefined;
+  return {
+    state: result === 'failed' ? 'failed' : status === 'compacting' ? 'running' : 'done',
+    error: typeof error === 'string' ? error : undefined,
+  };
+}
+
 function claudeEffort(level: string | undefined): EffortLevel | undefined {
   const offered = offeredEffort(level, EFFORT_LEVELS);
   return EFFORT_LEVELS.find((known) => known === offered);
@@ -346,8 +381,12 @@ export class ClaudeConversation implements DriverSession {
   private readonly hasForgottenTurns: boolean;
   /** Where a rewound conversation goes on, until Claude has answered there. */
   private resumeAt: string | undefined;
-  /** Claude reports the cost of the whole conversation with each result; a turn cost the difference. */
   private lastTotalCostUsd: number | undefined;
+  /** What Claude has begun by itself and is not shown yet. */
+  private ownReply: OwnReply<Running> | undefined;
+  /** Resolved with the next sign of such a reply, and with the next turn. */
+  private ownReplySeen = Promise.withResolvers<void>();
+  private turnOpened = Promise.withResolvers<void>();
   private budget: ClaudeAttachmentBudget;
   private title: string | undefined;
   /** The title Claude Code has for the conversation. */
@@ -411,25 +450,19 @@ export class ClaudeConversation implements DriverSession {
   }
 
   hasBackgroundWork(): boolean {
-    return this.running !== null && this.hasWork(this.running);
+    return this.ownReply !== undefined || (this.running !== null && this.hasWork(this.running));
   }
 
   private hasWork(running: Running): boolean {
-    return running.ownTurn || running.work.list.length > 0;
+    return running.isInOwnReply || running.work.list.length > 0;
   }
 
   backgroundWork(): readonly DriverBackgroundWork[] {
-    const { running } = this;
-    if (!running) return [];
-    const { shown } = running.work;
+    const { running, ownReply } = this;
+    const shown = running?.work.shown ?? [];
     // A wake-up or the end of a task makes Claude write without a prompt.
-    return running.ownTurn && shown.length === 0 ? [{ id: 'own-reply', kind: 'task', label: 'a reply it began by itself' }] : shown;
-  }
-
-  private noteOwnTurn(running: Running, isOwn: boolean): void {
-    if (running.ownTurn === isOwn) return;
-    running.ownTurn = isOwn;
-    this.tellWork();
+    const isReplying = ownReply !== undefined || running?.isInOwnReply === true;
+    return isReplying && shown.length === 0 ? [{ id: 'own-reply', kind: 'task', label: 'a reply it began by itself' }] : shown;
   }
 
   private tellWork(): void {
@@ -496,7 +529,8 @@ export class ClaudeConversation implements DriverSession {
       work: new ClaudeBackgroundWork(() => {
         if (this.running === running) this.tellWork();
       }),
-      ownTurn: false,
+      isInOwnReply: false,
+      skipsOwnReplyUntil: 0,
       isStoppedByUser: false,
     };
     this.running = running;
@@ -601,7 +635,7 @@ export class ClaudeConversation implements DriverSession {
     ].filter(Boolean).join('\n\n');
     const onStop: HookCallback = async (input) => {
       if (input.hook_event_name === 'Stop' && input.session_crons !== undefined) {
-        running.work.noteWakeUps(input.session_crons);
+        running.work.noteCrons(input.session_crons);
       }
       return {};
     };
@@ -630,7 +664,7 @@ export class ClaudeConversation implements DriverSession {
         isNonOwnerSession,
         isFullAccess: () => running.mode === 'bypassPermissions',
         sessionAnswers: this.sessionAnswers,
-        open: (withdrawn) => this.openRequest(running, withdrawn),
+        open: (withdrawn, isHelpers) => this.openRequest(running, withdrawn, isHelpers),
         showPlan: (id, plan, asker) => this.showPlan(id, plan, asker),
       }),
       supportedDialogKinds: ['resume_return'],
@@ -710,6 +744,10 @@ export class ClaudeConversation implements DriverSession {
       await this.closeStopped(turn);
       return;
     }
+    if (turn.isOwn && !turn.hasBegun) {
+      this.settle(turn, { content: '', cancelled: false });
+      return;
+    }
     const said = running.stderr.tail();
     if (running.isResumed && !running.hasAnswered && said.includes(NO_CONVERSATION)) {
       this.restartWithoutResume(turn);
@@ -741,11 +779,15 @@ export class ClaudeConversation implements DriverSession {
    * Who answers a request, and when it stops waiting: the program ended, the session or the turn was
    * stopped, or Claude withdrew it. A reply that ends does not end the request.
    */
-  private async openRequest(running: Running, withdrawn: AbortSignal): Promise<ClaudeAsker> {
+  private async openRequest(running: Running, withdrawn: AbortSignal, isHelpers: boolean): Promise<ClaudeAsker> {
     // The SDK hands over a request ahead of the messages that came before it.
     await new Promise<void>((resolve) => { setImmediate(resolve); });
+    if (!isHelpers && !this.turn && this.running === running && this.setup.session.onOwnTurn) {
+      await doneOrAborted(this.ownReplyShown(), AbortSignal.any([withdrawn, running.abort.signal]));
+    }
     const isCurrent = !this.closed && this.running === running;
-    const turn = isCurrent && this.turn?.running === running ? this.turn : null;
+    // The program of a message that is about to be sent is this one, unless a new one takes its place.
+    const turn = isCurrent && (this.turn?.running ?? running) === running ? this.turn : null;
     const callbacks = turn?.callbacks
       ?? (isCurrent && !this.turn && !this.setup.isNonOwnerSession ? this.lastCallbacks : null);
     return {
@@ -757,6 +799,12 @@ export class ClaudeConversation implements DriverSession {
         ...(turn ? [turn.stopped.signal] : []),
       ]),
     };
+  }
+
+  /** Claude itself asks although no reply is shown: it has begun one, and the question belongs in its turn. */
+  private async ownReplyShown(): Promise<void> {
+    if (!this.ownReply) await answeredWithin(SIGN_WAIT_MS, Promise.race([this.ownReplySeen.promise, this.turnOpened.promise]));
+    if (this.ownReply && !this.turn) await answeredWithin(SHOWN_WAIT_MS, this.turnOpened.promise);
   }
 
   private showPlan(id: string, plan: string, asker: ClaudeAsker): boolean {
@@ -1015,8 +1063,6 @@ export class ClaudeConversation implements DriverSession {
     }
     if (isInit) this.noteInit(running, frame);
     if (isRoot && (type === 'assistant' || type === 'user') && typeof frame['uuid'] === 'string') running.knownUuids.add(frame['uuid']);
-    if (type === 'result') this.noteOwnTurn(running, false);
-    else if (!this.turn && isRoot && (type === 'assistant' || type === 'stream_event' || isInit)) this.noteOwnTurn(running, true);
     if (type === 'rate_limit_event') {
       this.noteLimit(asPlainRecord(frame['rate_limit_info']));
       return;
@@ -1030,16 +1076,123 @@ export class ClaudeConversation implements DriverSession {
       return;
     }
     // Background tasks report between turns too.
-    if (type === 'system') running.work.note(frame);
-    const compaction = type === 'system' ? this.noteCompaction(frame) : undefined;
-
-    const answered = answeredMessages(frame);
-    if (answered.some((id) => running.sentUuids.has(id))) {
+    const goesOn = running.work.note(frame);
+    this.noteCompaction(frame);
+    if (answeredMessages(frame).some((id) => running.sentUuids.has(id))) {
       running.repeatsIds = true;
       if (type !== 'result') running.repeatsIdsBeforeResult = true;
     }
+    if (isReceipt(frame)) return;
+    const received = { frame, costUsd: type === 'result' ? this.takeCost(frame) : undefined };
     const { turn } = this;
-    if (!turn || turn.running !== running) return;
+    if (turn?.running !== running || (running.isInOwnReply && this.isBeforeAnswer(turn, frame))) {
+      this.keepOwnReply(running, received, goesOn);
+      return;
+    }
+    if (turn.isOwn && isPartOfReply(frame)) running.isInOwnReply = type !== 'result';
+    this.apply(turn, running, received);
+  }
+
+  /** What a result is for, when it does not name the messages it answers. */
+  private static isOfOwnReply(frame: Frame): boolean {
+    const originKind = asPlainRecord(frame['origin'])?.['kind'];
+    return typeof originKind === 'string' && originKind !== 'human';
+  }
+
+  /** Whether Claude is still in the reply it had begun by itself when the message of this turn was sent. */
+  private isBeforeAnswer(turn: Turn, frame: Frame): boolean {
+    if (turn.isOwn || turn.promptSeen || frame['type'] === 'command_lifecycle') return false;
+    const answered = answeredMessages(frame);
+    if (answered.length > 0) return !answered.some((id) => id === turn.promptUuid || turn.steerUuids.has(id));
+    return frame['type'] !== 'result' || ClaudeConversation.isOfOwnReply(frame);
+  }
+
+  /** Keeps what Claude writes by itself, and asks for a turn to show it in. */
+  private keepOwnReply(running: Running, received: KeptFrame, goesOn: boolean): void {
+    const isPart = isPartOfReply(received.frame);
+    const isEnd = received.frame['type'] === 'result';
+    const begins = isPart && !running.isInOwnReply;
+    // Another helper has reported since the one the user did not want to hear of.
+    if (goesOn && !running.isInOwnReply) running.skipsOwnReplyUntil = 0;
+    const isSkipped = Date.now() < running.skipsOwnReplyUntil;
+    if (isPart) {
+      running.isInOwnReply = !isEnd;
+      running.skipsOwnReplyUntil = isSkipped && !isEnd ? Infinity : 0;
+    }
+    const { onOwnTurn } = this.setup.session;
+    if (isSkipped || !onOwnTurn) {
+      this.countUnshown(received);
+      return;
+    }
+    const known = this.ownReply;
+    if (!known && !isPart && !goesOn) return;
+    const own: OwnReply<Running> = known ?? { program: running, causes: [], kept: [], hasBegun: false, isOlderThanLastTurn: false };
+    own.kept.push(received);
+    own.hasBegun ||= isPart;
+    own.isOlderThanLastTurn = false;
+    if (begins || goesOn) own.causes.push(...running.work.takeEnded());
+    if (begins && own.causes.length === 0) own.causes.push(running.work.otherCause());
+    if (known) return;
+    this.ownReply = own;
+    this.ownReplySeen.resolve();
+    this.ownReplySeen = Promise.withResolvers();
+    isolated(() => {
+      onOwnTurn({
+        now: () => {
+          const causes = own.causes.length > 0 ? [...own.causes] : [running.work.otherCause()];
+          return this.ownReply === own ? { reason: { isHeld: true, causes } } : undefined;
+        },
+        onDropped: () => this.dropOwnReply(own),
+      });
+    });
+  }
+
+  /** Nobody is shown this reply, and what Claude still writes of it neither. What it costs counts. */
+  private dropOwnReply(own: OwnReply<Running>): void {
+    if (this.ownReply !== own) return;
+    this.ownReply = undefined;
+    for (const kept of own.kept) this.countUnshown(kept);
+    own.program.skipsOwnReplyUntil = own.program.isInOwnReply ? Infinity : own.hasBegun ? 0 : Date.now() + BEGIN_WAIT_MS;
+    this.tellWork();
+  }
+
+  private countUnshown({ frame, costUsd }: KeptFrame): void {
+    if (frame['type'] !== 'result') return;
+    const usage = asPlainRecord(frame['usage']);
+    const cacheReadTokens = count(usage?.['cache_read_input_tokens']);
+    isolated(() => {
+      this.setup.session.onUsageOutsideTurn?.({
+        inputTokens: count(usage?.['input_tokens']) ?? 0,
+        outputTokens: count(usage?.['output_tokens']) ?? 0,
+        ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+        ...(costUsd !== undefined ? { costUsd } : {}),
+      });
+    });
+  }
+
+  /** Claude has begun to answer a message of the user, so what it wrote by itself is complete. */
+  private endOwnReply(running: Running): void {
+    running.isInOwnReply = false;
+    running.skipsOwnReplyUntil = 0;
+    const own = this.ownReply;
+    if (own?.hasBegun) {
+      own.isOlderThanLastTurn = true;
+    } else if (own) {
+      // The report it was seen to go on for it reads with the message, or after it.
+      this.ownReply = undefined;
+      running.work.putBack(own.causes);
+    }
+  }
+
+  private apply(turn: Turn, running: Running, { frame, costUsd }: KeptFrame): void {
+    const type = String(frame['type'] ?? '');
+    const isRoot = !frame['parent_tool_use_id'];
+    const answered = answeredMessages(frame);
+    const compaction = compactionOf(frame);
+    if (turn.isOwn && isPartOfReply(frame)) {
+      turn.hasBegun = true;
+      clearTimeout(turn.beginTimer);
+    }
     this.watchSilence(turn, frame);
     for (const id of answered) turn.pendingSteers.delete(id);
     if (type === 'system' && frame['subtype'] === 'api_retry') {
@@ -1057,26 +1210,30 @@ export class ClaudeConversation implements DriverSession {
     }
 
     const answersTurn = answered.some((id) => id === turn.promptUuid || turn.steerUuids.has(id));
-    if (type === 'result') {
+    if (type === 'result' && !turn.isOwn) {
       // A result for another turn does not end this one. Without ids, only its origin can say so.
-      const originKind = asPlainRecord(frame['origin'])?.['kind'];
-      const isOther = answered.length > 0
-        ? !answersTurn
-        : running.repeatsIds && typeof originKind === 'string' && originKind !== 'human';
+      const isOther = answered.length > 0 ? !answersTurn : running.repeatsIds && ClaudeConversation.isOfOwnReply(frame);
       if (isOther) {
-        if (frame['num_turns'] !== 0) {
-          turn.heldFrames = [];
-          turn.lastAssistantError = undefined;
+        if (frame['num_turns'] === 0) return;
+        const held = turn.heldFrames.splice(0);
+        turn.lastAssistantError = undefined;
+        if (held.length === 0) {
+          turn.costUsd = costUsd === undefined ? turn.costUsd : (turn.costUsd ?? 0) + costUsd;
+          return;
         }
+        // Claude had begun a reply of its own just before it got the message.
+        for (const before of held) this.keepOwnReply(running, { frame: before, costUsd: undefined }, false);
+        this.keepOwnReply(running, { frame, costUsd }, false);
         return;
       }
     }
     if (!turn.promptSeen && (answersTurn || type === 'result')) {
       turn.promptSeen = true;
+      this.endOwnReply(running);
       for (const held of turn.heldFrames.splice(0)) this.applyFrame(turn, held);
     }
     if (type === 'result') {
-      this.handleResult(turn, frame, answered.length > 0);
+      this.handleResult(turn, frame, costUsd, turn.isOwn ? running.repeatsIds : answered.length > 0);
       return;
     }
     if (isRoot && (type === 'assistant' || type === 'stream_event' || type === 'user') && running.repeatsIdsBeforeResult && !turn.promptSeen) {
@@ -1152,17 +1309,23 @@ export class ClaudeConversation implements DriverSession {
     if (limits) isolated(() => { this.turn?.callbacks.onUsageLimitsUpdate?.(limits); });
   }
 
-  private noteCompaction(frame: Frame): { readonly state: 'running' | 'done' | 'failed'; readonly error: string | undefined } | undefined {
-    const { subtype, status, compact_result: result, compact_error: error } = frame;
-    if (subtype !== 'compact_boundary' && result === undefined && status !== 'compacting') return undefined;
-    const state = result === 'failed' ? 'failed' : status === 'compacting' ? 'running' : 'done';
+  private noteCompaction(frame: Frame): void {
+    const state = compactionOf(frame)?.state;
     if (state === 'running') this.budget.compactionStarted();
     else if (state === 'failed') this.budget.compactionEnded(false);
-    else if (subtype === 'compact_boundary') {
+    else if (state === 'done' && frame['subtype'] === 'compact_boundary') {
       const about = asPlainRecord(frame['compact_metadata']);
       this.budget.compactionEnded(true, Boolean(about?.['preserved_segment'] ?? about?.['preserved_messages']));
     }
-    return { state, error: typeof error === 'string' ? error : undefined };
+  }
+
+  /** Claude reports the cost of the whole conversation with each result; this is what the result adds to it. */
+  private takeCost(frame: Frame): number | undefined {
+    const total = count(frame['total_cost_usd']);
+    const before = this.lastTotalCostUsd;
+    if (total === undefined) return undefined;
+    this.lastTotalCostUsd = total;
+    return before !== undefined && total >= before ? total - before : undefined;
   }
 
   private tellRetry(turn: Turn, frame: Frame): void {
@@ -1349,7 +1512,6 @@ export class ClaudeConversation implements DriverSession {
       const name = String(block['name'] ?? 'tool');
       const input = block['input'];
       if (isRoot) turn.moves.opened(callId, name, input, text(message?.['id']));
-      turn.running?.work.noteCall(callId, name);
       if (isClaudeTaskTool(name)) {
         turn.taskCalls.set(callId, { name, input });
         // A helper's own list is not the conversation's.
@@ -1422,12 +1584,12 @@ export class ClaudeConversation implements DriverSession {
     this.sayNotice(turn.callbacks, `This reply ran at the normal speed although you chose Fast mode: ${normalSpeedReason(frame)}.`);
   }
 
-  private handleResult(turn: Turn, frame: Frame, repeatsItsIds: boolean): void {
+  private handleResult(turn: Turn, frame: Frame, costUsd: number | undefined, repeatsItsIds: boolean): void {
     const errors: readonly unknown[] = Array.isArray(frame['errors']) ? frame['errors'] : [];
     const isGone = [...errors, frame['result']].some((error) =>
       typeof error === 'string' && (error.startsWith(NO_CONVERSATION) || error.startsWith(NO_MESSAGE)));
     const { stopping } = turn;
-    if (!stopping && turn.running?.isResumed && frame['is_error'] === true && isGone) {
+    if (!stopping && !turn.isOwn && turn.running?.isResumed && frame['is_error'] === true && isGone) {
       this.restartWithoutResume(turn);
       return;
     }
@@ -1435,6 +1597,7 @@ export class ClaudeConversation implements DriverSession {
     turn.inputTokens = count(usage?.['input_tokens']) ?? turn.inputTokens;
     turn.outputTokens = count(usage?.['output_tokens']) ?? turn.outputTokens;
     turn.cacheReadTokens = count(usage?.['cache_read_input_tokens']) ?? turn.cacheReadTokens;
+    if (costUsd !== undefined) turn.costUsd = (turn.costUsd ?? 0) + costUsd;
     // A steer that cuts the reply off ends Claude's turn, not this one.
     const isCutOff = frame['terminal_reason'] === 'aborted_streaming' || frame['terminal_reason'] === 'aborted_tools';
     if (!stopping && isCutOff && turn.pendingSteers.size > 0) {
@@ -1450,10 +1613,10 @@ export class ClaudeConversation implements DriverSession {
       this.holdResult(turn);
       return;
     }
-    const totalCost = count(frame['total_cost_usd']);
-    if (totalCost !== undefined) {
-      if (this.lastTotalCostUsd !== undefined && totalCost >= this.lastTotalCostUsd) turn.costUsd = totalCost - this.lastTotalCostUsd;
-      this.lastTotalCostUsd = totalCost;
+    if (turn.hasMoreKept) {
+      if (isFailed) this.sayNotice(turn.callbacks, sanitizeDriverErrorText(text(said) ?? 'Claude turn error'));
+      this.holdResult(turn);
+      return;
     }
     const turnUsage: DriverTurnUsage = { ...this.usageOf(turn), ...(turn.costUsd !== undefined ? { costUsd: turn.costUsd } : {}) };
     // A turn that ends in an error cost money too.
@@ -1482,6 +1645,7 @@ export class ClaudeConversation implements DriverSession {
     if (this.turn !== turn) return;
     this.turn = null;
     clearTimeout(turn.silence);
+    clearTimeout(turn.beginTimer);
     clearTimeout(turn.stopping?.timer);
     turn.signal.removeEventListener('abort', turn.onAbort);
     // A stopped reply's message was still read, and is part of what a new conversation is told.
@@ -1503,19 +1667,69 @@ export class ClaudeConversation implements DriverSession {
     if (this.turn) throw new Error(`Claude Code session "${this.sessionId}" already has a turn in flight`);
     if (signal.aborted) return { content: '', cancelled: true };
     if (callbacks.title !== undefined) this.title = callbacks.title;
-    this.lastCallbacks = callbacks;
     if (this.running) this.sayModeWarning(callbacks);
+    return this.openTurn(prompt, callbacks, signal, undefined, (turn) => this.sendPrompt(turn));
+  }
+
+  async showOwnTurn(callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> {
+    if (this.turn) throw new Error(`Claude Code session "${this.sessionId}" already has a turn in flight`);
+    const own = this.ownReply;
+    if (!own || signal.aborted) return { content: '', cancelled: signal.aborted };
+    const said = ownTurnText({ isHeld: true, causes: own.causes }, 'Claude Code');
+    return this.openTurn(`[The user did not write this. ${said}]`, callbacks, signal, own.program, (turn) => this.showKept(turn, own));
+  }
+
+  /** Shows what has been kept of the reply; the rest comes as Claude writes it. */
+  private showKept(turn: Turn, own: OwnReply<Running>): void {
+    this.ownReply = undefined;
+    const before = this.turnPoints.at(-1)?.nativeId;
+    this.turnPoints = [...this.turnPoints, turn.point];
+    isolated(() => { turn.callbacks.onPromptSent?.(); });
+    const last = own.kept.findLastIndex(({ frame }) => isPartOfReply(frame));
+    for (const [index, received] of own.kept.entries()) {
+      turn.hasMoreKept = index < last;
+      this.apply(turn, own.program, received);
+      if (this.turn !== turn) break;
+    }
+    // Going back to before a later turn must not take this one's end for the end of that turn.
+    if (own.isOlderThanLastTurn && before) turn.point.nativeId = before;
+    if (this.turn !== turn) return;
+    if (turn.hasBegun && !own.program.isInOwnReply) {
+      // Claude went over to a message of the user without an end of its own reply.
+      this.settle(turn, { content: turn.output, cancelled: false });
+    } else if (this.running !== own.program) {
+      this.settle(turn, turn.hasBegun ? new Error('Claude Code CLI exited before completing turn') : { content: '', cancelled: false });
+    } else if (!turn.hasBegun) {
+      turn.beginTimer = setTimeout(() => this.settle(turn, { content: '', cancelled: false }), BEGIN_WAIT_MS);
+      unrefTimer(turn.beginTimer);
+    }
+  }
+
+  private openTurn(
+    prompt: string,
+    callbacks: DriverTurnCallbacks,
+    signal: AbortSignal,
+    /** The program that does the turn already, of itself. */
+    alreadyIn: Running | undefined,
+    begin: (turn: Turn) => void,
+  ): Promise<DriverTurnResult> {
+    this.lastCallbacks = callbacks;
     return new Promise<DriverTurnResult>((resolve, reject) => {
       const promptUuid = randomUUID();
       const over = Promise.withResolvers<void>();
+      const isOwn = alreadyIn !== undefined;
       const turn: Turn = {
         callbacks,
         signal,
+        isOwn,
+        hasBegun: !isOwn,
+        hasMoreKept: false,
+        beginTimer: undefined,
         stopped: new AbortController(),
         stopping: undefined,
         over: over.promise,
-        running: null,
-        promptWritten: false,
+        running: alreadyIn ?? null,
+        promptWritten: isOwn,
         output: '',
         outputTruncated: false,
         sawStreamDelta: false,
@@ -1523,7 +1737,7 @@ export class ClaudeConversation implements DriverSession {
         outputTokens: 0,
         prompt,
         promptUuid,
-        promptSeen: false,
+        promptSeen: isOwn,
         heldFrames: [],
         steerUuids: new Set(),
         pendingSteers: new Map(),
@@ -1553,7 +1767,9 @@ export class ClaudeConversation implements DriverSession {
       };
       this.turn = turn;
       signal.addEventListener('abort', turn.onAbort, { once: true });
-      this.sendPrompt(turn);
+      begin(turn);
+      this.turnOpened.resolve();
+      this.turnOpened = Promise.withResolvers();
     });
   }
 
@@ -1568,7 +1784,9 @@ export class ClaudeConversation implements DriverSession {
     clearTimeout(turn.silence);
     turn.stopped.abort();
     const { running } = turn;
-    if (!running || (running.isReady && running.heard && !turn.promptWritten)) {
+    const isWaiting = turn.isOwn && !turn.hasBegun;
+    if (!running || isWaiting || (running.isReady && running.heard && !turn.promptWritten)) {
+      if (running && isWaiting) running.skipsOwnReplyUntil = Date.now() + BEGIN_WAIT_MS;
       // Claude has nothing of this turn. What it does of its own goes on.
       queueMicrotask(() => this.settle(turn, this.stoppedResult(turn, stopping)));
       return;
@@ -1721,6 +1939,7 @@ export class ClaudeConversation implements DriverSession {
     const isStart = index === 0 && !this.hasForgottenTurns;
     if (!headId && !isStart) return false;
     // Claude goes back only as it opens the conversation, so the next message starts it again there.
+    if (this.ownReply) this.dropOwnReply(this.ownReply);
     if (this.running) this.recycle(this.running);
     if (this.ending) await this.ending;
     const { env, session } = this.setup;
@@ -1744,6 +1963,7 @@ export class ClaudeConversation implements DriverSession {
 
   stop(): Promise<void> {
     this.closing ??= (async () => {
+      if (this.ownReply) this.dropOwnReply(this.ownReply);
       this.closed = true;
       this.sessionAbort.abort();
       const { turn, running } = this;

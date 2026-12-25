@@ -23,6 +23,8 @@ export class CutOffWork {
     private readonly engine: SessionEngine,
     private readonly sink: EventSink,
     private readonly conversations: DriverConversations,
+    /** Whether a session here worked on something for another of the user's machines. */
+    private readonly isJobOfAnother: (sessionId: string) => boolean = () => false,
   ) {}
 
   /** Call once, when the daemon has started and before queued messages go out. */
@@ -57,6 +59,8 @@ export class CutOffWork {
     const session = turn.isAsking ? undefined : this.sessionToContinue(turn.sessionId);
     // The program has to have had the prompt, and still be the one the session uses.
     if (!session || !this.conversationOf(session, turn.assistantMessageId)) return;
+    // The other machine hears that this one was restarted, and decides what becomes of it.
+    if (!turn.explicitOwnerTurn && this.isJobOfAnother(session.id)) return;
     const messages = this.sink.listMessages(session.id);
     const reply = messages.findIndex((message) => message.id === turn.assistantMessageId);
     const prompt = messages.slice(0, Math.max(reply, 0)).findLast((message) => message.role === 'user');

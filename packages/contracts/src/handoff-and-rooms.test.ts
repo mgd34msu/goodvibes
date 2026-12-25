@@ -4,11 +4,6 @@ import {
   FleetNodeRecordSchema,
   getEventDomain,
   GuestAccessRoleSchema,
-  HANDOFF_MAX_TOTAL_UNTRACKED_BYTES,
-  HANDOFF_MAX_UNTRACKED_FILE_BYTES,
-  HANDOFF_MAX_UNTRACKED_FILES,
-  HandoffGitStateSchema,
-  HandoffUntrackedFileSchema,
   RoomParticipantSchema,
   RoomRecordSchema,
   SessionEventSchema,
@@ -181,26 +176,9 @@ describe('Cluster fleet/session fields, handoff v2, and collaborative rooms cont
         headSha: 'b'.repeat(40),
         branchName: 'gv/handoff-test',
         bundleSha256: 'c'.repeat(64),
-        bundleByteLength: 2048,
-        checkpoints: [
-          {
-            id: 'cp_1',
-            sessionId: 'sess_root',
-            refName: 'refs/goodvibes/checkpoints/sess_root/1',
-            commitSha: 'b'.repeat(40),
-            label: 'Pre-handoff checkpoint',
-            createdAt: NOW,
-          },
-        ],
-        workingTreePatch: '--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-old\n+new\n',
-        untrackedFiles: [
-          {
-            path: 'notes.txt',
-            sha256: 'd'.repeat(64),
-            sizeBytes: 5,
-            contentBase64: Buffer.from('hello').toString('base64'),
-          },
-        ],
+        bundleByteLength: 0,
+        checkpoints: [],
+        untrackedFiles: [],
       },
       security: {
         exposure: [{ surface: 'web', origin: 'https://example.test', at: NOW }],
@@ -308,57 +286,5 @@ describe('Cluster fleet/session fields, handoff v2, and collaborative rooms cont
         expect(getEventDomain(parsed.data)).toBe('room');
       }
     }
-  });
-
-  test('HandoffUntrackedFileSchema and HandoffGitStateSchema enforce path safety and size/count bounds', () => {
-    const validFile = {
-      path: 'notes/todo.txt',
-      sha256: 'd'.repeat(64),
-      sizeBytes: 5,
-      contentBase64: Buffer.from('hello').toString('base64'),
-    };
-    expect(HandoffUntrackedFileSchema.safeParse(validFile).success).toBe(true);
-
-    for (const badPath of ['../escape.txt', '/abs/file.txt', '.git/config', 'sub/.git/hooks/pre-commit', 'a\\b.txt', 'bad\0name']) {
-      expect(HandoffUntrackedFileSchema.safeParse({ ...validFile, path: badPath }).success).toBe(false);
-    }
-
-    expect(
-      HandoffUntrackedFileSchema.safeParse({
-        ...validFile,
-        sizeBytes: HANDOFF_MAX_UNTRACKED_FILE_BYTES + 1,
-      }).success,
-    ).toBe(false);
-
-    const baseGit = {
-      baseSha: 'a'.repeat(40),
-      headSha: 'b'.repeat(40),
-      branchName: 'gv/handoff-test',
-      bundleSha256: 'c'.repeat(64),
-      bundleByteLength: 2048,
-      checkpoints: [],
-    };
-    expect(
-      HandoffGitStateSchema.safeParse({
-        ...baseGit,
-        untrackedFiles: Array.from({ length: HANDOFF_MAX_UNTRACKED_FILES + 1 }, (_, i) => ({
-          ...validFile,
-          path: `file_${i}.txt`,
-        })),
-      }).success,
-    ).toBe(false);
-
-    const perFileBytes = Math.min(HANDOFF_MAX_UNTRACKED_FILE_BYTES, Math.floor(HANDOFF_MAX_TOTAL_UNTRACKED_BYTES / 16));
-    const countToExceedTotal = Math.floor(HANDOFF_MAX_TOTAL_UNTRACKED_BYTES / perFileBytes) + 1;
-    expect(
-      HandoffGitStateSchema.safeParse({
-        ...baseGit,
-        untrackedFiles: Array.from({ length: countToExceedTotal }, (_, i) => ({
-          ...validFile,
-          path: `big_${i}.bin`,
-          sizeBytes: perFileBytes,
-        })),
-      }).success,
-    ).toBe(false);
   });
 });

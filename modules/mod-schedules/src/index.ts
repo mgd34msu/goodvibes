@@ -1034,6 +1034,10 @@ export class ScheduleStore {
       .run(status, note ?? null, runId).changes > 0;
   }
 
+  addRunNote(runId: string, note: string): void {
+    this.db.query("UPDATE mod_schedule_runs SET note = CASE WHEN note IS NULL THEN ?1 ELSE note || '. ' || ?1 END WHERE id = ?2").run(note, runId);
+  }
+
   /**
    * Roll back firing markers on a schedule when a queued overlap run is cancelled before starting
    * (e.g. during `ScheduleTicker.stop()`), ONLY if the persisted markers still match `expectedFiredAtMs`.
@@ -1107,6 +1111,8 @@ export class ScheduleStore {
 export interface ScheduleRunContext {
   readonly runId: string;
   readonly signal: AbortSignal;
+  /** Adds something to what the history says about the run. */
+  readonly addNote: (note: string) => void;
 }
 
 const DEFAULT_MAX_CONCURRENT_RUNS = 16;
@@ -1355,7 +1361,7 @@ export class ScheduleTicker {
     void Promise.resolve()
       .then(async () => {
         if (!this.started || gen !== this.generation) return;
-        await this.options.onDue(sched, { runId, signal: controller.signal });
+        await this.options.onDue(sched, { runId, signal: controller.signal, addNote: (note) => this.store.addRunNote(runId, note) });
       })
       .catch((err: unknown) => {
         if (!this.started || gen !== this.generation) return;

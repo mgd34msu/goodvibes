@@ -13,7 +13,7 @@ import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { CiWatchTarget } from '@goodvibes/mod-ci-watch';
 import type { TurnInjectionHistory } from '@goodvibes/mod-knowledge';
 import type { CardMaterialRedactor } from '@goodvibes/redaction';
-import type { ScheduleRecord } from '@goodvibes/mod-schedules';
+import type { ScheduleRecord, ScheduleRunContext } from '@goodvibes/mod-schedules';
 import type { SkillsIndexDeltaTracker } from '@goodvibes/mod-skills';
 import type { TriggerRule } from '@goodvibes/mod-triggers';
 import type { WatcherChange } from '@goodvibes/mod-watchers';
@@ -30,13 +30,16 @@ import {
   requestPrincipalStorage,
   withKeyedLock,
 } from './auth-principals.ts';
+import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type {
   ActiveDriverSessionEntry,
   DaemonLiveServices,
   NarrowSessionCeilingOverrides,
 } from './daemon-context.ts';
+import type { FinishedTurn } from './finished-turns.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ensureChannelSessionBindingsSchema } from './daemon-migrations.ts';
+import { instructionAfter } from './own-reply.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
@@ -47,6 +50,8 @@ export interface DaemonChannelBridge {
     readonly data?: Readonly<Record<string, unknown>> | undefined;
     readonly requiredAnyScopes: readonly ('admin' | 'session:read')[];
   }) => void;
+  /** Tells the devices of the user's that a conversation is done. */
+  readonly announceFinished: (turn: FinishedTurn) => void;
   readonly screenUntrustedContent: (
     origin: string,
     rawText: string,
@@ -65,7 +70,7 @@ export interface DaemonChannelBridge {
   readonly handleTriggerBusEvent: (env: EventEnvelope) => void;
   readonly handleScheduleDue: (
     sched: ScheduleRecord,
-    runCtx?: { readonly signal: AbortSignal },
+    runCtx?: ScheduleRunContext,
   ) => Promise<void>;
   readonly handleWatcherChanges: (changes: readonly WatcherChange[]) => void;
   readonly handlePromptTrigger: (
@@ -112,6 +117,7 @@ export function createDaemonChannelBridge(deps: {
   readonly getPersistentTurnInjectionHistory: () => TurnInjectionHistory | null;
   readonly secretValuesProvider: () => readonly string[];
   readonly isSurfaceLeader: (surface: string) => boolean;
+  readonly startOnLeader: DaemonClusterBridges['startOnLeader'];
   readonly resolveTargetProject: (
     explicitProjectId: string | undefined,
     contextLabel: string,
@@ -168,6 +174,7 @@ export function createDaemonChannelBridge(deps: {
     getPersistentTurnInjectionHistory,
     secretValuesProvider,
     isSurfaceLeader,
+    startOnLeader,
     resolveTargetProject,
     resolveSessionCwd,
     runPreSessionHooks,
@@ -691,10 +698,35 @@ export function createDaemonChannelBridge(deps: {
     }
   };
 
+  /** False when the machine that leads the group did not take the run, so that it belongs here. */
+  const runScheduleOnLeader = async (
+    sched: ScheduleRecord,
+    project: ProjectRecord,
+    runCtx: ScheduleRunContext | undefined,
+  ): Promise<boolean> => {
+    const run = await startOnLeader({ project, title: `Schedule: ${sched.name}`, prompt: sched.prompt, signal: runCtx?.signal });
+    if (!run) return false;
+    markTriggerOrigin(run.sessionId);
+    runCtx?.addNote(`On ${run.label}`);
+    const onAbort = (): void => {
+      // When GoodVibes ends here, the work goes on there and is followed again after the next start.
+      if (!live.daemonStopped && !sink.isClosed() && !daemonShutdownAbort.signal.aborted) run.stop();
+    };
+    runCtx?.signal.addEventListener('abort', onAbort, { once: true });
+    if (runCtx?.signal.aborted) onAbort();
+    try {
+      await run.ended;
+    } finally {
+      runCtx?.signal.removeEventListener('abort', onAbort);
+    }
+    return true;
+  };
+
   const handleScheduleDue: DaemonChannelBridge['handleScheduleDue'] = async (sched, runCtx) => {
     if (live.daemonStopped || sink.isClosed() || runCtx?.signal.aborted || daemonShutdownAbort.signal.aborted) return;
-    if (!isSurfaceLeader('schedules')) return;
     const project = resolveTargetProject(sched.projectId, `dispatch schedule "${sched.name}"`);
+    if (!isSurfaceLeader('schedules') && await runScheduleOnLeader(sched, project, runCtx)) return;
+    if (live.daemonStopped || sink.isClosed() || runCtx?.signal.aborted || daemonShutdownAbort.signal.aborted) return;
     const hookAbortSentinel = Symbol('schedule-hook-abort');
     try {
       const hookPromise = runPreSessionHooks({
@@ -1211,7 +1243,7 @@ export function createDaemonChannelBridge(deps: {
         const pendingReply = pendingChannelRepliesByTurnId.get(ev.turnId);
         if (pendingReply && pendingReply.sessionId === ev.sessionId) {
           pendingChannelRepliesByTurnId.delete(ev.turnId);
-          const instruction = ev.isSteered ? sink.listQueued(ev.sessionId)[0] : undefined;
+          const instruction = instructionAfter(sink, ev);
           if (instruction) pendingChannelRepliesByMessageId.set(instruction.id, pendingReply);
           else deliverChannelReply(pendingReply, '[GoodVibes] Request was cancelled before completion.', ev.turnId);
         }
@@ -1236,21 +1268,6 @@ export function createDaemonChannelBridge(deps: {
             },
             requiredAnyScopes: ['admin'],
           });
-        } else if (ev.type === 'turn.completed') {
-          const exportCtx = buildDefaultExportRedactionContext({
-            profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
-          });
-          const safeContent = redactExportText(ev.content, exportCtx).trim();
-          dispatchScopedPush({
-            title: 'GoodVibes turn completed',
-            body: safeContent.slice(0, 140) || 'Completed',
-            data: {
-              kind: 'completion',
-              sessionId: ev.sessionId,
-              turnId: ev.turnId,
-            },
-            requiredAnyScopes: ['admin', 'session:read'],
-          });
         } else if (ev.type === 'turn.failed') {
           const exportCtx = buildDefaultExportRedactionContext({
             profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
@@ -1271,8 +1288,23 @@ export function createDaemonChannelBridge(deps: {
     });
   };
 
+  const announceFinished: DaemonChannelBridge['announceFinished'] = ({ sessionId, turnId, content }) => {
+    if (!live.remoteAccessService) return;
+    const exportCtx = buildDefaultExportRedactionContext({
+      profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
+    });
+    const safeContent = redactExportText(content, exportCtx).trim();
+    dispatchScopedPush({
+      title: 'GoodVibes turn completed',
+      body: safeContent.slice(0, 140) || 'Completed',
+      data: { kind: 'completion', sessionId, turnId },
+      requiredAnyScopes: ['admin', 'session:read'],
+    });
+  };
+
   return {
     dispatchScopedPush,
+    announceFinished,
     screenUntrustedContent,
     handleCiFailure,
     handleChannelInbound,

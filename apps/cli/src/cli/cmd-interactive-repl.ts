@@ -7,9 +7,11 @@ import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
   DRIVER_IDS,
+  MISSING_OWN_TURN_NOTE,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
   REASONING_EFFORTS,
+  shownMessage,
   type AutonomyLevel,
   type DriverId,
   type FleetNodeRecord,
@@ -81,6 +83,7 @@ import {
 import { BookmarkStore } from '../tui/selection-clipboard.ts';
 import { renderSplashAnsi } from '../tui/splash.ts';
 import {
+  ansiWrap,
   getAllTuiThemes,
   isLightTuiTheme,
   type TuiThemePalette,
@@ -354,6 +357,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       inlineTurnActive = true;
       pendingInlineUsage = null;
       mdStream.reset();
+      const { userMessageId } = env.event;
+      const asked = activeClient.getState().messagesBySession[state.activeSessionId]?.findLast((m) => m.id === userMessageId);
+      if (asked?.ownTurn) writeInline(`\n${ansiWrap(theme.muted, sanitizeDisplayText(shownMessage(asked)))}\n`);
+    } else if (env.event.type === 'session.noted' && env.event.note.id.startsWith(MISSING_OWN_TURN_NOTE)) {
+      writeInline(`\n${ansiWrap(theme.danger, sanitizeDisplayText(env.event.note.text))}\n`);
     } else if (env.event.type === 'turn.thinking_delta') {
       inlineTurnActive = true;
       if (parsed.verbose) writeInline(stripAllAnsi(env.event.delta));

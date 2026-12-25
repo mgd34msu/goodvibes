@@ -13,6 +13,7 @@ import {
 } from '@goodvibes/driver-core';
 import { Pace } from '@goodvibes/sandbox';
 import { CodexNoAnswerError, CodexRefusalError, type CodexAppServer } from './app-server.ts';
+import { REPORT_BEGINNING } from './ended-work.ts';
 import { list, record, words, type Fields } from './fields.ts';
 import { codexItemLabel, codexItemOutcome, codexItemOutput, isCodexWorkItem } from './tool-display.ts';
 
@@ -197,6 +198,7 @@ function putWork(said: StoredMessages, callId: string, item: Fields, cwd: string
 async function putRequest(said: StoredMessages, item: Fields, at: number | undefined): Promise<void> {
   const parts = records(item['content']);
   const text = parts.flatMap((part) => (part['type'] === 'text' ? words(part['text']) ?? [] : [])).join('\n');
+  if (text.startsWith(REPORT_BEGINNING)) return;
   const attached: AttachmentRecord[] = [];
   for (const [i, part] of parts.entries()) {
     const picture = await pictureIn(part, `${String(item['id'])}-${i}`);

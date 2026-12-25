@@ -192,6 +192,8 @@ function fromStoredMessage(sink: EventSink, m: MessageRecord): ConversationMessa
     return m.attachments?.length && reply.length === 0 ? [{ id: m.id, role: 'assistant', content: '', attachments: m.attachments }] : reply;
   }
   if (!m.content.trim() && !m.attachments?.length) return [];
+  // An outside program went on by itself. The model still needs something to stand between two replies.
+  if (m.ownTurn) return [{ id: m.id, role: 'user', content: `[The user did not write this. ${m.content}]`, written: '' }];
   return [{ id: m.id, role: m.role, content: m.content, ...(m.attachments?.length ? { attachments: m.attachments } : {}) }];
 }
 

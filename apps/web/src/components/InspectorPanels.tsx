@@ -17,7 +17,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { describeLeftAlone, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { describeLeftAlone, elsewhereLine, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import {
@@ -1008,6 +1008,9 @@ export function InspectorPanels(props: {
                     <div className="gv-muted" style={{ fontSize: 12 }}>
                       {node.kind}{node.driverId ? ` · ${node.driverId}` : ''}{node.remoteSessionId ? ` · remote ${node.remoteSessionId.slice(0, 8)}` : ''}
                     </div>
+                    {node.sessionId && elsewhereLine(state, node.sessionId) && (
+                      <div role="status" style={{ fontSize: 12 }}>{elsewhereLine(state, node.sessionId)}</div>
+                    )}
                     <div className="gv-row-wrap" style={{ gap: 6 }}>
                       {node.sessionId && onSelectSession && (
                         <button
@@ -1035,7 +1038,8 @@ export function InspectorPanels(props: {
                               setFleetControlBusyById((p) => ({ ...p, [targetId]: 'pause' }));
                               void reqClient.call('fleet.pause', { nodeId: targetId })
                                 .then(() => {
-                                  if (isCurrentHost(reqClient, reqHostGen)) {
+                                  // The card says how far an agent on another machine has come.
+                                  if (isCurrentHost(reqClient, reqHostGen) && !node.hostNodeId) {
                                     onNotify(`Paused ${targetLabel}`, 'info');
                                   }
                                 })
@@ -1080,7 +1084,7 @@ export function InspectorPanels(props: {
                             setFleetControlBusyById((p) => ({ ...p, [targetId]: 'resume' }));
                             void reqClient.call('fleet.resume', { nodeId: targetId })
                               .then(() => {
-                                if (isCurrentHost(reqClient, reqHostGen)) {
+                                if (isCurrentHost(reqClient, reqHostGen) && !node.hostNodeId) {
                                   onNotify(`Resumed ${targetLabel}`, 'success');
                                 }
                               })

@@ -61,6 +61,7 @@ import { listOpenCodeCommands, openCodeCommandOf, openCodeLastModel } from './co
 import { OpenCodeChoices, readAgentOption, readOpenCodeOffer } from './model-options.ts';
 import { openCodeToolOutput } from './tool-display.ts';
 import { OpenCodeHelperSessions, openCodeSessionReader } from './helper-sessions.ts';
+import { OpenCodeOwnReplies } from './own-replies.ts';
 import { openCodeConversations, type RunningOpenCode } from './stored-conversations.ts';
 import { OpenCodeTurnClock } from './turn-clock.ts';
 import { unrefTimer } from '@goodvibes/contracts';
@@ -583,6 +584,13 @@ export class OpenCodeAgentDriver implements AgentDriver {
     const turnClock = new OpenCodeTurnClock();
     /** OpenCode's ids of the messages we sent; their parts are our own words. */
     const userMessageIds = new Set<string>();
+    const ownReplies = new OpenCodeOwnReplies({
+      server: { baseClean, headers, fetchImpl },
+      sessionId: () => remoteSessionId,
+      isShown: (id) => userMessageIds.has(id),
+      stopReply: () => { void stopReply(); },
+      session: sessionOpts,
+    });
     /** Its replies that only sum up the conversation to shorten it, and whether each is finished. */
     const summaries = new Map<string, boolean>();
     let commands: readonly DriverCommand[] | undefined;
@@ -595,6 +603,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
       ? (sessionOpts.resumeTurns ?? []).map((turn) => ({ ...turn, completedBefore: 0 }))
       : [];
     let turnState: OpenCodeTurnState | null = null;
+    let lastPromptedWith: OpenCodeTurnState['promptedWith'];
+    /** What the next turn starts with: it has shown a reply OpenCode began by itself already. */
+    let usedByOwnReply: DriverTurnUsage | undefined;
     /** Fails the running turn; set by each turn. */
     let abandonTurn: (error: Error) => void = () => {};
 
@@ -905,6 +916,10 @@ export class OpenCodeAgentDriver implements AgentDriver {
           const callId = firstNonEmptyString(partRec['callID'], partRec['id']);
           const toolName = firstNonEmptyString(partRec['tool']) ?? 'opencode_tool';
           const st = firstNonEmptyString(stateRec?.['status']) ?? 'running';
+          const helperSession = toolName === 'task' ? firstNonEmptyString(asRec(stateRec?.['metadata'])?.['sessionId']) : undefined;
+          if (helperSession) {
+            ownReplies.noteHelper(helperSession, { name: firstNonEmptyString(asRec(stateRec?.['input'])?.['description']), callId });
+          }
           if (toolName === 'todowrite') {
             const steps = readTaskList(asRecord(stateRec?.['input'])?.['todos']);
             if (steps && st === 'completed') safeInvokeCallback(() => { showTaskList(callbacks, 'tasks', steps); });
@@ -1377,13 +1392,32 @@ export class OpenCodeAgentDriver implements AgentDriver {
       return found;
     };
     /** Keeps `work` as it is in OpenCode, for as long as something goes on. */
-    const followWork = async (): Promise<void> => {
+    const followWork = async (wasAtWork = false): Promise<void> => {
       clearTimeout(workTimer);
-      if (closed || turnInFlight || childExitAbort.signal.aborted) return;
-      const found = await readWork().catch(() => []);
-      if (found.length === 0 || turnInFlight || closed) return;
+      const isOver = (): boolean => closed || turnInFlight || childExitAbort.signal.aborted;
+      if (isOver()) return;
+      const before = work;
+      let found = await readWork().catch(() => []);
+      if (isOver()) return;
+      // A helper that has just ended can still have to report.
+      if (found.length === 0 && !wasAtWork) {
+        ownReplies.close();
+        return;
+      }
+      const known = [...before, ...found].filter(({ kind }) => kind === 'subagent');
+      for (const { id, label } of known) ownReplies.noteHelper(id, { name: label });
+      if (sessionOpts.onOwnTurn && !ownReplies.isFollowing) {
+        await ownReplies.follow();
+        found = await readWork().catch(() => []);
+        if (isOver()) return;
+      }
+      const isReplying = found.some(({ id }) => id === remoteSessionId);
+      if (isReplying || known.some((helper) => !found.some(({ id }) => id === helper.id))) {
+        await ownReplies.catchUp(isReplying).catch(() => {});
+        if (isOver()) return;
+      }
       clearTimeout(workTimer);
-      workTimer = setTimeout(() => { void followWork(); }, WORK_CHECK_MS);
+      workTimer = setTimeout(() => { void followWork(found.length > 0); }, WORK_CHECK_MS);
       unrefTimer(workTimer);
     };
 
@@ -1416,15 +1450,89 @@ export class OpenCodeAgentDriver implements AgentDriver {
       });
     }
 
-    return {
+    const showOwnReply = async (
+      callbacks: DriverTurnCallbacks,
+      signal: AbortSignal,
+    ): Promise<DriverTurnResult & { readonly failure?: Error }> => {
+      if (turnInFlight) throw new Error(`OpenCode session "${sessionOpts.sessionId}" already has a turn in flight`);
+      const done = new AbortController();
+      const interrupted = new AbortController();
+      const failed = new AbortController();
+      // Not the end of the server: what it wrote before is shown all the same.
+      const stopped = AbortSignal.any([signal, interrupted.signal, sessionAbort.signal, failed.signal]);
+      const own = signal.aborted ? undefined : ownReplies.take(stopped);
+      if (!own) return { content: '', cancelled: signal.aborted };
+      turnInFlight = true;
+      clearTimeout(workTimer);
+      messageSent = Promise.withResolvers<boolean>();
+      messageSent.resolve(true);
+      const state: OpenCodeTurnState = {
+        steered: false,
+        partTypes: new Map(),
+        stepIds: new Set(),
+        aborted: false,
+        ...(lastPromptedWith ? { promptedWith: lastPromptedWith } : {}),
+      };
+      turnState = state;
+      const completedBefore = completedTurns;
+      const limitMs = Math.max(5_000, this.options.turnTimeoutMs ?? DEFAULT_OPENCODE_TURN_TIMEOUT_MS);
+      turnClock.start(limitMs, () => failed.abort(openCodeTimeLimitError(limitMs)));
+      abandonTurn = (error) => failed.abort(error);
+      const interrupt = (): void => interrupted.abort();
+      activeTurnInterruptFn = interrupt;
+      const onStopped = (): void => {
+        if (!childExitAbort.signal.aborted) void stopReply();
+      };
+      stopped.addEventListener('abort', onStopped, { once: true });
+      try {
+        const asking = AbortSignal.any([stopped, childExitAbort.signal, done.signal]);
+        const { text: content } = await parseOpenCodeSseStream(own.events, callbacks, stopped, remoteSessionId, undefined, asking, undefined, false);
+        const usage = state.usage ? { usage: state.usage } : {};
+        if (failed.signal.reason instanceof Error) return { content, cancelled: false, failure: failed.signal.reason, ...usage };
+        if (stopped.aborted || state.aborted) return { content, cancelled: true, ...usage };
+        if (state.error) return { content, cancelled: false, failure: openCodeTurnFailure(state.error), ...usage };
+        if (!own.isOver()) {
+          assertChildAlive();
+          const failure = new Error('OpenCode closed the connection its reply came through. The rest of it is missing here.');
+          return { content, cancelled: false, failure, ...usage };
+        }
+        completedTurns += 1;
+        return { content, cancelled: false, ...usage };
+      } finally {
+        turnClock.stop();
+        if (activeTurnInterruptFn === interrupt) activeTurnInterruptFn = null;
+        stopped.removeEventListener('abort', onStopped);
+        done.abort();
+        if (pendingStop) await pendingStop;
+        if (callbacks.userMessageId && state.userMessageId) {
+          rewindPoints.push({ messageId: callbacks.userMessageId, nativeId: state.userMessageId, completedBefore });
+        }
+        turnState = null;
+        turnInFlight = false;
+        helpers.clear();
+      }
+    };
+
+    const session: DriverSession = {
       driverId: 'opencode',
       sessionId: sessionOpts.sessionId,
       isAlive: () => !closed && !childExitAbort.signal.aborted,
       commands: () => commands,
       resumeState: () => ({ sessionId: remoteSessionId, turns: rewindPoints }),
       // A helper can go on after the reply that started it. OpenCode names the sessions at work.
-      hasBackgroundWork: async () => !closed && !childExitAbort.signal.aborted && (await readWork()).length > 0,
+      hasBackgroundWork: async () => !closed
+        && (ownReplies.hasReply || (!childExitAbort.signal.aborted && (await readWork()).length > 0)),
       backgroundWork: () => (childExitAbort.signal.aborted ? [] : work),
+      showOwnTurn: async (callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
+        try { callbacks.onPromptSent?.(); } catch { /* isolate observer callback error */ }
+        try {
+          const { failure, ...reply } = await showOwnReply(callbacks, signal);
+          if (failure) throw failure;
+          return reply;
+        } finally {
+          void followWork(true);
+        }
+      },
       sendTurn: async (prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
         if (closed) {
           throw new Error(`OpenCode session "${sessionOpts.sessionId}" is already closed`);
@@ -1449,7 +1557,15 @@ export class OpenCodeAgentDriver implements AgentDriver {
             return { content: '', cancelled: true };
           }
         }
-        const state: OpenCodeTurnState = { steered: false, partTypes: new Map(), stepIds: new Set(), aborted: false };
+        ownReplies.close();
+        const state: OpenCodeTurnState = {
+          steered: false,
+          partTypes: new Map(),
+          stepIds: new Set(),
+          aborted: false,
+          ...(usedByOwnReply ? { usage: usedByOwnReply } : {}),
+        };
+        usedByOwnReply = undefined;
         turnState = state;
         const completedBefore = completedTurns;
         const turnDoneAbort = new AbortController();
@@ -1662,6 +1778,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             ...(variant ? { variant } : {}),
           };
           state.promptedWith = promptedWith;
+          lastPromptedWith = promptedWith;
           let resp: Response;
           // The reply comes when the turn is over, and Bun would give up after five quiet minutes.
           // The turn's own limit, which waits while the user is asked, is the one that counts.
@@ -1843,8 +1960,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
             if (part?.['type'] === 'step-finish' && typeof part['id'] === 'string') addStep(part['id'], part, callbacks);
           }
           // A reply without step parts still names what its last request used.
-          if (!state.usage && (asRecord(infoRec?.['tokens']) || typeof infoRec?.['cost'] === 'number')) {
-            state.usage = addOpenCodeStepUsage(undefined, infoRec?.['tokens'], infoRec?.['cost']);
+          if (state.stepIds.size === 0 && (asRecord(infoRec?.['tokens']) || typeof infoRec?.['cost'] === 'number')) {
+            state.usage = addOpenCodeStepUsage(state.usage, infoRec?.['tokens'], infoRec?.['cost']);
             try { callbacks.onUsage?.(state.usage); } catch { /* isolate observer callback error */ }
           }
           const usage = state.usage;
@@ -1982,11 +2099,30 @@ export class OpenCodeAgentDriver implements AgentDriver {
           closed = true;
           clearTimeout(workTimer);
           sessionAbort.abort();
+          ownReplies.close();
           // A server that GoodVibes did not start goes on, so its reply has to be stopped.
           if (!proc) await pendingStop;
           await endServer();
         })();
         return stopPromise;
+      },
+    };
+    return {
+      ...session,
+      sendTurn: async (prompt, callbacks, signal) => {
+        await ownReplies.ready(AbortSignal.any([signal, sessionAbort.signal, childExitAbort.signal]));
+        if (!ownReplies.hasReply || turnInFlight) return session.sendTurn(prompt, callbacks, signal);
+        // The message waits until OpenCode has done what it began by itself, and shows that first.
+        const own = await showOwnReply(callbacks, signal);
+        if (own.cancelled) return own;
+        usedByOwnReply = own.usage;
+        const failure = own.failure ? `${own.content ? '\n\n' : ''}(${own.failure.message})` : '';
+        const between = own.content || failure ? `${failure}\n\n` : '';
+        if (between) {
+          try { callbacks.onDelta(between); } catch { /* isolate observer callback error */ }
+        }
+        const reply = await session.sendTurn(prompt, callbacks, signal);
+        return { ...reply, content: `${own.content}${between}${reply.content}` };
       },
     };
   }

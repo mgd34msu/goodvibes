@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
+import { Fragment, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
 import {
   ArrowUp,
   Camera,
@@ -21,6 +21,7 @@ import {
   backgroundWorkLine,
   chooseProgramModel,
   createInitialClientState,
+  elsewhereLine,
   isStopping,
   newIdempotencyKey,
   suggestedNextMessage,
@@ -43,6 +44,7 @@ import {
   type SessionRecord,
 } from '@goodvibes/contracts';
 import { holdsOnlyStarted } from '@goodvibes/contracts/message-parts';
+import { shownMessage } from '@goodvibes/contracts/own-turn';
 import {
   APPROVAL_HOTKEY_GRACE_MS,
   createRafVisibilityScheduler,
@@ -59,6 +61,7 @@ import {
   useBackgroundWorkLine,
   useConnectionState,
   useDriverState,
+  useElsewhereLine,
   useHasCursor,
   useIsStopping,
   useOlderMessageCount,
@@ -69,6 +72,7 @@ import {
   useSessionLastUsage,
   useSessionList,
   useSessionMessages,
+  useSessionNotes,
   useSessionQueued,
   useSuggestedNextMessage,
   useThinkingByMessage,
@@ -82,6 +86,7 @@ import {
 import { endSending, useDraft, type DraftFile } from '../lib/drafts.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
+import { missingTurns, ownTurnPlaces, shownText } from '../lib/own-turns.ts';
 import {
   BUILTIN_SLASH_SUGGESTIONS,
   mergeSlashSuggestions,
@@ -113,6 +118,7 @@ import {
 } from './MemoryProvenanceChip.tsx';
 import { MessageRow } from './MessageRow.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
+import { MissingTurnRow, OwnTurnRow } from './OwnTurnRow.tsx';
 import type { SettingsSection } from './SettingsModal.tsx';
 import { Spark } from './Spark.tsx';
 import { TurnFailureRow } from './TurnFailureRow.tsx';
@@ -157,7 +163,8 @@ export async function retryFailedTurn(params: {
     }
   }
   const targetUser = lastUserIdx >= 0 ? messages[lastUserIdx] : undefined;
-  if (!targetUser) return false;
+  // The user did not write what stands for a turn the program began by itself.
+  if (!targetUser || targetUser.ownTurn) return false;
   if (shouldContinue && !shouldContinue()) return false;
   const beforeUser = lastUserIdx > 0 ? messages[lastUserIdx - 1] : undefined;
   if (beforeUser !== undefined) {
@@ -276,6 +283,7 @@ export function ChatView(props: {
   const storeHasCursor = useHasCursor(effectiveStore);
   const storeMessages = useSessionMessages(effectiveStore, activeSessionId);
   const storeOlderCount = useOlderMessageCount(effectiveStore, activeSessionId);
+  const storeNotes = useSessionNotes(effectiveStore, activeSessionId);
   const storeQueued = useSessionQueued(effectiveStore, activeSessionId);
   const storeLastUsage = useSessionLastUsage(effectiveStore, activeSessionId);
   const storeThinkingByMessage = useThinkingByMessage(effectiveStore);
@@ -283,6 +291,7 @@ export function ChatView(props: {
   const storeIsStopping = useIsStopping(effectiveStore, activeSessionId);
   const ruleNotes = useRuleNotes(effectiveStore, activeSessionId);
   const storeBackgroundWork = useBackgroundWorkLine(effectiveStore, activeSessionId);
+  const storeElsewhere = useElsewhereLine(effectiveStore, activeSessionId);
 
   const connection = stateProp ? stateProp.connection : storeConnection;
   const sessions = stateProp ? stateProp.sessions : storeSessions;
@@ -316,6 +325,9 @@ export function ChatView(props: {
   const backgroundWork = stateProp
     ? (activeSessionId ? backgroundWorkLine(stateProp, activeSessionId) : undefined)
     : storeBackgroundWork;
+  const elsewhere = stateProp
+    ? (activeSessionId ? elsewhereLine(stateProp, activeSessionId) : undefined)
+    : storeElsewhere;
   /** The reply whose suggestion the user has put aside. */
   const [dismissedSuggestion, setDismissedSuggestion] = useState<string>();
 
@@ -515,6 +527,20 @@ export function ChatView(props: {
   }, [searchOpen]);
 
   const scroll = useChatScroll({ sessionId: activeSessionId, messages, thinking: thinkingByMessage, rowsRef: msgRefs });
+  const ownTurns = useMemo(() => ownTurnPlaces(messages, thinkingByMessage), [messages, thinkingByMessage]);
+  const missing = useMemo(() => missingTurns(storeNotes), [storeNotes]);
+  const helperRow = (callId: string): (() => void) | undefined => {
+    for (const { id, tools } of messages) {
+      const helper = tools?.find((tool) => tool.callId === callId);
+      if (helper) {
+        return () => {
+          setExpandedTools((prev) => ({ ...prev, [callId]: true }));
+          scroll.goTo(id, helper.label);
+        };
+      }
+    }
+    return undefined;
+  };
   const isSearching = searchOpen && searchQuery.trim() !== '';
   const history = useChatHistory({
     client,
@@ -637,7 +663,7 @@ export function ChatView(props: {
     const q = searchQuery.trim().toLowerCase();
     if (!searchOpen || !q) return [];
     return messages
-      .filter((m) => typeof m.content === 'string' && m.content.toLowerCase().includes(q))
+      .filter((m) => typeof m.content === 'string' && shownText(m).toLowerCase().includes(q))
       .map((m) => m.id);
   }, [messages, searchOpen, searchQuery]);
 
@@ -1187,7 +1213,7 @@ export function ChatView(props: {
     const replyId = messages[assistantIndex]?.id;
     /** The user's message before the reply, or -1. */
     const promptBefore = (list: readonly MessageRecord[]): number =>
-      list.slice(0, Math.max(0, list.findIndex((m) => m.id === replyId))).findLastIndex((m) => m.role === 'user');
+      list.slice(0, Math.max(0, list.findIndex((m) => m.id === replyId))).findLastIndex((m) => m.role === 'user' && !m.ownTurn);
     const known = await history.messagesWith((loaded) => promptBefore(loaded) !== -1);
     if (!known || activeSessionIdRef.current !== activeSessionId) return;
     const userIdx = promptBefore(known);
@@ -1550,14 +1576,40 @@ export function ChatView(props: {
               )}
               {messages.slice(start, end).map((m, localIdx) => {
                 const idx = start + localIdx;
+                const missingText = missing.get(m.id);
                 // What a session started before its first reply shows in Fleet.
-                if (holdsOnlyStarted(m)) return null;
+                if (holdsOnlyStarted(m) || ownTurns.empty.has(m.id)) {
+                  return missingText === undefined ? null : <MissingTurnRow key={m.id} text={missingText} />;
+                }
+                const compactionHere = idx === compactionBoundaryIdx ? compactionCard : undefined;
+                const trailingCard = missingText === undefined
+                  ? compactionHere
+                  : <>{compactionHere}<MissingTurnRow text={missingText} /></>;
+                if (m.ownTurn) {
+                  return (
+                    <OwnTurnRow
+                      key={m.id}
+                      message={m}
+                      ownTurn={m.ownTurn}
+                      index={idx}
+                      totalCount={messages.length}
+                      isFolded={ownTurns.byMessage.get(m.id)?.isFolded === true}
+                      isSearchHit={searchMatchSet.has(m.id)}
+                      branchActionBusy={branchActionBusy}
+                      trailingCard={trailingCard}
+                      onRegisterRef={handleRegisterMsgRef}
+                      helperRow={helperRow}
+                      onForkAt={handleForkAtStable}
+                      onRequestRewind={handleRequestRewindMsg}
+                    />
+                  );
+                }
                 const isFailedTrailingAssistant = Boolean(
                   hasFailureRow && failedTrailing && m.id === failedTrailing.id && m.role === 'assistant',
                 );
                 // Suppress trailing failed assistant bubble ONLY when it has no partial text, tools, reasoning, or attachments
                 if (isFailedTrailingAssistant && failedTrailingDisplay?.suppressBubble) {
-                  return idx === compactionBoundaryIdx ? compactionCard : null;
+                  return trailingCard ? <Fragment key={m.id}>{trailingCard}</Fragment> : null;
                 }
                 const displayContent = isFailedTrailingAssistant && failedTrailingDisplay
                   ? failedTrailingDisplay.displayContent
@@ -1583,12 +1635,14 @@ export function ChatView(props: {
                     isEditing={isEditing}
                     editingText={isEditing ? editingMsgText : ''}
                     isTurnActive={isTurnActive}
+                    ownTurn={ownTurns.byMessage.get(m.id)}
+                    isGoingOn={ownTurns.goingOn.has(m.id)}
                     branchActionBusy={branchActionBusy}
                     showMemoryProvenance={showMemoryProvenance}
                     turnInjection={turnInjection}
                     ruleNotes={ruleNotes.get(m.id)}
                     client={client}
-                    trailingCompactionCard={idx === compactionBoundaryIdx ? compactionCard : undefined}
+                    trailingCompactionCard={trailingCard}
                     onRegisterRef={handleRegisterMsgRef}
                     onToggleThinking={handleToggleThinking}
                     onToggleTool={handleToggleTool}
@@ -1641,7 +1695,7 @@ export function ChatView(props: {
             <TurnFailureRow
               errorText={failureText}
               retrying={retryingTurn}
-              onRetry={() => void handleRetryFailedTurn()}
+              onRetry={messages.findLast((m) => m.role === 'user')?.ownTurn ? undefined : () => void handleRetryFailedTurn()}
               onSwitchModel={() => setModelPickerOpen(true)}
               onSignIn={signInToProgram}
             />
@@ -1851,9 +1905,9 @@ export function ChatView(props: {
                   </div>
                 ) : (
                   <>
-                    <span><strong>#{idx + 1}</strong> {item.content}</span>
+                    <span><strong>#{idx + 1}</strong> {shownMessage(item)}</span>
                     <div className="gv-row">
-                      <button
+                      {!item.ownTurn && <button
                         type="button"
                         className="gv-btn"
                         onClick={() => {
@@ -1863,7 +1917,7 @@ export function ChatView(props: {
                         }}
                       >
                         Edit
-                      </button>
+                      </button>}
                       <button
                         type="button"
                         className="gv-btn gv-btn-danger"
@@ -1887,6 +1941,11 @@ export function ChatView(props: {
           phrase={wakePhrase}
           onDisable={() => setWakeSettingsInStorage(false)}
         />
+        {elsewhere !== undefined && (
+          <div className="gv-background-work" role="status">
+            <span className="gv-truncate" title={elsewhere}>{elsewhere}</span>
+          </div>
+        )}
         {backgroundWork !== undefined && !isTurnActive && (
           <div className="gv-background-work" role="status">
             <span className="gv-truncate" title={backgroundWork}>{backgroundWork}</span>

@@ -124,7 +124,7 @@ export function formatUndoSummary(res: UndoRewindResult, sshActive: boolean): st
     const groupPart = res.restoredGroupId ? ` [group:${sanitizeDisplayText(res.restoredGroupId.slice(0, 12))}]` : '';
     workspaceNote = `, workspace files restored${groupPart}${repoPart}`;
   }
-  return `Undid last turn (${res.removedMessages} messages removed${workspaceNote}). Use /redo to resend.\n${formatLeftAlone(res)}`;
+  return `Undid last turn (${res.removedMessages} messages removed${workspaceNote}).`;
 }
 
 /** The line that names what a restore left alone, or nothing. */

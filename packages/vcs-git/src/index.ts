@@ -188,7 +188,7 @@ export interface PruneHiddenCheckpointsResult {
 
 const PRODUCT_WORKTREE_MARKER_FILE = 'goodvibes-created';
 const DEFAULT_MAX_DIFF_BYTES = 256 * 1024;
-const CHECKPOINT_LISTING_MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
+export const CHECKPOINT_LISTING_MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
 const STATUS_LISTING_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const DIFF_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const DEFAULT_CHECKPOINT_MAX_REFS_PER_SESSION = 20;
@@ -667,7 +667,7 @@ export async function execHardenedGit(
 }
 const git = execHardenedGit;
 
-async function createTempCheckpointIndexDir(safeCwd: string, containment?: VcsContainmentOptions): Promise<string> {
+export async function createTempCheckpointIndexDir(safeCwd: string, containment?: VcsContainmentOptions): Promise<string> {
   // Prefer placing the temporary index directory inside the repo's `.git` / worktree admin dir
   // (which `git()` automatically binds RW under OS containment for normal repos, subdirectories,
   // and linked worktrees), so `GIT_INDEX_FILE` stays inside a mounted gitdir instead of host `/tmp`.
@@ -2198,7 +2198,7 @@ function hasSafeRealAncestors(absRoot: string, relCheck: string): boolean {
 }
 
 /** Repositories inside the project that the project itself does not track, as paths from the repository's top. */
-async function listUntrackedRepositories(cwd: string, c: VcsContainmentOptions): Promise<readonly string[]> {
+export async function listUntrackedRepositories(cwd: string, c: VcsContainmentOptions): Promise<readonly string[]> {
   const res = await git(cwd, ['ls-files', '--others', '--exclude-standard', '--full-name', '-z', '--', ':/'], {
     ...c,
     maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES,
